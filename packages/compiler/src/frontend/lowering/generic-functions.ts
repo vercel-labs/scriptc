@@ -2074,6 +2074,22 @@ function notePinnedBinding(
  * zero-capture closure — `f === f` holds within an instantiation, the
  * declared-function identity rule. References with no pinning context
  * (the slot keeps `<T>(x: T) => T`) fence by name. */
+/** Whether `type` mentions a type parameter directly, through a union, an
+ * intersection, or a type argument. Shapes the walk does not open answer
+ * false: this asks only whether the signature is still symbolic. */
+function mentionsTypeParameterType(type: ts.Type): boolean {
+  const seen = new Set<ts.Type>();
+  const walk = (part: ts.Type, depth: number): boolean => {
+    if ((part.flags & ts.TypeFlags.TypeParameter) !== 0) return true;
+    if (depth > 8 || seen.has(part)) return false;
+    seen.add(part);
+    if (part.isUnionType() || (part.flags & ts.TypeFlags.Intersection) !== 0)
+      return ts.constituentTypes(part).some((p) => walk(p, depth + 1));
+    return part.getAliasTypeArguments().some((p) => walk(p, depth + 1));
+  };
+  return walk(type, 0);
+}
+
 export function lowerGenericFnValue(
   lowerer: Lowerer,
   ref: ts.Expression,
@@ -2154,7 +2170,19 @@ export function lowerGenericFnValue(
   // instantiating call converts its arguments in and its result out
   // (lower-calls.ts, genericValueCall). `f === f` still holds: the erased
   // instance is one interned closure per declaration.
-  if (!target || target.getTypeParameters().length > 0) {
+  // A pin whose own signature still mentions a type parameter — an
+  // instantiation expression with the enclosing class's or function's type
+  // parameters (`const generate = generateText<TOOLS, CONTEXT, OUTPUT>`,
+  // ai's ToolLoopAgent) — has no concrete signature to monomorphize yet, so
+  // it takes the erased instance like an unpinned value; the call through
+  // the binding converts its arguments and result (genericValueCall).
+  const pinMentionsTypeParameter =
+    target !== null &&
+    (target
+      .getParameters()
+      .some((parameter) => mentionsTypeParameterType(lowerer.checker.getTypeOfSymbol(parameter))) ||
+      mentionsTypeParameterType(lowerer.checker.getReturnTypeOfSignature(target)));
+  if (!target || target.getTypeParameters().length > 0 || pinMentionsTypeParameter) {
     return aliasTdzGuard(
       lowerer,
       ref,

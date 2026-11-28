@@ -1995,6 +1995,12 @@ static void scr_h2_session_fail_deferred(ScrH2Session *s) {
   uint32_t rst = unsendable ? 2 /* NGHTTP2_INTERNAL_ERROR */ : 7 /* NGHTTP2_REFUSED_STREAM */;
   while (s->ndeferred > 0) {
     ScrH2Stream *st = scr_http2_stream_retain(s->deferred[0]);
+    st->rst_code = rst;
+    st->suppress_rst_error = true;
+    /* the stream leaves the session first (its 'close' rides the sweep), so
+     * an error handler that retries already sees a drained session, the way
+     * Node destroys the stream before it emits the error */
+    scr_http2_stream_close(st, rst, NULL);
     ScrStr *m = scr_str_new(text, strlen(text));
     ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
     scr_error_set_code(e, code);
@@ -2003,9 +2009,6 @@ static void scr_h2_session_fail_deferred(ScrH2Session *s) {
     scr_h2_err_override = NULL;
     scr_error_release(e);
     scr_str_release(m);
-    st->rst_code = rst;
-    st->suppress_rst_error = true;
-    scr_http2_stream_close(st, rst, NULL);
     scr_http2_stream_release(st);
     if (scr_exc_pending()) return;
   }
@@ -5514,8 +5517,13 @@ static ScrH2Stream *scr_h2_request_doomed(ScrH2Session *s, bool destroyed) {
 }
 
 static void scr_h2_doomed_tick(ScrClosure *cb) {
+  /* scr_box_get_ref hands back a counted reference: every path releases it */
   ScrH2Stream *st = scr_box_get_ref(cb->caps[0]);
-  if (st == NULL || st->destroyed || st->close_emitted) return;
+  if (st == NULL) return;
+  if (st->destroyed || st->close_emitted) {
+    scr_http2_stream_release(st);
+    return;
+  }
   bool destroyed = st->doomed_destroyed;
   const char *text = destroyed ? "The session has been destroyed"
                                : "New streams cannot be created after receiving a GOAWAY";
@@ -5531,6 +5539,7 @@ static void scr_h2_doomed_tick(ScrClosure *cb) {
   st->rst_code = 2 /* NGHTTP2_INTERNAL_ERROR */;
   st->suppress_rst_error = true;
   scr_http2_stream_close(st, 2, NULL);
+  scr_http2_stream_release(st);
 }
 
 ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed, nullable*/,
@@ -5542,7 +5551,11 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
                                63, "ERR_HTTP2_INVALID_SESSION");
       return NULL;
     }
-    return scr_h2_request_doomed(s, s->destroyed);
+    /* Node destroys a closed session as soon as its last stream settles, so
+     * a session whose streams are all gone reports the same state a
+     * destroyed session does; one that still carries a stream is only
+     * closed. */
+    return scr_h2_request_doomed(s, s->destroyed || s->nstreams == 0);
   }
   if (!scr_h2_regular_names_valid(pairs)) return NULL; /* no stream was created */
   ScrStr *method = scr_h2_pairs_pseudo(pairs, ":method");

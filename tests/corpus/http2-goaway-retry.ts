@@ -41,9 +41,12 @@ function close(server: http2.Http2Server): Promise<void> {
       const attempt = attempts;
       const request = client.request({ ":path": `/r${attempt}` });
       if (retry) {
-        // the retry's own error is not what this scenario pins; only that it
-        // is answered on the stream instead of throwing or queueing again
-        request.on("error", () => {});
+        // the retry is answered on its own stream, never queued into the
+        // drain again: the session it runs against is closed and drained
+        request.on("error", (error) => {
+          const err = error as Error & { code?: string };
+          lines.push(`A attempt ${attempt} retry error ${String(err.code)}`);
+        });
       } else {
         request.on("error", (error) => {
           const err = error as Error & { code?: string };

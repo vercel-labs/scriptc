@@ -103,6 +103,17 @@ describe("provenance sources", () => {
     );
   });
 
+  test("a chained member call on a recorded receiver compiles and matches Node", async () => {
+    // provider-utils-shaped: an optional receiver whose checker interface
+    // has no IR mapping while the value is a record whose `close` member is
+    // a function, called on the tail of an optional chain from a closure.
+    const caseEntry = join(fixtureDir, "cases/chained-close/main.ts");
+    const node = await execFileAsync(process.execPath, [caseEntry], { encoding: "utf8" });
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(fixtureDir, "manifest.json");
+    setProvenanceSources(await resolveProvenanceSources(caseEntry));
+    expect(await buildAndRun("chained-close", caseEntry)).toBe(node.stdout);
+  });
+
   test("an unmappable source reports a note and uses native package resolution", async () => {
     process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(fixtureDir, "manifest-broken.json");
     const sources = await resolveProvenanceSources(entry);

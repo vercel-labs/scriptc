@@ -10,7 +10,6 @@ import {
 
 async function nodeAnswer(
   spec: string,
-  withType?: string,
 ): Promise<{ ok: true; text: string } | { ok: false; name: string; code: string; message: string }> {
   try {
     const ns = (await import(spec)) as { default?: unknown };
@@ -19,7 +18,6 @@ async function nodeAnswer(
     const e = error as { name: string; code?: string; message: string };
     return { ok: false, name: e.name, code: e.code ?? "", message: e.message };
   }
-  void withType;
 }
 
 describe("decodeDataModuleUrl", () => {

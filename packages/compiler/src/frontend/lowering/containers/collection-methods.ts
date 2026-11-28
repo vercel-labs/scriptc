@@ -24,6 +24,7 @@ import {
   type IrSetIntrinsicMethod,
   type IrStmt,
   type IrType,
+  RUNTIME_ERROR_CLASSES,
   STRING,
   type SrcLoc,
   VOID,
@@ -1873,15 +1874,58 @@ export function mapFromSeedValue(
   if (!shape?.tuple || shape.fields.length !== 2) return null;
   const kT = shape.fields.find((f) => f.name === "0")!.type;
   const vT = shape.fields.find((f) => f.name === "1")!.type;
-  if (!typeEquals(kT, mapT.key) || !typeEquals(vT, mapT.value)) return null;
+  // A destination slot the program types `unknown` holds checked-dynamic
+  // values, and `set(key, value)` boxes the entry's own value into that slot.
+  // A seed whose tuple slots differ only in such a slot therefore converts
+  // the same way: box the field, one entry at a time. Any other difference is
+  // a different typed reference layout, which cannot be re-laid-out without
+  // copying the object, and stays refused.
+  const keyBoxing: SlotBoxing | null = typeEquals(kT, mapT.key)
+    ? "none"
+    : dynSlotBoxing(lowerer, kT, mapT.key);
+  const valueBoxing: SlotBoxing | null = typeEquals(vT, mapT.value)
+    ? "none"
+    : dynSlotBoxing(lowerer, vT, mapT.value);
+  if (keyBoxing === null || valueBoxing === null) return null;
   const key = `seed:${typeKey(mapT.key)}:${typeKey(mapT.value)}:${elem.shapeId}`;
   let helper = lowerer.mapHofHelpers.get(key);
   if (!helper) {
     helper = keyedHelperName(lowerer, "%map.seed", key);
     lowerer.mapHofHelpers.set(key, helper);
-    lowerer.liftedFns.push(buildMapSeedFn(mapT, helper, seed.type, elem, kT, vT, loc));
+    lowerer.liftedFns.push(
+      buildMapSeedFn(mapT, helper, seed.type, elem, kT, vT, loc, keyBoxing, valueBoxing),
+    );
   }
   return { kind: "call", callee: helper, args: [seed], type: mapT, loc };
+}
+
+/** How one tuple field enters a destination slot: read straight across, box
+ * a copy (a primitive into a checked-dynamic slot), or box live (a
+ * reference the collection hands back again). */
+type SlotBoxing = "none" | "copy" | "live";
+
+/** How a seed's own slot value enters a destination slot typed `unknown`.
+ * A record, array or byte view boxes live: the collection exposes the stored
+ * reference, and `set` keeps it, so the map's value IS the seeded object. An
+ * Error snapshots its mutable fields on the way into checked storage, which
+ * the slot would hand back as a different object, so the seed refuses
+ * instead — the same boundary `set` draws for a checked collection slot. */
+function dynSlotBoxing(lowerer: Lowerer, from: IrType, to: IrType): SlotBoxing | null {
+  if (to.kind !== "dyn") return null;
+  const copiesReference = (type: IrType): boolean =>
+    (type.kind === "object" &&
+      (RUNTIME_ERROR_CLASSES.has(type.className) ||
+        lowerer.isSubclassOf(type.className, "%Error"))) ||
+    (type.kind === "union" &&
+      (lowerer.unions.get(type.unionId)?.arms.some(copiesReference) ?? false));
+  if (copiesReference(from)) return null;
+  const hasLiveReference = (type: IrType): boolean =>
+    type.kind === "record" ||
+    type.kind === "array" ||
+    type.kind === "bytes" ||
+    (type.kind === "union" &&
+      (lowerer.unions.get(type.unionId)?.arms.some(hasLiveReference) ?? false));
+  return hasLiveReference(from) ? "live" : "copy";
 }
 
 /** The seeding loop, from existing IR nodes:
@@ -1901,8 +1945,28 @@ function buildMapSeedFn(
   kT: IrType,
   vT: IrType,
   loc: SrcLoc,
+  keyBoxing: SlotBoxing = "none",
+  valueBoxing: SlotBoxing = "none",
 ): IrFunction {
   const e = varRef("e.0", tupleT, loc);
+  // A slot the destination holds checked-dynamic takes the tuple's own value
+  // boxed, as `set(key, value)` boxes it; the other slots read straight
+  // across. A reference the slot hands back again boxes live, so the map's
+  // value IS the seeded object.
+  const field = (name: "0" | "1", type: IrType, boxing: SlotBoxing): IrExpr => {
+    const read: IrExpr = {
+      kind: "recordGet",
+      obj: e,
+      shapeId: tupleT.shapeId,
+      field: name,
+      type,
+      loc,
+    };
+    if (boxing === "none") return read;
+    return boxing === "live"
+      ? { kind: "dynFrom", value: read, type: DYN, loc, liveRef: true }
+      : { kind: "dynFrom", value: read, type: DYN, loc };
+  };
   const body: IrStmt[] = [
     { kind: "varDecl", localId: "m.0", init: { kind: "mapNew", type: mapT, loc }, loc },
     countedFor(
@@ -1923,10 +1987,7 @@ function buildMapSeedFn(
             kind: "mapIntrinsic",
             method: "set",
             receiver: varRef("m.0", mapT, loc),
-            args: [
-              { kind: "recordGet", obj: e, shapeId: tupleT.shapeId, field: "0", type: kT, loc },
-              { kind: "recordGet", obj: e, shapeId: tupleT.shapeId, field: "1", type: vT, loc },
-            ],
+            args: [field("0", kT, keyBoxing), field("1", vT, valueBoxing)],
             type: VOID,
             loc,
           },

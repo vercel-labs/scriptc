@@ -1604,7 +1604,7 @@ export function builtinStreamInfoOf(
       decl &&
       ts.isVariableDeclaration(decl) &&
       ((ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0 ||
-        builtinMemberRequireDecl(decl.name, decl.initializer, lowerer.checker)) &&
+        builtinMemberRequireDecl(lowerer, decl.name, decl.initializer)) &&
       decl.initializer !== undefined &&
       ts.isPropertyAccessExpression(decl.initializer) &&
       !decl.initializer.questionDotToken &&
@@ -1978,7 +1978,7 @@ export function builtinEmitterInfoOf(
       decl !== undefined &&
       ts.isVariableDeclaration(decl) &&
       ((ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0 ||
-        builtinMemberRequireDecl(decl.name, decl.initializer, lowerer.checker)) &&
+        builtinMemberRequireDecl(lowerer, decl.name, decl.initializer)) &&
       decl.initializer !== undefined &&
       ts.isPropertyAccessExpression(decl.initializer) &&
       !decl.initializer.questionDotToken &&

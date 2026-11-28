@@ -7972,7 +7972,7 @@ export function lowerVarDecl(
   // clothing: builtinImportOf resolves uses through the module tables;
   // the declaration is alias plumbing and emits nothing (collectGlobals
   // skipped its global by the same test).
-  if (builtinMemberRequireDecl(decl.name, decl.initializer, lowerer.checker)) return null;
+  if (builtinMemberRequireDecl(lowerer, decl.name, decl.initializer)) return null;
 
   // `const require = createRequire(import.meta.url)` — compile-time
   // plumbing: each call through the binding resolves per site

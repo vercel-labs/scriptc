@@ -3444,7 +3444,7 @@ export function collectGlobals(
       // named import in const clothing (builtinImportOf resolves uses)
       // — no global storage; the statement lowering skips it by the
       // same test.
-      if (builtinMemberRequireDecl(decl.name, decl.initializer, lowerer.checker)) continue;
+      if (builtinMemberRequireDecl(lowerer, decl.name, decl.initializer)) continue;
       // `const require = createRequire(import.meta.url)` at file scope:
       // compile-time plumbing — no global storage; the statement
       // lowering skips it by the same test.

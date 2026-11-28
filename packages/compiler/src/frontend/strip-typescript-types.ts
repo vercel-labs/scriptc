@@ -103,6 +103,29 @@ function isParameterProperty(node: ts.Node): boolean {
   });
 }
 
+/** The index after the whitespace and comments that start at `index`: the
+ * next token's start. A comma or brace inside a comment is not a list
+ * delimiter. */
+function afterTrivia(source: string, index: number): number {
+  let i = index;
+  for (;;) {
+    while (i < source.length && /\s/.test(source[i]!)) i += 1;
+    if (source.startsWith("/*", i)) {
+      const close = source.indexOf("*/", i + 2);
+      if (close < 0) return source.length;
+      i = close + 2;
+      continue;
+    }
+    if (source.startsWith("//", i)) {
+      const newline = source.indexOf("\n", i + 2);
+      if (newline < 0) return source.length;
+      i = newline + 1;
+      continue;
+    }
+    return i;
+  }
+}
+
 /** The span of a type annotation: from the anchor token (a name, or the
  * parameter list's closing parenthesis) through the type, so `?`, `:` and the
  * type itself all blank together. */
@@ -165,9 +188,10 @@ export function stripTypeScriptTypesStrip(source: string): string {
         // comma; the rest of the clause stays.
         if ((node as { isTypeOnly?: boolean }).isTypeOnly !== true) break;
         const start = node.getStart();
-        let end = node.end!;
-        // Blank through the following comma, whatever comments sit between.
-        while (end < source.length && source[end] !== "," && source[end] !== "}") end += 1;
+        // Blank through the following comma, comments included: the comma is
+        // the next TOKEN after the specifier, so comments (whose text may
+        // carry commas or braces) are skipped as trivia.
+        let end = afterTrivia(source, node.end!);
         if (source[end] === ",") {
           end += 1;
           while (source[end] === " ") end += 1;
@@ -247,9 +271,51 @@ export function stripTypeScriptTypesStrip(source: string): string {
       if ((clause as { token?: number }).token === ts.SyntaxKind.ImplementsKeyword)
         spans.push([clause.getStart(), clause.end!]);
     }
-    // `m?() {}`, `x?: T`: the optional marker is type-surface only.
-    const questionToken = (node as { questionToken?: ts.Node }).questionToken;
-    if (questionToken !== undefined) spans.push([questionToken.getStart(), questionToken.end!]);
+    // `m?() {}`, `x?: T`: the optional marker is type-surface only. On a
+    // class member or signature it is `postfixToken` (the `?` or the `!`);
+    // on a parameter it is `questionToken`. A conditional expression's `?`
+    // (ConditionalExpression.questionToken) is runtime syntax and never
+    // reaches this switch.
+    switch (node.kind) {
+      case ts.SyntaxKind.PropertyDeclaration:
+      case ts.SyntaxKind.PropertySignature:
+      case ts.SyntaxKind.MethodDeclaration:
+      case ts.SyntaxKind.MethodSignature: {
+        const postfix = (
+          node as { postfixToken?: { kind?: number; getStart?: () => number; end?: number } }
+        ).postfixToken;
+        if (postfix !== undefined) {
+          const optional =
+            postfix.kind === ts.SyntaxKind.QuestionToken ||
+            // `x!` with no annotation is the definite-assignment marker; with
+            // an annotation the annotation span already covers it.
+            ((node as { type?: ts.Node }).type === undefined &&
+              postfix.kind === ts.SyntaxKind.ExclamationToken);
+          if (optional) spans.push([postfix.getStart!(), postfix.end!]);
+        }
+        break;
+      }
+      case ts.SyntaxKind.Parameter: {
+        const questionToken = (
+          node as { questionToken?: { getStart?: () => number; end?: number } }
+        ).questionToken;
+        if (questionToken !== undefined)
+          spans.push([questionToken.getStart!(), questionToken.end!]);
+        break;
+      }
+      default:
+        break;
+    }
+    // `let v!: T` on a variable declaration: the marker is type-surface too;
+    // with an annotation the annotation span already covers it.
+    if (
+      node.kind === ts.SyntaxKind.VariableDeclaration &&
+      (node as { type?: ts.Node }).type === undefined
+    ) {
+      const exclamation = (node as { exclamationToken?: { getStart?: () => number; end?: number } })
+        .exclamationToken;
+      if (exclamation !== undefined) spans.push([exclamation.getStart!(), exclamation.end!]);
+    }
     // A signature with no body (an overload, `declare function`, `abstract
     // m()`): the whole declaration erases.
     const body = (node as { body?: ts.Node }).body;
@@ -261,7 +327,21 @@ export function stripTypeScriptTypesStrip(source: string): string {
     )
       spans.push([node.getStart(), node.end!]);
     const annotation = annotationSpan(node, source);
-    if (annotation !== null) spans.push([annotation[0], annotation[1]]);
+    if (
+      node.kind === ts.SyntaxKind.Parameter &&
+      (node as { name?: { text?: string } }).name !== undefined &&
+      (node as { name: { text?: string } }).name.text === "this"
+    ) {
+      // An explicit `this` parameter is type-surface: blank it and the comma
+      // that follows it (a lone `this` parameter leaves the list empty).
+      const end = annotation === null ? node.end! : annotation[1];
+      let blankEnd = afterTrivia(source, end);
+      if (source[blankEnd] === ",") {
+        blankEnd += 1;
+        while (source[blankEnd] === " ") blankEnd += 1;
+      }
+      spans.push([(node as { name: ts.Node }).name.getStart(), blankEnd]);
+    } else if (annotation !== null) spans.push([annotation[0], annotation[1]]);
     for (const list of [
       (node as { typeArguments?: { pos?: number; end?: number } }).typeArguments,
       (node as { typeParameters?: { pos?: number; end?: number } }).typeParameters,

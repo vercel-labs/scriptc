@@ -4,6 +4,7 @@
 // inspection. Union-typed arguments (the callback-error idiom) dispatch
 // per arm.
 import assert from "node:assert";
+import * as util from "node:util";
 
 function messageOf(f: () => void): string {
   try {
@@ -36,6 +37,46 @@ console.log("M ", JSON.stringify(messageOf(() => assert.ifError({ message: "boom
 console.log("N ", JSON.stringify(messageOf(() => assert.ifError({ message: "" }))));
 console.log("O ", JSON.stringify(messageOf(() => assert.ifError({ message: 42 }))));
 console.log("P ", JSON.stringify(messageOf(() => assert.ifError({ name: "MyErr", message: "boom" }))));
+// A throwing accessor or custom inspector propagates its own exception, as
+// Node's does, instead of becoming the AssertionError.
+function thrownBy(f: () => void): string {
+  try {
+    f();
+    return "NO THROW";
+  } catch (e) {
+    return e instanceof RangeError ? `RangeError|${e.message}` : "other";
+  }
+}
+class CustomInspectThrows {
+  message = 42;
+  [util.inspect.custom]() {
+    throw new RangeError("inspector");
+  }
+}
+const customInspectorThrows = (): unknown => new CustomInspectThrows();
+console.log("Q ", JSON.stringify(thrownBy(() => assert.ifError(customInspectorThrows() as object))));
+const constructorThrows = (): object => {
+  const o: Record<string, unknown> = { message: "" };
+  Reflect.defineProperty(o, "constructor", {
+    get() {
+      throw new RangeError("ctor");
+    },
+    configurable: true,
+  });
+  return o;
+};
+console.log("R ", JSON.stringify(thrownBy(() => assert.ifError(constructorThrows()))));
+const messageThrows = (): object => {
+  const o: Record<string, unknown> = {};
+  Reflect.defineProperty(o, "message", {
+    get() {
+      throw new RangeError("msg");
+    },
+    configurable: true,
+  });
+  return o;
+};
+console.log("S ", JSON.stringify(thrownBy(() => assert.ifError(messageThrows()))));
 
 // The callback-error idiom: Error | null | undefined per arm.
 function viaUnion(e: Error | null | undefined): string {

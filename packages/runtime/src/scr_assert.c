@@ -3415,7 +3415,7 @@ static ScrDyn *scr_assert_constructor_name(const ScrDyn *v) {
     if (cls != NULL && cls->len > 0) return scr_dyn_new_str(scr_str_retain((ScrStr *)cls));
   }
   ScrDyn *ctor = scr_dyn_obj_read((ScrDyn *)v, "constructor", 11);
-  if (ctor != NULL && scr_exc_pending()) {
+  if (scr_exc_pending()) {
     scr_dyn_release(ctor);
     return NULL;
   }
@@ -3458,23 +3458,45 @@ static ScrDyn *scr_assert_constructor_name(const ScrDyn *v) {
  * getters); a getter's throw is the exception the assertion propagates. */
 void scr_assert_iferror_dyn(const ScrDyn *v) {
   if (v->kind == SCR_DYN_UNDEF || v->kind == SCR_DYN_NULL) return;
-  if (scr_assert_dyn_is_object(v)) {
-    ScrDyn *message = scr_dyn_obj_read((ScrDyn *)v, "message", 7);
-    if (message == NULL) return; /* the getter threw */
+  /* A typed capsule's members answer through the view it shows (the
+   * runtime's ordinary read does not walk a capsule's materialized
+   * fields). */
+  ScrDyn *readable =
+      v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize((ScrDyn *)v)
+                                   : scr_dyn_retain((ScrDyn *)v);
+  if (readable == NULL) return; /* the materialization threw */
+  if (scr_assert_dyn_is_object(readable)) {
+    ScrDyn *message = scr_dyn_obj_read(readable, "message", 7);
+    if (message == NULL || scr_exc_pending()) {
+      /* The message getter threw: its exception is the one to propagate. */
+      scr_dyn_release(message);
+      scr_dyn_release(readable);
+      return;
+    }
     if (message->kind == SCR_DYN_STR) {
       if (message->v.str->len > 0) {
         scr_assert_iferror_fail(message->v.str->data, message->v.str->len,
                                 scr_dyn_retain((ScrDyn *)v));
         scr_dyn_release(message);
+        scr_dyn_release(readable);
         return;
       }
       /* `err.message.length === 0 && err.constructor`: its name. */
-      ScrDyn *name = scr_assert_constructor_name(v);
+      ScrDyn *name = scr_assert_constructor_name(readable);
+      if (scr_exc_pending()) {
+        /* The constructor getter threw: its exception is the one to
+         * propagate, not an AssertionError built from the empty message. */
+        scr_dyn_release(name);
+        scr_dyn_release(message);
+        scr_dyn_release(readable);
+        return;
+      }
       if (name != NULL && name->kind == SCR_DYN_STR) {
         scr_assert_iferror_fail(name->v.str->data, name->v.str->len,
                                 scr_dyn_retain((ScrDyn *)v));
         scr_dyn_release(name);
         scr_dyn_release(message);
+        scr_dyn_release(readable);
         return;
       }
       scr_dyn_release(name);
@@ -3482,6 +3504,7 @@ void scr_assert_iferror_dyn(const ScrDyn *v) {
       scr_assert_iferror_fail(message->v.str->data, message->v.str->len,
                               scr_dyn_retain((ScrDyn *)v));
       scr_dyn_release(message);
+      scr_dyn_release(readable);
       return;
     }
     scr_dyn_release(message);
@@ -3491,10 +3514,21 @@ void scr_assert_iferror_dyn(const ScrDyn *v) {
    * unit is reached through scr_optional.h: a program links it for this
    * call (the assert.ifErrorDyn feature), and the local renderer answers
    * if it is not linked. */
+  /* The inspect renderer takes the value itself (a capsule's materialized
+   * view loses the class's own custom inspector; the unit materializes what
+   * it needs). */
   ScrStr *q = scr_optional_inspect != NULL ? scr_optional_inspect->dyn((ScrDyn *)v, 0, 2)
-                                           : scr_assert_cf_inspect(v);
+                                           : scr_assert_cf_inspect((ScrDyn *)v);
+  if (q == NULL || scr_exc_pending()) {
+    /* A custom inspector (util.inspect.custom) or a getter it reads threw:
+     * that exception propagates, as Node's does. */
+    scr_str_release(q);
+    scr_dyn_release(readable);
+    return;
+  }
   scr_assert_iferror_fail(q->data, q->len, scr_dyn_retain((ScrDyn *)v));
   scr_str_release(q);
+  scr_dyn_release(readable);
 }
 
 /* ── new AssertionError(options) ───────────────────────────────────────

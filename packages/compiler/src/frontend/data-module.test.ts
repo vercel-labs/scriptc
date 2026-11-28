@@ -10,7 +10,9 @@ import {
 
 async function nodeAnswer(
   spec: string,
-): Promise<{ ok: true; text: string } | { ok: false; name: string; code: string; message: string }> {
+): Promise<
+  { ok: true; text: string } | { ok: false; name: string; code: string; message: string }
+> {
   try {
     const ns = (await import(spec)) as { default?: unknown };
     return { ok: true, text: JSON.stringify(ns.default) };

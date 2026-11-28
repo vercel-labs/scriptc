@@ -14,6 +14,7 @@ import {
 } from "../../ir/ir.js";
 import { wasiGuestPath } from "../../wasi-paths.js";
 import { locOf } from "../program.js";
+import { dataModuleUrlOfVirtualPath } from "../data-module.js";
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
 import { defineRefusingFunction, refusingFunctionRef } from "./builtin-function-fences.js";
@@ -41,8 +42,15 @@ export function moduleFileName(lowerer: Lowerer, sf: ts.SourceFile): string {
  * module's metadata object. */
 function importMetaConstant(lowerer: Lowerer, node: ts.Node, name: string): IrExpr {
   const sf = ts.getSourceFileOfNode(node);
-  const fileName = moduleFileName(lowerer, sf);
   const loc = locOf(node);
+  // A `data:` module has no file: its URL is the data URL it was decoded
+  // from, and Node answers no filename or directory for it.
+  const dataUrl = dataModuleUrlOfVirtualPath(sf.fileName);
+  if (dataUrl !== null) {
+    if (name === "url") return { kind: "strLit", value: dataUrl, type: STRING, loc };
+    if (name === "filename" || name === "dirname") return dynUndefinedExpr(loc);
+  }
+  const fileName = moduleFileName(lowerer, sf);
   switch (name) {
     case "url":
       return {

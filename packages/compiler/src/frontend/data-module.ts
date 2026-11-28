@@ -44,7 +44,10 @@ function decodeBody(body: string): string | null {
 /** Node's answer for one `data:` specifier: the module it carries, or the
  * error Node raises for it (an invalid URL, a missing import attribute for
  * JSON, an unknown media type). */
-export function decodeDataModuleUrl(url: string, typeAttribute?: string): DataModule | DataModuleError {
+export function decodeDataModuleUrl(
+  url: string,
+  typeAttribute?: string,
+): DataModule | DataModuleError {
   if (!url.startsWith("data:")) return invalidUrl();
   const comma = url.indexOf(",");
   if (comma < 0) return invalidUrl();
@@ -64,15 +67,18 @@ export function decodeDataModuleUrl(url: string, typeAttribute?: string): DataMo
     }
     // Node treats a string it cannot decode as an invalid URL, not as a
     // silently truncated body.
-    if (Buffer.from(text, "utf8").toString("base64").replace(/=+$/, "") !==
-        Buffer.from(encoded.replace(/\s/g, ""), "base64").toString("base64").replace(/=+$/, ""))
+    if (
+      Buffer.from(text, "utf8").toString("base64").replace(/=+$/, "") !==
+      Buffer.from(encoded.replace(/\s/g, ""), "base64").toString("base64").replace(/=+$/, "")
+    )
       return invalidUrl();
   } else {
     text = decodeBody(body);
     if (text === null) return invalidUrl();
   }
   if (ESM_TYPES.has(mime)) {
-    if (typeAttribute !== undefined && typeAttribute !== "javascript") return unknownFormat(mime, url);
+    if (typeAttribute !== undefined && typeAttribute !== "javascript")
+      return unknownFormat(mime, url);
     return { kind: "esm", text, url };
   }
   if (JSON_TYPES.has(mime)) {
@@ -103,7 +109,20 @@ export const DATA_MODULE_DIR = ".scriptc-data";
  * name, so a filesystem shadow can answer it without a pre-scan. */
 export function dataModuleVirtualPath(importerDir: string, module: DataModule): string {
   const encoded = Buffer.from(module.url, "utf8").toString("hex");
-  return join(importerDir, DATA_MODULE_DIR, `${encoded}.${module.kind === "json" ? "json" : "mjs"}`);
+  return join(
+    importerDir,
+    DATA_MODULE_DIR,
+    `${encoded}.${module.kind === "json" ? "json" : "mjs"}`,
+  );
+}
+
+/** Every virtual path a data URL may be served at under `importerDir`, the
+ * JavaScript one first: resolution knows the URL but not the import
+ * attribute, so both kinds are tried against the program. */
+export function dataModuleVirtualPaths(importerDir: string, url: string): string[] {
+  const encoded = Buffer.from(url, "utf8").toString("hex");
+  const base = join(importerDir, DATA_MODULE_DIR, encoded);
+  return [`${base}.mjs`, `${base}.json`];
 }
 
 /** The data URL a virtual path was built from, or null for any other path. */

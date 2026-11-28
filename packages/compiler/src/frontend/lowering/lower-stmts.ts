@@ -3346,6 +3346,9 @@ function lowerVarDeclarator(
     requireCallee !== null &&
     requireSpecOf(decl.initializer, lowerer.checker) !== null &&
     isCjsRequireCallee(lowerer, requireCallee) &&
+    // A file that writes module.require answers its require calls with its
+    // own function: the binding owns the replacement's value.
+    !writesModuleRequire(lowerer, decl.initializer) &&
     !isNativeFfiRequire(lowerer, decl.initializer) &&
     !isJsonRequireDecl(lowerer, decl) &&
     isJsSourceFile(ts.getSourceFileOfNode(decl))
@@ -11843,8 +11846,11 @@ export function lowerExprStatement(
     ts.isCallExpression(expr) &&
     ((ts.isIdentifier(expr.expression) &&
       // A binding NAMED require made by createRequire is not the CJS
-      // global — the expression path owns it (lowerCreateRequireCall).
-      createRequireCalleeFileOf(lowerer, expr.expression) === null) ||
+      // global — the expression path owns it (lowerCreateRequireCall) —
+      // and a file that writes module.require delegates the bare global to
+      // its replacement, which the expression path calls.
+      createRequireCalleeFileOf(lowerer, expr.expression) === null &&
+      !writesModuleRequire(lowerer, expr)) ||
       moduleRequireStatement)
   ) {
     const sf = ts.getSourceFileOfNode(expr);

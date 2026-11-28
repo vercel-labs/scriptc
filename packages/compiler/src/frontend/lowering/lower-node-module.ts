@@ -991,10 +991,12 @@ function modulePropertyReceiver(lowerer: Lowerer, node: ts.Expression): boolean 
   return isNodeModuleValue(lowerer, node);
 }
 
-/** Files that assign the module object's own `require` member — by name, a
- * literal computed key, or `delete`. Node's require function delegates to
- * `module.require`, so such a file calls the replacement, not the loader. */
-const moduleRequireWrites = new WeakMap<ts.SourceFile, boolean>();
+/** The first source position at which a file assigns the module object's own
+ * `require` member — by name, a literal computed key, or `delete` — or -1.
+ * Node's require function delegates to `module.require` when the call runs,
+ * so a require site is the replacement only when such a write lies before
+ * it. */
+const moduleRequireWrites = new WeakMap<ts.SourceFile, number>();
 
 function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
   const e = withoutParenthesesTypeWrappers(node);
@@ -1013,28 +1015,32 @@ function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
 
 export function writesModuleRequire(lowerer: Lowerer, node: ts.Node): boolean {
   const sf = ts.getSourceFileOfNode(node);
-  const cached = moduleRequireWrites.get(sf);
-  if (cached !== undefined) return cached;
-  let found = false;
-  ts.walkPreorder(sf, (n) => {
-    if (found) return "stop";
-    if (
-      ts.isBinaryExpression(n) &&
-      n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-      n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-      isModuleRequireTarget(lowerer, n.left)
-    ) {
-      found = true;
-      return "stop";
-    }
-    if (ts.isDeleteExpression(n) && isModuleRequireTarget(lowerer, n.expression)) {
-      found = true;
-      return "stop";
-    }
-    return undefined;
-  });
-  moduleRequireWrites.set(sf, found);
-  return found;
+  let earliest = moduleRequireWrites.get(sf);
+  if (earliest === undefined) {
+    let found = -1;
+    // walkPreorder visits in document order: the first hit is the earliest.
+    ts.walkPreorder(sf, (n) => {
+      if (found >= 0) return "stop";
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+        isModuleRequireTarget(lowerer, n.left)
+      ) {
+        found = n.pos;
+        return "stop";
+      }
+      if (ts.isDeleteExpression(n) && isModuleRequireTarget(lowerer, n.expression)) {
+        found = n.pos;
+        return "stop";
+      }
+      return undefined;
+    });
+    earliest = found;
+    moduleRequireWrites.set(sf, found);
+  }
+  // A write at or after this node has not happened when it runs.
+  return earliest >= 0 && earliest < node.pos;
 }
 
 /** `module.require` read in a file that writes that member: the value the
@@ -1080,6 +1086,18 @@ function moduleViewValue(lowerer: Lowerer, node: ts.Node, loc: SrcLoc): IrExpr |
   return { kind: "libCall", fn: "module.dynObject", args: [ref], type: DYN, loc };
 }
 
+/** Whether `init` is a require call whose value the program's replacement
+ * answered: `module.require(...)` in a file that writes that member, or the
+ * bare require global there (Node's require delegates to the member). */
+function writtenRequireCallValue(lowerer: Lowerer, init: ts.CallExpression): boolean {
+  if (isWrittenModuleRequireCall(lowerer, init)) return true;
+  return (
+    ts.isIdentifier(init.expression) &&
+    init.expression.text === "require" &&
+    writesModuleRequire(lowerer, init)
+  );
+}
+
 /** `p.member` where `p` holds a written `module.require(...)` result: the
  * checker types `p` from the module the specifier names, but the program's
  * replacement answered the call, so the member reads dynamically. */
@@ -1100,7 +1118,7 @@ export function lowerModuleRequireResultMember(
     ?.declarations.find(ts.isVariableDeclaration);
   if (decl?.initializer === undefined) return null;
   const init = withoutParenthesesTypeWrappers(decl.initializer);
-  if (!ts.isCallExpression(init) || !isWrittenModuleRequireCall(lowerer, init)) return null;
+  if (!ts.isCallExpression(init) || !writtenRequireCallValue(lowerer, init)) return null;
   const loc = locOf(expr);
   return {
     kind: "dynKeyGet",
@@ -1130,6 +1148,37 @@ export function lowerModuleRequireCall(lowerer: Lowerer, call: ts.CallExpression
   };
 }
 
+/** A bare `require(...)` in a file that writes the module object's own
+ * `require`: Node's require function delegates to that member, so the call
+ * IS the program's replacement, with `this` bound to the module object. */
+export function lowerWrittenRequireCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
+  const callee = call.expression;
+  if (!ts.isIdentifier(callee) || callee.text !== "require") return null;
+  if (!isCjsRequireGlobal(lowerer, callee)) return null;
+  if (!writesModuleRequire(lowerer, call)) return null;
+  if (call.arguments.nodes.some((arg) => ts.isSpreadElement(arg))) return null;
+  const ref = cjsModuleRef(lowerer, call);
+  if (ref === null) return null;
+  const loc = locOf(call);
+  const calleeValue: IrExpr = {
+    kind: "dynKeyGet",
+    value: { kind: "libCall", fn: "module.dynObject", args: [ref], type: DYN, loc },
+    key: strLit("require", loc),
+    type: DYN,
+    loc,
+  };
+  const receiver = moduleViewValue(lowerer, call, loc);
+  return {
+    kind: "dynCall",
+    callee: calleeValue,
+    ...(receiver === null ? {} : { receiver }),
+    calleeName: "require",
+    args: call.arguments.nodes.map((arg) => lowerer.coerceInto(arg, lowerer.lowerExpr(arg), DYN)),
+    type: DYN,
+    loc,
+  };
+}
+
 /** Whether `node` reads a value out of the module.require a file writes — the
  * call, a member read through its result, or a binding initialized with one.
  * The checker types those from the module the specifier names; the program's
@@ -1137,6 +1186,9 @@ export function lowerModuleRequireCall(lowerer: Lowerer, call: ts.CallExpression
 export function readsWrittenModuleRequireValue(lowerer: Lowerer, node: ts.Node): boolean {
   let current: ts.Node = node;
   for (;;) {
+    // The require call itself (`require("util").inspect`): its result is the
+    // replacement's, so the member read is dynamic.
+    if (ts.isCallExpression(current) && writtenRequireCallValue(lowerer, current)) return true;
     if (
       ts.isParenthesizedExpression(current) ||
       ts.isNonNullExpression(current) ||
@@ -1156,7 +1208,7 @@ export function readsWrittenModuleRequireValue(lowerer: Lowerer, node: ts.Node):
     ?.declarations.find(ts.isVariableDeclaration);
   if (decl?.initializer === undefined) return false;
   const init = withoutParenthesesTypeWrappers(decl.initializer);
-  return ts.isCallExpression(init) && isWrittenModuleRequireCall(lowerer, init);
+  return ts.isCallExpression(init) && writtenRequireCallValue(lowerer, init);
 }
 
 /** `require.cache` read as a VALUE — typeof, identity with Module._cache,

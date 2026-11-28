@@ -384,6 +384,8 @@ import {
   lowerModuleClassStaticCall,
   lowerModuleRequireCall,
   lowerRequireCacheKeys,
+  lowerWrittenRequireCall,
+  readsWrittenModuleRequireValue,
 } from "./lower-node-module.js";
 import { builtinConstantsObject, pathModuleValue } from "./lower-builtin-values.js";
 import {
@@ -626,6 +628,10 @@ export function lowerCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   // the method is read and called through that checked-dynamic value.
   const reboundCall = lowerReboundRequireCall(lowerer, expr);
   if (reboundCall !== null) return reboundCall;
+  // A method call on the value a written module.require (or the bare require
+  // global there) answered: its members are the replacement's.
+  const writtenResultCall = lowerWrittenRequireResultCall(lowerer, expr);
+  if (writtenResultCall !== null) return writtenResultCall;
   // A void-typed call whose result a truthiness test reads (tsc-codes.ts
   // TS1345): Node's test reads what the call answered, and the callee may
   // answer any value, so the call runs through the checked-dynamic
@@ -837,6 +843,15 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   ) {
     const emitterMethod = lowerEmitterMethodValueCall(lowerer, expr, expr.expression);
     if (emitterMethod) return emitterMethod;
+  }
+
+  // A file that writes the module object's own `require` answers every
+  // require call with that function (Node's require delegates to the
+  // member), so the bare global is that replacement call — not a module
+  // edge.
+  {
+    const writtenRequire = lowerWrittenRequireCall(lowerer, expr);
+    if (writtenRequire !== null) return writtenRequire;
   }
 
   // require() of a JSON document: the shared parsed object.
@@ -15616,25 +15631,22 @@ export function lowerBase64Call(
   };
 }
 
-/** A method call whose callee is read off a require binding the file
- * reassigns (rebindable-requires.ts): its storage holds whatever the program
- * stored, so the receiver and the method are read from that checked-dynamic
- * value and the call is Node's dynamic invocation. Null for every other
- * call. */
-function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
-  if (expr.questionDotToken !== undefined) return null;
-  const access = expr.expression;
-  if (
-    (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) ||
-    access.questionDotToken !== undefined
-  )
-    return null;
-  if (reboundRequireBindingOf(lowerer, access.expression) === null) return null;
+/** The dynamic member call a written or reassigned require binding's method
+ * call lowers to: the receiver and the method are read from the
+ * checked-dynamic value and the call is Node's dynamic invocation. Null when
+ * the shape is not a plain member call. */
+function lowerDynamicMemberCall(
+  lowerer: Lowerer,
+  expr: ts.CallExpression,
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  receiverName: string,
+  calleeName: string,
+): IrExpr | null {
   // A private name is never a string key (see the property read).
   if (ts.isPropertyAccessExpression(access) && ts.isPrivateIdentifier(access.name)) return null;
   const loc = locOf(expr);
-  const receiver = lowerer.declareHiddenLocal("%reboundReceiver", DYN);
-  const callee = lowerer.declareHiddenLocal("%reboundCallee", DYN);
+  const receiver = lowerer.declareHiddenLocal(receiverName, DYN);
+  const callee = lowerer.declareHiddenLocal(calleeName, DYN);
   const stmts: IrStmt[] = [
     {
       kind: "varDecl",
@@ -15682,4 +15694,38 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
     type: DYN,
     loc,
   };
+}
+
+function memberCallAccess(
+  expr: ts.CallExpression,
+): ts.PropertyAccessExpression | ts.ElementAccessExpression | null {
+  if (expr.questionDotToken !== undefined) return null;
+  const access = expr.expression;
+  if (
+    (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) ||
+    access.questionDotToken !== undefined
+  )
+    return null;
+  return access;
+}
+
+/** A method call whose callee is read off a require binding the file
+ * reassigns (rebindable-requires.ts): its storage holds whatever the program
+ * stored, so the call is Node's dynamic invocation. Null for every other
+ * call. */
+function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
+  const access = memberCallAccess(expr);
+  if (access === null) return null;
+  if (reboundRequireBindingOf(lowerer, access.expression) === null) return null;
+  return lowerDynamicMemberCall(lowerer, expr, access, "%reboundReceiver", "%reboundCallee");
+}
+
+/** A method call on a binding that holds the module.require a file writes
+ * (or the bare require global there): the program's replacement answered the
+ * call, so its members are read dynamically like any other value's. */
+function lowerWrittenRequireResultCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
+  const access = memberCallAccess(expr);
+  if (access === null) return null;
+  if (!readsWrittenModuleRequireValue(lowerer, access.expression)) return null;
+  return lowerDynamicMemberCall(lowerer, expr, access, "%writtenReceiver", "%writtenCallee");
 }

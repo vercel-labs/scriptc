@@ -201,7 +201,11 @@ import {
   mixinInstantiationNewType,
   mixinResultBindingClassOf,
 } from "./lower-mixins.js";
-import { cjsModuleRef, cjsModuleRegistryPrelude } from "./lower-node-module.js";
+import {
+  cjsModuleRef,
+  cjsModuleRegistryPrelude,
+  writesModuleRequire,
+} from "./lower-node-module.js";
 import { forkTargetPaths } from "../fork-target.js";
 import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
@@ -4400,8 +4404,12 @@ function noteVarGlobalEntryInit(lowerer: Lowerer, sf: ts.SourceFile, g: IrGlobal
 
 /** A JavaScript require declaration the statement lowering treats as alias
  * plumbing (lowerVarDeclarator): no storage, the reads resolve through to
- * the module. JSON documents and native FFI requires keep their storage. */
+ * the module. JSON documents and native FFI requires keep their storage, and
+ * so does every require in a file that writes module.require: Node's require
+ * delegates to that member, so the binding holds the replacement's value. */
 function requireAliasDecl(lowerer: Lowerer, decl: ts.VariableDeclaration): boolean {
+  if (decl.initializer !== undefined && writesModuleRequire(lowerer, decl.initializer))
+    return false;
   if (splitRequireBindingOf(lowerer, decl) !== null) return true;
   // A binding of a module whose whole export is chosen at run time keeps its
   // own storage: Node's require answered a value at THIS position, and a

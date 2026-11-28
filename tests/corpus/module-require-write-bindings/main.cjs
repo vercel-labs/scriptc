@@ -15,3 +15,12 @@ console.log(fs.readFileSync("y"));
 
 const inspect = module.require("util").inspect;
 console.log(inspect("z"));
+
+// Node's require function delegates to the module object's own require, so
+// the bare global reaches the replacement too.
+const bareFs = require("fs");
+console.log(bareFs.readFileSync("w"));
+const { readFileSync: bareRead } = require("fs");
+console.log(bareRead("v"));
+const bareInspect = require("util").inspect;
+console.log(bareInspect("u"));

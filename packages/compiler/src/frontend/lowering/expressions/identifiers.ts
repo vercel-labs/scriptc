@@ -41,7 +41,11 @@ import {
   recordTextCodecClass,
   typeEquals,
 } from "../../../ir/ir.js";
-import { isNodeModuleHandle, lowerNodeModuleIdentifier } from "../lower-node-module.js";
+import {
+  isNodeModuleHandle,
+  lowerNodeModuleIdentifier,
+  readsWrittenModuleRequireValue,
+} from "../lower-node-module.js";
 import { builtinImportBindingByName } from "../builtins/module-bindings.js";
 import { createRequireLoaderValue } from "../builtins/module-resolution.js";
 import { lowerCjsExportsObjectValue } from "../cjs-exports-object.js";
@@ -1218,7 +1222,11 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       sym !== undefined &&
       !lowerer.isStdlibSymbol(sym) &&
       expr.text !== "globalThis" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr))
+      isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+      // A binding that holds a require result in a file that writes
+      // module.require holds the replacement's value, not a builtin
+      // namespace: it reads its storage.
+      !readsWrittenModuleRequireValue(lowerer, expr)
         ? stdlibGlobalNameOf(lowerer, expr)
         : null;
     if (lowerer.isStdlibSymbol(sym) || expr.text === "globalThis" || aliasedGlobal !== null) {

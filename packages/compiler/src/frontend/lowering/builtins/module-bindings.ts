@@ -46,19 +46,14 @@ export function streamWebImportOf(lowerer: Lowerer, ident: ts.Identifier): strin
 
 /** The specifier of a require call that reaches Node's own loader: a bare
  * `require`, or `module.require` on the module object. A file that assigns
- * `module.require` calls the replacement there, so the bindings it takes out
- * of that call hold the replacement's result — never a builtin's members. */
+ * `module.require` answers EVERY require call (bare included) with that
+ * function — Node's require delegates to the member — so the bindings it
+ * takes out of such a call hold the replacement's result, never a builtin's
+ * members. */
 function loaderRequireSpecOf(lowerer: Lowerer, node: ts.Expression): string | null {
   const spec = requireSpecOf(node, lowerer.checker);
   if (spec === null) return null;
-  const call = withoutParenthesesTypeWrappers(node);
-  if (
-    ts.isCallExpression(call) &&
-    ts.isPropertyAccessExpression(call.expression) &&
-    writesModuleRequire(lowerer, call)
-  )
-    return null;
-  return spec;
+  return writesModuleRequire(lowerer, node) ? null : spec;
 }
 
 function builtinModuleBindingOf(
@@ -361,7 +356,7 @@ export function builtinNamespaceDestructureModuleOf(
   const init = withoutParenthesesTypeWrappers(decl.initializer);
   if (ts.isCallExpression(init)) {
     if (ts.isIdentifier(init.expression) && isCjsRequireGlobal(lowerer, init.expression)) {
-      const spec = requireSpecOf(init, lowerer.checker);
+      const spec = loaderRequireSpecOf(lowerer, init);
       module = spec !== null ? canonicalBuiltinModule(spec) : null;
     } else {
       const cr = createRequireSpecOf(lowerer, init);

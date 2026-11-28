@@ -776,6 +776,22 @@ export function cjsPartialExportsReplaceStmt(
   };
 }
 
+/** The symbol the checker reports at `id`, with the value-resolution symbol
+ * as the fallback the lowering routes reads through. */
+function checkerSymbolOf(lowerer: Lowerer, id: ts.Identifier): ts.Symbol | undefined {
+  try {
+    const raw = lowerer.checker.getSymbolAtLocation(id);
+    if (raw !== undefined) return raw;
+  } catch {
+    // a query the checker cannot answer falls back to value resolution
+  }
+  try {
+    return lowerer.resolveValueSymbol(id) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A read of export `key` through a module binding of `dep`: the live
  * exports object's property as a checked-dynamic value. While `dep` still
  * evaluates and the member is missing, the read first reports Node's
@@ -786,24 +802,38 @@ export function cjsPartialExportRead(
   dep: ts.SourceFile,
   key: string,
   blame: ts.Node,
+  /** The binding reference when the caller already normalized the receiver
+   * (`a`, `(a)`, `a!`, `(0, a)`): the captured object and the warning then
+   * agree on which object the read went through. */
+  captureReceiver: ts.Identifier | null = null,
 ): IrExpr | null {
   // A read through a `const m = require(…)` binding uses the exports object
   // that require answered (Node's per-requirer identity), not the target's
   // current object a later replacement installed.
   const receiverIdent =
-    ts.isPropertyAccessExpression(blame) && ts.isIdentifier(blame.expression)
+    captureReceiver ??
+    (ts.isPropertyAccessExpression(blame) && ts.isIdentifier(blame.expression)
       ? blame.expression
-      : null;
+      : null);
   const receiverSym =
-    receiverIdent === null
-      ? undefined
-      : (lowerer.checker.getSymbolAtLocation(receiverIdent) ??
-        lowerer.resolveValueSymbol(receiverIdent) ??
-        undefined);
-  const captured =
+    receiverIdent === null ? undefined : (checkerSymbolOf(lowerer, receiverIdent) ?? undefined);
+  let captured =
     receiverSym === undefined
       ? undefined
       : lowerer.cjsPartialRequireObjects.get(receiverSym)?.object;
+  // The checker hands out distinct symbol objects for the same binding at
+  // different reference sites; match by DECLARATION when the symbol identity
+  // misses, or the warning would describe the live object instead of the
+  // captured one.
+  if (captured === undefined && receiverIdent !== null) {
+    const declarations = receiverSym?.declarations ?? [];
+    for (const [symbolKey, entry] of lowerer.cjsPartialRequireObjects) {
+      if ((symbolKey.declarations ?? []).some((d) => declarations.includes(d))) {
+        captured = entry.object;
+        break;
+      }
+    }
+  }
   const obj = captured ?? cjsPartialExportsObject(lowerer, dep);
   if (obj === null || obj === undefined) return null;
   const loc = locOf(blame);
@@ -818,7 +848,8 @@ export function cjsPartialExportRead(
   };
   // The binding itself may still be uninitialized (another member called a
   // function of this module before its require returned): Node's TDZ.
-  const receiverNode = ts.isPropertyAccessExpression(blame) ? blame.expression : null;
+  const receiverNode =
+    captureReceiver ?? (ts.isPropertyAccessExpression(blame) ? blame.expression : null);
   const tdz = receiverNode === null ? null : requireBindingTdzCheck(lowerer, receiverNode, loc);
   // Node installs its warning proxy only on a plain exports object: a
   // module whose top level stamps __esModule keeps the silent object.
@@ -996,6 +1027,17 @@ export function lowerCjsPartialCycleMemberRead(
     }
     if (capture !== undefined) {
       const loc = locOf(access);
+      // The warning proxy sits on the object the binding holds, so a
+      // missing member still reports Node's circular-dependency warning
+      // while the target evaluates: route the read through the live-object
+      // machinery, naming the captured receiver.
+      if (!access.questionDotToken) {
+        const target = cjsNamespaceTargetOf(lowerer, dep) ?? dep;
+        if (members.has(target)) {
+          const read = cjsPartialExportRead(lowerer, target, access.name.text, access, recv);
+          if (read !== null) return read;
+        }
+      }
       return {
         kind: "dynKeyGet",
         key: { kind: "strLit", value: access.name.text, type: STRING, loc },

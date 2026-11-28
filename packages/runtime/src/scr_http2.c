@@ -1971,6 +1971,31 @@ static void scr_h2_fire_settings(ScrNetLs *ls, ScrH2Session *s, const ScrH2Setti
   free(snap);
 }
 
+/* The requests a concurrency slot held back when a goaway arrived. Node
+ * reports them the way it reports a stream the peer refused with
+ * REFUSED_STREAM (ERR_HTTP2_STREAM_ERROR, rst 7); the stream keeps its
+ * deferred flag through the close so nothing of the held block reaches the
+ * wire, and settling releases the queue's reference. */
+static void scr_h2_session_fail_deferred(ScrH2Session *s) {
+  static const char text[] = "Stream closed with error code NGHTTP2_REFUSED_STREAM";
+  while (s->ndeferred > 0) {
+    ScrH2Stream *st = scr_http2_stream_retain(s->deferred[0]);
+    ScrStr *m = scr_str_new(text, sizeof text - 1);
+    ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
+    scr_error_set_code(e, "ERR_HTTP2_STREAM_ERROR");
+    scr_h2_err_override = e;
+    scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+    scr_h2_err_override = NULL;
+    scr_error_release(e);
+    scr_str_release(m);
+    st->rst_code = 7 /* NGHTTP2_REFUSED_STREAM */;
+    st->suppress_rst_error = true;
+    scr_http2_stream_close(st, 7, NULL);
+    scr_http2_stream_release(st);
+    if (scr_exc_pending()) return;
+  }
+}
+
 /* One complete frame. Returns false when the session tore down. */
 static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int32_t stream_id,
                                 const uint8_t *p, size_t n);
@@ -2287,6 +2312,14 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
       scr_http2_session_destroy(s);
       return false;
     }
+    /* A clean goaway ends every request the concurrency limit still held
+     * back: the peer will not process an id past its last-stream-id, so the
+     * block never goes out and the request reports what Node's reports for a
+     * stream the peer refuses — REFUSED_STREAM. Without this the request
+     * stays queued until the peer closes the connection, and a graceful
+     * shutdown never completes on its own. */
+    scr_h2_session_fail_deferred(s);
+    if (scr_exc_pending()) return false;
     /* NO_ERROR: Node's session.close() answers with its own GOAWAY and
      * winds down as the streams drain. */
     if (!s->closed) {

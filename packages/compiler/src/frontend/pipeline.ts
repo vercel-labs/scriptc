@@ -49,7 +49,12 @@ import {
   resolveWorkspaceSourceModule,
 } from "./resolve.js";
 import { isShimmedImport } from "./package-shims.js";
-import { provenanceEntryFor } from "./provenance-registry.js";
+import {
+  provenanceActive,
+  provenanceEntryFor,
+  provenancePublishedPackages,
+  setProvenanceStrict,
+} from "./provenance-registry.js";
 import { isJsSourceFileName } from "./tsc-codes.js";
 import { isRelativeSpecifier, packageNameOfSpecifier } from "./workspace-registry.js";
 import { lowerToIr, type LowerOptions, type LowerResult } from "./lowering/lowerer.js";
@@ -180,6 +185,11 @@ export interface FrontendOptions {
   /** The detector's scan alone, for a build that may run packages in Node
    * islands (executable/prepare.ts decides which). */
   islandScan?: boolean;
+  /** `--strict`: Node islands are refused and untyped values fail, so a
+   * provenance source's published dependencies compile from their shipped
+   * JavaScript instead of becoming islands or refusals (see the selection
+   * in loadFrontend). */
+  strict?: boolean;
 }
 
 export type FrontendFactory = (
@@ -786,6 +796,10 @@ function loadFrontend(
   transitive: Set<string> = new Set(),
   options: FrontendOptions = {},
 ): Frontend {
+  // The strict provenance lane compiles a mapped source's published
+  // dependencies from their shipped JavaScript; every other build keeps the
+  // island path (provenance-registry.ts).
+  setProvenanceStrict(options.strict === true);
   // Resolver package/workspace metadata is intentionally shared across the
   // several load attempts of ONE auto-detection fixpoint, but never across
   // separate compiles in a long-lived process.  A cache miss must observe
@@ -860,6 +874,48 @@ function loadFrontend(
     }
   } else if (npmStatic !== undefined) {
     requested = [...new Set(npmStatic)];
+  }
+  // --strict --provenance-sources, resolution order: a mapped source
+  // compiles its dependencies from their attested TypeScript source when a
+  // mapping exists; the packages that stayed on published JavaScript
+  // (provenance-registry.ts `published`) compile from their shipped
+  // JavaScript, typed by the declarations the app's dependency mapping
+  // resolves the imports to. Strict refuses every Node island (SC8001), and
+  // a note would leave the program without the implementation it calls, so
+  // the package joins the program here. Outside --strict the default build
+  // keeps its island path, and this selection never runs.
+  if (options.strict === true && provenanceActive()) {
+    for (const { name, value } of provenancePublishedPackages()) {
+      if (judged.has(name) || requested.includes(name)) continue;
+      // A workspace source package is program code already, and a package
+      // scriptc implements itself is its shim's business: neither is a
+      // published implementation to compile.
+      if (resolveWorkspaceSourceModule(entryPath, name) !== null) continue;
+      if (isShimmedImport(entryPath, name)) continue;
+      const js =
+        resolveBareModule(entryPath, name, "js-only") ??
+        resolveBareModule(entryPath, name, "js-only", "require");
+      // A type-only import loads nothing in Node: the package joins the
+      // program only when the app has an implementation of it (a value can
+      // be typed by its declarations), and its absence is not an error.
+      if (js === null && !value) continue;
+      const reason =
+        js === null
+          ? "no runtime JS entry resolves in the app's realm"
+          : // Its declarations type the importer (the app's dependency
+            // mapping); the JavaScript is the compile target, so a package
+            // without its own .d.ts is still selected and each value that
+            // stays untyped reports where it is used.
+            npmStaticIneligibleReason(name, js.typesFile, js.typesFile, true);
+      if (reason === null) requested.push(name);
+      else if (value)
+        statuses.push({
+          package: name,
+          status: "refused",
+          detail: reason,
+          hint: npmStaticOptInHint(name, null),
+        });
+    }
   }
 
   // One exact --external-types mapping makes the containing package an

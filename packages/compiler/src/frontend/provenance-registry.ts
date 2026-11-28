@@ -1,3 +1,5 @@
+import { packageNameOfSpecifier } from "./workspace-registry.js";
+
 export interface ProvenancePackageSource {
   /** Package name ("cookie"). */
   name: string;
@@ -19,6 +21,17 @@ export interface ProvenancePackageSource {
   entries: Record<string, string>;
 }
 
+/** A bare specifier a mapped source imports that is not source-mapped: its
+ * package stays on published JavaScript. */
+export interface ProvenancePublishedImport {
+  specifier: string;
+  /** `import type`/`export type` only. Node loads nothing for it, so a
+   * missing implementation is not an error; when one exists it compiles
+   * because a value can be typed by the declaration (`createRequire(...)
+   * as Undici`). */
+  typeOnly: boolean;
+}
+
 export interface ProvenanceSources {
   /** Successfully source-mapped packages, driver-import order. */
   packages: ProvenancePackageSource[];
@@ -32,12 +45,31 @@ export interface ProvenanceSources {
    * to the lib file names the checker takes ("DOM", "DOM.Iterable"). */
   libs?: readonly string[];
 
+  /** Bare specifiers a mapped source imports that stayed on published
+   * package resolution (no attested source mapping), in first-encounter
+   * order. Under `--strict` the build compiles these packages from their
+   * shipped JavaScript (the resolution order a Node island would otherwise
+   * answer, which strict refuses); an ordinary build leaves them to
+   * package resolution. */
+  published?: readonly ProvenancePublishedImport[];
+
+  /** The app's entry file (absolute). A mapped source lives inside its
+   * attested tree, which has no installed node_modules: the published
+   * packages it imports resolve in the app's realm — the same realm the
+   * declaration mapping (`dependencies`) reads. */
+  entry?: string;
+
   notes: string[];
 }
 
 interface RegistryState {
   bySpecifier: Map<string, string>;
   byDependency: Map<string, string>;
+  /** Published specifier → whether it is a run-time (value) import. */
+  published: Map<string, boolean>;
+  /** `--strict`: the lane that compiles those packages (see
+   * setProvenanceStrict). */
+  strict: boolean;
   packageDirs: string[];
   sources: ProvenanceSources;
 }
@@ -51,7 +83,14 @@ export function setProvenanceSources(sources: ProvenanceSources | null): void {
     state =
       sources === null
         ? null
-        : { bySpecifier: new Map(), byDependency: new Map(), packageDirs: [], sources };
+        : {
+            bySpecifier: new Map(),
+            byDependency: new Map(),
+            published: new Map(),
+            strict: false,
+            packageDirs: [],
+            sources,
+          };
     return;
   }
   const bySpecifier = new Map<string, string>();
@@ -66,7 +105,12 @@ export function setProvenanceSources(sources: ProvenanceSources | null): void {
   for (const [spec, file] of Object.entries(sources.dependencies ?? {})) {
     if (!bySpecifier.has(spec)) byDependency.set(spec, file);
   }
-  state = { bySpecifier, byDependency, packageDirs, sources };
+  const published = new Map<string, boolean>();
+  for (const entry of sources.published ?? []) {
+    if (bySpecifier.has(entry.specifier)) continue;
+    published.set(entry.specifier, (published.get(entry.specifier) ?? false) || !entry.typeOnly);
+  }
+  state = { bySpecifier, byDependency, published, strict: false, packageDirs, sources };
 }
 
 /** The active sources (for reports), or null when the flag is off. */
@@ -111,4 +155,44 @@ export function provenancePaths(): Record<string, string[]> | null {
 /** The "lib" entries the mapped packages' own tsconfigs name. */
 export function provenanceLibs(): readonly string[] {
   return state?.sources.libs ?? [];
+}
+
+/** True when `specifier` is one a mapped source imports from published
+ * JavaScript (not source-mapped): the resolver's realm rule, and the
+ * `--strict` selection's input. */
+export function provenancePublishedSpecifier(specifier: string): boolean {
+  return state?.published.has(specifier) ?? false;
+}
+
+/** The packages mapped sources import from their published JavaScript, in
+ * first-encounter order, and whether any import of each is a value import.
+ * `--strict` compiles each from its shipped JavaScript; an ordinary build
+ * leaves them to package resolution. */
+export function provenancePublishedPackages(): { name: string; value: boolean }[] {
+  const out: { name: string; value: boolean }[] = [];
+  for (const [spec, value] of state?.published ?? []) {
+    const name = packageNameOfSpecifier(spec);
+    const at = out.find((entry) => entry.name === name);
+    if (at === undefined) out.push({ name, value });
+    else if (value) at.value = true;
+  }
+  return out;
+}
+
+/** The app's entry file, the realm a mapped source's published imports
+ * resolve in, or null outside --provenance-sources. */
+export function provenanceRealmEntry(): string | null {
+  return state?.sources.entry ?? null;
+}
+
+/** Installs the compile's `--strict` lane: the published-JS resolution
+ * (shipped JavaScript compiled in place of an island or a refusal) applies
+ * only there. Outside strict a build keeps its island path. */
+export function setProvenanceStrict(strict: boolean): void {
+  if (state !== null) state.strict = strict;
+}
+
+/** Whether this compile is the strict provenance lane. */
+export function provenanceStrictLane(): boolean {
+  return state?.strict === true;
 }

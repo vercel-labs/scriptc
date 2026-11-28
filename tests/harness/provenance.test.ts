@@ -22,10 +22,14 @@ const outDir = join(repoRoot, "node_modules/.cache/scriptc-tests/provenance", fl
 
 const EXPECTED = "hello, world\nHELLO, COMPILER!\nhello, chain!\n";
 
-async function buildAndRun(name: string, program = entry): Promise<string> {
+async function buildAndRun(
+  name: string,
+  program = entry,
+  options: { strict?: boolean } = {},
+): Promise<string> {
   mkdirSync(outDir, { recursive: true });
   const outPath = join(outDir, name);
-  const result = await compile(program, { outPath, outDir, backend: "llvm" });
+  const result = await compile(program, { outPath, outDir, backend: "llvm", ...options });
   if (!result.ok) {
     throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
   }
@@ -98,5 +102,45 @@ describe("provenance sources", () => {
     setProvenanceSources(sources);
 
     expect(await buildAndRun("greet-published")).toBe(EXPECTED);
+  });
+
+  test("--strict compiles a mapped source's published dependency from its shipped JavaScript", async () => {
+    // The mapped source (greeter's src/labeled.ts) imports greeter-dep at
+    // run time; greeter-dep is installed only in the APP's node_modules
+    // (tests/fixtures/provenance-published), never in the attested tree's
+    // own realm. The resolution order under --strict: no attested source
+    // exists, so the package compiles from its shipped JavaScript, typed by
+    // the declarations the app's dependency mapping finds.
+    const publishedEntry = join(repoRoot, "tests/fixtures/provenance-published/main.ts");
+    const node = await execFileAsync(process.execPath, [publishedEntry], { encoding: "utf8" });
+    expect(node.stdout).toBe("label: mapped\n");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(publishedEntry));
+    expect(await buildAndRun("labeled-strict", publishedEntry, { strict: true })).toBe(node.stdout);
+  });
+
+  test("outside --strict the published dependency keeps today's refusal", async () => {
+    // The default build does not compile shipped JavaScript: the value
+    // import stays the SC2013 refusal that names the package, and the
+    // island path is what strict refuses.
+    const publishedEntry = join(repoRoot, "tests/fixtures/provenance-published/main.ts");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(publishedEntry));
+    mkdirSync(outDir, { recursive: true });
+    const result = await compile(publishedEntry, {
+      outPath: join(outDir, "labeled-default"),
+      outDir,
+      backend: "llvm",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.ok ? [] : result.diagnostics.map((d) => `${d.code} ${d.message}`)).toContain(
+      "SC2013 cannot compile npm package 'greeter-dep' statically: its implementation is not part of the compiled module graph",
+    );
   });
 });

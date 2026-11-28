@@ -2445,10 +2445,23 @@ function heritageRootIdentifier(expr: ts.Expression): ts.Identifier | null {
   }
 }
 
+/** The import statement whose execution binds `node` (`import x = N`,
+ * `import * as ns from "m"`, `import { x } from "m"`), walking up from the
+ * binding node; null for a declaration outside an import statement. */
+function importStatementContaining(
+  node: ts.Node,
+): ts.ImportDeclaration | ts.ImportEqualsDeclaration | null {
+  for (let current: ts.Node | undefined = node; current !== undefined; current = current.parent) {
+    if (ts.isImportDeclaration(current) || ts.isImportEqualsDeclaration(current)) return current;
+    if (ts.isSourceFile(current) || ts.isBlock(current)) return null;
+  }
+  return null;
+}
+
 /** Whether the binding `root` holds a value before the class `decl`
- * evaluates. An import declaration's alias is initialized by the module's
- * imports; an `import x = require(...)` alias is initialized where its
- * statement runs, so it must precede the class like a variable; a
+ * evaluates. An ESM import declaration's alias is hoisted and initialized
+ * before the module's statements; an `import x = N` alias is assigned where
+ * its statement runs, so it must precede the class like a variable; a
  * same-module variable must be declared with an initializer in a statement
  * that precedes the class. A binding declared in another module is
  * initialized by that module's evaluation. */
@@ -2459,16 +2472,22 @@ function heritageBindingInitializedBefore(
 ): boolean {
   const symbol = lowerer.checker.getSymbolAtLocation(root);
   if (symbol === undefined) return true;
-  const declaration = symbol.valueDeclaration;
+  // An import alias's symbol often carries no valueDeclaration (the checker
+  // binds the alias to its import clause); the declaration list names the
+  // node that binds it — `import x = N`, `import * as ns`, `import { x }`.
+  const declaration = symbol.valueDeclaration ?? symbol.declarations[0];
   if (declaration === undefined) return true;
   const declarationNode = declaration as unknown as ts.Node;
   const declarationFile = ts.getSourceFileOfNode(declarationNode);
   if (declarationFile !== ts.getSourceFileOfNode(decl)) return true;
   if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) {
-    // `import dep = require("./x")` runs where its statement runs; a plain
-    // import declaration is hoisted and initialized before any statement.
-    if (!ts.isImportEqualsDeclaration(declarationNode)) return true;
-    return ts.tokenStartOfNode(declarationNode) < ts.tokenStartOfNode(decl);
+    // `import x = N` emits `var x = N` where its statement runs — a class
+    // above the statement reads an uninitialized binding and Node throws —
+    // while a plain ESM import is hoisted and initialized before any
+    // statement of the module.
+    const statement = importStatementContaining(declarationNode);
+    if (statement === null || ts.isImportDeclaration(statement)) return true;
+    return ts.tokenStartOfNode(statement) < ts.tokenStartOfNode(decl);
   }
   if (!ts.isVariableDeclaration(declarationNode)) return true;
   const statement = declarationNode.parent?.parent;

@@ -242,6 +242,30 @@ export function cjsExportsObjectModules(lowerer: Lowerer): Set<ts.SourceFile> {
       continue;
     needed.delete(target);
   }
+  // A module that hands its own exports object to a reflective call
+  // (`Object.defineProperty(exports, "check", { value: wrapped })`,
+  // `Object.assign(exports, …)`, `Object.keys(module.exports)`) makes the
+  // object's identity observable: member calls must dispatch through it,
+  // so a wrapper installed on a member is what a requirer calls.
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    if (needed.has(sf)) continue;
+    let reflective = false;
+    ts.walkPreorder(sf, (node) => {
+      if (reflective || !ts.isCallExpression(node) || node.arguments.nodes.length === 0)
+        return undefined;
+      const callee = node.expression;
+      if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression))
+        return undefined;
+      if (callee.expression.text !== "Object" && callee.expression.text !== "Reflect")
+        return undefined;
+      const first = node.arguments.nodes[0]!;
+      if (isCjsExportsIdentifier(lowerer, first) || isCjsModuleExports(lowerer, first))
+        reflective = true;
+      return undefined;
+    });
+    if (reflective) needed.add(sf);
+  }
   return needed;
 }
 

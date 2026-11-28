@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-cycle-reflective-wrapper/a.js",
+  "<repo>/tests/corpus/cjs-cycle-reflective-wrapper/b.js",
+  "<repo>/tests/corpus/cjs-cycle-reflective-wrapper/main.js"
+ ],
+ "diags": []
+}

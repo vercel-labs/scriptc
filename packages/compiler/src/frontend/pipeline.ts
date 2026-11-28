@@ -53,7 +53,9 @@ import {
   provenanceActive,
   provenanceEntryFor,
   provenancePublishedPackages,
+  provenancePublishedSpecifiers,
   setProvenanceStrict,
+  setPublishedImplementation,
 } from "./provenance-registry.js";
 import { isJsSourceFileName } from "./tsc-codes.js";
 import { isRelativeSpecifier, packageNameOfSpecifier } from "./workspace-registry.js";
@@ -920,6 +922,8 @@ function loadFrontend(
             npmStaticIneligibleReason(name, js.typesFile, js.typesFile, true);
       if (reason === null) {
         requested.push(name);
+        for (const spec of provenancePublishedSpecifiers(name))
+          setPublishedImplementation(spec, js!.typesFile);
         // The scout's refusal is superseded: the package is program code now.
         for (let i = statuses.length - 1; i >= 0; i--) {
           if (statuses[i]!.package === name && statuses[i]!.status === "refused")
@@ -945,6 +949,16 @@ function loadFrontend(
         }
       }
     }
+  }
+  // The automatic selection selected nothing, so its scout was kept to skip
+  // a second program load. The strict lane above can still add packages to
+  // that empty request: the kept program holds none of their implementations,
+  // and lowering it would report them static and refuse their uses. Load the
+  // program with the selection instead.
+  if (requested.length > 0 && reusableScout !== null) {
+    reusableScout.dispose();
+    reusableScout = null;
+    reusablePreflight = null;
   }
 
   // One exact --external-types mapping makes the containing package an

@@ -162,6 +162,27 @@ describe("provenance sources", () => {
     );
   });
 
+  test("--strict --npm-static=auto compiles a declaration-less published dependency end to end", async () => {
+    // The auto policy selects nothing here (it refuses the package for
+    // shipping no declarations of its own), so its scout is retained and the
+    // strict lane then adds the package. The program is loaded again with
+    // it: lowering the retained program would report the package static
+    // without its implementation. The import resolves to the compiled
+    // JavaScript (a dependency with no declaration mapping of its own), so
+    // the call lowers and the output matches Node byte for byte.
+    const plainEntry = join(repoRoot, "tests/fixtures/provenance-published/plain.ts");
+    const node = await execFileAsync(process.execPath, [plainEntry], { encoding: "utf8" });
+    expect(node.stdout).toBe("PLAIN: hi\n");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(plainEntry));
+    expect(
+      await buildAndRun("plain-strict-auto-e2e", plainEntry, { strict: true, npmStatic: "auto" }),
+    ).toBe(node.stdout);
+  });
+
   test("--strict --npm-static=auto compiles a typed published dependency end to end", async () => {
     // The same auto policy over a published dependency that does ship its
     // own declarations: selected by the scout or by the strict lane either

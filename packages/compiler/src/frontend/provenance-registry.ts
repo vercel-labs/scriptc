@@ -67,6 +67,9 @@ interface RegistryState {
   byDependency: Map<string, string>;
   /** Published specifier → whether it is a run-time (value) import. */
   published: Map<string, boolean>;
+  /** Published specifier → the shipped-JavaScript entry the strict lane
+   * compiles for it, for specifiers whose package ships no declarations. */
+  implementations: Map<string, string>;
   /** `--strict`: the lane that compiles those packages (see
    * setProvenanceStrict). */
   strict: boolean;
@@ -87,6 +90,7 @@ export function setProvenanceSources(sources: ProvenanceSources | null): void {
             bySpecifier: new Map(),
             byDependency: new Map(),
             published: new Map(),
+            implementations: new Map(),
             strict: false,
             packageDirs: [],
             sources,
@@ -110,7 +114,15 @@ export function setProvenanceSources(sources: ProvenanceSources | null): void {
     if (bySpecifier.has(entry.specifier)) continue;
     published.set(entry.specifier, (published.get(entry.specifier) ?? false) || !entry.typeOnly);
   }
-  state = { bySpecifier, byDependency, published, strict: false, packageDirs, sources };
+  state = {
+    bySpecifier,
+    byDependency,
+    published,
+    implementations: new Map(),
+    strict: false,
+    packageDirs,
+    sources,
+  };
 }
 
 /** The active sources (for reports), or null when the flag is off. */
@@ -149,6 +161,12 @@ export function provenancePaths(): Record<string, string[]> | null {
   // A mapped source's own dependencies (not source-mapped) resolve to the
   // driver's installed declarations.
   for (const [spec, file] of state.byDependency) paths[spec] = [file];
+  // A published dependency with no declarations of its own resolves to the
+  // shipped JavaScript the strict lane compiles for it (a declaration
+  // mapping, when one exists, wins).
+  for (const [spec, file] of state.implementations) {
+    if (paths[spec] === undefined) paths[spec] = [file];
+  }
   return paths;
 }
 
@@ -162,6 +180,24 @@ export function provenanceLibs(): readonly string[] {
  * `--strict` selection's input. */
 export function provenancePublishedSpecifier(specifier: string): boolean {
   return state?.published.has(specifier) ?? false;
+}
+
+/** The specifiers a mapped source imports from the published package
+ * `name`, in first-encounter order. */
+export function provenancePublishedSpecifiers(name: string): string[] {
+  const out: string[] = [];
+  for (const spec of state?.published.keys() ?? []) {
+    if (packageNameOfSpecifier(spec) === name) out.push(spec);
+  }
+  return out;
+}
+
+/** --strict lane: the shipped-JavaScript entry that answers `specifier` for
+ * a package with no declarations of its own. No-op outside the lane. */
+export function setPublishedImplementation(specifier: string, file: string): void {
+  if (state === null || !state.strict) return;
+  if (state.byDependency.has(specifier) || state.bySpecifier.has(specifier)) return;
+  state.implementations.set(specifier, file);
 }
 
 /** The packages mapped sources import from their published JavaScript, in

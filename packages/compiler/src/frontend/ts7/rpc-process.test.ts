@@ -200,9 +200,12 @@ test.skipIf(process.platform !== "linux")(
     // write end, so the pipe never reaches end of file. The supervisor has to
     // stop the server because the client itself is gone, not only when the
     // lifetime pipe closes; otherwise the server waits forever, at no CPU,
-    // for a request from a client that does not exist.
+    // for a request from a client that does not exist. The supervisor, which
+    // owns the child, is the only process that signals it, and it exits with
+    // it, so no process is left that holds a server or supervisor ID it could
+    // signal later.
     const code = `import { Ts7FifoIo } from ${JSON.stringify(reapModuleUrl)};
-import { readdirSync, readlinkSync } from "node:fs";
+import { readFileSync, readdirSync, readlinkSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 const io = new Ts7FifoIo(${JSON.stringify(fakeServer())}, []);
 // Node opens the FIFO descriptors close-on-exec, so a child started while the
@@ -220,19 +223,28 @@ for (const name of readdirSync("/proc/self/fd")) {
   if (link.includes("scriptc-ts7-") && link.includes("/life")) lifeFd = Number(name);
 }
 if (lifeFd < 0) throw new Error("no lifetime descriptor in this process");
+const stat = readFileSync("/proc/" + io.pid + "/stat", "utf8");
+const supervisor = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
 const holder = spawn("sleep", ["60"], { stdio: ["ignore", "ignore", "ignore", lifeFd] });
 holder.unref();
-console.log(JSON.stringify({ server: io.pid, holder: holder.pid }));`;
+console.log(JSON.stringify({ server: io.pid, supervisor, holder: holder.pid }));`;
     const result = await execFileAsync(
       process.execPath,
       ["--import", "tsx", "--input-type=module", "--eval", code],
       { timeout: 30_000 },
     );
-    const { server, holder } = JSON.parse(result.stdout) as { server: number; holder: number };
+    const { server, supervisor, holder } = JSON.parse(result.stdout) as {
+      server: number;
+      supervisor: number;
+      holder: number;
+    };
     try {
       // The wrapper outlives the client and keeps the pipe's writer open.
       expect(alive(holder)).toBe(true);
       expect(await waitForDeath(server)).toBe(true);
+      // The supervisor exits with the server, so nothing is left holding the
+      // two IDs.
+      expect(await waitForDeath(supervisor)).toBe(true);
     } finally {
       try {
         process.kill(holder, "SIGKILL");

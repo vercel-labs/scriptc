@@ -28,37 +28,93 @@ test.each([
   [
     "a compiler change",
     ["packages/compiler/src/backend/emit.ts"],
-    { linux: true, macos: false, effects: true, bootstrap: false, profile: true, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: true,
+      bootstrap: false,
+      profile: true,
+      islands: false,
+      self_build: true,
+    },
   ],
   [
     "a compiler test",
     ["packages/compiler/test/emit.test.ts"],
-    { linux: true, macos: false, effects: false, bootstrap: false, profile: false, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: false,
+      profile: false,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "a refreshed profile",
     ["packages/compiler/native/cli.profdata.gz"],
-    { linux: true, macos: false, effects: false, bootstrap: false, profile: true, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: false,
+      profile: true,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "a raised self-compile budget",
     ["scripts/self-compile-budget.json"],
-    { linux: true, macos: false, effects: false, bootstrap: false, profile: true, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: false,
+      profile: true,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "the probe that measures the self-compile's heap",
     ["scripts/self-compile-heap-probe.mjs"],
-    { linux: true, macos: false, effects: false, bootstrap: false, profile: true, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: false,
+      profile: true,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "a runtime C change",
     ["packages/runtime/src/scr_array.c"],
-    { linux: true, macos: false, effects: true, bootstrap: false, profile: false, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: true,
+      bootstrap: false,
+      profile: false,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "a corpus program",
     ["tests/corpus/1234-example.ts"],
-    { linux: true, macos: false, effects: false, bootstrap: false, profile: false, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: false,
+      profile: false,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "documentation only",
@@ -70,107 +126,268 @@ test.each([
       bootstrap: false,
       profile: false,
       islands: false,
+      self_build: false,
     },
   ],
   [
     "a darwin package",
     ["packages/runtime-darwin-arm64/scripts/build.mjs"],
-    { linux: true, macos: true, effects: false, bootstrap: false, profile: false, islands: false },
+    {
+      linux: true,
+      macos: true,
+      effects: false,
+      bootstrap: false,
+      profile: false,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "the LLVM helper",
     ["native/llvm-codegen/src/emit.cpp"],
-    { linux: true, macos: true, effects: true, bootstrap: false, profile: true, islands: false },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: false,
+      profile: true,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "a darwin test file",
     ["tests/harness/ffi-frameworks.test.ts"],
-    { linux: true, macos: true, effects: false, bootstrap: false, profile: false, islands: false },
+    {
+      linux: true,
+      macos: true,
+      effects: false,
+      bootstrap: false,
+      profile: false,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "the kqueue event loop",
     ["packages/runtime/src/scr_loop_kqueue.c"],
-    { linux: true, macos: true, effects: true, bootstrap: false, profile: false, islands: false },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: false,
+      profile: false,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "the runtime's platform header",
     ["packages/runtime/src/scr_platform.h"],
-    { linux: true, macos: true, effects: true, bootstrap: false, profile: false, islands: false },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: false,
+      profile: false,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "the Effect harness",
     ["tests/harness/effect.test.ts"],
-    { linux: true, macos: false, effects: true, bootstrap: false, profile: false, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: true,
+      bootstrap: false,
+      profile: false,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "the bootstrap scripts",
     ["scripts/build-native-cli.mts"],
-    { linux: true, macos: false, effects: false, bootstrap: true, profile: true, islands: false },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: true,
+      profile: true,
+      islands: false,
+      self_build: false,
+    },
   ],
   [
     "the island decision",
     ["packages/compiler/src/node-islands/policy.ts"],
-    { linux: true, macos: false, effects: true, bootstrap: false, profile: true, islands: true },
+    {
+      linux: true,
+      macos: false,
+      effects: true,
+      bootstrap: false,
+      profile: true,
+      islands: true,
+      self_build: true,
+    },
   ],
   [
     "the island boundary lowering",
     ["packages/compiler/src/frontend/lowering/lower-node-island.ts"],
-    { linux: true, macos: false, effects: true, bootstrap: false, profile: true, islands: true },
+    {
+      linux: true,
+      macos: false,
+      effects: true,
+      bootstrap: false,
+      profile: true,
+      islands: true,
+      self_build: true,
+    },
   ],
   [
     "an island runtime unit",
     ["packages/runtime/src/scr_node_island_handle.c"],
-    { linux: true, macos: false, effects: true, bootstrap: false, profile: false, islands: true },
+    {
+      linux: true,
+      macos: false,
+      effects: true,
+      bootstrap: false,
+      profile: false,
+      islands: true,
+      self_build: false,
+    },
   ],
   [
     "the island host script",
     ["packages/runtime/src/scr_node_island_host.cjs"],
-    { linux: true, macos: false, effects: true, bootstrap: false, profile: false, islands: true },
+    {
+      linux: true,
+      macos: false,
+      effects: true,
+      bootstrap: false,
+      profile: false,
+      islands: true,
+      self_build: false,
+    },
   ],
   [
     "the libnode bridge",
     ["packages/libnode-common/bridge/scr_node_bridge.cc"],
-    { linux: true, macos: false, effects: false, bootstrap: false, profile: false, islands: true },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: false,
+      profile: false,
+      islands: true,
+      self_build: false,
+    },
   ],
   [
     "the island conformance list",
     ["tests/harness/island-conformance/known-failures.json"],
-    { linux: true, macos: false, effects: false, bootstrap: false, profile: false, islands: true },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: false,
+      profile: false,
+      islands: true,
+      self_build: false,
+    },
   ],
   [
     "an npm suite package",
     ["tests/fixtures/npm/node_modules/zod/index.js"],
-    { linux: true, macos: false, effects: false, bootstrap: false, profile: false, islands: true },
+    {
+      linux: true,
+      macos: false,
+      effects: false,
+      bootstrap: false,
+      profile: false,
+      islands: true,
+      self_build: false,
+    },
   ],
   [
     "CI configuration",
     [".github/workflows/ci.yml"],
-    { linux: true, macos: true, effects: true, bootstrap: true, profile: true, islands: true },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: true,
+      profile: true,
+      islands: true,
+      self_build: true,
+    },
   ],
   [
     "this script",
     ["scripts/ci-lanes.mjs"],
-    { linux: true, macos: true, effects: true, bootstrap: true, profile: true, islands: true },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: true,
+      profile: true,
+      islands: true,
+      self_build: true,
+    },
   ],
   [
     "a script the queue's plan runs",
     ["scripts/ci/queue-tests.mjs"],
-    { linux: true, macos: true, effects: true, bootstrap: true, profile: true, islands: true },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: true,
+      profile: true,
+      islands: true,
+      self_build: true,
+    },
   ],
   [
     "the lockfile",
     ["pnpm-lock.yaml"],
-    { linux: true, macos: true, effects: true, bootstrap: true, profile: true, islands: true },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: true,
+      profile: true,
+      islands: true,
+      self_build: true,
+    },
   ],
   [
     "a package manifest",
     ["packages/compiler/package.json"],
-    { linux: true, macos: true, effects: true, bootstrap: true, profile: true, islands: true },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: true,
+      profile: true,
+      islands: true,
+      self_build: true,
+    },
   ],
   [
     "the shard partitioner",
     ["tests/harness/shard.ts"],
-    { linux: true, macos: true, effects: true, bootstrap: true, profile: true, islands: true },
+    {
+      linux: true,
+      macos: true,
+      effects: true,
+      bootstrap: true,
+      profile: true,
+      islands: true,
+      self_build: true,
+    },
   ],
 ])("CI lanes for %s", (_name, files, expected) => {
   expect(lanesOf(files)).toEqual(expected);
@@ -294,19 +511,19 @@ function runLanes(event: string, tier = "full", onlyLane = "") {
 test("pushes to main and merge queue groups run every lane except macos, and the macOS smoke job, and say which tier they run; the nightly sweep runs every lane but macos, and manual runs every lane", () => {
   // A push to main runs the global lanes the merge queue leaves out; a merge queue group runs the fast gate.
   expect(runLanes("push")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nmacos_smoke=true\nqueue=false\npost=true\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=true\nqueue=false\npost=true\n",
   );
   expect(runLanes("merge_group")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nmacos_smoke=true\nqueue=true\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=true\nqueue=true\npost=false\n",
   );
   // The workflow starts on a merge queue group, which is what would become main.
   expect("merge_group" in workflow.on).toBe(true);
   // The complete macOS suite runs in the post-merge lanes (postmerge.yml), not in the nightly sweep.
   expect(runLanes("schedule")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nmacos_smoke=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n",
   );
   expect(runLanes("workflow_dispatch")).toBe(
-    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nmacos_smoke=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n",
   );
   expect(workflow.on.workflow_dispatch.inputs["macos_suite"]).toEqual({
     description: "The test suite to run on macOS",
@@ -318,7 +535,7 @@ test("pushes to main and merge queue groups run every lane except macos, and the
 
 test("a pull request's fast tier turns every lane off and runs the fast tests", () => {
   expect(runLanes("pull_request", "fast")).toBe(
-    "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n",
+    "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=true\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n",
   );
   // Its expensive tier is a dispatch on the pull request's branch, which selects lanes as the pull request would.
   const step = workflow.jobs["lanes"]!.steps.find((candidate) => candidate.id === "lanes")!;
@@ -329,7 +546,7 @@ test("a pull request's fast tier turns every lane off and runs the fast tests", 
 test("a canary merge queue or post-merge run takes the fast jobs, not the full lanes", () => {
   for (const event of ["push", "merge_group"])
     expect(runLanes(event, "canary"), event).toBe(
-      "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n",
+      "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n",
     );
 });
 
@@ -365,7 +582,7 @@ test("every job on a macOS runner is in the macos lane, but the main push smoke 
 test("a post-merge call runs only the lane it names, whatever event started its caller", () => {
   for (const event of ["workflow_run", "schedule", "workflow_dispatch", "push"])
     expect(runLanes(event, "full", "macos"), event).toBe(
-      "linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\n",
+      "linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\n",
     );
   const directory = mkdtempSync(join(tmpdir(), "ci-lanes-"));
   try {

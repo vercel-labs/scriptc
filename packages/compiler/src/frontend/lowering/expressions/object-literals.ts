@@ -2118,6 +2118,15 @@ export function lowerObjectLiteral(
   const widthSegments: WidthSegment[] = [];
   let widthDrops = false;
   let widthBlocked = false;
+  // Whether a conditional spread of this literal carries a key the target
+  // declares no slot for (conditionalWidthSpread).
+  const widthLiteral = expr.properties.nodes.some((p) => {
+    if (!ts.isSpreadAssignment(p)) return false;
+    const c = conditionalSpreadOf(p.expression) ?? andSpreadOf(lowerer, p.expression);
+    return (
+      c !== null && c !== "unsupported" && conditionalWidthSpread(lowerer, c, shape, type) !== null
+    );
+  });
   // A checked-dynamic spread source's own keys are a run-time fact: even
   // when the checker's shape fits the target, the copied object can hold
   // more (slice 3).
@@ -2142,8 +2151,13 @@ export function lowerObjectLiteral(
       // its arm is taken), which the record-arm copy below handles: declared
       // keys copy when present and the others stay on the literal's kept
       // source view.
+      // Once one conditional spread of the literal keeps undeclared keys, the
+      // others take the same path: the per-field desugar has no width
+      // segment, and blocking the kept source would drop the first one's keys.
       const widthConditional =
-        cs && cs !== "unsupported" ? conditionalWidthSpread(lowerer, cs, shape, type) : null;
+        cs && cs !== "unsupported"
+          ? conditionalWidthSpread(lowerer, cs, shape, type, widthLiteral)
+          : null;
       if (cs && cs !== "unsupported" && widthConditional === null) {
         widthBlocked = true;
         // `...(c ? { k: v } : {})` — one conditional field per carried
@@ -3934,17 +3948,21 @@ export function conditionalRecordSpreadOf(
 /** A conditional spread (conditionalSpreadOf / andSpreadOf) whose carrier
  * literal holds a key the closed target shape declares no slot for, as the
  * `c ? literal : undefined` source lowerConditionalRecordSpread builds. Null
- * when every carried key has a slot (the per-field desugar handles those),
- * when the target is an index-signature or tuple shape, or when the target
- * cannot hold a kept source for the extra keys (recordMayKeepSource). */
+ * when every carried key has a slot (the per-field desugar handles those)
+ * unless `inWidthLiteral` (another conditional spread of the same literal
+ * keeps undeclared keys, so this one must contribute to the kept source in
+ * order too), when the target is an index-signature or tuple shape, or when
+ * the target cannot hold a kept source (recordMayKeepSource). */
 function conditionalWidthSpread(
   lowerer: Lowerer,
   cs: { cond: ts.Expression; props: CondSpreadProp[]; whenTrue: boolean },
   shape: IrRecordShape,
   type: IrType,
+  inWidthLiteral = false,
 ): { cond: ts.Expression; source: ts.Expression; whenTrue: boolean } | null {
   if (shape.indexValue || shape.tuple || type.kind !== "record") return null;
-  if (cs.props.every((p) => shape.fields.some((f) => f.name === p.name.text))) return null;
+  if (!inWidthLiteral && cs.props.every((p) => shape.fields.some((f) => f.name === p.name.text)))
+    return null;
   if (!recordMayKeepSource(lowerer, type)) return null;
   const carrier = cs.props[0]?.parent;
   if (carrier === undefined || !ts.isObjectLiteralExpression(carrier)) return null;
@@ -3961,7 +3979,16 @@ function lowerConditionalRecordSpread(
   loc: SrcLoc,
 ): IrExpr {
   const cond = lowerer.lowerCondition(spread.cond);
-  const source = lowerer.lowerExpr(spread.source);
+  // A carrier literal (conditionalWidthSpread) builds at its own type: the
+  // checker's contextual type for it is the enclosing literal's target,
+  // whose other members the carrier does not hold.
+  const own = ts.isObjectLiteralExpression(spread.source)
+    ? lowerer.mapTypeOf(lowerer.typeOf(spread.source))
+    : null;
+  const source =
+    own?.kind === "record" && ts.isObjectLiteralExpression(spread.source)
+      ? lowerObjectLiteral(lowerer, spread.source, own, true)
+      : lowerer.lowerExpr(spread.source);
   if (source.type.kind !== "record") lowerer.badType(spread.source, lowerer.typeOf(spread.source));
   const type = lowerer.withUndefinedArm(source.type);
   const present = lowerer.coerceToExpected(source, type);

@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-require-async-statement/plain.mjs",
+  "<repo>/tests/corpus/module-require-async-statement/tla.mjs",
+  "<repo>/tests/corpus/module-require-async-statement/main.cjs"
+ ],
+ "diags": []
+}

@@ -1126,61 +1126,72 @@ const jsDocTypeTagged = (node: ts.Node): boolean =>
     (doc) => (doc.tags?.nodes ?? []).some((tag) => tag.kind === ts.SyntaxKind.JSDocTypeTag),
   );
 
-/** Whether the void-typed call `node`'s callee is a function LITERAL the
- * program writes (a function expression or arrow, directly or held in a
- * `const`) whose void signature comes from an explicit annotation, and
- * whose body may answer a value. A literal is the shape whose value the
- * void ABI drops at the call; a function declaration answers through the
- * call's own return handling, an inferred signature keeps the value it
- * infers, and a parameter, a declaration file's function or a host global
- * has no body the program writes. */
-export function voidLiteralCalleeMayAnswerValue(node: ts.Node, program: ts.Program): boolean {
-  if (!ts.isCallExpression(node)) return false;
-  const checker = program.getTypeChecker();
-  let callee: ts.Node = node.expression;
-  while (ts.isParenthesizedExpression(callee) || ts.isAsExpression(callee))
-    callee = callee.expression;
-  let impl: ts.Node | undefined;
-  let annotated = false;
-  if (ts.isIdentifier(callee)) {
-    let symbol = checker.getSymbolAtLocation(callee);
-    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
-      symbol = checker.getAliasedSymbol(symbol);
-    const decl = symbol?.valueDeclaration;
-    if (decl === undefined || !ts.isVariableDeclaration(decl) || decl.initializer === undefined)
-      return false;
-    if (decl.parent === undefined || (decl.parent.flags & ts.NodeFlags.Const) === 0) return false;
-    let init: ts.Node = decl.initializer;
-    // A `@type` tag on the expression is a cast: it types the literal it
-    // wraps, void included.
-    annotated = decl.type !== undefined || jsDocTypeTagged(init);
-    while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) {
-      if (jsDocTypeTagged(init)) annotated = true;
-      init = init.expression;
-    }
-    impl = init;
-  } else if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee)) {
-    impl = callee;
-    annotated = callee.type !== undefined;
-  } else {
-    return false;
-  }
-  if (impl === undefined) return false;
-  if (!(ts.isFunctionExpression(impl) || ts.isArrowFunction(impl))) return false;
-  const body = impl.body;
-  if (body === undefined || ts.getSourceFileOfNode(impl).isDeclarationFile) return false;
+/** Whether a function literal written into a void slot drops its answer: its
+ * own signature answers a value type while the slot types the call void, so
+ * the slot's annotation, cast or contextual type gives it a void return. A
+ * literal whose own body answers only void keeps the value the lowering
+ * infers, and one that provably completes with `undefined` answers what the
+ * erased call carries. */
+function literalDropsAnswer(
+  checker: ts.TypeChecker,
+  impl: ts.FunctionExpression | ts.ArrowFunction,
+  annotated: boolean,
+): boolean {
   if (!annotated && impl.type !== undefined) annotated = true;
-  // The literal's own signature answers a non-void type while the call types
-  // void: the void came from an annotation or a slot, and the literal's ABI
-  // drops the answer. A literal whose own body answers only void keeps the
-  // value the lowering infers.
   if (!annotated) {
     const own = checker.getSignatureFromDeclaration(impl);
     const ownReturn = own === undefined ? undefined : checker.getReturnTypeOfSignature(own);
     if (ownReturn !== undefined && (ownReturn.flags & ts.TypeFlags.Void) === 0) annotated = true;
   }
-  if (!annotated) return false;
-  return !answersUndefined(impl);
+  return annotated && !answersUndefined(impl);
+}
+
+/** Whether the void-typed call `node`'s callee answers through an ABI that
+ * drops its value. The lowered return ABI decides, not the callee's spelling:
+ *
+ * - a function literal written into a void slot compiles a void return and
+ *   drops the answer (literalDropsAnswer);
+ * - a callback PARAMETER answers through the declared void signature, so the
+ *   adapter drops whatever the passed function returns;
+ * - a MUTABLE binding or an alias lets any function flow in, so its answer is
+ *   unproven;
+ * - a function declaration compiles the value its body answers;
+ * - a host callee (a declaration file's function, a builtin global) answers
+ *   `undefined` by its contract.
+ *
+ * A callee whose body provably completes with `undefined` answers what the
+ * erased call carries, so its read is admitted. */
+export function voidCalleeDropsItsAnswer(node: ts.Node, program: ts.Program): boolean {
+  if (!ts.isCallExpression(node)) return false;
+  const checker = program.getTypeChecker();
+  let callee: ts.Node = node.expression;
+  while (ts.isParenthesizedExpression(callee) || ts.isAsExpression(callee))
+    callee = callee.expression;
+  if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee))
+    return literalDropsAnswer(checker, callee, callee.type !== undefined);
+  if (!ts.isIdentifier(callee)) return false;
+  let symbol = checker.getSymbolAtLocation(callee);
+  if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+    symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol?.valueDeclaration;
+  if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
+  if (ts.isParameter(decl)) return true;
+  if (ts.isFunctionDeclaration(decl)) return false;
+  if (!ts.isVariableDeclaration(decl) || decl.initializer === undefined) return false;
+  // A `let`/`var` binding can hold any function by the time it is called.
+  if (decl.parent === undefined || (decl.parent.flags & ts.NodeFlags.Const) === 0) return true;
+  // A `@type` tag on the expression is a cast: it types the literal it wraps.
+  let annotated = decl.type !== undefined || jsDocTypeTagged(decl.initializer);
+  let init: ts.Node = decl.initializer;
+  while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) {
+    if (jsDocTypeTagged(init)) annotated = true;
+    init = init.expression;
+  }
+  if (ts.isFunctionExpression(init) || ts.isArrowFunction(init))
+    return literalDropsAnswer(checker, init, annotated);
+  // An alias of anything else keeps the refusal: the value it answers is not
+  // proven.
+  return true;
 }
 
 /** A void-typed truthiness operand whose value Node reads at run time: a

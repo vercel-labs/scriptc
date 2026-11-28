@@ -165,7 +165,7 @@ import {
   jsTscCodeTriage,
   type Opinion,
   type OpinionView,
-  voidLiteralCalleeMayAnswerValue,
+  voidCalleeDropsItsAnswer,
 } from "./tsc-codes.js";
 import {
   trackedAccessibleEntries,
@@ -4314,6 +4314,10 @@ function voidCallResultReadDiags7(
       (parent.whenTrue === node || parent.whenFalse === node)
     )
       return valueDropped(parent);
+    // A chain of `!` over a discarded expression answers a boolean nothing
+    // reads: `!!f();` evaluates f once and drops the boolean.
+    if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken)
+      return valueDropped(parent);
     // A `return` from a non-async function typed `void` hands the value to
     // a boundary that drops it, like a void-typed concise arrow body.
     if (ts.isReturnStatement(parent)) {
@@ -4360,12 +4364,12 @@ function voidCallResultReadDiags7(
         // `super(...)` is not a value-producing call; its own lowering
         // judges the construct.
         node.expression.kind !== ts.SyntaxKind.SuperKeyword &&
-        // Only an annotated function literal whose body may answer a value
-        // under its void signature loses that value at the call: a function
-        // declaration keeps it, a host function answers undefined by its
-        // contract, and a callback the program passes on answers to the
-        // consumer that calls it.
-        voidLiteralCalleeMayAnswerValue(node, program)
+        // The callee's lowered return ABI decides: a void slot drops a
+        // literal's answer, a callback parameter and a mutable binding or
+        // alias are unproven, while a function declaration keeps the value
+        // its body answers and a host function answers undefined by its
+        // contract.
+        voidCalleeDropsItsAnswer(node, program)
       ) {
         // An awaited result is read where the await is: walk out of it, then
         // judge that node's position.

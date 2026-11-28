@@ -12,7 +12,6 @@ import {
 import { tmpdir, totalmem } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getHeapStatistics } from "node:v8";
 import { gunzipSync } from "node:zlib";
 import { compile } from "../packages/compiler/src/index.js";
 import { NATIVE_TARGETS, nativeCodegenTarget } from "../packages/compiler/src/backend/targets.js";
@@ -37,16 +36,28 @@ function heapLimitMb(): number {
   return Math.min(8192, Math.max(3072, Math.floor(totalMb * 0.8)));
 }
 
+/** The old-space limit the caller asked for, when it asked for one (the
+ * scripts' --max-old-space-size, or NODE_OPTIONS). V8's own default already
+ * follows the host, so a build started without one needs nothing. */
+function requestedHeapLimitMb(): number | undefined {
+  const args = [...process.execArgv, ...(process.env["NODE_OPTIONS"] ?? "").split(/\s+/)];
+  for (const arg of args) {
+    const match = /^--max[-_]old[-_]space[-_]size=(\d+)$/.exec(arg);
+    if (match !== null) return Number(match[1]);
+  }
+  return undefined;
+}
+
 const heapLimit = heapLimitMb();
 // The limit is the process's at launch, so a build started with a larger one
 // (the scripts' 8192, or a parent's NODE_OPTIONS) runs again with this one.
 if (process.env["SCRIPTC_NATIVE_HEAP_SIZED"] !== "1") {
-  const current = Math.floor(getHeapStatistics().heap_size_limit / (1024 * 1024));
-  if (current > heapLimit) {
+  const requested = requestedHeapLimitMb();
+  if (requested !== undefined && requested > heapLimit) {
     const run = spawnSync(
       process.execPath,
       [
-        ...process.execArgv.filter((arg) => !arg.startsWith("--max-old-space-size")),
+        ...process.execArgv.filter((arg) => !/^--max[-_]old[-_]space[-_]size/.test(arg)),
         `--max-old-space-size=${heapLimit}`,
         fileURLToPath(import.meta.url),
         ...process.argv.slice(2),

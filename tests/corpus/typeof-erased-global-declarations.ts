@@ -59,3 +59,10 @@ console.log(absent, typeof __scrTypedClass === "function");
 (globalThis as Record<string, unknown>).__scrTypedNs = "installed";
 (globalThis as Record<string, unknown>).__scrLocalEnum = "local";
 console.log(typeof __scrTypedClass, typeof __scrTypedNs, typeof __scrLocalEnum);
+
+// A computed write can name any global property, so the program-wide census
+// cannot rule a name out. A name the program never installs still leaves the
+// identifier to Node's global object, which answers its kind rather than
+// "undefined".
+(globalThis as Record<string, unknown>)["__scr" + "UnrelatedWrite"] = 1;
+console.log(typeof Buffer);

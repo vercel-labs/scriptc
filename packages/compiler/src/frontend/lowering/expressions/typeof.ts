@@ -461,35 +461,46 @@ function lowerTypeofAnswer(
       ambientErasedValueSymbolOf(lowerer, tested) ||
       ambientTypesOnlyGlobalSymbolOf(lowerer, tested)
     ) {
+      // The erased declaration leaves the identifier to the global object
+      // at run time. A name Node's global object defines answers that
+      // value's kind (`declare class Buffer {}` still names Node's global
+      // Buffer); only a name the global object lacks is unresolvable.
+      const kind = nodeGlobalKind(tested.text);
+      const answer = kind === null ? null : kind.kind === "function" ? "function" : kind.type;
+      // An accessor that throws or a platform-dependent value has no static
+      // typeof answer; the runtime read below answers it.
+      const staticAnswer =
+        answer === null || answer === "throws" || answer === "platform" ? null : answer;
       if (!programMayWriteGlobalName(lowerer, tested.text, tested)) {
-        // The erased declaration leaves the identifier to the global
-        // object at run time. A name Node's global object defines answers
-        // that value's kind (`declare class Buffer {}` still names Node's
-        // global Buffer); only a name the global object lacks is
-        // unresolvable.
-        const kind = nodeGlobalKind(tested.text);
-        if (kind !== null) {
-          const answer = kind.kind === "function" ? "function" : kind.type;
-          // An accessor that throws or a platform-dependent value has no
-          // static typeof answer; the runtime read below answers it.
-          if (answer !== "throws" && answer !== "platform")
-            return { kind: "strLit", value: answer, type: STRING, loc };
-        } else {
-          return { kind: "strLit", value: "undefined", type: STRING, loc };
-        }
+        if (staticAnswer !== null)
+          return { kind: "strLit", value: staticAnswer, type: STRING, loc };
+        if (kind === null) return { kind: "strLit", value: "undefined", type: STRING, loc };
       }
-      return {
+      const name: IrExpr = { kind: "strLit", value: tested.text, type: STRING, loc };
+      const installed: IrExpr = {
         kind: "libCall",
         fn: "dyn.typeof",
-        args: [
-          {
-            kind: "libCall",
-            fn: "global.bindingValue",
-            args: [{ kind: "strLit", value: tested.text, type: STRING, loc }],
-            type: DYN,
-            loc,
-          },
-        ],
+        args: [{ kind: "libCall", fn: "global.bindingValue", args: [name], type: DYN, loc }],
+        type: STRING,
+        loc,
+      };
+      // The program may install the name on the global object — an unrelated
+      // computed write can name any property, so the census cannot rule it
+      // out — and a property it installed answers that value. A property it
+      // did not install leaves the identifier to Node's global object, which
+      // answers its kind rather than "undefined".
+      if (staticAnswer === null) return installed;
+      return {
+        kind: "ternary",
+        cond: {
+          kind: "libCall",
+          fn: "global.bindingHas",
+          args: [name],
+          type: BOOL,
+          loc,
+        },
+        then: installed,
+        else_: { kind: "strLit", value: staticAnswer, type: STRING, loc },
         type: STRING,
         loc,
       };

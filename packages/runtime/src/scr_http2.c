@@ -743,6 +743,13 @@ struct ScrH2Stream {
   ScrH2Buf deferred_block;
   bool deferred;
   bool deferred_end;
+  /* client: a request the closing session could not take. Node answers it
+   * on the returned stream (an 'error' on the next tick, then a close with
+   * rst 2) instead of throwing, so a retry from a stream's error handler
+   * cannot throw before the session's own lifecycle handlers run. Nothing
+   * of it reaches the wire. */
+  bool doomed;
+  bool doomed_destroyed; /* the session was destroyed: Node names a different code */
   /* client: whether this stream holds one of the peer's concurrency slots
    * (released when the stream closes on the wire, not when its readable
    * drains) */
@@ -1972,25 +1979,33 @@ static void scr_h2_fire_settings(ScrNetLs *ls, ScrH2Session *s, const ScrH2Setti
 }
 
 /* The requests a concurrency slot held back when a goaway arrived. Node
- * reports them the way it reports a stream the peer refused with
- * REFUSED_STREAM (ERR_HTTP2_STREAM_ERROR, rst 7); the stream keeps its
- * deferred flag through the close so nothing of the held block reaches the
- * wire, and settling releases the queue's reference. */
+ * reports them the way it reports a stream the peer refuses: a peer that
+ * allows at least one concurrent stream never sends a held block past its
+ * last-stream-id and reports REFUSED_STREAM (ERR_HTTP2_STREAM_ERROR, rst 7),
+ * while one that allows none leaves the request unsendable from the start
+ * and the session's teardown reports its protocol error (ERR_HTTP2_ERROR,
+ * rst 2). The stream keeps its deferred flag through the close so nothing
+ * of the held block reaches the wire, and settling releases the queue's
+ * reference. */
 static void scr_h2_session_fail_deferred(ScrH2Session *s) {
-  static const char text[] = "Stream closed with error code NGHTTP2_REFUSED_STREAM";
+  bool unsendable = s->remote_settings.max_concurrent_streams == 0;
+  const char *text = unsendable ? "Protocol error"
+                                : "Stream closed with error code NGHTTP2_REFUSED_STREAM";
+  const char *code = unsendable ? "ERR_HTTP2_ERROR" : "ERR_HTTP2_STREAM_ERROR";
+  uint32_t rst = unsendable ? 2 /* NGHTTP2_INTERNAL_ERROR */ : 7 /* NGHTTP2_REFUSED_STREAM */;
   while (s->ndeferred > 0) {
     ScrH2Stream *st = scr_http2_stream_retain(s->deferred[0]);
-    ScrStr *m = scr_str_new(text, sizeof text - 1);
+    ScrStr *m = scr_str_new(text, strlen(text));
     ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
-    scr_error_set_code(e, "ERR_HTTP2_STREAM_ERROR");
+    scr_error_set_code(e, code);
     scr_h2_err_override = e;
     scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
     scr_h2_err_override = NULL;
     scr_error_release(e);
     scr_str_release(m);
-    st->rst_code = 7 /* NGHTTP2_REFUSED_STREAM */;
+    st->rst_code = rst;
     st->suppress_rst_error = true;
-    scr_http2_stream_close(st, 7, NULL);
+    scr_http2_stream_close(st, rst, NULL);
     scr_http2_stream_release(st);
     if (scr_exc_pending()) return;
   }
@@ -2312,20 +2327,23 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
       scr_http2_session_destroy(s);
       return false;
     }
-    /* A clean goaway ends every request the concurrency limit still held
-     * back: the peer will not process an id past its last-stream-id, so the
-     * block never goes out and the request reports what Node's reports for a
-     * stream the peer refuses — REFUSED_STREAM. Without this the request
-     * stays queued until the peer closes the connection, and a graceful
-     * shutdown never completes on its own. */
-    scr_h2_session_fail_deferred(s);
-    if (scr_exc_pending()) return false;
     /* NO_ERROR: Node's session.close() answers with its own GOAWAY and
-     * winds down as the streams drain. */
+     * winds down as the streams drain. The session takes no new requests
+     * from here on, and that state is set BEFORE the held requests hear
+     * their error: Node reports their failure on the returned stream, so a
+     * retry from an error handler runs against a closed session and cannot
+     * extend the drain. */
     if (!s->closed) {
       s->closed = true;
       if (!s->goaway_sent && scr_h2_sock_alive(s)) scr_h2_send_goaway(s, 0);
     }
+    /* A clean goaway ends every request the concurrency limit still held
+     * back: the peer will not process an id past its last-stream-id, so the
+     * block never goes out. Without this the request stays queued until the
+     * peer closes the connection, and a graceful shutdown never completes on
+     * its own. */
+    scr_h2_session_fail_deferred(s);
+    if (scr_exc_pending()) return false;
     scr_h2_session_maybe_finish_close(s);
     break;
   }
@@ -5476,12 +5494,55 @@ static void scr_h2_session_flush_deferred(ScrH2Session *s) {
   scr_h2_session_flush_deferred_mode(s, false);
 }
 
+static void scr_h2_doomed_tick(ScrClosure *cb);
+
+/* A request a session that can no longer open streams answers on the
+ * returned stream: Node keeps the session-state failure out of the call for
+ * exactly this reason (a retry from a stream's error handler must not
+ * throw), then destroys the stream on the next tick with the error and a
+ * close at rst 2. */
+static ScrH2Stream *scr_h2_request_doomed(ScrH2Session *s, bool destroyed) {
+  ScrH2Stream *st = scr_h2_stream_new(s, 0);
+  st->doomed = true;
+  st->doomed_destroyed = destroyed;
+  st->deferred = true; /* nothing of it reaches the wire */
+  ScrClosure *cb = scr_closure_new((void *)&scr_h2_doomed_tick, 1);
+  cb->caps[0] = scr_box_new_obj(scr_http2_stream_retain_v, scr_http2_stream_release_v, NULL);
+  scr_box_set_ref(cb->caps[0], scr_http2_stream_retain(st));
+  scr_next_tick(cb);
+  return st;
+}
+
+static void scr_h2_doomed_tick(ScrClosure *cb) {
+  ScrH2Stream *st = scr_box_get_ref(cb->caps[0]);
+  if (st == NULL || st->destroyed || st->close_emitted) return;
+  bool destroyed = st->doomed_destroyed;
+  const char *text = destroyed ? "The session has been destroyed"
+                               : "New streams cannot be created after receiving a GOAWAY";
+  const char *code = destroyed ? "ERR_HTTP2_INVALID_SESSION" : "ERR_HTTP2_GOAWAY_SESSION";
+  ScrStr *m = scr_str_new(text, strlen(text));
+  ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
+  scr_error_set_code(e, code);
+  scr_h2_err_override = e;
+  scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+  scr_h2_err_override = NULL;
+  scr_error_release(e);
+  scr_str_release(m);
+  st->rst_code = 2 /* NGHTTP2_INTERNAL_ERROR */;
+  st->suppress_rst_error = true;
+  scr_http2_stream_close(st, 2, NULL);
+}
+
 ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed, nullable*/,
                                         double end_stream, bool wait_trailers) {
-  if (s->destroyed || s->closed || !s->client) {
-    scr_throw_error_msg_code(SCR_ERR_ERROR, "New streams cannot be created after the session has been destroyed",
-                             63, "ERR_HTTP2_INVALID_SESSION");
-    return NULL;
+  if (s->destroyed || s->closed || s->goaway_recv || !s->client) {
+    if (!s->client) {
+      scr_throw_error_msg_code(SCR_ERR_ERROR,
+                               "New streams cannot be created after the session has been destroyed",
+                               63, "ERR_HTTP2_INVALID_SESSION");
+      return NULL;
+    }
+    return scr_h2_request_doomed(s, s->destroyed);
   }
   if (!scr_h2_regular_names_valid(pairs)) return NULL; /* no stream was created */
   ScrStr *method = scr_h2_pairs_pseudo(pairs, ":method");

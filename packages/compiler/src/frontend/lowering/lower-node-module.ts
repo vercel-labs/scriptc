@@ -991,12 +991,38 @@ function modulePropertyReceiver(lowerer: Lowerer, node: ts.Expression): boolean 
   return isNodeModuleValue(lowerer, node);
 }
 
-/** The first source position at which a file assigns the module object's own
- * `require` member — by name, a literal computed key, or `delete` — or -1.
- * Node's require function delegates to `module.require` when the call runs,
- * so a require site is the replacement only when such a write lies before
- * it. */
-const moduleRequireWrites = new WeakMap<ts.SourceFile, number>();
+/** The top-level statement `node` runs in, or null when `node` sits inside a
+ * function or class body — a position that does not say when it runs (the
+ * declaration is at the top level, but its body runs whenever it is
+ * called). Blocks, loops and conditionals stay: their code runs at their
+ * source position, and a write either precedes the whole construct or
+ * follows it. */
+function topLevelStatementOf(node: ts.Node, sf: ts.SourceFile): ts.Statement | null {
+  let top: ts.Node = node;
+  for (;;) {
+    if (ts.isFunctionLike(top)) return null;
+    if (top.parent === undefined || top.parent === sf) break;
+    top = top.parent;
+  }
+  return top.parent === sf && ts.isStatement(top) ? top : null;
+}
+
+/** Where a file writes the module object's own `require` member — by name, a
+ * literal computed key, or `delete`: the earliest top-level statement that
+ * runs such a write, and whether any write sits at a position that says
+ * nothing about when it runs (inside a function, a block, a loop or a
+ * conditional). Node's require function delegates to `module.require` when
+ * the call RUNS, so a call inside a function is answered by whatever the
+ * member holds then — the file's writes anywhere are what can be installed
+ * by the time it runs. */
+interface ModuleRequireWrites {
+  /** The earliest top-level statement writing the member, or -1. */
+  firstTopLevel: number;
+  /** A write at a position that may run before or after any call. */
+  nested: boolean;
+}
+
+const moduleRequireWrites = new WeakMap<ts.SourceFile, ModuleRequireWrites>();
 
 function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
   const e = withoutParenthesesTypeWrappers(node);
@@ -1013,34 +1039,41 @@ function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
   return false;
 }
 
+function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequireWrites {
+  const cached = moduleRequireWrites.get(sf);
+  if (cached !== undefined) return cached;
+  const found: ModuleRequireWrites = { firstTopLevel: -1, nested: false };
+  const note = (n: ts.Node): void => {
+    const top = topLevelStatementOf(n, sf);
+    if (top === null) found.nested = true;
+    else if (found.firstTopLevel < 0 || top.pos < found.firstTopLevel)
+      found.firstTopLevel = top.pos;
+  };
+  ts.walkPreorder(sf, (n) => {
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      isModuleRequireTarget(lowerer, n.left)
+    )
+      note(n);
+    else if (ts.isDeleteExpression(n) && isModuleRequireTarget(lowerer, n.expression)) note(n);
+    return undefined;
+  });
+  moduleRequireWrites.set(sf, found);
+  return found;
+}
+
 export function writesModuleRequire(lowerer: Lowerer, node: ts.Node): boolean {
   const sf = ts.getSourceFileOfNode(node);
-  let earliest = moduleRequireWrites.get(sf);
-  if (earliest === undefined) {
-    let found = -1;
-    // walkPreorder visits in document order: the first hit is the earliest.
-    ts.walkPreorder(sf, (n) => {
-      if (found >= 0) return "stop";
-      if (
-        ts.isBinaryExpression(n) &&
-        n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-        isModuleRequireTarget(lowerer, n.left)
-      ) {
-        found = n.pos;
-        return "stop";
-      }
-      if (ts.isDeleteExpression(n) && isModuleRequireTarget(lowerer, n.expression)) {
-        found = n.pos;
-        return "stop";
-      }
-      return undefined;
-    });
-    earliest = found;
-    moduleRequireWrites.set(sf, found);
-  }
-  // A write at or after this node has not happened when it runs.
-  return earliest >= 0 && earliest < node.pos;
+  const writes = moduleRequireWritesOf(lowerer, sf);
+  // A call inside a function, block, loop or conditional runs at a time its
+  // source position does not say: any write in the file may be installed by
+  // then, exactly as Node's delegated lookup would see. The same holds when
+  // a write itself sits at such a position.
+  const own = topLevelStatementOf(node, sf);
+  if (own === null || writes.nested) return writes.firstTopLevel >= 0 || writes.nested;
+  return writes.firstTopLevel >= 0 && writes.firstTopLevel < own.pos;
 }
 
 /** `module.require` read in a file that writes that member: the value the

@@ -107,6 +107,9 @@ export function executableLinkFeatures(
     ...(features.classTestPrototype ? { classTestPrototype: true } : {}),
     ...(features.recordSourceDelete ? { recordSourceDelete: true } : {}),
     ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
+    ...(features.frozenArrays || features.nodeIsland || features.nodeTest
+      ? { frozenArrays: true }
+      : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),

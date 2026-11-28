@@ -2517,7 +2517,8 @@ static size_t scr_frozen_prev_present(const ScrArr *a, size_t len, size_t before
  * or copy range. Node returns the receiver for those, so the caller must
  * not run the mutating helper: it would rebuild or widen the storage of an
  * array that stays as it is. */
-int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double y, double z) {
+static int scr_arr_frozen_guard_impl(int op, const ScrArr *a, size_t len, double x,
+                                     double y, double z) {
   switch (op) {
   case 0: /* a set of an index the array holds is read-only; one it does not
            * hold (or a non-index property) is a new property. */
@@ -2674,8 +2675,17 @@ int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double
   return SCR_FROZEN_THREW;
 }
 
-bool scr_array_frozen_error(int op, size_t len, double x, double y, double z) {
-  return scr_array_frozen_guard(op, NULL, len, x, y, z) == SCR_FROZEN_THREW;
+static bool scr_arr_frozen_error_impl(int op, size_t len, double x, double y, double z) {
+  return scr_arr_frozen_guard_impl(op, NULL, len, x, y, z) == SCR_FROZEN_THREW;
+}
+
+bool (*scr_arr_frozen_error_hook)(int op, size_t len, double x, double y, double z);
+int (*scr_arr_frozen_guard_hook)(int op, const ScrArr *a, size_t len, double x, double y,
+                                 double z);
+
+void scr_arr_frozen_install(void) {
+  scr_arr_frozen_error_hook = scr_arr_frozen_error_impl;
+  scr_arr_frozen_guard_hook = scr_arr_frozen_guard_impl;
 }
 
 void scr_arr_freeze(ScrArr *a) {

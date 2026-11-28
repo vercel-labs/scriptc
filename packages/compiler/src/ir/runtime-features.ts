@@ -2247,6 +2247,12 @@ const RUNTIME_FEATURE_RULES = {
    * record's kept source (scr_record_source_delete.c, a unit of its own so
    * scr_json.c keeps its layout). */
   recordSourceDelete: rule({ fns: ["record.sourceDelete"] }),
+  /** A program that can hold a frozen array: one that calls Object.freeze
+   * (the dyn.freeze libCall). node:test's snapshot helpers and Node
+   * islands can make frozen arrays too; executable-features adds those
+   * facts. Selects the runtime's frozen-array walk (scr_array.c's
+   * installer), which is otherwise unreachable and dropped. */
+  frozenArrays: rule({ fns: ["dyn.freeze", "array.freeze"] }),
   /** A partial record assertion to a type whose values may be frozen
    * (scr_record_view_frozen.c): a view of such a type shares the frozen bit
    * with frozen records, and the unit tells the two apart. The frontend
@@ -3215,6 +3221,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     classTestPrototype: false,
     recordSourceDelete: false,
     recordViewFrozen: false,
+    frozenArrays: false,
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,

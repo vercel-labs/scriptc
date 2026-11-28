@@ -8,10 +8,10 @@
     "linux-x64-gnu": {
       "hello": 49888,
       "n-body": 179040,
-      "dynamic-properties": 970360,
-      "http-signal": 1178040,
-      "abort-controller": 1503272,
-      "inspect-stack": 816272
+      "dynamic-properties": 849864,
+      "http-signal": 1151368,
+      "abort-controller": 1498792,
+      "inspect-stack": 810480
     }
   }
 }

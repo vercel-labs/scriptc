@@ -861,6 +861,14 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       runtimeFeatures.dynCollections === true ||
       runtimeFeatures.weakCollections === true ||
       dynConstructorAny);
+  // The frozen-array walk: a program that freezes an array (dyn.freeze),
+  // uses node:test's snapshot helpers, or crosses a Node island can hold
+  // one. Everywhere else the walk's sections are unreachable and dropped;
+  // a NULL hook is a no-op no frozen array can reach.
+  const usesFrozenArrays =
+    runtimeFeatures.frozenArrays === true ||
+    runtimeFeatures.nodeIsland === true ||
+    runtimeFeatures.nodeTest === true;
   const snapshotsTlsCa = runtimeFeatures.tls || runtimeFeatures.tlsCa;
   // The process verdict has the same precedence as the C reference
   // emitter: node:test owns the final status when present; otherwise an
@@ -944,6 +952,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (usesDynConstructors) emitter.declare(`declare void @scr_dyn_global_constructor_install()`);
   if (usesDynCtorDate) emitter.declare(`declare void @scr_dyn_ctor_date_install()`);
   if (usesDynCtorCollections) emitter.declare(`declare void @scr_dyn_ctor_collections_install()`);
+  if (usesFrozenArrays) emitter.declare(`declare void @scr_arr_frozen_install()`);
 
   if (usesNodeTest) {
     emitter.declare(`declare i32 @scr_test_exit_code()`);
@@ -1768,6 +1777,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(usesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(usesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
+    ...(usesFrozenArrays ? [`  call void @scr_arr_frozen_install()`] : []),
     ...(usesNet ? [`  call void @scr_net_install()`, `  call void @scr_net_dyn_install()`] : []),
     ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
@@ -2811,6 +2821,11 @@ export function emitLibDefs(
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
+    ...(emitter.runtimeFeatures.frozenArrays === true ||
+    emitter.runtimeFeatures.nodeIsland === true ||
+    emitter.runtimeFeatures.nodeTest === true
+      ? [`  call void @scr_arr_frozen_install()`]
+      : []),
     `  call void @${mangleFunction(emitter.mod.entry)}()`,
     `  call void @scr_library_check_exc()`,
     `  ret void`,

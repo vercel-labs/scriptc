@@ -25,7 +25,7 @@ const EXPECTED = "hello, world\nHELLO, COMPILER!\nhello, chain!\n";
 async function buildAndRun(
   name: string,
   program = entry,
-  options: { strict?: boolean } = {},
+  options: { strict?: boolean; npmStatic?: "auto" } = {},
 ): Promise<string> {
   mkdirSync(outDir, { recursive: true });
   const outPath = join(outDir, name);
@@ -135,6 +135,47 @@ describe("provenance sources", () => {
     );
     setProvenanceSources(await resolveProvenanceSources(publishedEntry));
     expect(await buildAndRun("labeled-strict", publishedEntry, { strict: true })).toBe(node.stdout);
+  });
+
+  test("--strict --npm-static=auto still compiles a published dependency with no declarations", async () => {
+    // The automatic selection refuses a package that ships no .d.ts of its
+    // own and marks it judged. That refusal belongs to the auto policy, not
+    // to the strict provenance lane: the package is selected and compiled
+    // anyway, so the scout's packaging refusal (SC2013 "it ships no own .d.ts
+    // declaration surface") is gone. The import itself stays the typed-import
+    // error TypeScript's policy keeps for a bare import of a package with no
+    // declarations (SC0001), which is pre-existing and also appears without
+    // --npm-static=auto.
+    const plainEntry = join(repoRoot, "tests/fixtures/provenance-published/plain.ts");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(plainEntry));
+    const { coverage } = analyze(plainEntry, { strict: true, npmStatic: "auto" });
+    expect(coverage.npmStatic?.find((entry) => entry.package === "plain-dep")).toEqual({
+      package: "plain-dep",
+      status: "static",
+    });
+    expect(coverage.diagnostics.map((d) => `${d.code} ${d.message}`).join("\n")).not.toContain(
+      "it ships no own .d.ts declaration surface",
+    );
+  });
+
+  test("--strict --npm-static=auto compiles a typed published dependency end to end", async () => {
+    // The same auto policy over a published dependency that does ship its
+    // own declarations: selected by the scout or by the strict lane either
+    // way, and byte-identical to Node.
+    const publishedEntry = join(repoRoot, "tests/fixtures/provenance-published/main.ts");
+    const node = await execFileAsync(process.execPath, [publishedEntry], { encoding: "utf8" });
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(publishedEntry));
+    expect(
+      await buildAndRun("labeled-strict-auto", publishedEntry, { strict: true, npmStatic: "auto" }),
+    ).toBe(node.stdout);
   });
 
   test("outside --strict the published dependency keeps today's refusal", async () => {

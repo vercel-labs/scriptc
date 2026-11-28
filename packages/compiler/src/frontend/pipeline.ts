@@ -885,8 +885,19 @@ function loadFrontend(
   // the package joins the program here. Outside --strict the default build
   // keeps its island path, and this selection never runs.
   if (options.strict === true && provenanceActive()) {
+    // The automatic selection already refused some of these packages for not
+    // shipping their own declarations. That refusal is a rule of the auto
+    // policy, not of this lane: the declarations here type the importer and
+    // the shipped JavaScript is the compile target, so a package the scout
+    // judged that way is considered again (and its stale refusal dropped if
+    // this lane selects it). A package in a Node island or an explicit
+    // selection stays judged.
+    const refusedByScout = new Set(
+      statuses.filter((entry) => entry.status === "refused").map((entry) => entry.package),
+    );
     for (const { name, value } of provenancePublishedPackages()) {
-      if (judged.has(name) || requested.includes(name)) continue;
+      if (requested.includes(name)) continue;
+      if (judged.has(name) && !refusedByScout.has(name)) continue;
       // A workspace source package is program code already, and a package
       // scriptc implements itself is its shim's business: neither is a
       // published implementation to compile.
@@ -907,14 +918,32 @@ function loadFrontend(
             // without its own .d.ts is still selected and each value that
             // stays untyped reports where it is used.
             npmStaticIneligibleReason(name, js.typesFile, js.typesFile, true);
-      if (reason === null) requested.push(name);
-      else if (value)
-        statuses.push({
-          package: name,
-          status: "refused",
-          detail: reason,
-          hint: npmStaticOptInHint(name, null),
-        });
+      if (reason === null) {
+        requested.push(name);
+        // The scout's refusal is superseded: the package is program code now.
+        for (let i = statuses.length - 1; i >= 0; i--) {
+          if (statuses[i]!.package === name && statuses[i]!.status === "refused")
+            statuses.splice(i, 1);
+        }
+      } else if (value) {
+        // One refusal per package: when the scout already recorded one, this
+        // lane's reason replaces it (its declaration rule does not apply
+        // here, so the earlier detail would name the wrong remedy).
+        const stale = statuses.find(
+          (entry) => entry.package === name && entry.status === "refused",
+        );
+        if (stale === undefined)
+          statuses.push({
+            package: name,
+            status: "refused",
+            detail: reason,
+            hint: npmStaticOptInHint(name, null),
+          });
+        else {
+          stale.detail = reason;
+          stale.hint = npmStaticOptInHint(name, null);
+        }
+      }
     }
   }
 

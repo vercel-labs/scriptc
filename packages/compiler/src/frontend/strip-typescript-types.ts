@@ -35,10 +35,12 @@ function isTypeOnlyStatement(stmt: ts.Node): boolean {
   if (hasModifier(stmt, ts.SyntaxKind.DeclareKeyword)) return true;
   if (kind === ts.SyntaxKind.ModuleDeclaration) return namespaceIsTypeOnly(stmt);
   if (kind === ts.SyntaxKind.ImportDeclaration) {
-    return (stmt as { importClause?: { isTypeOnly?: boolean } }).importClause?.isTypeOnly === true;
+    return (
+      (stmt as any as { importClause?: { isTypeOnly?: boolean } }).importClause?.isTypeOnly === true
+    );
   }
   if (kind === ts.SyntaxKind.ExportDeclaration)
-    return (stmt as { isTypeOnly?: boolean }).isTypeOnly === true;
+    return (stmt as any as { isTypeOnly?: boolean }).isTypeOnly === true;
   return false;
 }
 
@@ -46,17 +48,18 @@ function isTypeOnlyStatement(stmt: ts.Node): boolean {
  * itself is erasable, as it is in Node). A namespace chain (`namespace A.B`)
  * defers to its inner declaration. */
 function namespaceIsTypeOnly(node: ts.Node): boolean {
-  const body = (node as { body?: ts.Node }).body;
+  const body = (node as any as { body?: ts.Node }).body;
   if (body === undefined) return false;
   if (body.kind === ts.SyntaxKind.ModuleBlock) {
-    const statements = (body as { statements?: { nodes?: readonly ts.Node[] } }).statements?.nodes;
+    const statements = (body as any as { statements?: { nodes?: readonly ts.Node[] } }).statements
+      ?.nodes;
     return (statements ?? []).every(isTypeOnlyStatement);
   }
   return body.kind === ts.SyntaxKind.ModuleDeclaration ? namespaceIsTypeOnly(body) : false;
 }
 
 function modifiersOf(node: ts.Node): readonly ts.Node[] {
-  return (node as { modifiers?: { nodes?: readonly ts.Node[] } }).modifiers?.nodes ?? [];
+  return (node as any as { modifiers?: { nodes?: readonly ts.Node[] } }).modifiers?.nodes ?? [];
 }
 
 function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
@@ -65,12 +68,12 @@ function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
 
 /** Whether a class declaration/expression extends a base class. */
 function extendsBaseClass(node: ts.Node): boolean {
-  const clauses = (node as { heritageClauses?: { nodes?: readonly ts.Node[] } }).heritageClauses
-    ?.nodes;
+  const clauses = (node as any as { heritageClauses?: { nodes?: readonly ts.Node[] } })
+    .heritageClauses?.nodes;
   return (clauses ?? []).some(
     (clause) =>
       clause.kind === ts.SyntaxKind.HeritageClause &&
-      (clause as { token?: number }).token === ts.SyntaxKind.ExtendsKeyword,
+      (clause as any as { token?: number }).token === ts.SyntaxKind.ExtendsKeyword,
   );
 }
 
@@ -91,7 +94,7 @@ function blank(source: string, spans: readonly (readonly [number, number])[]): s
  * which Node refuses to strip: Node would have to rewrite the constructor. */
 function isParameterProperty(node: ts.Node): boolean {
   if (node.kind !== ts.SyntaxKind.Parameter) return false;
-  const modifiers = (node as { modifiers?: { nodes?: readonly ts.Node[] } }).modifiers;
+  const modifiers = (node as any as { modifiers?: { nodes?: readonly ts.Node[] } }).modifiers;
   return (modifiers?.nodes ?? []).some((m) => {
     const kind = m.kind;
     return (
@@ -130,10 +133,10 @@ function afterTrivia(source: string, index: number): number {
  * parameter list's closing parenthesis) through the type, so `?`, `:` and the
  * type itself all blank together. */
 function annotationSpan(node: ts.Node, source: string): readonly [number, number] | null {
-  const type = (node as { type?: ts.Node }).type;
+  const type = (node as any as { type?: ts.Node }).type;
   if (type === undefined || typeof type?.kind !== "number") return null;
-  const parameters = (node as { parameters?: { end?: number } }).parameters;
-  const name = (node as { name?: { end?: number } }).name;
+  const parameters = (node as any as { parameters?: { end?: number } }).parameters;
+  const name = (node as any as { name?: { end?: number } }).name;
   if (parameters !== undefined && typeof parameters?.end === "number") {
     // The parameter list's end points at its closing parenthesis.
     const end = source[parameters.end] === ")" ? parameters.end + 1 : parameters.end;
@@ -186,7 +189,7 @@ export function stripTypeScriptTypesStrip(source: string): string {
       case ts.SyntaxKind.ExportSpecifier: {
         // `import { type A, b }`: the type-only specifier blanks with its
         // comma; the rest of the clause stays.
-        if ((node as { isTypeOnly?: boolean }).isTypeOnly !== true) break;
+        if ((node as any as { isTypeOnly?: boolean }).isTypeOnly !== true) break;
         const start = node.getStart();
         // Blank through the following comma, comments included: the comma is
         // the next TOKEN after the specifier, so comments (whose text may
@@ -200,23 +203,23 @@ export function stripTypeScriptTypesStrip(source: string): string {
         break;
       }
       case ts.SyntaxKind.ImportDeclaration: {
-        const clause = (node as { importClause?: { isTypeOnly?: boolean } }).importClause;
+        const clause = (node as any as { importClause?: { isTypeOnly?: boolean } }).importClause;
         if (clause?.isTypeOnly === true) spans.push([node.getStart(), node.end!]);
         break;
       }
       case ts.SyntaxKind.ExportDeclaration:
-        if ((node as { isTypeOnly?: boolean }).isTypeOnly === true)
+        if ((node as any as { isTypeOnly?: boolean }).isTypeOnly === true)
           spans.push([node.getStart(), node.end!]);
         break;
       case ts.SyntaxKind.AsExpression:
       case ts.SyntaxKind.SatisfiesExpression: {
-        const expression = (node as { expression: ts.Node }).expression;
+        const expression = (node as any as { expression: ts.Node }).expression;
         spans.push([expression.end!, node.end!]);
         break;
       }
       case ts.SyntaxKind.NonNullExpression: {
         // `value!` blanks the assertion, keeping the value.
-        const expression = (node as { expression: ts.Node }).expression;
+        const expression = (node as any as { expression: ts.Node }).expression;
         spans.push([expression.end!, node.end!]);
         break;
       }
@@ -265,10 +268,10 @@ export function stripTypeScriptTypesStrip(source: string): string {
       }
     }
     // `implements A, B` is type-only.
-    const clauses = (node as { heritageClauses?: { nodes?: readonly ts.Node[] } }).heritageClauses
-      ?.nodes;
+    const clauses = (node as any as { heritageClauses?: { nodes?: readonly ts.Node[] } })
+      .heritageClauses?.nodes;
     for (const clause of clauses ?? []) {
-      if ((clause as { token?: number }).token === ts.SyntaxKind.ImplementsKeyword)
+      if ((clause as any as { token?: number }).token === ts.SyntaxKind.ImplementsKeyword)
         spans.push([clause.getStart(), clause.end!]);
     }
     // `m?() {}`, `x?: T`: the optional marker is type-surface only. On a
@@ -282,14 +285,14 @@ export function stripTypeScriptTypesStrip(source: string): string {
       case ts.SyntaxKind.MethodDeclaration:
       case ts.SyntaxKind.MethodSignature: {
         const postfix = (
-          node as { postfixToken?: { kind?: number; getStart?: () => number; end?: number } }
+          node as any as { postfixToken?: { kind?: number; getStart?: () => number; end?: number } }
         ).postfixToken;
         if (postfix !== undefined) {
           const optional =
             postfix.kind === ts.SyntaxKind.QuestionToken ||
             // `x!` with no annotation is the definite-assignment marker; with
             // an annotation the annotation span already covers it.
-            ((node as { type?: ts.Node }).type === undefined &&
+            ((node as any as { type?: ts.Node }).type === undefined &&
               postfix.kind === ts.SyntaxKind.ExclamationToken);
           if (optional) spans.push([postfix.getStart!(), postfix.end!]);
         }
@@ -297,7 +300,7 @@ export function stripTypeScriptTypesStrip(source: string): string {
       }
       case ts.SyntaxKind.Parameter: {
         const questionToken = (
-          node as { questionToken?: { getStart?: () => number; end?: number } }
+          node as any as { questionToken?: { getStart?: () => number; end?: number } }
         ).questionToken;
         if (questionToken !== undefined)
           spans.push([questionToken.getStart!(), questionToken.end!]);
@@ -310,15 +313,16 @@ export function stripTypeScriptTypesStrip(source: string): string {
     // with an annotation the annotation span already covers it.
     if (
       node.kind === ts.SyntaxKind.VariableDeclaration &&
-      (node as { type?: ts.Node }).type === undefined
+      (node as any as { type?: ts.Node }).type === undefined
     ) {
-      const exclamation = (node as { exclamationToken?: { getStart?: () => number; end?: number } })
-        .exclamationToken;
+      const exclamation = (
+        node as any as { exclamationToken?: { getStart?: () => number; end?: number } }
+      ).exclamationToken;
       if (exclamation !== undefined) spans.push([exclamation.getStart!(), exclamation.end!]);
     }
     // A signature with no body (an overload, `declare function`, `abstract
     // m()`): the whole declaration erases.
-    const body = (node as { body?: ts.Node }).body;
+    const body = (node as any as { body?: ts.Node }).body;
     if (
       (node.kind === ts.SyntaxKind.FunctionDeclaration ||
         node.kind === ts.SyntaxKind.MethodDeclaration ||
@@ -329,8 +333,8 @@ export function stripTypeScriptTypesStrip(source: string): string {
     const annotation = annotationSpan(node, source);
     if (
       node.kind === ts.SyntaxKind.Parameter &&
-      (node as { name?: { text?: string } }).name !== undefined &&
-      (node as { name: { text?: string } }).name.text === "this"
+      (node as any as { name?: { text?: string } }).name !== undefined &&
+      (node as any as { name: { text?: string } }).name.text === "this"
     ) {
       // An explicit `this` parameter is type-surface: blank it and the comma
       // that follows it (a lone `this` parameter leaves the list empty).
@@ -340,11 +344,11 @@ export function stripTypeScriptTypesStrip(source: string): string {
         blankEnd += 1;
         while (source[blankEnd] === " ") blankEnd += 1;
       }
-      spans.push([(node as { name: ts.Node }).name.getStart(), blankEnd]);
+      spans.push([(node as any as { name: ts.Node }).name.getStart(), blankEnd]);
     } else if (annotation !== null) spans.push([annotation[0], annotation[1]]);
     for (const list of [
-      (node as { typeArguments?: { pos?: number; end?: number } }).typeArguments,
-      (node as { typeParameters?: { pos?: number; end?: number } }).typeParameters,
+      (node as any as { typeArguments?: { pos?: number; end?: number } }).typeArguments,
+      (node as any as { typeParameters?: { pos?: number; end?: number } }).typeParameters,
     ]) {
       if (list === undefined || typeof list?.pos !== "number" || typeof list?.end !== "number")
         continue;

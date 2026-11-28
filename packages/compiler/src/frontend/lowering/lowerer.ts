@@ -19280,13 +19280,18 @@ export class Lowerer {
 
   /** Whether `type`, or an array element type inside it, is a union with
    * both a function arm and an array arm. */
-  private mixesFunctionsWithArrays(type: IrType): boolean {
-    if (type.kind === "array") return this.mixesFunctionsWithArrays(type.elem);
+  private mixesFunctionsWithArrays(type: IrType, seen = new Set<string>()): boolean {
+    if (type.kind === "array") return this.mixesFunctionsWithArrays(type.elem, seen);
     if (type.kind !== "union") return false;
+    // A recursive union (an arm whose array element reaches the union again,
+    // e.g. zod's JSON-ish schemas) would loop forever: each union is asked
+    // once per walk.
+    if (seen.has(type.unionId)) return false;
+    seen.add(type.unionId);
     const arms = this.unions.get(type.unionId)?.arms ?? [];
     return (
       (arms.some((arm) => arm.kind === "func") && arms.some((arm) => arm.kind === "array")) ||
-      arms.some((arm) => arm.kind === "array" && this.mixesFunctionsWithArrays(arm))
+      arms.some((arm) => arm.kind === "array" && this.mixesFunctionsWithArrays(arm, seen))
     );
   }
 

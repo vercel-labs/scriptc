@@ -1120,6 +1120,69 @@ const undefinedAtRunTime = (node: ts.Node, program: ts.Program, depth = 0): bool
   return named.initializer === held && constInitializerOf(held);
 };
 
+/** Whether the node carries a JSDoc `@type` tag. */
+const jsDocTypeTagged = (node: ts.Node): boolean =>
+  ((node as { jsDoc?: readonly { tags?: { nodes?: readonly ts.Node[] } }[] }).jsDoc ?? []).some(
+    (doc) => (doc.tags?.nodes ?? []).some((tag) => tag.kind === ts.SyntaxKind.JSDocTypeTag),
+  );
+
+/** Whether the void-typed call `node`'s callee is a function LITERAL the
+ * program writes (a function expression or arrow, directly or held in a
+ * `const`) whose void signature comes from an explicit annotation, and
+ * whose body may answer a value. A literal is the shape whose value the
+ * void ABI drops at the call; a function declaration answers through the
+ * call's own return handling, an inferred signature keeps the value it
+ * infers, and a parameter, a declaration file's function or a host global
+ * has no body the program writes. */
+export function voidLiteralCalleeMayAnswerValue(node: ts.Node, program: ts.Program): boolean {
+  if (!ts.isCallExpression(node)) return false;
+  const checker = program.getTypeChecker();
+  let callee: ts.Node = node.expression;
+  while (ts.isParenthesizedExpression(callee) || ts.isAsExpression(callee))
+    callee = callee.expression;
+  let impl: ts.Node | undefined;
+  let annotated = false;
+  if (ts.isIdentifier(callee)) {
+    let symbol = checker.getSymbolAtLocation(callee);
+    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+      symbol = checker.getAliasedSymbol(symbol);
+    const decl = symbol?.valueDeclaration;
+    if (decl === undefined || !ts.isVariableDeclaration(decl) || decl.initializer === undefined)
+      return false;
+    if (decl.parent === undefined || (decl.parent.flags & ts.NodeFlags.Const) === 0) return false;
+    let init: ts.Node = decl.initializer;
+    // A `@type` tag on the expression is a cast: it types the literal it
+    // wraps, void included.
+    annotated = decl.type !== undefined || jsDocTypeTagged(init);
+    while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) {
+      if (jsDocTypeTagged(init)) annotated = true;
+      init = init.expression;
+    }
+    impl = init;
+  } else if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee)) {
+    impl = callee;
+    annotated = callee.type !== undefined;
+  } else {
+    return false;
+  }
+  if (impl === undefined) return false;
+  if (!(ts.isFunctionExpression(impl) || ts.isArrowFunction(impl))) return false;
+  const body = impl.body;
+  if (body === undefined || ts.getSourceFileOfNode(impl).isDeclarationFile) return false;
+  if (!annotated && impl.type !== undefined) annotated = true;
+  // The literal's own signature answers a non-void type while the call types
+  // void: the void came from an annotation or a slot, and the literal's ABI
+  // drops the answer. A literal whose own body answers only void keeps the
+  // value the lowering infers.
+  if (!annotated) {
+    const own = checker.getSignatureFromDeclaration(impl);
+    const ownReturn = own === undefined ? undefined : checker.getReturnTypeOfSignature(own);
+    if (ownReturn !== undefined && (ownReturn.flags & ts.TypeFlags.Void) === 0) annotated = true;
+  }
+  if (!annotated) return false;
+  return !answersUndefined(impl);
+}
+
 /** A void-typed truthiness operand whose value Node reads at run time: a
  * call the checker types `void` that the analysis cannot prove answers
  * undefined. The lowering performs the call through the checked-dynamic

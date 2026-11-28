@@ -165,6 +165,7 @@ import {
   jsTscCodeTriage,
   type Opinion,
   type OpinionView,
+  voidLiteralCalleeMayAnswerValue,
 } from "./tsc-codes.js";
 import {
   trackedAccessibleEntries,
@@ -4258,12 +4259,13 @@ function undeclaredJsName7(
  * either path — an undeclared name is a compile error there. */
 /** The read of a void-typed call's result in a value position, refused by
  * name. TypeScript's `void` says the result is not meant to be used, not
- * that it is undefined: a callee whose body returns a value answers it in
- * Node, and the compiled call carries no value, so the read would see a
- * wrong one silently (a denylist predicate typed `(req) => void` would let
- * every request through). Truthiness positions are TS1345's rule (admitted
- * or refused there), and statement positions, `void e`, a discarded comma
- * operand and a void-typed concise arrow body drop the value in Node too. */
+ * that it is undefined: a callee the program writes whose body returns a
+ * value answers it in Node, and the compiled call carries no value, so the
+ * read would see a wrong one silently (a denylist predicate typed
+ * `(req) => void` would let every request through). Truthiness positions are
+ * TS1345's rule (admitted or refused there), and statement positions,
+ * `void e`, a comma operand the comma drops, a conditional whose own value
+ * is dropped, and a void-typed function body drop the value in Node too. */
 function voidCallResultReadDiags7(
   program: ts.Program,
   files: readonly ts.SourceFile[],
@@ -4291,34 +4293,38 @@ function voidCallResultReadDiags7(
     }
     return false;
   };
-  const discarded = (node: ts.Node): boolean => {
+  // Whether `node`'s value is dropped outright: an expression statement, a
+  // `void` operand, a `for` head, a comma operand the comma itself drops,
+  // an arm of a conditional whose own value is dropped, or the body of a
+  // void-typed function literal (Node drops the return at the void
+  // boundary). A conditional's arms are exempt only here: its value is read
+  // in every other position, so `if (cond ? f() : false)` takes the arm's
+  // answer.
+  const valueDropped = (node: ts.Node): boolean => {
     const parent = node.parent;
     if (parent === undefined) return false;
-    // A parenthesized operand is judged where the parentheses are: `(f());`
-    // discards like `f();`.
-    if (ts.isParenthesizedExpression(parent)) return discarded(parent);
-    // A `for` head's initializer and incrementor run for their effects.
+    if (ts.isParenthesizedExpression(parent)) return valueDropped(parent);
     if (ts.isForStatement(parent) && (parent.initializer === node || parent.incrementor === node))
       return true;
-    // A conditional used only for its effects discards both arms:
-    // `flag ? f() : g();` is two statement branches in Node.
+    if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken)
+      return parent.left === node || valueDropped(parent);
     if (
       ts.isConditionalExpression(parent) &&
       (parent.whenTrue === node || parent.whenFalse === node)
     )
-      return discarded(parent);
-    if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
-    // A binding's initializer is the held-call shape the truthiness rule
-    // already judges (voidTruthinessHeldCall): the binding stores the value
-    // the lowering keeps checked-dynamic.
-    if (ts.isVariableDeclaration(parent) && parent.initializer === node) return true;
-    if (
-      ts.isBinaryExpression(parent) &&
-      parent.operatorToken.kind === ts.SyntaxKind.CommaToken &&
-      parent.left === node
-    )
-      return true;
-    if (truthinessPosition(node)) return true;
+      return valueDropped(parent);
+    // A `return` from a non-async function typed `void` hands the value to
+    // a boundary that drops it, like a void-typed concise arrow body.
+    if (ts.isReturnStatement(parent)) {
+      let fn: ts.Node | undefined = parent.parent;
+      while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
+      if (fn === undefined || !ts.isFunctionLikeDeclaration(fn)) return false;
+      const signature = checker.getSignatureFromDeclaration(fn);
+      const type =
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+      return type !== undefined && (type.flags & ts.TypeFlags.Void) !== 0;
+    }
     if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && parent.body === node) {
       const signature = checker.getSignatureFromDeclaration(parent);
       const type =
@@ -4326,6 +4332,16 @@ function voidCallResultReadDiags7(
       return type !== undefined && (type.flags & ts.TypeFlags.Void) !== 0;
     }
     return false;
+  };
+  const discarded = (node: ts.Node): boolean => {
+    if (valueDropped(node)) return true;
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    // A binding's initializer is the held-call shape the truthiness rule
+    // already judges (voidTruthinessHeldCall): the binding stores the value
+    // the lowering keeps checked-dynamic.
+    if (ts.isVariableDeclaration(parent) && parent.initializer === node) return true;
+    return truthinessPosition(node);
   };
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
@@ -4343,7 +4359,13 @@ function voidCallResultReadDiags7(
         !ts.isElementAccessExpression(node.expression) &&
         // `super(...)` is not a value-producing call; its own lowering
         // judges the construct.
-        node.expression.kind !== ts.SyntaxKind.SuperKeyword
+        node.expression.kind !== ts.SyntaxKind.SuperKeyword &&
+        // Only an annotated function literal whose body may answer a value
+        // under its void signature loses that value at the call: a function
+        // declaration keeps it, a host function answers undefined by its
+        // contract, and a callback the program passes on answers to the
+        // consumer that calls it.
+        voidLiteralCalleeMayAnswerValue(node, program)
       ) {
         // An awaited result is read where the await is: walk out of it, then
         // judge that node's position.

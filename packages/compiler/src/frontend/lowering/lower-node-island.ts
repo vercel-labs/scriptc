@@ -28,6 +28,7 @@ import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
 import { PoisonError, newFnCtx, type Lowerer } from "./lowerer.js";
 import { exactClassCrossing } from "./exact-class.js";
+import { constructedDynValue } from "./constructor-returns.js";
 import { findMethodOn, genericOverrideBelow } from "./lower-classes.js";
 import { isOptionalChainTail } from "./expressions/optional-chains.js";
 import {
@@ -2249,24 +2250,24 @@ export function classConstructHelper(
     lowerer.noteEdge(`%${className}.constructor`);
     const params = shapes.map((s, i) => ({ localId: `p${i}`, name: `p${i}`, type: s.type }));
     const objectType: IrType = { kind: "object", className };
+    const instance: IrExpr = {
+      kind: "new",
+      className,
+      args: params.map((p) => varRef(p.localId, p.type, loc)),
+      type: objectType,
+      loc,
+    };
+    // The island gets what Node's `new C(...)` answers: a JavaScript
+    // constructor that returns an object replaces the receiver, so the
+    // construction runs the class's return-slot completion
+    // (constructedDynValue) instead of handing over the raw instance.
+    const result = constructedDynValue(lowerer, info, instance);
     lowerer.liftedFns.push({
       name,
       params,
-      returnType: objectType,
+      returnType: DYN,
       locals: params.map((p) => ({ id: p.localId, name: p.name, type: p.type, mutable: false })),
-      body: [
-        {
-          kind: "return",
-          value: {
-            kind: "new",
-            className,
-            args: params.map((p) => varRef(p.localId, p.type, loc)),
-            type: objectType,
-            loc,
-          },
-          loc,
-        },
-      ],
+      body: [{ kind: "return", value: result, loc }],
       loc,
     });
   }
@@ -2274,7 +2275,7 @@ export function classConstructHelper(
     kind: "closure",
     fnName: name,
     captures: [],
-    type: funcTypeFromParamShapes(shapes, { kind: "object", className }),
+    type: funcTypeFromParamShapes(shapes, DYN),
     loc,
   };
   return lowerer.coerceToExpected(closure, DYN);

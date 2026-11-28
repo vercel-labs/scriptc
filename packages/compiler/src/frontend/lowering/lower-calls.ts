@@ -606,6 +606,36 @@ function lowerChainedRecordFieldCall(lowerer: Lowerer, call: ts.CallExpression):
   // keeps the fence instead of losing `this`.
   if (!lowerer.dynConvertible(bound.type)) return null;
   const receiver = lowerer.coerceToExpected(bound, DYN);
+  // A checked-dynamic rest signature packs the arguments the call supplies
+  // into its hidden rest array: one array argument is ONE element, and a
+  // spread expands. Building the call directly would drop that rule (an
+  // array argument would become the argument list), so the rest lane rides
+  // the shared dispatch the other call sites use, with the bound receiver.
+  const restLane =
+    callee.type.rest === true &&
+    callee.type.restAbi === undefined &&
+    canBoxFuncIntoDyn(
+      callee.type,
+      (id) => lowerer.shapes.get(id),
+      (id) => lowerer.unions.get(id),
+    );
+  if (restLane && !call.arguments.nodes.some(ts.isSpreadElement)) {
+    const nativeArgs = checkedRestCallArgs(lowerer, call, callee.type, loc);
+    if (nativeArgs !== null)
+      return { kind: "callValue", callee, receiver, args: nativeArgs, type: callee.type.ret, loc };
+  }
+  if (restLane) {
+    const boxed: IrExpr = { kind: "dynFrom", value: callee, type: DYN, loc };
+    return {
+      kind: "dynCall",
+      callee: boxed,
+      receiver,
+      calleeName: v8CalleeText(call.expression),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
+      type: DYN,
+      loc,
+    };
+  }
   const args = completeFuncValueArgs(lowerer, call, callee.type, loc);
   return {
     kind: "callValue",

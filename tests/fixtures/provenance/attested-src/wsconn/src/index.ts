@@ -20,6 +20,7 @@ export interface WebSocketConnection {
   handle: SocketHandle;
   socket: WebSocketLike | undefined;
   close(code?: number): void;
+  validate(...items: unknown[]): number;
 }
 
 export function openConnection(log: string[]): WebSocketConnection {
@@ -41,6 +42,9 @@ export function openConnection(log: string[]): WebSocketConnection {
     socket,
     close(code?: number) {
       this.socket?.close(code);
+    },
+    validate(...items: unknown[]) {
+      return items.length;
     },
   };
 }

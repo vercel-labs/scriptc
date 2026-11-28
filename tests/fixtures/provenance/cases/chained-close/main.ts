@@ -10,6 +10,12 @@ function start(controller: { error: (reason: unknown) => void }): void {
   };
   connection = openConnection(log);
   cleanup(7);
+  const counts = [
+    connection?.validate([1, 2]),
+    connection?.validate([]),
+    connection?.validate(...[7, 8]),
+  ];
+  log.push(`counts:${counts.join("/")}`);
   controller.error(new Error("stop"));
 }
 

@@ -12,6 +12,7 @@ type WebSocketLike = {
 interface WebSocketConnection {
   socket: WebSocketLike | undefined;
   close(code?: number): void;
+  validate(...items: unknown[]): number;
 }
 
 function openConnection(log: string[]): WebSocketConnection {
@@ -31,6 +32,9 @@ function openConnection(log: string[]): WebSocketConnection {
       // Reads `this`: the chain's call must bind the record as receiver.
       this.socket?.close(code);
     },
+    validate(...items: unknown[]) {
+      return items.length;
+    },
   };
 }
 
@@ -43,6 +47,9 @@ function start(): void {
   };
   connection = openConnection(log);
   cleanup(7);
+  // A checked-dynamic rest member takes one array argument as ONE element.
+  const counts = [connection?.validate([1, 2]), connection?.validate([])];
+  log.push(`counts:${counts.join("/")}`);
 }
 
 start();

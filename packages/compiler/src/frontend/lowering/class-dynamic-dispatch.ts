@@ -3190,12 +3190,17 @@ export class ClassDynamicDispatch {
       if (this.islandRegistered.has(name)) continue;
       const info = lowerer.classes.get(name);
       if (!info || !info.decl || info.def.runtime || info.generic || info.localClass) continue;
-      if (info.decl.name === undefined || !ts.isIdentifier(info.decl.name)) continue;
+      // A class EXPRESSION registers like a declaration: `const A = class {
+      // ... }` (the form bundlers write for a class) boxes the expression's
+      // class value, and the helper names it through the class's IR name. An
+      // anonymous expression has no name node, so the class itself is the
+      // blame for a refused member table.
+      const blame: ts.Node = info.decl.name ?? info.decl;
       const loc = locOf(info.decl);
       let builder: IrExpr | null = null;
       let ctor: IrExpr | null = null;
       try {
-        builder = classMethodsBuilder(lowerer, info.decl, info.decl.name, loc);
+        builder = classMethodsBuilder(lowerer, info.decl, blame, loc);
         ctor = classConstructHelper(lowerer, info.decl, loc);
       } catch (error) {
         if (!(error instanceof PoisonError)) throw error;

@@ -2217,10 +2217,10 @@ function classMethodsBuilderOf(
 export function classMethodsBuilder(
   lowerer: Lowerer,
   decl: ts.ClassLikeDeclaration,
-  ident: ts.Identifier,
+  blame: ts.Node,
   loc: SrcLoc,
 ): IrExpr | null {
-  return classMethodsBuilderOf(lowerer, lowerer.classNamer(decl), ident, loc);
+  return classMethodsBuilderOf(lowerer, lowerer.classNamer(decl), blame, loc);
 }
 
 /** NI-6: `new C(...)` from island code for the class a shared module

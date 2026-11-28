@@ -434,7 +434,12 @@ import { constituentTypes } from "../ts7/checker.js";
 import { npmStaticAccessorExport, npmStaticPackageOfPath } from "../npm-static.js";
 import { constructorStaticValue } from "./builtin-statics.js";
 import { packageBuiltWithoutMember } from "./package-built-values.js";
-import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module.js";
+import {
+  fenceNodeModuleMutation,
+  isCjsModuleGlobal,
+  isNodeModuleHandle,
+  writesModuleRequire,
+} from "./lower-node-module.js";
 import { builtinConstantsModuleOf } from "./builtins/constants.js";
 import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
@@ -11822,13 +11827,25 @@ export function lowerExprStatement(
       };
     }
   }
+  // `module.require("spec")` in statement position is the same load: Node's
+  // Module#require delegates to the loader from the module it names. A file
+  // that REPLACES that member calls its own function instead, so only the
+  // module object's own binding is the loader here.
+  const moduleRequireStatement =
+    ts.isCallExpression(expr) &&
+    ts.isPropertyAccessExpression(expr.expression) &&
+    !expr.expression.questionDotToken &&
+    expr.expression.name.text === "require" &&
+    isCjsModuleGlobal(lowerer, expr.expression.expression) &&
+    !writesModuleRequire(lowerer, expr);
   if (
     requireSpecOf(expr, lowerer.checker) !== null &&
     ts.isCallExpression(expr) &&
-    ts.isIdentifier(expr.expression) &&
-    // A binding NAMED require made by createRequire is not the CJS
-    // global — the expression path owns it (lowerCreateRequireCall).
-    createRequireCalleeFileOf(lowerer, expr.expression) === null
+    ((ts.isIdentifier(expr.expression) &&
+      // A binding NAMED require made by createRequire is not the CJS
+      // global — the expression path owns it (lowerCreateRequireCall).
+      createRequireCalleeFileOf(lowerer, expr.expression) === null) ||
+      moduleRequireStatement)
   ) {
     const sf = ts.getSourceFileOfNode(expr);
     const spec = requireSpecOf(expr, lowerer.checker)!;

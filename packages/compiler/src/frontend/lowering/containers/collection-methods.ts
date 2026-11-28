@@ -1893,7 +1893,7 @@ export function mapFromSeedValue(
     helper = keyedHelperName(lowerer, "%map.seed", key);
     lowerer.mapHofHelpers.set(key, helper);
     lowerer.liftedFns.push(
-      buildMapSeedFn(mapT, helper, seed.type, elem, kT, vT, loc, keyBoxing, valueBoxing),
+      buildMapSeedFn(lowerer, mapT, helper, seed.type, elem, kT, vT, loc, keyBoxing, valueBoxing),
     );
   }
   return { kind: "call", callee: helper, args: [seed], type: mapT, loc };
@@ -1902,7 +1902,7 @@ export function mapFromSeedValue(
 /** How one tuple field enters a destination slot: read straight across, box
  * a copy (a primitive into a checked-dynamic slot), or box live (a
  * reference the collection hands back again). */
-type SlotBoxing = "none" | "copy" | "live";
+type SlotBoxing = "none" | "copy" | "live" | "namespace";
 
 /** How a seed's own slot value enters a destination slot typed `unknown`.
  * A record, array or byte view boxes live: the collection exposes the stored
@@ -1912,6 +1912,17 @@ type SlotBoxing = "none" | "copy" | "live";
  * instead — the same boundary `set` draws for a checked collection slot. */
 function dynSlotBoxing(lowerer: Lowerer, from: IrType, to: IrType): SlotBoxing | null {
   if (to.kind !== "dyn") return null;
+  // A module namespace boxes as the runtime's namespace object, the same
+  // value `const u: unknown = ns` builds — `dynFrom` has no arm for it.
+  if (from.kind === "moduleNs")
+    return from.moduleId.startsWith("file:") || from.moduleId.startsWith("builtin:")
+      ? "namespace"
+      : null;
+  // Any other value with no checked-dynamic form (a generator, a handle)
+  // cannot enter the slot at all: `dynFrom` would stop the compiler, so the
+  // seed refuses here, before any lowering, like every other unsupported
+  // seed.
+  if (!lowerer.dynConvertible(from)) return null;
   const copiesReference = (type: IrType): boolean =>
     (type.kind === "object" &&
       (RUNTIME_ERROR_CLASSES.has(type.className) ||
@@ -1938,6 +1949,7 @@ function dynSlotBoxing(lowerer: Lowerer, from: IrType, to: IrType): SlotBoxing |
  * read's freshness is unobservable — it re-reads anyway, matching the
  * array iterator `new Map(arr)` drains in JS. */
 function buildMapSeedFn(
+  lowerer: Lowerer,
   mapT: IrType & { kind: "map" },
   name: string,
   arrT: IrType & { kind: "array" },
@@ -1963,6 +1975,14 @@ function buildMapSeedFn(
       loc,
     };
     if (boxing === "none") return read;
+    if (boxing === "namespace") {
+      const boxed = lowerer.moduleNamespaceDyn(
+        read as IrExpr & { type: IrType & { kind: "moduleNs" } },
+      );
+      if (boxed === null)
+        throw new InternalCompilerError("map seed: module namespace with no checked-dynamic form");
+      return boxed;
+    }
     return boxing === "live"
       ? { kind: "dynFrom", value: read, type: DYN, loc, liveRef: true }
       : { kind: "dynFrom", value: read, type: DYN, loc };

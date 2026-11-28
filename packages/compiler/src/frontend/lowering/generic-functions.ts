@@ -2074,22 +2074,6 @@ function notePinnedBinding(
  * zero-capture closure — `f === f` holds within an instantiation, the
  * declared-function identity rule. References with no pinning context
  * (the slot keeps `<T>(x: T) => T`) fence by name. */
-/** Whether `type` mentions a type parameter directly, through a union, an
- * intersection, or a type argument. Shapes the walk does not open answer
- * false: this asks only whether the signature is still symbolic. */
-function mentionsTypeParameterType(type: ts.Type): boolean {
-  const seen = new Set<ts.Type>();
-  const walk = (part: ts.Type, depth: number): boolean => {
-    if ((part.flags & ts.TypeFlags.TypeParameter) !== 0) return true;
-    if (depth > 8 || seen.has(part)) return false;
-    seen.add(part);
-    if (part.isUnionType() || (part.flags & ts.TypeFlags.Intersection) !== 0)
-      return ts.constituentTypes(part).some((p) => walk(p, depth + 1));
-    return part.getAliasTypeArguments().some((p) => walk(p, depth + 1));
-  };
-  return walk(type, 0);
-}
-
 export function lowerGenericFnValue(
   lowerer: Lowerer,
   ref: ts.Expression,
@@ -2125,12 +2109,6 @@ export function lowerGenericFnValue(
       `generic arrow/function-expression bindings declared inside functions as values (each call of the enclosing function makes a new '${info.baseName}' function object, while its compiled instances are shared module functions — call '${info.baseName}' directly, or declare it at module scope)`,
     );
   }
-  const fenceUnpinned: () => never = () =>
-    lowerer.unsupported(
-      "SC1090",
-      ref,
-      `generic functions as values without a pinned concrete signature (annotate the destination — e.g. 'const f: (x: number) => number = ${info.baseName}' — instantiate explicitly ('${info.baseName}<number>'), or call '${info.baseName}' directly)`,
-    );
   // The PINNING type: an instantiation expression's own checker type
   // (explicit type arguments applied), else the reference's contextual
   // type — the slot or argument the value flows into. Namespace/CJS
@@ -2170,35 +2148,24 @@ export function lowerGenericFnValue(
   // instantiating call converts its arguments in and its result out
   // (lower-calls.ts, genericValueCall). `f === f` still holds: the erased
   // instance is one interned closure per declaration.
-  // A pin whose own signature still mentions a type parameter — an
-  // instantiation expression with the enclosing class's or function's type
-  // parameters (`const generate = generateText<TOOLS, CONTEXT, OUTPUT>`,
-  // ai's ToolLoopAgent) — has no concrete signature to monomorphize yet, so
-  // it takes the erased instance like an unpinned value; the call through
-  // the binding converts its arguments and result (genericValueCall).
-  const pinMentionsTypeParameter =
-    target !== null &&
-    (target
-      .getParameters()
-      .some((parameter) => mentionsTypeParameterType(lowerer.checker.getTypeOfSymbol(parameter))) ||
-      mentionsTypeParameterType(lowerer.checker.getReturnTypeOfSignature(target)));
-  if (!target || target.getTypeParameters().length > 0 || pinMentionsTypeParameter) {
-    return aliasTdzGuard(
+  // No concrete pin, or a pin that keeps its own type parameters (the slot
+  // type is the generic signature itself): the value is the erased instance
+  // (below). A pin that names the enclosing scope's parameters monomorphizes
+  // when every declared parameter binds (a bound parameter substitutes a
+  // concrete type), and falls back to the erased instance when the unifier
+  // cannot bind them all (a parameter that only reaches a multi-arm union
+  // return has no positional correspondence to bind from). `f === f` holds
+  // in both cases: one interned closure per declaration.
+  const erased = (): IrExpr =>
+    aliasTdzGuard(
       lowerer,
       ref,
       guardEarlyBindingValue(lowerer, info, ref, erasedGenericFnValue(lowerer, ref, info)),
     );
-  }
-  return aliasTdzGuard(
-    lowerer,
-    ref,
-    guardEarlyBindingValue(
-      lowerer,
-      info,
-      ref,
-      pinnedGenericClosure(lowerer, ref, info, target, fenceUnpinned),
-    ),
-  );
+  if (!target || target.getTypeParameters().length > 0) return erased();
+  const pinned = pinnedGenericClosure(lowerer, ref, info, target, null);
+  if (pinned === null) return erased();
+  return aliasTdzGuard(lowerer, ref, guardEarlyBindingValue(lowerer, info, ref, pinned));
 }
 
 /** A read of a generic ALIAS binding (`const h = id`) that can run before
@@ -2318,6 +2285,8 @@ export function genericBindingStoredValue(
   const sigs = lowerer.checker.getCallSignatures(lowerer.typeOf(name));
   if (sigs.length !== 1) fenceUnpinned();
   const pinned = pinnedGenericClosure(lowerer, name, info, sigs[0]!, fenceUnpinned);
+  // With a fence this is unreachable: the fence throws instead of answering.
+  if (pinned === null) return fenceUnpinned();
   const async = ts.getModifiers(info.decl)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
   if (pinned.kind !== "closure" || pinned.type.kind !== "func" || pinned.type.rest || async)
     return lowerer.unsupported(
@@ -2388,8 +2357,8 @@ function pinnedGenericClosure(
   ref: ts.Expression,
   info: GenericFnInfo,
   target: ts.Signature,
-  fenceUnpinned: () => never,
-): IrExpr {
+  fenceUnpinned: (() => never) | null,
+): IrExpr | null {
   const loc = locOf(ref);
   const bindings = new Map<ts.Symbol, IrType>();
   unifySignatureBindings(lowerer, info, target, bindings);
@@ -2399,7 +2368,10 @@ function pinnedGenericClosure(
   // A pinning signature that itself keeps type parameters (`let g: <T>(x:
   // T) => T = identity` — storing the generic signature as such) binds
   // nothing: mapType answers null for an unsubstituted parameter.
-  if (info.typeParams.some((tp) => !bindings.get(tp))) fenceUnpinned();
+  if (info.typeParams.some((tp) => !bindings.get(tp))) {
+    if (fenceUnpinned !== null) fenceUnpinned();
+    return null;
+  }
   const inst = genericValueInstance(lowerer, ref, info, bindings);
   noteValueInstance(info, inst.name);
   notePinnedBinding(lowerer, ref, info, inst.name);

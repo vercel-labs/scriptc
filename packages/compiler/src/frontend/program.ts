@@ -2998,7 +2998,11 @@ function jsOpinionOf7(
   if (!isJsSourceFileName(d.fileName) && !provenanceSource) return null;
   const opinion = jsOpinion(d.code);
   if (opinion === null) return null;
-  if (provenanceSource && opinion.view !== "checker") return null;
+  // Only the "checker" rows that change nothing at run time (an unused
+  // suppression): a row whose construct the lowering does differently for
+  // typed code (TS2366's ending-return fallthrough compiles into the
+  // unreachable trap) must keep its diagnostic.
+  if (provenanceSource && !(opinion.view === "checker" && d.code === 2578)) return null;
   const sf = p.getSourceFile(d.fileName);
   if (
     sf !== undefined &&

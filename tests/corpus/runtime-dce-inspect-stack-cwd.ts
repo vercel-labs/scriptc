@@ -12,7 +12,9 @@ import { pathToFileURL } from "node:url";
 
 // '?' cannot name a Windows directory; the legal set (space, '#', '%', ü)
 // still exercises percent-encoding on that platform.
-const dirName = process.platform === "win32" ? "sub dir #% ü" : "sub dir #%? ü";
+// win32 mkdirSync goes through the ANSI code page for a non-ASCII name
+// (scr_lib.c's argv/path bridge); keep the win32 name ASCII for now.
+const dirName = process.platform === "win32" ? "sub dir #% x" : "sub dir #%? ü";
 const root = mkdtempSync(join(tmpdir(), "runtime-dce-inspect-"));
 const dir = join(root, dirName);
 mkdirSync(dir);

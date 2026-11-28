@@ -2070,6 +2070,11 @@ static ScrStr *insp_cwd_to_file_url(const char *cwd, size_t len) {
       free(out.data);
       return NULL;
     }
+    /* The host parser normalizes the name "localhost" to the empty host:
+     * \\localhost\C$ spells file:///C$/..., so the name it stands for must
+     * not appear in the URL. */
+    char host[9];
+    size_t host_len = 0;
     bool host_usable = true;
     for (size_t i = prefix; i < host_end; i++) {
       unsigned char c = (unsigned char)cwd[i];
@@ -2079,11 +2084,21 @@ static ScrStr *insp_cwd_to_file_url(const char *cwd, size_t len) {
         host_usable = false;
         break;
       }
-      ib_char(&out, (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+      if (host_len < sizeof host)
+        host[host_len] = (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+      host_len++;
     }
     if (!host_usable) {
       free(out.data);
       return NULL;
+    }
+    if (!(host_len == 9 && memcmp(host, "localhost", 9) == 0)) {
+      for (size_t i = prefix; i < host_end; i++) {
+        unsigned char c = (unsigned char)cwd[i];
+        if (c == '/' || c == '?' || c == '#') break;
+        if (c == '\t' || c == '\n' || c == '\r') continue;
+        ib_char(&out, (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+      }
     }
     start = host_end; /* its separator becomes the path's leading '/' */
   } else if (len == 0 || cwd[0] != '\\') {

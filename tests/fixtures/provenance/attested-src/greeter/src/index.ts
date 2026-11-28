@@ -22,6 +22,12 @@ export function exclaim(s: string): string {
   return s + "!";
 }
 
+// An unused suppression: the error it annotated is one only this package's
+// own dependency versions produce; scriptc's world (its lib and @types)
+// does not, and the unused directive must not fail a provenance build.
+// @ts-expect-error
+export const greeting: string = "hello";
+
 // A DOM-only type name: the type checks only with the "lib" this package's
 // own tsconfig names, which the fetched tree does not share with the app.
 export function tag(value: HeadersInit): boolean {

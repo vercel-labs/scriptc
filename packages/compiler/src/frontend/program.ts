@@ -123,7 +123,12 @@ import {
   isUnloadedPackage,
   npmStaticOmitsPackage,
 } from "./package-shims.js";
-import { provenanceEntryFor, provenanceLibs, provenancePaths } from "./provenance-registry.js";
+import {
+  isProvenanceSourceFile,
+  provenanceEntryFor,
+  provenanceLibs,
+  provenancePaths,
+} from "./provenance-registry.js";
 import { cjsLexedExportsOfFile, cjsVisibleNames } from "./cjs-syntax.js";
 import {
   ambientDtsPath,
@@ -2985,9 +2990,15 @@ function jsOpinionOf7(
   projectCheckJs: boolean,
   syntacticOf: (sf: ts.SourceFile) => readonly ts.Diagnostic[],
 ): Opinion | null {
-  if (d.fileName === undefined || !isJsSourceFileName(d.fileName)) return null;
+  if (d.fileName === undefined) return null;
+  // A fetched package's TypeScript source (--provenance-sources) is checked
+  // in the app's world: scriptc's deliberate checker differences apply to it
+  // as they do to a dependency's JavaScript, so the "checker" opinions do.
+  const provenanceSource = !isJsSourceFileName(d.fileName) && isProvenanceSourceFile(d.fileName);
+  if (!isJsSourceFileName(d.fileName) && !provenanceSource) return null;
   const opinion = jsOpinion(d.code);
   if (opinion === null) return null;
+  if (provenanceSource && opinion.view !== "checker") return null;
   const sf = p.getSourceFile(d.fileName);
   if (
     sf !== undefined &&

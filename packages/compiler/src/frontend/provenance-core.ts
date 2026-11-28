@@ -207,27 +207,130 @@ function dependencyDeclarationOf(installed: InstalledPackage, spec: string): str
   return null;
 }
 
-/** The "lib" entries of the nearest tsconfig at or above `dir`, or []. */
-function packageTsconfigLibs(dir: string): string[] {
+/** The nearest tsconfig at or above `dir`, or null. */
+function nearestTsconfig(dir: string): string | null {
   for (let current = dir; ;) {
     const configFile = join(current, "tsconfig.json");
-    if (isFile(configFile)) {
-      let json: unknown;
-      try {
-        json = JSON.parse(stripJsonComments(readFileSync(configFile, "utf8")));
-      } catch {
-        return [];
-      }
-      const compilerOptions = (json as { compilerOptions?: { lib?: unknown } } | null)
-        ?.compilerOptions;
-      const lib = compilerOptions?.lib;
-      if (!Array.isArray(lib)) return [];
-      return lib.filter((entry): entry is string => typeof entry === "string").map(libFileName);
-    }
+    if (isFile(configFile)) return configFile;
     const parent = dirname(current);
-    if (parent === current) return [];
+    if (parent === current) return null;
     current = parent;
   }
+}
+
+function tsconfigJson(configFile: string): Record<string, unknown> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsonComments(readFileSync(configFile, "utf8")));
+  } catch {
+    return null;
+  }
+  return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+}
+
+function configInPackage(pkgDir: string, sub: string): string | null {
+  const pkgJson = readJson(join(pkgDir, "package.json"));
+  if (pkgJson === null) return null;
+  const candidates =
+    sub === ""
+      ? [
+          "tsconfig.json",
+          typeof pkgJson["tsconfig"] === "string" ? pkgJson["tsconfig"] : "index.json",
+        ]
+      : [sub, `${sub}.json`, join(sub, "tsconfig.json")];
+  for (const candidate of candidates) {
+    const file = join(pkgDir, candidate);
+    if (isFile(file)) return file;
+  }
+  return null;
+}
+
+/** A workspace package's config by NAME, at depth two under `root`: the
+ * fetched tree is not installed, so a package's `extends` names a sibling
+ * workspace package the tree itself carries (ai's @vercel/ai-tsconfig). */
+function workspaceConfig(root: string, pkgName: string, sub: string): string | null {
+  let groups: string[];
+  try {
+    groups = readdirSync(root);
+  } catch {
+    return null;
+  }
+  for (const group of groups) {
+    if (group === "node_modules" || group.startsWith(".")) continue;
+    const groupDir = join(root, group);
+    if (!isDirectory(groupDir)) continue;
+    let children: string[];
+    try {
+      children = readdirSync(groupDir);
+    } catch {
+      continue;
+    }
+    for (const child of children) {
+      const pkgDir = join(groupDir, child);
+      if (!isDirectory(pkgDir)) continue;
+      const pkgJson = readJson(join(pkgDir, "package.json"));
+      if (pkgJson?.["name"] !== pkgName) continue;
+      const found = configInPackage(pkgDir, sub);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
+
+/** The files a tsconfig `extends` names. */
+function extendsTargets(configFile: string, name: string): string[] {
+  if (name.startsWith(".") || name.startsWith("/")) {
+    const direct = resolve(dirname(configFile), name);
+    for (const candidate of [direct, `${direct}.json`, join(direct, "tsconfig.json")])
+      if (isFile(candidate)) return [candidate];
+    return [];
+  }
+  const pkgName = name.startsWith("@")
+    ? name.split("/").slice(0, 2).join("/")
+    : name.split("/")[0]!;
+  const sub = name === pkgName ? "" : name.slice(pkgName.length + 1);
+  for (let dir = dirname(configFile); ;) {
+    const installed = configInPackage(join(dir, "node_modules", pkgName), sub);
+    if (installed !== null) return [installed];
+    const inTree = workspaceConfig(dir, pkgName, sub);
+    if (inTree !== null) return [inTree];
+    const parent = dirname(dir);
+    if (parent === dir) return [];
+    dir = parent;
+  }
+}
+
+/** The "lib" entries `configFile` checks with, through its `extends` chain: a
+ * config's own "lib" replaces the inherited set, as in tsc. */
+function tsconfigLibs(configFile: string, seen: Set<string>): string[] {
+  if (seen.has(configFile) || seen.size > 8) return [];
+  seen.add(configFile);
+  const json = tsconfigJson(configFile);
+  if (json === null) return [];
+  const options = json["compilerOptions"];
+  const lib = (options as { lib?: unknown } | undefined)?.lib;
+  if (Array.isArray(lib))
+    return lib.filter((entry): entry is string => typeof entry === "string").map(libFileName);
+  const extendsField = json["extends"];
+  const parents =
+    typeof extendsField === "string"
+      ? [extendsField]
+      : Array.isArray(extendsField)
+        ? extendsField.filter((entry): entry is string => typeof entry === "string")
+        : [];
+  const inherited = new Set<string>();
+  for (const parent of parents) {
+    for (const parentFile of extendsTargets(configFile, parent)) {
+      for (const entry of tsconfigLibs(parentFile, seen)) inherited.add(entry);
+    }
+  }
+  return [...inherited];
+}
+
+/** The "lib" entries of the nearest tsconfig at or above `dir`, or []. */
+function packageTsconfigLibs(dir: string): string[] {
+  const configFile = nearestTsconfig(dir);
+  return configFile === null ? [] : tsconfigLibs(configFile, new Set());
 }
 
 /** "dom.iterable" → "DOM.Iterable", "esnext" → "ESNext". */

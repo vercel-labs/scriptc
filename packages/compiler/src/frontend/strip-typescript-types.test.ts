@@ -46,6 +46,18 @@ const CASES: readonly string[] = [
   // type-only specifier and its comma blanks with it.
   "// leading\nimport type { A } from './m';\nconst z = 1;",
   "import { type A /* c */, b } from './m';\nconsole.log(b);",
+  // A definite-assignment marker with no annotation erases on its own.
+  "class C { x!; m() { return this.x; } }",
+  // A conditional expression's `?` is runtime syntax, not an optional marker.
+  "const v = a ? b : c;",
+  "const w = o?.p ?? (q ? 1 : 2);",
+  // An explicit `this` parameter erases with its comma.
+  "function f(this: Window, a: number) { return a; }",
+  "function g(this: Window) {}",
+  // A comment between a type-only specifier and its comma may carry list
+  // punctuation of its own.
+  "import { type A /* x, y } */, b } from './m';\nconsole.log(b);",
+  "export { type T /* a, b } */, v };\nconst v = 1;",
 ];
 
 const REFUSED: readonly string[] = [

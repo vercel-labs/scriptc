@@ -176,6 +176,13 @@ void scr_await_void(ScrPromise *p);
 /* Internal ESM dependency wait: parks while pending but, unlike a
  * JavaScript await expression, does not hop when already settled. */
 void scr_module_await(ScrPromise *p);
+/* The same wait in a stackless coroutine body, which has no stack to park:
+ * a pending dependency records the continuation and suspends the coroutine
+ * (true), and a settled one continues in place (false). */
+bool scr_coro_module_await_prepare(ScrFiber *self, ScrPromise *p);
+/* After the coroutine resumes (or the dependency had already completed):
+ * observe the settled dependency and re-throw its rejection, no hop. */
+void scr_module_await_settled(ScrPromise *p);
 /* After the root-aware event loop returns, inspect the executable's async
  * module-root promise without another microtask hop: 0 = fulfilled,
  * 1 = rejected, 13 = still pending with no ref'd work capable of settling

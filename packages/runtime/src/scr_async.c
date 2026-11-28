@@ -4325,6 +4325,23 @@ void scr_module_await(ScrPromise *p) {
   if (p->state == SCR_PROM_REJECTED) scr_promise_rethrow(p);
 }
 
+/* The same internal module wait in a stackless coroutine body, which has no
+ * stack to park: a pending dependency records the continuation and suspends
+ * the coroutine, and a completed one lets the importer continue in place. */
+bool scr_coro_module_await_prepare(ScrFiber *self, ScrPromise *p) {
+  if (p->state == SCR_PROM_PENDING) {
+    scr_promise_add_waiter(p, self);
+    scr_promise_reacted(p);
+    return true;
+  }
+  return false;
+}
+
+void scr_module_await_settled(ScrPromise *p) {
+  scr_prom_observe(p);
+  if (p->state == SCR_PROM_REJECTED) scr_promise_rethrow(p);
+}
+
 int scr_promise_finish_top_level(ScrPromise *p) {
   if (p->state == SCR_PROM_PENDING) {
     /* ECMAScript module evaluation is still pending, but Node's ref'd

@@ -1240,10 +1240,12 @@ const SUSPEND_PREFIXES = [
 export function mentionsSuspension(text: string): boolean {
   return SUSPEND_PREFIXES.some((prefix) => text.includes(prefix)) && SUSPENDS.test(text);
 }
-/** The suspensions of a fiber body's own awaits, which its stackless
- * coroutine form suspends itself at instead. */
+/** The suspensions of a fiber body's own awaits and module-dependency waits,
+ * which its stackless coroutine form suspends itself at instead: an await
+ * takes its one turn, and an internal module wait continues in place when
+ * the dependency has completed. */
 const AWAIT_SUSPENSIONS =
-  /@(?:scr_await_(?:void|f64|bool|str|ref|hop|dyn_value)\b|sc_a[wd]_[A-Za-z0-9_]+)/g;
+  /@(?:scr_(?:await_(?:void|f64|bool|str|ref|hop|dyn_value)\b|module_await\b)|sc_a[wd]_[A-Za-z0-9_]+)/g;
 /** The suspensions of a fiber generator body's own yields, which its
  * coroutine form also suspends itself at. */
 const YIELD_SUSPENSIONS = /@scr_(?:gen_yield_(?:f64|bool|ref))\b/g;
@@ -3865,8 +3867,13 @@ export class LlEmitter {
    * coroutine form replaces, and may call no function that parks. The
    * coroutine form is then emitted and must pass the same test with no
    * exceptions (its frame bookkeeping excepted); otherwise the fiber form
-   * stays. Bodies that never suspend stay fiberless, and module evaluation
-   * bodies keep fibers as they do there. A `dyn` result settles the promise
+   * stays. Bodies that never suspend stay fiberless. A module evaluation
+   * body that awaits a dependency (an internal `module.await`, which the
+   * coroutine form suspends itself at with no hop when the dependency has
+   * already completed) is a candidate like any other: its synchronous import
+   * graph then runs on the stack that spawned the evaluation instead of on
+   * a fiber, which is the main thread's stack for the program's own
+   * initialization. A `dyn` result settles the promise
    * through the resolution procedure, which never parks the body: a promise
    * it holds is adopted by a reaction on it (scr_promise_resolve_dyn). The
    * runtime traps if a stackless body ever parks. */
@@ -3885,7 +3892,6 @@ export class LlEmitter {
     };
     this.mod.functions.forEach((fn, index) => {
       if (fn.async !== true) return;
-      if (fn.asyncCacheGlobal !== undefined || fn.asyncCycleCacheGlobal !== undefined) return;
       if (!parks.has(fn.name)) return;
       // An async generator's body also suspends at its own yields.
       let fiberText = textOfPart(fnDefs[index]!).replace(AWAIT_SUSPENSIONS, "");

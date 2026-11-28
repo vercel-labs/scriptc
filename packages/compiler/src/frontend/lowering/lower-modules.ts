@@ -4542,6 +4542,52 @@ function registerRequireDeclBindings(
     stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer);
   const isLetList =
     (list.flags & ts.NodeFlags.Let) !== 0 || (list.flags & ts.NodeFlags.BlockScoped) === 0;
+  // A top-level require binding is alias plumbing with no storage; a read
+  // from a function defined BEFORE the declaration runs while the require
+  // is still evaluating, where Node throws ReferenceError (the const
+  // binding is in its temporal dead zone). Those reference identifiers get
+  // a done flag; lowerRequireDeclaration sets it once the require returns.
+  if (
+    ts.isIdentifier(decl.name) &&
+    (list.flags & ts.NodeFlags.Const) !== 0 &&
+    isJsSourceFile(sf) &&
+    decl.initializer !== undefined &&
+    requireSpecOf(decl.initializer) !== null
+  ) {
+    const symbol =
+      lowerer.checker.getSymbolAtLocation(decl.name) ??
+      lowerer.resolveValueSymbol(decl.name) ??
+      undefined;
+    const statement = decl.parent?.parent;
+    if (symbol !== undefined && statement !== undefined && ts.isVariableStatement(statement)) {
+      const name = decl.name.text;
+      const refs: ts.Identifier[] = [];
+      for (const earlier of sf.statements.nodes) {
+        if (earlier === statement) break;
+        ts.walkPreorder(earlier, (node) => {
+          if (ts.isIdentifier(node) && node.text === name) {
+            try {
+              if (lowerer.checker.getSymbolAtLocation(node) === symbol) refs.push(node);
+            } catch {
+              // a query the checker cannot answer names no early read
+            }
+          }
+          return undefined;
+        });
+      }
+      if (refs.length > 0) {
+        const flag: IrGlobal = {
+          id: `%g.${tag}%requireDone.${name}`,
+          name: `%requireDone.${name}`,
+          type: BOOL,
+          mutable: true,
+        };
+        lowerer.globalsList.push(flag);
+        lowerer.requireTdzDoneBySymbol.set(symbol, flag);
+        for (const ref of refs) lowerer.requireTdzDone.set(ref, flag);
+      }
+    }
+  }
   const names = requireNestedPatternsOf(decl).flatMap((element) =>
     boundIdentifiersOf(element.name!),
   );

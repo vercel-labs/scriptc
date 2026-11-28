@@ -3056,6 +3056,22 @@ function lowerRequireDeclaration(
 ): IrStmt[] {
   const init = lowerer.requireInitStmt(spec, decl);
   const out: IrStmt[] = init ? [init] : [];
+  // The binding leaves its TDZ when the require returns (the done flag the
+  // early-reference reads test is false while the module evaluates).
+  if (ts.isIdentifier(decl.name)) {
+    const symbol =
+      lowerer.checker.getSymbolAtLocation(decl.name) ??
+      lowerer.resolveValueSymbol(decl.name) ??
+      undefined;
+    const done = symbol === undefined ? undefined : lowerer.requireTdzDoneBySymbol.get(symbol);
+    if (done !== undefined)
+      out.push({
+        kind: "assign",
+        localId: done.id,
+        value: { kind: "boolLit", value: true, type: BOOL, loc: locOf(decl) },
+        loc: locOf(decl),
+      });
+  }
   // A binding of a partial require() cycle module keeps the exports
   // object this require answered (per-requirer identity).
   if (ts.isIdentifier(decl.name)) {

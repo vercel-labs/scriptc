@@ -104,7 +104,7 @@ export function cjsInFileExportGlobalOf(
   lowerer: Lowerer,
   access: ts.PropertyAccessExpression,
 ): IrGlobal | null {
-  if (access.questionDotToken || !ts.isIdentifier(access.name)) return null;
+  if (!ts.isIdentifier(access.name)) return null;
   const sf = ts.getSourceFileOfNode(access);
   const recv =
     isModuleExportsAccess(access.expression) ||
@@ -907,6 +907,34 @@ export function cjsPartialExportRead(
   };
 }
 
+/** The object a require binding captured, for a receiver expression that
+ * names it (`a`, `(a)`, `a!`): a member read through that binding reads
+ * THIS object, not the module's live exports (Node's per-requirer
+ * identity). Null for any other receiver or a binding without a capture. */
+export function cjsPartialCaptureVar(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  let recv: ts.Expression = node;
+  while (ts.isParenthesizedExpression(recv) || ts.isNonNullExpression(recv)) recv = recv.expression;
+  if (!ts.isIdentifier(recv)) return null;
+  const raw = (() => {
+    try {
+      return lowerer.checker.getSymbolAtLocation(recv);
+    } catch {
+      return undefined;
+    }
+  })();
+  const binding = lowerer.resolveValueSymbol(recv);
+  const capture =
+    (raw === undefined ? undefined : lowerer.cjsPartialRequireObjects.get(raw)) ??
+    (binding === null ? undefined : lowerer.cjsPartialRequireObjects.get(binding));
+  return capture === undefined
+    ? null
+    : { kind: "varRef", localId: capture.object.id, type: DYN, loc };
+}
+
 /** A member read through a module binding of a module of a partial
  * require() cycle: the live exports object's member as it stands, undefined
  * (with Node's circular-dependency warning) while the module evaluates and
@@ -920,10 +948,68 @@ export function lowerCjsPartialCycleMemberRead(
   const members = lowerer.program.analysis.partialCjsCycleMembers;
   if (members.size === 0) return null;
   let recv: ts.Expression = access.expression;
-  while (ts.isParenthesizedExpression(recv)) recv = recv.expression;
+  // The receiver's VALUE is what a comma expression answers, and parens
+  // and non-null wrappers are transparent: `(0, a).first` reads a's
+  // object, like `a.first`.
+  for (;;) {
+    while (ts.isParenthesizedExpression(recv) || ts.isNonNullExpression(recv))
+      recv = recv.expression;
+    if (ts.isBinaryExpression(recv) && recv.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      recv = recv.right;
+      continue;
+    }
+    break;
+  }
   if (!ts.isIdentifier(recv)) return null;
   const dep = lowerer.cjsModuleBindingDepOf(recv);
+
   if (dep === null) return null;
+  // A binding that holds an object require() returned keeps THAT object:
+  // a later `module.exports = …` in the target does not change it, so the
+  // member reads through this binding, not the module's live replacement.
+  {
+    // The checker's symbol at the reference is the key the capture was
+    // registered under; resolveValueSymbol can answer a different wrapper
+    // symbol for the same binding, so try the raw symbol first.
+    const raw = (() => {
+      try {
+        return lowerer.checker.getSymbolAtLocation(recv);
+      } catch {
+        return undefined;
+      }
+    })();
+    const binding = lowerer.resolveValueSymbol(recv);
+    let capture = raw === undefined ? undefined : lowerer.cjsPartialRequireObjects.get(raw);
+    if (capture === undefined)
+      capture = binding === null ? undefined : lowerer.cjsPartialRequireObjects.get(binding);
+    // The checker hands out distinct symbol objects for the same binding
+    // at different reference sites; match by DECLARATION when the symbol
+    // identity misses, so a member read and the binding's value read agree.
+    if (capture === undefined && binding !== null) {
+      const declarations = binding.declarations ?? [];
+      for (const [key, value] of lowerer.cjsPartialRequireObjects) {
+        if ((key.declarations ?? []).some((d) => declarations.includes(d))) {
+          capture = value;
+          break;
+        }
+      }
+    }
+    if (capture !== undefined) {
+      const loc = locOf(access);
+      return {
+        kind: "dynKeyGet",
+        key: { kind: "strLit", value: access.name.text, type: STRING, loc },
+        value: { kind: "varRef", localId: capture.object.id, type: DYN, loc },
+        type: DYN,
+        loc,
+        ...(access.questionDotToken ? { optional: true as const } : {}),
+      };
+    }
+  }
+  // The live-object path keeps its own optional guard (the chain lowering
+  // owns a nullable receiver there); only a captured object above answers
+  // the optional spelling here.
+  if (access.questionDotToken) return null;
   const target = cjsNamespaceTargetOf(lowerer, dep) ?? dep;
   if (!members.has(target)) return null;
   return cjsPartialExportRead(lowerer, target, access.name.text, access);

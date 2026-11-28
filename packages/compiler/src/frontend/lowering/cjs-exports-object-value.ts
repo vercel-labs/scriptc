@@ -564,6 +564,24 @@ export function cjsExportsObjectMember(
   }
   if (ts.isIdentifier(recv)) {
     if (!lowerer.cjsLocalModuleBindingOf(recv)) return null;
+    // A binding that holds the object require() returned keeps THAT
+    // object: a later `module.exports = …` (or a defineProperty on the
+    // original exports) is seen through it exactly as Node sees it.
+    {
+      const raw = (() => {
+        try {
+          return lowerer.checker.getSymbolAtLocation(recv);
+        } catch {
+          return undefined;
+        }
+      })();
+      const binding = lowerer.resolveValueSymbol(recv);
+      const capture =
+        (raw === undefined ? undefined : lowerer.cjsPartialRequireObjects.get(raw)) ??
+        (binding === null ? undefined : lowerer.cjsPartialRequireObjects.get(binding));
+      if (capture !== undefined)
+        return { object: varRef(capture.object.id, DYN, loc), key, req: null };
+    }
     const dep = lowerer.cjsModuleBindingDepOf(recv);
     if (dep === null) return null;
     const g = cjsExportsObjectOf(lowerer, dep);

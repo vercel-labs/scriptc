@@ -11,7 +11,7 @@ type WebSocketLike = {
 
 interface WebSocketConnection {
   socket: WebSocketLike | undefined;
-  close: (code?: number) => void;
+  close(code?: number): void;
 }
 
 function openConnection(log: string[]): WebSocketConnection {
@@ -27,8 +27,9 @@ function openConnection(log: string[]): WebSocketConnection {
   };
   return {
     socket,
-    close(code) {
-      socket.close(code);
+    close(code?: number) {
+      // Reads `this`: the chain's call must bind the record as receiver.
+      this.socket?.close(code);
     },
   };
 }

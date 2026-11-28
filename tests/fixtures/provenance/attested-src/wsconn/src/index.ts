@@ -19,7 +19,7 @@ export class SocketHandle {
 export interface WebSocketConnection {
   handle: SocketHandle;
   socket: WebSocketLike | undefined;
-  close: (code?: number) => void;
+  close(code?: number): void;
 }
 
 export function openConnection(log: string[]): WebSocketConnection {
@@ -39,8 +39,8 @@ export function openConnection(log: string[]): WebSocketConnection {
   return {
     handle: new SocketHandle(1),
     socket,
-    close(code) {
-      socket.close(code);
+    close(code?: number) {
+      this.socket?.close(code);
     },
   };
 }

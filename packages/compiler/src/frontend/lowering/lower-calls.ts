@@ -599,7 +599,22 @@ function lowerChainedRecordFieldCall(lowerer: Lowerer, call: ts.CallExpression):
     fieldType: field.type,
   };
   const callee = lowerer.fieldGetExpr(target, locOf(access), access);
-  return lowerCallThroughValue(lowerer, call, callee, loc);
+  if (callee.type.kind !== "func") return null;
+  // `o.f()` binds o: the field call keeps the record as its receiver, so a
+  // member that reads `this` sees it, as under Node. A call value carries
+  // its receiver as a checked-dynamic value; a record that cannot box one
+  // keeps the fence instead of losing `this`.
+  if (!lowerer.dynConvertible(bound.type)) return null;
+  const receiver = lowerer.coerceToExpected(bound, DYN);
+  const args = completeFuncValueArgs(lowerer, call, callee.type, loc);
+  return {
+    kind: "callValue",
+    callee,
+    receiver,
+    args,
+    type: callee.type.ret,
+    loc,
+  };
 }
 
 /** The identifier that names the built-in global a call calls: the bare

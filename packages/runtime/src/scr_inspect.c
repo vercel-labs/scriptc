@@ -3086,24 +3086,36 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     ib_char(&out, ']');
     return insp_styled(ib_take(&out), INSP_SPECIAL);
   }
+  /* Snapshot the entries that render before any of them does. Rendering a
+   * key (or a Set member) runs program code — a custom inspector, the style
+   * tables — and that code can delete entries or clear the collection; a
+   * value fetched afterwards at a tombstoned slot would trap. Node's
+   * formatMap reads the entries into a list first, and this answers the
+   * entries that were there when the render began. */
+  const double limit = g_max_array_length;
+  const size_t want = limit >= (double)size ? size : (size_t)limit;
+  ScrDyn **keys = want ? malloc(want * sizeof *keys) : NULL;
+  ScrDyn **values = is_map && want ? malloc(want * sizeof *values) : NULL;
+  if (want && (keys == NULL || (is_map && values == NULL))) scr_trap("scriptc: out of memory\n");
+  size_t taken = 0;
+  scr_map_iter_enter(map);
+  for (double i = 0; i < scr_map_iter_count(map) && taken < want; i++) {
+    if (!scr_map_iter_live(map, i)) continue;
+    keys[taken] = scr_map_dyn_key(map, i);
+    if (is_map) values[taken] = scr_map_dyn_value(map, i);
+    taken++;
+  }
+  scr_map_iter_exit(map);
   ScrStr *base = ib_take(&head);
   scr_insp_begin(recurse + 1);
-  scr_map_iter_enter(map);
-  size_t shown = 0;
-  for (double i = 0; i < scr_map_iter_count(map) && (double)shown < g_max_array_length; i++) {
-    if (!scr_map_iter_live(map, i)) continue;
-    shown++;
-    ScrDyn *key = scr_map_dyn_key(map, i);
-    ScrStr *k = scr_insp_dyn(key, recurse + 1, depth);
-    scr_dyn_release(key);
+  for (size_t e = 0; e < taken; e++) {
+    ScrStr *k = scr_insp_dyn(keys[e], recurse + 1, depth);
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
       continue;
     }
-    ScrDyn *value = scr_map_dyn_value(map, i);
-    ScrStr *v = scr_insp_dyn(value, recurse + 1, depth);
-    scr_dyn_release(value);
+    ScrStr *v = scr_insp_dyn(values[e], recurse + 1, depth);
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);
     ib_cstr(&eb, " => ");
@@ -3114,9 +3126,14 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     scr_insp_entry(entry, false);
     scr_str_release(entry);
   }
-  scr_map_iter_exit(map);
-  if (size > shown) {
-    ScrStr *more = scr_insp_more_items((double)(size - shown));
+  for (size_t e = 0; e < taken; e++) {
+    scr_dyn_release(keys[e]);
+    if (is_map) scr_dyn_release(values[e]);
+  }
+  free(keys);
+  free(values);
+  if (size > taken) {
+    ScrStr *more = scr_insp_more_items((double)(size - taken));
     scr_insp_entry(more, false);
     scr_str_release(more);
   }

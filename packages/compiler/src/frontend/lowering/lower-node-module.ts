@@ -9,7 +9,7 @@ import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
 import type { FileParts } from "./lower-modules.js";
 import { lowerCjsExportsObjectValue } from "./cjs-exports-object.js";
-import { isCjsJsFile, isNodeEsmFile, locOf } from "../program.js";
+import { canonicalBuiltinModule, isCjsJsFile, isNodeEsmFile, locOf } from "../program.js";
 import { isSourceValueBinding } from "../require-callee.js";
 import { runtimePathForTarget } from "../runtime-resolve.js";
 import {
@@ -991,38 +991,38 @@ function modulePropertyReceiver(lowerer: Lowerer, node: ts.Expression): boolean 
   return isNodeModuleValue(lowerer, node);
 }
 
-/** The top-level statement `node` runs in, or null when `node` sits inside a
- * function or class body — a position that does not say when it runs (the
- * declaration is at the top level, but its body runs whenever it is
- * called). Blocks, loops and conditionals stay: their code runs at their
- * source position, and a write either precedes the whole construct or
- * follows it. */
-function topLevelStatementOf(node: ts.Node, sf: ts.SourceFile): ts.Statement | null {
-  let top: ts.Node = node;
+/** Where a node sits among statements: the position of the statement that
+ * contains it and the list that statement belongs to (the source file, a
+ * block, a module block or a case block). `ordered` says whether the list
+ * gives textual execution order at all. Null when the node sits inside a
+ * function or class body — a position that says nothing about when it runs. */
+interface StatementSlot {
+  parent: ts.Node;
+  pos: number;
+  ordered: boolean;
+}
+
+function statementSlotOf(node: ts.Node, sf: ts.SourceFile): StatementSlot | null {
+  let cur: ts.Node = node;
   for (;;) {
-    if (ts.isFunctionLike(top)) return null;
-    if (top.parent === undefined || top.parent === sf) break;
-    top = top.parent;
+    if (ts.isFunctionLike(cur)) return null;
+    if (ts.isStatement(cur) && cur.parent !== undefined) {
+      const parent = cur.parent;
+      const ordered =
+        parent === sf ||
+        ts.isBlock(parent) ||
+        ts.isModuleBlock(parent) ||
+        ts.isCaseBlock(parent) ||
+        ts.isCaseClause(parent) ||
+        ts.isDefaultClause(parent);
+      return { parent, pos: cur.pos, ordered };
+    }
+    if (cur.parent === undefined || cur.parent === sf) {
+      return ts.isStatement(cur) ? { parent: sf, pos: cur.pos, ordered: true } : null;
+    }
+    cur = cur.parent;
   }
-  return top.parent === sf && ts.isStatement(top) ? top : null;
 }
-
-/** Where a file writes the module object's own `require` member — by name, a
- * literal computed key, or `delete`: the earliest top-level statement that
- * runs such a write, and whether any write sits at a position that says
- * nothing about when it runs (inside a function, a block, a loop or a
- * conditional). Node's require function delegates to `module.require` when
- * the call RUNS, so a call inside a function is answered by whatever the
- * member holds then — the file's writes anywhere are what can be installed
- * by the time it runs. */
-interface ModuleRequireWrites {
-  /** The earliest top-level statement writing the member, or -1. */
-  firstTopLevel: number;
-  /** A write at a position that may run before or after any call. */
-  nested: boolean;
-}
-
-const moduleRequireWrites = new WeakMap<ts.SourceFile, ModuleRequireWrites>();
 
 function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
   const e = withoutParenthesesTypeWrappers(node);
@@ -1039,15 +1039,25 @@ function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
   return false;
 }
 
+/** Every place a file writes the module object's own `require` member — by
+ * name, a literal computed key, or `delete` — as statement slots, plus
+ * whether a write sits where its position says nothing about when it runs
+ * (inside a function or class body). */
+interface ModuleRequireWrites {
+  slots: StatementSlot[];
+  nested: boolean;
+}
+
+const moduleRequireWrites = new WeakMap<ts.SourceFile, ModuleRequireWrites>();
+
 function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequireWrites {
   const cached = moduleRequireWrites.get(sf);
   if (cached !== undefined) return cached;
-  const found: ModuleRequireWrites = { firstTopLevel: -1, nested: false };
+  const found: ModuleRequireWrites = { slots: [], nested: false };
   const note = (n: ts.Node): void => {
-    const top = topLevelStatementOf(n, sf);
-    if (top === null) found.nested = true;
-    else if (found.firstTopLevel < 0 || top.pos < found.firstTopLevel)
-      found.firstTopLevel = top.pos;
+    const slot = statementSlotOf(n, sf);
+    if (slot === null) found.nested = true;
+    else found.slots.push(slot);
   };
   ts.walkPreorder(sf, (n) => {
     if (
@@ -1064,18 +1074,30 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
   return found;
 }
 
+/** Whether a require site may see a REPLACED `module.require` when it runs.
+ * Node's require delegates to that member at call time, so the answer is only
+ * "no" when every write provably runs after the site: the site and every
+ * write are ordered siblings in one statement list and the write precedes it.
+ * Anything else — a function body, a different block, an unordered position,
+ * a later position in another container — leaves the replacement possible and
+ * the site takes the dynamic lookup. Two require statements are TWO slots
+ * even when one statement encloses both: the list, not the enclosing
+ * statement, is the unit whose order is real. */
 export function writesModuleRequire(lowerer: Lowerer, node: ts.Node): boolean {
+  if (lowerer.moduleRequireWritesIgnored > 0) return false;
   const sf = ts.getSourceFileOfNode(node);
   const writes = moduleRequireWritesOf(lowerer, sf);
-  // A call inside a function, block, loop or conditional runs at a time its
-  // source position does not say: any write in the file may be installed by
-  // then, exactly as Node's delegated lookup would see. The same holds when
-  // a write itself sits at such a position.
-  const own = topLevelStatementOf(node, sf);
-  if (own === null || writes.nested) return writes.firstTopLevel >= 0 || writes.nested;
-  return writes.firstTopLevel >= 0 && writes.firstTopLevel < own.pos;
+  if (writes.slots.length === 0 && !writes.nested) return false;
+  const call = statementSlotOf(node, sf);
+  if (call === null || !call.ordered || writes.nested) return true;
+  for (const write of writes.slots) {
+    if (!write.ordered || write.parent !== call.parent) return true;
+    if (write.pos < call.pos) return true;
+  }
+  // Every write is an ordered sibling AFTER the site in the same list: it
+  // has not run when the site does.
+  return false;
 }
-
 /** `module.require` read in a file that writes that member: the value the
  * program stored (Node's require function delegates to it). Null when the
  * file never writes it — the canonical loader lowerings keep that shape. */
@@ -1179,6 +1201,21 @@ export function lowerModuleRequireCall(lowerer: Lowerer, call: ts.CallExpression
     type: DYN,
     loc,
   };
+}
+
+/** `module.require(<literal builtin>)` on a site that may run before the
+ * program replaces the member: the module object's live view, which answers
+ * whether a replacement is installed. Null for every other call. */
+export function possiblyUnwrittenBuiltinRequire(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+): { view: IrExpr } | null {
+  if (!isWrittenModuleRequireCall(lowerer, call)) return null;
+  if (call.arguments.nodes.length !== 1) return null;
+  const spec = call.arguments.nodes[0]!;
+  if (!ts.isStringLiteralLike(spec) || canonicalBuiltinModule(spec.text) === null) return null;
+  const view = moduleViewValue(lowerer, call, locOf(call));
+  return view === null ? null : { view };
 }
 
 /** A bare `require(...)` in a file that writes the module object's own

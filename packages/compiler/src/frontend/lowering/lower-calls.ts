@@ -385,6 +385,7 @@ import {
   lowerModuleRequireCall,
   lowerRequireCacheKeys,
   lowerWrittenRequireCall,
+  possiblyUnwrittenBuiltinRequire,
   readsWrittenModuleRequireValue,
 } from "./lower-node-module.js";
 import { builtinConstantsObject, pathModuleValue } from "./lower-builtin-values.js";
@@ -619,7 +620,78 @@ export function refuseWrittenBuiltin(
   );
 }
 
+/** A call whose receiver is `module.require(<literal builtin>)` on a site
+ * that may run before the program replaces that member — the call-before
+ * shape a handler declared above the assignment has. Node's require
+ * delegates to whatever the member holds when it runs, so the call lowers
+ * TWICE: the replacement's function when the program wrote the member, the
+ * loader's own answer when it did not. The module view selects at run time,
+ * so both regimes answer exactly as Node does and no trap stands in for
+ * either. Null everywhere else. */
+function lowerLiveRequireDispatch(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
+  if (lowerer.hybridRequireSiteDepth > 0) return null;
+  const callee = expr.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken) return null;
+  const inner = callee.expression;
+  if (!ts.isCallExpression(inner) || inner.questionDotToken) return null;
+  const hit = possiblyUnwrittenBuiltinRequire(lowerer, inner);
+  if (hit === null) return null;
+  const loc = locOf(expr);
+  lowerer.hybridRequireSiteDepth += 1;
+  // The unwritten arm is a second, speculative lowering: when IT cannot be
+  // lowered cleanly (a member the builtin module does not have, a shape its
+  // tables refuse), its diagnostics are not the program's — the replacement
+  // answers instead — so they are dropped and the call keeps the dynamic
+  // lowering alone.
+  const diagsBefore = lowerer.diags.length;
+  const fencesBefore = lowerer.runtimeFences.length;
+  let staticArm: IrExpr | null = null;
+  let dynamicArm: IrExpr;
+  try {
+    lowerer.moduleRequireWritesIgnored += 1;
+    try {
+      staticArm = lowerCall(lowerer, expr);
+    } catch {
+      staticArm = null;
+    } finally {
+      lowerer.moduleRequireWritesIgnored -= 1;
+    }
+    if (
+      staticArm === null ||
+      lowerer.diags.length !== diagsBefore ||
+      lowerer.runtimeFences.length !== fencesBefore
+    ) {
+      lowerer.diags.length = diagsBefore;
+      lowerer.runtimeFences.length = fencesBefore;
+      return null;
+    }
+    dynamicArm = lowerCall(lowerer, expr);
+  } finally {
+    lowerer.hybridRequireSiteDepth -= 1;
+  }
+  return {
+    kind: "ternary",
+    cond: {
+      kind: "libCall",
+      fn: "dyn.hasOwn",
+      args: [hit.view, { kind: "strLit", value: "require", type: STRING, loc }],
+      type: BOOL,
+      loc,
+    },
+    then: lowerer.coerceInto(expr, dynamicArm, DYN),
+    else_: lowerer.coerceInto(expr, staticArm, DYN),
+    type: DYN,
+    loc,
+  };
+}
+
 export function lowerCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
+  // `module.require(<builtin>)` that may run before the member is replaced:
+  // the live dispatch Node performs (see lowerLiveRequireDispatch).
+  {
+    const live = lowerLiveRequireDispatch(lowerer, expr);
+    if (live !== null) return live;
+  }
   // `Module.isBuiltin(...)`: the class's statics are the module surface.
   const moduleStatic = lowerModuleClassStaticCall(lowerer, expr);
   if (moduleStatic) return moduleStatic;

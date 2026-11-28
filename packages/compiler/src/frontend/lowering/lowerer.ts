@@ -5585,6 +5585,13 @@ export class Lowerer {
    * (arrows inside methods lower within this window, so they see it too). */
   currentClass: ClassInfo | null = null;
   readonly globalsBySymbol = new Map<ts.Symbol, IrGlobal>();
+  /** Nonzero while a lowering asks whether the module object's `require` was
+   * replaced as if it never was: the static arm of a call that branches on
+   * the live member (lower-calls.ts). */
+  moduleRequireWritesIgnored = 0;
+  /** Nonzero inside such a branch, so the branch's own hook does not re-enter
+   * for its arms. */
+  hybridRequireSiteDepth = 0;
   /** Expando function members (`foo.bar = 12` on a module-level function
    * or callable const): per function symbol, each written member's module
    * global — string keys for spelled/folded names, ts.Symbols for

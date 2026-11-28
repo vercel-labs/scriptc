@@ -1,3 +1,5 @@
+import type { Labeled } from "greeter-dep";
+
 export interface GreetOptions {
   loud?: boolean;
 }
@@ -18,4 +20,14 @@ export function greet(name: string, options?: GreetOptions): string {
 
 export function exclaim(s: string): string {
   return s + "!";
+}
+
+// A DOM-only type name: the type checks only with the "lib" this package's
+// own tsconfig names, which the fetched tree does not share with the app.
+export function tag(value: HeadersInit): boolean {
+  return Array.isArray(value);
+}
+
+export function describeLabeled(value: Labeled): string {
+  return value.text;
 }

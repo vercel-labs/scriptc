@@ -89,7 +89,10 @@ function bareImportsOf(roots: readonly string[], parseSourceFile: ProvenancePars
       continue;
     }
     for (const { spec, typeOnly } of moduleSpecifiersLite(text, file, parseSourceFile)) {
-      if (typeOnly) continue;
+      // Type-only specifiers are collected too: their declarations still
+      // have to resolve (a mapped source's `import type { X } from "pkg"`
+      // checks X, and a dependency's declaration is what supplies it).
+      void typeOnly;
       if (spec.startsWith("./") || spec.startsWith("../")) {
         const dep = resolveRelativeModule(file, spec);
         if (dep !== null && !dep.endsWith(".json") && !dep.endsWith(".d.ts")) queue.push(dep);
@@ -133,6 +136,145 @@ function findInstalled(fromDir: string, name: string): InstalledPackage | null {
     if (parent === dir) return null;
     dir = parent;
   }
+}
+
+/* ── a mapped source's own dependencies ───────────────────────────────── */
+
+/** The conditions a declaration lookup asks for, "types" first. */
+const TYPES_CONDITIONS = new Set(["types", "import", "node", "default", "scriptc"]);
+
+function mangleTypesName(name: string): string {
+  return name.startsWith("@") ? name.slice(1).replace("/", "__") : name;
+}
+
+function isDeclarationFile(path: string): boolean {
+  return /\.d\.(?:ts|mts|cts)$/.test(path);
+}
+
+/** The declaration twins of a published JavaScript target. */
+function declarationTwinCandidates(target: string): string[] {
+  const out: string[] = [];
+  const rewritten = target
+    .replace(/\.js$/, ".d.ts")
+    .replace(/\.mjs$/, ".d.mts")
+    .replace(/\.cjs$/, ".d.cts");
+  out.push(rewritten);
+  out.push(join(target, "index.d.ts"));
+  return out;
+}
+
+/** The declaration file the driver's installed copy of `spec` publishes, or
+ * null when it ships no declarations. */
+function dependencyDeclarationOf(installed: InstalledPackage, spec: string): string | null {
+  const nameLen = spec.startsWith("@") ? 2 : 1;
+  const parts = spec.split("/");
+  const subpath = parts.length === nameLen ? "." : `./${parts.slice(nameLen).join("/")}`;
+  const exportsField = installed.pkgJson["exports"];
+  if (exportsField !== undefined) {
+    const rel = resolveExports(exportsField, subpath, TYPES_CONDITIONS);
+    if (typeof rel === "string") {
+      const abs = join(installed.dir, rel);
+      if (isFile(abs) && isDeclarationFile(abs)) return abs;
+      for (const candidate of declarationTwinCandidates(abs))
+        if (isFile(candidate)) return candidate;
+    }
+  }
+  if (subpath === ".") {
+    for (const field of ["types", "typings"]) {
+      const value = installed.pkgJson[field];
+      if (typeof value === "string" && value !== "") {
+        const abs = join(installed.dir, value);
+        if (isFile(abs)) return abs;
+      }
+    }
+    // The @types companion package.
+    const typesPkg = findInstalled(
+      dirname(installed.dir),
+      `@types/${mangleTypesName(installed.name)}`,
+    );
+    if (typesPkg !== null) {
+      for (const field of ["types", "typings"]) {
+        const value = typesPkg.pkgJson[field];
+        if (typeof value === "string" && value !== "") {
+          const abs = join(typesPkg.dir, value);
+          if (isFile(abs)) return abs;
+        }
+      }
+      const index = join(typesPkg.dir, "index.d.ts");
+      if (isFile(index)) return index;
+    }
+  }
+  return null;
+}
+
+/** The "lib" entries of the nearest tsconfig at or above `dir`, or []. */
+function packageTsconfigLibs(dir: string): string[] {
+  for (let current = dir; ;) {
+    const configFile = join(current, "tsconfig.json");
+    if (isFile(configFile)) {
+      let json: unknown;
+      try {
+        json = JSON.parse(stripJsonComments(readFileSync(configFile, "utf8")));
+      } catch {
+        return [];
+      }
+      const compilerOptions = (json as { compilerOptions?: { lib?: unknown } } | null)
+        ?.compilerOptions;
+      const lib = compilerOptions?.lib;
+      if (!Array.isArray(lib)) return [];
+      return lib.filter((entry): entry is string => typeof entry === "string").map(libFileName);
+    }
+    const parent = dirname(current);
+    if (parent === current) return [];
+    current = parent;
+  }
+}
+
+/** "dom.iterable" → "DOM.Iterable", "esnext" → "ESNext". */
+function libFileName(name: string): string {
+  return name
+    .split(".")
+    .map((part) =>
+      part.toLowerCase() === "dom" || part.toLowerCase() === "scripthost"
+        ? part.charAt(0).toUpperCase() + part.slice(1).toLowerCase()
+        : part.toLowerCase().startsWith("es")
+          ? "ES" + part.slice(2).toUpperCase()
+          : part,
+    )
+    .join(".");
+}
+
+/** Comments and trailing commas removed, enough for a tsconfig's "lib". */
+function stripJsonComments(text: string): string {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== "") {
+      out += ch;
+      if (ch === "\\") out += text[++i] ?? "";
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
 }
 
 /* ── attestation → {repo, commit} ──────────────────────────────────────── */
@@ -349,6 +491,10 @@ export async function resolveProvenanceSourcesWithParser(
   const notes: string[] = [];
   /** package name → mapped package (or null after a noted failure). */
   const processed = new Map<string, ProvenancePackageSource | null>();
+  /** Bare specifiers the mapped packages' own sources import. */
+  const dependencySpecifiers = new Set<string>();
+  /** The mapped packages' own tsconfig "lib" entries. */
+  const libs = new Set<string>();
 
   /** All specifiers seen so far, grouped by package name. */
   const specifiersByPackage = new Map<string, Set<string>>();
@@ -443,7 +589,10 @@ export async function resolveProvenanceSourcesWithParser(
       // One transitive round: the mapped source's own bare imports try
       // the pipeline too (versions resolve from the DRIVER's tree — a
       // prototype heuristic; production wants the package's lockfile).
-      const inner = enqueue(bareImportsOf(Object.values(entries), parseSourceFile));
+      const sourceImports = bareImportsOf(Object.values(entries), parseSourceFile);
+      for (const spec of sourceImports) dependencySpecifiers.add(spec);
+      for (const lib of packageTsconfigLibs(dir)) libs.add(lib);
+      const inner = enqueue(sourceImports);
       for (const n of inner) await mapOne(n);
     } catch (e) {
       notes.push(
@@ -455,5 +604,32 @@ export async function resolveProvenanceSourcesWithParser(
   for (const name of enqueue(bareImportsOf([entry], parseSourceFile))) {
     await mapOne(name);
   }
-  return { packages, notes };
+  // A mapped source's own dependencies (not source-mapped packages) are
+  // checked against the app's installed declarations, not the fetched
+  // tree's node_modules, which is not installed.
+  const dependencies: Record<string, string> = {};
+  const mappedSpecifiers = new Set<string>();
+  for (const pkg of packages)
+    for (const spec of Object.keys(pkg.entries)) mappedSpecifiers.add(spec);
+  for (const spec of dependencySpecifiers) {
+    if (mappedSpecifiers.has(spec)) continue;
+    const name = packageNameOf(spec);
+    if (name.startsWith("node:") || NODE_BUILTINS.has(name)) continue;
+    const installed = findInstalled(dirname(entry), name);
+    if (installed === null) {
+      notes.push(
+        `${spec}: a mapped source imports it; it is not installed under the app, so the import stays untyped`,
+      );
+      continue;
+    }
+    const declaration = dependencyDeclarationOf(installed, spec);
+    if (declaration === null) {
+      notes.push(
+        `${installed.name}@${installed.version}: no declaration file for '${spec}'; a mapped source's import stays untyped`,
+      );
+      continue;
+    }
+    dependencies[spec] = declaration;
+  }
+  return { packages, dependencies, libs: [...libs], notes };
 }

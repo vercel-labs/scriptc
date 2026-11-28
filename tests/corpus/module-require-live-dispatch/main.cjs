@@ -22,3 +22,22 @@ console.log("method", holder.read());
 
 module["require"] = (id) => ({ readFileSync: () => `policy:${id}:second` });
 console.log("second", module.require("fs").readFileSync("/x"));
+
+// A statement inside a loop runs MORE THAN ONCE: the write after the require
+// in the body is installed by the previous iteration, so the second pass
+// must answer with it.
+const passes = [];
+for (let i = 0; i < 2; i++) {
+  const value = module.require("fs").readFileSync(path.join(__dirname, "data.txt"), "utf8");
+  passes.push(String(value).trim());
+  module["require"] = (id) => ({ readFileSync: () => `policy${i}:${id}` });
+}
+console.log("loop", passes.join("|"));
+
+// A generator body resumes at its callers' positions, like any function.
+function* reader() {
+  yield module.require("fs").readFileSync("/gen-one");
+  yield module.require("fs").readFileSync("/gen-two");
+}
+const resumed = reader();
+console.log("gen", resumed.next().value, resumed.next().value, resumed.next().done);

@@ -42,3 +42,31 @@ const deleting = () => {
   return e;
 };
 show("self-deleting-getter", () => assert.deepStrictEqual(deleting(), deleting()));
+
+// An Error class check runs the compared error's constructor getter, which
+// mutates the container the walk is inside: the walk keeps its own
+// references and answers the mutation, as Node does.
+class MyError extends Error {}
+const hold = (v) => v;
+const a = new MyError("x");
+const b = new MyError("x");
+const left = hold({ e: a, x: 1 });
+const right = hold({ e: b, x: 1 });
+Reflect.defineProperty(a, "constructor", {
+  configurable: true,
+  get() {
+    right.x = 3;
+    return MyError;
+  },
+});
+const verdict = (label, f) => {
+  try {
+    f();
+    console.log(label, "ok");
+  } catch (e) {
+    console.log(label, e.name);
+  }
+};
+// The verdict only: the failure text renders the nested errors' stacks,
+// which carry absolute paths.
+verdict("ancestor-mutation", () => assert.deepStrictEqual(left, right));

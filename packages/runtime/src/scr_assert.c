@@ -765,7 +765,8 @@ static bool scr_assert_own_pair(const ScrDyn *a, ScrDynProp ea, const ScrDyn *b,
   return same;
 }
 
-static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b) {
+static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b);
+static bool scr_assert_dyn_deep_eq_body(const ScrDyn *a, const ScrDyn *b) {
   if (a == b) return true;
   if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("deep equality");
@@ -896,6 +897,21 @@ static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b) {
  * tag with float elements compared by ===, and Sets and Maps match their
  * entries in Node's order, including the loosely equal primitive keys.
  * Like the strict walk, it has no cycle memo. */
+
+/* A depth-first comparison borrows the values it descends through. A user
+ * getter the walk runs (a property read, the error class check) can drop the
+ * last reference to an ancestor the walk still holds, freeing it mid-walk;
+ * each visited pair is therefore retained for the whole visit, so the walk
+ * only ever reads storage its own frames own. */
+static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b) {
+  if (a == NULL || b == NULL) return a == b;
+  ScrDyn *held_a = scr_dyn_retain((ScrDyn *)a);
+  ScrDyn *held_b = scr_dyn_retain((ScrDyn *)b);
+  bool same = scr_assert_dyn_deep_eq_body(a, b);
+  scr_dyn_release(held_a);
+  scr_dyn_release(held_b);
+  return same;
+}
 
 static bool scr_assert_loose_eq(const ScrDyn *a, const ScrDyn *b);
 
@@ -1396,7 +1412,18 @@ static bool scr_assert_loose_array(const ScrDyn *a, const ScrDyn *b) {
   return true;
 }
 
+static bool scr_assert_loose_eq_body(const ScrDyn *a, const ScrDyn *b);
 static bool scr_assert_loose_eq(const ScrDyn *a, const ScrDyn *b) {
+  if (a == NULL || b == NULL) return a == b;
+  ScrDyn *held_a = scr_dyn_retain((ScrDyn *)a);
+  ScrDyn *held_b = scr_dyn_retain((ScrDyn *)b);
+  bool same = scr_assert_loose_eq_body(a, b);
+  scr_dyn_release(held_a);
+  scr_dyn_release(held_b);
+  return same;
+}
+
+static bool scr_assert_loose_eq_body(const ScrDyn *a, const ScrDyn *b) {
   if (a == b) return true;
   if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("deep equality");

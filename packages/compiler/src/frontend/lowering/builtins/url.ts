@@ -1,12 +1,5 @@
 import { keyedHelperName } from "../stable-names.js";
-import {
-  nodeThrowExpr,
-  boolLit,
-  countedFor,
-  strLit,
-  varRef,
-  dynUndefinedExpr,
-} from "../../../ir/build.js";
+import { nodeThrowExpr, countedFor, strLit, varRef, dynUndefinedExpr } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer, own } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
@@ -302,9 +295,6 @@ function spreadAppender(lowerer: Lowerer, shapeId: string, loc: SrcLoc): string 
   locals.push({ id: "keys.0", name: "keys", type: keysType, mutable: false });
   params.push({ localId: "snap.0", name: "snap", type: DYN });
   locals.push({ id: "snap.0", name: "snap", type: DYN, mutable: false });
-  fields.forEach((_field, index) => {
-    locals.push({ id: `seen.${index}`, name: `seen${index}`, type: BOOL, mutable: true });
-  });
   locals.push({ id: "i.0", name: "i", type: F64, mutable: true });
   const fn: IrFunction = { name, params, returnType: SEARCH_PARAMS_T, locals, body: [], loc };
   const finalize = (): void => {
@@ -351,13 +341,10 @@ function spreadAppender(lowerer: Lowerer, shapeId: string, loc: SrcLoc): string 
         loc,
       };
     } else {
-      // A kept source lists the record's own keys in the order it created
-      // them; the snapshot copied at the spread position carries exactly
-      // those keys and values. Append every key it lists: a declared field
-      // through its captured typed value, any other key (an own key the
-      // TypeScript type does not declare) through the copied value. Then
-      // append each declared field that is present now but was not listed —
-      // a field assigned to the record after its source was captured.
+      // The snapshot copied at the spread position carries the record's own
+      // keys and values in the order the record enumerates them. Append
+      // every key it lists with the copied value; a declared index-key field
+      // was appended, ascending first, by the caller.
       const keyAt = (): IrExpr => ({
         kind: "arrayGet",
         arr: varRef("keys.0", keysType, loc),
@@ -365,19 +352,7 @@ function spreadAppender(lowerer: Lowerer, shapeId: string, loc: SrcLoc): string 
         type: STRING,
         loc,
       });
-      const appendField = (field: { name: string; type: IrType }, index: number): IrStmt => ({
-        kind: "assign",
-        localId: "acc.0",
-        value: urlspEntry(
-          varRef("acc.0", SEARCH_PARAMS_T, loc),
-          field.name,
-          loc,
-          spreadEntryValue(field.type, varRef(`v.${index}`, field.type, loc)),
-          loc,
-        ),
-        loc,
-      });
-      const undeclaredKey = (): IrStmt => ({
+      const appendKey: IrStmt = {
         kind: "assign",
         localId: "acc.0",
         value: {
@@ -406,23 +381,11 @@ function spreadAppender(lowerer: Lowerer, shapeId: string, loc: SrcLoc): string 
           loc,
         },
         loc,
-      });
-      let chain: IrStmt = undeclaredKey();
+      };
+      let chain: IrStmt = appendKey;
       for (let index = fields.length - 1; index >= 0; index--) {
         const field = fields[index]!;
-        const then: IrStmt[] = [
-          { kind: "assign", localId: `seen.${index}`, value: boolLit(true, loc), loc },
-        ];
-        // Index keys were appended by the caller, ascending, before this
-        // call; the declared field only marks the source key as listed.
-        if (!isIndexKey(field.name))
-          then.push({
-            kind: "if",
-            cond: varRef(`has.${index}`, BOOL, loc),
-            then: [appendField(field, index)],
-            else_: null,
-            loc,
-          });
+        if (!isIndexKey(field.name)) continue;
         chain = {
           kind: "if",
           cond: {
@@ -433,7 +396,7 @@ function spreadAppender(lowerer: Lowerer, shapeId: string, loc: SrcLoc): string 
             type: BOOL,
             loc,
           },
-          then,
+          then: [],
           else_: [chain],
           loc,
         };
@@ -450,35 +413,10 @@ function spreadAppender(lowerer: Lowerer, shapeId: string, loc: SrcLoc): string 
         },
         () => [chain],
       );
-      const late: IrStmt[] = [];
-      for (let index = 0; index < fields.length; index++) {
-        const field = fields[index]!;
-        if (isIndexKey(field.name)) continue;
-        late.push({
-          kind: "if",
-          cond: {
-            kind: "logical",
-            op: "&&",
-            left: varRef(`has.${index}`, BOOL, loc),
-            right: {
-              kind: "unary",
-              op: "!",
-              operand: varRef(`seen.${index}`, BOOL, loc),
-              type: BOOL,
-              loc,
-            },
-            type: BOOL,
-            loc,
-          },
-          then: [appendField(field, index)],
-          else_: null,
-          loc,
-        });
-      }
       order = {
         kind: "if",
         cond: varRef("src.0", BOOL, loc),
-        then: [fromSource, ...late],
+        then: [fromSource],
         else_: walks[0] ?? [],
         loc,
       };
@@ -781,23 +719,19 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
           },
           loc: group.decl.loc,
         });
-        const view = lowerer.declareHiddenLocal("%spSourceView", DYN);
+        // The record's own live view is the own-key answer every surface
+        // reads: it carries the retained source's keys and every field the
+        // record holds now, including one written after the conversion (the
+        // kept source itself does not receive that write). Copy it HERE, at
+        // the spread's position, so a later initializer that mutates the
+        // record cannot change what the spread copies.
+        const view = lowerer.declareHiddenLocal("%spLive", DYN);
         stmts.push({
           kind: "varDecl",
           localId: view.id,
-          init: {
-            kind: "libCall",
-            fn: "record.sourceView",
-            args: [sourceRef],
-            type: DYN,
-            loc: group.decl.loc,
-          },
-          loc: group.decl.loc,
+          init: { kind: "dynFrom", value: sourceRef, liveRef: true, type: DYN, loc },
+          loc,
         });
-        // The kept source is a live view of the record: copy its own keys
-        // and values HERE, at the spread's position, so a later initializer
-        // that mutates the record cannot change what the spread copies (and
-        // an own key the TypeScript type does not declare is copied too).
         const snapshot = lowerer.declareHiddenLocal("%spSnapshot", DYN);
         stmts.push({
           kind: "varDecl",

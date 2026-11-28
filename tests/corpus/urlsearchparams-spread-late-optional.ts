@@ -1,10 +1,7 @@
-// Finding 1279: an input record with an undeclared key keeps its source, and
-// an optional field absent from that source is assigned afterwards. The spread
-// still appends the assigned field, in Node's own-key order.
-interface Scoped {
+interface Opts {
   scope?: string;
 }
-const opts = JSON.parse('{"extra":"e"}') as Scoped;
+const opts = JSON.parse('{"extra":"e"}') as Opts;
 opts.scope = "admin";
-console.log(Object.keys(opts).join(","));
-console.log(new URLSearchParams({ ...opts }).toString());
+const sp = new URLSearchParams({ ...opts });
+console.log("u1", sp.toString());

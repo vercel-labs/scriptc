@@ -351,6 +351,10 @@ jobs:
         if: matrix.cli != ''
         env:
           SCRIPTC_TARGET: ${{ matrix.cli_target }}
+          # The self-build prints its phases with each one's resident set
+          # (`scriptc timing`), so a build whose memory does not fit the host
+          # says so in the log and not only in its wall time.
+          SCRIPTC_TIMING: "1"
         run: |
           pnpm --filter @scriptc/compiler --filter scriptc build
           pnpm --filter @scriptc/${{ matrix.cli }} build:native

@@ -27,3 +27,18 @@ class ClearingKey {
 }
 cleared.set(new ClearingKey(), 1);
 show("map-clear", () => assert.ifError(cleared));
+
+// An accessor whose getter deletes its own descriptor: the getter keeps
+// running after its property (and the function's own entry) is gone.
+const deleting = () => {
+  const e = new Error("x");
+  Reflect.defineProperty(e, "cause", {
+    configurable: true,
+    get() {
+      delete this.cause;
+      return 1;
+    },
+  });
+  return e;
+};
+show("self-deleting-getter", () => assert.deepStrictEqual(deleting(), deleting()));

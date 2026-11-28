@@ -737,10 +737,15 @@ static bool scr_assert_same_error_class(const ScrDyn *a, const ScrDyn *b) {
 static ScrDyn *scr_assert_own_value(const ScrDyn *owner, ScrDynProp ent) {
   if (!ent.accessor) return scr_dyn_retain(ent.value);
   if (!ent.getter) return scr_dyn_retain(scr_dyn_undefined());
-  /* The getter runs as a method of the object it is read from. */
+  /* The getter runs as a method of the object it is read from. It is
+   * retained for the call: a configurable accessor's getter can delete its
+   * own property while it runs, which would release the only reference to
+   * the function box the call is executing. */
+  ScrDyn *getter = scr_dyn_retain(ent.getter);
   scr_dyn_this_push_dyn(owner);
-  ScrDyn *value = scr_dyn_call(ent.getter, NULL, 0, "get");
+  ScrDyn *value = scr_dyn_call(getter, NULL, 0, "get");
   scr_dyn_this_pop();
+  scr_dyn_release(getter);
   return value;
 }
 
@@ -971,9 +976,14 @@ static ScrDyn *scr_assert_error_prop(const ScrDyn *d, const char *key, size_t le
     ScrDynProp ent = scr_dyn_obj_prop_at(o, i);
     if (!ent.accessor) return scr_dyn_retain(ent.value);
     if (!ent.getter) return scr_dyn_retain(scr_dyn_undefined());
+    /* The getter is retained for the call: a configurable accessor's getter
+     * can delete its own property while it runs, releasing the only
+     * reference to the function box being executed. */
+    ScrDyn *getter = scr_dyn_retain(ent.getter);
     scr_dyn_this_push_dyn(d);
-    ScrDyn *value = scr_dyn_call(ent.getter, NULL, 0, key);
+    ScrDyn *value = scr_dyn_call(getter, NULL, 0, key);
     scr_dyn_this_pop();
+    scr_dyn_release(getter);
     return value;
   }
   return scr_dyn_retain(scr_dyn_undefined());

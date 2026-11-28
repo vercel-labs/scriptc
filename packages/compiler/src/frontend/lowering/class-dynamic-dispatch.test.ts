@@ -52,6 +52,7 @@ function context() {
     shareHelper: () => {},
     subclassLinks: 0,
     constructedClassCount: () => -1,
+    hasNodeIslands: () => false,
     diags: [],
     prototypeMethodAccesses: new Map(),
     protocolDispatches: new Map(),

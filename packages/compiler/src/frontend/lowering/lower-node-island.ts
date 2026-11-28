@@ -27,7 +27,8 @@ import { extendsElementOf } from "../heritage-elements.js";
 import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
 import { PoisonError, newFnCtx, type Lowerer } from "./lowerer.js";
-import { genericOverrideBelow } from "./lower-classes.js";
+import { exactClassCrossing } from "./exact-class.js";
+import { findMethodOn, genericOverrideBelow } from "./lower-classes.js";
 import { isOptionalChainTail } from "./expressions/optional-chains.js";
 import {
   BOOL,
@@ -1921,6 +1922,30 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
   if (kind !== null) lowerer.refuseIslandWorkerValue(node, kind);
 }
 
+/** An argument of a call whose callee is a checked-dynamic (island) value: a class-typed argument
+ * crosses with the class it has at run time, and that class's method table is registered beside
+ * it. Everything else crosses as it always did. (This runs before the island analysis a full
+ * crossing needs, so it uses the class tables directly rather than toIsland.) */
+export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  const lowered = lowerer.lowerExpr(node);
+  if (lowered.type.kind === "object") {
+    const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+      withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
+    );
+    if (exact !== null) return exact;
+    // A class below no other has one class to cross at, its own: the tests have nothing to
+    // tell apart, but its method table still has to be registered beside it (an app class's
+    // table exists nowhere else), or the island's call reads undefined.
+    return withClassMethods(
+      lowerer,
+      lowerer.coerceInto(node, lowered, DYN),
+      lowered.type.className,
+      node,
+    );
+  }
+  return lowerer.coerceInto(node, lowered, DYN);
+}
+
 function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
   const islands = lowerer.nodeIslands!;
   const inner = withoutParenthesesTypeWrappers(node);
@@ -1948,6 +1973,14 @@ function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
   // that is the named refusal, where the unboxed value reached the IR
   // validator as an internal error.
   const boxed = (lowered: IrExpr): IrExpr => {
+    // A class-typed value crosses at the class it has at run time, and each branch registers that
+    // class's method table beside the value (an app class's table exists nowhere else).
+    if (lowered.type.kind === "object") {
+      const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+        withClassMethods(lowerer, lowerer.coerceToExpected(v, DYN), className, node),
+      );
+      if (exact !== null) return exact;
+    }
     const value = lowerer.coerceToExpected(lowered, DYN);
     if (value.type.kind !== "dyn")
       boundaryFail(
@@ -2095,18 +2128,64 @@ function classMethodsBuilderOf(
     for (const m of [...(c.def.methods ?? []), ...(c.genericMethods?.keys() ?? [])])
       if (!names.includes(m) && (islandMethodName(m) || islandAccessorName(m))) names.push(m);
   }
+  // A BASE-typed slot builds this table for the STATIC class, while the
+  // value crossing the boundary can be any subclass at run time and the
+  // island dispatches accessors on the instance's own class. A decorated
+  // member declared by a descendant would therefore be bypassed; refuse the
+  // crossing instead of compiling it with the wrapper skipped.
+  for (const candidate of lowerer.classes.values()) {
+    if (candidate === info) continue;
+    if (candidate.legacyMemberDecorations === undefined) continue;
+    if (!lowerer.isSubclassOf(candidate.def.name, info.def.name)) continue;
+    const first = candidate.legacyMemberDecorations[0]!;
+    lowerer.unsupported(
+      "SC1090",
+      first.decorators[0] ?? first.parameters[0]!.decorators[0]!,
+      `an instance crossing into a Node island through a '${className}' slot whose class '${candidate.def.jsName ?? candidate.def.name}' declares legacy member decorations (the island accessor table is built from the static class, so the descendant's decorated member would be bypassed — pass the instance's own class type, or remove the decorations)`,
+    );
+  }
   if (names.length === 0) return null;
+  // A decorated accessor's replacement lives on the reflected prototype,
+  // while this island table can only hold the declared accessor halves: an
+  // island read or write would bypass the decorator's wrapper. Refuse the
+  // crossing instead of compiling it with the guard silently skipped.
+  const decoratedAccessorOn = (owner: typeof info, property: string): boolean => {
+    for (
+      let c = owner as typeof info | undefined;
+      c !== undefined;
+      c = c.def.base ? lowerer.classes.get(c.def.base) : undefined
+    ) {
+      const entry = c.legacyMemberDecorations?.find(
+        (m) => m.kind === "accessor" && m.name === property,
+      );
+      if (entry !== undefined) return true;
+    }
+    return false;
+  };
   const builder = `%island.methods:${className}`;
   if (!lowerer.classMethodValueHelpers.has(builder)) {
     lowerer.classMethodValueHelpers.add(builder);
     const fields: { key: IrExpr; value: IrExpr }[] = [];
     for (const m of names) {
+      const accessorHalf = /^(?:get|set):(.+)$/.exec(m);
+      if (accessorHalf !== null && decoratedAccessorOn(info, accessorHalf[1]!))
+        lowerer.unsupported(
+          "SC1090",
+          blame,
+          `accessor decorators on '${className}' with Node islands (an instance crossing into an island reads the island accessor table, which holds the declared accessor, so a decorator-installed replacement would be bypassed)`,
+        );
       // A generic method a subclass overrides has no value this table can
       // hold — the island dispatches by static class, so the overriding
       // class decides — and the lowering refuses the value: the table leaves
       // the member out instead of failing the build that shares the class.
       if (genericOverrideBelow(info, m)) continue;
-      const method = classMethodValue(lowerer, blame, info, m, loc);
+      // An abstract member has no body to answer with. A class with instances overrides it, and
+      // the class that declares it has none, so the table leaves it out rather than refusing the
+      // build (a value typed as the abstract class still crosses, with its concrete methods).
+      if (findMethodOn(lowerer, info, m)?.sig.abstract === true) continue;
+      // A method an island calls returns its class-typed result with the class it has at run
+      // time, so a canvas obtained as HTMLElement answers getContext and its fields.
+      const method = classMethodValue(lowerer, blame, info, m, loc, { exactReturn: true });
       if (method === null) continue;
       fields.push({
         key: { kind: "strLit", value: m, type: STRING, loc },
@@ -2778,6 +2857,14 @@ export function lowerIslandExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr |
     if (!isForeignExpr(lowerer, callee)) return null;
     lowerer.usesNodeIsland = true;
     const fn = lowerer.lowerExpr(callee);
+    // A callee the program compiles (a function of a package that is BOTH
+    // statically compiled and named by an island's declarations, such as
+    // the `ai` package's gateway() in ai-cli) lowers to a native function
+    // value. The island bridge would hand Node a native closure it cannot
+    // call, and the IR validator refuses the call outright ("arg 0:
+    // expected dyn, got func"); it is a native call, so decline here and
+    // let the generic call lowering take it.
+    if ((fn.type.kind as string) === "func") return null;
     return fromIsland(
       lowerer,
       {
@@ -3259,15 +3346,46 @@ function memberName(m: ts.ClassElement): string | null {
   return null;
 }
 
+/** Whether a static field initializer reads `this` or `super`, which the
+ * class object's own creation has not made available to the native term that
+ * evaluates it. */
+function staticInitializerUsesClassBinding(initializer: ts.Expression | undefined): boolean {
+  if (initializer === undefined) return false;
+  let found = false;
+  const walk = (node: ts.Node): void => {
+    if (found) return;
+    if (node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(initializer);
+  return found;
+}
+
 /** What NI-5b does not build yet, or null. */
 function islandSubclassRefusal(decl: ts.ClassDeclaration): { node: ts.Node; what: string } | null {
   for (const m of decl.members.nodes) {
     if (ts.isSemicolonClassElement(m)) continue;
     const mods = m.modifiers?.nodes ?? [];
-    if (mods.some((x) => x.kind === ts.SyntaxKind.StaticKeyword))
-      return { node: m, what: "static members" };
     if (mods.some((x) => x.kind === ts.SyntaxKind.Decorator))
       return { node: m, what: "decorators" };
+    if (ts.isClassStaticBlockDeclaration(m)) return { node: m, what: "static blocks" };
+    if (mods.some((x) => x.kind === ts.SyntaxKind.StaticKeyword)) {
+      // A static field is a property the JavaScript class object holds, which
+      // `nodeIsland.defineField` gives it (clipanion's `static paths`). The
+      // other static forms need the class's own definition to carry them.
+      if (ts.isPropertyDeclaration(m)) {
+        if (memberName(m) === null || mods.some((x) => x.kind === ts.SyntaxKind.AccessorKeyword))
+          return { node: m, what: "static private, computed or accessor members" };
+        if (staticInitializerUsesClassBinding(m.initializer))
+          return { node: m, what: "a static field initializer that reads 'this' or 'super'" };
+        continue;
+      }
+      if (ts.isClassStaticBlockDeclaration(m)) return { node: m, what: "static blocks" };
+      return { node: m, what: "static methods or accessors" };
+    }
     if (ts.isConstructorDeclaration(m)) {
       if (m.parameters.nodes.some((p) => (p.modifiers?.nodes.length ?? 0) > 0))
         return { node: m, what: "constructor parameter properties" };
@@ -3405,6 +3523,7 @@ export function lowerIslandSubclass(lowerer: Lowerer, decl: ts.ClassDeclaration)
   const getters: { key: IrExpr; value: IrExpr }[] = [];
   const setters: { key: IrExpr; value: IrExpr }[] = [];
   const fields: ts.PropertyDeclaration[] = [];
+  const staticFields: ts.PropertyDeclaration[] = [];
   let ctor: IrExpr = dynUndefinedExpr(loc);
   const key = (name: string): IrExpr => ({ kind: "strLit", value: name, type: STRING, loc });
   for (const m of decl.members.nodes) {
@@ -3429,7 +3548,8 @@ export function lowerIslandSubclass(lowerer: Lowerer, decl: ts.ClassDeclaration)
     } else if (ts.isPropertyDeclaration(m)) {
       const mods = m.modifiers?.nodes ?? [];
       if (mods.some((x) => x.kind === ts.SyntaxKind.DeclareKeyword)) continue;
-      fields.push(m);
+      if (mods.some((x) => x.kind === ts.SyntaxKind.StaticKeyword)) staticFields.push(m);
+      else fields.push(m);
     }
   }
   const fieldsFn: IrExpr =
@@ -3463,7 +3583,7 @@ export function lowerIslandSubclass(lowerer: Lowerer, decl: ts.ClassDeclaration)
     type: DYN,
     loc,
   });
-  return {
+  const create: IrStmt = {
     kind: "assign",
     localId: global.id,
     value: {
@@ -3475,6 +3595,27 @@ export function lowerIslandSubclass(lowerer: Lowerer, decl: ts.ClassDeclaration)
     },
     loc,
   };
+  if (staticFields.length === 0) return create;
+  // Static fields are properties of the class object itself, which the
+  // JavaScript constructor is once `nodeIsland.subclass` returns it. Each
+  // initializer evaluates here, in declaration order, as Node evaluates a
+  // class's static fields when the class definition runs.
+  const defines: IrStmt[] = staticFields.map((f) => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "nodeIsland.defineField",
+      args: [
+        varRef(global.id, DYN, locOf(f)),
+        key(memberName(f)!),
+        f.initializer !== undefined ? toIsland(lowerer, f.initializer) : dynUndefinedExpr(locOf(f)),
+      ],
+      type: VOID,
+      loc: locOf(f),
+    },
+    loc: locOf(f),
+  }));
+  return { kind: "block", body: [create, ...defines], loc };
 }
 
 /** The function whose `this` an expression inside a class member sees,

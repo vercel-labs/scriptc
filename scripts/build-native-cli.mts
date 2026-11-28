@@ -9,9 +9,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, totalmem } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getHeapStatistics } from "node:v8";
 import { gunzipSync } from "node:zlib";
 import { compile } from "../packages/compiler/src/index.js";
 import { NATIVE_TARGETS, nativeCodegenTarget } from "../packages/compiler/src/backend/targets.js";
@@ -21,6 +22,40 @@ import { prebuiltLibDiagnosticsText } from "../packages/compiler/src/frontend/ts
 import { REFRESH_COMMAND, judgeProfileMatch } from "./build-native-cli-profile.mjs";
 import { stageNativeCliAssets } from "./native-cli-assets.mjs";
 import type { NativeToolchainManifest } from "../packages/compiler/src/native/toolchain.js";
+
+/** The old-space limit this build takes on this host. V8 grows the heap to its
+ * limit before it collects, and the platform packages' build:native scripts
+ * pass --max-old-space-size=8192: on the macOS arm64 release runner (7 GB of
+ * memory) the build's heap then grows past what the machine has, and the emit
+ * pages for minutes. A host with the memory for 8192 MB keeps it; a smaller
+ * one gets a limit it can hold. SCRIPTC_NATIVE_HEAP_MB sets the limit for a
+ * measurement. */
+function heapLimitMb(): number {
+  const forced = Number(process.env["SCRIPTC_NATIVE_HEAP_MB"] ?? "");
+  if (Number.isFinite(forced) && forced >= 1024) return forced;
+  const totalMb = Math.floor(totalmem() / (1024 * 1024));
+  return Math.min(8192, Math.max(3072, Math.floor(totalMb * 0.8)));
+}
+
+const heapLimit = heapLimitMb();
+// The limit is the process's at launch, so a build started with a larger one
+// (the scripts' 8192, or a parent's NODE_OPTIONS) runs again with this one.
+if (process.env["SCRIPTC_NATIVE_HEAP_SIZED"] !== "1") {
+  const current = Math.floor(getHeapStatistics().heap_size_limit / (1024 * 1024));
+  if (current > heapLimit) {
+    const run = spawnSync(
+      process.execPath,
+      [
+        ...process.execArgv.filter((arg) => !arg.startsWith("--max-old-space-size")),
+        `--max-old-space-size=${heapLimit}`,
+        fileURLToPath(import.meta.url),
+        ...process.argv.slice(2),
+      ],
+      { stdio: "inherit", env: { ...process.env, SCRIPTC_NATIVE_HEAP_SIZED: "1" } },
+    );
+    process.exit(run.status ?? 1);
+  }
+}
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const output = resolve(process.argv[2] ?? join(root, ".scriptc/native-cli"));

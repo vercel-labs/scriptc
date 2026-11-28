@@ -24,3 +24,12 @@ const { readFileSync: bareRead } = require("fs");
 console.log(bareRead("v"));
 const bareInspect = require("util").inspect;
 console.log(bareInspect("u"));
+
+// A handler declared BEFORE the policy, invoked after it: Node's require
+// delegates to module.require when the call runs, so the policy answers it.
+// Source position says nothing about when a function body runs.
+function installed() {
+  return module.require("fs").readFileSync("/etc/hostname");
+}
+module["require"] = loader;
+console.log(installed("fs"));

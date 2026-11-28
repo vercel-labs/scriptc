@@ -1008,14 +1008,33 @@ function statementSlotOf(node: ts.Node, sf: ts.SourceFile): StatementSlot | null
     if (ts.isFunctionLike(cur)) return null;
     if (ts.isStatement(cur) && cur.parent !== undefined) {
       const parent = cur.parent;
-      const ordered =
+      const list =
         parent === sf ||
         ts.isBlock(parent) ||
         ts.isModuleBlock(parent) ||
         ts.isCaseBlock(parent) ||
         ts.isCaseClause(parent) ||
         ts.isDefaultClause(parent);
-      return { parent, pos: cur.pos, ordered };
+      // A statement that can run MORE THAN ONCE — inside a loop body, or a
+      // labeled statement a `continue` can re-enter — has no single place in
+      // time: a write that follows it in the text may already have run on an
+      // earlier pass, so its position orders nothing.
+      let repeated = false;
+      for (let p: ts.Node | undefined = cur.parent; p !== undefined && p !== sf; p = p.parent) {
+        if (
+          ts.isForStatement(p) ||
+          ts.isForInStatement(p) ||
+          ts.isForOfStatement(p) ||
+          ts.isWhileStatement(p) ||
+          ts.isDoStatement(p) ||
+          ts.isLabeledStatement(p)
+        ) {
+          repeated = true;
+          break;
+        }
+        if (ts.isFunctionLike(p)) return null;
+      }
+      return { parent, pos: cur.pos, ordered: list && !repeated };
     }
     if (cur.parent === undefined || cur.parent === sf) {
       return ts.isStatement(cur) ? { parent: sf, pos: cur.pos, ordered: true } : null;
@@ -1040,24 +1059,55 @@ function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
 }
 
 /** Every place a file writes the module object's own `require` member — by
- * name, a literal computed key, or `delete` — as statement slots, plus
- * whether a write sits where its position says nothing about when it runs
- * (inside a function or class body). */
+ * name, a literal computed key, or `delete`. A write is either an ORDERED
+ * statement (its slot's position is when it runs) or one inside a repeating
+ * container (a loop or a labeled statement), where only the container's own
+ * position says when it can first run; `null` region means the container
+ * itself cannot be ordered. */
 interface ModuleRequireWrites {
   slots: StatementSlot[];
-  nested: boolean;
+  repeats: (StatementSlot | null)[];
 }
 
 const moduleRequireWrites = new WeakMap<ts.SourceFile, ModuleRequireWrites>();
 
+/** The outermost loop or labeled statement containing `node`, or null. */
+function outermostRepeatingStatement(node: ts.Node, sf: ts.SourceFile): ts.Node | null {
+  let outermost: ts.Node | null = null;
+  for (let p: ts.Node | undefined = node; p !== undefined && p !== sf; p = p.parent) {
+    if (
+      ts.isForStatement(p) ||
+      ts.isForInStatement(p) ||
+      ts.isForOfStatement(p) ||
+      ts.isWhileStatement(p) ||
+      ts.isDoStatement(p) ||
+      ts.isLabeledStatement(p)
+    )
+      outermost = p;
+  }
+  return outermost;
+}
+
 function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequireWrites {
   const cached = moduleRequireWrites.get(sf);
   if (cached !== undefined) return cached;
-  const found: ModuleRequireWrites = { slots: [], nested: false };
+  const found: ModuleRequireWrites = { slots: [], repeats: [] };
   const note = (n: ts.Node): void => {
     const slot = statementSlotOf(n, sf);
-    if (slot === null) found.nested = true;
-    else found.slots.push(slot);
+    if (slot !== null && slot.ordered) {
+      found.slots.push(slot);
+      return;
+    }
+    // The write sits where it can run more than once (or inside a function):
+    // only its repeating container's own place says when it can first run.
+    for (let p: ts.Node | undefined = n; p !== undefined && p !== sf; p = p.parent) {
+      if (ts.isFunctionLike(p)) {
+        found.repeats.push(null);
+        return;
+      }
+    }
+    const outer = outermostRepeatingStatement(n, sf);
+    found.repeats.push(outer === null ? null : statementSlotOf(outer, sf));
   };
   ts.walkPreorder(sf, (n) => {
     if (
@@ -1076,26 +1126,28 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
 
 /** Whether a require site may see a REPLACED `module.require` when it runs.
  * Node's require delegates to that member at call time, so the answer is only
- * "no" when every write provably runs after the site: the site and every
- * write are ordered siblings in one statement list and the write precedes it.
- * Anything else — a function body, a different block, an unordered position,
- * a later position in another container — leaves the replacement possible and
- * the site takes the dynamic lookup. Two require statements are TWO slots
- * even when one statement encloses both: the list, not the enclosing
- * statement, is the unit whose order is real. */
+ * "no" when every write provably runs after the site: the site is an ordered
+ * statement, and every write is either an ordered later sibling in the same
+ * statement list or lies in a repeating container that starts later in that
+ * list. Anything else — a function body, a site that can run more than once,
+ * a different list, a container that cannot be ordered — leaves the
+ * replacement possible and the site takes the dynamic lookup. */
 export function writesModuleRequire(lowerer: Lowerer, node: ts.Node): boolean {
   if (lowerer.moduleRequireWritesIgnored > 0) return false;
   const sf = ts.getSourceFileOfNode(node);
   const writes = moduleRequireWritesOf(lowerer, sf);
-  if (writes.slots.length === 0 && !writes.nested) return false;
+  if (writes.slots.length === 0 && writes.repeats.length === 0) return false;
   const call = statementSlotOf(node, sf);
-  if (call === null || !call.ordered || writes.nested) return true;
+  if (call === null || !call.ordered) return true;
   for (const write of writes.slots) {
-    if (!write.ordered || write.parent !== call.parent) return true;
+    if (write.parent !== call.parent) return true;
     if (write.pos < call.pos) return true;
   }
-  // Every write is an ordered sibling AFTER the site in the same list: it
-  // has not run when the site does.
+  for (const region of writes.repeats) {
+    if (region === null || !region.ordered || region.parent !== call.parent) return true;
+    // The loop starts before the site: an earlier pass may have installed it.
+    if (region.pos < call.pos) return true;
+  }
   return false;
 }
 /** `module.require` read in a file that writes that member: the value the

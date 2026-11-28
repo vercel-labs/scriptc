@@ -82,6 +82,7 @@ import {
   setProjectRealm,
 } from "./resolve.js";
 import { probeNodeImportRefusal, probeNodeRequireRefusal } from "./npm.js";
+import { dataModuleUrlOfVirtualPath, decodeDataModuleUrl } from "./data-module.js";
 import { boundSpecifier, specifierBoundContextOf } from "./specifier-bounds.js";
 import type { SpecifierBoundContext } from "./specifier-bounds.js";
 import {
@@ -2703,8 +2704,19 @@ export function loadProgram(
     const source = trackedReadSource(path);
     return source === null ? undefined : (scriptcConditionManifestAt(path, source) ?? undefined);
   };
+  // A decoded `data:` module is served as a virtual file: its path encodes the
+  // URL, so the shadow answers it without a pre-scan of the import graph
+  // (data-module.ts). The extension carries the module kind, so a JSON module
+  // is decoded with Node's import attribute.
+  const dataModuleSource = (path: string): string | undefined => {
+    const url = dataModuleUrlOfVirtualPath(path);
+    if (url === null) return undefined;
+    const decoded = decodeDataModuleUrl(url, path.endsWith(".json") ? "json" : "javascript");
+    return "kind" in decoded ? decoded.text : undefined;
+  };
   const fsShadow = {
     readFile: (path: string) =>
+      dataModuleSource(path) ??
       voidCasts(
         path,
         npmShadow?.readFile(path) ??

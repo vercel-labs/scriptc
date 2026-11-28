@@ -123,7 +123,12 @@ import {
   isUnloadedPackage,
   npmStaticOmitsPackage,
 } from "./package-shims.js";
-import { provenanceEntryFor, provenancePaths } from "./provenance-registry.js";
+import {
+  isProvenanceSourceFile,
+  provenanceEntryFor,
+  provenanceLibs,
+  provenancePaths,
+} from "./provenance-registry.js";
 import { cjsLexedExportsOfFile, cjsVisibleNames } from "./cjs-syntax.js";
 import {
   ambientDtsPath,
@@ -1958,6 +1963,16 @@ function loadProgram7(
   // source files the preflight resolver answers — the checker types the
   // driver against the package's real TypeScript, not its shipped .d.ts.
   const provenance = provenancePaths();
+  if (provenance !== null) {
+    // A mapped package's source is checked with the "lib" entries its own
+    // tsconfig names: the fetched tree is not the project the entry's
+    // tsconfig describes.
+    const libs = provenanceLibs();
+    if (libs.length > 0) {
+      const lib = (options.lib as string[] | undefined) ?? [];
+      options = { ...options, lib: [...new Set([...lib, ...libs])] };
+    }
+  }
   if (provenance !== null || externalTypes.size > 0) {
     const paths: Record<string, string[]> = {
       ...(configuredPaths as Record<string, string[]> | undefined),
@@ -2975,9 +2990,19 @@ function jsOpinionOf7(
   projectCheckJs: boolean,
   syntacticOf: (sf: ts.SourceFile) => readonly ts.Diagnostic[],
 ): Opinion | null {
-  if (d.fileName === undefined || !isJsSourceFileName(d.fileName)) return null;
+  if (d.fileName === undefined) return null;
+  // A fetched package's TypeScript source (--provenance-sources) is checked
+  // in the app's world: scriptc's deliberate checker differences apply to it
+  // as they do to a dependency's JavaScript, so the "checker" opinions do.
+  const provenanceSource = !isJsSourceFileName(d.fileName) && isProvenanceSourceFile(d.fileName);
+  if (!isJsSourceFileName(d.fileName) && !provenanceSource) return null;
   const opinion = jsOpinion(d.code);
   if (opinion === null) return null;
+  // Only the "checker" rows that change nothing at run time (an unused
+  // suppression): a row whose construct the lowering does differently for
+  // typed code (TS2366's ending-return fallthrough compiles into the
+  // unreachable trap) must keep its diagnostic.
+  if (provenanceSource && !(opinion.view === "checker" && d.code === 2578)) return null;
   const sf = p.getSourceFile(d.fileName);
   if (
     sf !== undefined &&

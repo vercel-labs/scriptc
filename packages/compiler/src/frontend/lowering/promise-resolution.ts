@@ -129,7 +129,13 @@ export function mayResolveThroughThen(lowerer: Lowerer, type: ts.Type): boolean 
     const then = checker.getPropertyOfType(part, "then");
     if (then !== undefined && mayBeCallable(lowerer, checker.getTypeOfSymbol(then))) return true;
     const mapped = lowerer.mapTypeOf(part);
-    if (mapped === null || mayHideThen(lowerer, mapped)) return true;
+    if (mapped === null) return true;
+    // A module namespace's properties ARE the checker's property table for
+    // it (the runtime namespace object is sealed), so the lookup above is
+    // the whole answer: a namespace with no `then` export — or one whose
+    // `then` export is not callable — resolves plainly, and needs no
+    // checked-dynamic slot to prove it.
+    if (mapped.kind !== "moduleNs" && mayHideThen(lowerer, mapped)) return true;
   }
   return false;
 }

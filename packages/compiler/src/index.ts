@@ -105,9 +105,7 @@ import {
   type NativeArtifactDependency,
 } from "./backend/native-toolchain.js";
 import { buildCacheRoot, prepareBuildCacheRoot, pruneBuildCache } from "./backend/build-cache.js";
-import { frontendEnvironment } from "./frontend/environment.js";
-import { observeUnits } from "./units/observe.js";
-import { ffiProfileDigest } from "./units/key.js";
+import { finishObservedUnits } from "./units/finalize.js";
 import { unitsModeRefusal, unitsModeValue } from "./units/mode.js";
 import {
   CcCompileError,
@@ -1247,43 +1245,6 @@ async function nodeUnitStore(
     )
     .digest("hex");
   return directoryUnitStore(directory, key);
-}
-
-/** SCRIPTC_UNITS=observe: report and store the unit graph, keys and
- * summaries of a build that already lowered. Report-only: a failure here
- * never fails the build. */
-async function finishObservedUnits(
-  observation: NonNullable<PreparedExecutableModule["unitObservation"]>,
-  opts: CompileRequestOptions,
-  ffi: FfiProfile | null,
-  buildPlatform: string,
-): Promise<void> {
-  const root = await prepareBuildCacheRoot(buildCacheRoot());
-  const storeRoot = root === null ? null : join(root, "units-v2");
-  let compilerIdentity: string | null = null;
-  if (storeRoot !== null) {
-    const implementation = await coverageCompilerIdentity(storeRoot);
-    compilerIdentity = implementation?.digest ?? null;
-  }
-  const protectedPaths = new Set<string>();
-  try {
-    observeUnits(
-      observation,
-      {
-        compilerIdentity,
-        target: nativeCodegenTarget()?.llvmTriple ?? buildPlatform,
-        optimization: opts.optimization ?? "release",
-        lowering: loweringOptions(opts),
-        ffiDigest: ffi === null ? null : ffiProfileDigest(ffi),
-        environment: frontendEnvironment().map(([name, value]) => [name, value ?? ""] as const),
-        storeRoot,
-      },
-      protectedPaths,
-    );
-  } catch {
-    /* the observation is a report, not a build step */
-  }
-  await pruneBuildCache(buildCacheRoot(), protectedPaths);
 }
 
 /** The paths an executable build writes, which the frontend's probes do not

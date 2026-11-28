@@ -142,6 +142,7 @@ export function observeUnits(
   const lowering = loweringKeyValue(context.lowering as Record<string, unknown>);
   for (const node of graph.units) {
     const keyInput: UnitKeyInput = {
+      unit: node.id,
       compiler: context.compilerIdentity,
       target: context.target,
       optimization: context.optimization,

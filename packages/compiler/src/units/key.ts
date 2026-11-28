@@ -90,6 +90,12 @@ export function ffiProfileDigest(profile: {
 
 /** Everything a unit's key is a function of. */
 export interface UnitKeyInput {
+  /** The unit's graph identity (`name@version`, with the graph's suffix when
+   * one build holds two copies of a version). Two packages that happen to
+   * ship the same relative paths with the same contents and dependencies
+   * are still different units, so their keys must differ. This is an
+   * identity, never an absolute path. */
+  unit: string;
   compiler: string | null;
   /** The target triple (or the build platform when no triple is known). */
   target: string;
@@ -111,6 +117,7 @@ export interface UnitKeyInput {
 function keyPayload(input: UnitKeyInput): { [key: string]: CanonicalValue } {
   return {
     schema: UNIT_KEY_SCHEMA,
+    unit: input.unit,
     compiler: input.compiler,
     target: input.target,
     optimization: input.optimization,

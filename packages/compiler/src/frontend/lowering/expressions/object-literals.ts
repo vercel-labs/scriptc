@@ -2111,8 +2111,10 @@ export function lowerObjectLiteral(
   // The order this literal creates its keys in (key-order-witness.ts).
   const orderSegments: KeyOrderSegment[] = [];
   // The literal's contributors when a spread drops source keys the target
-  // has no slot for (key-order-witness.ts keepWidthSpreads). Conditional
-  // spreads leave the literal to the static copy.
+  // has no slot for (key-order-witness.ts keepWidthSpreads). The per-field
+  // conditional-spread desugar leaves the literal to the static copy; a
+  // conditional spread lowered as a `Record | undefined` source contributes
+  // like any other spread source.
   const widthSegments: WidthSegment[] = [];
   let widthDrops = false;
   let widthBlocked = false;
@@ -2132,7 +2134,17 @@ export function lowerObjectLiteral(
     }
     if (ts.isSpreadAssignment(prop)) {
       const cs = conditionalSpreadOf(prop.expression) ?? andSpreadOf(lowerer, prop.expression);
-      if (cs && cs !== "unsupported") {
+      // A conditional spread carrying a key the target declares no slot for
+      // (`{ format, ...(m && { errorMessage: m }) }` into `{ format: string }`):
+      // Node's object holds that key whenever the spread runs. The per-field
+      // desugar has nowhere to put it, so the spread lowers as the
+      // `Record | undefined` source it is (cond once, the literal only when
+      // its arm is taken), which the record-arm copy below handles: declared
+      // keys copy when present and the others stay on the literal's kept
+      // source view.
+      const widthConditional =
+        cs && cs !== "unsupported" ? conditionalWidthSpread(lowerer, cs, shape, type) : null;
+      if (cs && cs !== "unsupported" && widthConditional === null) {
         widthBlocked = true;
         // `...(c ? { k: v } : {})` — one conditional field per carried
         // property at the spread's own position: cond evaluates exactly
@@ -2215,7 +2227,7 @@ export function lowerObjectLiteral(
       // once, including empty sources and those whose fields are all
       // overridden. Field snapshots above preserve the copy order.
       const srcNode = spreadSourceNode(lowerer, prop.expression);
-      const condRecord = conditionalRecordSpreadOf(lowerer, prop.expression);
+      const condRecord = widthConditional ?? conditionalRecordSpreadOf(lowerer, prop.expression);
       let srcLowered = capture(
         condRecord !== null
           ? lowerConditionalRecordSpread(lowerer, condRecord, locOf(prop))
@@ -2227,7 +2239,7 @@ export function lowerObjectLiteral(
         const narrowed = checkedSpreadSource(lowerer, srcNode, srcLowered);
         if (narrowed !== null) srcLowered = capture(narrowed);
       }
-      if (condRecord !== null || srcLowered.kind !== "varRef") widthBlocked = true;
+      if (srcLowered.kind !== "varRef") widthBlocked = true;
       else {
         widthSegments.push({ kind: "spread", value: srcLowered });
         if (srcLowered.type.kind === "dyn") widthDynSource = true;
@@ -3917,6 +3929,27 @@ export function conditionalRecordSpreadOf(
   const source = sourceIsTrue ? whenTrue : whenFalse;
   if (lowerer.mapTypeOf(lowerer.typeOf(source))?.kind !== "record") return null;
   return { cond: e.condition, source, whenTrue: sourceIsTrue };
+}
+
+/** A conditional spread (conditionalSpreadOf / andSpreadOf) whose carrier
+ * literal holds a key the closed target shape declares no slot for, as the
+ * `c ? literal : undefined` source lowerConditionalRecordSpread builds. Null
+ * when every carried key has a slot (the per-field desugar handles those),
+ * when the target is an index-signature or tuple shape, or when the target
+ * cannot hold a kept source for the extra keys (recordMayKeepSource). */
+function conditionalWidthSpread(
+  lowerer: Lowerer,
+  cs: { cond: ts.Expression; props: CondSpreadProp[]; whenTrue: boolean },
+  shape: IrRecordShape,
+  type: IrType,
+): { cond: ts.Expression; source: ts.Expression; whenTrue: boolean } | null {
+  if (shape.indexValue || shape.tuple || type.kind !== "record") return null;
+  if (cs.props.every((p) => shape.fields.some((f) => f.name === p.name.text))) return null;
+  if (!recordMayKeepSource(lowerer, type)) return null;
+  const carrier = cs.props[0]?.parent;
+  if (carrier === undefined || !ts.isObjectLiteralExpression(carrier)) return null;
+  if (lowerer.mapTypeOf(lowerer.typeOf(carrier))?.kind !== "record") return null;
+  return { cond: cs.cond, source: carrier, whenTrue: cs.whenTrue };
 }
 
 /** The spread source of a conditionalRecordSpreadOf match: `c ? source :

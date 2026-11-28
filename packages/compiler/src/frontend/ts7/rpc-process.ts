@@ -174,7 +174,7 @@ for (;;) {
     read = fs.readSync(lifeFd, scratch, 0, scratch.length, null);
   } catch (error) {
     if (error.code === "EINTR" || error.code === "EAGAIN") continue;
-    throw error;
+    break;
   }
   if (read === 0) break;
 }
@@ -183,14 +183,25 @@ process.exit(0);
 `;
 const FIFO_SUPERVISOR = Buffer.from(FIFO_SUPERVISOR_SOURCE).toString("base64");
 
+/** Seconds between the watcher's checks of the client process. */
+const FIFO_WATCH_INTERVAL = 0.25;
+
 const FIFO_LAUNCH = [
   'i=$1 o=$2 l=$3 p=$4; shift 4; command -v "$1" >/dev/null || exit 127; ',
   'mkfifo -m 600 "$i" "$o" "$l" "$p" || exit 1; ',
   // The supervisor blocks until the lifetime pipe's writer closes (this
   // process's close, any exit path, or its death closing the descriptor),
   // then kills its own child, which it has never reaped.
-  `"${process.execPath}" -e 'eval(Buffer.from(process.argv[1],"base64").toString("utf8"))' '${FIFO_SUPERVISOR}' "$i" "$o" "$l" "$p" "$@" </dev/null >/dev/null & `,
-  'read -r s <"$p"; echo "$s"',
+  `"${process.execPath}" -e 'eval(Buffer.from(process.argv[1],"base64").toString("utf8"))' '${FIFO_SUPERVISOR}' "$i" "$o" "$l" "$p" "$@" </dev/null >/dev/null & sup=$!; `,
+  // A client that is gone cannot close the lifetime pipe while a wrapper
+  // still holds a copy of its writer, so the supervisor alone would leave the
+  // server waiting forever for a request from a client that no longer exists.
+  // This watcher checks the client process; when it is gone, or the server is,
+  // it stops both. The supervisor keeps the server's PID owned until it is
+  // killed, so the PID cannot have been reused by the time the watcher sends
+  // the signal.
+  `read -r s <"$p"; ( while kill -0 '${process.pid}' 2>/dev/null && kill -0 "$s" 2>/dev/null; do sleep ${FIFO_WATCH_INTERVAL}; done; kill -9 "$s" 2>/dev/null; kill -9 "$sup" 2>/dev/null ) </dev/null >/dev/null 2>&1 & `,
+  'echo "$s"',
 ].join("");
 
 /** How long a starting server may take to open its input, in milliseconds. */
@@ -233,7 +244,11 @@ export class Ts7FifoIo implements Ts7WireIo {
         throw new Error(`Unable to start TypeScript server: ${executable}`);
       this.pid = pid;
       // The server's parent blocks opening its end, so this returns once it
-      // is watching; closing this descriptor is the stop signal.
+      // is watching; closing this descriptor is the stop signal. Node opens
+      // these descriptors close-on-exec (libuv sets the flag), so a child this
+      // process starts while the transport is open, a preflight or backend
+      // helper, does not inherit them and cannot keep the FIFOs open past this
+      // process's close; the rpc-process test checks it.
       this.lifeFd = openSync(life, "w");
       // A non-blocking open fails with ENXIO until the server opens its end,
       // so a server that exits as it starts cannot block this process.

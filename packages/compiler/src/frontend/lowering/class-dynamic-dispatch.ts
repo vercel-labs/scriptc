@@ -10338,11 +10338,9 @@ function insertIslandClassRegistration(
   // registration after the body, where its class value exists.
   const anchor = classStatementAnchor(decl);
   const body = moduleBodyOf(init.body);
-  const at = insertionPointAfter(body, sf.fileName, anchor.end) ?? {
-    statements: body,
-    index: body[0] !== undefined && moduleEnterStatement(body[0]) ? 1 : 0,
-  };
-  at.statements.splice(at.index, 0, call);
+  const at = insertionPointAfter(body, sf.fileName, anchor.end);
+  if (at !== null) at.statements.splice(at.index, 0, call);
+  else body.splice(body[0] !== undefined && moduleEnterStatement(body[0]) ? 1 : 0, 0, call);
   return true;
 }
 

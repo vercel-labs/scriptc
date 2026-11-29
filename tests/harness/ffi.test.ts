@@ -1274,3 +1274,48 @@ test("a missing FFI symbol is an SC5004 diagnostic, not a rejected compile", asy
     expect(result.diagnostics[0]?.message).not.toContain("CcCompileError");
   }
 });
+
+test("an unused manifest name does not claim a scoped function of the same name", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-unused-name-"));
+  const entry = join(dir, "main.ts");
+  const profile = join(dir, "profile.json");
+  try {
+    writeFileSync(
+      entry,
+      [
+        "function outer(): void {",
+        '  function guard(): void { throw new Error("denied"); }',
+        "  guard();",
+        "}",
+        "outer();",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      profile,
+      JSON.stringify({
+        ffi_format: 1,
+        functions: [{ name: "guard", symbol: "guard", params: [], returns: "void" }],
+        libraries: [],
+        system_libraries: [],
+      }),
+    );
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "program"),
+      sanitize,
+      ffiProfilePath: profile,
+    });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    // The manifest entry is unused capacity; the call resolves to the
+    // program's own function and must run, reaching the uncaught throw.
+    const run = spawnSync(result.binaryPath, [], { encoding: "utf8" });
+    expect(run.stdout).toBe("");
+    expect(run.stderr).toContain("Error: denied");
+    expect(run.status).not.toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

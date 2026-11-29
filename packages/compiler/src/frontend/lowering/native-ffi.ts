@@ -466,9 +466,25 @@ export function lowerFfiCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr 
   if (!symbol) bindingError("the call has no resolved TypeScript symbol");
   if (lowerer.ffiBindingSymbols !== null) {
     const validSymbols = lowerer.ffiBindingSymbols.get(binding.name);
-    // No entry means the program-level pass already diagnosed this
-    // binding. Poison the statement without duplicating that diagnostic.
-    if (validSymbols === undefined) throw new PoisonError();
+    if (validSymbols === undefined) {
+      // The up-front pass found no valid signature-only declaration for this
+      // name: either it diagnosed a declaration that failed, or the manifest
+      // entry is unused capacity. Only the former owns the call. A name the
+      // program implements at a place the up-front declaration scan does not
+      // reach (a parameter, a nested function) stays ordinary scriptc code
+      // rather than becoming a silently dropped native call.
+      const owns = symbol.declarations.some(
+        (decl) =>
+          ts.isFunctionDeclaration(decl) &&
+          decl.body === undefined &&
+          (!lowerer.libraryCallbacks ||
+            libraryCallbackOwnsFile(lowerer, ts.getSourceFileOfNode(decl))),
+      );
+      // A failed signature-only declaration was diagnosed by the pass:
+      // poison the statement without duplicating that diagnostic.
+      if (owns) throw new PoisonError();
+      return null;
+    }
     if (!validSymbols.has(symbol)) {
       if (lowerer.libraryCallbacks) {
         const declarations = symbol.declarations;

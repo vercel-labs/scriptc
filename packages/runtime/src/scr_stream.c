@@ -224,6 +224,12 @@ struct ScrStreamState {
      * a readable-only stream with autoDestroy and emitClose, not yet
      * closed). next_eof_close: the ended waiter is held for 'close'. */
     bool next_started, next_close_wait, next_eof_close;
+    /* The async iterator is still consuming: from its first next() until it
+     * observes the end or an error (or is closed). Node's iterator registers
+     * its own 'error' handler for that whole span, so an error that lands
+     * between two next() calls is kept for the iterator instead of being an
+     * unhandled 'error' event. */
+    bool next_open;
     ScrClosure *read_cb;
     ScrStreamReadInv read_inv;
   } r;
@@ -809,17 +815,23 @@ static void scr_stream_emit_stream(ScrStream *s, const char *name, ScrStream *pa
      * program holds for the source (a comparison against it holds, capsule
      * to capsule by stream identity), and its members read live through the
      * stream's ref hooks instead of freezing at the emission. */
-    char key[64];
-    int key_len =
+    /* The longest class name the runtime records is 63 bytes (BcsRec.cls in
+     * scr_dyn_builtin_stream.c), so the key holds the prefix and that name.
+     * snprintf answers the length it WOULD write, which is longer than the
+     * buffer when a caller names a longer class: the answer is clamped
+     * before it is used as a length. */
+    char key[80];
+    int wanted =
         snprintf(key, sizeof key, "object:%%%s", payload->cls != NULL ? payload->cls : "Readable");
+    size_t key_len =
+        wanted < 0 ? 0 : (size_t)wanted < sizeof key ? (size_t)wanted : sizeof key - 1;
     /* The capsule keeps the key pointer it is given, so the stack buffer is
      * interned: a listener that keeps the stream value reads a key that
      * outlives this frame (a later pipe of the same stream compares it). */
-    const char *interned =
-        key_len > 0 ? scr_dyn_type_key_intern(key, (size_t)key_len) : key;
+    const char *interned = key_len > 0 ? scr_dyn_type_key_intern(key, key_len) : key;
     ScrDyn *arg = scr_dyn_new_typed_ref_traced(
-        payload, scr_stream_retain_v, scr_stream_release_v, interned,
-        key_len > 0 ? (size_t)key_len : 0, scr_stream_ref_view, NULL);
+        payload, scr_stream_retain_v, scr_stream_release_v, interned, key_len,
+        scr_stream_ref_view, NULL);
     bool had = scr_emitter_emit_mixed(em, n, &arg, 1, payload);
     scr_dyn_release(arg);
     (void)had;
@@ -1650,6 +1662,8 @@ static void scr_stream_next_fulfill(ScrStreamState *st, ScrPromise *w /*moves*/,
     payload = chunk ? (ScrBytes *)chunk : scr_bytes_new(SCR_BYTES_U8, 0);
   }
   if (chunk == NULL) {
+    /* the iterator saw the end: its error handler goes with it */
+    st->r.next_open = false;
     if (dyn) scr_promise_fulfill_ref(w, payload, scr_dyn_retain_v, scr_dyn_release_v, NULL);
     else scr_promise_fulfill_ref(w, payload, scr_bytes_retain_v, scr_bytes_release_v, NULL);
     scr_promise_release(w);
@@ -1776,6 +1790,7 @@ static void scr_stream_settle_next_waiter(ScrStream *s) {
     ScrPromise *w = st->r.next_waiter;
     st->r.next_waiter = NULL;
     st->next_err_consumed = true;
+    st->r.next_open = false;
     scr_throw_obj(scr_error_retain(st->errored), &scr_error_retain_v, &scr_error_release_v,
                   scr_error_trace_arg());
     scr_promise_reject_pending(w);
@@ -1843,6 +1858,8 @@ static ScrPromise *scr_stream_next_chunk_impl(ScrStream *s, bool dyn, bool resul
   st->r.next_dyn = dyn;
   st->r.next_result = result;
   st->r.next_single = single;
+  /* the iterator is consuming until it sees the end or an error */
+  st->r.next_open = true;
   st->r.next_waiter = scr_promise_retain(p);
   st->r.next_parked = false;
   if (!st->r.next_started) {
@@ -5005,7 +5022,6 @@ typedef ScrGen *(*ScrPipeIterFn)(ScrClosure *, ScrDyn *);
 static bool scr_stream_dyn_has_method(const ScrDyn *value, const char *key);
 static bool scr_stream_dyn_transform_like(const ScrDyn *value);
 static void scr_stream_throw_web_stage(void);
-static bool scr_stream_dyn_stage_returned_stream(const ScrDyn *value);
 static void scr_stream_throw_invalid_return(const char *expected, const char *name,
                                            const ScrDyn *got);
 static void scr_stream_throw_invalid_return_class(const char *expected, const char *name,
@@ -5037,11 +5053,13 @@ static int scr_pipe_dest_dyn_kind(const ScrPipeStages *fs, ScrDyn *r, void **out
   ScrStream *native = scr_stream_of_handle(r);
   if (!native) native = scr_stream_boxed(r);
   if (native) {
+    char cls[64];
+    snprintf(cls, sizeof cls, "%s", native->cls ? native->cls : "Stream");
     bool readable = native->st->has_r;
     scr_stream_release(native);
     if (!readable) {
       if (!scr_exc_pending())
-        scr_stream_throw_invalid_return("AsyncIterable or Promise", "destination", r);
+        scr_stream_throw_invalid_return_class("AsyncIterable or Promise", "destination", cls);
       return -1;
     }
     ScrGen *g = ((ScrPipeIterFn)fs->box->fn)(fs->box, scr_dyn_retain((ScrDyn *)r));
@@ -8733,6 +8751,8 @@ ScrStream *scr_stream_destroy(ScrStream *s, ScrError *err) {
 
 ScrStream *scr_stream_iterator_close(ScrStream *s) {
   ScrStreamState *st = s->st;
+  /* the iterator is leaving: its error handler leaves with it */
+  st->r.next_open = false;
   if (st->destroyed) return scr_stream_retain(s);
   ScrStr *message = scr_str_new("The operation was aborted", 25);
   ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
@@ -9165,9 +9185,11 @@ static void scr_stream_run_tick(ScrStreamTick *t) {
       st->error_scheduled = false;
       if (!st->error_emitted && t->err) {
         st->error_emitted = true;
-        if (st->next_err_consumed && !scr_emitter_has((ScrEmitter *)s, "error")) {
+        if ((st->next_err_consumed || st->r.next_open) && !scr_emitter_has((ScrEmitter *)s, "error")) {
           /* the for-await's rejection consumed it (Node's iterator
-           * registers its own 'error' handler — no unhandled crash) */
+           * registers its own 'error' handler for its whole life — the
+           * error reaches the next() even when none is parked right now,
+           * never an unhandled 'error' event) */
           scr_stream_settle_next(s);
           break;
         }
@@ -9939,6 +9961,21 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
       scr_dyn_release(fn);
     }
   }
+  /* A stream answers its class through `constructor`, as Node's instances
+   * do: a checked-dynamic box of a 'pipe' payload, or of any member that
+   * hands the stream on, names the class the stream was built from. It is
+   * inherited from the prototype and non-enumerable there, as Node's is, so
+   * it stays out of Object.keys and object spreads. */
+  if (stream->cls != NULL) {
+    ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
+    cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
+    cb->caps[1] = scr_box_new(SCR_BOX_STR);
+    scr_box_set_ref(cb->caps[0], scr_stream_retain(stream));
+    scr_box_set_ref(cb->caps[1], scr_str_new("constructor", 11));
+    scr_dyn_obj_set(prototype, "constructor", 11,
+                    scr_dyn_new_func(cb, scr_stream_view_call, 0, "()", stream->cls));
+    scr_dyn_obj_dict_entries(prototype)[prototype->v.obj.len - 1].enumerable = false;
+  }
   ScrDyn *attached = scr_dyn_set_prototype(view, prototype);
   scr_dyn_release(attached);
   scr_dyn_release(prototype);
@@ -10364,6 +10401,21 @@ bool scr_stream_dyn_iterable_source(const ScrDyn *value) {
   return scr_dyn_iterable_kind(value) > 0;
 }
 
+/* Whether the value a source stage pumped reaches the next function stage
+ * as itself: makeAsyncIterable answers an iterable, and a native readable
+ * stream answers its iterator (so Node passes the stream on); a stream-like
+ * JavaScript object, which is not iterable, goes as the generator over it. */
+bool scr_stream_dyn_hands_value(const ScrDyn *value) {
+  ScrStream *stream = scr_stream_of_handle(value);
+  if (!stream) stream = scr_stream_boxed(value);
+  if (stream) {
+    bool readable = stream->st->has_r;
+    scr_stream_release(stream);
+    return readable;
+  }
+  return scr_stream_dyn_iterable_source(value);
+}
+
 /* Untyped web streams as pipeline stages have no lowering. */
 static void scr_stream_throw_web_stage(void) {
   static const char msg[] = "pipeline stages that are untyped web streams are not supported yet";
@@ -10422,10 +10474,13 @@ ScrDyn *scr_stream_dyn_transform_result(const ScrDyn *value, const ScrStr *label
   ScrStream *native = scr_stream_of_handle(value);
   if (!native) native = scr_stream_boxed(value);
   if (native) {
+    char cls[64];
+    snprintf(cls, sizeof cls, "%s", native->cls ? native->cls : "Stream");
     bool readable = native->st->has_r;
     scr_stream_release(native);
     if (!readable) {
-      if (!scr_exc_pending()) scr_stream_throw_invalid_return("AsyncIterable", label->data, value);
+      if (!scr_exc_pending())
+        scr_stream_throw_invalid_return_class("AsyncIterable", label->data, cls);
       return NULL;
     }
     return scr_dyn_retain((ScrDyn *)value);
@@ -11294,7 +11349,11 @@ static void scr_pl_on_end(ScrClosure *c) {
  * program's unhandled 'error'. A for-await loop or a finished()/pipeline
  * watcher on the destination takes the error instead, as the error tick
  * decides for a stream without listeners. */
-static void scr_pl_on_error(ScrClosure *c, ScrError *err) {
+/* The emitter's fixed-arity shim calls every one-argument listener through
+ * void (*)(ScrClosure *, void *), so the listener takes that type and reads
+ * its stream arguments from it. */
+static void scr_pl_on_error(ScrClosure *c, void *reason) {
+  ScrError *err = reason;
   scr_closure_retain(c);
   scr_pl_unpipe(c);
   if (!scr_exc_pending()) scr_pl_off(c, SCR_PL_ERROR);
@@ -11310,7 +11369,8 @@ static void scr_pl_on_error(ScrClosure *c, ScrError *err) {
   scr_closure_release(c);
 }
 
-static void scr_pl_on_unpipe(ScrClosure *c, ScrStream *readable) {
+static void scr_pl_on_unpipe(ScrClosure *c, void *source) {
+  ScrStream *readable = source;
   ScrStream *src = scr_box_get_ref(c->caps[SCR_PL_SRC]);
   bool mine = src == readable;
   scr_stream_release(src);

@@ -123,7 +123,12 @@ import {
   isUnloadedPackage,
   npmStaticOmitsPackage,
 } from "./package-shims.js";
-import { provenanceEntryFor, provenancePaths } from "./provenance-registry.js";
+import {
+  isProvenanceSourceFile,
+  provenanceEntryFor,
+  provenanceLibs,
+  provenancePaths,
+} from "./provenance-registry.js";
 import { cjsLexedExportsOfFile, cjsVisibleNames } from "./cjs-syntax.js";
 import {
   ambientDtsPath,
@@ -135,6 +140,8 @@ import {
   overridesDtsPath,
   packageShimRoot,
   tsgoPath,
+  webStreamsDtsPath,
+  webSocketDtsPath,
 } from "./dts-paths.js";
 import {
   builtinDefaultImportModule,
@@ -269,6 +276,18 @@ function libraryName(entry: string): string {
   const lower = entry.toLowerCase();
   return lower.startsWith("lib.") && lower.endsWith(".d.ts") ? lower.slice(4, -5) : lower;
 }
+
+/** The libraries tsc's default `<target>.full` set adds beyond scriptc's
+ * own: the DOM and host libraries. Their names are the only part of the
+ * project's type world the preflight gate needs; the ES-year part is
+ * already in scriptc's fixed set (projectOnlyLibraries filters it). */
+const DEFAULT_PROJECT_LIBRARIES: readonly string[] = [
+  "lib.dom.d.ts",
+  "lib.webworker.importscripts.d.ts",
+  "lib.scripthost.d.ts",
+  "lib.dom.iterable.d.ts",
+  "lib.dom.asynciterable.d.ts",
+];
 
 /** The libraries FORCED_OPTIONS.lib already holds: ES2025 with every
  * earlier year and their slices (each year's library includes the one
@@ -580,12 +599,18 @@ function adoptProjectConfig7(
     parsed.options["moduleResolution"] === ts.ModuleResolutionKind.Node10 ||
     (parsed.options["moduleResolution"] === undefined &&
       parsed.options["module"] === ts.ModuleKind.CommonJS);
-  // The project's own library selection, kept only to explain errors: the
-  // checker always uses scriptc's fixed library set (FORCED_OPTIONS).
+  // The project's effective library selection, kept only to explain errors:
+  // the checker always uses scriptc's fixed library set (FORCED_OPTIONS),
+  // while the preflight gate's library world (projectOnlyLibraries) loads
+  // what the project's own tsc would. A tsconfig that names no `lib` gets
+  // tsc's default, whose DOM and host libraries are the ones scriptc's set
+  // lacks; without them every `window`/`document` use was a hard SC0001
+  // instead of the "value throws at run time" opinion Node's behaviour
+  // warrants.
   const rawLib = parsed.options["lib"];
   const projectLib = Array.isArray(rawLib)
     ? rawLib.filter((entry): entry is string => typeof entry === "string")
-    : undefined;
+    : DEFAULT_PROJECT_LIBRARIES;
   return {
     configFile,
     options: { ...BASE_OPTIONS, ...adopted, ...FORCED_OPTIONS },
@@ -1143,16 +1168,110 @@ function erasedSpecifier(specifier: ts.Node): boolean {
  * (an aborted undici fetch rejects with one). The declaration joins the
  * program exactly then: a program file belongs to a package implementation
  * and no file of the adopted Node types declares the global. Decided from the
- * program's files, like the fallback module roots. */
+ * program's files, like the fallback module roots.
+ *
+ * The web stream globals are the other shape: Node's runtime provides them
+ * whatever the project's @types/node says, and a project standing on
+ * @types/node 20.11 and earlier can name them from its own code (its tsc
+ * accepts the names when any dependency's declarations carry them, memfs'
+ * empty interface for one). The declaration joins when a program source
+ * names one of the globals and no declaration file of the program declares
+ * them. */
 function nodeTypesSupplementRoots7(program: ts.Program, host: ts.Ts7Host): string[] {
   const names = program.getSourceFileNames();
+  const roots: string[] = [];
   const shims = tsgoPath(packageShimRoot()) + "/";
-  if (!names.some((name) => tsgoPath(name).startsWith(shims))) return [];
-  for (const name of names) {
-    if (isNodeTypesPath(name) && /\bvar\s+DOMException\b/.test(host.sourceText(name) ?? ""))
-      return [];
+  if (names.some((name) => tsgoPath(name).startsWith(shims))) {
+    let declared = false;
+    for (const name of names) {
+      if (isNodeTypesPath(name) && /\bvar\s+DOMException\b/.test(host.sourceText(name) ?? "")) {
+        declared = true;
+        break;
+      }
+    }
+    if (!declared) roots.push(domExceptionDtsPath());
   }
-  return [domExceptionDtsPath()];
+  if (programNamesWebStreams7(program) && !programDeclaresWebStreamGlobals7(program, host))
+    roots.push(webStreamsDtsPath());
+  if (programNamesWebSocket7(program, host) && !programDeclaresWebSocket7(program, host))
+    roots.push(webSocketDtsPath());
+  return roots;
+}
+
+/** True when a declaration file of the program already declares the global
+ * (the adopted @types/node of 22 and later, a DOM lib, or any dependency's
+ * own declaration): the supplement would collide, and the global resolves
+ * without it. Only declaration files can declare a global, and only a value
+ * binding matters — an interface alone does not carry the name in a value
+ * position. */
+function programDeclaresWebStreamGlobals7(program: ts.Program, host: ts.Ts7Host): boolean {
+  for (const name of program.getSourceFileNames())
+    if (name.includes(".d.") && /\bvar\s+ReadableStream\b/.test(host.sourceText(name) ?? ""))
+      return true;
+  return false;
+}
+
+/** True when a file of the program declares a WebSocket value binding (a
+ * program's own `declare global { var WebSocket: ... }`, a DOM lib, or
+ * @types/node 22 and later). The bundled supplement then stays out: a second
+ * `var` of a different type is TS2403 in the project's own tsc too, and the
+ * project's declaration is the one the program means. */
+function programDeclaresWebSocket7(program: ts.Program, _host: ts.Ts7Host): boolean {
+  for (const name of program.getSourceFileNames()) {
+    if (isFallbackDtsPath(name)) continue;
+    const sf = program.getSourceFile(name);
+    if (sf !== undefined && sourceDeclaresGlobalWebSocket7(sf)) return true;
+  }
+  return false;
+}
+
+/** Whether a source file declares WebSocket as a global value binding: a
+ * top-level `var` of a script, or a `declare global` block of a module. A
+ * comment that mentions it, a module-scoped top-level `var`, a function-local
+ * `var` and a type-only interface do not. */
+function sourceDeclaresGlobalWebSocket7(sf: ts.SourceFile): boolean {
+  const isWebSocketVariable = (stmt: ts.Statement): boolean => {
+    if (!ts.isVariableStatement(stmt)) return false;
+    return stmt.declarationList.declarations.nodes.some(
+      (decl) => ts.isIdentifier(decl.name) && decl.name.text === "WebSocket",
+    );
+  };
+  const topLevel = sf.statements.nodes;
+  if (!ts.isExternalModule(sf)) {
+    for (const stmt of topLevel) if (isWebSocketVariable(stmt)) return true;
+  }
+  for (const stmt of topLevel) {
+    if (!ts.isModuleDeclaration(stmt) || stmt.name.text !== "global") continue;
+    const body = stmt.body;
+    if (body === undefined || !ts.isModuleBlock(body)) continue;
+    for (const inner of body.statements.nodes) if (isWebSocketVariable(inner)) return true;
+  }
+  return false;
+}
+
+/** True when a file of the program names the WebSocket global at all. */
+function programNamesWebSocket7(program: ts.Program, host: ts.Ts7Host): boolean {
+  for (const name of program.getSourceFileNames()) {
+    if (isFallbackDtsPath(name)) continue;
+    if (/\bWebSocket\b/.test(host.sourceText(name) ?? "")) return true;
+  }
+  return false;
+}
+
+/** The web stream globals' names, each matched as a whole word: an ASCII
+ * letter, digit, `$` or `_`, or any code unit outside ASCII, on neither
+ * side. */
+const WEB_STREAM_GLOBAL_WORD =
+  /(?<![0-9A-Za-z$_\u0080-\uffff])(?:ReadableStream|ReadableStreamDefaultReader|ReadableStreamBYOBReader|ReadableStreamBYOBRequest|ReadableStreamDefaultController|ReadableByteStreamController|WritableStream|WritableStreamDefaultWriter|WritableStreamDefaultController|TransformStream|TransformStreamDefaultController|CompressionStream|DecompressionStream|CountQueuingStrategy|ByteLengthQueuingStrategy|TextEncoderStream|TextDecoderStream)(?![0-9A-Za-z$_\u0080-\uffff])/;
+
+/** True when a program source (user code or compiled npm JavaScript) names a
+ * web stream global. Like programNamesTemporal7, a cheap syntactic scan of
+ * the implementation files root discovery already materialized; a mention in
+ * a comment or string also counts, which only adds the declarations. */
+function programNamesWebStreams7(program: ts.Program): boolean {
+  for (const sf of program.getImplementationSourceFiles())
+    if (ts.sourceTextMatches(sf, WEB_STREAM_GLOBAL_WORD)) return true;
+  return false;
 }
 
 /** Program roots hidden behind canonical createRequire bindings. tsgo
@@ -1368,7 +1487,15 @@ function entryPackageProgramRoots7(
   const roots = new Set<string>();
   /** The file an edge adds to the roots, or null: a file the program
    * already holds, or an edge that names no compiled JavaScript. */
-  const rootOf = (from: string, spec: string, kind: "import" | "require"): string | null => {
+  const rootOf = (
+    from: string,
+    spec: string,
+    kind: "import" | "require",
+    /** True for an `export … from` edge: Node evaluates the module, so a
+     * declaration file cannot stand in for its runtime JavaScript, even in
+     * the project world that types authored code from declarations. */
+    evaluates = false,
+  ): string | null => {
     // The project edge, from any program file: a relative import, or a
     // tsconfig path, that lands on the entry package's JavaScript, on an
     // opted-in package's, or on a source package's (tsgo's own walk loads
@@ -1395,7 +1522,11 @@ function entryPackageProgramRoots7(
     if (packageRoots === null || isRelativeSpecifier(spec)) return null;
     if (target !== null && !(isNodeModulesPath(target) && !isJsSourceFileName(target))) return null;
     if (spec.startsWith("#") || canonicalBuiltinModule(spec) !== null) return null;
-    if (packageRoots.declared && resolveBareModule(from, spec, "types-only", kind) !== null)
+    if (
+      !evaluates &&
+      packageRoots.declared &&
+      resolveBareModule(from, spec, "types-only", kind) !== null
+    )
       return null;
     const npm = resolveBareModule(from, spec, undefined, kind);
     return npm !== null &&
@@ -1411,6 +1542,18 @@ function entryPackageProgramRoots7(
     for (const specifier of sf.imports) {
       if (!ts.isStringLiteralLike(specifier)) continue;
       const root = rootOf(sf.fileName, specifier.text, moduleSpecifierKind7(specifier));
+      if (root !== null) roots.add(root);
+    }
+    // `export … from "./pkg"` names a load edge too (Node evaluates the
+    // module), but TypeScript's import list holds only import declarations.
+    // Without this a star or named re-export from an opted-in package never
+    // roots the package's runtime JavaScript, so its implementation never
+    // joins the program and every name it supplies becomes an island.
+    for (const stmt of sf.statements.nodes) {
+      if (stmt.isTypeOnly || !ts.isExportDeclaration(stmt)) continue;
+      const specifier = stmt.moduleSpecifier;
+      if (specifier === undefined || !ts.isStringLiteralLike(specifier)) continue;
+      const root = rootOf(sf.fileName, specifier.text, "import", true);
       if (root !== null) roots.add(root);
     }
   }
@@ -1888,6 +2031,16 @@ function loadProgram7(
   // source files the preflight resolver answers — the checker types the
   // driver against the package's real TypeScript, not its shipped .d.ts.
   const provenance = provenancePaths();
+  if (provenance !== null) {
+    // A mapped package's source is checked with the "lib" entries its own
+    // tsconfig names: the fetched tree is not the project the entry's
+    // tsconfig describes.
+    const libs = provenanceLibs();
+    if (libs.length > 0) {
+      const lib = (options.lib as string[] | undefined) ?? [];
+      options = { ...options, lib: [...new Set([...lib, ...libs])] };
+    }
+  }
   if (provenance !== null || externalTypes.size > 0) {
     const paths: Record<string, string[]> = {
       ...(configuredPaths as Record<string, string[]> | undefined),
@@ -1921,8 +2074,16 @@ function loadProgram7(
   const coreRoots = [
     entryPath,
     ambientDtsPath(),
+    // Without @types/node the fallback stands in; the web stream globals it
+    // carried through a reference path join as their own root (a declaration
+    // file cannot reference a sibling without a triple-slash directive).
     ...(nodeTypes === null
-      ? [fallbackDtsPath(), ...fallbackModulesNamedIn(host.sourceText(entryPath) ?? "")]
+      ? [
+          fallbackDtsPath(),
+          webStreamsDtsPath(),
+          webSocketDtsPath(),
+          ...fallbackModulesNamedIn(host.sourceText(entryPath) ?? ""),
+        ]
       : [nodeTypes]),
     ...(config.declarations ?? []),
   ];
@@ -1940,6 +2101,21 @@ function loadProgram7(
   }
   try {
     for (let pass = 0; pass < 32; pass++) {
+      // The WebSocket supplement stands down when the program declares a
+      // WebSocket value binding itself: the project's declaration is the one
+      // its own tsc checks, and both would collide (TS2403).
+      if (programRoots.includes(webSocketDtsPath()) && programDeclaresWebSocket7(program, host)) {
+        programRoots.splice(programRoots.indexOf(webSocketDtsPath()), 1);
+        const previous = program;
+        program = host.createProgram(
+          [...programRoots, overridesDtsPath()],
+          options,
+          false,
+          lineage,
+        );
+        previous.dispose();
+        continue;
+      }
       const candidates = [
         ...(nodeTypes === null
           ? fallbackModuleRoots7(program, host)
@@ -2898,9 +3074,19 @@ function jsOpinionOf7(
   projectCheckJs: boolean,
   syntacticOf: (sf: ts.SourceFile) => readonly ts.Diagnostic[],
 ): Opinion | null {
-  if (d.fileName === undefined || !isJsSourceFileName(d.fileName)) return null;
+  if (d.fileName === undefined) return null;
+  // A fetched package's TypeScript source (--provenance-sources) is checked
+  // in the app's world: scriptc's deliberate checker differences apply to it
+  // as they do to a dependency's JavaScript, so the "checker" opinions do.
+  const provenanceSource = !isJsSourceFileName(d.fileName) && isProvenanceSourceFile(d.fileName);
+  if (!isJsSourceFileName(d.fileName) && !provenanceSource) return null;
   const opinion = jsOpinion(d.code);
   if (opinion === null) return null;
+  // Only the "checker" rows that change nothing at run time (an unused
+  // suppression): a row whose construct the lowering does differently for
+  // typed code (TS2366's ending-return fallthrough compiles into the
+  // unreachable trap) must keep its diagnostic.
+  if (provenanceSource && !(opinion.view === "checker" && d.code === 2578)) return null;
   const sf = p.getSourceFile(d.fileName);
   if (
     sf !== undefined &&
@@ -3737,7 +3923,9 @@ export function requireBindingEarlyUse7(
     if (ts.isIdentifier(value)) {
       const sym = symbolOf(value);
       if (sym !== undefined && bindings.has(sym)) {
-        hit = value;
+        // A published use the caller proved exact (a partial cycle's live
+        // exports object, say) runs nothing and keeps its object.
+        if (exactEarlyRead?.(value) !== true) hit = value;
         return;
       }
       if (sym !== undefined) {
@@ -5633,7 +5821,16 @@ function cjsCycleAdmission7(
         mark();
         return undefined;
       }
-      if (!read) stray = use;
+      if (!read) {
+        // The module observes its exports object as a VALUE (passing it to
+        // Object.*, comparing it, storing it): the live checked-dynamic
+        // object is exactly Node's, so the cluster keeps it. markPartial
+        // mirrors every export write into it and routes a member read
+        // through it, which is what a reflection callback (zod's
+        // seal-exports pass over its own exports) needs.
+        mark();
+        return undefined;
+      }
       return undefined;
     });
     if (stray !== null) {
@@ -5655,7 +5852,11 @@ function cjsCycleAdmission7(
             stmts.length,
             req.decl,
             [],
-            (id) => functionExportRead7(id, dep) || observableExportRead7(program, id),
+            (id) =>
+              partialBindingValueRead7(id) ||
+              partialMemberCallRead7(id) ||
+              functionExportRead7(id, dep) ||
+              observableExportRead7(program, id),
           );
           if (reached !== null && earlyUseReason === null) {
             earlyUseReason = `the top-level code of ${m.fileName} can use its binding '${reached.text}' of a module of the cycle (${lineOf(reached)}) while the cycle initializes`;
@@ -5736,6 +5937,50 @@ function publishedAlias7(use: ts.Node, decl: ts.Node | undefined): boolean {
     return undefined;
   });
   return !kept;
+}
+
+/** A use of a module binding as a VALUE: the bindings that hold the exports
+ * object their require answered, so a capture, an argument or an initializer
+ * reads the object as it stands, Node's per-requirer identity included. */
+function partialBindingValueRead7(id: ts.Identifier): boolean {
+  const parent = id.parent;
+  if (parent === undefined) return false;
+  if (
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === id
+  )
+    return false;
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.left === id &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+  )
+    return false;
+  return true;
+}
+
+/** A use of a module binding that calls one of its members
+ * (`binding.fn(...)`, `(0, binding.fn)(...)`). In a partial require() cycle
+ * the call reads the live exports object (cjs-exports-object.ts), which
+ * answers the member as it stands: calling it early behaves as Node's call
+ * of the partial object does. */
+function partialMemberCallRead7(id: ts.Identifier): boolean {
+  const access = id.parent;
+  if (!ts.isPropertyAccessExpression(access) || access.expression !== id) return false;
+  let use: ts.Node = access;
+  for (;;) {
+    const p = use.parent;
+    if (ts.isParenthesizedExpression(p)) use = p;
+    else if (
+      ts.isBinaryExpression(p) &&
+      p.operatorToken.kind === ts.SyntaxKind.CommaToken &&
+      p.right === use
+    )
+      use = p;
+    else break;
+  }
+  return ts.isCallExpression(use.parent) && use.parent.expression === use;
 }
 
 /** True for a plain read `binding.name` of the cycle member `dep` used only
@@ -7611,16 +7856,19 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
           ) {
             continue;
           }
-          // NAMED re-exports from an INSTALLED npm package (`export
-          // { isUrl } from "url-or-path"` — the pattern's universal facade,
-          // `export { visitorKeys as default } from "@glimmer/syntax"`):
-          // import-plus-export plumbing. The lowering owns the package
-          // value diagnostic when no compiled source can supply the binding.
+          // NAMED and STAR re-exports from an INSTALLED npm package
+          // (`export { isUrl } from "url-or-path"` — the pattern's
+          // universal facade, `export { visitorKeys as default } from
+          // "@glimmer/syntax"`, and `export * from "@vercel/drives"`):
+          // import-plus-export plumbing. Importers chase each name through
+          // the alias chain to the package's own declarations; the lowering
+          // owns the package value diagnostic when no compiled source can
+          // supply the binding. A namespace re-export (`export * as ns`)
+          // still needs a namespace object, so it keeps its fence.
           if (
-            stmt.exportClause !== undefined &&
-            ts.isNamedExports(stmt.exportClause) &&
             !fromSpec.startsWith("#") &&
-            resolveNpmImport7(sf.fileName, fromSpec) !== null
+            resolveNpmImport7(sf.fileName, fromSpec) !== null &&
+            (stmt.exportClause === undefined || ts.isNamedExports(stmt.exportClause))
           ) {
             continue;
           }

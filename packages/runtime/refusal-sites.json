@@ -630,6 +630,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_error.c",
+  "function": "scr_error_stack",
+  "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_event_target.c",
   "function": "scr_event_ref_set",
   "message": "writing the inherited member '%.*s' through an untyped value is not supported",
@@ -855,6 +861,12 @@
   "file": "scr_http.c",
   "function": "scr_http_req_opts_fence",
   "message": "' has no static lowering — ",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_http2.c",
+  "function": "scr_http2_perform_server_handshake_opts",
+  "message": "http2 maxSessionMemory is not supported yet",
   "code": "SC2020"
  },
  {

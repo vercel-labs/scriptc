@@ -115,7 +115,25 @@ function mayBeCallable(lowerer: Lowerer, type: ts.Type): boolean {
   for (const part of type.isUnionType() ? ts.constituentTypes(type) : [type]) {
     if (part.flags & PRIMITIVE) continue;
     if (part.flags & open || checker.getCallSignatures(part).length > 0) return true;
-    if (ts.symbolNameOf(part.getSymbol()) === "Function") return true;
+    // The global `Object` and `Function` interfaces are satisfied by every
+    // function value too (a function has their members), so neither proves
+    // the value is not callable.
+    // The global interfaces a function value satisfies: `Function`,
+    // `CallableFunction`, `NewableFunction` and `Object`.
+    const name = ts.symbolNameOf(part.getSymbol());
+    if (
+      name === "Function" ||
+      name === "CallableFunction" ||
+      name === "NewableFunction" ||
+      name === "Object"
+    )
+      return true;
+    // `object` (the NonPrimitive intrinsic) and the EMPTY type admit every
+    // function value, so neither can prove the value is not callable: a
+    // namespace export or a member typed `object` may hold the function
+    // Node would adopt as a `then`.
+    if (part.flags & ts.TypeFlags.NonPrimitive) return true;
+    if (checker.getPropertiesOfType(part).length === 0) return true;
   }
   return false;
 }
@@ -129,7 +147,13 @@ export function mayResolveThroughThen(lowerer: Lowerer, type: ts.Type): boolean 
     const then = checker.getPropertyOfType(part, "then");
     if (then !== undefined && mayBeCallable(lowerer, checker.getTypeOfSymbol(then))) return true;
     const mapped = lowerer.mapTypeOf(part);
-    if (mapped === null || mayHideThen(lowerer, mapped)) return true;
+    if (mapped === null) return true;
+    // A module namespace's properties ARE the checker's property table for
+    // it (the runtime namespace object is sealed), so the lookup above is
+    // the whole answer: a namespace with no `then` export — or one whose
+    // `then` export is not callable — resolves plainly, and needs no
+    // checked-dynamic slot to prove it.
+    if (mapped.kind !== "moduleNs" && mayHideThen(lowerer, mapped)) return true;
   }
   return false;
 }

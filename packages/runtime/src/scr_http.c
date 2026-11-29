@@ -874,6 +874,7 @@ ScrNetSocket *scr_http_req_socket(ScrHttpReq *r) {
 static void scr_http_emit_push(int kind, void *h /*moves +1*/);
 static void scr_http_req_mark_destroyed(ScrHttpReq *r);
 static void scr_http_req_teardown_transport(ScrHttpReq *r);
+static void scr_http_body_iter_fail(ScrHttpReq *r);
 static void scr_http_req_deliver(ScrHttpReq *r, const char *data, size_t n);
 static void scr_http_res_cork_flush(ScrHttpRes *r);
 static void scr_http_res_drop_finish_box(ScrHttpRes *res);
@@ -1099,9 +1100,15 @@ static ScrError *scr_http_req_premature_close_error(void) {
   return err;
 }
 
-/* The error a torn-down message's iterator rejects with. */
-static ScrError *scr_http_req_abort_error(const ScrHttpReq *r) {
-  return r->local_destroy ? scr_http_req_premature_close_error() : scr_http_req_aborted_error();
+/* The error a torn-down message's iterator rejects with. A program that
+ * destroyed the message with an error hands that error to the iterator, as
+ * Node's stream destroy does (the same Error value, code included); a
+ * destroy without one is the eos premature close, and a peer teardown is
+ * the ConnResetException. The caller owns the reference. */
+static ScrError *scr_http_req_abort_error(ScrHttpReq *r) {
+  if (!r->local_destroy) return scr_http_req_aborted_error();
+  if (r->destroy_error != NULL) return scr_error_retain(r->destroy_error);
+  return scr_http_req_premature_close_error();
 }
 
 /* Settle the for-await bridge with that error: a held body is dropped (Node
@@ -4140,6 +4147,10 @@ void scr_http_req_destroy_error(ScrHttpReq *r, ScrError *err /*borrowed*/) {
     scr_http_emit_push(SCR_HTTP_EMIT_REQ_DESTROY_ERROR, scr_http_req_retain(r));
   }
   scr_http_req_destroy(r);
+  /* A for-await body rejects with this error: the destroy marked the
+   * message local, and the deferred emit that clears the error runs on the
+   * sweep, so settle the iterator here while both hold. */
+  if (!r->close_emitted) scr_http_body_iter_fail(r);
 }
 
 /* res.destroy(err): Node reports a ServerResponse's destroy error nowhere on

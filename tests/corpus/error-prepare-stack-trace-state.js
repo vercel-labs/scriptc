@@ -19,6 +19,18 @@ console.log(typeof object.stack, object.stack.split("\n")[0]);
 Error.prepareStackTrace = saved;
 console.log(Error.prepareStackTrace === saved);
 
+// A cached stack and an assigned stack hold their value: installing a
+// formatter does not reformat them, and reading them runs no formatter.
+const cached = new Error("cached");
+const once = cached.stack;
+const assigned = new Error("assigned");
+assigned.stack = "assigned-stack";
+
+Error.prepareStackTrace = (error, sites) => "custom";
+console.log(cached.stack === once, cached.stack === once, typeof cached.stack);
+console.log(assigned.stack);
+Error.prepareStackTrace = saved;
+
 const limit = Error.stackTraceLimit;
 Error.stackTraceLimit = 0;
 const limited = new Error("limited");

@@ -21825,7 +21825,26 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
     region->intact = false;
     ScrBytes *src = v->v.bytes;
     ScrDyn *result;
-    if (src->backing && !src->shared) {
+    if (src->shared != NULL) {
+      /* A view of a SharedArrayBuffer shares the buffer's memory: one fresh
+       * owner over the store, keyed by the store so the buffer itself and
+       * every view of it answer views of that one owner. */
+      ScrSharedBytes *store = src->shared;
+      ScrBytes *storage = scr_sc_backing_find((const ScrBytes *)store);
+      if (storage == NULL) {
+        storage = scr_shared_wrap(store);
+        scr_sc_backing_record((const ScrBytes *)store, storage);
+      }
+      ScrBytes *copy = src->is_data_view
+                           ? scr_dataview_new(storage, scr_bytes_byte_offset(src), true,
+                                              scr_bytes_byte_len(src))
+                           : scr_bytes_buffer_view(storage, src->elem, scr_bytes_byte_offset(src),
+                                                   true, (double)src->len);
+      scr_bytes_release(storage);
+      if (copy == NULL) return NULL;
+      result = scr_dyn_new_bytes(copy);
+      scr_bytes_release(copy);
+    } else if (src->backing && !src->shared) {
       ScrBytes *storage = scr_sc_backing_find(src->backing);
       if (storage == NULL) {
         storage = scr_bytes_copy(src->backing);
@@ -25357,6 +25376,27 @@ static ScrDyn *scr_array_buffer_clone(void *ptr) {
   return out;
 }
 
+/* structuredClone of a SharedArrayBuffer: Node's serializer shares the
+ * memory, so the clone is a fresh owner over the same store. The store is
+ * what the backing table remembers, so a typed array or DataView over the
+ * buffer answers a view of that one owner. */
+static ScrDyn *scr_shared_array_buffer_clone(void *ptr) {
+  ScrBytes *source = ptr;
+  ScrSharedBytes *store = source->shared;
+  ScrBytes *storage = store != NULL ? scr_sc_backing_find((const ScrBytes *)store) : NULL;
+  if (storage == NULL) {
+    if (store != NULL) {
+      storage = scr_shared_wrap(store);
+      scr_sc_backing_record((const ScrBytes *)store, storage);
+    } else {
+      storage = scr_bytes_copy(source);
+    }
+  }
+  ScrDyn *out = scr_dyn_new_handle(storage, SCR_DYNH_SHARED_ARRAY_BUFFER);
+  scr_bytes_release(storage);
+  return out;
+}
+
 ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view) {
   static const ScrDynHandleOps ops = {
     "ArrayBuffer", &scr_bytes_retain_v, &scr_bytes_release_v,
@@ -25375,6 +25415,7 @@ ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view) {
 #ifdef SCR_JS_OBJECT_MODEL
     .methods = scr_shared_array_buffer_methods,
 #endif
+    .clone = scr_shared_array_buffer_clone,
     .json_empty_object = true,
   };
   ScrDynHandleTag tag = view->shared ? SCR_DYNH_SHARED_ARRAY_BUFFER : SCR_DYNH_ARRAY_BUFFER;

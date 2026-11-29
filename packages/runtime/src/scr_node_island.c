@@ -1027,11 +1027,14 @@ static bool ni_dacl_private(PACL dacl, PSID user) {
 
 /* Fills `descriptor` with an access control list that grants only the
  * current user, SYSTEM and Administrators, inherited by everything below the
- * directory it creates and protected from the parent's entries. `*acl` is
- * freed by the caller after the create call. */
-static bool ni_private_security(SECURITY_DESCRIPTOR *descriptor, ACL **acl) {
-  unsigned char user[SECURITY_MAX_SID_SIZE], system[SECURITY_MAX_SID_SIZE],
-      admins[SECURITY_MAX_SID_SIZE];
+ * directory it creates and protected from the parent's entries, and names
+ * that user as the directory's owner: an elevated administrator token's
+ * default owner is BUILTIN\Administrators, and a tree whose owner is not the
+ * user would fail the ownership check exactly as another principal's tree
+ * does. `user` is the caller's buffer, which must outlive the descriptor's
+ * use. `*acl` is freed by the caller after the create call. */
+static bool ni_private_security(SECURITY_DESCRIPTOR *descriptor, ACL **acl, PSID user) {
+  unsigned char system[SECURITY_MAX_SID_SIZE], admins[SECURITY_MAX_SID_SIZE];
   DWORD system_len = sizeof system, admins_len = sizeof admins;
   if (!ni_current_user_sid(user) ||
       CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_len) == 0 ||
@@ -1048,6 +1051,7 @@ static bool ni_private_security(SECURITY_DESCRIPTOR *descriptor, ACL **acl) {
     ok = AddAccessAllowedAceEx(built, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
                                GENERIC_ALL, sids[i]) != 0;
   ok = ok && InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) != 0 &&
+       SetSecurityDescriptorOwner(descriptor, user, FALSE) != 0 &&
        SetSecurityDescriptorDacl(descriptor, TRUE, built, FALSE) != 0 &&
        SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0;
   if (!ok) {
@@ -1061,8 +1065,9 @@ static bool ni_private_security(SECURITY_DESCRIPTOR *descriptor, ACL **acl) {
 /* Creates `name` under `parent` with that protected access control list. */
 static bool ni_dir_create_private(NiDir *parent, const char *name) {
   SECURITY_DESCRIPTOR descriptor;
+  unsigned char user[SECURITY_MAX_SID_SIZE];
   ACL *acl = NULL;
-  if (!ni_private_security(&descriptor, &acl)) return false;
+  if (!ni_private_security(&descriptor, &acl, user)) return false;
   wchar_t *path = ni_wjoin(parent->path, name);
   bool ok = path != NULL &&
             CreateDirectoryW(path, &(SECURITY_ATTRIBUTES){sizeof(SECURITY_ATTRIBUTES), &descriptor,
@@ -1076,8 +1081,9 @@ static bool ni_dir_create_private(NiDir *parent, const char *name) {
  * created it (an existing directory is not accepted). */
 static bool ni_path_mkdir_private(const char *path) {
   SECURITY_DESCRIPTOR descriptor;
+  unsigned char user[SECURITY_MAX_SID_SIZE];
   ACL *acl = NULL;
-  if (!ni_private_security(&descriptor, &acl)) return false;
+  if (!ni_private_security(&descriptor, &acl, user)) return false;
   wchar_t *wide = ni_wide(path, strlen(path));
   bool ok = wide != NULL &&
             CreateDirectoryW(wide, &(SECURITY_ATTRIBUTES){sizeof(SECURITY_ATTRIBUTES), &descriptor,

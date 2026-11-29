@@ -5,9 +5,11 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "nodeIsland.callSync",
   // Island module evaluation and member operations run JavaScript.
   "nodeIsland.require",
+  "nodeIsland.requireEsm",
   // process.report loads the process builtin and reads the report object.
   "nodeIsland.processReport",
   "nodeIsland.defer",
+  "nodeIsland.deferEsm",
   "nodeIsland.get",
   "nodeIsland.getKey",
   "nodeIsland.set",

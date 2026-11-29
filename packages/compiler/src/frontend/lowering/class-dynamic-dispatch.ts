@@ -10329,14 +10329,99 @@ function insertIslandClassRegistration(
     },
     loc,
   };
-  const end = decl.end;
-  const file = sf.fileName;
-  let at = 0;
-  for (let i = 0; i < init.body.length; i++) {
-    const statement = init.body[i]!;
-    if (statement.loc.file !== file || statement.loc.start >= end) continue;
-    at = i + 1;
-  }
-  init.body.splice(at, 0, call);
+  // The class's statement sits inside the statement list the module body was
+  // wrapped in (a CommonJS module's %init runs its body in a tryCatch that
+  // records a failed evaluation), so the registration goes right after the
+  // class's own statements at whatever depth they live: an island call later
+  // in the same body then constructs the class. A class whose statements are
+  // not in %init at all (a namespace's class, built by its IIFE) keeps the
+  // registration after the body, where its class value exists.
+  const anchor = classStatementAnchor(decl);
+  const body = moduleBodyOf(init.body);
+  const at = insertionPointAfter(body, sf.fileName, anchor.end) ?? {
+    statements: body,
+    index: body[0] !== undefined && moduleEnterStatement(body[0]) ? 1 : 0,
+  };
+  at.statements.splice(at.index, 0, call);
   return true;
+}
+
+/** The statement list the module's own statements run in: the body of the
+ * bookkeeping tryCatch that wraps a CommonJS module's %init (it records a
+ * failed evaluation around the module's statements), or %init's body itself.
+ * The class's own declaration-time statement can sit AFTER that wrapper in
+ * %init; the registration belongs where the module's statements run. */
+function moduleBodyOf(body: readonly IrStmt[]): IrStmt[] {
+  for (const statement of body) {
+    if (statement.kind !== "tryCatch") continue;
+    const first = statement.tryBody[0];
+    if (first !== undefined && moduleEnterStatement(first)) return statement.tryBody;
+  }
+  return body as IrStmt[];
+}
+
+/** Whether `statement` is the bookkeeping's `module.enter` call. */
+function moduleEnterStatement(statement: IrStmt): boolean {
+  return (
+    statement.kind === "exprStmt" &&
+    statement.expr.kind === "libCall" &&
+    statement.expr.fn === "module.enter"
+  );
+}
+
+/** The statement that declares the class value: the class declaration
+ * itself, or the statement a class expression initializes
+ * (`const A = class { ... };`). */
+function classStatementAnchor(decl: ts.ClassLikeDeclaration): ts.Node {
+  if (!ts.isClassExpression(decl)) return decl;
+  let anchor: ts.Node = decl;
+  while (
+    anchor.parent !== undefined &&
+    !ts.isSourceFile(anchor.parent) &&
+    !ts.isBlock(anchor.parent) &&
+    !ts.isModuleBlock(anchor.parent)
+  )
+    anchor = anchor.parent;
+  return anchor;
+}
+
+/** The statement list and index right after the last statement that starts
+ * before `end` in `file`: the class's own statement when its lowering emits
+ * one, else the statement just before the class in its module body (a
+ * module-scope class declaration lowers to no statement of its own — its
+ * constructor is a program function that already exists). Descends into the
+ * `block` and `tryCatch` statements a module body carries: the bookkeeping
+ * wraps a CommonJS module's body in a tryCatch, so the class's neighbours
+ * sit one level down. */
+function insertionPointAfter(
+  body: IrStmt[],
+  file: string,
+  end: number,
+): { statements: IrStmt[]; index: number; at: number } | null {
+  let found: { statements: IrStmt[]; index: number; at: number } | null = null;
+  for (let i = 0; i < body.length; i++) {
+    const statement = body[i]!;
+    if (statement.loc.file === file && statement.loc.start < end) {
+      if (found === null || statement.loc.start >= found.at)
+        found = { statements: body, index: i + 1, at: statement.loc.start };
+    }
+    for (const nested of nestedStatementLists(statement)) {
+      const inner = insertionPointAfter(nested, file, end);
+      if (inner !== null && (found === null || inner.at > found.at)) found = inner;
+    }
+  }
+  return found;
+}
+
+/** The statement lists `statement` runs, for a search that descends into
+ * the wrappers a module body carries. */
+function nestedStatementLists(statement: IrStmt): readonly IrStmt[][] {
+  if (statement.kind === "block") return [statement.body];
+  if (statement.kind === "tryCatch")
+    return [
+      statement.tryBody,
+      ...(statement.catchBody === null ? [] : [statement.catchBody]),
+      ...(statement.finallyBody === null ? [] : [statement.finallyBody]),
+    ];
+  return [];
 }

@@ -995,11 +995,15 @@ export function lowerCjsPartialCycleMemberRead(
   let recv: ts.Expression = access.expression;
   // The receiver's VALUE is what a comma expression answers, and parens
   // and non-null wrappers are transparent: `(0, a).first` reads a's
-  // object, like `a.first`.
+  // object, like `a.first`. The left operands still EVALUATE first, in
+  // order (`(authorize(), a).first` runs authorize), so they are emitted
+  // before the read.
+  const effects: ts.Expression[] = [];
   for (;;) {
     while (ts.isParenthesizedExpression(recv) || ts.isNonNullExpression(recv))
       recv = recv.expression;
     if (ts.isBinaryExpression(recv) && recv.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      effects.push(recv.left);
       recv = recv.right;
       continue;
     }
@@ -1007,6 +1011,21 @@ export function lowerCjsPartialCycleMemberRead(
   }
   if (!ts.isIdentifier(recv)) return null;
   const dep = lowerer.cjsModuleBindingDepOf(recv);
+  /** The read with the comma receiver's left operands evaluated first. */
+  const withEffects = (read: IrExpr): IrExpr =>
+    effects.length === 0
+      ? read
+      : {
+          kind: "seqExpr",
+          stmts: effects.map((effect) => ({
+            kind: "exprStmt",
+            expr: lowerer.lowerExpr(effect),
+            loc: locOf(effect),
+          })),
+          result: read,
+          type: read.type,
+          loc: locOf(access),
+        };
 
   if (dep === null) return null;
   // A binding that holds an object require() returned keeps THAT object:
@@ -1049,17 +1068,17 @@ export function lowerCjsPartialCycleMemberRead(
         const target = cjsNamespaceTargetOf(lowerer, dep) ?? dep;
         if (members.has(target)) {
           const read = cjsPartialExportRead(lowerer, target, access.name.text, access, recv);
-          if (read !== null) return read;
+          if (read !== null) return withEffects(read);
         }
       }
-      return {
+      return withEffects({
         kind: "dynKeyGet",
         key: { kind: "strLit", value: access.name.text, type: STRING, loc },
         value: { kind: "varRef", localId: capture.object.id, type: DYN, loc },
         type: DYN,
         loc,
         ...(access.questionDotToken ? { optional: true as const } : {}),
-      };
+      });
     }
   }
   // The live-object path keeps its own optional guard (the chain lowering
@@ -1068,7 +1087,8 @@ export function lowerCjsPartialCycleMemberRead(
   if (access.questionDotToken) return null;
   const target = cjsNamespaceTargetOf(lowerer, dep) ?? dep;
   if (!members.has(target)) return null;
-  return cjsPartialExportRead(lowerer, target, access.name.text, access);
+  const read = cjsPartialExportRead(lowerer, target, access.name.text, access);
+  return read === null ? null : withEffects(read);
 }
 
 /** A member CALL through a module binding of a module of a partial

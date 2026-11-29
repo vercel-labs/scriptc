@@ -424,10 +424,35 @@ void scr_jb_init(ScrJsonBuf *b) {
   b->seen_cap = 0;
 }
 
+/* The growth policy: doubling below 64 MiB (the small documents every
+ * stringify loop builds), then fixed 64 MiB steps, so one append of a large
+ * text asks for the run it needs instead of doubling a multi-hundred-
+ * megabyte block into a request no run serves. */
+#ifndef SCR_JB_GEOMETRIC_MAX
+#define SCR_JB_GEOMETRIC_MAX ((size_t)64 << 20)
+#endif
+#ifndef SCR_JB_STEP
+#define SCR_JB_STEP ((size_t)64 << 20)
+#endif
+
 static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
-  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom();
+  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom(); /* no span is this long */
   size_t required = b->len + need;
   if (required <= b->cap) return;
+  if (__builtin_expect(required > SCR_STR_MAX_CAP, 0)) {
+    /* Past the capacity field's 31 bits, so past Node's maximum string
+     * length whatever the text (a UTF-16 unit costs at most three UTF-8
+     * bytes, and 2^31 - 1 bytes can only hold more than 2^29 - 24 units).
+     * The document is abandoned with Node's RangeError, and the write that
+     * asked for the room starts a fresh prefix in the block the buffer
+     * already holds, so the builder stays memory-safe while the pending
+     * check unwinds its caller. */
+    if (need > SCR_STR_MAX_CAP) scr_json_oom(); /* the same unreachable bound */
+    b->len = 0;
+    required = need;
+    scr_str_throw_too_long();
+    if (required <= b->cap) return;
+  }
   if (!b->data) { /* first allocation: len == 0 */
     size_t cap = scr_jb_hint >= need ? scr_jb_hint : need;
     ScrStr *s = scr_str_alloc_raw(0, cap);
@@ -436,13 +461,18 @@ static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
     return;
   }
   size_t cap = b->cap;
-  while (cap < required) {
-    if (cap > (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
-      cap = required;
-      break;
-    }
-    cap *= 2;
+  if (cap < SCR_JB_GEOMETRIC_MAX) {
+    do cap *= 2;
+    while (cap < required && cap < SCR_JB_GEOMETRIC_MAX);
+    if (cap < required) cap = required;
+  } else {
+    cap += (required - cap + SCR_JB_STEP - 1) / SCR_JB_STEP * SCR_JB_STEP;
+    if (cap < required) cap = required;
   }
+  /* Never ask scr_str_regrow for a capacity the layout cannot hold: the
+   * reset above keeps `required` inside it, and a step that would cross it
+   * takes the exact length instead. */
+  if (cap > SCR_STR_MAX_CAP) cap = required;
   ScrStr *s = scr_str_regrow(SCR_JB_STR(b), cap);
   b->data = s->data;
   b->cap = cap;
@@ -695,6 +725,17 @@ ScrStr *scr_jb_finish(ScrJsonBuf *b) {
   ScrStr *s = SCR_JB_STR(b);
   s->len = b->len;
   s->data[b->len] = '\0';
+  /* A document past Node's maximum length throws its RangeError; the
+   * buffer goes back before the pending exception unwinds the caller, so
+   * the exception leaves nothing allocated. The byte length bounds the
+   * unit count, so only a document past it is counted. */
+  if (__builtin_expect(b->len > SCR_STR_MAX_UNITS, 0) &&
+      !scr_str_units_fit(s->ascii ? s->len : (size_t)scr_str_utf16_len(s))) {
+    scr_jb_init(b);
+    scr_str_release(s);
+    scr_str_throw_too_long();
+    return scr_str_empty_value();
+  }
   /* Remember the size class for the next buffer (bounded so one giant
    * document cannot pin big allocations forever). */
   scr_jb_init(b);
@@ -3399,9 +3440,13 @@ ScrDyn *scr_dyn_symbol_get(const ScrDyn *value, const ScrStr *key) {
 /* Small integers are immutable primitives, just like the boolean and null
  * singletons. The table is process-wide, like those: a published graph
  * (scr_message.c, scr_publish.c) may hold these nodes after the thread that
- * created them has exited. It is filled before main, so no thread writes it
- * later, and it neither grows nor owns heap references. */
+ * created them has exited. It is filled on first use instead of before main,
+ * so a program that never boxes a number does not root the dynamic tier's
+ * unit from a constructor; the fill publishes with a release store and a
+ * thread that finds it in progress makes its own box, which the language
+ * cannot tell apart from the shared one. 0 empty, 1 being filled, 2 done. */
 static ScrDyn scr_dyn_small_ints[384];
+static int scr_dyn_small_ints_state;
 
 /* Single-character ASCII strings are primitives with one value each, so
  * their boxes are shared the way the small integers are. The character
@@ -3434,19 +3479,31 @@ static ScrDyn *scr_dyn_ascii_fill(unsigned char c) {
 
 const char *(*scr_gen_tag_reader)(const ScrGen *g) = NULL;
 
-__attribute__((constructor)) static void scr_dyn_small_ints_init(void) {
+/* Fills the small-integer table on first use, so the fast path in
+ * scr_dyn_new_num stays a load and a branch. Returns the resulting state. */
+static int scr_dyn_small_ints_fill(void) {
+  int empty = 0;
+  if (!__atomic_compare_exchange_n(&scr_dyn_small_ints_state, &empty, 1, false,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+    return __atomic_load_n(&scr_dyn_small_ints_state, __ATOMIC_ACQUIRE);
   for (int i = 0; i < 384; i++) {
     scr_dyn_small_ints[i].rc = SIZE_MAX;
     scr_dyn_small_ints[i].kind = SCR_DYN_NUM;
     scr_dyn_small_ints[i].v.num = (double)(i - 128);
   }
+  __atomic_store_n(&scr_dyn_small_ints_state, 2, __ATOMIC_RELEASE);
+  return 2;
 }
 
 ScrDyn *scr_dyn_new_num(double n) {
   /* Preserve negative zero as a distinct payload. */
   if (n >= -128 && n <= 255) {
     int value = (int)n;
-    if ((double)value == n && (value != 0 || !signbit(n))) return &scr_dyn_small_ints[value + 128];
+    if ((double)value == n && (value != 0 || !signbit(n))) {
+      int state = __atomic_load_n(&scr_dyn_small_ints_state, __ATOMIC_ACQUIRE);
+      if (__builtin_expect(state != 2, 0)) state = scr_dyn_small_ints_fill();
+      if (state == 2) return &scr_dyn_small_ints[value + 128];
+    }
   }
   ScrDyn *d = scr_dyn_leaf_alloc(SCR_DYN_NUM);
   d->v.num = n;
@@ -6189,7 +6246,10 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
     const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
     const ScrDynProp *entry = &entry_prop;
     size_t index = scr_record_source_index(&probe, entry->key, entry->key_len);
-    keep = index == count || index < next || (!entry->enumerable && !entry->accessor);
+    /* A declared accessor has no native field form: the record keeps the
+     * source so the conversion can tell adoption to refuse it. */
+    keep = index == count || index < next || !entry->enumerable ||
+           (entry->accessor && index < count);
     next = index + 1;
   }
   if (!keep) return;
@@ -6199,8 +6259,9 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
     const ScrDynProp *entry = &entry_prop;
     if (scr_record_source_declared(&probe, entry->key, entry->key_len)) {
       scr_dyn_obj_set(view, entry->key, entry->key_len, scr_dyn_retain(scr_dyn_undefined()));
-      if (!entry->enumerable && !entry->accessor)
-        scr_record_source_hide(view, entry->key, entry->key_len);
+      /* The placeholder keeps the source member's enumerability: a
+       * non-enumerable declared member, accessor or data, stays hidden. */
+      if (!entry->enumerable) scr_record_source_hide(view, entry->key, entry->key_len);
     } else if (!entry->accessor && entry->writable && entry->enumerable && entry->configurable) {
       scr_dyn_obj_set(view, entry->key, entry->key_len, scr_dyn_retain(entry->value));
     } else {
@@ -22785,9 +22846,10 @@ static ScrDyn *scr_dyn_obj_data_walk(const ScrDyn *v, ScrObjWalk mode) {
   return out;
 }
 
-/* Object.keys/values/entries of a native Proxy: its ownKeys,
- * getOwnPropertyDescriptor and get traps. */
-static ScrDyn *scr_dyn_proxy_objwalk_held(const ScrDyn *v, ScrObjWalk mode) {
+/* A Proxy's own string keys ([[OwnPropertyKeys]]): the ownKeys trap result,
+ * validated (array-like, string keys, no duplicates, non-configurable target
+ * keys present) before any descriptor or get trap runs. +1 ScrDyn array. */
+static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   ScrDyn *trap = scr_dyn_proxy_trap(v, "ownKeys");
   if (scr_exc_pending()) return NULL;
   ScrDyn *raw;
@@ -22855,6 +22917,14 @@ static ScrDyn *scr_dyn_proxy_objwalk_held(const ScrDyn *v, ScrObjWalk mode) {
     }
     if (!found) { scr_dyn_release(keys); scr_dyn_proxy_invariant(); return NULL; }
   }
+  return keys;
+}
+
+/* Object.keys/values/entries of a native Proxy: its ownKeys,
+ * getOwnPropertyDescriptor and get traps. */
+static ScrDyn *scr_dyn_proxy_objwalk_held(const ScrDyn *v, ScrObjWalk mode) {
+  ScrDyn *keys = scr_dyn_proxy_key_list(v);
+  if (!keys) return NULL;
   ScrDyn *out = scr_dyn_new_arr();
   for (size_t i = 0; i < keys->v.arr.len; i++) {
     ScrStr *key = keys->v.arr.items[i]->v.str;
@@ -22877,6 +22947,38 @@ static ScrDyn *scr_dyn_proxy_objwalk(const ScrDyn *v, ScrObjWalk mode) {
   ScrDyn *held = scr_dyn_retain((ScrDyn *)v); /* see scr_dyn_proxy_get_receiver */
   ScrDyn *out = scr_dyn_proxy_objwalk_held(held, mode);
   scr_dyn_release(held);
+  return out;
+}
+
+/* The own string keys a property copy snapshots (Node's [[OwnPropertyKeys]],
+ * strings only and without the enumerable filter), for an object, function,
+ * array, typed record view, or Proxy. +1 ScrArr of ScrStr; NULL with the
+ * exception pending. */
+ScrArr *scr_dyn_own_key_strs_all(const ScrDyn *v) {
+  ScrDyn *keys = NULL;
+  if (v->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(v);
+    if (scr_exc_pending()) return NULL;
+    ScrArr *out = scr_dyn_own_key_strs_all(view);
+    scr_dyn_release(view);
+    return out;
+  }
+  if (v->kind == SCR_DYN_OBJ) {
+    keys = scr_dyn_obj_own_keys(v);
+  } else if (v->kind == SCR_DYN_FUNC || v->kind == SCR_DYN_ARR) {
+    keys = scr_dyn_get_own_property_names(v);
+  } else if (v->kind == SCR_DYN_PROXY) {
+    keys = scr_dyn_proxy_key_list(v);
+  } else {
+    return NULL;
+  }
+  if (keys == NULL) return NULL;
+  ScrArr *out = scr_arr_new(SCR_ELEM_STR, keys->v.arr.len);
+  for (size_t i = 0; i < keys->v.arr.len; i++) {
+    const ScrDyn *key = keys->v.arr.items[i];
+    if (key->kind == SCR_DYN_STR) scr_arr_push_ref(out, scr_str_retain(key->v.str));
+  }
+  scr_dyn_release(keys);
   return out;
 }
 
@@ -27404,6 +27506,41 @@ ScrDyn *scr_dyn_native_map_new(const ScrDyn *seed) {
   if (scr_dyn_native_collection_insert_seed(result, seed)) return result;
   scr_dyn_release(result);
   return NULL;
+}
+
+/* `new Map(...)` / `new Set(...)` / `new WeakMap(...)` / `new WeakSet(...)` /
+ * `new WeakRef(...)` through a stored global constructor: installed from
+ * main() only for programs whose features reach one of these families. */
+static const ScrDyn *dyn_ctor_first(const ScrDyn *args, size_t argc) {
+  return argc ? args->v.arr.items[0] : scr_dyn_undefined();
+}
+
+static ScrDyn *dyn_ctor_map(const ScrDyn *args, size_t argc) {
+  return scr_dyn_native_map_new(dyn_ctor_first(args, argc));
+}
+
+static ScrDyn *dyn_ctor_set(const ScrDyn *args, size_t argc) {
+  return scr_dyn_native_set_new(dyn_ctor_first(args, argc));
+}
+
+static ScrDyn *dyn_ctor_weak_map(const ScrDyn *args, size_t argc) {
+  return scr_weak_map_new((ScrDyn *)dyn_ctor_first(args, argc));
+}
+
+static ScrDyn *dyn_ctor_weak_set(const ScrDyn *args, size_t argc) {
+  return scr_weak_set_new((ScrDyn *)dyn_ctor_first(args, argc));
+}
+
+static ScrDyn *dyn_ctor_weak_ref(const ScrDyn *args, size_t argc) {
+  return scr_weak_ref_new((ScrDyn *)dyn_ctor_first(args, argc));
+}
+
+void scr_dyn_ctor_collections_vtable(ScrDynGlobalCtorFn *out) {
+  out[0] = dyn_ctor_map;
+  out[1] = dyn_ctor_set;
+  out[2] = dyn_ctor_weak_map;
+  out[3] = dyn_ctor_weak_set;
+  out[4] = dyn_ctor_weak_ref;
 }
 
 bool scr_dyn_native_map_is(const ScrDyn *value) {

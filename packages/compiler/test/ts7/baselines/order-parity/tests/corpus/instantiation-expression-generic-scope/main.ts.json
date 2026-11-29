@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/instantiation-expression-generic-scope/gen.ts",
+  "<repo>/tests/corpus/instantiation-expression-generic-scope/main.ts"
+ ],
+ "diags": []
+}

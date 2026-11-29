@@ -4626,14 +4626,24 @@ function lowerUnionTypeofTest(
     if (!def || !answers || !answers.every((s): s is string => s !== null)) continue;
     const tags = answers.flatMap((s, i) => (s === b.text ? [i] : []));
     if (tags.length === 0 || tags.length === def.arms.length) {
-      if (!isSafeToRepeat(value)) {
-        lowerer.unsupported(
-          "SC1090",
-          expr,
-          "statically-decided 'typeof' tests over effectful operands (bind the value to a const first)",
-        );
-      }
-      return { kind: "boolLit", value: (tags.length !== 0) !== negated, type: BOOL, loc };
+      const folded: IrExpr = {
+        kind: "boolLit",
+        value: (tags.length !== 0) !== negated,
+        type: BOOL,
+        loc,
+      };
+      if (isSafeToRepeat(value)) return folded;
+      // The answer needs no part of the operand, but JavaScript still
+      // evaluates it: a getter runs, a call runs, a throwing read throws
+      // before the comparison answers. Read it once for that effect, then
+      // answer the constant — the same order Node runs.
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: value, loc }],
+        result: folded,
+        type: BOOL,
+        loc,
+      };
     }
     const isTag = (tag: number): IrExpr => ({
       kind: "unionIsTag",

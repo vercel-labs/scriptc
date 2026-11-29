@@ -28,9 +28,20 @@ export function executableLinkFeatures(
   // A Node island can hand its own AbortSignal to any native receiver of one,
   // and a native signal then stands for it (scr_node_island_abort.c); a
   // FileHandle web stream reaches the stream machinery's signals too.
+  // A message's `signal` is the only dynamic handle member whose dispatch
+  // reaches the abort unit, and only node:http has one: the dynamic-read
+  // facts select it only in a program that uses http.
+  // The request body's Readable bridge (the SCR_HTTP_BODY_ITER build of
+  // scr_http.c) is only linked when the program reaches an IncomingMessage's
+  // Symbol.asyncIterator through a typed for-await over the message
+  // (http.reqBodyStream). Nothing else reaches it: the checked-dynamic tier
+  // answers no message's Symbol.asyncIterator, so a dynamic for-await or a
+  // dynamic member read links no bridge.
+  const httpBodyIter = features.httpBodyIter;
   const abortSignal =
     features.abortSignal ||
-    features.httpSignal ||
+    (features.httpSignal && features.http) ||
+    (features.dynSignalKey && features.http) ||
     features.fsWebStream ||
     (features.nodeIsland && features.eventTarget);
   // A feature that calls into another feature's units links those too
@@ -65,6 +76,7 @@ export function executableLinkFeatures(
     ...(features.ttyColors ? { ttyColors: true } : {}),
     ...(features.consoleOptions ? { consoleOptions: true } : {}),
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
+    ...(httpBodyIter ? { httpBodyIter: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),

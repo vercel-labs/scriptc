@@ -814,14 +814,19 @@ async function compileExecutableNative(
     });
     const cacheableLinker =
       onArtifactReady !== undefined &&
-      ffi === null &&
       platformLinkerSupportsPersistentCache(process.env, runtimePackTarget);
     await linkNativeExecutable(plan, {
       // A caller-selected linker can be a mutable wrapper with hidden inputs,
-      // and a PATH-selected `clang` can be one too. FFI profiles and mutable
-      // linker search environments likewise name transitive files that the
-      // top-level dependency snapshot cannot prove. Only a direct driver in a
-      // stable link environment may publish a reusable final executable.
+      // and a PATH-selected `clang` can be one too. A mutable linker search
+      // environment likewise names transitive files that the top-level
+      // dependency snapshot cannot prove. Only a direct driver in a stable
+      // link environment may publish a reusable final executable.
+      //
+      // An FFI profile's inputs are provable: its libraries are plan inputs
+      // and dependency paths, and the objects, archives, and system libraries
+      // the driver resolves for them are in the pre-link trace the publish
+      // checks (objectLinkerDependencyPaths). A profile whose inputs the trace
+      // cannot name leaves the proof null, and the build publishes nothing.
       ...(cacheableLinker ? { onArtifactReady } : {}),
     });
     return;
@@ -878,6 +883,9 @@ async function compileExecutableNative(
     ...(features.ttyColors ? { ttyColors: true } : {}),
     ...(features.consoleOptions ? { consoleOptions: true } : {}),
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
+    // The IncomingMessage body bridge (SCR_HTTP_BODY_ITER): the same fact
+    // executableLinkFeatures selects the pack's variant with.
+    ...(features.httpBodyIter ? { httpBodyIter: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -2678,6 +2686,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.dynBuffer ? { dynBuffer: true } : {}),
     ...(features.dynTier ? { dynTier: true } : {}),
+    ...(features.hostAbsentGlobals ? { hostAbsentGlobals: true } : {}),
     mutableBuffers: features.mutableBuffers,
     fnMemberProps: features.fnMemberProps,
     ...(mod.lib?.identity !== undefined ? { buildId: mod.lib.identity.buildId } : {}),
@@ -2779,6 +2788,7 @@ async function compileLibraryNative(
     ...(features.arrJoinStr === true ? { arrJoinStr: true } : {}),
     ...(features.dynBuffer === true ? { dynBuffer: true } : {}),
     ...(features.dynTier === true ? { dynTier: true } : {}),
+    ...(features.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
     ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
     ...(features.fnMemberProps === true ? { fnMemberProps: true } : {}),
   };

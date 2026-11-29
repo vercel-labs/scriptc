@@ -63,7 +63,11 @@ import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
 import { nodeApiCalleeOf } from "../node-api-import.js";
-import { lowerIslandSuperCall, lowerIslandSuperMethodCall } from "./lower-node-island.js";
+import {
+  islandArgument,
+  lowerIslandSuperCall,
+  lowerIslandSuperMethodCall,
+} from "./lower-node-island.js";
 import { lowerNodeApiCall } from "./lower-node-island.js";
 import {
   adaptZeroArgTimerCallback,
@@ -287,6 +291,7 @@ import {
   templateRawTextOf,
   primitiveConversionCallback,
 } from "./lower-exprs.js";
+import type { FieldTarget } from "./lower-exprs.js";
 import { isSafeToDiscard } from "./expressions/evaluation-safety.js";
 import {
   nullishLiteral,
@@ -568,6 +573,78 @@ function lowerCallableMemberCall(lowerer: Lowerer, call: ts.CallExpression): IrE
   const callee = lowerer.fieldGetExpr(target, locOf(access), access);
   if (callee.type.kind !== "func") return null;
   return lowerCallThroughValue(lowerer, call, callee, locOf(call));
+}
+
+/** A call on a chain's BOUND receiver whose checker type has no IR mapping:
+ * `connection?.close(code)` where the interface the checker names maps to
+ * nothing, while the value the chain bound is a record whose shape declares
+ * the member as a function. The chain read the receiver once and narrowed it
+ * non-nullish; the call is that record's field read, called through its
+ * value — no second receiver evaluation, no copy, no dynamic dispatch. */
+function lowerChainedRecordFieldCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
+  const access = call.expression;
+  if (!ts.isPropertyAccessExpression(access)) return null;
+  if (lowerer.chainBlocked(call)) return null;
+  const bound = lowerer.chainRecvByNode.get(access.expression);
+  if (bound === undefined || bound.type.kind !== "record") return null;
+  const shape = lowerer.shapes.get(bound.type.shapeId);
+  const field = shape?.fields.find((f) => f.name === access.name.text);
+  if (field === undefined || field.type.kind !== "func") return null;
+  const loc = locOf(call);
+  const target: FieldTarget = {
+    container: "record",
+    obj: bound,
+    shapeId: bound.type.shapeId,
+    field: access.name.text,
+    fieldType: field.type,
+  };
+  const callee = lowerer.fieldGetExpr(target, locOf(access), access);
+  if (callee.type.kind !== "func") return null;
+  // `o.f()` binds o: the field call keeps the record as its receiver, so a
+  // member that reads `this` sees it, as under Node. A call value carries
+  // its receiver as a checked-dynamic value; a record that cannot box one
+  // keeps the fence instead of losing `this`.
+  if (!lowerer.dynConvertible(bound.type)) return null;
+  const receiver = lowerer.coerceToExpected(bound, DYN);
+  // A checked-dynamic rest signature packs the arguments the call supplies
+  // into its hidden rest array: one array argument is ONE element, and a
+  // spread expands. Building the call directly would drop that rule (an
+  // array argument would become the argument list), so the rest lane rides
+  // the shared dispatch the other call sites use, with the bound receiver.
+  const restLane =
+    callee.type.rest === true &&
+    callee.type.restAbi === undefined &&
+    canBoxFuncIntoDyn(
+      callee.type,
+      (id) => lowerer.shapes.get(id),
+      (id) => lowerer.unions.get(id),
+    );
+  if (restLane && !call.arguments.nodes.some(ts.isSpreadElement)) {
+    const nativeArgs = checkedRestCallArgs(lowerer, call, callee.type, loc);
+    if (nativeArgs !== null)
+      return { kind: "callValue", callee, receiver, args: nativeArgs, type: callee.type.ret, loc };
+  }
+  if (restLane) {
+    const boxed: IrExpr = { kind: "dynFrom", value: callee, type: DYN, loc };
+    return {
+      kind: "dynCall",
+      callee: boxed,
+      receiver,
+      calleeName: v8CalleeText(call.expression),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
+      type: DYN,
+      loc,
+    };
+  }
+  const args = completeFuncValueArgs(lowerer, call, callee.type, loc);
+  return {
+    kind: "callValue",
+    callee,
+    receiver,
+    args,
+    type: callee.type.ret,
+    loc,
+  };
 }
 
 /** The identifier that names the built-in global a call calls: the bare
@@ -2423,7 +2500,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           callee: staticField,
           receiver: lowerer.lowerExprExpecting(expr.expression.expression, DYN),
           calleeName: v8CalleeText(expr.expression),
-          args: expr.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+          args: expr.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
           type: DYN,
           loc: locOf(expr),
         };
@@ -2449,7 +2526,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         callee.type.kind === "dyn" &&
         !expr.arguments.nodes.some((arg) => ts.isSpreadElement(arg))
       ) {
-        const args = expr.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+        const args = expr.arguments.nodes.map((arg) => islandArgument(lowerer, arg));
         return {
           kind: "dynCall",
           callee,
@@ -2495,7 +2572,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         !expr.arguments.nodes.some((arg) => ts.isSpreadElement(arg))
       ) {
         const callee = lowerer.fieldGetExpr(target, locOf(expr.expression), expr.expression);
-        const args = expr.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+        const args = expr.arguments.nodes.map((arg) => islandArgument(lowerer, arg));
         return {
           kind: "dynCall",
           callee,
@@ -2575,6 +2652,10 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     {
       const presentCall = lowerPresentArmReceiverMethodCall(lowerer, expr, expr.expression);
       if (presentCall) return presentCall;
+    }
+    {
+      const chainedField = lowerChainedRecordFieldCall(lowerer, expr);
+      if (chainedField !== null) return chainedField;
     }
     lowerer.unsupported("SC1090", expr, `method calls like '${ts.getTextOfNode(expr.expression)}'`);
   }
@@ -2671,7 +2752,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
               callee,
               receiver,
               calleeName: v8CalleeText(access),
-              args: expr.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+              args: expr.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
               type: DYN,
               loc,
             };
@@ -3228,7 +3309,7 @@ function lowerCallThroughValueRaw(
       kind: "dynCall",
       callee: lowerer.coerceToExpected(callee, DYN),
       calleeName: v8CalleeText(expr.expression),
-      args: expr.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+      args: expr.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
       type: DYN,
       loc,
     };
@@ -3339,7 +3420,7 @@ function lowerCheckedCallableValue(
     kind: "dynCall",
     callee,
     calleeName: v8CalleeText(call.expression),
-    args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+    args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
     type: DYN,
     loc,
   };
@@ -5062,7 +5143,7 @@ function lowerSearchParamsIteratorElementCall(
     recv: lowerer.coerceInto(access.expression, lowerer.lowerExpr(access.expression), DYN),
     method: "entries",
     calleeName: v8CalleeText(access),
-    args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+    args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
     type: DYN,
     loc,
   };
@@ -5139,7 +5220,7 @@ function lowerUnionReceiverMethodCall(
       callee: member,
       receiver,
       calleeName: v8CalleeText(access),
-      args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
       type: DYN,
       loc,
     },
@@ -5533,7 +5614,7 @@ function lowerDynReceiverMethodCall(
           callee: member,
           receiver,
           calleeName: v8CalleeText(access),
-          args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+          args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
           type: DYN,
           loc,
         },
@@ -6005,7 +6086,7 @@ function lowerDynReceiverMethodCall(
       return { kind: "seqExpr", stmts, result: { ...spread, receiver }, type: DYN, loc };
     lowerer.unsupported("SC1090", call, "spread arguments in calls through 'unknown' values");
   }
-  const args = call.arguments.nodes.map((a) => lowerer.lowerExprExpecting(a, DYN));
+  const args = call.arguments.nodes.map((a) => islandArgument(lowerer, a));
   return {
     kind: "seqExpr",
     stmts,
@@ -8283,7 +8364,7 @@ export function lowerPromiseMethodCall(
         recv: lowerer.coerceToExpected(receiver, DYN),
         method: member,
         calleeName: v8CalleeText(access),
-        args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+        args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
         type: DYN,
         loc,
       };
@@ -12795,7 +12876,7 @@ export function lowerRecordFieldCall(
           callee,
           ...(receiver ? { receiver } : {}),
           calleeName: v8CalleeText(access),
-          args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+          args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
           type: DYN,
           loc,
         };
@@ -12905,7 +12986,7 @@ export function lowerRecordFieldCall(
       callee: boxed,
       ...(restReceiver ? { receiver: restReceiver } : {}),
       calleeName: v8CalleeText(call.expression),
-      args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
       type: DYN,
       loc,
     };
@@ -13452,8 +13533,7 @@ function lowerSignatureOnlyGenericMemberCall(
     const result = mapped && mapped.kind !== "void" ? mapped : DYN;
     return nsUndefRead(lowerer, ambient.text, call, result);
   }
-  const args = (): IrExpr[] =>
-    call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+  const args = (): IrExpr[] => call.arguments.nodes.map((arg) => islandArgument(lowerer, arg));
   const root = memberChainRoot(access.expression);
   const chain = memberChainSegments(access.expression);
   const dep = root === null || chain === null ? null : lowerer.cjsModuleBindingDepOf(root);
@@ -13756,6 +13836,28 @@ function lowerObjLitGenericMethodCall(
     // dispatches by name to the runtime object's member, which a generic
     // method answers with its erased instance; the result converts to this
     // call's instantiated return type.
+    if (onInterface && !call.arguments.nodes.some(ts.isSpreadElement)) {
+      const receiver = lowerer.lowerExpr(access.expression);
+      if (receiver.type.kind === "dyn") {
+        const loc = locOf(call);
+        const invoked: IrExpr = {
+          kind: "dynInvoke",
+          recv: receiver,
+          method: name,
+          calleeName: v8CalleeText(access),
+          args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
+          type: DYN,
+          loc,
+        };
+        const resultType = lowerer.irTypeOf(call);
+        // A void method's result stays the runtime's untyped value, as a
+        // call through a non-generic void member's dispatch keeps it: a class
+        // may implement the member with a method that returns a value, which
+        // JavaScript passes on (`console.log(c.publish(m))`).
+        if (resultType.kind === "void") return invoked;
+        return lowerer.coerceInto(call, invoked, resultType);
+      }
+    }
     if (onInterface) {
       const dynamic = lowerDynamicGenericMemberCall(lowerer, call, access, name);
       if (dynamic !== null) return dynamic;
@@ -13878,7 +13980,7 @@ function lowerFieldValueCall(
       const boxed: IrExpr = { kind: "dynFrom", value: callee, type: DYN, loc };
       const spread = lowerSpreadArgsCall(lowerer, call, boxed, loc);
       if (spread?.kind === "dynCall") return finish({ ...spread, ...receiver });
-      const args = call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+      const args = call.arguments.nodes.map((arg) => islandArgument(lowerer, arg));
       return finish({
         kind: "dynCall",
         callee: boxed,
@@ -14232,7 +14334,7 @@ function lowerObjectMethodCallOn(
               callee,
               receiver,
               calleeName: v8CalleeText(access),
-              args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+              args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
               type: DYN,
               loc,
             };
@@ -14542,7 +14644,7 @@ function lowerUnionObjectMethodCall(
             callee,
             receiver,
             calleeName: v8CalleeText(access),
-            args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+            args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
             type: DYN,
             loc,
           };
@@ -14695,7 +14797,7 @@ function lowerUnionObjectDynFieldCall(
     lowerer.liftedFns.push({ name: helper, params, returnType: DYN, locals, body, loc });
   }
   const callee: IrExpr = { kind: "call", callee: helper, args: [receiverRef], type: DYN, loc };
-  const args = call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+  const args = call.arguments.nodes.map((arg) => islandArgument(lowerer, arg));
   return {
     kind: "seqExpr",
     stmts: [{ kind: "varDecl", localId: receiverLocal.id, init: receiver, loc }],

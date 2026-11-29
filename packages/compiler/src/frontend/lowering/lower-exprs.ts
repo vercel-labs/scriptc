@@ -2,6 +2,10 @@ import {
   lowerCjsExportsObjectCall,
   lowerCjsExportsObjectRead,
 } from "./cjs-exports-object-value.js";
+import {
+  lowerCjsPartialCycleMemberCall,
+  lowerCjsPartialCycleMemberRead,
+} from "./cjs-exports-object.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import {
   arrayClassMemberOwner,
@@ -28,7 +32,7 @@ import { InternalCompilerError } from "../../errors.js";
  * ToBoolean/ToString coercion helpers, and field/element reads and writes
  * (FieldTarget). */
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses } from "../outer-expressions.js";
+import { withoutParentheses, withoutParenthesesAsSatisfiesNonNull } from "../outer-expressions.js";
 import { checkedPrivateReceiver, localPrivateBrandClass } from "./private-brands.js";
 import { staticCondition } from "./static-typeof.js";
 import { noteBuiltinMemberWrite } from "./builtin-member-writes.js";
@@ -120,6 +124,7 @@ import { isSafeToDiscard, isSafeToRepeat } from "./expressions/evaluation-safety
 import { everyExprChild } from "../../ir/traverse.js";
 import { importMetaValue } from "./import-meta.js";
 import { declareContextLocal } from "./function-context.js";
+import { mayResolveThroughThen } from "./promise-resolution.js";
 import { hasOptionalChainGuard, isOptionalChainTail } from "./expressions/optional-chains.js";
 import { classToStringConversion, classUnionToString } from "./class-to-primitive.js";
 import { lowerCjsTopLevelThis, lowerRequireCacheElement } from "./lower-node-module.js";
@@ -377,6 +382,41 @@ function lowerExprAttemptsExceeded(lowerer: Lowerer): void {
   }
   lowerExprAttemptsSpent = true;
   refuseSpentLowering(lowerer);
+}
+
+/** Node's ReferenceError for a member read whose receiver is a require
+ * binding that has not returned yet. The binding is alias plumbing with no
+ * storage, and a module-member read resolves the member without reading the
+ * binding, so the check is emitted before the read instead: module.tdzCheck
+ * throws while the binding is in its TDZ. */
+function requireReceiverDoneCheck(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  loc: SrcLoc,
+): { check: IrStmt; id: ts.Identifier; flag: IrGlobal } | null {
+  if (lowerer.requireTdzDone.size === 0) return null;
+  const id = withoutParenthesesAsSatisfiesNonNull(receiver);
+  if (!ts.isIdentifier(id)) return null;
+  const flag = lowerer.requireTdzDone.get(id);
+  if (flag === undefined) return null;
+  return {
+    id,
+    flag,
+    check: {
+      kind: "exprStmt",
+      expr: {
+        kind: "intrinsic",
+        name: "module.tdzCheck",
+        args: [
+          { kind: "varRef", localId: flag.id, type: BOOL, loc },
+          { kind: "strLit", value: id.text, type: STRING, loc },
+        ],
+        type: VOID,
+        loc,
+      },
+      loc,
+    },
+  };
 }
 
 export function lowerExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr {
@@ -943,6 +983,21 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     const uniformAll = lowerAwaitedUniformPromiseAll(lowerer, expr);
     if (uniformAll) return uniformAll;
     const value = lowerer.lowerExpr(expr.expression);
+    // A module namespace whose static type shows no `then` but may HOLD a
+    // callable one at run time: Node's await adopts it, and a namespace has
+    // no promise lowering, so the plain path would resolve with the
+    // namespace itself and fail on the first use that needs a primitive.
+    // The awaited value could not fit the declared type either, so the shape
+    // refuses by name.
+    if (
+      value.type.kind === "moduleNs" &&
+      mayResolveThroughThen(lowerer, lowerer.typeOf(expr.expression))
+    )
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        "awaiting a module namespace whose static type shows no `then` but may hold a callable one at run time (Node adopts it as a thenable, so the awaited value would not be the namespace)",
+      );
     // A promise-or-absent union (`Promise<T> | undefined` values, calls
     // of `(...) => Promise<void> | void` callbacks): the await handles
     // both arms — the promise arm parks like any await, a unit arm takes
@@ -1113,34 +1168,92 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
   if (ts.isBinaryExpression(expr))
     return lowerNewTargetComparison(lowerer, expr) ?? lowerer.lowerBinary(expr);
   if (ts.isCallExpression(expr)) {
-    // A member call of a module whose exports object some code takes calls
-    // through that object (cjs-exports-object-value.ts).
-    if (lowerer.cjsExportsObjects.size > 0) {
-      const viaObject = lowerCjsExportsObjectCall(lowerer, expr);
-      if (viaObject) return viaObject;
+    const call = (): IrExpr => {
+      // A member call of a module of a partial require() cycle calls the
+      // value the live exports object holds as it stands now.
+      if (lowerer.program.analysis.partialCjsCycleMembers.size > 0) {
+        const viaPartial = lowerCjsPartialCycleMemberCall(lowerer, expr);
+        if (viaPartial) return viaPartial;
+      }
+      // A member call of a module whose exports object some code takes calls
+      // through that object (cjs-exports-object-value.ts).
+      if (lowerer.cjsExportsObjects.size > 0) {
+        const viaObject = lowerCjsExportsObjectCall(lowerer, expr);
+        if (viaObject) return viaObject;
+      }
+      // `h.return?.()` on a helper object: the method exists, so the
+      // optional call is the call.
+      const helperReturn = lowerHelperReturnCall(lowerer, expr);
+      if (helperReturn) return helperReturn;
+      // The tail of an optional chain whose `?.` sits deeper
+      // (`x?.trim().toLowerCase()`): the whole tail short-circuits together.
+      if (isOptionalChainTail(lowerer, expr)) return lowerer.lowerOptionalChain(expr);
+      return lowerer.lowerCall(expr);
+    };
+    // A call evaluates its callee reference before its arguments: a
+    // require binding still in its TDZ throws here, however the callee
+    // itself is resolved.
+    const callee = expr.expression;
+    const early = requireReceiverDoneCheck(
+      lowerer,
+      ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+        ? callee.expression
+        : callee,
+      loc,
+    );
+    if (early === null) return call();
+    lowerer.requireTdzDone.delete(early.id);
+    try {
+      const result = call();
+      return { kind: "seqExpr", stmts: [early.check], result, type: result.type, loc };
+    } finally {
+      lowerer.requireTdzDone.set(early.id, early.flag);
     }
-    // `h.return?.()` on a helper object: the method exists, so the
-    // optional call is the call.
-    const helperReturn = lowerHelperReturnCall(lowerer, expr);
-    if (helperReturn) return helperReturn;
-    // The tail of an optional chain whose `?.` sits deeper
-    // (`x?.trim().toLowerCase()`): the whole tail short-circuits together.
-    if (isOptionalChainTail(lowerer, expr)) return lowerer.lowerOptionalChain(expr);
-    return lowerer.lowerCall(expr);
   }
   if (ts.isArrayLiteralExpression(expr)) return lowerer.lowerArrayLiteral(expr);
   if (ts.isObjectLiteralExpression(expr)) return lowerer.lowerObjectLiteral(expr);
-  if (ts.isElementAccessExpression(expr)) return lowerer.lowerElementAccess(expr);
+  if (ts.isElementAccessExpression(expr)) {
+    // The receiver of a member read is evaluated: a require binding still
+    // in its TDZ throws here, however the member itself is resolved.
+    const early = requireReceiverDoneCheck(lowerer, expr.expression, loc);
+    if (early === null) return lowerer.lowerElementAccess(expr);
+    lowerer.requireTdzDone.delete(early.id);
+    try {
+      const read = lowerer.lowerElementAccess(expr);
+      return { kind: "seqExpr", stmts: [early.check], result: read, type: read.type, loc };
+    } finally {
+      lowerer.requireTdzDone.set(early.id, early.flag);
+    }
+  }
   if (ts.isConditionalExpression(expr)) return lowerTernary(lowerer, expr);
 
   if (ts.isPropertyAccessExpression(expr)) {
-    // A member of a module whose exports object some code takes reads
-    // through that object (cjs-exports-object-value.ts).
-    if (lowerer.cjsExportsObjects.size > 0) {
-      const viaObject = lowerCjsExportsObjectRead(lowerer, expr);
-      if (viaObject) return viaObject;
+    const read = (): IrExpr => {
+      // A member of a module of a partial require() cycle reads the live
+      // exports object as it stands (cjs-exports-object.ts).
+      if (lowerer.program.analysis.partialCjsCycleMembers.size > 0) {
+        const viaPartial = lowerCjsPartialCycleMemberRead(lowerer, expr);
+        if (viaPartial) return viaPartial;
+      }
+      // A member of a module whose exports object some code takes reads
+      // through that object (cjs-exports-object-value.ts).
+      if (lowerer.cjsExportsObjects.size > 0) {
+        const viaObject = lowerCjsExportsObjectRead(lowerer, expr);
+        if (viaObject) return viaObject;
+      }
+      return lowerNewTargetName(lowerer, expr) ?? lowerPropertyAccessExpr(lowerer, expr, loc);
+    };
+    // The receiver of a member read is evaluated: a require binding still
+    // in its TDZ throws here, however the member itself is resolved.
+    const early = requireReceiverDoneCheck(lowerer, expr.expression, loc);
+    if (early === null) return read();
+    lowerer.requireTdzDone.delete(early.id);
+    try {
+      const member = read();
+      return { kind: "seqExpr", stmts: [early.check], result: member, type: member.type, loc };
+    } finally {
+      lowerer.requireTdzDone.set(early.id, early.flag);
     }
-    return lowerNewTargetName(lowerer, expr) ?? lowerPropertyAccessExpr(lowerer, expr, loc);
   }
 
   // Meta-properties, named: `new.target` reflects HOW a function was

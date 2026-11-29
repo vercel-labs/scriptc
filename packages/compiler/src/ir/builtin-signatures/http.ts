@@ -119,11 +119,27 @@ export const httpSignatures = defineLibFnSignatures({
   /** message.signal: the request's AbortSignal handle (checked-dynamic). */
   "http.reqSignal": { argTypes: [HTTPREQ_T], result: DYN },
   "http.reqMethod": { argTypes: [HTTPREQ_T], result: STRING },
+  /** The message's own data properties: an assignment replaces the value
+   * every later read (typed and checked-dynamic) and the server's
+   * processing answer (util/dev/server.ts builds a request this way). */
+  "http.reqSetMethod": { argTypes: [HTTPREQ_T, STRING], result: VOID },
+  "http.reqSetUrl": { argTypes: [HTTPREQ_T, STRING], result: VOID },
+  "http.reqSetHeaders": { argTypes: [HTTPREQ_T, DYN], result: VOID },
+  /** `req.headers[name] = value` mutates the headers object itself. */
+  "http.reqSetHeaderName": { argTypes: [HTTPREQ_T, STRING, DYN], result: VOID },
+  "http.reqHasHeadersOverride": { argTypes: [HTTPREQ_T], result: BOOL },
+  "http.reqHeadersOverride": { argTypes: [HTTPREQ_T], result: DYN },
   "http.reqHeader": { argTypes: [HTTPREQ_T, STRING], result: VOID },
   "http.reqTrailer": { argTypes: [HTTPREQ_T, STRING], result: VOID },
   "http.reqHeaderValues": { argTypes: [HTTPREQ_T, STRING], result: VOID },
   "http.reqTrailerValues": { argTypes: [HTTPREQ_T, STRING], result: VOID },
   "http.reqOnData": { argTypes: [HTTPREQ_T, null, BOOL], result: VOID },
+  /** The for-await bridge: the request body as a Readable fed by its data
+   * and end events. */
+  "http.reqBodyStream": {
+    argTypes: [HTTPREQ_T],
+    result: { kind: "object", className: "%Readable" },
+  },
   "http.reqOnEnd": {
     argTypes: [HTTPREQ_T, { kind: "func", params: [], ret: VOID }, BOOL],
     result: VOID,
@@ -466,6 +482,12 @@ export const httpSignatures = defineLibFnSignatures({
   /** setHeader / appendHeader with a string, number, null or array value;
    * the stored value keeps its type for getHeader/getHeaders. MAY THROW. */
   "http.clientSetHeaderDyn": { argTypes: [HTTPCLIENTREQ_T, STRING, DYN], result: VOID },
+  /** setHeader with a string array: elements that are holes or present
+   * undefined values read as the text "undefined", as Node writes them. */
+  "http.clientSetHeaderArray": {
+    argTypes: [HTTPCLIENTREQ_T, STRING, arrayOf(STRING)],
+    result: VOID,
+  },
   "http.clientAppendHeaderDyn": { argTypes: [HTTPCLIENTREQ_T, STRING, DYN], result: VOID },
   "http.clientGetHeader": { argTypes: [HTTPCLIENTREQ_T, STRING], result: VOID },
   /** getHeader as Node answers it: the number, string or string[] that was
@@ -477,6 +499,9 @@ export const httpSignatures = defineLibFnSignatures({
   "http.clientGetRawHeaderNames": { argTypes: [HTTPCLIENTREQ_T], result: arrayOf(STRING) },
   "http.clientSetHeaders": { argTypes: [HTTPCLIENTREQ_T, DYN], result: VOID },
   "http.clientGetHeaders": { argTypes: [HTTPCLIENTREQ_T], result: DYN },
+  /** One element of an array-valued request header: a hole reads as the
+   * text "undefined", as Node writes it. */
+  "http.headerArrayElement": { argTypes: [arrayOf(STRING), F64], result: STRING },
   "http.clientWriteBytes": { argTypes: [HTTPCLIENTREQ_T, BYTES_U8], result: BOOL },
   "http.clientEnd": { argTypes: [HTTPCLIENTREQ_T], result: VOID },
   "http.clientEndStr": { argTypes: [HTTPCLIENTREQ_T, STRING], result: VOID },

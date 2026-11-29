@@ -1846,6 +1846,13 @@ export function lowerRecordKeyRead(
   }
   if (litKey !== null) {
     const field = shape.fields.find((f) => f.name === litKey);
+    if (field === undefined) {
+      // A literal key that names a package member the reachability narrowing
+      // omitted: name it (SC2017) instead of the smuggled-miss trap.
+      const receiverTs = lowerer.checker.getNonNullableType(lowerer.typeOf(expr.expression));
+      if (lowerer.prunedPackageMember(receiverTs, litKey) !== null)
+        lowerer.packageMemberUnavailable(keyNode, receiverTs, litKey);
+    }
     if (field) {
       const get: IrExpr = {
         kind: "recordGet",

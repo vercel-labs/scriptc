@@ -554,9 +554,7 @@ export function lowerExecSyncCall(
     const shellRef = varRef(heldShell.id, BOOL, loc);
     // A dynamic value may BE the shell path; bind it once so the flag and
     // the typeof test read the same evaluation.
-    const dynValue = shellRuntime.dyn
-      ? lowerer.declareHiddenLocal("%cpShellValue", DYN)
-      : null;
+    const dynValue = shellRuntime.dyn ? lowerer.declareHiddenLocal("%cpShellValue", DYN) : null;
     const dynRef = dynValue === null ? null : varRef(dynValue.id, DYN, loc);
     const shellBoolInit = ensureBool(
       lowerer,

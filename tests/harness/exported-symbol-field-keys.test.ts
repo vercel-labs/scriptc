@@ -158,4 +158,85 @@ describe("a field keyed by a module's exported symbol", () => {
     expect(result.diagnostics.map((d) => d.code)).toContain("SC1090");
     rmSync(earlyDir, { recursive: true, force: true });
   });
+
+  const decl =
+    "export declare const SYM: unique symbol;\nexport declare class Holder {\n  constructor(v: number);\n  read(): number;\n}\n";
+  const writePackage = (root: string): void => {
+    mkdirSync(join(root, "node_modules/sym-pkg"), { recursive: true });
+    writeFileSync(join(root, "package.json"), '{"type":"module"}\n');
+    writeFileSync(
+      join(root, "node_modules/sym-pkg/package.json"),
+      '{"name":"sym-pkg","version":"1.0.0","main":"index.js","types":"index.d.ts"}\n',
+    );
+    writeFileSync(join(root, "node_modules/sym-pkg/index.js"), packageMain);
+    writeFileSync(join(root, "node_modules/sym-pkg/index.d.ts"), decl);
+  };
+
+  // Every shape that can replace the export through the module object: the
+  // static slot cannot model the rotation, so each keeps the refusal.
+  const shapes: ReadonlyArray<readonly [string, string]> = [
+    ["a property reassignment", '(pkg as { SYM: symbol }).SYM = Symbol("rotated");'],
+    ["a computed member write", 'const k: string = "SYM";\n(pkg as any)[k] = Symbol("rotated");'],
+    ["a delete", "delete (pkg as any).SYM;"],
+    [
+      "a defineProperty with a literal key",
+      'Object.defineProperty(pkg, "SYM", { value: Symbol("rotated") });',
+    ],
+    [
+      "a defineProperty with a computed key",
+      'const k: string = "SYM";\nObject.defineProperty(pkg, k, { value: Symbol("rotated") });',
+    ],
+    ["an assign of a literal", 'Object.assign(pkg, { SYM: Symbol("rotated") });'],
+    [
+      "an assign of an unknown source",
+      "const source: Record<string, unknown> = {};\nObject.assign(pkg, source);",
+    ],
+  ];
+  for (const [what, write] of shapes) {
+    test(`a consumer write to the export keeps the refusal: ${what}`, async () => {
+      const root = mkdtempSync(join(tmpdir(), "scriptc-exported-symbol-write-"));
+      writePackage(root);
+      writeFileSync(
+        join(root, "main.ts"),
+        `import { Holder } from "sym-pkg";\nimport * as pkg from "sym-pkg";\n${write}\nconsole.log(new Holder(1).read());\n`,
+      );
+      const result = await compile(join(root, "main.ts"), {
+        outDir: join(root, "out"),
+        outPath: join(root, "out/main"),
+        sanitize,
+        nodeIslands: { mode: "off" },
+      });
+      expect(result.ok).toBe(false);
+      if (result.ok) throw new Error(`expected the write (${what}) to keep the refusal`);
+      expect(result.diagnostics.map((d) => d.code)).toContain("SC1090");
+      rmSync(root, { recursive: true, force: true });
+    });
+  }
+
+  test("a write to another member keeps the static slot", async () => {
+    const root = mkdtempSync(join(tmpdir(), "scriptc-exported-symbol-other-"));
+    writePackage(root);
+    writeFileSync(
+      join(root, "main.ts"),
+      [
+        'import { Holder } from "sym-pkg";',
+        'import * as pkg from "sym-pkg";',
+        "Object.assign(pkg, { OTHER: 1 });",
+        'Object.defineProperty(pkg, "OTHER", { value: 1 });',
+        "console.log(new Holder(1).read());",
+        "",
+      ].join("\n"),
+    );
+    const result = await compile(join(root, "main.ts"), {
+      outDir: join(root, "out"),
+      outPath: join(root, "out/main"),
+      sanitize,
+      nodeIslands: { mode: "off" },
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const native = await execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: root });
+    expect(native.stdout).toBe("1\n");
+    rmSync(root, { recursive: true, force: true });
+  });
 });

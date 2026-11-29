@@ -427,7 +427,7 @@ function exportSymbolWritten(
       })
     );
   };
-  const writeOf = (node: ts.Expression): boolean => {
+  const writeOf = (node: ts.Expression, sf: ts.SourceFile): boolean => {
     if (ts.isPropertyAccessExpression(node)) {
       if (same(checker.getSymbolAtLocation(node))) return true;
       // An untyped or casted receiver (`(pkg as any).SYM = …`) answers no
@@ -437,7 +437,10 @@ function exportSymbolWritten(
       return name !== null && node.name.text === name;
     }
     if (ts.isElementAccessExpression(node)) {
-      if (!ts.isStringLiteralLike(node.argumentExpression)) return false;
+      // A key known only at run time on the module's exports object may be
+      // this member: `pkg[key] = …` replaces it for every later instance.
+      if (!ts.isStringLiteralLike(node.argumentExpression))
+        return mayBeModuleExports(lowerer, node.expression, sf, definingFile);
       if (same(checker.getSymbolAtLocation(node))) return true;
       return name !== null && node.argumentExpression.text === name;
     }
@@ -453,24 +456,33 @@ function exportSymbolWritten(
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
         node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-        writeOf(node.left)
+        writeOf(node.left, sf)
       ) {
         // The compiler's own initialization preamble (`exports.SYM = void 0`)
         // before the defining assignment runs nothing and writes no value.
         if (!(isUndefinedInitialization(node) && precedes(node, definition))) written = true;
-      } else if (ts.isDeleteExpression(node) && writeOf(node.expression)) {
+      } else if (ts.isDeleteExpression(node) && writeOf(node.expression, sf)) {
         written = true;
       } else if (
         ts.isCallExpression(node) &&
-        ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === "defineProperty" &&
-        ts.isIdentifier(node.expression.expression) &&
-        node.expression.expression.text === "Object" &&
+        isObjectMethodCall(lowerer, node, "defineProperty") &&
+        node.arguments.nodes.length >= 2
+      ) {
+        // `Object.defineProperty(pkg, "SYM", …)` and the same call with a key
+        // only known at run time: either can replace the export.
+        const target = node.arguments.nodes[0]!;
+        const key = node.arguments.nodes[1]!;
+        if (
+          (writeOf(target, sf) || mayBeModuleExports(lowerer, target, sf, definingFile)) &&
+          (!ts.isStringLiteralLike(key) || key.text === name)
+        )
+          written = true;
+      } else if (
+        ts.isCallExpression(node) &&
+        isObjectMethodCall(lowerer, node, "assign") &&
         node.arguments.nodes.length >= 2 &&
-        ts.isStringLiteralLike(node.arguments.nodes[1]!) &&
-        name !== null &&
-        node.arguments.nodes[1]!.text === name &&
-        writeOf(node.arguments.nodes[0]!)
+        mayBeModuleExports(lowerer, node.arguments.nodes[0]!, sf, definingFile) &&
+        node.arguments.nodes.slice(1).some((source) => assignMayWriteExport(source, name))
       ) {
         written = true;
       }
@@ -479,6 +491,120 @@ function exportSymbolWritten(
     if (written) return true;
   }
   return false;
+}
+
+/** The value an expression names with its wrappers (`(x)`, `x as T`, `x!`,
+ * `x satisfies T`) removed. */
+function bareValue(expr: ts.Expression): ts.Expression {
+  let node = expr;
+  while (
+    ts.isParenthesizedExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isTypeAssertion(node) ||
+    ts.isNonNullExpression(node) ||
+    ts.isSatisfiesExpression(node)
+  )
+    node = node.expression;
+  return node;
+}
+
+/** The module specifier a binding loads, or null: a namespace or default
+ * import, `import x = require("m")`, or `const x = require("m")`. One
+ * assignment alias (`const q = p`) is followed. */
+function bindingModuleSpecifier(
+  lowerer: Lowerer,
+  ident: ts.Identifier,
+  depth = 0,
+): { specifier: string; kind: "import" | "require" } | null {
+  const symbol = lowerer.checker.getSymbolAtLocation(ident);
+  const decl = symbol?.declarations?.[0];
+  if (decl === undefined) return null;
+  if (ts.isNamespaceImport(decl) || ts.isImportClause(decl)) {
+    const importDecl = ts.isNamespaceImport(decl) ? decl.parent?.parent : decl.parent;
+    if (importDecl === undefined || !ts.isImportDeclaration(importDecl)) return null;
+    const specifier = importDecl.moduleSpecifier;
+    return ts.isStringLiteralLike(specifier) ? { specifier: specifier.text, kind: "import" } : null;
+  }
+  if (ts.isImportEqualsDeclaration(decl)) {
+    const ref = decl.moduleReference;
+    if (ts.isExternalModuleReference(ref) && ts.isStringLiteralLike(ref.expression))
+      return { specifier: ref.expression.text, kind: "require" };
+    return null;
+  }
+  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    const init = bareValue(decl.initializer);
+    if (ts.isIdentifier(init) && depth < 2) return bindingModuleSpecifier(lowerer, init, depth + 1);
+    if (
+      ts.isCallExpression(init) &&
+      ts.isIdentifier(init.expression) &&
+      init.expression.text === "require" &&
+      init.arguments.nodes.length === 1 &&
+      ts.isStringLiteralLike(init.arguments.nodes[0]!)
+    )
+      return { specifier: init.arguments.nodes[0]!.text, kind: "require" };
+  }
+  return null;
+}
+
+/** Whether `expr` may name the exports object of the module at
+ * `definingFile`: `exports` / `module.exports` in it, or a binding the file
+ * loads from it. A write through that object can replace the exported
+ * member, whatever shape it takes. */
+function mayBeModuleExports(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  sf: ts.SourceFile,
+  definingFile: string,
+): boolean {
+  const node = bareValue(expr);
+  if (ts.isIdentifier(node)) {
+    if (node.text === "exports") return sf.fileName === definingFile;
+    const loaded = bindingModuleSpecifier(lowerer, node);
+    if (loaded === null) return false;
+    const facts = lowerer.facts;
+    const dep =
+      facts.importedModule(sf, loaded.specifier, loaded.kind) ??
+      facts.npmStaticModule(sf, loaded.specifier, loaded.kind);
+    return dep !== null && dep.fileName === definingFile;
+  }
+  return (
+    ts.isPropertyAccessExpression(node) &&
+    node.name.text === "exports" &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === "module" &&
+    sf.fileName === definingFile
+  );
+}
+
+/** Whether an `Object.assign` source may carry the export member `name`: an
+ * object literal's own property with that name (a shorthand or a plain
+ * key), a computed key, a spread, or a value not written out here (another
+ * module object, a call's result). */
+function assignMayWriteExport(source: ts.Expression, name: string | null): boolean {
+  const value = bareValue(source);
+  if (!ts.isObjectLiteralExpression(value)) return true;
+  return value.properties.nodes.some((property) => {
+    if (ts.isSpreadAssignment(property)) return true;
+    if (ts.isShorthandPropertyAssignment(property)) return property.name.text === name;
+    if (ts.isPropertyAssignment(property)) {
+      const key = property.name;
+      if (ts.isIdentifier(key) || ts.isStringLiteral(key)) return key.text === name;
+      return true;
+    }
+    return false;
+  });
+}
+
+/** `Object.<method>(…)` on the standard global. */
+function isObjectMethodCall(lowerer: Lowerer, call: ts.CallExpression, method: string): boolean {
+  const callee = call.expression;
+  return (
+    ts.isPropertyAccessExpression(callee) &&
+    !callee.questionDotToken &&
+    callee.name.text === method &&
+    ts.isIdentifier(callee.expression) &&
+    lowerer.isStdlibGlobal(callee.expression, "Object")
+  );
 }
 
 /** Whether `write` assigns only `void 0` / `undefined` (the initialization

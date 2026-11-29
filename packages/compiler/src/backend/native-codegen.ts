@@ -45,12 +45,7 @@ import {
   type NativeProfileMatch,
   type NativeProfileOptions,
 } from "./native-profile.js";
-import {
-  bytesOfPart,
-  isFileTextPart,
-  type TextPart,
-  writeTextParts,
-} from "../text-parts.js";
+import { bytesOfPart, isFileTextPart, type TextPart, writeTextParts } from "../text-parts.js";
 import { ensureExecutable } from "../executable-mode.js";
 
 import {
@@ -117,8 +112,7 @@ export function isLlvmFile(llvm: LlvmInput): llvm is LlvmFile {
 export function llvmInputBytes(llvm: LlvmInput): number {
   if (isLlvmFile(llvm)) return llvm.bytes;
   return (typeof llvm === "string" ? [llvm] : llvm).reduce(
-    (bytes, part) =>
-      bytes + (isFileTextPart(part) ? part.length : Buffer.byteLength(part)),
+    (bytes, part) => bytes + (isFileTextPart(part) ? part.length : Buffer.byteLength(part)),
     0,
   );
 }

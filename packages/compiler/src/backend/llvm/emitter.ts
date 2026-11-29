@@ -3,12 +3,7 @@ import { loopEntryInlines } from "./loop-entry-versions.js";
 import { alignFunctionEntries } from "./function-alignment.js";
 import type { FunctionLayout } from "./function-layout.js";
 import type { CompilationTiming } from "../../timing.js";
-import {
-  bytesOfText,
-  releaseTextParts,
-  type TextPart,
-  textOfPart,
-} from "../../text-parts.js";
+import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../text-parts.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
@@ -3736,7 +3731,14 @@ export class LlEmitter {
    * texts on the heap; otherwise a large module's texts are written to a
    * temporary file as they are emitted (FunctionTexts). */
   keepsWholeText(): boolean {
-    return this.unwindAbi.size > 0 || this.cpuCopies !== null || this.keepCopyBodiesOutOfLine;
+    // An ELF worker executable rewrites every thread-local access in the
+    // module's text, so it reads each function whole, as the passes above do.
+    return (
+      this.unwindAbi.size > 0 ||
+      this.cpuCopies !== null ||
+      this.keepCopyBodiesOutOfLine ||
+      this.executableTls
+    );
   }
   emitModuleParts(): TextPart[] {
     return emitModuleParts(this);

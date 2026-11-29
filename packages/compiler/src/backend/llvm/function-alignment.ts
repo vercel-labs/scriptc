@@ -1,9 +1,4 @@
-import {
-  bytesOfText,
-  isFileTextPart,
-  type TextPart,
-  textOfPart,
-} from "../../text-parts.js";
+import { bytesOfText, isFileTextPart, type TextPart, textOfPart } from "../../text-parts.js";
 
 /** The alignment of every emitted function's entry. Each definition pads to
  * it, so a change in one function's size cannot move another function's code

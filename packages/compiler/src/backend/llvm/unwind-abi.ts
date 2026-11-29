@@ -4,13 +4,7 @@ import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
 import { eachStringField } from "../../ir/fields.generated.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../../ir/node-index.js";
 import { InternalCompilerError } from "../../errors.js";
-import {
-  flatText,
-  bytesOfPart,
-  bytesOfText,
-  type TextPart,
-  textOfPart,
-} from "../../text-parts.js";
+import { flatText, bytesOfPart, bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
 
 /** The kinds of every recorded node, for eachNodeOfKinds over whole bodies. */
 const EVERY_KIND: ReadonlySet<string> = new Set();

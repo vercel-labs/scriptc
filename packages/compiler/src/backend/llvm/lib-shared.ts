@@ -2116,6 +2116,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.reqUnpipeSock": "scr_http_req_unpipe_sock",
   "http.reqOff": "scr_http_req_off",
   "http.resOff": "scr_http_res_off",
+  "http.reqDestroyError": "scr_http_req_destroy_error",
+  "http.resDestroyError": "scr_http_res_destroy_error",
   "http.reqPipeSock": "scr_http_req_pipe_sock",
   "http.reqResume": "scr_http_req_resume",
   "http.reqPause": "scr_http_req_pause",

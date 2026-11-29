@@ -1031,6 +1031,7 @@ void scr_http_req_set_timeout_plain(ScrHttpReq *r, double ms) {
  * _read asks for more, and the body's end closes it. The bridge holds
  * the request (+1), so the request outlives the bridge; the request
  * keeps only a borrowed pointer, which the bridge's destroy clears. */
+#ifdef SCR_HTTP_BODY_ITER
 struct ScrHttpBodyBridge {
   int rc;
   ScrHttpReq *req;   /* +1 */
@@ -1202,6 +1203,66 @@ ScrStream *scr_http_req_body_stream(ScrHttpReq *r) {
   return s;
 }
 
+/* The request's own paths drive the bridge through these. */
+static bool scr_http_body_iter_push(ScrHttpReq *r, ScrBytes *chunk) {
+  if (r->body_bridge == NULL || r->body_bridge->stream == NULL) return true;
+  /* a full Readable pauses the request, and the bridge's _read resumes it
+   * once the consumer drained. An encoded bridge (req.setEncoding) decodes
+   * the bytes itself, so a multi-byte character split across body slices
+   * stays whole. */
+  return scr_stream_push(r->body_bridge->stream, chunk);
+}
+
+static void scr_http_body_iter_finish(ScrHttpReq *r, bool fire) {
+  if (r->body_bridge == NULL || r->body_bridge->stream == NULL) return;
+  if (!fire && r->aborted) {
+    /* The body never completed: Node's IncomingMessage was destroyed (a
+     * peer teardown with "aborted"/ECONNRESET, the program's own destroy()
+     * with the stream's premature close), so the iterator rejects instead of
+     * reading a clean EOF, and bytes still held for it are dropped. */
+    scr_http_body_bridge_fail(r->body_bridge, r);
+  } else {
+    scr_stream_push_null(r->body_bridge->stream);
+  }
+}
+
+static void scr_http_body_iter_end(ScrHttpReq *r) {
+  if (r->body_bridge == NULL || r->body_bridge->stream == NULL) return;
+  if (r->body_bridge->destroyed) return;
+  scr_stream_push_null(r->body_bridge->stream);
+}
+
+static void scr_http_body_iter_premature_close(ScrHttpReq *r) {
+  ScrHttpBodyBridge *b = r->body_bridge;
+  if (b == NULL || b->stream == NULL || b->destroyed || r->ended) return;
+  scr_stream_next_error_consumed(b->stream);
+  ScrError *err = scr_http_req_premature_close_error();
+  scr_stream_release(scr_stream_destroy(b->stream, err));
+  scr_error_release(err);
+}
+
+static void scr_http_body_iter_fail(ScrHttpReq *r) {
+  scr_http_body_bridge_fail(r->body_bridge, r);
+}
+#else
+/* This build's program cannot reach an IncomingMessage's
+ * Symbol.asyncIterator (no http.reqBodyStream fact), so the bridge never
+ * exists and the request's paths skip it. Keeping the stream unit off this
+ * build's link line is what the split is for. */
+static bool scr_http_body_iter_push(ScrHttpReq *r, ScrBytes *chunk) {
+  (void)r;
+  (void)chunk;
+  return true;
+}
+static void scr_http_body_iter_finish(ScrHttpReq *r, bool fire) {
+  (void)r;
+  (void)fire;
+}
+static void scr_http_body_iter_end(ScrHttpReq *r) { (void)r; }
+static void scr_http_body_iter_premature_close(ScrHttpReq *r) { (void)r; }
+static void scr_http_body_iter_fail(ScrHttpReq *r) { (void)r; }
+#endif
+
 bool scr_http_req_destroyed_flag(ScrHttpReq *r) { return r->destroyed; }
 bool scr_http_req_readable(ScrHttpReq *r) { return !r->ended && !r->destroyed; }
 
@@ -1316,17 +1377,7 @@ static void scr_http_req_finish(ScrHttpReq *r, bool fire) {
   }
   r->ended = true;
   scr_http_req_update_hold(r);
-  if (r->body_bridge != NULL && r->body_bridge->stream != NULL) {
-    if (!fire && r->aborted) {
-      /* The body never completed: Node's IncomingMessage was destroyed (a
-       * peer teardown with "aborted"/ECONNRESET, the program's own destroy()
-       * with the stream's premature close), so the iterator rejects instead
-       * of reading a clean EOF, and bytes still held for it are dropped. */
-      scr_http_body_bridge_fail(r->body_bridge, r);
-    } else {
-      scr_stream_push_null(r->body_bridge->stream);
-    }
-  }
+  scr_http_body_iter_finish(r, fire);
   r->end_consumed = fire && (r->data_ls.n > 0 || r->pipe_res || r->pipe_client || r->pipe_sock);
   if (fire) scr_net_fire0_this(&r->end_ls, r, SCR_DYNH_HTTP_REQ);
   scr_net_ls_drop(&r->data_ls);
@@ -5641,13 +5692,7 @@ static void scr_http_req_deliver(ScrHttpReq *r, const char *data, size_t n) {
     free(snap);
   }
   if (!scr_exc_pending()) {
-    if (r->body_bridge != NULL && r->body_bridge->stream != NULL) {
-      /* the for-await bridge: a full Readable pauses the request, and the
-       * bridge's _read resumes it once the consumer drained. An encoded
-       * bridge (req.setEncoding) decodes the bytes itself, so a multi-byte
-       * character split across body slices stays whole. */
-      if (!scr_stream_push(r->body_bridge->stream, chunk)) scr_http_req_pause(r);
-    }
+    if (!scr_http_body_iter_push(r, chunk)) scr_http_req_pause(r);
     if (r->pipe_res) scr_http_res_write_bytes(r->pipe_res, chunk);
     if (r->pipe_client) scr_http_client_write_bytes(r->pipe_client, chunk);
     if (r->pipe_sock) scr_net_sock_write_bytes(r->pipe_sock, chunk);
@@ -7033,22 +7078,13 @@ bool scr_http_req_complete(ScrHttpReq *r) {
  * drops after the first fire, so a repeat call emits nothing. */
 /* A body bridge whose message was reset: the compat request's iterator ends
  * the way Node's does for a stream reset (the readable completes). */
-void scr_http_h2_req_body_end(ScrHttpReq *r) {
-  if (r->body_bridge == NULL || r->body_bridge->stream == NULL) return;
-  if (r->body_bridge->destroyed) return;
-  scr_stream_push_null(r->body_bridge->stream);
-}
+void scr_http_h2_req_body_end(ScrHttpReq *r) { scr_http_body_iter_end(r); }
 
 /* A body bridge whose session went away under it: Node's stream iterator
  * rejects with ERR_STREAM_PREMATURE_CLOSE ("Premature close"), which also
  * releases the request the bridge holds. */
 void scr_http_h2_req_body_premature_close(ScrHttpReq *r) {
-  ScrHttpBodyBridge *b = r->body_bridge;
-  if (b == NULL || b->stream == NULL || b->destroyed || r->ended) return;
-  scr_stream_next_error_consumed(b->stream);
-  ScrError *err = scr_http_req_premature_close_error();
-  scr_stream_release(scr_stream_destroy(b->stream, err));
-  scr_error_release(err);
+  scr_http_body_iter_premature_close(r);
 }
 
 /* 'aborted' on a message whose body did not complete: the flag, then its
@@ -7068,7 +7104,7 @@ void scr_http_h2_req_aborted(ScrHttpReq *r) {
    * premature close (Node's eos on a destroyed stream); a peer reset or
    * session loss completes the readable, as Node's stream reset does. */
   if (r->local_destroy) {
-    scr_http_body_bridge_fail(r->body_bridge, r);
+    scr_http_body_iter_fail(r);
   } else {
     scr_http_h2_req_body_end(r);
   }

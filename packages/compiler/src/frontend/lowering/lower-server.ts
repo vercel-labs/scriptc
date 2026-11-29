@@ -7721,6 +7721,56 @@ function lowerHttpModuleCall(
   );
 }
 
+/** A cert/key value typed `Uint8Array | undefined` (the Promise.all
+ * destructuring shape: the element reads as optional even though the
+ * fulfilled tuple always carries a Buffer) as empty material when it is
+ * undefined and its bytes otherwise. Node's cert/key options accept
+ * undefined (the same as the entry being absent), and the runtime reads an
+ * empty value as "no material". Null for every other type. */
+function optionalPemBytes(lowerer: Lowerer, value: IrExpr, loc: SrcLoc): IrExpr | null {
+  if (value.type.kind !== "union") return null;
+  const arms = lowerer.unions.get(value.type.unionId)?.arms;
+  if (arms === undefined || arms.length !== 2) return null;
+  const bytesTag = arms.findIndex((arm) => arm.kind === "bytes" && arm.elem === "u8");
+  const absentTag = arms.findIndex((arm) => arm.kind === "undefinedT" || arm.kind === "nullT");
+  if (bytesTag < 0 || absentTag < 0) return null;
+  // Node evaluates the option expression ONCE, then tests and uses that
+  // value: stage it in a hidden local so a side-effecting expression cannot
+  // answer bytes to the tag test and undefined to the narrowing (an
+  // uncatchable narrowing trap).
+  const held = lowerer.declareHiddenLocal("%pemOptional", value.type);
+  const ref = varRef(held.id, held.type, loc);
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+    result: {
+      kind: "ternary",
+      cond: {
+        kind: "unionIsTag",
+        unionId: value.type.unionId,
+        tag: absentTag,
+        negated: false,
+        value: ref,
+        type: BOOL,
+        loc,
+      },
+      then: { kind: "bytesNew", source: null, type: BYTES_U8, loc },
+      else_: {
+        kind: "unionNarrow",
+        unionId: value.type.unionId,
+        tag: bytesTag,
+        value: ref,
+        type: arms[bytesTag]!,
+        loc,
+      },
+      type: BYTES_U8,
+      loc,
+    },
+    type: BYTES_U8,
+    loc,
+  };
+}
+
 /** The cert/key PEM option of tls.createServer / https.createServer: an
  * OBJECT LITERAL whose lowered `cert` and `key` entries are strings or
  * Buffers (fs.readFileSync either way — portless reads Buffers) — a
@@ -7829,12 +7879,38 @@ function lowerTlsServerOptions(
         type: BYTES_U8,
         loc,
       };
+    } else if (v.type.kind === "undefinedT" || v.type.kind === "void") {
+      // An undefined cert/key (a call typed undefined maps to void here) is
+      // Node's absent option: empty material the runtime reads as none. Node
+      // still EVALUATES the initializer, so its side effects run and its
+      // throw propagates before the context builds; a bare undefined literal
+      // has nothing to evaluate.
+      const empty: IrExpr = { kind: "bytesNew", source: null, type: BYTES_U8, loc };
+      // The initializer may be a sequence whose result is the bare undefined
+      // literal (a comma expression): evaluate its statements and drop the
+      // unit result, which has no standalone IR value.
+      const effects: IrStmt[] = [];
+      if (v.kind === "seqExpr") {
+        effects.push(...v.stmts);
+        if (v.result.kind !== "unitLit")
+          effects.push({ kind: "exprStmt", expr: v.result, loc: v.result.loc });
+      } else if (v.kind !== "unitLit") {
+        effects.push({ kind: "exprStmt", expr: v, loc: v.loc });
+      }
+      v =
+        effects.length === 0
+          ? empty
+          : { kind: "seqExpr", stmts: effects, result: empty, type: BYTES_U8, loc };
     } else if (v.type.kind !== "string" && !(v.type.kind === "bytes" && v.type.elem === "u8")) {
-      lowerer.noLowering(
-        `a ${what} '${k}' option of '${lowerer.fmt(v.type)}' values`,
-        prop,
-        "cert/key are PEM strings or Buffers here",
-      );
+      const optional = optionalPemBytes(lowerer, v, loc);
+      if (optional === null) {
+        lowerer.noLowering(
+          `a ${what} '${k}' option of '${lowerer.fmt(v.type)}' values`,
+          prop,
+          "cert/key are PEM strings or Buffers here",
+        );
+      }
+      v = optional;
     }
     if (pendingSni !== null) {
       v = { kind: "seqExpr", stmts: [pendingSni], result: v, type: v.type, loc };

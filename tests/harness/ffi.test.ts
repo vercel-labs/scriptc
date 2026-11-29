@@ -1418,3 +1418,61 @@ test("a used manifest binding still intercepts its call", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+// The sanitized lane compiles the generated C with -std=c11, which OpenCL
+// sources reject; the executable cache only exists on the plain lane.
+test.skipIf(sanitize)(
+  "a header behind a compiled link input stays out of the executable cache",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-link-source-cache-"));
+    const header = join(dir, "value.h");
+    const source = join(dir, "extra.cl");
+    const entry = join(dir, "main.ts");
+    const profile = join(dir, "profile.json");
+    const outPath = join(dir, "program");
+    const oldCache = process.env["SCRIPTC_CACHE_DIR"];
+    const oldNoCache = process.env["SCRIPTC_NO_CACHE"];
+    try {
+      process.env["SCRIPTC_CACHE_DIR"] = join(dir, "cache");
+      delete process.env["SCRIPTC_NO_CACHE"];
+      writeFileSync(header, "#define VALUE 41\n");
+      writeFileSync(source, '#include "value.h"\nint header_value(void) { return VALUE + 1; }\n');
+      writeFileSync(
+        entry,
+        "declare function headerValue(): number;\nconsole.log(headerValue());\n",
+      );
+      writeFileSync(
+        profile,
+        JSON.stringify({
+          ffi_format: 1,
+          functions: [{ name: "headerValue", symbol: "header_value", params: [], returns: "i32" }],
+          libraries: [source],
+          system_libraries: [],
+        }),
+      );
+      const build = async (): Promise<string> => {
+        const result = await compile(entry, {
+          outDir: dir,
+          outPath,
+          sanitize,
+          ffiProfilePath: profile,
+        });
+        if (!result.ok) {
+          throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+        }
+        return execFileSync(result.binaryPath, [], { encoding: "utf8" }).trim();
+      };
+      expect(await build()).toBe("42");
+      // The driver compiles the .cl input at link time and reads this header,
+      // which the link's own trace does not name. A cached executable would
+      // keep the first value.
+      writeFileSync(header, "#define VALUE 40\n");
+      expect(await build()).toBe("41");
+    } finally {
+      if (oldCache === undefined) delete process.env["SCRIPTC_CACHE_DIR"];
+      else process.env["SCRIPTC_CACHE_DIR"] = oldCache;
+      if (oldNoCache === undefined) delete process.env["SCRIPTC_NO_CACHE"];
+      else process.env["SCRIPTC_NO_CACHE"] = oldNoCache;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

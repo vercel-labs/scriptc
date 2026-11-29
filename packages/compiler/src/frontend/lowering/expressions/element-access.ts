@@ -207,6 +207,40 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     };
   }
 
+  // A member of the object require() returned, in the bracket spelling
+  // (`a["first"]`): a binding that holds a partial-cycle capture reads the
+  // member off THAT object, as the dot spelling does, because a later
+  // `module.exports = …` does not change what require answered.
+  if (expr.questionDotToken === undefined) {
+    let recvExpr: ts.Expression = expr.expression;
+    while (ts.isParenthesizedExpression(recvExpr) || ts.isNonNullExpression(recvExpr))
+      recvExpr = recvExpr.expression;
+    const key = lowerer.foldedStringKeyOf(expr.argumentExpression);
+    if (key !== null && ts.isIdentifier(recvExpr)) {
+      const raw = (() => {
+        try {
+          return lowerer.checker.getSymbolAtLocation(recvExpr);
+        } catch {
+          return undefined;
+        }
+      })();
+      const binding = lowerer.resolveValueSymbol(recvExpr);
+      const capture =
+        (raw === undefined ? undefined : lowerer.cjsPartialRequireObjects.get(raw)) ??
+        (binding === null ? undefined : lowerer.cjsPartialRequireObjects.get(binding));
+      if (capture !== undefined) {
+        const loc = locOf(expr);
+        return {
+          kind: "dynKeyGet",
+          key: { kind: "strLit", value: key, type: STRING, loc },
+          value: { kind: "varRef", localId: capture.object.id, type: DYN, loc },
+          type: DYN,
+          loc,
+        };
+      }
+    }
+  }
+
   // `Module["isBuiltin"]` / `Module[name]`: the class's statics are the
   // module surface, identical to the namespace's exports.
   if (expr.questionDotToken === undefined && isModuleClassValue(lowerer, expr.expression)) {

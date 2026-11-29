@@ -440,6 +440,7 @@ import {
   absentTrapLines,
   PARTIAL_DECLINE_TEXT,
   planRecordViews,
+  type RecordViews,
   recordViewFieldPtr,
   recordViewTest,
 } from "./record-views.js";
@@ -2858,6 +2859,33 @@ export class LlEmitter {
       options.debugSources === undefined && inlineArraysApply(mod, options)
         ? planInlineArrays(mod, programLifetimeClassOf(mod))
         : NO_INLINE_ARRAYS;
+    this.prototypeOverrideShapes = prototypeShapeIds(mod);
+    this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
+    const traced = computeTraced(
+      mod,
+      dynamicStores,
+      cycleMutability,
+      this.prototypeOverrideShapes,
+      this.forcedCyclicArrayKinds,
+    );
+    // A record view aliases its source: a write through either name replaces
+    // a field the other reads. Every analysis from the walk borrows on asks
+    // which fields keep their values (immutableFields), so the alias marks
+    // come first. The views are planned here from the traced shapes known so
+    // far; the final plan below can only drop pairs from this one (more
+    // traced shapes exclude more targets), so these marks cover it.
+    if (this.immutableFields !== null)
+      this.immutableFields.markViewAliases(
+        recordViewAliases(
+          planRecordViews(mod, {
+            traced: (id) => traced.shapes.has(`record:${id}`),
+            excluded: (id) =>
+              this.nullableUnions.shapeNumber(id) !== 0 ||
+              this.publishedTypes?.recordGuarded(id) === true,
+            workers: mod.workers === true,
+          }),
+        ),
+      );
     const walkParameters = new Map<string, Set<number>>();
     if (this.debug === null) {
       const host = {
@@ -2937,15 +2965,6 @@ export class LlEmitter {
     // to reference anything and every class or union that holds it inherits
     // that answer. A checked-dynamic receiver can be any record, so every
     // shape then carries the slot.
-    this.prototypeOverrideShapes = prototypeShapeIds(mod);
-    this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
-    const traced = computeTraced(
-      mod,
-      dynamicStores,
-      cycleMutability,
-      this.prototypeOverrideShapes,
-      this.forcedCyclicArrayKinds,
-    );
     // The shapes the collector must nominate and walk when weak-collection
     // keys give more of them the header (ShapeHost.weakOnly). A library
     // keeps every traced type the collector's: scr_weak_traces is the
@@ -3179,16 +3198,8 @@ export class LlEmitter {
       // while the object lives. Without this a read of the wider name is
       // lent to a call whose other argument (or the callee) writes the field
       // through the narrower name and frees the string while it is borrowed.
-      if (this.immutableFields !== null) {
-        const aliases = new Set<string>();
-        for (const target of views.targets) {
-          aliases.add(target);
-          for (const source of views.sources(target)) aliases.add(source);
-        }
-        for (const target of views.partialTargets) aliases.add(target);
-        for (const source of views.partialSources) aliases.add(source);
-        this.immutableFields.markViewAliases(aliases);
-      }
+      if (this.immutableFields !== null)
+        this.immutableFields.markViewAliases(recordViewAliases(views));
       // A partial record assertion without a view would compile into a
       // checked conversion that throws every time it runs: name it instead.
       const refused = views.declinedPartials.map(
@@ -10632,3 +10643,15 @@ for (const op of [
   registerContentReplay(op, (emitter, args) => emitter.walkers.replayHelper(op, args));
 for (const op of ["publish.walker", "publish.refusal"])
   registerContentReplay(op, (emitter, args) => emitter.publishWalkers.replayHelper(op, args));
+
+/** The record types a view plan aliases: every view target and source. */
+function recordViewAliases(views: RecordViews): Set<string> {
+  const aliases = new Set<string>();
+  for (const target of views.targets) {
+    aliases.add(target);
+    for (const source of views.sources(target)) aliases.add(source);
+  }
+  for (const target of views.partialTargets) aliases.add(target);
+  for (const source of views.partialSources) aliases.add(source);
+  return aliases;
+}

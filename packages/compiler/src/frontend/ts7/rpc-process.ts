@@ -145,15 +145,20 @@ class Ts7NamedPipeIo implements Ts7WireIo {
  * read.
  *
  * The supervisor is a Node process rather than a subshell so its ownership of
- * the server's PID does not depend on the shell's reaping rules: it blocks in
- * a synchronous read of the lifetime pipe, and while the event loop is blocked
- * it cannot reap the server. A server that exits stays a zombie the supervisor
- * owns, so its PID cannot be reused before the supervisor kills it; the kill
- * can only ever reach that server (or its zombie, where it does nothing). */
+ * the server's PID does not depend on the shell's reaping rules: it never
+ * reaps the server, so a server that exits stays a zombie the supervisor owns
+ * and its PID cannot be reused before the supervisor kills it; the kill can
+ * only ever reach that server (or its zombie, where it does nothing). It stops
+ * the server when the lifetime pipe reaches end of file, and when the client
+ * process that started it is gone: a wrapper that still holds a copy of the
+ * lifetime pipe's writer would otherwise keep the server alive forever,
+ * waiting for a request from a client that no longer exists. The client is
+ * polled with signal 0, which only asks whether it exists; the only process
+ * the supervisor signals is its own child, whose ID it owns until it exits. */
 const FIFO_SUPERVISOR_SOURCE = `
 const fs = require("node:fs");
 const { spawn } = require("node:child_process");
-const [input, output, life, pidPath, executable, ...args] = process.argv.slice(2);
+const [input, output, life, pidPath, clientPid, executable, ...args] = process.argv.slice(2);
 const child = spawn(
   "/bin/sh",
   ["-c", 'exec "$@" <"$SCRIPTC_TS7_IN" >"$SCRIPTC_TS7_OUT"', "sh", executable, ...args],
@@ -163,30 +168,54 @@ const child = spawn(
   },
 );
 fs.writeFileSync(pidPath, String(child.pid));
-const lifeFd = fs.openSync(life, "r");
+// The lifetime pipe is polled rather than blocked on, so the same loop can
+// watch the client. The client writes one byte when it connects: end of file
+// before that byte means no client has connected yet, end of file after it
+// means the client closed the pipe. Reading it never blocks the event loop for
+// a wait, so the server is still never reaped.
+const lifeFd = fs.openSync(life, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
 const scratch = Buffer.alloc(64);
-for (;;) {
-  let read;
+const pause = new Int32Array(new SharedArrayBuffer(4));
+const client = Number(clientPid);
+let connected = false;
+let stop = false;
+while (!stop) {
+  let read = -1;
   try {
     read = fs.readSync(lifeFd, scratch, 0, scratch.length, null);
   } catch (error) {
-    if (error.code === "EINTR" || error.code === "EAGAIN") continue;
-    throw error;
+    if (error.code === "EINTR") continue;
+    if (error.code !== "EAGAIN") break;
   }
-  if (read === 0) break;
+  if (read > 0) connected = true;
+  else if (read === 0 && connected) stop = true;
+  if (!stop && Number.isSafeInteger(client) && client > 0) {
+    try {
+      process.kill(client, 0);
+    } catch (error) {
+      if (error.code !== "EPERM") stop = true;
+    }
+  }
+  if (!stop) Atomics.wait(pause, 0, 0, 250);
 }
 child.kill("SIGKILL");
 process.exit(0);
 `;
 const FIFO_SUPERVISOR = Buffer.from(FIFO_SUPERVISOR_SOURCE).toString("base64");
 
+/** The byte the client writes to the lifetime pipe when it connects, which
+ * tells the supervisor that end of file from then on is the client's close. */
+const FIFO_HELLO = Uint8Array.of(0);
+
 const FIFO_LAUNCH = [
   'i=$1 o=$2 l=$3 p=$4; shift 4; command -v "$1" >/dev/null || exit 127; ',
   'mkfifo -m 600 "$i" "$o" "$l" "$p" || exit 1; ',
-  // The supervisor blocks until the lifetime pipe's writer closes (this
-  // process's close, any exit path, or its death closing the descriptor),
-  // then kills its own child, which it has never reaped.
-  `"${process.execPath}" -e 'eval(Buffer.from(process.argv[1],"base64").toString("utf8"))' '${FIFO_SUPERVISOR}' "$i" "$o" "$l" "$p" "$@" </dev/null >/dev/null & `,
+  // The supervisor stops the server when the lifetime pipe's writer closes
+  // (this process's close, any exit path, or its death closing the descriptor)
+  // and when this process itself is gone, then kills its own child, which it
+  // has never reaped, and exits. No other process signals the server, so no
+  // process ever signals a process ID it does not own.
+  `"${process.execPath}" -e 'eval(Buffer.from(process.argv[1],"base64").toString("utf8"))' '${FIFO_SUPERVISOR}' "$i" "$o" "$l" "$p" '${process.pid}' "$@" </dev/null >/dev/null & `,
   'read -r s <"$p"; echo "$s"',
 ].join("");
 
@@ -229,9 +258,15 @@ export class Ts7FifoIo implements Ts7WireIo {
       if (shell.status !== 0 || !Number.isSafeInteger(pid) || pid <= 0)
         throw new Error(`Unable to start TypeScript server: ${executable}`);
       this.pid = pid;
-      // The server's parent blocks opening its end, so this returns once it
-      // is watching; closing this descriptor is the stop signal.
+      // The server's parent polls this end, so this returns at once; closing
+      // it is the stop signal, and the byte written now tells the parent that
+      // the end of file it sees later is this close. Node opens these
+      // descriptors close-on-exec (libuv sets the flag), so a child this
+      // process starts while the transport is open, a preflight or backend
+      // helper, does not inherit them and cannot keep the FIFOs open past this
+      // process's close; the rpc-process test checks it.
       this.lifeFd = openSync(life, "w");
+      writeSync(this.lifeFd, FIFO_HELLO);
       // A non-blocking open fails with ENXIO until the server opens its end,
       // so a server that exits as it starts cannot block this process.
       let probe = -1;

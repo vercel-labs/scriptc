@@ -694,6 +694,10 @@ const RUNTIME_DEFINES: readonly {
   { define: "SCR_PROCESS_EXTRAS", when: (opts) => opts.processExtras },
   { define: "SCR_NET_SERVER_OFF", when: (opts) => opts.processExtras },
   { define: "SCR_HTTP_SERVER_META", when: (opts) => opts.processExtras },
+  // scr_http.c's IncomingMessage body bridge: the unit's only code that
+  // reaches the stream unit. The source build must name the build
+  // runtime-pack-matrix.mjs selects for the same fact.
+  { define: "SCR_HTTP_BODY_ITER", when: (opts) => opts.httpBodyIter },
   { define: "SCR_FS_FLAGS", when: (opts) => opts.fsFlags },
   // scr_map.c's checked-dynamic key of a boxed promise: the identity cell
   // its adapters share, in the programs that link the unit that makes them.

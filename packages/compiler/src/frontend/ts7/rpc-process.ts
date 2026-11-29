@@ -29,15 +29,10 @@ function untrack(transport: Ts7WireIo): void {
 }
 
 /** A synchronous read or write that retries an interrupted call and waits
- * out a full pipe. */
+ * out a full pipe. The call is direct: scriptc lowers `readSync` and
+ * `writeSync` themselves, not their function values. */
 function transfer(
-  operation: (
-    fd: number,
-    buffer: Uint8Array,
-    offset: number,
-    length: number,
-    position: null,
-  ) => number,
+  write: boolean,
   fd: number,
   buffer: Uint8Array,
   offset: number,
@@ -45,7 +40,9 @@ function transfer(
 ): number {
   for (;;) {
     try {
-      return operation(fd, buffer, offset, length, null);
+      return write
+        ? writeSync(fd, buffer, offset, length, null)
+        : readSync(fd, buffer, offset, length, null);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EINTR") continue;
@@ -63,6 +60,10 @@ class Ts7NamedPipeIo implements Ts7WireIo {
   private pipeFd = -1;
   private closed = false;
   private spawnError: Error | undefined;
+
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
 
   constructor(executable: string, args: string[]) {
     const pipe = `\\\\.\\pipe\\scriptc-ts7-${process.pid}-${randomUUID()}`;
@@ -101,13 +102,13 @@ class Ts7NamedPipeIo implements Ts7WireIo {
   read = (buffer: Uint8Array, offset: number, length: number): number => {
     if (this.spawnError) throw this.spawnError;
     if (this.closed) throw new Error("TypeScript server transport is closed");
-    return transfer(readSync, this.pipeFd, buffer, offset, length);
+    return transfer(false, this.pipeFd, buffer, offset, length);
   };
 
   write = (buffer: Uint8Array, offset: number, length: number): number => {
     if (this.spawnError) throw this.spawnError;
     if (this.closed) throw new Error("TypeScript server transport is closed");
-    return transfer(writeSync, this.pipeFd, buffer, offset, length);
+    return transfer(true, this.pipeFd, buffer, offset, length);
   };
 
   close = (): void => {
@@ -264,12 +265,12 @@ export class Ts7FifoIo implements Ts7WireIo {
 
   read = (buffer: Uint8Array, offset: number, length: number): number => {
     if (this.closed) throw new Error("TypeScript server transport is closed");
-    return transfer(readSync, this.readFd, buffer, offset, length);
+    return transfer(false, this.readFd, buffer, offset, length);
   };
 
   write = (buffer: Uint8Array, offset: number, length: number): number => {
     if (this.closed) throw new Error("TypeScript server transport is closed");
-    return transfer(writeSync, this.writeFd, buffer, offset, length);
+    return transfer(true, this.writeFd, buffer, offset, length);
   };
 
   /** Closing both FIFOs ends the session: the server reads end of file on

@@ -21818,7 +21818,12 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
     scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
     return false;
   }
-  for (size_t i = 0; i < transfer->v.arr.len; i++) {
+  size_t count = transfer->v.arr.len;
+  ScrBytes **sources = calloc(count ? count : 1, sizeof *sources);
+  if (sources == NULL) scr_trap("scriptc: out of memory\n");
+  /* Validate the whole list first, as Node does: nothing is detached when a
+   * later member is invalid, so a refused clone leaves every buffer usable. */
+  for (size_t i = 0; i < count; i++) {
     const ScrDyn *member = transfer->v.arr.items[i];
     if (member == NULL) continue;
     if (!scr_dyn_is_object(member)) {
@@ -21826,17 +21831,19 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
       int length = snprintf(message, sizeof message,
                             "Failed to execute 'structuredClone': transfer in Options[%zu] is not an object.",
                             i);
+      free(sources);
       scr_throw_error_msg_code(SCR_ERR_TYPE, message, (size_t)length, "ERR_INVALID_ARG_TYPE");
       return false;
     }
     if (member->kind != SCR_DYN_HANDLE || member->v.handle.tag != SCR_DYNH_ARRAY_BUFFER) {
+      free(sources);
       scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
       return false;
     }
     ScrBytes *source = member->v.handle.ptr;
-    ScrBytes *seen = scr_sc_transfer_find(source);
-    if (seen != NULL) {
-      scr_bytes_release(seen);
+    for (size_t j = 0; j < i; j++) {
+      if (sources[j] != source) continue;
+      free(sources);
       scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
       return false;
     }
@@ -21845,15 +21852,25 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
      * free, and Node refuses it the same way. */
     if (source->external || source->untransferable ||
         scr_js_buffer_ops->owner_detached(source)) {
+      free(sources);
       scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
       return false;
     }
-    ScrDyn *moved = scr_js_buffer_ops->transfer(source, false, 0, false);
-    if (moved == NULL) return false; /* the transfer raised its own error */
+    sources[i] = source;
+  }
+  /* Every member is valid: now detach them. */
+  for (size_t i = 0; i < count; i++) {
+    if (sources[i] == NULL) continue;
+    ScrDyn *moved = scr_js_buffer_ops->transfer(sources[i], false, 0, false);
+    if (moved == NULL) { /* the transfer raised its own error */
+      free(sources);
+      return false;
+    }
     if (moved->kind == SCR_DYN_HANDLE && moved->v.handle.ptr != NULL)
-      scr_sc_transfer_record(source, (ScrBytes *)moved->v.handle.ptr);
+      scr_sc_transfer_record(sources[i], (ScrBytes *)moved->v.handle.ptr);
     scr_dyn_release(moved);
   }
+  free(sources);
   return true;
 #endif
 }

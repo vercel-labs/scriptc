@@ -23,3 +23,18 @@ try { structuredClone(1, { transfer: [5 as any] }); } catch (e: any) { console.l
 const unused = new ArrayBuffer(2);
 const c3: any = structuredClone({ a: 1 }, { transfer: [unused] });
 console.log("unreachable", (unused as any).detached, JSON.stringify(c3));
+
+// A refused list detaches nothing: a duplicate or an invalid member after a
+// valid one leaves the valid buffer intact.
+const firstKept = new ArrayBuffer(2);
+try {
+  structuredClone(firstKept, { transfer: [firstKept, firstKept] });
+} catch (e: any) {
+  console.log("duplicate keeps", e.constructor.name, JSON.stringify(e.message), firstKept.byteLength, (firstKept as any).detached);
+}
+const secondKept = new ArrayBuffer(2);
+try {
+  structuredClone(secondKept, { transfer: [secondKept, new DataView(new ArrayBuffer(1)) as any] });
+} catch (e: any) {
+  console.log("invalid keeps", e.constructor.name, JSON.stringify(e.message), secondKept.byteLength, (secondKept as any).detached);
+}

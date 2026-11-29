@@ -6052,6 +6052,21 @@ export class Lowerer {
   private lastMemoInner: object | null = null;
   private lastMemo: Map<number, IrType> | null = null;
 
+  /** A read of a package member the reachability narrowing omitted: a named
+   * error at the site, never a silent dynamic fallback (SC2017). */
+  packageMemberUnavailable(node: ts.Node, recvTs: ts.Type, member: string): never {
+    const typeText = this.checker.typeToString(recvTs);
+    this.pushDiag(
+      packageMemberUnavailableDiag(
+        typeText,
+        member,
+        "reachable program code does not read it, so the record's compiled shape does not carry it",
+        locOf(node),
+      ),
+    );
+    throw new PoisonError();
+  }
+
   /** The reachability answer for a package record type when it omits
    * `member` (the program's reachable code never reads it), else null. */
   prunedPackageMember(type: ts.Type, member: string): PackageMemberDemand | null {

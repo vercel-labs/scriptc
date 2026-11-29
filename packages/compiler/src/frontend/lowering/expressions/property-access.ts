@@ -6676,6 +6676,11 @@ export function fieldTarget(
         (lowerer.shapes.get(narrowed.shapeId)?.fields.some((f) => f.name === access.name.text) ??
           false));
     if (layoutMissing && checkerHolds && admitted && admitted.kind !== "void") {
+      // A package member the reachability narrowing omitted: name it rather
+      // than read it as a dynamic field (SC2017).
+      const receiverTs = lowerer.checker.getNonNullableType(lowerer.typeOf(access.expression));
+      if (lowerer.prunedPackageMember(receiverTs, access.name.text) !== null)
+        lowerer.packageMemberUnavailable(access.name, receiverTs, access.name.text);
       let obj = lowerer.lowerExpr(access.expression);
       if (obj.type.kind === "union" && lowerer.armTag(obj.type.unionId, UNDEFINED_T) >= 0) {
         const presentType = lowerer.stripUndefinedArm(obj.type);

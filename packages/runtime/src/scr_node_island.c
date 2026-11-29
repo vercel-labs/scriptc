@@ -2019,16 +2019,16 @@ static bool ni_cached_root(const char *digest) {
     for (int i = 0; i < 8; i++) snprintf(suffix + i * 2, 3, "%02x", random[i]);
     char staging[160];
     snprintf(staging, sizeof staging, "%s.%ld.%s.tmp", digest, ni_pid(), suffix);
-    /* The name this run installs under: the tree's own digest, or a sibling
-     * of our own when the digest directory could not be removed (another
-     * principal wrote it); the sibling is replaced on every start. */
+    /* The name this run installs under: the tree's own digest, or — when the
+     * digest directory could not be moved aside — a fresh name of this run's
+     * own. A tree another process may be loading from is never deleted or
+     * replaced, so the fallback installs beside it under a name no other run
+     * has used. */
     if (blocked) {
-      snprintf(used, sizeof used, "%s.local", digest);
-      NiDir *previous = ni_dir_open(islands, used, false, false);
-      if (previous != NULL) {
-        if (ni_dir_private(previous)) ni_dir_remove_tree(previous); /* closes it */
-        else ni_dir_close(previous);
-        (void)ni_dir_rmdir(islands, used);
+      int used_named = snprintf(used, sizeof used, "%s.local.%s", digest, suffix);
+      if (used_named <= 0 || (size_t)used_named >= sizeof used) {
+        ni_dir_close(islands);
+        return false;
       }
     }
     /* The tree's path once it is in place: the links name their targets from

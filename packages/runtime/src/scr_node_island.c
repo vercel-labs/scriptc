@@ -71,6 +71,9 @@
  * LoadLibraryExW for the bridge. The host's strings stay UTF-8 and are
  * widened where Win32 takes a path. */
 #include <windows.h>
+
+/* advapi32's process random source (RtlGenRandom). */
+BOOLEAN WINAPI SystemFunction036(PVOID buffer, ULONG length);
 #include <aclapi.h>
 #include <fcntl.h>
 #include <io.h>
@@ -323,10 +326,13 @@ static const char *ni_pack_dir(void) {
  *   asks for scr_ni_tree_repair: every file the manifest lists and the
  *   tree lacks is written back from the executable's bytes, one line on
  *   stderr says so, and a module load is repeated once.
- * - A file someone modified in the installed tree is used as it is, as a
- *   file under node_modules is. The tree is in the user's own private
- *   directory, and code running as that user can replace the executable
- *   too, so no check here would be a boundary against it.
+ * - The cache directories are created with an explicit protected access
+ *   control list (the user, SYSTEM, Administrators), and a tree is used
+ *   only when its directory is owned by the user and writable by no one
+ *   else; a tree that cannot be proven so is dropped and installed again
+ *   from the executable. A file the user modified in an installed tree is
+ *   used as it is, as a file under node_modules is: code running as that
+ *   user can replace the executable too.
  * - Beside the executable the modules are files the program was deployed
  *   with, which others than the user running it may be able to write. A
  *   start hashes their content against the manifest every time and refuses
@@ -925,16 +931,69 @@ static bool ni_sid_is(PSID sid, WELL_KNOWN_SID_TYPE type) {
   return CreateWellKnownSid(type, NULL, buffer, &size) != 0 && EqualSid(sid, buffer);
 }
 
-/* Whether the access control entries of `dacl` grant write access to
- * another user: Everyone, Authenticated Users, Users or Guests. POSIX's
- * "no one else can write it" (mode 022 clear) is this check, with the
- * system's own groups (SYSTEM, Administrators, the creator owner) allowed
- * as root is on POSIX. */
-static bool ni_dacl_private(PACL dacl) {
+/* The SID of the process's own user. */
+static bool ni_current_user_sid(PSID out) {
+  HANDLE token = NULL;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == 0) return false;
+  DWORD length = 0;
+  bool ok = GetTokenInformation(token, TokenUser, NULL, 0, &length) == 0 &&
+            GetLastError() == ERROR_INSUFFICIENT_BUFFER;
+  TOKEN_USER *user = ok ? malloc(length) : NULL;
+  ok = user != NULL && GetTokenInformation(token, TokenUser, user, length, &length) != 0 &&
+       CopySid(SECURITY_MAX_SID_SIZE, out, user->User.Sid) != 0;
+  free(user);
+  CloseHandle(token);
+  return ok;
+}
+
+/* Whether an entry of type `type` can only deny or record access: a denial,
+ * an audit or an alarm entry, or a system entry that carries no rights of its
+ * own. Any other type — a conditional (callback) allow entry among them —
+ * can grant write, and this code cannot evaluate its condition, so a list
+ * holding one is not trusted. */
+static bool ni_ace_harmless(BYTE type) {
+  switch (type) {
+    case ACCESS_DENIED_ACE_TYPE:
+    case SYSTEM_AUDIT_ACE_TYPE:
+    case SYSTEM_ALARM_ACE_TYPE:
+    case ACCESS_DENIED_OBJECT_ACE_TYPE:
+    case SYSTEM_AUDIT_OBJECT_ACE_TYPE:
+    case SYSTEM_ALARM_OBJECT_ACE_TYPE:
+    case ACCESS_DENIED_CALLBACK_ACE_TYPE:
+    case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+    case SYSTEM_AUDIT_CALLBACK_ACE_TYPE:
+    case SYSTEM_ALARM_CALLBACK_ACE_TYPE:
+    case SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE:
+    case SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE:
+    case SYSTEM_MANDATORY_LABEL_ACE_TYPE:
+    case SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE:
+    case SYSTEM_SCOPED_POLICY_ID_ACE_TYPE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/* The SID of an object ACE: the type GUIDs are present only as the entry's
+ * flags say, so the SID is not at a fixed offset. */
+static PSID ni_object_ace_sid(const ACCESS_ALLOWED_OBJECT_ACE *ace) {
+  const BYTE *start = (const BYTE *)ace + sizeof(ACE_HEADER) + sizeof(ACCESS_MASK) + sizeof(DWORD);
+  if (ace->Flags & ACE_OBJECT_TYPE_PRESENT) start += sizeof(GUID);
+  if (ace->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) start += sizeof(GUID);
+  return (PSID)start;
+}
+
+/* Whether the access control entries of `dacl` grant write access only to
+ * the current user and the two system principals: POSIX's "no one else can
+ * write it" (mode 022 clear). A named account, a custom group, or a broad
+ * group (Everyone, Authenticated Users, Users, Guests) holding any write,
+ * delete, or owner/DACL right makes the directory untrusted, and so does an
+ * entry of a kind this code does not know: it could grant write. */
+static bool ni_dacl_private(PACL dacl, PSID user) {
   if (dacl == NULL) return false; /* a NULL DACL grants everyone everything */
   static const ACCESS_MASK write =
       FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
-      WRITE_OWNER;
+      WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
   for (DWORD i = 0; i < dacl->AceCount; i++) {
     LPVOID raw = NULL;
     if (!GetAce(dacl, i, &raw)) return false;
@@ -945,26 +1004,97 @@ static bool ni_dacl_private(PACL dacl) {
       mask = ((const ACCESS_ALLOWED_ACE *)raw)->Mask;
       sid = (PSID)&((const ACCESS_ALLOWED_ACE *)raw)->SidStart;
     } else if (header->AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE) {
-      mask = ((const ACCESS_ALLOWED_OBJECT_ACE *)raw)->Mask;
-      sid = (PSID)&((const ACCESS_ALLOWED_OBJECT_ACE *)raw)->SidStart;
-    } else {
-      continue; /* a denial, or an audit entry */
-    }
-    if (header->AceFlags & INHERIT_ONLY_ACE) continue; /* granted below it, not on it */
-    if ((mask & write) == 0) continue;
-    if (ni_sid_is(sid, WinLocalSystemSid) || ni_sid_is(sid, WinBuiltinAdministratorsSid) ||
-        ni_sid_is(sid, WinCreatorOwnerSid))
+      const ACCESS_ALLOWED_OBJECT_ACE *ace = raw;
+      mask = ace->Mask;
+      sid = ni_object_ace_sid(ace);
+    } else if (ni_ace_harmless(header->AceType)) {
       continue;
-    if (ni_sid_is(sid, WinWorldSid) || ni_sid_is(sid, WinAuthenticatedUserSid) ||
-        ni_sid_is(sid, WinBuiltinUsersSid) || ni_sid_is(sid, WinBuiltinGuestsSid))
-      return false;
+    } else {
+      return false; /* a grant this code cannot judge */
+    }
+    /* An entry granting write to another principal is untrusted whether it
+     * applies to this directory or only to what it is inherited into: a
+     * propagated grant makes every module below writable. */
+    if ((mask & write) == 0) continue;
+    if (EqualSid(sid, user) || ni_sid_is(sid, WinLocalSystemSid) ||
+        ni_sid_is(sid, WinBuiltinAdministratorsSid))
+      continue;
+    return false;
   }
   return true;
 }
 
-/* A directory this process may trust: a directory, not a link, writable by
- * no one else. The tree lives in the user's own profile, whose access
- * control entries the check above confirms. */
+
+/* Fills `descriptor` with an access control list that grants only the
+ * current user, SYSTEM and Administrators, inherited by everything below the
+ * directory it creates and protected from the parent's entries. `*acl` is
+ * freed by the caller after the create call. */
+static bool ni_private_security(SECURITY_DESCRIPTOR *descriptor, ACL **acl) {
+  unsigned char user[SECURITY_MAX_SID_SIZE], system[SECURITY_MAX_SID_SIZE],
+      admins[SECURITY_MAX_SID_SIZE];
+  DWORD system_len = sizeof system, admins_len = sizeof admins;
+  if (!ni_current_user_sid(user) ||
+      CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_len) == 0 ||
+      CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &admins_len) == 0)
+    return false;
+  const PSID sids[3] = {user, system, admins};
+  const DWORD sizes[3] = {GetLengthSid(user), system_len, admins_len};
+  size_t acl_size = sizeof(ACL);
+  for (int i = 0; i < 3; i++) acl_size += sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + sizes[i];
+  ACL *built = malloc(acl_size);
+  if (built == NULL) ni_oom();
+  bool ok = InitializeAcl(built, (DWORD)acl_size, ACL_REVISION) != 0;
+  for (int i = 0; ok && i < 3; i++)
+    ok = AddAccessAllowedAceEx(built, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                               GENERIC_ALL, sids[i]) != 0;
+  ok = ok && InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) != 0 &&
+       SetSecurityDescriptorDacl(descriptor, TRUE, built, FALSE) != 0 &&
+       SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0;
+  if (!ok) {
+    free(built);
+    return false;
+  }
+  *acl = built;
+  return true;
+}
+
+/* Creates `name` under `parent` with that protected access control list. */
+static bool ni_dir_create_private(NiDir *parent, const char *name) {
+  SECURITY_DESCRIPTOR descriptor;
+  ACL *acl = NULL;
+  if (!ni_private_security(&descriptor, &acl)) return false;
+  wchar_t *path = ni_wjoin(parent->path, name);
+  bool ok = path != NULL &&
+            CreateDirectoryW(path, &(SECURITY_ATTRIBUTES){sizeof(SECURITY_ATTRIBUTES), &descriptor,
+                                                          FALSE}) != 0;
+  free(path);
+  free(acl);
+  return ok;
+}
+
+/* Creates the directory `path` with that list; true only when this call
+ * created it (an existing directory is not accepted). */
+static bool ni_path_mkdir_private(const char *path) {
+  SECURITY_DESCRIPTOR descriptor;
+  ACL *acl = NULL;
+  if (!ni_private_security(&descriptor, &acl)) return false;
+  wchar_t *wide = ni_wide(path, strlen(path));
+  bool ok = wide != NULL &&
+            CreateDirectoryW(wide, &(SECURITY_ATTRIBUTES){sizeof(SECURITY_ATTRIBUTES), &descriptor,
+                                                          FALSE}) != 0;
+  free(wide);
+  free(acl);
+  return ok;
+}
+
+/* Fills `out` from the process random source (advapi32's SystemFunction036,
+ * RtlGenRandom); false when it did not fill the buffer. */
+static bool ni_random_bytes(unsigned char *out, size_t length) {
+  return SystemFunction036(out, (ULONG)length) != 0;
+}
+
+/* A directory this process may trust: a directory, not a link, owned by the
+ * current user, writable by no one else. */
 static bool ni_dir_private(NiDir *dir) {
   HANDLE handle = CreateFileW(dir->path, READ_CONTROL,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
@@ -976,10 +1106,13 @@ static bool ni_dir_private(NiDir *dir) {
             (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !ni_reparse(info.dwFileAttributes);
   if (ok) {
     PSECURITY_DESCRIPTOR descriptor = NULL;
+    PSID owner = NULL;
     PACL dacl = NULL;
-    ok = GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL,
-                         &descriptor) == ERROR_SUCCESS &&
-         ni_dacl_private(dacl);
+    unsigned char user[SECURITY_MAX_SID_SIZE];
+    ok = ni_current_user_sid(user) &&
+         GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                         &owner, NULL, &dacl, NULL, &descriptor) == ERROR_SUCCESS &&
+         owner != NULL && EqualSid(owner, user) && ni_dacl_private(dacl, user);
     LocalFree(descriptor);
   }
   CloseHandle(handle);
@@ -1304,16 +1437,20 @@ static NiOpenFile *ni_file_new(NiDir *dir, const char *name) {
 static NiOpenFile *ni_file_read_open(NiDir *dir, const char *name) {
   wchar_t *path = ni_wjoin(dir->path, name);
   if (path == NULL) return NULL;
-  DWORD attributes = GetFileAttributesW(path);
-  if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) ||
-      ni_reparse(attributes)) {
-    free(path);
-    return NULL;
-  }
+  /* Open the directory entry itself, then judge it on the handle: a link
+   * stored as a file (one naming a network path, say) is refused here,
+   * before anything reads it, instead of being followed by the open. */
   HANDLE handle =
       CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                  OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
   free(path);
+  if (handle == INVALID_HANDLE_VALUE) return NULL;
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle(handle, &info) ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+    CloseHandle(handle);
+    return NULL;
+  }
   return ni_file_wrap(handle, false);
 }
 
@@ -1400,6 +1537,40 @@ static bool ni_dir_private(NiDir *dir) {
   struct stat st;
   return fstat(dir->fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
          (st.st_mode & 022) == 0;
+}
+
+/* Creates `name` under `parent` 0700 (the mode umask leaves of it), opened
+ * without following a link and checked before it is kept: owned by the
+ * effective user, writable by no one else. True only when this call created
+ * it; a directory that fails the check is removed again. */
+static bool ni_dir_create_private(NiDir *parent, const char *name) {
+  if (mkdirat(parent->fd, name, 0700) != 0) return false;
+  NiDir *made = ni_dir_open(parent, name, false, false);
+  bool ok = made != NULL && ni_dir_private(made);
+  ni_dir_close(made);
+  if (!ok) (void)unlinkat(parent->fd, name, AT_REMOVEDIR);
+  return ok;
+}
+
+/* Fills `out` from the system random source. /dev/urandom is the one every
+ * target has (Linux, Android, macOS); a read that ends early is a failure,
+ * so a name made of these bytes is never a prefix of a guessable one. */
+static bool ni_random_bytes(unsigned char *out, size_t length) {
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  size_t done = 0;
+  bool ok = true;
+  while (done < length) {
+    ssize_t n = read(fd, out + done, length - done);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      ok = false;
+      break;
+    }
+    done += (size_t)n;
+  }
+  close(fd);
+  return ok;
 }
 
 static bool ni_dir_rename(NiDir *dir, const char *from, const char *to) {
@@ -1777,10 +1948,16 @@ static NiDir *ni_islands_dir(char base[4096]) {
   (void)ni_path_mkdir(base);
   NiDir *cache = ni_dir_open_path(base, true);
   if (cache == NULL) return NULL;
-  NiDir *scriptc = ni_dir_open(cache, "scriptc", true, false);
+  NiDir *scriptc = ni_dir_open(cache, "scriptc", false, false);
+  if (scriptc == NULL && ni_dir_create_private(cache, "scriptc"))
+    scriptc = ni_dir_open(cache, "scriptc", false, false);
   ni_dir_close(cache);
-  NiDir *islands =
-      scriptc != NULL && ni_dir_private(scriptc) ? ni_dir_open(scriptc, "node-islands", true, false) : NULL;
+  NiDir *islands = NULL;
+  if (scriptc != NULL && ni_dir_private(scriptc)) {
+    islands = ni_dir_open(scriptc, "node-islands", false, false);
+    if (islands == NULL && ni_dir_create_private(scriptc, "node-islands"))
+      islands = ni_dir_open(scriptc, "node-islands", false, false);
+  }
   if (scriptc != NULL) ni_dir_close(scriptc);
   if (islands == NULL || !ni_dir_private(islands)) {
     ni_dir_close(islands);
@@ -1797,26 +1974,71 @@ static bool ni_cached_root(const char *digest) {
   NiDir *islands = ni_islands_dir(base);
   if (islands == NULL) return false;
   bool ok = false;
+  bool blocked = false;
+  char used[128];
+  snprintf(used, sizeof used, "%s", digest);
   NiDir *tree = ni_dir_open(islands, digest, false, false);
+  if (tree != NULL && !ni_dir_private(tree)) {
+    /* A tree this process cannot prove is its own (another principal can
+     * write it, or it is not owned by the user) is never used, and it is not
+     * removed either: a removal walks the tree by path on Windows and follows
+     * a junction another principal can put in it, so it could delete through
+     * that junction. The tree is moved aside inside this directory instead —
+     * a rename of the directory entry, which follows nothing — and a fresh
+     * tree is installed below. When even the rename fails (the name is held
+     * by something this process cannot move), the tree stays where it is and
+     * this run installs beside it. */
+    if (ni_tracing()) fprintf(stderr, "[node-islands] setting an unproven module tree aside\n");
+    char aside[160];
+    int aside_named = snprintf(aside, sizeof aside, "%s.unproven", digest);
+    ni_dir_close(tree);
+    tree = NULL;
+    if (aside_named <= 0 || (size_t)aside_named >= sizeof aside ||
+        !ni_dir_rename(islands, digest, aside))
+      blocked = true;
+  }
   if (tree == NULL) {
     /* Install: extract into a fresh sibling, make it durable, then move it
      * into place. */
     if (ni_tracing()) fprintf(stderr, "[node-islands] installing the module tree\n");
     ni_manifest_ready();
-    char staging[128];
-    snprintf(staging, sizeof staging, "%s.%ld.tmp", digest, ni_pid());
+    unsigned char random[8] = {0};
+    char suffix[17];
+    if (!ni_random_bytes(random, sizeof random)) {
+      /* The staging name below is only unguessable when the random source
+       * answered: without those bytes this run installs nothing. */
+      ni_dir_close(islands);
+      return false;
+    }
+    for (int i = 0; i < 8; i++) snprintf(suffix + i * 2, 3, "%02x", random[i]);
+    char staging[160];
+    snprintf(staging, sizeof staging, "%s.%ld.%s.tmp", digest, ni_pid(), suffix);
+    /* The name this run installs under: the tree's own digest, or a sibling
+     * of our own when the digest directory could not be removed (another
+     * principal wrote it); the sibling is replaced on every start. */
+    if (blocked) {
+      snprintf(used, sizeof used, "%s.local", digest);
+      NiDir *previous = ni_dir_open(islands, used, false, false);
+      if (previous != NULL) {
+        if (ni_dir_private(previous)) ni_dir_remove_tree(previous); /* closes it */
+        else ni_dir_close(previous);
+        (void)ni_dir_rmdir(islands, used);
+      }
+    }
     /* The tree's path once it is in place: the links name their targets from
      * there while the staging directory still holds them, so the rename
      * publishes a complete tree in one step. */
     char final_root[4352];
-    int named = snprintf(final_root, sizeof final_root, "%s/scriptc/node-islands/%s", base, digest);
-    NiDir *fresh = ni_dir_open(islands, staging, true, false);
+    int named = snprintf(final_root, sizeof final_root, "%s/scriptc/node-islands/%s", base, used);
+    NiDir *fresh = ni_dir_open(islands, staging, false, false);
+    if (fresh == NULL && ni_dir_create_private(islands, staging))
+      fresh = ni_dir_open(islands, staging, false, false);
     bool placed = named > 0 && (size_t)named < sizeof final_root && fresh != NULL &&
                   ni_dir_private(fresh) && ni_extract(fresh, final_root) && ni_dir_flush(fresh) &&
-                  ni_dir_rename(islands, staging, digest);
+                  ni_dir_rename(islands, staging, used);
     if (placed) {
       ni_dir_close(fresh);
-      tree = ni_dir_open(islands, digest, false, false);
+      tree = ni_dir_open(islands, used, false, false);
     } else {
       if (fresh != NULL) ni_dir_remove_tree(fresh);
       ni_dir_rmdir(islands, staging);
@@ -1825,7 +2047,7 @@ static bool ni_cached_root(const char *digest) {
   }
   /* An installed tree is used as it is (see "What a start does" above). */
   if (tree != NULL && ni_dir_private(tree)) {
-    ok = ni_set_root(base, "/scriptc/node-islands/", digest);
+    ok = ni_set_root(base, "/scriptc/node-islands/", used);
     ni_root_installed = ok;
   }
   ni_dir_close(tree);
@@ -1981,11 +2203,16 @@ static bool ni_temporary_root(void) {
   while (len > 0 && ni_sep(base[len - 1])) base[--len] = '\0';
   ni_slashes(base);
   made = false;
-  for (int attempt = 0; attempt < 100 && !made; attempt++) {
-    int n = snprintf(ni_temp_root, sizeof ni_temp_root, "%s/scriptc-node-islands-%ld-%d", base,
-                     ni_pid(), attempt);
+  /* A name no other process can guess (the runtime random source), and
+   * creation must succeed: an existing directory is somebody else's. */
+  for (int attempt = 0; attempt < 32 && !made; attempt++) {
+    unsigned char random[16] = {0};
+    if (!ni_random_bytes(random, sizeof random)) break;
+    char hex[33];
+    for (int i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", random[i]);
+    int n = snprintf(ni_temp_root, sizeof ni_temp_root, "%s/scriptc-node-islands-%s", base, hex);
     if (n <= 0 || (size_t)n >= sizeof ni_temp_root) break;
-    made = ni_path_mkdir(ni_temp_root);
+    made = ni_path_mkdir_private(ni_temp_root);
   }
   free(base);
 #else

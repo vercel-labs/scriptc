@@ -1200,7 +1200,14 @@ function memberDeclarationDropsAnswer(
     decl.initializer !== undefined
   ) {
     let init: ts.Node = decl.initializer;
-    while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) init = init.expression;
+    while (
+      ts.isParenthesizedExpression(init) ||
+      ts.isAsExpression(init) ||
+      ts.isTypeAssertion(init) ||
+      ts.isNonNullExpression(init) ||
+      ts.isSatisfiesExpression(init)
+    )
+      init = init.expression;
     if (ts.isFunctionExpression(init) || ts.isArrowFunction(init)) return !answersUndefined(init);
     // A value written elsewhere; the member machinery keeps it in the
     // consumers the corpora measure, and a boolean coercion keeps the
@@ -1219,6 +1226,7 @@ function memberDropsAnswer(
   while (
     ts.isParenthesizedExpression(callee) ||
     ts.isAsExpression(callee) ||
+    ts.isTypeAssertion(callee) ||
     ts.isNonNullExpression(callee) ||
     ts.isSatisfiesExpression(callee)
   )
@@ -1276,6 +1284,7 @@ export function voidCalleeDropsItsAnswer(
   while (
     ts.isParenthesizedExpression(callee) ||
     ts.isAsExpression(callee) ||
+    ts.isTypeAssertion(callee) ||
     ts.isNonNullExpression(callee) ||
     ts.isSatisfiesExpression(callee)
   )
@@ -1305,7 +1314,13 @@ export function voidCalleeDropsItsAnswer(
   // A `@type` tag on the expression is a cast: it types the literal it wraps.
   let annotated = decl.type !== undefined || jsDocTypeTagged(decl.initializer);
   let init: ts.Node = decl.initializer;
-  while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) {
+  while (
+    ts.isParenthesizedExpression(init) ||
+    ts.isAsExpression(init) ||
+    ts.isTypeAssertion(init) ||
+    ts.isNonNullExpression(init) ||
+    ts.isSatisfiesExpression(init)
+  ) {
     if (jsDocTypeTagged(init)) annotated = true;
     init = init.expression;
   }

@@ -103,3 +103,79 @@ export function dead() {
     expect(result.messages.join("\n")).toContain("code from strings");
   });
 });
+
+/** A fence only a module the build KEEPS can reach: the refusal proves the
+ * side-effect module stayed in the program. */
+const FENCED_EXPORT = `export function dead() {
+  return new Function("return 1")();
+}
+`;
+
+/** A package whose index imports one module for its side effect alone; that
+ * module imports the package's shared object and does `effect`. */
+function sidePackage(
+  effect: string,
+  shared = "export const shared = {};\n",
+): Record<string, string> {
+  return {
+    "node_modules/sidepkg/package.json": JSON.stringify({
+      name: "sidepkg",
+      type: "module",
+      exports: { ".": { types: "./index.d.mts", default: "./index.mjs" } },
+    }),
+    "node_modules/sidepkg/index.mjs":
+      'import "./effect.mjs";\nimport { used } from "./used.mjs";\nexport { used };\n',
+    "node_modules/sidepkg/index.d.mts": "export declare function used(): string;\n",
+    "node_modules/sidepkg/used.mjs": 'export function used() {\n  return "used";\n}\n',
+    "node_modules/sidepkg/shared.mjs": shared,
+    "node_modules/sidepkg/effect.mjs": `import { shared } from "./shared.mjs";\n${effect}\n${FENCED_EXPORT}`,
+    "main.ts": 'import { used } from "sidepkg";\nconsole.log(used());\n',
+  };
+}
+
+describe("module-level tree shaking: code-running effects", () => {
+  test("a write through a container that holds an import keeps the module", async () => {
+    const entry = program(
+      sidePackage("const state = { shared };\nstate.shared.flag = 1;"),
+    );
+    const result = await build(entry);
+    expect(result.ok).toBe(false);
+    expect(result.messages.join("\n")).toContain("code from strings");
+  });
+
+  test("a read that may run a getter keeps the module", async () => {
+    const entry = program(
+      sidePackage(
+        "const seen = shared.value;",
+        "export const shared = {\n  get value() {\n    return 1;\n  },\n};\n",
+      ),
+    );
+    const result = await build(entry);
+    expect(result.ok).toBe(false);
+    expect(result.messages.join("\n")).toContain("code from strings");
+  });
+
+  test("a comma expression or a class expression's static block keeps the module", async () => {
+    const entry = program(
+      sidePackage(`function available() {
+  return 1;
+}
+const pair = (available(), 1);
+const Wrapper = class {
+  static {
+    available();
+  }
+};`),
+    );
+    const result = await build(entry);
+    expect(result.ok).toBe(false);
+    expect(result.messages.join("\n")).toContain("code from strings");
+  });
+
+  test("a container of an import with no write stays pure", async () => {
+    const entry = program(sidePackage("const state = { shared };"));
+    const result = await build(entry);
+    expect(result.messages).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+});

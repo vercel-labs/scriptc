@@ -239,10 +239,14 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
   // (`bind.placeholder = …`) and for telling a builtin call from a shadowed
   // one.
   const localNames = new Set<string>();
-  // Names whose VALUE this module creates fresh (an object/array literal, a
-  // function or class declaration). Only a write through one of these is
-  // unobservable: any other binding may alias an object another module holds.
-  const ownedNames = new Set<string>();
+  // Paths whose VALUE this module creates fresh (an object/array literal, a
+  // function or class declaration, or an alias of one of those). A write or a
+  // getter-prone read is unobservable only through a path the module itself
+  // built: any other binding may alias an object another module holds, and a
+  // container this module built can still hold such an object
+  // (`const st = { shared }; st.shared.flag = 1`).
+  const ownedPaths = new Set<string>();
+  const ownedRoots = new Set<string>();
   for (const stmt of sf.statements.nodes) {
     if (ts.isImportDeclaration(stmt)) {
       const dep = byStmt.get(stmt);
@@ -260,6 +264,9 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
       if (clause.name !== undefined) {
         info.all.push(dep);
         info.barrel = false;
+        // An imported name shadows a global of the same spelling: `import
+        // { Object } from "x"` is the package's binding, not the builtin.
+        localNames.add(clause.name.text);
       }
       const bindings = clause.namedBindings;
       if (bindings === undefined) {
@@ -267,11 +274,13 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
       } else if (ts.isNamespaceImport(bindings)) {
         info.all.push(dep);
         info.barrel = false;
+        localNames.add(bindings.name.text);
       } else {
         for (const element of bindings.elements.nodes) {
           const name = (element.propertyName ?? element.name).text;
           info.named.push({ target: dep, name });
           imported.set(element.name.text, { target: dep, name });
+          localNames.add(element.name.text);
         }
       }
       continue;
@@ -283,22 +292,13 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
       for (const decl of stmt.declarationList.declarations.nodes) {
         if (decl.name !== undefined) {
           for (const name of bindingNames(decl.name)) localNames.add(name);
-          let init = decl.initializer;
-          while (
-            init !== undefined &&
-            (ts.isParenthesizedExpression(init) ||
-              ts.isAsExpression(init) ||
-              ts.isTypeAssertion(init) ||
-              ts.isSatisfiesExpression(init) ||
-              ts.isNonNullExpression(init))
-          )
-            init = init.expression;
-          if (
-            init !== undefined &&
-            (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init)) &&
-            ts.isIdentifier(decl.name)
-          )
-            ownedNames.add(decl.name.text);
+          if (decl.initializer !== undefined && ts.isIdentifier(decl.name)) {
+            const created = ownedValuePaths(decl.name.text, decl.initializer, ownedRoots);
+            if (created !== null) {
+              ownedRoots.add(decl.name.text);
+              for (const path of created) ownedPaths.add(path);
+            }
+          }
         }
         if (exported && ts.isIdentifier(decl.name)) {
           info.exports.set(decl.name.text, { kind: "local" });
@@ -311,7 +311,8 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
       const name = stmt.name?.text;
       if (name !== undefined) {
         localNames.add(name);
-        ownedNames.add(name);
+        ownedRoots.add(name);
+        ownedPaths.add(name);
       }
       markDeclarationExports(stmt, info);
       continue;
@@ -323,12 +324,15 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
     if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) continue;
     if (ts.isFunctionDeclaration(stmt)) continue;
     if (ts.isClassDeclaration(stmt)) {
-      if (!pureClass(stmt, localNames)) info.pureTopLevel = false;
+      if (!pureClass(stmt, localNames, ownedPaths)) info.pureTopLevel = false;
       continue;
     }
     if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations.nodes) {
-        if (decl.initializer !== undefined && !isPureExpression(decl.initializer, localNames)) {
+        if (
+          decl.initializer !== undefined &&
+          !isPureExpression(decl.initializer, localNames, ownedPaths)
+        ) {
           info.pureTopLevel = false;
         }
       }
@@ -336,7 +340,7 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
     }
     if (ts.isExpressionStatement(stmt)) {
       if (ts.isStringLiteral(stmt.expression)) continue;
-      if (isLocalMutation(stmt.expression, localNames, ownedNames)) continue;
+      if (isLocalMutation(stmt.expression, localNames, ownedPaths)) continue;
       info.pureTopLevel = false;
       continue;
     }
@@ -388,6 +392,7 @@ function hasExport(node: ts.Node): boolean {
 }
 
 const EMPTY_LOCALS: ReadonlySet<string> = new Set();
+const EMPTY_OWNED: ReadonlySet<string> = new Set();
 const PURE_CALLEES: ReadonlySet<string> = new Set([
   "RegExp",
   "Symbol",
@@ -418,7 +423,11 @@ function bindingNames(name: ts.Node): string[] {
 /** A class statement is pure when its members do no work at definition:
  * only static initializers are evaluated then, so they must be pure, and a
  * static block is never pure. */
-function pureClass(decl: ts.ClassDeclaration, locals: ReadonlySet<string>): boolean {
+function pureClass(
+  decl: ts.ClassDeclaration,
+  locals: ReadonlySet<string>,
+  owned: ReadonlySet<string>,
+): boolean {
   // A heritage clause evaluates the base expression at the class statement;
   // decorators run there too, and a computed member name evaluates its
   // expression. Unknown work at definition keeps the module.
@@ -432,13 +441,13 @@ function pureClass(decl: ts.ClassDeclaration, locals: ReadonlySet<string>): bool
     if (decoratorsOf(member).some((m) => m.kind === ts.SyntaxKind.Decorator)) return false;
     const name = (member as { name?: ts.Node }).name;
     if (name !== undefined && ts.isComputedPropertyName(name)) {
-      if (!isPureExpression(name.expression, locals)) return false;
+      if (!isPureExpression(name.expression, locals, owned)) return false;
     }
     const isStatic =
       ts.getModifiers(member)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword) === true;
     if (!isStatic) continue;
     if (ts.isPropertyDeclaration(member) && member.initializer !== undefined) {
-      if (!isPureExpression(member.initializer, locals)) return false;
+      if (!isPureExpression(member.initializer, locals, owned)) return false;
     }
   }
   return true;
@@ -447,25 +456,107 @@ function pureClass(decl: ts.ClassDeclaration, locals: ReadonlySet<string>): bool
 /** A property path rooted at a binding the module declares itself
  * (`toolkit.partial.placeholder`): writing through it changes only that
  * value. */
-function isPathOnLocal(expr: ts.Expression, owned: ReadonlySet<string>): boolean {
-  let node = expr;
+/** The dotted path an expression names from a binding (`toolkit.partial[0].x`),
+ * when every step is a plain member read with a literal key. Null for anything
+ * else (a call, a computed index, `this`, a literal receiver). */
+function pathOf(expr: ts.Expression): string | null {
+  const names: string[] = [];
+  let node: ts.Expression = expr;
   for (;;) {
+    if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) {
+      node = node.expression;
+      continue;
+    }
     if (ts.isPropertyAccessExpression(node)) {
+      names.unshift(node.name.text);
       node = node.expression;
       continue;
     }
     if (ts.isElementAccessExpression(node)) {
+      const key = node.argumentExpression;
+      if (
+        ts.isStringLiteral(key) ||
+        ts.isNumericLiteral(key) ||
+        ts.isNoSubstitutionTemplateLiteral(key)
+      ) {
+        names.unshift(key.text);
+        node = node.expression;
+        continue;
+      }
+      return null;
+    }
+    break;
+  }
+  if (!ts.isIdentifier(node)) return null;
+  names.unshift(node.text);
+  return names.join(".");
+}
+
+/** The paths whose VALUE this module creates: the binding itself for a fresh
+ * literal, function or class, and the literal-valued member paths inside it.
+ * A shorthand member (`{ shared }`) counts only when `shared` is itself a value
+ * this module created; anything else (an import, a call result) leaves that
+ * path non-owned, so a later write or read through it is an effect. */
+function ownedValuePaths(
+  path: string,
+  expr: ts.Expression,
+  ownedRoots: ReadonlySet<string>,
+): string[] | null {
+  let node = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isTypeAssertion(node) ||
+      ts.isSatisfiesExpression(node) ||
+      ts.isNonNullExpression(node)
+    ) {
       node = node.expression;
       continue;
     }
     break;
   }
-  return ts.isIdentifier(node) && owned.has(node.text);
+  if (ts.isIdentifier(node)) return ownedRoots.has(node.text) ? [path] : null;
+  if (ts.isObjectLiteralExpression(node)) {
+    const out = [path];
+    for (const member of node.properties.nodes) {
+      if (ts.isPropertyAssignment(member)) {
+        const name = member.name;
+        const key =
+          ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)
+            ? name.text
+            : null;
+        if (key === null || member.initializer === undefined) continue;
+        const inner = ownedValuePaths(`${path}.${key}`, member.initializer, ownedRoots);
+        if (inner !== null) out.push(...inner);
+        continue;
+      }
+      const shorthand = ts.isShorthandPropertyAssignment(member) ? member.name?.text : undefined;
+      if (shorthand !== undefined && ownedRoots.has(shorthand)) {
+        out.push(`${path}.${shorthand}`);
+      }
+    }
+    return out;
+  }
+  // An array's elements are reachable only by index, so just the array itself
+  // is owned; an element step stays non-owned.
+  if (ts.isArrayLiteralExpression(node)) return [path];
+  if (ts.isClassExpression(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
+    return [path];
+  }
+  return null;
+}
+
+/** A property path the module built itself (`toolkit.partial.placeholder`):
+ * writing through it changes only that value. */
+function isPathOnLocal(expr: ts.Expression, owned: ReadonlySet<string>): boolean {
+  const path = pathOf(expr);
+  return path !== null && owned.has(path);
 }
 
 /** `bind.placeholder = …`, `memoize.Cache = Map`: a write to a property of a
- * binding the module declares itself cannot be observed by a module that
- * never reads this one. */
+ * value the module creates itself cannot be observed by a module that never
+ * reads this one. */
 function isLocalMutation(
   expr: ts.Expression,
   locals: ReadonlySet<string>,
@@ -483,12 +574,12 @@ function isLocalMutation(
   ) {
     const args = expr.arguments.nodes;
     const target = args[0];
-    if (target === undefined || !ts.isIdentifier(target) || !owned.has(target.text)) return false;
-    return args.slice(1).every((argument) => isPureExpression(argument, locals));
+    if (target === undefined || !isPathOnLocal(target, owned)) return false;
+    return args.slice(1).every((argument) => isPureExpression(argument, locals, owned));
   }
   if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
     return false;
-  return isPathOnLocal(expr.left, owned) && isPureExpression(expr.right, locals);
+  return isPathOnLocal(expr.left, owned) && isPureExpression(expr.right, locals, owned);
 }
 
 /** A top-level initializer whose evaluation the program cannot observe when
@@ -504,6 +595,7 @@ function hasPureAnnotation(node: ts.Node): boolean {
 function isPureExpression(
   node: ts.Expression,
   locals: ReadonlySet<string> = EMPTY_LOCALS,
+  owned: ReadonlySet<string> = EMPTY_OWNED,
 ): boolean {
   // A member the checker's syntax leaves without an initializer answers
   // here: unknown work, so not pure.
@@ -520,7 +612,7 @@ function isPureExpression(
     ts.isTypeOfExpression(node) ||
     ts.isVoidExpression(node)
   )
-    return isPureExpression(node.expression, locals);
+    return isPureExpression(node.expression, locals, owned);
   if (ts.isCallExpression(node)) {
     const annotated = hasPureAnnotation(node);
     const builtin =
@@ -529,9 +621,9 @@ function isPureExpression(
       !locals.has(node.expression.text);
     return (
       (annotated || builtin) &&
-      isPureExpression(node.expression, locals) &&
+      isPureExpression(node.expression, locals, owned) &&
       node.arguments.nodes.every(
-        (argument) => !ts.isSpreadElement(argument) && isPureExpression(argument, locals),
+        (argument) => !ts.isSpreadElement(argument) && isPureExpression(argument, locals, owned),
       )
     );
   }
@@ -545,13 +637,16 @@ function isPureExpression(
       !locals.has(node.expression.text);
     return (
       (hasPureAnnotation(node) || builtin) &&
-      isPureExpression(node.expression, locals) &&
+      isPureExpression(node.expression, locals, owned) &&
       (node.arguments?.nodes.every(
-        (argument) => !ts.isSpreadElement(argument) && isPureExpression(argument, locals),
+        (argument) => !ts.isSpreadElement(argument) && isPureExpression(argument, locals, owned),
       ) ??
         true)
     );
   }
+  // A class expression evaluates its heritage, decorators and static blocks
+  // where it appears, so it is never treated as inert.
+  if (ts.isClassExpression(node)) return false;
   switch (node.kind) {
     case ts.SyntaxKind.NumericLiteral:
     case ts.SyntaxKind.StringLiteral:
@@ -564,65 +659,144 @@ function isPureExpression(
     case ts.SyntaxKind.ThisKeyword:
     case ts.SyntaxKind.ArrowFunction:
     case ts.SyntaxKind.FunctionExpression:
+      return true;
+    // A property READ can run a getter, which is code: only a value this
+    // module created itself, a standard-library namespace, or a literal
+    // receiver can be read safely.
     case ts.SyntaxKind.PropertyAccessExpression: {
       const access = node as ts.PropertyAccessExpression;
-      return isPureExpression(access.expression, locals);
+      return isGetterFreeRead(access, locals, owned);
     }
     case ts.SyntaxKind.ElementAccessExpression: {
       const access = node as ts.ElementAccessExpression;
       return (
-        isPureExpression(access.expression, locals) &&
-        isPureExpression(access.argumentExpression, locals)
+        isGetterFreeRead(access, locals, owned) &&
+        isPureExpression(access.argumentExpression, locals, owned)
       );
     }
     case ts.SyntaxKind.PrefixUnaryExpression: {
       const unary = node as ts.PrefixUnaryExpression;
-      return isPureExpression(unary.operand, locals);
+      return isPureExpression(unary.operand, locals, owned);
     }
-    case ts.SyntaxKind.PostfixUnaryExpression:
+    case ts.SyntaxKind.PostfixUnaryExpression: {
+      // `x++` calls valueOf/toString through the ToNumber conversion.
       return false;
+    }
     case ts.SyntaxKind.BinaryExpression: {
+      // The comma operator evaluates every operand in turn; compound
+      // assignments write. Both run code, so neither is inert.
       const binary = node as ts.BinaryExpression;
       return (
         isPureOperator(binary.operatorToken.kind) &&
-        isPureExpression(binary.left, locals) &&
-        isPureExpression(binary.right, locals)
+        isPureExpression(binary.left, locals, owned) &&
+        isPureExpression(binary.right, locals, owned)
       );
     }
     case ts.SyntaxKind.ConditionalExpression: {
       const cond = node as ts.ConditionalExpression;
       return (
-        isPureExpression(cond.condition, locals) &&
-        isPureExpression(cond.whenTrue, locals) &&
-        isPureExpression(cond.whenFalse, locals)
+        isPureExpression(cond.condition, locals, owned) &&
+        isPureExpression(cond.whenTrue, locals, owned) &&
+        isPureExpression(cond.whenFalse, locals, owned)
       );
     }
     case ts.SyntaxKind.TemplateExpression: {
       const template = node as ts.TemplateExpression;
-      return template.templateSpans.nodes.every((span) => isPureExpression(span.expression));
+      return template.templateSpans.nodes.every((span) =>
+        isPureExpression(span.expression, locals, owned),
+      );
     }
     case ts.SyntaxKind.ArrayLiteralExpression:
       return (node as ts.ArrayLiteralExpression).elements.nodes.every(
-        (element) => !ts.isSpreadElement(element) && isPureExpression(element, locals),
+        (element) => !ts.isSpreadElement(element) && isPureExpression(element, locals, owned),
       );
     case ts.SyntaxKind.ObjectLiteralExpression:
       return (node as ts.ObjectLiteralExpression).properties.nodes.every((member) =>
-        isPureObjectMember(member, locals),
+        isPureObjectMember(member, locals, owned),
       );
     default:
       return false;
   }
 }
 
+/** Standard-library namespaces whose members are plain data or own methods:
+ * reading one does not run program code. A local or imported binding of the
+ * same spelling is that binding instead. */
+const PURE_READ_ROOTS: ReadonlySet<string> = new Set([
+  "Math",
+  "JSON",
+  "Number",
+  "String",
+  "Boolean",
+  "Object",
+  "Array",
+  "Symbol",
+  "BigInt",
+  "RegExp",
+  "Date",
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "EvalError",
+  "URIError",
+  "Promise",
+  "Map",
+  "Set",
+  "WeakMap",
+  "WeakSet",
+  "Reflect",
+  "Intl",
+  "console",
+  "process",
+  "Buffer",
+  "URL",
+  "URLSearchParams",
+]);
+
+/** A member read that cannot run a getter: the path is a value this module
+ * created, its root is a standard-library namespace the program cannot
+ * shadow, or the receiver is a primitive literal (whose own properties are
+ * none, so the read answers a method or undefined). */
+function isGetterFreeRead(
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  locals: ReadonlySet<string>,
+  owned: ReadonlySet<string>,
+): boolean {
+  const path = pathOf(access);
+  if (path !== null) {
+    if (owned.has(path)) return true;
+    const dot = path.indexOf(".");
+    const root = dot === -1 ? path : path.slice(0, dot);
+    return PURE_READ_ROOTS.has(root) && !locals.has(root);
+  }
+  let receiver: ts.Expression = access.expression;
+  for (;;) {
+    if (ts.isParenthesizedExpression(receiver) || ts.isNonNullExpression(receiver)) {
+      receiver = receiver.expression;
+      continue;
+    }
+    break;
+  }
+  return (
+    ts.isStringLiteral(receiver) ||
+    ts.isNumericLiteral(receiver) ||
+    ts.isNoSubstitutionTemplateLiteral(receiver)
+  );
+}
+
 function isPureObjectMember(
   member: ts.ObjectLiteralElementLike,
   locals: ReadonlySet<string>,
+  owned: ReadonlySet<string>,
 ): boolean {
-  if (ts.isSpreadAssignment(member)) return isPureExpression(member.expression, locals);
+  if (ts.isSpreadAssignment(member)) return isPureExpression(member.expression, locals, owned);
   if (ts.isPropertyAssignment(member)) {
-    return isPureExpression(member.initializer, locals);
+    return isPureExpression(member.initializer, locals, owned);
   }
   if (ts.isShorthandPropertyAssignment(member)) return true;
+  // Defining an accessor or method does not run it.
   if (
     ts.isMethodDeclaration(member) ||
     ts.isGetAccessorDeclaration(member) ||

@@ -2460,8 +2460,16 @@ static void scr_h2_session_fail_deferred(ScrH2Session *s) {
     ScrStr *m = scr_str_new(text, strlen(text));
     ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
     scr_error_set_code(e, code);
+    /* An async iterator is Node's internal error listener while the loop
+     * reads, so a request the program reads with for await settles its loop
+     * instead of taking the fatal path; only a raw stream nobody listens to
+     * is fatal, as on the stream's own error path. */
     scr_h2_err_override = e;
-    scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+    scr_h2_iter_error(st, m);
+    if (st->err_ls.n > 0 ||
+        (st->compat_req == NULL && st->compat_res == NULL && st->iter == NULL)) {
+      scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+    }
     scr_h2_err_override = NULL;
     scr_error_release(e);
     scr_str_release(m);

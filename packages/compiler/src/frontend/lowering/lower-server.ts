@@ -7734,24 +7734,36 @@ function optionalPemBytes(lowerer: Lowerer, value: IrExpr, loc: SrcLoc): IrExpr 
   const bytesTag = arms.findIndex((arm) => arm.kind === "bytes" && arm.elem === "u8");
   const absentTag = arms.findIndex((arm) => arm.kind === "undefinedT" || arm.kind === "nullT");
   if (bytesTag < 0 || absentTag < 0) return null;
+  // Node evaluates the option expression ONCE, then tests and uses that
+  // value: stage it in a hidden local so a side-effecting expression cannot
+  // answer bytes to the tag test and undefined to the narrowing (an
+  // uncatchable narrowing trap).
+  const held = lowerer.declareHiddenLocal("%pemOptional", value.type);
+  const ref = varRef(held.id, held.type, loc);
   return {
-    kind: "ternary",
-    cond: {
-      kind: "unionIsTag",
-      unionId: value.type.unionId,
-      tag: absentTag,
-      negated: false,
-      value,
-      type: BOOL,
-      loc,
-    },
-    then: { kind: "bytesNew", source: null, type: BYTES_U8, loc },
-    else_: {
-      kind: "unionNarrow",
-      unionId: value.type.unionId,
-      tag: bytesTag,
-      value,
-      type: arms[bytesTag]!,
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+    result: {
+      kind: "ternary",
+      cond: {
+        kind: "unionIsTag",
+        unionId: value.type.unionId,
+        tag: absentTag,
+        negated: false,
+        value: ref,
+        type: BOOL,
+        loc,
+      },
+      then: { kind: "bytesNew", source: null, type: BYTES_U8, loc },
+      else_: {
+        kind: "unionNarrow",
+        unionId: value.type.unionId,
+        tag: bytesTag,
+        value: ref,
+        type: arms[bytesTag]!,
+        loc,
+      },
+      type: BYTES_U8,
       loc,
     },
     type: BYTES_U8,

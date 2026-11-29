@@ -384,6 +384,10 @@ typedef struct ScrJsBufferOps {
    * can change size, so it follows the buffer (subarray of such a view with
    * an omitted end makes another length-tracking view). */
   bool (*view_tracks)(const ScrBytes *view);
+  /* The view's declared shape: its byte offset into its owner and its
+   * element count (SIZE_MAX for a length-tracking view). False for a view
+   * the registry does not know. */
+  bool (*view_shape)(const ScrBytes *view, size_t *byte_offset, size_t *count);
   bool (*owner_detached)(const ScrBytes *owner);
   bool (*owner_resizable)(const ScrBytes *owner);
   bool (*owner_growable)(const ScrBytes *owner);

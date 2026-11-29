@@ -227,6 +227,18 @@ static void scr_js_buffer_refresh(ScrJsBufferOwner *state) {
   }
 }
 
+/* The view's declared shape, for the clone of a transferred buffer: its
+ * byte offset and element count as constructed (SIZE_MAX when it tracks
+ * the owner). */
+static bool scr_js_buffer_view_shape(const ScrBytes *view, size_t *byte_offset, size_t *count) {
+  ScrJsBufferViewSlot *slot = scr_js_buffer_view_slot(view, false);
+  const ScrJsBufferView *node = slot != NULL ? slot->node : NULL;
+  if (node == NULL) return false;
+  *byte_offset = node->offset;
+  *count = node->count;
+  return true;
+}
+
 /* ── registration ────────────────────────────────────────────────────── */
 
 /* Records `view` (recomputing its declared shape on a re-register, which
@@ -591,6 +603,7 @@ static const ScrJsBufferOps scr_js_buffer_ops_table = {
   &scr_js_buffer_disposed,
   &scr_js_buffer_view_invalid,
   &scr_js_buffer_view_tracks,
+  &scr_js_buffer_view_shape,
   &scr_js_buffer_owner_detached,
   &scr_js_buffer_owner_resizable,
   &scr_js_buffer_owner_growable,

@@ -21214,16 +21214,8 @@ void scr_sc_validate_options(const ScrDyn *options) {
     scr_dyn_release(transferView);
     return;
   }
-  if (tr->v.arr.len > 0) {
-    /* Nothing in the static world is transferable — Node's own error for
-     * a non-transferable list member. A Buffer pool slab's ArrayBuffer is
-     * marked untransferable in Node, which reports it differently. */
-    const ScrDyn *first = tr->v.arr.items[0];
-    if (first && scr_array_buffer_is(first) && ((ScrBytes *)first->v.handle.ptr)->untransferable)
-      scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
-    else
-      scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
-  }
+  /* The list's members are processed by the clone itself
+   * (scr_sc_transfer_list), which has the call's transfer table. */
   scr_dyn_release(transferView);
 }
 
@@ -21767,6 +21759,101 @@ static void scr_sc_backing_record(const ScrBytes *source, ScrBytes *copy) {
   scr_sc_backings.count++;
 }
 
+/* The ArrayBuffers one structuredClone call transferred, by source owner:
+ * the cloner answers a transferred buffer, and a view over it, with fresh
+ * views of the owner the transfer made. Entries retain their owners; the
+ * call empties the table when it returns. */
+typedef struct {
+  const ScrBytes *source;
+  ScrBytes *storage; /* +1 */
+} ScrScTransfer;
+
+static SCR_TL struct {
+  ScrScTransfer *items;
+  size_t count, capacity;
+} scr_sc_transfers;
+
+static void scr_sc_transfers_drop(void) {
+  for (size_t i = 0; i < scr_sc_transfers.count; i++)
+    scr_bytes_release(scr_sc_transfers.items[i].storage);
+  free(scr_sc_transfers.items);
+  scr_sc_transfers.items = NULL;
+  scr_sc_transfers.count = scr_sc_transfers.capacity = 0;
+}
+
+/* The owner a transfer gave `source`, retained for the caller, or NULL. */
+static ScrBytes *scr_sc_transfer_find(const ScrBytes *source) {
+  for (size_t i = 0; i < scr_sc_transfers.count; i++)
+    if (scr_sc_transfers.items[i].source == source)
+      return scr_bytes_retain(scr_sc_transfers.items[i].storage);
+  return NULL;
+}
+
+static void scr_sc_transfer_record(const ScrBytes *source, ScrBytes *storage) {
+  if (scr_sc_transfers.count == scr_sc_transfers.capacity) {
+    size_t capacity = scr_sc_transfers.capacity ? scr_sc_transfers.capacity * 2 : 4;
+    ScrScTransfer *items = realloc(scr_sc_transfers.items, capacity * sizeof *items);
+    if (!items) scr_trap("scriptc: out of memory\n");
+    scr_sc_transfers.items = items;
+    scr_sc_transfers.capacity = capacity;
+  }
+  scr_sc_transfers.items[scr_sc_transfers.count++] = (ScrScTransfer){source, scr_bytes_retain(storage)};
+}
+
+/* The transfer list of the clone's options, processed before the graph:
+ * each member must be an ArrayBuffer that appears once and can be
+ * detached. The transfer detaches it; the clone then takes its bytes.
+ * Node's errors are raised at the same points and with its messages. */
+static bool scr_sc_transfer_list(const ScrDyn *transfer) {
+  if (transfer == NULL || transfer->kind != SCR_DYN_ARR || transfer->v.arr.len == 0) return true;
+#ifndef SCR_JS_OBJECT_MODEL
+  /* Without the JavaScript object model nothing can detach a buffer, and
+   * Node's answer for a list it cannot process is this DataCloneError. */
+  scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
+  return false;
+#else
+  if (scr_js_buffer_ops == NULL) {
+    /* The program did not arm the buffer views registry, so nothing here can
+     * detach a buffer. */
+    scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
+    return false;
+  }
+  for (size_t i = 0; i < transfer->v.arr.len; i++) {
+    const ScrDyn *member = transfer->v.arr.items[i];
+    if (member == NULL) continue;
+    if (!scr_dyn_is_object(member)) {
+      char message[128];
+      int length = snprintf(message, sizeof message,
+                            "Failed to execute 'structuredClone': transfer in Options[%zu] is not an object.",
+                            i);
+      scr_throw_error_msg_code(SCR_ERR_TYPE, message, (size_t)length, "ERR_INVALID_ARG_TYPE");
+      return false;
+    }
+    if (member->kind != SCR_DYN_HANDLE || member->v.handle.tag != SCR_DYNH_ARRAY_BUFFER) {
+      scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
+      return false;
+    }
+    ScrBytes *source = member->v.handle.ptr;
+    ScrBytes *seen = scr_sc_transfer_find(source);
+    if (seen != NULL) {
+      scr_bytes_release(seen);
+      scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
+      return false;
+    }
+    if (source->untransferable || scr_js_buffer_ops->owner_detached(source)) {
+      scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
+      return false;
+    }
+    ScrDyn *moved = scr_js_buffer_ops->transfer(source, false, 0, false);
+    if (moved == NULL) return false; /* the transfer raised its own error */
+    if (moved->kind == SCR_DYN_HANDLE && moved->v.handle.ptr != NULL)
+      scr_sc_transfer_record(source, (ScrBytes *)moved->v.handle.ptr);
+    scr_dyn_release(moved);
+  }
+  return true;
+#endif
+}
+
 /* The clone is a document tagged like a parse result (ScrDynRegion); a
  * leaf the region may not hold clears it. A value the input holds twice
  * answers one copy (the alias table above); a cycle still throws, since the
@@ -21826,18 +21913,41 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
     ScrBytes *src = v->v.bytes;
     ScrDyn *result;
     if (src->backing && !src->shared) {
-      ScrBytes *storage = scr_sc_backing_find(src->backing);
+      /* A view over a transferred buffer answers a view of the owner the
+       * transfer made. The transfer reset the source view's header, so its
+       * constructed offset and length come from the buffer registry. */
+      ScrBytes *storage = scr_sc_transfer_find(src->backing);
+      bool moved = storage != NULL;
+      if (storage == NULL) storage = scr_sc_backing_find(src->backing);
       if (storage == NULL) {
         storage = scr_bytes_copy(src->backing);
         scr_sc_backing_record(src->backing, storage);
       }
       /* A DataView keeps its kind; a typed array keeps its element kind,
        * offset and length. */
+      double byte_offset = scr_bytes_byte_offset(src);
+      bool has_length = true;
+      double length = src->is_data_view ? scr_bytes_byte_len(src) : (double)src->len;
+#ifdef SCR_JS_OBJECT_MODEL
+      if (moved && scr_js_buffer_ops != NULL && scr_js_buffer_ops->view_shape != NULL) {
+        size_t declared_offset = 0, declared_count = 0;
+        if (scr_js_buffer_ops->view_shape(src, &declared_offset, &declared_count)) {
+          byte_offset = (double)declared_offset;
+          if (declared_count == SIZE_MAX) {
+            has_length = false;
+            length = 0;
+          } else {
+            length = (double)declared_count;
+          }
+        }
+      }
+#else
+      (void)moved;
+#endif
       ScrBytes *copy = src->is_data_view
-                           ? scr_dataview_new(storage, scr_bytes_byte_offset(src), true,
-                                              scr_bytes_byte_len(src))
-                           : scr_bytes_buffer_view(storage, src->elem, scr_bytes_byte_offset(src),
-                                                   true, (double)src->len);
+                           ? scr_dataview_new(storage, byte_offset, true, length)
+                           : scr_bytes_buffer_view(storage, src->elem, byte_offset, has_length,
+                                                   length);
       scr_bytes_release(storage);
       if (copy == NULL) return NULL;
       result = scr_dyn_new_bytes(copy);
@@ -21986,7 +22096,35 @@ ScrDyn *scr_structured_clone(const ScrDyn *value, const ScrDyn *options) {
   size_t outer_backing_count = scr_sc_backings.count, outer_backing_capacity = scr_sc_backings.capacity;
   scr_sc_backings.slots = NULL;
   scr_sc_backings.count = scr_sc_backings.capacity = 0;
-  ScrDyn *out = scr_sc_clone(value, NULL, region);
+  ScrScTransfer *outer_transfer_items = scr_sc_transfers.items;
+  size_t outer_transfer_count = scr_sc_transfers.count, outer_transfer_capacity = scr_sc_transfers.capacity;
+  scr_sc_transfers.items = NULL;
+  scr_sc_transfers.count = scr_sc_transfers.capacity = 0;
+  /* The transfer list is processed before the graph, as Node does: every
+   * listed buffer is validated and detached, and the clone takes its bytes. */
+  bool transfer_ok = true;
+  ScrDyn *out = NULL;
+  if (options != NULL && options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_NULL) {
+    ScrDyn *options_view = options->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(options) : NULL;
+    const ScrDyn *bag = options_view != NULL ? options_view : options;
+    if (!scr_exc_pending()) {
+      ScrDyn *tr = scr_dyn_obj_get(bag, "transfer", 8); /* borrowed */
+      if (tr != NULL && tr->kind != SCR_DYN_UNDEF) {
+        ScrDyn *tr_view = tr->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(tr) : NULL;
+        const ScrDyn *list = tr_view != NULL ? tr_view : tr;
+        transfer_ok = scr_sc_transfer_list(list);
+        scr_dyn_release(tr_view);
+      }
+    } else {
+      transfer_ok = false;
+    }
+    scr_dyn_release(options_view);
+  }
+  if (transfer_ok) out = scr_sc_clone(value, NULL, region);
+  scr_sc_transfers_drop();
+  scr_sc_transfers.items = outer_transfer_items;
+  scr_sc_transfers.count = outer_transfer_count;
+  scr_sc_transfers.capacity = outer_transfer_capacity;
   scr_sc_aliases_drop();
   scr_sc_aliases.slots = outer_alias_slots;
   scr_sc_aliases.count = outer_alias_count;
@@ -25048,9 +25186,41 @@ ScrDyn *scr_domex_cause(ScrError *e) {
   return d->cause ? scr_dyn_retain(d->cause) : scr_dyn_undefined();
 }
 
+/* The options' transfer list, processed outside a full clone (the
+ * DOMException arm): an ArrayBuffer member is detached; any other member
+ * raises Node's DataCloneError, an error not being transferable. */
+static bool scr_sc_transfer_options(const ScrDyn *options) {
+  if (options == NULL || options->kind == SCR_DYN_UNDEF || options->kind == SCR_DYN_NULL) return true;
+  ScrDyn *view = options->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(options) : NULL;
+  const ScrDyn *bag = view != NULL ? view : options;
+  bool ok = true;
+  if (!scr_exc_pending() && bag->kind == SCR_DYN_OBJ) {
+    ScrDyn *tr = scr_dyn_obj_get(bag, "transfer", 8); /* borrowed */
+    if (tr != NULL && tr->kind != SCR_DYN_UNDEF && tr->kind != SCR_DYN_NULL) {
+      ScrDyn *tr_view = tr->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(tr) : NULL;
+      ok = scr_sc_transfer_list(tr_view != NULL ? tr_view : tr);
+      scr_dyn_release(tr_view);
+    }
+  } else if (scr_exc_pending()) {
+    ok = false;
+  }
+  scr_dyn_release(view);
+  return ok;
+}
+
 ScrError *scr_domex_clone(ScrError *e, const ScrDyn *options) {
   scr_sc_validate_options(options);
   if (scr_exc_pending()) return NULL;
+  ScrScTransfer *outer_transfer_items = scr_sc_transfers.items;
+  size_t outer_transfer_count = scr_sc_transfers.count, outer_transfer_capacity = scr_sc_transfers.capacity;
+  scr_sc_transfers.items = NULL;
+  scr_sc_transfers.count = scr_sc_transfers.capacity = 0;
+  bool transfer_ok = scr_sc_transfer_options(options);
+  scr_sc_transfers_drop();
+  scr_sc_transfers.items = outer_transfer_items;
+  scr_sc_transfers.count = outer_transfer_count;
+  scr_sc_transfers.capacity = outer_transfer_capacity;
+  if (!transfer_ok) return NULL;
   ScrDomException *src = (ScrDomException *)e;
   ScrDomException *d = (ScrDomException *)scr_domex_alloc();
   d->name = scr_str_retain(src->name);
@@ -25347,10 +25517,15 @@ static const ScrDynHandleMethod scr_shared_array_buffer_methods[] = {
  * bytes, the one copy every view of the same source buffer shares. */
 static ScrDyn *scr_array_buffer_clone(void *ptr) {
   ScrBytes *source = ptr;
-  ScrBytes *storage = scr_sc_backing_find(source);
+  /* A transferred buffer answers the owner the transfer made, whose bytes
+   * the clone takes. */
+  ScrBytes *storage = scr_sc_transfer_find(source);
   if (storage == NULL) {
-    storage = scr_bytes_copy(source);
-    scr_sc_backing_record(source, storage);
+    storage = scr_sc_backing_find(source);
+    if (storage == NULL) {
+      storage = scr_bytes_copy(source);
+      scr_sc_backing_record(source, storage);
+    }
   }
   ScrDyn *out = scr_dyn_new_handle(storage, SCR_DYNH_ARRAY_BUFFER);
   scr_bytes_release(storage);

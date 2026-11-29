@@ -107,7 +107,7 @@ function islandLoads(mod: IrModule, fns: readonly string[]): DeferCall[] {
 }
 
 function deferCalls(mod: IrModule): DeferCall[] {
-  return islandLoads(mod, ["nodeIsland.defer"]);
+  return islandLoads(mod, ["nodeIsland.defer", "nodeIsland.deferEsm"]);
 }
 
 /** A module initializer (`%init.<n>`, lowerFileInit). */
@@ -333,7 +333,10 @@ function fileOf(mod: IrModule, path: string): string {
 }
 
 function makeEager(call: DeferCall): void {
-  (call as { fn: string }).fn = "nodeIsland.require";
+  // An ES module's import binds its namespace: the eager load asks for it
+  // too, so the value is the same one the deferred load would answer.
+  (call as { fn: string }).fn =
+    call.fn === "nodeIsland.deferEsm" ? "nodeIsland.requireEsm" : "nodeIsland.require";
   call.args.length = 1;
 }
 
@@ -536,11 +539,23 @@ export function finalizeDeferredIslands(
    * would do to the machine, and its snapshot is guarded by the loads the
    * probe evaluated before it. */
   const own = (path: string): boolean => generated.has(path) || program.has(path);
-  const candidates: { call: DeferCall; path: string; lazy: boolean; gate: string | null }[] = [];
+  const candidates: {
+    call: DeferCall;
+    path: string;
+    lazy: boolean;
+    gate: string | null;
+    esmNs: boolean;
+  }[] = [];
   for (const call of calls) {
     const path = fileOf(mod, pathOf(call));
     if (generated.has(path)) {
-      candidates.push({ call, path, lazy: false, gate: "" });
+      candidates.push({
+        call,
+        path,
+        lazy: false,
+        gate: "",
+        esmNs: call.fn === "nodeIsland.deferEsm",
+      });
       continue;
     }
     const pkg = packageDirOf(path);
@@ -573,7 +588,13 @@ export function finalizeDeferredIslands(
         decide(call, false, `a module of the program that loads another one (${others[0]})`);
       else {
         program.add(path);
-        candidates.push({ call, path, lazy: false, gate: "" });
+        candidates.push({
+          call,
+          path,
+          lazy: false,
+          gate: "",
+          esmNs: call.fn === "nodeIsland.deferEsm",
+        });
       }
       continue;
     }
@@ -588,6 +609,7 @@ export function finalizeDeferredIslands(
       path,
       lazy: evaluate === "lazy",
       gate: gate === undefined ? null : gate.ok ? "" : `${gate.reason} in ${gate.file}`,
+      esmNs: call.fn === "nodeIsland.deferEsm",
     });
   }
   if (candidates.length === 0) return decisions;
@@ -666,6 +688,8 @@ export function finalizeDeferredIslands(
       if (result === undefined) return "the probe did not load it";
       if (result.throws !== undefined) return `its evaluation throws: ${result.throws}`;
       if (result.root === undefined) return result.reason ?? "the probe did not load it";
+      if (c.esmNs && result.namespace !== true)
+        return "its require() answers a 'module.exports' export, not the ES module namespace the import binds";
       if (snapshotNames(probe, result.root, buildDirs))
         return "its exports hold a path of the build machine";
       // A file the probe evaluated that the shipped tree does not hold (a
@@ -870,6 +894,10 @@ export interface ProbeObject {
 export interface ProbeResult {
   path: string;
   root?: number;
+  /** What require() answered is the module namespace (an ES module the
+   * program's import binds). False for CommonJS and for an ES module whose
+   * exports include 'module.exports': require() answers that export. */
+  namespace?: boolean;
   inputs: string[];
   volatile: string[];
   effects: string[];

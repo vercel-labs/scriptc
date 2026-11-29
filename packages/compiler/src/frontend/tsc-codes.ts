@@ -1120,6 +1120,236 @@ const undefinedAtRunTime = (node: ts.Node, program: ts.Program, depth = 0): bool
   return named.initializer === held && constInitializerOf(held);
 };
 
+/** Whether the node carries a JSDoc `@type` tag. */
+const jsDocTypeTagged = (node: ts.Node): boolean =>
+  ((node as { jsDoc?: readonly { tags?: { nodes?: readonly ts.Node[] } }[] }).jsDoc ?? []).some(
+    (doc) => (doc.tags?.nodes ?? []).some((tag) => tag.kind === ts.SyntaxKind.JSDocTypeTag),
+  );
+
+/** Whether a function literal written into a void slot drops its answer: its
+ * own signature answers a value type while the slot types the call void, so
+ * the slot's annotation, cast or contextual type gives it a void return. A
+ * literal whose own body answers only void keeps the value the lowering
+ * infers, and one that provably completes with `undefined` answers what the
+ * erased call carries. */
+function literalDropsAnswer(
+  checker: ts.TypeChecker,
+  impl: ts.FunctionExpression | ts.ArrowFunction,
+  annotated: boolean,
+): boolean {
+  if (!annotated && impl.type !== undefined) annotated = true;
+  if (!annotated) {
+    const own = checker.getSignatureFromDeclaration(impl);
+    const ownReturn = own === undefined ? undefined : checker.getReturnTypeOfSignature(own);
+    if (ownReturn !== undefined && (ownReturn.flags & ts.TypeFlags.Void) === 0) annotated = true;
+  }
+  return annotated && !answersUndefined(impl);
+}
+
+/** Whether a call through a member drops a void-typed answer. A METHOD
+ * declaration compiles the value its own body answers, so it keeps it; a
+ * property or class field holding a function value written into a void-typed
+ * slot adapts that value to the slot's void return and drops the answer, the
+ * same as a literal. A host member answers `undefined` by its contract, and
+ * a member whose declaration is not in the program cannot be judged, so
+ * neither is refused. */
+/** Whether a destructured binding (`const { cb } = o`) reads a member whose
+ * void slot drops the answer: the property member decision of the object the
+ * pattern destructures, resolved through the checker's property symbol. A
+ * host module or namespace answers `undefined` by its contract, and a source
+ * the analysis cannot name keeps the binding unproven. */
+function destructuredDropsAnswer(
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  decl: ts.BindingElement,
+  strict: boolean,
+): boolean {
+  const pattern = decl.parent;
+  if (pattern === undefined || !ts.isObjectBindingPattern(pattern)) return true;
+  const holder = pattern.parent;
+  if (holder === undefined || !ts.isVariableDeclaration(holder) || holder.initializer === undefined)
+    return true;
+  const nameNode = decl.propertyName ?? decl.name;
+  const name =
+    ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode) ? nameNode.text : undefined;
+  if (name === undefined) return true;
+  const property = checker.getPropertyOfType(checker.getTypeAtLocation(holder.initializer), name);
+  if (property === undefined) return true;
+  const member = property.valueDeclaration ?? property.declarations?.[0];
+  if (member === undefined || ts.getSourceFileOfNode(member).isDeclarationFile) return false;
+  return memberDeclarationDropsAnswer(program, checker, member, strict);
+}
+
+/** Whether the program writes the member `name` anywhere: an initializer
+ * that answers undefined proves the call's answer only while nothing can
+ * replace the function it wrote. */
+function memberNameWritten(program: ts.Program, name: ts.Node | undefined): boolean {
+  if (name === undefined) return true;
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name))
+    return methodNameWritten(program, name.text);
+  return true;
+}
+
+/** Whether a program member declaration drops a void-typed answer written
+ * into its slot. A method compiles the value its own body answers, so it
+ * keeps it. Every other program member stores whatever was written into its
+ * void-typed slot, and the lowering reads that stored value only where the
+ * consumer keeps it; the literal written there decides whether the answer is
+ * provably `undefined`. A member whose declaration is not in the program, or
+ * whose stored value provably completes with `undefined`, keeps the value
+ * the erased call carries. */
+function memberDeclarationDropsAnswer(
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  decl: ts.Node,
+  strict: boolean,
+): boolean {
+  if (ts.isMethodDeclaration(decl)) return false;
+  if (
+    (ts.isPropertyAssignment(decl) ||
+      ts.isPropertyDeclaration(decl) ||
+      ts.isPropertySignature(decl)) &&
+    decl.initializer !== undefined
+  ) {
+    let init: ts.Node = decl.initializer;
+    while (
+      ts.isParenthesizedExpression(init) ||
+      ts.isAsExpression(init) ||
+      ts.isTypeAssertion(init) ||
+      ts.isNonNullExpression(init) ||
+      ts.isSatisfiesExpression(init)
+    )
+      init = init.expression;
+    if (ts.isFunctionExpression(init) || ts.isArrowFunction(init)) {
+      // A writable member can be replaced by a computed-key write, an aliased
+      // Object.assign patch or a reflective set, which the name scan does not
+      // see; a boolean coercion cannot rely on its initializer.
+      if (strict) return true;
+      return !(answersUndefined(init) && !memberNameWritten(program, decl.name));
+    }
+    // A value written elsewhere; the member machinery keeps it in the
+    // consumers the corpora measure, and a boolean coercion keeps the
+    // refusal.
+    return strict;
+  }
+  return strict;
+}
+
+function memberDropsAnswer(
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  call: ts.CallExpression,
+  strict: boolean,
+): boolean {
+  let callee: ts.Node = call.expression;
+  while (
+    ts.isParenthesizedExpression(callee) ||
+    ts.isAsExpression(callee) ||
+    ts.isTypeAssertion(callee) ||
+    ts.isNonNullExpression(callee) ||
+    ts.isSatisfiesExpression(callee)
+  )
+    callee = callee.expression;
+  if (ts.isElementAccessExpression(callee) && !ts.isStringLiteralLike(callee.argumentExpression)) {
+    // A key the program computes reaches a member the analysis cannot name.
+    // The call's own resolution still names the host declaration it reaches
+    // (`bound[Symbol.dispose]()`), whose answer is undefined by contract.
+    const resolved = checker.getResolvedSignature(call)?.declaration;
+    return !(resolved !== undefined && ts.getSourceFileOfNode(resolved).isDeclarationFile);
+  }
+  const site = ts.isPropertyAccessExpression(callee)
+    ? callee.name
+    : ts.isElementAccessExpression(callee)
+      ? callee.argumentExpression
+      : undefined;
+  if (site === undefined) return false;
+  let symbol = checker.getSymbolAtLocation(site);
+  if (symbol === undefined) return false;
+  if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+  if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
+  return memberDeclarationDropsAnswer(program, checker, decl, strict);
+}
+
+/** Whether the void-typed call `node`'s callee answers through an ABI that
+ * drops its value. The lowered return ABI decides, not the callee's spelling:
+ *
+ * - a function literal written into a void slot compiles a void return and
+ *   drops the answer (literalDropsAnswer);
+ * - a callback PARAMETER answers through the declared void signature, so the
+ *   adapter drops whatever the passed function returns;
+ * - a MUTABLE binding or an alias lets any function flow in, so its answer is
+ *   unproven;
+ * - a function declaration compiles the value its body answers;
+ * - a host callee (a declaration file's function, a builtin global) answers
+ *   `undefined` by its contract.
+ *
+ * A callee whose body provably completes with `undefined` answers what the
+ * erased call carries, so its read is admitted. */
+export function voidCalleeDropsItsAnswer(
+  node: ts.Node,
+  program: ts.Program,
+  /** The read coerces to a boolean (an argument to `Boolean(...)`): a
+   * member the program wrote elsewhere answers through the member machinery
+   * and is unproven then, so it keeps the refusal. */
+  strict = false,
+): boolean {
+  if (!ts.isCallExpression(node)) return false;
+  const checker = program.getTypeChecker();
+  let callee: ts.Node = node.expression;
+  // Parentheses and type-only wrappers leave the callee value alone: a
+  // non-null assertion, a cast or a `satisfies` clause still names the same
+  // function.
+  while (
+    ts.isParenthesizedExpression(callee) ||
+    ts.isAsExpression(callee) ||
+    ts.isTypeAssertion(callee) ||
+    ts.isNonNullExpression(callee) ||
+    ts.isSatisfiesExpression(callee)
+  )
+    callee = callee.expression;
+  if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee))
+    return literalDropsAnswer(checker, callee, callee.type !== undefined);
+  if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
+    return memberDropsAnswer(program, checker, node, strict);
+  // A function value obtained from a call (`handlers.get(key)(...)`, a
+  // factory's answer) is not proven to keep its answer through the void
+  // return it is called with.
+  if (ts.isCallExpression(callee)) return true;
+  if (!ts.isIdentifier(callee)) return false;
+  let symbol = checker.getSymbolAtLocation(callee);
+  if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+    symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol?.valueDeclaration;
+  if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
+  if (ts.isParameter(decl)) return true;
+  // A destructured binding: the same member decision for the property it
+  // reads, or unproven when the pattern's source is not an object read.
+  if (ts.isBindingElement(decl)) return destructuredDropsAnswer(program, checker, decl, strict);
+  if (ts.isFunctionDeclaration(decl)) return false;
+  if (!ts.isVariableDeclaration(decl) || decl.initializer === undefined) return false;
+  // A `let`/`var` binding can hold any function by the time it is called.
+  if (decl.parent === undefined || (decl.parent.flags & ts.NodeFlags.Const) === 0) return true;
+  // A `@type` tag on the expression is a cast: it types the literal it wraps.
+  let annotated = decl.type !== undefined || jsDocTypeTagged(decl.initializer);
+  let init: ts.Node = decl.initializer;
+  while (
+    ts.isParenthesizedExpression(init) ||
+    ts.isAsExpression(init) ||
+    ts.isTypeAssertion(init) ||
+    ts.isNonNullExpression(init) ||
+    ts.isSatisfiesExpression(init)
+  ) {
+    if (jsDocTypeTagged(init)) annotated = true;
+    init = init.expression;
+  }
+  if (ts.isFunctionExpression(init) || ts.isArrowFunction(init))
+    return literalDropsAnswer(checker, init, annotated);
+  // An alias of anything else keeps the refusal: the value it answers is not
+  // proven.
+  return true;
+}
+
 /** A void-typed truthiness operand whose value Node reads at run time: a
  * call the checker types `void` that the analysis cannot prove answers
  * undefined. The lowering performs the call through the checked-dynamic

@@ -172,6 +172,7 @@ import {
   jsTscCodeTriage,
   type Opinion,
   type OpinionView,
+  voidCalleeDropsItsAnswer,
 } from "./tsc-codes.js";
 import {
   trackedAccessibleEntries,
@@ -4420,6 +4421,172 @@ function undeclaredJsName7(
  * it throws Node's own catchable `ReferenceError` at the access
  * (lowering/expressions/identifiers.ts). TypeScript input never reaches
  * either path — an undeclared name is a compile error there. */
+/** The read of a void-typed call's result in a value position, refused by
+ * name. TypeScript's `void` says the result is not meant to be used, not
+ * that it is undefined: a callee the program writes whose body returns a
+ * value answers it in Node, and the compiled call carries no value, so the
+ * read would see a wrong one silently (a denylist predicate typed
+ * `(req) => void` would let every request through). Truthiness positions are
+ * TS1345's rule (admitted or refused there), and statement positions,
+ * `void e`, a comma operand the comma drops, a conditional whose own value
+ * is dropped, and a void-typed function body drop the value in Node too. */
+function voidCallResultReadDiags7(
+  program: ts.Program,
+  files: readonly ts.SourceFile[],
+): ScrDiagnostic[] {
+  const checker = program.getTypeChecker();
+  const diags: ScrDiagnostic[] = [];
+  // A read coerced to a boolean (an argument to `Boolean(...)`) reads the
+  // answer where a void-typed member value is unproven (voidCalleeDropsItsAnswer).
+  const booleanConsumer = (node: ts.Node): boolean => {
+    let consumed: ts.Node = node;
+    while (consumed.parent !== undefined && ts.isParenthesizedExpression(consumed.parent))
+      consumed = consumed.parent;
+    const parent = consumed.parent;
+    return (
+      parent !== undefined &&
+      ts.isCallExpression(parent) &&
+      ts.isIdentifier(parent.expression) &&
+      parent.expression.text === "Boolean" &&
+      parent.arguments.nodes.includes(consumed as ts.Expression)
+    );
+  };
+  // A void return, or a union of void and undefined (an optional call
+  // through a void-typed callee, `cb?.(req)`).
+  const voidType = (type: ts.Type | undefined): boolean => {
+    if (type === undefined) return false;
+    if ((type.flags & ts.TypeFlags.Void) !== 0) return true;
+    return (
+      type.isUnionType() &&
+      ts
+        .constituentTypes(type)
+        .every((part) => (part.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !== 0)
+    );
+  };
+  const voidResult = (node: ts.Node): boolean => voidType(checker.getTypeAtLocation(node));
+  const truthinessPosition = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    if (
+      ts.isIfStatement(parent) ||
+      ts.isWhileStatement(parent) ||
+      ts.isDoStatement(parent) ||
+      ts.isForStatement(parent)
+    )
+      return parent.expression === node;
+    if (ts.isConditionalExpression(parent)) return parent.condition === node;
+    if (ts.isPrefixUnaryExpression(parent))
+      return parent.operator === ts.SyntaxKind.ExclamationToken;
+    if (ts.isBinaryExpression(parent)) {
+      const kind = parent.operatorToken.kind;
+      return kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken;
+    }
+    return false;
+  };
+  // Whether `node`'s value is dropped outright: an expression statement, a
+  // `void` operand, a `for` head, a comma operand the comma itself drops,
+  // an arm of a conditional whose own value is dropped, or the body of a
+  // void-typed function literal (Node drops the return at the void
+  // boundary). A conditional's arms are exempt only here: its value is read
+  // in every other position, so `if (cond ? f() : false)` takes the arm's
+  // answer.
+  const valueDropped = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    if (ts.isParenthesizedExpression(parent)) return valueDropped(parent);
+    if (ts.isForStatement(parent) && (parent.initializer === node || parent.incrementor === node))
+      return true;
+    if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken)
+      return parent.left === node || valueDropped(parent);
+    if (
+      ts.isConditionalExpression(parent) &&
+      (parent.whenTrue === node || parent.whenFalse === node)
+    )
+      return valueDropped(parent);
+    // A chain of `!` over a discarded expression answers a boolean nothing
+    // reads: `!!f();` evaluates f once and drops the boolean.
+    if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken)
+      return valueDropped(parent);
+    // A `return` from a non-async function typed `void` hands the value to
+    // a boundary that drops it, like a void-typed concise arrow body.
+    if (ts.isReturnStatement(parent)) {
+      let fn: ts.Node | undefined = parent.parent;
+      while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
+      if (fn === undefined || !ts.isFunctionLikeDeclaration(fn)) return false;
+      const signature = checker.getSignatureFromDeclaration(fn);
+      return voidType(
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
+      );
+    }
+    if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && parent.body === node) {
+      const signature = checker.getSignatureFromDeclaration(parent);
+      return voidType(
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
+      );
+    }
+    return false;
+  };
+  const discarded = (node: ts.Node): boolean => {
+    if (valueDropped(node)) return true;
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    // A binding or assignment slot the checker itself types void is the
+    // held-call shape the truthiness rule already judges
+    // (voidTruthinessHeldCall): the lowering keeps the stored value
+    // checked-dynamic. A slot typed `any` or `unknown` erases it, so it
+    // keeps the refusal.
+    if (ts.isVariableDeclaration(parent) && parent.initializer === node)
+      return voidType(checker.getTypeAtLocation(parent.name));
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      parent.right === node
+    )
+      return voidType(checker.getTypeAtLocation(parent.left));
+    return truthinessPosition(node);
+  };
+  for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    const stack: ts.Node[] = [sf];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (
+        ts.isCallExpression(node) &&
+        voidResult(node) &&
+        // `super(...)` is not a value-producing call; its own lowering
+        // judges the construct.
+        node.expression.kind !== ts.SyntaxKind.SuperKeyword &&
+        // The callee's lowered return ABI decides: a void slot drops a
+        // literal's answer, a callback parameter and a mutable binding or
+        // alias are unproven, while a function declaration keeps the value
+        // its body answers and a host function answers undefined by its
+        // contract.
+        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node))
+      ) {
+        // An awaited result is read where the await is: walk out of it, then
+        // judge that node's position.
+        let consumed: ts.Node = node;
+        while (consumed.parent !== undefined && ts.isAwaitExpression(consumed.parent))
+          consumed = consumed.parent;
+        if (!discarded(consumed))
+          diags.push(
+            unsupportedDiag(
+              "SC1090",
+              { file: sf.fileName, start: node.getStart(sf), end: node.end },
+              "the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee)",
+            ),
+          );
+      }
+      ts.forEachChild(node, (child) => {
+        stack.push(child);
+        return undefined;
+      });
+    }
+  }
+  return diags;
+}
+
 function jsUndeclaredWriteDiags(
   program: ts.Program,
   files: readonly ts.SourceFile[],
@@ -8792,6 +8959,9 @@ function preflightDiagnostics7(
   // §7.7 D-4): a JavaScript source the spec makes a SyntaxError fails here,
   // before any lowering, exactly where a tsc parse error fails.
   diags.push(...earlyErrorDiagnostics7(order, (sf) => isNodeEsmFile7(sf, program)));
+  // A void-typed call's result read as a value: Node answers the callee's
+  // value where the call carries none (the denylist-predicate class).
+  diags.push(...voidCallResultReadDiags7(program, order));
   return { diags, startupCrash: startupCrash ?? linkCrash };
 }
 

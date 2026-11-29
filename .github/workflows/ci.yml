@@ -412,12 +412,23 @@ jobs:
             echo "The batch changes a native build input: build."
             exit 0
           fi
+          # Only this repository's own push to refs/heads/canary at exactly
+          # the base commit may seed the queue's build: never a pull request
+          # or queue run (a fork or an unmerged branch controls its
+          # artifacts), and never another commit. Check every field on the run
+          # itself, not just the list query.
           runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&head_sha=$BASE&per_page=5" --jq '.workflow_runs[].id' 2>/dev/null || true)
           if [ -z "$runs" ]; then
             echo "No canary push run for $BASE: build."
             exit 0
           fi
           for run in $runs; do
+            meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.repository.full_name, .head_repository.full_name, .event, .head_branch, .head_sha] | @tsv' 2>/dev/null || true)
+            IFS=$'\t' read -r meta_repo meta_head_repo meta_event meta_branch meta_sha <<< "$meta"
+            if [ "$meta_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_head_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_event" != "push" ] || [ "$meta_branch" != "canary" ] || [ "$meta_sha" != "$BASE" ]; then
+              echo "Run $run is not this repository's canary push at $BASE: skip."
+              continue
+            fi
             rm -rf "$RUNNER_TEMP/native"
             if ! gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "native-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/native"; then
               continue

@@ -245,12 +245,18 @@ jobs:
           elif [ "$TIER" = fast ]; then
             # The fast tier runs the smoke tests and, when the diff reaches the compiler's own source, the
             # self-build: a source shape scriptc refuses compiles in no test, only in that build. Every other lane
-            # stays off. A base without the self_build lane emits nothing for it, so the job is skipped.
-            if base && git show "$BASE:scripts/ci-lanes.mjs" > "$RUNNER_TEMP/ci-lanes.mjs" 2> /dev/null; then
-              node "$RUNNER_TEMP/ci-lanes.mjs" --base "$BASE" --head "$HEAD" --pr "$PR" --github-output
+            # stays off. The diff is read here rather than through the base lane selector, because a canary that
+            # predates the self_build lane would not select it — and a pull request that adds the lane has to run
+            # it on itself. An uncomputable diff runs the build.
+            if base && git diff --name-only --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/changed-files.txt" 2> /dev/null; then
+              if grep -qE '^(packages/compiler/src/|scripts/build-native-cli)' "$RUNNER_TEMP/changed-files.txt"; then
+                printf 'self_build=true\n' | tee -a "$GITHUB_OUTPUT"
+              else
+                printf 'self_build=false\n' | tee -a "$GITHUB_OUTPUT"
+              fi
               printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
             else
-              echo "The base commit has no scripts/ci-lanes.mjs: the self-build runs, every other lane stays off"
+              echo "The diff could not be computed: the self-build runs, every other lane stays off"
               printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=true\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
             fi
           elif [ "$TIER" = canary ]; then

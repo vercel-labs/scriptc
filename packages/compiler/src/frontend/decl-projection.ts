@@ -691,6 +691,21 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       return false;
     }
   };
+  /** Whether the walk can read the declaration world's type of `declNode`
+   * for a value the JavaScript world types `jsType`: an untyped value, an
+   * anonymous object type, which every object literal that
+   * missesDeclaredMembers checks has, or a union-typed call that
+   * selectsNarrowerResult checks. It reads no symbol, so the prefetch can ask
+   * it of every query. A type whose object flags are absent counts as
+   * anonymous. */
+  const readsDeclType = (jsType: ts.Type, declNode: ts.Node): boolean => {
+    if (isAnyish(jsType)) return true;
+    if (jsType.flags & ts.TypeFlags.Object) {
+      const objectFlags = (jsType as ts.ObjectType).objectFlags;
+      if (objectFlags === 0 || (objectFlags & ts.ObjectFlags.Anonymous) !== 0) return true;
+    }
+    return jsType.isUnionType() && (ts.isCallExpression(declNode) || ts.isNewExpression(declNode));
+  };
   /** Whether the JavaScript world types a package value as an object
    * literal that lacks a member its declaration promises: a property (an
    * expando `out.max = ...` on a non-empty literal, which the JavaScript
@@ -804,14 +819,14 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
         jsType = ts.isExpressionWithTypeArguments(jsNode)
           ? jsChecker.getTypeAtLocation(jsNode)
           : jsChecker.getTypeFromTypeNode(jsNode as ts.TypeNode);
+        if (!isAnyish(jsType) || !namesPackageSymbol(declNode)) return false;
         declType = ts.isExpressionWithTypeArguments(declNode)
           ? declChecker.getTypeAtLocation(declNode)
           : declChecker.getTypeFromTypeNode(declNode as ts.TypeNode);
       } catch {
         return false;
       }
-      if (!isAnyish(jsType) || declType === null) return false;
-      if (!namesPackageSymbol(declNode)) return false;
+      if (declType === null) return false;
       const alias = printer.project(declType);
       if (alias === null) return false;
       const start = ts.tokenStartOfNode(jsNode);
@@ -834,6 +849,7 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       // (selectsNarrowerResult).
       const typedJs = !isAnyish(jsType);
       if (typedJs) {
+        if (!readsDeclType(jsType, declNode)) return;
         const declType = typeAt(declChecker, declNode);
         if (declType === null) return;
         if (
@@ -861,10 +877,12 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       } else if (ts.isTaggedTemplateExpression(d)) {
         produced = declaredInPackage(declSymbol(d.tag));
       } else if (ts.isPropertyAccessExpression(d) || ts.isElementAccessExpression(d)) {
-        const recvDecl = typeAt(declChecker, d.expression);
         const recvJs = typeAt(jsChecker, (jsNode as ts.PropertyAccessExpression).expression);
-        const recvProjectable = recvDecl !== null && printer.projectable(recvDecl);
-        produced = !recvProjectable || (recvJs !== null && !isAnyish(recvJs));
+        produced = recvJs !== null && !isAnyish(recvJs);
+        if (!produced) {
+          const recvDecl = typeAt(declChecker, d.expression);
+          produced = recvDecl === null || !printer.projectable(recvDecl);
+        }
         // A projectable receiver the JavaScript world types `any` is
         // usually typed by another candidate. One that is a package value
         // nothing projects stays `any`, such as a safeParse result narrowed
@@ -1009,7 +1027,12 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
     // a whole-file sweep would fetch positions the walk never reaches.
     const queries = collectProjectionTypeQueries(jsSf, declSf);
     jsChecker.prefetchTypeQueries(queries.js);
-    declChecker.prefetchTypeQueries(queries.decl);
+    declChecker.prefetchTypeQueries(
+      queries.decl.filter((declNode, i) => {
+        const jsType = typeAt(jsChecker, queries.js[i]!);
+        return jsType !== null && readsDeclType(jsType, declNode);
+      }),
+    );
     walk(jsSf, declSf);
 
     // Suppress candidates whose receiver chain another candidate types.

@@ -1,4 +1,5 @@
 import type { IrExpr, IrFunction, IrGlobal, IrModule, IrStmt } from "./ir.js";
+import { isClassMemberName, moduleFunctionReferences } from "./function-references.js";
 import { everyExprChild, everyStmtChild } from "./traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex, type IrNodeKind } from "./node-index.js";
 
@@ -46,6 +47,47 @@ function retryingInitializer(fn: IrFunction): Extract<IrStmt, { kind: "tryCatch"
     rethrow.localId === region.catchLocalId
     ? region
     : null;
+}
+
+/** An executable's only call of its CommonJS entry cannot retry it. Keep the
+ * run-once guard and let the original exception escape this call directly. */
+export function removeSingleUseEntryReset(
+  mod: IrModule,
+  initName: string,
+  refersToEntry: (fn: IrFunction) => boolean,
+): void {
+  const main = mod.functions.find((fn) => fn.name === mod.entry);
+  const call = main?.body[0];
+  if (
+    !main ||
+    main.async ||
+    main.body.length !== 1 ||
+    call?.kind !== "exprStmt" ||
+    call.expr.kind !== "call" ||
+    call.expr.callee !== initName ||
+    call.expr.args.length !== 0
+  )
+    return;
+  const init = mod.functions.find((fn) => fn.name === initName);
+  if (!init || init.async) return;
+  const region = retryingInitializer(init);
+  if (region?.catchBody?.length !== 2) return;
+  const caught = init.locals.find((local) => local.id === region.catchLocalId);
+  if (caught?.name !== "%moduleError" || caught.type.kind !== "caught") return;
+  // Virtual dispatch also derives function names from class and member names.
+  const classes = new Set(mod.classes?.map((cls) => cls.name));
+  if (isClassMemberName(initName, classes) || isClassMemberName(mod.entry, classes)) return;
+  // The metadata's first root is %main itself. Any other reference to
+  // either function, including a closure or an alias, keeps the cleanup.
+  if (
+    moduleFunctionReferences(mod)
+      .slice(1)
+      .some((name) => name === initName || name === mod.entry)
+  )
+    return;
+  if (mod.functions.some((fn) => fn !== main && refersToEntry(fn))) return;
+  init.body = [...init.body.slice(0, 2), ...region.tryBody];
+  init.locals = init.locals.filter((local) => local !== caught);
 }
 
 /** Globals private to a guarded, synchronous initializer have local numeric

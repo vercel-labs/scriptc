@@ -134,6 +134,7 @@ import { unloweredModuleMemberValue } from "./node-value-reads.js";
 import { foldRecordSourceTests, programKeepsRecordSources } from "./record-sources.js";
 import { OwnKeyListState } from "./own-key-lists.js";
 import { exprFunctionReference, withoutUnreachedFunctions } from "../../ir/function-references.js";
+import { removeSingleUseEntryReset } from "../../ir/initializer-bindings.js";
 import { ownEscapingLocals } from "../../ir/local-scopes.js";
 import { FunctionViews } from "./function-views.js";
 import {
@@ -15489,7 +15490,27 @@ export class Lowerer {
     // One census of the functions' node kinds serves every finish pass below
     // that looks for a rare kind: they skip a function that cannot hold one
     // instead of walking it.
-    const census = new FunctionCensus();
+    // Only a directly run, isolated entry can discard its failure cleanup.
+    // Keep all library entries, including profiles with no exported roots.
+    const isolatedEntry =
+      !library &&
+      bodies !== undefined &&
+      this.moduleOrder.length === 1 &&
+      this.entry.imports.length === 0 &&
+      this.dynImports.size === 0 &&
+      !this.cjsModuleGraphEnabled &&
+      !this.usesWorkers &&
+      this.forkTargets.length === 0 &&
+      this.workerTargets.length === 0 &&
+      this.ffiImports.length === 0 &&
+      !this.mayRunInNode() &&
+      !this.sharedModules?.length &&
+      !isNodeEsmFile(this.entry, this.program)
+        ? this.initNameOf.get(this.entry)
+        : undefined;
+    const census = new FunctionCensus(
+      isolatedEntry === undefined ? undefined : new Set([ENTRY_NAME, isolatedEntry]),
+    );
     // Whether the program uses workers is final now.
     this.timedPass("settleLoaderShareEnv", () => settleLoaderShareEnv(this, functions));
     // Every instance of every generic value is known now (the
@@ -15718,6 +15739,13 @@ export class Lowerer {
       if (folded !== null) {
         module.recordSourcesFolded = folded;
         module.functions = withoutUnreachedFunctions(module, lifted).functions;
+      }
+      if (isolatedEntry !== undefined) {
+        removeSingleUseEntryReset(
+          module,
+          isolatedEntry,
+          (fn) => census.of(fn).referencesWatchedFunction,
+        );
       }
       // A hidden local that a later expression of another statement reads
       // again (a branch reading what its condition saved) is owned by the

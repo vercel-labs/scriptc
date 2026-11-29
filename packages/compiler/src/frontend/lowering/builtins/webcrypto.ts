@@ -76,9 +76,13 @@ function subtleReceiverOf(
   if (isCryptoModuleReceiver(lowerer, receiver)) return { effect: null };
   if (isWebcryptoObject(lowerer, receiver)) return { effect: null };
   // A receiver that bottoms out in a call is not the module's own object,
-  // so the call evaluates first.
+  // so the call evaluates first. It counts only when its own type is the
+  // builtin WebCrypto surface: an application wrapper with a subtle member
+  // keeps its own method.
   const effect = webcryptoAliasCall(receiver);
-  return effect === null ? null : { effect };
+  if (effect === null) return null;
+  if (!isWebCryptoMemberType(lowerer, lowerer.typeOf(node))) return null;
+  return { effect };
 }
 
 function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {

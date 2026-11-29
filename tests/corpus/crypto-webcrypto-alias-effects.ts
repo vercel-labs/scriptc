@@ -57,3 +57,20 @@ async function inlineReceivers(): Promise<void> {
 
 void moduleAlias();
 void inlineReceivers();
+
+// A receiver that merely has a subtle member keeps its own method: it is
+// not the builtin WebCrypto surface.
+const appWrapper = {
+  subtle: {
+    sign(): string {
+      return "user-sign";
+    },
+  },
+};
+function appWrapperOf() {
+  return appWrapper;
+}
+function wrapperCase(): void {
+  console.log("wrapper", appWrapperOf().subtle.sign());
+}
+wrapperCase();

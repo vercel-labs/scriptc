@@ -526,10 +526,14 @@ static bool sp_pkcs8_asn1_error(const unsigned char *der, size_t len) {
     sp_asn1_throw(&SP_ASN1_FIELD_MISSING);
     return true;
   }
-  /* The version INTEGER. */
-  if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, NULL)) {
-    sp_asn1_throw(&SP_ASN1_NOT_ENOUGH_DATA);
-    return true;
+  /* The version INTEGER: a missing or malformed length header is a header
+   * error, an over-claiming body a value one. */
+  {
+    bool header_bad = false;
+    if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, &header_bad)) {
+      sp_asn1_throw(header_bad ? &SP_ASN1_HEADER_TOO_LONG : &SP_ASN1_TOO_LONG);
+      return true;
+    }
   }
   if (tag != 0x02) {
     sp_asn1_throw(&SP_ASN1_WRONG_TAG);
@@ -552,9 +556,12 @@ static bool sp_pkcs8_asn1_error(const unsigned char *der, size_t len) {
     sp_asn1_throw(&SP_ASN1_FIELD_MISSING);
     return true;
   }
-  if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, NULL)) {
-    sp_asn1_throw(&SP_ASN1_NOT_ENOUGH_DATA);
-    return true;
+  {
+    bool header_bad = false;
+    if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, &header_bad)) {
+      sp_asn1_throw(header_bad ? &SP_ASN1_HEADER_TOO_LONG : &SP_ASN1_TOO_LONG);
+      return true;
+    }
   }
   if (tag != 0x30) {
     /* A PKCS#1 RSAPrivateKey (an INTEGER next) and a SEC1 ECPrivateKey (an

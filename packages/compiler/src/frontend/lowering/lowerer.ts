@@ -7005,6 +7005,10 @@ export class Lowerer {
     "cjsInFileExportMemberGlobals",
     "cjsWholeExportSymbols",
     "cjsLiveMemberExports",
+    // Each module's esbuild getter-table export is a pure function of the
+    // module's source text: recognized on first use and read again when a
+    // unit replays.
+    "cjsGetterTables",
     "cjsNamespaceTargets",
     "cjsReceiverProofs",
     "cjsExportsShapes",

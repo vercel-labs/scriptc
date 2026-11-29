@@ -190,6 +190,46 @@ const Wrapper = class {
     expect(result.ok).toBe(true);
   });
 
+  test("Object.assign over a source with a getter keeps the module", async () => {
+    const entry = program(
+      sidePackage(
+        "const target = {};\nObject.assign(target, shared);",
+        "export const shared = {\n  get value() {\n    return 1;\n  },\n};\n",
+      ),
+    );
+    const result = await build(entry);
+    expect(result.ok).toBe(false);
+    expect(result.messages.join("\n")).toContain("code from strings");
+  });
+
+  test("Object.assign over an object literal stays pure", async () => {
+    const entry = program(sidePackage("const target = {};\nObject.assign(target, { a: 1 });"));
+    const result = await build(entry);
+    expect(result.messages).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+
+  test("a template interpolation of an import keeps the module", async () => {
+    const entry = program(sidePackage("const text = `${shared}`;"));
+    const result = await build(entry);
+    expect(result.ok).toBe(false);
+    expect(result.messages.join("\n")).toContain("code from strings");
+  });
+
+  test("a builtin conversion and a coercing operator over an import keep the module", async () => {
+    const entry = program(sidePackage("const count = Number(shared);\nconst total = +shared;"));
+    const result = await build(entry);
+    expect(result.ok).toBe(false);
+    expect(result.messages.join("\n")).toContain("code from strings");
+  });
+
+  test("a template over a literal stays pure", async () => {
+    const entry = program(sidePackage("const text = `value ${1}`;"));
+    const result = await build(entry);
+    expect(result.messages).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+
   test("a container of an import with no write stays pure", async () => {
     const entry = program(sidePackage("const state = { shared };"));
     const result = await build(entry);

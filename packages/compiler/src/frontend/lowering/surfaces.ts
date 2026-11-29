@@ -4683,6 +4683,15 @@ export function isCryptoModuleReceiver(
       parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
     return cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null);
   }
+  if (ts.isImportClause(decl)) {
+    // A default import of the module object (`import crypto from "node:crypto"`).
+    const importDecl = decl.parent;
+    const spec =
+      importDecl !== undefined && ts.isImportDeclaration(importDecl)
+        ? importDecl.moduleSpecifier
+        : undefined;
+    return cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null);
+  }
   if (ts.isImportEqualsDeclaration(decl)) {
     const ref = decl.moduleReference;
     const spec =

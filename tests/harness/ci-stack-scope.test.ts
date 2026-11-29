@@ -351,6 +351,7 @@ const postJobs = new Set([
   "code_quality",
   "native_linux",
   "tests",
+  "self_build",
   "effects",
   "island_conformance",
   "three_nodes_san",

@@ -703,10 +703,12 @@ jobs:
 
   # The compiler compiles itself. The seed and bootstrap lanes do this on full runs; a pull request's fast tier ran
   # nothing that compiled the compiler's own source, so a shape scriptc refuses reached canary unbuilt (2026-11-28).
-  # This lane runs `pnpm build:native-compiler` whenever the diff reaches packages/compiler/src.
+  # This lane runs `pnpm build:native-compiler` whenever the diff reaches packages/compiler/src, and on every full
+  # run (nightly, manual, a push to main), whose lane outputs select it. The merge queue leaves it to the post-merge
+  # run, as it leaves the seed and bootstrap lanes.
   self_build:
     needs: [validation_scope, lanes, code_quality]
-    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.fast == 'true' && needs.lanes.outputs.self_build == 'true' }}
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.self_build == 'true' && needs.lanes.outputs.queue != 'true' }}
     name: build (Linux x64, compiler self-build)
     runs-on: ubuntu-24.04
     # 15 minutes of compile on a hosted runner; the checker server and the 8 GiB heap fit.
@@ -2031,6 +2033,7 @@ jobs:
                   # below, but no plain shard, which the queue ran on the tree it landed.
                   require native_linux "${{ needs.native_linux.result }}"
                   require tests "${{ needs.tests.result }}"
+                  require self_build "${{ needs.self_build.result }}"
                   require effects "${{ needs.effects.result }}"
                   require island_conformance "${{ needs.island_conformance.result }}"
                   require three_nodes_san "${{ needs.three_nodes_san.result }}"

@@ -1708,7 +1708,7 @@ function typeWalkBudgetFailure(error: TypeWalkBudgetError, entry: ts.SourceFile)
   const loc = error.loc ?? { file: entry.fileName, start: 0, end: 0 };
   return {
     module: null,
-    diagnostics: [typeWalkBudgetDiag(error.typeText, error.steps, loc)],
+    diagnostics: [typeWalkBudgetDiag(error.typeText, error.steps, loc, error.site)],
     runtimeFences: [],
     stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
   };

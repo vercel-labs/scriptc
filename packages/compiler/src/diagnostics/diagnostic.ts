@@ -1734,10 +1734,19 @@ export function componentTypeDiag(typeText: string, detail: string, loc: SrcLoc)
  * that map differently below every ancestor, and the mapping would run for
  * minutes or without end. The build ends here, in every tier: `loc` is the
  * type's declaration. */
-export function typeWalkBudgetDiag(typeText: string, steps: number, loc: SrcLoc): ScrDiagnostic {
+export function typeWalkBudgetDiag(
+  typeText: string,
+  steps: number,
+  loc: SrcLoc,
+  /** The frame the walk was mapping when it passed the limit, and the member
+   * chain it was reached through (TypeWalkBudgetError.site: `'T' at .a.b`). */
+  site: string | null = null,
+): ScrDiagnostic {
   return {
     code: "SC2016",
-    message: `type '${typeText}' cannot be compiled: mapping the types it reaches takes more than ${steps} steps`,
+    message:
+      `type '${typeText}' cannot be compiled: mapping the types it reaches takes more than ${steps} steps` +
+      (site === null ? "" : `; the walk was mapping ${site}`),
     loc,
     milestone: "M2",
     hint: "the type reaches a large graph of types that refer to each other, or members with their own type parameters nested many levels deep; declare the value with a narrower type (the members the program reads), or cut the graph with 'unknown' where it closes",

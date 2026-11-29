@@ -2700,6 +2700,10 @@ export class TypeWalkBudgetError extends Error {
     readonly steps: number,
     /** The type's declaration, when it has one. */
     readonly loc: SrcLoc | null,
+    /** The frame the walk was mapping when it passed the limit and the
+     * members it was reached through, for the diagnostic
+     * (`'ZodOptional<ZodString>' at .def.out.optional`). */
+    readonly site: string | null = null,
   ) {
     super(`mapping type '${typeText}' takes more than ${steps} steps`);
   }
@@ -2720,13 +2724,27 @@ export function typeWalkOverLimit(): TypeWalkBudgetError | null {
   return walkOverLimit;
 }
 
+/** A type's text for a diagnostic, cut where it would swamp the message. */
+function shortTypeText(type: ts.Type, ctx: TypeMapperCtx, max = 160): string {
+  const text = ctx.checker.typeToString(type);
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
 function walkPassedLimit(walk: TypeWalk, type: ts.Type, ctx: TypeMapperCtx): TypeWalkBudgetError {
   const root = walk.root ?? type;
   const declaration = (root.getAliasSymbol() ?? root.getSymbol())?.declarations[0];
+  // The frame that passed the limit and the members it was reached through:
+  // the repeating shape a build has to cut, which the root's text alone
+  // never names (zod's `stringbool` type is one function whose return type
+  // reaches an unbounded chain of wrapper instantiations).
+  const path = walk.memberPath;
+  const tail = path.length > 8 ? `….${path.slice(-8).join(".")}` : path.join(".");
+  const site = `'${shortTypeText(type, ctx)}'${tail === "" ? "" : ` at ${tail}`}`;
   walkOverLimit = new TypeWalkBudgetError(
     ctx.checker.typeToString(root),
     walkStepLimit,
     declaration === undefined ? null : locOf(declaration),
+    site,
   );
   return walkOverLimit;
 }
@@ -2837,8 +2855,11 @@ class TypeWalk {
   /** What the walk was started for (the statistics name it). */
   root: ts.Type | null = null;
   rootLenient = false;
-  readonly entries = new Map<TypeMapperCtx, Map<unknown, Map<number, WalkEntry>>>();
-  private lastCtx: TypeMapperCtx | null = null;
+  /** The record members being mapped, outermost first: the path to the
+   * frame being computed, for the SC2016 diagnostic. */
+  readonly memberPath: string[] = [];
+  readonly entries = new Map<object, Map<unknown, Map<number, WalkEntry>>>();
+  private lastCtx: object | null = null;
   private lastScope: unknown = undefined;
   private lastEntries: Map<number, WalkEntry> | null = null;
   readonly active: Map<ts.Type | ts.Symbol, ProgressFrame>[] = [new Map(), new Map(), new Map()];
@@ -2848,13 +2869,13 @@ class TypeWalk {
    * that a mapping below this frame would not give. */
   readonly reentered: ProgressFrame[] = [];
 
-  entriesFor(ctx: TypeMapperCtx, scope: unknown): Map<number, WalkEntry> {
-    if (this.lastCtx === ctx && this.lastScope === scope) return this.lastEntries!;
-    let scopes = this.entries.get(ctx);
-    if (scopes === undefined) this.entries.set(ctx, (scopes = new Map()));
+  entriesFor(bucket: object, scope: unknown): Map<number, WalkEntry> {
+    if (this.lastCtx === bucket && this.lastScope === scope) return this.lastEntries!;
+    let scopes = this.entries.get(bucket);
+    if (scopes === undefined) this.entries.set(bucket, (scopes = new Map()));
     let entries = scopes.get(scope);
     if (entries === undefined) scopes.set(scope, (entries = new Map()));
-    this.lastCtx = ctx;
+    this.lastCtx = bucket;
     this.lastScope = scope;
     this.lastEntries = entries;
     return entries;
@@ -2870,6 +2891,7 @@ class TypeWalk {
     this.unions = null;
     this.root = null;
     this.rootLenient = false;
+    this.memberPath.length = 0;
     this.entries.clear();
     this.lastCtx = null;
     this.lastScope = undefined;
@@ -2877,6 +2899,56 @@ class TypeWalk {
     for (const table of this.active) table.clear();
     for (const table of this.finished) table.clear();
     this.reentered.length = 0;
+  }
+}
+
+/** The context each erasure of a generic member was made from
+ * (erasedGenericMemberType sets it on the context it maps under). */
+const erasedMemberParents = new WeakMap<object, object>();
+/** The walk memo context of one erasure parent's erasures
+ * (walkEntryBucket), made on first use. */
+const erasedMemberBuckets = new WeakMap<object, object>();
+
+/** The walk memo's context key of the frame mapping under `ctx`. Frames of
+ * one context share their entries. The erasures of a generic member
+ * (erasedGenericMemberType) made from the SAME context share them too while
+ * each has resolved only its own type parameters: such an erasure answers
+ * every own parameter with the checked dynamic and consults no enclosing
+ * binding, so a type two of them reach maps the same in both. Without the
+ * sharing a record whose members are generic functions walked the same graph
+ * again for every member of every record it reached, and a chain of records
+ * that each name the next in two generic members cost 2^depth: a 24-record
+ * chain took 500,001 frames and ended the build with SC2016, and now builds
+ * in 337. An erasure that consults an enclosing binding keeps its own
+ * context from then on, and its entries stay its own: the derived contexts
+ * of a frame (a base's, a pinned binding's) keep their own keys too, since
+ * only the erasure's own context is registered here. */
+function walkEntryBucket(ctx: TypeMapperCtx): object {
+  const member = ctx.erasedMember;
+  const parent = erasedMemberParents.get(ctx);
+  if (
+    parent !== undefined &&
+    member !== undefined &&
+    ctx.erasingSignature !== undefined &&
+    !member.outerConsulted
+  ) {
+    let bucket = erasedMemberBuckets.get(parent);
+    if (bucket === undefined) erasedMemberBuckets.set(parent, (bucket = {}));
+    return bucket;
+  }
+  return ctx;
+}
+
+/** Runs `fn` with `name` on the walk's member path: the members an SC2016
+ * names are the record members being mapped when the limit is passed. */
+function withMemberPath<T>(name: string, fn: () => T): T {
+  const walk = activeWalk;
+  if (walk === null) return fn();
+  walk.memberPath.push(name);
+  try {
+    return fn();
+  } finally {
+    walk.memberPath.pop();
   }
 }
 
@@ -2932,6 +3004,26 @@ let walkEntriesVerified = 0;
  * (stale, depth, erasure, rank, dependency, re-entered), the frames all
  * walks computed, and the longest walk. */
 const walkStats = walkMemoMode === "stats";
+/** SCRIPTC_TYPE_WALK_DEBUG=1: how a build's walk frames divide over types
+ * and depths, and the types they map most — the measurement that says which
+ * shape an SC2016 is expanding (off: one boolean test per frame). */
+const walkDebug = process.env["SCRIPTC_TYPE_WALK_DEBUG"] === "1";
+const debugFrameByType = new Map<number, number>();
+const debugTextByType = new Map<number, string>();
+const debugTypeDepths = new Set<string>();
+let debugFrames = 0;
+if (walkDebug) {
+  process.on("exit", () => {
+    const top = [...debugFrameByType.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
+    process.stderr.write(
+      `[type-walk-debug] ${debugFrames} frames, ${debugFrameByType.size} distinct types, ` +
+        `${debugTypeDepths.size} distinct (type, depth):\n` +
+        top
+          .map(([id, n]) => `  ${n} x ${id} ${(debugTextByType.get(id) ?? "").slice(0, 160)}\n`)
+          .join(""),
+    );
+  });
+}
 const walkRefusals = [0, 0, 0, 0, 0, 0];
 let walkFrames = 0;
 let walkLongest = 0;
@@ -3928,7 +4020,7 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       walk!.root = type;
       walk!.rootLenient = ctx.lenient === true;
     } else {
-      entries = walk!.entriesFor(ctx, walkScope);
+      entries = walk!.entriesFor(walkEntryBucket(ctx), walkScope);
       const entry = entries.get(walkKey);
       if (entry !== undefined && walkEntryServes(walk!, entry, depth, ctx)) served = entry;
       else {
@@ -3959,6 +4051,13 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           frameDeps = null;
           frameSpans = null;
           frameDeepest = depth;
+          if (walkDebug && typeId !== undefined) {
+            debugFrames++;
+            debugFrameByType.set(typeId, (debugFrameByType.get(typeId) ?? 0) + 1);
+            debugTypeDepths.add(`${typeId}@${depth}`);
+            if (!debugTextByType.has(typeId))
+              debugTextByType.set(typeId, ctx.checker.typeToString(type));
+          }
           if (started + walk.refused > walkStepLimit) throw walkPassedLimit(walk, type, ctx);
         }
         mapped = mapTypeInner(type, ctx);
@@ -4046,7 +4145,10 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           // (Verifying, every frame an entry was about to answer for is
           // compared with it.)
           if (recordable && (progressStarts !== progressAtEntry || served !== undefined)) {
-            entries ??= walk.entriesFor(ctx, walkScope);
+            // The bucket can have changed while this frame computed (an
+            // erasure consulted an enclosing binding): then this frame's
+            // answer is that erasure's, not the shared context's.
+            const storeEntries = walk.entriesFor(walkEntryBucket(ctx), walkScope);
             const entry = new WalkEntry(
               mapped,
               contextResolutions !== sensitivityAtEntry,
@@ -4064,7 +4166,7 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
             // An answer that met the depth limit is the answer at this depth
             // only, and the same type is mapped at several depths (a member's
             // type directly and as a union's arm): one entry per depth.
-            entries.set(entry.metDepthLimit ? depthEntryKey(walkKey, depth) : walkKey, entry);
+            storeEntries.set(entry.metDepthLimit ? depthEntryKey(walkKey, depth) : walkKey, entry);
           }
         }
       }
@@ -11693,7 +11795,10 @@ export function erasedGenericMemberType(t: ts.Type, ctx: TypeMapperCtx): IrType 
     return outer(param);
   };
   erasedMember.resolve = resolveTypeParam;
-  const erased = mapType(t, { ...ctx, erasingSignature: sig, erasedMember, resolveTypeParam });
+  const erasedCtx = { ...ctx, erasingSignature: sig, erasedMember, resolveTypeParam };
+  // The erasure's walk entries are its parent's erasures' (walkEntryBucket).
+  erasedMemberParents.set(erasedCtx, ctx);
+  const erased = mapType(t, erasedCtx);
   return erased?.kind === "func" ? erased : undefined;
 }
 
@@ -12681,14 +12786,16 @@ function mapRecordTypeInner(
         if (indexValue !== undefined) return null;
         let readT: IrType | null = null;
         if (getDecl) {
-          readT = mapType(checker.getTypeOfSymbol(p), ctx);
+          readT = withMemberPath(ts.symbolName(p), () => mapType(checker.getTypeOfSymbol(p), ctx));
           if (readT === null) return null;
         }
         let writeT: IrType | null = null;
         if (setDecl) {
           const param = (setDecl as ts.SetAccessorDeclaration).parameters.nodes[0];
           if (!param) return null;
-          writeT = mapType(checker.getTypeAtLocation(param), ctx);
+          writeT = withMemberPath(ts.symbolName(p), () =>
+            mapType(checker.getTypeAtLocation(param), ctx),
+          );
           // A void/unit-typed write slot has no value form; DIVERGENT
           // getter/setter types stay out too (one property, one type —
           // the class-accessor stance).
@@ -12722,11 +12829,13 @@ function mapRecordTypeInner(
       // OVERLOADED members hold their erased runtime function (see
       // erasedOverloadMemberType); a set that does not join fails the
       // shape as before.
-      let pt = isGenericCallableMemberType(fieldTs, checker)
-        ? erasedGenericMemberType(fieldTs, ctx)
-        : isOverloadedCallableMemberType(fieldTs, checker)
-          ? (erasedOverloadMemberType(fieldTs, ctx) ?? null)
-          : mapType(fieldTs, ctx);
+      let pt = withMemberPath(ts.symbolName(p), () =>
+        isGenericCallableMemberType(fieldTs, checker)
+          ? erasedGenericMemberType(fieldTs, ctx)
+          : isOverloadedCallableMemberType(fieldTs, checker)
+            ? (erasedOverloadMemberType(fieldTs, ctx) ?? null)
+            : mapType(fieldTs, ctx),
+      );
       if (pt === undefined) continue;
       // tsgo PANICS computing `readonly []` through the symbol-type query
       // (the TupleType conversion — the facade's panic fence answers

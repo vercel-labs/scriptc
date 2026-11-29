@@ -552,7 +552,7 @@ export class ShapeRegistry {
    * that changes one lowers again. The derived declared-order finalizers
    * (closures) are checked beside them, in finalizerCount. */
   recursiveSizes(): number[] {
-    return [this.recIds.size, this.pendingRec.size];
+    return [this.recIds.size, this.pendingRec.size, this.finalizedRec.length, this.retiredRec.size];
   }
 
   /** The derived declared-order finalizers, which are closures no record
@@ -1218,7 +1218,14 @@ export class UnionRegistry {
   /** The sizes of the tables recursive unions change, which no unit
    * record carries (unit-journal.ts). */
   journalSizes(): number[] {
-    return [this.revision, this.recIds.size, this.pendingRec.size];
+    return [
+      this.revision,
+      this.recIds.size,
+      this.pendingRec.size,
+      this.finalizedRec.length,
+      this.retiredRec.size,
+      this.failedRecursive.size,
+    ];
   }
 
   /** The interned unions as a table unit records carry (unit-journal.ts).

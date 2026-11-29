@@ -2092,7 +2092,12 @@ static SCR_TL bool scr_timer_warned_negative = false;
 static SCR_TL bool scr_timer_warned_nan = false;
 SCR_TL int scr_timer_mocked_apis = 0;
 
-static void scr_timer_warn_tick(ScrClosure *self) {
+/* process.emitWarning's string form on the next tick: the 'warning'
+ * listeners see it through the process-warning hook when that unit is
+ * linked, and the default report prints it otherwise. Shared with units
+ * that warn but need not link the dyn unit (the events unit's
+ * experimental-feature warnings). */
+static void scr_warning_string_tick(ScrClosure *self) {
   ScrStr *name = (ScrStr *)scr_box_get_ref(self->caps[0]);
   ScrStr *message = (ScrStr *)scr_box_get_ref(self->caps[1]);
   if (scr_warning_emit_hook) {
@@ -2111,6 +2116,16 @@ static void scr_timer_warn_tick(ScrClosure *self) {
   }
   scr_str_release(name);
   scr_str_release(message);
+}
+
+/* Queues one process.emitWarning(message, { type }); `message` moves in. */
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message) {
+  ScrClosure *tick = scr_closure_new((void *)&scr_warning_string_tick, 2);
+  tick->caps[0] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));
+  tick->caps[1] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(tick->caps[1], message);
+  scr_next_tick(tick);
 }
 
 double scr_timer_user_delay(double after, double kind) {
@@ -2141,12 +2156,7 @@ double scr_timer_user_delay(double after, double kind) {
   ScrStr *message = scr_str_concat(number, suffix);
   scr_str_release(number);
   scr_str_release(suffix);
-  ScrClosure *tick = scr_closure_new((void *)&scr_timer_warn_tick, 2);
-  tick->caps[0] = scr_box_new(SCR_BOX_STR);
-  scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));
-  tick->caps[1] = scr_box_new(SCR_BOX_STR);
-  scr_box_set_ref(tick->caps[1], message);
-  scr_next_tick(tick);
+  scr_warning_emit_string_next_tick(type, message);
   return after;
 }
 

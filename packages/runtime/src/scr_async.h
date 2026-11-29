@@ -578,6 +578,11 @@ void scr_warning_emit_deferred(ScrDyn *warning);
  * constructor) is undefined (DEP0203). */
 void scr_warning_emit_deferred_undefined_ctor(ScrDyn *warning);
 ScrDyn *scr_warning_new(ScrStr *message, const char *type, const ScrStr *code);
+/* The same report for a unit linked without scr_async_dyn.c: queues
+ * process.emitWarning(message, { type }) on the next tick; `message` moves
+ * in. The 'warning' listeners run when the process-warning unit is linked,
+ * otherwise the default report prints it. */
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message);
 /* The promise-or-absent await's unit arm: one microtask hop, like JS's
  * await of any non-thenable (and like awaiting a settled promise). */
 void scr_await_hop(void);

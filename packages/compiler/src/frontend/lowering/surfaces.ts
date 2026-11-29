@@ -4721,6 +4721,23 @@ export function isCryptoModuleReceiver(
   return false;
 }
 
+/** The crypto module export a binding names after following import aliases
+ * and re-exports: "webcrypto" or "subtle" for the module's own exports. A
+ * user module's own binding of that name resolves to a user declaration and
+ * answers null. */
+export function cryptoModuleMemberOfBinding(
+  lowerer: Lowerer,
+  id: ts.Identifier,
+): "webcrypto" | "subtle" | null {
+  const symbol = lowerer.checker.getSymbolAtLocation(id);
+  if (symbol === undefined) return null;
+  const resolved =
+    (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? lowerer.checker.getAliasedSymbol(symbol) : symbol;
+  if (!lowerer.isStdlibSymbol(resolved)) return null;
+  const name = ts.symbolName(resolved);
+  return name === "webcrypto" || name === "subtle" ? name : null;
+}
+
 /** Whether `expr` is the module's `webcrypto` object with provable
  * provenance: `<module>.webcrypto` over a provable receiver, a named import
  * of it, or a destructured require binding of it. */
@@ -4740,6 +4757,7 @@ export function isWebcryptoObject(
       return isCryptoModuleReceiver(lowerer, e.expression);
   }
   if (!ts.isIdentifier(e)) return false;
+  if (cryptoModuleMemberOfBinding(lowerer, e) === "webcrypto") return true;
   const symbol = lowerer.checker.getSymbolAtLocation(e);
   const decl = symbol?.declarations[0];
   if (decl === undefined) return false;

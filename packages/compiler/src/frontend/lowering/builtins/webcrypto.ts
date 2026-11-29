@@ -4,6 +4,7 @@ import { isJsSourceFile, locOf } from "../../program.js";
 import { BOOL, DYN, type IrExpr, type IrLibFn } from "../../../ir/ir.js";
 import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import {
+  cryptoModuleMemberOfBinding,
   isCryptoModuleReceiver,
   isWebcryptoObject,
   stdlibGlobalNameOf,
@@ -62,6 +63,7 @@ function subtleReceiverOf(
     if (stdlibGlobalNameOf(lowerer, node) === "crypto.subtle") return { effect: null };
     const imported = lowerer.builtinImportOf(node);
     if (imported?.module === "crypto" && imported.member === "subtle") return { effect: null };
+    if (cryptoModuleMemberOfBinding(lowerer, node) === "subtle") return { effect: null };
     return null;
   }
   if (

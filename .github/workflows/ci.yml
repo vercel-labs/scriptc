@@ -200,6 +200,9 @@ jobs:
       profile: ${{ steps.lanes.outputs.profile || 'false' }}
       islands: ${{ steps.lanes.outputs.islands || 'false' }}
       macos_smoke: ${{ steps.lanes.outputs.macos_smoke || 'false' }}
+      # The compiler's own source compiles with scriptc (self_build). On in a pull request's fast tier when the diff
+      # reaches packages/compiler/src, where the seed and bootstrap lanes do not run.
+      self_build: ${{ steps.lanes.outputs.self_build || 'false' }}
       # The fast tier's own tests (fast_tests): on in a pull request's fast tier, off where every lane runs.
       fast: ${{ steps.lanes.outputs.fast || 'false' }}
       # The shards of the effects lane to run: all sixteen, or the one that a pull request changing compiler or
@@ -225,27 +228,42 @@ jobs:
           PR: ${{ github.event.pull_request.number || inputs.pr }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
+          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
           # A push to main and a merge queue group run the same lanes on the page; the queue and post outputs below
           # pick the tier, and each job's condition reads them.
           queued() {
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nmacos_smoke=true\n' |
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=true\n' |
               tee -a "$GITHUB_OUTPUT"
           }
           # A dispatched full tier reads the pull request's base from the API.
           base() { [ -n "$BASE" ] || BASE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .base.sha); }
           if [ "$ONLY_LANE" = macos ]; then
-            printf 'linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ -n "$ONLY_LANE" ]; then
             echo "::error::unknown lane $ONLY_LANE"
             exit 1
           elif [ "$TIER" = fast ]; then
-            printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            # The fast tier runs the smoke tests and, when the diff reaches the compiler's own source, the
+            # self-build: a source shape scriptc refuses compiles in no test, only in that build. Every other lane
+            # stays off. The diff is read here rather than through the base lane selector, because a canary that
+            # predates the self_build lane would not select it — and a pull request that adds the lane has to run
+            # it on itself. An uncomputable diff runs the build.
+            if base && git diff --name-only --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/changed-files.txt" 2> /dev/null; then
+              if grep -qE '^(packages/compiler/src/|scripts/build-native-cli)' "$RUNNER_TEMP/changed-files.txt"; then
+                printf 'self_build=true\n' | tee -a "$GITHUB_OUTPUT"
+              else
+                printf 'self_build=false\n' | tee -a "$GITHUB_OUTPUT"
+              fi
+              printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            else
+              echo "The diff could not be computed: the self-build runs, every other lane stays off"
+              printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=true\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            fi
           elif [ "$TIER" = canary ]; then
             # Canary's merge queue and post-merge runs: the fast PR jobs and the canary tests, nothing else.
-            printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = schedule ]; then
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = merge_group ]; then
             queued
             printf 'queue=true\npost=false\n' | tee -a "$GITHUB_OUTPUT"
@@ -682,6 +700,52 @@ jobs:
           name: ci-native-linux-x64-gnu
           path: ${{ runner.temp }}/native-linux-x64-gnu.tar.gz
           retention-days: 1
+
+  # The compiler compiles itself. The seed and bootstrap lanes do this on full runs; a pull request's fast tier ran
+  # nothing that compiled the compiler's own source, so a shape scriptc refuses reached canary unbuilt (2026-11-28).
+  # This lane runs `pnpm build:native-compiler` whenever the diff reaches packages/compiler/src, and on every full
+  # run (nightly, manual, a push to main), whose lane outputs select it. The merge queue leaves it to the post-merge
+  # run, as it leaves the seed and bootstrap lanes.
+  self_build:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.self_build == 'true' && needs.lanes.outputs.queue != 'true' }}
+    name: build (Linux x64, compiler self-build)
+    runs-on: ubuntu-24.04
+    # 15 minutes of compile on a hosted runner; the checker server and the 8 GiB heap fit.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: ./.github/actions/llvm-linux
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/zig
+      - uses: ./.github/actions/native-packages
+        with:
+          target: linux-x64-gnu
+      - run: pnpm --filter @scriptc/compiler --filter scriptc build
+      - name: Build the native compiler from its own source
+        env:
+          SCRIPTC_TIMING: "1"
+        run: |
+          set -o pipefail
+          pnpm build:native-compiler 2>&1 | tee "$RUNNER_TEMP/self-build.log"
+          # One lowering pass: the reachable emit runs once and no comparison,
+          # stream, constructor or class-value relower follows. The self-compile
+          # budget pins the same shape; a second pass is a regression in the
+          # compiler's own source (the 2026-11-28 break lowered twice).
+          emits=$(grep -c '"phase":"reachable-emit"' "$RUNNER_TEMP/self-build.log" || true)
+          relowers=$(grep -c '"phase":"[a-z-]*-relower"' "$RUNNER_TEMP/self-build.log" || true)
+          echo "self-build lowering: reachable-emit=$emits relowers=$relowers"
+          test "$emits" -eq 1
+          test "$relowers" -eq 0
 
   effects:
     needs: [validation_scope, lanes, native_linux]
@@ -1905,6 +1969,7 @@ jobs:
         tests_macos,
         tests_macos_smoke,
         native_linux,
+        self_build,
         effects,
         island_conformance,
         three_nodes_san,
@@ -1968,6 +2033,7 @@ jobs:
                   # below, but no plain shard, which the queue ran on the tree it landed.
                   require native_linux "${{ needs.native_linux.result }}"
                   require tests "${{ needs.tests.result }}"
+                  require self_build "${{ needs.self_build.result }}"
                   require effects "${{ needs.effects.result }}"
                   require island_conformance "${{ needs.island_conformance.result }}"
                   require three_nodes_san "${{ needs.three_nodes_san.result }}"
@@ -1995,6 +2061,7 @@ jobs:
                   lane tests_macos "${{ needs.tests_macos.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane tests_macos_smoke "${{ needs.tests_macos_smoke.result }}" "${{ needs.lanes.outputs.macos_smoke }}"
                   lane native_linux "${{ needs.native_linux.result }}" "${{ needs.lanes.outputs.linux }}"
+                  lane self_build "${{ needs.self_build.result }}" "${{ needs.lanes.outputs.self_build }}"
                   lane effects "${{ needs.effects.result }}" "${{ needs.lanes.outputs.effects }}"
                   lane island_conformance "${{ needs.island_conformance.result }}" "${{ needs.lanes.outputs.islands }}"
                   lane three_nodes_san "${{ needs.three_nodes_san.result }}" "${{ needs.lanes.outputs.linux }}"

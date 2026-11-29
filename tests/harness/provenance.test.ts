@@ -88,6 +88,21 @@ describe("provenance sources", () => {
     }
   });
 
+  test("a fetched source's ending-return fallthrough keeps its diagnostic", async () => {
+    // The package is built without strictNullChecks, so its own tsc accepts
+    // a body that can complete without returning, and Node answers undefined
+    // when it does. scriptc's world reports TS2366; admitting that diagnostic
+    // would lower the reachable fallthrough into the SC9002 unreachable trap.
+    // The build must refuse the source instead (the typed return cannot carry
+    // undefined).
+    const caseEntry = join(fixtureDir, "cases/fallthrough/main.ts");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(fixtureDir, "manifest.json");
+    setProvenanceSources(await resolveProvenanceSources(caseEntry));
+    await expect(buildAndRun("fallthrough-refused", caseEntry)).rejects.toThrow(
+      /2366|ending return statement/,
+    );
+  });
+
   test("an unmappable source reports a note and uses native package resolution", async () => {
     process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(fixtureDir, "manifest-broken.json");
     const sources = await resolveProvenanceSources(entry);

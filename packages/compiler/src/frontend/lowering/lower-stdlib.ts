@@ -67,7 +67,7 @@ import { fetchMemberMayBeOwn } from "./handle-properties.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { generatorDrain } from "./iterator-adapters.js";
 import { boundSpecifier } from "../specifier-bounds.js";
-import { dynImportKey } from "./lower-modules.js";
+import { dynImportKey, importedModuleInit } from "./lower-modules.js";
 import { tsgoPath } from "../dts-paths.js";
 import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
 
@@ -2881,7 +2881,7 @@ function appendStaticModuleInit(
     });
     return;
   }
-  const initName = lowerer.initNameOf.get(dep);
+  const initName = importedModuleInit(lowerer, dep);
   if (initName === undefined)
     throw new InternalCompilerError("lowerer bug: static import target has no init");
   const isAsync = lowerer.asyncInitFiles.has(dep);

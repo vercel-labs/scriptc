@@ -15,12 +15,39 @@ const cases = [
   { extension: "cts", graph: true, esm: false },
   { extension: "mjs", graph: false, esm: true },
   { extension: "mts", graph: false, esm: true },
+  { extension: "ts", graph: false, esm: false },
+  { extension: "ts", graph: false, esm: true },
   { extension: "cts", graph: false, esm: false, numeric: true },
   { extension: "cts", graph: true, esm: false, numeric: true },
 ];
 
+async function expectNativeOutput(dir: string, entryName: string, stdout: string) {
+  const entry = join(dir, entryName);
+  const expected = await execFileAsync(process.execPath, [entry], { encoding: "utf8" });
+  expect(expected.stdout).toBe(stdout);
+  expect(expected.stderr).toBe("");
+  const result = await compile(entry, {
+    outPath: join(dir, "program"),
+    outDir: dir,
+    sanitize,
+  });
+  if (!result.ok)
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  const actual = await execFileAsync(result.binaryPath, [], { encoding: "utf8" });
+  expect(actual.stdout).toBe(expected.stdout);
+  // Match the differential harness's sole ASan context-switch warning normalization.
+  const stderr = sanitize
+    ? actual.stderr.replace(
+        /^==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext.*\n/gm,
+        "",
+      )
+    : actual.stderr;
+  expect(stderr).toBe(expected.stderr);
+}
+
 for (const { extension, graph, esm, numeric = false } of cases) {
-  const name = `failed module evaluation preserves ${extension} caching (metadata=${graph}, numeric=${numeric})`;
+  const tsLoader = extension === "ts" ? (esm ? " import" : " require") : "";
+  const name = `failed module evaluation preserves ${extension}${tsLoader} caching (metadata=${graph}, numeric=${numeric})`;
   test(
     name,
     async () => {
@@ -65,30 +92,15 @@ console.log("done");
 console.log("ok", value);
 `,
         };
+        if (extension === "ts") writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
         for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source);
-        const entry = join(dir, entryName);
-        const expected = await execFileAsync(process.execPath, [entry], { encoding: "utf8" });
         const failure =
           (numeric ? "numbers 673909 0.75 -2 2147483649 true true 7\n" : "") + "failed\nretry\n";
-        expect(expected.stdout).toBe(failure + (esm ? "retry\n" : failure) + "ok 7\ndone\n");
-        expect(expected.stderr).toBe("");
-        const result = await compile(entry, {
-          outPath: join(dir, "program"),
-          outDir: dir,
-          sanitize,
-        });
-        if (!result.ok)
-          throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
-        const actual = await execFileAsync(result.binaryPath, [], { encoding: "utf8" });
-        expect(actual.stdout).toBe(expected.stdout);
-        // Match the differential harness's sole ASan context-switch warning normalization.
-        const stderr = sanitize
-          ? actual.stderr.replace(
-              /^==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext.*\n/gm,
-              "",
-            )
-          : actual.stderr;
-        expect(stderr).toBe(expected.stderr);
+        await expectNativeOutput(
+          dir,
+          entryName,
+          failure + (esm ? "retry\n" : failure) + "ok 7\ndone\n",
+        );
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -96,3 +108,35 @@ console.log("ok", value);
     300_000,
   );
 }
+
+test("static and dynamic imports share the CommonJS failure while require retries", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-mixed-loaders-"));
+  try {
+    writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+    writeFileSync(join(dir, "failed.ts"), 'console.log("evaluated"); throw new Error("retry");\n');
+    writeFileSync(join(dir, "first.mjs"), 'import "./failed.ts";\n');
+    writeFileSync(
+      join(dir, "main.cjs"),
+      `async function run() {
+  let firstError;
+  try { await import("./first.mjs"); }
+  catch (error) { firstError = error; console.log("first", error.message); }
+  try { require("./failed.ts"); }
+  catch (error) { console.log("require", error === firstError); }
+  try { await import("./failed.ts"); }
+  catch (error) { console.log("direct", error === firstError); }
+  try { require("./failed.ts"); }
+  catch (error) { console.log("require", error === firstError); }
+}
+run();
+`,
+    );
+    await expectNativeOutput(
+      dir,
+      "main.cjs",
+      "evaluated\nfirst retry\nevaluated\nrequire false\ndirect true\nevaluated\nrequire false\n",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 300_000);

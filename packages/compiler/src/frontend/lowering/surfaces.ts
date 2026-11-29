@@ -4752,6 +4752,29 @@ function bindingInitializerDominates(
   );
 }
 
+/** Whether a never-reassigned let binding's initializer provably names the
+ * module's own object or its webcrypto member. Such a binding can hold only
+ * the module, or be in its temporal dead zone, so a use may take the fast
+ * path after reading the binding: the read throws where Node throws. */
+export function letBindingNamesCrypto(lowerer: Lowerer, id: ts.Identifier): boolean {
+  const symbol = lowerer.checker.getSymbolAtLocation(id);
+  const decl = symbol?.declarations[0];
+  if (
+    symbol === undefined ||
+    decl === undefined ||
+    !ts.isVariableDeclaration(decl) ||
+    decl.initializer === undefined
+  )
+    return false;
+  const list = decl.parent;
+  if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Let) === 0) return false;
+  if (!bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) return false;
+  return (
+    isCryptoModuleReceiver(lowerer, decl.initializer, new Set(), undefined, true) ||
+    isWebcryptoObject(lowerer, decl.initializer, new Set(), undefined, true)
+  );
+}
+
 /** Whether `expr` is the node:crypto module object with provable provenance:
  * the crypto global, a namespace import of the module, a require binding of
  * it, or an import-equals of it. An expression merely TYPED as the module
@@ -4763,6 +4786,7 @@ export function isCryptoModuleReceiver(
   expr: ts.Expression,
   seen = new Set<ts.Symbol>(),
   use?: ts.Node,
+  trusted = false,
 ): boolean {
   const e = withoutParenthesesTypeWrappers(expr);
   if (stdlibGlobalNameOf(lowerer, e) === "crypto") return true;
@@ -4803,11 +4827,17 @@ export function isCryptoModuleReceiver(
     const constBinding =
       ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
     if (symbol === undefined) return false;
-    if (!constBinding && !bindingInitializerDominates(lowerer, symbol, decl, use)) return false;
+    if (
+      !constBinding &&
+      !(trusted
+        ? bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
+        : bindingInitializerDominates(lowerer, symbol, decl, use))
+    )
+      return false;
     if (cryptoSpecifier(requireSpecOf(decl.initializer))) return true;
     if (seen.has(symbol)) return false;
     seen.add(symbol);
-    return isCryptoModuleReceiver(lowerer, decl.initializer, seen, use);
+    return isCryptoModuleReceiver(lowerer, decl.initializer, seen, use, trusted);
   }
   return false;
 }
@@ -4837,16 +4867,17 @@ export function isWebcryptoObject(
   expr: ts.Expression,
   seen = new Set<ts.Symbol>(),
   use?: ts.Node,
+  trusted = false,
 ): boolean {
   const e = withoutParenthesesTypeWrappers(expr);
   const cryptoSpecifier = (spec: string | null | undefined): boolean =>
     spec === "crypto" || spec === "node:crypto";
   if (ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "webcrypto")
-    return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use);
+    return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use, trusted);
   if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
     const key = withoutParentheses(e.argumentExpression);
     if (ts.isStringLiteralLike(key) && key.text === "webcrypto")
-      return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use);
+      return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use, trusted);
   }
   if (!ts.isIdentifier(e)) return false;
   if (cryptoModuleMemberOfBinding(lowerer, e) === "webcrypto") return true;
@@ -4892,9 +4923,15 @@ export function isWebcryptoObject(
     const constBinding =
       ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
     if (symbol === undefined || seen.has(symbol)) return false;
-    if (!constBinding && !bindingInitializerDominates(lowerer, symbol, decl, use)) return false;
+    if (
+      !constBinding &&
+      !(trusted
+        ? bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
+        : bindingInitializerDominates(lowerer, symbol, decl, use))
+    )
+      return false;
     seen.add(symbol);
-    return isWebcryptoObject(lowerer, decl.initializer, seen, use);
+    return isWebcryptoObject(lowerer, decl.initializer, seen, use, trusted);
   }
   return false;
 }

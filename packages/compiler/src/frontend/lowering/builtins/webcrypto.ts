@@ -6,6 +6,7 @@ import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import {
   cryptoModuleMemberOfBinding,
   isCryptoModuleReceiver,
+  letBindingNamesCrypto,
   isWebcryptoObject,
   stdlibGlobalNameOf,
 } from "../surfaces.js";
@@ -51,42 +52,65 @@ const SUBTLE_HINT =
  * Crypto object (the global, globalThis.crypto or node:crypto's
  * `webcrypto`), a binding destructured from one, or node:crypto's own
  * `subtle` export, named or through the namespace. */
-/** Whether `node` is the module's own SubtleCrypto: `subtle` on a receiver
- * with proven module provenance, a destructured binding of it, or the
- * module's own `subtle` export. A receiver that bottoms out in a call is
- * never one: a static type alone cannot prove it, since a cast can name the
- * builtin type for any object. */
-function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
+/** The identifier a receiver chain starts from. */
+function baseIdentifierOf(expr: ts.Expression): ts.Identifier | null {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  while (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+    e = e.expression;
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+  }
+  return ts.isIdentifier(e) ? e : null;
+}
+
+/** How a receiver names the module's SubtleCrypto. `guard` is the binding a
+ * lowered call reads before it runs: a never-reassigned let that can hold
+ * only the module throws its temporal-dead-zone ReferenceError where Node
+ * throws it. Null when the receiver is not one. */
+function subtleReceiverOf(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): { guard: ts.Identifier | null } | null {
   while (ts.isParenthesizedExpression(node)) node = node.expression;
   if (ts.isIdentifier(node)) {
     // `const { subtle } = crypto`: the destructured binding names the
     // member (lower-stmts.ts stdlibGlobalMemberDestructure).
-    if (stdlibGlobalNameOf(lowerer, node) === "crypto.subtle") return true;
+    if (stdlibGlobalNameOf(lowerer, node) === "crypto.subtle") return { guard: null };
     const imported = lowerer.builtinImportOf(node);
-    if (imported?.module === "crypto" && imported.member === "subtle") return true;
-    return cryptoModuleMemberOfBinding(lowerer, node) === "subtle";
+    if (imported?.module === "crypto" && imported.member === "subtle") return { guard: null };
+    if (cryptoModuleMemberOfBinding(lowerer, node) === "subtle") return { guard: null };
+    return null;
   }
   if (
     !ts.isPropertyAccessExpression(node) ||
     node.questionDotToken ||
     node.name.text !== "subtle"
   ) {
-    return false;
+    return null;
   }
   const receiver = node.expression;
-  return (
+  if (
     stdlibGlobalNameOf(lowerer, receiver) === "crypto" ||
     isCryptoModuleReceiver(lowerer, receiver, new Set(), node) ||
     isWebcryptoObject(lowerer, receiver, new Set(), node)
-  );
+  )
+    return { guard: null };
+  const base = baseIdentifierOf(receiver);
+  if (base !== null && letBindingNamesCrypto(lowerer, base)) return { guard: base };
+  return null;
+}
+
+function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
+  return subtleReceiverOf(lowerer, node) !== null;
 }
 
 /** `crypto.subtle.<method>(...args)`: the lowered methods become their
  * libCall over the argument vector; every other method is refused. */
 export function lowerWebCryptoCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
   const callee = call.expression;
-  if (!ts.isPropertyAccessExpression(callee) || !isSubtleReceiver(lowerer, callee.expression))
-    return null;
+  if (!ts.isPropertyAccessExpression(callee)) return null;
+  const receiver = subtleReceiverOf(lowerer, callee.expression);
+  if (receiver === null) return null;
   const member = callee.name.text;
   const fn = SUBTLE_LOWERED.get(member);
   if (fn === undefined) lowerer.noLowering(`crypto.subtle.${member}`, callee, SUBTLE_HINT);
@@ -102,11 +126,21 @@ export function lowerWebCryptoCall(lowerer: Lowerer, call: ts.CallExpression): I
       ? lowerDynObjectLiteral(lowerer, arg)
       : lowerer.lowerExprExpecting(arg, DYN),
   );
-  return {
+  const result: IrExpr = {
     kind: "libCall",
     fn,
     args: [{ kind: "dynArrLit", elems: args, type: DYN, loc }],
     type: { kind: "promise", inner: member === "verify" ? BOOL : DYN },
+    loc,
+  };
+  if (receiver.guard === null) return result;
+  // Read the binding first: a use before its initializer throws Node's
+  // ReferenceError here instead of being skipped.
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(receiver.guard), loc }],
+    result,
+    type: result.type,
     loc,
   };
 }

@@ -373,6 +373,25 @@ function tableEntryName(prop: ts.ObjectLiteralElementLike): string | null {
   return null;
 }
 
+/** The export names a module declares as accessors (`module.exports = {
+ * get allow() { … } }`). A materialized exports object carries values, not
+ * accessors, so a read of one of these keeps the declaration's getter and
+ * does not go through the object. */
+function cjsAccessorExportNames(sf: ts.SourceFile): Set<string> {
+  const names = new Set<string>();
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExpressionStatement(stmt)) continue;
+    const table = cjsExportAssignmentOf(stmt);
+    if (table?.kind !== "table" || table.obj === null) continue;
+    for (const prop of table.obj.properties.nodes) {
+      if (!ts.isGetAccessorDeclaration(prop) && !ts.isSetAccessorDeclaration(prop)) continue;
+      const name = prop.name;
+      if (ts.isIdentifier(name) || ts.isStringLiteral(name)) names.add(name.text);
+    }
+  }
+  return names;
+}
+
 /** The `%exportsObj` global of `sf`, or null when no code needs the
  * module's object. */
 export function cjsExportsObjectOf(lowerer: Lowerer, sf: ts.SourceFile): IrGlobal | null {
@@ -615,6 +634,10 @@ export function cjsExportsObjectMember(
     }
     const dep = lowerer.cjsModuleBindingDepOf(recv);
     if (dep === null) return null;
+    // A getter-backed export is not on the object: naming it here would
+    // read undefined where Node runs the getter (fail-open for a policy
+    // flag), so the read keeps the declaration's getter.
+    if (cjsAccessorExportNames(dep).has(key)) return null;
     const g = cjsExportsObjectOf(lowerer, dep);
     if (g === null) return null;
     return { object: varRef(g.id, DYN, loc), key, req: null };
@@ -622,6 +645,7 @@ export function cjsExportsObjectMember(
   const req = inlineNamespaceRequireOf(lowerer, recv);
   if (req === null) return null;
   const target = cjsNamespaceTargetOf(lowerer, req.dep);
+  if (target !== null && cjsAccessorExportNames(target).has(key)) return null;
   const g = target === null ? null : cjsExportsObjectOf(lowerer, target);
   if (g === null) return null;
   return { object: varRef(g.id, DYN, loc), key, req };

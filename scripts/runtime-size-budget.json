@@ -10,8 +10,8 @@
       "n-body": 179040,
       "dynamic-properties": 849864,
       "http-signal": 1151368,
-      "abort-controller": 1498792,
-      "inspect-stack": 810480
+      "abort-controller": 1503912,
+      "inspect-stack": 810544
     }
   }
 }

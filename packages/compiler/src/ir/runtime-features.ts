@@ -2252,7 +2252,25 @@ const RUNTIME_FEATURE_RULES = {
    * islands can make frozen arrays too; executable-features adds those
    * facts. Selects the runtime's frozen-array walk (scr_array.c's
    * installer), which is otherwise unreachable and dropped. */
-  frozenArrays: rule({ fns: ["dyn.freeze", "array.freeze"] }),
+  frozenArrays: rule({
+    fns: [
+      "dyn.freeze",
+      "array.freeze",
+      // Seal and preventExtensions make an array's slots non-writable or the
+      // array non-extensible, and the walk answers their TypeErrors.
+      "dyn.seal",
+      "dyn.preventExtensions",
+      // publish() freezes the fields and arrays an object reaches.
+      "dc.publish",
+      // A defineProperty that writes writable: false makes a slot
+      // non-writable; the walk answers its TypeError.
+      "dyn.defineProperty",
+      "dyn.definePropertyShapes",
+    ],
+    // publish() is an intrinsic, not a libCall: it freezes every field and
+    // array the published object reaches.
+    expr: (node) => node.kind === "intrinsic" && node.name === "threads.publish",
+  }),
   /** A partial record assertion to a type whose values may be frozen
    * (scr_record_view_frozen.c): a view of such a type shares the frozen bit
    * with frozen records, and the unit tells the two apart. The frontend

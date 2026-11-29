@@ -107,7 +107,14 @@ export function executableLinkFeatures(
     ...(features.classTestPrototype ? { classTestPrototype: true } : {}),
     ...(features.recordSourceDelete ? { recordSourceDelete: true } : {}),
     ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
-    ...(features.frozenArrays || features.nodeIsland || features.nodeTest
+    // Conservative: a program that materializes the builtin table or reads
+    // the global object can reach the integrity builtins by name, and an
+    // island can hand a frozen array across; all keep the walk.
+    ...(features.frozenArrays ||
+    features.nodeIsland ||
+    features.nodeTest ||
+    features.builtinValues ||
+    features.hostAbsentGlobals
       ? { frozenArrays: true }
       : {}),
     ...(features.genBind ? { genBind: true } : {}),

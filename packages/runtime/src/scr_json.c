@@ -15742,6 +15742,9 @@ static ScrDyn *scr_dyn_handle_primitive(const ScrDyn *d, int hint, bool *hooked)
  * JS's Array.prototype.toString), plain objects answer
  * "[object Object]", and undefined/null throw Node's TypeError. Borrows
  * both; +1 result. */
+/* Defined below, beside the other ToPrimitive protocol helpers. */
+static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint, bool *handled);
+
 ScrStr *scr_dyn_to_string(const ScrDyn *d, const ScrStr *enc) {
   if (d->kind == SCR_DYN_PROXY) {
     ScrStr *text = scr_dyn_proxy_to_string(d);
@@ -15777,9 +15780,20 @@ ScrStr *scr_dyn_to_string(const ScrDyn *d, const ScrStr *enc) {
     return scr_f64_to_scrstr(d->v.num);
   case SCR_DYN_BOOL:
     return d->v.b ? scr_str_new("true", 4) : scr_str_new("false", 5);
-  case SCR_DYN_OBJ:
+  case SCR_DYN_OBJ: {
     if (scr_dyn_error_encoding(d) && !scr_dyn_property_owner(d, "toString", 8)) return scr_dyn_error_string(d);
+    /* ToString asks an own Symbol.toPrimitive member first, with the
+     * "string" hint; its primitive answer is the text Node prints. */
+    bool hooked = false;
+    ScrDyn *primitive = scr_dyn_exotic_to_primitive(d, "string", &hooked);
+    if (hooked) {
+      if (!primitive) return NULL;
+      ScrStr *text = scr_dyn_string_coerce(primitive);
+      scr_dyn_release(primitive);
+      return text;
+    }
     return scr_str_new("[object Object]", 15);
+  }
   case SCR_DYN_HANDLE:
   {
     bool hooked;
@@ -16131,6 +16145,16 @@ ScrStr *scr_dyn_string_coerce_js(const ScrDyn *d) {
     return out;
   }
   if (d->kind == SCR_DYN_OBJ) {
+    /* ToPrimitive asks an own Symbol.toPrimitive member first, with the
+     * conversion's hint, before toString and valueOf. */
+    bool exotic = false;
+    ScrDyn *exoticValue = scr_dyn_exotic_to_primitive(d, "string", &exotic);
+    if (exotic) {
+      if (!exoticValue) return NULL;
+      ScrStr *text = scr_dyn_string_coerce(exoticValue);
+      scr_dyn_release(exoticValue);
+      return text;
+    }
     static const char *const hint[2] = { "toString", "valueOf" };
     for (int i = 0; i < 2; i++) {
       const ScrDyn *owner = scr_dyn_property_owner(d, hint[i], strlen(hint[i]));
@@ -16189,13 +16213,20 @@ ScrStr *scr_util_to_usv_string(const ScrDyn *input) {
 static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint, bool *handled) {
   *handled = false;
   if (!scr_to_primitive_symbol || !scr_iterator_object(value)) return NULL;
-  ScrDyn *method = scr_dyn_reflect_get((ScrDyn *)value, scr_to_primitive_symbol, (ScrDyn *)value);
+  /* The receiver is borrowed from the caller, and both the member lookup
+   * and the call below run user code that may drop the last owning
+   * reference to it (a getter that deletes its own entry and answers a
+   * converter): hold it for the whole protocol. */
+  ScrDyn *self = scr_dyn_retain((ScrDyn *)value);
+  ScrDyn *method = scr_dyn_reflect_get(self, scr_to_primitive_symbol, self);
   if (!method) {
     *handled = true;
+    scr_dyn_release(self);
     return NULL;
   }
   if (method->kind == SCR_DYN_UNDEF || method->kind == SCR_DYN_NULL) {
     scr_dyn_release(method);
+    scr_dyn_release(self);
     return NULL;
   }
   *handled = true;
@@ -16224,16 +16255,18 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
     scr_throw_error_msg(SCR_ERR_TYPE, message->data, message->len);
     scr_str_release(message);
     scr_dyn_release(method);
+    scr_dyn_release(self);
     return NULL;
   }
   ScrStr *hint_text = scr_str_new(hint, strlen(hint));
   ScrDyn *argument = scr_dyn_new_str(hint_text);
   scr_str_release(hint_text);
-  scr_dyn_this_push_dyn(value);
+  scr_dyn_this_push_dyn(self);
   ScrDyn *primitive = scr_dyn_call(method, &argument, 1, "Symbol.toPrimitive");
   scr_dyn_this_pop();
   scr_dyn_release(argument);
   scr_dyn_release(method);
+  scr_dyn_release(self);
   if (!primitive) return NULL;
   if (scr_dyn_to_primitive_result_is_object(primitive)) {
     static const char message[] = "Cannot convert object to primitive value";
@@ -16317,14 +16350,9 @@ ScrStr *scr_dyn_proxy_to_string(const ScrDyn *proxy) {
 /* ToString, preserving the object protocol. */
 ScrStr *scr_util_to_string(const ScrDyn *input) {
   const ScrDyn *value = input ? input : scr_dyn_undefined();
-  bool handled;
-  ScrDyn *primitive = scr_dyn_exotic_to_primitive(value, "string", &handled);
-  if (handled) {
-    if (!primitive) return NULL;
-    ScrStr *text = scr_dyn_string_coerce(primitive);
-    scr_dyn_release(primitive);
-    return text;
-  }
+  /* scr_dyn_string_coerce_js performs the Symbol.toPrimitive step itself;
+   * running it here as well would read a getter twice (Node reads it once,
+   * and a getter that answers undefined would then be observed twice). */
   return scr_dyn_string_coerce_js(value);
 }
 
@@ -24725,6 +24753,14 @@ ScrError *scr_domex_new(const ScrDyn *message, const ScrDyn *name_or_options) {
   d->message = (message == NULL || message->kind == SCR_DYN_UNDEF)
                    ? scr_str_new("", 0)
                    : scr_dyn_string_coerce(message);
+  // A conversion can fail: a Symbol.toPrimitive hook (or a toString/valueOf
+  // it reaches) may throw or answer a non-primitive, which leaves NULL with
+  // the exception pending. Hand the partial error back rather than pass a
+  // NULL name on to the code lookup.
+  if (d->message == NULL) {
+    scr_error_release((ScrError *)d);
+    return NULL;
+  }
   const ScrDyn *no = name_or_options;
   if (no == NULL || no->kind == SCR_DYN_UNDEF) {
     d->name = scr_str_new("Error", 5);
@@ -24740,6 +24776,10 @@ ScrError *scr_domex_new(const ScrDyn *message, const ScrDyn *name_or_options) {
     if (nm) scr_dyn_retain(nm);
     d->name = nm ? scr_dyn_string_coerce(nm) : scr_str_new("undefined", 9);
     scr_dyn_release(nm);
+    if (d->name == NULL) {
+      scr_error_release((ScrError *)d);
+      return NULL;
+    }
     ScrDyn *cause = scr_dyn_obj_get(no, "cause", 5); /* borrowed; NULL = absent */
     if (cause) {
       d->has_cause = true;
@@ -24749,6 +24789,10 @@ ScrError *scr_domex_new(const ScrDyn *message, const ScrDyn *name_or_options) {
     /* Everything else ToStrings (Node: new DOMException('m', null) has
      * name "null", a number names its decimal rendering). */
     d->name = scr_dyn_string_coerce(no);
+    if (d->name == NULL) {
+      scr_error_release((ScrError *)d);
+      return NULL;
+    }
   }
   d->dom_code = scr_domex_code_of(d->name);
   return (ScrError *)d;
@@ -27648,6 +27692,18 @@ static ScrStr *scr_dyn_to_string_method_args(const ScrDyn *d, const ScrStr *enc,
     scr_jb_puts(&b, " is not a function");
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&b));
     return scr_str_new("", 0);
+  }
+  if (d->kind == SCR_DYN_OBJ) {
+    /* An explicit `.toString()` on a plain object answers the inherited
+     * Object.prototype.toString (its tag, or its Symbol.toStringTag).
+     * Symbol.toPrimitive belongs to String(obj) and templates, which
+     * scr_dyn_to_string performs. A checked Error view answers
+     * Error.prototype.toString (name: message, or whichever half is set)
+     * like the ToString path, not the object tag. */
+    if (scr_dyn_error_encoding(d) && !scr_dyn_property_owner(d, "toString", 8)) {
+      return scr_dyn_error_string(d);
+    }
+    return scr_dyn_object_tag(d);
   }
   return scr_dyn_to_string(d, enc);
 }

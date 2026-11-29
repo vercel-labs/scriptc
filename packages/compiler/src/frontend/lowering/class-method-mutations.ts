@@ -734,12 +734,19 @@ export function collectClassMethodMutations(
     };
     if (owners !== null)
       for (const cls of untypedClasses) {
+        // A dependency's unchecked JavaScript can declare a cyclic heritage
+        // (`class A extends A {}`, or a two-class cycle) in code the program
+        // never runs: the walk stops at a class it has already visited, so the
+        // census stays linear in the declarations instead of following the
+        // cycle forever.
         let hasMethod = false;
+        const visited = new Set<ClassNode>();
         for (
           let current: ClassNode | undefined = cls;
-          current !== undefined;
+          current !== undefined && !visited.has(current);
           current = classOfBase(current)
         ) {
+          visited.add(current);
           if (declaresMethod(current, name)) {
             hasMethod = true;
             break;

@@ -97,6 +97,13 @@ typedef struct ScrFiber ScrFiber;
  * owns no mapping the runtime can name (Windows fibers). The wasm trap guard
  * uses it to protect the real lowest page. */
 bool scr_fiber_native_stack(uintptr_t *low, size_t *size);
+/* Called with a fiber stack's mapping base whenever that mapping is
+ * unmapped (a spare-pool trim, the pool's clear, a free that does not
+ * pool). The wasm trap guard records which mappings already carry a guard
+ * page; a later mmap can hand back the same address for a fresh, writable
+ * stack, so that record must forget the mapping when it goes away. NULL
+ * until the wasm unit installs its handler. */
+extern void (*scr_wasm_stack_unmapped)(uintptr_t low);
 /* Spawn + run eagerly to the first suspension; returns the promise, +1. */
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack);
 /* The same for a module evaluation body, with SCR_MODULE_STACK instead of an

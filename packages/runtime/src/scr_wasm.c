@@ -634,14 +634,18 @@ static void scr_wasm_fault(int sig, siginfo_t *info, void *context) {
   scr_wasm_chain(sig, info, context);
 }
 
+static void scr_wasm_forget_stack(uintptr_t low);
+
 static void scr_wasm_install_handler(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = scr_wasm_fault;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
-  if (sigaction(SIGSEGV, &sa, &scr_wasm_prev_segv) == 0 && sigaction(SIGBUS, &sa, &scr_wasm_prev_bus) == 0)
+  if (sigaction(SIGSEGV, &sa, &scr_wasm_prev_segv) == 0 && sigaction(SIGBUS, &sa, &scr_wasm_prev_bus) == 0) {
     scr_wasm_handler_installed = true;
+    scr_wasm_stack_unmapped = scr_wasm_forget_stack;
+  }
 }
 
 /* The thread's own stack, which the system ends with a guard page. */
@@ -650,6 +654,17 @@ static _Thread_local uintptr_t scr_wasm_thread_low, scr_wasm_thread_high;
  * stack guard of the last stack the fallback below reasoned about. */
 static _Thread_local uintptr_t scr_wasm_guarded_low;
 static _Thread_local uintptr_t scr_wasm_guarded_stack;
+
+/* A fiber stack mapping is going away (scr_async.h scr_wasm_stack_unmapped):
+ * forget its guarded-page record, or a later mmap that reuses the address
+ * would skip installing the guard page on the fresh, writable mapping.
+ * Clearing both entries is conservative and cheap: the next export call
+ * re-checks, and an already-protected page takes a no-op mprotect. */
+static void scr_wasm_forget_stack(uintptr_t low) {
+  (void)low;
+  scr_wasm_guarded_low = 0;
+  scr_wasm_guarded_stack = 0;
+}
 
 /* Async fibers run on native mappings without a guard page (compiled code
  * checks scr_stack_guard instead), so recursion in translated code there

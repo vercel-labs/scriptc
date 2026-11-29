@@ -116,10 +116,22 @@ static SCR_TL size_t scr_fiber_spares_low;
 static SCR_TL double scr_fiber_trimmed_at;
 #endif
 
+/* See scr_async.h: the wasm trap guard's record of guarded mappings must
+ * forget a mapping when it is unmapped, or a later mmap at the same address
+ * would skip its guard page. */
+void (*scr_wasm_stack_unmapped)(uintptr_t low) = NULL;
+
+static void scr_fiber_stack_forget(void *stack) {
+  if (scr_wasm_stack_unmapped != NULL) scr_wasm_stack_unmapped((uintptr_t)stack);
+}
+
+
 static void scr_fiber_stacks_clear(void) {
 #ifndef SCR_ASAN_FIBERS
   while (scr_fiber_nspares > 0) {
-    (void)munmap(scr_fiber_spares[--scr_fiber_nspares], SCR_FIBER_STACK);
+    void *stack = scr_fiber_spares[--scr_fiber_nspares];
+    scr_fiber_stack_forget(stack);
+    (void)munmap(stack, SCR_FIBER_STACK);
     scr_fiber_spares[scr_fiber_nspares] = NULL;
   }
   scr_fiber_spares_low = 0;
@@ -136,7 +148,10 @@ static void scr_fiber_stacks_trim(double now, double wait) {
   }
   if (now - scr_fiber_trimmed_at < SCR_FIBER_TRIM_MS) return;
   size_t unused = scr_fiber_spares_low;
-  for (size_t i = 0; i < unused; i++) (void)munmap(scr_fiber_spares[i], SCR_FIBER_STACK);
+  for (size_t i = 0; i < unused; i++) {
+    scr_fiber_stack_forget(scr_fiber_spares[i]);
+    (void)munmap(scr_fiber_spares[i], SCR_FIBER_STACK);
+  }
   scr_fiber_nspares -= unused;
   memmove(scr_fiber_spares, scr_fiber_spares + unused, scr_fiber_nspares * sizeof *scr_fiber_spares);
   memset(scr_fiber_spares + scr_fiber_nspares, 0, unused * sizeof *scr_fiber_spares);
@@ -183,6 +198,7 @@ static void scr_fiber_stack_free(void *stack, size_t size) {
 #ifdef SCR_ASAN_FIBERS
   if (__lsan_unregister_root_region) __lsan_unregister_root_region(stack, size);
 #endif
+  scr_fiber_stack_forget(stack);
   (void)munmap(stack, size);
 }
 #endif

@@ -275,6 +275,7 @@ typedef enum {
   Y(ELD_HISTOGRAM) /* monitorEventLoopDelay IntervalHistogram (scr_perf_loop.c) */ \
   Y(HISTOGRAM) /* createHistogram RecordableHistogram (scr_perf_loop.c) */ \
   Y(INTL_DATE_TIME_FORMAT) /* Intl.DateTimeFormat (scr_intl.c) */ \
+  Y(INTL_LIST_FORMAT) /* Intl.ListFormat (scr_intl.c) */ \
   Y(INTL_NUMBER_FORMAT) /* Intl.NumberFormat (scr_intl.c) */ \
   Y(MAC) /* crypto.createMac's Mac (scr_lib.c) */ \
   Y(NET_BOUND_SOCKET) /* net.BoundSocket (scr_net.c) */ \
@@ -1080,6 +1081,12 @@ static inline const ScrDynTypedArrayOps *scr_dyn_typed_ref_array_ops(const ScrDy
 
 /* BORROWED member lookup on a SCR_DYN_OBJ; NULL when the key is absent. */
 ScrDyn *scr_dyn_obj_get(const ScrDyn *d, const char *key, size_t key_len);
+/* A member read for the iterator protocols (next/return): a property Get
+ * (accessors run once, as Node's does), a compiled generator's own method
+ * table first. +1, or NULL with the exception pending. */
+ScrDyn *scr_dyn_iterator_member(const ScrDyn *value, const char *key);
+/* V8's GetIterator TypeError for a value with no Symbol.iterator. Throws. */
+void scr_dyn_throw_not_iterable(const ScrDyn *value);
 /* Own-enumerable check on a SCR_DYN_OBJ. */
 bool scr_dyn_obj_enumerable(const ScrDyn *d, const char *key, size_t key_len);
 /* Stores own property `entry` of `source` on `target` with its attributes:
@@ -1123,6 +1130,11 @@ ScrArr *scr_dyn_for_in_key_strs(const ScrDyn *v);
 bool scr_dyn_for_in_stable(const ScrDyn *v);
 /* Object.keys as a native string[] (+1); NULL with an exception pending. */
 ScrArr *scr_dyn_obj_key_strs(const ScrDyn *v);
+
+/* The own string keys a property copy snapshots (Node's [[OwnPropertyKeys]],
+ * strings only and without the enumerable filter). +1; NULL with the
+ * exception pending. */
+ScrArr *scr_dyn_own_key_strs_all(const ScrDyn *v);
 /* Object.entries as owned (key, value) pairs: compiled code moves each
  * pair into a native [string, any] row, then frees the snapshot with
  * scr_dyn_entry_pairs_free. NULL with an exception pending. */
@@ -1403,6 +1415,32 @@ extern ScrDyn *(*scr_dyn_global_constructor_opt_hook)(const char *name);
  * `constructor` (a DataView's, a DOMException's) with the global's own value
  * where it is set and keeps its named refusal where it is NULL. */
 extern ScrDyn *(*scr_dyn_global_constructor_hook)(const ScrStr *name);
+/* The constructors a dynamic `new` of an interned global builds, installed
+ * by the compiler from main() only for programs whose features reach the
+ * family (date / mapSet / weakCollections / nodeIsland). A NULL hook answers
+ * the same TypeError a class whose implementing unit is not linked raises;
+ * a program that never constructs one keeps the family's unit out of the
+ * link through section collection. `args` is the argument array and `argc`
+ * its length, exactly as dyn_global_construct receives them. */
+typedef ScrDyn *(*ScrDynGlobalCtorFn)(const ScrDyn *args, size_t argc);
+/* Installs the handle `.constructor` hooks scr_json.c reads. Emitted from
+ * main() for every program that links this unit (features.dynInvoke), which
+ * is exactly when the startup constructor used to run. */
+void scr_dyn_global_constructor_install(void);
+/* Installs one constructor family. The install functions live here, in the
+ * optional unit, and ask the family's unit for its hook: the only symbol
+ * edge is from this unit to an always-linked base unit (scr_lib.c) or to
+ * scr_json.c, so no always-linked unit carries an undefined reference to an
+ * optional one on any object format. Emitted from main() only when the
+ * program links this unit and can reach the family. */
+void scr_dyn_ctor_date_install(void);
+/* Map, Set, WeakMap, WeakSet and WeakRef (all five live in scr_json.c). */
+void scr_dyn_ctor_collections_install(void);
+/* The family's hook, defined by the unit that builds it (scr_lib.c's Date,
+ * scr_json.c's collections). */
+ScrDynGlobalCtorFn scr_dyn_ctor_date_vtable(void);
+/* Fills `out` in order: Map, Set, WeakMap, WeakSet, WeakRef. */
+void scr_dyn_ctor_collections_vtable(ScrDynGlobalCtorFn *out);
 /* The interned function value of an error constructor ("TypeError"), or
  * NULL for other names. */
 ScrDyn *scr_dyn_error_constructor(const char *name);
@@ -1671,6 +1709,10 @@ ScrDyn *scr_dyn_new_typed_ref_traced(
     const char *type_key, size_t type_key_len,
     ScrDyn *(*materialize)(void *),
     void (*commit)(void *, const ScrDyn *));
+/* Intern a type key built at run time (a stack buffer): the typed reference
+ * stores the returned pointer, which lives as long as the process. */
+const char *scr_dyn_type_key_intern(const char *key, size_t len);
+
 ScrDyn *scr_dyn_new_typed_ref_observed(
     void *ptr, void *(*retain)(void *), void (*release)(void *),
     const char *type_key, size_t type_key_len,
@@ -2258,6 +2300,12 @@ ScrStr *scr_dyn_proxy_to_string(const ScrDyn *proxy);
  * enc — utf8 default; strings/numbers/booleans/arrays/objects answer
  * JS-exactly; undefined/null throw the catchable TypeError). Borrows; +1. */
 ScrStr *scr_dyn_to_string(const ScrDyn *d, const ScrStr *enc);
+/** V8's side-effect-free string of a value, the text Node quotes in an
+ * unhandled-rejection message and in Intl.ListFormat's element TypeError:
+ * primitives as String() answers, an array as [object Array], an object with
+ * its own toString as [object Object], any other object as #<Constructor>,
+ * and the builtins V8 never exposes as a toString tag as #<Name>. +1. */
+ScrStr *scr_dyn_side_effect_free_string(const ScrDyn *value);
 /* The method-call spelling `d.toString(enc?)`: identical, except a
  * null-prototype dictionary throws "<what> is not a function" — its
  * prototype chain has no toString (Node's answer). */

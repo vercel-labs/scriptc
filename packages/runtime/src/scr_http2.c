@@ -4925,9 +4925,13 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
       for (size_t i = 0; i < h->n; i++)
         block_bytes += h->names[i]->len + h->values[i]->len + 32;
       if (s->mem_used > s->max_session_memory) {
-        /* What the session already carries passes the budget: Node answers a
-         * new stream with ENHANCE_YOUR_CALM (retrying cannot help), and the
-         * live streams keep running. */
+        /* Node 24 admits the next request when only application-queued
+         * response bytes have passed its budget (it does not count those),
+         * and closes the session when the budget it does count is exceeded.
+         * This accounting counts a response's flow-control-blocked bytes
+         * toward maxSessionMemory, so a session already over the budget
+         * answers the stream with ENHANCE_YOUR_CALM: retrying cannot help,
+         * and the live streams keep running. */
         scr_h2_send_rst(s, stream_id, 11 /* NGHTTP2_ENHANCE_YOUR_CALM */);
         return;
       }

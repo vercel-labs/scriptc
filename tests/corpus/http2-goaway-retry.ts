@@ -70,10 +70,12 @@ function close(server: http2.Http2Server): Promise<void> {
     });
     client.on("close", () => {
       lines.push(`A client closed attempts=${attempts}`);
+      client.destroy();
       resolve();
     });
     setTimeout(() => {
       lines.push(`A watchdog attempts=${attempts}`);
+      client.destroy();
       resolve();
     }, 2000);
   });
@@ -137,10 +139,12 @@ function close(server: http2.Http2Server): Promise<void> {
     client.on("goaway", (code, last) => lines.push(`B client goaway ${code} last=${last}`));
     client.on("close", () => {
       lines.push("B client closed");
+      client.destroy();
       resolve();
     });
     setTimeout(() => {
       lines.push("B watchdog");
+      client.destroy();
       resolve();
     }, 2000);
   });
@@ -182,6 +186,7 @@ function close(server: http2.Http2Server): Promise<void> {
     });
     setTimeout(() => {
       lines.push(`C timer fired attempts=${attempts}`);
+      client.destroy();
       resolve();
     }, 500);
   });

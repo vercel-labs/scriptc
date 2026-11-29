@@ -116,6 +116,12 @@ function mayBeCallable(lowerer: Lowerer, type: ts.Type): boolean {
     if (part.flags & PRIMITIVE) continue;
     if (part.flags & open || checker.getCallSignatures(part).length > 0) return true;
     if (ts.symbolNameOf(part.getSymbol()) === "Function") return true;
+    // `object` (the NonPrimitive intrinsic) and the EMPTY type admit every
+    // function value, so neither can prove the value is not callable: a
+    // namespace export or a member typed `object` may hold the function
+    // Node would adopt as a `then`.
+    if (part.flags & ts.TypeFlags.NonPrimitive) return true;
+    if (checker.getPropertiesOfType(part).length === 0) return true;
   }
   return false;
 }

@@ -998,6 +998,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "error.captureStackTrace",
   "error.ctorOptions",
   "error.newAggregate",
+  "error.newDom",
   "error.newSuppressed",
   "error.toString",
   "error.stack",

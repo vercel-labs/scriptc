@@ -1,3 +1,4 @@
+import { cjsPartialCaptureVar } from "../cjs-exports-object.js";
 import { isNavigatorGlobal } from "../builtins/navigator.js";
 import { isTerminalStreamMethodRead } from "../builtins/process.js";
 import { memberCallHolder, withMemberCallReceiver } from "../member-call-receivers.js";
@@ -444,8 +445,11 @@ export function lowerOptionalChain(
         type: STRING,
         loc: locOf(expr.name),
       };
+      // A require binding keeps the object require() answered: the optional
+      // member read goes through THAT object, not the live replacement.
+      const captured = cjsPartialCaptureVar(lowerer, recvNode, loc);
       return lowerer.maybeNarrow(
-        { kind: "dynKeyGet", key, optional: true, value: receiver, type: DYN, loc },
+        { kind: "dynKeyGet", key, optional: true, value: captured ?? receiver, type: DYN, loc },
         expr,
       );
     }

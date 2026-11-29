@@ -457,6 +457,11 @@ static bool scr_blob_chain_validate(ScrBlobChain *chain, size_t off, size_t len)
   while (ok && n > 0) {
     ScrBlobWindow *frame = &stack[n - 1];
     ScrBlobChain *c = frame->chain;
+    /* A push can move the stack, so this iteration's window is copied out
+     * before any push can reallocate it; `frame` itself is not touched
+     * again after a push. */
+    size_t window_at = frame->at;
+    size_t window_end = frame->end;
     if (frame->seg >= c->nsegs) {
       n--;
       continue;
@@ -466,8 +471,8 @@ static bool scr_blob_chain_validate(ScrBlobChain *chain, size_t off, size_t len)
     size_t seg_end = frame->base + seg->len;
     frame->base = seg_end;
     frame->seg++;
-    bool whole = frame->at == 0 && frame->end == c->len;
-    bool overlap = seg->len != 0 && seg_start < frame->end && frame->at < seg_end;
+    bool whole = window_at == 0 && window_end == c->len;
+    bool overlap = seg->len != 0 && seg_start < window_end && window_at < seg_end;
     if (!(whole || overlap) || seg->source == NULL) continue;
     if (scr_blob_source_is_chain(seg->source)) {
       /* The recursive validation asked this part for the empty window at
@@ -479,8 +484,8 @@ static bool scr_blob_chain_validate(ScrBlobChain *chain, size_t off, size_t len)
        * that descent validates its own window; visit it here too, so a stale
        * file inside a nested part is found before any output is allocated. */
       if (overlap) {
-        size_t from = frame->at > seg_start ? frame->at - seg_start : 0;
-        size_t to = seg_end < frame->end ? seg->len : frame->end - seg_start;
+        size_t from = window_at > seg_start ? window_at - seg_start : 0;
+        size_t to = seg_end < window_end ? seg->len : window_end - seg_start;
         if (scr_blob_visit_add(&seen, inner, seg->source_off + from, seg->source_off + to))
           scr_blob_window_push(&stack, &n, &cap, inner, seg->source_off + from,
                                seg->source_off + to);

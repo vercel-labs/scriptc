@@ -1,0 +1,841 @@
+/* Which members of a package record type the program's reachable code reads.
+ *
+ * A package's interfaces describe the whole surface its values have; a
+ * program that compiles against them uses a few members of each. Mapping a
+ * package record's full surface walks every member's type, and a fluent
+ * wrapper family (`optional(): ZodOptional<this>`, `array(): ZodArray<this>`,
+ * …) is an unbounded fan-out of checker instantiations: zod 4.6.7's
+ * `stringbool` type reaches 227,549 distinct types before the type walk's
+ * step budget stops the build (SC2016).
+ *
+ * This analysis answers, per instantiated checker type, which member names
+ * reached code reads — directly, through destructuring, `in`, reflection, or
+ * through a value flow from the place the program holds — so the mapper can
+ * map only those and leave the rest out of the record's compiled shape. It
+ * computes before any lowering, from the AST and the checker alone (no
+ * mapType call, no lowering state), and only for programs that load a
+ * package file at all.
+ *
+ * Reachability gates the walk: user code is walked in full; package code is
+ * walked at its top level and at the functions its reachable members name,
+ * so an unused package method never demands anything.
+ *
+ * The answer must be conservative in one direction: a member the program
+ * reads must never be omitted. Widening triggers (whole-object observation,
+ * dynamic keys, escapes to unknown/any, island crossings) turn a narrowed
+ * type into "all", so the mapper then maps the full shape exactly as before.
+ * Where the analysis cannot decide, it widens — never narrows. */
+
+import * as ts from "../ts7/adapter.js";
+import { isDeclBoundaryFile } from "../decl-projection.js";
+import { isProvenanceSourceFile } from "../provenance-registry.js";
+import { isInstalledPackagePath } from "../resolve.js";
+import { workspacePackageOfPath } from "../workspace-registry.js";
+import type { SrcLoc } from "../../ir/ir.js";
+
+/** Why a whole package record is demanded (every member of it). */
+export type WholeObjectReason =
+  | "dynamic-key-access"
+  | "computed-destructure"
+  | "object-rest"
+  | "dynamic-in"
+  | "object-spread"
+  | "for-in"
+  | "object-reflection"
+  | "json-stringify"
+  | "inspect"
+  | "structured-clone"
+  | "escape-to-dynamic"
+  | "library-export";
+
+/** A non-regular self-embedding demand cycle: the demand grew through the
+ * same member at another instantiation, so no finite shape covers it. */
+export interface PackageMemberCycle {
+  member: string;
+  repeatedTarget: string;
+  site: SrcLoc | null;
+}
+
+export type PackageMemberDemand =
+  | { kind: "all"; reason: WholeObjectReason; site: SrcLoc | null }
+  | { kind: "subset"; members: ReadonlySet<string> }
+  | ({ kind: "cycle" } & PackageMemberCycle);
+
+/** The most flow edges one demand propagates through before the analysis
+ * stops and calls it a self-embedding cycle. */
+const MAX_FLOW_INDUCTION_DEPTH = 16;
+/** The most literal keys an element access or `in` may enumerate. */
+const MAX_LITERAL_KEYS = 64;
+/** The most rounds of fixpoint + deferred-method waking. */
+const MAX_ROUNDS = 8;
+
+const locOf = (node: ts.Node): SrcLoc => {
+  const sf = ts.getSourceFileOfNode(node);
+  return { file: sf.fileName, start: node.pos, end: node.end };
+};
+
+/** Whether a source file is package code for this analysis: an installed
+ * package's declaration or source file, a provenance source tree file, or a
+ * workspace package's file — never the standard library and never the
+ * declaration boundary's generated types. */
+export function isPackageFile(
+  sf: ts.SourceFile,
+  isStdlibFile: (sf: ts.SourceFile) => boolean,
+): boolean {
+  if (isStdlibFile(sf)) return false;
+  if (isDeclBoundaryFile(sf.fileName)) return false;
+  return (
+    isProvenanceSourceFile(sf.fileName) ||
+    isInstalledPackagePath(sf.fileName) ||
+    workspacePackageOfPath(sf.fileName) !== null
+  );
+}
+
+interface FlowEdge {
+  from: ts.Type;
+  to: ts.Type;
+  depth: number;
+}
+
+interface DemandState {
+  /** type id -> demanded member names. */
+  readonly demands: Map<number, Set<string>>;
+  /** type id -> the whole record is demanded. */
+  readonly whole: Map<number, { reason: WholeObjectReason; site: SrcLoc | null }>;
+  /** type id -> the demand grew through a non-regular self-embedding. */
+  readonly cycles: Map<number, PackageMemberCycle>;
+  /** Every type the analysis saw, by id. */
+  readonly types: Map<number, ts.Type>;
+  /** type id -> its package-declared property names (cached). */
+  readonly packageProps: Map<number, Set<string> | null>;
+  /** Flow edges still to process. */
+  pendingFlows: FlowEdge[];
+}
+
+/** The analysis's answer, queried by the mapper. */
+export class PackageMemberReachability {
+  constructor(
+    private readonly checker: ts.TypeChecker,
+    private readonly isStdlibFile: (sf: ts.SourceFile) => boolean,
+    private readonly state: DemandState,
+  ) {}
+
+  /** The demand of `type`, or null when the type carries no package-declared
+   * properties (nothing to narrow). */
+  demandFor(type: ts.Type): PackageMemberDemand | null {
+    const id = (type as { id?: number }).id;
+    if (id === undefined) return null;
+    const cycle = this.state.cycles.get(id);
+    if (cycle !== undefined) return { kind: "cycle", ...cycle };
+    if (this.packagePropertyNames(type) === null) return null;
+    const all = this.state.whole.get(id);
+    if (all !== undefined) return { kind: "all", reason: all.reason, site: all.site };
+    return { kind: "subset", members: this.state.demands.get(id) ?? new Set() };
+  }
+
+  /** True when `prop` is declared only by package files (or is a synthesized
+   * member of a package-declared mapped type). */
+  /** A stable digest of every answer, for SCRIPTC_LOWERING_FACTS_VERIFY. */
+  digest(): string {
+    const parts: string[] = [];
+    for (const [id, members] of [...this.state.demands].sort((a, b) => a[0] - b[0]))
+      parts.push(`d${id}:${[...members].sort().join(",")}`);
+    for (const [id, whole] of [...this.state.whole].sort((a, b) => a[0] - b[0]))
+      parts.push(`a${id}:${whole.reason}`);
+    for (const [id, cycle] of [...this.state.cycles].sort((a, b) => a[0] - b[0]))
+      parts.push(`c${id}:${cycle.member}:${cycle.repeatedTarget}`);
+    return parts.join("|");
+  }
+
+  isPackageProperty(prop: ts.Symbol, owner: ts.Type): boolean {
+    const declarations = prop.declarations;
+    if (declarations.length > 0)
+      return declarations.every((d) => isPackageFile(ts.getSourceFileOfNode(d), this.isStdlibFile));
+    const sym = owner.getAliasSymbol() ?? owner.getSymbol();
+    const ownerDecls = sym?.declarations ?? [];
+    return (
+      ownerDecls.length > 0 &&
+      ownerDecls.every((d) => isPackageFile(ts.getSourceFileOfNode(d), this.isStdlibFile))
+    );
+  }
+
+  /** The package-declared own property names of `type`, or null when the
+   * type has none (or every property is program-declared). */
+  packagePropertyNames(type: ts.Type): Set<string> | null {
+    const id = (type as { id?: number }).id;
+    if (id === undefined) return null;
+    const known = this.state.packageProps.get(id);
+    if (known !== undefined) return known;
+    let names: Set<string> | null = null;
+    if ((type.flags & ts.TypeFlags.Object) !== 0) {
+      for (const prop of this.checker.getPropertiesOfType(type)) {
+        if (!this.isPackageProperty(prop, type)) continue;
+        const name = ts.symbolName(prop);
+        if (name.startsWith("__@")) continue;
+        (names ??= new Set()).add(name);
+      }
+    }
+    this.state.packageProps.set(id, names);
+    return names;
+  }
+}
+
+/** The program's package member reachability: null when the loaded program
+ * has no package file (zero work, zero shape changes). */
+export function computePackageMemberReachability(
+  program: ts.Program,
+  moduleOrder: readonly ts.SourceFile[],
+  entry: ts.SourceFile,
+  isStdlibFile: (sf: ts.SourceFile) => boolean,
+): PackageMemberReachability | null {
+  if (!program.getSourceFiles().some((sf) => isPackageFile(sf, isStdlibFile))) return null;
+  const checker = program.getTypeChecker();
+  const state: DemandState = {
+    demands: new Map(),
+    whole: new Map(),
+    cycles: new Map(),
+    types: new Map(),
+    packageProps: new Map(),
+    pendingFlows: [],
+  };
+  const analysis = new PackageMemberReachability(checker, isStdlibFile, state);
+  const walker = new ReachabilityWalker(checker, isStdlibFile, state, analysis);
+  walker.run(moduleOrder, entry);
+  const fixpoint = new DemandFixpoint(checker, state);
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    fixpoint.run();
+    if (!walker.wakeDeferredMembers(analysis, state)) break;
+  }
+  return analysis;
+}
+
+/* -------------------------------------------------------------------------
+ * The AST walk: reachable code only, seeding direct reads and flow edges.
+ * ---------------------------------------------------------------------- */
+
+class ReachabilityWalker {
+  /** Package function/const/class declarations, by the symbol the program
+   * reads them through. */
+  private readonly packageDeclarations = new Map<ts.Symbol, ts.Node>();
+  /** Package object-literal members by name, woken by demand. */
+  private readonly deferredPackageMethods = new Map<string, { type: ts.Type; node: ts.Node }[]>();
+  private readonly walkedNodes = new Set<ts.Node>();
+  private readonly walkedSymbols = new Set<ts.Symbol>();
+  private readonly pendingBodies: ts.Node[] = [];
+
+  constructor(
+    private readonly checker: ts.TypeChecker,
+    private readonly isStdlibFile: (sf: ts.SourceFile) => boolean,
+    private readonly state: DemandState,
+    private readonly analysis: PackageMemberReachability,
+  ) {}
+
+  run(moduleOrder: readonly ts.SourceFile[], entry: ts.SourceFile): void {
+    for (const sf of moduleOrder) {
+      if (isPackageFile(sf, this.isStdlibFile)) this.indexPackageFile(sf);
+      else this.walkList(sf.statements.nodes);
+    }
+    if (!moduleOrder.includes(entry) && !isPackageFile(entry, this.isStdlibFile))
+      this.walkList(entry.statements.nodes);
+    this.drainBodies();
+  }
+
+  /** Walks the deferred package methods whose member a type now demands;
+   * true when any body was walked (another fixpoint round is worth it). */
+  wakeDeferredMembers(analysis: PackageMemberReachability, _state: DemandState): boolean {
+    let woke = false;
+    for (const [name, entries] of this.deferredPackageMethods) {
+      for (const entry of entries) {
+        if (this.walkedNodes.has(entry.node)) continue;
+        const demand = analysis.demandFor(entry.type);
+        if (demand === null) continue;
+        const wanted =
+          demand.kind === "all" || (demand.kind === "subset" && demand.members.has(name));
+        if (!wanted) continue;
+        this.pendingBodies.push(entry.node);
+        woke = true;
+      }
+    }
+    if (woke) this.drainBodies();
+    return woke;
+  }
+
+  private drainBodies(): void {
+    while (this.pendingBodies.length > 0) {
+      const node = this.pendingBodies.pop()!;
+      this.walk(node);
+    }
+  }
+
+  /** A package file: index top-level declarations; walk only top-level
+   * statements (never function bodies or dead pure const initializers). */
+  private indexPackageFile(sf: ts.SourceFile): void {
+    for (const statement of sf.statements.nodes) {
+      if (ts.isVariableStatement(statement)) {
+        for (const decl of statement.declarationList.declarations.nodes) {
+          if (ts.isIdentifier(decl.name)) {
+            const sym = this.checker.getSymbolAtLocation(decl.name);
+            if (sym !== undefined) this.packageDeclarations.set(sym, decl);
+          }
+          if (decl.initializer !== undefined) this.walk(decl.initializer);
+        }
+        continue;
+      }
+      if (
+        (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) &&
+        statement.name !== undefined
+      ) {
+        const sym = this.checker.getSymbolAtLocation(statement.name);
+        if (sym !== undefined) this.packageDeclarations.set(sym, statement);
+        continue;
+      }
+      this.walk(statement);
+    }
+  }
+
+  private walkList(nodes: readonly ts.Node[]): void {
+    for (const node of nodes) this.walk(node);
+  }
+
+  /** Enqueues a package declaration's body when reached code names it. */
+  private reachSymbol(node: ts.Node): void {
+    if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return;
+    const sym = this.checker.getSymbolAtLocation(node);
+    if (sym === undefined) return;
+    const decl = this.packageDeclarations.get(sym);
+    if (decl === undefined || this.walkedSymbols.has(sym)) return;
+    this.walkedSymbols.add(sym);
+    this.pendingBodies.push(decl);
+  }
+
+  private walk(node: ts.Node): void {
+    if (this.walkedNodes.has(node)) return;
+    this.walkedNodes.add(node);
+    if (this.isDeferredPackageMethod(node)) return;
+
+    if (ts.isPropertyAccessExpression(node)) {
+      this.reachSymbol(node.expression);
+      this.seedMemberRead(node.expression, node.name.text);
+    } else if (ts.isElementAccessExpression(node)) {
+      this.reachSymbol(node.expression);
+      this.seedElementRead(node);
+    } else if (ts.isBinaryExpression(node)) {
+      this.seedBinary(node);
+    } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      this.seedCall(node);
+      this.reachSymbol(node.expression);
+    } else if (ts.isVariableDeclaration(node)) {
+      this.seedDeclaration(node);
+    } else if (ts.isSpreadAssignment(node) || ts.isSpreadElement(node)) {
+      this.widen(node.expression, "object-spread", locOf(node));
+    } else if (ts.isForInStatement(node)) {
+      this.widen(node.expression, "for-in", locOf(node));
+    } else if (ts.isAwaitExpression(node)) {
+      for (const part of this.constituents(this.typeOf(node.expression)))
+        this.demand(part, "then", locOf(node));
+    } else if (ts.isTemplateExpression(node)) {
+      for (const span of node.templateSpans.nodes) this.demandStringConversion(span.expression);
+    } else if (ts.isBindingElement(node)) {
+      this.seedBindingElement(node);
+    }
+
+    ts.forEachChild(node, (child) => this.walk(child));
+  }
+
+  private demandStringConversion(node: ts.Expression): void {
+    const site = locOf(node);
+    for (const part of this.constituents(this.typeOf(node))) {
+      this.demand(part, "toString", site);
+      this.demand(part, "valueOf", site);
+    }
+  }
+
+  /** A body declared inside a package object literal: deferred until its
+   * member is demanded on the literal's type. */
+  private isDeferredPackageMethod(node: ts.Node): boolean {
+    const parent = node.parent;
+    if (parent === undefined || !ts.isObjectLiteralExpression(parent)) return false;
+    let nameNode: ts.Node | undefined;
+    if (
+      ts.isMethodDeclaration(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node) ||
+      ts.isPropertyAssignment(node)
+    )
+      nameNode = (node as { name?: ts.Node }).name;
+    else if (ts.isPropertyDeclaration(node)) nameNode = node.name;
+    if (nameNode === undefined || !ts.isIdentifier(nameNode)) return false;
+    if (!isPackageFile(ts.getSourceFileOfNode(node), this.isStdlibFile)) return false;
+    const owner = this.checker.getTypeAtLocation(parent);
+    const name = nameNode.text;
+    let byName = this.deferredPackageMethods.get(name);
+    if (byName === undefined) this.deferredPackageMethods.set(name, (byName = []));
+    byName.push({ type: owner, node });
+    return true;
+  }
+
+  private seedMemberRead(receiver: ts.Expression, member: string): void {
+    const site = locOf(receiver);
+    for (const part of this.constituents(this.typeOf(receiver))) this.demand(part, member, site);
+  }
+
+  private seedElementRead(node: ts.ElementAccessExpression): void {
+    const site = locOf(node);
+    const keys = this.literalKeys(node.argumentExpression);
+    for (const part of this.constituents(this.typeOf(node.expression))) {
+      if (keys === null) this.widenType(part, "dynamic-key-access", site);
+      else for (const key of keys) this.demand(part, key, site);
+    }
+  }
+
+  private seedBinary(node: ts.BinaryExpression): void {
+    const site = locOf(node);
+    const op = node.operatorToken.kind;
+    if (op === ts.SyntaxKind.InKeyword) {
+      const keys = this.literalKeys(node.left);
+      for (const part of this.constituents(this.typeOf(node.right))) {
+        if (keys === null) this.widenType(part, "dynamic-in", site);
+        else for (const key of keys) this.demand(part, key, site);
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(node.left)) {
+      this.seedMemberRead(node.left.expression, node.left.name.text);
+      this.addFlow(this.typeOf(node.right), this.typeOf(node.left), site);
+    } else if (ts.isElementAccessExpression(node.left)) {
+      const keys = this.literalKeys(node.left.argumentExpression);
+      for (const part of this.constituents(this.typeOf(node.left.expression))) {
+        if (keys === null) this.widenType(part, "dynamic-key-access", site);
+        else for (const key of keys) this.demand(part, key, site);
+      }
+      this.addFlow(this.typeOf(node.right), this.typeOf(node.left), site);
+    } else if (op === ts.SyntaxKind.EqualsToken) {
+      this.addFlow(this.typeOf(node.right), this.typeOf(node.left), site);
+    }
+  }
+
+  private seedCall(node: ts.CallExpression | ts.NewExpression): void {
+    const site = locOf(node);
+    this.seedWholeObjectCall(node);
+    const signature = this.checker.getResolvedSignature(node);
+    if (signature === undefined) return;
+    const params = signature.getParameters();
+    const args = node.arguments?.nodes ?? [];
+    for (let i = 0; i < args.length; i++) {
+      const param = params[i];
+      if (param === undefined) break;
+      const paramType = this.checker.getTypeOfSymbol(param);
+      this.addFlow(this.typeOf(args[i]!), paramType, site);
+      this.addCallbackFlow(this.typeOf(args[i]!), paramType, site);
+    }
+    // Per-call-site generic substitution: a demand on the declaration's type
+    // parameter (the declared parameter type) reaches this call's instantiated
+    // type through a flow edge; no other call site sees it.
+    const decl = signature.declaration;
+    if (decl !== undefined && ts.isFunctionLike(decl)) {
+      const declParams = decl.parameters.nodes ?? [];
+      for (let i = 0; i < Math.min(declParams.length, params.length); i++) {
+        const typeNode = declParams[i]!.type;
+        if (typeNode !== undefined)
+          this.addFlow(
+            this.checker.getTypeOfSymbol(params[i]!),
+            this.checker.getTypeAtLocation(typeNode),
+            site,
+          );
+      }
+      const declRet = (decl as { type?: ts.TypeNode }).type;
+      if (declRet !== undefined && ts.isCallExpression(node))
+        this.addFlow(this.typeOf(node), this.checker.getTypeAtLocation(declRet), site);
+    }
+    const ret = this.checker.getReturnTypeOfSignature(signature);
+    this.addFlow(ret, this.typeOf(node), site);
+  }
+
+  /** Whole-object observations by well-known library call. */
+  private seedWholeObjectCall(node: ts.CallExpression | ts.NewExpression): void {
+    const callee = node.expression;
+    if (callee === undefined) return;
+    const site = locOf(node);
+    let name: string | null = null;
+    let receiver: string | null = null;
+    if (ts.isPropertyAccessExpression(callee)) {
+      name = callee.name.text;
+      if (ts.isIdentifier(callee.expression)) receiver = callee.expression.text;
+    } else if (ts.isIdentifier(callee)) {
+      receiver = callee.text;
+    }
+    if (name === null) return;
+    const args = node.arguments?.nodes ?? [];
+    const first = args[0];
+    if (receiver === "JSON" && name === "stringify") {
+      if (first !== undefined) this.widenRecursive(first, "json-stringify", site);
+      return;
+    }
+    if (receiver === "Object") {
+      if (name === "hasOwn" || name === "getOwnPropertyDescriptor") {
+        const keys = args[1] !== undefined ? this.literalKeys(args[1]!) : null;
+        if (first !== undefined && keys !== null) {
+          for (const part of this.constituents(this.typeOf(first)))
+            for (const key of keys) this.demand(part, key, site);
+        } else if (first !== undefined) this.widen(first, "object-reflection", site);
+        return;
+      }
+      if (
+        name === "keys" ||
+        name === "values" ||
+        name === "entries" ||
+        name === "getOwnPropertyNames" ||
+        name === "getOwnPropertyDescriptors" ||
+        name === "assign"
+      ) {
+        const target = name === "assign" ? args[1] : first;
+        if (target !== undefined) this.widen(target, "object-reflection", site);
+        return;
+      }
+    }
+    if (receiver === "Reflect" && (name === "get" || name === "has")) {
+      const keys = args[1] !== undefined ? this.literalKeys(args[1]!) : null;
+      if (first !== undefined && keys !== null) {
+        for (const part of this.constituents(this.typeOf(first)))
+          for (const key of keys) this.demand(part, key, site);
+      } else if (first !== undefined) this.widen(first, "object-reflection", site);
+      return;
+    }
+    if (receiver === "Reflect" && name === "ownKeys") {
+      if (first !== undefined) this.widen(first, "object-reflection", site);
+      return;
+    }
+    if (name === "inspect" || name === "structuredClone") {
+      if (first !== undefined)
+        this.widenRecursive(first, name === "inspect" ? "inspect" : "structured-clone", site);
+      return;
+    }
+    if (
+      receiver === "console" &&
+      (name === "log" ||
+        name === "dir" ||
+        name === "error" ||
+        name === "warn" ||
+        name === "info" ||
+        name === "debug")
+    ) {
+      for (const arg of args) this.widenRecursive(arg, "inspect", site);
+    }
+  }
+
+  private seedDeclaration(node: ts.VariableDeclaration): void {
+    if (node.initializer === undefined) return;
+    const site = locOf(node.initializer);
+    const initializerType = this.typeOf(node.initializer);
+    const target =
+      node.type !== undefined ? this.checker.getTypeAtLocation(node.type) : initializerType;
+    this.addFlow(initializerType, target, site);
+    if (!ts.isIdentifier(node.name)) {
+      for (const part of this.constituents(initializerType))
+        this.demandPattern(part, node.name, site);
+    }
+  }
+
+  private demandPattern(type: ts.Type, pattern: ts.BindingName, site: SrcLoc): void {
+    if (!ts.isObjectBindingPattern(pattern)) return;
+    for (const element of pattern.elements.nodes) {
+      if (element.dotDotDotToken !== undefined) {
+        this.widenType(type, "object-rest", site);
+        continue;
+      }
+      const name = this.bindingName(element);
+      if (name === null) this.widenType(type, "computed-destructure", site);
+      else this.demand(type, name, site);
+    }
+  }
+
+  private seedBindingElement(node: ts.BindingElement): void {
+    const parent = node.parent;
+    if (parent === undefined || !ts.isObjectBindingPattern(parent)) return;
+    const source = this.bindingSourceType(parent);
+    if (source === null) return;
+    const site = locOf(node);
+    for (const part of this.constituents(source)) {
+      if (node.dotDotDotToken !== undefined) {
+        this.widenType(part, "object-rest", site);
+        continue;
+      }
+      const name = this.bindingName(node);
+      if (name === null) this.widenType(part, "computed-destructure", site);
+      else this.demand(part, name, site);
+      if (node.initializer !== undefined)
+        this.addFlow(this.typeOf(node.initializer), this.typeOf(node), site);
+    }
+  }
+
+  private bindingSourceType(pattern: ts.ObjectBindingPattern): ts.Type | null {
+    const parent = pattern.parent;
+    if (
+      parent !== undefined &&
+      ts.isVariableDeclaration(parent) &&
+      parent.initializer !== undefined
+    )
+      return this.typeOf(parent.initializer);
+    return this.checker.getTypeAtLocation(pattern);
+  }
+
+  private bindingName(node: ts.BindingElement): string | null {
+    const named = node.propertyName ?? node.name;
+    return ts.isIdentifier(named) ? named.text : null;
+  }
+
+  private addCallbackFlow(from: ts.Type, to: ts.Type, _site: SrcLoc): void {
+    const fromSigs = this.checker.getCallSignatures(from);
+    const toSigs = this.checker.getCallSignatures(to);
+    for (let i = 0; i < Math.min(fromSigs.length, toSigs.length); i++) {
+      this.state.pendingFlows.push({
+        from: this.checker.getReturnTypeOfSignature(toSigs[i]!),
+        to: this.checker.getReturnTypeOfSignature(fromSigs[i]!),
+        depth: 0,
+      });
+      const fromParams = fromSigs[i]!.getParameters();
+      const toParams = toSigs[i]!.getParameters();
+      for (let p = 0; p < Math.min(fromParams.length, toParams.length); p++)
+        this.state.pendingFlows.push({
+          from: this.checker.getTypeOfSymbol(toParams[p]!),
+          to: this.checker.getTypeOfSymbol(fromParams[p]!),
+          depth: 0,
+        });
+    }
+  }
+
+  private addFlow(from: ts.Type, to: ts.Type, _site: SrcLoc): void {
+    this.state.pendingFlows.push({ from, to, depth: 0 });
+  }
+
+  private constituents(type: ts.Type): ts.Type[] {
+    if (type.isUnionType() || type.isIntersectionType()) {
+      return ts
+        .constituentTypes(type)
+        .filter(
+          (arm) =>
+            (arm.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) === 0,
+        );
+    }
+    return [type];
+  }
+
+  private typeOf(node: ts.Node): ts.Type {
+    const type = this.checker.getTypeAtLocation(node);
+    const id = (type as { id?: number }).id;
+    if (id !== undefined) this.state.types.set(id, type);
+    return type;
+  }
+
+  private demand(type: ts.Type, member: string, site: SrcLoc | null): void {
+    const id = (type as { id?: number }).id;
+    if (id === undefined) return;
+    this.state.types.set(id, type);
+    let set = this.state.demands.get(id);
+    if (set === undefined) this.state.demands.set(id, (set = new Set()));
+    set.add(member);
+    void site;
+  }
+
+  private widen(node: ts.Expression, reason: WholeObjectReason, site: SrcLoc): void {
+    for (const part of this.constituents(this.typeOf(node))) this.widenType(part, reason, site);
+  }
+
+  private widenType(type: ts.Type, reason: WholeObjectReason, site: SrcLoc | null): void {
+    const id = (type as { id?: number }).id;
+    if (id === undefined) return;
+    this.state.types.set(id, type);
+    if (!this.state.whole.has(id)) this.state.whole.set(id, { reason, site });
+  }
+
+  /** A whole-object observation of a value and every data value under it. */
+  private widenRecursive(node: ts.Expression, reason: WholeObjectReason, site: SrcLoc): void {
+    const seen = new Set<number>();
+    const visit = (type: ts.Type, depth: number): void => {
+      const id = (type as { id?: number }).id;
+      if (id === undefined || seen.has(id) || depth > MAX_FLOW_INDUCTION_DEPTH) return;
+      seen.add(id);
+      this.widenType(type, reason, site);
+      for (const prop of this.checker.getPropertiesOfType(type)) {
+        const propType = this.checker.getTypeOfSymbol(prop);
+        if (this.checker.getCallSignatures(propType).length > 0) continue;
+        for (const part of this.constituents(propType)) visit(part, depth + 1);
+      }
+    };
+    for (const part of this.constituents(this.typeOf(node))) visit(part, 0);
+  }
+
+  /** Literal keys of a key expression, or null when the key is not a
+   * bounded set of literals. */
+  private literalKeys(node: ts.Expression): string[] | null {
+    const out: string[] = [];
+    const collect = (expr: ts.Expression): boolean => {
+      if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+        out.push(expr.text);
+        return true;
+      }
+      if (ts.isNumericLiteral(expr)) {
+        out.push(expr.text);
+        return true;
+      }
+      if (
+        ts.isParenthesizedExpression(expr) ||
+        ts.isAsExpression(expr) ||
+        ts.isSatisfiesExpression(expr) ||
+        ts.isNonNullExpression(expr)
+      )
+        return collect(expr.expression);
+      if (ts.isAssertionExpression(expr))
+        return collect((expr as unknown as { expression: ts.Expression }).expression);
+      return false;
+    };
+    if (collect(node)) return out;
+    const keyType = this.typeOf(node);
+    const values = keyType.isUnionType() ? ts.constituentTypes(keyType) : [keyType];
+    const keys: string[] = [];
+    for (const value of values) {
+      if ((value.flags & ts.TypeFlags.StringLiteral) !== 0)
+        keys.push((value as { value: string }).value);
+      else if ((value.flags & ts.TypeFlags.NumberLiteral) !== 0)
+        keys.push(String((value as { value: number }).value));
+      else return null;
+      if (keys.length > MAX_LITERAL_KEYS) return null;
+    }
+    return keys.length > 0 ? keys : null;
+  }
+}
+
+/* -------------------------------------------------------------------------
+ * The fixpoint: flow edges carry demands backward; containers and signatures
+ * carry them through; a non-regular self-embedding stops as a cycle.
+ * ---------------------------------------------------------------------- */
+
+class DemandFixpoint {
+  private readonly processed = new Set<string>();
+  private readonly sources = new Map<number, ts.Type[]>();
+
+  constructor(
+    private readonly checker: ts.TypeChecker,
+    private readonly state: DemandState,
+  ) {}
+
+  run(): void {
+    let changed = true;
+    let guard = 0;
+    while (changed && this.state.pendingFlows.length > 0) {
+      if (guard++ > 256) break;
+      changed = false;
+      const edges = this.state.pendingFlows;
+      this.state.pendingFlows = [];
+      for (const edge of edges) {
+        if (edge.depth > MAX_FLOW_INDUCTION_DEPTH) {
+          this.recordCycle(edge.to);
+          continue;
+        }
+        if (this.propagate(edge)) changed = true;
+      }
+      // A whole-object target demands its property names on every source
+      // flowing into it.
+      for (const [id, whole] of this.state.whole) {
+        const target = this.state.types.get(id);
+        if (target === undefined) continue;
+        for (const source of this.sources.get(id) ?? []) {
+          for (const name of this.memberNames(target))
+            if (this.demand(source, name, whole.site)) changed = true;
+        }
+      }
+    }
+  }
+
+  private propagate(edge: FlowEdge): boolean {
+    const fromId = (edge.from as { id?: number }).id;
+    const toId = (edge.to as { id?: number }).id;
+    if (fromId === undefined || toId === undefined) return false;
+    let sources = this.sources.get(toId);
+    if (sources === undefined) this.sources.set(toId, (sources = []));
+    if (!sources.includes(edge.from)) sources.push(edge.from);
+    const key = `${fromId}>${toId}`;
+    if (this.processed.has(key)) return false;
+    this.processed.add(key);
+
+    let changed = false;
+    const toDemand = this.state.demands.get(toId);
+    const toWhole = this.state.whole.get(toId);
+    const members = toWhole !== undefined ? this.memberNames(edge.to) : [...(toDemand ?? [])];
+    for (const member of members) {
+      if (this.demand(edge.from, member, toWhole?.site ?? null)) changed = true;
+      const fromProp = this.checker.getPropertyOfType(edge.from, member);
+      const toProp = this.checker.getPropertyOfType(edge.to, member);
+      if (fromProp !== undefined && toProp !== undefined)
+        this.state.pendingFlows.push({
+          from: this.checker.getTypeOfSymbol(fromProp),
+          to: this.checker.getTypeOfSymbol(toProp),
+          depth: edge.depth + 1,
+        });
+    }
+    // Functions: returns covariant, parameters contravariant.
+    const fromSigs = this.checker.getCallSignatures(edge.from);
+    const toSigs = this.checker.getCallSignatures(edge.to);
+    for (let i = 0; i < Math.min(fromSigs.length, toSigs.length); i++) {
+      this.state.pendingFlows.push({
+        from: this.checker.getReturnTypeOfSignature(toSigs[i]!),
+        to: this.checker.getReturnTypeOfSignature(fromSigs[i]!),
+        depth: edge.depth + 1,
+      });
+      const fromParams = fromSigs[i]!.getParameters();
+      const toParams = toSigs[i]!.getParameters();
+      for (let p = 0; p < Math.min(fromParams.length, toParams.length); p++)
+        this.state.pendingFlows.push({
+          from: this.checker.getTypeOfSymbol(toParams[p]!),
+          to: this.checker.getTypeOfSymbol(fromParams[p]!),
+          depth: edge.depth + 1,
+        });
+    }
+    // Containers: type arguments flow positionally.
+    const fromArgs = this.typeArguments(edge.from);
+    const toArgs = this.typeArguments(edge.to);
+    for (let i = 0; i < Math.min(fromArgs.length, toArgs.length); i++)
+      this.state.pendingFlows.push({ from: fromArgs[i]!, to: toArgs[i]!, depth: edge.depth + 1 });
+    return changed;
+  }
+
+  private typeArguments(type: ts.Type): readonly ts.Type[] {
+    if (!type.isTypeReference()) return [];
+    return this.checker.getTypeArguments(type);
+  }
+
+  private memberNames(type: ts.Type): string[] {
+    const names: string[] = [];
+    for (const prop of this.checker.getPropertiesOfType(type)) {
+      const name = ts.symbolName(prop);
+      if (!name.startsWith("__@")) names.push(name);
+    }
+    return names;
+  }
+
+  private demand(type: ts.Type, member: string, site: SrcLoc | null): boolean {
+    const id = (type as { id?: number }).id;
+    if (id === undefined) return false;
+    this.state.types.set(id, type);
+    let set = this.state.demands.get(id);
+    if (set === undefined) this.state.demands.set(id, (set = new Set()));
+    if (set.has(member)) return false;
+    set.add(member);
+    void site;
+    return true;
+  }
+
+  /** A demand that grew past the induction depth is a non-regular
+   * self-embedding: no finite shape covers it. */
+  private recordCycle(type: ts.Type): void {
+    const id = (type as { id?: number }).id;
+    if (id === undefined || this.state.cycles.has(id)) return;
+    const members = [...(this.state.demands.get(id) ?? [])].sort();
+    const symbol = type.getSymbol();
+    this.state.cycles.set(id, {
+      member: members[0] ?? "?",
+      repeatedTarget: symbol === undefined ? "?" : ts.symbolName(symbol),
+      site: null,
+    });
+  }
+}

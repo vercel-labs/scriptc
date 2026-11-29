@@ -529,16 +529,16 @@ test("a named function expression's inner binding names the immutable binding", 
   expect(kept.hint).toContain("named function expression's inner binding");
 });
 
-test("a value missing declared properties is not described as a Set argument", () => {
-  // TS2739 is an ordinary structural error: the annotation requires three
-  // properties and the value supplies one. Nothing here is set-like.
-  const kept = refusal(
-    '// @ts-check\n/** @type {{ first: string, second: string, third: string }} */\nexport const value = { first: "one" };',
-  );
-  expect(kept.message).toContain("a value lacking a required property of its declared type");
-  expect(kept.hint).toContain("Node checks no declared type");
-  expect(`${kept.message} ${kept.hint}`).not.toContain("set-like");
-  expect(`${kept.message} ${kept.hint}`).not.toContain("'has'");
+test("a checked JavaScript value missing declared properties compiles, as in Node", () => {
+  // Node checks no declared type: the annotation requires three properties
+  // and the program stores one. The binding takes checked-dynamic storage,
+  // and a read of a missing property answers undefined.
+  expect(
+    diagnostics(
+      '// @ts-check\n/** @type {{ first: string, second: string, third: string }} */\nexport const value = { first: "one" };',
+      'import { value } from "./library.js"; console.log(value.first, value.second);',
+    ),
+  ).toEqual([]);
 });
 
 /* for-in's head is retyped by shipped JavaScript: the key string lands in a
@@ -638,7 +638,11 @@ test("an unchecked JavaScript binding holds a frozen value outside its record ty
   ).toEqual([]);
 });
 
-test("a checked JavaScript binding keeps the missing-property diagnostic", () => {
+test("a checked JavaScript binding keeps the missing-property diagnostic for an inferred type", () => {
+  // The record type here is the checker's inference, not a JSDoc annotation:
+  // a checked file keeps that opinion, so the refusal still names the
+  // construct (a plain `var` reassigned a frozen object of another shape is
+  // the unchecked program above).
   const kept = diagnostics(
     `// @ts-check\n${FROZEN_REASSIGNMENT}`,
     'import { read } from "./library.js"; console.log(read);',

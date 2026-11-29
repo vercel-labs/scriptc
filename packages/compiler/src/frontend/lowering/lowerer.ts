@@ -4288,6 +4288,15 @@ export class Lowerer {
     return this.dependencyJs?.(sf.fileName) === true;
   }
 
+  /** Whether preflight admitted a value that lacks a property its JSDoc
+   * target declares (tsc-codes.ts, TS2739/TS2741), at exactly this node.
+   * Node checks no declared type, so the binding, field or accessor the
+   * value is stored in takes checked-dynamic storage — in a checked
+   * JavaScript file as well, where every other checker diagnostic stays. */
+  private missingPropertySite(node: ts.Node): boolean {
+    return this.opinionAtNode(node, 2739) || this.opinionAtNode(node, 2741);
+  }
+
   jsFieldWidened(classDecl: ts.ClassLikeDeclaration | undefined, name: string): boolean {
     if (classDecl === undefined) return false;
     return this.jsWidenedFields.get(classDecl)?.has(name) === true;
@@ -10975,11 +10984,29 @@ export class Lowerer {
    * class holds that instance, as Node does. Scalar, array and collection
    * annotations keep their declared lowering. The class layout asks this
    * set (lower-classes.ts), so it is computed before the program collects
-   * its classes. Checked JavaScript keeps its checker errors. */
+   * its classes. Checked JavaScript keeps its checker errors, except at the
+   * JSDoc-typed field or field initializer preflight admitted as a value
+   * lacking a declared property (TS2739/TS2741). */
   analyzeJsWidenedFields(parts: FileParts[]): void {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
-      if (this.checkedJsFile(sf)) continue;
+      // A JSDoc-typed field whose initializer preflight admitted as a value
+      // lacking a declared property (TS2739/TS2741, jsStorageWriteTarget):
+      // the field holds the value the initializer produced. A checked file
+      // reaches this path too, where that admitted site is the only one the
+      // checker forgives.
+      if (this.admittedOpinions.length > 0) {
+        ts.walkPreorder(sf, (node) => {
+          if (!ts.isPropertyDeclaration(node) || node.initializer === undefined) return undefined;
+          if (!ts.isIdentifier(node.name) || !ts.isClassLikeDeclaration(node.parent))
+            return undefined;
+          if (!this.missingPropertySite(node.name)) return undefined;
+          this.markJsWidenedField(node.parent, node.name.text);
+          return undefined;
+        });
+      }
+      const checked = this.checkedJsFile(sf);
+      if (checked && !this.admittedOpinions.some((site) => site.file === sf.fileName)) continue;
       ts.walkPreorder(sf, (node) => {
         // An element appended to a JSDoc-typed array field that preflight
         // admitted outside the element type (TS2739, jsArrayFieldAppend):
@@ -11000,6 +11027,10 @@ export class Lowerer {
           !ts.isIdentifier(node.left.name)
         )
           return undefined;
+        // A checked file widens only the write preflight admitted (a value
+        // lacking a declared property, TS2739/TS2741): every other checker
+        // diagnostic there stays.
+        if (checked && !this.missingPropertySite(node.left)) return undefined;
         const field = this.checker.getSymbolAtLocation(node.left.name);
         if (!field) return undefined;
         // A write through a JavaScript setter of a value outside the
@@ -11018,7 +11049,8 @@ export class Lowerer {
           if (
             jsTypeIsTyped(declared) &&
             (this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) ||
-              this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node))) &&
+              this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node)) ||
+              (checked && this.missingPropertySite(node.left))) &&
             !this.jsParsedDataKeepsStorage(declared, node.right) &&
             !jsValueFits(this.checker, declared, this.checker.getTypeAtLocation(node.right))
           )
@@ -11032,7 +11064,8 @@ export class Lowerer {
         if (!jsTypeIsTyped(declared)) return undefined;
         if (
           !this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) &&
-          !this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node))
+          !this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node)) &&
+          !(checked && this.missingPropertySite(node.left))
         )
           return undefined;
         if (
@@ -11433,7 +11466,9 @@ export class Lowerer {
       // Checked JavaScript keeps its checker errors: a value outside the
       // declared type is reported there, not stored. An unchecked file
       // stores whatever the code writes, so a JSDoc annotation there is a
-      // hint for storage and not a promise about the value.
+      // hint for storage and not a promise about the value. The one checked
+      // site preflight admits — a value lacking a property its JSDoc target
+      // declares (TS2739/TS2741) — stores the value Node does.
       const checked = this.checkedJsFile(sf);
       const widenBinding = (symbol: ts.Symbol): void => {
         this.runtimeOptionalBindingTypes.set(symbol, DYN);
@@ -11578,13 +11613,16 @@ export class Lowerer {
         }
         // An annotated binding whose initializer the checker cannot show
         // fits the annotation (`/** @type {Base|undefined} */ const b = v;`
-        // with `v` an `any`) holds the value it is given.
+        // with `v` an `any`) holds the value it is given. Checked JavaScript
+        // reaches this path only where preflight admitted the value lacking
+        // a declared property (TS2739/TS2741): Node stores it as written,
+        // and a read of the missing property answers undefined.
         if (
-          !checked &&
           ts.isVariableDeclaration(node) &&
           ts.isIdentifier(node.name) &&
           node.initializer !== undefined &&
-          hasJsTypeAnnotation(node)
+          hasJsTypeAnnotation(node) &&
+          (!checked || this.missingPropertySite(node.name))
         ) {
           const symbol = this.resolveValueSymbol(node.name);
           if (symbol && !this.runtimeOptionalBindingTypes.has(symbol)) {
@@ -11592,7 +11630,8 @@ export class Lowerer {
             if (
               jsTypeIsTyped(declared) &&
               (this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) ||
-                this.jsAnnotationIsAdvisory(sf)) &&
+                this.jsAnnotationIsAdvisory(sf) ||
+                (checked && this.missingPropertySite(node.name))) &&
               !this.jsParsedDataKeepsStorage(declared, node.initializer) &&
               !jsValueFits(this.checker, declared, this.checker.getTypeAtLocation(node.initializer))
             )
@@ -11620,13 +11659,22 @@ export class Lowerer {
         )
           return undefined;
         const annotated = hasJsTypeAnnotation(decl);
-        if (annotated ? checked : (decl.parent.flags & ts.NodeFlags.Const) !== 0) return undefined;
+        // Checked JavaScript keeps its checker errors, except at the
+        // assignment preflight admitted the value lacking a declared
+        // property at (TS2739/TS2741).
+        if (
+          annotated
+            ? checked && !this.missingPropertySite(node.left)
+            : (decl.parent.flags & ts.NodeFlags.Const) !== 0
+        )
+          return undefined;
         const declared = this.checker.getTypeOfSymbol(symbol);
         if (!jsTypeIsTyped(declared)) return undefined;
         if (
           annotated &&
           !this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) &&
-          !this.jsAnnotationIsAdvisory(sf)
+          !this.jsAnnotationIsAdvisory(sf) &&
+          !(checked && this.missingPropertySite(node.left))
         )
           return undefined;
         if (annotated && this.jsParsedDataKeepsStorage(declared, node.right)) return undefined;

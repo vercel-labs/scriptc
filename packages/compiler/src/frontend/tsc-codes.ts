@@ -848,19 +848,76 @@ const jsAccessorWriteTarget = (node: ts.Node, program: ts.Program): boolean => {
   );
 };
 
+/** Whether the diagnostic at `node` names a target whose type is a JSDoc
+ * annotation: a `@type` on a JavaScript binding or class field (the field's
+ * own declaration, or a write through it). These are the targets a checked
+ * JavaScript file stores Node's value in: the annotation is advisory, while
+ * a type the checker inferred keeps its diagnostic. */
+const jsJSDocTypedStorageTarget = (node: ts.Node, program: ts.Program): boolean => {
+  const checker = program.getTypeChecker();
+  if (
+    ts.isIdentifier(node) &&
+    node.parent !== undefined &&
+    ts.isPropertyDeclaration(node.parent) &&
+    node.parent.name === node
+  )
+    return jsFieldDeclaresTypeTag(node.parent);
+  if (ts.isIdentifier(node)) {
+    const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (decl === undefined || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name))
+      return false;
+    return decl.parent?.parent !== undefined && jsTypeTagIn(decl, decl.parent.parent.pos);
+  }
+  if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)) {
+    const symbol = checker.getSymbolAtLocation(node.name);
+    if (symbol === undefined) return false;
+    return jsFieldDeclaringClass(symbol) !== undefined;
+  }
+  return false;
+};
+
 /** Whether `node` is the target of a write into a JavaScript binding or
  * field whose storage follows the values the program writes: a JSDoc-typed
- * target, or an unannotated `let`/`var`. TS2739 is the elaborated form of
- * the assignability diagnostics for a class or record target; in JavaScript
- * the value is legal and the storage follows what the program writes
- * (analyzeJsWidenedBindings and analyzeJsWidenedFields). The same holds
- * for a write through a JavaScript accessor (jsAccessorWriteTarget) and a
- * value appended to a JSDoc-typed array field (jsArrayFieldAppend). A
- * `const` keeps its inferred type, and a write the scans do not reach keeps
- * the code's triage decision, which refuses it instead of failing in the
- * lowering. */
-const jsStorageWriteTarget = (node: ts.Node, d: ts.Diagnostic, program: ts.Program): boolean => {
+ * target, or an unannotated `let`/`var`. TS2739/TS2741 are the elaborated
+ * form of the assignability diagnostics for a class or record target; in
+ * JavaScript the value is legal — Node checks no declared type — and the
+ * storage follows what the program stores (analyzeJsWidenedBindings and
+ * analyzeJsWidenedFields). The same holds for a write through a JavaScript
+ * accessor (jsAccessorWriteTarget), a value appended to a JSDoc-typed array
+ * field (jsArrayFieldAppend), and a JSDoc-typed class field's initializer.
+ * A `const` still takes the storage its initializer has; only its later
+ * assignments stay refused. A write the scans do not reach keeps the code's
+ * triage decision, which refuses it instead of failing in the lowering. */
+const jsStorageWriteTarget = (
+  node: ts.Node,
+  d: ts.Diagnostic,
+  program: ts.Program,
+  projectCheckJs?: boolean,
+): boolean => {
   if (jsAccessorWriteTarget(node, program) || jsArrayFieldAppend(node, d, program)) return true;
+  // A JSDoc-typed class field's initializer (`/** @type {{...}} */ field =
+  // {...}`): the checker reports the missing properties at the field's name,
+  // and the field holds the value the initializer produced
+  // (analyzeJsWidenedFields).
+  if (
+    ts.isIdentifier(node) &&
+    node.parent !== undefined &&
+    ts.isPropertyDeclaration(node.parent) &&
+    node.parent.name === node &&
+    node.parent.initializer !== undefined &&
+    jsFieldDeclaresTypeTag(node.parent)
+  )
+    return true;
+  // A checked JavaScript file admits only a target the project's own JSDoc
+  // annotation typed: that annotation is the project's promise about the
+  // value, and Node stores the value regardless. A target the checker
+  // inferred (an unannotated `var` assigned a frozen object) keeps its
+  // diagnostic, so the ordinary refusal still names the construct.
+  if (
+    isCheckedJsSourceFile(ts.getSourceFileOfNode(node), projectCheckJs === true) &&
+    !jsJSDocTypedStorageTarget(node, program)
+  )
+    return false;
   if (!jsWideningWriteTarget(node)) return false;
   const checker = program.getTypeChecker();
   if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)) {
@@ -1759,22 +1816,23 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
     ),
   ],
   // 2322's elaborated form when the target is a class or record: the value
-  // lacks a required property. In JavaScript the assignment is legal, and
-  // the storage follows the values the program writes to it
+  // lacks a required property (2741 when it lacks one). Node checks no
+  // declared type, so in JavaScript the value is legal: the storage follows
+  // the value the program stores in the JSDoc-typed target
   // (analyzeJsWidenedBindings and analyzeJsWidenedFields), including a
   // JavaScript accessor pair's values and the elements a program appends to
-  // a JSDoc-typed array field. Every other 2739 site keeps its triage row.
+  // a JSDoc-typed array field. A checked JavaScript file takes the row too.
+  // Every other 2739 site keeps its triage row.
   [
     2739,
     at(
       jsStorageWriteTarget,
-      inCheckedJs(
-        WIDEN("the storage follows the values a JavaScript program writes to a typed target", [
-          "tests/corpus/jsdoc-field-foreign-instance/main.js",
-          "tests/corpus/js-frozen-object-reassignment.js",
-          "tests/corpus/jsdoc-accessor-and-array-field-writes/main.ts",
-        ]),
-      ),
+      WIDEN("the storage follows the value a JavaScript program stores in a typed target", [
+        "tests/corpus/jsdoc-field-foreign-instance/main.js",
+        "tests/corpus/js-frozen-object-reassignment.js",
+        "tests/corpus/jsdoc-accessor-and-array-field-writes/main.ts",
+        "tests/corpus/jsdoc-missing-property/main.js",
+      ]),
     ),
   ],
   // for-in's head, both sides. Node assigns the key string to the head's
@@ -1891,15 +1949,19 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
       ]),
     ),
   ], // 2322's elaborated form
+  // 2740's sibling elaboration, and 2739's: the value lacks ONE required
+  // property. Node stores the value as written, so a JSDoc-typed target
+  // takes the storage the value has (the row above), checked JavaScript
+  // included; every other site keeps the diagnostic.
   [
     2741,
-    inCheckedJs(
-      CHECKER(DYNAMIC_SHAPE, [
-        "tests/corpus/webassembly-jsapi.mjs",
-        "tests/corpus/5446-crypto-secret-key-errors.js",
+    at(
+      jsStorageWriteTarget,
+      WIDEN("the storage follows the value a JavaScript program stores in a typed target", [
+        "tests/corpus/jsdoc-missing-property/main.js",
       ]),
     ),
-  ], // 2740's sibling elaboration
+  ],
   [
     2559,
     inCheckedJs(

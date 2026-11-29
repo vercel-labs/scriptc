@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/jsdoc-missing-property/targets.js",
+  "<repo>/tests/corpus/jsdoc-missing-property/main.js"
+ ],
+ "diags": []
+}

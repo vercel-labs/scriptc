@@ -6955,6 +6955,12 @@ export class Lowerer {
     "assertedClaims",
     "boundaryClaims",
     "cjsSplitRequireBindings",
+    // The early reads of a top-level require binding and the done flag each
+    // tests (lower-modules.ts registerRequireDeclBindings): reference nodes
+    // and binding symbols, answered by the registration pass before any
+    // unit lowers, like the registries above.
+    "requireTdzDone",
+    "requireTdzDoneBySymbol",
     "cjsConditionalAliases",
     "cjsConditionalAliasGlobals",
     "cjsConditionalAliasSelectGlobals",

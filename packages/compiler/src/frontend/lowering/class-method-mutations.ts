@@ -709,12 +709,43 @@ export function collectClassMethodMutations(
       }
       owners.push(type);
     }
-    // A class from an unchecked JavaScript file can declare the method too,
-    // and a write onto one of its instances replaces the method Node calls,
-    // even though the native-call proof leaves those files alone.
+    // A class from an unchecked JavaScript file can have the method too — its
+    // own declaration, or a base's it inherits (a subclass that adds its own
+    // field and shadows the inherited method declares no method itself). A
+    // write onto one of its instances replaces the method Node calls, even
+    // though the native-call proof leaves those files alone.
+    type ClassNode = ts.ClassDeclaration | ts.ClassExpression;
+    const classOfBase = (cls: ClassNode): ClassNode | undefined => {
+      for (const clause of cls.heritageClauses?.nodes ?? []) {
+        if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+        const type = clause.types.nodes[0];
+        if (type === undefined) return undefined;
+        let expression = type.expression;
+        if (expression === undefined) return undefined;
+        while (ts.isPropertyAccessExpression(expression)) expression = expression.expression;
+        const declaration = lowerer.checker.getSymbolAtLocation(expression)?.valueDeclaration;
+        if (
+          declaration !== undefined &&
+          (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))
+        )
+          return declaration;
+      }
+      return undefined;
+    };
     if (owners !== null)
       for (const cls of untypedClasses) {
-        if (!declaresMethod(cls, name)) continue;
+        let hasMethod = false;
+        for (
+          let current: ClassNode | undefined = cls;
+          current !== undefined;
+          current = classOfBase(current)
+        ) {
+          if (declaresMethod(current, name)) {
+            hasMethod = true;
+            break;
+          }
+        }
+        if (!hasMethod) continue;
         const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
         if (!symbol || (cls.typeParameters !== undefined && cls.typeParameters.nodes.length > 0)) {
           owners = null;

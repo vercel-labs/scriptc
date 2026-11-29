@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "dc3a1eea3177092b";
+export const IR_CODEC_LAYOUT = "2e82635a4a0f1071";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -4460,7 +4460,7 @@ function decIrExpr(r: IrReader): IrExpr {
       return o;
     }
     case 46: {
-      const f0 = (r.str() as NonNullable<Extract<IrExpr, { kind: "libCall" }>["fn"]>);
+      const f0 = r.str();
       const f1 = decT69(r);
       const f2 = decIrType(r);
       const f3 = decSrcLoc(r);

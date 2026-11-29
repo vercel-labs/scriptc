@@ -1159,6 +1159,7 @@ function literalDropsAnswer(
  * host module or namespace answers `undefined` by its contract, and a source
  * the analysis cannot name keeps the binding unproven. */
 function destructuredDropsAnswer(
+  program: ts.Program,
   checker: ts.TypeChecker,
   decl: ts.BindingElement,
   strict: boolean,
@@ -1176,7 +1177,17 @@ function destructuredDropsAnswer(
   if (property === undefined) return true;
   const member = property.valueDeclaration ?? property.declarations?.[0];
   if (member === undefined || ts.getSourceFileOfNode(member).isDeclarationFile) return false;
-  return memberDeclarationDropsAnswer(checker, member, strict);
+  return memberDeclarationDropsAnswer(program, checker, member, strict);
+}
+
+/** Whether the program writes the member `name` anywhere: an initializer
+ * that answers undefined proves the call's answer only while nothing can
+ * replace the function it wrote. */
+function memberNameWritten(program: ts.Program, name: ts.Node | undefined): boolean {
+  if (name === undefined) return true;
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name))
+    return methodNameWritten(program, name.text);
+  return true;
 }
 
 /** Whether a program member declaration drops a void-typed answer written
@@ -1188,6 +1199,7 @@ function destructuredDropsAnswer(
  * whose stored value provably completes with `undefined`, keeps the value
  * the erased call carries. */
 function memberDeclarationDropsAnswer(
+  program: ts.Program,
   checker: ts.TypeChecker,
   decl: ts.Node,
   strict: boolean,
@@ -1208,7 +1220,8 @@ function memberDeclarationDropsAnswer(
       ts.isSatisfiesExpression(init)
     )
       init = init.expression;
-    if (ts.isFunctionExpression(init) || ts.isArrowFunction(init)) return !answersUndefined(init);
+    if (ts.isFunctionExpression(init) || ts.isArrowFunction(init))
+      return !(answersUndefined(init) && !memberNameWritten(program, decl.name));
     // A value written elsewhere; the member machinery keeps it in the
     // consumers the corpora measure, and a boolean coercion keeps the
     // refusal.
@@ -1218,6 +1231,7 @@ function memberDeclarationDropsAnswer(
 }
 
 function memberDropsAnswer(
+  program: ts.Program,
   checker: ts.TypeChecker,
   call: ts.CallExpression,
   strict: boolean,
@@ -1249,7 +1263,7 @@ function memberDropsAnswer(
   if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
   const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
   if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
-  return memberDeclarationDropsAnswer(checker, decl, strict);
+  return memberDeclarationDropsAnswer(program, checker, decl, strict);
 }
 
 /** Whether the void-typed call `node`'s callee answers through an ABI that
@@ -1292,7 +1306,7 @@ export function voidCalleeDropsItsAnswer(
   if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee))
     return literalDropsAnswer(checker, callee, callee.type !== undefined);
   if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
-    return memberDropsAnswer(checker, node, strict);
+    return memberDropsAnswer(program, checker, node, strict);
   // A function value obtained from a call (`handlers.get(key)(...)`, a
   // factory's answer) is not proven to keep its answer through the void
   // return it is called with.
@@ -1306,7 +1320,7 @@ export function voidCalleeDropsItsAnswer(
   if (ts.isParameter(decl)) return true;
   // A destructured binding: the same member decision for the property it
   // reads, or unproven when the pattern's source is not an object read.
-  if (ts.isBindingElement(decl)) return destructuredDropsAnswer(checker, decl, strict);
+  if (ts.isBindingElement(decl)) return destructuredDropsAnswer(program, checker, decl, strict);
   if (ts.isFunctionDeclaration(decl)) return false;
   if (!ts.isVariableDeclaration(decl) || decl.initializer === undefined) return false;
   // A `let`/`var` binding can hold any function by the time it is called.

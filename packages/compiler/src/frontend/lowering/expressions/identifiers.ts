@@ -8,7 +8,7 @@ import {
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
 import { predeclareForwardClass } from "../lower-stmts.js";
-import { cjsMemberAliasValueOf } from "../cjs-exports-object.js";
+import { cjsMemberAliasValueOf, cjsPartialCaptureVar } from "../cjs-exports-object.js";
 import { builtinClassValue, builtinMemberClassKind } from "../builtins/builtin-class-dyn.js";
 import {
   cryptoConstantsValue,
@@ -233,11 +233,12 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
   // object its require answered, which a later module.exports replacement
   // in the target does not change (Node's per-requirer identity).
   {
-    const partialSymbol = lowerer.resolveValueSymbol(expr);
-    const capture =
-      partialSymbol === null ? undefined : lowerer.cjsPartialRequireObjects.get(partialSymbol);
-    if (capture !== undefined)
-      return { kind: "varRef", localId: capture.object.id, type: DYN, loc };
+    // The capture is looked up by raw symbol, value symbol and declaration
+    // (cjsPartialCaptureVar): the checker can hand a reference its own
+    // wrapper symbol, and a bare read must answer the same object the
+    // member reads through this binding do.
+    const captured = cjsPartialCaptureVar(lowerer, expr, loc);
+    if (captured !== null) return captured;
   }
 
   // A createRequire loader as a VALUE (not the callee of a lowered call or

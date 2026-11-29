@@ -2,7 +2,10 @@ import {
   lowerCjsExportsObjectCall,
   lowerCjsExportsObjectRead,
 } from "./cjs-exports-object-value.js";
-import { lowerCjsPartialCycleMemberRead } from "./cjs-exports-object.js";
+import {
+  lowerCjsPartialCycleMemberCall,
+  lowerCjsPartialCycleMemberRead,
+} from "./cjs-exports-object.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import {
   arrayClassMemberOwner,
@@ -1150,6 +1153,12 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     return lowerNewTargetComparison(lowerer, expr) ?? lowerer.lowerBinary(expr);
   if (ts.isCallExpression(expr)) {
     const call = (): IrExpr => {
+      // A member call of a module of a partial require() cycle calls the
+      // value the live exports object holds as it stands now.
+      if (lowerer.program.analysis.partialCjsCycleMembers.size > 0) {
+        const viaPartial = lowerCjsPartialCycleMemberCall(lowerer, expr);
+        if (viaPartial) return viaPartial;
+      }
       // A member call of a module whose exports object some code takes calls
       // through that object (cjs-exports-object-value.ts).
       if (lowerer.cjsExportsObjects.size > 0) {

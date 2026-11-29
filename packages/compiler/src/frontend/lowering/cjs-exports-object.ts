@@ -958,9 +958,23 @@ export function cjsPartialCaptureVar(
     }
   })();
   const binding = lowerer.resolveValueSymbol(recv);
-  const capture =
+  let capture =
     (raw === undefined ? undefined : lowerer.cjsPartialRequireObjects.get(raw)) ??
     (binding === null ? undefined : lowerer.cjsPartialRequireObjects.get(binding));
+  // The checker hands out distinct symbol objects for the same binding at
+  // different reference sites: match by DECLARATION when symbol identity
+  // misses, so a bare read and a member read agree on the captured object.
+  if (capture === undefined) {
+    const declarations = (raw ?? binding)?.declarations ?? [];
+    if (declarations.length > 0) {
+      for (const [symbolKey, entry] of lowerer.cjsPartialRequireObjects) {
+        if ((symbolKey.declarations ?? []).some((d) => declarations.includes(d))) {
+          capture = entry;
+          break;
+        }
+      }
+    }
+  }
   return capture === undefined
     ? null
     : { kind: "varRef", localId: capture.object.id, type: DYN, loc };
@@ -1055,6 +1069,56 @@ export function lowerCjsPartialCycleMemberRead(
   const target = cjsNamespaceTargetOf(lowerer, dep) ?? dep;
   if (!members.has(target)) return null;
   return cjsPartialExportRead(lowerer, target, access.name.text, access);
+}
+
+/** A member CALL through a module binding of a module of a partial
+ * require() cycle: Node reads the member off the exports object as it
+ * stands (with its circular-dependency warning for a missing one) and calls
+ * the value it finds, so a member the module has not assigned yet is
+ * Node's TypeError, not the exporter's function. Null when the callee is
+ * not such a member. */
+export function lowerCjsPartialCycleMemberCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+): IrExpr | null {
+  if (call.questionDotToken !== undefined) return null;
+  if (call.arguments.nodes.some((arg) => ts.isSpreadElement(arg))) return null;
+  let callee: ts.Expression = call.expression;
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken !== undefined) return null;
+  if (!ts.isIdentifier(callee.name)) return null;
+  let recv: ts.Expression = callee.expression;
+  for (;;) {
+    while (ts.isParenthesizedExpression(recv) || ts.isNonNullExpression(recv))
+      recv = recv.expression;
+    if (ts.isBinaryExpression(recv) && recv.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      recv = recv.right;
+      continue;
+    }
+    break;
+  }
+  if (!ts.isIdentifier(recv)) return null;
+  const dep = lowerer.cjsModuleBindingDepOf(recv);
+  if (dep === null) return null;
+  const target = cjsNamespaceTargetOf(lowerer, dep) ?? dep;
+  if (!lowerer.program.analysis.partialCjsCycleMembers.has(target)) return null;
+  const member = lowerCjsPartialCycleMemberRead(lowerer, callee);
+  if (member === null) return null;
+  const loc = locOf(call);
+  // Node calls the value with the exports object it was read from as
+  // `this`, so the receiver is that same object.
+  const captured = cjsPartialCaptureVar(lowerer, recv, loc);
+  const live = captured === null ? cjsPartialExportsObject(lowerer, target) : null;
+  const receiver = captured ?? (live === null ? null : partialObjectRef(live, loc));
+  return {
+    kind: "dynCall",
+    callee: member,
+    ...(receiver === null ? {} : { receiver }),
+    calleeName: ts.getTextOfNode(callee),
+    args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+    type: DYN,
+    loc,
+  };
 }
 
 /** The statement that installs export `key`'s accessor descriptor on a

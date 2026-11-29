@@ -22133,8 +22133,7 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
        * the receiver, which must be an instance of the same class. The
        * receiver's own properties never take part in the getter's answer.
        * Data properties and method values ignore a receiver. */
-      if (receiver != NULL && receiver != current &&
-          scr_dyn_handle_member_is_accessor(current, key, key_len)) {
+      if (receiver != NULL && scr_dyn_handle_member_is_accessor(current, key, key_len)) {
         ScrStr *name = scr_str_new(key, key_len);
         ScrDyn *descriptor = NULL;
         if (scr_dyn_handle_own_descriptor(current, name, &descriptor)) {

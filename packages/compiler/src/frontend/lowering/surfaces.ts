@@ -4665,11 +4665,64 @@ function runtimeScopeOf(node: ts.Node): ts.Node | undefined {
   return undefined;
 }
 
+/** Whether a node sits directly in a function body or the source file. */
+function unconditionalOwner(owner: ts.Node | undefined): boolean {
+  return (
+    owner !== undefined &&
+    (ts.isSourceFile(owner) ||
+      (ts.isBlock(owner) && owner.parent !== undefined && ts.isFunctionLike(owner.parent)))
+  );
+}
+
+/** The statement holding `node`. */
+function enclosingStatementOf(node: ts.Node): ts.Node | undefined {
+  let n: ts.Node | undefined = node;
+  while (n !== undefined && n.parent !== undefined && !ts.isStatement(n)) n = n.parent;
+  return n === node ? undefined : n;
+}
+
+/** Whether every direct call of `fn` runs in `scope` after `after`, and the
+ * function is never used as a value: a reference could run before the
+ * initializer. */
+function functionCalledOnlyAfter(
+  lowerer: Lowerer,
+  fn: ts.FunctionDeclaration,
+  scope: ts.Node,
+  after: number,
+): boolean {
+  if (fn.name === undefined) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(fn.name);
+  if (symbol === undefined) return false;
+  const name = fn.name.text;
+  let calls = 0;
+  let ok = true;
+  const visit = (n: ts.Node): void => {
+    if (!ok) return;
+    if (ts.isIdentifier(n) && n.text === name && n !== fn.name) {
+      const sym = lowerer.checker.getSymbolAtLocation(n);
+      if (sym === symbol) {
+        const parent = n.parent;
+        if (parent === undefined || !ts.isCallExpression(parent) || parent.expression !== n) {
+          ok = false;
+        } else if (n.getStart() <= after || runtimeScopeOf(parent) !== scope) {
+          ok = false;
+        } else {
+          calls++;
+        }
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  ts.forEachChild(ts.getSourceFileOfNode(fn), visit);
+  return ok && calls > 0;
+}
+
 /** Whether a non-const binding's initializer provably ran before `use`
- * reads it: the declaration sits directly in a function body or the source
- * file, and the use is in the same runtime scope after it. A declaration
- * hoisted out of a conditional or loop branch, or a use in a closure or
- * before the declaration, is not followed. */
+ * reads it. The declaration must sit directly in a function body or the
+ * source file. A use in the same scope must follow it. A use in a nested
+ * function is safe when the function is an expression or arrow created after
+ * the initializer, or a declaration every direct call of which runs in the
+ * same scope after it. Anything else keeps the checked lane. */
 function bindingInitializerDominates(
   lowerer: Lowerer,
   symbol: ts.Symbol,
@@ -4681,13 +4734,22 @@ function bindingInitializerDominates(
   let statement: ts.Node | undefined = decl;
   while (statement !== undefined && !ts.isVariableStatement(statement))
     statement = statement.parent;
-  const owner = statement?.parent;
-  const unconditional =
-    owner !== undefined &&
-    (ts.isSourceFile(owner) ||
-      (ts.isBlock(owner) && owner.parent !== undefined && ts.isFunctionLike(owner.parent)));
-  if (!unconditional) return false;
-  return runtimeScopeOf(use) === runtimeScopeOf(decl) && use.getStart() > decl.getEnd();
+  if (statement === undefined || !unconditionalOwner(statement.parent)) return false;
+  const initEnd = statement.getEnd();
+  const scope = runtimeScopeOf(decl);
+  if (scope === undefined) return false;
+  if (runtimeScopeOf(use) === scope) return use.getStart() > initEnd;
+  const fn = runtimeScopeOf(use);
+  if (fn === undefined || fn === scope) return false;
+  if (ts.isFunctionDeclaration(fn)) return functionCalledOnlyAfter(lowerer, fn, scope, initEnd);
+  if (!ts.isFunctionLike(fn)) return false;
+  const created = enclosingStatementOf(fn);
+  return (
+    created !== undefined &&
+    unconditionalOwner(created.parent) &&
+    runtimeScopeOf(created) === scope &&
+    created.getStart() > initEnd
+  );
 }
 
 /** Whether `expr` is the node:crypto module object with provable provenance:

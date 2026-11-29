@@ -64,3 +64,36 @@ try {
 }
 let earlyWebcrypto = crypto.webcrypto;
 console.log("early after init", typeof earlyWebcrypto);
+
+// A closure or arrow created after the initialiser, an IIFE run after it and
+// a function declaration whose calls all follow it keep the fast path.
+let closureCrypto = require("node:crypto");
+function hashClosure() {
+  return closureCrypto.webcrypto.subtle.digest("SHA-256", Buffer.from([10]));
+}
+hashClosure().then((d) => console.log("closure use", d.byteLength));
+
+let arrowCrypto = require("node:crypto");
+const arrowDigest = () => arrowCrypto.webcrypto.subtle.digest("SHA-256", Buffer.from([11]));
+arrowDigest().then((d) => console.log("arrow use", d.byteLength));
+
+let iifeCrypto = require("node:crypto");
+(() => iifeCrypto.webcrypto.subtle.digest("SHA-256", Buffer.from([12])))().then((d) =>
+  console.log("iife use", d.byteLength),
+);
+
+let declaredAfterCrypto = require("node:crypto");
+function declaredAfter() {
+  return declaredAfterCrypto.webcrypto.subtle.digest("SHA-256", Buffer.from([13]));
+}
+declaredAfter().then((d) => console.log("declared-after use", d.byteLength));
+
+for (let i = 0; i < 0; i++) {
+  var loopWebcrypto = require("node:crypto").webcrypto;
+}
+try {
+  loopWebcrypto.subtle.digest("SHA-256", Buffer.from([14]));
+  console.log("loop no throw");
+} catch (e) {
+  console.log("loop threw", e.name, e.message);
+}

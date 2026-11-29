@@ -508,6 +508,12 @@ jobs:
           if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE=$(git rev-parse "$HEAD^" 2>/dev/null || echo "$HEAD")
           fi
+          # A branch from before the fast tier has no selector; its full tier
+          # still runs once the reviews pass.
+          if [ ! -f scripts/ci-fast-tests.mjs ]; then
+            echo "This branch predates scripts/ci-fast-tests.mjs; the full test tier covers it."
+            exit 0
+          fi
           node scripts/ci-fast-tests.mjs --base "$BASE" --head "$HEAD" --smoke
       # Canary's merge queue and post-merge tier: the fast PR jobs plus the compiler source-rule and snapshot tests.
       # It reuses this job's native packages and build; the heavy lanes run only on main. The selection lives in

@@ -2385,13 +2385,16 @@ static void scr_h2_fire_settings(ScrNetLs *ls, ScrH2Session *s, const ScrH2Setti
   free(snap);
 }
 
-/* A session that cannot continue ends its transport as soon as the last
- * frame is out (see the memory-limit teardown). */
-static void scr_h2_session_sock_destroy_tick(ScrClosure *cb) {
-  ScrNetSocket *sock = scr_box_get_ref(cb->caps[0]);
-  if (sock != NULL) {
-    scr_net_sock_destroy(sock);
-    scr_net_sock_release(sock);
+/* Response bytes queued behind the peer's flow-control window count toward
+ * the session's memory: a blocked response keeps them allocated though
+ * nothing is in flight. */
+static void scr_h2_stream_wbuf_put(ScrH2Stream *st, const void *data, size_t n) {
+  size_t before = st->wbuf.len;
+  scr_h2_buf_put(&st->wbuf, data, n);
+  size_t added = st->wbuf.len - before;
+  if (added != 0 && st->sess != NULL) {
+    st->mem += added;
+    st->sess->mem_used += added;
   }
 }
 
@@ -3012,6 +3015,10 @@ static void scr_h2_stream_flush(ScrH2Stream *st) {
   if (off > 0) {
     memmove(st->wbuf.data, st->wbuf.data + off, st->wbuf.len - off);
     st->wbuf.len -= off;
+    if (off != 0 && st->sess != NULL && st->mem >= off) {
+      st->mem -= off;
+      st->sess->mem_used -= off;
+    }
     /* Bytes left the buffer: the transfer is progressing, so the stream is
      * not idle. A window update calls back into this flush with no matching
      * write() call, and that send is the only activity an upload-free
@@ -3041,7 +3048,7 @@ static void scr_h2_stream_flush(ScrH2Stream *st) {
 static void scr_h2_stream_send(ScrH2Stream *st, const char *data, size_t n) {
   scr_h2_stream_touch_timeout(st);
   if (st->destroyed || scr_h2_stream_local_closed(st)) return;
-  scr_h2_buf_put(&st->wbuf, data, n);
+  scr_h2_stream_wbuf_put(st, data, n);
   scr_h2_stream_flush(st);
 }
 
@@ -3451,7 +3458,7 @@ void scr_http2_stream_end_str(ScrH2Stream *st, ScrStr *data /*borrowed*/) {
   if (st->destroyed || st->want_end || scr_h2_stream_local_closed(st)) return;
   char *owned;
   const char *bytes = scr_str_utf8(data, &owned);
-  scr_h2_buf_put(&st->wbuf, bytes, data->len);
+  scr_h2_stream_wbuf_put(st, bytes, data->len);
   scr_str_utf8_end(owned);
   st->want_end = true;
   scr_h2_stream_flush(st);
@@ -3460,7 +3467,7 @@ void scr_http2_stream_end_str(ScrH2Stream *st, ScrStr *data /*borrowed*/) {
 void scr_http2_stream_end_bytes(ScrH2Stream *st, ScrBytes *data /*borrowed*/) {
   SCR_BYTES_SNAPSHOT(data);
   if (st->destroyed || st->want_end || scr_h2_stream_local_closed(st)) return;
-  scr_h2_buf_put(&st->wbuf, (const char *)data->data, (size_t)(data->len * scr_bytes_elem_size(data->elem)));
+  scr_h2_stream_wbuf_put(st, data->data, (size_t)(data->len * scr_bytes_elem_size(data->elem)));
   st->want_end = true;
   scr_h2_stream_flush(st);
 }
@@ -4848,37 +4855,12 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
       for (size_t i = 0; i < h->n; i++)
         block_bytes += h->names[i]->len + h->values[i]->len + 32;
       if (s->mem_used + block_bytes + sizeof(ScrH2Stream) > s->max_session_memory) {
-        /* Node's maxSessionMemory: past the limit the session refuses the
-         * stream with ENHANCE_YOUR_CALM and cannot continue, so it ends
-         * with the session error. */
-        scr_h2_send_rst(s, stream_id, 11 /* NGHTTP2_ENHANCE_YOUR_CALM */);
-        /* Node ends the session with it: the GOAWAY carries INTERNAL_ERROR,
-         * and the transport closes after the frames (a bare socket destroy
-         * would lose the reset and report a reset connection instead). */
-        scr_h2_session_fail_code(s, "Session closed with error code 2",
-                                 "ERR_HTTP2_ERROR");
-        s->closed = true;
-        if (!s->goaway_sent) scr_h2_send_goaway(s, 2 /* NGHTTP2_INTERNAL_ERROR */);
-        s->destroyed = true;
-        scr_h2_session_abort_streams(s, 0 /* NGHTTP2_NO_ERROR */);
-        scr_h2_session_queue_close(s);
-        /* The frames above go out on the ended socket, and the descriptor
-         * closes as soon as the last one is through: a half-close alone would
-         * leave it waiting for the peer's FIN forever on a destroyed session
-         * (a peer withholding it keeps the socket, the session and its
-         * buffers allocated). */
-        if (scr_h2_sock_alive(s)) {
-          ScrNetSocket *sock = scr_net_sock_retain(s->sock);
-          /* arm the teardown for the drain first (the frames are queued),
-           * then flush and end the write half */
-          scr_net_sock_end(s->sock); /* flush the frames, then the FIN */
-          ScrClosure *cb = scr_closure_new((void *)&scr_h2_session_sock_destroy_tick, 1);
-          cb->caps[0] = scr_box_new_obj(scr_net_sock_retain_v, scr_net_sock_release_v, NULL);
-          scr_box_set_ref(cb->caps[0], sock);
-          /* the descriptor goes a turn later, once the flush has run: a peer
-           * that withholds its FIN cannot keep it */
-          scr_set_timeout(cb, 1);
-        }
+        /* Node refuses just this stream with REFUSED_STREAM and leaves the
+         * session and every stream it already carries untouched. The check
+         * counts what the streams hold, flow-control-blocked response data
+         * included, so a session whose queued responses already pass the
+         * budget stops admitting streams. */
+        scr_h2_send_rst(s, stream_id, 7 /* NGHTTP2_REFUSED_STREAM */);
         return;
       }
       st = scr_h2_stream_new(s, stream_id);
@@ -5153,7 +5135,7 @@ static void scr_h2_compat_write(void *p, const char *data, size_t n) {
 static void scr_h2_compat_end(void *p, const char *data, size_t n) {
   ScrH2Stream *st = (ScrH2Stream *)p;
   if (st->destroyed || st->want_end || scr_h2_stream_local_closed(st)) return;
-  if (n > 0) scr_h2_buf_put(&st->wbuf, data, n);
+  if (n > 0) scr_h2_stream_wbuf_put(st, data, n);
   st->want_end = true;
   scr_h2_stream_flush(st);
 }

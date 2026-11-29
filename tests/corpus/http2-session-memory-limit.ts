@@ -1,7 +1,7 @@
 // The session's default maxSessionMemory (10 MB) bounds what its streams
-// hold: a client that keeps thousands of large-header streams open is
-// refused with ENHANCE_YOUR_CALM and the session ends instead of growing
-// without bound. The lines pin the refusal, both session errors and the end.
+// hold. A stream that would pass the limit on its own is refused on its own
+// (REFUSED_STREAM), and the session plus every stream it already carries
+// stay alive — Node's shape for it, unlike a session that ends.
 import * as http2 from "node:http2";
 import type { AddressInfo } from "node:net";
 
@@ -18,12 +18,11 @@ function close(server: http2.Http2Server): Promise<void> {
 }
 
 {
-  const server = http2.createServer({ settings: { maxConcurrentStreams: 100000 } });
+  const server = http2.createServer({
+    settings: { maxConcurrentStreams: 100000, maxHeaderListSize: 20000000 },
+  });
   server.on("session", (session) => {
-    session.on("error", (error) => {
-      const err = error as Error & { code?: string };
-      lines.push(`server error ${String(err.code)}`);
-    });
+    session.on("error", () => {});
   });
   server.on("stream", (stream) => {
     stream.on("error", () => {});
@@ -31,34 +30,32 @@ function close(server: http2.Http2Server): Promise<void> {
   });
   const port = await listen(server);
   const client = http2.connect(`http://127.0.0.1:${port}`);
-  client.on("error", (error) => {
-    const err = error as Error & { code?: string };
-    lines.push(`client error ${String(err.code)}`);
-  });
-  const big = "x".repeat(8000);
-  let refused = false;
-  for (let i = 0; i < 3000; i++) {
-    let request: http2.ClientHttp2Stream | null = null;
-    try {
-      request = client.request({ ":path": `/s${i}`, "x-big": big });
-    } catch {
-      request = null; // the session ended under the loop
-    }
-    if (request === null) continue;
-    const req = request;
-    req.on("error", (error) => {
-      const err = error as Error & { code?: string };
-      if (String(err.message).includes("ENHANCE_YOUR_CALM")) refused = true;
-    });
+  client.on("error", () => {});
+  const small: http2.ClientHttp2Stream[] = [];
+  for (let i = 0; i < 3; i++) {
+    const request = client.request({ ":path": `/small${i}` });
+    request.on("error", () => {});
+    small.push(request);
   }
   await new Promise<void>((resolve) => {
     setTimeout(() => {
-      lines.push(`refused ${String(refused)}`);
-      lines.push("done");
-      resolve();
-    }, 3000);
+      // one block larger than the whole budget: refused alone
+      const big = client.request({ ":path": "/big", "x-big": "y".repeat(12_000_000) });
+      big.on("error", (error) => {
+        const err = error as Error & { code?: string };
+        lines.push(`big error ${String(err.code)} ${err.message}`);
+      });
+      big.on("close", () => lines.push(`big close rst=${big.rstCode}`));
+      setTimeout(() => {
+        lines.push(`session destroyed=${client.destroyed}`);
+        for (let i = 0; i < small.length; i++) {
+          lines.push(`small${i} destroyed=${small[i]!.destroyed} closed=${small[i]!.closed}`);
+        }
+        client.destroy();
+        resolve();
+      }, 800);
+    }, 150);
   });
-  client.destroy();
   await close(server);
 }
 

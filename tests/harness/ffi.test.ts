@@ -1476,3 +1476,82 @@ test.skipIf(sanitize)(
     }
   },
 );
+
+test("an unused manifest name does not claim an aliased builtin import", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-ffi-aliased-import-"));
+  try {
+    const cases: { name: string; files: Record<string, string> }[] = [
+      {
+        name: "named-alias",
+        files: {
+          "main.ts": 'import { ok as checkAuth } from "node:assert";\ncheckAuth(false);\n',
+        },
+      },
+      {
+        name: "reexported-alias",
+        files: {
+          "mid.ts": 'export { ok as checkAuth } from "node:assert";\n',
+          "main.ts": 'import { checkAuth } from "./mid.ts";\ncheckAuth(false);\n',
+        },
+      },
+      {
+        name: "namespace-member",
+        files: {
+          "main.ts": 'import * as assert from "node:assert";\nassert.ok(false);\n',
+        },
+      },
+      {
+        name: "default-alias",
+        files: {
+          "main.ts": 'import checkAuth from "node:assert";\ncheckAuth(false);\n',
+        },
+      },
+    ];
+    for (const entryCase of cases) {
+      const dir = join(root, entryCase.name);
+      mkdirSync(dir, { recursive: true });
+      for (const [file, text] of Object.entries(entryCase.files)) {
+        writeFileSync(join(dir, file), text);
+      }
+      assertUnusedEntry(dir);
+      const result = await compile(join(dir, "main.ts"), {
+        outDir: dir,
+        outPath: join(dir, "program"),
+        sanitize,
+        ffiProfilePath: join(dir, "profile.json"),
+      });
+      if (!result.ok) {
+        throw new Error(
+          `${entryCase.name}: ` +
+            result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        );
+      }
+      // The entry is unused capacity; the call must reach the imported
+      // function and fail the assertion, exactly as Node does.
+      const run = spawnSync(result.binaryPath, [], { encoding: "utf8" });
+      expect(run.stdout, entryCase.name).toBe("");
+      expect(run.stderr, entryCase.name).toContain("AssertionError");
+      expect(run.status, entryCase.name).not.toBe(0);
+      const oracle = spawnSync(process.execPath, ["--no-warnings", join(dir, "main.ts")], {
+        encoding: "utf8",
+      });
+      expect(oracle.status, entryCase.name).not.toBe(0);
+      expect(oracle.stdout, entryCase.name).toBe("");
+      expect(oracle.stderr, entryCase.name).toContain("AssertionError");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function assertUnusedEntry(dir: string): void {
+  writeFileSync(
+    join(dir, "profile.json"),
+    JSON.stringify({
+      ffi_format: 1,
+      functions: [{ name: "checkAuth", symbol: "checkAuth", params: [], returns: "void" }],
+      libraries: [],
+      system_libraries: [],
+    }),
+  );
+}

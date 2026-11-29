@@ -269,6 +269,10 @@ export interface FfiValidationResult {
    * a shared manifest may list several programs' bindings. */
   warnings: ScrDiagnostic[];
   symbolsByName: ReadonlyMap<string, ReadonlySet<ts.Symbol>>;
+  /** The exact symbols whose declaration produced an error diagnostic. A
+   * call that resolves to one of them is poisoned without a duplicate
+   * diagnostic; every other unclaimed symbol keeps its normal lowering. */
+  errorSymbols: ReadonlySet<ts.Symbol>;
 }
 
 /** True when a library callback may claim declarations from this file.
@@ -319,6 +323,7 @@ export function validateFfiImports(lowerer: Lowerer): FfiValidationResult {
   const diagnostics: ScrDiagnostic[] = [];
   const warnings: ScrDiagnostic[] = [];
   const symbolsByName = new Map<string, ReadonlySet<ts.Symbol>>();
+  const errorSymbols = new Set<ts.Symbol>();
   const configuredNames = new Set(
     lowerer.ffiImports
       .filter((binding) => binding.library === undefined)
@@ -326,7 +331,7 @@ export function validateFfiImports(lowerer: Lowerer): FfiValidationResult {
   );
   const candidates = new Map<string, Map<ts.Symbol, ts.FunctionDeclaration>>();
 
-  if (configuredNames.size === 0) return { diagnostics, warnings, symbolsByName };
+  if (configuredNames.size === 0) return { diagnostics, warnings, symbolsByName, errorSymbols };
 
   for (const file of lowerer.program.getSourceFiles()) {
     if (lowerer.libraryCallbacks && !libraryCallbackOwnsFile(lowerer, file)) continue;
@@ -401,13 +406,14 @@ export function validateFfiImports(lowerer: Lowerer): FfiValidationResult {
         validSymbols.add(symbol);
       } else {
         diagnostics.push(diagnostic);
+        errorSymbols.add(symbol);
         valid = false;
       }
     }
     if (valid) symbolsByName.set(binding.name, validSymbols);
   }
 
-  return { diagnostics, warnings, symbolsByName };
+  return { diagnostics, warnings, symbolsByName, errorSymbols };
 }
 
 /** A manifest-bound call of a signature-only ambient declaration. This
@@ -467,25 +473,16 @@ export function lowerFfiCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr 
   if (lowerer.ffiBindingSymbols !== null) {
     const validSymbols = lowerer.ffiBindingSymbols.get(binding.name);
     if (validSymbols === undefined) {
-      // The up-front pass found no valid signature-only declaration for this
-      // name: either it diagnosed a declaration that failed, or the manifest
-      // entry is unused capacity. Only the former owns the call, and only
-      // when every declaration is an eligible signature-only function. An
-      // overload set with an implementation, a parameter, or a nested
-      // function the declaration scan does not reach stays ordinary scriptc
-      // code rather than becoming a silently dropped native call.
-      const owns =
-        symbol.declarations.length > 0 &&
-        symbol.declarations.every(
-          (decl) =>
-            ts.isFunctionDeclaration(decl) &&
-            decl.body === undefined &&
-            (!lowerer.libraryCallbacks ||
-              libraryCallbackOwnsFile(lowerer, ts.getSourceFileOfNode(decl))),
-        );
-      // A failed signature-only declaration was diagnosed by the pass:
-      // poison the statement without duplicating that diagnostic.
-      if (owns) throw new PoisonError();
+      // No valid symbols for this name: the up-front pass either recorded an
+      // error for a declaration of the resolved symbol, or treated the
+      // entry as unused capacity. Only a symbol with a recorded error is
+      // poisoned here, without duplicating that diagnostic. Every other
+      // symbol (an import alias resolving to a library declaration, a
+      // parameter, a nested function or overload implementation) is
+      // unclaimed and keeps its normal lowering rather than being erased.
+      if (lowerer.ffiErrorSymbols !== null && lowerer.ffiErrorSymbols.has(symbol)) {
+        throw new PoisonError();
+      }
       return null;
     }
     if (!validSymbols.has(symbol)) {

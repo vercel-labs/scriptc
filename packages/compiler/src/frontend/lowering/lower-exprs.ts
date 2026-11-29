@@ -120,6 +120,7 @@ import { isSafeToDiscard, isSafeToRepeat } from "./expressions/evaluation-safety
 import { everyExprChild } from "../../ir/traverse.js";
 import { importMetaValue } from "./import-meta.js";
 import { declareContextLocal } from "./function-context.js";
+import { mayResolveThroughThen } from "./promise-resolution.js";
 import { hasOptionalChainGuard, isOptionalChainTail } from "./expressions/optional-chains.js";
 import { classToStringConversion, classUnionToString } from "./class-to-primitive.js";
 import { lowerCjsTopLevelThis, lowerRequireCacheElement } from "./lower-node-module.js";
@@ -943,6 +944,21 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     const uniformAll = lowerAwaitedUniformPromiseAll(lowerer, expr);
     if (uniformAll) return uniformAll;
     const value = lowerer.lowerExpr(expr.expression);
+    // A module namespace whose static type shows no `then` but may HOLD a
+    // callable one at run time: Node's await adopts it, and a namespace has
+    // no promise lowering, so the plain path would resolve with the
+    // namespace itself and fail on the first use that needs a primitive.
+    // The awaited value could not fit the declared type either, so the shape
+    // refuses by name.
+    if (
+      value.type.kind === "moduleNs" &&
+      mayResolveThroughThen(lowerer, lowerer.typeOf(expr.expression))
+    )
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        "awaiting a module namespace whose static type shows no `then` but may hold a callable one at run time (Node adopts it as a thenable, so the awaited value would not be the namespace)",
+      );
     // A promise-or-absent union (`Promise<T> | undefined` values, calls
     // of `(...) => Promise<void> | void` callbacks): the await handles
     // both arms — the promise arm parks like any await, a unit arm takes

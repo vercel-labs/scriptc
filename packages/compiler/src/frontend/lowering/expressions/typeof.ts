@@ -107,13 +107,7 @@ function lowerLiveRequireTypeof(
   };
   return {
     kind: "ternary",
-    cond: {
-      kind: "libCall",
-      fn: "dyn.hasOwn",
-      args: [hit.view, { kind: "strLit", value: "require", type: STRING, loc }],
-      type: BOOL,
-      loc,
-    },
+    cond: hit.replaced,
     then: { kind: "libCall", fn: "dyn.typeof", args: [member], type: STRING, loc },
     else_: unwritten,
     type: STRING,

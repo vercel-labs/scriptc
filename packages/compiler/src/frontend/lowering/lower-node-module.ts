@@ -1109,6 +1109,78 @@ function outermostRepeatingStatement(node: ts.Node, sf: ts.SourceFile): ts.Node 
   return outermost;
 }
 
+/** Whether `expr` denotes the SAME object as the CommonJS `module` global:
+ * the global itself, a binding initialized from one, or a parameter of a
+ * function the program calls with one. A prototype replacement through any
+ * of those changes the member a require call delegates to. */
+function denotesModuleObject(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen: Set<ts.Symbol> = new Set(),
+): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  if (isCjsModuleGlobal(lowerer, e)) return true;
+  if (!ts.isIdentifier(e)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  if (symbol === undefined || seen.has(symbol)) return false;
+  seen.add(symbol);
+  const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+  if (decl === undefined) return false;
+  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined)
+    return denotesModuleObject(lowerer, decl.initializer, seen);
+  if (!ts.isParameter(decl)) return false;
+  const fn = decl.parent;
+  if (fn === undefined || fn.parameters === undefined) return false;
+  const index = fn.parameters.nodes.indexOf(decl);
+  if (index < 0) return false;
+  const name = ts.isFunctionDeclaration(fn) ? fn.name : undefined;
+  if (name === undefined) return false;
+  const fnSymbol = lowerer.checker.getSymbolAtLocation(name);
+  if (fnSymbol === undefined) return false;
+  const sf = ts.getSourceFileOfNode(fn);
+  let passed = false;
+  ts.walkPreorder(sf, (n) => {
+    if (passed || !ts.isCallExpression(n) || !ts.isIdentifier(n.expression)) return undefined;
+    if (lowerer.checker.getSymbolAtLocation(n.expression) !== fnSymbol) return undefined;
+    const arg = n.arguments.nodes[index];
+    if (arg !== undefined && denotesModuleObject(lowerer, arg, seen)) passed = true;
+    return undefined;
+  });
+  return passed;
+}
+
+/** `module.__proto__ = p` (by name or a literal computed key): Node's
+ * prototype setter, which replaces the member a require call delegates to. */
+function isModuleProtoTarget(lowerer: Lowerer, node: ts.Expression): boolean {
+  const e = withoutParenthesesTypeWrappers(node);
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "__proto__")
+    return denotesModuleObject(lowerer, e.expression);
+  if (
+    ts.isElementAccessExpression(e) &&
+    !e.questionDotToken &&
+    denotesModuleObject(lowerer, e.expression)
+  ) {
+    const key = withoutParenthesesTypeWrappers(e.argumentExpression);
+    return ts.isStringLiteralLike(key) && key.text === "__proto__";
+  }
+  return false;
+}
+
+/** `Object.setPrototypeOf(module, …)` / `Reflect.setPrototypeOf(module, …)`:
+ * the prototype a require call resolves through is replaced, so the member
+ * the call answers is not the loader's. */
+function isModulePrototypeSetCall(lowerer: Lowerer, node: ts.CallExpression): boolean {
+  const callee = node.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken) return false;
+  if (callee.name.text !== "setPrototypeOf") return false;
+  const receiver = callee.expression;
+  if (!ts.isIdentifier(receiver)) return false;
+  if (!lowerer.isStdlibGlobal(receiver, "Object") && !lowerer.isStdlibGlobal(receiver, "Reflect"))
+    return false;
+  const target = node.arguments.nodes[0];
+  return target !== undefined && denotesModuleObject(lowerer, target);
+}
+
 function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequireWrites {
   const cached = moduleRequireWrites.get(sf);
   if (cached !== undefined) return cached;
@@ -1139,6 +1211,13 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
     )
       note(n);
     else if (ts.isDeleteExpression(n) && isModuleRequireTarget(lowerer, n.expression)) note(n);
+    else if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      isModuleProtoTarget(lowerer, n.left)
+    )
+      note(n);
+    else if (ts.isCallExpression(n) && isModulePrototypeSetCall(lowerer, n)) note(n);
     return undefined;
   });
   moduleRequireWrites.set(sf, found);
@@ -1184,10 +1263,26 @@ export function lowerModuleRequireMember(
   const ref = cjsModuleRef(lowerer, expr);
   if (ref === null) return null;
   const loc = locOf(expr);
+  // The Module class unit carries the loader's `require` on the prototype,
+  // so the view falls back to it when no own member is installed (after a
+  // `delete`, or before the program's write runs). Linking it here also
+  // keeps the view's prototype the one the dispatch compares against.
   return {
-    kind: "dynKeyGet",
-    value: { kind: "libCall", fn: "module.dynObject", args: [ref], type: DYN, loc },
-    key: strLit("require", loc),
+    kind: "seqExpr",
+    stmts: [
+      {
+        kind: "exprStmt",
+        expr: { kind: "libCall", fn: "module.ctorPrototype", args: [], type: DYN, loc },
+        loc,
+      },
+    ],
+    result: {
+      kind: "dynKeyGet",
+      value: { kind: "libCall", fn: "module.dynObject", args: [ref], type: DYN, loc },
+      key: strLit("require", loc),
+      type: DYN,
+      loc,
+    },
     type: DYN,
     loc,
   };
@@ -1282,7 +1377,7 @@ export function lowerModuleRequireCall(lowerer: Lowerer, call: ts.CallExpression
 export function possiblyUnwrittenBuiltinRequire(
   lowerer: Lowerer,
   call: ts.CallExpression,
-): { view: IrExpr } | null {
+): { view: IrExpr; replaced: IrExpr } | null {
   const written = isWrittenModuleRequireCall(lowerer, call);
   // The bare require global delegates to the member too: in a file that
   // replaces it, `require("fs")` on a site that may run before the write is
@@ -1297,8 +1392,50 @@ export function possiblyUnwrittenBuiltinRequire(
   if (call.arguments.nodes.length !== 1) return null;
   const spec = call.arguments.nodes[0]!;
   if (!ts.isStringLiteralLike(spec) || canonicalBuiltinModule(spec.text) === null) return null;
-  const view = moduleViewValue(lowerer, call, locOf(call));
-  return view === null ? null : { view };
+  const loc = locOf(call);
+  const view = moduleViewValue(lowerer, call, loc);
+  if (view === null) return null;
+  // Node's require delegates to the module's EFFECTIVE `require` when it
+  // runs. The loader's member is the one the Module class prototype carries,
+  // so the member is still the loader when the module object owns no
+  // `require` AND its prototype is that class prototype. A program can
+  // replace the member (an own write) or the whole prototype
+  // (`Object.setPrototypeOf(module, …)`, `Reflect.setPrototypeOf`,
+  // `module.__proto__ = …`); both take the dynamic read.
+  const protoView = moduleViewValue(lowerer, call, loc);
+  if (protoView === null) return null;
+  return {
+    view,
+    replaced: {
+      kind: "logical",
+      op: "||",
+      left: {
+        kind: "libCall",
+        fn: "dyn.hasOwn",
+        args: [view, strLit("require", loc)],
+        type: BOOL,
+        loc,
+      },
+      right: {
+        kind: "unary",
+        op: "!",
+        operand: {
+          kind: "libCall",
+          fn: "dyn.sameValue",
+          args: [
+            { kind: "libCall", fn: "dyn.getPrototype", args: [protoView], type: DYN, loc },
+            { kind: "libCall", fn: "module.ctorPrototype", args: [], type: DYN, loc },
+          ],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    },
+  };
 }
 
 /** A bare `require(...)` in a file that writes the module object's own
@@ -1321,12 +1458,30 @@ export function lowerWrittenRequireCall(lowerer: Lowerer, call: ts.CallExpressio
     loc,
   };
   const receiver = moduleViewValue(lowerer, call, loc);
-  return {
+  const invoked: IrExpr = {
     kind: "dynCall",
     callee: calleeValue,
     ...(receiver === null ? {} : { receiver }),
-    calleeName: "require",
+    // Node's bare require is a wrapper that calls `mod.require(path)`, so a
+    // missing or non-callable member names that member in the TypeError.
+    calleeName: "mod.require",
     args: call.arguments.nodes.map((arg) => lowerer.coerceInto(arg, lowerer.lowerExpr(arg), DYN)),
+    type: DYN,
+    loc,
+  };
+  // The loader's member lives on the Module class prototype; a file that
+  // escapes the module object dispatches here even when no member was
+  // written, and the member must answer the loader then.
+  return {
+    kind: "seqExpr",
+    stmts: [
+      {
+        kind: "exprStmt",
+        expr: { kind: "libCall", fn: "module.ctorPrototype", args: [], type: DYN, loc },
+        loc,
+      },
+    ],
+    result: invoked,
     type: DYN,
     loc,
   };

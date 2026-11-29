@@ -671,13 +671,7 @@ function lowerLiveRequireDispatch(lowerer: Lowerer, expr: ts.CallExpression): Ir
   }
   return {
     kind: "ternary",
-    cond: {
-      kind: "libCall",
-      fn: "dyn.hasOwn",
-      args: [hit.view, { kind: "strLit", value: "require", type: STRING, loc }],
-      type: BOOL,
-      loc,
-    },
+    cond: hit.replaced,
     then: lowerer.coerceInto(expr, dynamicArm, DYN),
     else_: lowerer.coerceInto(expr, staticArm, DYN),
     type: DYN,

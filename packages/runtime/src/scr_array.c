@@ -2220,13 +2220,28 @@ static bool scr_frozen_present(const ScrArr *a, size_t len, size_t index) {
   return scr_arr_state_at(a, index, NULL) != SCR_ARR_HOLE;
 }
 
+/* First present index in [i, limit), or limit if it contains only holes. */
+static size_t scr_arr_next_present_before(const ScrArr *a, size_t i, size_t limit) {
+  if (!scr_arr_has_states(a)) return i;
+  size_t end = a->cap < limit ? a->cap : limit;
+  const uint8_t *states = scr_arr_states_end(a);
+  for (; i < end; i++) {
+    if (*scr_arr_state_in(states, i) != SCR_ARR_HOLE) return i;
+  }
+  if (i == limit) return limit;
+  const ScrArrExt *ext = SCR_AX(a);
+  size_t pos = scr_arr_sparse_lower_bound(ext->sparse, ext->sparse_len, i);
+  if (pos < ext->sparse_len && ext->sparse[pos].index < limit) return ext->sparse[pos].index;
+  return limit;
+}
+
 /* Find a present index in a bounded range in mutation order. Sparse tails
  * are searched as entries, never by walking their potentially huge holes. */
 static size_t scr_frozen_first_present(const ScrArr *a, size_t start, size_t end, bool backwards) {
   if (start >= end) return SIZE_MAX;
   if (a == NULL) return backwards ? end - 1 : start;
   if (!backwards) {
-    size_t index = (size_t)scr_arr_next_present(a, (double)start);
+    size_t index = scr_arr_next_present_before(a, start, end);
     return index < end ? index : SIZE_MAX;
   }
   const ScrArrExt *ext = scr_arr_ext_of(a);
@@ -2387,17 +2402,7 @@ __attribute__((noinline)) double scr_arr_state(const ScrArr *a, double i) {
 double scr_arr_next_present(const ScrArr *a, double start) {
   if (!(start < SCR_ARR_LEN_F64(a->len))) return SCR_ARR_LEN_F64(a->len);
   size_t i = start > 0 ? (size_t)ceil(start) : 0;
-  size_t end = a->cap < a->len ? a->cap : a->len;
-  if (!scr_arr_has_states(a)) return (double)i;
-  const uint8_t *states = scr_arr_states_end(a);
-  for (; i < end; i++) {
-    if (*scr_arr_state_in(states, i) != SCR_ARR_HOLE) return (double)i;
-  }
-  size_t pos = scr_arr_sparse_lower_bound(SCR_AX(a)->sparse, SCR_AX(a)->sparse_len, i);
-  if (pos < SCR_AX(a)->sparse_len && SCR_AX(a)->sparse[pos].index < a->len) {
-    return (double)SCR_AX(a)->sparse[pos].index;
-  }
-  return SCR_ARR_LEN_F64(a->len);
+  return SCR_ARR_LEN_F64(scr_arr_next_present_before(a, i, a->len));
 }
 
 static void scr_arr_invalid_length(double length) {

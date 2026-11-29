@@ -135,9 +135,7 @@ function sidePackage(
 
 describe("module-level tree shaking: code-running effects", () => {
   test("a write through a container that holds an import keeps the module", async () => {
-    const entry = program(
-      sidePackage("const state = { shared };\nstate.shared.flag = 1;"),
-    );
+    const entry = program(sidePackage("const state = { shared };\nstate.shared.flag = 1;"));
     const result = await build(entry);
     expect(result.ok).toBe(false);
     expect(result.messages.join("\n")).toContain("code from strings");

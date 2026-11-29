@@ -4712,9 +4712,17 @@ export function isCryptoModuleReceiver(
   }
   if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
     if (cryptoSpecifier(requireSpecOf(decl.initializer))) return true;
-    // A binding of the module's own object (`const m = crypto`): follow the
-    // initializer once per binding.
-    if (symbol === undefined || seen.has(symbol)) return false;
+    // A const binding of the module's own object (`const m = crypto`):
+    // follow the initializer once per binding. A reassignable binding can
+    // hold anything later, so it is not followed.
+    const list = decl.parent;
+    if (
+      !ts.isVariableDeclarationList(list) ||
+      (list.flags & ts.NodeFlags.Const) === 0 ||
+      symbol === undefined ||
+      seen.has(symbol)
+    )
+      return false;
     seen.add(symbol);
     return isCryptoModuleReceiver(lowerer, decl.initializer, seen);
   }
@@ -4786,8 +4794,16 @@ export function isWebcryptoObject(
     );
   }
   if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
-    // A binding of the module's webcrypto object (`const w = crypto.webcrypto`).
-    if (symbol === undefined || seen.has(symbol)) return false;
+    // A const binding of the module's webcrypto object
+    // (`const w = crypto.webcrypto`); a reassignable one is not followed.
+    const list = decl.parent;
+    if (
+      !ts.isVariableDeclarationList(list) ||
+      (list.flags & ts.NodeFlags.Const) === 0 ||
+      symbol === undefined ||
+      seen.has(symbol)
+    )
+      return false;
     seen.add(symbol);
     return isWebcryptoObject(lowerer, decl.initializer, seen);
   }

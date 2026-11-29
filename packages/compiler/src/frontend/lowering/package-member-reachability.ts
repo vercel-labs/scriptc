@@ -167,7 +167,16 @@ export class PackageMemberReachability {
     const known = this.state.packageProps.get(id);
     if (known !== undefined) return known;
     let names: Set<string> | null = null;
-    if ((type.flags & ts.TypeFlags.Object) !== 0) {
+    // Only a type DECLARED by package code (an interface, alias or class in
+    // a package file) is narrowed. A fresh object-literal type spelled
+    // inside a package file is the package's own value shape: the program
+    // constructs it and the compiled literal must keep every member.
+    const symbol = type.getAliasSymbol() ?? type.getSymbol();
+    const declarations = symbol?.declarations ?? [];
+    const declaredByPackage =
+      declarations.length > 0 &&
+      declarations.every((d) => isPackageFile(ts.getSourceFileOfNode(d), this.isStdlibFile));
+    if (declaredByPackage && (type.flags & ts.TypeFlags.Object) !== 0) {
       for (const prop of this.checker.getPropertiesOfType(type)) {
         if (!this.isPackageProperty(prop, type)) continue;
         const name = ts.symbolName(prop);

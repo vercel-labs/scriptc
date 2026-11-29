@@ -730,7 +730,20 @@ jobs:
           target: linux-x64-gnu
       - run: pnpm --filter @scriptc/compiler --filter scriptc build
       - name: Build the native compiler from its own source
-        run: pnpm build:native-compiler
+        env:
+          SCRIPTC_TIMING: "1"
+        run: |
+          set -o pipefail
+          pnpm build:native-compiler 2>&1 | tee "$RUNNER_TEMP/self-build.log"
+          # One lowering pass: the reachable emit runs once and no comparison,
+          # stream, constructor or class-value relower follows. The self-compile
+          # budget pins the same shape; a second pass is a regression in the
+          # compiler's own source (the 2026-11-28 break lowered twice).
+          emits=$(grep -c '"phase":"reachable-emit"' "$RUNNER_TEMP/self-build.log" || true)
+          relowers=$(grep -c '"phase":"[a-z-]*-relower"' "$RUNNER_TEMP/self-build.log" || true)
+          echo "self-build lowering: reachable-emit=$emits relowers=$relowers"
+          test "$emits" -eq 1
+          test "$relowers" -eq 0
 
   effects:
     needs: [validation_scope, lanes, native_linux]

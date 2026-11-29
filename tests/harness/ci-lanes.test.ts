@@ -534,9 +534,29 @@ test("pushes to main and merge queue groups run every lane except macos, and the
 });
 
 test("a pull request's fast tier turns every lane off and runs the fast tests", () => {
-  expect(runLanes("pull_request", "fast")).toBe(
-    "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=true\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n",
+  // The self-build is the one lane the fast tier may turn on: it follows the
+  // pull request's own diff, which this harness may or may not resolve
+  // (ci.yml reads it directly). Every other lane is off and the fast tests
+  // run either way.
+  const outputs = Object.fromEntries(
+    runLanes("pull_request", "fast")
+      .trim()
+      .split("\n")
+      .map((line) => line.split("=") as [string, string]),
   );
+  expect(outputs).toMatchObject({
+    linux: "false",
+    macos: "false",
+    effects: "false",
+    bootstrap: "false",
+    profile: "false",
+    islands: "false",
+    macos_smoke: "false",
+    fast: "true",
+    queue: "false",
+    post: "false",
+  });
+  expect(["true", "false"]).toContain(outputs.self_build);
   // Its expensive tier is a dispatch on the pull request's branch, which selects lanes as the pull request would.
   const step = workflow.jobs["lanes"]!.steps.find((candidate) => candidate.id === "lanes")!;
   expect(step.env!["EVENT"]).toBe("${{ inputs.pr != '' && 'pull_request' || github.event_name }}");

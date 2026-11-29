@@ -41,3 +41,10 @@ function* reader() {
 }
 const resumed = reader();
 console.log("gen", resumed.next().value, resumed.next().value, resumed.next().done);
+
+// The bare require global delegates to the member too: a replacement
+// installed AFTER the loop does not reach the loop's earlier passes.
+const earlyTypes = [];
+for (let i = 0; i < 2; i += 1) earlyTypes.push(typeof require("node:fs").readFileSync);
+module["require"] = () => ({ marker: "policy" });
+console.log("bare loop", earlyTypes.join(","));

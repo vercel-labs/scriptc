@@ -352,6 +352,10 @@ jobs:
       - name: TypeScript 7 preflight/order baselines
         run: pnpm test:ts7 --baselines-only
       - name: Registry claim collisions
+        # A push has no branch under test, and its shallow checkout can lack
+        # the history a merge base with the integration branch needs. Only a
+        # pull request or a merge queue group has a branch whose claims matter.
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: node scripts/registry-claims.mjs --check
       - name: TypeScript build
         run: pnpm build

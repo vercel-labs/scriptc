@@ -41,7 +41,10 @@ const BASE = `origin/${BASE_REF}`;
 const CODES = "packages/compiler/src/diagnostics/codes.ts";
 const DYN = "packages/runtime/src/scr_dyn.h";
 
-git("fetch", "-q", "origin", BASE_REF);
+// Fetch the base branch under a remote-tracking name: a single-branch or
+// shallow checkout may not have it, and a plain `fetch origin <branch>` only
+// writes FETCH_HEAD there.
+git("fetch", "-q", "origin", `+refs/heads/${BASE_REF}:refs/remotes/${BASE}`);
 // The codes the base branch has: its active and retired rows (a reserved code is
 // still a claim), or, before codes.ts existed there, every code its sources name.
 const baseCodes = new Map();
@@ -223,7 +226,12 @@ const branchBase = (() => {
   try {
     return git("merge-base", BASE, "HEAD").trim();
   } catch (error) {
-    if (process.env["GITHUB_EVENT_NAME"] === "merge_group") return "HEAD";
+    // A merge queue group's synthetic head has no history of its own, and a
+    // push has no branch under test: neither can have a merge base with the
+    // integration branch, and neither should fail the gate for it. A pull
+    // request still requires one.
+    const event = process.env["GITHUB_EVENT_NAME"];
+    if (event === "merge_group" || event === "push") return "HEAD";
     throw error;
   }
 })();

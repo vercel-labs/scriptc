@@ -24,6 +24,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { branchKey, stackHead } from "./registry-stacks.mjs";
+import { claimCollisions } from "./registry-claims-core.mjs";
 
 const run = promisify(execFile);
 const check = process.argv.includes("--check");
@@ -140,7 +141,8 @@ const localPr = {
 const byHead = new Map(prs.map((pr) => [branchKey(pr, "head", repository), pr]));
 const stackOf = (pr) => stackHead(prs, pr, repository).key;
 const stacks = new Map();
-const claimant = (key) => stacks.get(key) ?? stacks.set(key, { names: [], claims: [] }).get(key);
+const claimant = (key) =>
+  stacks.get(key) ?? stacks.set(key, { names: [], claims: [], local: false }).get(key);
 
 const queue = [...prs];
 // Pull requests whose diff could not be read: their claims are missing.
@@ -209,6 +211,9 @@ await Promise.all(
 const myPr = byHead.get(branchKey(localPr, "head", repository));
 const mine = claimant(myPr === undefined ? branchKey(localPr, "head", repository) : stackOf(myPr));
 mine.names.push({ number: Infinity, title: here });
+// Ownership is this flag, never a substring of the display name: PR titles are
+// untrusted and a foreign title can embed another checkout's branch string.
+mine.local = true;
 // Committed and uncommitted changes since the branch left the base branch, and
 // untracked files as wholly added. A merge queue group's synthetic head has
 // no history of its own in the shallow checkout; the pull request it came
@@ -232,49 +237,21 @@ mine.claims.push(
     .flat(),
 );
 // A stack reads "#1 #2 #3: <the first PR's title>".
-const sources = [...stacks.values()].map(({ names, claims }) => {
+const sources = [...stacks.values()].map(({ names, claims, local }) => {
   names.sort((a, b) => a.number - b.number);
   const prs = names.filter((n) => n.number !== Infinity).map((n) => `#${n.number}`);
   const title = names[0].title;
   const name = prs.length === 0 ? title : `${prs.join(" ")}: ${title}`;
   return {
-    name: names.some((n) => n.title === here) && prs.length > 0 ? `${name} (${here})` : name,
+    name: local && prs.length > 0 ? `${name} (${here})` : name,
+    local,
     claims,
   };
 });
 
-// registry → number → label → claimants. Each claimant labels a number once:
-// with the codes.ts row that claims it when it adds one, otherwise with the
-// first line that names it.
-const table = new Map();
-for (const { name, claims } of sources) {
-  const labelOf = new Map();
-  for (const [registry, number, label] of claims) {
-    const key = `${registry}\0${number}`;
-    const row = registry === "dyn handle tag" || !label.includes(": ");
-    if (!labelOf.has(key) || (row && !labelOf.get(key).row))
-      labelOf.set(key, { registry, number, label, row });
-  }
-  for (const { registry, number, label } of labelOf.values()) {
-    const numbers = table.get(registry) ?? table.set(registry, new Map()).get(registry);
-    const labels = numbers.get(number) ?? numbers.set(number, new Map()).get(number);
-    (labels.get(label) ?? labels.set(label, []).get(label)).push(name);
-  }
-}
-
-let collisions = 0;
-for (const [registry, numbers] of [...table].sort()) {
-  for (const [number, labels] of [...numbers].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const onMain = registry === "dyn handle tag" ? baseTags.get(number) : undefined;
-    const clash = labels.size > 1 || (onMain !== undefined && !labels.has(onMain));
-    const ours = [...labels.values()].some((who) => who.some((name) => name.includes(here)));
-    if (check && !(clash && ours)) continue;
-    if (clash) collisions++;
-    console.log(`${clash ? "COLLISION" : "claimed"}  ${registry} ${number}`);
-    if (onMain !== undefined && !labels.has(onMain)) console.log(`    ${BASE}: ${onMain}`);
-    for (const [label, who] of labels) console.log(`    ${label}\n      ${who.join("\n      ")}`);
-  }
-}
+const { lines, failures } = claimCollisions(sources, { check, BASE, baseTags });
+for (const line of lines) console.log(line);
+const collisions = failures;
 if (unread.length > 0) {
   console.log(
     `could not read the diff of ${unread.length} pull request${unread.length === 1 ? "" : "s"}; ${unread.length === 1 ? "its" : "their"} claims are missing:`,

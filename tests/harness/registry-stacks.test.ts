@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import { branchKey, MAX_STACK_DEPTH, stackHead } from "../../scripts/registry-stacks.mjs";
+import { claimCollisions } from "../../scripts/registry-claims-core.mjs";
 
 type Pr = {
   number: number;
@@ -70,4 +71,49 @@ test("a stack deeper than the cap stops at the cap", () => {
   // at #(MAX_STACK_DEPTH + 1).
   const deepest = stackHead(prs, prs[0], REPO);
   expect(deepest.pr.number).toBe(MAX_STACK_DEPTH + 1);
+});
+
+type Claim = [string, number, string];
+const claimant = (name: string, local: boolean, claims: Claim[]) => ({ name, local, claims });
+
+test("a foreign PR title embedding the local branch string cannot make a collision ours", () => {
+  const here = "this branch (ctate/feature)";
+  const sources = [
+    claimant(`#1 #2: ${here} and a tag`, false, [["dyn handle tag", 9000, "TAG"]]),
+    claimant("#3: another change", false, [["dyn handle tag", 9000, "OTHER"]]),
+  ];
+  const result = claimCollisions(sources, {
+    check: true,
+    BASE: "origin/canary",
+    baseTags: new Map(),
+  });
+  expect(result.failures).toBe(0);
+  expect(result.lines).toEqual([]);
+});
+
+test("a collision involving the local checkout still fails --check", () => {
+  const sources = [
+    claimant("local branch", true, [["dyn handle tag", 9000, "TAG"]]),
+    claimant("#3: foreign change", false, [["dyn handle tag", 9000, "OTHER"]]),
+  ];
+  const result = claimCollisions(sources, {
+    check: true,
+    BASE: "origin/canary",
+    baseTags: new Map(),
+  });
+  expect(result.failures).toBe(1);
+  expect(result.lines[0]).toBe("COLLISION  dyn handle tag 9000");
+});
+
+test("without --check every collision is reported, local or not", () => {
+  const sources = [
+    claimant("#1: a", false, [["diagnostic code", 9001, "SC9001: x"]]),
+    claimant("#2: b", false, [["diagnostic code", 9001, "SC9001: y"]]),
+  ];
+  const result = claimCollisions(sources, {
+    check: false,
+    BASE: "origin/canary",
+    baseTags: new Map(),
+  });
+  expect(result.failures).toBe(1);
 });

@@ -47,7 +47,8 @@ import {
 import { isCjsExportsIdentifier, isCjsModuleExports } from "./cjs-exports-object.js";
 import { usesCjsTopLevelThis } from "./lower-node-module.js";
 import { v8CalleeText } from "./expressions/narrowing.js";
-import { DYN, VOID, type IrExpr, type IrGlobal, type IrStmt } from "../../ir/ir.js";
+import { cjsAccessorValue } from "./lower-exprs.js";
+import { BOOL, DYN, VOID, type IrExpr, type IrGlobal, type IrStmt } from "../../ir/ir.js";
 import type { SrcLoc } from "../../ir/ir.js";
 import { dynUndefinedExpr, numLit, strLit, varRef } from "../../ir/build.js";
 
@@ -242,6 +243,37 @@ export function cjsExportsObjectModules(lowerer: Lowerer): Set<ts.SourceFile> {
       continue;
     needed.delete(target);
   }
+  // A module that hands its own exports object to a reflective call
+  // (`Object.defineProperty(exports, "check", { value: wrapped })`,
+  // `Object.assign(exports, …)`, `Object.keys(module.exports)`) makes the
+  // object's identity observable: member calls must dispatch through it,
+  // so a wrapper installed on a member is what a requirer calls.
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    if (needed.has(sf)) continue;
+    let reflective = false;
+    ts.walkPreorder(sf, (node) => {
+      if (reflective || !ts.isCallExpression(node) || node.arguments.nodes.length === 0)
+        return undefined;
+      // tsc's `Object.defineProperty(exports, "__esModule", { value: true })`
+      // stamp says nothing about the object's identity: the mirror carries
+      // it (cjsEsModuleStampObjectWrite). Counting the stamp would register
+      // every stamped module, and a materialized object cannot carry an
+      // accessor export table, so a getter-backed export would read
+      // undefined through it.
+      if (isEsModuleStamp(node)) return undefined;
+      const callee = node.expression;
+      if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression))
+        return undefined;
+      if (callee.expression.text !== "Object" && callee.expression.text !== "Reflect")
+        return undefined;
+      const first = node.arguments.nodes[0]!;
+      if (isCjsExportsIdentifier(lowerer, first) || isCjsModuleExports(lowerer, first))
+        reflective = true;
+      return undefined;
+    });
+    if (reflective) needed.add(sf);
+  }
   return needed;
 }
 
@@ -328,10 +360,21 @@ function mirrorable(lowerer: Lowerer, sf: ts.SourceFile): boolean {
   return ok;
 }
 
+/** The name of an accessor entry with a static name, or null. */
+function accessorEntryName(prop: ts.ObjectLiteralElementLike): string | null {
+  if (!ts.isGetAccessorDeclaration(prop) && !ts.isSetAccessorDeclaration(prop)) return null;
+  const name = prop.name;
+  return ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : null;
+}
+
 /** Whether every entry of an exported table literal is a named property,
- * shorthand or method (no spread, accessor or computed name). */
+ * shorthand, method or statically named accessor (no spread or computed
+ * name). Accessor entries are materialized on the exports object as their
+ * own descriptors, so a table with them can still be mirrored. */
 function tableEntriesNamed(table: ts.ObjectLiteralExpression): boolean {
-  return table.properties.nodes.every((prop) => tableEntryName(prop) !== null);
+  return table.properties.nodes.every(
+    (prop) => tableEntryName(prop) !== null || accessorEntryName(prop) !== null,
+  );
 }
 
 function tableEntryName(prop: ts.ObjectLiteralElementLike): string | null {
@@ -471,7 +514,69 @@ export function cjsExportStatementObjectWrites(lowerer: Lowerer, stmt: ts.Statem
       value: { kind: "dynObjLit", fields: [], type: DYN, loc },
       loc,
     });
+    // An accessor entry becomes a real accessor on the object, as the
+    // literal's own descriptor (enumerable and configurable): a read runs
+    // whatever descriptor is there, so a consumer that redefines the
+    // property through the object replaces it, and the module's own getter
+    // answers before that.
+    const accessorsEmitted = new Set<string>();
     for (const prop of cjs.obj.properties.nodes) {
+      if (ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
+        const name = accessorEntryName(prop);
+        if (name === null) continue;
+        if (accessorsEmitted.has(name)) continue;
+        accessorsEmitted.add(name);
+        let getter: ts.GetAccessorDeclaration | null = null;
+        let setter: ts.SetAccessorDeclaration | null = null;
+        for (const other of cjs.obj.properties.nodes) {
+          if (!ts.isGetAccessorDeclaration(other) && !ts.isSetAccessorDeclaration(other)) continue;
+          const otherName = other.name;
+          if (!ts.isIdentifier(otherName) && !ts.isStringLiteral(otherName)) continue;
+          if (otherName.text !== name) continue;
+          if (ts.isGetAccessorDeclaration(other)) getter = other;
+          else setter = other;
+        }
+        const fields: { key: IrExpr; value: IrExpr }[] = [];
+        const dynFrom = (value: IrExpr): IrExpr => ({ kind: "dynFrom", value, type: DYN, loc });
+        let ok = true;
+        for (const [kind, accessor] of [
+          ["get", getter],
+          ["set", setter],
+        ] as const) {
+          if (accessor === null) continue;
+          const value = cjsAccessorValue(lowerer, accessor, loc);
+          if (value === null) {
+            ok = false;
+            break;
+          }
+          fields.push({ key: strLit(kind, loc), value: dynFrom(value) });
+        }
+        if (!ok) continue;
+        fields.push({
+          key: strLit("enumerable", loc),
+          value: dynFrom({ kind: "boolLit", value: true, type: BOOL, loc }),
+        });
+        fields.push({
+          key: strLit("configurable", loc),
+          value: dynFrom({ kind: "boolLit", value: true, type: BOOL, loc }),
+        });
+        out.push({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.defineProperty",
+            args: [
+              varRef(g.id, DYN, loc),
+              dynFrom(strLit(name, loc)),
+              { kind: "dynObjLit", fields, type: DYN, loc },
+            ],
+            type: DYN,
+            loc,
+          },
+          loc,
+        });
+        continue;
+      }
       const key = tableEntryName(prop);
       if (key === null) continue;
       out.push(keySet(g, key, readBack(key, prop), loc));
@@ -564,6 +669,24 @@ export function cjsExportsObjectMember(
   }
   if (ts.isIdentifier(recv)) {
     if (!lowerer.cjsLocalModuleBindingOf(recv)) return null;
+    // A binding that holds the object require() returned keeps THAT
+    // object: a later `module.exports = …` (or a defineProperty on the
+    // original exports) is seen through it exactly as Node sees it.
+    {
+      const raw = (() => {
+        try {
+          return lowerer.checker.getSymbolAtLocation(recv);
+        } catch {
+          return undefined;
+        }
+      })();
+      const binding = lowerer.resolveValueSymbol(recv);
+      const capture =
+        (raw === undefined ? undefined : lowerer.cjsPartialRequireObjects.get(raw)) ??
+        (binding === null ? undefined : lowerer.cjsPartialRequireObjects.get(binding));
+      if (capture !== undefined)
+        return { object: varRef(capture.object.id, DYN, loc), key, req: null };
+    }
     const dep = lowerer.cjsModuleBindingDepOf(recv);
     if (dep === null) return null;
     const g = cjsExportsObjectOf(lowerer, dep);

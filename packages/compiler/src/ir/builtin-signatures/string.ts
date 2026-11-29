@@ -1,4 +1,4 @@
-import { arrayOf, F64, STRING } from "../ir.js";
+import { arrayOf, BOOL, F64, STRING } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The string builtin call slots. */
@@ -16,6 +16,11 @@ export const stringSignatures = defineLibFnSignatures({
    * form searches at or before its numeric position; NaN starts at the end.
    * String arguments are borrowed and neither form throws. */
   "string.lastIndexOf": { argTypes: [STRING, STRING], result: F64 },
+  /** A substring test over existing runtime pieces (the shell-path NUL check). */
+  "string.includes": { argTypes: [STRING, STRING], result: BOOL },
+  /** Node inspect's quoting of a string, the "Received ..." half of an
+   * argument error's message. */
+  "str.inspectQuoted": { argTypes: [STRING, BOOL], result: STRING },
   "string.lastIndexOfFrom": { argTypes: [STRING, STRING, F64], result: F64 },
   /** String.raw(template, ...subs): the raw literals array (a string[]
    * read off the template record) interleaved with the PRE-STRINGIFIED

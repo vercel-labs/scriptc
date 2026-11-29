@@ -509,6 +509,44 @@ static ScrDyn *scr_child_abort_thunk(ScrClosure *clo, ScrDyn *const *args, size_
  * signal unless it installs the subscription. */
 static void scr_child_arm_signal(ScrChild *c, ScrDyn *signal, ScrAbortAddFn add);
 
+/* Starts the loop's read of a stream (defined with the stream machinery
+ * below). */
+static void scr_child_stream_capture_begin(ScrChildStream *s);
+
+/* A failed spawn's husks are ended on the NEXT tick, not inside the settle:
+ * an 'error' handler runs in the settle and may attach 'end'/'close'
+ * listeners of its own, and Node still delivers both to them. */
+typedef struct ScrFailEnd {
+  struct ScrFailEnd *next;
+  ScrChildStream *stream; /* retained */
+} ScrFailEnd;
+static SCR_TL ScrFailEnd *scr_fail_end_head = NULL, *scr_fail_end_tail = NULL;
+static void scr_child_stream_fail_end(ScrChildStream *s);
+static void scr_fail_end_drain(void);
+
+static void scr_fail_end_schedule(ScrChildStream *s) {
+  if (s == NULL) return;
+  ScrFailEnd *item = calloc(1, sizeof *item);
+  if (!item) scr_child_oom();
+  item->stream = scr_child_stream_retain(s);
+  if (scr_fail_end_tail) scr_fail_end_tail->next = item;
+  else scr_fail_end_head = item;
+  scr_fail_end_tail = item;
+  scr_next_tick_raw(&scr_fail_end_drain);
+}
+
+/* One husk per tick, like Node's own per-handle close queue. */
+static void scr_fail_end_drain(void) {
+  ScrFailEnd *item = scr_fail_end_head;
+  if (item == NULL) return;
+  scr_fail_end_head = item->next;
+  if (scr_fail_end_head == NULL) scr_fail_end_tail = NULL;
+  scr_child_stream_fail_end(item->stream);
+  scr_child_stream_release(item->stream);
+  free(item);
+  if (scr_fail_end_head != NULL) scr_next_tick_raw(&scr_fail_end_drain);
+}
+
 #ifdef _WIN32
 /* ── Windows arm: real children via CreateProcessW ────────────────────
  * The POSIX arm below owns the corresponding implementation; this arm
@@ -2294,6 +2332,33 @@ static ScrChildStream *scr_child_stream_new(HANDLE h) {
   s->next = scr_child_streams;
   scr_child_streams = scr_child_stream_retain(s);
   return s;
+}
+
+/* A failed spawn's husk: the pipe can never deliver to a program that
+ * never had a child, so drop the registry's reference (the ended sweep
+ * would do it only for an armed stream, which a husk never becomes), close
+ * the read end, and answer EOF from here on. The child's own reference
+ * keeps the husk object for child.stdout/stderr reads. */
+static void scr_child_stream_fail_end(ScrChildStream *s) {
+  if (s == NULL || s->h == NULL) return;
+  /* Both write ends closed with the failure, so the pipe is at EOF. A husk
+   * with a consumer is left to the read path; one without a consumer has
+   * nothing to deliver and would sit in the registry forever, so it is
+   * ended here. (The Windows arm has no capture entry point.) */
+  if (s->n_end > 0 || s->n_data > 0) return;
+  ScrChildStream **link = &scr_child_streams;
+  while (*link != NULL) {
+    if (*link == s) {
+      *link = s->next;
+      s->next = NULL;
+      scr_child_stream_release(s); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+  CloseHandle(s->h);
+  s->h = NULL;
+  s->eof = true;
 }
 
 static void scr_child_stream_capture_begin(ScrChildStream *s) {
@@ -5999,6 +6064,40 @@ static ScrChildStream *scr_child_stream_new(int fd) {
   return s;
 }
 
+/* A failed spawn's husk: the pipe can never deliver to a program that
+ * never had a child, so drop the registry's reference (the ended sweep
+ * would do it only for an armed stream, which a husk never becomes), close
+ * the read end, and answer EOF from here on. The child's own reference
+ * keeps the husk object for child.stdout/stderr reads. */
+static void scr_child_stream_fail_end(ScrChildStream *s) {
+  if (s == NULL || s->fd < 0) return;
+  /* Both write ends closed with the failure, so the pipe is at EOF. A husk
+   * with a consumer is armed and the loop's read path delivers Node's
+   * 'end' and closes it; one without a consumer has nothing to deliver and
+   * would sit in the registry forever, so it is ended right here. */
+  if (s->n_end > 0 || s->n_data > 0) {
+    /* A consumer subscribes: start the capture the loop reads through, so
+     * the pipe's EOF is actually read, 'end' fires and the stream ends
+     * (arming alone registers readiness but never reads a husk nobody
+     * pulled from, which left 'end'-only consumers leaking). */
+    scr_child_stream_capture_begin(s);
+    return;
+  }
+  ScrChildStream **link = &scr_child_streams;
+  while (*link != NULL) {
+    if (*link == s) {
+      *link = s->next;
+      s->next = NULL;
+      scr_child_stream_release(s); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+  close(s->fd);
+  s->fd = -1;
+  s->eof = true;
+}
+
 static void scr_child_stream_capture_begin(ScrChildStream *s) {
   if (s == NULL || s->eof || s->fd < 0 || s->capture) return;
   bool was_watching = scr_child_stream_watching(s);
@@ -8001,6 +8100,8 @@ static void scr_child_settle_in(ScrChild *c) {
     return;
   }
   if (c->state == SCR_CHILD_SPAWN_FAILED) {
+    scr_fail_end_schedule(c->out_stream);
+    scr_fail_end_schedule(c->err_stream);
     if (c->n_err == 0 && c->exec_cb == NULL) {
       /* Node: an 'error' event with no listener is an uncaught throw.
        * _Exit skips atexit handlers (the RC audit above all) on purpose —

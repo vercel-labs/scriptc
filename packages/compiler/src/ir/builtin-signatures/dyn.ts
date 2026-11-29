@@ -455,7 +455,9 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.objEntries": { argTypes: [DYN], result: DYN },
   /** structuredClone over the checked-dynamic tree (scr_json.c): the JSON-safe subset plus
    * bytes (a fresh copy — a Buffer clones as a plain Uint8Array, like
-   * Node), deep. Functions and handle kinds throw the spec's catchable
+   * Node), deep. A value the source holds twice answers one copy, as
+   * Node's serializer does, and views of one buffer answer views of one
+   * copy. Functions and handle kinds throw the spec's catchable
    * DataCloneError; CYCLES throw the scriptc fence (the checked-dynamic tree cannot
    * represent them — Node clones cycles; documented divergence). The
    * options dyn value validates with Node's exact errors (dictionary

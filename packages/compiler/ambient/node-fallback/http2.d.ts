@@ -43,6 +43,9 @@ declare module "http2" {
     resume(): void;
     destroy(): void;
     setEncoding(encoding: string): void;
+    /* The body as an async iterable: for-await yields the request's chunks
+     * (strings after setEncoding, Buffers otherwise), as Node's Readable. */
+    [Symbol.asyncIterator](): AsyncIterableIterator<any>;
     pipe(destination: Socket | import("http").ClientRequest): void;
     on(event: "data", listener: (chunk: Buffer) => void): void;
     on(event: "end" | "close" | "aborted", listener: () => void): void;
@@ -617,6 +620,9 @@ declare module "http2" {
     setTimeout(msecs: number, callback?: () => void): void;
     priority(options: Record<string, number | boolean>): void;
     sendTrailers(headers: OutgoingHttpHeaders): void;
+    /* Node's Duplex: `for await` yields the body's chunks — Buffers, or
+     * strings after setEncoding — and ends with the stream. */
+    [Symbol.asyncIterator](): AsyncIterableIterator<any>;
   }
 
   export interface ServerHttp2Stream extends Http2StreamCore {

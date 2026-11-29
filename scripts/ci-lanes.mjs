@@ -25,6 +25,10 @@
 //   build, any of which can leave the committed profile describing functions that no longer match. Compiler tests are
 //   not part of the compiler it builds, so they do not turn it on. The same job holds that build to the self-compile
 //   budget, so a change to the budget or to one of its scripts (the judge, the heap probe) turns it on too.
+// - self_build: the compiler compiles itself (pnpm build:native-compiler). On when the change touches
+//   packages/compiler/src: a source shape scriptc refuses only shows up when the compiler's own source goes through
+//   its own lowering, and no test compiles that program. The seed and bootstrap lanes run it on full runs; this lane
+//   runs it on a pull request's fast tier too, so the break cannot reach canary unbuilt.
 // - islands: the Node island conformance lane (tests/harness/island-conformance.test.ts), which builds every package
 //   program again with each package forced into a Node island. On when the change touches the island decision
 //   (packages/compiler/src/node-islands), the boundary lowering, the island runtime units and their host scripts, the
@@ -37,7 +41,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
-const lanes = ["linux", "macos", "effects", "bootstrap", "profile", "islands"];
+const lanes = ["linux", "macos", "effects", "bootstrap", "profile", "islands", "self_build"];
 
 const everything = [
   /^\.github\//,
@@ -100,6 +104,9 @@ const bootstrapPath =
 const profilePath =
   /^packages\/compiler\/(src|native)\/|^native\/|^packages\/llvm-[^/]+\/|^scripts\/(build-native-cli|self-compile-)/;
 
+// The compiler's own source, which the native CLI build compiles with scriptc.
+const selfBuildPath = /^packages\/compiler\/src\//;
+
 // Where a Node island is decided, lowered, run and tested package by package.
 const islandPath =
   /^packages\/compiler\/src\/node-islands\/|^packages\/compiler\/src\/frontend\/lowering\/[^/]*node-island|^packages\/runtime\/src\/scr_node_|^packages\/libnode-[^/]+\/|^tests\/harness\/(island-conformance|npm-suite\.ts|npm-cases\.ts|libnode\.ts)|^tests\/fixtures\/(island-conformance|npm|commander-calc)\/|^tests\/corpus\/[^/]+\/node_modules\//;
@@ -145,6 +152,10 @@ export function select(files, changedLines) {
     if (profilePath.test(file)) {
       if (!on.profile) reasons.push(`${file}: profile`);
       on.profile = true;
+    }
+    if (selfBuildPath.test(file)) {
+      if (!on.self_build) reasons.push(`${file}: self-build`);
+      on.self_build = true;
     }
     if (islandPath.test(file)) {
       if (!on.islands) reasons.push(`${file}: islands`);

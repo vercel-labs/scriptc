@@ -58,7 +58,7 @@ import {
   typeEquals,
   funcHiddenParamCount,
 } from "../../ir/ir.js";
-import { libFnSignature, libFnSignatures } from "../../ir/builtin-signatures.js";
+import { libFnSignature } from "../../ir/builtin-signatures.js";
 import { REGEX_INTRINSIC_SIGS, STR_INTRINSIC_SIGS } from "../../ir/intrinsic-signatures.js";
 import { unionMismatchDiag, unsupportedDiag } from "../../diagnostics/diagnostic.js";
 

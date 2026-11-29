@@ -1753,6 +1753,27 @@ export function typeWalkBudgetDiag(
   };
 }
 
+/** A member a package record's compiled shape does not carry: reachable
+ * program code never reads it (reachability-driven narrowing), and the
+ * lowering met a read anyway through a path the analysis did not track, or
+ * the member's demand came from a non-regular self-embedding instantiation
+ * (a wrapper chain with no finite shape). Never a silent dynamic fallback:
+ * the build names the type and member. */
+export function packageMemberUnavailableDiag(
+  typeText: string,
+  member: string,
+  reason: string,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  return {
+    code: "SC2017",
+    message: `member '${member}' of package type '${typeText}' is not part of its compiled shape: ${reason}`,
+    loc,
+    milestone: "M2",
+    hint: "the member is not read by reachable program code, so the package record's shape does not carry it; read it where the value's own declaration reaches (an annotation the analysis sees), or hold the value at its declared package type instead of through an unknown or any slot",
+  };
+}
+
 /** A REACHED use of standard-library surface with no lowering — the scope
  * fence of the real-lib type world. The checker sees the full es2025
  * standard library, so `Symbol`, `new Date()`, `p.then(...)`, `Math.min`

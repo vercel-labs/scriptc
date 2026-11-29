@@ -2139,15 +2139,15 @@ static SCR_TL size_t scr_children_unwatched = 0;
 static void scr_child_drop_terminal_listeners(ScrChild *c) {
   scr_child_drop_spawn_listeners(c);
   for (size_t i = 0; i < c->n_exit; i++) scr_closure_release(c->exit_cbs[i].cb);
-  for (size_t i = 0; i < c->n_err; i++) scr_closure_release(c->err_cbs[i].cb);
   free(c->exit_cbs);
-  free(c->err_cbs);
   c->exit_cbs = NULL;
-  c->err_cbs = NULL;
-  c->n_exit = c->n_err = c->cap_exit = c->cap_err = 0;
+  c->n_exit = c->cap_exit = 0;
   scr_closure_release(c->exec_cb);
   c->exec_cb = NULL;
   c->exec_fn = NULL;
+  /* 'error' listeners stay until the child is freed: Node keeps them after
+   * a settlement, off() removes them, and a later asynchronous error (a
+   * closed channel) still reaches the ones registered. */
 }
 
 static void scr_child_drop_close_listeners(ScrChild *c) {
@@ -2159,6 +2159,10 @@ static void scr_child_drop_close_listeners(ScrChild *c) {
 
 static void scr_child_drop_listeners(ScrChild *c) {
   scr_child_drop_terminal_listeners(c);
+  for (size_t i = 0; i < c->n_err; i++) scr_closure_release(c->err_cbs[i].cb);
+  free(c->err_cbs);
+  c->err_cbs = NULL;
+  c->n_err = c->cap_err = 0;
   scr_child_drop_close_listeners(c);
 }
 
@@ -3792,6 +3796,13 @@ bool scr_children_wait(double max_wait_ms) {
   return true;
 }
 
+/* The child's 'error' listeners, snapshotted with one reference each (the
+ * shared definition below the arms): what an emission delivers to, so a
+ * listener that removes another (or the last) from its callback does not
+ * change who the already-decided emission reaches. NULL when the child has
+ * none. */
+static ScrChildErrEntry *scr_child_error_snapshot(ScrChild *c, size_t *held);
+
 /* Fires one settled child's terminal event — the POSIX arm's settle,
  * verbatim (streams drain first so 'end' precedes 'exit'; spawn
  * failures fire 'error' or die unhandled). */
@@ -3856,10 +3867,18 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    /* Node's errorhandler snapshots the listeners when the emit begins: a
+     * listener that removes a sibling (or itself) here still hears this
+     * emission, and the snapshot's references keep it alive through the
+     * call. */
+    size_t spawn_heard = 0;
+    ScrChildErrEntry *spawn_hearers = scr_child_error_snapshot(c, &spawn_heard);
+    for (size_t i = 0; i < spawn_heard; i++) {
+      spawn_hearers[i].fn(spawn_hearers[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
+    for (size_t i = 0; i < spawn_heard; i++) scr_closure_release(spawn_hearers[i].cb);
+    free(spawn_hearers);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);
@@ -5861,15 +5880,15 @@ bool scr_children_wait(double max_wait_ms) {
 static void scr_child_drop_terminal_listeners(ScrChild *c) {
   scr_child_drop_spawn_listeners(c);
   for (size_t i = 0; i < c->n_exit; i++) scr_closure_release(c->exit_cbs[i].cb);
-  for (size_t i = 0; i < c->n_err; i++) scr_closure_release(c->err_cbs[i].cb);
   free(c->exit_cbs);
-  free(c->err_cbs);
   c->exit_cbs = NULL;
-  c->err_cbs = NULL;
-  c->n_exit = c->n_err = c->cap_exit = c->cap_err = 0;
+  c->n_exit = c->cap_exit = 0;
   scr_closure_release(c->exec_cb);
   c->exec_cb = NULL;
   c->exec_fn = NULL;
+  /* 'error' listeners stay until the child is freed: Node keeps them after
+   * a settlement, off() removes them, and a later asynchronous error (a
+   * closed channel) still reaches the ones registered. */
 }
 
 static void scr_child_drop_close_listeners(ScrChild *c) {
@@ -5881,6 +5900,10 @@ static void scr_child_drop_close_listeners(ScrChild *c) {
 
 static void scr_child_drop_listeners(ScrChild *c) {
   scr_child_drop_terminal_listeners(c);
+  for (size_t i = 0; i < c->n_err; i++) scr_closure_release(c->err_cbs[i].cb);
+  free(c->err_cbs);
+  c->err_cbs = NULL;
+  c->n_err = c->cap_err = 0;
   scr_child_drop_close_listeners(c);
 }
 
@@ -8112,6 +8135,7 @@ static void scr_children_closing_poll(void) {
  * so their 'end' events fire BEFORE 'exit' (Node-exact — verified: data*,
  * end, then exit for every output shape). */
 static void scr_child_settle_in(ScrChild *c);
+static ScrChildErrEntry *scr_child_error_snapshot(ScrChild *c, size_t *held);
 
 /* A child's terminal events run in its spawn() call's context. */
 static void scr_child_settle(ScrChild *c) {
@@ -8193,10 +8217,18 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    /* Node's errorhandler snapshots the listeners when the emit begins: a
+     * listener that removes a sibling (or itself) here still hears this
+     * emission, and the snapshot's references keep it alive through the
+     * call. */
+    size_t spawn_heard = 0;
+    ScrChildErrEntry *spawn_hearers = scr_child_error_snapshot(c, &spawn_heard);
+    for (size_t i = 0; i < spawn_heard; i++) {
+      spawn_hearers[i].fn(spawn_hearers[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
+    for (size_t i = 0; i < spawn_heard; i++) scr_closure_release(spawn_hearers[i].cb);
+    free(spawn_hearers);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);

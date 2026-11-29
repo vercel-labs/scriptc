@@ -6334,9 +6334,10 @@ static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_ou
     return converted;
   }
   if (scr_exc_pending()) return NULL;
-  /* An object without an iterator is a record in Node: its own enumerable
-   * keys are snapshotted, then each value is read and converted in turn, as
-   * WebIDL's record conversion does. A Date, a Promise, a DataView or an
+  /* An object without an iterator is a record in Node: its own string keys
+   * are snapshotted (a non-enumerable own property is a pair too, as Node
+   * and the plain-object path have it), then each value is read and
+   * converted in turn. A Date, a Promise, a DataView or an
    * ArrayBuffer with none is the empty set. The read passes the object
    * itself as a getter's this: a byte view keeps its named properties in a
    * table of its own, and a handle's accessor must run on the object the
@@ -6344,8 +6345,20 @@ static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_ou
   if (headers->kind == SCR_DYN_OBJ || headers->kind == SCR_DYN_HANDLE ||
       headers->kind == SCR_DYN_PROMISE || headers->kind == SCR_DYN_BYTES) {
     ScrArr *converted = scr_arr_new(SCR_ELEM_STR, 8);
-    /* The key list only: an accessor's getter runs once, at its own read. */
-    ScrDyn *keys = scr_dyn_obj_keys(headers);
+    /* The key list only: an accessor's getter runs once, at its own read.
+     * Every own string key counts, enumerable or not, as Node converts
+     * them; a promise has none. */
+    ScrDyn *keys;
+    if (headers->kind == SCR_DYN_BYTES)
+      keys = headers->v.bytes->properties != NULL
+                 ? scr_dyn_obj_own_keys(headers->v.bytes->properties)
+                 : scr_dyn_new_arr();
+    else if (headers->kind == SCR_DYN_OBJ)
+      keys = scr_dyn_obj_own_keys(headers);
+    else if (headers->kind == SCR_DYN_HANDLE)
+      keys = scr_dyn_get_own_property_names(headers);
+    else
+      keys = scr_dyn_new_arr();
     if (keys == NULL) {
       scr_arr_release(converted);
       return NULL;

@@ -30661,7 +30661,8 @@
           "tests/corpus/diagnostics-channel-console-instance.cjs",
           "tests/corpus/diagnostics-channel-console.cjs",
           "tests/corpus/diagnostics-channel-store-mutation.cjs",
-          "tests/corpus/diagnostics-channel-store-order.cjs"
+          "tests/corpus/diagnostics-channel-store-order.cjs",
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -31467,8 +31468,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.created'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31490,8 +31494,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.start'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31513,8 +31520,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.error'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31536,8 +31546,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.finish'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31559,8 +31572,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.bodyChunkSent'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31582,8 +31598,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.bodySent'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31605,8 +31624,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.close'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31628,8 +31650,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.created'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31651,8 +31676,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.start'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31674,8 +31702,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.error'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31697,8 +31728,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.finish'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31720,8 +31754,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.close'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -126048,7 +126085,6 @@
           "tests/corpus/worker-cpu-usage.ts",
           "tests/corpus/worker-env-option.ts",
           "tests/corpus/worker-heap-statistics.ts",
-          "tests/corpus/worker-listeners.ts",
           "tests/corpus/worker-messageerror-events.ts",
           "tests/corpus/worker-messageerror-surface.ts",
           "tests/corpus/worker-performance.ts",
@@ -126714,8 +126750,7 @@
           "tests/corpus/native-worker-environment.ts",
           "tests/corpus/native-worker-roots/main.ts",
           "tests/corpus/worker-env-option.ts",
-          "tests/corpus/worker-share-env.ts",
-          "tests/corpus/worker-listeners.ts"
+          "tests/corpus/worker-share-env.ts"
         ]
       },
       "anchorSource": "exact"

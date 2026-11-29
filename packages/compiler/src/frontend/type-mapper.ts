@@ -2863,6 +2863,10 @@ class WalkEntry {
     /** Every context resolution the frame moved was a lenient push-down
      * (lenientPushDowns). */
     readonly movedOnlyPushDowns: boolean,
+    /** The recursive types ("kind:id") whose answers this entry holds. */
+    readonly holds: readonly string[] | null,
+    /** The clock when the frame ended. */
+    readonly ended: number,
   ) {}
 }
 
@@ -2875,9 +2879,10 @@ class TypeWalk {
   /** Set when the walk met something the bookkeeping does not describe (a
    * second registry): it then maps without the memo. */
   opaque = false;
-  /** Entries computed at or before this clock may hold an answer of a type
-   * whose recursive placeholder was minted or finished since. */
-  staleBefore = 0;
+  /** The clock at which each recursive type's placeholder last changed (a
+   * mint or a finish), keyed "kind:id": an entry is stale only when a type
+   * its answer holds changed after the entry was computed. */
+  readonly recChanged = new Map<string, number>();
   shapes: ShapeRegistry | null = null;
   unions: UnionRegistry | null = null;
   /** What the walk was started for (the statistics name it). */
@@ -2914,7 +2919,7 @@ class TypeWalk {
     this.clock = 0;
     this.refused = 0;
     this.opaque = false;
-    this.staleBefore = 0;
+    this.recChanged.clear();
     this.shapes = null;
     this.unions = null;
     this.root = null;
@@ -2991,6 +2996,8 @@ const idleWalk = new TypeWalk();
  * its parent's, starts its own, and folds its own into the parent's when it
  * ends. */
 let frameDeps: Set<WalkDep> | null = null;
+/** The recursive types the frame being computed holds the answer of. */
+let frameHolds: Set<string> | null = null;
 let frameSpans: number[] | null = null;
 let frameDeepest = 0;
 
@@ -3170,10 +3177,13 @@ function walkBackReference(kind: number, key: ts.Type | ts.Symbol, strict: boole
 function walkRecursiveChanged(kind: number, key: ts.Type): void {
   const walk = activeWalk;
   if (walk === null) return;
-  const earlier = walk.finished[kind]!.get(key);
-  if (earlier === undefined) return;
-  const last = earlier[earlier.length - 1]!;
-  if (last > walk.staleBefore) walk.staleBefore = last;
+  const id = (key as { id?: number }).id;
+  if (id === undefined) return;
+  const recKey = `${kind}:${id}`;
+  walk.recChanged.set(recKey, walk.clock);
+  // The frame being computed now holds this type's answer.
+  if (frameHolds === null) frameHolds = new Set();
+  frameHolds.add(recKey);
 }
 
 /** The key of an entry that holds for one depth only. Entry keys are
@@ -3205,7 +3215,16 @@ function walkEntryRefusal(
   ctx: TypeMapperCtx,
 ): number {
   const spans = entry.spans;
-  if (spans[0]! <= walk.staleBefore) return 0;
+  // Stale only when a recursive type this answer holds changed after it was
+  // computed: one global clock would invalidate entries a change elsewhere
+  // cannot affect.
+  const holds = entry.holds;
+  if (holds !== null) {
+    for (const recKey of holds) {
+      const changed = walk.recChanged.get(recKey);
+      if (changed !== undefined && changed > entry.ended) return 0;
+    }
+  }
   if (
     depth !== entry.depth &&
     (entry.metDepthLimit || depth + entry.height + 1 >= MAP_TYPE_MAX_DEPTH)
@@ -3264,6 +3283,11 @@ function walkEntryTaken(walk: TypeWalk, entry: WalkEntry, depth: number): void {
   const spans = (frameSpans ??= []);
   for (const bound of entry.spans) spans.push(bound);
   if (depth + entry.height > frameDeepest) frameDeepest = depth + entry.height;
+  const holds = entry.holds;
+  if (holds !== null) {
+    if (frameHolds === null) frameHolds = new Set();
+    for (const held of holds) frameHolds.add(held);
+  }
   const deps = entry.deps;
   if (deps === null) return;
   for (const dep of deps) {
@@ -4065,6 +4089,7 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     const parentDeps = frameDeps;
     const parentSpans = frameSpans;
     const parentDeepest = frameDeepest;
+    const parentHolds = frameHolds;
     const limitHitsAtEntry = depthLimitHits;
     const progressAtEntry = progressStarts;
     const outerConsulted = ctx.erasedMember?.outerConsulted ?? false;
@@ -4078,6 +4103,7 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           started = ++walk.clock;
           frameDeps = null;
           frameSpans = null;
+          frameHolds = null;
           frameDeepest = depth;
           if (walkDebug && typeId !== undefined) {
             debugFrames++;
@@ -4166,6 +4192,14 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           frameDeps ??= new Set();
           for (const dep of deps) frameDeps.add(dep);
         }
+        // The recursive types this frame holds (its own and those of the
+        // entries that served inside it) are its parent's too.
+        const holds = frameHolds === null ? null : [...frameHolds].sort();
+        frameHolds = parentHolds;
+        if (holds !== null) {
+          frameHolds ??= new Set();
+          for (const held of holds) frameHolds.add(held);
+        }
         // The parent's own span covers this frame's; what served in here
         // from before the parent started is the parent's to keep.
         frameSpans = parentSpans;
@@ -4196,6 +4230,8 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
               ctx.shapes.declaredOrderRank(),
               outerConsulted,
               contextResolutions - sensitivityAtEntry === lenientPushDowns - pushDownsAtFrame,
+              holds,
+              spans[spans.length - 1]!,
             );
             if (served !== undefined) verifyWalkEntry(type, ctx, served, entry);
             // An answer that met the depth limit is the answer at this depth
@@ -4230,7 +4266,6 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     if (liveMemo === contextMemo) {
       // The walk this frame is part of (a top-level frame that started its
       // own has ended it) computed its entries without this answer.
-      if (activeWalk !== null) activeWalk.staleBefore = activeWalk.clock;
       liveMemo?.set(memoKey, mapped);
       if (constructorFunctionMappings !== constructorMappingsAtEntry)
         ctx.constructorFunctionMemo?.add(memoKey);

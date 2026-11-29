@@ -1412,7 +1412,8 @@ export class UnionRegistry {
 
   /** Recursive unions whose mapping failed after minting their placeholder,
    * with the modes (lenient or not) it failed in, when the failure read no
-   * binding context (abandonRecursive). */
+   * binding context and did not meet the mapping depth limit
+   * (abandonRecursive). */
   readonly failedRecursive = new Map<ts.Type, Set<boolean>>();
 
   /** The placeholder id minted for `t`, finalized or not. */
@@ -8247,6 +8248,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     const shapesMark = ctx.shapes.finalizedRec.length;
     const unionsMark = unions.finalizedRec.length;
     const pushDownsAtEntry = lenientPushDowns;
+    const depthHitsAtEntry = depthLimitHits;
     try {
       const byKey = new Map<string, IrType>();
       const recordParts: { source: ts.Type; mapped: IrType & { kind: "record" } }[] = [];
@@ -8520,7 +8522,13 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       unions.inProgress.delete(widened);
       if (unions.recursivePending(widened)) {
         abandonRecursive(ctx, widened, true, shapesMark, unionsMark);
-        if (contextResolutions - sensitivityAtEntry === lenientPushDowns - pushDownsAtEntry) {
+        // A failure at the mapping depth limit is a fact of this frame's depth
+        // only: a shallower mapping of the same union has the depth left that
+        // this one ran out of, so it is not remembered.
+        if (
+          contextResolutions - sensitivityAtEntry === lenientPushDowns - pushDownsAtEntry &&
+          depthLimitHits === depthHitsAtEntry
+        ) {
           const modes = unions.failedRecursive.get(widened) ?? new Set<boolean>();
           modes.add(ctx.lenient === true);
           unions.failedRecursive.set(widened, modes);

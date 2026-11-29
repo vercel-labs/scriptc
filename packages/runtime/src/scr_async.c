@@ -607,13 +607,47 @@ static void scr_rjh_owe(ScrPromise *const *entries, size_t count) {
   scr_rjh_owed_len = need;
 }
 
+/* The owed queue exists only for a program that can register a rejection
+ * listener: process.onRejectionHandled / process.onUnhandledRejection (or
+ * any process-event registration, or a Node island). The compiler emits
+ * scr_rjh_owed_install() from main, and the library initializer, for
+ * exactly those; every other program leaves the ops NULL, no section
+ * references this queue, and the linker drops it. A NULL ops table is
+ * unobservable: without a listener no notification can run, so no listener
+ * throw can owe events. */
+struct ScrRjhOwedOps {
+  bool (*drain)(void);
+  void (*owe)(ScrPromise *const *entries, size_t count);
+  void (*clear)(void);
+};
+
+static bool scr_rjh_owed_drain(void) {
+  while (scr_rjh_owed_head < scr_rjh_owed_len) {
+    ScrPromise *p = scr_rjh_owed[scr_rjh_owed_head++];
+    if (scr_rjh_notify_fn != NULL) scr_rjh_notify_fn(p);
+    scr_promise_release(p);
+    if (scr_exc_pending()) return false;
+  }
+  scr_rjh_owed_head = scr_rjh_owed_len = 0;
+  return true;
+}
+
+static void scr_rjh_owed_clear(void) {
+  for (size_t i = scr_rjh_owed_head; i < scr_rjh_owed_len; i++)
+    scr_promise_release(scr_rjh_owed[i]);
+  scr_rjh_owed_head = scr_rjh_owed_len = 0;
+}
+
+static const ScrRjhOwedOps scr_rjh_owed_impl = {scr_rjh_owed_drain, scr_rjh_owe,
+                                                scr_rjh_owed_clear};
+const ScrRjhOwedOps *scr_rjh_owed_ops = NULL;
+void scr_rjh_owed_install(void) { scr_rjh_owed_ops = &scr_rjh_owed_impl; }
+
 /* Drops what no checkpoint delivered (loop exit, context shutdown). */
 static void scr_rjh_clear(void) {
   for (size_t i = scr_rjh_head; i < scr_rjh_len; i++) scr_promise_release(scr_rjh_queue[i]);
   scr_rjh_head = scr_rjh_len = 0;
-  for (size_t i = scr_rjh_owed_head; i < scr_rjh_owed_len; i++)
-    scr_promise_release(scr_rjh_owed[i]);
-  scr_rjh_owed_head = scr_rjh_owed_len = 0;
+  if (scr_rjh_owed_ops) scr_rjh_owed_ops->clear();
 }
 
 /* Delivers what was queued since the previous checkpoint. A listener
@@ -624,22 +658,11 @@ static void scr_rjh_clear(void) {
  * overwriting a promise whose delivery is still due. Each entry's
  * reference moves with it into this batch, so a promise is released once. */
 static bool scr_drain_rejection_handled(void) {
-  if (!scr_rjh_pending() && scr_rjh_owed_head == scr_rjh_owed_len) return true;
-  bool ok = true;
   /* Events a recovered throw stopped earlier run first: Node resumes its
    * rejection queue where the handler left off, in the same order. */
-  while (scr_rjh_owed_head < scr_rjh_owed_len) {
-    ScrPromise *p = scr_rjh_owed[scr_rjh_owed_head++];
-    if (scr_rjh_notify_fn != NULL) scr_rjh_notify_fn(p);
-    scr_promise_release(p);
-    if (scr_exc_pending()) {
-      ok = false;
-      break;
-    }
-  }
-  if (scr_rjh_owed_head == scr_rjh_owed_len) scr_rjh_owed_head = scr_rjh_owed_len = 0;
-  if (!ok) return false;
+  if (scr_rjh_owed_ops && !scr_rjh_owed_ops->drain()) return false;
   if (!scr_rjh_pending()) return true;
+  bool ok = true;
   ScrPromise **batch = scr_rjh_queue;
   size_t head = scr_rjh_head, len = scr_rjh_len;
   scr_rjh_queue = NULL;
@@ -652,7 +675,7 @@ static bool scr_drain_rejection_handled(void) {
       /* A throwing listener stops delivery here and keeps the rest of the
        * batch for the next drain, so a handler that recovers still sees
        * every event. */
-      scr_rjh_owe(batch + i + 1, len - i - 1);
+      if (scr_rjh_owed_ops) scr_rjh_owed_ops->owe(batch + i + 1, len - i - 1);
       ok = false;
       break;
     }

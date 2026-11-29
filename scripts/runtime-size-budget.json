@@ -8,8 +8,8 @@
     "linux-x64-gnu": {
       "hello": 49888,
       "n-body": 179040,
-      "dynamic-properties": 970360,
-      "http-signal": 1178040,
+      "dynamic-properties": 855384,
+      "http-signal": 1156328,
       "abort-controller": 1503272,
       "inspect-stack": 816272
     }

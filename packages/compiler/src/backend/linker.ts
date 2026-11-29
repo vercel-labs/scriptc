@@ -419,10 +419,13 @@ async function startupOrderingFile(plan: NativeLinkPlan, dir: string): Promise<s
   return path;
 }
 
-/** Extensions the driver compiles as source. A link that names one reads
- * headers its preprocessor opens, which the driver's trace does not list. */
-const COMPILED_SOURCE =
-  /\.(?:c|i|ii|m|mi|mm|mii|cc|cp|cpp|c\+\+|cxx|cppm|ccm|cxxm|c\+\+m|mpp|cu|hip|s)$/i;
+/** Extensions whose files the linker consumes as bytes: objects, static and
+ * shared libraries, and linker scripts. Anything else may be source the
+ * driver compiles, and a trace names the source but not the headers its
+ * preprocessor opens, so a link that names one stays out of the executable
+ * cache. This is an allowlist on purpose: a list of compiled-source
+ * extensions cannot cover every language a driver accepts. */
+const LINKABLE_INPUT = /\.(?:o|obj|lo|a|lib|so(?:\.\d+)*|dylib|dll|tbd|ld|lds|lscript)$/i;
 
 export async function linkNativeExecutable(
   plan: NativeLinkPlan,
@@ -496,12 +499,13 @@ export async function linkNativeExecutable(
     // own, with the output's own basename, which a driver may derive an
     // output identity from.
     const probeDependencies = async (): Promise<NativeArtifactDependency[]> => {
-      // A source input is compiled by the driver, and its trace names the
-      // source but not the headers its preprocessor read: a header edited
-      // after a publish would leave the cached executable holding the old
-      // code. Such a link keeps the executable out of the cache.
-      if (plan.inputs.some((input) => COMPILED_SOURCE.test(input)))
-        throw new Error("link input is a source file the driver compiles");
+      // An input that is not a known object, archive or linker script may be
+      // source the driver compiles, and its trace names the source but not
+      // the headers its preprocessor read: a header edited after a publish
+      // would leave the cached executable holding the old code. Such a link
+      // keeps the executable out of the cache.
+      if (plan.inputs.some((input) => !LINKABLE_INPUT.test(input)))
+        throw new Error("link input is not a known object, archive or linker script");
       const probeOut = join(
         await mkdtemp(join(privateOutRoot, "probe-link-")),
         basename(plan.outputPath),

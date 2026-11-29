@@ -6668,6 +6668,7 @@ export class Lowerer {
       // The snapshots' own declarations and their one-report memory: both
       // grow with stdlibGlobalAliases, one entry per registered declaration.
       checkedTable("stdlibGlobalAliasDecls", () => this.stdlibGlobalAliasDecls.size),
+      checkedTable("stdlibGlobalAliasEffects", () => this.stdlibGlobalAliasEffects.size),
       checkedTable("stdlibSnapshotReported", () => this.stdlibSnapshotReported.size),
       checkedTable("cjsAccessorFns", () => this.cjsAccessorFns.size),
       checkedTable("cjsAccessorSnapshots", () => this.cjsAccessorSnapshots.size),

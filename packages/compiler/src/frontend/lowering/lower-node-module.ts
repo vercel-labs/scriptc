@@ -1002,6 +1002,16 @@ interface StatementSlot {
   ordered: boolean;
 }
 
+/** Whether `node` reaches `loop` through one of its header expressions
+ * rather than through its body statement — the part that runs on every
+ * pass. */
+function isInLoopHeader(node: ts.Node, loop: ts.Node): boolean {
+  let child: ts.Node = node;
+  while (child.parent !== undefined && child.parent !== loop) child = child.parent;
+  if (child.parent !== loop) return false;
+  return !ts.isStatement(child) || ts.isVariableDeclarationList(child);
+}
+
 function statementSlotOf(node: ts.Node, sf: ts.SourceFile): StatementSlot | null {
   let cur: ts.Node = node;
   for (;;) {
@@ -1015,11 +1025,22 @@ function statementSlotOf(node: ts.Node, sf: ts.SourceFile): StatementSlot | null
         ts.isCaseBlock(parent) ||
         ts.isCaseClause(parent) ||
         ts.isDefaultClause(parent);
-      // A statement that can run MORE THAN ONCE — inside a loop body, or a
-      // labeled statement a `continue` can re-enter — has no single place in
-      // time: a write that follows it in the text may already have run on an
-      // earlier pass, so its position orders nothing.
-      let repeated = false;
+      // A statement that can run MORE THAN ONCE — inside a loop body, in a
+      // loop's own header (its test or update expression runs on every
+      // pass, `for` heads included), or in a labeled statement a `continue`
+      // can re-enter — has no single place in time: a write that follows it
+      // in the text may already have run on an earlier pass, so its
+      // position orders nothing.
+      // A loop's own statement first runs at its position in the enclosing
+      // list; only the code in its HEADER runs again on every pass (its test
+      // and update expressions, a for-in/of head).
+      const loop =
+        ts.isForStatement(cur) ||
+        ts.isForInStatement(cur) ||
+        ts.isForOfStatement(cur) ||
+        ts.isWhileStatement(cur) ||
+        ts.isDoStatement(cur);
+      let repeated = loop && isInLoopHeader(node, cur);
       for (let p: ts.Node | undefined = cur.parent; p !== undefined && p !== sf; p = p.parent) {
         if (
           ts.isForStatement(p) ||
@@ -1262,7 +1283,17 @@ export function possiblyUnwrittenBuiltinRequire(
   lowerer: Lowerer,
   call: ts.CallExpression,
 ): { view: IrExpr } | null {
-  if (!isWrittenModuleRequireCall(lowerer, call)) return null;
+  const written = isWrittenModuleRequireCall(lowerer, call);
+  // The bare require global delegates to the member too: in a file that
+  // replaces it, `require("fs")` on a site that may run before the write is
+  // the same live question.
+  const bare =
+    !written &&
+    ts.isIdentifier(call.expression) &&
+    call.expression.text === "require" &&
+    isCjsRequireGlobal(lowerer, call.expression) &&
+    writesModuleRequire(lowerer, call);
+  if (!written && !bare) return null;
   if (call.arguments.nodes.length !== 1) return null;
   const spec = call.arguments.nodes[0]!;
   if (!ts.isStringLiteralLike(spec) || canonicalBuiltinModule(spec.text) === null) return null;

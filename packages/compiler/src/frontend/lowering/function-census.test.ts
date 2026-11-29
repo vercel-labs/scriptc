@@ -51,6 +51,17 @@ test("the facts name the kinds, library entry points, and intrinsics of the body
   expect(census.hasAnyExpr(fn, ["strLit", "numLit"])).toBe(true);
 });
 
+test("the entry reference census recognizes calls and function values", () => {
+  const census = new FunctionCensus(new Set(["%main", "%init.0"]));
+  const type: IrExpr["type"] = { kind: "func", params: [], ret: BOOL };
+  for (const name of ["%main", "%init.0", "sibling"]) {
+    const direct = fnOf([ret({ kind: "call", callee: name, args: [], type: BOOL, loc })]);
+    const value = fnOf([ret({ kind: "closure", fnName: name, captures: [], type, loc })]);
+    expect(census.of(direct).referencesWatchedFunction).toBe(name !== "sibling");
+    expect(census.of(value).referencesWatchedFunction).toBe(name !== "sibling");
+  }
+});
+
 test("a body replaced by a new statement list is scanned again", () => {
   const fn = fnOf([ret(num(1))]);
   const census = new FunctionCensus();

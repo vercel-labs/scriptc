@@ -612,15 +612,41 @@ export function lowerExecSyncCall(
     } else if (t.kind === "bool" || (t.kind === "union" && isBooleanShellType(lowerer, t))) {
       flagInit.init = ensureBool(lowerer, shellValueRef, shellRuntime.node);
     } else if (t.kind === "string") {
-      flagInit.init = boolLit(true, loc);
+      // An empty string is falsy: Node takes no shell and launches the file
+      // itself, so shell mode needs a non-empty path.
+      flagInit.init = {
+        kind: "strEq",
+        negated: true,
+        left: shellValueRef,
+        right: strLit("", loc),
+        type: BOOL,
+        loc,
+      };
       pathInit.init = shellValueRef;
     } else if (t.kind === "dyn") {
+      // The string arm likewise needs a non-empty value; the checked text is
+      // bound once so the path and the emptiness test read one conversion.
+      const shellText = lowerer.declareHiddenLocal("%cpShellText", STRING);
+      const textRef = varRef(shellText.id, STRING, loc);
       statements.push({
         kind: "if",
         cond: { kind: "dynTest", test: "string", value: shellValueRef, type: BOOL, loc },
         then: [
-          assign(shellPath.id, lowerer.coerceInto(shellRuntime.node, shellValueRef, STRING)),
-          assign(flag.id, boolLit(true, loc)),
+          {
+            kind: "varDecl",
+            localId: shellText.id,
+            init: lowerer.coerceInto(shellRuntime.node, shellValueRef, STRING),
+            loc,
+          },
+          assign(shellPath.id, textRef),
+          assign(flag.id, {
+            kind: "strEq",
+            negated: true,
+            left: textRef,
+            right: strLit("", loc),
+            type: BOOL,
+            loc,
+          }),
         ],
         else_: [
           {

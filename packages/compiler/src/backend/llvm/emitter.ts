@@ -440,6 +440,7 @@ import {
   absentTrapLines,
   PARTIAL_DECLINE_TEXT,
   planRecordViews,
+  type RecordViews,
   recordViewFieldPtr,
   recordViewTest,
 } from "./record-views.js";
@@ -2228,6 +2229,8 @@ export class LlEmitter {
   readonly liveViewsReadOnly: boolean;
   /** IrModule.sloppyDynWrites: untyped writes in sloppy-mode code. */
   readonly sloppyDynWrites: ReadonlySet<string>;
+  /** IrModule.sloppyArrayWrites: array element writes in sloppy-mode code. */
+  readonly sloppyArrayWrites: ReadonlySet<string>;
   /** IrModule.foreignElementKeys: element keys whose arrays can hold
    * SCR_ARR_FOREIGN elements. */
   readonly foreignElementKeys: ReadonlySet<string>;
@@ -2653,6 +2656,7 @@ export class LlEmitter {
     this.staticArrayTables = findStaticArrayTables(mod);
     this.untypedIntegrity = mod.untypedIntegrity === true;
     this.sloppyDynWrites = new Set(mod.sloppyDynWrites ?? []);
+    this.sloppyArrayWrites = new Set(mod.sloppyArrayWrites ?? []);
     this.liveViewsReadOnly =
       mod.lib === undefined &&
       !this.untypedIntegrity &&
@@ -2855,6 +2859,33 @@ export class LlEmitter {
       options.debugSources === undefined && inlineArraysApply(mod, options)
         ? planInlineArrays(mod, programLifetimeClassOf(mod))
         : NO_INLINE_ARRAYS;
+    this.prototypeOverrideShapes = prototypeShapeIds(mod);
+    this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
+    const traced = computeTraced(
+      mod,
+      dynamicStores,
+      cycleMutability,
+      this.prototypeOverrideShapes,
+      this.forcedCyclicArrayKinds,
+    );
+    // A record view aliases its source: a write through either name replaces
+    // a field the other reads. Every analysis from the walk borrows on asks
+    // which fields keep their values (immutableFields), so the alias marks
+    // come first. The views are planned here from the traced shapes known so
+    // far; the final plan below can only drop pairs from this one (more
+    // traced shapes exclude more targets), so these marks cover it.
+    if (this.immutableFields !== null)
+      this.immutableFields.markViewAliases(
+        recordViewAliases(
+          planRecordViews(mod, {
+            traced: (id) => traced.shapes.has(`record:${id}`),
+            excluded: (id) =>
+              this.nullableUnions.shapeNumber(id) !== 0 ||
+              this.publishedTypes?.recordGuarded(id) === true,
+            workers: mod.workers === true,
+          }),
+        ),
+      );
     const walkParameters = new Map<string, Set<number>>();
     if (this.debug === null) {
       const host = {
@@ -2934,15 +2965,6 @@ export class LlEmitter {
     // to reference anything and every class or union that holds it inherits
     // that answer. A checked-dynamic receiver can be any record, so every
     // shape then carries the slot.
-    this.prototypeOverrideShapes = prototypeShapeIds(mod);
-    this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
-    const traced = computeTraced(
-      mod,
-      dynamicStores,
-      cycleMutability,
-      this.prototypeOverrideShapes,
-      this.forcedCyclicArrayKinds,
-    );
     // The shapes the collector must nominate and walk when weak-collection
     // keys give more of them the header (ShapeHost.weakOnly). A library
     // keeps every traced type the collector's: scr_weak_traces is the
@@ -3171,6 +3193,13 @@ export class LlEmitter {
       });
       this.shapeHost.recordViews = views;
       this.recordViewTargets = views.targets as Set<string>;
+      // A view aliases its source: a write through either name replaces a
+      // field the other reads, so neither shape's fields keep their values
+      // while the object lives. Without this a read of the wider name is
+      // lent to a call whose other argument (or the callee) writes the field
+      // through the narrower name and frees the string while it is borrowed.
+      if (this.immutableFields !== null)
+        this.immutableFields.markViewAliases(recordViewAliases(views));
       // A partial record assertion without a view would compile into a
       // checked conversion that throws every time it runs: name it instead.
       const refused = views.declinedPartials.map(
@@ -9409,6 +9438,7 @@ export class LlEmitter {
     index = f64Lit(0),
     count = f64Lit(0),
     third: string | null = null,
+    sloppy = false,
   ): string | null {
     const published = this.publishedTypes;
     if (published?.containerGuarded(arrType) !== true) return null;
@@ -9416,7 +9446,10 @@ export class LlEmitter {
     // The cold block below holds the answer; the join must see it through a
     // slot that the entry block dominates. Only the ops whose walk can end
     // with no write at all need it.
-    const answered = op === 7 || op === 8 || op === 9 || op === 11;
+    // A sloppy element write can be an ignored no-op too (an element of a
+    // frozen array), so the caller must skip the store when it is.
+    const answered =
+      op === 7 || op === 8 || op === 9 || op === 11 || (sloppy && (op === 0 || op === 3));
     const noOpSlot = answered ? B.slot() : null;
     if (noOpSlot !== null) {
       B.entryAllocas.push(`${noOpSlot} = alloca i1`);
@@ -9427,10 +9460,13 @@ export class LlEmitter {
       ? this.emitFrozenArrayTest(arr, guards.published)
       : this.emitPublishedTest(arr);
     const code = B.tmp();
+    // Sloppy-mode element writes and deletes answer like Node's [[Set]]:
+    // an ignored write, not a TypeError (the sloppy guard decides).
+    const direct = sloppy ? "scr_throw_published_array_sloppy" : "scr_throw_published_array";
     if (third === null) {
-      this.declare(`declare i32 @scr_throw_published_array(i32, ptr, double, double)`);
+      this.declare(`declare i32 @${direct}(i32, ptr, double, double)`);
       B.line(
-        `${code} = call i32 @scr_throw_published_array(i32 ${op}, ptr ${arr}, double ${index}, double ${count})`,
+        `${code} = call i32 @${direct}(i32 ${op}, ptr ${arr}, double ${index}, double ${count})`,
       );
     } else {
       this.declare(
@@ -10607,3 +10643,15 @@ for (const op of [
   registerContentReplay(op, (emitter, args) => emitter.walkers.replayHelper(op, args));
 for (const op of ["publish.walker", "publish.refusal"])
   registerContentReplay(op, (emitter, args) => emitter.publishWalkers.replayHelper(op, args));
+
+/** The record types a view plan aliases: every view target and source. */
+function recordViewAliases(views: RecordViews): Set<string> {
+  const aliases = new Set<string>();
+  for (const target of views.targets) {
+    aliases.add(target);
+    for (const source of views.sources(target)) aliases.add(source);
+  }
+  for (const target of views.partialTargets) aliases.add(target);
+  for (const source of views.partialSources) aliases.add(source);
+  return aliases;
+}

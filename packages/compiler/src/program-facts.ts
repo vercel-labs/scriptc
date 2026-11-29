@@ -102,7 +102,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "symbols",
     scope: "file",
     setBy:
-      "a CommonJS module binding or inline require() of a table module used as a value (anything but a static export's member read or call), or a plain write of one of its exports",
+      "a CommonJS module binding or inline require() of a table module used as a value (anything but a static export's member read or call), a plain write of one of its exports, or the module handing its own exports object to a reflective Object/Reflect call",
     gates:
       "that module's exports: its export writes also fill a real exports object, and every static member read, call and write of the module goes through that object",
     narrower:
@@ -846,7 +846,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides(
     "frontend/lowering/cjs-exports-object-value.ts#cjsExportsObjectModules",
-    1,
+    2,
     "cjs-exports-object",
   ),
   scan(
@@ -1125,6 +1125,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "the files whose `export *` re-exports a CommonJS module, which the lowering rewrites with the Node lexer's names; the text test picks a helper binding the file does not already spell",
   ),
   decides("frontend/program.ts#programNamesTemporal7", 2, "names-temporal"),
+  scan(
+    "frontend/program.ts#programNamesWebStreams7",
+    2,
+    "prefilter",
+    "whether any program source names a web stream global; the declaration joins only when no declaration file of the program declares the global (programDeclaresWebStreamGlobals7)",
+  ),
   scan(
     "frontend/program.ts#lowerProgramJsx7",
     1,

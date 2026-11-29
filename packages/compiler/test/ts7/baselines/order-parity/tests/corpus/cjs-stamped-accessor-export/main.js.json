@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-stamped-accessor-export/policy.js",
+  "<repo>/tests/corpus/cjs-stamped-accessor-export/main.js"
+ ],
+ "diags": []
+}

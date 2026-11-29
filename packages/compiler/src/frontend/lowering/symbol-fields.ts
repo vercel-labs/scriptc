@@ -399,93 +399,31 @@ function cjsMemberSymbolKeyOf(
   return symbolKeyOf(lowerer, sym, call.registered, call.description);
 }
 
-/** Whether any source file writes the export member `sym` (a CommonJS
- * assignment, delete, or `Object.defineProperty`) other than its defining
- * assignment. Consumers are resolved through their import aliases. */
+/** Whether the module's exports object can change anywhere in the program,
+ * so the export's symbol cannot live in a fixed slot. The object must not
+ * escape: it may be read through member reads, destructuring reads, spreads
+ * and comparisons, and it may be written only at the export's own
+ * definition (plus the initialization preamble). An escaped object can be
+ * written through any alias the program hands it to, and a member write or
+ * a reflective mutator can replace the export directly. Consumers are
+ * resolved through their imports and requires. */
 function exportSymbolWritten(
   lowerer: Lowerer,
   sym: ts.Symbol,
   definition: ts.BinaryExpression,
 ): boolean {
   const name = ts.isPropertyAccessExpression(definition.left) ? definition.left.name.text : null;
+  if (name === null) return true;
   const definingFile = ts.getSourceFileOfNode(definition).fileName;
-  const checker = lowerer.checker;
-  const same = (target: ts.Symbol | undefined): boolean => {
-    if (target === undefined) return false;
-    const resolved =
-      (target.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(target) : target;
-    if (resolved === sym) return true;
-    return (
-      name !== null &&
-      resolved.declarations.some((d) => {
-        const node = d as unknown as ts.Node;
-        return (
-          ts.isPropertyAccessExpression(node) &&
-          node.name.text === name &&
-          ts.getSourceFileOfNode(node).fileName === definingFile
-        );
-      })
-    );
-  };
-  const writeOf = (node: ts.Expression, sf: ts.SourceFile): boolean => {
-    if (ts.isPropertyAccessExpression(node)) {
-      if (same(checker.getSymbolAtLocation(node))) return true;
-      // An untyped or casted receiver (`(pkg as any).SYM = …`) answers no
-      // export symbol; the member NAME still shows the export is replaced.
-      // A name match over-refuses only when an unrelated object writes the
-      // same member name — the conservative side for a security fence.
-      return name !== null && node.name.text === name;
-    }
-    if (ts.isElementAccessExpression(node)) {
-      // A key known only at run time on the module's exports object may be
-      // this member: `pkg[key] = …` replaces it for every later instance.
-      if (!ts.isStringLiteralLike(node.argumentExpression))
-        return mayBeModuleExports(lowerer, node.expression, sf, definingFile);
-      if (same(checker.getSymbolAtLocation(node))) return true;
-      return name !== null && node.argumentExpression.text === name;
-    }
-    return false;
-  };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
+    const bindings = moduleBindingsOf(lowerer, sf, definingFile);
     let written = false;
     ts.walkPreorder(sf, (node) => {
       if (written) return "stop";
-      if (
-        node !== definition &&
-        ts.isBinaryExpression(node) &&
-        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-        writeOf(node.left, sf)
-      ) {
-        // The compiler's own initialization preamble (`exports.SYM = void 0`)
-        // before the defining assignment runs nothing and writes no value.
-        if (!(isUndefinedInitialization(node) && precedes(node, definition))) written = true;
-      } else if (ts.isDeleteExpression(node) && writeOf(node.expression, sf)) {
+      if (!isExportsObjectNode(lowerer, node, sf, definingFile, bindings)) return undefined;
+      if (exportsUseWritten(lowerer, node as ts.Expression, sf, definingFile, name, definition))
         written = true;
-      } else if (
-        ts.isCallExpression(node) &&
-        isObjectMethodCall(lowerer, node, "defineProperty") &&
-        node.arguments.nodes.length >= 2
-      ) {
-        // `Object.defineProperty(pkg, "SYM", …)` and the same call with a key
-        // only known at run time: either can replace the export.
-        const target = node.arguments.nodes[0]!;
-        const key = node.arguments.nodes[1]!;
-        if (
-          (writeOf(target, sf) || mayBeModuleExports(lowerer, target, sf, definingFile)) &&
-          (!ts.isStringLiteralLike(key) || key.text === name)
-        )
-          written = true;
-      } else if (
-        ts.isCallExpression(node) &&
-        isObjectMethodCall(lowerer, node, "assign") &&
-        node.arguments.nodes.length >= 2 &&
-        mayBeModuleExports(lowerer, node.arguments.nodes[0]!, sf, definingFile) &&
-        node.arguments.nodes.slice(1).some((source) => assignMayWriteExport(source, name))
-      ) {
-        written = true;
-      }
       return undefined;
     });
     if (written) return true;
@@ -493,118 +431,335 @@ function exportSymbolWritten(
   return false;
 }
 
-/** The value an expression names with its wrappers (`(x)`, `x as T`, `x!`,
- * `x satisfies T`) removed. */
+/** Whether `node` names the exports object of the module at `definingFile`:
+ * `exports` or `module.exports` there, a binding a file loads from it (a
+ * namespace or default import, `import x = require("m")`, a
+ * `require("m")` declaration), or an inline `require("m")` call. */
+function isExportsObjectNode(
+  lowerer: Lowerer,
+  node: ts.Node,
+  sf: ts.SourceFile,
+  definingFile: string,
+  bindings: Map<string, ts.Symbol>,
+): boolean {
+  const checker = lowerer.checker;
+  if (ts.isIdentifier(node)) {
+    const symbol = checker.getSymbolAtLocation(node);
+    if (bindings.get(node.text) === symbol && symbol !== undefined)
+      return !isBindingDeclarationName(node);
+    if (sf.fileName !== definingFile || node.text !== "exports") return false;
+    // The CommonJS global, not a local that shadows it.
+    return (
+      symbol === undefined || symbol.declarations.every((d) => d.getSourceFile().isDeclarationFile)
+    );
+  }
+  if (ts.isPropertyAccessExpression(node)) {
+    return (
+      sf.fileName === definingFile &&
+      node.name.text === "exports" &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "module"
+    );
+  }
+  if (ts.isCallExpression(node)) {
+    const specifier = requireSpecifierOf(node);
+    if (specifier === null) return false;
+    const dep = moduleFileOf(lowerer, sf, specifier, "require");
+    if (dep === null || dep.fileName !== definingFile) return false;
+    // `const pkg = require("m")`: the binding is classified by its uses.
+    const parent = wrapperParent(node);
+    return !(
+      parent !== undefined &&
+      ts.isVariableDeclaration(parent) &&
+      sameSpan(parent.initializer, node) &&
+      ts.isIdentifier(parent.name)
+    );
+  }
+  return false;
+}
+
+/** Whether `use` can change the export member `name` of the exports object
+ * `expr`: a member write of that member, a reflective mutator or an escape
+ * of the object all can; a member read or a write of another member with a
+ * literal key cannot. */
+function exportsUseWritten(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  sf: ts.SourceFile,
+  definingFile: string,
+  name: string,
+  definition: ts.BinaryExpression,
+): boolean {
+  const value = wrappedValue(expr);
+  const parent = value.parent;
+  if (parent === undefined) return false;
+  // The object reference itself is assigned: `exports = {}` leaves
+  // module.exports alone, but replacing module.exports replaces the object
+  // every consumer bound.
+  if (ts.isBinaryExpression(parent) && isAssignmentOperator(parent.operatorToken.kind)) {
+    if (!sameSpan(parent.left, value)) return true;
+    return isModuleExportsExpression(value);
+  }
+  if (
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    sameSpan(parent.expression, value)
+  ) {
+    if (!memberMayBeExport(parent, name)) return false;
+    const write = memberWriteOf(parent);
+    if (write === null) return false;
+    if (sameSpan(write, definition)) return false;
+    if (
+      ts.isBinaryExpression(write) &&
+      isUndefinedInitialization(write) &&
+      precedes(write, definition)
+    )
+      return false;
+    return true;
+  }
+  return !readsOnlyIn(parent, expr);
+}
+
+/** The statement or expression that writes the member `access` names, or
+ * null when the access is only read. Walks through the object and array
+ * literals a destructuring assignment puts the member in. */
+function memberWriteOf(access: ts.Expression): ts.Node | null {
+  let node: ts.Node = access;
+  for (;;) {
+    const parent = node.parent;
+    if (parent === undefined) return null;
+    if (isTypeWrapper(parent)) {
+      node = parent;
+      continue;
+    }
+    if (ts.isDeleteExpression(parent) && parent.expression === node) return parent;
+    if (
+      (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+      sameSpan(parent.operand, node) &&
+      (parent.operator === ts.SyntaxKind.PlusPlusToken ||
+        parent.operator === ts.SyntaxKind.MinusMinusToken)
+    )
+      return parent;
+    if (
+      ts.isBinaryExpression(parent) &&
+      isAssignmentOperator(parent.operatorToken.kind) &&
+      sameSpan(parent.left, node)
+    )
+      return parent;
+    if (
+      ts.isPropertyAssignment(parent) ||
+      ts.isShorthandPropertyAssignment(parent) ||
+      ts.isArrayLiteralExpression(parent) ||
+      ts.isObjectLiteralExpression(parent) ||
+      ts.isSpreadAssignment(parent)
+    ) {
+      node = parent;
+      continue;
+    }
+    if (
+      (ts.isForInStatement(parent) || ts.isForOfStatement(parent)) &&
+      sameSpan(parent.initializer, node)
+    )
+      return parent;
+    return null;
+  }
+}
+
+/** Whether the member `access` names can be the export `name`: the property
+ * itself, or an element key only known at run time. */
+function memberMayBeExport(access: ts.Expression, name: string): boolean {
+  if (ts.isPropertyAccessExpression(access)) return access.name.text === name;
+  if (!ts.isElementAccessExpression(access)) return false;
+  const key = access.argumentExpression;
+  return !ts.isStringLiteralLike(key) || key.text === name;
+}
+
+/** Whether the position of `expr` only reads the value: everything else
+ * (an alias, a call argument, a returned value, a container element) lets
+ * another part of the program write through the same object. */
+function readsOnlyIn(parent: ts.Node, expr: ts.Expression): boolean {
+  switch (parent.kind) {
+    case ts.SyntaxKind.ExpressionStatement:
+      return true;
+    case ts.SyntaxKind.TypeOfExpression:
+    case ts.SyntaxKind.VoidExpression:
+      return true;
+    case ts.SyntaxKind.PrefixUnaryExpression:
+      return true;
+    case ts.SyntaxKind.BinaryExpression: {
+      const binary = parent as ts.BinaryExpression;
+      return !isAssignmentOperator(binary.operatorToken.kind);
+    }
+    case ts.SyntaxKind.ConditionalExpression: {
+      const conditional = parent as ts.ConditionalExpression;
+      return sameSpan(conditional.condition, expr);
+    }
+    case ts.SyntaxKind.IfStatement:
+    case ts.SyntaxKind.WhileStatement:
+    case ts.SyntaxKind.DoStatement:
+    case ts.SyntaxKind.ForStatement:
+    case ts.SyntaxKind.SwitchStatement:
+    case ts.SyntaxKind.ForInStatement:
+    case ts.SyntaxKind.ForOfStatement:
+      return true;
+    case ts.SyntaxKind.SpreadAssignment:
+      return true;
+    case ts.SyntaxKind.SpreadElement:
+      return true;
+    case ts.SyntaxKind.VariableDeclaration: {
+      const declaration = parent as ts.VariableDeclaration;
+      return (
+        sameSpan(declaration.initializer, expr) &&
+        (ts.isObjectBindingPattern(declaration.name) || ts.isArrayBindingPattern(declaration.name))
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+/** Whether `a` and `b` are the same source span: the native AST hands back
+ * fresh node objects on each access, so identity comparisons do not hold. */
+function sameSpan(a: ts.Node | undefined, b: ts.Node | undefined): boolean {
+  return (
+    a !== undefined &&
+    b !== undefined &&
+    a.end === b.end &&
+    ts.tokenStartOfNode(a) === ts.tokenStartOfNode(b)
+  );
+}
+
+/** Whether `node` is the name a tracked binding is declared by. */
+function isBindingDeclarationName(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  return (
+    parent !== undefined &&
+    (ts.isNamespaceImport(parent) ||
+      ts.isImportClause(parent) ||
+      ts.isImportEqualsDeclaration(parent) ||
+      (ts.isVariableDeclaration(parent) && sameSpan(parent.name, node)))
+  );
+}
+
+/** Whether `expr` is `module.exports`. */
+function isModuleExportsExpression(expr: ts.Expression): boolean {
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    expr.name.text === "exports" &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === "module"
+  );
+}
+
+/** The value an expression names, with the type wrappers (`(x)`,
+ * `x as T`, `x!`, `x satisfies T`) and parentheses removed. */
 function bareValue(expr: ts.Expression): ts.Expression {
   let node = expr;
-  while (
+  while (isTypeWrapper(node)) node = node.expression;
+  return node;
+}
+
+/** `expr` with the type wrappers around it kept: the value the program
+ * actually uses. */
+function wrappedValue(expr: ts.Expression): ts.Expression {
+  let node = expr;
+  for (;;) {
+    const parent = node.parent;
+    if (parent === undefined || !isTypeWrapper(parent)) return node;
+    if (!sameSpan(parent.expression, node)) return node;
+    node = parent;
+  }
+}
+
+/** The parent of `node` with the wrappers between them skipped. */
+function wrapperParent(node: ts.Node): ts.Node | undefined {
+  let child: ts.Node = node;
+  for (;;) {
+    const parent = child.parent;
+    if (parent === undefined || !isTypeWrapper(parent)) return parent;
+    child = parent;
+  }
+}
+
+/** Whether `node` is a parentheses or type wrapper around its expression. */
+function isTypeWrapper(node: ts.Node): node is ts.ParenthesizedExpression & ts.Expression {
+  return (
     ts.isParenthesizedExpression(node) ||
     ts.isAsExpression(node) ||
     ts.isTypeAssertion(node) ||
     ts.isNonNullExpression(node) ||
     ts.isSatisfiesExpression(node)
-  )
-    node = node.expression;
-  return node;
+  );
 }
 
-/** The module specifier a binding loads, or null: a namespace or default
- * import, `import x = require("m")`, or `const x = require("m")`. One
- * assignment alias (`const q = p`) is followed. */
-function bindingModuleSpecifier(
-  lowerer: Lowerer,
-  ident: ts.Identifier,
-  depth = 0,
-): { specifier: string; kind: "import" | "require" } | null {
-  const symbol = lowerer.checker.getSymbolAtLocation(ident);
-  const decl = symbol?.declarations?.[0];
-  if (decl === undefined) return null;
-  if (ts.isNamespaceImport(decl) || ts.isImportClause(decl)) {
-    const importDecl = ts.isNamespaceImport(decl) ? decl.parent?.parent : decl.parent;
-    if (importDecl === undefined || !ts.isImportDeclaration(importDecl)) return null;
-    const specifier = importDecl.moduleSpecifier;
-    return ts.isStringLiteralLike(specifier) ? { specifier: specifier.text, kind: "import" } : null;
-  }
-  if (ts.isImportEqualsDeclaration(decl)) {
-    const ref = decl.moduleReference;
-    if (ts.isExternalModuleReference(ref) && ts.isStringLiteralLike(ref.expression))
-      return { specifier: ref.expression.text, kind: "require" };
-    return null;
-  }
-  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
-    const init = bareValue(decl.initializer);
-    if (ts.isIdentifier(init) && depth < 2) return bindingModuleSpecifier(lowerer, init, depth + 1);
-    if (
-      ts.isCallExpression(init) &&
-      ts.isIdentifier(init.expression) &&
-      init.expression.text === "require" &&
-      init.arguments.nodes.length === 1 &&
-      ts.isStringLiteralLike(init.arguments.nodes[0]!)
-    )
-      return { specifier: init.arguments.nodes[0]!.text, kind: "require" };
-  }
-  return null;
+/** Whether `kind` is an assignment operator (`=`, `+=`, `&&=`, …). */
+function isAssignmentOperator(kind: ts.SyntaxKind): boolean {
+  return kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
 }
 
-/** Whether `expr` may name the exports object of the module at
- * `definingFile`: `exports` / `module.exports` in it, or a binding the file
- * loads from it. A write through that object can replace the exported
- * member, whatever shape it takes. */
-function mayBeModuleExports(
+/** The literal specifier of a `require("…")` call on the CommonJS global. */
+function requireSpecifierOf(call: ts.CallExpression): string | null {
+  if (!ts.isIdentifier(call.expression) || call.expression.text !== "require") return null;
+  if (call.arguments.nodes.length !== 1) return null;
+  const arg = call.arguments.nodes[0]!;
+  return ts.isStringLiteralLike(arg) ? arg.text : null;
+}
+
+/** The module a specifier resolves to from `sf`, or null. */
+function moduleFileOf(
   lowerer: Lowerer,
-  expr: ts.Expression,
+  sf: ts.SourceFile,
+  specifier: string,
+  kind: "import" | "require",
+): ts.SourceFile | null {
+  const facts = lowerer.facts;
+  return facts.importedModule(sf, specifier, kind) ?? facts.npmStaticModule(sf, specifier, kind);
+}
+
+/** The local bindings of `sf` that hold the exports object of the module at
+ * `definingFile`: namespace and default imports, `import x = require("m")`,
+ * and `const x = require("m")` declarations. */
+function moduleBindingsOf(
+  lowerer: Lowerer,
   sf: ts.SourceFile,
   definingFile: string,
-): boolean {
-  const node = bareValue(expr);
-  if (ts.isIdentifier(node)) {
-    if (node.text === "exports") return sf.fileName === definingFile;
-    const loaded = bindingModuleSpecifier(lowerer, node);
-    if (loaded === null) return false;
-    const facts = lowerer.facts;
-    const dep =
-      facts.importedModule(sf, loaded.specifier, loaded.kind) ??
-      facts.npmStaticModule(sf, loaded.specifier, loaded.kind);
-    return dep !== null && dep.fileName === definingFile;
-  }
-  return (
-    ts.isPropertyAccessExpression(node) &&
-    node.name.text === "exports" &&
-    ts.isIdentifier(node.expression) &&
-    node.expression.text === "module" &&
-    sf.fileName === definingFile
-  );
-}
-
-/** Whether an `Object.assign` source may carry the export member `name`: an
- * object literal's own property with that name (a shorthand or a plain
- * key), a computed key, a spread, or a value not written out here (another
- * module object, a call's result). */
-function assignMayWriteExport(source: ts.Expression, name: string | null): boolean {
-  const value = bareValue(source);
-  if (!ts.isObjectLiteralExpression(value)) return true;
-  return value.properties.nodes.some((property) => {
-    if (ts.isSpreadAssignment(property)) return true;
-    if (ts.isShorthandPropertyAssignment(property)) return property.name.text === name;
-    if (ts.isPropertyAssignment(property)) {
-      const key = property.name;
-      if (ts.isIdentifier(key) || ts.isStringLiteral(key)) return key.text === name;
-      return true;
+): Map<string, ts.Symbol> {
+  const bindings = new Map<string, ts.Symbol>();
+  const add = (local: ts.Identifier, specifier: string, kind: "import" | "require"): void => {
+    const dep = moduleFileOf(lowerer, sf, specifier, kind);
+    if (dep === null || dep.fileName !== definingFile) return;
+    const symbol = lowerer.checker.getSymbolAtLocation(local);
+    if (symbol !== undefined) bindings.set(local.text, symbol);
+  };
+  for (const statement of sf.statements.nodes) {
+    if (ts.isImportDeclaration(statement)) {
+      const clause = statement.importClause;
+      const specifier = statement.moduleSpecifier;
+      if (clause === undefined || clause.isTypeOnly || !ts.isStringLiteralLike(specifier)) continue;
+      if (clause.namedBindings === undefined && clause.name !== undefined)
+        add(clause.name, specifier.text, "import");
+      else if (clause.namedBindings !== undefined && ts.isNamespaceImport(clause.namedBindings))
+        add(clause.namedBindings.name, specifier.text, "import");
+    } else if (ts.isImportEqualsDeclaration(statement)) {
+      const ref = statement.moduleReference;
+      if (ts.isExternalModuleReference(ref) && ts.isStringLiteralLike(ref.expression))
+        add(statement.name, ref.expression.text, "require");
     }
-    return false;
+  }
+  ts.walkPreorder(sf, (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer !== undefined
+    ) {
+      const init = bareValue(node.initializer);
+      if (ts.isCallExpression(init)) {
+        const specifier = requireSpecifierOf(init);
+        if (specifier !== null) add(node.name, specifier, "require");
+      }
+    }
+    return undefined;
   });
-}
-
-/** `Object.<method>(…)` on the standard global. */
-function isObjectMethodCall(lowerer: Lowerer, call: ts.CallExpression, method: string): boolean {
-  const callee = call.expression;
-  return (
-    ts.isPropertyAccessExpression(callee) &&
-    !callee.questionDotToken &&
-    callee.name.text === method &&
-    ts.isIdentifier(callee.expression) &&
-    lowerer.isStdlibGlobal(callee.expression, "Object")
-  );
+  return bindings;
 }
 
 /** Whether `write` assigns only `void 0` / `undefined` (the initialization

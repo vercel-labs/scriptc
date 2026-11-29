@@ -191,6 +191,29 @@ describe("a field keyed by a module's exported symbol", () => {
       "an assign of an unknown source",
       "const source: Record<string, unknown> = {};\nObject.assign(pkg, source);",
     ],
+    [
+      "a write through an alias",
+      'const alias = pkg as any;\nconst k: string = "SYM";\nalias[k] = Symbol("rotated");',
+    ],
+    [
+      "a write through a helper parameter",
+      'function rotate(o: any): void {\n  Object.assign(o, { SYM: Symbol("rotated") });\n}\nrotate(pkg);',
+    ],
+    ["a Reflect.set", 'Reflect.set(pkg, "SYM", Symbol("rotated"));'],
+    [
+      "a Reflect.defineProperty",
+      'Reflect.defineProperty(pkg, "SYM", { value: Symbol("rotated") });',
+    ],
+    ["a Reflect.deleteProperty", 'Reflect.deleteProperty(pkg, "SYM");'],
+    [
+      "an Object.defineProperties",
+      'Object.defineProperties(pkg, { SYM: { value: Symbol("rotated") } });',
+    ],
+    [
+      "a destructuring assignment target",
+      '({ SYM: (pkg as any).SYM } = { SYM: Symbol("rotated") });',
+    ],
+    ["an escape into a call", "console.log(pkg);"],
   ];
   for (const [what, write] of shapes) {
     test(`a consumer write to the export keeps the refusal: ${what}`, async () => {
@@ -221,9 +244,9 @@ describe("a field keyed by a module's exported symbol", () => {
       [
         'import { Holder } from "sym-pkg";',
         'import * as pkg from "sym-pkg";',
-        "Object.assign(pkg, { OTHER: 1 });",
-        'Object.defineProperty(pkg, "OTHER", { value: 1 });',
-        "console.log(new Holder(1).read());",
+        "(pkg as any).OTHER = 1;",
+        "const other = (pkg as any).OTHER;",
+        "console.log(new Holder(1).read(), other);",
         "",
       ].join("\n"),
     );
@@ -236,7 +259,35 @@ describe("a field keyed by a module's exported symbol", () => {
     if (!result.ok)
       throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
     const native = await execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: root });
-    expect(native.stdout).toBe("1\n");
+    expect(native.stdout).toBe("1 1\n");
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("unescaped reads keep the static slot", async () => {
+    const root = mkdtempSync(join(tmpdir(), "scriptc-exported-symbol-read-"));
+    writePackage(root);
+    writeFileSync(
+      join(root, "main.ts"),
+      [
+        'import { Holder } from "sym-pkg";',
+        'import * as pkg from "sym-pkg";',
+        "const { SYM } = pkg;",
+        "const { SYM: renamed } = pkg;",
+        "const same = pkg.SYM;",
+        "console.log(new Holder(2).read(), typeof SYM, typeof renamed, typeof same);",
+        "",
+      ].join("\n"),
+    );
+    const result = await compile(join(root, "main.ts"), {
+      outDir: join(root, "out"),
+      outPath: join(root, "out/main"),
+      sanitize,
+      nodeIslands: { mode: "off" },
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const native = await execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: root });
+    expect(native.stdout).toBe("2 symbol symbol symbol\n");
     rmSync(root, { recursive: true, force: true });
   });
 });

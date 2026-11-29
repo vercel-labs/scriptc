@@ -347,12 +347,19 @@ export class LoweringFacts {
   packageMemberReachability(entry: ts.SourceFile): PackageMemberReachability | null {
     if (this.packageMembers === undefined || this.packageMembersEntry !== entry) {
       this.packageMembersEntry = entry;
-      this.packageMembers = computePackageMemberReachability(
-        this.program,
-        this.moduleOrder,
-        entry,
-        this.isStdlibFile,
-      );
+      // The analysis is an optimization aid: a checker query the server
+      // cannot answer must leave the round without narrowing (every record
+      // maps in full), never fail the build.
+      try {
+        this.packageMembers = computePackageMemberReachability(
+          this.program,
+          this.moduleOrder,
+          entry,
+          this.isStdlibFile,
+        );
+      } catch {
+        this.packageMembers = null;
+      }
       this.packageMembersVerified = false;
       return this.packageMembers;
     }

@@ -984,8 +984,20 @@ export function lowerPromiseStaticCall(
       }
       return resultArms.some((a) => typeEquals(a, inner));
     };
-    const entries = elements.map((el, i) => {
+    // Every entry expression is evaluated before any entry is constructed:
+    // Node evaluates the array left to right, then resolves the entries in
+    // that order, and a dynamic entry's resolution reads its `then` getter.
+    // Building the entries in the same walk would run that read before the
+    // later elements' expressions.
+    const evalStmts: IrStmt[] = [];
+    const evalRefs = elements.map((el, i) => {
       const made = lowered?.[i] ?? lowerer.lowerExpr(el);
+      const local = lowerer.declareHiddenLocal("%raceArg", made.type);
+      evalStmts.push({ kind: "varDecl", localId: local.id, init: made, loc: locOf(el) });
+      return varRef(local.id, made.type, locOf(el));
+    });
+    const entries = elements.map((el, i) => {
+      const made = evalRefs[i]!;
       // An entry whose static type has a thenable part joins as the promise
       // PromiseResolve makes of it.
       const resolvedEntry = promiseResolveThenable(lowerer, el, made, locOf(el)) ?? made;
@@ -1066,7 +1078,16 @@ export function lowerPromiseStaticCall(
       }
       return entry;
     });
-    return { kind: "intrinsic", name: "promise.race", args: entries, type: resultT, loc };
+    const raced: IrExpr = {
+      kind: "intrinsic",
+      name: "promise.race",
+      args: entries,
+      type: resultT,
+      loc,
+    };
+    return evalStmts.length === 0
+      ? raced
+      : { kind: "seqExpr", stmts: evalStmts, result: raced, type: resultT, loc };
   }
   // `Promise.all(ps)` over ONE promise type: the argument is any
   // expression of type Promise<T>[] (promise-element arrays are real —

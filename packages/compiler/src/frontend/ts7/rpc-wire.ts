@@ -21,6 +21,10 @@ export interface Ts7WireIo {
    * that process's resident memory to decide whether to keep the server for
    * the next load (services.ts). */
   readonly pid?: number | undefined;
+  /** Whether the server process has exited, where the transport can tell.
+   * A read that meets end of stream asks once for the error message; a
+   * transport that cannot tell leaves it out. */
+  readonly serverExited?: (() => boolean) | undefined;
   read: (buffer: Uint8Array, offset: number, length: number) => number;
   write: (buffer: Uint8Array, offset: number, length: number) => number;
   close: () => void;
@@ -119,13 +123,30 @@ export class Ts7Wire {
     throw new Ts7ProtocolError(message);
   }
 
+  /** The end-of-stream message. A transport that can tell its server is gone
+   * names the process, so a crashed helper does not read as framing damage. */
+  private endOfStream(): string {
+    const message = "unexpected end of stream";
+    if (this.io.serverExited === undefined) return message;
+    let exited: boolean;
+    try {
+      exited = this.io.serverExited();
+    } catch {
+      // The probe cannot mask the end of stream it describes.
+      return message;
+    }
+    const pid = this.io.pid;
+    if (!exited || pid === undefined) return message;
+    return `${message}: the TypeScript server process (pid ${pid}) has exited`;
+  }
+
   private readByte(): number {
     if (this.inputOffset === this.inputLength) {
       const count = this.io.read(this.input, 0, this.input.length);
       if (!Number.isSafeInteger(count) || count < 0 || count > this.input.length) {
         this.fail("invalid read count");
       }
-      if (count === 0) this.fail("unexpected end of stream");
+      if (count === 0) this.fail(this.endOfStream());
       this.inputOffset = 0;
       this.inputLength = count;
     }
@@ -172,7 +193,7 @@ export class Ts7Wire {
       const count = this.io.read(this.input, 0, take);
       if (!Number.isSafeInteger(count) || count < 0 || count > take)
         this.fail("invalid read count");
-      if (count === 0) this.fail("unexpected end of stream");
+      if (count === 0) this.fail(this.endOfStream());
       offset += count;
     }
   }
@@ -191,7 +212,7 @@ export class Ts7Wire {
         const count = this.io.read(result, offset, length - offset);
         if (!Number.isSafeInteger(count) || count < 0 || count > length - offset)
           this.fail("invalid read count");
-        if (count === 0) this.fail("unexpected end of stream");
+        if (count === 0) this.fail(this.endOfStream());
         offset += count;
       } else {
         result[offset++] = this.readByte();

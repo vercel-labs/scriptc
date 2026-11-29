@@ -57,6 +57,34 @@ describe("TypeScript MessagePack wire framing", () => {
     expect(io.closes()).toBe(1);
   });
 
+  test("names the server process when the transport reports its exit", () => {
+    const io = memory();
+    const wire = new Ts7Wire({ ...io.io, pid: 4242, serverExited: () => true });
+    expect(() => wire.read()).toThrow(
+      "unexpected end of stream: the TypeScript server process (pid 4242) has exited",
+    );
+  });
+
+  test("keeps the plain message when the server was alive or the probe failed", () => {
+    const probes = [
+      () => false,
+      () => {
+        throw new Error("no process table");
+      },
+    ];
+    for (const serverExited of probes) {
+      const io = memory();
+      const wire = new Ts7Wire({ ...io.io, pid: 4242, serverExited });
+      expect(() => wire.read()).toThrow(/unexpected end of stream$/);
+    }
+  });
+
+  test("does not name a process the transport cannot identify", () => {
+    const io = memory();
+    const wire = new Ts7Wire({ ...io.io, serverExited: () => true });
+    expect(() => wire.read()).toThrow(/unexpected end of stream$/);
+  });
+
   test("coalesces small frames and keeps large payloads on the direct path", () => {
     const channel = memory();
     const transfer = channel.io.write;

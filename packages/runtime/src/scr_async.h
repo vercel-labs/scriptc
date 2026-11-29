@@ -70,14 +70,7 @@ typedef struct ScrFiber ScrFiber;
  * ordinary recursion inside async bodies and generators once that reserve
  * is taken off; idle and shallow fibers only touch the pages they use, so
  * the mapping costs address space, not memory. AddressSanitizer's larger
- * frames get more.
- *
- * Module evaluation bodies are not fibers: a body that suspends compiles to
- * a stackless coroutine (emitter.ts selectStacklessAsync), so a
- * top-level-await module's whole synchronous import graph runs on the stack
- * that spawns the evaluation, the main thread's stack for the program's own
- * initialization. Its depth is therefore the process's stack budget, not a
- * fiber's. */
+ * frames get more. */
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define SCR_FIBER_STACK (8 * 1024 * 1024)
@@ -86,8 +79,24 @@ typedef struct ScrFiber ScrFiber;
 #ifndef SCR_FIBER_STACK
 #define SCR_FIBER_STACK (512 * 1024)
 #endif
+/* Bytes of the stack for a module evaluation body that stays a fiber: a
+ * program with node:test subtests, a debug build, Windows and library
+ * builds cannot lower the body to a stackless coroutine. Its synchronous
+ * prefix evaluates the whole synchronous import graph, whose depth Node
+ * gives the process's main stack, so this fiber gets that budget instead of
+ * an ordinary fiber's. WASI and 32-bit targets keep the smaller stack,
+ * where address space is scarce (WASI evaluates module bodies as
+ * coroutines on the caller's stack). */
+#if defined(__wasi__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ < 8)
+#define SCR_MODULE_STACK (512 * 1024)
+#else
+#define SCR_MODULE_STACK (8 * 1024 * 1024)
+#endif
 /* Spawn + run eagerly to the first suspension; returns the promise, +1. */
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack);
+/* The same for a module evaluation body, with SCR_MODULE_STACK instead of an
+ * ordinary fiber's stack (scr_async.c). */
+ScrPromise *scr_async_spawn_module(void (*entry)(ScrFiber *, void *), void *argpack);
 /* `await f(...)` of a fiber-backed async f: spawn and await in one call,
  * returning the awaited value (a rejection re-throws into the caller). */
 void scr_async_spawn_await_void(void (*entry)(ScrFiber *, void *), void *argpack);

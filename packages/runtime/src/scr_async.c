@@ -148,9 +148,11 @@ static void scr_fiber_stacks_trim(double now, double wait) {
 #endif
 }
 
-static void *scr_fiber_stack_new(void) {
+static void *scr_fiber_stack_new(size_t size) {
 #ifndef SCR_ASAN_FIBERS
-  if (scr_fiber_nspares > 0) {
+  /* Only an ordinary fiber's stack is pooled: module evaluation bodies'
+   * larger stacks are rare and single-use, so they map and unmap directly. */
+  if (size == SCR_FIBER_STACK && scr_fiber_nspares > 0) {
     void *stack = scr_fiber_spares[--scr_fiber_nspares];
     scr_fiber_spares[scr_fiber_nspares] = NULL;
     if (scr_fiber_nspares < scr_fiber_spares_low) scr_fiber_spares_low = scr_fiber_nspares;
@@ -161,27 +163,27 @@ static void *scr_fiber_stack_new(void) {
     scr_atexit(scr_fiber_stacks_clear);
   }
 #endif
-  void *stack = mmap(NULL, SCR_FIBER_STACK, PROT_READ | PROT_WRITE,
+  void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANON, -1, 0);
   if (stack == MAP_FAILED) scr_trap("scriptc: out of memory\n");
 #ifdef SCR_ASAN_FIBERS
-  if (__lsan_register_root_region) __lsan_register_root_region(stack, SCR_FIBER_STACK);
+  if (__lsan_register_root_region) __lsan_register_root_region(stack, size);
 #endif
   return stack;
 }
 
-static void scr_fiber_stack_free(void *stack) {
+static void scr_fiber_stack_free(void *stack, size_t size) {
   if (!stack) return;
 #ifndef SCR_ASAN_FIBERS
-  if (scr_fiber_nspares < SCR_FIBER_SPARES) {
+  if (size == SCR_FIBER_STACK && scr_fiber_nspares < SCR_FIBER_SPARES) {
     scr_fiber_spares[scr_fiber_nspares++] = stack;
     return;
   }
 #endif
 #ifdef SCR_ASAN_FIBERS
-  if (__lsan_unregister_root_region) __lsan_unregister_root_region(stack, SCR_FIBER_STACK);
+  if (__lsan_unregister_root_region) __lsan_unregister_root_region(stack, size);
 #endif
-  (void)munmap(stack, SCR_FIBER_STACK);
+  (void)munmap(stack, size);
 }
 #endif
 
@@ -982,6 +984,11 @@ struct ScrFiber {
   void *coro;
   ScrCtx *return_to; /* whoever resumed us last (spawner or the loop) */
   char *stack;       /* POSIX only; Windows fibers own their stack (NULL) */
+  /* Bytes of this fiber's native stack: SCR_FIBER_STACK for an ordinary
+   * body, SCR_MODULE_STACK for a module evaluation body that stays a fiber
+   * (scr_async_spawn_module). The guard, the sanitizer switch and the free
+   * path all use it. */
+  size_t stack_size;
   ScrPromise *promise; /* the promise this fiber settles (owned +1); NULL
                         * for generator fibers (gen non-NULL instead) */
   ScrGen *gen;         /* the generator this fiber runs (borrowed — the
@@ -1727,7 +1734,7 @@ static void scr_lsan_keep_fiber_values(ScrFiber *fiber) {
     const void *begin = __sanitizer_get_allocated_begin(fiber->coro);
     if (begin) scr_lsan_push_range(&s, begin, __sanitizer_get_allocated_size(begin));
   }
-  scr_lsan_push_range(&s, fiber->stack, SCR_FIBER_STACK);
+  scr_lsan_push_range(&s, fiber->stack, fiber->stack_size);
   scr_lsan_scan(&s);
   free(s.seen);
   free(s.range);
@@ -2749,7 +2756,8 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
   /* The stack guard follows the running stack. A fresh fiber starts with
    * its own; every resumed context restores the guard it saved here. */
   uintptr_t guard = scr_stack_guard;
-  if (to_fiber) SCR_STACK_GUARD_SET(scr_stack_guard_for((uintptr_t)to_fiber->stack, SCR_FIBER_STACK));
+  if (to_fiber)
+    SCR_STACK_GUARD_SET(scr_stack_guard_for((uintptr_t)to_fiber->stack, to_fiber->stack_size));
 #endif
 #ifdef SCR_NODE_ISLANDS
   /* Leaving Node's stack keeps this frame and those above it live. */
@@ -2771,7 +2779,7 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
   void **save = from_fiber ? (from_fiber->done ? NULL : &from_fiber->fake_stack)
                            : &scr_main_fake_stack;
   const void *bottom = to_fiber ? to_fiber->stack : NULL;
-  size_t size = to_fiber ? SCR_FIBER_STACK : 0;
+  size_t size = to_fiber ? to_fiber->stack_size : 0;
   __sanitizer_start_switch_fiber(save, bottom, size);
 #ifdef SCR_FAST_CTX
   scr_ctx_swap(from, to);
@@ -3471,8 +3479,8 @@ static void scr_trampoline(void) {
  * trampoline with an ABI-conforming stack. The stack itself is only
  * written at its top word, so the mapping stays lazily committed. */
 static void scr_fiber_context_start(ScrFiber *f, void (*start)(void)) {
-  f->stack = scr_fiber_stack_new();
-  uintptr_t top = ((uintptr_t)f->stack + SCR_FIBER_STACK) & ~(uintptr_t)15;
+  f->stack = scr_fiber_stack_new(f->stack_size);
+  uintptr_t top = ((uintptr_t)f->stack + f->stack_size) & ~(uintptr_t)15;
   memset(&f->ctx, 0, sizeof f->ctx);
 #if defined(__x86_64__)
   /* The trampoline starts like a called function: rsp ≡ 8 (mod 16) with a
@@ -3497,23 +3505,23 @@ static void scr_fiber_context_start(ScrFiber *f, void (*start)(void)) {
  * stack. Initialize that window, then publish the FULL stack bounds before
  * any execution or sanitizer switch. The stack top and saved SP are the
  * same as when initializing the full mapping; ordinary calls can still
- * use all of SCR_FIBER_STACK.
+ * use all of the fiber's stack.
  * See libplatform/src/ucontext/generic/makecontext.c's arm64 implementation. */
 static void scr_fiber_context_start(ScrFiber *f, void (*start)(void)) {
-  f->stack = scr_fiber_stack_new();
+  f->stack = scr_fiber_stack_new(f->stack_size);
   if (getcontext(&f->ctx) != 0) scr_trap("scriptc: getcontext failed\n");
   f->ctx.uc_stack.ss_sp = f->stack;
-  f->ctx.uc_stack.ss_size = SCR_FIBER_STACK;
+  f->ctx.uc_stack.ss_size = f->stack_size;
   f->ctx.uc_stack.ss_flags = 0;
   f->ctx.uc_link = NULL;
 #if defined(__APPLE__) && defined(__aarch64__)
   const size_t bootstrap = 16 * 1024;
-  f->ctx.uc_stack.ss_sp = f->stack + SCR_FIBER_STACK - bootstrap;
+  f->ctx.uc_stack.ss_sp = f->stack + f->stack_size - bootstrap;
   f->ctx.uc_stack.ss_size = bootstrap;
 #endif
   makecontext(&f->ctx, start, 0);
   f->ctx.uc_stack.ss_sp = f->stack;
-  f->ctx.uc_stack.ss_size = SCR_FIBER_STACK;
+  f->ctx.uc_stack.ss_size = f->stack_size;
 }
 #endif
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -3548,7 +3556,7 @@ static void scr_fiber_destroy(ScrFiber *f) {
   scr_als_ctx_release(f->als);
   if (f->region != NULL) atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed)->drop(f->region);
 #if !defined(_WIN32) && !defined(__wasi__)
-  scr_fiber_stack_free(f->stack);
+  scr_fiber_stack_free(f->stack, f->stack_size);
 #else
   free(f->stack);
 #endif
@@ -3568,13 +3576,14 @@ static void scr_fiber_destroy(ScrFiber *f) {
  * runs, as the child may then finish and be reaped by the loop before the
  * awaiter resumes. */
 static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void *argpack,
-                                        ScrFiber *awaiter) {
+                                        ScrFiber *awaiter, size_t stack_size) {
   ScrFiber *f = scr_mem_calloc(sizeof *f);
   if (!f) scr_oom();
   scr_fiber_track(f);
   f->promise = scr_promise_new();
   f->entry = entry;
   f->argpack = argpack;
+  f->stack_size = stack_size;
   /* AsyncLocalStorage: the child runs in the SPAWNER's context (Node's
    * init-time capture); snapshots are immutable, so a retain suffices. */
   f->als = scr_als_ctx_retain(*SCR_ALS_SLOT());
@@ -3584,10 +3593,12 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
 
 #ifdef _WIN32
   /* Commit one page initially; Windows commits further pages as the stack
-   * grows. Keep the executable's stack reserve, as with CreateFiber,
-   * without committing SCR_FIBER_STACK for every idle fiber. */
+   * grows. An ordinary fiber keeps the executable's stack reserve, as with
+   * CreateFiber; a module evaluation body's fiber asks for SCR_MODULE_STACK,
+   * the process stack budget its synchronous import graph needs. */
   ScrCtx here = scr_win_self();
-  f->ctx = CreateFiberEx(4096, 0, 0, scr_trampoline, NULL);
+  const SIZE_T reserve = stack_size == SCR_MODULE_STACK ? (SIZE_T)SCR_MODULE_STACK : 0;
+  f->ctx = CreateFiberEx(4096, reserve, 0, scr_trampoline, NULL);
   if (f->ctx == NULL) scr_oom();
 #elif defined(__wasi__)
   (void)awaiter;
@@ -3655,7 +3666,11 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
 }
 
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack) {
-  return scr_async_spawn_impl(entry, argpack, NULL);
+  return scr_async_spawn_impl(entry, argpack, NULL, SCR_FIBER_STACK);
+}
+
+ScrPromise *scr_async_spawn_module(void (*entry)(ScrFiber *, void *), void *argpack) {
+  return scr_async_spawn_impl(entry, argpack, NULL, SCR_MODULE_STACK);
 }
 
 #ifndef __wasi__
@@ -3707,6 +3722,7 @@ static void scr_prefix_on_fresh_stack(ScrFiber *f, void (*entry)(ScrFiber *, voi
                                       void *argpack) {
   ScrFiber carrier;
   memset(&carrier, 0, sizeof carrier);
+  carrier.stack_size = SCR_FIBER_STACK;
   scr_fiber_context_start(&carrier, scr_prefix_trampoline);
   ScrCtx here;
   carrier.return_to = &here;
@@ -3714,7 +3730,7 @@ static void scr_prefix_on_fresh_stack(ScrFiber *f, void (*entry)(ScrFiber *, voi
   scr_prefix_call.entry = entry;
   scr_prefix_call.argpack = argpack;
   scr_switch(&here, &carrier.ctx, &carrier);
-  scr_fiber_stack_free(carrier.stack);
+  scr_fiber_stack_free(carrier.stack, carrier.stack_size);
 }
 #endif
 
@@ -3813,7 +3829,7 @@ static ScrPromise *scr_async_spawn_await(void (*entry)(ScrFiber *, void *), void
 #ifdef SCR_SPAWN_AWAIT
   ScrFiber *self = scr_current;
   if (self != NULL && self->gen == NULL && self->inline_depth == 0 && !self->stackless) {
-    ScrPromise *p = scr_async_spawn_impl(entry, argpack, self);
+    ScrPromise *p = scr_async_spawn_impl(entry, argpack, self, SCR_FIBER_STACK);
     if (self->await_parked) {
       self->await_parked = false;
       while (p->state == SCR_PROM_PENDING) scr_await_park(p);
@@ -8749,6 +8765,7 @@ static ScrGen *scr_gen_new_common(void (*entry)(ScrFiber *, void *), void *argpa
   f->als = scr_als_ctx_retain(*SCR_ALS_SLOT());
   scr_fibers_live++;
   f->stackless = stackless;
+  f->stack_size = SCR_FIBER_STACK;
 #ifdef _WIN32
   if (!stackless) {
     f->ctx = CreateFiberEx(4096, 0, 0, scr_trampoline, NULL);

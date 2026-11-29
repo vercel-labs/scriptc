@@ -1185,7 +1185,19 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
         ``,
       );
     }
-    const spawn = stackless ? "scr_async_spawn_stackless" : "scr_async_spawn";
+    // A module evaluation body that stays a fiber (its promise cache, a
+    // node:test program, a debug build, Windows, a library build) gets the
+    // process stack budget for its synchronous import graph:
+    // scr_async_spawn_module. WASI runs module bodies as coroutines on the
+    // caller's stack already.
+    const moduleBody = fn.asyncCacheGlobal !== undefined || fn.asyncCycleCacheGlobal !== undefined;
+    const spawn = stackless
+      ? "scr_async_spawn_stackless"
+      : emitter.wasi
+        ? "scr_async_spawn"
+        : moduleBody
+          ? "scr_async_spawn_module"
+          : "scr_async_spawn";
     emitter.declare(`declare ptr @scr_fiber_promise(ptr)`);
     emitter.declare(`declare ptr @${spawn}(ptr, ptr)`);
     emitter.needOom();

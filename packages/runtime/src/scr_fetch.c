@@ -6260,9 +6260,9 @@ static ScrDyn *sf_record_member_value(const ScrDyn *headers, const ScrStr *key) 
   if (headers->kind == SCR_DYN_BYTES) {
     const ScrDyn *table = headers->v.bytes->properties;
     if (table == NULL) return scr_dyn_retain(scr_dyn_undefined());
-    return scr_dyn_obj_read(table, key->data, key->len);
+    return scr_dyn_obj_read_with_receiver(table, key->data, key->len, headers);
   }
-  return scr_dyn_obj_read(headers, key->data, key->len);
+  return scr_dyn_obj_read_with_receiver(headers, key->data, key->len, headers);
 }
 
 static ScrArr *sf_headers_convert_sequence(ScrDyn *list /*borrowed*/) {

@@ -1016,9 +1016,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    1,
+    2,
     "prefilter",
-    "analyzeDateJsonResults: a toJSON call spells `toJSON`; the result types individual bindings",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

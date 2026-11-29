@@ -3,9 +3,13 @@ import { type Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { BOOL, DYN, type IrExpr, type IrLibFn } from "../../../ir/ir.js";
 import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
-import { stdlibGlobalNameOf } from "../surfaces.js";
+import {
+  isCryptoModuleReceiver,
+  isWebcryptoObject,
+  stdlibGlobalNameOf,
+  webcryptoAliasCall,
+} from "../surfaces.js";
 import { WEBCRYPTO_DYN_TYPES } from "../../type-mapper.js";
-import { isWebCryptoReceiver } from "./crypto.js";
 
 /* WebCrypto (scr_webcrypto.c, with encrypt and decrypt in
  * scr_webcrypto_aes.c and the ECDSA, Ed25519, RSASSA-PKCS1-v1_5 and RSA-PSS
@@ -47,35 +51,47 @@ const SUBTLE_HINT =
  * Crypto object (the global, globalThis.crypto or node:crypto's
  * `webcrypto`), a binding destructured from one, or node:crypto's own
  * `subtle` export, named or through the namespace. */
-function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
+function subtleReceiverOf(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): { effect: ts.Expression | null } | null {
   while (ts.isParenthesizedExpression(node)) node = node.expression;
   if (ts.isIdentifier(node)) {
     // `const { subtle } = crypto`: the destructured binding names the
     // member (lower-stmts.ts stdlibGlobalMemberDestructure).
-    if (stdlibGlobalNameOf(lowerer, node) === "crypto.subtle") return true;
+    if (stdlibGlobalNameOf(lowerer, node) === "crypto.subtle") return { effect: null };
     const imported = lowerer.builtinImportOf(node);
-    return imported?.module === "crypto" && imported.member === "subtle";
+    if (imported?.module === "crypto" && imported.member === "subtle") return { effect: null };
+    return null;
   }
   if (
     !ts.isPropertyAccessExpression(node) ||
     node.questionDotToken ||
     node.name.text !== "subtle"
   ) {
-    return false;
+    return null;
   }
-  if (stdlibGlobalNameOf(lowerer, node.expression) === "crypto") return true;
-  if (isWebCryptoReceiver(lowerer, node.expression)) return true;
-  const member = lowerer.builtinMemberOf(node);
-  return member?.module === "crypto" && member.member === "subtle";
+  const receiver = node.expression;
+  if (stdlibGlobalNameOf(lowerer, receiver) === "crypto") return { effect: null };
+  if (isCryptoModuleReceiver(lowerer, receiver)) return { effect: null };
+  if (isWebcryptoObject(lowerer, receiver)) return { effect: null };
+  // A receiver that bottoms out in a call is not the module's own object,
+  // so the call evaluates first.
+  const effect = webcryptoAliasCall(receiver);
+  return effect === null ? null : { effect };
+}
+
+function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
+  return subtleReceiverOf(lowerer, node) !== null;
 }
 
 /** `crypto.subtle.<method>(...args)`: the lowered methods become their
  * libCall over the argument vector; every other method is refused. */
 export function lowerWebCryptoCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
   const callee = call.expression;
-  if (!ts.isPropertyAccessExpression(callee) || !isSubtleReceiver(lowerer, callee.expression)) {
-    return null;
-  }
+  if (!ts.isPropertyAccessExpression(callee)) return null;
+  const receiver = subtleReceiverOf(lowerer, callee.expression);
+  if (receiver === null) return null;
   const member = callee.name.text;
   const fn = SUBTLE_LOWERED.get(member);
   if (fn === undefined) lowerer.noLowering(`crypto.subtle.${member}`, callee, SUBTLE_HINT);
@@ -91,11 +107,21 @@ export function lowerWebCryptoCall(lowerer: Lowerer, call: ts.CallExpression): I
       ? lowerDynObjectLiteral(lowerer, arg)
       : lowerer.lowerExprExpecting(arg, DYN),
   );
-  return {
+  const result: IrExpr = {
     kind: "libCall",
     fn,
     args: [{ kind: "dynArrLit", elems: args, type: DYN, loc }],
     type: { kind: "promise", inner: member === "verify" ? BOOL : DYN },
+    loc,
+  };
+  if (receiver.effect === null) return result;
+  // A receiver that is not the module's own object still evaluates where
+  // the call sits: its side effects and throws happen as in Node.
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(receiver.effect), loc }],
+    result,
+    type: result.type,
     loc,
   };
 }

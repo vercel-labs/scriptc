@@ -5393,6 +5393,10 @@ export class Lowerer {
    * it away. An unread snapshot stays elided: reading a global has no
    * side effects. */
   readonly stdlibGlobalAliasDecls = new Map<ts.Symbol, { alias: string; name: ts.Identifier }>();
+  /** WebCrypto aliases whose initializer is not the module's own object: the
+   * receiver call the declaration still evaluates, so its side effects (and
+   * Node's own throws) happen even though the declaration stores nothing. */
+  readonly stdlibGlobalAliasEffects = new Map<ts.Symbol, ts.Expression>();
   /** Snapshots whose declaration-side refusal already reported (one
    * declaration, one report). */
   private readonly stdlibSnapshotReported = new Set<ts.Symbol>();

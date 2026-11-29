@@ -4655,25 +4655,151 @@ export function stdlibGlobalMember(
  * nothing. Only the globals with lowered member surfaces alias this
  * way; aliasing, say, `Math` would change nothing (its members lower
  * by receiver too). Returns true when recognized. */
+/** The call in a WebCrypto initializer's receiver chain that the alias
+ * declaration would otherwise drop (a factory returning the module, say).
+ * Null when the chain bottoms out in an identifier, a require call or any
+ * other expression: those either have provable provenance or are refused. */
+export function webcryptoAliasCall(expr: ts.Expression): ts.Expression | null {
+  let e = expr;
+  for (;;) {
+    e = withoutParenthesesTypeWrappers(e);
+    if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) {
+      e = e.expression;
+      continue;
+    }
+    if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
+      e = e.expression;
+      continue;
+    }
+    break;
+  }
+  return ts.isCallExpression(e) || ts.isAwaitExpression(e) ? e : null;
+}
+
+/** Whether `expr` is the node:crypto module object with provable provenance:
+ * the crypto global, a namespace import of the module, a require binding of
+ * it, or an import-equals of it. An expression merely TYPED as the module
+ * (a call result, a parameter) is not one: a WebCrypto alias declaration
+ * emits no code, so its receiver must be the module's own object for the
+ * evaluation to be droppable. */
+export function isCryptoModuleReceiver(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen = new Set<ts.Symbol>(),
+): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  if (stdlibGlobalNameOf(lowerer, e) === "crypto") return true;
+  const cryptoSpecifier = (spec: string | null | undefined): boolean =>
+    spec === "crypto" || spec === "node:crypto";
+  if (ts.isCallExpression(e)) return cryptoSpecifier(requireSpecOf(e));
+  if (!ts.isIdentifier(e)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  const decl = symbol?.declarations[0];
+  if (decl === undefined) return false;
+  if (ts.isNamespaceImport(decl)) {
+    const parent = decl.parent?.parent;
+    const spec =
+      parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
+    return cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null);
+  }
+  if (ts.isImportEqualsDeclaration(decl)) {
+    const ref = decl.moduleReference;
+    const spec =
+      ts.isExternalModuleReference(ref) && ts.isStringLiteral(ref.expression)
+        ? ref.expression.text
+        : null;
+    return cryptoSpecifier(spec);
+  }
+  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    if (cryptoSpecifier(requireSpecOf(decl.initializer))) return true;
+    // A binding of the module's own object (`const m = crypto`): follow the
+    // initializer once per binding.
+    if (symbol === undefined || seen.has(symbol)) return false;
+    seen.add(symbol);
+    return isCryptoModuleReceiver(lowerer, decl.initializer, seen);
+  }
+  return false;
+}
+
+/** Whether `expr` is the module's `webcrypto` object with provable
+ * provenance: `<module>.webcrypto` over a provable receiver, a named import
+ * of it, or a destructured require binding of it. */
+export function isWebcryptoObject(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen = new Set<ts.Symbol>(),
+): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  const cryptoSpecifier = (spec: string | null | undefined): boolean =>
+    spec === "crypto" || spec === "node:crypto";
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "webcrypto")
+    return isCryptoModuleReceiver(lowerer, e.expression);
+  if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
+    const key = withoutParentheses(e.argumentExpression);
+    if (ts.isStringLiteralLike(key) && key.text === "webcrypto")
+      return isCryptoModuleReceiver(lowerer, e.expression);
+  }
+  if (!ts.isIdentifier(e)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  const decl = symbol?.declarations[0];
+  if (decl === undefined) return false;
+  if (ts.isImportSpecifier(decl)) {
+    const imported = decl.propertyName ?? decl.name;
+    const parent = decl.parent?.parent?.parent;
+    const spec =
+      parent !== undefined && ts.isImportDeclaration(parent) ? parent.moduleSpecifier : undefined;
+    return (
+      ts.isIdentifier(imported) &&
+      imported.text === "webcrypto" &&
+      cryptoSpecifier(ts.isStringLiteral(spec) ? spec.text : null)
+    );
+  }
+  if (ts.isBindingElement(decl)) {
+    const name = decl.propertyName ?? decl.name;
+    const declarator = decl.parent?.parent;
+    const init =
+      declarator !== undefined && ts.isVariableDeclaration(declarator)
+        ? declarator.initializer
+        : undefined;
+    return (
+      ts.isIdentifier(name) &&
+      name.text === "webcrypto" &&
+      cryptoSpecifier(init ? requireSpecOf(init) : null)
+    );
+  }
+  if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    // A binding of the module's webcrypto object (`const w = crypto.webcrypto`).
+    if (symbol === undefined || seen.has(symbol)) return false;
+    seen.add(symbol);
+    return isWebcryptoObject(lowerer, decl.initializer, seen);
+  }
+  return false;
+}
+
 /** The WebCrypto object a `const` initializer names: the `subtle` member of
  * a Crypto receiver ("crypto.subtle"), or node:crypto's `webcrypto` member
- * ("crypto", the Crypto object). Null for anything else. */
+ * ("crypto", the Crypto object). The receiver must have provable module
+ * provenance (isCryptoModuleReceiver); anything else keeps its ordinary
+ * lane, so its own evaluation happens. Null for every other initializer. */
 function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
   let e = expr;
   while (ts.isParenthesizedExpression(e)) e = e.expression;
   if (!ts.isPropertyAccessExpression(e) || e.questionDotToken) return null;
   if (e.name.text === "subtle") {
-    const member = lowerer.builtinMemberOf(e);
-    if (member?.module === "crypto" && member.member === "subtle") return "crypto.subtle";
-    if (stdlibGlobalNameOf(lowerer, e.expression) === "crypto") return "crypto.subtle";
-    if (ts.isPropertyAccessExpression(e.expression)) {
-      const receiver = lowerer.builtinMemberOf(e.expression);
-      if (receiver?.module === "crypto" && receiver.member === "webcrypto") return "crypto.subtle";
-    }
+    // The crypto global, the module namespace (its `subtle` is the same
+    // object) and a Crypto object all answer the module's subtle.
+    if (isCryptoModuleReceiver(lowerer, e.expression)) return "crypto.subtle";
+    if (isWebcryptoObject(lowerer, e.expression)) return "crypto.subtle";
+    // A receiver that bottoms out in a call keeps the alias; the call
+    // evaluates at the declaration (stdlibGlobalAliasEffects).
+    if (webcryptoAliasCall(e.expression) !== null) return "crypto.subtle";
     return null;
   }
-  const member = lowerer.builtinMemberOf(e);
-  if (member?.module === "crypto" && member.member === "webcrypto") return "crypto";
+  // Only the module's `webcrypto` member names the Crypto object; another
+  // member of the same chain is not this alias.
+  if (e.name.text !== "webcrypto") return null;
+  if (isWebcryptoObject(lowerer, e)) return "crypto";
+  if (webcryptoAliasCall(e) !== null) return "crypto";
   return null;
 }
 
@@ -4795,6 +4921,13 @@ export function stdlibGlobalAliasDecl(
   lowerer.stdlibGlobalAliases.set(symbol, name);
   if (init !== undefined && castGlobalAliasSource(lowerer, init))
     lowerer.castGlobalAliases.add(symbol);
+  // A WebCrypto alias whose receiver is not the module's own object still
+  // evaluates that receiver's call where the declaration sits: dropping the
+  // evaluation would drop its effects, which Node runs.
+  if (init !== undefined && symbol !== undefined) {
+    const effect = webcryptoAliasCall(init);
+    if (effect !== null) lowerer.stdlibGlobalAliasEffects.set(symbol, effect);
+  }
   // The snapshot exists for reads, and its declaration emits nothing: a
   // read that needs its VALUE (an argument, a return) cannot resolve, so
   // register the declaration to report the cause there rather than at the

@@ -2627,8 +2627,7 @@ export class ClassDynamicDispatch {
     });
     const match = matches ?? keyIs;
     for (const keyClass of this.boxedConstructors)
-      for (const actual of [keyClass, ...this.staticTablesInstalled]) {
-        if (actual !== keyClass && !lowerer.isSubclassOf(actual, keyClass)) continue;
+      for (const actual of [keyClass, ...this.installedDescendants(lowerer, keyClass)]) {
         const info = lowerer.classes.get(actual);
         if (!info || !this.staticTablesInstalled.has(actual)) continue;
         for (let owner: ClassInfo | null = info; owner; owner = owner.base) {
@@ -5720,8 +5719,7 @@ export class ClassDynamicDispatch {
           if (!dispatch.classes.has(`constructor:${name}`)) continue;
           const info = lowerer.classes.get(name);
           const general = info && findStaticOn(lowerer, info, dispatch.name)?.field;
-          for (const actual of this.staticTablesInstalled) {
-            if (actual === name || !lowerer.isSubclassOf(actual, name)) continue;
+          for (const actual of this.installedDescendants(lowerer, name)) {
             const key = `constructor:${name}:${actual}`;
             if (dispatch.classes.has(key)) continue;
             const actualInfo = lowerer.classes.get(actual);

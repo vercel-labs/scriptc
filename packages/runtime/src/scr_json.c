@@ -21840,7 +21840,11 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
       scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
       return false;
     }
-    if (source->untransferable || scr_js_buffer_ops->owner_detached(source)) {
+    /* Only a store the runtime allocated may move: an externally backed
+     * buffer (WebAssembly's memory, an FFI buffer) is not the runtime's to
+     * free, and Node refuses it the same way. */
+    if (source->external || source->untransferable ||
+        scr_js_buffer_ops->owner_detached(source)) {
       scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
       return false;
     }

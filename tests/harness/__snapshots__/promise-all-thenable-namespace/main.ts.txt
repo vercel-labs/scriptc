@@ -1,15 +1,31 @@
 promise-all-thenable-namespace/main.ts:9:37 - error SC2020: 'Promise.all over this argument shape' is part of the standard library types but has no scriptc lowering yet
 
-   8 |   const ns = await import("./mod.js");
+   8 |   const ns = await import("./mod-object.js");
    9 |   const [value] = await Promise.all([ns]);
      |                                     ^~~~
   10 |   console.log(typeof value, String(value));
 
   hint: an entry is a promise, a value whose type shows no `then` (it fulfils as itself), or `cond ? promise : value` — a thenable, a value that may hold a `then` its type does not show, and a spread have no lowering
 
-promise-all-thenable-namespace/main.ts:10:36 - error SC2001: values of type 'typeof import("promise-all-thenable-namespace/mod")' cannot be compiled yet (supported: number, string, boolean, arrays, Maps, Sets, RegExp, Dates, functions, classes, records, unions of those, and 'unknown')
+promise-all-thenable-namespace/main.ts:10:36 - error SC2001: values of type 'typeof import("promise-all-thenable-namespace/mod-object")' cannot be compiled yet (supported: number, string, boolean, arrays, Maps, Sets, RegExp, Dates, functions, classes, records, unions of those, and 'unknown')
 
    9 |   const [value] = await Promise.all([ns]);
   10 |   console.log(typeof value, String(value));
      |                                    ^~~~~
   11 | }
+
+promise-all-thenable-namespace/main.ts:15:37 - error SC2020: 'Promise.all over this argument shape' is part of the standard library types but has no scriptc lowering yet
+
+  14 |   const ns = await import("./mod.js");
+  15 |   const [value] = await Promise.all([ns]);
+     |                                     ^~~~
+  16 |   console.log(typeof value, String(value));
+
+  hint: an entry is a promise, a value whose type shows no `then` (it fulfils as itself), or `cond ? promise : value` — a thenable, a value that may hold a `then` its type does not show, and a spread have no lowering
+
+promise-all-thenable-namespace/main.ts:16:36 - error SC2001: values of type 'typeof import("promise-all-thenable-namespace/mod")' cannot be compiled yet (supported: number, string, boolean, arrays, Maps, Sets, RegExp, Dates, functions, classes, records, unions of those, and 'unknown')
+
+  15 |   const [value] = await Promise.all([ns]);
+  16 |   console.log(typeof value, String(value));
+     |                                    ^~~~~
+  17 | }

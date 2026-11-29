@@ -115,7 +115,11 @@ function mayBeCallable(lowerer: Lowerer, type: ts.Type): boolean {
   for (const part of type.isUnionType() ? ts.constituentTypes(type) : [type]) {
     if (part.flags & PRIMITIVE) continue;
     if (part.flags & open || checker.getCallSignatures(part).length > 0) return true;
-    if (ts.symbolNameOf(part.getSymbol()) === "Function") return true;
+    // The global `Object` and `Function` interfaces are satisfied by every
+    // function value too (a function has their members), so neither proves
+    // the value is not callable.
+    const name = ts.symbolNameOf(part.getSymbol());
+    if (name === "Function" || name === "Object") return true;
     // `object` (the NonPrimitive intrinsic) and the EMPTY type admit every
     // function value, so neither can prove the value is not callable: a
     // namespace export or a member typed `object` may hold the function

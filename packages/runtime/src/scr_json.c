@@ -16153,13 +16153,20 @@ ScrStr *scr_util_to_usv_string(const ScrDyn *input) {
 static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint, bool *handled) {
   *handled = false;
   if (!scr_to_primitive_symbol || !scr_iterator_object(value)) return NULL;
-  ScrDyn *method = scr_dyn_reflect_get((ScrDyn *)value, scr_to_primitive_symbol, (ScrDyn *)value);
+  /* The receiver is borrowed from the caller, and both the member lookup
+   * and the call below run user code that may drop the last owning
+   * reference to it (a getter that deletes its own entry and answers a
+   * converter): hold it for the whole protocol. */
+  ScrDyn *self = scr_dyn_retain((ScrDyn *)value);
+  ScrDyn *method = scr_dyn_reflect_get(self, scr_to_primitive_symbol, self);
   if (!method) {
     *handled = true;
+    scr_dyn_release(self);
     return NULL;
   }
   if (method->kind == SCR_DYN_UNDEF || method->kind == SCR_DYN_NULL) {
     scr_dyn_release(method);
+    scr_dyn_release(self);
     return NULL;
   }
   *handled = true;
@@ -16188,16 +16195,18 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
     scr_throw_error_msg(SCR_ERR_TYPE, message->data, message->len);
     scr_str_release(message);
     scr_dyn_release(method);
+    scr_dyn_release(self);
     return NULL;
   }
   ScrStr *hint_text = scr_str_new(hint, strlen(hint));
   ScrDyn *argument = scr_dyn_new_str(hint_text);
   scr_str_release(hint_text);
-  scr_dyn_this_push_dyn(value);
+  scr_dyn_this_push_dyn(self);
   ScrDyn *primitive = scr_dyn_call(method, &argument, 1, "Symbol.toPrimitive");
   scr_dyn_this_pop();
   scr_dyn_release(argument);
   scr_dyn_release(method);
+  scr_dyn_release(self);
   if (!primitive) return NULL;
   if (scr_dyn_to_primitive_result_is_object(primitive)) {
     static const char message[] = "Cannot convert object to primitive value";
@@ -16281,14 +16290,9 @@ ScrStr *scr_dyn_proxy_to_string(const ScrDyn *proxy) {
 /* ToString, preserving the object protocol. */
 ScrStr *scr_util_to_string(const ScrDyn *input) {
   const ScrDyn *value = input ? input : scr_dyn_undefined();
-  bool handled;
-  ScrDyn *primitive = scr_dyn_exotic_to_primitive(value, "string", &handled);
-  if (handled) {
-    if (!primitive) return NULL;
-    ScrStr *text = scr_dyn_string_coerce(primitive);
-    scr_dyn_release(primitive);
-    return text;
-  }
+  /* scr_dyn_string_coerce_js performs the Symbol.toPrimitive step itself;
+   * running it here as well would read a getter twice (Node reads it once,
+   * and a getter that answers undefined would then be observed twice). */
   return scr_dyn_string_coerce_js(value);
 }
 

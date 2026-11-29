@@ -537,8 +537,17 @@ export function lowerFileHandleMethodCall(
   call: ts.CallExpression,
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
-  if (call.questionDotToken || access.questionDotToken) return null;
-  if (lowerer.mapTypeOf(lowerer.typeOf(access.expression))?.kind !== "fileHandle") return null;
+  // `handle?.close()`: the optional-chain lowering guards the receiver and
+  // re-dispatches the member call with the member marked handled and its
+  // receiver proven never nullish (chainRecvByNode), so the step is the
+  // plain call.
+  if (call.questionDotToken || (access.questionDotToken && !lowerer.chainHandled.has(access)))
+    return null;
+  const recvTs =
+    access.questionDotToken !== undefined && lowerer.chainHandled.has(access)
+      ? lowerer.checker.getNonNullableType(lowerer.typeOf(access.expression))
+      : lowerer.typeOf(access.expression);
+  if (lowerer.mapTypeOf(recvTs)?.kind !== "fileHandle") return null;
   if (!lowerer.isStdlibMember(access)) return null;
   const name = access.name.text;
   const loc = locOf(call);
@@ -829,6 +838,9 @@ export function lowerFileHandleMethodCall(
     };
   }
   if (name === "close" || name === "stat") {
+    if (name === "stat" && call.arguments.nodes.length === 1) {
+      return lowerFileHandleStatOptions(lowerer, call, loc, receiver);
+    }
     if (call.arguments.nodes.length !== 0)
       lowerer.noLowering(`FileHandle.${name} with arguments`, call);
     return {
@@ -2824,6 +2836,183 @@ export function lowerFsStatOptionsCall(
  * result is Stats or BigIntStats, never undefined. A descriptor or options
  * value the compiler did not pin down takes the run-time ladder: Node reads
  * options.bigint before the binding validates the descriptor. */
+/** fs.promises.stat / fs.promises.lstat(path, options). Node's promise
+ * bindings differ from the synchronous ones: stat reads throwIfNoEntry and
+ * resolves undefined for a missing entry with false, while lstat never reads
+ * it and always rejects ENOENT. The result type names the member table
+ * (Stats or BigIntStats) and whether the undefined arm can answer; the
+ * runtime ladder fills the nullable pointer. A union of both tables would
+ * need a tagged box the promise payload cannot carry, so a bigint option
+ * only the runtime knows is refused by name. */
+export function lowerFspStatOptionsCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  loc: SrcLoc,
+  noFollow: boolean,
+): IrExpr {
+  const spelling = noFollow ? "lstat" : "stat";
+  const optsNode = call.arguments.nodes[1]!;
+  const path = lowerFsPath(lowerer, call.arguments.nodes[0]!);
+  const callType = lowerer.mapTypeOf(lowerer.typeOf(call));
+  if (callType?.kind !== "promise") {
+    lowerer.noLowering(
+      `fs.promises.${spelling} at this result type`,
+      call,
+      "the promise form answers a Promise: annotate the call or its binding",
+    );
+  }
+  const inner = callType.inner;
+  const arms = inner.kind === "union" ? lowerer.unions.get(inner.unionId)?.arms : undefined;
+  let representation: "number" | "bigint" | null =
+    inner.kind === "stats" ? "number" : inner.kind === "bigintStats" ? "bigint" : null;
+  let nullable = false;
+  if (arms !== undefined && arms.length === 2) {
+    const statsArms = arms.filter((arm) => arm.kind === "stats" || arm.kind === "bigintStats");
+    if (statsArms.length === 1 && arms.some((arm) => arm.kind === "undefinedT")) {
+      representation = statsArms[0]!.kind === "stats" ? "number" : "bigint";
+      nullable = true;
+    }
+  }
+  if (representation === null) {
+    lowerer.noLowering(
+      `fs.promises.${spelling} where the result is not Stats, BigIntStats, Stats | undefined or BigIntStats | undefined`,
+      call,
+      "the bigint option must be the literal true or false: a runtime-valued flag chooses the member table at the call, and a union of both has no static member table",
+    );
+  }
+  if (ts.isObjectLiteralExpression(optsNode)) {
+    for (const property of optsNode.properties.nodes) {
+      const member = optionMember(property);
+      if (!member) continue; // the runtime ladder reads spreads and computed keys
+      if (member.name === "bigint") {
+        const literal = statBoolLiteral(lowerer, member.value);
+        if (literal === null) {
+          lowerer.noLowering(
+            `${spelling} with a bigint option only the runtime knows`,
+            member.value,
+            "pass the literal true or false: a runtime-valued flag chooses the member table at the call, which the result type cannot carry",
+          );
+        }
+        const pinned = literal === "true" ? "bigint" : "number";
+        if (pinned !== representation) {
+          lowerer.noLowering(
+            `${spelling} with bigint: ${literal} where the result is not ${literal === "true" ? "BigIntStats" : "Stats"}`,
+            member.value,
+            "pass bigint: true to receive BigIntStats, or omit it to receive Stats",
+          );
+        }
+      } else if (member.name === "throwIfNoEntry" && !noFollow) {
+        // lstat ignores the member entirely, as Node's binding does.
+        const literal = statBoolLiteral(lowerer, member.value);
+        if (literal !== "true" && !nullable) {
+          lowerer.noLowering(
+            `${spelling} with a throwIfNoEntry that may be false where the result is not Stats | undefined`,
+            member.value,
+            "the result must be Stats | undefined when throwIfNoEntry may be false",
+          );
+        }
+      }
+    }
+  }
+  const options = lowerer.lowerExprExpecting(optsNode, DYN);
+  return {
+    kind: "libCall",
+    fn: noFollow ? "fsp.lstatOpts" : "fsp.statOpts",
+    args: [path, options],
+    type: callType,
+    loc,
+  };
+}
+
+/** FileHandle.stat(options). Node reads only `bigint` here: a descriptor
+ * cannot miss, so throwIfNoEntry is not part of StatOptions. An inline
+ * literal is pinned against the call's own result type (Stats or
+ * BigIntStats); the runtime reads the member for its effects, exactly the
+ * synchronous fstat ladder's split. */
+function lowerFileHandleStatOptions(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  loc: SrcLoc,
+  receiver: () => IrExpr,
+): IrExpr {
+  const optsNode = call.arguments.nodes[0]!;
+  const callType = lowerer.mapTypeOf(lowerer.typeOf(call));
+  const inner = callType?.kind === "promise" ? callType.inner : undefined;
+  if (inner === undefined || (inner.kind !== "stats" && inner.kind !== "bigintStats")) {
+    lowerer.noLowering(
+      "FileHandle.stat at this result type",
+      call,
+      "the promise answers Stats or BigIntStats: annotate the call or its binding",
+    );
+  }
+  const representation = inner.kind === "stats" ? "number" : "bigint";
+  // A type-asserted options value is read through the dynamic slot itself:
+  // lowering the CAST would materialize a record view, running its member
+  // getters before the runtime's descriptor check (Node validates the
+  // handle first, so a closed handle never reads them). An object literal
+  // (the checked shape below) keeps its own lowering.
+  let optionsNode = optsNode;
+  while (
+    ts.isParenthesizedExpression(optionsNode) ||
+    ts.isAsExpression(optionsNode) ||
+    ts.isTypeAssertion(optionsNode)
+  )
+    optionsNode = optionsNode.expression;
+  const options = lowerer.lowerExprExpecting(
+    ts.isObjectLiteralExpression(optionsNode) ? optionsNode : optionsNode,
+    DYN,
+  );
+  // The member checks run on the literal even when the call site wrapped it
+  // in a type assertion: a cast must not smuggle a runtime-valued bigint or
+  // an extra option past them.
+  if (ts.isObjectLiteralExpression(optionsNode)) {
+    for (const property of optionsNode.properties.nodes) {
+      const member = optionMember(property);
+      if (!member || member.name !== "bigint") {
+        lowerer.noLowering(
+          "FileHandle.stat with this options shape",
+          property,
+          "bigint is the supported option",
+        );
+      }
+      // A SYNTACTIC literal: `flag as true` has the checker's literal type
+      // but is a runtime value, which would pick the member table at the
+      // call.
+      let boolNode: ts.Expression = member.value;
+      while (ts.isParenthesizedExpression(boolNode)) boolNode = boolNode.expression;
+      const literal =
+        boolNode.kind === ts.SyntaxKind.TrueKeyword
+          ? "true"
+          : boolNode.kind === ts.SyntaxKind.FalseKeyword
+            ? "false"
+            : null;
+      if (literal === null) {
+        lowerer.noLowering(
+          "FileHandle.stat with a bigint option only the runtime knows",
+          member.value,
+          "pass the literal true or false: it selects the member table the result type names",
+        );
+      }
+      const pinned = literal === "true" ? "bigint" : "number";
+      if (pinned !== representation) {
+        lowerer.noLowering(
+          `FileHandle.stat with bigint: ${literal} where the result is not ${literal === "true" ? "BigIntStats" : "Stats"}`,
+          member.value,
+          "pass bigint: true to receive BigIntStats, or omit it to receive Stats",
+        );
+      }
+    }
+  }
+  return {
+    kind: "libCall",
+    fn: "fileHandle.statOpts",
+    args: [receiver(), options],
+    type: { kind: "promise", inner },
+
+    loc,
+  };
+}
+
 export function lowerFsStatFdOptionsCall(
   lowerer: Lowerer,
   call: ts.CallExpression,

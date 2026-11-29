@@ -450,6 +450,7 @@ const STREAM_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "stream.stdioWritable",
   "stream.unboxDyn",
   "stream.dynIterableSource",
+  "stream.dynHandsValue",
   "stream.dynSourceValue",
   "stream.dynTransformResult",
   "stream.duplexBodyValue",
@@ -673,6 +674,10 @@ const SYMBOL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "webstream.from",
   "webstream.instanceOf",
   "webstream.install",
+  // A checked-dynamic async loop asks for Symbol.asyncIterator even when
+  // the program never names it (a handle's own iterator member).
+  "dyn.asyncIteratorOpen",
+  "dyn.asyncIteratorWasSync",
   // EventEmitter's kShapeMode and kCapture properties
   ...BUILTIN_CLASS_LIB_FNS,
   "dyn.usingDispose",
@@ -751,6 +756,26 @@ export function isDynUndefined(e: IrExpr): boolean {
 
 /** With `nodes` (the module's node index), the scan reads the recorded
  * expressions and types instead of walking the module. */
+/** Whether the module reads the well-known symbol `name`. A checked-dynamic
+ * stream's [Symbol.asyncDispose]() reaches the runtime's disposal path
+ * through that read, and the path boxes the promise it answers through the
+ * checked-dynamic promise unit, so the unit has to be linked for a program
+ * whose only async use is the disposal call. */
+function readsWellKnownSymbol(mod: IrModule, name: string): boolean {
+  let found = false;
+  everyModuleNode(mod, {
+    expr: (expr) => {
+      if (expr.kind !== "libCall" || expr.fn !== "sym.wellKnown") return true;
+      const arg = expr.args[0];
+      if (arg !== undefined && arg.kind === "strLit" && arg.value === name) found = true;
+      return !found;
+    },
+    stmt: () => !found,
+    type: () => !found,
+  });
+  return found;
+}
+
 export function moduleRuntimeFeatures(mod: IrModule, nodes?: IrNodeIndex): RuntimeFeatures {
   return scanRuntimeFeatures(mod, undefined, nodes);
 }
@@ -1829,6 +1854,32 @@ const RUNTIME_FEATURE_RULES = {
    * scr_async_hooks_install is emitted — so timers, immediates and ticks
    * carry ids and enabled hooks dispatch. */
   asyncHooks: rule({ prefixes: ["ah."] }),
+  /** The Date constructor reached as a value (`dyn.globalConstructor("Date")`),
+   * a `date` IR type, or a `date.*` call: main() installs the dyn-invoke
+   * unit's Date constructor hook, so `new` through a stored global
+   * constructor builds one. */
+  date: rule({
+    prefixes: ["date."],
+    types: ["date"],
+    libCall: (node) => readsGlobalConstructor(node, "Date"),
+  }),
+  /** Map and Set the same way (their IR types, and the global constructors
+   * read as values). */
+  mapSet: rule({
+    types: ["map", "set"],
+    libCall: (node) => readsGlobalConstructor(node, "Map", "Set"),
+  }),
+  /** The weak collections: their values are checked-dynamic, so the
+   * libCalls that name one are the fact. */
+  weakCollections: rule({
+    prefixes: ["weakMap.", "weakSet.", "weakRef."],
+    libCall: (node) => readsGlobalConstructor(node, "WeakMap", "WeakSet", "WeakRef"),
+  }),
+  /** A `dyn.globalConstructor` whose name is not a literal can name any
+   * constructor, so every family's install call is emitted. */
+  dynConstructorAny: rule({
+    libCall: (node) => node.fn === "dyn.globalConstructor" && node.args[0]?.kind !== "strLit",
+  }),
   /** scr_wasm.c converts i64 values through BigInt, and BigIntStats reads
    * produce bigint values. */
   bigint: rule({
@@ -1990,6 +2041,7 @@ const RUNTIME_FEATURE_RULES = {
   dynAsync: rule({
     initial: (mod) =>
       mod.workers === true ||
+      readsWellKnownSymbol(mod, "asyncDispose") ||
       mod.functions.some(
         (fn) => fn.async === true && fn.generator === undefined && fn.returnType.kind === "dyn",
       ),
@@ -2405,23 +2457,35 @@ const RUNTIME_FEATURE_RULES = {
     // A program that reads the AbortController class as a value may build
     // one (dyn.globalConstructor), and the construction runs this unit.
     libCall: (node) => readsGlobalConstructor(node, "AbortController"),
-    // A checked-dynamic read of a `signal` member (IncomingMessage.signal in
-    // a JavaScript source) reaches the abort unit through the handle's dyn
-    // dispatch, where no libCall names it.
-    // A runtime key can name signal, so every dynamic member read selects
-    // the unit the handle's dispatch needs.
+    // Readable.from(iterable, options): its `signal` option adds the abort
+    // listener through this unit. A literal options value is read here; an
+    // opaque one may carry the member, so it selects the unit too.
     expr: (node) =>
-      node.kind === "dynKeyGet" && (node.key.kind !== "strLit" || node.key.value === "signal"),
+      node.kind === "libCall" &&
+      node.fn === "readable.fromDyn" &&
+      node.args[1] !== undefined &&
+      (node.args[1]!.kind !== "dynObjLit" ||
+        (node.args[1]!.fields ?? []).some(
+          (f) => f.key.kind === "strLit" && f.key.value === "signal",
+        )),
   }),
   /** IncomingMessage.signal: the message's abort signal is an
    * AbortController, so a program that reads it links the signal unit
-   * (scr_abort.c) without touching fetch. */
+   * (scr_abort.c) without touching fetch. A checked-dynamic read of the
+   * member reaches the abort unit through the handle's dyn dispatch, where
+   * no libCall names it; only node:http's message has one, so the read
+   * selects the unit only in a program that uses http (dynSignalKey). */
   httpSignal: rule({
     fns: ["http.reqSignal"],
-    // An untyped message reads `signal` through a checked-dynamic key get,
-    // which no libCall stands for: that read needs the signal unit too.
+  }),
+  /** A checked-dynamic member read that can name `signal` (a runtime key,
+   * or the literal). The only handle whose dynamic dispatch reaches the
+   * abort unit is IncomingMessage's, which a program using node:http holds;
+   * gating the fact on http keeps scr_abort.c out of every other dynamic
+   * program while an untyped `req[key]` read still links it. */
+  dynSignalKey: rule({
     expr: (node) =>
-      node.kind === "dynKeyGet" && node.key.kind === "strLit" && node.key.value === "signal",
+      node.kind === "dynKeyGet" && (node.key.kind !== "strLit" || node.key.value === "signal"),
   }),
   /** util.debounce and util.throttle (scr_util_timing.c). */
   utilTiming: rule({ fns: ["util.debounce", "util.throttle"] }),
@@ -2436,6 +2500,8 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
+  /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
+  webSocket: rule({ fns: ["websocket.new", "websocket.is"] }),
   fileHandle: rule({ types: ["fileHandle"] }),
   /** filehandle.readableWebStream (scr_fs_web_stream.c): the handle's
    * content as a byte-oriented web stream, its own gated unit. */
@@ -2444,6 +2510,8 @@ const RUNTIME_FEATURE_RULES = {
    * reads the file on demand through the file handle unit. */
   fsOpenAsBlob: rule({ fns: ["fs.openAsBlob"] }),
   fsWatch: rule({ prefixes: ["fs.watch", "watcher."], types: ["fsWatcher"] }),
+  /** fs.Utf8Stream: Node's buffered file writer (scr_fs_utf8_stream.c). */
+  fsUtf8Stream: rule({ fns: ["fs.utf8StreamNew"] }),
   /** fs.watchFile / fs.unwatchFile (scr_watch_file.c): the stat-polling
    * half of the watching surface, gated on its own unit. */
   fsWatchFile: rule({
@@ -2994,6 +3062,11 @@ const RUNTIME_FEATURE_RULES = {
       "net.serverListeners",
       "http.serverOff",
       "http.serverListeners",
+      "http.reqOff",
+      "http.resOff",
+      "http.reqUnpipeRes",
+      "http.reqUnpipeClient",
+      "http.reqUnpipeSock",
       "process.prependExit",
       "process.prependSignal",
       "process.prependUncaughtException",
@@ -3022,6 +3095,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
     asyncContext: false,
+    webSocket: false,
     asyncHooks: false,
     bigint: false,
     bigstats: false,
@@ -3043,6 +3117,10 @@ function noRuntimeFeatures(): RuntimeFeatures {
     hostAbsentGlobals: false,
     deferredFence: false,
     functionOwnWrite: false,
+    date: false,
+    mapSet: false,
+    weakCollections: false,
+    dynConstructorAny: false,
     dynInvoke: false,
     arrayLikeDispatch: false,
     builtinMethodValue: false,
@@ -3067,6 +3145,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     moduleClass: false,
     fsBytesWrites: false,
     fsWatch: false,
+    fsUtf8Stream: false,
     fsWatchFile: false,
     fsWatchEvents: false,
     genBind: false,
@@ -3084,6 +3163,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     webStreams: false,
     abortSignal: false,
     httpSignal: false,
+    dynSignalKey: false,
     utilTiming: false,
     utilMarkPromiseAsHandled: false,
     utilTraceSigInt: false,

@@ -46,7 +46,8 @@ export type WholeObjectReason =
   | "inspect"
   | "structured-clone"
   | "escape-to-dynamic"
-  | "library-export";
+  | "library-export"
+  | "package-call";
 
 /** A non-regular self-embedding demand cycle: the demand grew through the
  * same member at another instantiation, so no finite shape covers it. */
@@ -309,8 +310,11 @@ class ReachabilityWalker {
   /** Enqueues a package declaration's body when reached code names it. */
   private reachSymbol(node: ts.Node): void {
     if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return;
-    const sym = this.checker.getSymbolAtLocation(node);
+    let sym = this.checker.getSymbolAtLocation(node);
     if (sym === undefined) return;
+    // An imported name is an ALIAS symbol; the package declaration is the
+    // symbol it aliases.
+    if ((sym.flags & ts.SymbolFlags.Alias) !== 0) sym = this.checker.getAliasedSymbol(sym);
     const decl = this.packageDeclarations.get(sym);
     if (decl === undefined || this.walkedSymbols.has(sym)) return;
     this.walkedSymbols.add(sym);
@@ -430,6 +434,12 @@ class ReachabilityWalker {
     if (signature === undefined) return;
     const params = signature.getParameters();
     const args = node.arguments?.nodes ?? [];
+    // A call into package code: the callee's body (often JavaScript the
+    // walker does not index) may read any member of its arguments, so the
+    // values passed to it keep their whole shape.
+    if (this.calleeIsPackageCode(node.expression)) {
+      for (const arg of args) this.widenRecursive(arg, "package-call", site);
+    }
     for (let i = 0; i < args.length; i++) {
       const param = params[i];
       if (param === undefined) break;
@@ -458,6 +468,15 @@ class ReachabilityWalker {
     }
     const ret = this.checker.getReturnTypeOfSignature(signature);
     this.addFlow(ret, this.typeOf(node), site);
+  }
+
+  /** Whether the callee of a call is declared in package code. */
+  private calleeIsPackageCode(callee: ts.Expression): boolean {
+    let sym = this.checker.getSymbolAtLocation(callee);
+    if (sym === undefined) return false;
+    if ((sym.flags & ts.SymbolFlags.Alias) !== 0) sym = this.checker.getAliasedSymbol(sym);
+    const decl = sym.declarations[0];
+    return decl !== undefined && isPackageFile(ts.getSourceFileOfNode(decl), this.isStdlibFile);
   }
 
   /** Whole-object observations by well-known library call. */

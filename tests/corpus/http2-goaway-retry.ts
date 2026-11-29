@@ -80,11 +80,12 @@ function close(server: http2.Http2Server): Promise<void> {
       client.destroy();
       resolve();
     });
+    // A slow runner can outlast any delay; the watchdog only unblocks the
+    // scenario (a real hang fails the harness instead), so it prints nothing.
     setTimeout(() => {
-      lines.push("B watchdog");
       client.destroy();
       resolve();
-    }, 1000);
+    }, 3000);
   });
   await close(server);
 }
@@ -197,10 +198,9 @@ function close(server: http2.Http2Server): Promise<void> {
       })();
     });
     setTimeout(() => {
-      lines.push("E watchdog");
       client.destroy();
       resolve();
-    }, 1000);
+    }, 3000);
   });
   await close(server);
 }

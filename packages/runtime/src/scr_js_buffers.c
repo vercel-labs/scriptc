@@ -508,8 +508,10 @@ static bool scr_js_buffer_grow(ScrBytes *owner, double length) {
 
 /* The clone of a SharedArrayBuffer: a fresh owner over the same store, at
  * the source's CURRENT byte length (a growable buffer that has grown clones
- * at its grown length), carrying the source's reserved capacity and
- * growable flag, as Node's serializer keeps them. */
+ * at its grown length), carrying the source's reserved capacity and its
+ * resizable and growable flags, as Node's serializer keeps them. The
+ * resizable flag is what lets a length-tracking view over a length that is
+ * not a multiple of its element size be built again on the clone. */
 static ScrBytes *scr_js_buffer_shared_clone(const ScrBytes *source) {
   if (source->shared == NULL) return NULL;
   ScrBytes *fresh = scr_shared_wrap(source->shared);
@@ -517,6 +519,7 @@ static ScrBytes *scr_js_buffer_shared_clone(const ScrBytes *source) {
   fresh->len = length;
   ScrJsBufferOwner *state = scr_js_buffer_owner_state(fresh, true);
   const ScrJsBufferOwner *origin = scr_js_buffer_owner_state((ScrBytes *)source, false);
+  state->resizable = origin != NULL && origin->resizable;
   state->growable = origin != NULL && origin->growable;
   state->capacity = origin != NULL && origin->capacity > length ? origin->capacity : length;
   return fresh;

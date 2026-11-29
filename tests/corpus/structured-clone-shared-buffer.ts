@@ -54,3 +54,16 @@ const same: any = structuredClone({ a: base, b: base });
 console.log("same object", same.a === same.b);
 const linked: any = structuredClone({ base, view: new Uint8Array(base) });
 console.log("view identity", linked.view.buffer === linked.base);
+
+// A growable buffer whose length is not a multiple of the element size still
+// takes a length-tracking view, and the clone of that view is built again.
+const odd = new SharedArrayBuffer(4, { maxByteLength: 16 });
+odd.grow(9);
+const words = new Uint32Array(odd);
+console.log("odd view", words.length, words.byteLength);
+const oddCopy: any = structuredClone({ sab: odd, words });
+const oddSab: SharedArrayBuffer = oddCopy.sab;
+const oddWords: Uint32Array = oddCopy.words;
+console.log("odd clone", oddSab.byteLength, oddSab.maxByteLength, oddWords.length);
+oddSab.grow(12);
+console.log("odd grown", oddWords.length, new Uint32Array(oddSab).length, odd.byteLength);

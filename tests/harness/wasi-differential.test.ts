@@ -218,6 +218,8 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     "buffer-codec-boundaries.ts",
     "text-encode-into-boundaries.ts",
     "object-key-indexes.js",
+    // Error program state assigned through a held Error value.
+    "error-program-state-held.cjs",
     // A private-name write through an untyped receiver keeps the brand check.
     "dyn-private-write-brand.js",
     // A file-scope binding from a checked-dynamic CommonJS export.

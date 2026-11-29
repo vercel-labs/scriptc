@@ -6385,21 +6385,6 @@ export function fieldTarget(
   if (isEnumMemberRead(lowerer, access)) return null;
   // `module.exports` / `module.id`: CommonJS module surface, never a field.
   if (isCjsModuleGlobal(lowerer, access.expression)) return null;
-  // A write to a member of a checked-dynamic value: Node writes the own
-  // property on the object itself, whatever static shape the checker gives
-  // the receiver. The receiver is lowered once here and used only on this
-  // path, so a typed store below keeps its own evaluation. A private name
-  // is not a property key: it keeps the brand-checked write below, which
-  // throws Node's TypeError on a wrong brand instead of writing a public
-  // string-key property.
-  if (!readOnlyAccess(access) && !ts.isPrivateIdentifier(access.name)) {
-    const represented = lowerer.lowerExpr(access.expression);
-    if (represented.type.kind === "dyn") {
-      return { container: "dynamic", obj: represented, field: access.name.text, fieldType: DYN };
-    }
-  }
-  if (isCjsExportsIdentifier(lowerer, access.expression)) return null;
-  if (lowerer.chainBlocked(access)) return null;
   if (
     access.name.text === "stackTraceLimit" &&
     lowerer.isStdlibGlobal(access.expression, "Error")
@@ -6426,6 +6411,21 @@ export function fieldTarget(
       fieldType: DYN,
     };
   }
+  // A write to a member of a checked-dynamic value: Node writes the own
+  // property on the object itself, whatever static shape the checker gives
+  // the receiver. The receiver is lowered once here and used only on this
+  // path, so a typed store below keeps its own evaluation. A private name
+  // is not a property key: it keeps the brand-checked write below, which
+  // throws Node's TypeError on a wrong brand instead of writing a public
+  // string-key property.
+  if (!readOnlyAccess(access) && !ts.isPrivateIdentifier(access.name)) {
+    const represented = lowerer.lowerExpr(access.expression);
+    if (represented.type.kind === "dyn") {
+      return { container: "dynamic", obj: represented, field: access.name.text, fieldType: DYN };
+    }
+  }
+  if (isCjsExportsIdentifier(lowerer, access.expression)) return null;
+  if (lowerer.chainBlocked(access)) return null;
   // `this.#x` in a function-local class's prototype method: the field of
   // the brand-checked receiver (checkedPrivateReceiver).
   if (

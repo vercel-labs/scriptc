@@ -4657,6 +4657,39 @@ export function stdlibGlobalMember(
  * way; aliasing, say, `Math` would change nothing (its members lower
  * by receiver too). Returns true when recognized. */
 
+/** The function or source file a node runs in. */
+function runtimeScopeOf(node: ts.Node): ts.Node | undefined {
+  for (let n: ts.Node | undefined = node; n !== undefined; n = n.parent) {
+    if (ts.isSourceFile(n) || ts.isFunctionLike(n)) return n;
+  }
+  return undefined;
+}
+
+/** Whether a non-const binding's initializer provably ran before `use`
+ * reads it: the declaration sits directly in a function body or the source
+ * file, and the use is in the same runtime scope after it. A declaration
+ * hoisted out of a conditional or loop branch, or a use in a closure or
+ * before the declaration, is not followed. */
+function bindingInitializerDominates(
+  lowerer: Lowerer,
+  symbol: ts.Symbol,
+  decl: ts.Node,
+  use: ts.Node | undefined,
+): boolean {
+  if (use === undefined || !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+    return false;
+  let statement: ts.Node | undefined = decl;
+  while (statement !== undefined && !ts.isVariableStatement(statement))
+    statement = statement.parent;
+  const owner = statement?.parent;
+  const unconditional =
+    owner !== undefined &&
+    (ts.isSourceFile(owner) ||
+      (ts.isBlock(owner) && owner.parent !== undefined && ts.isFunctionLike(owner.parent)));
+  if (!unconditional) return false;
+  return runtimeScopeOf(use) === runtimeScopeOf(decl) && use.getStart() > decl.getEnd();
+}
+
 /** Whether `expr` is the node:crypto module object with provable provenance:
  * the crypto global, a namespace import of the module, a require binding of
  * it, or an import-equals of it. An expression merely TYPED as the module
@@ -4667,6 +4700,7 @@ export function isCryptoModuleReceiver(
   lowerer: Lowerer,
   expr: ts.Expression,
   seen = new Set<ts.Symbol>(),
+  use?: ts.Node,
 ): boolean {
   const e = withoutParenthesesTypeWrappers(expr);
   if (stdlibGlobalNameOf(lowerer, e) === "crypto") return true;
@@ -4706,15 +4740,12 @@ export function isCryptoModuleReceiver(
     const list = decl.parent;
     const constBinding =
       ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
-    if (
-      symbol === undefined ||
-      (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
-    )
-      return false;
+    if (symbol === undefined) return false;
+    if (!constBinding && !bindingInitializerDominates(lowerer, symbol, decl, use)) return false;
     if (cryptoSpecifier(requireSpecOf(decl.initializer))) return true;
     if (seen.has(symbol)) return false;
     seen.add(symbol);
-    return isCryptoModuleReceiver(lowerer, decl.initializer, seen);
+    return isCryptoModuleReceiver(lowerer, decl.initializer, seen, use);
   }
   return false;
 }
@@ -4743,16 +4774,17 @@ export function isWebcryptoObject(
   lowerer: Lowerer,
   expr: ts.Expression,
   seen = new Set<ts.Symbol>(),
+  use?: ts.Node,
 ): boolean {
   const e = withoutParenthesesTypeWrappers(expr);
   const cryptoSpecifier = (spec: string | null | undefined): boolean =>
     spec === "crypto" || spec === "node:crypto";
   if (ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "webcrypto")
-    return isCryptoModuleReceiver(lowerer, e.expression);
+    return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use);
   if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
     const key = withoutParentheses(e.argumentExpression);
     if (ts.isStringLiteralLike(key) && key.text === "webcrypto")
-      return isCryptoModuleReceiver(lowerer, e.expression);
+      return isCryptoModuleReceiver(lowerer, e.expression, new Set(), use);
   }
   if (!ts.isIdentifier(e)) return false;
   if (cryptoModuleMemberOfBinding(lowerer, e) === "webcrypto") return true;
@@ -4797,14 +4829,10 @@ export function isWebcryptoObject(
     const list = decl.parent;
     const constBinding =
       ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
-    if (
-      symbol === undefined ||
-      (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) ||
-      seen.has(symbol)
-    )
-      return false;
+    if (symbol === undefined || seen.has(symbol)) return false;
+    if (!constBinding && !bindingInitializerDominates(lowerer, symbol, decl, use)) return false;
     seen.add(symbol);
-    return isWebcryptoObject(lowerer, decl.initializer, seen);
+    return isWebcryptoObject(lowerer, decl.initializer, seen, use);
   }
   return false;
 }
@@ -4821,14 +4849,14 @@ function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | n
   if (e.name.text === "subtle") {
     // The crypto global, the module namespace (its `subtle` is the same
     // object) and a Crypto object all answer the module's subtle.
-    if (isCryptoModuleReceiver(lowerer, e.expression)) return "crypto.subtle";
-    if (isWebcryptoObject(lowerer, e.expression)) return "crypto.subtle";
+    if (isCryptoModuleReceiver(lowerer, e.expression, new Set(), expr)) return "crypto.subtle";
+    if (isWebcryptoObject(lowerer, e.expression, new Set(), expr)) return "crypto.subtle";
     return null;
   }
   // Only the module's `webcrypto` member names the Crypto object; another
   // member of the same chain is not this alias.
   if (e.name.text !== "webcrypto") return null;
-  if (isWebcryptoObject(lowerer, e)) return "crypto";
+  if (isWebcryptoObject(lowerer, e, new Set(), expr)) return "crypto";
   return null;
 }
 

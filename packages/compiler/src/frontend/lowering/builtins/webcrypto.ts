@@ -76,8 +76,8 @@ function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
   const receiver = node.expression;
   return (
     stdlibGlobalNameOf(lowerer, receiver) === "crypto" ||
-    isCryptoModuleReceiver(lowerer, receiver) ||
-    isWebcryptoObject(lowerer, receiver)
+    isCryptoModuleReceiver(lowerer, receiver, new Set(), node) ||
+    isWebcryptoObject(lowerer, receiver, new Set(), node)
   );
 }
 

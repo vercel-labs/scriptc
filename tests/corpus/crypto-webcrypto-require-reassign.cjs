@@ -40,3 +40,27 @@ wc.subtle.digest("SHA-256", Buffer.from([6])).then((y) => console.log("destructu
 
 var { webcrypto: wc2 } = require("node:crypto");
 wc2.subtle.digest("SHA-256", Buffer.from([7])).then((z) => console.log("destructured var digest", z.byteLength));
+
+// A binding initialised only inside a branch, or read from a closure before
+// its initialiser, is read at run time and fails as in Node.
+if (false) {
+  var conditionalWebcrypto = require("node:crypto").webcrypto;
+}
+try {
+  conditionalWebcrypto.subtle.digest("SHA-256", Buffer.from([8]));
+  console.log("conditional no throw");
+} catch (e) {
+  console.log("conditional threw", e.name, e.message);
+}
+
+function earlyReader() {
+  return earlyWebcrypto.subtle.digest("SHA-256", Buffer.from([9]));
+}
+try {
+  earlyReader();
+  console.log("early no throw");
+} catch (e) {
+  console.log("early threw", e.name, e.message);
+}
+let earlyWebcrypto = crypto.webcrypto;
+console.log("early after init", typeof earlyWebcrypto);

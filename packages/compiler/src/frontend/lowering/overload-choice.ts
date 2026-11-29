@@ -5,6 +5,7 @@ import { isJsSourceFile } from "../program.js";
 import { isThisParameter } from "./call-signatures.js";
 import { hasExplicitJsDocReturn } from "./function-returns.js";
 import { hasJsTypeAnnotation } from "./lower-stmts.js";
+import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 
 /** Whether a checked-dynamic argument leaves a JS call's overload
  * undecided.
@@ -197,8 +198,22 @@ function holdsResult(resolved: IrType, candidate: IrType): boolean {
 }
 
 function checkedDynamicArgument(lowerer: Lowerer, arg: ts.Expression): boolean {
-  if (lowerer.checker.getTypeAtLocation(arg).flags & ts.TypeFlags.Any) return true;
-  return (lowerer.typeOf(arg).flags & ts.TypeFlags.Any) !== 0;
+  // The checker panics on some arguments here (an empty array argument of a
+  // JavaScript `apply` call reaches an upstream TupleType cast); the query is
+  // an overload refinement, so a panic leaves the documented answer.
+  let any = false;
+  try {
+    any = (lowerer.checker.getTypeAtLocation(arg).flags & ts.TypeFlags.Any) !== 0;
+  } catch (error) {
+    if (!isCheckerPanic(error)) throw error;
+  }
+  if (any) return true;
+  try {
+    return (lowerer.typeOf(arg).flags & ts.TypeFlags.Any) !== 0;
+  } catch (error) {
+    if (!isCheckerPanic(error)) throw error;
+    return false;
+  }
 }
 
 function isUndefinedArgument(arg: ts.Expression): boolean {

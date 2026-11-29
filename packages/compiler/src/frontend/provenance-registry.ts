@@ -23,11 +23,21 @@ export interface ProvenanceSources {
   /** Successfully source-mapped packages, driver-import order. */
   packages: ProvenancePackageSource[];
 
+  /** Bare specifiers a mapped package's source imports but that are not
+   * source-mapped, with the driver's installed DECLARATION file for each:
+   * the dependency tree is checked against the app's installed packages. */
+  dependencies?: Record<string, string>;
+
+  /** The "lib" entries the mapped packages' own tsconfigs name, normalized
+   * to the lib file names the checker takes ("DOM", "DOM.Iterable"). */
+  libs?: readonly string[];
+
   notes: string[];
 }
 
 interface RegistryState {
   bySpecifier: Map<string, string>;
+  byDependency: Map<string, string>;
   packageDirs: string[];
   sources: ProvenanceSources;
 }
@@ -38,10 +48,14 @@ let state: RegistryState | null = null;
  * Passing null (or an empty set) clears the registry. */
 export function setProvenanceSources(sources: ProvenanceSources | null): void {
   if (sources === null || sources.packages.length === 0) {
-    state = sources === null ? null : { bySpecifier: new Map(), packageDirs: [], sources };
+    state =
+      sources === null
+        ? null
+        : { bySpecifier: new Map(), byDependency: new Map(), packageDirs: [], sources };
     return;
   }
   const bySpecifier = new Map<string, string>();
+  const byDependency = new Map<string, string>();
   const packageDirs: string[] = [];
   for (const pkg of sources.packages) {
     packageDirs.push(pkg.dir.endsWith("/") ? pkg.dir : `${pkg.dir}/`);
@@ -49,7 +63,10 @@ export function setProvenanceSources(sources: ProvenanceSources | null): void {
       bySpecifier.set(spec, file);
     }
   }
-  state = { bySpecifier, packageDirs, sources };
+  for (const [spec, file] of Object.entries(sources.dependencies ?? {})) {
+    if (!bySpecifier.has(spec)) byDependency.set(spec, file);
+  }
+  state = { bySpecifier, byDependency, packageDirs, sources };
 }
 
 /** The active sources (for reports), or null when the flag is off. */
@@ -85,5 +102,13 @@ export function provenancePaths(): Record<string, string[]> | null {
   if (state === null || state.bySpecifier.size === 0) return null;
   const paths: Record<string, string[]> = {};
   for (const [spec, file] of state.bySpecifier) paths[spec] = [file];
+  // A mapped source's own dependencies (not source-mapped) resolve to the
+  // driver's installed declarations.
+  for (const [spec, file] of state.byDependency) paths[spec] = [file];
   return paths;
+}
+
+/** The "lib" entries the mapped packages' own tsconfigs name. */
+export function provenanceLibs(): readonly string[] {
+  return state?.sources.libs ?? [];
 }

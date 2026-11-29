@@ -76,6 +76,9 @@ export function collectClassMethodMutations(
    * calls the census found (null: a reference to the function that is not
    * a call, or a call without a target). */
   const allClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
+  /** Classes declared in unchecked JavaScript files, whose methods the
+   * native-call proof skips but whose instances a write can still shadow. */
+  const untypedClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
   const prototypeTargets: (ts.Expression | null)[] = [];
   const symbolMethods = new Set<string>();
   let unknownKey: ts.Node | undefined;
@@ -398,9 +401,27 @@ export function collectClassMethodMutations(
     )
       markTarget(target.left, site);
   };
-  for (const file of files)
+  for (const file of files) {
+    const untypedFile = isJsSourceFile(file) && !lowerer.checkedJsFile(file);
     ts.walkPreorder(file, (node) => {
-      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) allClasses.push(node);
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        allClasses.push(node);
+        if (untypedFile) untypedClasses.push(node);
+      }
+      // A method of an unchecked JavaScript class is a method Node can call
+      // and a write can replace, so its name joins the census even though the
+      // native-call proof does not cover the file.
+      if (
+        untypedFile &&
+        (ts.isMethodDeclaration(node) ||
+          ts.isGetAccessorDeclaration(node) ||
+          ts.isSetAccessorDeclaration(node)) &&
+        (ts.isClassDeclaration(node.parent) || ts.isClassExpression(node.parent)) &&
+        (ts.isIdentifier(node.name) ||
+          ts.isStringLiteralLike(node.name) ||
+          ts.isNumericLiteral(node.name))
+      )
+        methods.add(node.name.text);
       if (
         (ts.isPropertyDeclaration(node) ||
           ts.isPropertyAssignment(node) ||
@@ -547,6 +568,7 @@ export function collectClassMethodMutations(
       )
         reflection.push(node);
     });
+  }
   // The census crosses deferred bodies. Batch only the binding and key
   // queries it actually needs instead of eagerly querying every identifier.
   lowerer.checker.prefetchClassCollection(
@@ -650,6 +672,17 @@ export function collectClassMethodMutations(
   // a generic class (an instantiation may fit where the declaration does not)
   // or an anonymous class with a base or its own such method.
   const ownerTypes = new Map<string, ts.Type[] | null>();
+  /** Whether the class declares `name` among its own members. */
+  const declaresMethod = (cls: ts.ClassDeclaration | ts.ClassExpression, name: string): boolean =>
+    cls.members.nodes.some(
+      (member) =>
+        (ts.isMethodDeclaration(member) ||
+          ts.isGetAccessorDeclaration(member) ||
+          ts.isSetAccessorDeclaration(member) ||
+          ts.isPropertyDeclaration(member)) &&
+        (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name)) &&
+        member.name.text === name,
+    );
   const methodOwners = (name: string): ts.Type[] | null => {
     const cached = ownerTypes.get(name);
     if (cached !== undefined) return cached;
@@ -676,6 +709,19 @@ export function collectClassMethodMutations(
       }
       owners.push(type);
     }
+    // A class from an unchecked JavaScript file can declare the method too,
+    // and a write onto one of its instances replaces the method Node calls,
+    // even though the native-call proof leaves those files alone.
+    if (owners !== null)
+      for (const cls of untypedClasses) {
+        if (!declaresMethod(cls, name)) continue;
+        const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+        if (!symbol || (cls.typeParameters !== undefined && cls.typeParameters.nodes.length > 0)) {
+          owners = null;
+          break;
+        }
+        owners.push(lowerer.checker.getDeclaredTypeOfSymbol(symbol));
+      }
     ownerTypes.set(name, owners);
     return owners;
   };

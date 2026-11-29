@@ -163,6 +163,11 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "dyn.reflectSet",
   "dyn.reflectDefine",
   "dyn.abstractEq",
+  // ToNumber of a value that may be an object: the conversion runs the
+  // value's valueOf/toString, and a value that is not a number throws the
+  // checked TypeError.
+  "dyn.toNumberOrNaN",
+  "js.toNumberOrNaN",
   "text.decodeOptions",
   "text.decodeStream",
   "text.decodeLegacyOptions",
@@ -191,6 +196,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "stream.isDyn",
   "stream.stateDyn",
   "stream.dynIterableSource",
+  "stream.dynHandsValue",
   "stream.dynSourceValue",
   "stream.unboxDynStage",
   "stream.dynTransformResult",
@@ -353,11 +359,17 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   // proxy trap may run) and raise ECMA-402's RangeError and TypeError;
   // format raises RangeError for a time value out of range.
   "icu.numberFormatNew",
+  "icu.listFormatNew",
+  "icu.listFormatFormat",
   "icu.numberFormatFormat",
   "icu.numberFormatFormatDyn",
 ];
 
 const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
+  // A per-name write to req.headers copies an assigned record's view and
+  // stores a property; a frozen or non-object target keeps the runtime's
+  // "not supported yet" Error, which the call delivers.
+  "http.reqSetHeaderName",
   // node:cluster validates its env argument and refuses setupPrimary in a
   // worker process (ERR_WORKER_INIT_FAILED).
   "cluster.fork",
@@ -484,6 +496,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http.resOnWriteFlush",
   "http.resWriteProcessingCb",
   "http.resWriteEarlyHintsCb",
+  "http.resWriteInformationCb",
   "http.validateHeaderName",
   "http.validateHeaderValue",
   "http.setMaxIdleParsers",
@@ -594,6 +607,10 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // setMaxSendFragment throws Node's ERR_OUT_OF_RANGE for NaN, an infinity
   // or a fraction.
   "tls.sockSetMaxFragment",
+  // setSession throws Node's ERR_INVALID_ARG_TYPE ("Session must be a
+  // buffer") for an argument that is neither a Buffer, a typed array nor a
+  // string.
+  "tls.sockSetSession",
   "net.sockWriteDyn",
   "net.sockEndDyn",
   // socket.write/end(data, encoding): Buffer.from's encoding ladder throws
@@ -639,6 +656,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // construction), and setHeader throws Node's name and value checks.
   "http.clientSetHeader",
   "http.clientSetHeaderDyn",
+  "http.clientSetHeaders",
+  "http.clientSetHeaderArray",
   "http.clientAppendHeaderDyn",
   "http.clientRemoveHeader",
   "http.clientFlushHeaders",
@@ -708,6 +727,11 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.sessionPingPayload",
   "http2.getPackedSettings",
   "http2.getUnpackedSettings",
+  // altsvc()/origin() parse each string origin as a URL (ERR_INVALID_URL)
+  // and validate the argument shape, ranges and frame-length caps; a
+  // destroyed session throws.
+  "http2.sessionAltsvc",
+  "http2.sessionOrigin",
   "http2.streamRespondWait",
   "http2.streamSendTrailers",
   "http2.streamRespondWithFile",
@@ -983,9 +1007,11 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "js.toNumberCoerce",
   // Error messages use the same coercion protocol before installing cause.
   "error.newOptions",
+  "error.throwCoded",
   "error.captureStackTrace",
   "error.ctorOptions",
   "error.newAggregate",
+  "error.newDom",
   "error.newSuppressed",
   "error.toString",
   "error.stack",
@@ -1010,6 +1036,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // resolve — every throw (a non-object this, a non-constructor, a throwing
   // executor or resolve) rejects the capability or propagates.
   "promise.genericStatic",
+  "promise.raceDynEntry",
   "dyn.hasKey",
   "dyn.in",
   "child.kill",
@@ -1982,6 +2009,14 @@ const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
   // ReadableStreamTee's argument TypeError and a locked stream's state
   // error, which Node raises from the call itself.
   "webstream.tee",
+  // String builders whose result can pass Node's maximum string length:
+  // replace, replaceAll and String.raw raise its catchable RangeError
+  // "Invalid string length" (the runtime checks the UTF-16 length), so the
+  // call site runs the pending check.
+  "str.replaceLiteral",
+  "str.replaceChars",
+  "str.growthCheck",
+  "string.raw",
 ];
 
 /** The may-throw seed: libCall members that can raise. Every fs.* member

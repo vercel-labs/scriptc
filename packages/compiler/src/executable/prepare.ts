@@ -434,6 +434,7 @@ function prepareRound(
     first = createFrontend(entryPath, opts.npmStatic, undefined, undefined, {
       islandScan,
       ...(opts.define !== undefined ? { define: opts.define } : {}),
+      ...(opts.strict === true ? { strict: true } : {}),
     });
     timing("frontend-load");
     // A mark that names nothing the build could act on is refused instead of
@@ -491,6 +492,7 @@ function prepareRound(
       // The reload re-reads the program: the define values still decide its
       // branches and set its variables at startup.
       ...(opts.define !== undefined ? { define: opts.define } : {}),
+      ...(opts.strict === true ? { strict: true } : {}),
     });
     timing("frontend-island-reload");
   } else {
@@ -828,6 +830,7 @@ function prepareRound(
       ...(islandDecision?.notes ?? []),
       ...(fe.warnings ?? []),
       ...(lowered.divergences ?? []),
+      ...(lowered.strictDynamic === undefined ? [] : [lowered.strictDynamic]),
       ...(lowered.performance ?? []),
       ...contractWarnings,
     ],

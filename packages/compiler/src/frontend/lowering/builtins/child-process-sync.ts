@@ -15,10 +15,13 @@ import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { conditionalSpreadOf } from "../expressions/object-literals.js";
 import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
+import { ensureBool } from "../lower-exprs.js";
 import {
   BOOL,
   BYTES_U8,
+  DYN,
   F64,
+  isUnitType,
   type IrExpr,
   type IrStmt,
   type IrType,
@@ -43,6 +46,15 @@ import { isPureReadShape, optionMember } from "./arguments.js";
  * SIGTERM default), `windowsHide`/`shell:false` on execFileSync (Node
  * no-ops here). Every other member (a non-default killSignal, shell:true
  * on execFileSync, ...) fences by name. */
+/** Whether a runtime `shell` value can only be a flag: a boolean, or a
+ * union whose every arm is boolean, null or undefined. */
+function isBooleanShellType(lowerer: Lowerer, type: IrType): boolean {
+  if (type.kind === "bool") return true;
+  if (type.kind !== "union") return false;
+  const def = lowerer.unions.get(type.unionId);
+  return def !== undefined && def.arms.every((arm) => arm.kind === "bool" || isUnitType(arm));
+}
+
 export function lowerExecSyncCall(
   lowerer: Lowerer,
   expr: ts.CallExpression,
@@ -89,6 +101,16 @@ export function lowerExecSyncCall(
   // and hands the string to /bin/sh, and reports DEP0190 once when there
   // are arguments to concatenate.
   let shellEnabled = false;
+  // A `shell` member whose value is read at the call: the launch branches
+  // between the direct spawn and the `/bin/sh -c` join at run time. The
+  // value evaluates with the other launch arguments, after the file and
+  // the args, so it must be the FIRST member.
+  let shellRuntime: { heldId: string; heldType: IrType; node: ts.Expression } | null = null;
+  let shellAdaptArgs: ((held: readonly IrExpr[]) => readonly IrExpr[]) | null = null;
+  let shellDeriveStep: ChildEvalStep | null = null;
+  let shellBool: IrExpr | null = null;
+  let shellPathRef: IrExpr | null = null;
+  let memberBeforeShell = false;
 
   const emptyStr: IrExpr = { kind: "strLit", value: "", type: STRING, loc };
   const emptyPairs: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
@@ -274,6 +296,7 @@ export function lowerExecSyncCall(
         );
       }
       const member = m.name;
+      if (member !== "shell") memberBeforeShell = true;
       switch (member) {
         case "encoding": {
           // Node's normalizeExecArgs: null/undefined and "buffer" select
@@ -426,12 +449,36 @@ export function lowerExecSyncCall(
               // ordered with the other launch arguments.
               evaluated(lowerer.lowerExpr(m.value));
               if (literal === "true") shellEnabled = true; // false is the default
-            } else {
+            } else if (memberBeforeShell) {
               lowerer.noLowering(
-                "execFileSync with a runtime shell option",
+                "execFileSync with a runtime shell option after another option",
                 m.value,
-                "the supported form is shell: true or shell: false",
+                "write shell first in the options object so the launch arguments keep Node's order",
               );
+            } else {
+              // The value evaluates at its member position, as Node
+              // evaluates the options object; its meaning and validation
+              // run after every member (see the derivation below).
+              const raw = lowerer.lowerExpr(m.value);
+              if (isUnitType(raw.type)) {
+                // `shell: null` / `shell: undefined`: no shell, and the
+                // value needs no slot. An expression that still has effects
+                // evaluates at its member position.
+                if (!isSafeToDiscard(raw)) optionSteps.push({ effect: raw });
+                shellRuntime = { heldId: "", heldType: raw.type, node: m.value };
+              } else {
+                const held = lowerer.declareHiddenLocal("%cpShellValue", raw.type);
+                optionSteps.push({
+                  effect: {
+                    kind: "seqExpr",
+                    stmts: [{ kind: "varDecl", localId: held.id, init: raw, loc }],
+                    result: { kind: "numLit", value: 0, type: F64, loc },
+                    type: F64,
+                    loc,
+                  },
+                });
+                shellRuntime = { heldId: held.id, heldType: raw.type, node: m.value };
+              }
             }
           }
           break;
@@ -508,39 +555,216 @@ export function lowerExecSyncCall(
     };
   }
 
+  if (shellRuntime !== null) {
+    // The shell value itself evaluated at its member position (the effect
+    // step above). Its meaning and validation run now, after every option
+    // member and before the launch's checks: a string names the shell
+    // executable, a boolean flags the shell, null and undefined mean none,
+    // and anything else is Node's ERR_INVALID_ARG_TYPE. A truthy invalid
+    // value never enables a shell.
+    const hasHeldValue = shellRuntime.heldId !== "";
+    const shellValueRef: IrExpr = hasHeldValue
+      ? varRef(shellRuntime.heldId, shellRuntime.heldType, loc)
+      : { kind: "numLit", value: 0, type: F64, loc };
+    const flag = lowerer.declareHiddenLocal("%cpShellFlag", BOOL, true);
+    const flagRef = varRef(flag.id, BOOL, loc);
+    const shellPath = lowerer.declareHiddenLocal("%cpShellPath", STRING, true);
+    const pathRef = varRef(shellPath.id, STRING, loc);
+    const flagInit: IrStmt & { kind: "varDecl" } = {
+      kind: "varDecl",
+      localId: flag.id,
+      init: boolLit(false, loc),
+      loc,
+    };
+    const pathInit: IrStmt & { kind: "varDecl" } = {
+      kind: "varDecl",
+      localId: shellPath.id,
+      init: strLit("/bin/sh", loc),
+      loc,
+    };
+    const statements: IrStmt[] = [flagInit, pathInit];
+    const t = shellRuntime.heldType;
+    const assign = (localId: string, value: IrExpr): IrStmt => ({
+      kind: "assign",
+      localId,
+      value,
+      loc,
+    });
+    const typeFail: IrStmt = {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "error.propTypeThrow",
+        args: [
+          strLit("options.shell", loc),
+          strLit("one of type boolean or string", loc),
+          t.kind === "dyn"
+            ? shellValueRef
+            : { kind: "dynFrom", value: shellValueRef, type: DYN, loc },
+        ],
+        type: VOID,
+        loc,
+      },
+      loc,
+    };
+    if (!hasHeldValue || isUnitType(t)) {
+      // The value is null or undefined: no shell, nothing to validate.
+    } else if (t.kind === "bool" || (t.kind === "union" && isBooleanShellType(lowerer, t))) {
+      flagInit.init = ensureBool(lowerer, shellValueRef, shellRuntime.node);
+    } else if (t.kind === "string") {
+      // An empty string is falsy: Node takes no shell and launches the file
+      // itself, so shell mode needs a non-empty path.
+      flagInit.init = {
+        kind: "strEq",
+        negated: true,
+        left: shellValueRef,
+        right: strLit("", loc),
+        type: BOOL,
+        loc,
+      };
+      pathInit.init = shellValueRef;
+    } else if (t.kind === "dyn") {
+      // The string arm likewise needs a non-empty value; the checked text is
+      // bound once so the path and the emptiness test read one conversion.
+      const shellText = lowerer.declareHiddenLocal("%cpShellText", STRING);
+      const textRef = varRef(shellText.id, STRING, loc);
+      statements.push({
+        kind: "if",
+        cond: { kind: "dynTest", test: "string", value: shellValueRef, type: BOOL, loc },
+        then: [
+          {
+            kind: "varDecl",
+            localId: shellText.id,
+            init: lowerer.coerceInto(shellRuntime.node, shellValueRef, STRING),
+            loc,
+          },
+          assign(shellPath.id, textRef),
+          assign(flag.id, {
+            kind: "strEq",
+            negated: true,
+            left: textRef,
+            right: strLit("", loc),
+            type: BOOL,
+            loc,
+          }),
+        ],
+        else_: [
+          {
+            kind: "if",
+            cond: { kind: "dynTest", test: "boolean", value: shellValueRef, type: BOOL, loc },
+            then: [assign(flag.id, lowerer.coerceInto(shellRuntime.node, shellValueRef, BOOL))],
+            else_: [
+              {
+                kind: "if",
+                cond: {
+                  kind: "dynTest",
+                  test: "nullish",
+                  value: shellValueRef,
+                  type: BOOL,
+                  loc,
+                  negated: true,
+                },
+                then: [typeFail],
+                else_: null,
+                loc,
+              },
+            ],
+            loc,
+          },
+        ],
+        loc,
+      });
+    } else {
+      statements.push(typeFail);
+    }
+    shellDeriveStep = {
+      effect: {
+        kind: "seqExpr",
+        stmts: statements,
+        result: { kind: "numLit", value: 0, type: F64, loc },
+        type: F64,
+        loc,
+      },
+    };
+    shellBool = flagRef;
+    shellPathRef = pathRef;
+    shellAdaptArgs = (held) => {
+      const fileRef = held[0]!;
+      const listRef = held[1]!;
+      const joined: IrExpr = {
+        kind: "libCall",
+        fn: "child.shellCommand",
+        args: [fileRef, listRef],
+        type: STRING,
+        loc,
+      };
+      return [
+        { kind: "ternary", cond: flagRef, then: pathRef, else_: fileRef, type: STRING, loc },
+        {
+          kind: "ternary",
+          cond: flagRef,
+          then: {
+            kind: "arrayLit",
+            elems: [{ kind: "strLit", value: "-c", type: STRING, loc }, joined],
+            type: arrayOf(STRING),
+            loc,
+          },
+          else_: listRef,
+          type: arrayOf(STRING),
+          loc,
+        },
+        flagRef,
+        ...held.slice(3),
+      ];
+    };
+  }
+
   // The STRING form (an encoding option names a Buffer encoding) decodes
   // the capture with it and answers a string; the unencoded form answers
   // Node's Buffer and carries Buffers on a failure.
   const stringResult = encoding !== null;
   const resultType: IrType = stringResult ? STRING : BYTES_U8;
-  const execCall = (hasE: IrExpr, pairs: IrExpr): IrExpr =>
-    withChildArgsCheck(
+  const execCall = (hasE: IrExpr, pairs: IrExpr): IrExpr => {
+    const launchArgs: IrExpr[] = [
+      cmdArg,
+      argvExpr,
+      shellBool ?? boolLit(shell || shellEnabled, loc),
+      input,
+      hasInput,
+      cwd,
+      hasE,
+      pairs,
+      timeout,
+      numLit(stdoutMode + (stdinInherit ? 4 : 0), loc),
+      numLit(stderrMode, loc),
+      ...(encoding !== null ? [encoding] : []),
+    ];
+    // The shell option's meaning and validation run after every option
+    // member evaluates and before the launch's checks, as Node's
+    // normalizeSpawnArguments does; the shell value itself keeps its own
+    // member position (the binding step in optionSteps).
+    const order: ChildEvalStep[] = [0, 1, ...optionSteps];
+    if (shellDeriveStep !== null) {
+      for (let i = 0; i < launchArgs.length; i++) if (!order.includes(i)) order.push(i);
+      order.push(shellDeriveStep);
+    }
+    return withChildArgsCheck(
       lowerer,
       {
         kind: "libCall",
         fn: stringResult ? "cp.execSync" : "cp.execSyncBytes",
-        args: [
-          cmdArg,
-          argvExpr,
-          boolLit(shell || shellEnabled, loc),
-          input,
-          hasInput,
-          cwd,
-          hasE,
-          pairs,
-          timeout,
-          numLit(stdoutMode + (stdinInherit ? 4 : 0), loc),
-          numLit(stderrMode, loc),
-          ...(encoding !== null ? [encoding] : []),
-        ],
+        args: launchArgs,
         type: resultType,
         loc,
       },
-      shell ? 1 : 0,
+      shellBool !== null ? 0 : shell ? 1 : 0,
       (a) => ({ cwd: a[5], envPairs: a[7], maxBuffer: armedMaxBuffer(maxBuffer, true) }),
       loc,
-      [0, 1, ...optionSteps],
+      order,
+      shellAdaptArgs ?? undefined,
+      shellPathRef ?? undefined,
     );
+  };
   if (condEnvSpread !== null && optionSteps.some((step) => typeof step === "object")) {
     // The spread's condition is evaluated ahead of both copies of the
     // call, so a value that only runs has no place among the members.

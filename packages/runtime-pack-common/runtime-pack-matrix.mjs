@@ -656,6 +656,11 @@ export function variantsFor(source) {
       when: { processExtras: true },
       defines: ["SCR_HTTP_SERVER_META"],
     });
+    // The IncomingMessage body bridge (`for await` over a message) is the
+    // unit's only code that reaches the stream unit, so it is its own build:
+    // a program that cannot reach the message's Symbol.asyncIterator links
+    // the default object and none of the stream unit.
+    withBuildColumn(variants, "body-iter", "httpBodyIter", "SCR_HTTP_BODY_ITER");
   }
   // Programs with web streams link the builtin-class unit whose instanceof
   // knows their classes and the fetch unit that takes their streams as

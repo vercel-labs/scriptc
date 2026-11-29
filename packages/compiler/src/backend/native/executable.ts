@@ -37,6 +37,7 @@ import {
   runtimeFingerprint,
   runtimeFingerprintInputPaths,
 } from "./runtime-inputs.js";
+import { SANITIZER_FLAG } from "../sanitizer-checks.js";
 import {
   resolveCc,
   targetPlatform,
@@ -462,7 +463,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // The web-streams unit's pair adaptation lives in the stream unit, and a
   // program that uses web streams without node:stream links both: on macOS an
   // undefined weak reference fails the link, and everywhere the hook stayed
-  // empty without it.
+  // empty without it. The http unit's body bridge also pushes through the
+  // stream unit's constructors and end marker, so every http program links
+  // the stream feature with it (LINK_FEATURE_REQUIREMENTS).
   unit((u) => u.opts.stream || u.opts.webStreams === true, "scr_stream.c", "scr_fs_stream.c"),
   // stream.duplexPair builds its two Duplexes on the stream constructor and
   // its implementer hooks (scr_stream_pair.c).
@@ -554,14 +557,17 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.webcrypto, "scr_webcrypto.c"),
   unit((u) => u.opts.webcrypto === true && u.opts.pki === true, "scr_webcrypto_pki.c"),
   unit((u) => u.opts.pki === true && u.opts.ed25519 === true, "scr_ed25519.c"),
-  unit((u) => u.opts.x509 === true, "scr_x509.c"),
+  // The X.509 unit builds the peer-certificate object the TLS unit reads
+  // for tls.connect's checkServerIdentity, so it rides the effective TLS
+  // gate too: a fetch program links TLS without naming crypto.x509.
+  unit((u) => u.opts.x509 === true || u.tls, "scr_x509.c"),
   // Argon2 (crypto.argon2 and crypto.argon2Sync) is self-contained.
   unit((u) => u.opts.argon2 === true, "scr_argon2.c"),
   // ML-KEM (node:crypto's encapsulate/decapsulate and WebCrypto): the
   // wrapper unit over the vendored mlkem-native archive.
   unit((u) => u.opts.mlkem === true, "scr_mlkem.c"),
   // The TLS socket certificate accessors read scr_tls.c and build with scr_x509.c.
-  unit((u) => u.tls && u.opts.x509 === true, "scr_tls_x509.c"),
+  unit((u) => u.tls, "scr_tls_x509.c"),
   // The crypto global's object extends scr_async_dyn.c's.
   unit((u) => u.opts.webcrypto && u.opts.dynAsync, "scr_webcrypto_object.c"),
   // The CA-store unit rides its own gate OR the tls one: scr_tls.c
@@ -691,6 +697,10 @@ const RUNTIME_DEFINES: readonly {
   { define: "SCR_PROCESS_EXTRAS", when: (opts) => opts.processExtras },
   { define: "SCR_NET_SERVER_OFF", when: (opts) => opts.processExtras },
   { define: "SCR_HTTP_SERVER_META", when: (opts) => opts.processExtras },
+  // scr_http.c's IncomingMessage body bridge: the unit's only code that
+  // reaches the stream unit. The source build must name the build
+  // runtime-pack-matrix.mjs selects for the same fact.
+  { define: "SCR_HTTP_BODY_ITER", when: (opts) => opts.httpBodyIter },
   { define: "SCR_FS_FLAGS", when: (opts) => opts.fsFlags },
   // scr_map.c's checked-dynamic key of a boxed promise: the identity cell
   // its adapters share, in the programs that link the unit that makes them.
@@ -1199,7 +1209,7 @@ export async function compileCInternal(
     ...threadArgs,
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
-      ? ["-O1", "-fsanitize=address", "-DSCR_RC_AUDIT"]
+      ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
       : [optimization === "dev" ? "-O0" : "-O2"]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
@@ -1284,7 +1294,7 @@ export async function compileCInternal(
     ...threadArgs,
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
-      ? ["-O1", "-fsanitize=address", "-DSCR_RC_AUDIT"]
+      ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
       : [optimization === "dev" ? "-O0" : "-O2"]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
@@ -1516,7 +1526,7 @@ export async function compileCInternal(
     (opts.systemLibraries?.length ?? 0) === 0;
   let programDependencies: string | null = null;
   const linkProbeArgs = [
-    ...(sanitize ? ["-fsanitize=address"] : []),
+    ...(sanitize ? [SANITIZER_FLAG] : []),
     ...threadArgs,
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(targetPlatform(driver) === "win32" ? ["-ladvapi32", "-liphlpapi", "-lws2_32"] : []),

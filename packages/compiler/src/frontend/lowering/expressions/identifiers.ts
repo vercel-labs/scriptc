@@ -8,7 +8,7 @@ import {
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
 import { predeclareForwardClass } from "../lower-stmts.js";
-import { cjsMemberAliasValueOf } from "../cjs-exports-object.js";
+import { cjsMemberAliasValueOf, cjsPartialCaptureVar } from "../cjs-exports-object.js";
 import { builtinClassValue, builtinMemberClassKind } from "../builtins/builtin-class-dyn.js";
 import {
   cryptoConstantsValue,
@@ -25,6 +25,7 @@ import { type Lowerer, PoisonError } from "../lowerer.js";
 import {
   BIGINT_BYTES_NAMES,
   BOOL,
+  VOID,
   BYTES_ELEMENT_NAME,
   DATE_T,
   DYN,
@@ -176,6 +177,41 @@ function isJsWidenedBinding(lowerer: Lowerer, expr: ts.Identifier): boolean {
 }
 
 export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: SrcLoc): IrExpr {
+  // A read of a require binding from a function defined before the
+  // declaration: while the require evaluates, Node throws ReferenceError
+  // (the const binding is in its TDZ). The done flag is false until the
+  // require returns; module.tdzCheck throws on false.
+  const requireDone = lowerer.requireTdzDone.get(expr);
+  if (requireDone !== undefined) {
+    lowerer.requireTdzDone.delete(expr);
+    try {
+      const read = lowerIdentifierExpr(lowerer, expr, loc);
+      return {
+        kind: "seqExpr",
+        stmts: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "intrinsic",
+              name: "module.tdzCheck",
+              args: [
+                { kind: "varRef", localId: requireDone.id, type: BOOL, loc },
+                { kind: "strLit", value: expr.text, type: STRING, loc },
+              ],
+              type: VOID,
+              loc,
+            },
+            loc,
+          },
+        ],
+        result: read,
+        type: read.type,
+        loc,
+      };
+    } finally {
+      lowerer.requireTdzDone.set(expr, requireDone);
+    }
+  }
   if (lowerer.isStdlibGlobal(expr, "console")) {
     return { kind: "libCall", fn: "console.native", args: [], type: DYN, loc };
   }
@@ -190,6 +226,19 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       const snapshot = cjsNamespaceMemberSnapshotOf(lowerer, parent);
       if (snapshot) return { kind: "varRef", localId: snapshot.id, type: snapshot.type, loc };
     }
+  }
+
+  // A module binding of a partial require() cycle used as a VALUE (an
+  // initializer, an argument, an assignment source): it holds the exports
+  // object its require answered, which a later module.exports replacement
+  // in the target does not change (Node's per-requirer identity).
+  {
+    // The capture is looked up by raw symbol, value symbol and declaration
+    // (cjsPartialCaptureVar): the checker can hand a reference its own
+    // wrapper symbol, and a bare read must answer the same object the
+    // member reads through this binding do.
+    const captured = cjsPartialCaptureVar(lowerer, expr, loc);
+    if (captured !== null) return captured;
   }
 
   // A createRequire loader as a VALUE (not the callee of a lowered call or

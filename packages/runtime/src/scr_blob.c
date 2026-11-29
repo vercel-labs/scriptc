@@ -475,10 +475,12 @@ static bool scr_blob_chain_validate(ScrBlobChain *chain, size_t off, size_t len)
     bool overlap = seg->len != 0 && seg_start < window_end && window_at < seg_end;
     if (!(whole || overlap) || seg->source == NULL) continue;
     if (scr_blob_source_is_chain(seg->source)) {
-      /* The recursive validation asked this part for the empty window at
-       * its start. */
+      /* A whole read asks every part, an empty one included, for the window
+       * at its start. A read of a window inside the chain asks only the
+       * bytes it covers (below), so a slice made of copied bytes does not
+       * depend on a file part outside it. */
       ScrBlobChain *inner = seg->source->ctx;
-      if (scr_blob_visit_add(&seen, inner, seg->source_off, seg->source_off))
+      if (whole && scr_blob_visit_add(&seen, inner, seg->source_off, seg->source_off))
         scr_blob_window_push(&stack, &n, &cap, inner, seg->source_off, seg->source_off);
       /* The copy descends into the part of the seg the window covers, and
        * that descent validates its own window; visit it here too, so a stale

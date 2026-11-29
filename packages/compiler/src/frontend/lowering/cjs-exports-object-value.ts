@@ -47,7 +47,8 @@ import {
 import { isCjsExportsIdentifier, isCjsModuleExports } from "./cjs-exports-object.js";
 import { usesCjsTopLevelThis } from "./lower-node-module.js";
 import { v8CalleeText } from "./expressions/narrowing.js";
-import { DYN, VOID, type IrExpr, type IrGlobal, type IrStmt } from "../../ir/ir.js";
+import { cjsAccessorValue } from "./lower-exprs.js";
+import { BOOL, DYN, VOID, type IrExpr, type IrGlobal, type IrStmt } from "../../ir/ir.js";
 import type { SrcLoc } from "../../ir/ir.js";
 import { dynUndefinedExpr, numLit, strLit, varRef } from "../../ir/build.js";
 
@@ -359,10 +360,21 @@ function mirrorable(lowerer: Lowerer, sf: ts.SourceFile): boolean {
   return ok;
 }
 
+/** The name of an accessor entry with a static name, or null. */
+function accessorEntryName(prop: ts.ObjectLiteralElementLike): string | null {
+  if (!ts.isGetAccessorDeclaration(prop) && !ts.isSetAccessorDeclaration(prop)) return null;
+  const name = prop.name;
+  return ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : null;
+}
+
 /** Whether every entry of an exported table literal is a named property,
- * shorthand or method (no spread, accessor or computed name). */
+ * shorthand, method or statically named accessor (no spread or computed
+ * name). Accessor entries are materialized on the exports object as their
+ * own descriptors, so a table with them can still be mirrored. */
 function tableEntriesNamed(table: ts.ObjectLiteralExpression): boolean {
-  return table.properties.nodes.every((prop) => tableEntryName(prop) !== null);
+  return table.properties.nodes.every(
+    (prop) => tableEntryName(prop) !== null || accessorEntryName(prop) !== null,
+  );
 }
 
 function tableEntryName(prop: ts.ObjectLiteralElementLike): string | null {
@@ -371,25 +383,6 @@ function tableEntryName(prop: ts.ObjectLiteralElementLike): string | null {
   const name = prop.name;
   if (ts.isIdentifier(name) || ts.isStringLiteral(name)) return name.text;
   return null;
-}
-
-/** The export names a module declares as accessors (`module.exports = {
- * get allow() { … } }`). A materialized exports object carries values, not
- * accessors, so a read of one of these keeps the declaration's getter and
- * does not go through the object. */
-function cjsAccessorExportNames(sf: ts.SourceFile): Set<string> {
-  const names = new Set<string>();
-  for (const stmt of sf.statements.nodes) {
-    if (!ts.isExpressionStatement(stmt)) continue;
-    const table = cjsExportAssignmentOf(stmt);
-    if (table?.kind !== "table" || table.obj === null) continue;
-    for (const prop of table.obj.properties.nodes) {
-      if (!ts.isGetAccessorDeclaration(prop) && !ts.isSetAccessorDeclaration(prop)) continue;
-      const name = prop.name;
-      if (ts.isIdentifier(name) || ts.isStringLiteral(name)) names.add(name.text);
-    }
-  }
-  return names;
 }
 
 /** The `%exportsObj` global of `sf`, or null when no code needs the
@@ -521,7 +514,69 @@ export function cjsExportStatementObjectWrites(lowerer: Lowerer, stmt: ts.Statem
       value: { kind: "dynObjLit", fields: [], type: DYN, loc },
       loc,
     });
+    // An accessor entry becomes a real accessor on the object, as the
+    // literal's own descriptor (enumerable and configurable): a read runs
+    // whatever descriptor is there, so a consumer that redefines the
+    // property through the object replaces it, and the module's own getter
+    // answers before that.
+    const accessorsEmitted = new Set<string>();
     for (const prop of cjs.obj.properties.nodes) {
+      if (ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
+        const name = accessorEntryName(prop);
+        if (name === null) continue;
+        if (accessorsEmitted.has(name)) continue;
+        accessorsEmitted.add(name);
+        let getter: ts.GetAccessorDeclaration | null = null;
+        let setter: ts.SetAccessorDeclaration | null = null;
+        for (const other of cjs.obj.properties.nodes) {
+          if (!ts.isGetAccessorDeclaration(other) && !ts.isSetAccessorDeclaration(other)) continue;
+          const otherName = other.name;
+          if (!ts.isIdentifier(otherName) && !ts.isStringLiteral(otherName)) continue;
+          if (otherName.text !== name) continue;
+          if (ts.isGetAccessorDeclaration(other)) getter = other;
+          else setter = other;
+        }
+        const fields: { key: IrExpr; value: IrExpr }[] = [];
+        const dynFrom = (value: IrExpr): IrExpr => ({ kind: "dynFrom", value, type: DYN, loc });
+        let ok = true;
+        for (const [kind, accessor] of [
+          ["get", getter],
+          ["set", setter],
+        ] as const) {
+          if (accessor === null) continue;
+          const value = cjsAccessorValue(lowerer, accessor, loc);
+          if (value === null) {
+            ok = false;
+            break;
+          }
+          fields.push({ key: strLit(kind, loc), value: dynFrom(value) });
+        }
+        if (!ok) continue;
+        fields.push({
+          key: strLit("enumerable", loc),
+          value: dynFrom({ kind: "boolLit", value: true, type: BOOL, loc }),
+        });
+        fields.push({
+          key: strLit("configurable", loc),
+          value: dynFrom({ kind: "boolLit", value: true, type: BOOL, loc }),
+        });
+        out.push({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.defineProperty",
+            args: [
+              varRef(g.id, DYN, loc),
+              dynFrom(strLit(name, loc)),
+              { kind: "dynObjLit", fields, type: DYN, loc },
+            ],
+            type: DYN,
+            loc,
+          },
+          loc,
+        });
+        continue;
+      }
       const key = tableEntryName(prop);
       if (key === null) continue;
       out.push(keySet(g, key, readBack(key, prop), loc));
@@ -634,10 +689,6 @@ export function cjsExportsObjectMember(
     }
     const dep = lowerer.cjsModuleBindingDepOf(recv);
     if (dep === null) return null;
-    // A getter-backed export is not on the object: naming it here would
-    // read undefined where Node runs the getter (fail-open for a policy
-    // flag), so the read keeps the declaration's getter.
-    if (cjsAccessorExportNames(dep).has(key)) return null;
     const g = cjsExportsObjectOf(lowerer, dep);
     if (g === null) return null;
     return { object: varRef(g.id, DYN, loc), key, req: null };
@@ -645,7 +696,6 @@ export function cjsExportsObjectMember(
   const req = inlineNamespaceRequireOf(lowerer, recv);
   if (req === null) return null;
   const target = cjsNamespaceTargetOf(lowerer, req.dep);
-  if (target !== null && cjsAccessorExportNames(target).has(key)) return null;
   const g = target === null ? null : cjsExportsObjectOf(lowerer, target);
   if (g === null) return null;
   return { object: varRef(g.id, DYN, loc), key, req };

@@ -4328,7 +4328,7 @@ function isExportSpecifierReference7(ref: ts.Identifier): boolean {
  * that stays refused. */
 function exportedCreateRequireUseReason7(program: ts.Program, symbol: ts.Symbol): string | null {
   const checker = program.getTypeChecker();
-  for (const sf of program.getSourceFiles()) {
+  for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     const locals: ts.Symbol[] = [];
     ts.walkPreorder(sf, (node) => {

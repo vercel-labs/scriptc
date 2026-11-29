@@ -61,7 +61,7 @@ export function sourceImportsDiagnosticsChannel(file: ts.SourceFile): boolean {
 }
 
 export function programImportsDiagnosticsChannel(program: ts.Program): boolean {
-  if (program.getSourceFiles().some(sourceImportsDiagnosticsChannel)) return true;
+  if (program.getImplementationSourceFiles().some(sourceImportsDiagnosticsChannel)) return true;
   // A module imported through the CJS linker that is not in the source
   // files (an npm package's require) cannot subscribe: the compiler treats
   // such a module as its own body, whose own sources are in the program.

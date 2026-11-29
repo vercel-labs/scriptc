@@ -230,7 +230,9 @@ export function recordShapeOverlayMemo(plainFences: Iterable<string> | null): vo
  * is unchanged. */
 function readMemoFor(program: ts.Program): void {
   if (!shapeOverlayMemoEnabled()) return;
-  const js = program.getSourceFiles().filter((sf) => !sf.isDeclarationFile && isJsSourceFile(sf));
+  const js = program
+    .getImplementationSourceFiles()
+    .filter((sf) => !sf.isDeclarationFile && isJsSourceFile(sf));
   const key = overlayMemoKey(js.map((sf) => [sf.fileName, sf.text] as const));
   if (key === memoKey) return;
   memoKey = key;
@@ -349,7 +351,7 @@ let overlayCache = new Map<string, OverlayCacheEntry>();
 
 function programTextKey(program: ts.Program): string {
   const hash = createHash("sha256");
-  for (const sf of program.getSourceFiles()) {
+  for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     hash.update(sf.fileName).update("\0").update(sf.text).update("\0");
   }

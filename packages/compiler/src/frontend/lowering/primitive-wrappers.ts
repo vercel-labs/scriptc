@@ -43,7 +43,7 @@ export const WRAPPER_KIND_NUMBER: Record<WrapperKind, number> = {
  * boxed interface types keep their primitive mapping and every fold that
  * relies on it stays. */
 export function programCreatesWrappers(lowerer: Lowerer): boolean {
-  for (const sf of lowerer.program.getSourceFiles()) {
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || !isJsSourceFile(sf)) continue;
     const text = sf.text;
     if (

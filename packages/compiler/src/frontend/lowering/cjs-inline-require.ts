@@ -443,7 +443,7 @@ export function cjsExportEvaluations(lowerer: Lowerer, dep: ts.SourceFile): CjsE
   const names = (from: ts.SourceFile, spec: string, kind: "import" | "require"): boolean =>
     (lowerer.facts.importedModule(from, spec, kind) ??
       lowerer.facts.npmStaticModule(from, spec, kind)) === dep;
-  for (const sf of lowerer.program.getSourceFiles()) {
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     let here = 0;
     ts.walkPreorder(sf, (node) => {

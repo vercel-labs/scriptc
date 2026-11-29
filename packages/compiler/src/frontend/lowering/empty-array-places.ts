@@ -383,7 +383,7 @@ class Search {
   /** The program's TypeScript sources that spell `name`. */
   private filesNaming(name: string): ts.SourceFile[] {
     return this.lowerer.program
-      .getSourceFiles()
+      .getImplementationSourceFiles()
       .filter(
         (file) => !file.isDeclarationFile && !isJsSourceFile(file) && file.text.includes(name),
       );

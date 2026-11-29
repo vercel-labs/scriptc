@@ -69,7 +69,7 @@ export function nodeApiCalleeOf(program: ts.Program, callee: ts.Expression): Nod
  * (Lowerer.importsNodeApi). */
 export function programImportsNodeApi(program: ts.Program): boolean {
   return program
-    .getSourceFiles()
+    .getImplementationSourceFiles()
     .some(
       (sf) =>
         !sf.isDeclarationFile &&

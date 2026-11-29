@@ -84,7 +84,7 @@ function unreachableUse(node: ts.Node): boolean {
 /** Whether any source file of the program reads the inspect value in a
  * position that can reach its tables. */
 function census(lowerer: Lowerer): boolean {
-  for (const file of lowerer.program.getSourceFiles()) {
+  for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (file.isDeclarationFile) continue;
     let found = false;
     // The walk is iterative: an expression nested thousands of levels deep

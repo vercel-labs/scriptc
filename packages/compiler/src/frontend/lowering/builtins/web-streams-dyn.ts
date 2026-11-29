@@ -61,7 +61,7 @@ export function programNamesWebStreamClass(lowerer: Lowerer): boolean {
   if (lowerer.namesWebStreamClass !== undefined) return lowerer.namesWebStreamClass;
   const names: ReadonlySet<string> = new Set(WEB_STREAM_CLASSES);
   let found = false;
-  for (const file of lowerer.program.getSourceFiles()) {
+  for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (file.isDeclarationFile || !isJsSourceFile(file)) continue;
     ts.walkPreorder(file, (node) => {
       if (
@@ -144,7 +144,7 @@ function sourceIsByteStream(lowerer: Lowerer, arg: ts.Expression | undefined): b
 export function programUsesTypedWebStreams(lowerer: Lowerer): boolean {
   if (lowerer.typedWebStreams !== undefined) return lowerer.typedWebStreams;
   let found = false;
-  for (const file of lowerer.program.getSourceFiles()) {
+  for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (file.isDeclarationFile || isJsSourceFile(file)) continue;
     ts.walkPreorder(file, (node) => {
       const member = staticMemberName(node);
@@ -495,7 +495,7 @@ function programUsesWebStreamOnlyMembers(lowerer: Lowerer, functions: IrFunction
   const members = new Set([...staticFetchMembers().readableStreamUnsupported, "values"]);
   const iterates = members.has("[Symbol.asyncIterator]");
   let untyped = false;
-  for (const file of lowerer.program.getSourceFiles()) {
+  for (const file of lowerer.program.getImplementationSourceFiles()) {
     if (file.isDeclarationFile || !isJsSourceFile(file)) continue;
     let found = false;
     ts.walkPreorder(file, (node) => {

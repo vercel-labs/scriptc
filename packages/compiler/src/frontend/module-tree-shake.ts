@@ -239,14 +239,6 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
   // (`bind.placeholder = …`) and for telling a builtin call from a shadowed
   // one.
   const localNames = new Set<string>();
-  // Paths whose VALUE this module creates fresh (an object/array literal, a
-  // function or class declaration, or an alias of one of those). A write or a
-  // getter-prone read is unobservable only through a path the module itself
-  // built: any other binding may alias an object another module holds, and a
-  // container this module built can still hold such an object
-  // (`const st = { shared }; st.shared.flag = 1`).
-  const ownedPaths = new Set<string>();
-  const ownedRoots = new Set<string>();
   for (const stmt of sf.statements.nodes) {
     if (ts.isImportDeclaration(stmt)) {
       const dep = byStmt.get(stmt);
@@ -292,13 +284,6 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
       for (const decl of stmt.declarationList.declarations.nodes) {
         if (decl.name !== undefined) {
           for (const name of bindingNames(decl.name)) localNames.add(name);
-          if (decl.initializer !== undefined && ts.isIdentifier(decl.name)) {
-            const created = ownedValuePaths(decl.name.text, decl.initializer, ownedRoots);
-            if (created !== null) {
-              ownedRoots.add(decl.name.text);
-              for (const path of created) ownedPaths.add(path);
-            }
-          }
         }
         if (exported && ts.isIdentifier(decl.name)) {
           info.exports.set(decl.name.text, { kind: "local" });
@@ -309,21 +294,36 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
     if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
       info.barrel = false;
       const name = stmt.name?.text;
-      if (name !== undefined) {
-        localNames.add(name);
-        ownedRoots.add(name);
-        ownedPaths.add(name);
-      }
+      if (name !== undefined) localNames.add(name);
       markDeclarationExports(stmt, info);
       continue;
     }
     info.barrel = false;
   }
   // Purity: the statements whose evaluation a live module could observe.
+  // Paths whose VALUE this module creates fresh (an object/array literal, a
+  // function or class declaration, a literal, or an alias of one of those) are
+  // tracked in program order: a write can replace a fresh value with one
+  // another module holds, and a write through the path afterwards is then an
+  // effect on that shared value.
+  const ownedPaths = new Set<string>();
+  const ownedRoots = new Set<string>();
   for (const stmt of sf.statements.nodes) {
     if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) continue;
-    if (ts.isFunctionDeclaration(stmt)) continue;
+    if (ts.isFunctionDeclaration(stmt)) {
+      const name = stmt.name?.text;
+      if (name !== undefined) {
+        ownedRoots.add(name);
+        ownedPaths.add(name);
+      }
+      continue;
+    }
     if (ts.isClassDeclaration(stmt)) {
+      const name = stmt.name?.text;
+      if (name !== undefined) {
+        ownedRoots.add(name);
+        ownedPaths.add(name);
+      }
       if (!pureClass(stmt, localNames, ownedPaths)) info.pureTopLevel = false;
       continue;
     }
@@ -335,12 +335,26 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
         ) {
           info.pureTopLevel = false;
         }
+        if (
+          decl.initializer !== undefined &&
+          decl.name !== undefined &&
+          ts.isIdentifier(decl.name)
+        ) {
+          const created = ownedValuePaths(decl.name.text, decl.initializer, ownedRoots);
+          if (created !== null) {
+            ownedRoots.add(decl.name.text);
+            for (const path of created) ownedPaths.add(path);
+          }
+        }
       }
       continue;
     }
     if (ts.isExpressionStatement(stmt)) {
       if (ts.isStringLiteral(stmt.expression)) continue;
-      if (isLocalMutation(stmt.expression, localNames, ownedPaths)) continue;
+      if (isLocalMutation(stmt.expression, localNames, ownedPaths)) {
+        invalidateAfterWrite(stmt.expression, ownedRoots, ownedPaths);
+        continue;
+      }
       info.pureTopLevel = false;
       continue;
     }
@@ -544,6 +558,17 @@ function ownedValuePaths(
   if (ts.isClassExpression(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
     return [path];
   }
+  if (
+    ts.isStringLiteral(node) ||
+    ts.isNumericLiteral(node) ||
+    ts.isNoSubstitutionTemplateLiteral(node) ||
+    ts.isBigIntLiteral(node) ||
+    ts.isRegularExpressionLiteral(node) ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword ||
+    node.kind === ts.SyntaxKind.NullKeyword
+  )
+    return [path];
   return null;
 }
 
@@ -552,6 +577,46 @@ function ownedValuePaths(
 function isPathOnLocal(expr: ts.Expression, owned: ReadonlySet<string>): boolean {
   const path = pathOf(expr);
   return path !== null && owned.has(path);
+}
+
+/** Forget a path and everything under it: the value there may now be one
+ * another module holds. */
+function dropOwnedPath(path: string, roots: Set<string>, paths: Set<string>): void {
+  paths.delete(path);
+  const prefix = `${path}.`;
+  for (const entry of [...paths]) if (entry.startsWith(prefix)) paths.delete(entry);
+  if (!path.includes(".")) roots.delete(path);
+}
+
+/** A write through a path the module built can rebind what that path and the
+ * paths under it refer to: `state.child = shared` leaves `state.child` an
+ * alias of another module's object, so ownership of it is dropped unless the
+ * write stores a value this module creates itself. */
+function invalidateAfterWrite(expr: ts.Expression, roots: Set<string>, paths: Set<string>): void {
+  if (
+    ts.isCallExpression(expr) &&
+    ts.isPropertyAccessExpression(expr.expression) &&
+    ts.isIdentifier(expr.expression.expression) &&
+    expr.expression.expression.text === "Object" &&
+    expr.expression.name.text === "assign"
+  ) {
+    const target = expr.arguments.nodes[0];
+    const path = target === undefined ? null : pathOf(target);
+    if (path === null) return;
+    // Every member the target had may now be a source's value: the target
+    // object stays the module's own, its members do not.
+    const prefix = `${path}.`;
+    for (const entry of [...paths]) if (entry.startsWith(prefix)) paths.delete(entry);
+    return;
+  }
+  if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return;
+  const path = pathOf(expr.left);
+  if (path === null) return;
+  dropOwnedPath(path, roots, paths);
+  const created = ownedValuePaths(path, expr.right, roots);
+  if (created === null) return;
+  if (!path.includes(".")) roots.add(path);
+  for (const entry of created) paths.add(entry);
 }
 
 /** `bind.placeholder = …`, `memoize.Cache = Map`: a write to a property of a

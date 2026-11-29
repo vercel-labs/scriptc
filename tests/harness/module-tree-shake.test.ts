@@ -170,6 +170,26 @@ const Wrapper = class {
     expect(result.messages.join("\n")).toContain("code from strings");
   });
 
+  test("a write through a member that now aliases an import keeps the module", async () => {
+    const entry = program(
+      sidePackage(
+        'const state = { child: { flag: "" } };\nstate.child = shared;\nstate.child.flag = "set";',
+      ),
+    );
+    const result = await build(entry);
+    expect(result.ok).toBe(false);
+    expect(result.messages.join("\n")).toContain("code from strings");
+  });
+
+  test("a write through a member the module still owns stays pure", async () => {
+    const entry = program(
+      sidePackage('const state = { child: { flag: "" } };\nstate.child.flag = "set";'),
+    );
+    const result = await build(entry);
+    expect(result.messages).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+
   test("a container of an import with no write stays pure", async () => {
     const entry = program(sidePackage("const state = { shared };"));
     const result = await build(entry);

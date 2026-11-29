@@ -66,32 +66,49 @@ void scr_promise_release_v(void *p);
 typedef struct ScrFiber ScrFiber;
 /* Bytes of each async fiber's native stack (scr_async.c), mapped without a
  * guard page: compiled code checks scr_stack_guard instead, which sits
- * scr_stack_guard_for's reserve above the mapping's start. Idle and shallow
- * fibers only touch the pages they use, so the mapping costs address space,
- * not memory.
- *
- * A top-level-await module's initialization runs on its fiber until the first
- * suspension, and that prefix evaluates its whole synchronous import graph:
- * one large program's module initialization nests constructors and generated
- * class helpers hundreds of KiB deep, which a 512 KiB fiber cannot hold (the
- * guard's reserve leaves 384 KiB). 64-bit native targets therefore give a
- * fiber the same budget as the process's main-thread stack, as AddressSanitizer
- * builds already did. WASI and 32-bit targets keep the smaller stack, where
- * address space is scarce. */
+ * scr_stack_guard_for's reserve above the mapping's start. Deep enough for
+ * ordinary recursion inside async bodies and generators once that reserve
+ * is taken off; idle and shallow fibers only touch the pages they use, so
+ * the mapping costs address space, not memory. AddressSanitizer's larger
+ * frames get more. */
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define SCR_FIBER_STACK (8 * 1024 * 1024)
 #endif
 #endif
 #ifndef SCR_FIBER_STACK
-#if defined(__wasi__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ < 8)
 #define SCR_FIBER_STACK (512 * 1024)
+#endif
+/* Bytes of the stack for a module evaluation body that stays a fiber: a
+ * program with node:test subtests, a debug build, Windows and library
+ * builds cannot lower the body to a stackless coroutine. Its synchronous
+ * prefix evaluates the whole synchronous import graph, whose depth Node
+ * gives the process's main stack, so this fiber gets that budget instead of
+ * an ordinary fiber's. WASI and 32-bit targets keep the smaller stack,
+ * where address space is scarce (WASI evaluates module bodies as
+ * coroutines on the caller's stack). */
+#if defined(__wasi__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ < 8)
+#define SCR_MODULE_STACK (512 * 1024)
 #else
-#define SCR_FIBER_STACK (8 * 1024 * 1024)
+#define SCR_MODULE_STACK (8 * 1024 * 1024)
 #endif
-#endif
+/* The native stack the running fiber owns: its mapping's base and size.
+ * False on a thread's own stack, inside a stackless body, and where a fiber
+ * owns no mapping the runtime can name (Windows fibers). The wasm trap guard
+ * uses it to protect the real lowest page. */
+bool scr_fiber_native_stack(uintptr_t *low, size_t *size);
+/* Called with a fiber stack's mapping base whenever that mapping is
+ * unmapped (a spare-pool trim, the pool's clear, a free that does not
+ * pool). The wasm trap guard records which mappings already carry a guard
+ * page; a later mmap can hand back the same address for a fresh, writable
+ * stack, so that record must forget the mapping when it goes away. NULL
+ * until the wasm unit installs its handler. */
+extern void (*scr_wasm_stack_unmapped)(uintptr_t low);
 /* Spawn + run eagerly to the first suspension; returns the promise, +1. */
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack);
+/* The same for a module evaluation body, with SCR_MODULE_STACK instead of an
+ * ordinary fiber's stack (scr_async.c). */
+ScrPromise *scr_async_spawn_module(void (*entry)(ScrFiber *, void *), void *argpack);
 /* `await f(...)` of a fiber-backed async f: spawn and await in one call,
  * returning the awaited value (a rejection re-throws into the caller). */
 void scr_async_spawn_await_void(void (*entry)(ScrFiber *, void *), void *argpack);
@@ -176,6 +193,18 @@ void scr_await_void(ScrPromise *p);
 /* Internal ESM dependency wait: parks while pending but, unlike a
  * JavaScript await expression, does not hop when already settled. */
 void scr_module_await(ScrPromise *p);
+/* The same wait in a stackless coroutine body, which has no stack to park:
+ * a pending dependency records the continuation and suspends the coroutine
+ * (true), and a settled one continues in place (false). */
+bool scr_coro_module_await_prepare(ScrFiber *self, ScrPromise *p);
+/* After the coroutine resumes (or the dependency had already completed):
+ * observe the settled dependency and re-throw its rejection, no hop. */
+void scr_module_await_settled(ScrPromise *p);
+/* The worker-shutdown unwind of a stackless body's await: true when the
+ * context is stopping, after detaching the body from the promise's waiter
+ * list (the shutdown resumed it without settling the dependency). The body
+ * then takes the termination sentinel from its pending check. */
+bool scr_coro_await_abort(ScrPromise *p);
 /* After the root-aware event loop returns, inspect the executable's async
  * module-root promise without another microtask hop: 0 = fulfilled,
  * 1 = rejected, 13 = still pending with no ref'd work capable of settling
@@ -828,9 +857,10 @@ void scr_next_tick_raw(void (*fn)(void));
 /* The owner of raw-tick state that the markers themselves hold (a queue the
  * marker drains) releases it here: teardown drops queued markers without
  * running them, so their owner's state would leak otherwise. Called on the
- * thread whose tick queue is torn down, after the queue is cleared. One
- * owner per process; the child unit's closed-channel sends are the first. */
-extern void (*scr_raw_tick_teardown_hook)(void);
+ * thread whose tick queue is torn down, after the queue is cleared. The
+ * registration is thread-local, one owner per script thread, so a thread's
+ * teardown only ever releases that thread's own queues. */
+extern SCR_TL void (*scr_raw_tick_teardown_hook)(void);
 /* A nextTick/microtask checkpoint from inside a station that batches
  * several event callbacks (child reaping): Node drains the queue after
  * every macrotask, so what one callback queued must run before the

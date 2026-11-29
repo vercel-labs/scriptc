@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/worker-top-level-await-main-stack/deep.ts",
+  "<repo>/tests/corpus/worker-top-level-await-main-stack/main.ts"
+ ],
+ "diags": []
+}

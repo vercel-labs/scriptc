@@ -184,7 +184,9 @@ function valueSelector(value: ts.Node): string | null {
 /** True when a function-like declaration writes its return type: a type
  * annotation, or a JSDoc @returns tag. */
 function writesReturnType(fn: ts.Node): boolean {
-  if ((fn as ts.FunctionDeclaration).type !== undefined) return true;
+  // A node kind without a type annotation slot has none: the node itself
+  // answers which child slot holds its type.
+  if (fn.type !== undefined) return true;
   const sf = ts.getSourceFileOfNode(fn);
   let owner: ts.Node = fn;
   // The JSDoc of `exports.f = function`, `const f = () =>` sits on the
@@ -203,7 +205,7 @@ function writesReturnType(fn: ts.Node): boolean {
   return doc >= 0 && /@returns?\s*\{/.test(leading.slice(doc));
 }
 
-function enclosingFunction(node: ts.Node): ts.Node | null {
+function enclosingFunction(node: ts.Node): ts.SignatureDeclaration | null {
   for (let p = node.parent; p !== undefined; p = p.parent) {
     if (
       ts.isFunctionDeclaration(p) ||
@@ -243,7 +245,11 @@ export function slotOrigin(checker: ts.TypeChecker, node: ts.Node): string | nul
   ) {
     const property = ts.isShorthandPropertyAssignment(value) ? value : parent;
     const literal = property.parent;
-    const name = nameOf((property as ts.PropertyAssignment).name);
+    // Either a property assignment or a shorthand one; both name the slot.
+    const name =
+      ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)
+        ? nameOf(property.name)
+        : null;
     if (literal === undefined || !ts.isObjectLiteralExpression(literal) || name === null)
       return null;
     const contextual = checker.getContextualType(literal);
@@ -264,7 +270,7 @@ export function slotOrigin(checker: ts.TypeChecker, node: ts.Node): string | nul
     );
   }
   // A value a package function returns under its written return type.
-  let fn: ts.Node | null = null;
+  let fn: ts.SignatureDeclaration | null = null;
   if (ts.isReturnStatement(parent) && parent.expression === value) fn = enclosingFunction(parent);
   else if (ts.isArrowFunction(parent) && parent.body === value) fn = parent;
   if (fn === null || !writesReturnType(fn)) return null;
@@ -273,7 +279,7 @@ export function slotOrigin(checker: ts.TypeChecker, node: ts.Node): string | nul
   if (file === null || selector === null) return null;
   let declared = "";
   try {
-    const signature = checker.getSignatureFromDeclaration(fn as ts.SignatureDeclaration);
+    const signature = checker.getSignatureFromDeclaration(fn);
     declared =
       signature === undefined ? "" : typeText(checker, checker.getReturnTypeOfSignature(signature));
   } catch {
@@ -344,7 +350,10 @@ function valueDeclaration(
   checker: ts.TypeChecker,
   node: ts.Node,
 ): { decl: ts.Node; call: boolean } | null {
-  let inner = node as ts.Expression;
+  // The declarations here walk values the lowering hands over; a node that
+  // is not an expression names no declaration.
+  if (!ts.isExpression(node)) return null;
+  let inner = node;
   while (
     ts.isParenthesizedExpression(inner) ||
     ts.isAwaitExpression(inner) ||
@@ -386,7 +395,8 @@ function receiverOf(
   checker: ts.TypeChecker,
   node: ts.Node,
 ): { receiver: ts.Expression; element: boolean } | null {
-  let inner = node as ts.Expression;
+  if (!ts.isExpression(node)) return null;
+  let inner = node;
   while (
     ts.isParenthesizedExpression(inner) ||
     ts.isAwaitExpression(inner) ||
@@ -526,7 +536,7 @@ export function islandValueOrigin(
   // `f()` names a call's result, `f(name)` one of its parameters.
   let suffix = call ? "()" : "";
   if (argument !== undefined && !hopped) {
-    const parameters = (decl as ts.SignatureDeclaration).parameters?.nodes ?? [];
+    const parameters = decl.parameters?.nodes ?? [];
     const parameter = parameters[Math.min(argument, parameters.length - 1)];
     const parameterName = parameter === undefined ? null : nameOf(parameter.name);
     if (!call || parameterName === null) return null;
@@ -544,13 +554,15 @@ export function islandValueOrigin(
       declared.replace(/\s+/g, " "),
     ].join(ORIGIN_SEPARATOR);
   }
-  let own = nameOf((decl as ts.FunctionDeclaration).name);
+  // `decl` is a declaration of any kind: each node answers whether it has a
+  // name child and which slot holds it, so no kind is asserted here.
+  let own = nameOf(decl.name);
   let owner: string | null = null;
   if (own === null) {
     // A call signature of a variable or member type (`declare const f: {
     // (x: string): number }`) is named by what holds it.
     for (let p = decl.parent; p !== undefined && !ts.isSourceFile(p); p = p.parent) {
-      own = nameOf((p as ts.VariableDeclaration).name);
+      own = nameOf(p.name);
       if (own !== null) break;
     }
   } else {
@@ -572,7 +584,7 @@ export function islandValueOrigin(
  * program instantiates it (a lying `z.custom<T>()`), not from the package. */
 function genericDeclaration(decl: ts.Node): boolean {
   for (let n: ts.Node | undefined = decl; n !== undefined && !ts.isSourceFile(n); n = n.parent) {
-    const params = (n as ts.FunctionDeclaration).typeParameters;
+    const params = n.typeParameters;
     if (params !== undefined && params.nodes.length > 0) return true;
   }
   return false;
@@ -597,7 +609,7 @@ function namespacesOf(decl: ts.Node | undefined): string {
  * the program supplies). */
 export function declarationSelector(decl: ts.Node): string | null {
   if (genericDeclaration(decl)) return null;
-  const own = nameOf((decl as ts.FunctionDeclaration).name);
+  const own = nameOf(decl.name);
   if (own === null) return null;
   if (ts.isFunctionDeclaration(decl) || ts.isVariableDeclaration(decl))
     return `${namespacesOf(decl)}${own}`;
@@ -654,6 +666,10 @@ export function patchSuggestion(
  * (the same text the runtime renders for checked conversions). `windows`:
  * the program targets Windows, whose shells quote differently. */
 export function renderOriginNote(origin: string, arm: string, windows = false): string {
+  // A cast origin (`value as unknown as T`) names the cast and its source
+  // instead of a package declaration: there is no declaration to patch.
+  const [kind, cast = "", castAt = "", source = ""] = origin.split(ORIGIN_SEPARATOR);
+  if (kind === "cast") return `\n    the cast '${cast}' (${castAt}) applies to '${source}'`;
   const [pkg = "", version = "", , selector = "", where = "", declared = ""] =
     origin.split(ORIGIN_SEPARATOR);
   return (

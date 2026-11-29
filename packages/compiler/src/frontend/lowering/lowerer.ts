@@ -19,7 +19,8 @@ import { Normalizer } from "../canon.js";
 import { resolveEntryExportSymbol } from "../lib-exports.js";
 import { compactDeclOrigins, recordOrigin, slotOrigin, type RecordOrigin } from "./decl-origin.js";
 import { claimKey, collectTypeClaims, declaredUntypedIn } from "./type-claims.js";
-import { isDeclBoundaryTypeNode } from "../decl-projection.js";
+import { isDeclBoundaryTypeNode, isDeclIterMarkerName } from "../decl-projection.js";
+import { declIterationSource } from "./decl-iteration.js";
 import type { TypeClaimSite } from "../../diagnostics/type-claims.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { timingProcessMetrics } from "../../timing.js";
@@ -117,12 +118,14 @@ import {
   collectWidthCopies,
   refuseObservedCopies,
   traceWidthCopies,
+  viewObservedRecordCopies,
   widthCopyDivergences,
   type WidthCopyFact,
 } from "./width-copies.js";
 import { guardedDeferredFences, type GuardedDeferredFence } from "../../ir/deferred-fence.js";
 import {
   absentDefaultStopDiag,
+  castThroughUnknownDiag,
   deferredRefusalDiag,
   strandedInstanceArmDiag,
   guardedDeferredFenceDiag,
@@ -313,7 +316,7 @@ import {
 import { settleClassIdentityHelpers } from "./class-instance-constructor.js";
 import { addUntypedIntegrityWords, guardClassAttributeWrites } from "./class-attributes.js";
 import { inferredCollectionType } from "./js-collection-types.js";
-import { sloppyDynamicWrites } from "./frozen-records.js";
+import { sloppyArrayWrites, sloppyDynamicWrites } from "./frozen-records.js";
 import { guardFrozenWrites, markSloppyRecordWrites } from "./frozen-records.js";
 import { FunctionCensus } from "./function-census.js";
 import { applyHandleProperties, handlePropertyScanRoots } from "./handle-properties.js";
@@ -329,7 +332,7 @@ import { enumObjectRefusal, type EnumObject } from "./enum-objects.js";
 import { enumNumberReadMayMiss } from "./lower-enums.js";
 import { recordTextCodecClass, sortArms } from "../../ir/ir.js";
 import { assignLegacyTiers, type DynamicFunction } from "../../ir/tiers.js";
-import { dynamicSlotOperationCounts, dynamicTierWarning } from "./dynamic-tier.js";
+import { dynamicSlotOperationCounts, dynamicTierWarnings } from "./dynamic-tier.js";
 import { promoteJsvals } from "../../ir/jsval.js";
 import { returnDispatchReceivers } from "./receiver-returns.js";
 import {
@@ -750,7 +753,13 @@ import {
   lowerProcessEnvGet,
   refuseHeldEnvWrite,
 } from "./builtins/environment.js";
-import { jsonResultTextOnly, lowerJsonMethodCall, lowerJsonProperty } from "./builtins/json.js";
+import {
+  jsonResultTextOnly,
+  jsonStringifyRootMaybeUndefined,
+  jsonTypeMaybeUndefined,
+  lowerJsonMethodCall,
+  lowerJsonProperty,
+} from "./builtins/json.js";
 import { lowerCryptoComposedCall, lowerCryptoModuleCall } from "./builtins/crypto.js";
 import {
   legacyUrlClassValue,
@@ -1294,6 +1303,10 @@ export interface LowerResult {
   /** Functions lowering placed in the dynamic tier (ir/tiers.ts), present
    * when there are any. */
   dynamicFunctions?: DynamicFunction[];
+  /** Strict mode's dynamic-tier finding (SC6107): every function the program
+   * compiles to the dynamic tier. An ordinary build filters it out; a strict
+   * build promotes it. Present only when there are dynamic functions. */
+  strictDynamic?: ScrDiagnostic;
   /** LowerOptions.tierReport: the report-only tier assignment. */
   tiers?: TierReport;
   /** The first place the program reaches into Node: the module that does and
@@ -2479,6 +2492,9 @@ function lowerToIrWithIslands(
     ...resultLowerer.sharedModuleWarnings,
     ...resultLowerer.islandWorkerWarnings,
     ...resultLowerer.deferredRefusalWarnings,
+    // Assertions through `unknown` to a layout the static type cannot have:
+    // still checked at run time, named here so the trap is visible first.
+    ...resultLowerer.castThroughUnknownWarnings,
     ...Array.from(resultLowerer.absentDefaultStops.values(), (site) =>
       absentDefaultStopDiag(resultLowerer.fmt(site.from), resultLowerer.fmt(site.to), site.loc),
     ),
@@ -2499,12 +2515,17 @@ function lowerToIrWithIslands(
   ];
   timing("divergence-scan", { found: divergences.length });
   if (divergences.length > 0) result = { ...result, divergences };
-  // The performance warning (SC6101): likely-hot functions of the program
-  // that compile to the dynamic tier because the source leaves them untyped.
+  // The performance warnings of the dynamic tier, from one scan: SC6101 names
+  // the likely-hot functions the source leaves untyped, and SC6107 (strict
+  // mode's finding, which an ordinary build filters out in
+  // diagnostics/build-warnings.ts and --strict promotes) names every function
+  // the program compiles to the dynamic tier, cold ones and untyped npm
+  // package code included.
   if (result.module !== null && resultLowerer.dynamicFunctions.length > 0) {
-    const hotDynamic = dynamicTierWarning(resultLowerer, result.module, dirname(entry.fileName));
-    timing("dynamic-tier-scan", { found: hotDynamic === null ? 0 : 1 });
-    if (hotDynamic !== null) result = { ...result, performance: [hotDynamic] };
+    const dynamic = dynamicTierWarnings(resultLowerer, result.module, dirname(entry.fileName));
+    timing("dynamic-tier-scan", { found: dynamic.hot === null ? 0 : 1 });
+    if (dynamic.hot !== null) result = { ...result, performance: [dynamic.hot] };
+    if (dynamic.strict !== null) result = { ...result, strictDynamic: dynamic.strict };
   }
   // Localized failure (SC6104): one performance warning per dynamic slot.
   if (resultLowerer.dynamicSlots.length > 0) {
@@ -4865,6 +4886,17 @@ export class Lowerer {
     while (ts.isParenthesizedExpression(origin)) origin = origin.expression;
     if (ts.isElementAccessExpression(origin) || ts.isPropertyAccessExpression(origin)) return true;
     if (ts.isCallExpression(origin)) {
+      // JSON.stringify of a root whose value may be undefined answers
+      // undefined, which the lib type's string cannot admit.
+      if (
+        origin.arguments.nodes.length > 0 &&
+        ts.isPropertyAccessExpression(origin.expression) &&
+        origin.expression.name.text === "stringify" &&
+        this.isStdlibGlobal(origin.expression.expression, "JSON") &&
+        !ts.isSpreadElement(origin.arguments.nodes[0]!) &&
+        jsonStringifyRootMaybeUndefined(this, origin.arguments.nodes[0]!)
+      )
+        return true;
       const name = ts.isPropertyAccessExpression(origin.expression)
         ? origin.expression.name
         : origin.expression;
@@ -5305,6 +5337,11 @@ export class Lowerer {
    * reads `this` or `super`: each checks its receiver on every call, even
    * when no read of the receiver is left in the method's lowered body. */
   readonly receiverReadingMethodValues = new Set<string>();
+  /** The method value adapters built for an island's method table with the
+   * exact-return variant (`%method.value:…exact`). Their name carries a
+   * `.exact` suffix, which a method the source names `exact` also produces
+   * without being a variant: the name alone does not say which it is. */
+  readonly exactReturnMethodValues = new Set<string>();
   /** Reflected class methods whose lambda is lowering right now (null
    * until lowerLambda named it), with the closure it will produce: a
    * method that reads itself as a value inside its own body
@@ -5451,6 +5488,11 @@ export class Lowerer {
   /** One arm's narrowed value for a spread source while a distributed
    * union spread lowers that arm (lowerDistributedUnionSpread). */
   readonly spreadArmOverrides = new Map<ts.Node, IrExpr>();
+  /** A property initializer the distributed conditional spread evaluates
+   * ONCE into a hidden local before the condition, because both arm builds
+   * re-lower the literal (an effectful initializer lowered per arm would
+   * run twice). Registered only while that literal lowers. */
+  readonly spreadOnceBindings = new Map<ts.Expression, IrExpr>();
   /** for-of-over-matchAll bindings whose `.index` reads the companion-index
    * array: binding SYMBOL → the hidden number[] of match start indices plus
    * the hidden cursor holding THIS iteration's position (registered while
@@ -5789,6 +5831,10 @@ export class Lowerer {
    * (noteDeferredRefusal), one per statement. Warnings, so they leave with
    * the divergences and never fail the build. */
   readonly deferredRefusalWarnings: ScrDiagnostic[] = [];
+  /** SC6016 warnings: `value as unknown as T` where T is a layout type the
+   * value's static type cannot have (noteCastThroughUnknown), one per cast.
+   * The cast is still checked when it runs; the warning names it first. */
+  readonly castThroughUnknownWarnings: ScrDiagnostic[] = [];
   /** The sites whose receiver proof read `f.call(this, …)` or
    * `f.apply(this, …)` as the builtin (module-member-this.ts), each as
    * `start:end:file`: refused when the lowered program gives a function its
@@ -5907,6 +5953,13 @@ export class Lowerer {
     ts.Symbol,
     { object: IrGlobal; dep: ts.SourceFile }
   >();
+  /** Early reads of a top-level require binding (identifiers in functions
+   * defined before the declaration) and the BOOL global that is false
+   * while its require is evaluating: the read tests it with
+   * module.tdzCheck, Node's ReferenceError for a const in its TDZ. */
+  readonly requireTdzDone = new Map<ts.Identifier, IrGlobal>();
+  /** The same done flags by binding symbol, for the declaration's store. */
+  readonly requireTdzDoneBySymbol = new Map<ts.Symbol, IrGlobal>();
   /** Files whose module evaluation is asynchronous: direct top-level
    * await/for-await modules plus their static ESM importers. Their %init
    * bodies run on fibers and every async dependency edge awaits the
@@ -6454,6 +6507,7 @@ export class Lowerer {
       mapTable("inspectHelpers", this.inspectHelpers),
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
       setTable("receiverReadingMethodValues", this.receiverReadingMethodValues),
+      setTable("exactReturnMethodValues", this.exactReturnMethodValues),
       setTable("freshClosureAdapters", this.freshClosureAdapters),
       setTable("islandResultLambdas", this.islandResultLambdas),
       setTable("notedVariadicStores", this.notedVariadicStores),
@@ -6495,6 +6549,7 @@ export class Lowerer {
       checkedTable("sharedModuleWarnings", () => this.sharedModuleWarnings.length),
       checkedTable("islandWorkerWarnings", () => this.islandWorkerWarnings.length),
       checkedTable("deferredRefusalWarnings", () => this.deferredRefusalWarnings.length),
+      checkedTable("castThroughUnknownWarnings", () => this.castThroughUnknownWarnings.length),
       // Node island call sites hold literals of the unit's IR that lowering's
       // end rewrites to module tree paths (nodeIslandRecord): a unit that adds
       // one lowers again rather than replaying a record.
@@ -6938,6 +6993,12 @@ export class Lowerer {
     "assertedClaims",
     "boundaryClaims",
     "cjsSplitRequireBindings",
+    // The early reads of a top-level require binding and the done flag each
+    // tests (lower-modules.ts registerRequireDeclBindings): reference nodes
+    // and binding symbols, answered by the registration pass before any
+    // unit lowers, like the registries above.
+    "requireTdzDone",
+    "requireTdzDoneBySymbol",
     "cjsConditionalAliases",
     "cjsConditionalAliasGlobals",
     "cjsConditionalAliasSelectGlobals",
@@ -7112,6 +7173,7 @@ export class Lowerer {
     "keptOperands",
     "operandFrames",
     "spreadArmOverrides",
+    "spreadOnceBindings",
     "splitIdentifierUses",
     "emptyArrayPlaces.decided",
     "emptyArrayPlaces.active",
@@ -12379,20 +12441,19 @@ export class Lowerer {
         ts.isPropertyAccessExpression(e.expression) &&
         e.expression.name.text === "stringify" &&
         this.isStdlibGlobal(e.expression.expression, "JSON") &&
-        !ts.isSpreadElement(e.arguments.nodes[0]!) &&
-        !jsonResultTextOnly(this, e)
+        !ts.isSpreadElement(e.arguments.nodes[0]!)
       ) {
+        const rootNode = e.arguments.nodes[0]!;
+        // A root whose value may be undefined answers undefined from
+        // JSON.stringify, whatever the use: the lib type says string, but
+        // the result keeps the missing arm.
+        const mapped = this.mapTypeOf(this.typeOf(rootNode));
+        if (mapped !== null && jsonTypeMaybeUndefined(this, mapped)) return true;
         // A JavaScript parameter has no mapping yet: its checker type says.
         // An instance of a class with a toJSON method serializes what the
-        // method returns, which can be undefined too.
-        const root = this.typeOf(e.arguments.nodes[0]!);
-        const mapped = this.mapTypeOf(root);
-        if (
-          mapped?.kind === "dyn" ||
-          (mapped === null && (root.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) ||
-          (mapped?.kind === "object" &&
-            this.findMethodOn(this.classes.get(mapped.className) ?? null, "toJSON") !== null)
-        )
+        // method returns, which can be undefined too — unless every use
+        // reads the result as text (jsonResultTextOnly).
+        if (!jsonResultTextOnly(this, e) && jsonStringifyRootMaybeUndefined(this, rootNode))
           return true;
       }
       if (
@@ -15695,6 +15756,14 @@ export class Lowerer {
     );
     this.timedPass("guardPartialReads", () => guardPartialReads(this, functions));
     this.timedPass("guardFrozenWrites", () => guardFrozenWrites(this, functions, census));
+    // A record copied into a narrower layout that the program can observe
+    // becomes a VIEW of the original instead (record-views.ts), so identity
+    // and writes through either name survive the conversion as in Node.js.
+    // The pairs come from the same scan that reports SC6001; unobserved
+    // copies stay native. After guardFrozenWrites, which decides which
+    // shapes may be frozen: a freezable type keeps its copies, and the
+    // backend declines to view it.
+    this.timedPass("viewObservedRecordCopies", () => viewObservedRecordCopies(this, functions));
     this.timedPass("applyHandleProperties", () => applyHandleProperties(this, functions, census));
     this.timedPass("adoptIslandThenables", () => adoptIslandThenables(this, functions, census));
     this.timedPass("shareIslandProcessState", () =>
@@ -15807,6 +15876,10 @@ export class Lowerer {
     refuseUnseenBuiltinMemberWrites(this);
     markInferredFactChecks(functions, this.program);
     const sloppyDynWrites = sloppyDynamicWrites(this, functions, census);
+    // Only a program that may freeze an array emits the array guard, so
+    // nothing else pays for the walk.
+    const sloppyArrayWriteKeys =
+      this.freezableArrays.size > 0 ? sloppyArrayWrites(this, functions) : [];
     const module: IrModule | null =
       this.diags.length > 0
         ? null
@@ -15848,6 +15921,7 @@ export class Lowerer {
             ...(this.untypedIntegrity ? { untypedIntegrity: true as const } : {}),
             ...(buffersMutable ? { bytesHeadersMutable: true as const } : {}),
             ...(sloppyDynWrites.length > 0 ? { sloppyDynWrites } : {}),
+            ...(sloppyArrayWriteKeys.length > 0 ? { sloppyArrayWrites: sloppyArrayWriteKeys } : {}),
             ...(isNodeEsmFile(this.entry, this.program) ? {} : { commonJsEntry: true }),
             ...(this.ffiImports.length > 0 ? { ffiImports: [...this.ffiImports] } : {}),
           };
@@ -17534,6 +17608,24 @@ export class Lowerer {
       this.deferredRefusalWarnings.push(diag);
   }
 
+  /** SC6016 for a double assertion whose target layout the source's static
+   * type cannot have (castThroughUnknownDiag): once per cast. */
+  noteCastThroughUnknown(
+    node: ts.Node,
+    cast: string,
+    source: string,
+    from: string,
+    to: string,
+  ): void {
+    const diag = castThroughUnknownDiag(cast, source, from, to, locOf(node));
+    if (
+      !this.castThroughUnknownWarnings.some(
+        (w) => w.loc.file === diag.loc.file && w.loc.start === diag.loc.start,
+      )
+    )
+      this.castThroughUnknownWarnings.push(diag);
+  }
+
   /** SC6015 for the statement at `node`, which takes the record `target` out
    * of a generic instance's binding that holds `others` further layouts
    * (strandedInstanceArmDiag): once per site, whatever the number of
@@ -18432,6 +18524,17 @@ export class Lowerer {
   }
 
   private typeOfNode(node: ts.Node): ts.Type {
+    // An iteration marker's type is its source expression's: every loop
+    // dispatch decision (protocol, element extraction) follows the value
+    // actually iterated, while the checker types the binding from the
+    // marker's declaration.
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (ts.isIdentifier(callee) && isDeclIterMarkerName(callee.text)) {
+        const source = declIterationSource(this, node);
+        if (source !== null) return this.checker.getTypeAtLocation(source);
+      }
+    }
     // require.cache is the live cache object, not the Dict record the checker
     // types it as: every use of it is checked-dynamic.
     if (
@@ -18950,14 +19053,12 @@ export class Lowerer {
     );
   }
 
-  /** True when a type is a BARE undefined-armed union — the one JSON-unsafe
-   * shape whose rejections deserve their own wording: Node's stringify of
-   * bare undefined is not a string at all and JSON text never matches the
-   * arm, so exactness is unreachable and the fixes (narrow first / null arm
-   * / make it an optional record FIELD, where drop-and-absent semantics ARE
-   * Node's) are specific. Record fields don't count: an undefined-armed
-   * union in field position is JSON-safe (isJsonSafeType), so a record that
-   * still fails the fence does so for some other reason. */
+  /** True when a type is a BARE undefined-armed union, as a parameter or
+   * local spells it, rather than an optional property (`?:`): a call site
+   * may omit such an argument and the slot carries the undefined arm.
+   * Record fields don't count: an undefined-armed union in field position
+   * drops from JSON like Node's, and JSON.stringify of such a value keeps
+   * the undefined result (json.ts). */
   bareUndefinedArmedUnion(t: IrType): boolean {
     return isUndefinedArmedUnion(t, (id) => this.unions.get(id));
   }
@@ -19192,13 +19293,18 @@ export class Lowerer {
 
   /** Whether `type`, or an array element type inside it, is a union with
    * both a function arm and an array arm. */
-  private mixesFunctionsWithArrays(type: IrType): boolean {
-    if (type.kind === "array") return this.mixesFunctionsWithArrays(type.elem);
+  private mixesFunctionsWithArrays(type: IrType, seen = new Set<string>()): boolean {
+    if (type.kind === "array") return this.mixesFunctionsWithArrays(type.elem, seen);
     if (type.kind !== "union") return false;
+    // A recursive union (an arm whose array element reaches the union again,
+    // e.g. zod's JSON-ish schemas) would loop forever: each union is asked
+    // once per walk.
+    if (seen.has(type.unionId)) return false;
+    seen.add(type.unionId);
     const arms = this.unions.get(type.unionId)?.arms ?? [];
     return (
       (arms.some((arm) => arm.kind === "func") && arms.some((arm) => arm.kind === "array")) ||
-      arms.some((arm) => arm.kind === "array" && this.mixesFunctionsWithArrays(arm))
+      arms.some((arm) => arm.kind === "array" && this.mixesFunctionsWithArrays(arm, seen))
     );
   }
 
@@ -24329,6 +24435,8 @@ export class Lowerer {
   /* ── expressions ──────────────────────────────────────────────────── */
 
   lowerExpr(expr: ts.Expression): IrExpr {
+    const spreadOnce = this.spreadOnceBindings.get(expr);
+    if (spreadOnce !== undefined) return spreadOnce;
     if (this.speculatedClosures.size > 0) {
       const speculated = this.speculatedClosure(expr);
       if (speculated !== null) {

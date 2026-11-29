@@ -63,6 +63,8 @@ bool scr_module_cache_has(ScrStr *filename);
 ScrArr *scr_module_cache_keys(void);
 /* require.cache as a value: the one cache object, shared with Module._cache. */
 ScrDyn *scr_module_cache_object(void);
+/* The one-time stripTypeScriptTypes experimental warning. */
+void scr_module_strip_types_warning(void);
 
 int scr_lib_arg_count(void);
 const char *scr_lib_arg(int i);
@@ -783,6 +785,7 @@ ScrStats *scr_fs_lstat(ScrStr *path); /* +1, or throws; NO follow (lstat) */
 /* { throwIfNoEntry }: +1, or throws; with false, NULL when the entry is
  * missing (ENOENT/ENOTDIR) */
 ScrStats *scr_fs_stat_probe(ScrStr *path, bool no_follow, bool throw_if_no_entry);
+ScrStats *scr_fs_stat_opts(ScrStr *path, const ScrDyn *options, bool no_follow);
 ScrStats *scr_fs_fstat(double fd); /* +1, or throws */
 void scr_fs_fchmod(double fd, double mode);
 void scr_fs_fsync(double fd);
@@ -946,6 +949,8 @@ ScrPromise *scr_fsp_rm_opts_retry(ScrStr *path, bool recursive, bool force, doub
 ScrPromise *scr_fsp_stat(ScrStr *path);
 ScrPromise *scr_fsp_realpath(ScrStr *path);
 ScrPromise *scr_fsp_lstat(ScrStr *path);
+ScrPromise *scr_fsp_stat_opts(ScrStr *path, const ScrDyn *options);
+ScrPromise *scr_fsp_lstat_opts(ScrStr *path, const ScrDyn *options);
 typedef struct ScrDir ScrDir; /* fs.Dir, declared with its operations in scr_os.h */
 ScrPromise *scr_fsp_opendir(ScrStr *path, double buffer_size);
 ScrPromise *scr_dir_close_promise(ScrDir *d);
@@ -960,6 +965,9 @@ ScrPromise *scr_file_handle_write_file_bytes_promise(ScrFileHandle *h, ScrBytes 
 ScrPromise *scr_file_handle_write_file_data_promise(ScrFileHandle *h, const ScrDyn *data,
                                                     ScrStr *encoding);
 ScrPromise *scr_file_handle_stat_promise(ScrFileHandle *h);
+ScrPromise *scr_file_handle_stat_opts_promise(ScrFileHandle *h, const ScrDyn *options);
+/* The pending exception as a rejected promise (never NULL). */
+ScrPromise *scr_promise_rejected_pending(void);
 
 /* Raw fd operations for worker-pool steps (scr_lib.c): no runtime state
  * and no exceptions; each answers its result or -errno. A negative

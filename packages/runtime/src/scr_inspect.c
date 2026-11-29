@@ -28,6 +28,7 @@
  * Ownership: ScrStr/ScrBytes/ScrDyn/ScrError arguments are BORROWED;
  * ScrStr results return +1. Nothing here throws; OOM aborts. */
 #include "scr_runtime.h"
+#include "scr_optional.h"
 #include "scr_util_style.h"
 
 #include <math.h>
@@ -2032,6 +2033,101 @@ static bool insp_mark_cwd_into(InspBuf *b, const char *line, size_t len, const c
   return true;
 }
 
+/* The working directory's pathToFileURL(cwd).href, encoded here so the
+ * inspect unit does not link scr_url.c and scr_path.c for it. The bytes
+ * are scr_url_encode_file_path's: WHATWG's path percent-encode set (C0,
+ * DEL, non-ASCII, '"', '#', '<', '>', '?', '`', '{', '}', and the space)
+ * plus the file-path arm's pre-encoded '%', '[', ']', '^', '|', '~' and a
+ * path byte '\', in uppercase hex. An absolute cwd has no dot segments
+ * for path.resolve to rewrite. A trailing run of C0 controls (except TAB,
+ * LF and CR) is dropped, as the URL parser drops it. win32 flips
+ * separators, keeps the drive colon, and routes a UNC prefix's server
+ * into the host. +1. */
+static ScrStr *insp_cwd_to_file_url(const char *cwd, size_t len) {
+  while (len > 0) {
+    unsigned char c = (unsigned char)cwd[len - 1];
+    if (c >= 0x01 && c <= 0x1F && c != '\t' && c != '\n' && c != '\r') {
+      len--;
+    } else {
+      break;
+    }
+  }
+  InspBuf out = {0};
+  ib_bytes(&out, "file://", 7);
+  size_t start = 0;
+#if defined(_WIN32)
+  if (len >= 2 && cwd[0] == '\\' && cwd[1] == '\\') {
+    /* UNC path: \\server\share\resource, with an extended \\?\UNC\
+     * prefix ignored. The servername goes through the host parser's rules:
+     * TAB/LF/CR dropped, a URL delimiter ends it, an empty name is
+     * unrepresentable, ASCII letters lowercase, and a non-ASCII name is
+     * refused because this runtime has no IDNA unit (scr_url.c's
+     * parse_host). An unrepresentable name leaves the caller its raw-path
+     * coloring, as the URL path did. */
+    size_t prefix = len >= 8 && memcmp(cwd, "\\\\?\\UNC\\", 8) == 0 ? 8 : 2;
+    size_t host_end = prefix;
+    while (host_end < len && cwd[host_end] != '\\') host_end++;
+    if (host_end == prefix) {
+      free(out.data);
+      return NULL;
+    }
+    /* The host parser normalizes the name "localhost" to the empty host:
+     * \\localhost\C$ spells file:///C$/..., so the name it stands for must
+     * not appear in the URL. */
+    char host[9];
+    size_t host_len = 0;
+    bool host_usable = true;
+    for (size_t i = prefix; i < host_end; i++) {
+      unsigned char c = (unsigned char)cwd[i];
+      if (c == '/' || c == '?' || c == '#') break;
+      if (c == '\t' || c == '\n' || c == '\r') continue;
+      if (c >= 0x80) {
+        host_usable = false;
+        break;
+      }
+      if (host_len < sizeof host)
+        host[host_len] = (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+      host_len++;
+    }
+    if (!host_usable) {
+      free(out.data);
+      return NULL;
+    }
+    if (!(host_len == 9 && memcmp(host, "localhost", 9) == 0)) {
+      for (size_t i = prefix; i < host_end; i++) {
+        unsigned char c = (unsigned char)cwd[i];
+        if (c == '/' || c == '?' || c == '#') break;
+        if (c == '\t' || c == '\n' || c == '\r') continue;
+        ib_char(&out, (char)(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+      }
+    }
+    start = host_end; /* its separator becomes the path's leading '/' */
+  } else if (len == 0 || cwd[0] != '\\') {
+    ib_char(&out, '/'); /* file:///C:/...: the rooted path's leading '/' */
+  }
+#endif
+  for (size_t i = start; i < len; i++) {
+    unsigned char c = (unsigned char)cwd[i];
+#if defined(_WIN32)
+    if (c == '\\') {
+      ib_char(&out, '/');
+      continue;
+    }
+#endif
+    if (c < 0x20 || c == 0x7f || c >= 0x80 || c == ' ' || c == '"' || c == '#' ||
+        c == '<' || c == '>' || c == '?' || c == '^' || c == '`' || c == '{' ||
+        c == '}' || c == '%' || c == '[' || c == ']' || c == '|' || c == '~' ||
+        c == '\\') {
+      static const char hex[] = "0123456789ABCDEF";
+      char esc[3] = {'%', hex[c >> 4], hex[c & 0x0F]};
+      ib_bytes(&out, esc, 3);
+    } else {
+      ib_char(&out, (char)c);
+    }
+  }
+  return ib_take(&out);
+}
+
 /* formatError's colored stack: the "Name: message" header stays plain, and
  * each frame line is dim when it names a builtin module, else marked by
  * markNodeModules and markCwd (retried with the working directory's
@@ -2054,23 +2150,8 @@ static ScrStr *insp_colored_stack(const ScrStr *stack) {
   const char *cwd = getcwd(cwd_buf, sizeof cwd_buf);
   size_t cwd_len = cwd ? strlen(cwd) : 0;
   /* Node retries with pathToFileURL(cwd).href, which percent-encodes the
-   * directory (a space, '#', '%' and the rest of the path set). Building
-   * the href from scr_url_from_path answers the same string; the raw
-   * "file://" + cwd spelling only matches a directory needing no escapes. */
-  ScrStr *href = NULL;
-  if (cwd) {
-    ScrStr *cwd_value = scr_str_new(cwd, cwd_len);
-    ScrUrl *cwd_url = scr_url_from_path(cwd_value);
-    scr_str_release(cwd_value);
-    if (cwd_url) {
-      href = scr_url_href(cwd_url);
-      scr_url_release(cwd_url);
-    } else {
-      /* pathToFileURL throws only for a win32 UNC malformation, which a
-       * cwd cannot be: drop the cell nothing will observe. */
-      scr_exc_clear();
-    }
-  }
+   * directory (a space, '#', '%' and the rest of the path set). */
+  ScrStr *href = cwd ? insp_cwd_to_file_url(cwd, cwd_len) : NULL;
   size_t pos = start + 1;
   for (;;) {
     size_t line_end = pos;
@@ -3085,24 +3166,36 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     ib_char(&out, ']');
     return insp_styled(ib_take(&out), INSP_SPECIAL);
   }
+  /* Snapshot the entries that render before any of them does. Rendering a
+   * key (or a Set member) runs program code — a custom inspector, the style
+   * tables — and that code can delete entries or clear the collection; a
+   * value fetched afterwards at a tombstoned slot would trap. Node's
+   * formatMap reads the entries into a list first, and this answers the
+   * entries that were there when the render began. */
+  const double limit = g_max_array_length;
+  const size_t want = limit >= (double)size ? size : (size_t)limit;
+  ScrDyn **keys = want ? malloc(want * sizeof *keys) : NULL;
+  ScrDyn **values = is_map && want ? malloc(want * sizeof *values) : NULL;
+  if (want && (keys == NULL || (is_map && values == NULL))) scr_trap("scriptc: out of memory\n");
+  size_t taken = 0;
+  scr_map_iter_enter(map);
+  for (double i = 0; i < scr_map_iter_count(map) && taken < want; i++) {
+    if (!scr_map_iter_live(map, i)) continue;
+    keys[taken] = scr_map_dyn_key(map, i);
+    if (is_map) values[taken] = scr_map_dyn_value(map, i);
+    taken++;
+  }
+  scr_map_iter_exit(map);
   ScrStr *base = ib_take(&head);
   scr_insp_begin(recurse + 1);
-  scr_map_iter_enter(map);
-  size_t shown = 0;
-  for (double i = 0; i < scr_map_iter_count(map) && (double)shown < g_max_array_length; i++) {
-    if (!scr_map_iter_live(map, i)) continue;
-    shown++;
-    ScrDyn *key = scr_map_dyn_key(map, i);
-    ScrStr *k = scr_insp_dyn(key, recurse + 1, depth);
-    scr_dyn_release(key);
+  for (size_t e = 0; e < taken; e++) {
+    ScrStr *k = scr_insp_dyn(keys[e], recurse + 1, depth);
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
       continue;
     }
-    ScrDyn *value = scr_map_dyn_value(map, i);
-    ScrStr *v = scr_insp_dyn(value, recurse + 1, depth);
-    scr_dyn_release(value);
+    ScrStr *v = scr_insp_dyn(values[e], recurse + 1, depth);
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);
     ib_cstr(&eb, " => ");
@@ -3113,9 +3206,14 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     scr_insp_entry(entry, false);
     scr_str_release(entry);
   }
-  scr_map_iter_exit(map);
-  if (size > shown) {
-    ScrStr *more = scr_insp_more_items((double)(size - shown));
+  for (size_t e = 0; e < taken; e++) {
+    scr_dyn_release(keys[e]);
+    if (is_map) scr_dyn_release(values[e]);
+  }
+  free(keys);
+  free(values);
+  if (size > taken) {
+    ScrStr *more = scr_insp_more_items((double)(size - taken));
     scr_insp_entry(more, false);
     scr_str_release(more);
   }
@@ -4907,6 +5005,14 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
   }
   scr_str_release(text);
   return ib_take(&indented);
+}
+
+/* assert.ifError reaches util.inspect's defaults through scr_optional.h
+ * (a program links this unit only when one of its features needs it). */
+static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
+
+__attribute__((constructor)) static void scr_inspect_install(void) {
+  scr_optional_inspect = &scr_inspect_ops;
 }
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {

@@ -328,6 +328,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "post",
     "profile",
     "queue",
+    "self_build",
   ]);
   for (const [lane, output] of Object.entries(outputs))
     expect(output, lane).toBe(`\${{ steps.lanes.outputs.${lane} || 'false' }}`);
@@ -380,6 +381,7 @@ function runGate(
     bootstrap: "true",
     macos_smoke: "true",
     fast: "true",
+    self_build: "true",
   },
   tier = "full",
   mode: "full" | "queue" | "post" = "full",
@@ -488,6 +490,7 @@ test("the fast tier passes the required check on its own jobs, with every lane o
     profile: "false",
     islands: "false",
     fast: "true",
+    self_build: "false",
   };
   expect(runGate("true", {}, fastTier, "fast").status).toBe(0);
   for (const result of ["failure", "cancelled", "skipped"])

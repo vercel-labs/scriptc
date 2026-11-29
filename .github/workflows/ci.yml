@@ -705,8 +705,8 @@ jobs:
   # nothing that compiled the compiler's own source, so a shape scriptc refuses reached canary unbuilt (2026-11-28).
   # This lane runs `pnpm build:native-compiler` whenever the diff reaches packages/compiler/src.
   self_build:
-    needs: [validation_scope, lanes]
-    if: ${{ needs.lanes.outputs.fast == 'true' && needs.lanes.outputs.self_build == 'true' }}
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.fast == 'true' && needs.lanes.outputs.self_build == 'true' }}
     name: build (Linux x64, compiler self-build)
     runs-on: ubuntu-24.04
     # 15 minutes of compile on a hosted runner; the checker server and the 8 GiB heap fit.
@@ -1954,6 +1954,7 @@ jobs:
         tests_macos,
         tests_macos_smoke,
         native_linux,
+        self_build,
         effects,
         island_conformance,
         three_nodes_san,
@@ -2044,6 +2045,7 @@ jobs:
                   lane tests_macos "${{ needs.tests_macos.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane tests_macos_smoke "${{ needs.tests_macos_smoke.result }}" "${{ needs.lanes.outputs.macos_smoke }}"
                   lane native_linux "${{ needs.native_linux.result }}" "${{ needs.lanes.outputs.linux }}"
+                  lane self_build "${{ needs.self_build.result }}" "${{ needs.lanes.outputs.self_build }}"
                   lane effects "${{ needs.effects.result }}" "${{ needs.lanes.outputs.effects }}"
                   lane island_conformance "${{ needs.island_conformance.result }}" "${{ needs.lanes.outputs.islands }}"
                   lane three_nodes_san "${{ needs.three_nodes_san.result }}" "${{ needs.lanes.outputs.linux }}"

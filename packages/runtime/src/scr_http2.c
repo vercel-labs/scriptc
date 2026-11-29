@@ -2711,10 +2711,12 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
     break;
   }
   case SCR_H2_F_ALTSVC: {
-    /* origin length (2), origin, then the alternative service. */
-    if (n < 2) break;
+    /* origin length (2), origin, then the alternative service. A frame too
+     * short for its own origin length is malformed, and Node terminates the
+     * session rather than ignoring it. */
+    if (n < 2) goto proto_err;
     size_t olen = ((size_t)p[0] << 8) | p[1];
-    if (2 + olen > n) break;
+    if (2 + olen > n) goto proto_err;
     ScrStr *origin = scr_str_new((const char *)p + 2, olen);
     ScrStr *alt = scr_str_new((const char *)p + 2 + olen, n - 2 - olen);
     scr_h2_fire_altsvc(s, alt, origin, (double)stream_id);
@@ -2727,17 +2729,27 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
     /* Node accepts ORIGIN only on TLS sessions: a cleartext peer's frame is
      * read and discarded, with no 'origin' event. With no listener the
      * entries are not materialized at all; the frame-size limit above
-     * bounds the rest. */
-    if (!scr_http2_session_encrypted(s) || s->origin_ls.n == 0) break;
+     * bounds the rest. A frame that names a stream, or whose last entry
+     * runs past the payload, is discarded WHOLE (Node emits nothing for it,
+     * not the entries it could read). */
+    if (!scr_http2_session_encrypted(s) || s->origin_ls.n == 0 || stream_id != 0) break;
     ScrArr *origins = scr_arr_new(SCR_ELEM_STR, 4);
     size_t off = 0;
-    while (off + 2 <= n) {
+    bool complete = true;
+    while (off < n) {
+      if (off + 2 > n) {
+        complete = false;
+        break;
+      }
       size_t len = ((size_t)p[off] << 8) | p[off + 1];
-      if (off + 2 + len > n) break;
+      if (off + 2 + len > n) {
+        complete = false;
+        break;
+      }
       scr_arr_push_ref(origins, scr_str_new((const char *)p + off + 2, len));
       off += 2 + len;
     }
-    scr_h2_fire_origin(s, origins);
+    if (complete) scr_h2_fire_origin(s, origins);
     scr_arr_release(origins);
     if (scr_exc_pending()) return false;
     break;

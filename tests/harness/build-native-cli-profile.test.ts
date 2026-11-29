@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { load } from "js-yaml";
 import { expect, test } from "vitest";
-import { judgeProfileMatch } from "../../scripts/build-native-cli-profile.mjs";
+import { judgeProfileMatch, profileRecordPath } from "../../scripts/build-native-cli-profile.mjs";
 
 const match = (annotated: number, mismatched: number, extra: object = {}) => ({
   annotated,
@@ -56,6 +56,43 @@ test("a build laid out differently from the instrumented build is not judged", (
   });
 });
 
+test("a build within the record's share of mismatched functions passes", () => {
+  // The record describes 1000 functions, 10 of which the collecting build no
+  // longer matched. 0.5% of 1000 is 5, so a build may mismatch 15 and no more.
+  const recorded = { annotated: 990, mismatched: 10 };
+  expect(judgeProfileMatch(match(985, 15), { recorded })).toEqual({
+    summary:
+      "native compiler profile: 985 of 1000 profiled functions match (98.5%); 120 functions have no profile",
+  });
+});
+
+test("a build past the record's share fails with the refresh command", () => {
+  // One function past the 15 allowed above: 10 + 0.5% of the 1000 described + 1.
+  const recorded = { annotated: 990, mismatched: 10 };
+  const failure = `the native compiler profile describes 16 of the compiler's functions as changed, against 10 of 1000 when it was collected (more than 0.5% of what it describes has moved); refresh packages/compiler/native/cli.profdata.gz with \`node scripts/refresh-cli-profile.mjs --tsc-ts <tsc-ts checkout>\` on a Linux x64 host and commit it with its record`;
+  expect(judgeProfileMatch(match(984, 16), { recorded })).toEqual({
+    summary:
+      "native compiler profile: 984 of 1000 profiled functions match (98.4%); 120 functions have no profile",
+    failure,
+  });
+});
+
+test("a profile with no record keeps only the warning", () => {
+  // Today's committed profile has no record, so the guard stays inert and the
+  // warning is all a stale build reports until the first refresh writes one.
+  const stale = match(8999, 1001, { annotatedCounts: 900, mismatchedCounts: 100 });
+  const verdict = judgeProfileMatch(stale);
+  expect(verdict.failure).toBeUndefined();
+  expect(verdict.warning).toContain("below 95%");
+});
+
+test("a profile's record sits beside it with a .json name", () => {
+  expect(profileRecordPath("packages/compiler/native/cli.profdata.gz")).toBe(
+    "packages/compiler/native/cli.profdata.json",
+  );
+  expect(profileRecordPath("cli.profdata")).toBe("cli.profdata.json");
+});
+
 test("CI checks the committed profile in a build that keeps the committed layout", () => {
   const workflow = load(
     readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
@@ -101,7 +138,13 @@ test("the nightly profile refresh collects a profile on main and opens a pull re
   // not use, and the check would fail on it.
   expect(collect.env).toBeUndefined();
   const build = steps.find((step) => step.run?.includes("pnpm build:native-compiler"))!;
-  expect(build.env).toEqual({ SCRIPTC_NATIVE_PROFILE_CHECK: "1" });
+  // The build writes the record beside the profile it verified, and the pull
+  // request commits both, so a later build can tell how much of the profile
+  // the built compiler no longer matches.
+  expect(build.env).toEqual({
+    SCRIPTC_NATIVE_PROFILE_CHECK: "1",
+    SCRIPTC_NATIVE_PROFILE_RECORD: "${{ runner.temp }}/cli.profdata.json",
+  });
   // `tee` reports its own exit status, so without pipefail a build that fails
   // after printing its summary would pass this step, and the refresh would
   // open a pull request for a profile it could not build with.

@@ -82,15 +82,15 @@ assert-fences.ts:46:43 - error SC2020: 'assert.doesNotReject with an object-shap
   45 | // errValue key walk; corpus 2556 pins it)
   46 | void assert.doesNotReject(async () => {}, { name: "TypeError" }); // Node's own TypeError (function or RegExp only)
      |                                           ^~~~~~~~~~~~~~~~~~~~~
-  47 | assert.ifError(new Map<string, number>()); // no honest ifError rendering for this type
+  47 | assert.ifError(new Uint8Array(1)); // no honest ifError rendering for a typed array (its brand would not survive the copy)
 
   hint: Node rejects this form when the callback fails — use a class, a regex, a validation callback, or a bare call
 
-assert-fences.ts:47:16 - error SC2020: 'assert.ifError over 'Map<string, number>' values' is part of the standard library types but has no scriptc lowering yet
+assert-fences.ts:47:16 - error SC2020: 'assert.ifError over 'Uint8Array' values' is part of the standard library types but has no scriptc lowering yet
 
   46 | void assert.doesNotReject(async () => {}, { name: "TypeError" }); // Node's own TypeError (function or RegExp only)
-  47 | assert.ifError(new Map<string, number>()); // no honest ifError rendering for this type
-     |                ^~~~~~~~~~~~~~~~~~~~~~~~~
+  47 | assert.ifError(new Uint8Array(1)); // no honest ifError rendering for a typed array (its brand would not survive the copy)
+     |                ^~~~~~~~~~~~~~~~~
   48 | 
 
   hint: numbers, strings, booleans, Errors, null/undefined, and unions of those are the lowered forms

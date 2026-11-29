@@ -440,6 +440,7 @@ import {
   absentTrapLines,
   PARTIAL_DECLINE_TEXT,
   planRecordViews,
+  type RecordViews,
   recordViewFieldPtr,
   recordViewTest,
 } from "./record-views.js";
@@ -1240,10 +1241,12 @@ const SUSPEND_PREFIXES = [
 export function mentionsSuspension(text: string): boolean {
   return SUSPEND_PREFIXES.some((prefix) => text.includes(prefix)) && SUSPENDS.test(text);
 }
-/** The suspensions of a fiber body's own awaits, which its stackless
- * coroutine form suspends itself at instead. */
+/** The suspensions of a fiber body's own awaits and module-dependency waits,
+ * which its stackless coroutine form suspends itself at instead: an await
+ * takes its one turn, and an internal module wait continues in place when
+ * the dependency has completed. */
 const AWAIT_SUSPENSIONS =
-  /@(?:scr_await_(?:void|f64|bool|str|ref|hop|dyn_value)\b|sc_a[wd]_[A-Za-z0-9_]+)/g;
+  /@(?:scr_(?:await_(?:void|f64|bool|str|ref|hop|dyn_value)\b|module_await\b)|sc_a[wd]_[A-Za-z0-9_]+)/g;
 /** The suspensions of a fiber generator body's own yields, which its
  * coroutine form also suspends itself at. */
 const YIELD_SUSPENSIONS = /@scr_(?:gen_yield_(?:f64|bool|ref))\b/g;
@@ -2228,6 +2231,8 @@ export class LlEmitter {
   readonly liveViewsReadOnly: boolean;
   /** IrModule.sloppyDynWrites: untyped writes in sloppy-mode code. */
   readonly sloppyDynWrites: ReadonlySet<string>;
+  /** IrModule.sloppyArrayWrites: array element writes in sloppy-mode code. */
+  readonly sloppyArrayWrites: ReadonlySet<string>;
   /** IrModule.foreignElementKeys: element keys whose arrays can hold
    * SCR_ARR_FOREIGN elements. */
   readonly foreignElementKeys: ReadonlySet<string>;
@@ -2653,6 +2658,7 @@ export class LlEmitter {
     this.staticArrayTables = findStaticArrayTables(mod);
     this.untypedIntegrity = mod.untypedIntegrity === true;
     this.sloppyDynWrites = new Set(mod.sloppyDynWrites ?? []);
+    this.sloppyArrayWrites = new Set(mod.sloppyArrayWrites ?? []);
     this.liveViewsReadOnly =
       mod.lib === undefined &&
       !this.untypedIntegrity &&
@@ -2667,6 +2673,10 @@ export class LlEmitter {
     this.ffiExtendNarrowIntegers =
       options.wasi === true || ffiExtendsNarrowIntegers(options.targetTriple);
     this.wasi = options.wasi === true;
+    /* Native synchronous generators run as stackless coroutines on
+     * single-threaded executables only. Worker executables' async bodies
+     * take the same form (stacklessAsyncAllowed): their coroutine frame
+     * allocator uses the thread-local arena's out-of-line path. */
     this.stacklessGenerators = !this.wasi && mod.workers !== true && this.debug === null;
     this.stackObjects = this.debug === null;
     // An empty triple targets the host, as for executableTls below: the
@@ -2787,7 +2797,8 @@ export class LlEmitter {
     // A stackless call's eager prefix borrows its caller's stack; the
     // runtime moves deep prefix nests to a fresh stack using the guard,
     // which Windows lacks.
-    this.stacklessAsyncAllowed = this.stacklessGenerators && mod.lib === undefined && !windows;
+    this.stacklessAsyncAllowed =
+      !this.wasi && this.debug === null && mod.lib === undefined && !windows;
     // With positioned frames a recursive function that can create no Error
     // gives its frame up too. The one error it can raise is the stack
     // guard's, and a frame is 16 bytes of every call: an unoptimized build
@@ -2855,6 +2866,33 @@ export class LlEmitter {
       options.debugSources === undefined && inlineArraysApply(mod, options)
         ? planInlineArrays(mod, programLifetimeClassOf(mod))
         : NO_INLINE_ARRAYS;
+    this.prototypeOverrideShapes = prototypeShapeIds(mod);
+    this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
+    const traced = computeTraced(
+      mod,
+      dynamicStores,
+      cycleMutability,
+      this.prototypeOverrideShapes,
+      this.forcedCyclicArrayKinds,
+    );
+    // A record view aliases its source: a write through either name replaces
+    // a field the other reads. Every analysis from the walk borrows on asks
+    // which fields keep their values (immutableFields), so the alias marks
+    // come first. The views are planned here from the traced shapes known so
+    // far; the final plan below can only drop pairs from this one (more
+    // traced shapes exclude more targets), so these marks cover it.
+    if (this.immutableFields !== null)
+      this.immutableFields.markViewAliases(
+        recordViewAliases(
+          planRecordViews(mod, {
+            traced: (id) => traced.shapes.has(`record:${id}`),
+            excluded: (id) =>
+              this.nullableUnions.shapeNumber(id) !== 0 ||
+              this.publishedTypes?.recordGuarded(id) === true,
+            workers: mod.workers === true,
+          }),
+        ),
+      );
     const walkParameters = new Map<string, Set<number>>();
     if (this.debug === null) {
       const host = {
@@ -2934,15 +2972,6 @@ export class LlEmitter {
     // to reference anything and every class or union that holds it inherits
     // that answer. A checked-dynamic receiver can be any record, so every
     // shape then carries the slot.
-    this.prototypeOverrideShapes = prototypeShapeIds(mod);
-    this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
-    const traced = computeTraced(
-      mod,
-      dynamicStores,
-      cycleMutability,
-      this.prototypeOverrideShapes,
-      this.forcedCyclicArrayKinds,
-    );
     // The shapes the collector must nominate and walk when weak-collection
     // keys give more of them the header (ShapeHost.weakOnly). A library
     // keeps every traced type the collector's: scr_weak_traces is the
@@ -3171,6 +3200,13 @@ export class LlEmitter {
       });
       this.shapeHost.recordViews = views;
       this.recordViewTargets = views.targets as Set<string>;
+      // A view aliases its source: a write through either name replaces a
+      // field the other reads, so neither shape's fields keep their values
+      // while the object lives. Without this a read of the wider name is
+      // lent to a call whose other argument (or the callee) writes the field
+      // through the narrower name and frees the string while it is borrowed.
+      if (this.immutableFields !== null)
+        this.immutableFields.markViewAliases(recordViewAliases(views));
       // A partial record assertion without a view would compile into a
       // checked conversion that throws every time it runs: name it instead.
       const refused = views.declinedPartials.map(
@@ -3847,8 +3883,13 @@ export class LlEmitter {
    * coroutine form replaces, and may call no function that parks. The
    * coroutine form is then emitted and must pass the same test with no
    * exceptions (its frame bookkeeping excepted); otherwise the fiber form
-   * stays. Bodies that never suspend stay fiberless, and module evaluation
-   * bodies keep fibers as they do there. A `dyn` result settles the promise
+   * stays. Bodies that never suspend stay fiberless. A module evaluation
+   * body that awaits a dependency (an internal `module.await`, which the
+   * coroutine form suspends itself at with no hop when the dependency has
+   * already completed) is a candidate like any other: its synchronous import
+   * graph then runs on the stack that spawned the evaluation instead of on
+   * a fiber, which is the main thread's stack for the program's own
+   * initialization. A `dyn` result settles the promise
    * through the resolution procedure, which never parks the body: a promise
    * it holds is adopted by a reaction on it (scr_promise_resolve_dyn). The
    * runtime traps if a stackless body ever parks. */
@@ -3857,8 +3898,11 @@ export class LlEmitter {
     const parks = this.parkingFunctions();
     if (parks === null) return;
     // Coroutine bodies emitted below are the only inline-await callers, and
-    // replacing their text changes no other function's parking.
-    this.inlineAwaitable = this.neverParkingAsync(parks);
+    // replacing their text changes no other function's parking. Worker
+    // programs keep fiberless bodies on fibers (fiberlessAsyncFunctions),
+    // so no callee has an inline await entry there.
+    this.inlineAwaitable =
+      this.mod.workers === true ? new Set<string>() : this.neverParkingAsync(parks);
     const qualifies = (fn: IrFunction, text: string, suspends: RegExp): boolean => {
       if (suspends.test(text)) return false;
       for (const callee of this.mentionedFunctions(text))
@@ -3867,7 +3911,9 @@ export class LlEmitter {
     };
     this.mod.functions.forEach((fn, index) => {
       if (fn.async !== true) return;
-      if (fn.asyncCacheGlobal !== undefined || fn.asyncCycleCacheGlobal !== undefined) return;
+      // Worker executables keep their generators' fibers; their async
+      // bodies take the coroutine form.
+      if (fn.generator !== undefined && !this.stacklessGenerators) return;
       if (!parks.has(fn.name)) return;
       // An async generator's body also suspends at its own yields.
       let fiberText = textOfPart(fnDefs[index]!).replace(AWAIT_SUSPENSIONS, "");
@@ -9409,6 +9455,7 @@ export class LlEmitter {
     index = f64Lit(0),
     count = f64Lit(0),
     third: string | null = null,
+    sloppy = false,
   ): string | null {
     const published = this.publishedTypes;
     if (published?.containerGuarded(arrType) !== true) return null;
@@ -9416,7 +9463,10 @@ export class LlEmitter {
     // The cold block below holds the answer; the join must see it through a
     // slot that the entry block dominates. Only the ops whose walk can end
     // with no write at all need it.
-    const answered = op === 7 || op === 8 || op === 9 || op === 11;
+    // A sloppy element write can be an ignored no-op too (an element of a
+    // frozen array), so the caller must skip the store when it is.
+    const answered =
+      op === 7 || op === 8 || op === 9 || op === 11 || (sloppy && (op === 0 || op === 3));
     const noOpSlot = answered ? B.slot() : null;
     if (noOpSlot !== null) {
       B.entryAllocas.push(`${noOpSlot} = alloca i1`);
@@ -9427,10 +9477,13 @@ export class LlEmitter {
       ? this.emitFrozenArrayTest(arr, guards.published)
       : this.emitPublishedTest(arr);
     const code = B.tmp();
+    // Sloppy-mode element writes and deletes answer like Node's [[Set]]:
+    // an ignored write, not a TypeError (the sloppy guard decides).
+    const direct = sloppy ? "scr_throw_published_array_sloppy" : "scr_throw_published_array";
     if (third === null) {
-      this.declare(`declare i32 @scr_throw_published_array(i32, ptr, double, double)`);
+      this.declare(`declare i32 @${direct}(i32, ptr, double, double)`);
       B.line(
-        `${code} = call i32 @scr_throw_published_array(i32 ${op}, ptr ${arr}, double ${index}, double ${count})`,
+        `${code} = call i32 @${direct}(i32 ${op}, ptr ${arr}, double ${index}, double ${count})`,
       );
     } else {
       this.declare(
@@ -10607,3 +10660,15 @@ for (const op of [
   registerContentReplay(op, (emitter, args) => emitter.walkers.replayHelper(op, args));
 for (const op of ["publish.walker", "publish.refusal"])
   registerContentReplay(op, (emitter, args) => emitter.publishWalkers.replayHelper(op, args));
+
+/** The record types a view plan aliases: every view target and source. */
+function recordViewAliases(views: RecordViews): Set<string> {
+  const aliases = new Set<string>();
+  for (const target of views.targets) {
+    aliases.add(target);
+    for (const source of views.sources(target)) aliases.add(source);
+  }
+  for (const target of views.partialTargets) aliases.add(target);
+  for (const source of views.partialSources) aliases.add(source);
+  return aliases;
+}

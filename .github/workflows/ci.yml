@@ -408,7 +408,11 @@ jobs:
             exit 0
           fi
           changed=$(git diff --name-only --no-color "$BASE" "$HEAD" || true)
-          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|packages/llvm-[^/]+/|native/llvm-codegen/|\.github/actions/native-packages/|\.github/actions/llvm-linux/)'; then
+          # Every input the native build reads: the runtime sources and
+          # vendor, the pack scripts and profiles, the helper sources, the
+          # pinned toolchains (LLVM digest, Zig) and the actions that install
+          # them. A changed one invalidates the artifact.
+          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|packages/llvm-[^/]+/|native/llvm-codegen/|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/zig/)'; then
             echo "The batch changes a native build input: build."
             exit 0
           fi
@@ -433,17 +437,12 @@ jobs:
             if ! gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "native-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/native"; then
               continue
             fi
-            # upload-artifact(1) roots multiple paths at their least common
-            # ancestor (`packages`), so the trees arrive either as
-            # packages/<pkg> or as <pkg>; accept both and then require the two
-            # files the build would have produced.
-            for dir in llvm-linux-x64-gnu runtime-linux-x64-gnu; do
-              if [ -d "$RUNNER_TEMP/native/$dir" ]; then
-                cp -a "$RUNNER_TEMP/native/$dir" packages/
-              elif [ -d "$RUNNER_TEMP/native/packages/$dir" ]; then
-                cp -a "$RUNNER_TEMP/native/packages/$dir" packages/
-              fi
-            done
+            # The artifact is one tar of both trees: upload-artifact does not
+            # carry file modes, and the helper binary must stay executable.
+            if ! tar -xzf "$RUNNER_TEMP/native/native-linux-x64-gnu.tar.gz" -C .; then
+              echo "The artifact did not unpack: build."
+              continue
+            fi
             if [ ! -x packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen ] || [ ! -f packages/runtime-linux-x64-gnu/runtime-pack.json ]; then
               echo "The artifact is incomplete: build."
               continue
@@ -459,16 +458,21 @@ jobs:
           target: linux-x64-gnu
       # Publish the build for the merge queue: a batch whose diff leaves the
       # native build inputs alone reuses this commit's packages instead of
-      # rebuilding them. ~93 MB (helper 23 MB, runtime pack 70 MB).
+      # rebuilding them. A tar keeps the helper's executable bit, which
+      # upload-artifact does not carry. ~93 MB (helper 23 MB, pack 70 MB).
+      - name: Package the native build for the merge queue
+        if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
+        run: |
+          tar -czf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz" \
+            packages/llvm-linux-x64-gnu/bin \
+            packages/runtime-linux-x64-gnu/artifacts \
+            packages/runtime-linux-x64-gnu/runtime-pack.json
       - name: Save native packages for the merge queue
         if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-linux-x64-gnu-${{ github.sha }}
-          path: |
-            packages/llvm-linux-x64-gnu/bin
-            packages/runtime-linux-x64-gnu/artifacts
-            packages/runtime-linux-x64-gnu/runtime-pack.json
+          path: ${{ runner.temp }}/native-linux-x64-gnu.tar.gz
           retention-days: 2
           compression-level: 6
       - uses: ./.github/actions/icu-downloads

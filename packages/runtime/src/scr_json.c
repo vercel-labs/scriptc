@@ -27637,7 +27637,12 @@ static ScrStr *scr_dyn_to_string_method_args(const ScrDyn *d, const ScrStr *enc,
     /* An explicit `.toString()` on a plain object answers the inherited
      * Object.prototype.toString (its tag, or its Symbol.toStringTag).
      * Symbol.toPrimitive belongs to String(obj) and templates, which
-     * scr_dyn_to_string performs. */
+     * scr_dyn_to_string performs. A checked Error view answers
+     * Error.prototype.toString (name: message, or whichever half is set)
+     * like the ToString path, not the object tag. */
+    if (scr_dyn_error_encoding(d) && !scr_dyn_property_owner(d, "toString", 8)) {
+      return scr_dyn_error_string(d);
+    }
     return scr_dyn_object_tag(d);
   }
   return scr_dyn_to_string(d, enc);

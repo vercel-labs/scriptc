@@ -130,6 +130,11 @@ export function withChildArgsCheck(
   },
   loc: SrcLoc,
   sourceOrder?: readonly ChildEvalStep[],
+  /** Rewrites the launch's arguments from the held ones, after every
+   * evaluation step and every check: the runtime-`shell` form picks the
+   * command and argv at run time while the checks still see the file and
+   * its list. */
+  adaptArgs?: (args: readonly IrExpr[]) => readonly IrExpr[],
 ): IrExpr {
   const passes = (e: IrExpr | undefined, mayBeEmpty: boolean): boolean =>
     e === undefined ||
@@ -281,7 +286,8 @@ export function withChildArgsCheck(
     }
     if (limit.arm) stmts.push(maxBufferCall(value, true));
   }
-  return { kind: "seqExpr", stmts, result: { ...launch, args }, type: launch.type, loc };
+  const result = { ...launch, args: [...(adaptArgs === undefined ? args : adaptArgs(args))] };
+  return { kind: "seqExpr", stmts, result, type: launch.type, loc };
 }
 
 /** A stdio value whose TYPE is a union of supported literals — the

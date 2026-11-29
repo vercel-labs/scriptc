@@ -13,7 +13,9 @@ if (isMainThread) {
   const worker = new Worker(new URL(import.meta.url));
   worker.on("message", (message: string) => {
     console.log("message", message);
-    worker.terminate().then((code) => console.log("terminated", code));
+    // Node resolves terminate() with 0 or 1 from run to run; the worker's
+    // termination is the assertion here, not that value.
+    worker.terminate().then(() => console.log("terminated"));
   });
 } else {
   void hold();

@@ -103,10 +103,17 @@ typedef struct ScrWorkerView {
   ScrCpuWait *cpu_wait;
   int cpu_seq;
   struct ScrWorkerView *next;
+  /* This thread's live views, for the owner hook: the emitter can outlive its
+   * view, and the collector can free the view before a queued notification
+   * arrives, so the hook answers only contexts that are still in this list. */
+  struct ScrWorkerView *live_next;
 } ScrWorkerView;
 
 static SCR_TL ScrMailbox *scr_worker_events;
 static SCR_TL ScrWorkerView *scr_worker_views;
+/* Every live view on this thread, in one list the owner hook can check a
+ * context against (views whose emitter outlived them are gone from it). */
+static SCR_TL ScrWorkerView *scr_worker_live_views;
 static SCR_TL ScrWorkerView *scr_worker_port;
 /* this thread's MessageChannel ports (registry references) */
 static SCR_TL ScrWorkerView *scr_channel_ports;
@@ -236,10 +243,18 @@ static void scr_worker_view_gcfree(void *ptr) {
   ScrWorkerView *view = ptr;
   /* Both the reference-count destructor and the cycle collector end here,
    * so the port's listener order (its allocation and its retained event
-   * names) is released on either path. The owner hook is cleared here too:
-   * a once wrapper from rawListeners() can keep the emitter alive past the
-   * view, and a later add or remove must not reach the freed view. */
-  if (view->events) scr_emitter_observe(view->events, NULL, NULL);
+   * names) is released on either path. The live-view list drops this view
+   * first: an owner notification arriving later finds the context gone and
+   * returns without reading it. This path must not dereference the tracked
+   * emitter child, because the collector frees in traversal order and can
+   * free it first; the destructor detaches the hook when it runs. */
+  for (ScrWorkerView **slot = &scr_worker_live_views; *slot != NULL;
+       slot = &(*slot)->live_next) {
+    if (*slot != view) continue;
+    *slot = view->live_next;
+    break;
+  }
+  view->live_next = NULL;
   scr_worker_order_clear(view);
   scr_worker_thread_release(view->thread);
   if (view->broadcast && view->channel && !view->closed) scr_broadcast_leave(view->channel);
@@ -416,6 +431,14 @@ static void scr_worker_drop_if_empty(ScrWorkerView *view, const ScrStr *name) {
 }
 
 static void scr_worker_message_listeners(void *ptr, const ScrStr *name, bool present) {
+  bool live = false;
+  for (ScrWorkerView *candidate = scr_worker_live_views; candidate != NULL;
+       candidate = candidate->live_next)
+    if ((void *)candidate == ptr) {
+      live = true;
+      break;
+    }
+  if (!live) return; /* the view is gone; its emitter outlived it */
   ScrWorkerView *view = ptr;
   if (present) scr_worker_order_note(view, name, false);
   else scr_worker_drop_if_empty(view, name);
@@ -456,6 +479,8 @@ static ScrWorkerView *scr_worker_view_new(bool port) {
   view->rc = 1;
   view->port = port;
   view->referenced = !port;
+  view->live_next = scr_worker_live_views;
+  scr_worker_live_views = view;
   view->events = scr_emitter_new();
   view->events->cls = port ? "MessagePort" : "Worker";
   scr_emitter_observe(view->events, scr_worker_message_listeners, view);

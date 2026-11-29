@@ -514,6 +514,11 @@ static ScrDyn *scr_child_abort_thunk(ScrClosure *clo, ScrDyn *const *args, size_
  * signal unless it installs the subscription. */
 static void scr_child_arm_signal(ScrChild *c, ScrDyn *signal, ScrAbortAddFn add);
 
+/* Starts the loop's read of a stream (defined with the stream machinery
+ * below). */
+static void scr_child_stream_capture_begin(ScrChildStream *s);
+static void scr_ipc_abandon(ScrIpc *ipc);
+
 #ifdef _WIN32
 /* ── Windows arm: real children via CreateProcessW ────────────────────
  * The POSIX arm below owns the corresponding implementation; this arm
@@ -2301,6 +2306,40 @@ static ScrChildStream *scr_child_stream_new(HANDLE h) {
   return s;
 }
 
+/* A failed spawn's husk: the pipe can never deliver to a program that
+ * never had a child, so drop the registry's reference (the ended sweep
+ * would do it only for an armed stream, which a husk never becomes), close
+ * the read end, and answer EOF from here on. The child's own reference
+ * keeps the husk object for child.stdout/stderr reads. */
+static void scr_child_stream_fail_end(ScrChildStream *s) {
+  if (s == NULL || s->fd < 0) return;
+  /* Both write ends closed with the failure, so the pipe is at EOF. A husk
+   * with a consumer is armed and the loop's read path delivers Node's
+   * 'end' and closes it; one without a consumer has nothing to deliver and
+   * would sit in the registry forever, so it is ended right here. */
+  if (s->n_end > 0 || s->n_data > 0) {
+    /* A consumer subscribes: start the capture the loop reads through, so
+     * the pipe's EOF is actually read, 'end' fires and the stream ends
+     * (arming alone registers readiness but never reads a husk nobody
+     * pulled from, which left 'end'-only consumers leaking). */
+    scr_child_stream_capture_begin(s);
+    return;
+  }
+  ScrChildStream **link = &scr_child_streams;
+  while (*link != NULL) {
+    if (*link == s) {
+      *link = s->next;
+      s->next = NULL;
+      scr_child_stream_release(s); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+  close(s->fd);
+  s->fd = -1;
+  s->eof = true;
+}
+
 static void scr_child_stream_capture_begin(ScrChildStream *s) {
   if (s == NULL || s->eof || s->h == NULL || s->capture) return;
   bool was_watching = scr_child_stream_watching(s);
@@ -3800,7 +3839,7 @@ static void scr_child_settle_in(ScrChild *c) {
     /* A failed launch never uses its channel: close the parent side here
      * so a program that fails spawns in a loop cannot accumulate fds. */
     if (c->ipc != NULL) {
-      scr_ipc_release(c->ipc);
+      scr_ipc_abandon(c->ipc);
       c->ipc = NULL;
       c->channel_reffed = false;
     }
@@ -6025,6 +6064,40 @@ static ScrChildStream *scr_child_stream_new(int fd) {
   return s;
 }
 
+/* A failed spawn's husk: the pipe can never deliver to a program that
+ * never had a child, so drop the registry's reference (the ended sweep
+ * would do it only for an armed stream, which a husk never becomes), close
+ * the read end, and answer EOF from here on. The child's own reference
+ * keeps the husk object for child.stdout/stderr reads. */
+static void scr_child_stream_fail_end(ScrChildStream *s) {
+  if (s == NULL || s->fd < 0) return;
+  /* Both write ends closed with the failure, so the pipe is at EOF. A husk
+   * with a consumer is armed and the loop's read path delivers Node's
+   * 'end' and closes it; one without a consumer has nothing to deliver and
+   * would sit in the registry forever, so it is ended right here. */
+  if (s->n_end > 0 || s->n_data > 0) {
+    /* A consumer subscribes: start the capture the loop reads through, so
+     * the pipe's EOF is actually read, 'end' fires and the stream ends
+     * (arming alone registers readiness but never reads a husk nobody
+     * pulled from, which left 'end'-only consumers leaking). */
+    scr_child_stream_capture_begin(s);
+    return;
+  }
+  ScrChildStream **link = &scr_child_streams;
+  while (*link != NULL) {
+    if (*link == s) {
+      *link = s->next;
+      s->next = NULL;
+      scr_child_stream_release(s); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+  close(s->fd);
+  s->fd = -1;
+  s->eof = true;
+}
+
 static void scr_child_stream_capture_begin(ScrChildStream *s) {
   if (s == NULL || s->eof || s->fd < 0 || s->capture) return;
   bool was_watching = scr_child_stream_watching(s);
@@ -8095,10 +8168,12 @@ static void scr_child_settle_in(ScrChild *c) {
     /* A failed launch never uses its channel: close the parent side here
      * so a program that fails spawns in a loop cannot accumulate fds. */
     if (c->ipc != NULL) {
-      scr_ipc_release(c->ipc);
+      scr_ipc_abandon(c->ipc);
       c->ipc = NULL;
       c->channel_reffed = false;
     }
+    scr_child_stream_fail_end(c->out_stream);
+    scr_child_stream_fail_end(c->err_stream);
     if (c->n_err == 0 && c->exec_cb == NULL) {
       /* Node: an 'error' event with no listener is an uncaught throw.
        * _Exit skips atexit handlers (the RC audit above all) on purpose —
@@ -9698,6 +9773,43 @@ static void scr_ipc_drop_writer_error(ScrIpc *ipc) {
     break;
   }
   ipc->writer_error_cb = NULL;
+}
+
+/* A failed spawn's channel: its reader is a stream in the registry (the
+ * same reference a husk holds), so it is ended first and then released. */
+/* A writer the failure path ends: the registry holds its own reference, so
+ * it is unlinked before the release, exactly like a failed spawn's husk. */
+static void scr_child_writer_abandon(ScrChildWriter *w) {
+  if (w == NULL) return;
+  ScrChildWriter **link = &scr_child_writers;
+  while (*link != NULL) {
+    if (*link == w) {
+      *link = w->next;
+      w->next = NULL;
+      scr_child_writer_release(w); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+}
+
+/* A failed spawn's channel: its reader is a stream in the registry and its
+ * writer in the writers registry (the same references a husk holds), so both
+ * are ended first and then released. */
+static void scr_ipc_unregister(ScrIpc *ipc);
+
+static void scr_ipc_abandon(ScrIpc *ipc) {
+  if (ipc == NULL) return;
+  /* The writer holds the channel's error closure, whose captures retain the
+   * channel: dropping the writer's listeners breaks that cycle, so the
+   * releases below reach zero and the writer's descriptor closes. */
+  if (ipc->writer != NULL) scr_child_writer_drop_listeners(ipc->writer);
+  scr_child_stream_fail_end(ipc->reader);
+  scr_child_writer_abandon(ipc->writer);
+  /* The service registry holds its own reference; a failed launch never
+   * takes it back on its own, so the writer's descriptor would survive. */
+  scr_ipc_unregister(ipc);
+  scr_ipc_release(ipc);
 }
 
 static void scr_ipc_release(ScrIpc *ipc) {

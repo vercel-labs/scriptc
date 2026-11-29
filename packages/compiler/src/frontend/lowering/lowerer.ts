@@ -11181,6 +11181,28 @@ export class Lowerer {
     }
   }
 
+  /** Whether `expression` reads a JavaScript binding whose storage a
+   * missing-property admission widened (checked-dynamic). */
+  widenedRuntimeValue(expression: ts.Expression): boolean {
+    let value: ts.Expression = expression;
+    while (ts.isParenthesizedExpression(value)) value = value.expression;
+    if (!ts.isIdentifier(value)) return false;
+    const symbol = this.resolveValueSymbol(value);
+    return symbol !== null && this.jsWidenedBindings.has(symbol);
+  }
+
+  /** Whether an array literal spreads a binding whose storage preflight
+   * widened (analyzeJsMissingPropertyArguments, analyzeJsWidenedBindings). */
+  private spreadsWidenedJsValue(literal: ts.ArrayLiteralExpression): boolean {
+    return literal.elements.nodes.some((element) => {
+      if (!ts.isSpreadElement(element)) return false;
+      let source: ts.Expression = element.expression;
+      while (ts.isParenthesizedExpression(source)) source = source.expression;
+      if (this.widenedRuntimeValue(source)) return true;
+      return ts.isArrayLiteralExpression(source) && this.spreadsWidenedJsValue(source);
+    });
+  }
+
   /** Whether `expression` reads a JavaScript field or accessor whose storage
    * follows the values the program writes instead of its JSDoc type
    * (jsWidenedFields, jsWidenedAccessors). */
@@ -11712,6 +11734,27 @@ export class Lowerer {
         ) {
           const symbol = this.resolveValueSymbol(node.name);
           if (symbol && !this.runtimeOptionalBindingTypes.has(symbol)) widenBinding(symbol);
+          return undefined;
+        }
+        // An array literal that spreads a widened JavaScript value
+        // (`const copy = [...list]` over an admitted push target): the copy
+        // holds the elements the source holds, so its element slot follows
+        // them (an array of checked-dynamic values) and a read of a missing
+        // member answers undefined. The checker types the copy from the
+        // source's declaration, which the widened source no longer keeps.
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.initializer !== undefined &&
+          ts.isArrayLiteralExpression(node.initializer) &&
+          this.spreadsWidenedJsValue(node.initializer)
+        ) {
+          const symbol = this.resolveValueSymbol(node.name);
+          if (symbol && !this.runtimeOptionalBindingTypes.has(symbol)) {
+            this.runtimeOptionalBindingTypes.set(symbol, DYN);
+            const global = this.globalsBySymbol.get(symbol);
+            if (global) global.type = DYN;
+          }
           return undefined;
         }
         // An annotated binding whose initializer the checker cannot show

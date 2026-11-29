@@ -240,6 +240,19 @@ function patternTupleContext(lowerer: Lowerer, expr: ts.ArrayLiteralExpression):
   );
 }
 
+/** Whether an expression spreads a binding whose storage a missing-property
+ * admission widened, through any nesting of array literals. */
+function spreadsWidenedRuntimeValue(lowerer: Lowerer, expression: ts.Expression): boolean {
+  let value: ts.Expression = expression;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  if (lowerer.widenedRuntimeValue(value)) return true;
+  if (!ts.isArrayLiteralExpression(value)) return false;
+  return value.elements.nodes.some(
+    (element) =>
+      ts.isSpreadElement(element) && spreadsWidenedRuntimeValue(lowerer, element.expression),
+  );
+}
+
 export function lowerArrayLiteral(
   lowerer: Lowerer,
   expr: ts.ArrayLiteralExpression,
@@ -525,6 +538,21 @@ export function lowerArrayLiteral(
     mapped?.kind === "array" &&
     mapped.elem.kind === "union" &&
     expr.elements.nodes.some(ts.isObjectLiteralExpression)
+  )
+    mapped = DYN;
+
+  // A JavaScript literal that spreads a binding whose storage a
+  // missing-property admission widened: the copy holds the elements the
+  // source holds, so its element slot follows them (checked-dynamic) instead
+  // of validating each into the checker's declared element type, where a
+  // missing member would throw at its first read.
+  if (
+    mapped?.kind === "array" &&
+    mapped.elem.kind !== "dyn" &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    expr.elements.nodes.some(
+      (el) => ts.isSpreadElement(el) && spreadsWidenedRuntimeValue(lowerer, el.expression),
+    )
   )
     mapped = DYN;
 

@@ -32,6 +32,29 @@ const list = []
 list.push({ first: "one" })
 console.log(list.length, list[0].second)
 
+// A spread copy of the array holds the elements the program pushed, and a
+// property read on a copy element answers what the element holds.
+const copy = [...list]
+console.log(copy.length, copy[0].first, typeof copy[0].second)
+const mixed = [{ first: "b", second: "b" }, ...list]
+console.log(mixed.length, mixed[1].first, typeof mixed[1].second)
+const nested = [...[...list]]
+console.log(nested.length, nested[0].first, typeof nested[0].second)
+const slicedCopy = [...list].slice()
+console.log(slicedCopy.length, slicedCopy[0].first, typeof slicedCopy[0].second)
+
+// The other array operations over the same array stay Node-identical.
+const fromIt = Array.from(list)
+const sliced = list.slice()
+const joined = list.concat()
+console.log(fromIt.length, typeof fromIt[0].second)
+console.log(sliced.length, typeof sliced[0].second)
+console.log(joined.length, typeof joined[0].second)
+for (const item of list) console.log(item.first, typeof item.second)
+console.log(JSON.stringify(list))
+const [head = { first: "none", second: "none" }] = list
+console.log(head.first, typeof head.second)
+
 // A class value where a generic declaration requires a typed record.
 function TagClass() {}
 TagClass.value = 1

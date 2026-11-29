@@ -11,6 +11,7 @@ import {
   cycleEarlyBindings,
   locOf,
   moduleEarlyBindings,
+  referenceNameKeyOf,
   type CycleEarlyBinding,
 } from "../program.js";
 import { unsupportedDiag } from "../../diagnostics/diagnostic.js";
@@ -39,6 +40,10 @@ export interface CycleInitFlag {
   settled: ReadonlySet<ts.SourceFile>;
   /** Local names other files import the binding under, by file name. */
   localNames?: ReadonlyMap<string, string>;
+  /** The exported property each namespace member reference spells, by
+   * reference position (referenceNameKeyOf): Node's namespace read names
+   * that property, which a re-export can differ from the declaration. */
+  referenceNames?: ReadonlyMap<string, string>;
   /** True for a binding of an import cycle. A binding flagged only for its
    * own module's early calls is checked opportunistically: whatever cannot
    * be checked keeps the unchecked behavior instead of refusing. */
@@ -446,10 +451,59 @@ function resolvesTo(
   return referenced === symbol;
 }
 
+/** The exported names the program spells for a class: every named export
+ * that resolves to it (`export { Sink as Alias }`, `export { C } from
+ * "./c"`) and `default` for a default-exported class declaration. A
+ * namespace member read spells one of these, not the declared name, so
+ * the reference scans must look for them too. Cached per program: the
+ * scans ask once per class and file. */
+const classExportNamesCache = new WeakMap<ts.Program, Map<ts.Symbol, Set<string>>>();
+function classExportNames(lowerer: Lowerer, symbol: ts.Symbol): Set<string> {
+  let bySymbol = classExportNamesCache.get(lowerer.program);
+  if (bySymbol === undefined) {
+    bySymbol = new Map();
+    classExportNamesCache.set(lowerer.program, bySymbol);
+  }
+  const cached = bySymbol.get(symbol);
+  if (cached !== undefined) return cached;
+  const names = new Set<string>();
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    for (const stmt of sf.statements.nodes) {
+      if (
+        (ts.isClassDeclaration(stmt) || ts.isFunctionDeclaration(stmt)) &&
+        stmt.name !== undefined &&
+        (ts.getCombinedModifierFlags(stmt) & ts.ModifierFlags.Default) !== 0
+      ) {
+        if (
+          ts.isClassDeclaration(stmt) &&
+          lowerer.checker.getSymbolAtLocation(stmt.name) === symbol
+        )
+          names.add("default");
+        continue;
+      }
+      if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly) continue;
+      const clause = stmt.exportClause;
+      if (clause === undefined || !ts.isNamedExports(clause)) continue;
+      for (const el of clause.elements.nodes) {
+        if (el.isTypeOnly) continue;
+        const local = el.propertyName ?? el.name;
+        let sym = lowerer.checker.getSymbolAtLocation(local);
+        if (sym !== undefined && sym.flags & ts.SymbolFlags.Alias)
+          sym = lowerer.checker.getAliasedSymbol(sym);
+        if (sym === symbol) names.add(el.name.text);
+      }
+    }
+  }
+  bySymbol.set(symbol, names);
+  return names;
+}
+
 /** The local names under which `sf` can spell the class: its declared name
  * (when the file's text contains it) and, with `aliases`, the local names
  * of the file's imports that resolve to it (`import { Sink as Alias }`, a
- * default import, a re-exported name). */
+ * default import, a re-exported name) and the exported names its namespace
+ * import reads spell (`ns.Alias` for `export { Sink as Alias }`). */
 function classLocalNames(
   lowerer: Lowerer,
   sf: ts.SourceFile,
@@ -460,6 +514,8 @@ function classLocalNames(
   const names = new Set<string>();
   if (ts.sourceTextIncludes(sf, declared)) names.add(declared);
   if (!aliases) return names;
+  for (const exported of classExportNames(lowerer, symbol))
+    if (!names.has(exported) && ts.sourceTextIncludes(sf, exported)) names.add(exported);
   for (const statement of sf.statements.nodes) {
     if (!ts.isImportDeclaration(statement)) continue;
     const clause = statement.importClause;
@@ -600,6 +656,7 @@ function registerInitFlag(
     module: binding.module,
     settled: binding.settled,
     ...(binding.localNames ? { localNames: binding.localNames } : {}),
+    ...(binding.referenceNames ? { referenceNames: binding.referenceNames } : {}),
     cycle,
   };
   lowerer.cycleInitFlags.set(global.id, flag);
@@ -1070,7 +1127,10 @@ function rewriteFunction(
     const name =
       flag.className !== undefined
         ? (coveredReference(flag, loc)?.name ?? flag.name)
-        : (calledReference(flag, loc)?.name ?? flag.localNames?.get(loc.file) ?? flag.name);
+        : (calledReference(flag, loc)?.name ??
+          flag.referenceNames?.get(referenceNameKeyOf(loc.file, loc.start)) ??
+          flag.localNames?.get(loc.file) ??
+          flag.name);
     const expr: IrExpr = {
       kind: "intrinsic",
       name: "module.tdzCheck",

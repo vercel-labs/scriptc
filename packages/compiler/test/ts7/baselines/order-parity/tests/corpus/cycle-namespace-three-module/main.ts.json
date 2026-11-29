@@ -1,0 +1,1 @@
+{"order":["<repo>/tests/corpus/cycle-namespace-three-module/c.ts","<repo>/tests/corpus/cycle-namespace-three-module/b.ts","<repo>/tests/corpus/cycle-namespace-three-module/a.ts","<repo>/tests/corpus/cycle-namespace-three-module/main.ts"],"diags":[]}

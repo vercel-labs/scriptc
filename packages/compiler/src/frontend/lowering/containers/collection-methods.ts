@@ -488,39 +488,95 @@ export function lowerCollectionSpread(
     };
   if (source.type.kind !== "union") return null;
   const arms = lowerer.unions.get(source.type.unionId)?.arms;
-  const tag = arms?.findIndex((arm) => arm.kind === "map" || arm.kind === "set") ?? -1;
-  const collection = arms?.[tag];
-  if (
-    (collection?.kind !== "map" && collection?.kind !== "set") ||
-    !arms?.every((arm, index) => index === tag || isUnitType(arm))
-  )
+  if (!arms) return null;
+  const mapTag = arms.findIndex((arm) => arm.kind === "map");
+  if (mapTag >= 0) {
+    const collection = arms[mapTag]!;
+    if (!arms.every((arm, index) => index === mapTag || isUnitType(arm))) return null;
+    const loc = locOf(node);
+    const slot = lowerer.declareHiddenLocal("%collectionSpread", source.type);
+    const value = varRef(slot.id, source.type, loc);
+    const narrowed: IrExpr = {
+      kind: "unionNarrow",
+      unionId: source.type.unionId,
+      tag: mapTag,
+      value,
+      type: collection,
+      loc,
+    };
+    const entries = mapEntriesArray(lowerer, narrowed);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: slot.id, init: source, loc }],
+      result: {
+        kind: "ternary",
+        cond: {
+          kind: "unionIsTag",
+          unionId: source.type.unionId,
+          tag: mapTag,
+          value,
+          negated: false,
+          type: BOOL,
+          loc,
+        },
+        then: entries,
+        else_: nodeThrowExpr(1, "", `${ts.getTextOfNode(node)} is not iterable`, entries.type, loc),
+        type: entries.type,
+        loc,
+      },
+      type: entries.type,
+      loc,
+    };
+  }
+  const iterableArm = (arm: IrType): (IrType & { kind: "array" }) | null => {
+    if (arm.kind === "array") return arm;
+    if (arm.kind === "set") return arrayOf(arm.elem) as IrType & { kind: "array" };
     return null;
+  };
+  let resultType: (IrType & { kind: "array" }) | null = null;
+  let iterableCount = 0;
+  for (const arm of arms) {
+    if (isUnitType(arm)) continue;
+    const arrayType = iterableArm(arm);
+    if (arrayType === null) return null;
+    iterableCount++;
+    if (resultType === null) resultType = arrayType;
+    else if (!typeEquals(resultType, arrayType)) return null;
+  }
+  if (resultType === null || iterableCount === 0) return null;
   const loc = locOf(node);
   const slot = lowerer.declareHiddenLocal("%collectionSpread", source.type);
   const value = varRef(slot.id, source.type, loc);
-  const narrowed: IrExpr = {
-    kind: "unionNarrow",
-    unionId: source.type.unionId,
-    tag,
-    value,
-    type: collection,
+  let result: IrExpr = nodeThrowExpr(
+    1,
+    "",
+    `${ts.getTextOfNode(node)} is not iterable`,
+    resultType,
     loc,
-  };
-  const entries: IrExpr =
-    collection.kind === "map"
-      ? mapEntriesArray(lowerer, narrowed)
-      : {
-          kind: "setIntrinsic",
-          method: "toArray",
-          receiver: narrowed,
-          args: [],
-          type: arrayOf(collection.elem),
-          loc,
-        };
-  return {
-    kind: "seqExpr",
-    stmts: [{ kind: "varDecl", localId: slot.id, init: source, loc }],
-    result: {
+  );
+  for (let tag = arms.length - 1; tag >= 0; tag--) {
+    const arm = arms[tag]!;
+    if (isUnitType(arm)) continue;
+    const narrowed: IrExpr = {
+      kind: "unionNarrow",
+      unionId: source.type.unionId,
+      tag,
+      value,
+      type: arm,
+      loc,
+    };
+    const entries: IrExpr =
+      arm.kind === "array"
+        ? narrowed
+        : {
+            kind: "setIntrinsic",
+            method: "toArray",
+            receiver: narrowed,
+            args: [],
+            type: resultType,
+            loc,
+          };
+    result = {
       kind: "ternary",
       cond: {
         kind: "unionIsTag",
@@ -532,11 +588,16 @@ export function lowerCollectionSpread(
         loc,
       },
       then: entries,
-      else_: nodeThrowExpr(1, "", `${ts.getTextOfNode(node)} is not iterable`, entries.type, loc),
-      type: entries.type,
+      else_: result,
+      type: resultType,
       loc,
-    },
-    type: entries.type,
+    };
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: slot.id, init: source, loc }],
+    result,
+    type: resultType,
     loc,
   };
 }

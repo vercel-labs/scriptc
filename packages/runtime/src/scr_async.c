@@ -4112,6 +4112,21 @@ static void scr_coro_waiter_drop(ScrPromise *p) {
 }
 #endif
 
+/* Every stackless await extraction uses this before it reads the promise:
+ * a stopping worker resumed the body without settling the dependency, so
+ * the body leaves the waiter list and unwinds through the termination
+ * sentinel instead of trapping on a still-pending promise. */
+bool scr_coro_await_abort(ScrPromise *p) {
+#ifdef SCR_WORKERS
+  if (!scr_context_checkpoint()) return false;
+  scr_coro_waiter_drop(p);
+  return true;
+#else
+  (void)p;
+  return false;
+#endif
+}
+
 bool scr_coro_hop_prepare(ScrFiber *self) { return scr_coro_hop_needed(self); }
 
 /* A directly awaited body's end: its awaiter is the promise's only waiter,
@@ -4146,14 +4161,7 @@ void scr_coro_async_finish(ScrFiber *self) {
 
 /* Extraction after the await's suspension: the promise has settled. */
 static bool scr_coro_await_settled(ScrPromise *p) {
-#ifdef SCR_WORKERS
-  /* A stop request unwinds the body here, as scr_await_settled does: the
-   * shutdown's resume did not settle the dependency. */
-  if (scr_context_checkpoint()) {
-    scr_coro_waiter_drop(p);
-    return false;
-  }
-#endif
+  if (scr_coro_await_abort(p)) return false;
   if (p->state == SCR_PROM_PENDING)
     scr_trap("scriptc: internal error: resumed before awaited promise settled\n");
   scr_prom_observe(p);
@@ -4397,15 +4405,7 @@ bool scr_coro_module_await_prepare(ScrFiber *self, ScrPromise *p) {
 }
 
 void scr_module_await_settled(ScrPromise *p) {
-#ifdef SCR_WORKERS
-  /* A stopping worker resumes the body without settling the dependency
-   * (scr_loop_context_shutdown); leave the waiter list and let the body's
-   * pending check unwind it, as the fiber form does. */
-  if (scr_context_checkpoint()) {
-    scr_coro_waiter_drop(p);
-    return;
-  }
-#endif
+  if (scr_coro_await_abort(p)) return;
   scr_prom_observe(p);
   if (p->state == SCR_PROM_REJECTED) scr_promise_rethrow(p);
 }

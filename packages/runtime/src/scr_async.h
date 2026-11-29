@@ -193,6 +193,11 @@ bool scr_coro_module_await_prepare(ScrFiber *self, ScrPromise *p);
 /* After the coroutine resumes (or the dependency had already completed):
  * observe the settled dependency and re-throw its rejection, no hop. */
 void scr_module_await_settled(ScrPromise *p);
+/* The worker-shutdown unwind of a stackless body's await: true when the
+ * context is stopping, after detaching the body from the promise's waiter
+ * list (the shutdown resumed it without settling the dependency). The body
+ * then takes the termination sentinel from its pending check. */
+bool scr_coro_await_abort(ScrPromise *p);
 /* After the root-aware event loop returns, inspect the executable's async
  * module-root promise without another microtask hop: 0 = fulfilled,
  * 1 = rejected, 13 = still pending with no ref'd work capable of settling

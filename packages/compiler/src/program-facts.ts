@@ -1027,6 +1027,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "the declarations that carry a configured binding's name",
   ),
   scan(
+    "frontend/lowering/native-ffi.ts#programDeclaresOrdinaryName",
+    1,
+    "discovery",
+    "whether the program implements a manifest name as an ordinary declaration",
+  ),
+  scan(
     "frontend/lowering/open-enumerations.ts#analyzeOpenEnumerations",
     2,
     "prefilter",

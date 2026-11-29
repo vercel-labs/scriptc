@@ -6104,6 +6104,18 @@ static void sf_headers_pair_length_error(size_t len) {
   sf_type_error(message);
 }
 
+/* One record member as its header text (+1): ToString, the ByteString
+ * conversion and the Latin-1→UTF-8 expansion; NULL with the exception
+ * pending. */
+static ScrStr *sf_record_member_text(const ScrDyn *member) {
+  ScrStr *raw = scr_dyn_string_coerce_js(member);
+  ScrStr *bytes = raw ? sf_header_value_bytestring(raw) : NULL;
+  ScrStr *text = bytes ? sf_latin1_to_utf8(bytes) : NULL;
+  scr_str_release(bytes);
+  scr_str_release(raw);
+  return text;
+}
+
 /* The WebIDL HeadersInit conversion phase. It performs the observable
  * sequence/record walk and every ByteString coercion, but deliberately
  * leaves header-name/value syntax validation for initialization. Response
@@ -6336,6 +6348,41 @@ static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_ou
       scr_arr_push_ref(converted, name);
       scr_arr_push_ref(converted, value);
     }
+    return converted;
+  }
+  /* An object without an iterator is a record in Node: its own enumerable
+   * properties become the pairs, and one with none — a Date, a Promise, a
+   * DataView or an ArrayBuffer — is the empty set. A handle's expando
+   * properties live in its own-property table, which the object model's
+   * entry walk reads. */
+  if (headers->kind == SCR_DYN_HANDLE || headers->kind == SCR_DYN_PROMISE ||
+      headers->kind == SCR_DYN_BYTES) {
+    ScrArr *converted = scr_arr_new(SCR_ELEM_STR, 8);
+    /* The object model's own entry walk: a handle's expando table, a bytes
+     * view's expandos, and nothing for an object that has none. */
+    ScrDyn *entries = scr_dyn_obj_entries(headers);
+    if (entries == NULL) {
+      scr_arr_release(converted);
+      return NULL;
+    }
+    if (entries->kind == SCR_DYN_ARR) {
+      for (size_t i = 0; i < entries->v.arr.len; i++) {
+        ScrDyn *pair = entries->v.arr.items[i];
+        if (pair->kind != SCR_DYN_ARR || pair->v.arr.len != 2) continue;
+        ScrStr *name = sf_record_member_text(pair->v.arr.items[0]);
+        ScrStr *value = name ? sf_record_member_text(pair->v.arr.items[1]) : NULL;
+        if (!name || !value) {
+          scr_str_release(name);
+          scr_str_release(value);
+          scr_dyn_release(entries);
+          scr_arr_release(converted);
+          return NULL;
+        }
+        scr_arr_push_ref(converted, name);
+        scr_arr_push_ref(converted, value);
+      }
+    }
+    scr_dyn_release(entries);
     return converted;
   }
   /* Functions are WebIDL objects and an ordinary function has no

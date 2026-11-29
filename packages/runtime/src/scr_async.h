@@ -92,6 +92,11 @@ typedef struct ScrFiber ScrFiber;
 #else
 #define SCR_MODULE_STACK (8 * 1024 * 1024)
 #endif
+/* The native stack the running fiber owns: its mapping's base and size.
+ * False on a thread's own stack, inside a stackless body, and where a fiber
+ * owns no mapping the runtime can name (Windows fibers). The wasm trap guard
+ * uses it to protect the real lowest page. */
+bool scr_fiber_native_stack(uintptr_t *low, size_t *size);
 /* Spawn + run eagerly to the first suspension; returns the promise, +1. */
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack);
 /* The same for a module evaluation body, with SCR_MODULE_STACK instead of an

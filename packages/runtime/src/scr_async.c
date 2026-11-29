@@ -1536,6 +1536,26 @@ static void scr_fiber_track(ScrFiber *fiber) { (void)fiber; }
 
 long scr_abandoned_fiber_count(void) { return scr_fibers_abandoned; }
 
+/* The running fiber's own stack mapping, for the wasm trap guard: it
+ * protects the real lowest page instead of reconstructing the mapping from
+ * SCR_FIBER_STACK, which stopped matching once a module evaluation body's
+ * fiber got SCR_MODULE_STACK. False on a thread's own stack, inside a
+ * stackless body, and where the fiber owns no mapping the runtime can name
+ * (Windows fibers come with the system's own guard page). */
+bool scr_fiber_native_stack(uintptr_t *low, size_t *size) {
+#if !defined(_WIN32) && !defined(__wasi__)
+  ScrFiber *f = scr_current;
+  if (f == NULL || f->stack == NULL || f->stack_size == 0) return false;
+  *low = (uintptr_t)f->stack;
+  *size = f->stack_size;
+  return true;
+#else
+  (void)low;
+  (void)size;
+  return false;
+#endif
+}
+
 #ifdef SCR_RC_AUDIT
 /* Reactions of the dynamic promise unit that are subscribed and have not
  * run (scr_async_dyn.c). Each stands where a parked fiber stood: one left

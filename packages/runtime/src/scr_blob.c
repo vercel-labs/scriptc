@@ -360,58 +360,248 @@ typedef struct ScrBlobChain {
   size_t len;
 } ScrBlobChain;
 
-static bool scr_blob_chain_read(void *ctx, size_t off, size_t len, uint8_t *dst) {
-  ScrBlobChain *c = ctx;
-  /* A read of the whole Blob asks every file part, an empty one included:
-   * the part's own check is what turns a changed or removed file into
-   * NotReadableError. A read of a window inside it (a slice, which shares
-   * this chain) asks only the file parts the window covers, so a slice of
-   * copied bytes does not depend on a file outside it. */
-  bool whole = off == 0 && len == c->len;
-  size_t at = 0;
-  for (size_t i = 0; i < c->nsegs; i++) {
-    ScrBlobSeg *seg = &c->segs[i];
-    bool asked = whole || (seg->len != 0 && at < off + len && off < at + seg->len);
-    if (asked && seg->source != NULL &&
-        !seg->source->read(seg->source->ctx, seg->source_off, 0, NULL)) {
-      return false;
-    }
-    at += seg->len;
-  }
-  size_t pos = 0, done = 0;
-  for (size_t i = 0; i < c->nsegs && done < len; i++) {
-    ScrBlobSeg *seg = &c->segs[i];
-    if (off >= pos + seg->len) {
-      pos += seg->len;
-      continue;
-    }
-    size_t skip = off > pos ? off - pos : 0;
-    size_t take = seg->len - skip;
-    if (take > len - done) take = len - done;
-    if (seg->source != NULL) {
-      if (!seg->source->read(seg->source->ctx, seg->source_off + skip, take, dst + done)) return false;
-    } else if (take) {
-      memcpy(dst + done, c->store->data + seg->store_off + skip, take);
-    }
-    done += take;
-    pos += seg->len;
-  }
-  return done == len;
+static bool scr_blob_chain_read(void *ctx, size_t off, size_t len, uint8_t *dst);
+
+/* Whether a Blob source is a chain (a Blob built from several sources). */
+static bool scr_blob_source_is_chain(const ScrBlobSource *source) {
+  return source != NULL && source->read == scr_blob_chain_read;
 }
 
-/* The Blob's release: the store, every file part's share, the segments. */
-static void scr_blob_chain_release(void *ctx) {
+/* One window of a chain still to walk. A frame starts at `at` in `chain`,
+ * stops at `end`, and remembers where in the segment list it is. */
+typedef struct {
+  ScrBlobChain *chain;
+  size_t at;
+  size_t end;
+  size_t seg;
+  size_t base; /* where the current segment starts, in the chain */
+} ScrBlobWindow;
+
+/* A (pointer, window) pair a walk has already handled. */
+typedef struct {
+  const void *ptr;
+  size_t at;
+  size_t end;
+} ScrBlobVisit;
+
+typedef struct {
+  ScrBlobVisit *slots; /* ptr == NULL marks an empty slot */
+  size_t cap;
+  size_t count;
+} ScrBlobVisitSet;
+
+static size_t scr_blob_visit_slot(const void *ptr, size_t at, size_t end, size_t cap) {
+  uint64_t h = (uint64_t)(uintptr_t)ptr;
+  h ^= (uint64_t)at * UINT64_C(0x9e3779b97f4a7c15);
+  h ^= (uint64_t)end * UINT64_C(0xc2b2ae3d27d4eb4f);
+  h ^= h >> 29;
+  return (size_t)h & (cap - 1);
+}
+
+/* Records (ptr, at, end); false when the set already held it. */
+static bool scr_blob_visit_add(ScrBlobVisitSet *set, const void *ptr, size_t at, size_t end) {
+  if ((set->count + 1) * 2 > set->cap) {
+    size_t cap = set->cap != 0 ? set->cap * 2 : 64;
+    ScrBlobVisit *slots = calloc(cap, sizeof *slots);
+    if (!slots) scr_trap("scriptc: out of memory\n");
+    for (size_t i = 0; i < set->cap; i++) {
+      if (set->slots[i].ptr == NULL) continue;
+      size_t j =
+          scr_blob_visit_slot(set->slots[i].ptr, set->slots[i].at, set->slots[i].end, cap);
+      while (slots[j].ptr != NULL) j = (j + 1) & (cap - 1);
+      slots[j] = set->slots[i];
+    }
+    free(set->slots);
+    set->slots = slots;
+    set->cap = cap;
+  }
+  size_t i = scr_blob_visit_slot(ptr, at, end, set->cap);
+  while (set->slots[i].ptr != NULL) {
+    if (set->slots[i].ptr == ptr && set->slots[i].at == at && set->slots[i].end == end)
+      return false;
+    i = (i + 1) & (set->cap - 1);
+  }
+  set->slots[i] = (ScrBlobVisit){ptr, at, end};
+  set->count++;
+  return true;
+}
+
+/* Grows the walk's frame stack. Pushing can move the array, so a walk
+ * indexes the stack by number and never keeps a frame pointer across it. */
+static void scr_blob_window_push(ScrBlobWindow **stack, size_t *n, size_t *cap,
+                                 ScrBlobChain *chain, size_t at, size_t end) {
+  if (*n == *cap) {
+    size_t grown = *cap != 0 ? *cap * 2 : 16;
+    ScrBlobWindow *next = realloc(*stack, grown * sizeof *next);
+    if (!next) scr_trap("scriptc: out of memory\n");
+    *stack = next;
+    *cap = grown;
+  }
+  (*stack)[(*n)++] = (ScrBlobWindow){chain, at, end, 0, 0};
+}
+
+/* Asks every file part the window [off, off + len) of `chain` depends on:
+ * a whole read asks every part, an empty one included; a window inside the
+ * chain asks only the parts it covers, so a slice of copied bytes does not
+ * depend on a file outside it. Each distinct part is asked once and each
+ * chain window is visited once, so a Blob built from the same sub-Blob a
+ * dozen times costs one visit per level, not one per path. Iterative: how
+ * deeply a Blob nests is program data. */
+static bool scr_blob_chain_validate(ScrBlobChain *chain, size_t off, size_t len) {
+  ScrBlobVisitSet seen = {0};
+  ScrBlobWindow *stack = NULL;
+  size_t n = 0, cap = 0;
+  bool ok = true;
+  (void)scr_blob_visit_add(&seen, chain, off, off + len);
+  scr_blob_window_push(&stack, &n, &cap, chain, off, off + len);
+  while (ok && n > 0) {
+    ScrBlobWindow *frame = &stack[n - 1];
+    ScrBlobChain *c = frame->chain;
+    if (frame->seg >= c->nsegs) {
+      n--;
+      continue;
+    }
+    ScrBlobSeg *seg = &c->segs[frame->seg];
+    size_t seg_start = frame->base;
+    size_t seg_end = frame->base + seg->len;
+    frame->base = seg_end;
+    frame->seg++;
+    bool whole = frame->at == 0 && frame->end == c->len;
+    bool overlap = seg->len != 0 && seg_start < frame->end && frame->at < seg_end;
+    if (!(whole || overlap) || seg->source == NULL) continue;
+    if (scr_blob_source_is_chain(seg->source)) {
+      /* The recursive validation asked this part for the empty window at
+       * its start. */
+      ScrBlobChain *inner = seg->source->ctx;
+      if (scr_blob_visit_add(&seen, inner, seg->source_off, seg->source_off))
+        scr_blob_window_push(&stack, &n, &cap, inner, seg->source_off, seg->source_off);
+      /* The copy descends into the part of the seg the window covers, and
+       * that descent validates its own window; visit it here too, so a stale
+       * file inside a nested part is found before any output is allocated. */
+      if (overlap) {
+        size_t from = frame->at > seg_start ? frame->at - seg_start : 0;
+        size_t to = seg_end < frame->end ? seg->len : frame->end - seg_start;
+        if (scr_blob_visit_add(&seen, inner, seg->source_off + from, seg->source_off + to))
+          scr_blob_window_push(&stack, &n, &cap, inner, seg->source_off + from,
+                               seg->source_off + to);
+      }
+      continue;
+    }
+    if (!scr_blob_visit_add(&seen, seg->source, 0, 0)) continue;
+    if (!seg->source->read(seg->source->ctx, seg->source_off, 0, NULL)) ok = false;
+  }
+  free(stack);
+  free(seen.slots);
+  return ok;
+}
+
+/* Copies the window [off, off + len) of `chain` into dst. Nested chains are
+ * walked with an explicit stack rather than a call per level; the window was
+ * validated first, so a part only contributes its bytes here. */
+static bool scr_blob_chain_copy(ScrBlobChain *chain, size_t off, size_t len, uint8_t *dst) {
+  ScrBlobWindow *stack = NULL;
+  size_t n = 0, cap = 0;
+  size_t done = 0;
+  bool ok = true;
+  scr_blob_window_push(&stack, &n, &cap, chain, off, off + len);
+  while (ok && n > 0) {
+    ScrBlobWindow *frame = &stack[n - 1];
+    ScrBlobChain *c = frame->chain;
+    if (frame->at >= frame->end || frame->seg >= c->nsegs) {
+      n--;
+      continue;
+    }
+    ScrBlobSeg *seg = &c->segs[frame->seg];
+    size_t seg_start = frame->base;
+    size_t seg_end = frame->base + seg->len;
+    if (frame->at >= seg_end) {
+      frame->base = seg_end;
+      frame->seg++;
+      continue;
+    }
+    size_t skip = frame->at - seg_start;
+    size_t take = seg->len - skip;
+    if (take > frame->end - frame->at) take = frame->end - frame->at;
+    frame->base = seg_end;
+    frame->seg++;
+    frame->at += take;
+    if (take == 0) continue;
+    if (seg->source == NULL) {
+      memcpy(dst + done, c->store->data + seg->store_off + skip, take);
+      done += take;
+    } else if (scr_blob_source_is_chain(seg->source)) {
+      ScrBlobChain *inner = seg->source->ctx;
+      scr_blob_window_push(&stack, &n, &cap, inner, seg->source_off + skip,
+                           seg->source_off + skip + take);
+    } else if (!seg->source->read(seg->source->ctx, seg->source_off + skip, take, dst + done)) {
+      ok = false;
+    } else {
+      done += take;
+    }
+  }
+  free(stack);
+  return ok && done == len;
+}
+
+static bool scr_blob_chain_read(void *ctx, size_t off, size_t len, uint8_t *dst) {
   ScrBlobChain *c = ctx;
-  scr_blob_store_release(c->store);
-  for (size_t i = 0; i < c->nsegs; i++) {
-    ScrBlobSource *source = c->segs[i].source;
-    if (source != NULL && --source->rc == 0) {
+  if (!scr_blob_chain_validate(c, off, len)) return false;
+  /* A NULL destination asks only whether the window can be read: the
+   * caller validates a window before it allocates that much output, so a
+   * changed file answers NotReadableError even when the Blob's logical
+   * length is far beyond what could ever be allocated. */
+  if (len == 0 || dst == NULL) return true;
+  return scr_blob_chain_copy(c, off, len, dst);
+}
+
+/* One source waiting to be released. */
+typedef struct {
+  ScrBlobSource **items;
+  size_t n;
+  size_t cap;
+} ScrBlobWork;
+
+static void scr_blob_work_push(ScrBlobWork *w, ScrBlobSource *source) {
+  if (w->n == w->cap) {
+    size_t grown = w->cap != 0 ? w->cap * 2 : 16;
+    ScrBlobSource **next = realloc(w->items, grown * sizeof *next);
+    if (!next) scr_trap("scriptc: out of memory\n");
+    w->items = next;
+    w->cap = grown;
+  }
+  w->items[w->n++] = source;
+}
+
+/* The Blob's release: the store, every file part's share, the segments.
+ * A chain part hands its own chain to the worklist instead of recursing, so
+ * a deeply nested Blob frees without consuming the C stack. */
+static void scr_blob_chain_release(void *ctx) {
+  ScrBlobChain *chain = ctx;
+  ScrBlobWork work = {0};
+  for (size_t i = 0; i < chain->nsegs; i++) {
+    if (chain->segs[i].source != NULL) scr_blob_work_push(&work, chain->segs[i].source);
+  }
+  scr_blob_store_release(chain->store);
+  free(chain->segs);
+  free(chain);
+  while (work.n > 0) {
+    ScrBlobSource *source = work.items[--work.n];
+    if (--source->rc != 0) continue;
+    if (scr_blob_source_is_chain(source)) {
+      ScrBlobChain *inner = source->ctx;
+      for (size_t i = 0; i < inner->nsegs; i++) {
+        if (inner->segs[i].source != NULL) scr_blob_work_push(&work, inner->segs[i].source);
+      }
+      scr_blob_store_release(inner->store);
+      free(inner->segs);
+      free(inner);
+      free(source);
+    } else {
       if (source->release) source->release(source->ctx);
       free(source);
     }
   }
-  free(c->segs);
-  free(c);
+  free(work.items);
 }
 
 static ScrBlob *scr_blob_construct(const ScrDyn *sources, const ScrDyn *options) {
@@ -737,11 +927,21 @@ static void scr_blob_not_readable(void) {
  * array can hold (a chain of file-backed parts can exceed it without
  * holding the bytes). */
 static ScrBytes *scr_blob_copy_bytes(const ScrBlob *b) {
+  /* Ask the source before the output is allocated, as Node's reader does: a
+   * changed or removed file answers NotReadableError even when the Blob's
+   * logical length is far beyond what could be allocated (a deeply doubled
+   * chain of file parts reaches terabytes without holding the bytes). */
+  if (b->source) {
+    if (!b->source->read(b->source->ctx, b->off, b->len, NULL)) {
+      scr_blob_not_readable();
+      return NULL;
+    }
+  }
   ScrBytes *bytes = scr_bytes_new(SCR_BYTES_U8, (double)b->len);
   if (bytes == NULL) return NULL; /* RangeError pending: the read rejects */
   if (b->source) {
-    /* The source is asked even for an empty Blob: its check is what turns
-     * a changed or removed file into NotReadableError. */
+    /* Fill the buffer now; the window was just validated, and a file that
+     * changed in between is caught here too. */
     if (!b->source->read(b->source->ctx, b->off, b->len, bytes->len ? bytes->data : NULL)) {
       scr_bytes_release(bytes);
       scr_blob_not_readable();

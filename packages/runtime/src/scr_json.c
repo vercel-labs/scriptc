@@ -21553,20 +21553,50 @@ void scr_clone_value_error(const ScrDyn *v) {
  * their copies; the call empties the table when it returns, and a getter
  * that starts a clone of its own gets a table of its own. */
 typedef struct {
-  const void *identity;
+  const void *identity; /* NULL: an empty slot */
   ScrDyn *copy;
-} ScrScAlias;
+} ScrScAliasSlot;
 
+/* Open addressing over a power-of-two slot count, rehashed at a load of one
+ * half, so a lookup and an insert stay amortized constant for the wide
+ * shallow trees a JSON parse produces. */
 static SCR_TL struct {
-  ScrScAlias *items;
-  size_t count, capacity;
+  ScrScAliasSlot *slots; /* NULL until the first entry */
+  size_t capacity;       /* slots, a power of two */
+  size_t count;          /* used slots */
 } scr_sc_aliases;
 
+/* A pointer's address bits, spread so the low index bits are all mixed:
+ * allocations are aligned, and a tree's sources are usually adjacent. */
+static size_t scr_sc_slot_hash(const void *identity, size_t capacity) {
+  uintptr_t bits = (uintptr_t)identity >> 4;
+  bits *= UINT64_C(0x9E3779B97F4A7C15);
+  bits ^= bits >> 29;
+  return (size_t)(bits & (uintptr_t)(capacity - 1));
+}
+
+static void scr_sc_aliases_rehash(size_t capacity) {
+  ScrScAliasSlot *slots = calloc(capacity, sizeof *slots);
+  if (!slots) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < scr_sc_aliases.capacity; i++) {
+    ScrScAliasSlot entry = scr_sc_aliases.slots[i];
+    if (entry.identity == NULL) continue;
+    size_t at = scr_sc_slot_hash(entry.identity, capacity);
+    while (slots[at].identity != NULL) at = (at + 1) & (capacity - 1);
+    slots[at] = entry;
+  }
+  free(scr_sc_aliases.slots);
+  scr_sc_aliases.slots = slots;
+  scr_sc_aliases.capacity = capacity;
+}
+
 static void scr_sc_aliases_drop(void) {
-  for (size_t i = 0; i < scr_sc_aliases.count; i++) scr_dyn_release(scr_sc_aliases.items[i].copy);
-  free(scr_sc_aliases.items);
-  scr_sc_aliases.items = NULL;
-  scr_sc_aliases.count = scr_sc_aliases.capacity = 0;
+  for (size_t i = 0; i < scr_sc_aliases.capacity; i++)
+    if (scr_sc_aliases.slots[i].identity != NULL) scr_dyn_release(scr_sc_aliases.slots[i].copy);
+  free(scr_sc_aliases.slots);
+  scr_sc_aliases.slots = NULL;
+  scr_sc_aliases.capacity = 0;
+  scr_sc_aliases.count = 0;
 }
 
 /* The source a clone is remembered under: the object the value stands for,
@@ -21595,26 +21625,28 @@ static const void *scr_sc_identity(const ScrDyn *v) {
  * intact. */
 static ScrDyn *scr_sc_alias_answer(const ScrDyn *v, ScrDynRegion *region) {
   const void *identity = scr_sc_identity(v);
-  if (identity == NULL) return NULL;
-  for (size_t i = 0; i < scr_sc_aliases.count; i++) {
-    if (scr_sc_aliases.items[i].identity != identity) continue;
-    region->intact = false;
-    return scr_dyn_retain(scr_sc_aliases.items[i].copy);
+  if (identity == NULL || scr_sc_aliases.capacity == 0) return NULL;
+  size_t at = scr_sc_slot_hash(identity, scr_sc_aliases.capacity);
+  for (;;) {
+    ScrScAliasSlot slot = scr_sc_aliases.slots[at];
+    if (slot.identity == NULL) return NULL;
+    if (slot.identity == identity) {
+      region->intact = false;
+      return scr_dyn_retain(slot.copy);
+    }
+    at = (at + 1) & (scr_sc_aliases.capacity - 1);
   }
-  return NULL;
 }
 
 static void scr_sc_alias_record(const ScrDyn *v, ScrDyn *copy) {
   const void *identity = scr_sc_identity(v);
   if (identity == NULL) return;
-  if (scr_sc_aliases.count == scr_sc_aliases.capacity) {
-    size_t capacity = scr_sc_aliases.capacity ? scr_sc_aliases.capacity * 2 : 8;
-    ScrScAlias *items = realloc(scr_sc_aliases.items, capacity * sizeof *items);
-    if (!items) scr_trap("scriptc: out of memory\n");
-    scr_sc_aliases.items = items;
-    scr_sc_aliases.capacity = capacity;
-  }
-  scr_sc_aliases.items[scr_sc_aliases.count++] = (ScrScAlias){identity, scr_dyn_retain(copy)};
+  if (scr_sc_aliases.count + 1 > scr_sc_aliases.capacity / 2)
+    scr_sc_aliases_rehash(scr_sc_aliases.capacity ? scr_sc_aliases.capacity * 2 : 64);
+  size_t at = scr_sc_slot_hash(identity, scr_sc_aliases.capacity);
+  while (scr_sc_aliases.slots[at].identity != NULL) at = (at + 1) & (scr_sc_aliases.capacity - 1);
+  scr_sc_aliases.slots[at] = (ScrScAliasSlot){identity, scr_dyn_retain(copy)};
+  scr_sc_aliases.count++;
 }
 
 /* The byte storage one structuredClone call has copied, by the source
@@ -21623,37 +21655,58 @@ static void scr_sc_alias_record(const ScrDyn *v, ScrDyn *copy) {
  * copy the view already shares. Entries retain their copies; the call
  * empties the table when it returns. */
 typedef struct {
-  const ScrBytes *source;
+  const ScrBytes *source; /* NULL: an empty slot */
   ScrBytes *copy;
-} ScrScBacking;
+} ScrScBackingSlot;
 
 static SCR_TL struct {
-  ScrScBacking *items;
-  size_t count, capacity;
+  ScrScBackingSlot *slots;
+  size_t capacity; /* slots, a power of two */
+  size_t count;    /* used slots */
 } scr_sc_backings;
 
+static void scr_sc_backings_rehash(size_t capacity) {
+  ScrScBackingSlot *slots = calloc(capacity, sizeof *slots);
+  if (!slots) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < scr_sc_backings.capacity; i++) {
+    ScrScBackingSlot entry = scr_sc_backings.slots[i];
+    if (entry.source == NULL) continue;
+    size_t at = scr_sc_slot_hash(entry.source, capacity);
+    while (slots[at].source != NULL) at = (at + 1) & (capacity - 1);
+    slots[at] = entry;
+  }
+  free(scr_sc_backings.slots);
+  scr_sc_backings.slots = slots;
+  scr_sc_backings.capacity = capacity;
+}
+
 static void scr_sc_backings_drop(void) {
-  for (size_t i = 0; i < scr_sc_backings.count; i++) scr_bytes_release(scr_sc_backings.items[i].copy);
-  free(scr_sc_backings.items);
-  scr_sc_backings.items = NULL;
-  scr_sc_backings.count = scr_sc_backings.capacity = 0;
+  for (size_t i = 0; i < scr_sc_backings.capacity; i++)
+    if (scr_sc_backings.slots[i].source != NULL) scr_bytes_release(scr_sc_backings.slots[i].copy);
+  free(scr_sc_backings.slots);
+  scr_sc_backings.slots = NULL;
+  scr_sc_backings.capacity = 0;
+  scr_sc_backings.count = 0;
 }
 
 static ScrBytes *scr_sc_backing_find(const ScrBytes *source) { /* +1 */
-  for (size_t i = 0; i < scr_sc_backings.count; i++)
-    if (scr_sc_backings.items[i].source == source) return scr_bytes_retain(scr_sc_backings.items[i].copy);
-  return NULL;
+  if (scr_sc_backings.capacity == 0) return NULL;
+  size_t at = scr_sc_slot_hash(source, scr_sc_backings.capacity);
+  for (;;) {
+    ScrScBackingSlot slot = scr_sc_backings.slots[at];
+    if (slot.source == NULL) return NULL;
+    if (slot.source == source) return scr_bytes_retain(slot.copy);
+    at = (at + 1) & (scr_sc_backings.capacity - 1);
+  }
 }
 
 static void scr_sc_backing_record(const ScrBytes *source, ScrBytes *copy) {
-  if (scr_sc_backings.count == scr_sc_backings.capacity) {
-    size_t capacity = scr_sc_backings.capacity ? scr_sc_backings.capacity * 2 : 4;
-    ScrScBacking *items = realloc(scr_sc_backings.items, capacity * sizeof *items);
-    if (!items) scr_trap("scriptc: out of memory\n");
-    scr_sc_backings.items = items;
-    scr_sc_backings.capacity = capacity;
-  }
-  scr_sc_backings.items[scr_sc_backings.count++] = (ScrScBacking){source, scr_bytes_retain(copy)};
+  if (scr_sc_backings.count + 1 > scr_sc_backings.capacity / 2)
+    scr_sc_backings_rehash(scr_sc_backings.capacity ? scr_sc_backings.capacity * 2 : 64);
+  size_t at = scr_sc_slot_hash(source, scr_sc_backings.capacity);
+  while (scr_sc_backings.slots[at].source != NULL) at = (at + 1) & (scr_sc_backings.capacity - 1);
+  scr_sc_backings.slots[at] = (ScrScBackingSlot){source, scr_bytes_retain(copy)};
+  scr_sc_backings.count++;
 }
 
 /* The clone is a document tagged like a parse result (ScrDynRegion); a
@@ -21867,21 +21920,21 @@ ScrDyn *scr_structured_clone(const ScrDyn *value, const ScrDyn *options) {
   size_t outer_count = scr_sc_errors.count, outer_capacity = scr_sc_errors.capacity;
   scr_sc_errors.items = NULL;
   scr_sc_errors.count = scr_sc_errors.capacity = 0;
-  ScrScAlias *outer_alias_items = scr_sc_aliases.items;
+  ScrScAliasSlot *outer_alias_slots = scr_sc_aliases.slots;
   size_t outer_alias_count = scr_sc_aliases.count, outer_alias_capacity = scr_sc_aliases.capacity;
-  scr_sc_aliases.items = NULL;
+  scr_sc_aliases.slots = NULL;
   scr_sc_aliases.count = scr_sc_aliases.capacity = 0;
-  ScrScBacking *outer_backing_items = scr_sc_backings.items;
+  ScrScBackingSlot *outer_backing_slots = scr_sc_backings.slots;
   size_t outer_backing_count = scr_sc_backings.count, outer_backing_capacity = scr_sc_backings.capacity;
-  scr_sc_backings.items = NULL;
+  scr_sc_backings.slots = NULL;
   scr_sc_backings.count = scr_sc_backings.capacity = 0;
   ScrDyn *out = scr_sc_clone(value, NULL, region);
   scr_sc_aliases_drop();
-  scr_sc_aliases.items = outer_alias_items;
+  scr_sc_aliases.slots = outer_alias_slots;
   scr_sc_aliases.count = outer_alias_count;
   scr_sc_aliases.capacity = outer_alias_capacity;
   scr_sc_backings_drop();
-  scr_sc_backings.items = outer_backing_items;
+  scr_sc_backings.slots = outer_backing_slots;
   scr_sc_backings.count = outer_backing_count;
   scr_sc_backings.capacity = outer_backing_capacity;
   scr_sc_errors_drop();

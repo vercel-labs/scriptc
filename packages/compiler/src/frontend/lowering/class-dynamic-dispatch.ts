@@ -5,6 +5,7 @@ import { dynUndefinedExpr, helperLoc, nodeThrowExpr, numLit, varRef } from "../.
 import { classKeyHash, classValueSlot, classValueSlotBits } from "../../ir/class-key-index.js";
 import { classCaseBranches, isClassCaseDispatch } from "../../ir/class-case.js";
 import { constructedDynValue } from "./constructor-returns.js";
+import { descendantClasses } from "./class-descendants.js";
 import { eventTargetApiMembers, eventTargetInheritedMember } from "./lower-event-target.js";
 import {
   DATE_PROTOTYPE_METHOD_NAMES,
@@ -3177,19 +3178,11 @@ export class ClassDynamicDispatch {
         list.push(other.def.name);
       }
     }
-    const descendants = (className: string): string[] => {
-      const out: string[] = [];
-      const seen = new Set<string>([className]);
-      const stack = [...(children.get(className) ?? [])];
-      while (stack.length > 0) {
-        const name = stack.pop()!;
-        if (!seen.add(name)) continue;
-        out.push(name);
-        for (const child of children.get(name) ?? []) stack.push(child);
-      }
+    const descendants = (className: string): string[] =>
       // The scan this replaces visited classes in declaration order.
-      return out.sort((left, right) => (order.get(left) ?? 0) - (order.get(right) ?? 0));
-    };
+      descendantClasses(children, className).sort(
+        (left, right) => (order.get(left) ?? 0) - (order.get(right) ?? 0),
+      );
     for (const name of this.boxedConstructors) {
       const info = lowerer.classes.get(name);
       if (!info) continue;

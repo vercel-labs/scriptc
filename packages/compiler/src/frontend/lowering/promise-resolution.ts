@@ -118,8 +118,16 @@ function mayBeCallable(lowerer: Lowerer, type: ts.Type): boolean {
     // The global `Object` and `Function` interfaces are satisfied by every
     // function value too (a function has their members), so neither proves
     // the value is not callable.
+    // The global interfaces a function value satisfies: `Function`,
+    // `CallableFunction`, `NewableFunction` and `Object`.
     const name = ts.symbolNameOf(part.getSymbol());
-    if (name === "Function" || name === "Object") return true;
+    if (
+      name === "Function" ||
+      name === "CallableFunction" ||
+      name === "NewableFunction" ||
+      name === "Object"
+    )
+      return true;
     // `object` (the NonPrimitive intrinsic) and the EMPTY type admit every
     // function value, so neither can prove the value is not callable: a
     // namespace export or a member typed `object` may hold the function

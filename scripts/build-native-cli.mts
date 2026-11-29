@@ -18,7 +18,11 @@ import { NATIVE_TARGETS, nativeCodegenTarget } from "../packages/compiler/src/ba
 import { tsgoExecutable } from "../packages/compiler/src/frontend/ts7/rpc-api.js";
 import { PACK_VERIFIED_FILE } from "../packages/compiler/src/backend/runtime-pack-native.js";
 import { prebuiltLibDiagnosticsText } from "../packages/compiler/src/frontend/ts7/lib-diagnostics.js";
-import { REFRESH_COMMAND, judgeProfileMatch } from "./build-native-cli-profile.mjs";
+import {
+  REFRESH_COMMAND,
+  judgeProfileMatch,
+  profileRecordPath,
+} from "./build-native-cli-profile.mjs";
 import { stageNativeCliAssets } from "./native-cli-assets.mjs";
 import type { NativeToolchainManifest } from "../packages/compiler/src/native/toolchain.js";
 
@@ -53,6 +57,21 @@ const requestedProfile = process.env["SCRIPTC_NATIVE_PROFILE_USE"];
 const profileInUse = requestedProfile ?? committedProfile;
 const profileName =
   requestedProfile === undefined ? "packages/compiler/native/cli.profdata.gz" : requestedProfile;
+/** The record beside a profile (profileRecordPath), when one is there. */
+function readProfileRecord(profile: string): { annotated: number; mismatched: number } | undefined {
+  try {
+    const record = JSON.parse(readFileSync(profileRecordPath(profile), "utf8")) as {
+      annotated?: unknown;
+      mismatched?: unknown;
+    };
+    if (typeof record.annotated !== "number" || typeof record.mismatched !== "number")
+      return undefined;
+    return { annotated: record.annotated, mismatched: record.mismatched };
+  } catch {
+    return undefined;
+  }
+}
+
 function failProfileCheck(problem: string): never {
   console.error(`error: ${problem}`);
   process.exit(1);
@@ -225,7 +244,15 @@ if (!result.ok)
 // profile is, so its summary is printed without a warning.
 const match = useProfile && "artifact" in result ? result.artifact.profileMatch : undefined;
 if (match !== undefined) {
-  const verdict = judgeProfileMatch(match, { layoutMatchesProfile: committedLayoutInUse });
+  // The record beside the profile says how much of it the build that collected
+  // it no longer matched; a build past that by more than the share fails the
+  // check lane, so a profile that compiler code has moved away from is
+  // refreshed instead of sitting in the tree.
+  const recorded = readProfileRecord(profileInUse);
+  const verdict = judgeProfileMatch(match, {
+    layoutMatchesProfile: committedLayoutInUse,
+    recorded,
+  });
   console.log(verdict.summary);
   // The profile lane annotates the run page with the match, so a stale
   // profile is visible without opening the log. The share is reported, not
@@ -236,6 +263,25 @@ if (match !== undefined) {
     console.warn(`warning: ${verdict.warning}`);
     if (annotate) console.log(`::warning title=native compiler profile::${verdict.warning}`);
   }
+  if (verdict.failure !== undefined) {
+    if (profileCheck) failProfileCheck(verdict.failure);
+    console.warn(`warning: ${verdict.failure}`);
+  }
+  // The refresh names the record it commits beside the profile it commits.
+  const recordPath = process.env["SCRIPTC_NATIVE_PROFILE_RECORD"];
+  if (recordPath !== undefined)
+    writeFileSync(
+      recordPath,
+      JSON.stringify(
+        {
+          described: match.annotated + match.mismatched,
+          annotated: match.annotated,
+          mismatched: match.mismatched,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
 }
 const compilerVersion = (
   JSON.parse(readFileSync(join(root, "packages/compiler/package.json"), "utf8")) as {

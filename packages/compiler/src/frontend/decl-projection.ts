@@ -250,6 +250,11 @@ class TypePrinter {
   readonly aliases = new Map<string, string>();
   readonly declarations: string[] = [];
   private readonly inProgress = new Map<number, { name: string | null }>();
+  /** projectable() and arms() answers by type id. Both print only from
+   * outside print(), with nothing in progress, so a type answers the same
+   * each time. */
+  private readonly projectableOf = new Map<number, boolean>();
+  private readonly armsOf = new Map<number, (string | null)[]>();
 
   /** While set, printing registers no recursive alias (projectable()). */
   private dry = false;
@@ -259,11 +264,15 @@ class TypePrinter {
   /** Whether a type projects, without naming it in the generated file. */
   projectable(type: ts.Type): boolean {
     if (type.flags & ANYISH) return false;
+    const known = this.projectableOf.get(type.id);
+    if (known !== undefined) return known;
     const was = this.dry;
     this.dry = true;
     try {
       const text = this.print(type, 0);
-      return text !== null && text !== "unknown";
+      const result = text !== null && text !== "unknown";
+      this.projectableOf.set(type.id, result);
+      return result;
     } finally {
       this.dry = was;
     }
@@ -287,11 +296,15 @@ class TypePrinter {
   /** The printed arms of a type (its own print when it is no union), with
    * null for an arm that is not pure data. Registers no alias. */
   arms(type: ts.Type): (string | null)[] {
+    const known = this.armsOf.get(type.id);
+    if (known !== undefined) return known;
     const was = this.dry;
     this.dry = true;
     try {
       const parts = type.isUnionType() ? type.getTypes() : [type];
-      return parts.map((part) => (part.flags & ANYISH ? null : this.print(part, 1)));
+      const result = parts.map((part) => (part.flags & ANYISH ? null : this.print(part, 1)));
+      this.armsOf.set(type.id, result);
+      return result;
     } finally {
       this.dry = was;
     }
@@ -713,7 +726,7 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
    * signature (`Record<string, string>` over a literal). Lowering the value
    * at the narrower literal type would drop the member or fix the key set,
    * so it crosses at its declared type instead. */
-  const missesDeclaredMembers = (jsType: ts.Type, declType: ts.Type): boolean => {
+  const membersMissed = (jsType: ts.Type, declType: ts.Type): boolean => {
     if (!(jsType.flags & ts.TypeFlags.Object) || !(declType.flags & ts.TypeFlags.Object))
       return false;
     const literal = jsType.getSymbol();
@@ -731,6 +744,13 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
     } catch {
       return false;
     }
+  };
+  const missed = new Map<string, boolean>();
+  const missesDeclaredMembers = (jsType: ts.Type, declType: ts.Type): boolean => {
+    const key = `${jsType.id}:${declType.id}`;
+    let result = missed.get(key);
+    if (result === undefined) missed.set(key, (result = membersMissed(jsType, declType)));
+    return result;
   };
   const jsPrinter = new TypePrinter(jsChecker);
   /** Whether a call selects one of several declared signatures whose result

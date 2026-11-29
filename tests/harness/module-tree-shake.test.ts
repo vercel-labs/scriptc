@@ -177,3 +177,50 @@ const Wrapper = class {
     expect(result.ok).toBe(true);
   });
 });
+
+/** A barrel with three exports: `a`, `b`, and `mid` (which itself reads `b`
+ * back through the barrel). The program reads `a` and `mid`. */
+function requeuePackage(bModule: string): Record<string, string> {
+  return {
+    "node_modules/requeuepkg/package.json": JSON.stringify({
+      name: "requeuepkg",
+      type: "module",
+      exports: { ".": { types: "./index.d.mts", default: "./index.mjs" } },
+    }),
+    "node_modules/requeuepkg/index.mjs":
+      'export { a } from "./a.mjs";\nexport { b } from "./b.mjs";\nexport { mid } from "./mid.mjs";\n',
+    "node_modules/requeuepkg/index.d.mts":
+      "export declare function a(): string;\nexport declare function b(): string;\nexport declare function mid(): string;\n",
+    "node_modules/requeuepkg/a.mjs": 'export function a() {\n  return "a";\n}\n',
+    "node_modules/requeuepkg/b.mjs": bModule,
+    "node_modules/requeuepkg/mid.mjs":
+      'import { b } from "./index.mjs";\nexport function mid() {\n  return b();\n}\n',
+    "main.ts": 'import { a, mid } from "requeuepkg";\nconsole.log(a(), mid());\n',
+  };
+}
+
+describe("module-level tree shaking: barrel liveness", () => {
+  test("a name a later-live module reads keeps its module", async () => {
+    // The program reads `a` and `mid` from the barrel; `mid` reads `b` from
+    // the same barrel only once it is live. The module behind `b` carries a
+    // fence, so the refusal proves it stayed in the program.
+    const entry = program({
+      ...requeuePackage(`export function b() {
+  return new Function("return 1")();
+}
+`),
+    });
+    const result = await build(entry);
+    expect(result.ok).toBe(false);
+    expect(result.messages.join("\n")).toContain("code from strings");
+  });
+
+  test("the same package compiles when the late-read module is plain", async () => {
+    const entry = program({
+      ...requeuePackage('export function b() {\n  return "b";\n}\n'),
+    });
+    const result = await build(entry);
+    expect(result.messages).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+});

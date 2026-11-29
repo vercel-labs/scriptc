@@ -64,13 +64,15 @@ export function droppedPackageModules(
   const used = new Map<ts.SourceFile, Set<string> | "all">();
   const queue: ts.SourceFile[] = [];
 
+  // A module is requeued whenever the set of names read from it grows, even
+  // when it is already live: a barrel processed for one export has not yet
+  // followed another export that a later-live module reads, so the module
+  // supplying that export would otherwise never be marked.
   const markAll = (sf: ts.SourceFile): void => {
     if (used.get(sf) === "all") return;
     used.set(sf, "all");
-    if (!live.has(sf)) {
-      live.add(sf);
-      queue.push(sf);
-    }
+    live.add(sf);
+    queue.push(sf);
   };
   const markNames = (sf: ts.SourceFile, names: readonly string[]): void => {
     const current = used.get(sf);
@@ -85,10 +87,8 @@ export function droppedPackageModules(
     }
     if (current === undefined) used.set(sf, set);
     if (grew || !live.has(sf)) {
-      if (!live.has(sf)) {
-        live.add(sf);
-        queue.push(sf);
-      }
+      live.add(sf);
+      queue.push(sf);
     }
   };
 

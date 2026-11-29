@@ -238,7 +238,8 @@ function expectRelease(block: string, value: string, type: IrType) {
   const stem = stems[type.kind as keyof typeof stems];
   expect(names).toHaveLength(1);
   expect(names[0]).toMatch(new RegExp(`^(?:scr_${stem}_release|sc_rc_release_${stem})$`));
-  expect(block.indexOf("call void")).toBeLessThan(block.indexOf("ret "));
+  const releaseCall = `call void @${names[0]}(ptr ${value})`;
+  expect(block.indexOf(releaseCall)).toBeLessThan(block.indexOf("ret "));
 }
 
 for (const typedRest of [false, true]) {

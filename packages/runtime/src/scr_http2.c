@@ -1741,18 +1741,27 @@ static void scr_h2_stream_settle(ScrH2Stream *st) {
   st->close_queued = true;
   st->api_closed = true;
   st->state = SCR_H2_S_CLOSED;
-  /* Node publishes the close channel as the close begins (closeStream),
-   * before the stream's 'error' and 'close' listeners run. */
-  scr_h2_dc_close(st);
   /* the compat pair closes with the stream's own deferred 'close' (the
    * sweep), which is where Node's pair hears of it */
   scr_h2_emit_push(SCR_H2_EMIT_STREAM_CLOSE, scr_http2_stream_retain(st));
-  ScrH2Session *sess = st->sess;
+  ScrH2Session *sess = scr_http2_session_retain(st->sess);
   /* The stream's own window goes with the stream; the connection credit of
-   * its unread body already returned as the frames arrived. */
+   * its unread body already returned as the frames arrived. The stream
+   * leaves the session's vector before anything program-visible runs, so a
+   * teardown that starts from the publish below finds the entries it still
+   * has to settle, never this one. */
   st->recv_unacked = 0;
   scr_h2_session_forget_stream(sess, st);
+  /* Node publishes the close channel as the close begins (closeStream),
+   * before the stream's 'error' and 'close' listeners run. A subscriber may
+   * re-enter the runtime from here — destroying the session, the stream or
+   * the connection — so the stream and its session are held across the
+   * publish and the stream is already out of the session's bookkeeping. */
+  scr_http2_stream_retain(st);
+  scr_h2_dc_close(st);
+  scr_http2_stream_release(st);
   scr_h2_session_maybe_finish_close(sess);
+  scr_http2_session_release(sess);
 }
 
 /* ── data receive: paused-mode queue + flowing delivery ──────────────── */
@@ -2598,6 +2607,11 @@ static void scr_h2_stream_begin_close(ScrH2Stream *st) {
  * them (Node closes each open stream with it), the session's own code for
  * a local destroy(). */
 static void scr_h2_session_abort_streams(ScrH2Session *s, uint32_t code) {
+  /* Settling a stream publishes its close, and a subscriber may re-enter
+   * this teardown (destroying the session again) or leave a stream that an
+   * earlier pass already settled in the vector: the loop must make progress
+   * on the entries that remain either way, or it spins forever on one that
+   * settle treats as done. */
   while (s->nstreams > 0) {
     ScrH2Stream *st = scr_http2_stream_retain(s->streams[0]);
     if (!st->api_closed) st->rst_code = code;
@@ -2608,6 +2622,10 @@ static void scr_h2_session_abort_streams(ScrH2Session *s, uint32_t code) {
     scr_h2_stream_begin_close(st);
     st->destroyed = true;
     scr_h2_stream_settle(st); /* forgets it from the vector */
+    /* settle is idempotent: an entry a re-entrant pass already settled has
+     * its close queued and stays in the vector, and this loop is the only
+     * thing that can drop it now. */
+    if (s->nstreams > 0 && s->streams[0] == st) scr_h2_session_forget_stream(s, st);
     scr_http2_stream_release(st);
     if (scr_exc_pending()) return;
   }

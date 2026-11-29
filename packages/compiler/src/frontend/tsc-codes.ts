@@ -1220,8 +1220,13 @@ function memberDeclarationDropsAnswer(
       ts.isSatisfiesExpression(init)
     )
       init = init.expression;
-    if (ts.isFunctionExpression(init) || ts.isArrowFunction(init))
+    if (ts.isFunctionExpression(init) || ts.isArrowFunction(init)) {
+      // A writable member can be replaced by a computed-key write, an aliased
+      // Object.assign patch or a reflective set, which the name scan does not
+      // see; a boolean coercion cannot rely on its initializer.
+      if (strict) return true;
       return !(answersUndefined(init) && !memberNameWritten(program, decl.name));
+    }
     // A value written elsewhere; the member machinery keeps it in the
     // consumers the corpora measure, and a boolean coercion keeps the
     // refusal.

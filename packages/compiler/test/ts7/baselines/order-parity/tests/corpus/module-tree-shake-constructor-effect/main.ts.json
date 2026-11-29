@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-tree-shake-constructor-effect/main.ts"
+ ],
+ "diags": []
+}

@@ -33,6 +33,33 @@ export function droppedPackageModules(
 ): Set<ts.SourceFile> {
   const infos = new Map<ts.SourceFile, ModuleInfo>();
   for (const sf of order) infos.set(sf, moduleInfo(sf, edges.get(sf) ?? []));
+  // Evaluating a module runs the top levels of everything it statically
+  // imports, so an effect anywhere in that closure is an effect of
+  // evaluating the module. Dropping a module whose closure can do something
+  // would skip that work; a target outside the analyzed order counts as
+  // effectful.
+  const effectful = new Set<ts.SourceFile>();
+  const geo = (sf: ts.SourceFile): boolean => {
+    const info = infos.get(sf);
+    return info === undefined ? true : effectful.has(sf);
+  };
+  const eager = (sf: ts.SourceFile): boolean => {
+    const info = infos.get(sf);
+    return info === undefined ? true : !info.pureTopLevel;
+  };
+  for (const [sf, info] of infos) if (!info.pureTopLevel) effectful.add(sf);
+  for (;;) {
+    let grew = false;
+    for (const [sf, info] of infos) {
+      if (effectful.has(sf) || eager(sf)) continue;
+      if (info.targets.some((target) => geo(target) || eager(target))) {
+        effectful.add(sf);
+        grew = true;
+      }
+    }
+    if (!grew) break;
+  }
+
   const live = new Set<ts.SourceFile>();
   const used = new Map<ts.SourceFile, Set<string> | "all">();
   const queue: ts.SourceFile[] = [];
@@ -110,8 +137,7 @@ export function droppedPackageModules(
       if (info === undefined) continue;
       for (const target of info.targets) {
         if (live.has(target) || used.get(target) === "all") continue;
-        const targetInfo = infos.get(target);
-        if (targetInfo === undefined || targetInfo.pureTopLevel) continue;
+        if (!effectful.has(target) && !eager(target)) continue;
         markAll(target);
         grew = true;
       }
@@ -124,7 +150,7 @@ export function droppedPackageModules(
     const info = infos.get(sf);
     if (info === undefined || info.package === null) continue;
     if (live.has(sf)) continue;
-    if (!info.pureTopLevel) continue;
+    if (effectful.has(sf) || eager(sf)) continue;
     dropped.add(sf);
   }
   // SCRIPTC_TREESHAKE_TRACE=1 prints every package module's verdict and why,
@@ -134,7 +160,7 @@ export function droppedPackageModules(
       const info = infos.get(sf);
       if (info === undefined || info.package === null) continue;
       const state = dropped.has(sf) ? "drop" : "keep";
-      const why = live.has(sf) ? "live" : info.pureTopLevel ? "unused" : "impure";
+      const why = live.has(sf) ? "live" : effectful.has(sf) ? "effectful" : "unused";
       process.stderr.write(`[tree-shake] ${state} ${why} ${sf.fileName}\n`);
     }
   }
@@ -213,6 +239,10 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
   // (`bind.placeholder = …`) and for telling a builtin call from a shadowed
   // one.
   const localNames = new Set<string>();
+  // Names whose VALUE this module creates fresh (an object/array literal, a
+  // function or class declaration). Only a write through one of these is
+  // unobservable: any other binding may alias an object another module holds.
+  const ownedNames = new Set<string>();
   for (const stmt of sf.statements.nodes) {
     if (ts.isImportDeclaration(stmt)) {
       const dep = byStmt.get(stmt);
@@ -251,8 +281,25 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
       info.barrel = false;
       const exported = hasExport(stmt);
       for (const decl of stmt.declarationList.declarations.nodes) {
-        if (decl.name !== undefined)
+        if (decl.name !== undefined) {
           for (const name of bindingNames(decl.name)) localNames.add(name);
+          let init = decl.initializer;
+          while (
+            init !== undefined &&
+            (ts.isParenthesizedExpression(init) ||
+              ts.isAsExpression(init) ||
+              ts.isTypeAssertion(init) ||
+              ts.isSatisfiesExpression(init) ||
+              ts.isNonNullExpression(init))
+          )
+            init = init.expression;
+          if (
+            init !== undefined &&
+            (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init)) &&
+            ts.isIdentifier(decl.name)
+          )
+            ownedNames.add(decl.name.text);
+        }
         if (exported && ts.isIdentifier(decl.name)) {
           info.exports.set(decl.name.text, { kind: "local" });
         }
@@ -262,7 +309,10 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
     if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
       info.barrel = false;
       const name = stmt.name?.text;
-      if (name !== undefined) localNames.add(name);
+      if (name !== undefined) {
+        localNames.add(name);
+        ownedNames.add(name);
+      }
       markDeclarationExports(stmt, info);
       continue;
     }
@@ -286,7 +336,7 @@ function moduleInfo(sf: ts.SourceFile, edges: readonly CycleEdge[]): ModuleInfo 
     }
     if (ts.isExpressionStatement(stmt)) {
       if (ts.isStringLiteral(stmt.expression)) continue;
-      if (isLocalMutation(stmt.expression, localNames)) continue;
+      if (isLocalMutation(stmt.expression, localNames, ownedNames)) continue;
       info.pureTopLevel = false;
       continue;
     }
@@ -369,8 +419,21 @@ function bindingNames(name: ts.Node): string[] {
  * only static initializers are evaluated then, so they must be pure, and a
  * static block is never pure. */
 function pureClass(decl: ts.ClassDeclaration, locals: ReadonlySet<string>): boolean {
+  // A heritage clause evaluates the base expression at the class statement;
+  // decorators run there too, and a computed member name evaluates its
+  // expression. Unknown work at definition keeps the module.
+  if (decl.heritageClauses !== undefined && decl.heritageClauses.nodes.length > 0) return false;
+  const classDecorators = (decl as { modifiers?: { nodes: readonly ts.Node[] } }).modifiers?.nodes;
+  if (classDecorators?.some((m) => m.kind === ts.SyntaxKind.Decorator)) return false;
+  const decoratorsOf = (node: ts.Node): readonly ts.Node[] =>
+    (node as { modifiers?: { nodes: readonly ts.Node[] } }).modifiers?.nodes ?? [];
   for (const member of decl.members.nodes) {
     if (member.kind === ts.SyntaxKind.ClassStaticBlockDeclaration) return false;
+    if (decoratorsOf(member).some((m) => m.kind === ts.SyntaxKind.Decorator)) return false;
+    const name = (member as { name?: ts.Node }).name;
+    if (name !== undefined && ts.isComputedPropertyName(name)) {
+      if (!isPureExpression(name.expression, locals)) return false;
+    }
     const isStatic =
       ts.getModifiers(member)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword) === true;
     if (!isStatic) continue;
@@ -384,7 +447,7 @@ function pureClass(decl: ts.ClassDeclaration, locals: ReadonlySet<string>): bool
 /** A property path rooted at a binding the module declares itself
  * (`toolkit.partial.placeholder`): writing through it changes only that
  * value. */
-function isPathOnLocal(expr: ts.Expression, locals: ReadonlySet<string>): boolean {
+function isPathOnLocal(expr: ts.Expression, owned: ReadonlySet<string>): boolean {
   let node = expr;
   for (;;) {
     if (ts.isPropertyAccessExpression(node)) {
@@ -397,13 +460,17 @@ function isPathOnLocal(expr: ts.Expression, locals: ReadonlySet<string>): boolea
     }
     break;
   }
-  return ts.isIdentifier(node) && locals.has(node.text);
+  return ts.isIdentifier(node) && owned.has(node.text);
 }
 
 /** `bind.placeholder = …`, `memoize.Cache = Map`: a write to a property of a
  * binding the module declares itself cannot be observed by a module that
  * never reads this one. */
-function isLocalMutation(expr: ts.Expression, locals: ReadonlySet<string>): boolean {
+function isLocalMutation(
+  expr: ts.Expression,
+  locals: ReadonlySet<string>,
+  owned: ReadonlySet<string>,
+): boolean {
   // `Object.assign(local, ...)`: the target is a value only this module
   // holds, so the copy cannot be observed by a module that never reads it.
   if (
@@ -416,12 +483,12 @@ function isLocalMutation(expr: ts.Expression, locals: ReadonlySet<string>): bool
   ) {
     const args = expr.arguments.nodes;
     const target = args[0];
-    if (target === undefined || !ts.isIdentifier(target) || !locals.has(target.text)) return false;
+    if (target === undefined || !ts.isIdentifier(target) || !owned.has(target.text)) return false;
     return args.slice(1).every((argument) => isPureExpression(argument, locals));
   }
   if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
     return false;
-  return isPathOnLocal(expr.left, locals) && isPureExpression(expr.right, locals);
+  return isPathOnLocal(expr.left, owned) && isPureExpression(expr.right, locals);
 }
 
 /** A top-level initializer whose evaluation the program cannot observe when
@@ -438,6 +505,22 @@ function isPureExpression(
   node: ts.Expression,
   locals: ReadonlySet<string> = EMPTY_LOCALS,
 ): boolean {
+  // A member the checker's syntax leaves without an initializer answers
+  // here: unknown work, so not pure.
+  if (node === undefined) return false;
+  // A wrapper runs its operand: `(f())`, `void f()`, `typeof f()` (the
+  // operand of typeof IS evaluated), an assertion, a non-null check. The
+  // wrapper is pure exactly when the operand is.
+  if (
+    ts.isParenthesizedExpression(node) ||
+    ts.isNonNullExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isTypeAssertion(node) ||
+    ts.isSatisfiesExpression(node) ||
+    ts.isTypeOfExpression(node) ||
+    ts.isVoidExpression(node)
+  )
+    return isPureExpression(node.expression, locals);
   if (ts.isCallExpression(node)) {
     const annotated = hasPureAnnotation(node);
     const builtin =
@@ -452,6 +535,23 @@ function isPureExpression(
       )
     );
   }
+  // `new X()` runs X's constructor (and class heritage/decorators), which
+  // can do anything. Only the bundler PURE annotation, or a built-in
+  // constructor that runs no user code, makes it pure.
+  if (ts.isNewExpression(node)) {
+    const builtin =
+      ts.isIdentifier(node.expression) &&
+      PURE_CALLEES.has(node.expression.text) &&
+      !locals.has(node.expression.text);
+    return (
+      (hasPureAnnotation(node) || builtin) &&
+      isPureExpression(node.expression, locals) &&
+      (node.arguments?.nodes.every(
+        (argument) => !ts.isSpreadElement(argument) && isPureExpression(argument, locals),
+      ) ??
+        true)
+    );
+  }
   switch (node.kind) {
     case ts.SyntaxKind.NumericLiteral:
     case ts.SyntaxKind.StringLiteral:
@@ -462,16 +562,8 @@ function isPureExpression(
     case ts.SyntaxKind.NullKeyword:
     case ts.SyntaxKind.Identifier:
     case ts.SyntaxKind.ThisKeyword:
-    case ts.SyntaxKind.ParenthesizedExpression:
-    case ts.SyntaxKind.TypeOfExpression:
-    case ts.SyntaxKind.VoidExpression:
-    case ts.SyntaxKind.AsExpression:
-    case ts.SyntaxKind.SatisfiesExpression:
-    case ts.SyntaxKind.NonNullExpression:
     case ts.SyntaxKind.ArrowFunction:
     case ts.SyntaxKind.FunctionExpression:
-    case ts.SyntaxKind.ClassExpression:
-      return true;
     case ts.SyntaxKind.PropertyAccessExpression: {
       const access = node as ts.PropertyAccessExpression;
       return isPureExpression(access.expression, locals);
@@ -517,13 +609,6 @@ function isPureExpression(
       return (node as ts.ObjectLiteralExpression).properties.nodes.every((member) =>
         isPureObjectMember(member, locals),
       );
-    case ts.SyntaxKind.NewExpression: {
-      const created = node as ts.NewExpression;
-      return (
-        isPureExpression(created.expression, locals) &&
-        (created.arguments?.nodes.every((argument) => isPureExpression(argument, locals)) ?? true)
-      );
-    }
     default:
       return false;
   }

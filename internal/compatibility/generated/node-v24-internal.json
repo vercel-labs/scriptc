@@ -126039,6 +126039,8 @@
           "tests/corpus/port-listener-bookkeeping.mjs",
           "tests/corpus/port-listener-order-cycle.mjs",
           "tests/corpus/port-listeners-typed.ts",
+          "tests/corpus/port-post-closed-cross-thread-bound.mjs",
+          "tests/corpus/port-post-closed-queue-bound.mjs",
           "tests/corpus/port-post-message-return.mjs",
           "tests/corpus/port-post-message-void-result.ts",
           "tests/corpus/port-post-message-void-value.mjs",
@@ -126453,7 +126455,9 @@
           "tests/corpus/port-post-self-warning.mjs",
           "tests/corpus/port-clone-error-text.mjs",
           "tests/corpus/port-post-message-void-result.ts",
-          "tests/corpus/port-post-message-void-value.mjs"
+          "tests/corpus/port-post-message-void-value.mjs",
+          "tests/corpus/port-post-closed-queue-bound.mjs",
+          "tests/corpus/port-post-closed-cross-thread-bound.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126830,7 +126834,9 @@
           "tests/corpus/port-post-self-warning.mjs",
           "tests/corpus/port-clone-error-text.mjs",
           "tests/corpus/port-post-message-void-result.ts",
-          "tests/corpus/port-post-message-void-value.mjs"
+          "tests/corpus/port-post-message-void-value.mjs",
+          "tests/corpus/port-post-closed-queue-bound.mjs",
+          "tests/corpus/port-post-closed-cross-thread-bound.mjs"
         ]
       },
       "anchorSource": "exact"

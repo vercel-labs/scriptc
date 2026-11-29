@@ -22,3 +22,21 @@ const justView: any = structuredClone(view);
 console.log("view only", Object.prototype.toString.call(justView), justView.byteOffset, justView.length);
 new Uint8Array(justView.buffer)[0] = 4;
 console.log("view shares", new Uint8Array(sab)[0]);
+
+// A growable buffer that has grown clones at its current length and stays
+// growable, as Node keeps maxByteLength; a view built without a length
+// tracks the clone's growth.
+const growable = new SharedArrayBuffer(4, { maxByteLength: 16 });
+const track = new Uint8Array(growable);
+track[0] = 5;
+growable.grow(8);
+track[7] = 9;
+const grown: any = structuredClone({ growable, track });
+const cloneSab: SharedArrayBuffer = grown.growable;
+const cloneTrack: Uint8Array = grown.track;
+console.log("grown", cloneSab.byteLength, cloneSab.maxByteLength, cloneSab.growable,
+  new Uint8Array(cloneSab)[0], new Uint8Array(cloneSab)[7], cloneTrack.length);
+cloneSab.grow(12);
+console.log("grown view", cloneTrack.length, new Uint8Array(cloneSab).length);
+new Uint8Array(cloneSab, 8)[0] = 3;
+console.log("grown shares", growable.byteLength, new Uint8Array(growable)[8]);

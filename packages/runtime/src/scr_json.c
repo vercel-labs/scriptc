@@ -21767,6 +21767,18 @@ static void scr_sc_backing_record(const ScrBytes *source, ScrBytes *copy) {
   scr_sc_backings.count++;
 }
 
+/* The fresh owner a SharedArrayBuffer clone gets: with the buffer registry
+ * armed, the ops table's shared clone, which answers the source's CURRENT
+ * byte length and carries a growable source's capacity and growable flag;
+ * without it, a plain wrap of the store, whose length is fixed. */
+static ScrBytes *scr_sc_shared_clone_owner(const ScrBytes *source) {
+#ifdef SCR_JS_OBJECT_MODEL
+  if (scr_js_buffer_ops != NULL && scr_js_buffer_ops->shared_clone != NULL)
+    return scr_js_buffer_ops->shared_clone(source);
+#endif
+  return source->shared != NULL ? scr_shared_wrap(source->shared) : NULL;
+}
+
 /* The clone is a document tagged like a parse result (ScrDynRegion); a
  * leaf the region may not hold clears it. A value the input holds twice
  * answers one copy (the alias table above); a cycle still throws, since the
@@ -21828,18 +21840,27 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
     if (src->shared != NULL) {
       /* A view of a SharedArrayBuffer shares the buffer's memory: one fresh
        * owner over the store, keyed by the store so the buffer itself and
-       * every view of it answer views of that one owner. */
+       * every view of it answer views of that one owner. The owner is taken
+       * from the buffer the view reads, so a growable buffer that has grown
+       * gives its full current length. */
       ScrSharedBytes *store = src->shared;
       ScrBytes *storage = scr_sc_backing_find((const ScrBytes *)store);
       if (storage == NULL) {
-        storage = scr_shared_wrap(store);
+        storage = scr_sc_shared_clone_owner(src->backing != NULL ? src->backing : src);
         scr_sc_backing_record((const ScrBytes *)store, storage);
       }
+      /* A view built without an explicit length tracks its buffer, which
+       * stays growable: the clone's view does too. */
+      bool tracks = false;
+#ifdef SCR_JS_OBJECT_MODEL
+      if (src->backing != NULL && scr_js_buffer_ops != NULL && scr_js_buffer_ops->view_tracks != NULL)
+        tracks = scr_js_buffer_ops->view_tracks(src);
+#endif
       ScrBytes *copy = src->is_data_view
-                           ? scr_dataview_new(storage, scr_bytes_byte_offset(src), true,
+                           ? scr_dataview_new(storage, scr_bytes_byte_offset(src), !tracks,
                                               scr_bytes_byte_len(src))
                            : scr_bytes_buffer_view(storage, src->elem, scr_bytes_byte_offset(src),
-                                                   true, (double)src->len);
+                                                   !tracks, (double)src->len);
       scr_bytes_release(storage);
       if (copy == NULL) return NULL;
       result = scr_dyn_new_bytes(copy);
@@ -25377,16 +25398,17 @@ static ScrDyn *scr_array_buffer_clone(void *ptr) {
 }
 
 /* structuredClone of a SharedArrayBuffer: Node's serializer shares the
- * memory, so the clone is a fresh owner over the same store. The store is
- * what the backing table remembers, so a typed array or DataView over the
- * buffer answers a view of that one owner. */
+ * memory, so the clone is a fresh owner over the same store, at the buffer's
+ * current byte length and, when it is growable, with its maxByteLength and
+ * growable flag. The store is what the backing table remembers, so a typed
+ * array or DataView over the buffer answers a view of that one owner. */
 static ScrDyn *scr_shared_array_buffer_clone(void *ptr) {
   ScrBytes *source = ptr;
   ScrSharedBytes *store = source->shared;
   ScrBytes *storage = store != NULL ? scr_sc_backing_find((const ScrBytes *)store) : NULL;
   if (storage == NULL) {
     if (store != NULL) {
-      storage = scr_shared_wrap(store);
+      storage = scr_sc_shared_clone_owner(source);
       scr_sc_backing_record((const ScrBytes *)store, storage);
     } else {
       storage = scr_bytes_copy(source);

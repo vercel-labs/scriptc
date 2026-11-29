@@ -1007,6 +1007,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "js.toNumberCoerce",
   // Error messages use the same coercion protocol before installing cause.
   "error.newOptions",
+  "error.throwCoded",
   "error.captureStackTrace",
   "error.ctorOptions",
   "error.newAggregate",

@@ -945,6 +945,10 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
   "provenance-sources": {
     unkeyed: "a build that rewrites its sources for provenance uses no cache (cacheRoot is null)",
   },
+  strict: {
+    unkeyed:
+      "--strict changes a --provenance-sources build's program, and such a build reads and writes no cache (cacheRoot is null); every other build lowers the same program with or without it",
+  },
   "emit-lowered": {
     unkeyed:
       "a build that writes a lowered program reads no entry (usesLoweredProgram), so it always runs the frontend and writes the file, and it builds the executable the same build without the option builds",

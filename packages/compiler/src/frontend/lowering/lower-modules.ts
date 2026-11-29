@@ -4562,18 +4562,26 @@ function registerRequireDeclBindings(
     if (symbol !== undefined && statement !== undefined && ts.isVariableStatement(statement)) {
       const name = decl.name.text;
       const refs: ts.Identifier[] = [];
-      for (const earlier of sf.statements.nodes) {
-        if (earlier === statement) break;
-        ts.walkPreorder(earlier, (node) => {
-          if (ts.isIdentifier(node) && node.text === name) {
+      const collect = (node: ts.Node): void => {
+        ts.walkPreorder(node, (child) => {
+          if (ts.isIdentifier(child) && child.text === name) {
             try {
-              if (lowerer.checker.getSymbolAtLocation(node) === symbol) refs.push(node);
+              if (lowerer.checker.getSymbolAtLocation(child) === symbol) refs.push(child);
             } catch {
               // a query the checker cannot answer names no early read
             }
           }
           return undefined;
         });
+      };
+      const statements = sf.statements.nodes;
+      const at = statements.indexOf(statement);
+      for (let i = 0; i < statements.length; i++) {
+        // Statements below the declaration run later, except a function
+        // DECLARATION: it is hoisted, so a call from a module of the cycle
+        // enters its body while this binding is still in its TDZ.
+        if (at < 0 || i < at) collect(statements[i]!);
+        else if (i > at && ts.isFunctionDeclaration(statements[i]!)) collect(statements[i]!);
       }
       if (refs.length > 0) {
         const flag: IrGlobal = {

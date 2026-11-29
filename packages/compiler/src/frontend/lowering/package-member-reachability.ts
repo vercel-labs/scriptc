@@ -436,9 +436,23 @@ class ReachabilityWalker {
     const args = node.arguments?.nodes ?? [];
     // A call into package code: the callee's body (often JavaScript the
     // walker does not index) may read any member of its arguments, so the
-    // values passed to it keep their whole shape.
-    if (this.calleeIsPackageCode(node.expression)) {
+    // values passed to it keep their whole shape. The RESOLVED signature's
+    // declaration names the callee's source, which covers generic and
+    // instantiated calls whose callee expression alone does not resolve to
+    // the package declaration.
+    const calleeDecl = signature.declaration;
+    if (
+      this.calleeIsPackageCode(node.expression) ||
+      (calleeDecl !== undefined &&
+        isPackageFile(ts.getSourceFileOfNode(calleeDecl), this.isStdlibFile))
+    ) {
       for (const arg of args) this.widenRecursive(arg, "package-call", site);
+      // The call site's parameter types are the destinations those arguments
+      // convert into (a generic instantiation's parameters included): they
+      // keep their whole shape too, so the conversion never drops a field
+      // the package body can read.
+      for (const param of params)
+        this.widenTypeRecursive(this.checker.getTypeOfSymbol(param), "package-call", site);
     }
     for (let i = 0; i < args.length; i++) {
       const param = params[i];
@@ -678,19 +692,24 @@ class ReachabilityWalker {
 
   /** A whole-object observation of a value and every data value under it. */
   private widenRecursive(node: ts.Expression, reason: WholeObjectReason, site: SrcLoc): void {
+    this.widenTypeRecursive(this.typeOf(node), reason, site);
+  }
+
+  /** A whole-object observation of a type and every data value under it. */
+  private widenTypeRecursive(type: ts.Type, reason: WholeObjectReason, site: SrcLoc): void {
     const seen = new Set<number>();
-    const visit = (type: ts.Type, depth: number): void => {
-      const id = (type as { id?: number }).id;
+    const visit = (current: ts.Type, depth: number): void => {
+      const id = (current as { id?: number }).id;
       if (id === undefined || seen.has(id) || depth > MAX_FLOW_INDUCTION_DEPTH) return;
       seen.add(id);
-      this.widenType(type, reason, site);
-      for (const prop of this.checker.getPropertiesOfType(type)) {
+      this.widenType(current, reason, site);
+      for (const prop of this.checker.getPropertiesOfType(current)) {
         const propType = this.checker.getTypeOfSymbol(prop);
         if (this.checker.getCallSignatures(propType).length > 0) continue;
         for (const part of this.constituents(propType)) visit(part, depth + 1);
       }
     };
-    for (const part of this.constituents(this.typeOf(node))) visit(part, 0);
+    for (const part of this.constituents(type)) visit(part, 0);
   }
 
   /** Literal keys of a key expression, or null when the key is not a

@@ -1241,10 +1241,12 @@ const SUSPEND_PREFIXES = [
 export function mentionsSuspension(text: string): boolean {
   return SUSPEND_PREFIXES.some((prefix) => text.includes(prefix)) && SUSPENDS.test(text);
 }
-/** The suspensions of a fiber body's own awaits, which its stackless
- * coroutine form suspends itself at instead. */
+/** The suspensions of a fiber body's own awaits and module-dependency waits,
+ * which its stackless coroutine form suspends itself at instead: an await
+ * takes its one turn, and an internal module wait continues in place when
+ * the dependency has completed. */
 const AWAIT_SUSPENSIONS =
-  /@(?:scr_await_(?:void|f64|bool|str|ref|hop|dyn_value)\b|sc_a[wd]_[A-Za-z0-9_]+)/g;
+  /@(?:scr_(?:await_(?:void|f64|bool|str|ref|hop|dyn_value)\b|module_await\b)|sc_a[wd]_[A-Za-z0-9_]+)/g;
 /** The suspensions of a fiber generator body's own yields, which its
  * coroutine form also suspends itself at. */
 const YIELD_SUSPENSIONS = /@scr_(?:gen_yield_(?:f64|bool|ref))\b/g;
@@ -2671,6 +2673,10 @@ export class LlEmitter {
     this.ffiExtendNarrowIntegers =
       options.wasi === true || ffiExtendsNarrowIntegers(options.targetTriple);
     this.wasi = options.wasi === true;
+    /* Native synchronous generators run as stackless coroutines on
+     * single-threaded executables only. Worker executables' async bodies
+     * take the same form (stacklessAsyncAllowed): their coroutine frame
+     * allocator uses the thread-local arena's out-of-line path. */
     this.stacklessGenerators = !this.wasi && mod.workers !== true && this.debug === null;
     this.stackObjects = this.debug === null;
     // An empty triple targets the host, as for executableTls below: the
@@ -2791,7 +2797,8 @@ export class LlEmitter {
     // A stackless call's eager prefix borrows its caller's stack; the
     // runtime moves deep prefix nests to a fresh stack using the guard,
     // which Windows lacks.
-    this.stacklessAsyncAllowed = this.stacklessGenerators && mod.lib === undefined && !windows;
+    this.stacklessAsyncAllowed =
+      !this.wasi && this.debug === null && mod.lib === undefined && !windows;
     // With positioned frames a recursive function that can create no Error
     // gives its frame up too. The one error it can raise is the stack
     // guard's, and a frame is 16 bytes of every call: an unoptimized build
@@ -3876,8 +3883,13 @@ export class LlEmitter {
    * coroutine form replaces, and may call no function that parks. The
    * coroutine form is then emitted and must pass the same test with no
    * exceptions (its frame bookkeeping excepted); otherwise the fiber form
-   * stays. Bodies that never suspend stay fiberless, and module evaluation
-   * bodies keep fibers as they do there. A `dyn` result settles the promise
+   * stays. Bodies that never suspend stay fiberless. A module evaluation
+   * body that awaits a dependency (an internal `module.await`, which the
+   * coroutine form suspends itself at with no hop when the dependency has
+   * already completed) is a candidate like any other: its synchronous import
+   * graph then runs on the stack that spawned the evaluation instead of on
+   * a fiber, which is the main thread's stack for the program's own
+   * initialization. A `dyn` result settles the promise
    * through the resolution procedure, which never parks the body: a promise
    * it holds is adopted by a reaction on it (scr_promise_resolve_dyn). The
    * runtime traps if a stackless body ever parks. */
@@ -3886,8 +3898,11 @@ export class LlEmitter {
     const parks = this.parkingFunctions();
     if (parks === null) return;
     // Coroutine bodies emitted below are the only inline-await callers, and
-    // replacing their text changes no other function's parking.
-    this.inlineAwaitable = this.neverParkingAsync(parks);
+    // replacing their text changes no other function's parking. Worker
+    // programs keep fiberless bodies on fibers (fiberlessAsyncFunctions),
+    // so no callee has an inline await entry there.
+    this.inlineAwaitable =
+      this.mod.workers === true ? new Set<string>() : this.neverParkingAsync(parks);
     const qualifies = (fn: IrFunction, text: string, suspends: RegExp): boolean => {
       if (suspends.test(text)) return false;
       for (const callee of this.mentionedFunctions(text))
@@ -3896,7 +3911,9 @@ export class LlEmitter {
     };
     this.mod.functions.forEach((fn, index) => {
       if (fn.async !== true) return;
-      if (fn.asyncCacheGlobal !== undefined || fn.asyncCycleCacheGlobal !== undefined) return;
+      // Worker executables keep their generators' fibers; their async
+      // bodies take the coroutine form.
+      if (fn.generator !== undefined && !this.stacklessGenerators) return;
       if (!parks.has(fn.name)) return;
       // An async generator's body also suspends at its own yields.
       let fiberText = textOfPart(fnDefs[index]!).replace(AWAIT_SUSPENSIONS, "");

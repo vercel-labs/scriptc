@@ -634,31 +634,64 @@ static void scr_wasm_fault(int sig, siginfo_t *info, void *context) {
   scr_wasm_chain(sig, info, context);
 }
 
+static void scr_wasm_forget_stack(uintptr_t low);
+
 static void scr_wasm_install_handler(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = scr_wasm_fault;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
-  if (sigaction(SIGSEGV, &sa, &scr_wasm_prev_segv) == 0 && sigaction(SIGBUS, &sa, &scr_wasm_prev_bus) == 0)
+  if (sigaction(SIGSEGV, &sa, &scr_wasm_prev_segv) == 0 && sigaction(SIGBUS, &sa, &scr_wasm_prev_bus) == 0) {
     scr_wasm_handler_installed = true;
+    scr_wasm_stack_unmapped = scr_wasm_forget_stack;
+  }
 }
 
 /* The thread's own stack, which the system ends with a guard page. */
 static _Thread_local uintptr_t scr_wasm_thread_low, scr_wasm_thread_high;
-/* The stack guard of the last stack an outermost export call ran on. */
+/* The lowest page already protected for a fiber's own mapping, and the
+ * stack guard of the last stack the fallback below reasoned about. */
+static _Thread_local uintptr_t scr_wasm_guarded_low;
 static _Thread_local uintptr_t scr_wasm_guarded_stack;
 
-/* Async fibers run on SCR_FIBER_STACK-byte mappings without a guard page
- * (compiled code checks scr_stack_guard instead), so recursion in
- * translated code there would run past the mapping. The first export call
- * on a fiber therefore protects the lowest page of its mapping, which the
- * fault handler then reports as stack exhaustion; scr_stack_guard, which
- * sits scr_stack_guard_for's reserve above that page, locates it. The
- * page stays protected while the runtime reuses the stack. A stack that
- * does not match the fiber layout is left alone. */
+/* A fiber stack mapping is going away (scr_async.h scr_wasm_stack_unmapped):
+ * forget its guarded-page record, or a later mmap that reuses the address
+ * would skip installing the guard page on the fresh, writable mapping.
+ * Clearing both entries is conservative and cheap: the next export call
+ * re-checks, and an already-protected page takes a no-op mprotect. */
+static void scr_wasm_forget_stack(uintptr_t low) {
+  (void)low;
+  scr_wasm_guarded_low = 0;
+  scr_wasm_guarded_stack = 0;
+}
+
+/* Async fibers run on native mappings without a guard page (compiled code
+ * checks scr_stack_guard instead), so recursion in translated code there
+ * would run past the mapping. The first export call on a fiber therefore
+ * protects the lowest page of its mapping, which the fault handler then
+ * reports as stack exhaustion. The fiber names its own stack
+ * (scr_fiber_native_stack), which is right for every fiber size — an
+ * ordinary 512 KiB stack and a module evaluation body's SCR_MODULE_STACK
+ * alike. The page stays protected while the runtime reuses a pooled stack.
+ * A stack the accessor does not name falls back to the guard arithmetic,
+ * and a frame on the thread's own stack needs no page. */
 static void scr_wasm_guard_fiber(uintptr_t frame) {
   if (!scr_wasm_handler_installed) return;
+  long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0) return;
+  uintptr_t low;
+  size_t size;
+  if (scr_fiber_native_stack(&low, &size)) {
+    if (frame >= low && frame < low + size) {
+      if (frame <= low + (uintptr_t)page || low == scr_wasm_guarded_low) return;
+      scr_wasm_guarded_low = low;
+      (void)mprotect((void *)low, (size_t)page, PROT_NONE);
+      return;
+    }
+    /* Another stack entirely (a nested entry switched the fiber away):
+     * fall through to the generic checks. */
+  }
   uintptr_t guard = scr_stack_guard;
   if (!guard || guard == scr_wasm_guarded_stack) return;
   scr_wasm_guarded_stack = guard;
@@ -671,19 +704,18 @@ static void scr_wasm_guard_fiber(uintptr_t frame) {
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {
       void *addr;
-      size_t size;
-      if (pthread_attr_getstack(&attr, &addr, &size) == 0) {
+      size_t got;
+      if (pthread_attr_getstack(&attr, &addr, &got) == 0) {
         scr_wasm_thread_low = (uintptr_t)addr;
-        scr_wasm_thread_high = (uintptr_t)addr + size;
+        scr_wasm_thread_high = (uintptr_t)addr + got;
       }
       pthread_attr_destroy(&attr);
     }
 #endif
   }
   if (frame >= scr_wasm_thread_low && frame < scr_wasm_thread_high) return;
-  uintptr_t low = guard - (scr_stack_guard_for(0, SCR_FIBER_STACK));
-  long page = sysconf(_SC_PAGESIZE);
-  if (page <= 0 || (low & ((uintptr_t)page - 1)) != 0) return;
+  low = guard - (scr_stack_guard_for(0, SCR_FIBER_STACK));
+  if ((low & ((uintptr_t)page - 1)) != 0) return;
   if (frame <= low + (uintptr_t)page || frame >= low + SCR_FIBER_STACK) return;
   (void)mprotect((void *)low, (size_t)page, PROT_NONE);
 }

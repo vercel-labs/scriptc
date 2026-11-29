@@ -34,11 +34,14 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
         return { name: "", type: e.type };
       }
       if (e.name === "module.await") {
-        // Internal ESM dependency wait: pending promises park the module
-        // fiber, while settled ones continue synchronously.
+        // Internal ESM dependency wait: pending promises suspend the module
+        // body, while settled ones continue synchronously with no hop. A
+        // fiber body parks its stack (scr_module_await); a coroutine body
+        // suspends itself (scr_coro_module_await_prepare) and observes the
+        // settled dependency without a hop.
         const p = host.emitExpr(e.args[0]!);
+        const coro = host.currentCoro;
         if (host.wasi) {
-          const coro = host.currentCoro;
           if (coro === null)
             throw new InternalCompilerError(
               "llvm emitter bug: module await outside wasm coroutine",
@@ -57,6 +60,21 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
           B.startBlock(ready);
           host.declare(`declare void @scr_module_await(ptr)`);
           B.line(`call void @scr_module_await(ptr ${p.name})`);
+        } else if (coro !== null) {
+          host.declare(`declare zeroext i1 @scr_coro_module_await_prepare(ptr, ptr)`);
+          const needsSuspend = B.tmp();
+          const suspend = B.newLabel("ma.suspend");
+          const ready = B.newLabel("ma.ready");
+          B.line(
+            `${needsSuspend} = call zeroext i1 @scr_coro_module_await_prepare(ptr ${coro.self}, ptr ${p.name})`,
+          );
+          B.condBr(needsSuspend, suspend, ready);
+          B.startBlock(suspend);
+          host.emitCoroSuspendPrepared();
+          B.br(ready);
+          B.startBlock(ready);
+          host.declare(`declare void @scr_module_await_settled(ptr)`);
+          B.line(`call void @scr_module_await_settled(ptr ${p.name})`);
         } else {
           host.declare(`declare void @scr_module_await(ptr)`);
           B.line(`call void @scr_module_await(ptr ${p.name})`);

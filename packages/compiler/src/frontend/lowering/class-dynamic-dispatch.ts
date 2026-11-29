@@ -10329,18 +10329,17 @@ function insertIslandClassRegistration(
     },
     loc,
   };
-  // The class's statement sits inside the statement list the module body was
+  // The class's own statement sits in the statement list the module body was
   // wrapped in (a CommonJS module's %init runs its body in a tryCatch that
   // records a failed evaluation), so the registration goes right after the
-  // class's own statements at whatever depth they live: an island call later
-  // in the same body then constructs the class. A class whose statements are
-  // not in %init at all (a namespace's class, built by its IIFE) keeps the
-  // registration after the body, where its class value exists.
+  // statement that holds the class: an island call later in the same body
+  // then constructs the class. The search stays in that list and never
+  // descends into a statement's own blocks: a user `try`/`catch` before the
+  // class would otherwise take the registration into its branch, where
+  // normal execution never runs it.
   const anchor = classStatementAnchor(decl);
   const body = moduleBodyOf(init.body);
-  const at = insertionPointAfter(body, sf.fileName, anchor.end);
-  if (at !== null) at.statements.splice(at.index, 0, call);
-  else body.splice(body[0] !== undefined && moduleEnterStatement(body[0]) ? 1 : 0, 0, call);
+  body.splice(registrationIndexAfter(body, sf.fileName, anchor), 0, call);
   return true;
 }
 
@@ -10383,43 +10382,25 @@ function classStatementAnchor(decl: ts.ClassLikeDeclaration): ts.Node {
   return anchor;
 }
 
-/** The statement list and index right after the last statement that starts
- * before `end` in `file`: the class's own statement when its lowering emits
- * one, else the statement just before the class in its module body (a
- * module-scope class declaration lowers to no statement of its own — its
- * constructor is a program function that already exists). Descends into the
- * `block` and `tryCatch` statements a module body carries: the bookkeeping
- * wraps a CommonJS module's body in a tryCatch, so the class's neighbours
- * sit one level down. */
-function insertionPointAfter(
-  body: IrStmt[],
-  file: string,
-  end: number,
-): { statements: IrStmt[]; index: number; at: number } | null {
-  let found: { statements: IrStmt[]; index: number; at: number } | null = null;
+/** Where the registration goes in the module body's statement list: right
+ * after the statement that holds the class, else just before the first
+ * module statement that follows it (a statement the module lowering
+ * synthesised with a zero-width location does not count), else at the end. */
+function registrationIndexAfter(body: readonly IrStmt[], file: string, anchor: ts.Node): number {
+  const start = ts.tokenStartOfNode(anchor);
+  const end = anchor.end;
+  let containing = -1;
+  let firstAfter = -1;
   for (let i = 0; i < body.length; i++) {
     const statement = body[i]!;
-    if (statement.loc.file === file && statement.loc.start < end) {
-      if (found === null || statement.loc.start >= found.at)
-        found = { statements: body, index: i + 1, at: statement.loc.start };
+    if (statement.loc.file !== file) continue;
+    if (statement.loc.start <= start && start < statement.loc.end) {
+      containing = i;
+      continue;
     }
-    for (const nested of nestedStatementLists(statement)) {
-      const inner = insertionPointAfter(nested, file, end);
-      if (inner !== null && (found === null || inner.at > found.at)) found = inner;
-    }
+    if (firstAfter < 0 && statement.loc.start >= end) firstAfter = i;
   }
-  return found;
-}
-
-/** The statement lists `statement` runs, for a search that descends into
- * the wrappers a module body carries. */
-function nestedStatementLists(statement: IrStmt): readonly IrStmt[][] {
-  if (statement.kind === "block") return [statement.body];
-  if (statement.kind === "tryCatch")
-    return [
-      statement.tryBody,
-      ...(statement.catchBody === null ? [] : [statement.catchBody]),
-      ...(statement.finallyBody === null ? [] : [statement.finallyBody]),
-    ];
-  return [];
+  if (containing >= 0) return containing + 1;
+  if (firstAfter >= 0) return firstAfter;
+  return body.length;
 }

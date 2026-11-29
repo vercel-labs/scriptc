@@ -263,10 +263,27 @@ export type IrLibFnName = keyof ReturnType<typeof buildLibFnSignatures>;
  * the IR validator reports that. */
 export type IrLibFn = string;
 
+/** The signatures by name, filled from the table once. The table is a record
+ * with a property per builtin; casting it to an index-signature record is a
+ * COPY of every row in the native compiler, and lowering and validation
+ * consult a signature per call. The index is built on the first lookup and
+ * read with a keyed access after that, so a build pays for the table once
+ * instead of once per builtin it compiles. */
+let signatureByName: Map<string, LibFnSignature> | undefined;
+
+function signatureIndex(): Map<string, LibFnSignature> {
+  if (signatureByName === undefined) {
+    const index = new Map<string, LibFnSignature>();
+    for (const [name, signature] of Object.entries(libFnSignatures())) index.set(name, signature);
+    signatureByName = index;
+  }
+  return signatureByName;
+}
+
 /** The signature of a builtin, or undefined when the table does not hold the
  * name (validation reports it). */
 export function libFnSignature(name: IrLibFn): LibFnSignature | undefined {
-  return (libFnSignatures() as Record<string, LibFnSignature>)[name];
+  return signatureIndex().get(name);
 }
 
 /** The function-stage runs of a pipeline of `total` stages that a stream

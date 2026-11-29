@@ -27,6 +27,11 @@
 #include "scr_child_flow.h"
 #endif
 
+/* Whether a closed-send tick still references a settled child's 'error'
+ * listeners (defined with the closed-send queue below). */
+static bool scr_ipc_closed_sends_pending(void);
+static void scr_ipc_closed_refresh_snapshots(ScrChild *c);
+
 /* The Node island build (scr_child.h, "a child process a Node island
  * made"): an entry point hands a handle whose `island` member is set to the
  * island's table before it reads a native field. Every other build, and the
@@ -3562,10 +3567,9 @@ static ScrError *scr_child_spawn_error(ScrChild *c) {
 void scr_child_error_event_install(void) { scr_child_spawn_error_hook = &scr_child_spawn_error; }
 
 void scr_child_on_error(ScrChild *c, ScrClosure *cb /*moves*/, ScrChildErrFn fn) {
-  if (c->settled) {
-    scr_closure_release(cb);
-    return;
-  }
+  /* Node's EventEmitter takes a listener whenever it is added, even after a
+   * settle: a queued closed-channel error resolves the listeners at emit
+   * time, so a late registration must be reachable. */
   if (c->n_err == c->cap_err) {
     c->cap_err = c->cap_err ? c->cap_err * 2 : 2;
     c->err_cbs = realloc(c->err_cbs, c->cap_err * sizeof(*c->err_cbs));
@@ -3842,6 +3846,9 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_bridge_flush(c->out_stream);
     scr_child_bridge_flush(c->err_stream);
   }
+  /* A queued closed-channel 'error' takes the listeners as of this settle,
+   * then the terminal listeners drop as usual. */
+  if (scr_ipc_closed_sends_pending()) scr_ipc_closed_refresh_snapshots(c);
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
@@ -7838,10 +7845,9 @@ void scr_child_error_event_install(void) { scr_child_spawn_error_hook = &scr_chi
 
 void scr_child_on_error(ScrChild *c, ScrClosure *cb /*moves*/, ScrChildErrFn fn) {
   SCR_IF_ISLAND(c, scr_child_island_ops->on(c->island, SCR_CHILD_EV_ERROR, cb, (void *)fn, false); return);
-  if (c->settled) {
-    scr_closure_release(cb);
-    return;
-  }
+  /* Node's EventEmitter takes a listener whenever it is added, even after a
+   * settle: a queued closed-channel error resolves the listeners at emit
+   * time, so a late registration must be reachable. */
   if (c->n_err == c->cap_err) {
     c->cap_err = c->cap_err ? c->cap_err * 2 : 2;
     c->err_cbs = realloc(c->err_cbs, c->cap_err * sizeof(*c->err_cbs));
@@ -8134,6 +8140,9 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_bridge_flush(c->out_stream);
     scr_child_bridge_flush(c->err_stream);
   }
+  /* A queued closed-channel 'error' takes the listeners as of this settle,
+   * then the terminal listeners drop as usual. */
+  if (scr_ipc_closed_sends_pending()) scr_ipc_closed_refresh_snapshots(c);
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
@@ -9877,10 +9886,29 @@ typedef struct {
    * (the child drops its terminal listeners once 'exit' has fired). */
   ScrChildErrEntry *errs;
   size_t n_errs;
+  /* Retained: the 'error' listeners are resolved at EMIT time, as Node's
+   * EventEmitter does, so a listener added after the send still sees it. */
+  ScrChild *child;
 } ScrIpcClosedSend;
 
 static SCR_TL ScrIpcClosedSend *scr_ipc_closed_sends = NULL;
 static SCR_TL size_t scr_ipc_closed_n = 0;
+
+static bool scr_ipc_closed_sends_pending(void) { return scr_ipc_closed_n > 0; }
+
+/* A settled child is about to drop its terminal listeners: any queued
+ * 'error' emission for it takes the listeners AS OF NOW (Node resolves
+ * them at emit time, which is after this settle), so a listener registered
+ * inside the exit handler is included and nothing outlives the settle. */
+static void scr_ipc_closed_refresh_snapshots(ScrChild *c) {
+  for (size_t i = 0; i < scr_ipc_closed_n; i++) {
+    ScrIpcClosedSend *e = &scr_ipc_closed_sends[i];
+    if (e->fn != NULL || e->child != c) continue;
+    for (size_t j = 0; j < e->n_errs; j++) scr_closure_release(e->errs[j].cb);
+    free(e->errs);
+    e->errs = scr_child_error_snapshot(c, &e->n_errs);
+  }
+}
 
 /* One tick delivers one send's completion: Node's send queues a
  * process.nextTick per callback, so a user nextTick scheduled between two
@@ -9896,18 +9924,30 @@ static void scr_ipc_closed_send_tick(void) {
     ScrAlsCtx *prev = scr_als_dispatch_enter(entry.ctx);
     if (entry.fn != NULL) {
       entry.fn(entry.cb, entry.error); /* takes the error */
-    } else if (entry.n_errs != 0) {
-      scr_child_emit_error_snapshot(entry.errs, entry.n_errs, entry.error);
-      scr_error_release(entry.error);
     } else {
-      /* No 'error' listener: Node's uncaught 'error' event. */
-      scr_throw_obj(scr_error_retain(entry.error), &scr_error_retain_v,
-                    &scr_error_release_v, scr_error_trace_arg());
-      scr_error_release(entry.error);
+      size_t live = 0;
+      ScrChildErrEntry *liveErrs =
+          entry.child != NULL ? scr_child_error_snapshot(entry.child, &live) : NULL;
+      if (live != 0) {
+        scr_child_emit_error_snapshot(liveErrs, live, entry.error);
+        for (size_t j = 0; j < entry.n_errs; j++)
+          scr_closure_release(entry.errs[j].cb);
+        free(entry.errs);
+        scr_error_release(entry.error);
+      } else if (entry.n_errs != 0) {
+        scr_child_emit_error_snapshot(entry.errs, entry.n_errs, entry.error);
+        scr_error_release(entry.error);
+      } else {
+        /* No 'error' listener: Node's uncaught 'error' event. */
+        scr_throw_obj(scr_error_retain(entry.error), &scr_error_retain_v,
+                      &scr_error_release_v, scr_error_trace_arg());
+        scr_error_release(entry.error);
+      }
     }
     scr_als_dispatch_leave(prev);
   }
   scr_closure_release(entry.cb);
+  scr_child_release(entry.child);
   scr_als_ctx_release(entry.ctx);
   if (scr_ipc_closed_n == 0) {
     free(scr_ipc_closed_sends);
@@ -9932,8 +9972,9 @@ static void scr_ipc_queue_closed_send(ScrStr *send_error, ScrClosure *cb,
   ScrChildErrEntry *errs = NULL;
   size_t n_errs = 0;
   if (fn == NULL && child != NULL) errs = scr_child_error_snapshot(child, &n_errs);
-  items[scr_ipc_closed_n++] =
-      (ScrIpcClosedSend){cb, fn, error, scr_als_capture(), errs, n_errs};
+  items[scr_ipc_closed_n++] = (ScrIpcClosedSend){
+      cb, fn, error, scr_als_capture(), errs, n_errs,
+      child != NULL ? scr_child_retain(child) : NULL};
   /* The teardown hook registers on first use rather than from a unit
    * constructor: a constructor is a link root, and it would keep this
    * unit's closed-send queue reachable in every program that links the
@@ -9957,6 +9998,7 @@ static void scr_ipc_closed_sends_teardown(void) {
     for (size_t j = 0; j < scr_ipc_closed_sends[i].n_errs; j++)
       scr_closure_release(scr_ipc_closed_sends[i].errs[j].cb);
     free(scr_ipc_closed_sends[i].errs);
+    scr_child_release(scr_ipc_closed_sends[i].child);
   }
   scr_ipc_closed_n = 0;
   free(scr_ipc_closed_sends);

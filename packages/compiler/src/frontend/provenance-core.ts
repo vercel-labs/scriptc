@@ -18,7 +18,11 @@ import type { SourceFile } from "./ts7/ast-types.js";
 import type { Ts7SourceKind } from "./ts7/source-parser.js";
 import { resolveExports, resolveRelativeModule } from "./resolve.js";
 import { packageNameOfSpecifier as packageNameOf } from "./workspace-registry.js";
-import type { ProvenancePackageSource, ProvenanceSources } from "./provenance-registry.js";
+import type {
+  ProvenancePackageSource,
+  ProvenancePublishedImport,
+  ProvenanceSources,
+} from "./provenance-registry.js";
 
 export type ProvenanceParser = (path: string, source: string, kind: Ts7SourceKind) => SourceFile;
 
@@ -71,9 +75,17 @@ function moduleSpecifiersLite(
   return sourceImportsOfFile(parseSourceFile(fileName, source, "ts"));
 }
 
-/** Every bare (non-relative, non-builtin, non-"#") VALUE specifier the
- * relative closure of `roots` imports, in first-encounter order. */
-function bareImportsOf(roots: readonly string[], parseSourceFile: ProvenanceParser): string[] {
+/** Every bare (non-relative, non-builtin, non-"#") specifier the relative
+ * closure of `roots` imports, in first-encounter order. A type-only import
+ * is included (its declarations still have to resolve); `published` records
+ * which of them Node loads at run time. */
+function bareImportsOf(
+  roots: readonly string[],
+  parseSourceFile: ProvenanceParser,
+  /** Receives every bare specifier these files import, and whether it is a
+   * run-time (value) import; see ProvenanceSources.published. */
+  published: Map<string, boolean> | null = null,
+): string[] {
   const seenFiles = new Set<string>();
   const bare: string[] = [];
   const bareSeen = new Set<string>();
@@ -91,8 +103,9 @@ function bareImportsOf(roots: readonly string[], parseSourceFile: ProvenancePars
     for (const { spec, typeOnly } of moduleSpecifiersLite(text, file, parseSourceFile)) {
       // Type-only specifiers are collected too: their declarations still
       // have to resolve (a mapped source's `import type { X } from "pkg"`
-      // checks X, and a dependency's declaration is what supplies it).
-      void typeOnly;
+      // checks X, and a dependency's declaration is what supplies it). Only
+      // the value ones name an implementation Node loads, and only a bare
+      // one names a package.
       if (spec.startsWith("./") || spec.startsWith("../")) {
         const dep = resolveRelativeModule(file, spec);
         if (dep !== null && !dep.endsWith(".json") && !dep.endsWith(".d.ts")) queue.push(dep);
@@ -100,6 +113,7 @@ function bareImportsOf(roots: readonly string[], parseSourceFile: ProvenancePars
       }
       if (spec.startsWith("#") || spec.startsWith("node:")) continue;
       if (NODE_BUILTINS.has(packageNameOf(spec))) continue;
+      if (published !== null) published.set(spec, (published.get(spec) ?? false) || !typeOnly);
       if (!bareSeen.has(spec)) {
         bareSeen.add(spec);
         bare.push(spec);
@@ -596,6 +610,8 @@ export async function resolveProvenanceSourcesWithParser(
   const processed = new Map<string, ProvenancePackageSource | null>();
   /** Bare specifiers the mapped packages' own sources import. */
   const dependencySpecifiers = new Set<string>();
+  /** The same list, with whether each import is a run-time one. */
+  const publishedSpecifiers = new Map<string, boolean>();
   /** The mapped packages' own tsconfig "lib" entries. */
   const libs = new Set<string>();
 
@@ -692,7 +708,11 @@ export async function resolveProvenanceSourcesWithParser(
       // One transitive round: the mapped source's own bare imports try
       // the pipeline too (versions resolve from the DRIVER's tree — a
       // prototype heuristic; production wants the package's lockfile).
-      const sourceImports = bareImportsOf(Object.values(entries), parseSourceFile);
+      const sourceImports = bareImportsOf(
+        Object.values(entries),
+        parseSourceFile,
+        publishedSpecifiers,
+      );
       for (const spec of sourceImports) dependencySpecifiers.add(spec);
       for (const lib of packageTsconfigLibs(dir)) libs.add(lib);
       const inner = enqueue(sourceImports);
@@ -734,5 +754,18 @@ export async function resolveProvenanceSourcesWithParser(
     }
     dependencies[spec] = declaration;
   }
-  return { packages, dependencies, libs: [...libs], notes };
+  // The imports that stayed on published JavaScript: the --strict lane
+  // compiles their packages from the shipped code (a package the
+  // declaration mapping could not answer included — its values report as
+  // untyped, which is the finding that lane exists to surface). A type-only
+  // import names no implementation Node loads, but a value can still be
+  // typed by its declarations, so the package is listed with that kind.
+  const published: ProvenancePublishedImport[] = [];
+  for (const [spec, value] of publishedSpecifiers) {
+    if (mappedSpecifiers.has(spec)) continue;
+    const name = packageNameOf(spec);
+    if (name.startsWith("node:") || NODE_BUILTINS.has(name)) continue;
+    published.push({ specifier: spec, typeOnly: !value });
+  }
+  return { packages, dependencies, libs: [...libs], published, entry, notes };
 }

@@ -1,0 +1,6 @@
+await-thenable-namespace/main.ts:8:26 - error SC1090: awaiting a module namespace whose static type shows no `then` but may hold a callable one at run time (Node adopts it as a thenable, so the awaited value would not be the namespace) is not supported yet
+
+  7 |   const ns = await import("./mod.js");
+  8 |   const value: unknown = await ns;
+    |                          ^~~~~~~~
+  9 |   return String(value);

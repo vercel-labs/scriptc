@@ -11078,6 +11078,109 @@ export class Lowerer {
     }
   }
 
+  /** A call argument preflight admitted as a value lacking a property its
+   * declared type requires (tsc-codes.ts, jsCallArgument): the destination
+   * slot holds what Node passes. A JavaScript callee's parameter widens to
+   * checked-dynamic storage, and a `push`/`unshift` call's array receiver
+   * widens the same way, so the argument crosses without a checked
+   * conversion. A destination neither covers keeps its compile-time
+   * refusal (coerceIntoTyped). Runs before collection: parameter shapes and
+   * global storage are fixed there. */
+  analyzeJsMissingPropertyArguments(parts: FileParts[]): void {
+    if (this.admittedOpinions.length === 0) return;
+    const widen = (symbol: ts.Symbol): void => {
+      if (this.runtimeOptionalBindingTypes.has(symbol)) return;
+      this.runtimeOptionalBindingTypes.set(symbol, DYN);
+      this.jsWidenedBindings.add(symbol);
+    };
+    for (const { sf } of parts) {
+      if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+        const args = node.arguments;
+        if (!args) return undefined;
+        for (let index = 0; index < args.nodes.length; index++) {
+          const argument = args.nodes[index]!;
+          if (!this.missingPropertySite(argument)) continue;
+          if (
+            ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.name) &&
+            (node.expression.name.text === "push" || node.expression.name.text === "unshift")
+          ) {
+            this.widenMissingPropertyArrayReceiver(node.expression.expression);
+            continue;
+          }
+          const callee = node.expression;
+          const name = ts.isIdentifier(callee)
+            ? callee
+            : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
+              ? callee.name
+              : undefined;
+          if (name === undefined) continue;
+          const declaration = this.resolveValueSymbol(name)?.valueDeclaration;
+          const fn =
+            declaration === undefined
+              ? undefined
+              : ts.isFunctionDeclaration(declaration) ||
+                  ts.isFunctionExpression(declaration) ||
+                  ts.isMethodDeclaration(declaration)
+                ? declaration
+                : ts.isVariableDeclaration(declaration) &&
+                    declaration.initializer !== undefined &&
+                    (ts.isArrowFunction(declaration.initializer) ||
+                      ts.isFunctionExpression(declaration.initializer))
+                  ? declaration.initializer
+                  : undefined;
+          if (fn === undefined || !isJsSourceFileName(ts.getSourceFileOfNode(fn).fileName))
+            continue;
+          let slot = -1;
+          for (const param of fn.parameters.nodes) {
+            if (isThisParameter(param)) continue;
+            if (param.dotDotDotToken) break;
+            slot++;
+            if (slot !== index) continue;
+            if (!ts.isIdentifier(param.name)) break;
+            const symbol = this.resolveValueSymbol(param.name);
+            if (symbol !== null) {
+              widen(symbol);
+              // The checker infers the body's result from the parameter's
+              // declared type, so a result read through the widened slot
+              // would be converted back to it. The function answers the
+              // value Node's body produces (jsWidenedReturnDecls).
+              this.jsWidenedReturnDecls.add(fn);
+            }
+            break;
+          }
+        }
+        return undefined;
+      });
+    }
+  }
+
+  /** The array a `push`/`unshift` call appends to, when preflight admitted
+   * the element: a binding or class field the lowering can give
+   * checked-dynamic element storage. */
+  private widenMissingPropertyArrayReceiver(receiver: ts.Expression): void {
+    let target: ts.Expression = receiver;
+    while (ts.isParenthesizedExpression(target)) target = target.expression;
+    if (ts.isIdentifier(target)) {
+      const symbol = this.resolveValueSymbol(target);
+      if (symbol === null) return;
+      if (!this.runtimeOptionalBindingTypes.has(symbol)) {
+        this.runtimeOptionalBindingTypes.set(symbol, DYN);
+        this.jsWidenedBindings.add(symbol);
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.name)) {
+      const symbol = this.checker.getSymbolAtLocation(target.name);
+      if (symbol === undefined) return;
+      const owner = jsFieldDeclaringClass(symbol);
+      if (owner !== undefined) this.markJsWidenedField(owner, target.name.text);
+    }
+  }
+
   /** Whether `expression` reads a JavaScript field or accessor whose storage
    * follows the values the program writes instead of its JSDoc type
    * (jsWidenedFields, jsWidenedAccessors). */
@@ -15487,6 +15590,7 @@ export class Lowerer {
     // collected, since their storage is fixed there.
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
+      this.analyzeJsMissingPropertyArguments(parts);
       this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
@@ -16335,6 +16439,7 @@ export class Lowerer {
       // collected, since their storage is fixed there.
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
+        this.analyzeJsMissingPropertyArguments(parts);
         this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();
@@ -20868,6 +20973,20 @@ export class Lowerer {
   }
 
   coerceIntoTyped(node: ts.Node, expr: IrExpr, expected: IrType, payloadSite?: IrType): IrExpr {
+    // A value preflight admitted as lacking a property its declared type
+    // requires, reaching a slot that needs a checked conversion: the
+    // destination is one the argument analysis could not widen, so the
+    // conversion would build a value whose missing member traps at run
+    // time. Refuse at compile time instead; Node passes the value through.
+    if (
+      expected.kind !== "dyn" &&
+      (this.opinionAtNode(node, 2739) || this.opinionAtNode(node, 2741))
+    )
+      this.unsupported(
+        "SC1090",
+        node,
+        "a value lacking a property its declared type requires, in a position that needs a checked conversion",
+      );
     if (expected.kind === "dyn") {
       const kind = expr.type.kind;
       if (

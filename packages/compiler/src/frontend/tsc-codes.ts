@@ -848,6 +848,42 @@ const jsAccessorWriteTarget = (node: ts.Node, program: ts.Program): boolean => {
   );
 };
 
+/** Whether a call argument's destination slot can follow the value Node
+ * passes: a JavaScript implementation the lowering widens
+ * (analyzeJsMissingPropertyArguments), a generic signature whose per-call
+ * instantiation binds the argument's own type, or a `push`/`unshift` call
+ * whose array receiver the lowering widens. Any other destination keeps its
+ * refusal, so the admitted site never lands in a checked conversion that
+ * traps. */
+const jsWidenableArgument = (node: ts.Node, program: ts.Program): boolean => {
+  const call = node.parent;
+  if (call === undefined || !(ts.isCallExpression(call) || ts.isNewExpression(call))) return false;
+  if (call.arguments?.nodes.includes(node as ts.Expression) !== true) return false;
+  const checker = program.getTypeChecker();
+  if (
+    ts.isCallExpression(call) &&
+    ts.isPropertyAccessExpression(call.expression) &&
+    ts.isIdentifier(call.expression.name) &&
+    (call.expression.name.text === "push" || call.expression.name.text === "unshift")
+  ) {
+    let receiver: ts.Expression = call.expression.expression;
+    while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+    if (ts.isIdentifier(receiver)) return true;
+    if (ts.isPropertyAccessExpression(receiver) && ts.isIdentifier(receiver.name)) {
+      const symbol = checker.getSymbolAtLocation(receiver.name);
+      return symbol !== undefined && jsFieldDeclaringClass(symbol) !== undefined;
+    }
+    return false;
+  }
+  const declaration = checker.getResolvedSignature(call)?.declaration;
+  if (declaration === undefined) return false;
+  // A generic declaration's per-call instantiation binds the argument's own
+  // type; the resolved signature itself is already instantiated.
+  if (declaration.typeParameters !== undefined && declaration.typeParameters.nodes.length > 0)
+    return true;
+  return isJsSourceFileName(ts.getSourceFileOfNode(declaration).fileName);
+};
+
 /** Whether the diagnostic at `node` names a target whose type is a JSDoc
  * annotation: a `@type` on a JavaScript binding or class field (the field's
  * own declaration, or a write through it). These are the targets a checked
@@ -908,6 +944,12 @@ const jsStorageWriteTarget = (
     jsFieldDeclaresTypeTag(node.parent)
   )
     return true;
+  // A call argument whose destination slot the lowering can widen (the
+  // callee's parameter, a generic instantiation that binds the argument's
+  // own type, or a push/unshift array receiver): Node passes the value
+  // whatever the declaration says. A destination it cannot widen keeps its
+  // refusal, so an admitted site never lands in a checked conversion.
+  if (jsWidenableArgument(node, program)) return true;
   // A checked JavaScript file admits only a target the project's own JSDoc
   // annotation typed: that annotation is the project's promise about the
   // value, and Node stores the value regardless. A target the checker

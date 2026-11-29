@@ -541,6 +541,33 @@ test("a checked JavaScript value missing declared properties compiles, as in Nod
   ).toEqual([]);
 });
 
+test("a call argument missing declared properties passes to a JavaScript parameter", () => {
+  // The parameter slot follows the value Node passes (a JavaScript callee),
+  // and the function answers what its body produces.
+  expect(
+    diagnostics(
+      `// @ts-check
+/** @param {{ a: string, b: string }} x */
+function take(x) { return x.b }
+export const value = take({ a: "1" });`,
+      'import { value } from "./library.js"; console.log(value);',
+    ),
+  ).toEqual([]);
+});
+
+test("an element missing declared properties appends to a JSDoc-typed array", () => {
+  expect(
+    diagnostics(
+      `// @ts-check
+/** @type {{ a: string, b: string }[]} */
+const list = []
+list.push({ a: "1" })
+export const size = list.length;`,
+      'import { size } from "./library.js"; console.log(size);',
+    ),
+  ).toEqual([]);
+});
+
 /* for-in's head is retyped by shipped JavaScript: the key string lands in a
  * binding declared to hold something else, and the right side is walked
  * whatever the checker inferred there. tsc reports TS2405/TS2407 only for a

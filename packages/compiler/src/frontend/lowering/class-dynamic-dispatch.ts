@@ -2155,6 +2155,9 @@ export class ClassDynamicDispatch {
   private readonly staticTablesInstalled = new Set<string>();
   /** staticTablesInstalled in insertion order (the set only grows). */
   private readonly staticTablesInstalledOrder: string[] = [];
+  /** The static field names the installed tables' classes declare: the only
+   * names staticWriteTargets answers a target for. */
+  private readonly installedStaticFieldNames = new Set<string>();
   /** Per key class, its strict descendants among the installed tables, in
    * installation order, and how many installed tables that list has seen.
    * A class's chain does not change once the class exists, so the list only
@@ -3057,6 +3060,7 @@ export class ClassDynamicDispatch {
       if (!insertClassStaticsInstall(lowerer, info, functions)) continue;
       this.staticTablesInstalled.add(info.def.name);
       this.staticTablesInstalledOrder.push(info.def.name);
+      for (const field of info.staticFields) this.installedStaticFieldNames.add(field.name);
       changed = true;
     }
     return changed;
@@ -5743,7 +5747,11 @@ export class ClassDynamicDispatch {
             changed = true;
           }
         }
-      if (dispatch.write && !dispatch.name.startsWith("#"))
+      if (
+        dispatch.write &&
+        !dispatch.name.startsWith("#") &&
+        this.installedStaticFieldNames.has(dispatch.name)
+      )
         // A write to a static field of a class value updates the native
         // storage the class's own code reads, and the field's own data
         // property in the installed table (Node's class object holds the

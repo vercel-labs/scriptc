@@ -994,6 +994,17 @@ function lowerOptionalIndexSpreadSource(
 /** The declared type a literal flows into: its contextual type, or for
  * `lit satisfies T` (where the literal is typed by itself) the contextual
  * type of the whole `satisfies` expression. */
+function literalContextualType(lowerer: Lowerer, expr: ts.ObjectLiteralExpression): ts.Type {
+  return viewContextOf(
+    lowerer,
+    expr,
+    lowerer.checker.getContextualType(expr) ?? lowerer.typeOf(expr),
+  );
+}
+
+/** The declared type a literal flows into: its contextual type, or for
+ * `lit satisfies T` (where the literal is typed by itself) the contextual
+ * type of the whole `satisfies` expression. */
 function viewContextOf(
   lowerer: Lowerer,
   expr: ts.ObjectLiteralExpression,
@@ -2818,6 +2829,10 @@ export function lowerObjectLiteral(
       // where accessor definitions evaluate nothing.
       if (isJsSourceFile(ts.getSourceFileOfNode(expr))) continue;
       const name = propNameText(lowerer, prop.name); // key-form-checked above
+      // A pruned package member (reachability narrowing): defining an
+      // accessor evaluates nothing, so the member is skipped entirely.
+      if (lowerer.prunedPackageMember(literalContextualType(lowerer, expr), name) !== null)
+        continue;
       const slotName = `${ts.isGetAccessorDeclaration(prop) ? "%get" : "%set"}:${name}`;
       const slotT = fieldTypes.get(slotName);
       if (!slotT || slotT.kind !== "func") {
@@ -2874,6 +2889,15 @@ export function lowerObjectLiteral(
       }
     }
     if (!fieldType && !shape.indexValue) {
+      // A pruned package member (reachability narrowing): its initializer is
+      // not part of the compiled shape. Skip it when creating the value has
+      // no side effects; a side-effectful initializer keeps the old
+      // mismatch (its evaluation must not be dropped).
+      if (
+        lowerer.prunedPackageMember(literalContextualType(lowerer, expr), name) !== null &&
+        purePrunedMember(prop)
+      )
+        continue;
       shapeMismatch(prop);
     }
 
@@ -4968,4 +4992,22 @@ function isNamespaceImport(lowerer: Lowerer, expr: ts.Expression): boolean {
   if (!ts.isIdentifier(expr)) return false;
   const decl = lowerer.checker.getSymbolAtLocation(expr)?.declarations[0];
   return decl !== undefined && ts.isNamespaceImport(decl);
+}
+
+/** Whether creating the value of an object-literal member that a narrowed
+ * package record prunes has no side effects (`m() {...}`, a closure, a
+ * literal, a plain identifier read). */
+function purePrunedMember(prop: ts.ObjectLiteralElementLike): boolean {
+  if (ts.isMethodDeclaration(prop) || ts.isShorthandPropertyAssignment(prop)) return true;
+  if (!ts.isPropertyAssignment(prop)) return false;
+  let init: ts.Expression = prop.initializer;
+  while (ts.isParenthesizedExpression(init)) init = init.expression;
+  return (
+    ts.isArrowFunction(init) ||
+    ts.isFunctionExpression(init) ||
+    ts.isIdentifier(init) ||
+    ts.isStringLiteral(init) ||
+    ts.isNumericLiteral(init) ||
+    ts.isNoSubstitutionTemplateLiteral(init)
+  );
 }

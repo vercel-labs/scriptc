@@ -421,6 +421,7 @@ import {
 import type { UnionWidthAmbiguity } from "../../diagnostics/diagnostic.js";
 import type {
   PackageMemberCycle,
+  PackageMemberDemand,
   PackageMemberReachability,
 } from "./package-member-reachability.js";
 import type {
@@ -6050,6 +6051,16 @@ export class Lowerer {
   private lastMemoOuter: object | null = null;
   private lastMemoInner: object | null = null;
   private lastMemo: Map<number, IrType> | null = null;
+
+  /** The reachability answer for a package record type when it omits
+   * `member` (the program's reachable code never reads it), else null. */
+  prunedPackageMember(type: ts.Type, member: string): PackageMemberDemand | null {
+    const analysis = this.packageMembersAnalysis();
+    if (analysis === null) return null;
+    const demand = analysis.demandFor(type);
+    if (demand === null || demand.kind !== "subset" || demand.members.has(member)) return null;
+    return demand;
+  }
 
   /** The round's package member reachability, or null when the program
    * loads no package file (package-member-reachability.ts, LoweringFacts). */

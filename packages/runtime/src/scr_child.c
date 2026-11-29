@@ -3797,6 +3797,7 @@ bool scr_children_wait(double max_wait_ms) {
 /* Fires one settled child's terminal event — the POSIX arm's settle,
  * verbatim (streams drain first so 'end' precedes 'exit'; spawn
  * failures fire 'error' or die unhandled). */
+static ScrChildErrEntry *scr_child_error_snapshot(ScrChild *c, size_t *held);
 static void scr_child_settle_in(ScrChild *c);
 
 /* A child's terminal events run in its spawn() call's context. */
@@ -3858,10 +3859,18 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    /* Node's errorhandler snapshots the listeners when the emit begins: a
+     * listener that removes a sibling (or itself) here still hears this
+     * emission, and the snapshot's references keep it alive through the
+     * call. */
+    size_t spawn_heard = 0;
+    ScrChildErrEntry *spawn_hearers = scr_child_error_snapshot(c, &spawn_heard);
+    for (size_t i = 0; i < spawn_heard; i++) {
+      spawn_hearers[i].fn(spawn_hearers[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
+    for (size_t i = 0; i < spawn_heard; i++) scr_closure_release(spawn_hearers[i].cb);
+    free(spawn_hearers);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);
@@ -8113,6 +8122,7 @@ static void scr_children_closing_poll(void) {
  * ordering runs first: consumer-owning piped streams drain to EOF/EAGAIN
  * so their 'end' events fire BEFORE 'exit' (Node-exact — verified: data*,
  * end, then exit for every output shape). */
+static ScrChildErrEntry *scr_child_error_snapshot(ScrChild *c, size_t *held);
 static void scr_child_settle_in(ScrChild *c);
 
 /* A child's terminal events run in its spawn() call's context. */
@@ -8195,10 +8205,18 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    /* Node's errorhandler snapshots the listeners when the emit begins: a
+     * listener that removes a sibling (or itself) here still hears this
+     * emission, and the snapshot's references keep it alive through the
+     * call. */
+    size_t spawn_heard = 0;
+    ScrChildErrEntry *spawn_hearers = scr_child_error_snapshot(c, &spawn_heard);
+    for (size_t i = 0; i < spawn_heard; i++) {
+      spawn_hearers[i].fn(spawn_hearers[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
+    for (size_t i = 0; i < spawn_heard; i++) scr_closure_release(spawn_hearers[i].cb);
+    free(spawn_hearers);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);

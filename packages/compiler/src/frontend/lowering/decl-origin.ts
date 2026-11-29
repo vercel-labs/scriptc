@@ -30,7 +30,8 @@
 import type { IrExpr, IrModule } from "../../ir/ir.js";
 import { everyModuleNode } from "../../ir/traverse.js";
 import { trackedReadFile } from "../input-tracker.js";
-import { isInstalledPackagePath } from "../resolve.js";
+import { npmStaticPackageOfPath } from "../npm-static.js";
+import { isInstalledPackagePath, nearestPkgJsonPath } from "../resolve.js";
 import type { FunctionCensus } from "./function-census.js";
 import * as ts from "../ts7/adapter.js";
 
@@ -53,11 +54,31 @@ export function resetDeclOriginVersions(): void {
 }
 
 function packageFileOf(fileName: string): PackageFile | null {
+  const path = fileName.split("\\").join("/");
   // A shipped declaration or package shim is compiler-owned code, not an
   // installed package's: an install under node_modules must not attribute
-  // its declarations to @scriptc/cli-<platform>.
-  if (!isInstalledPackagePath(fileName)) return null;
-  const path = fileName.split("\\").join("/");
+  // its declarations to @scriptc/cli-<platform>. A workspace source package
+  // registered as an npm-static package is its own package root instead.
+  if (!isInstalledPackagePath(fileName)) {
+    const registered = npmStaticPackageOfPath(fileName);
+    if (registered === null) return null;
+    const pkgJson = nearestPkgJsonPath(fileName);
+    if (pkgJson === null) return null;
+    const root = pkgJson.slice(0, pkgJson.lastIndexOf("/"));
+    if (!path.startsWith(`${root}/`)) return null;
+    let version = versions.get(root);
+    if (version === undefined) {
+      version = "";
+      try {
+        const parsed = JSON.parse(trackedReadFile(pkgJson) ?? "{}") as { version?: unknown };
+        if (typeof parsed.version === "string") version = parsed.version;
+      } catch {
+        version = "";
+      }
+      versions.set(root, version);
+    }
+    return { pkg: registered, version, rel: path.slice(root.length + 1) };
+  }
   const marker = "/node_modules/";
   const at = path.lastIndexOf(marker);
   if (at < 0) return null;

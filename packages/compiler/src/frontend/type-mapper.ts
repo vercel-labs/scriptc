@@ -80,6 +80,10 @@ import { isJsSourceFile, isNodeTypesPath, locOf } from "./program.js";
 import { isProvenanceSourceFile } from "./provenance-registry.js";
 import { functionCanReturnUndefined } from "./function-completion.js";
 import { accessorSlotProp, recordTextCodecClass, shapeHasAccessorSlots } from "../ir/ir.js";
+import type {
+  PackageMemberCycle,
+  PackageMemberDemand,
+} from "./lowering/package-member-reachability.js";
 // typeKey moved to ir/ir.ts (the backend needs it too, for per-type
 // helper interning); re-exported here so frontend call sites keep their
 // import path.
@@ -2475,6 +2479,18 @@ export interface TypeMapperCtx {
    * of the memos above (the lenient mapping) still maps each type it reaches
    * once. */
   canMemoizeWalk?: () => boolean;
+  /** package-member-reachability.ts's answer for a record type: the members
+   * the program's reachable code reads, or "all", or a demand cycle. Absent
+   * when the program loads no package file: every record maps in full. */
+  packageMemberDemand?: (type: ts.Type) => PackageMemberDemand | null;
+  /** Whether a member is declared only by package files. With
+   * packageMemberDemand, a narrowed package record keeps only the demanded
+   * package members. */
+  isPackageProperty?: (prop: ts.Symbol, owner: ts.Type) => boolean;
+  /** A record type whose demand grew through a non-regular self-embedding:
+   * its shape cannot be finite. The record stays unmapped (the caller's
+   * fence reports SC2017) instead of falling back to the checked dynamic. */
+  onPackageMemberCycle?: (type: ts.Type, cycle: PackageMemberCycle) => void;
   /** True for files the Lowerer actually compiles (its module order). A
    * class type can reach the entry through the TYPE world alone — a jsdoc
    * `typeof import('./mod')` over a module never imported at value level
@@ -4096,7 +4112,14 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       // was mapped from scratch at each of its uses (pi's
       // `BedrockRuntimeClientConfig`: forty mappings of half a second each in
       // one function).
-      if (mapped === null && packageTypeIsData(type, ctx)) mapped = DYN;
+      // A demand cycle has no finite shape: the record stays unmapped and
+      // the site reports SC2017, never the checked dynamic.
+      if (
+        mapped === null &&
+        ctx.packageMemberDemand?.(type)?.kind !== "cycle" &&
+        packageTypeIsData(type, ctx)
+      )
+        mapped = DYN;
       // Localized failure: a type that failed at a committed slot maps to its
       // lenient form. It counts as a context resolution so neither it nor a
       // type containing it is memoized: the strict form may map elsewhere.
@@ -11987,6 +12010,10 @@ interface RecordShapeParts {
   indexValue?: IrType;
   declaredOrder?: string[];
   accessorOrder?: string[];
+  /** The shape keeps only the package members reachable code reads
+   * (package-member-reachability.ts): it is a NARROWED record, not a record
+   * whose members all failed to map. */
+  packageNarrowed?: true;
 }
 
 /** A record or union mapping that minted a recursive placeholder for its own
@@ -12121,7 +12148,11 @@ function mapRecordType(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
     // struct for it would copy a checked-dynamic object at each boundary
     // and sever mutation/identity. Keep the same representation as unknown;
     // constrained records and tuples retain their native layouts.
+    // A NARROWED package record's kept members are the ones the program
+    // reads, and they may all be dyn; the record is still a closed native
+    // shape (its unread members are absent by analysis, not by failure).
     if (
+      inner.packageNarrowed !== true &&
       (inner.fields.length > 0 || inner.indexValue !== undefined) &&
       inner.fields.every((field) => field.type.kind === "dyn") &&
       (inner.indexValue === undefined || inner.indexValue.kind === "dyn")
@@ -12175,6 +12206,9 @@ function coveredOptionalFieldsShape(
   parts: RecordShapeParts,
   ctx: TypeMapperCtx,
 ): string | null {
+  // A narrowed package record is a closed shape by analysis; the optional
+  // fields cover rule describes records whose members failed to map.
+  if (parts.packageNarrowed === true) return null;
   const slot = parts.indexValue;
   if (!slot || parts.fields.length === 0) return null;
   const { checker, shapes, unions } = ctx;
@@ -12704,9 +12738,27 @@ function mapRecordTypeInner(
   {
     const props = checker.getPropertiesOfType(widened);
     if (!declaredLayout && ctx.classImplementedProtocol?.(widened)) return DYN;
+    // A package record keeps only the members the program's reachable code
+    // reads (package-member-reachability.ts). A demand cycle has no finite
+    // shape: the type stays unmapped and the caller reports SC2017.
+    const packageDemand = ctx.packageMemberDemand?.(widened) ?? null;
+    if (packageDemand?.kind === "cycle") {
+      ctx.onPackageMemberCycle?.(widened, packageDemand);
+      return null;
+    }
+    const keptProps =
+      packageDemand?.kind === "subset" && ctx.isPackageProperty !== undefined
+        ? props.filter(
+            (property) =>
+              !ctx.isPackageProperty!(property, widened) ||
+              packageDemand.members.has(ts.symbolName(property)),
+          )
+        : props;
     // Symbol-keyed records use the checked object's descriptor table. A
     // checker-internal __@ name is not a string field in a native struct.
-    if (props.some((property) => ts.symbolName(property).startsWith("__@"))) return DYN;
+    // A narrowed record checks only its KEPT members: an unread symbol
+    // member must not turn the whole shape dynamic.
+    if (keptProps.some((property) => ts.symbolName(property).startsWith("__@"))) return DYN;
     // A computed shape with NO members is not a real empty record: inside a
     // generic body `Partial<T>` resolves to no members at all (keyof T is
     // still unknown there) — interning `{}` would give a wrong type. The
@@ -12745,9 +12797,9 @@ function mapRecordTypeInner(
       return DYN;
     }
     const fields: IrRecordField[] = [];
-    for (let propertyIndex = 0; propertyIndex < props.length; propertyIndex++) {
-      if (propertyIndex % 32 === 0) checker.prefetchMemberTypes(props, propertyIndex);
-      const p = props[propertyIndex]!;
+    for (let propertyIndex = 0; propertyIndex < keptProps.length; propertyIndex++) {
+      if (propertyIndex % 32 === 0) checker.prefetchMemberTypes(keptProps, propertyIndex);
+      const p = keptProps[propertyIndex]!;
       if (p.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) {
         // OBJECT-LITERAL get/set accessors (TS sources): the property has
         // no data slot — the shape carries reserved closure fields instead
@@ -12946,6 +12998,7 @@ function mapRecordTypeInner(
       ...(indexValue ? { indexValue } : {}),
       declaredOrder,
       ...(accessorOrder ? { accessorOrder } : {}),
+      ...(keptProps.length < props.length ? { packageNarrowed: true as const } : {}),
     };
   }
 }

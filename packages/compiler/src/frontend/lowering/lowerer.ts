@@ -412,12 +412,17 @@ import {
   unionMismatchDiag,
   emptyArrayDiag,
   typeWalkBudgetDiag,
+  packageMemberUnavailableDiag,
   UNSUPPORTED,
   unsupportedDiag,
   unsupportedTypeDiag,
   nodeIslandBoundaryDiag,
 } from "../../diagnostics/diagnostic.js";
 import type { UnionWidthAmbiguity } from "../../diagnostics/diagnostic.js";
+import type {
+  PackageMemberCycle,
+  PackageMemberReachability,
+} from "./package-member-reachability.js";
 import type {
   IrClassDef,
   IrExpr,
@@ -6025,6 +6030,9 @@ export class Lowerer {
    * A Lowerer built without LowererMode.facts gets a private copy (tests,
    * one-off lowerings). */
   readonly facts: LoweringFacts;
+  /** The demand cycles the mapper reported (package-member-reachability.ts):
+   * by type id, so a read or conversion that meets the type names SC2017. */
+  private readonly packageMemberCycles = new Map<number, PackageMemberCycle>();
   /** SCRIPTC_LOWERING_FACTS_VERIFY: the shared provenance memo's hit check,
    * public so contexts built from this Lowerer (webassembly.ts's hand-made
    * ctx, property-access.ts passing the Lowerer itself) verify too. */
@@ -6042,6 +6050,12 @@ export class Lowerer {
   private lastMemoOuter: object | null = null;
   private lastMemoInner: object | null = null;
   private lastMemo: Map<number, IrType> | null = null;
+
+  /** The round's package member reachability, or null when the program
+   * loads no package file (package-member-reachability.ts, LoweringFacts). */
+  packageMembersAnalysis(): PackageMemberReachability | null {
+    return this.facts.packageMemberReachability(this.entry);
+  }
 
   /** The memo for the current binding context (scopedTypeMemos). */
   currentTypeMemo(): Map<number, IrType> {
@@ -8269,6 +8283,21 @@ export class Lowerer {
       isStdlibFile: (sf) => this.isStdlibFile(sf),
       primitiveWrappers: () => (this.createsWrappers ??= programCreatesWrappers(this)),
       isNpmFile: (sf) => this.isNpmFile(sf),
+      // Reachability-driven narrowing of package records
+      // (package-member-reachability.ts): absent when the program loads no
+      // package file, and then every record maps in full.
+      ...(this.packageMembersAnalysis() !== null
+        ? {
+            packageMemberDemand: (type: ts.Type) => this.packageMembersAnalysis()!.demandFor(type),
+            isPackageProperty: (prop: ts.Symbol, owner: ts.Type) =>
+              this.packageMembersAnalysis()!.isPackageProperty(prop, owner),
+            onPackageMemberCycle: (type: ts.Type, cycle: PackageMemberCycle) => {
+              const id = (type as { id?: number }).id;
+              if (id !== undefined && !this.packageMemberCycles.has(id))
+                this.packageMemberCycles.set(id, cycle);
+            },
+          }
+        : {}),
       // The declaration-typed boundary's generated types (decl-projection.ts)
       // describe data, like an explicitly mapped external type surface.
       isExternalTypeFile: this.isExternalTypeFile,
@@ -16232,6 +16261,10 @@ export class Lowerer {
     this.narrowing.setFiles(parts.map((fp) => fp.sf));
     this.programSourceFiles = parts.map((fp) => fp.sf);
     this.classHierarchyCache = null;
+    // The narrowing answer must exist before collectProgram maps the first
+    // global type (a package record in a global's type is narrowed when it
+    // is first mapped).
+    this.packageMembersAnalysis();
     // Normal compilation lowers through this pass, not through run(): the
     // held-constructor fact is decided from the program's syntax and symbols
     // before any body lowers, so a diagnostic is marked only where lowering
@@ -18097,6 +18130,22 @@ export class Lowerer {
   }
 
   badType(node: ts.Node, type: ts.Type): never {
+    // A package record whose demand grows through a non-regular
+    // self-embedding has no finite shape: name the member, never fall back
+    // to the checked dynamic (SC2017).
+    const cycle = this.packageMemberCycles.get((type as { id?: number }).id ?? -1);
+    if (cycle !== undefined)
+      this.typeFail(
+        node,
+        type,
+        "package",
+        packageMemberUnavailableDiag(
+          this.checker.typeToString(type),
+          cycle.member,
+          `its demand grows through '${cycle.repeatedTarget}.${cycle.member}' at another instantiation, so no finite package record shape covers it`,
+          locOf(node),
+        ),
+      );
     const widened = this.checker.getBaseTypeOfLiteralType(type);
     // Types declared by the ADOPTED @types/node (Buffer, NodeJS.Timeout,
     // the undici Response, ...) are supported-surface provenance, not npm

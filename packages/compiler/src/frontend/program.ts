@@ -141,6 +141,7 @@ import {
   packageShimRoot,
   tsgoPath,
   webStreamsDtsPath,
+  webSocketDtsPath,
 } from "./dts-paths.js";
 import {
   builtinDefaultImportModule,
@@ -1174,6 +1175,8 @@ function nodeTypesSupplementRoots7(program: ts.Program, host: ts.Ts7Host): strin
   }
   if (programNamesWebStreams7(program) && !programDeclaresWebStreamGlobals7(program, host))
     roots.push(webStreamsDtsPath());
+  if (programNamesWebSocket7(program, host) && !programDeclaresWebSocket7(program, host))
+    roots.push(webSocketDtsPath());
   return roots;
 }
 
@@ -1187,6 +1190,53 @@ function programDeclaresWebStreamGlobals7(program: ts.Program, host: ts.Ts7Host)
   for (const name of program.getSourceFileNames())
     if (name.includes(".d.") && /\bvar\s+ReadableStream\b/.test(host.sourceText(name) ?? ""))
       return true;
+  return false;
+}
+
+/** True when a file of the program declares a WebSocket value binding (a
+ * program's own `declare global { var WebSocket: ... }`, a DOM lib, or
+ * @types/node 22 and later). The bundled supplement then stays out: a second
+ * `var` of a different type is TS2403 in the project's own tsc too, and the
+ * project's declaration is the one the program means. */
+function programDeclaresWebSocket7(program: ts.Program, _host: ts.Ts7Host): boolean {
+  for (const name of program.getSourceFileNames()) {
+    if (isFallbackDtsPath(name)) continue;
+    const sf = program.getSourceFile(name);
+    if (sf !== undefined && sourceDeclaresGlobalWebSocket7(sf)) return true;
+  }
+  return false;
+}
+
+/** Whether a source file declares WebSocket as a global value binding: a
+ * top-level `var` of a script, or a `declare global` block of a module. A
+ * comment that mentions it, a module-scoped top-level `var`, a function-local
+ * `var` and a type-only interface do not. */
+function sourceDeclaresGlobalWebSocket7(sf: ts.SourceFile): boolean {
+  const isWebSocketVariable = (stmt: ts.Statement): boolean => {
+    if (!ts.isVariableStatement(stmt)) return false;
+    return stmt.declarationList.declarations.nodes.some(
+      (decl) => ts.isIdentifier(decl.name) && decl.name.text === "WebSocket",
+    );
+  };
+  const topLevel = sf.statements.nodes;
+  if (!ts.isExternalModule(sf)) {
+    for (const stmt of topLevel) if (isWebSocketVariable(stmt)) return true;
+  }
+  for (const stmt of topLevel) {
+    if (!ts.isModuleDeclaration(stmt) || stmt.name.text !== "global") continue;
+    const body = stmt.body;
+    if (body === undefined || !ts.isModuleBlock(body)) continue;
+    for (const inner of body.statements.nodes) if (isWebSocketVariable(inner)) return true;
+  }
+  return false;
+}
+
+/** True when a file of the program names the WebSocket global at all. */
+function programNamesWebSocket7(program: ts.Program, host: ts.Ts7Host): boolean {
+  for (const name of program.getSourceFileNames()) {
+    if (isFallbackDtsPath(name)) continue;
+    if (/\bWebSocket\b/.test(host.sourceText(name) ?? "")) return true;
+  }
   return false;
 }
 
@@ -2013,6 +2063,7 @@ function loadProgram7(
       ? [
           fallbackDtsPath(),
           webStreamsDtsPath(),
+          webSocketDtsPath(),
           ...fallbackModulesNamedIn(host.sourceText(entryPath) ?? ""),
         ]
       : [nodeTypes]),
@@ -2032,6 +2083,21 @@ function loadProgram7(
   }
   try {
     for (let pass = 0; pass < 32; pass++) {
+      // The WebSocket supplement stands down when the program declares a
+      // WebSocket value binding itself: the project's declaration is the one
+      // its own tsc checks, and both would collide (TS2403).
+      if (programRoots.includes(webSocketDtsPath()) && programDeclaresWebSocket7(program, host)) {
+        programRoots.splice(programRoots.indexOf(webSocketDtsPath()), 1);
+        const previous = program;
+        program = host.createProgram(
+          [...programRoots, overridesDtsPath()],
+          options,
+          false,
+          lineage,
+        );
+        previous.dispose();
+        continue;
+      }
       const candidates = [
         ...(nodeTypes === null
           ? fallbackModuleRoots7(program, host)

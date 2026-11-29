@@ -222,6 +222,8 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     "cjs-umd-export-members/main.ts",
     // A conditional whole export with members attached to the chosen value.
     "cjs-conditional-whole-export-members/main.cjs",
+    // Error.prepareStackTrace program state.
+    "error-prepare-stack-trace-state.js",
     // A private name never answers through a string key.
     "private-name-string-key.js",
     // The FinalizationRegistry loader shape.

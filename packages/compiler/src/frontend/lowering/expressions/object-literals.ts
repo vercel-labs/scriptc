@@ -2890,15 +2890,20 @@ export function lowerObjectLiteral(
     }
     if (!fieldType && !shape.indexValue) {
       // A pruned package member (reachability narrowing): its initializer is
-      // not part of the compiled shape. Skip it when creating the value has
-      // no side effects; a side-effectful initializer keeps the old
-      // mismatch (its evaluation must not be dropped).
-      if (
-        (lowerer.prunedPackageMember(literalContextualType(lowerer, expr), name) !== null ||
-          (type.kind === "record" && lowerer.shapes.isNarrowedPackageShape(type.shapeId))) &&
-        purePrunedMember(prop)
-      )
-        continue;
+      // not part of the compiled shape. A pure one is skipped; a
+      // side-effectful one is evaluated for its effects in property order,
+      // before the record is built.
+      const pruned =
+        lowerer.prunedPackageMember(literalContextualType(lowerer, expr), name) !== null ||
+        (type.kind === "record" && lowerer.shapes.isNarrowedPackageShape(type.shapeId));
+      if (pruned) {
+        if (purePrunedMember(prop)) continue;
+        if (ts.isPropertyAssignment(prop)) {
+          const value = lowerer.lowerExpr(prop.initializer);
+          spreadStmts.push({ kind: "exprStmt", expr: value, loc: locOf(prop) });
+          continue;
+        }
+      }
       shapeMismatch(prop);
     }
 
@@ -5002,7 +5007,15 @@ function purePrunedMember(prop: ts.ObjectLiteralElementLike): boolean {
   if (ts.isMethodDeclaration(prop) || ts.isShorthandPropertyAssignment(prop)) return true;
   if (!ts.isPropertyAssignment(prop)) return false;
   let init: ts.Expression = prop.initializer;
-  while (ts.isParenthesizedExpression(init)) init = init.expression;
+  // A cast, a satisfies check or a non-null assertion evaluates its operand
+  // and adds nothing: the wrapped expression decides.
+  for (;;) {
+    if (ts.isParenthesizedExpression(init) || ts.isNonNullExpression(init)) init = init.expression;
+    else if (ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
+    else if (ts.isAssertionExpression(init))
+      init = (init as unknown as { expression: ts.Expression }).expression;
+    else break;
+  }
   return (
     ts.isArrowFunction(init) ||
     ts.isFunctionExpression(init) ||

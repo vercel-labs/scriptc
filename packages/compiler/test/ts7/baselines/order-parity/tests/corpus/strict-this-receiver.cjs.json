@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/strict-this-receiver.cjs"
+ ],
+ "diags": []
+}

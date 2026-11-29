@@ -896,7 +896,6 @@ const SLOPPY_REASONS: ReadonlySet<string> = new Set([
   "with",
   "direct-eval",
   "annexb-block-function",
-  "sloppy-this",
 ]);
 
 /** A module that patches a builtin module's CommonJS object (the user's

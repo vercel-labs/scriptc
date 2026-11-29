@@ -126043,6 +126043,7 @@
           "tests/corpus/port-post-message-void-result.ts",
           "tests/corpus/port-post-message-void-value.mjs",
           "tests/corpus/port-post-self-warning.mjs",
+          "tests/corpus/port-receive-closed.mjs",
           "tests/corpus/port-transfer-detached.mjs",
           "tests/corpus/worker-cpu-usage-quiet/main.ts",
           "tests/corpus/worker-cpu-usage.ts",
@@ -126052,6 +126053,7 @@
           "tests/corpus/worker-messageerror-events.ts",
           "tests/corpus/worker-messageerror-surface.ts",
           "tests/corpus/worker-performance.ts",
+          "tests/corpus/worker-receive-closed-parent-port.mjs",
           "tests/corpus/worker-resource-limits-echo.ts",
           "tests/corpus/worker-share-env.ts"
         ]
@@ -126354,7 +126356,9 @@
           "tests/corpus/5793-worker-message-channel.ts",
           "tests/corpus/5796-worker-message-channel.cjs",
           "tests/corpus/5797-worker-message-port-transfer.ts",
-          "tests/corpus/5805-worker-receive-message-parent-port.ts"
+          "tests/corpus/5805-worker-receive-message-parent-port.ts",
+          "tests/corpus/port-receive-closed.mjs",
+          "tests/corpus/worker-receive-closed-parent-port.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -127540,7 +127544,9 @@
           "tests/corpus/5793-worker-message-channel.ts",
           "tests/corpus/5796-worker-message-channel.cjs",
           "tests/corpus/5797-worker-message-port-transfer.ts",
-          "tests/corpus/5805-worker-receive-message-parent-port.ts"
+          "tests/corpus/5805-worker-receive-message-parent-port.ts",
+          "tests/corpus/port-receive-closed.mjs",
+          "tests/corpus/worker-receive-closed-parent-port.mjs"
         ]
       },
       "anchorSource": "exact"

@@ -484,9 +484,11 @@ void scr_channel_set_owner(ScrChannel *channel, int side, ScrMailbox *owner, uns
 }
 
 /* postMessage from `side`: the message (consumed) queues on the other end
- * unless either end has closed. Only a message that finds the end's queue
- * empty wakes its owner: the owner's loop counts an end with queued
- * messages as ready, so it does not wait while the queue is non-empty. */
+ * unless the sender's end has closed. A closed receiver still queues: Node
+ * keeps what the other side sent after the close readable through
+ * receiveMessageOnPort. Only a message that finds the end's queue empty
+ * wakes its owner: the owner's loop counts an end with queued messages as
+ * ready, so it does not wait while the queue is non-empty. */
 bool scr_channel_post(ScrChannel *channel, int side, ScrMessage *message, unsigned message_kind,
                       unsigned wake_kind) {
   ScrMailEvent *event = message ? scr_message_mail_event(message) : calloc(1, sizeof(*event));
@@ -495,7 +497,7 @@ bool scr_channel_post(ScrChannel *channel, int side, ScrMessage *message, unsign
   event->message = message;
   scr_channel_lock(channel);
   ScrChannelEnd *peer = &channel->end[1 - side];
-  if (channel->end[side].closed || peer->closed) {
+  if (channel->end[side].closed) {
     scr_channel_unlock(channel);
     scr_mail_event_free(event);
     return false;

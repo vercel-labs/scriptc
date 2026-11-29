@@ -236,7 +236,10 @@ static void scr_worker_view_gcfree(void *ptr) {
   ScrWorkerView *view = ptr;
   /* Both the reference-count destructor and the cycle collector end here,
    * so the port's listener order (its allocation and its retained event
-   * names) is released on either path. */
+   * names) is released on either path. The owner hook is cleared here too:
+   * a once wrapper from rawListeners() can keep the emitter alive past the
+   * view, and a later add or remove must not reach the freed view. */
+  if (view->events) scr_emitter_observe(view->events, NULL, NULL);
   scr_worker_order_clear(view);
   scr_worker_thread_release(view->thread);
   if (view->broadcast && view->channel && !view->closed) scr_broadcast_leave(view->channel);
@@ -260,6 +263,7 @@ static void scr_worker_view_destroy(void *ptr) {
    * here rather than left pointing at freed state. */
   scr_emitter_observe(view->events, NULL, NULL);
   scr_emitter_release(view->events);
+  view->events = NULL; /* gcfree runs after this on the refcount path */
   while (view->termination) {
     ScrTermWait *wait = view->termination;
     view->termination = wait->next;

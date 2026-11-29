@@ -112,6 +112,30 @@ const FIXTURES: readonly Fixture[] = [
     required: [/^scr_abort\.o$/, /^scr_event_target\.o$/, /^scr_symbol\.o$/, /^scr_http\.o$/],
   },
   {
+    id: "http-plain",
+    entry: "tests/corpus/2672-http-request-response-callback.ts",
+    // An http program whose handlers read the body through data listeners:
+    // it never reaches an IncomingMessage's Symbol.asyncIterator, so it
+    // links the default scr_http.o and none of the stream unit the body
+    // bridge needs (the #4448 follow-up).
+    forbidden: [
+      /^scr_stream\.o$/,
+      /^scr_events_emitter\.o$/,
+      /^scr_stream_pair\.o$/,
+      /^scr_stream_wrap\.o$/,
+    ],
+    required: [/^scr_http\.o$/, /^scr_net\.o$/],
+  },
+  {
+    id: "http-iterate",
+    entry: "tests/corpus/http-incoming-message-async-iteration.ts",
+    // `for await (const chunk of req)` reaches the message's
+    // Symbol.asyncIterator: the body bridge is linked with the stream unit
+    // it pushes through.
+    forbidden: [],
+    required: [/^scr_http\.o$/, /^scr_stream\.o$/, /^scr_events_emitter\.o$/],
+  },
+  {
     id: "abort-controller",
     entry: "tests/corpus/runtime-dce-abort-controller.mjs",
     forbidden: [],

@@ -87,6 +87,11 @@ void scr_http_h2_req_data(ScrHttpReq *r, const char *data, size_t n);
 void scr_http_h2_req_end(ScrHttpReq *r);
 void scr_http_h2_req_aborted(ScrHttpReq *r);
 void scr_http_h2_req_close(ScrHttpReq *r);
+/* A body iterator over an HTTP/2 compatibility request: a stream reset ends
+ * it (Node completes the readable) and a session teardown rejects it with
+ * ERR_STREAM_PREMATURE_CLOSE, releasing the request. */
+void scr_http_h2_req_body_end(ScrHttpReq *r);
+void scr_http_h2_req_body_premature_close(ScrHttpReq *r);
 /* The trailer block an h2 request received: fills trailers/rawTrailers
  * (lowercased and raw names, joined values — the parser's shape). */
 void scr_http_h2_req_trailers(ScrHttpReq *r, ScrArr *pairs /*borrowed [name, value, ...]*/);
@@ -374,6 +379,10 @@ void scr_http_req_set_timeout(ScrHttpReq *r, double ms, ScrClosure *cb /*moves, 
 void scr_http_req_set_timeout_plain(ScrHttpReq *r, double ms);
 bool scr_http_req_destroyed_flag(ScrHttpReq *r);
 bool scr_http_req_readable(ScrHttpReq *r);
+/* for-await over the body: an on-demand Readable fed by the request's body
+ * events, ended when the body completes (+1). */
+struct ScrStream;
+struct ScrStream *scr_http_req_body_stream(ScrHttpReq *r);
 /* flushHeaders/cork/uncork/writableCorked, the res.req backref, the
  * socket-delegated setTimeout, and write(chunk, cb)'s deferred callback. */
 void scr_http_res_flush_headers(ScrHttpRes *r);
@@ -394,9 +403,15 @@ void scr_http_res_on_write_flush(ScrHttpRes *r, ScrClosure *cb /*moves*/);
 /* req.setEncoding(enc) — the socket twin's contract; may throw. */
 void scr_http_req_set_encoding(ScrHttpReq *r, ScrStr *enc /*borrowed*/);
 void scr_http_req_destroy(ScrHttpReq *r);
+/* req.destroy(err): the teardown runs now; the given error reaches the
+ * message's 'error' listeners on a later sweep, before 'close'. */
+void scr_http_req_destroy_error(ScrHttpReq *r, ScrError *err /*borrowed*/);
 void scr_http_req_on_error(ScrHttpReq *r, ScrClosure *cb /*moves*/, ScrChildErrFn fn, bool once);
 void scr_http_req_on_close(ScrHttpReq *r, ScrClosure *cb /*moves*/, bool once);
 void scr_http_res_destroy(ScrHttpRes *r);
+/* res.destroy(err): the same teardown; Node reports the error nowhere on the
+ * response, so its 'error' listeners do not fire. */
+void scr_http_res_destroy_error(ScrHttpRes *r, ScrError *err /*borrowed*/);
 void scr_http_res_on_close(ScrHttpRes *r, ScrClosure *cb /*moves*/, bool once);
 void scr_http_res_write_head_pairs(ScrHttpRes *r, double status, ScrArr *pairs /*borrowed*/);
 /* writeHead(status, object): parallel names and dyn values (string, number
@@ -409,6 +424,7 @@ void scr_http_res_write_head_object(ScrHttpRes *r, double status, ScrArr *names 
  * wire head is Node's exactly). The response arrives as a ScrHttpReq. */
 typedef struct ScrHttpClientReq ScrHttpClientReq;
 typedef void (*ScrHttpRespFn)(ScrClosure *cb, ScrHttpReq *res); /* res +1 */
+void scr_http_client_set_headers_dyn(ScrHttpClientReq *c, const ScrDyn *headers /*borrowed*/);
 ScrHttpClientReq *scr_http_client_retain(ScrHttpClientReq *c);
 void scr_http_client_release(ScrHttpClientReq *c);
 void *scr_http_client_retain_v(void *p);
@@ -431,8 +447,11 @@ void scr_http_client_set_header(ScrHttpClientReq *c, ScrStr *name /*borrowed*/, 
 /* setHeader / appendHeader for a string, number, null or array value. */
 void scr_http_client_set_header_dyn(ScrHttpClientReq *c, ScrStr *name /*borrowed*/,
                                     ScrDyn *raw /*borrowed*/);
+void scr_http_client_set_header_array(ScrHttpClientReq *c, ScrStr *name /*borrowed*/,
+                                      ScrArr *values /*borrowed*/);
 void scr_http_client_append_header_dyn(ScrHttpClientReq *c, ScrStr *name /*borrowed*/,
                                        ScrDyn *raw /*borrowed*/);
+ScrStr *scr_http_header_array_element(ScrArr *values /*borrowed*/, double index); /* +1 */
 ScrStr *scr_http_client_get_header(ScrHttpClientReq *c, ScrStr *name /*borrowed*/); /* +1 or NULL */
 ScrDyn *scr_http_client_get_header_dyn(ScrHttpClientReq *c, ScrStr *name /*borrowed*/); /* +1 */
 bool scr_http_client_has_header_named(ScrHttpClientReq *c, ScrStr *name /*borrowed*/);

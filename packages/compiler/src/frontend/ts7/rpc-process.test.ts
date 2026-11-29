@@ -192,6 +192,69 @@ test.skipIf(!posix)("closing after the server exited reaps it", async () => {
   expect(await waitForDeath(pid)).toBe(true);
 });
 
+test.skipIf(process.platform !== "linux")(
+  "a server stops when its client exits even while a wrapper holds the lifetime pipe",
+  async () => {
+    // The shape seen during the TS7 sweep: a client starts the server, and a
+    // wrapper that outlives the client keeps a copy of the lifetime pipe's
+    // write end, so the pipe never reaches end of file. The supervisor has to
+    // stop the server because the client itself is gone, not only when the
+    // lifetime pipe closes; otherwise the server waits forever, at no CPU,
+    // for a request from a client that does not exist. The supervisor, which
+    // owns the child, is the only process that signals it, and it exits with
+    // it, so no process is left that holds a server or supervisor ID it could
+    // signal later.
+    const code = `import { Ts7FifoIo } from ${JSON.stringify(reapModuleUrl)};
+import { readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+const io = new Ts7FifoIo(${JSON.stringify(fakeServer())}, []);
+// Node opens the FIFO descriptors close-on-exec, so a child started while the
+// transport is open does not inherit them and cannot hold the pipe open.
+const inherited = execFileSync(
+  process.execPath,
+  ["-e", 'const fs = require("node:fs"); let n = 0; for (const f of fs.readdirSync("/proc/self/fd")) { try { if (fs.readlinkSync("/proc/self/fd/" + f).includes("scriptc-ts7-")) n++; } catch {} } process.stdout.write(String(n));'],
+  { encoding: "utf8" },
+).trim();
+if (inherited !== "0") throw new Error("a child inherited " + inherited + " FIFO descriptors");
+let lifeFd = -1;
+for (const name of readdirSync("/proc/self/fd")) {
+  let link = "";
+  try { link = readlinkSync("/proc/self/fd/" + name); } catch { continue; }
+  if (link.includes("scriptc-ts7-") && link.includes("/life")) lifeFd = Number(name);
+}
+if (lifeFd < 0) throw new Error("no lifetime descriptor in this process");
+const stat = readFileSync("/proc/" + io.pid + "/stat", "utf8");
+const supervisor = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+const holder = spawn("sleep", ["60"], { stdio: ["ignore", "ignore", "ignore", lifeFd] });
+holder.unref();
+console.log(JSON.stringify({ server: io.pid, supervisor, holder: holder.pid }));`;
+    const result = await execFileAsync(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "--eval", code],
+      { timeout: 30_000 },
+    );
+    const { server, supervisor, holder } = JSON.parse(result.stdout) as {
+      server: number;
+      supervisor: number;
+      holder: number;
+    };
+    try {
+      // The wrapper outlives the client and keeps the pipe's writer open.
+      expect(alive(holder)).toBe(true);
+      expect(await waitForDeath(server)).toBe(true);
+      // The supervisor exits with the server, so nothing is left holding the
+      // two IDs.
+      expect(await waitForDeath(supervisor)).toBe(true);
+    } finally {
+      try {
+        process.kill(holder, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+  },
+);
+
 test.skipIf(!posix)("a checker that fails to serve reports its own stderr", async () => {
   const directory = mkdtempSync(join(tmpdir(), "scriptc-reap-stderr-"));
   const executable = join(directory, "server");

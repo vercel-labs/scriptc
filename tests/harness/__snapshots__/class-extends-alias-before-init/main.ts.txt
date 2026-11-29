@@ -1,0 +1,22 @@
+class-extends-alias-before-init/main.ts:12:19 - error SC1090: extending 'Alias["Base"]' above the statement that initializes its binding (the value is still undefined when this class evaluates — Node throws here; initialize it first) is not supported yet
+
+  11 | 
+  12 | class Sub extends Alias["Base"] {}
+     |                   ^~~~~~~~~~~~~
+  13 | 
+
+class-extends-alias-before-init/main.ts:14:13 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
+
+  13 | 
+  14 | const sub = new Sub();
+     |             ^~~~~~~~~
+  15 | console.log("ok", sub instanceof Space.Base, sub.tag);
+
+class-extends-alias-before-init/main.ts:15:19 - error SC2004: uses of 'sub' inherit the blocker on its declaration
+
+  14 | const sub = new Sub();
+  15 | console.log("ok", sub instanceof Space.Base, sub.tag);
+     |                   ^~~
+  16 | 
+
+  hint: the declaration of 'sub' did not compile — fix the diagnostic reported there and these sites clear with it

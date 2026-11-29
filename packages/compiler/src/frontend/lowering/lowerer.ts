@@ -12,6 +12,7 @@ import {
   arrayClassSpeciesFn,
   arrayOfClassInstance,
   arrayRootOf,
+  lowerWithArrayOverrideDispatch,
   lowerWithArraySpecies,
 } from "./builtins/array-classes.js";
 import { canonShadowHook, mapCanonical, type CanonMapNotes } from "../canon-map.js";
@@ -1523,6 +1524,8 @@ export interface LowererMode {
   /** Program-validated ambient declaration symbols for each FFI name.
    * Undefined in discovery's legacy call-local validation path. */
   ffiBindingSymbols?: ReadonlyMap<string, ReadonlySet<ts.Symbol>>;
+  /** Symbols whose FFI declaration produced an error diagnostic. */
+  ffiErrorSymbols?: ReadonlySet<ts.Symbol>;
   /** The build's outbound native FFI declarations. */
   ffiImports?: readonly IrFfiImport[];
   /** Statically resolved child_process.fork program roots, in stable target-id order. */
@@ -2081,6 +2084,7 @@ function lowerToIrWithIslands(
             coverageReached,
             typeClaims,
             ffiBindingSymbols: ffiValidation.symbolsByName,
+            ffiErrorSymbols: ffiValidation.errorSymbols,
             abortOnStreamFlags: abortReplacedPasses,
           });
   }
@@ -2221,6 +2225,7 @@ function lowerToIrWithIslands(
         coverageReached,
         typeClaims,
         ffiBindingSymbols: ffiValidation.symbolsByName,
+        ffiErrorSymbols: ffiValidation.errorSymbols,
         ...(whole ? { wholeSlotDegradation: true } : {}),
         ...(untyped || resultLowerer.untypedConstructors ? { untypedConstructors: true } : {}),
         ...(dynamicClassValues.size > 0 ? { dynamicClassValues } : {}),
@@ -2312,6 +2317,7 @@ function lowerToIrWithIslands(
       coverageReached,
       typeClaims,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       generalNodeStreams: true,
       // The general pass of a program that asks for checked-dynamic slots
       // is replaced by the pass that has them.
@@ -2404,6 +2410,7 @@ function lowerToIrWithIslands(
       workerOnlyModules,
       workerModules,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
@@ -2489,6 +2496,7 @@ function lowerToIrWithIslands(
             found.loc.start === warning.loc.start,
         ),
     ),
+    ...ffiValidation.warnings,
     ...resultLowerer.sharedModuleWarnings,
     ...resultLowerer.islandWorkerWarnings,
     ...resultLowerer.deferredRefusalWarnings,
@@ -2670,6 +2678,7 @@ function lowerToIrWithIslands(
       workerOnlyModules,
       workerModules,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
@@ -5953,6 +5962,13 @@ export class Lowerer {
     ts.Symbol,
     { object: IrGlobal; dep: ts.SourceFile }
   >();
+  /** Early reads of a top-level require binding (identifiers in functions
+   * defined before the declaration) and the BOOL global that is false
+   * while its require is evaluating: the read tests it with
+   * module.tdzCheck, Node's ReferenceError for a const in its TDZ. */
+  readonly requireTdzDone = new Map<ts.Identifier, IrGlobal>();
+  /** The same done flags by binding symbol, for the declaration's store. */
+  readonly requireTdzDoneBySymbol = new Map<ts.Symbol, IrGlobal>();
   /** Files whose module evaluation is asynchronous: direct top-level
    * await/for-await modules plus their static ESM importers. Their %init
    * bodies run on fibers and every async dependency edge awaits the
@@ -6876,6 +6892,7 @@ export class Lowerer {
     "legacyDecoratorFiles",
     "libraryCallbacks",
     "ffiBindingSymbols",
+    "ffiErrorSymbols",
     "priorRetriedSymbols",
     "wholeSlotDegradation",
     "untypedConstructors",
@@ -6986,6 +7003,12 @@ export class Lowerer {
     "assertedClaims",
     "boundaryClaims",
     "cjsSplitRequireBindings",
+    // The early reads of a top-level require binding and the done flag each
+    // tests (lower-modules.ts registerRequireDeclBindings): reference nodes
+    // and binding symbols, answered by the registration pass before any
+    // unit lowers, like the registries above.
+    "requireTdzDone",
+    "requireTdzDoneBySymbol",
     "cjsConditionalAliases",
     "cjsConditionalAliasGlobals",
     "cjsConditionalAliasSelectGlobals",
@@ -7421,6 +7444,8 @@ export class Lowerer {
   readonly ffiImportsByName: ReadonlyMap<string, IrFfiImport>;
   /** Non-null after whole-program FFI declaration validation. */
   readonly ffiBindingSymbols: ReadonlyMap<string, ReadonlySet<ts.Symbol>> | null;
+  /** Symbols whose FFI declaration produced an error diagnostic. */
+  readonly ffiErrorSymbols: ReadonlySet<ts.Symbol> | null;
   /** Exact specifier mappings and their reverse declaration-file lookup. */
   readonly externalTypes: ReadonlyMap<string, string>;
   readonly externalTypeSpecifiersByFile: ReadonlyMap<string, readonly string[]>;
@@ -8070,6 +8095,7 @@ export class Lowerer {
     this.abortOnStreamFlags = mode.abortOnStreamFlags === true;
     this.externalTypes = mode.externalTypes ?? new Map();
     this.ffiBindingSymbols = mode.ffiBindingSymbols ?? null;
+    this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
     this.ffiImports = mode.ffiImports ?? [];
     this.forkTargets = mode.forkTargets ?? [];
     this.frontendServices = mode.frontendServices;
@@ -19280,13 +19306,18 @@ export class Lowerer {
 
   /** Whether `type`, or an array element type inside it, is a union with
    * both a function arm and an array arm. */
-  private mixesFunctionsWithArrays(type: IrType): boolean {
-    if (type.kind === "array") return this.mixesFunctionsWithArrays(type.elem);
+  private mixesFunctionsWithArrays(type: IrType, seen = new Set<string>()): boolean {
+    if (type.kind === "array") return this.mixesFunctionsWithArrays(type.elem, seen);
     if (type.kind !== "union") return false;
+    // A recursive union (an arm whose array element reaches the union again,
+    // e.g. zod's JSON-ish schemas) would loop forever: each union is asked
+    // once per walk.
+    if (seen.has(type.unionId)) return false;
+    seen.add(type.unionId);
     const arms = this.unions.get(type.unionId)?.arms ?? [];
     return (
       (arms.some((arm) => arm.kind === "func") && arms.some((arm) => arm.kind === "array")) ||
-      arms.some((arm) => arm.kind === "array" && this.mixesFunctionsWithArrays(arm))
+      arms.some((arm) => arm.kind === "array" && this.mixesFunctionsWithArrays(arm, seen))
     );
   }
 
@@ -25168,8 +25199,28 @@ export class Lowerer {
     call: ts.CallExpression,
     access: ts.PropertyAccessExpression,
   ): IrExpr | null {
-    return lowerWithArraySpecies(this, call, access, () =>
-      lowerArrayMethodCall(this, call, access),
+    return lowerWithArrayOverrideDispatch(this, call, access, () =>
+      lowerWithArraySpecies(this, call, access, () => lowerArrayMethodCall(this, call, access)),
+    );
+  }
+
+  /** `super.m(...)` inside a class declared `extends Array`: the
+   * Array.prototype method over the instance as an array. The class's own
+   * overrides never answer, since `super` dispatches above the class, and
+   * the method's result still goes through ArraySpeciesCreate over the
+   * instance. */
+  lowerArraySuperMethodCall(
+    call: ts.CallExpression,
+    access: ts.PropertyAccessExpression,
+    thisLocal: IrLocal,
+  ): IrExpr | null {
+    const info = this.currentClass;
+    if (info === null || !info.extendsArray) return null;
+    const loc = locOf(call);
+    const self: IrExpr = { kind: "varRef", localId: thisLocal.id, type: thisLocal.type, loc };
+    const array = arrayOfClassInstance(info, self, loc);
+    return this.withExpressionOverride(access.expression, array, () =>
+      lowerWithArraySpecies(this, call, access, () => lowerArrayMethodCall(this, call, access)),
     );
   }
 

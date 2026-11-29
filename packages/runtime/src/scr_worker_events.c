@@ -103,10 +103,17 @@ typedef struct ScrWorkerView {
   ScrCpuWait *cpu_wait;
   int cpu_seq;
   struct ScrWorkerView *next;
+  /* This thread's live views, for the owner hook: the emitter can outlive its
+   * view, and the collector can free the view before a queued notification
+   * arrives, so the hook answers only contexts that are still in this list. */
+  struct ScrWorkerView *live_next;
 } ScrWorkerView;
 
 static SCR_TL ScrMailbox *scr_worker_events;
 static SCR_TL ScrWorkerView *scr_worker_views;
+/* Every live view on this thread, in one list the owner hook can check a
+ * context against (views whose emitter outlived them are gone from it). */
+static SCR_TL ScrWorkerView *scr_worker_live_views;
 static SCR_TL ScrWorkerView *scr_worker_port;
 /* this thread's MessageChannel ports (registry references) */
 static SCR_TL ScrWorkerView *scr_channel_ports;
@@ -144,8 +151,8 @@ static const char *const scr_worker_method_names[] = {
   "ref", "unref", "hasRef", "terminate", "postMessage", "on", "once", "addListener",
   "prependListener", "prependOnceListener", "off", "removeListener", "removeAllListeners",
   "listenerCount", "close", "start", "cpuUsage", "getHeapStatistics", "addEventListener",
-  "removeEventListener",
-  "dispatchEvent",
+  "removeEventListener", "dispatchEvent", "emit", "eventNames", "getMaxListeners",
+  "setMaxListeners", "listeners", "rawListeners",
 };
 static SCR_TL ScrDyn *scr_worker_methods[sizeof scr_worker_method_names / sizeof scr_worker_method_names[0]];
 static const char *const scr_broadcast_method_names[] = {
@@ -236,7 +243,18 @@ static void scr_worker_view_gcfree(void *ptr) {
   ScrWorkerView *view = ptr;
   /* Both the reference-count destructor and the cycle collector end here,
    * so the port's listener order (its allocation and its retained event
-   * names) is released on either path. */
+   * names) is released on either path. The live-view list drops this view
+   * first: an owner notification arriving later finds the context gone and
+   * returns without reading it. This path must not dereference the tracked
+   * emitter child, because the collector frees in traversal order and can
+   * free it first; the destructor detaches the hook when it runs. */
+  for (ScrWorkerView **slot = &scr_worker_live_views; *slot != NULL;
+       slot = &(*slot)->live_next) {
+    if (*slot != view) continue;
+    *slot = view->live_next;
+    break;
+  }
+  view->live_next = NULL;
   scr_worker_order_clear(view);
   scr_worker_thread_release(view->thread);
   if (view->broadcast && view->channel && !view->closed) scr_broadcast_leave(view->channel);
@@ -254,7 +272,13 @@ static void scr_worker_view_gcfree(void *ptr) {
 
 static void scr_worker_view_destroy(void *ptr) {
   ScrWorkerView *view = ptr;
+  /* The registry can outlive the view: a once() wrapper taken from
+   * rawListeners() keeps the emitter alive, and a later add or remove runs
+   * the owner hook. The hook's context is the view itself, so it is cleared
+   * here rather than left pointing at freed state. */
+  scr_emitter_observe(view->events, NULL, NULL);
   scr_emitter_release(view->events);
+  view->events = NULL; /* gcfree runs after this on the refcount path */
   while (view->termination) {
     ScrTermWait *wait = view->termination;
     view->termination = wait->next;
@@ -407,6 +431,14 @@ static void scr_worker_drop_if_empty(ScrWorkerView *view, const ScrStr *name) {
 }
 
 static void scr_worker_message_listeners(void *ptr, const ScrStr *name, bool present) {
+  bool live = false;
+  for (ScrWorkerView *candidate = scr_worker_live_views; candidate != NULL;
+       candidate = candidate->live_next)
+    if ((void *)candidate == ptr) {
+      live = true;
+      break;
+    }
+  if (!live) return; /* the view is gone; its emitter outlived it */
   ScrWorkerView *view = ptr;
   if (present) scr_worker_order_note(view, name, false);
   else scr_worker_drop_if_empty(view, name);
@@ -447,6 +479,8 @@ static ScrWorkerView *scr_worker_view_new(bool port) {
   view->rc = 1;
   view->port = port;
   view->referenced = !port;
+  view->live_next = scr_worker_live_views;
+  scr_worker_live_views = view;
   view->events = scr_emitter_new();
   view->events->cls = port ? "MessagePort" : "Worker";
   scr_emitter_observe(view->events, scr_worker_message_listeners, view);
@@ -1075,6 +1109,10 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
   }
   bool once = method_is(method, "once") || method_is(method, "prependOnceListener");
   bool prepend = method_is(method, "prependListener") || method_is(method, "prependOnceListener");
+  /* Node's MessagePort has no prepend* listeners; registering one anyway
+   * would answer a call Node refuses. */
+  if (view->port && prepend)
+    return scr_worker_refusal("prependListener is not supported on a MessagePort");
   if (once || prepend || method_is(method, "on") || method_is(method, "addListener")) {
     ScrDyn *listener = argc > 1 ? args[1] : scr_dyn_undefined();
     scr_dyn_check_listener(listener, "listener");
@@ -1200,6 +1238,26 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
     }
     scr_str_release(name);
     return scr_exc_pending() ? NULL : scr_dyn_new_bool(had);
+  }
+  /* A Worker's listener lists: the registered functions in order, and for
+   * rawListeners the once() wrapper with its `listener` property. A port
+   * has neither. An omitted name is the key "undefined", as Node's table
+   * has it. */
+  if (!view->port && (method_is(method, "listeners") || method_is(method, "rawListeners"))) {
+    ScrStr *name = argc && args[0]->kind != SCR_DYN_UNDEF ? scr_emitter_name_dyn(args[0])
+                                                          : scr_str_new("undefined", 9);
+    if (!name) return NULL;
+    ScrDyn *out = method_is(method, "rawListeners")
+      ? scr_emitter_raw_listeners_dyn(view->events, name)
+      : scr_emitter_listeners_dyn(view->events, name);
+    scr_str_release(name);
+    /* The list helpers answer an empty array beside a pending refusal (a
+     * listener with no checked-dynamic value); the call throws instead. */
+    if (scr_exc_pending()) {
+      scr_dyn_release(out);
+      return NULL;
+    }
+    return out;
   }
   if (method_is(method, "eventNames")) {
     if (!view->port) return scr_emitter_event_names(view->events);
@@ -1420,7 +1478,12 @@ static ScrDyn *scr_worker_view_get(void *ptr, const char *key, size_t length) {
   for (size_t i = 0; i < sizeof scr_worker_methods / sizeof scr_worker_methods[0]; i++) {
     const char *name = scr_worker_method_names[i];
     if (strlen(name) != length || memcmp(name, key, length)) continue;
-    if ((view->port && (!strcmp(name, "terminate") || !strcmp(name, "cpuUsage"))) ||
+    /* A port's NodeEventTarget has no listeners()/rawListeners() and no
+     * prepend* listeners (Node answers undefined for all four), and a Worker
+     * has none of the port-only names. */
+    if ((view->port && (!strcmp(name, "terminate") || !strcmp(name, "cpuUsage") ||
+                        !strcmp(name, "listeners") || !strcmp(name, "rawListeners") ||
+                        !strcmp(name, "prependListener") || !strcmp(name, "prependOnceListener"))) ||
         (!view->port && (!strcmp(name, "start") || !strcmp(name, "close") || !strcmp(name, "hasRef") ||
                          !strcmp(name, "addEventListener") || !strcmp(name, "removeEventListener") ||
                          !strcmp(name, "dispatchEvent")))) return NULL;

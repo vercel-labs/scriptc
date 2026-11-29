@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/promise-all-thenable-namespace/main.ts"
+ ],
+ "diags": []
+}

@@ -102,7 +102,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "symbols",
     scope: "file",
     setBy:
-      "a CommonJS module binding or inline require() of a table module used as a value (anything but a static export's member read or call), or a plain write of one of its exports",
+      "a CommonJS module binding or inline require() of a table module used as a value (anything but a static export's member read or call), a plain write of one of its exports, or the module handing its own exports object to a reflective Object/Reflect call",
     gates:
       "that module's exports: its export writes also fill a real exports object, and every static member read, call and write of the module goes through that object",
     narrower:
@@ -213,6 +213,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     setBy: "a class that extends Array",
     gates: "every species-creating Array method consults the receiver's species",
     narrower: "the receiver's static type",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
+    name: "overrides-array-methods",
+    file: `${SRC}/frontend/lowering/builtins/array-classes.ts`,
+    symbol: "programOverriddenArrayMethods",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a class that extends Array implementing a method whose name an Array prototype method also has",
+    gates:
+      "a call to that method on an array the checker types as a plain array tests the receiver's class and calls the class's method when the array is its instance",
+    narrower: "the receiver's static type and the classes reachable at the call site",
     tracked: null,
     lowererFields: [],
   },
@@ -846,7 +860,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides(
     "frontend/lowering/cjs-exports-object-value.ts#cjsExportsObjectModules",
-    1,
+    2,
     "cjs-exports-object",
   ),
   scan(
@@ -1025,6 +1039,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "discovery",
     "the declarations that carry a configured binding's name",
+  ),
+  scan(
+    "frontend/lowering/native-ffi.ts#programDeclaresOrdinaryName",
+    1,
+    "discovery",
+    "whether the program implements a manifest name as an ordinary declaration",
   ),
   scan(
     "frontend/lowering/open-enumerations.ts#analyzeOpenEnumerations",

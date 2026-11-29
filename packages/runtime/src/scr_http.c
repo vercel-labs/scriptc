@@ -6022,9 +6022,13 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
       has_upgrade_hdr = true;
     } else if (n->len == 10 && memcmp(n->data, "connection", 10) == 0) {
       /* token scan, case-insensitive enough for close/keep-alive */
-      if (strcasestr(v->data, "upgrade") != NULL) conn_upgrade_token = true;
-      if (strcasestr(v->data, "close") != NULL) req_keep_alive = false;
-      else if (strcasestr(v->data, "keep-alive") != NULL) req_keep_alive = true;
+      /* Node's parser compares these as a comma-separated token list, each
+       * token case-insensitively and exactly: "xupgrade" or "notclose" is
+       * not the token (the substring test that used to stand here made them
+       * count). */
+      if (scr_http_header_has_token(v, "upgrade")) conn_upgrade_token = true;
+      if (scr_http_header_has_token(v, "close")) req_keep_alive = false;
+      else if (scr_http_header_has_token(v, "keep-alive")) req_keep_alive = true;
     }
   }
 

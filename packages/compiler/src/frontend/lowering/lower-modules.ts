@@ -4693,6 +4693,33 @@ function runsAfterModuleInit(lowerer: Lowerer, sf: ts.SourceFile, pos: number): 
   return later;
 }
 
+/** Prefix and suffix statements belong to the module loader. Late declaration
+ * effects belong between them, inside the generated evaluation handler if present. */
+const declarationRegions = new WeakMap<
+  SrcLoc,
+  { prefix: number; suffix: number; guarded: boolean }
+>();
+
+export function insertFileDeclarationEffect(init: IrFunction, call: IrStmt): void {
+  const region = declarationRegions.get(init.loc);
+  if (!region) throw new InternalCompilerError("missing file initializer declaration region");
+  const wrapper = region.guarded ? init.body.at(-1) : undefined;
+  if (region.guarded && wrapper?.kind !== "tryCatch")
+    throw new InternalCompilerError("missing file initializer evaluation handler");
+  const body = wrapper?.kind === "tryCatch" ? wrapper.tryBody : init.body;
+  let at = region.prefix;
+  for (let i = at; i < body.length - region.suffix; i++) {
+    const { loc } = body[i]!;
+    if (loc.file === call.loc.file && loc.start < call.loc.end) at = i + 1;
+  }
+  // Dispatch and deferred-initializer scans cache the root body identity.
+  const updated = [...body.slice(0, at), call, ...body.slice(at)];
+  init.body =
+    wrapper?.kind === "tryCatch"
+      ? [...init.body.slice(0, -1), { ...wrapper, tryBody: updated }]
+      : updated;
+}
+
 export function lowerFileInit(
   lowerer: Lowerer,
   sf: ts.SourceFile,
@@ -5081,6 +5108,7 @@ export function lowerFileInit(
       }
     };
     const body = [...header, ...islandUnplaced, ...prelude];
+    const region = { prefix: body.length, suffix: 0, guarded: false };
     let at = 0;
     let funduleAt = 0;
     // Mixin instantiations the statics list above already carries. One the
@@ -5151,6 +5179,7 @@ export function lowerFileInit(
       body.push(...funduleFnStoreAt(funduleFns[funduleAt]!));
       funduleAt++;
     }
+    const declarationsEnd = body.length;
     // The value an ESM default import of this module binds: module.exports
     // after every statement of the module ran (a top-level return records it
     // at its own position, lower-stmts.ts).
@@ -5184,6 +5213,7 @@ export function lowerFileInit(
         loc: loc0,
       });
     }
+    region.suffix = body.length - declarationsEnd;
     const moduleRef = cjsModuleRef(lowerer, sf);
     // A failed require clears the run-once flag even when the program
     // never reads module metadata.
@@ -5191,6 +5221,12 @@ export function lowerFileInit(
     if (moduleRef !== null || retriesCommonJs) {
       const preamble = (guardId !== undefined ? 2 : 0) + (evaluatingId !== undefined ? 1 : 0);
       const guardedBody = body.splice(preamble);
+      region.guarded = true;
+      region.prefix -= preamble;
+      if (moduleRef !== null) {
+        region.prefix++; // module.enter
+        region.suffix++; // module.finish
+      }
       const catchLocal = lowerer.declareHiddenLocal("%moduleError", { kind: "caught" });
       const moduleEvent = (fn: "module.enter" | "module.finish" | "module.fail"): IrStmt[] =>
         moduleRef === null
@@ -5249,9 +5285,12 @@ export function lowerFileInit(
         }
       } else if (moduleRef === null) {
         rememberEvaluationError(lowerer, guardId, body, loc0);
+        region.guarded = true;
+        region.prefix -= 2; // The run-once guard and its assignment stay outside the handler.
       }
     }
     const loc: SrcLoc = { file: sf.fileName, start: 0, end: 0 };
+    declarationRegions.set(loc, region);
     return {
       name,
       params: [],

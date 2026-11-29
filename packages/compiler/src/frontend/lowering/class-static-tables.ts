@@ -13,6 +13,7 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import { locOf } from "../program.js";
+import { insertFileDeclarationEffect } from "./lower-modules.js";
 import { unsupportedDiag, type ScrDiagnostic } from "../../diagnostics/diagnostic.js";
 import { PoisonError, type Lowerer } from "./lowerer.js";
 import {
@@ -475,14 +476,6 @@ export function insertClassStaticsInstall(
     },
     loc,
   };
-  const end = decl.end;
-  const file = sf.fileName;
-  let at = 0;
-  for (let i = 0; i < init.body.length; i++) {
-    const statement = init.body[i]!;
-    if (statement.loc.file !== file || statement.loc.start >= end) continue;
-    at = i + 1;
-  }
-  init.body.splice(at, 0, call);
+  insertFileDeclarationEffect(init, call);
   return true;
 }

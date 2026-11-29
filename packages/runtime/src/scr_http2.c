@@ -4924,12 +4924,17 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
       size_t block_bytes = 0;
       for (size_t i = 0; i < h->n; i++)
         block_bytes += h->names[i]->len + h->values[i]->len + 32;
+      if (s->mem_used > s->max_session_memory) {
+        /* What the session already carries passes the budget: Node answers a
+         * new stream with ENHANCE_YOUR_CALM (retrying cannot help), and the
+         * live streams keep running. */
+        scr_h2_send_rst(s, stream_id, 11 /* NGHTTP2_ENHANCE_YOUR_CALM */);
+        return;
+      }
       if (s->mem_used + block_bytes + sizeof(ScrH2Stream) > s->max_session_memory) {
-        /* Node refuses just this stream with REFUSED_STREAM and leaves the
-         * session and every stream it already carries untouched. The check
-         * counts what the streams hold, flow-control-blocked response data
-         * included, so a session whose queued responses already pass the
-         * budget stops admitting streams. */
+        /* This one stream would pass the limit on its own: Node refuses just
+         * it with REFUSED_STREAM and leaves the session and every stream it
+         * already carries untouched. */
         scr_h2_send_rst(s, stream_id, 7 /* NGHTTP2_REFUSED_STREAM */);
         return;
       }

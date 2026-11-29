@@ -2894,7 +2894,8 @@ export function lowerObjectLiteral(
       // no side effects; a side-effectful initializer keeps the old
       // mismatch (its evaluation must not be dropped).
       if (
-        lowerer.prunedPackageMember(literalContextualType(lowerer, expr), name) !== null &&
+        (lowerer.prunedPackageMember(literalContextualType(lowerer, expr), name) !== null ||
+          (type.kind === "record" && lowerer.shapes.isNarrowedPackageShape(type.shapeId))) &&
         purePrunedMember(prop)
       )
         continue;

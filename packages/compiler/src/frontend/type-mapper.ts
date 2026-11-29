@@ -435,6 +435,18 @@ function samePriority(
 export class ShapeRegistry {
   /** Existing layouts change only when a recursive placeholder closes. */
   revision = 0;
+  /** Shapes that keep only the package members the program's reachable code
+   * reads: their absent members were pruned by analysis, so a value that
+   * carries one may be built without it. */
+  private readonly narrowedPackageShapes = new Set<string>();
+
+  markNarrowedPackageShape(id: string): void {
+    this.narrowedPackageShapes.add(id);
+  }
+
+  isNarrowedPackageShape(id: string): boolean {
+    return this.narrowedPackageShapes.has(id);
+  }
   /** Each shape id with a second hash of its key (keyedHelperName). */
   readonly keyedNameKeys = new Map<string, number>();
   private readonly byKey = new Map<string, string>();
@@ -12167,6 +12179,7 @@ function mapRecordType(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
     if (refined !== null) return { kind: "record", shapeId: refined };
     const shapeId = shapes.intern(inner.fields, false, inner.indexValue, inner.declaredOrder);
     shapes.adoptAccessorOrder(shapes.get(shapeId), inner.accessorOrder);
+    if (inner.packageNarrowed === true) shapes.markNarrowedPackageShape(shapeId);
     return { kind: "record", shapeId };
   } finally {
     shapes.inProgress.delete(widened);

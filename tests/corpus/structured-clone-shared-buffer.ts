@@ -40,3 +40,17 @@ cloneSab.grow(12);
 console.log("grown view", cloneTrack.length, new Uint8Array(cloneSab).length);
 new Uint8Array(cloneSab, 8)[0] = 3;
 console.log("grown shares", growable.byteLength, new Uint8Array(growable)[8]);
+
+// Two distinct buffers over one block of memory clone to two objects: the
+// copy is keyed by the buffer, not by the memory it shares.
+const base = new SharedArrayBuffer(4);
+const twin = structuredClone(base);
+const pair: any = structuredClone({ first: base, second: twin });
+console.log("distinct clones", pair.first === pair.second, pair.first.byteLength,
+  Object.prototype.toString.call(pair.second));
+new Uint8Array(base)[0] = 3;
+console.log("shared memory", new Uint8Array(pair.first)[0], new Uint8Array(pair.second)[0]);
+const same: any = structuredClone({ a: base, b: base });
+console.log("same object", same.a === same.b);
+const linked: any = structuredClone({ base, view: new Uint8Array(base) });
+console.log("view identity", linked.view.buffer === linked.base);

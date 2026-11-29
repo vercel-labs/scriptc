@@ -21839,15 +21839,16 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
     ScrDyn *result;
     if (src->shared != NULL) {
       /* A view of a SharedArrayBuffer shares the buffer's memory: one fresh
-       * owner over the store, keyed by the store so the buffer itself and
-       * every view of it answer views of that one owner. The owner is taken
-       * from the buffer the view reads, so a growable buffer that has grown
-       * gives its full current length. */
-      ScrSharedBytes *store = src->shared;
-      ScrBytes *storage = scr_sc_backing_find((const ScrBytes *)store);
+       * owner over the store, keyed by the buffer object so the buffer and
+       * every view of it answer views of that one owner. Two buffers over
+       * the same store stay distinct objects, as Node's serializer keeps
+       * them. The owner is taken from the buffer the view reads, so a
+       * growable buffer that has grown gives its full current length. */
+      const ScrBytes *owner = src->backing != NULL ? src->backing : src;
+      ScrBytes *storage = scr_sc_backing_find(owner);
       if (storage == NULL) {
-        storage = scr_sc_shared_clone_owner(src->backing != NULL ? src->backing : src);
-        scr_sc_backing_record((const ScrBytes *)store, storage);
+        storage = scr_sc_shared_clone_owner(owner);
+        scr_sc_backing_record(owner, storage);
       }
       /* A view built without an explicit length tracks its buffer, which
        * stays growable: the clone's view does too. */
@@ -25400,16 +25401,18 @@ static ScrDyn *scr_array_buffer_clone(void *ptr) {
 /* structuredClone of a SharedArrayBuffer: Node's serializer shares the
  * memory, so the clone is a fresh owner over the same store, at the buffer's
  * current byte length and, when it is growable, with its maxByteLength and
- * growable flag. The store is what the backing table remembers, so a typed
- * array or DataView over the buffer answers a view of that one owner. */
+ * growable flag. The backing table keys the copy on the BUFFER OBJECT, so a
+ * typed array or DataView over the buffer answers a view of that one owner
+ * while two distinct buffers over one store clone to two objects that share
+ * the memory, as Node keeps them. */
 static ScrDyn *scr_shared_array_buffer_clone(void *ptr) {
   ScrBytes *source = ptr;
   ScrSharedBytes *store = source->shared;
-  ScrBytes *storage = store != NULL ? scr_sc_backing_find((const ScrBytes *)store) : NULL;
+  ScrBytes *storage = store != NULL ? scr_sc_backing_find(source) : NULL;
   if (storage == NULL) {
     if (store != NULL) {
       storage = scr_sc_shared_clone_owner(source);
-      scr_sc_backing_record((const ScrBytes *)store, storage);
+      scr_sc_backing_record(source, storage);
     } else {
       storage = scr_bytes_copy(source);
     }

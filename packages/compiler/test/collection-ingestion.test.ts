@@ -31,6 +31,30 @@ test("Map iterator construction refuses different reference layouts", () => {
   }
 });
 
+test("a tuple-array seed fills a checked-dynamic destination slot", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-map-seed-unknown-slot-"));
+  try {
+    const entry = join(dir, "main.ts");
+    writeFileSync(
+      entry,
+      `
+      interface Question { type: string; instructions: string }
+      const base: Record<string, Question> = { a: { type: "boolean", instructions: "yes" } };
+      const questions = new Map<string, unknown>(Object.entries(base));
+      const pairs: [string, number][] = [["x", 7]];
+      const counts = new Map<string, unknown>(pairs);
+      const keys = new Map<unknown, string>([[1, "one"]]);
+      console.log(questions.size, counts.get("x"), keys.size);
+    `,
+    );
+    const { coverage } = analyze(entry, {});
+    expect(coverage.preflightFailed).toBe(false);
+    expect(coverage.diagnostics).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("array and Map consumers validate hidden reference layouts before exposing values", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-collection-layout-"));
   try {

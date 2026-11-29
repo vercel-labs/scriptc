@@ -6507,7 +6507,7 @@ export function fieldTarget(
   // Structural record views retain their storage layout, while a nominal
   // subclass guard proves a more specific layout of the same object.
   const receiverIr =
-    stored?.kind === "dyn"
+    stored?.kind === "dyn" && isJsSourceFile(ts.getSourceFileOfNode(access.expression))
       ? stored
       : stored?.kind === "record"
         ? stored

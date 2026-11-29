@@ -1215,7 +1215,14 @@ function memberDropsAnswer(
   call: ts.CallExpression,
   strict: boolean,
 ): boolean {
-  const callee = call.expression;
+  let callee: ts.Node = call.expression;
+  while (
+    ts.isParenthesizedExpression(callee) ||
+    ts.isAsExpression(callee) ||
+    ts.isNonNullExpression(callee) ||
+    ts.isSatisfiesExpression(callee)
+  )
+    callee = callee.expression;
   if (ts.isElementAccessExpression(callee) && !ts.isStringLiteralLike(callee.argumentExpression)) {
     // A key the program computes reaches a member the analysis cannot name.
     // The call's own resolution still names the host declaration it reaches
@@ -1263,7 +1270,15 @@ export function voidCalleeDropsItsAnswer(
   if (!ts.isCallExpression(node)) return false;
   const checker = program.getTypeChecker();
   let callee: ts.Node = node.expression;
-  while (ts.isParenthesizedExpression(callee) || ts.isAsExpression(callee))
+  // Parentheses and type-only wrappers leave the callee value alone: a
+  // non-null assertion, a cast or a `satisfies` clause still names the same
+  // function.
+  while (
+    ts.isParenthesizedExpression(callee) ||
+    ts.isAsExpression(callee) ||
+    ts.isNonNullExpression(callee) ||
+    ts.isSatisfiesExpression(callee)
+  )
     callee = callee.expression;
   if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee))
     return literalDropsAnswer(checker, callee, callee.type !== undefined);

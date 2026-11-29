@@ -1548,9 +1548,21 @@ export function fenceNodeModuleMutation(
       "loader-hook",
     );
   }
+  // `module.require = f` is Node's own replacement path: the member is read
+  // when a require call runs, and the assignment stores the replacement on
+  // the module object. Only the plain assignment stores it — a compound
+  // assignment or an update reads the inherited loader method first, which a
+  // program that never links the Module class does not carry — so those keep
+  // the refusal.
+  const replacesRequire =
+    ts.isPropertyAccessExpression(target) &&
+    target.name.text === "require" &&
+    ts.isBinaryExpression(target.parent) &&
+    target.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
   if (
     ts.isPropertyAccessExpression(target) &&
     target.name.text !== "exports" &&
+    !replacesRequire &&
     modulePropertyReceiver(lowerer, target.expression)
   ) {
     lowerer.noLowering(

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/void-return-union-callback/main.mjs"
+ ],
+ "diags": []
+}

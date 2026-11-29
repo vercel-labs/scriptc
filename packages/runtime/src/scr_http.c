@@ -4125,11 +4125,15 @@ static void scr_http_queue_req_aborted(ScrHttpReq *req) {
  * error to its 'error' listeners on a later sweep, before 'close' (Node's
  * deferred stream destroy). */
 void scr_http_req_destroy_error(ScrHttpReq *r, ScrError *err /*borrowed*/) {
-  if (r->destroy_error == NULL) r->destroy_error = scr_error_retain(err);
-  /* The 'error' emit is queued whichever listeners exist right now: Node's
-   * destroy reports the error on the next tick, so a listener registered
-   * after this call still hears it. The fire checks the list then. */
-  if (!r->destroyed && !r->close_emitted) {
+  /* A settled message reports nothing, and an error retained for no event
+   * would keep whatever it captured alive: the error is retained only when
+   * the deferred 'error' emit is actually queued. The emit is queued
+   * whichever listeners exist right now: Node's destroy reports the error
+   * on the next tick, so a listener registered after this call still hears
+   * it (the fire checks the list then). */
+  if (r->close_emitted) return;
+  if (!r->destroyed) {
+    if (r->destroy_error == NULL) r->destroy_error = scr_error_retain(err);
     /* Node destroys the socket with the error too, so the server's
      * 'clientError' listeners hear it before the message's own 'error'. */
     scr_http_queue_client_error(r->conn, err);
@@ -4543,6 +4547,13 @@ static void scr_http_proto_sweep(void) {
         scr_net_fire_err_this(&req->err_ls, req->destroy_error->message, req,
                               SCR_DYNH_HTTP_REQ);
         scr_event_error_payload = saved;
+      }
+      /* The deferred event has been delivered or discarded: the retained
+       * error leaves with it, so an Error whose cause points back at the
+       * message cannot form a cycle the collector cannot see. */
+      if (req->destroy_error != NULL) {
+        scr_error_release(req->destroy_error);
+        req->destroy_error = NULL;
       }
       break;
     }

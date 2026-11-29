@@ -1524,6 +1524,8 @@ export interface LowererMode {
   /** Program-validated ambient declaration symbols for each FFI name.
    * Undefined in discovery's legacy call-local validation path. */
   ffiBindingSymbols?: ReadonlyMap<string, ReadonlySet<ts.Symbol>>;
+  /** Symbols whose FFI declaration produced an error diagnostic. */
+  ffiErrorSymbols?: ReadonlySet<ts.Symbol>;
   /** The build's outbound native FFI declarations. */
   ffiImports?: readonly IrFfiImport[];
   /** Statically resolved child_process.fork program roots, in stable target-id order. */
@@ -2082,6 +2084,7 @@ function lowerToIrWithIslands(
             coverageReached,
             typeClaims,
             ffiBindingSymbols: ffiValidation.symbolsByName,
+            ffiErrorSymbols: ffiValidation.errorSymbols,
             abortOnStreamFlags: abortReplacedPasses,
           });
   }
@@ -2222,6 +2225,7 @@ function lowerToIrWithIslands(
         coverageReached,
         typeClaims,
         ffiBindingSymbols: ffiValidation.symbolsByName,
+        ffiErrorSymbols: ffiValidation.errorSymbols,
         ...(whole ? { wholeSlotDegradation: true } : {}),
         ...(untyped || resultLowerer.untypedConstructors ? { untypedConstructors: true } : {}),
         ...(dynamicClassValues.size > 0 ? { dynamicClassValues } : {}),
@@ -2313,6 +2317,7 @@ function lowerToIrWithIslands(
       coverageReached,
       typeClaims,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       generalNodeStreams: true,
       // The general pass of a program that asks for checked-dynamic slots
       // is replaced by the pass that has them.
@@ -2405,6 +2410,7 @@ function lowerToIrWithIslands(
       workerOnlyModules,
       workerModules,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
@@ -2490,6 +2496,7 @@ function lowerToIrWithIslands(
             found.loc.start === warning.loc.start,
         ),
     ),
+    ...ffiValidation.warnings,
     ...resultLowerer.sharedModuleWarnings,
     ...resultLowerer.islandWorkerWarnings,
     ...resultLowerer.deferredRefusalWarnings,
@@ -2671,6 +2678,7 @@ function lowerToIrWithIslands(
       workerOnlyModules,
       workerModules,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
@@ -6884,6 +6892,7 @@ export class Lowerer {
     "legacyDecoratorFiles",
     "libraryCallbacks",
     "ffiBindingSymbols",
+    "ffiErrorSymbols",
     "priorRetriedSymbols",
     "wholeSlotDegradation",
     "untypedConstructors",
@@ -7435,6 +7444,8 @@ export class Lowerer {
   readonly ffiImportsByName: ReadonlyMap<string, IrFfiImport>;
   /** Non-null after whole-program FFI declaration validation. */
   readonly ffiBindingSymbols: ReadonlyMap<string, ReadonlySet<ts.Symbol>> | null;
+  /** Symbols whose FFI declaration produced an error diagnostic. */
+  readonly ffiErrorSymbols: ReadonlySet<ts.Symbol> | null;
   /** Exact specifier mappings and their reverse declaration-file lookup. */
   readonly externalTypes: ReadonlyMap<string, string>;
   readonly externalTypeSpecifiersByFile: ReadonlyMap<string, readonly string[]>;
@@ -8084,6 +8095,7 @@ export class Lowerer {
     this.abortOnStreamFlags = mode.abortOnStreamFlags === true;
     this.externalTypes = mode.externalTypes ?? new Map();
     this.ffiBindingSymbols = mode.ffiBindingSymbols ?? null;
+    this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
     this.ffiImports = mode.ffiImports ?? [];
     this.forkTargets = mode.forkTargets ?? [];
     this.frontendServices = mode.frontendServices;

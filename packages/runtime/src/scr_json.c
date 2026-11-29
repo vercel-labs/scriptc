@@ -21552,8 +21552,18 @@ void scr_clone_value_error(const ScrDyn *v) {
  * region may not reach, so a hit clears the call's region. Entries retain
  * their copies; the call empties the table when it returns, and a getter
  * that starts a clone of its own gets a table of its own. */
+/* What a source's identity pointer means: a typed array that owns its
+ * storage has the same pointer as the ArrayBuffer its .buffer answers, so
+ * the kind is part of the key and the two clone as what they are. */
+typedef enum {
+  SCR_SC_KEY_OBJECT, /* an object, array, record or a typed view of one */
+  SCR_SC_KEY_BYTES,  /* a byte view's own storage */
+  SCR_SC_KEY_HANDLE  /* a handle's storage (an ArrayBuffer, a Blob, ...) */
+} ScrScAliasKind;
+
 typedef struct {
   const void *identity; /* NULL: an empty slot */
+  ScrScAliasKind kind;
   ScrDyn *copy;
 } ScrScAliasSlot;
 
@@ -21568,10 +21578,20 @@ static SCR_TL struct {
 
 /* A pointer's address bits, spread so the low index bits are all mixed:
  * allocations are aligned, and a tree's sources are usually adjacent. */
-static size_t scr_sc_slot_hash(const void *identity, size_t capacity) {
+static uintptr_t scr_sc_slot_mix(const void *identity) {
   uintptr_t bits = (uintptr_t)identity >> 4;
   bits *= UINT64_C(0x9E3779B97F4A7C15);
-  bits ^= bits >> 29;
+  return bits ^ (bits >> 29);
+}
+
+static size_t scr_sc_slot_hash(const void *identity, size_t capacity) {
+  return (size_t)(scr_sc_slot_mix(identity) & (uintptr_t)(capacity - 1));
+}
+
+/* The alias key mixes the kind too, so a typed array and the ArrayBuffer its
+ * .buffer answers (one identity pointer) land in different slots. */
+static size_t scr_sc_alias_slot_hash(const void *identity, ScrScAliasKind kind, size_t capacity) {
+  uintptr_t bits = scr_sc_slot_mix(identity) ^ (uintptr_t)kind * UINT64_C(0x85EBCA6B);
   return (size_t)(bits & (uintptr_t)(capacity - 1));
 }
 
@@ -21581,7 +21601,7 @@ static void scr_sc_aliases_rehash(size_t capacity) {
   for (size_t i = 0; i < scr_sc_aliases.capacity; i++) {
     ScrScAliasSlot entry = scr_sc_aliases.slots[i];
     if (entry.identity == NULL) continue;
-    size_t at = scr_sc_slot_hash(entry.identity, capacity);
+    size_t at = scr_sc_alias_slot_hash(entry.identity, entry.kind, capacity);
     while (slots[at].identity != NULL) at = (at + 1) & (capacity - 1);
     slots[at] = entry;
   }
@@ -21620,17 +21640,26 @@ static const void *scr_sc_identity(const ScrDyn *v) {
   }
 }
 
+/* Whether `v` is a byte value or a handle, or anything else, whose identity
+ * pointer shares a space with them. */
+static ScrScAliasKind scr_sc_alias_kind(const ScrDyn *v) {
+  if (v->kind == SCR_DYN_BYTES) return SCR_SC_KEY_BYTES;
+  if (v->kind == SCR_DYN_HANDLE) return SCR_SC_KEY_HANDLE;
+  return SCR_SC_KEY_OBJECT;
+}
+
 /* The copy the call has already made for `v`, retained for the caller, or
  * NULL. A hit makes the copy shared, so the call's region stops being
  * intact. */
 static ScrDyn *scr_sc_alias_answer(const ScrDyn *v, ScrDynRegion *region) {
   const void *identity = scr_sc_identity(v);
   if (identity == NULL || scr_sc_aliases.capacity == 0) return NULL;
-  size_t at = scr_sc_slot_hash(identity, scr_sc_aliases.capacity);
+  ScrScAliasKind kind = scr_sc_alias_kind(v);
+  size_t at = scr_sc_alias_slot_hash(identity, kind, scr_sc_aliases.capacity);
   for (;;) {
     ScrScAliasSlot slot = scr_sc_aliases.slots[at];
     if (slot.identity == NULL) return NULL;
-    if (slot.identity == identity) {
+    if (slot.identity == identity && slot.kind == kind) {
       region->intact = false;
       return scr_dyn_retain(slot.copy);
     }
@@ -21641,11 +21670,12 @@ static ScrDyn *scr_sc_alias_answer(const ScrDyn *v, ScrDynRegion *region) {
 static void scr_sc_alias_record(const ScrDyn *v, ScrDyn *copy) {
   const void *identity = scr_sc_identity(v);
   if (identity == NULL) return;
+  ScrScAliasKind kind = scr_sc_alias_kind(v);
   if (scr_sc_aliases.count + 1 > scr_sc_aliases.capacity / 2)
     scr_sc_aliases_rehash(scr_sc_aliases.capacity ? scr_sc_aliases.capacity * 2 : 64);
-  size_t at = scr_sc_slot_hash(identity, scr_sc_aliases.capacity);
+  size_t at = scr_sc_alias_slot_hash(identity, kind, scr_sc_aliases.capacity);
   while (scr_sc_aliases.slots[at].identity != NULL) at = (at + 1) & (scr_sc_aliases.capacity - 1);
-  scr_sc_aliases.slots[at] = (ScrScAliasSlot){identity, scr_dyn_retain(copy)};
+  scr_sc_aliases.slots[at] = (ScrScAliasSlot){identity, kind, scr_dyn_retain(copy)};
   scr_sc_aliases.count++;
 }
 

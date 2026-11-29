@@ -1,6 +1,13 @@
 /** The pinned TypeScript 7 synchronous API uses MessagePack triples:
  * [message kind, binary method name, binary payload]. Keep framing separate
  * from process creation so the same client runs in Node and native scriptc. */
+/** A closing channel can race the server's teardown: the end-of-stream error
+ * asks the transport again for a moment, bounded well under a quarter second,
+ * so a crashed helper is still named without stalling on a live one. */
+const SERVER_EXIT_RETRIES = 20;
+const SERVER_EXIT_RETRY_MS = 10;
+const serverExitWait = new Int32Array(new SharedArrayBuffer(4));
+
 export const TS7_REQUEST = 1;
 export const TS7_CALLBACK_RESPONSE = 2;
 export const TS7_CALLBACK_ERROR = 3;
@@ -123,20 +130,32 @@ export class Ts7Wire {
     throw new Ts7ProtocolError(message);
   }
 
+  /** Whether the transport's server has exited, asked again a few times for a
+   * channel that closed before the process's teardown became observable: the
+   * wait is bounded, so a live server whose channel broke cannot stall the
+   * error. */
+  private serverExited(): boolean {
+    const probe = this.io.serverExited;
+    if (probe === undefined) return false;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (probe()) return true;
+      } catch {
+        // The probe cannot mask the end of stream it describes.
+        return false;
+      }
+      if (attempt >= SERVER_EXIT_RETRIES) return false;
+      Atomics.wait(serverExitWait, 0, 0, SERVER_EXIT_RETRY_MS);
+    }
+  }
+
   /** The end-of-stream message. A transport that can tell its server is gone
    * names the process, so a crashed helper does not read as framing damage. */
   private endOfStream(): string {
     const message = "unexpected end of stream";
     if (this.io.serverExited === undefined) return message;
-    let exited: boolean;
-    try {
-      exited = this.io.serverExited();
-    } catch {
-      // The probe cannot mask the end of stream it describes.
-      return message;
-    }
     const pid = this.io.pid;
-    if (!exited || pid === undefined) return message;
+    if (pid === undefined || !this.serverExited()) return message;
     return `${message}: the TypeScript server process (pid ${pid}) has exited`;
   }
 

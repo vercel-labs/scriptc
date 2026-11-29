@@ -366,6 +366,11 @@ jobs:
     # A hang detector: native packages take 13 minutes at the 99th percentile
     # and 21 at most (native_linux), the related tests about five.
     timeout-minutes: 45
+    # Downloading the base commit's native-package artifact (a merge queue
+    # batch that changes no native build input) reads this run's actions.
+    permissions:
+      contents: read
+      actions: read
     env:
       SCRIPTC_TEST_WORKERS: "4"
     steps:
@@ -383,9 +388,78 @@ jobs:
       - uses: ./.github/actions/llvm-linux
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+      # A merge queue batch is a fresh ref (`gh-readonly-queue/canary/pr-...`),
+      # which cannot read the native-package caches saved on `refs/heads/canary`
+      # (cache scope is the run's ref and the default branch), so every batch
+      # used to rebuild the LLVM helper and the runtime pack (~10 minutes). The
+      # canary push run for the batch's base commit already built both: when the
+      # batch changes no native build input, take that run's artifact instead.
+      # Anything else (an input change, a missing or broken artifact) builds.
+      - name: Reuse the base commit's native packages
+        id: native-handoff
+        if: github.event_name == 'merge_group' && needs.validation_scope.outputs.tier == 'canary'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD: ${{ github.sha }}
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "The base commit is not in this checkout: build."
+            exit 0
+          fi
+          changed=$(git diff --name-only --no-color "$BASE" "$HEAD" || true)
+          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|packages/llvm-[^/]+/|native/llvm-codegen/|\.github/actions/native-packages/|\.github/actions/llvm-linux/)'; then
+            echo "The batch changes a native build input: build."
+            exit 0
+          fi
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&head_sha=$BASE&per_page=5" --jq '.workflow_runs[].id' 2>/dev/null || true)
+          if [ -z "$runs" ]; then
+            echo "No canary push run for $BASE: build."
+            exit 0
+          fi
+          for run in $runs; do
+            rm -rf "$RUNNER_TEMP/native"
+            if ! gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "native-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/native"; then
+              continue
+            fi
+            # upload-artifact(1) roots multiple paths at their least common
+            # ancestor (`packages`), so the trees arrive either as
+            # packages/<pkg> or as <pkg>; accept both and then require the two
+            # files the build would have produced.
+            for dir in llvm-linux-x64-gnu runtime-linux-x64-gnu; do
+              if [ -d "$RUNNER_TEMP/native/$dir" ]; then
+                cp -a "$RUNNER_TEMP/native/$dir" packages/
+              elif [ -d "$RUNNER_TEMP/native/packages/$dir" ]; then
+                cp -a "$RUNNER_TEMP/native/packages/$dir" packages/
+              fi
+            done
+            if [ ! -x packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen ] || [ ! -f packages/runtime-linux-x64-gnu/runtime-pack.json ]; then
+              echo "The artifact is incomplete: build."
+              continue
+            fi
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+            echo "Native packages reused from the canary push of $BASE (run $run)."
+            exit 0
+          done
+          echo "No usable artifact for $BASE: build."
       - uses: ./.github/actions/native-packages
+        if: steps.native-handoff.outputs.restored != 'true'
         with:
           target: linux-x64-gnu
+      # Publish the build for the merge queue: a batch whose diff leaves the
+      # native build inputs alone reuses this commit's packages instead of
+      # rebuilding them. ~93 MB (helper 23 MB, runtime pack 70 MB).
+      - name: Save native packages for the merge queue
+        if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-linux-x64-gnu-${{ github.sha }}
+          path: |
+            packages/llvm-linux-x64-gnu/bin
+            packages/runtime-linux-x64-gnu/artifacts
+            packages/runtime-linux-x64-gnu/runtime-pack.json
+          retention-days: 2
+          compression-level: 6
       - uses: ./.github/actions/icu-downloads
       - name: Typecheck (TypeScript build)
         run: pnpm build

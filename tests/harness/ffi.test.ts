@@ -1319,3 +1319,102 @@ test("an unused manifest name does not claim a scoped function of the same name"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a scoped overload set named by an unused entry keeps its implementation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-overload-name-"));
+  const entry = join(dir, "main.ts");
+  const profile = join(dir, "profile.json");
+  try {
+    writeFileSync(
+      profile,
+      JSON.stringify({
+        ffi_format: 1,
+        functions: [{ name: "guard", symbol: "guard", params: ["string"], returns: "void" }],
+        libraries: [],
+        system_libraries: [],
+      }),
+    );
+    writeFileSync(
+      entry,
+      [
+        "function outer(): void {",
+        "  function guard(x: string): void;",
+        '  function guard(x: string): void { throw new Error("denied"); }',
+        '  guard("x");',
+        "}",
+        "outer();",
+        "",
+      ].join("\n"),
+    );
+    const scoped = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "program"),
+      sanitize,
+      ffiProfilePath: profile,
+    });
+    if (!scoped.ok) {
+      throw new Error(scoped.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    // The overload set has an implementation, so the entry binds nothing and
+    // the call must reach the program's own function.
+    const run = spawnSync(scoped.binaryPath, [], { encoding: "utf8" });
+    expect(run.stdout).toBe("");
+    expect(run.stderr).toContain("Error: denied");
+    expect(run.status).not.toBe(0);
+
+    // The same overload set at module scope is a diagnosed binding
+    // collision, not an unused entry.
+    writeFileSync(
+      entry,
+      [
+        "function guard(x: string): void;",
+        'function guard(x: string): void { throw new Error("denied"); }',
+        'guard("x");',
+        "",
+      ].join("\n"),
+    );
+    const top = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "program"),
+      sanitize,
+      ffiProfilePath: profile,
+    });
+    expect(top.ok).toBe(false);
+    if (!top.ok) expect(top.diagnostics.map((d) => d.code)).toContain("SC5002");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a used manifest binding still intercepts its call", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-used-binding-"));
+  const entry = join(dir, "main.ts");
+  const profile = join(dir, "profile.json");
+  try {
+    writeFileSync(
+      entry,
+      "declare function nativeScale(value: number): number;\nconsole.log(nativeScale(21));\n",
+    );
+    writeFileSync(
+      profile,
+      JSON.stringify({
+        ffi_format: 1,
+        functions: [{ name: "nativeScale", symbol: "sf_scale", params: ["f64"], returns: "f64" }],
+        libraries: [nativeArchive()],
+        system_libraries: [],
+      }),
+    );
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "program"),
+      sanitize,
+      ffiProfilePath: profile,
+    });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    expect(execFileSync(result.binaryPath, [], { encoding: "utf8" })).toBe("42\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

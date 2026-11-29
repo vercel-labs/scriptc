@@ -469,17 +469,20 @@ export function lowerFfiCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr 
     if (validSymbols === undefined) {
       // The up-front pass found no valid signature-only declaration for this
       // name: either it diagnosed a declaration that failed, or the manifest
-      // entry is unused capacity. Only the former owns the call. A name the
-      // program implements at a place the up-front declaration scan does not
-      // reach (a parameter, a nested function) stays ordinary scriptc code
-      // rather than becoming a silently dropped native call.
-      const owns = symbol.declarations.some(
-        (decl) =>
-          ts.isFunctionDeclaration(decl) &&
-          decl.body === undefined &&
-          (!lowerer.libraryCallbacks ||
-            libraryCallbackOwnsFile(lowerer, ts.getSourceFileOfNode(decl))),
-      );
+      // entry is unused capacity. Only the former owns the call, and only
+      // when every declaration is an eligible signature-only function. An
+      // overload set with an implementation, a parameter, or a nested
+      // function the declaration scan does not reach stays ordinary scriptc
+      // code rather than becoming a silently dropped native call.
+      const owns =
+        symbol.declarations.length > 0 &&
+        symbol.declarations.every(
+          (decl) =>
+            ts.isFunctionDeclaration(decl) &&
+            decl.body === undefined &&
+            (!lowerer.libraryCallbacks ||
+              libraryCallbackOwnsFile(lowerer, ts.getSourceFileOfNode(decl))),
+        );
       // A failed signature-only declaration was diagnosed by the pass:
       // poison the statement without duplicating that diagnostic.
       if (owns) throw new PoisonError();

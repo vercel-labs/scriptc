@@ -166,6 +166,7 @@ static void scr_sig_cleanup(void) {
     for (size_t i = 0; i < reg->n; i++) {
       scr_dyn_release(reg->ls[i].cb);
       scr_str_release(reg->ls[i].name);
+      scr_sig_once_release(reg->ls[i].onceState);
     }
     reg->n = 0;
     scr_sig_reg_drop(reg);

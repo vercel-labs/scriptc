@@ -5953,6 +5953,13 @@ export class Lowerer {
     ts.Symbol,
     { object: IrGlobal; dep: ts.SourceFile }
   >();
+  /** Early reads of a top-level require binding (identifiers in functions
+   * defined before the declaration) and the BOOL global that is false
+   * while its require is evaluating: the read tests it with
+   * module.tdzCheck, Node's ReferenceError for a const in its TDZ. */
+  readonly requireTdzDone = new Map<ts.Identifier, IrGlobal>();
+  /** The same done flags by binding symbol, for the declaration's store. */
+  readonly requireTdzDoneBySymbol = new Map<ts.Symbol, IrGlobal>();
   /** Files whose module evaluation is asynchronous: direct top-level
    * await/for-await modules plus their static ESM importers. Their %init
    * bodies run on fibers and every async dependency edge awaits the
@@ -6986,6 +6993,12 @@ export class Lowerer {
     "assertedClaims",
     "boundaryClaims",
     "cjsSplitRequireBindings",
+    // The early reads of a top-level require binding and the done flag each
+    // tests (lower-modules.ts registerRequireDeclBindings): reference nodes
+    // and binding symbols, answered by the registration pass before any
+    // unit lowers, like the registries above.
+    "requireTdzDone",
+    "requireTdzDoneBySymbol",
     "cjsConditionalAliases",
     "cjsConditionalAliasGlobals",
     "cjsConditionalAliasSelectGlobals",

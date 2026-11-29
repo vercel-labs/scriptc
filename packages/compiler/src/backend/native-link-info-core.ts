@@ -105,6 +105,13 @@ export interface NativeLinkFeatures {
   /** The program pipes or unpipes a stream: links scr_stream_pipe_events.c,
    * which installs Node's pipe lifecycle into the stream unit. */
   streamPipeEvents?: boolean;
+  /** The program can reach an IncomingMessage's Symbol.asyncIterator (a
+   * typed for-await over the message, a dynamic for-await, or a dynamic
+   * member read that can name the symbol): links the SCR_HTTP_BODY_ITER
+   * build of scr_http.c, whose body bridge is what needs the stream unit.
+   * Absent for every other program, so a program that never iterates a
+   * message keeps the default scr_http.o and does not link the stream. */
+  httpBodyIter?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
    * event-target unit its abort listener comes from. */
@@ -480,10 +487,12 @@ interface LinkFeatureRequirement {
  * scr_symbol.c, and its object keeps those functions when Windows links
  * it. */
 export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
-  // scr_http.c bridges an IncomingMessage body to a Readable for `for await`
-  // and pushes each body chunk through the stream unit, so every http program
-  // links the stream unit with it.
-  { feature: "http", requires: ["stream"] },
+  // The SCR_HTTP_BODY_ITER build of scr_http.c bridges an IncomingMessage
+  // body to a Readable for `for await` and pushes each body chunk through the
+  // stream unit. Only a program that can reach the message's
+  // Symbol.asyncIterator links that build, so an http program that never
+  // iterates a message keeps the stream unit off its link line.
+  { feature: "httpBodyIter", requires: ["stream"] },
   // scr_stream.c dispatches every stream event through the emitter unit, so
   // the stream feature links it whatever selected the stream.
   { feature: "stream", requires: ["emitter"] },

@@ -227,6 +227,8 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     // A narrowed dynamic receiver's member read converts to the dynamic ABI.
     "dyn-member-call-narrowed-string.js",
     "dyn-member-call-narrowed-bytes.js",
+    // Error.prepareStackTrace program state.
+    "error-prepare-stack-trace-state.js",
     // A private name never answers through a string key.
     "private-name-string-key.js",
     // The FinalizationRegistry loader shape.

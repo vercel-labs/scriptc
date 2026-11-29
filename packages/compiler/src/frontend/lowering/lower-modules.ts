@@ -2237,6 +2237,13 @@ function registerCjsExportGlobal(
     const strict = lowerer.checker.getTypeOfSymbol(symbol);
     let t = lowerer.mapTypeOf(strict) ?? dynFallbackType(lowerer, nameNode, strict);
     if (!t || t.kind === "void") lowerer.badType(typeNode, strict);
+    // A module of a partial require() cycle stores members that are not
+    // assigned yet as undefined (a cycle member reading the live exports
+    // object sees them, and an export written from such a read stores
+    // undefined). Its slots are checked-dynamic so the store is exact; typed
+    // reads after the module settles convert at the use.
+    const partialCycle = lowerer.program.analysis.partialCjsCycleMembers.has(sf);
+    if (partialCycle) t = DYN;
     // An export typed as the empty object literal (tsc's enum output
     // `exports.E || (exports.E = {})` after its `exports.E = void 0`
     // preamble): TS's `{}` admits any later non-nullish value and the
@@ -2259,7 +2266,7 @@ function registerCjsExportGlobal(
     {
       let rhs: ts.Node = typeNode;
       while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
-      if (ts.isIdentifier(rhs)) {
+      if (!partialCycle && ts.isIdentifier(rhs)) {
         const vSym = lowerer.checker.getSymbolAtLocation(rhs);
         const vG = vSym && lowerer.globalsBySymbol.get(vSym);
         if (vG) {
@@ -4546,6 +4553,60 @@ function registerRequireDeclBindings(
     stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer);
   const isLetList =
     (list.flags & ts.NodeFlags.Let) !== 0 || (list.flags & ts.NodeFlags.BlockScoped) === 0;
+  // A top-level require binding is alias plumbing with no storage; a read
+  // from a function defined BEFORE the declaration runs while the require
+  // is still evaluating, where Node throws ReferenceError (the const
+  // binding is in its temporal dead zone). Those reference identifiers get
+  // a done flag; lowerRequireDeclaration sets it once the require returns.
+  if (
+    ts.isIdentifier(decl.name) &&
+    (list.flags & ts.NodeFlags.Const) !== 0 &&
+    isJsSourceFile(sf) &&
+    decl.initializer !== undefined &&
+    requireSpecOf(decl.initializer) !== null
+  ) {
+    const symbol =
+      lowerer.checker.getSymbolAtLocation(decl.name) ??
+      lowerer.resolveValueSymbol(decl.name) ??
+      undefined;
+    const statement = decl.parent?.parent;
+    if (symbol !== undefined && statement !== undefined && ts.isVariableStatement(statement)) {
+      const name = decl.name.text;
+      const refs: ts.Identifier[] = [];
+      const collect = (node: ts.Node): void => {
+        ts.walkPreorder(node, (child) => {
+          if (ts.isIdentifier(child) && child.text === name) {
+            try {
+              if (lowerer.checker.getSymbolAtLocation(child) === symbol) refs.push(child);
+            } catch {
+              // a query the checker cannot answer names no early read
+            }
+          }
+          return undefined;
+        });
+      };
+      const statements = sf.statements.nodes;
+      const at = statements.indexOf(statement);
+      for (let i = 0; i < statements.length; i++) {
+        // Statements below the declaration run later, except a function
+        // DECLARATION: it is hoisted, so a call from a module of the cycle
+        // enters its body while this binding is still in its TDZ.
+        if (at < 0 || i < at) collect(statements[i]!);
+        else if (i > at && ts.isFunctionDeclaration(statements[i]!)) collect(statements[i]!);
+      }
+      if (refs.length > 0) {
+        const flag: IrGlobal = {
+          id: `%g.${tag}%requireDone.${name}`,
+          name: `%requireDone.${name}`,
+          type: BOOL,
+          mutable: true,
+        };
+        lowerer.globalsList.push(flag);
+        lowerer.requireTdzDoneBySymbol.set(symbol, flag);
+        for (const ref of refs) lowerer.requireTdzDone.set(ref, flag);
+      }
+    }
+  }
   const names = requireNestedPatternsOf(decl).flatMap((element) =>
     boundIdentifiersOf(element.name!),
   );

@@ -2487,6 +2487,15 @@ const RUNTIME_FEATURE_RULES = {
     expr: (node) =>
       node.kind === "dynKeyGet" && (node.key.kind !== "strLit" || node.key.value === "signal"),
   }),
+  /** The request body's Readable bridge (the SCR_HTTP_BODY_ITER build of
+   * scr_http.c): a typed for-await over an IncomingMessage lowers to
+   * http.reqBodyStream, the only fact that reaches the bridge (the
+   * checked-dynamic tier answers no message's Symbol.asyncIterator). A
+   * program that never iterates a message links the default scr_http.o and
+   * none of the stream unit the bridge needs. */
+  httpBodyIter: rule({
+    fns: ["http.reqBodyStream"],
+  }),
   /** util.debounce and util.throttle (scr_util_timing.c). */
   utilTiming: rule({ fns: ["util.debounce", "util.throttle"] }),
   /** util.markPromiseAsHandled (scr_util_mark_handled.c): it reports its
@@ -2598,6 +2607,9 @@ const RUNTIME_FEATURE_RULES = {
       "util.styleText",
       // ERR_UNHANDLED_ERROR quotes util.inspect of a non-Error payload.
       "emitter.emitErrorValue",
+      // assert.ifError renders a non-Error value with util.inspect's
+      // defaults (compact, depth 2).
+      "assert.ifErrorDyn",
       "crypto.cipherNew",
       "webcrypto.encrypt",
       "webcrypto.decrypt",
@@ -3164,6 +3176,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     abortSignal: false,
     httpSignal: false,
     dynSignalKey: false,
+    httpBodyIter: false,
     utilTiming: false,
     utilMarkPromiseAsHandled: false,
     utilTraceSigInt: false,

@@ -15682,6 +15682,9 @@ static ScrDyn *scr_dyn_handle_primitive(const ScrDyn *d, int hint, bool *hooked)
  * JS's Array.prototype.toString), plain objects answer
  * "[object Object]", and undefined/null throw Node's TypeError. Borrows
  * both; +1 result. */
+/* Defined below, beside the other ToPrimitive protocol helpers. */
+static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint, bool *handled);
+
 ScrStr *scr_dyn_to_string(const ScrDyn *d, const ScrStr *enc) {
   if (d->kind == SCR_DYN_PROXY) {
     ScrStr *text = scr_dyn_proxy_to_string(d);
@@ -15717,9 +15720,20 @@ ScrStr *scr_dyn_to_string(const ScrDyn *d, const ScrStr *enc) {
     return scr_f64_to_scrstr(d->v.num);
   case SCR_DYN_BOOL:
     return d->v.b ? scr_str_new("true", 4) : scr_str_new("false", 5);
-  case SCR_DYN_OBJ:
+  case SCR_DYN_OBJ: {
     if (scr_dyn_error_encoding(d) && !scr_dyn_property_owner(d, "toString", 8)) return scr_dyn_error_string(d);
+    /* ToString asks an own Symbol.toPrimitive member first, with the
+     * "string" hint; its primitive answer is the text Node prints. */
+    bool hooked = false;
+    ScrDyn *primitive = scr_dyn_exotic_to_primitive(d, "string", &hooked);
+    if (hooked) {
+      if (!primitive) return NULL;
+      ScrStr *text = scr_dyn_string_coerce(primitive);
+      scr_dyn_release(primitive);
+      return text;
+    }
     return scr_str_new("[object Object]", 15);
+  }
   case SCR_DYN_HANDLE:
   {
     bool hooked;
@@ -16071,6 +16085,16 @@ ScrStr *scr_dyn_string_coerce_js(const ScrDyn *d) {
     return out;
   }
   if (d->kind == SCR_DYN_OBJ) {
+    /* ToPrimitive asks an own Symbol.toPrimitive member first, with the
+     * conversion's hint, before toString and valueOf. */
+    bool exotic = false;
+    ScrDyn *exoticValue = scr_dyn_exotic_to_primitive(d, "string", &exotic);
+    if (exotic) {
+      if (!exoticValue) return NULL;
+      ScrStr *text = scr_dyn_string_coerce(exoticValue);
+      scr_dyn_release(exoticValue);
+      return text;
+    }
     static const char *const hint[2] = { "toString", "valueOf" };
     for (int i = 0; i < 2; i++) {
       const ScrDyn *owner = scr_dyn_property_owner(d, hint[i], strlen(hint[i]));

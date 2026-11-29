@@ -2818,7 +2818,19 @@ export class ClassDynamicDispatch {
           }
         }
       }
-    if (added.length > 0) helper.body.splice(at, 0, ...added.reverse());
+    if (added.length > 0) {
+      // The batch is one branch per class and static field, so a large program
+      // reaches tens of thousands of entries: spreading them into splice()
+      // passes them as call arguments and overflows the engine's argument
+      // limit. Assemble the body instead, in the order successive insertions
+      // at this index left.
+      const body: IrStmt[] = [];
+      for (let index = 0; index < at && index < helper.body.length; index++)
+        body.push(helper.body[index]!);
+      for (let index = added.length - 1; index >= 0; index--) body.push(added[index]!);
+      for (let index = at; index < helper.body.length; index++) body.push(helper.body[index]!);
+      helper.body = body;
+    }
     return changed;
   }
 

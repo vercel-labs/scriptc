@@ -898,6 +898,28 @@ describe("K9: library-mode refusals", () => {
     expect(diags[0]!.message).toContain("process.features as a value");
   });
 
+  test("SC4005: process.nextTick refuses instead of leaving an undefined scr_next_tick", async () => {
+    // process.nextTick lowers to scr_next_tick in scr_async.c, which a sync
+    // library archive does not link. Before the gate named it, the graph
+    // passed async_free and the archive carried an undefined reference that
+    // only failed at the embedder's link. Refuse it at compile time.
+    const diags = await refusal(
+      `process.nextTick(() => console.log("t"));\nexport function f(): number { return 1; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.nextTick");
+  });
+
+  test("SC4005: an imported nextTick refuses too", async () => {
+    const diags = await refusal(
+      `import { nextTick } from "node:process";\nnextTick(() => console.log("t"));\nexport function f(): number { return 1; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.nextTick");
+  });
+
   test("SC4007: a generic export", async () => {
     const diags = await refusal(
       `export function id<T>(x: T): T { return x; }\nconsole.log(id(1));\n`,

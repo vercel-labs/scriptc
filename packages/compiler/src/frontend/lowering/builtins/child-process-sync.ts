@@ -109,6 +109,7 @@ export function lowerExecSyncCall(
   let shellAdaptArgs: ((held: readonly IrExpr[]) => readonly IrExpr[]) | null = null;
   let shellDeriveStep: ChildEvalStep | null = null;
   let shellBool: IrExpr | null = null;
+  let shellPathRef: IrExpr | null = null;
   let memberBeforeShell = false;
 
   const emptyStr: IrExpr = { kind: "strLit", value: "", type: STRING, loc };
@@ -660,6 +661,7 @@ export function lowerExecSyncCall(
       },
     };
     shellBool = flagRef;
+    shellPathRef = pathRef;
     shellAdaptArgs = (held) => {
       const fileRef = held[0]!;
       const listRef = held[1]!;
@@ -734,6 +736,7 @@ export function lowerExecSyncCall(
       loc,
       order,
       shellAdaptArgs ?? undefined,
+      shellPathRef ?? undefined,
     );
   };
   if (condEnvSpread !== null && optionSteps.some((step) => typeof step === "object")) {

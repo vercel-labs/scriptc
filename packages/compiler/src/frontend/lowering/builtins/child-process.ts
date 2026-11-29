@@ -135,6 +135,10 @@ export function withChildArgsCheck(
    * command and argv at run time while the checks still see the file and
    * its list. */
   adaptArgs?: (args: readonly IrExpr[]) => readonly IrExpr[],
+  /** The derived shell path of the runtime-`shell` form: Node checks it for
+   * an embedded NUL under the option's own name, between the working
+   * directory and the environment. */
+  shellPath?: IrExpr,
 ): IrExpr {
   const passes = (e: IrExpr | undefined, mayBeEmpty: boolean): boolean =>
     e === undefined ||
@@ -178,7 +182,8 @@ export function withChildArgsCheck(
       sourceOrder.filter(
         (step) => typeof step === "number" && step > 2 && evaluates(launch.args[step]!),
       ).length > 1);
-  if (fileAndArgsPass && optionsPass && !limited && !ordered) return launch;
+  if (fileAndArgsPass && optionsPass && !limited && !ordered && shellPath === undefined)
+    return launch;
   const stmts: IrStmt[] = [];
   const hold = (value: IrExpr): IrExpr => {
     const local = lowerer.declareHiddenLocal("%childArg", value.type);
@@ -243,8 +248,64 @@ export function withChildArgsCheck(
     },
     loc,
   });
+  const noPairs = (): IrExpr => ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc });
   const checkAll = (): IrStmt =>
     check(form, form === 3 ? strLit("", loc) : args[0]!, args[1]!, held.envPairs, held.cwd);
+  // Node's normalizeSpawnArguments order: the file and its arguments, then
+  // the working directory, then the shell string, then the environment.
+  const checkFileCwd = (): IrStmt =>
+    check(form, form === 3 ? strLit("", loc) : args[0]!, args[1]!, noPairs(), held.cwd);
+  // options.shell with an embedded NUL truncates the exec path, so Node
+  // refuses it under the option's own name (ERR_INVALID_ARG_VALUE) before
+  // the environment checks. Emitted here from existing runtime pieces, so
+  // a program links against the same runtime pack as before.
+  const checkShellNul = (): IrStmt => {
+    const contains: IrExpr = {
+      kind: "libCall",
+      fn: "string.includes",
+      args: [shellPath!, strLit("\0", loc)],
+      type: BOOL,
+      loc,
+    };
+    const quoted: IrExpr = {
+      kind: "libCall",
+      fn: "str.inspectQuoted",
+      args: [shellPath!, boolLit(false, loc)],
+      type: STRING,
+      loc,
+    };
+    const message: IrExpr = {
+      kind: "strConcat",
+      left: strLit(
+        "The property 'options.shell' must be a string without null bytes. Received ",
+        loc,
+      ),
+      right: quoted,
+      type: STRING,
+      loc,
+    };
+    return {
+      kind: "if",
+      cond: contains,
+      then: [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "error.throwCoded",
+            args: [numLit(1, loc), strLit("ERR_INVALID_ARG_VALUE", loc), message],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    };
+  };
+  const checkEnv = (): IrStmt =>
+    check(0, strLit("x", loc), noPairs(), held.envPairs, strLit("", loc));
   const maxBufferCall = (value: IrExpr, arm: boolean): IrStmt => ({
     kind: "exprStmt",
     expr: {
@@ -262,7 +323,14 @@ export function withChildArgsCheck(
   // step, before the checks, and they and the launch read the local.
   let limit = limited ? held.maxBuffer : undefined;
   if (limit !== undefined && ownLimitHeld !== undefined) limit = { ...limit, value: ownLimitHeld };
-  if (limit === undefined) {
+  if (shellPath !== undefined) {
+    // The runtime-`shell` form always runs the checks, in Node's order: the
+    // shell path is validated under "options.shell" after cwd and before the
+    // environment, so a string carrying a NUL byte is refused instead of
+    // truncating the exec path.
+    stmts.push(checkFileCwd(), checkShellNul(), checkEnv());
+    if (limit !== undefined) stmts.push(maxBufferCall(limit.value, limit.arm));
+  } else if (limit === undefined) {
     // Reached with nothing to check only for an `effect`'s order.
     if (!(fileAndArgsPass && optionsPass)) stmts.push(checkAll());
   } else if (fileAndArgsPass && optionsPass) {

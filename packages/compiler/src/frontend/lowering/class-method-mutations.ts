@@ -102,9 +102,26 @@ export function collectClassMethodMutations(
   // declarations (including JavaScript files TypeScript checks), while
   // writes in either source language can invalidate it.
   for (const file of files) {
-    if (isJsSourceFile(file) && !lowerer.checkedJsFile(file)) continue;
+    const uncheckedJs = isJsSourceFile(file) && !lowerer.checkedJsFile(file);
     ts.walkPreorder(file, (node) => {
-      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) typedClasses.push(node);
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        // Unchecked JavaScript classes keep their existing dispatch
+        // contract, so they are not typed classes of the proof; their
+        // method names still join the census, or a constructor's own
+        // `this.m = fn` shadow cannot invalidate static calls of `m`.
+        typedClasses.push(node);
+      }
+      if (uncheckedJs) {
+        if (
+          ts.isMethodDeclaration(node) &&
+          (ts.isClassDeclaration(node.parent) || ts.isClassExpression(node.parent)) &&
+          (ts.isIdentifier(node.name) ||
+            ts.isStringLiteralLike(node.name) ||
+            ts.isNumericLiteral(node.name))
+        )
+          methods.add(node.name.text);
+        return;
+      }
       if (
         !ts.isMethodDeclaration(node) ||
         (!ts.isClassDeclaration(node.parent) && !ts.isClassExpression(node.parent))
@@ -714,7 +731,11 @@ export function collectClassMethodMutations(
     const owners = methodOwners(name);
     const type = receiverType(receiver);
     if (owners === null || type === null) return true;
-    return owners.some((owner) => lowerer.checker.isTypeAssignableTo(owner, type));
+    return owners.some(
+      (owner) =>
+        lowerer.checker.isTypeAssignableTo(owner, type) ||
+        lowerer.checker.isTypeAssignableTo(type, owner),
+    );
   };
   // A named write can replace a method only when the written property can
   // hold a function: a class instance seen through the receiver's type must

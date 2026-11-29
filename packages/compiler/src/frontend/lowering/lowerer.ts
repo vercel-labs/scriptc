@@ -7541,14 +7541,23 @@ export class Lowerer {
    * optional chain taken in hand, a narrowed type, a staged argument, a
    * scope. A recorded refusal stands only while it is unchanged. */
   private probeSurroundings(): number {
-    return (
+    const base =
       this.chainRecvByNode.size +
       this.chainHandled.size +
       this.chainNarrowedType.size +
       this.runtimeOptionalBindingTypes.size +
       this.stagedArguments.size +
       this.receiverTypeOverrides.size +
-      this.ctx.scopes.length
+      this.ctx.scopes.length;
+    // The require-replacement analysis changes what the SAME expression
+    // lowers to: a call that may run before `module.require` is replaced
+    // lowers twice, once as the loader answers and once as the replacement
+    // does. A kept operand or a recorded refusal from one pass must not
+    // stand in the other.
+    return (
+      base * 4 +
+      (this.moduleRequireWritesIgnored > 0 ? 1 : 0) +
+      (this.hybridRequireSiteDepth > 0 ? 2 : 0)
     );
   }
 

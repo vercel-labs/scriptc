@@ -1,6 +1,6 @@
-// The dead module fills a fresh container, then replaces one of its members
-// with the shared object and writes through that member. Node runs the write
-// on the shared object when the barrel loads the module.
+// The dead module fills a fresh container, replaces one of its members with
+// the shared object and copies a value into that member. Node writes on the
+// shared object when the barrel loads the module.
 
 import { shared, used } from "fixturepkg";
 

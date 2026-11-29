@@ -6252,6 +6252,19 @@ static bool sf_headers_pair_members(ScrDyn *pair, ScrDyn *drained, size_t index,
   return true;
 }
 
+/* One live read of `key` off the HeadersInit record object, with the object
+ * itself as the getter's this. A byte view keeps its named properties (and
+ * their accessors) in a table of its own, so the read starts there; a
+ * handle's read resolves an expando accessor on the handle. */
+static ScrDyn *sf_record_member_value(const ScrDyn *headers, const ScrStr *key) {
+  if (headers->kind == SCR_DYN_BYTES) {
+    const ScrDyn *table = headers->v.bytes->properties;
+    if (table == NULL) return scr_dyn_retain(scr_dyn_undefined());
+    return scr_dyn_obj_read(table, key->data, key->len);
+  }
+  return scr_dyn_obj_read(headers, key->data, key->len);
+}
+
 static ScrArr *sf_headers_convert_sequence(ScrDyn *list /*borrowed*/) {
   ScrArr *converted = scr_arr_new(SCR_ELEM_STR, 8);
   /* An array init is live: its iterator is index-based, so an element's
@@ -6321,87 +6334,45 @@ static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_ou
     return converted;
   }
   if (scr_exc_pending()) return NULL;
-  if (headers->kind == SCR_DYN_OBJ) {
+  /* An object without an iterator is a record in Node: its own enumerable
+   * keys are snapshotted, then each value is read and converted in turn, as
+   * WebIDL's record conversion does. A Date, a Promise, a DataView or an
+   * ArrayBuffer with none is the empty set. The read passes the object
+   * itself as a getter's this: a byte view keeps its named properties in a
+   * table of its own, and a handle's accessor must run on the object the
+   * program passed, not on that table. */
+  if (headers->kind == SCR_DYN_OBJ || headers->kind == SCR_DYN_HANDLE ||
+      headers->kind == SCR_DYN_PROMISE || headers->kind == SCR_DYN_BYTES) {
     ScrArr *converted = scr_arr_new(SCR_ELEM_STR, 8);
-    for (size_t i = 0; i < scr_dyn_obj_count(headers); i++) {
-      ScrDynProp e = scr_dyn_obj_prop_at(headers, i);
-      ScrStr *raw_name = scr_str_new(e.key, e.key_len);
-      ScrStr *name_bytes = sf_header_value_bytestring(raw_name);
-      ScrStr *name = name_bytes ? sf_latin1_to_utf8(name_bytes) : NULL;
-      scr_str_release(name_bytes);
-      scr_str_release(raw_name);
-      ScrDyn *source = scr_dyn_retain(e.value);
-      ScrStr *raw_value = name ? scr_dyn_string_coerce_js(source) : NULL;
-      scr_dyn_release(source);
-      ScrStr *value_bytes = raw_value
-          ? sf_header_value_bytestring(raw_value)
-          : NULL;
-      ScrStr *value = value_bytes ? sf_latin1_to_utf8(value_bytes) : NULL;
-      scr_str_release(value_bytes);
-      scr_str_release(raw_value);
+    /* The key list only: an accessor's getter runs once, at its own read. */
+    ScrDyn *keys = scr_dyn_obj_keys(headers);
+    if (keys == NULL) {
+      scr_arr_release(converted);
+      return NULL;
+    }
+    for (size_t i = 0; i < keys->v.arr.len; i++) {
+      ScrDyn *key = keys->v.arr.items[i];
+      if (key->kind != SCR_DYN_STR) continue;
+      ScrDyn *member = sf_record_member_value(headers, key->v.str);
+      if (member == NULL) {
+        scr_dyn_release(keys);
+        scr_arr_release(converted);
+        return NULL;
+      }
+      ScrStr *name = sf_record_member_text(key);
+      ScrStr *value = name ? sf_record_member_text(member) : NULL;
+      scr_dyn_release(member);
       if (!name || !value) {
         scr_str_release(name);
         scr_str_release(value);
+        scr_dyn_release(keys);
         scr_arr_release(converted);
         return NULL;
       }
       scr_arr_push_ref(converted, name);
       scr_arr_push_ref(converted, value);
     }
-    return converted;
-  }
-  /* An object without an iterator is a record in Node: its own enumerable
-   * properties become the pairs, and one with none — a Date, a Promise, a
-   * DataView or an ArrayBuffer — is the empty set. A handle's expando
-   * properties live in its own-property table, which the object model's
-   * entry walk reads. */
-  if (headers->kind == SCR_DYN_HANDLE || headers->kind == SCR_DYN_PROMISE ||
-      headers->kind == SCR_DYN_BYTES) {
-    ScrArr *converted = scr_arr_new(SCR_ELEM_STR, 8);
-    /* The object model's own entry walk: a handle's expando table, a bytes
-     * view's expandos, and nothing for an object that has none. */
-    ScrDyn *entries = scr_dyn_obj_entries(headers);
-    if (entries == NULL) {
-      scr_arr_release(converted);
-      return NULL;
-    }
-    if (entries->kind == SCR_DYN_ARR) {
-      for (size_t i = 0; i < entries->v.arr.len; i++) {
-        ScrDyn *pair = entries->v.arr.items[i];
-        if (pair->kind != SCR_DYN_ARR || pair->v.arr.len != 2) continue;
-        /* The entry walk is the key list WebIDL snapshots; each value is
-         * read when its conversion comes, as Node's Get reads it, so a
-         * value whose toString writes a later property changes what that
-         * property's conversion sees. */
-        ScrDyn *key = pair->v.arr.items[0];
-        if (key->kind != SCR_DYN_STR) continue;
-        /* A byte view's named properties live in its own table; Node reads
-         * them off the view. */
-        ScrDyn *member = headers->kind == SCR_DYN_BYTES
-            ? (headers->v.bytes->properties != NULL
-                   ? scr_dyn_obj_read(headers->v.bytes->properties, key->v.str->data, key->v.str->len)
-                   : scr_dyn_retain(scr_dyn_undefined()))
-            : scr_dyn_obj_read(headers, key->v.str->data, key->v.str->len);
-        if (member == NULL) {
-          scr_dyn_release(entries);
-          scr_arr_release(converted);
-          return NULL;
-        }
-        ScrStr *name = sf_record_member_text(key);
-        ScrStr *value = name ? sf_record_member_text(member) : NULL;
-        scr_dyn_release(member);
-        if (!name || !value) {
-          scr_str_release(name);
-          scr_str_release(value);
-          scr_dyn_release(entries);
-          scr_arr_release(converted);
-          return NULL;
-        }
-        scr_arr_push_ref(converted, name);
-        scr_arr_push_ref(converted, value);
-      }
-    }
-    scr_dyn_release(entries);
+    scr_dyn_release(keys);
     return converted;
   }
   /* Functions are WebIDL objects and an ordinary function has no

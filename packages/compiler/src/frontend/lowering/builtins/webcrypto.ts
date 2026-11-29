@@ -51,50 +51,42 @@ const SUBTLE_HINT =
  * Crypto object (the global, globalThis.crypto or node:crypto's
  * `webcrypto`), a binding destructured from one, or node:crypto's own
  * `subtle` export, named or through the namespace. */
-function subtleReceiverOf(
-  lowerer: Lowerer,
-  node: ts.Expression,
-): { effect: ts.Expression | null } | null {
+/** Whether `node` is the module's own SubtleCrypto: `subtle` on a receiver
+ * with proven module provenance, a destructured binding of it, or the
+ * module's own `subtle` export. A receiver that bottoms out in a call is
+ * never one: a static type alone cannot prove it, since a cast can name the
+ * builtin type for any object. */
+function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
   while (ts.isParenthesizedExpression(node)) node = node.expression;
   if (ts.isIdentifier(node)) {
     // `const { subtle } = crypto`: the destructured binding names the
     // member (lower-stmts.ts stdlibGlobalMemberDestructure).
-    if (stdlibGlobalNameOf(lowerer, node) === "crypto.subtle") return { effect: null };
+    if (stdlibGlobalNameOf(lowerer, node) === "crypto.subtle") return true;
     const imported = lowerer.builtinImportOf(node);
-    if (imported?.module === "crypto" && imported.member === "subtle") return { effect: null };
-    if (cryptoModuleMemberOfBinding(lowerer, node) === "subtle") return { effect: null };
-    return null;
+    if (imported?.module === "crypto" && imported.member === "subtle") return true;
+    return cryptoModuleMemberOfBinding(lowerer, node) === "subtle";
   }
   if (
     !ts.isPropertyAccessExpression(node) ||
     node.questionDotToken ||
     node.name.text !== "subtle"
   ) {
-    return null;
+    return false;
   }
   const receiver = node.expression;
-  if (stdlibGlobalNameOf(lowerer, receiver) === "crypto") return { effect: null };
-  if (isCryptoModuleReceiver(lowerer, receiver)) return { effect: null };
-  if (isWebcryptoObject(lowerer, receiver)) return { effect: null };
-  // A receiver that bottoms out in a call is not the module's own object:
-  // a static type alone cannot prove it, since a cast can name the builtin
-  // type for any object. Such a call keeps its ordinary lane, so an
-  // application wrapper's method runs and a builtin-typed value is refused
-  // rather than replaced.
-  return null;
-}
-
-function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
-  return subtleReceiverOf(lowerer, node) !== null;
+  return (
+    stdlibGlobalNameOf(lowerer, receiver) === "crypto" ||
+    isCryptoModuleReceiver(lowerer, receiver) ||
+    isWebcryptoObject(lowerer, receiver)
+  );
 }
 
 /** `crypto.subtle.<method>(...args)`: the lowered methods become their
  * libCall over the argument vector; every other method is refused. */
 export function lowerWebCryptoCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
   const callee = call.expression;
-  if (!ts.isPropertyAccessExpression(callee)) return null;
-  const receiver = subtleReceiverOf(lowerer, callee.expression);
-  if (receiver === null) return null;
+  if (!ts.isPropertyAccessExpression(callee) || !isSubtleReceiver(lowerer, callee.expression))
+    return null;
   const member = callee.name.text;
   const fn = SUBTLE_LOWERED.get(member);
   if (fn === undefined) lowerer.noLowering(`crypto.subtle.${member}`, callee, SUBTLE_HINT);
@@ -110,21 +102,11 @@ export function lowerWebCryptoCall(lowerer: Lowerer, call: ts.CallExpression): I
       ? lowerDynObjectLiteral(lowerer, arg)
       : lowerer.lowerExprExpecting(arg, DYN),
   );
-  const result: IrExpr = {
+  return {
     kind: "libCall",
     fn,
     args: [{ kind: "dynArrLit", elems: args, type: DYN, loc }],
     type: { kind: "promise", inner: member === "verify" ? BOOL : DYN },
-    loc,
-  };
-  if (receiver.effect === null) return result;
-  // A receiver that is not the module's own object still evaluates where
-  // the call sits: its side effects and throws happen as in Node.
-  return {
-    kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(receiver.effect), loc }],
-    result,
-    type: result.type,
     loc,
   };
 }

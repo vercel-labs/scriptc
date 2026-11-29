@@ -31,6 +31,7 @@ import { isJsSourceFile, isNodeTypesPath, requireSpecOf } from "../program.js";
 import { ZLIB_CONSTANTS } from "./zlib-constants.js";
 import { NODE_BUILTIN_MODULES_V24, V8_MEMBER_REASON } from "../builtin-modules.js";
 import { globalObjectMember } from "./global-object-names.js";
+import { bindingNeverReassigned } from "../binding-writes.js";
 
 /** zlib stream instances: runtime Transform streams (scr_zlib_stream.c). */
 const ZLIB_STREAM: IrType = { kind: "object", className: "%Transform" };
@@ -4691,18 +4692,18 @@ export function isCryptoModuleReceiver(
     return cryptoSpecifier(spec);
   }
   if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
-    if (cryptoSpecifier(requireSpecOf(decl.initializer))) return true;
-    // A const binding of the module's own object (`const m = crypto`):
-    // follow the initializer once per binding. A reassignable binding can
-    // hold anything later, so it is not followed.
+    // Follow a const binding, or a let/var the program never reassigns: a
+    // reassigned binding can hold anything later.
     const list = decl.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
     if (
-      !ts.isVariableDeclarationList(list) ||
-      (list.flags & ts.NodeFlags.Const) === 0 ||
       symbol === undefined ||
-      seen.has(symbol)
+      (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
     )
       return false;
+    if (cryptoSpecifier(requireSpecOf(decl.initializer))) return true;
+    if (seen.has(symbol)) return false;
     seen.add(symbol);
     return isCryptoModuleReceiver(lowerer, decl.initializer, seen);
   }
@@ -4761,12 +4762,20 @@ export function isWebcryptoObject(
     );
   }
   if (ts.isBindingElement(decl)) {
+    // A destructuring keeps the module's own object while the binding is
+    // const or never reassigned.
     const name = decl.propertyName ?? decl.name;
     const declarator = decl.parent?.parent;
-    const init =
-      declarator !== undefined && ts.isVariableDeclaration(declarator)
-        ? declarator.initializer
-        : undefined;
+    if (declarator === undefined || !ts.isVariableDeclaration(declarator)) return false;
+    const list = declarator.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+    if (
+      symbol === undefined ||
+      (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+    )
+      return false;
+    const init = declarator.initializer;
     return (
       ts.isIdentifier(name) &&
       name.text === "webcrypto" &&
@@ -4774,13 +4783,14 @@ export function isWebcryptoObject(
     );
   }
   if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
-    // A const binding of the module's webcrypto object
-    // (`const w = crypto.webcrypto`); a reassignable one is not followed.
+    // A binding of the module's webcrypto object (`const w = crypto.webcrypto`)
+    // is followed while it is const or never reassigned.
     const list = decl.parent;
+    const constBinding =
+      ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
     if (
-      !ts.isVariableDeclarationList(list) ||
-      (list.flags & ts.NodeFlags.Const) === 0 ||
       symbol === undefined ||
+      (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) ||
       seen.has(symbol)
     )
       return false;

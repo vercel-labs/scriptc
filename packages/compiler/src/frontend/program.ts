@@ -1055,9 +1055,9 @@ function externalTypeFileClosure7(
  * as a root. */
 function declarationTwinRoots7(program: ts.Program): string[] {
   const roots: string[] = [];
-  for (const sf of program.getSourceFiles()) {
-    if (!sf.isDeclarationFile) continue;
-    const sibling = projectDtsRuntimeSibling(sf.fileName);
+  for (const fileName of program.getSourceFileNames()) {
+    if (!/\.d\.[cm]?ts$/.test(fileName)) continue;
+    const sibling = projectDtsRuntimeSibling(fileName);
     if (sibling !== null) roots.push(sibling);
   }
   return roots;

@@ -291,6 +291,7 @@ import {
   templateRawTextOf,
   primitiveConversionCallback,
 } from "./lower-exprs.js";
+import type { FieldTarget } from "./lower-exprs.js";
 import { isSafeToDiscard } from "./expressions/evaluation-safety.js";
 import {
   nullishLiteral,
@@ -572,6 +573,78 @@ function lowerCallableMemberCall(lowerer: Lowerer, call: ts.CallExpression): IrE
   const callee = lowerer.fieldGetExpr(target, locOf(access), access);
   if (callee.type.kind !== "func") return null;
   return lowerCallThroughValue(lowerer, call, callee, locOf(call));
+}
+
+/** A call on a chain's BOUND receiver whose checker type has no IR mapping:
+ * `connection?.close(code)` where the interface the checker names maps to
+ * nothing, while the value the chain bound is a record whose shape declares
+ * the member as a function. The chain read the receiver once and narrowed it
+ * non-nullish; the call is that record's field read, called through its
+ * value — no second receiver evaluation, no copy, no dynamic dispatch. */
+function lowerChainedRecordFieldCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
+  const access = call.expression;
+  if (!ts.isPropertyAccessExpression(access)) return null;
+  if (lowerer.chainBlocked(call)) return null;
+  const bound = lowerer.chainRecvByNode.get(access.expression);
+  if (bound === undefined || bound.type.kind !== "record") return null;
+  const shape = lowerer.shapes.get(bound.type.shapeId);
+  const field = shape?.fields.find((f) => f.name === access.name.text);
+  if (field === undefined || field.type.kind !== "func") return null;
+  const loc = locOf(call);
+  const target: FieldTarget = {
+    container: "record",
+    obj: bound,
+    shapeId: bound.type.shapeId,
+    field: access.name.text,
+    fieldType: field.type,
+  };
+  const callee = lowerer.fieldGetExpr(target, locOf(access), access);
+  if (callee.type.kind !== "func") return null;
+  // `o.f()` binds o: the field call keeps the record as its receiver, so a
+  // member that reads `this` sees it, as under Node. A call value carries
+  // its receiver as a checked-dynamic value; a record that cannot box one
+  // keeps the fence instead of losing `this`.
+  if (!lowerer.dynConvertible(bound.type)) return null;
+  const receiver = lowerer.coerceToExpected(bound, DYN);
+  // A checked-dynamic rest signature packs the arguments the call supplies
+  // into its hidden rest array: one array argument is ONE element, and a
+  // spread expands. Building the call directly would drop that rule (an
+  // array argument would become the argument list), so the rest lane rides
+  // the shared dispatch the other call sites use, with the bound receiver.
+  const restLane =
+    callee.type.rest === true &&
+    callee.type.restAbi === undefined &&
+    canBoxFuncIntoDyn(
+      callee.type,
+      (id) => lowerer.shapes.get(id),
+      (id) => lowerer.unions.get(id),
+    );
+  if (restLane && !call.arguments.nodes.some(ts.isSpreadElement)) {
+    const nativeArgs = checkedRestCallArgs(lowerer, call, callee.type, loc);
+    if (nativeArgs !== null)
+      return { kind: "callValue", callee, receiver, args: nativeArgs, type: callee.type.ret, loc };
+  }
+  if (restLane) {
+    const boxed: IrExpr = { kind: "dynFrom", value: callee, type: DYN, loc };
+    return {
+      kind: "dynCall",
+      callee: boxed,
+      receiver,
+      calleeName: v8CalleeText(call.expression),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
+      type: DYN,
+      loc,
+    };
+  }
+  const args = completeFuncValueArgs(lowerer, call, callee.type, loc);
+  return {
+    kind: "callValue",
+    callee,
+    receiver,
+    args,
+    type: callee.type.ret,
+    loc,
+  };
 }
 
 /** The identifier that names the built-in global a call calls: the bare
@@ -2579,6 +2652,10 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     {
       const presentCall = lowerPresentArmReceiverMethodCall(lowerer, expr, expr.expression);
       if (presentCall) return presentCall;
+    }
+    {
+      const chainedField = lowerChainedRecordFieldCall(lowerer, expr);
+      if (chainedField !== null) return chainedField;
     }
     lowerer.unsupported("SC1090", expr, `method calls like '${ts.getTextOfNode(expr.expression)}'`);
   }

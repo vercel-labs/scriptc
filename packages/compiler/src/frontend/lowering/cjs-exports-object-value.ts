@@ -254,6 +254,13 @@ export function cjsExportsObjectModules(lowerer: Lowerer): Set<ts.SourceFile> {
     ts.walkPreorder(sf, (node) => {
       if (reflective || !ts.isCallExpression(node) || node.arguments.nodes.length === 0)
         return undefined;
+      // tsc's `Object.defineProperty(exports, "__esModule", { value: true })`
+      // stamp says nothing about the object's identity: the mirror carries
+      // it (cjsEsModuleStampObjectWrite). Counting the stamp would register
+      // every stamped module, and a materialized object cannot carry an
+      // accessor export table, so a getter-backed export would read
+      // undefined through it.
+      if (isEsModuleStamp(node)) return undefined;
       const callee = node.expression;
       if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression))
         return undefined;

@@ -737,6 +737,9 @@ struct ScrH2Stream {
    * request) hands it to the program, so an unread body stalls at the
    * flow-control window instead of buffering without bound. */
   uint32_t recv_unacked;
+  /* the session-memory accounting for this stream (its own state and the
+   * request block it keeps), given back when the stream settles */
+  size_t mem;
   /* respondWithFile/respondWithFD: the descriptor source, streamed as the
    * peer's windows open (never buffered whole). */
   int file_fd;             /* -1 when there is no source */
@@ -859,6 +862,10 @@ struct ScrH2Session {
   bool preface_done;    /* server: magic received; client: always true */
   bool goaway_sent, goaway_recv;
   bool goaway_final_sent; /* the graceful close's second GOAWAY went out */
+  /* Node's maxSessionMemory (MB, 10 by default): what the streams this
+   * session carries hold, refused once the limit is passed. */
+  size_t mem_used;
+  size_t max_session_memory;
   uint32_t goaway_code;
   /* The first GOAWAY's last-stream id: RFC 9113 6.8 forbids increasing it
    * in a later GOAWAY, so the shutdown notice repeats it (nghttp2). */
@@ -1410,6 +1417,10 @@ static void scr_h2_stream_settle(ScrH2Stream *st) {
   /* The stream's own window goes with the stream; the connection credit of
    * its unread body already returned as the frames arrived. */
   st->recv_unacked = 0;
+  if (st->mem != 0) {
+    sess->mem_used -= st->mem;
+    st->mem = 0;
+  }
   scr_h2_session_forget_stream(sess, st);
   scr_h2_session_maybe_finish_close(sess);
 }
@@ -2272,17 +2283,18 @@ static void scr_h2_session_abort_streams(ScrH2Session *s, uint32_t code) {
   }
 }
 
-static void scr_h2_session_fail(ScrH2Session *s, const char *text, bool protocol_error) {
+static void scr_h2_session_fail_code(ScrH2Session *s, const char *text, const char *code) {
   if (s->error_emitted) return;
   s->error_emitted = true;
   ScrStr *msg = scr_str_new(text, strlen(text));
   /* A protocol failure is Node's ERR_HTTP2_ERROR carrying the text; a
    * transport failure keeps the code its message names (ECONNREFUSED and
-   * friends). The listeners on both lists see that same error. */
+   * friends); a coded failure (the session memory limit) names its own.
+   * The listeners on both lists see that same error. */
   ScrError *payload = NULL;
-  if (protocol_error) {
+  if (code != NULL) {
     payload = scr_error_new(SCR_ERR_ERROR, msg);
-    scr_error_set_code(payload, "ERR_HTTP2_ERROR");
+    scr_error_set_code(payload, code);
   }
   ScrError *saved = scr_event_error_payload;
   if (payload != NULL) scr_event_error_payload = payload;
@@ -2307,6 +2319,10 @@ static void scr_h2_session_fail(ScrH2Session *s, const char *text, bool protocol
   scr_event_error_payload = saved;
   if (payload != NULL) scr_error_release(payload);
   scr_str_release(msg);
+}
+
+static void scr_h2_session_fail(ScrH2Session *s, const char *text, bool protocol_error) {
+  scr_h2_session_fail_code(s, text, protocol_error ? "ERR_HTTP2_ERROR" : NULL);
 }
 
 void scr_http2_session_destroy(ScrH2Session *s) {
@@ -2680,7 +2696,12 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
       if (scr_exc_pending()) return false;
     }
     if (code != 0) {
-      /* an error GOAWAY tears the session down NOW */
+      /* an error GOAWAY tears the session down NOW, and Node reports it as
+       * the session error ("Session closed with error code <code>") */
+      char text[48];
+      int len = snprintf(text, sizeof text, "Session closed with error code %u", (unsigned)code);
+      scr_h2_session_fail_code(s, text, "ERR_HTTP2_SESSION_ERROR");
+      if (scr_exc_pending()) return false;
       scr_http2_session_destroy(s);
       return false;
     }
@@ -2862,6 +2883,7 @@ static ScrH2Session *scr_h2_session_new(bool client) {
   s->send_window = SCR_H2_DEFAULT_WINDOW;
   s->peer_max_frame = SCR_H2_DEFAULT_MAX_FRAME;
   s->peer_init_window = SCR_H2_DEFAULT_WINDOW;
+  s->max_session_memory = 10u * 1024u * 1024u; /* Node's default: 10 MB */
   scr_h2_settings_defaults(&s->local_settings);
   scr_h2_settings_defaults(&s->remote_settings);
   /* a session that sent or received no MAX_HEADER_LIST_SIZE has none:
@@ -4811,7 +4833,32 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
         return;
       }
     }
-    st = scr_h2_stream_new(s, stream_id);
+    {
+      size_t block_bytes = 0;
+      for (size_t i = 0; i < h->n; i++)
+        block_bytes += h->names[i]->len + h->values[i]->len + 32;
+      if (s->mem_used + block_bytes + sizeof(ScrH2Stream) > s->max_session_memory) {
+        /* Node's maxSessionMemory: past the limit the session refuses the
+         * stream with ENHANCE_YOUR_CALM and cannot continue, so it ends
+         * with the session error. */
+        scr_h2_send_rst(s, stream_id, 11 /* NGHTTP2_ENHANCE_YOUR_CALM */);
+        /* Node ends the session with it: the GOAWAY carries INTERNAL_ERROR,
+         * and the transport closes after the frames (a bare socket destroy
+         * would lose the reset and report a reset connection instead). */
+        scr_h2_session_fail_code(s, "Session closed with error code 2",
+                                 "ERR_HTTP2_ERROR");
+        s->closed = true;
+        if (!s->goaway_sent) scr_h2_send_goaway(s, 2 /* NGHTTP2_INTERNAL_ERROR */);
+        s->destroyed = true;
+        scr_h2_session_abort_streams(s, 0 /* NGHTTP2_NO_ERROR */);
+        scr_h2_session_queue_close(s);
+        if (scr_h2_sock_alive(s)) scr_net_sock_end(s->sock);
+        return;
+      }
+      st = scr_h2_stream_new(s, stream_id);
+      st->mem = sizeof(ScrH2Stream) + block_bytes;
+      s->mem_used += st->mem;
+    }
     s->max_created_stream_id = stream_id;
     /* goaway()'s default lastStreamID is the last PEER stream processed
      * (nghttp2's last_proc_stream_id): the peer's own ids — a client's

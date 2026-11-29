@@ -145,9 +145,16 @@ describe("package member reachability", () => {
 
   test("a generic function's type parameter carries the call site's demand", () => {
     const { analysis, widget } = load(
-      `import { echo, make } from "pkg";\nconst w = echo(make());\nconsole.log(w.extra);\n`,
+      `import { make } from "pkg";\nfunction echo<S>(value: S): S { return value; }\nconst w = echo(make());\nconsole.log(w.extra);\n`,
     );
     expect(members(analysis, widget)).toEqual(["extra"]);
+  });
+
+  test("a value passed into package code keeps its whole shape", () => {
+    const { analysis, widget } = load(
+      `import { echo, make } from "pkg";\nconst w = echo(make());\nconsole.log(w.extra);\n`,
+    );
+    expect(analysis?.demandFor(widget)).toMatchObject({ kind: "all", reason: "package-call" });
   });
 
   test("isPackageProperty separates package members from program members", () => {

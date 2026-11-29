@@ -947,8 +947,8 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     // A module namespace whose static type shows no `then` but may HOLD a
     // callable one at run time: Node's await adopts it, and a namespace has
     // no promise lowering, so the plain path would resolve with the
-    // namespace itself and trap downstream (rule 15f2fd: no traps). The
-    // awaited value could not fit the declared type either, so the shape
+    // namespace itself and fail on the first use that needs a primitive.
+    // The awaited value could not fit the declared type either, so the shape
     // refuses by name.
     if (
       value.type.kind === "moduleNs" &&

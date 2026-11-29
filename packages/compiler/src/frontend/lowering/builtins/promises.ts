@@ -996,10 +996,14 @@ export function lowerPromiseStaticCall(
         // A checked-dynamic entry may hold a promise at run time: PromiseResolve
         // answers that promise as it is, and the race must join the promise,
         // not fulfill with the promise object. The same construction
-        // Promise.resolve uses for a dynamic value.
+        // Promise.resolve uses for a dynamic value. Both arms answer a
+        // Promise<dyn> — the dynamic promise or the box the runtime makes —
+        // and an explicitly typed result converts it below through the
+        // checked-dynamic promise edge, which validates each fulfillment
+        // instead of handing the box to a native T load.
         const promiseType: IrType & { kind: "promise" } = {
           kind: "promise",
-          inner: resultT.inner,
+          inner: DYN,
         };
         const local = lowerer.declareHiddenLocal("%raceEntry", DYN);
         const ref = varRef(local.id, DYN, locOf(el));

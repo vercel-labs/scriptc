@@ -4448,8 +4448,6 @@ function validateFunction(
       // The typed encodeInto answers the call site's own { read, written }
       // record shape.
       e.fn === "text.encodeIntoStr" ||
-      // A dynamic race entry answers its call site's promise type.
-      e.fn === "promise.raceDynEntry" ||
       // fs.promises.stat/lstat(path, options) answer the call's own promise:
       // Stats, BigIntStats, or either with undefined for a suppressed miss.
       // FileHandle.stat(options) answers the member table the call's type

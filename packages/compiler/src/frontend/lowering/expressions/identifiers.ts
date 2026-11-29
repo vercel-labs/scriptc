@@ -192,6 +192,28 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     }
   }
 
+  // A member read through a CommonJS require binding names an esbuild
+  // getter-table entry whose body is not one module-level identifier
+  // (`metaTag: () => meta.tag`): the checker gives the member no symbol, so
+  // the read is the getter's returned expression evaluated here — Node runs
+  // the getter on every read. Identifier entries resolve through
+  // resolveValueSymbol like plain member exports.
+  {
+    const parent = expr.parent;
+    if (
+      parent !== undefined &&
+      ts.isPropertyAccessExpression(parent) &&
+      parent.name === expr &&
+      !parent.questionDotToken
+    ) {
+      const dep = ts.isIdentifier(parent.expression)
+        ? lowerer.cjsModuleBindingDepOf(parent.expression)
+        : lowerer.cjsModuleRefDepOf(parent.expression);
+      const value = dep === null ? undefined : lowerer.getterTableOf(dep)?.entries.get(expr.text);
+      if (value !== undefined && !ts.isIdentifier(value)) return lowerer.lowerExpr(value);
+    }
+  }
+
   // A createRequire loader as a VALUE (not the callee of a lowered call or
   // a resolve read, which their own lowerings own): a run-time require
   // function over the runtime resolver. Checked before the node:module

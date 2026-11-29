@@ -7879,10 +7879,28 @@ function lowerTlsServerOptions(
         type: BYTES_U8,
         loc,
       };
-    } else if (v.type.kind === "undefinedT") {
-      // An explicit undefined cert/key is Node's absent option: empty
-      // material the runtime reads as none.
-      v = { kind: "bytesNew", source: null, type: BYTES_U8, loc };
+    } else if (v.type.kind === "undefinedT" || v.type.kind === "void") {
+      // An undefined cert/key (a call typed undefined maps to void here) is
+      // Node's absent option: empty material the runtime reads as none. Node
+      // still EVALUATES the initializer, so its side effects run and its
+      // throw propagates before the context builds; a bare undefined literal
+      // has nothing to evaluate.
+      const empty: IrExpr = { kind: "bytesNew", source: null, type: BYTES_U8, loc };
+      // The initializer may be a sequence whose result is the bare undefined
+      // literal (a comma expression): evaluate its statements and drop the
+      // unit result, which has no standalone IR value.
+      const effects: IrStmt[] = [];
+      if (v.kind === "seqExpr") {
+        effects.push(...v.stmts);
+        if (v.result.kind !== "unitLit")
+          effects.push({ kind: "exprStmt", expr: v.result, loc: v.result.loc });
+      } else if (v.kind !== "unitLit") {
+        effects.push({ kind: "exprStmt", expr: v, loc: v.loc });
+      }
+      v =
+        effects.length === 0
+          ? empty
+          : { kind: "seqExpr", stmts: effects, result: empty, type: BYTES_U8, loc };
     } else if (v.type.kind !== "string" && !(v.type.kind === "bytes" && v.type.elem === "u8")) {
       const optional = optionalPemBytes(lowerer, v, loc);
       if (optional === null) {

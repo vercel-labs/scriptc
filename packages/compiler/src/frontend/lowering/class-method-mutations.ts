@@ -672,17 +672,80 @@ export function collectClassMethodMutations(
   // a generic class (an instantiation may fit where the declaration does not)
   // or an anonymous class with a base or its own such method.
   const ownerTypes = new Map<string, ts.Type[] | null>();
-  /** Whether the class declares `name` among its own members. */
-  const declaresMethod = (cls: ts.ClassDeclaration | ts.ClassExpression, name: string): boolean =>
-    cls.members.nodes.some(
-      (member) =>
-        (ts.isMethodDeclaration(member) ||
+  type ClassNode = ts.ClassDeclaration | ts.ClassExpression;
+  /** The class a class extends: the class declaration its heritage expression
+   * resolves to. */
+  const classOfBase = (cls: ClassNode): ClassNode | undefined => {
+    for (const clause of cls.heritageClauses?.nodes ?? []) {
+      if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+      const type = clause.types.nodes[0];
+      if (type === undefined) return undefined;
+      let expression = type.expression;
+      if (expression === undefined) return undefined;
+      while (ts.isPropertyAccessExpression(expression)) expression = expression.expression;
+      const declaration = lowerer.checker.getSymbolAtLocation(expression)?.valueDeclaration;
+      if (
+        declaration !== undefined &&
+        (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))
+      )
+        return declaration;
+    }
+    return undefined;
+  };
+  /** The method-like names the class declares itself. */
+  const declaredMethodNames = (cls: ClassNode): string[] => {
+    const names: string[] = [];
+    for (const member of cls.members.nodes) {
+      if (
+        !(
+          ts.isMethodDeclaration(member) ||
           ts.isGetAccessorDeclaration(member) ||
           ts.isSetAccessorDeclaration(member) ||
-          ts.isPropertyDeclaration(member)) &&
-        (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name)) &&
-        member.name.text === name,
-    );
+          ts.isPropertyDeclaration(member)
+        )
+      )
+        continue;
+      if (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name))
+        names.push(member.name.text);
+    }
+    return names;
+  };
+  /** The method names a class declares or inherits, computed once per class
+   * and shared by every method query. Walking the heritage chain per class and
+   * per queried name costs the product of the class count and the name count;
+   * a dependency with a large cyclic hierarchy and many method names is
+   * linear-size source with quadratic-or-worse work. The walk is cycle-safe
+   * (a dependency's unchecked JavaScript can declare `class A extends A {}`
+   * or a longer cycle in code the program never runs) and caches the set for
+   * every class it visits, so a deep or cyclic chain is walked once. */
+  const ancestryMethodNames = new Map<ClassNode, Set<string>>();
+  const methodNamesOf = (cls: ClassNode): Set<string> => {
+    const cached = ancestryMethodNames.get(cls);
+    if (cached !== undefined) return cached;
+    const chain: ClassNode[] = [];
+    const seen = new Set<ClassNode>();
+    let inherited: Set<string> | null = null;
+    for (
+      let current: ClassNode | undefined = cls;
+      current !== undefined;
+      current = classOfBase(current)
+    ) {
+      if (seen.has(current)) break;
+      seen.add(current);
+      chain.push(current);
+      if (current !== cls) {
+        const known = ancestryMethodNames.get(current);
+        if (known !== undefined) {
+          inherited = known;
+          break;
+        }
+      }
+    }
+    const names = new Set<string>(inherited ?? []);
+    for (const node of chain) for (const name of declaredMethodNames(node)) names.add(name);
+    for (const node of chain) ancestryMethodNames.set(node, names);
+    return names;
+  };
   const methodOwners = (name: string): ts.Type[] | null => {
     const cached = ownerTypes.get(name);
     if (cached !== undefined) return cached;
@@ -710,49 +773,13 @@ export function collectClassMethodMutations(
       owners.push(type);
     }
     // A class from an unchecked JavaScript file can have the method too — its
-    // own declaration, or a base's it inherits (a subclass that adds its own
-    // field and shadows the inherited method declares no method itself). A
-    // write onto one of its instances replaces the method Node calls, even
-    // though the native-call proof leaves those files alone.
-    type ClassNode = ts.ClassDeclaration | ts.ClassExpression;
-    const classOfBase = (cls: ClassNode): ClassNode | undefined => {
-      for (const clause of cls.heritageClauses?.nodes ?? []) {
-        if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
-        const type = clause.types.nodes[0];
-        if (type === undefined) return undefined;
-        let expression = type.expression;
-        if (expression === undefined) return undefined;
-        while (ts.isPropertyAccessExpression(expression)) expression = expression.expression;
-        const declaration = lowerer.checker.getSymbolAtLocation(expression)?.valueDeclaration;
-        if (
-          declaration !== undefined &&
-          (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))
-        )
-          return declaration;
-      }
-      return undefined;
-    };
+    // own declaration, or one it inherits (a subclass that adds its own field
+    // and shadows the inherited method declares no method itself). A write onto
+    // one of its instances replaces the method Node calls, even though the
+    // native-call proof leaves those files alone.
     if (owners !== null)
       for (const cls of untypedClasses) {
-        // A dependency's unchecked JavaScript can declare a cyclic heritage
-        // (`class A extends A {}`, or a two-class cycle) in code the program
-        // never runs: the walk stops at a class it has already visited, so the
-        // census stays linear in the declarations instead of following the
-        // cycle forever.
-        let hasMethod = false;
-        const visited = new Set<ClassNode>();
-        for (
-          let current: ClassNode | undefined = cls;
-          current !== undefined && !visited.has(current);
-          current = classOfBase(current)
-        ) {
-          visited.add(current);
-          if (declaresMethod(current, name)) {
-            hasMethod = true;
-            break;
-          }
-        }
-        if (!hasMethod) continue;
+        if (!methodNamesOf(cls).has(name)) continue;
         const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
         if (!symbol || (cls.typeParameters !== undefined && cls.typeParameters.nodes.length > 0)) {
           owners = null;

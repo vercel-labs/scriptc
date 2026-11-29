@@ -2,7 +2,9 @@
 // their error, and a request on that session is answered on the returned
 // stream (Node's requestError), not with a throw: a retry from a stream's
 // error handler therefore runs against a closed session and cannot extend
-// the drain, so one goaway never spins the event loop.
+// the drain, so one goaway never spins the event loop. A request the
+// zero-concurrency peer held back and the loop reads with for await settles
+// its iterator instead of dying as an unhandled error.
 import * as http2 from "node:http2";
 import type { AddressInfo } from "node:net";
 
@@ -16,70 +18,6 @@ function listen(server: http2.Http2Server): Promise<number> {
 
 function close(server: http2.Http2Server): Promise<void> {
   return new Promise((resolve) => server.close(() => resolve()));
-}
-
-// A: the peer takes no stream at all (maxConcurrentStreams 0). The held
-// request errors when the goaway arrives; the retry inside its handler is
-// answered on its own stream and settles, so the program ends on its own.
-{
-  const server = http2.createServer();
-  server.on("session", (session) => {
-    session.on("error", () => {});
-    session.settings({ maxConcurrentStreams: 0 });
-  });
-  server.on("stream", (stream) => {
-    stream.respond({ ":status": 200 });
-    stream.end("unreachable");
-  });
-  const port = await listen(server);
-  let attempts = 0;
-  await new Promise<void>((resolve) => {
-    const client = http2.connect(`http://127.0.0.1:${port}`);
-    client.on("error", () => {});
-    const issue = (retry: boolean): void => {
-      attempts++;
-      const attempt = attempts;
-      const request = client.request({ ":path": `/r${attempt}` });
-      if (retry) {
-        // the retry is answered on its own stream, never queued into the
-        // drain again: the session it runs against is closed and drained
-        request.on("error", (error) => {
-          const err = error as Error & { code?: string };
-          lines.push(`A attempt ${attempt} retry error ${String(err.code)}`);
-        });
-      } else {
-        request.on("error", (error) => {
-          const err = error as Error & { code?: string };
-          lines.push(`A attempt ${attempt} error ${String(err.code)}`);
-          lines.push(`A attempt ${attempt} closed=${client.closed}`);
-          try {
-            issue(true);
-          } catch (thrown) {
-            const err2 = thrown as { code?: string };
-            lines.push(`A retry threw ${String(err2.code)}`);
-          }
-        });
-      }
-      request.on("close", () => lines.push(`A attempt ${attempt} close rst=${request.rstCode}`));
-      request.resume();
-    };
-    client.on("remoteSettings", (settings) => {
-      if (settings.maxConcurrentStreams !== 0) return;
-      issue(false);
-      setTimeout(() => server.close(), 40);
-    });
-    client.on("close", () => {
-      lines.push(`A client closed attempts=${attempts}`);
-      client.destroy();
-      resolve();
-    });
-    setTimeout(() => {
-      lines.push(`A watchdog attempts=${attempts}`);
-      client.destroy();
-      resolve();
-    }, 1000);
-  });
-  await close(server);
 }
 
 // B: one slot busy and one request held back. The held request is refused;
@@ -220,6 +158,49 @@ function close(server: http2.Http2Server): Promise<void> {
         }, 100);
       }, 20);
     });
+  });
+  await close(server);
+}
+
+// E: the peer advertises no concurrent stream at all and the program reads
+// the held request with for await: the goaway settles the loop, so the code
+// after it runs (Node rejects the iteration; either way the process ends on
+// its own instead of taking an unhandled error).
+{
+  const server = http2.createServer();
+  server.on("session", (session) => {
+    session.on("error", () => {});
+    session.settings({ maxConcurrentStreams: 0 });
+  });
+  server.on("stream", (stream) => {
+    stream.respond({ ":status": 200 });
+    stream.end("unreachable");
+  });
+  const port = await listen(server);
+  await new Promise<void>((resolve) => {
+    const client = http2.connect(`http://127.0.0.1:${port}`);
+    client.on("error", () => {});
+    client.on("remoteSettings", (settings) => {
+      if (settings.maxConcurrentStreams !== 0) return;
+      void (async () => {
+        const request = client.request({ ":path": "/held" });
+        request.on("error", () => {});
+        setTimeout(() => server.close(), 60);
+        try {
+          for await (const chunk of request) lines.push(`E chunk ${String(chunk)}`);
+        } catch {
+          // Node rejects the iteration; the line below is the stable fact
+        }
+        lines.push("E after");
+        client.destroy();
+        resolve();
+      })();
+    });
+    setTimeout(() => {
+      lines.push("E watchdog");
+      client.destroy();
+      resolve();
+    }, 1000);
   });
   await close(server);
 }

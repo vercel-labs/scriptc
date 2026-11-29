@@ -1,3 +1,5 @@
+import { defaultExportSymbolOf } from "./lower-modules.js";
+import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
   cjsExportStatementObjectWrites,
@@ -3447,13 +3449,58 @@ function lowerVarDeclarator(
   if (
     decl.initializer !== undefined &&
     ts.isIdentifier(decl.name) &&
-    voidDeclaredDynCall(lowerer, decl.initializer)
+    (voidDeclaredDynCall(lowerer, decl.initializer) ||
+      initializerAnswersCheckedDynamic(lowerer, decl.initializer))
   ) {
     const symbol = lowerer.resolveValueSymbol(decl.name);
-    if (symbol !== null) lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+    if (symbol !== null) {
+      lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+      // Read as the storage holds it: the truthiness expression's value is
+      // checked-dynamic, not the checker's declared type.
+      if (initializerAnswersCheckedDynamic(lowerer, decl.initializer))
+        lowerer.jsWidenedBindings.add(symbol);
+    }
   }
   const lowered = lowerer.lowerVarDecl(decl, isLet);
   return lowered ? [lowered] : [];
+}
+
+/** Whether `expr` answers a checked-dynamic value because a truthiness
+ * test inside it reads a void-typed call's runtime value (tsc-codes.ts
+ * TS1345): the operator's result is the dyn value, so a binding initialized
+ * from it must store dyn rather than coerce to the checker's declared type
+ * (a plain object answer would throw a string conversion). */
+function initializerAnswersCheckedDynamic(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  for (;;) {
+    if (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e)) {
+      e = e.expression;
+      continue;
+    }
+    break;
+  }
+  if (
+    ts.isBinaryExpression(e) &&
+    (e.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+      e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+  ) {
+    return operandAnswersCheckedDynamic(lowerer, e.left) ||
+      operandAnswersCheckedDynamic(lowerer, e.right)
+      ? true
+      : initializerAnswersCheckedDynamic(lowerer, e.left) ||
+          initializerAnswersCheckedDynamic(lowerer, e.right);
+  }
+  return operandAnswersCheckedDynamic(lowerer, e);
+}
+
+/** Whether an operand of a logical pair is a void-typed call whose result
+ * the 1345 opinion reads at run time (the awaited or direct form). */
+function operandAnswersCheckedDynamic(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e))
+    e = e.expression;
+  if (!ts.isCallExpression(e) && !ts.isAwaitExpression(e)) return false;
+  return lowerer.opinionAt(expr, 1345);
 }
 
 /** Whether `expr` is a call through a checked-dynamic receiver whose
@@ -5433,14 +5480,51 @@ function lowerModuleNamespacePattern(
       exported = lowerer.checker.getAliasedSymbol(exported);
     }
     const declared = exported?.valueDeclaration?.name as ts.Node | undefined;
-    if (declared === undefined || !ts.isIdentifier(declared)) {
-      lowerer.unsupported(
-        "SC1031",
-        el,
-        "destructuring module namespace members that are not named value exports",
-      );
+    let value: IrExpr;
+    if (declared !== undefined && ts.isIdentifier(declared)) {
+      value = lowerer.lowerExpr(declared);
+    } else {
+      // An unnamed default: the module's registered global of the export
+      // symbol holds the value (the same storage a default import reads).
+      const defaultSym = propName === "default" ? defaultExportSymbolOf(lowerer, source) : null;
+      const global =
+        (exported === undefined ? undefined : lowerer.globalsBySymbol.get(exported)) ??
+        (defaultSym === null ? undefined : lowerer.globalsBySymbol.get(defaultSym));
+      if (global !== undefined) {
+        value = { kind: "varRef", localId: global.id, type: global.type, loc: locOf(el) };
+      } else {
+        // An unnamed FUNCTION default interns a zero-capture closure under its
+        // collected signature (what a default import reads).
+        const sig =
+          (exported === undefined ? undefined : lowerer.fnSigsBySymbol.get(exported)) ??
+          (defaultSym === null ? undefined : lowerer.fnSigsBySymbol.get(defaultSym));
+        if (sig !== undefined) {
+          lowerer.noteEdge(sig.name);
+          value = {
+            kind: "closure",
+            fnName: sig.name,
+            captures: [],
+            type: funcTypeFromParamShapes(sig.params, sig.returnType),
+            loc: locOf(el),
+          };
+        } else {
+          // An unnamed CLASS default has neither a global nor a signature:
+          // its registered class object is the value, as the dotted read and
+          // the computed namespace read answer.
+          const info =
+            (exported === undefined ? undefined : lowerer.classBySymbol.get(exported)) ??
+            (defaultSym === null ? undefined : lowerer.classBySymbol.get(defaultSym));
+          if (info === undefined) {
+            lowerer.unsupported(
+              "SC1031",
+              el,
+              "destructuring module namespace members that are not named value exports",
+            );
+          }
+          value = lowerer.classValueRef(info, el);
+        }
+      }
     }
-    let value = lowerer.lowerExpr(declared);
     if (el.initializer) value = applyBindingDefault(lowerer, el, value);
     lowerer.bindPatternTarget(el.name, value, isLet, out);
   }

@@ -424,10 +424,35 @@ void scr_jb_init(ScrJsonBuf *b) {
   b->seen_cap = 0;
 }
 
+/* The growth policy: doubling below 64 MiB (the small documents every
+ * stringify loop builds), then fixed 64 MiB steps, so one append of a large
+ * text asks for the run it needs instead of doubling a multi-hundred-
+ * megabyte block into a request no run serves. */
+#ifndef SCR_JB_GEOMETRIC_MAX
+#define SCR_JB_GEOMETRIC_MAX ((size_t)64 << 20)
+#endif
+#ifndef SCR_JB_STEP
+#define SCR_JB_STEP ((size_t)64 << 20)
+#endif
+
 static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
-  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom();
+  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom(); /* no span is this long */
   size_t required = b->len + need;
   if (required <= b->cap) return;
+  if (__builtin_expect(required > SCR_STR_MAX_CAP, 0)) {
+    /* Past the capacity field's 31 bits, so past Node's maximum string
+     * length whatever the text (a UTF-16 unit costs at most three UTF-8
+     * bytes, and 2^31 - 1 bytes can only hold more than 2^29 - 24 units).
+     * The document is abandoned with Node's RangeError, and the write that
+     * asked for the room starts a fresh prefix in the block the buffer
+     * already holds, so the builder stays memory-safe while the pending
+     * check unwinds its caller. */
+    if (need > SCR_STR_MAX_CAP) scr_json_oom(); /* the same unreachable bound */
+    b->len = 0;
+    required = need;
+    scr_str_throw_too_long();
+    if (required <= b->cap) return;
+  }
   if (!b->data) { /* first allocation: len == 0 */
     size_t cap = scr_jb_hint >= need ? scr_jb_hint : need;
     ScrStr *s = scr_str_alloc_raw(0, cap);
@@ -436,13 +461,18 @@ static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
     return;
   }
   size_t cap = b->cap;
-  while (cap < required) {
-    if (cap > (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
-      cap = required;
-      break;
-    }
-    cap *= 2;
+  if (cap < SCR_JB_GEOMETRIC_MAX) {
+    do cap *= 2;
+    while (cap < required && cap < SCR_JB_GEOMETRIC_MAX);
+    if (cap < required) cap = required;
+  } else {
+    cap += (required - cap + SCR_JB_STEP - 1) / SCR_JB_STEP * SCR_JB_STEP;
+    if (cap < required) cap = required;
   }
+  /* Never ask scr_str_regrow for a capacity the layout cannot hold: the
+   * reset above keeps `required` inside it, and a step that would cross it
+   * takes the exact length instead. */
+  if (cap > SCR_STR_MAX_CAP) cap = required;
   ScrStr *s = scr_str_regrow(SCR_JB_STR(b), cap);
   b->data = s->data;
   b->cap = cap;
@@ -695,6 +725,17 @@ ScrStr *scr_jb_finish(ScrJsonBuf *b) {
   ScrStr *s = SCR_JB_STR(b);
   s->len = b->len;
   s->data[b->len] = '\0';
+  /* A document past Node's maximum length throws its RangeError; the
+   * buffer goes back before the pending exception unwinds the caller, so
+   * the exception leaves nothing allocated. The byte length bounds the
+   * unit count, so only a document past it is counted. */
+  if (__builtin_expect(b->len > SCR_STR_MAX_UNITS, 0) &&
+      !scr_str_units_fit(s->ascii ? s->len : (size_t)scr_str_utf16_len(s))) {
+    scr_jb_init(b);
+    scr_str_release(s);
+    scr_str_throw_too_long();
+    return scr_str_empty_value();
+  }
   /* Remember the size class for the next buffer (bounded so one giant
    * document cannot pin big allocations forever). */
   scr_jb_init(b);
@@ -6205,7 +6246,10 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
     const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
     const ScrDynProp *entry = &entry_prop;
     size_t index = scr_record_source_index(&probe, entry->key, entry->key_len);
-    keep = index == count || index < next || (!entry->enumerable && !entry->accessor);
+    /* A declared accessor has no native field form: the record keeps the
+     * source so the conversion can tell adoption to refuse it. */
+    keep = index == count || index < next || !entry->enumerable ||
+           (entry->accessor && index < count);
     next = index + 1;
   }
   if (!keep) return;
@@ -6215,8 +6259,9 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
     const ScrDynProp *entry = &entry_prop;
     if (scr_record_source_declared(&probe, entry->key, entry->key_len)) {
       scr_dyn_obj_set(view, entry->key, entry->key_len, scr_dyn_retain(scr_dyn_undefined()));
-      if (!entry->enumerable && !entry->accessor)
-        scr_record_source_hide(view, entry->key, entry->key_len);
+      /* The placeholder keeps the source member's enumerability: a
+       * non-enumerable declared member, accessor or data, stays hidden. */
+      if (!entry->enumerable) scr_record_source_hide(view, entry->key, entry->key_len);
     } else if (!entry->accessor && entry->writable && entry->enumerable && entry->configurable) {
       scr_dyn_obj_set(view, entry->key, entry->key_len, scr_dyn_retain(entry->value));
     } else {
@@ -7779,7 +7824,7 @@ static bool scr_typed_ref_plain_array(const ScrDyn *d) {
   return !x || (x->prop_len == 0 && !x->metadata && !x->cls);
 }
 
-ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL };
+ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL };
 
 /* Whether capsule `d`, which has a snapshot adapter, holds a native stream
  * that answers member questions without its view: the adapter is the stream
@@ -13223,6 +13268,21 @@ static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn
     ScrDyn *view = scr_dyn_typed_ref_materialize(value);
     ScrDyn *result = scr_exc_pending() ? NULL
       : scr_dyn_symbol_key_get_receiver(view, key, optional, receiver);
+    /* A live stream answers the symbols it implements itself (its async
+     * iterator) only when its view and prototype have no answer at all: a
+     * symbol property the program installed (own or on the prototype), a
+     * class method or an accessor wins, as on any object, and an explicit
+     * undefined shadows the built-in method too. */
+    if (result != NULL && !scr_exc_pending() && result->kind == SCR_DYN_UNDEF &&
+        scr_dyn_symbol_entry(view, key, false) == NULL &&
+        scr_stream_ref_hooks.symbol != NULL && scr_stream_ref_hooks.is_stream != NULL &&
+        scr_stream_ref_hooks.is_stream(value->v.typed_ref.ptr)) {
+      ScrDyn *member = scr_stream_ref_hooks.symbol(value->v.typed_ref.ptr, key);
+      if (member != NULL || scr_exc_pending()) {
+        scr_dyn_release(result);
+        result = member;
+      }
+    }
     scr_dyn_release(view);
     return result;
   }

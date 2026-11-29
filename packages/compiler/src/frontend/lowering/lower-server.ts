@@ -4987,6 +4987,53 @@ function lowerH2SessionMethodCall(
     requireStatementPosition(lowerer, call, "session.destroy(...)");
     return { kind: "libCall", fn: "http2.sessionDestroy", args: [receiver()], type: VOID, loc };
   }
+  if (name === "altsvc") {
+    requireStatementPosition(lowerer, call, "session.altsvc(...)");
+    if (args.length !== 2) {
+      lowerer.noLowering(
+        `session.altsvc with ${args.length} arguments`,
+        call,
+        "use altsvc(alt, originOrStream)",
+      );
+    }
+    const alt = lowerer.lowerExprExpecting(args[0]!, STRING);
+    const origin = lowerer.lowerExpr(args[1]!);
+    if (origin.type.kind !== "string" && origin.type.kind !== "f64") {
+      lowerer.noLowering(
+        `session.altsvc with a '${lowerer.fmt(origin.type)}' originOrStream`,
+        args[1]!,
+        "pass an origin URL string or a stream id number",
+      );
+    }
+    return {
+      kind: "libCall",
+      fn: "http2.sessionAltsvc",
+      args: [receiver(), alt, lowerer.coerceToExpected(origin, DYN)],
+      type: VOID,
+      loc,
+    };
+  }
+  if (name === "origin") {
+    requireStatementPosition(lowerer, call, "session.origin(...)");
+    if (args.length < 1) {
+      lowerer.noLowering("session.origin with no arguments", call, "pass at least one origin");
+    }
+    return {
+      kind: "libCall",
+      fn: "http2.sessionOrigin",
+      args: [
+        receiver(),
+        {
+          kind: "arrayLit",
+          elems: args.map((arg) => lowerer.lowerExprExpecting(arg, STRING)),
+          type: arrayOf(STRING),
+          loc,
+        },
+      ],
+      type: VOID,
+      loc,
+    };
+  }
   if (name === "goaway") {
     // goaway([code][, lastStreamID][, opaqueData]): code defaults to 0 and
     // lastStreamID to the session's last processed stream (-1 here), Node's
@@ -5221,6 +5268,42 @@ function lowerH2SessionMethodCall(
         kind: "libCall",
         fn: "http2.sessionOnSettings0",
         args: [receiver(), cb, once, local],
+        type: VOID,
+        loc,
+      };
+    }
+    if (event === "altsvc") {
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        args[1]!,
+        "altsvc listeners",
+        3,
+        (p, i) => p.kind === (i === 2 ? "f64" : "string"),
+        "use (alt, origin, streamId), (alt, origin), (alt), or ()",
+        [STRING, STRING, F64],
+      );
+      return {
+        kind: "libCall",
+        fn: "http2.sessionOnAltsvc",
+        args: [receiver(), cb, once],
+        type: VOID,
+        loc,
+      };
+    }
+    if (event === "origin") {
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        args[1]!,
+        "origin listeners",
+        1,
+        (p) => p.kind === "array" && p.elem.kind === "string",
+        "use (origins) or ()",
+        [arrayOf(STRING)],
+      );
+      return {
+        kind: "libCall",
+        fn: "http2.sessionOnOrigin",
+        args: [receiver(), cb, once],
         type: VOID,
         loc,
       };
@@ -10855,13 +10938,23 @@ function lowerClientHeadersOption(
           body: [
             push(nameLit),
             push(
-              elemText({
-                kind: "arrayGet",
-                arr: arrRef(),
-                index: idxRef,
-                type: raw.type.elem,
-                loc,
-              }),
+              raw.type.elem.kind === "string"
+                ? {
+                    kind: "libCall",
+                    /* a hole or a present undefined writes "undefined", as
+                     * Node's iteration of the array produces */
+                    fn: "http.headerArrayElement",
+                    args: [arrRef(), idxRef],
+                    type: STRING,
+                    loc,
+                  }
+                : elemText({
+                    kind: "arrayGet",
+                    arr: arrRef(),
+                    index: idxRef,
+                    type: raw.type.elem,
+                    loc,
+                  }),
             ),
             {
               kind: "assign",
@@ -10990,7 +11083,24 @@ function lowerHttpClientMethodCall(
       );
     const receiver = coerceToHandle(lowerer, access.expression, HTTPCLIENTREQ_T);
     const header = lowerer.lowerExprExpecting(args[0]!, STRING);
-    const raw = lowerer.coerceToExpected(lowerer.lowerExpr(args[1]!), DYN);
+    const valueExpr = lowerer.lowerExpr(args[1]!);
+    if (
+      name === "setHeader" &&
+      valueExpr.type.kind === "array" &&
+      valueExpr.type.elem.kind === "string"
+    ) {
+      /* a typed string array crosses in its own entry: a hole or a present
+       * undefined reads as the text "undefined" on the way, as Node writes
+       * it, instead of trapping in the dynamic conversion */
+      return {
+        kind: "libCall",
+        fn: "http.clientSetHeaderArray",
+        args: [receiver, header, valueExpr],
+        type: VOID,
+        loc,
+      };
+    }
+    const raw = lowerer.coerceToExpected(valueExpr, DYN);
     if (raw.type.kind !== "dyn")
       lowerer.noLowering(
         `request.${name} with a '${lowerer.fmt(raw.type)}' value that cannot cross the header boundary`,

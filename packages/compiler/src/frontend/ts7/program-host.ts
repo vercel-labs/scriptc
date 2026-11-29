@@ -177,6 +177,12 @@ export interface Ts7ProjectLineage {
  * the snapshot. */
 export class Ts7Host {
   private readonly virtualFiles = new Map<string, string>();
+  /** parseConfigFile's answers by resolved path, for as long as the files
+   * they read stay the same: cleared with the virtual files. */
+  private readonly parsedConfigs = new Map<
+    string,
+    { options: Record<string, unknown>; fileNames: string[] }
+  >();
   private readonly virtualChanges = new Map<string, "created" | "changed">();
   private readonly closingProjects = new Set<string>();
   private readonly api: Ts7Api;
@@ -279,6 +285,7 @@ export class Ts7Host {
         this.virtualFiles.has(key) || trackedFileExists(path) ? "changed" : "created",
       );
     this.virtualFiles.set(key, content);
+    this.parsedConfigs.clear();
   }
 
   /** tsgo's own tsconfig parser (extends chains resolved server-side) — the
@@ -287,7 +294,12 @@ export class Ts7Host {
    * file list. */
   parseConfigFile(configPath: string): { options: Record<string, unknown>; fileNames: string[] } {
     this.ensureOpen();
-    return this.api.parseConfigFile(resolve(configPath));
+    const resolved = resolve(configPath);
+    const cached = this.parsedConfigs.get(resolved);
+    if (cached !== undefined) return cached;
+    const parsed = this.api.parseConfigFile(resolved);
+    this.parsedConfigs.set(resolved, parsed);
+    return parsed;
   }
 
   createProgram(
@@ -385,6 +397,7 @@ export class Ts7Host {
     this.shadow = fsShadow ?? null;
     this.virtualFiles.clear();
     this.virtualChanges.clear();
+    this.parsedConfigs.clear();
     this.invalidateAll = true;
     // Another load may resolve the same declaration differently: its option
     // set, path mappings, provenance and file shadow are not this one's.
@@ -413,6 +426,7 @@ export class Ts7Host {
     } finally {
       this.virtualFiles.clear();
       this.virtualChanges.clear();
+      this.parsedConfigs.clear();
       this.closingProjects.clear();
       this.aliasMembers.clear();
     }

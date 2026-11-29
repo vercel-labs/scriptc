@@ -77,7 +77,7 @@ function close(server: http2.Http2Server): Promise<void> {
       lines.push(`A watchdog attempts=${attempts}`);
       client.destroy();
       resolve();
-    }, 2000);
+    }, 1000);
   });
   await close(server);
 }
@@ -146,7 +146,7 @@ function close(server: http2.Http2Server): Promise<void> {
       lines.push("B watchdog");
       client.destroy();
       resolve();
-    }, 2000);
+    }, 1000);
   });
   await close(server);
 }
@@ -188,7 +188,7 @@ function close(server: http2.Http2Server): Promise<void> {
       lines.push(`C timer fired attempts=${attempts}`);
       client.destroy();
       resolve();
-    }, 500);
+    }, 250);
   });
   await close(server);
 }
@@ -217,7 +217,7 @@ function close(server: http2.Http2Server): Promise<void> {
         setTimeout(() => {
           lines.push("D done");
           resolve();
-        }, 200);
+        }, 100);
       }, 20);
     });
   });

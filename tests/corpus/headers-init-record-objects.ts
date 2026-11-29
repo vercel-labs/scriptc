@@ -25,3 +25,22 @@ show("urlsearchparams", () => [...new Headers(new URLSearchParams("a=1") as any)
 show("null", () => [...new Headers(null as any).entries()]);
 show("string", () => [...new Headers("ab" as any).entries()]);
 show("pairs", () => [...new Headers([["a", "1"], ["A", "2"]]).entries()]);
+
+// A record value is read when its conversion comes: a toString that writes a
+// later property changes what that property's conversion sees, one that adds
+// a property does not convert it, and one that deletes a later property reads
+// undefined.
+const liveView: any = new DataView(new ArrayBuffer(2));
+liveView.a = { toString() { liveView.b = "changed"; return "va"; } };
+liveView.b = "original";
+show("live expando", () => [...new Headers(liveView).entries()]);
+const liveDate: any = new Date(0);
+liveDate.a = { toString() { liveDate.b = "changed"; return "va"; } };
+liveDate.b = "original";
+show("live date expando", () => [...new Headers(liveDate).entries()]);
+const liveRecord: any = { a: { toString() { liveRecord.b = "changed"; return "va"; } }, b: "original" };
+show("live record", () => [...new Headers(liveRecord).entries()]);
+const addedView: any = new DataView(new ArrayBuffer(2));
+addedView.a = { toString() { addedView.c = "new"; return "va"; } };
+addedView.b = "original";
+show("added expando", () => [...new Headers(addedView).entries()]);

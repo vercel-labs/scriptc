@@ -6369,8 +6369,27 @@ static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_ou
       for (size_t i = 0; i < entries->v.arr.len; i++) {
         ScrDyn *pair = entries->v.arr.items[i];
         if (pair->kind != SCR_DYN_ARR || pair->v.arr.len != 2) continue;
-        ScrStr *name = sf_record_member_text(pair->v.arr.items[0]);
-        ScrStr *value = name ? sf_record_member_text(pair->v.arr.items[1]) : NULL;
+        /* The entry walk is the key list WebIDL snapshots; each value is
+         * read when its conversion comes, as Node's Get reads it, so a
+         * value whose toString writes a later property changes what that
+         * property's conversion sees. */
+        ScrDyn *key = pair->v.arr.items[0];
+        if (key->kind != SCR_DYN_STR) continue;
+        /* A byte view's named properties live in its own table; Node reads
+         * them off the view. */
+        ScrDyn *member = headers->kind == SCR_DYN_BYTES
+            ? (headers->v.bytes->properties != NULL
+                   ? scr_dyn_obj_read(headers->v.bytes->properties, key->v.str->data, key->v.str->len)
+                   : scr_dyn_retain(scr_dyn_undefined()))
+            : scr_dyn_obj_read(headers, key->v.str->data, key->v.str->len);
+        if (member == NULL) {
+          scr_dyn_release(entries);
+          scr_arr_release(converted);
+          return NULL;
+        }
+        ScrStr *name = sf_record_member_text(key);
+        ScrStr *value = name ? sf_record_member_text(member) : NULL;
+        scr_dyn_release(member);
         if (!name || !value) {
           scr_str_release(name);
           scr_str_release(value);

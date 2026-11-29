@@ -4272,8 +4272,34 @@ function voidCallResultReadDiags7(
 ): ScrDiagnostic[] {
   const checker = program.getTypeChecker();
   const diags: ScrDiagnostic[] = [];
-  const isVoid = (node: ts.Node): boolean =>
-    (checker.getTypeAtLocation(node).flags & ts.TypeFlags.Void) !== 0;
+  // A read coerced to a boolean (an argument to `Boolean(...)`) reads the
+  // answer where a void-typed member value is unproven (voidCalleeDropsItsAnswer).
+  const booleanConsumer = (node: ts.Node): boolean => {
+    let consumed: ts.Node = node;
+    while (consumed.parent !== undefined && ts.isParenthesizedExpression(consumed.parent))
+      consumed = consumed.parent;
+    const parent = consumed.parent;
+    return (
+      parent !== undefined &&
+      ts.isCallExpression(parent) &&
+      ts.isIdentifier(parent.expression) &&
+      parent.expression.text === "Boolean" &&
+      parent.arguments.nodes.includes(consumed as ts.Expression)
+    );
+  };
+  // A void return, or a union of void and undefined (an optional call
+  // through a void-typed callee, `cb?.(req)`).
+  const voidType = (type: ts.Type | undefined): boolean => {
+    if (type === undefined) return false;
+    if ((type.flags & ts.TypeFlags.Void) !== 0) return true;
+    return (
+      type.isUnionType() &&
+      ts
+        .constituentTypes(type)
+        .every((part) => (part.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !== 0)
+    );
+  };
+  const voidResult = (node: ts.Node): boolean => voidType(checker.getTypeAtLocation(node));
   const truthinessPosition = (node: ts.Node): boolean => {
     const parent = node.parent;
     if (parent === undefined) return false;
@@ -4325,15 +4351,15 @@ function voidCallResultReadDiags7(
       while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (fn === undefined || !ts.isFunctionLikeDeclaration(fn)) return false;
       const signature = checker.getSignatureFromDeclaration(fn);
-      const type =
-        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
-      return type !== undefined && (type.flags & ts.TypeFlags.Void) !== 0;
+      return voidType(
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
+      );
     }
     if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && parent.body === node) {
       const signature = checker.getSignatureFromDeclaration(parent);
-      const type =
-        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
-      return type !== undefined && (type.flags & ts.TypeFlags.Void) !== 0;
+      return voidType(
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
+      );
     }
     return false;
   };
@@ -4343,8 +4369,15 @@ function voidCallResultReadDiags7(
     if (parent === undefined) return false;
     // A binding's initializer is the held-call shape the truthiness rule
     // already judges (voidTruthinessHeldCall): the binding stores the value
-    // the lowering keeps checked-dynamic.
+    // the lowering keeps checked-dynamic. An assignment stores it the same
+    // way (void-truthiness-reassigned-value.js).
     if (ts.isVariableDeclaration(parent) && parent.initializer === node) return true;
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      parent.right === node
+    )
+      return true;
     return truthinessPosition(node);
   };
   for (const sf of files) {
@@ -4354,13 +4387,7 @@ function voidCallResultReadDiags7(
       const node = stack.pop()!;
       if (
         ts.isCallExpression(node) &&
-        node.questionDotToken === undefined &&
-        isVoid(node) &&
-        // A member callee is the existing checked-dynamic member machinery's
-        // shape (the lowering reads the member's value); this rule covers
-        // the identifier callee whose function value a void ABI dropped.
-        !ts.isPropertyAccessExpression(node.expression) &&
-        !ts.isElementAccessExpression(node.expression) &&
+        voidResult(node) &&
         // `super(...)` is not a value-producing call; its own lowering
         // judges the construct.
         node.expression.kind !== ts.SyntaxKind.SuperKeyword &&
@@ -4369,7 +4396,7 @@ function voidCallResultReadDiags7(
         // alias are unproven, while a function declaration keeps the value
         // its body answers and a host function answers undefined by its
         // contract.
-        voidCalleeDropsItsAnswer(node, program)
+        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node))
       ) {
         // An awaited result is read where the await is: walk out of it, then
         // judge that node's position.

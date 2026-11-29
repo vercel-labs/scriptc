@@ -1146,6 +1146,85 @@ function literalDropsAnswer(
   return annotated && !answersUndefined(impl);
 }
 
+/** Whether a call through a member drops a void-typed answer. A METHOD
+ * declaration compiles the value its own body answers, so it keeps it; a
+ * property or class field holding a function value written into a void-typed
+ * slot adapts that value to the slot's void return and drops the answer, the
+ * same as a literal. A host member answers `undefined` by its contract, and
+ * a member whose declaration is not in the program cannot be judged, so
+ * neither is refused. */
+/** Whether a destructured binding (`const { cb } = o`) reads a member whose
+ * void slot drops the answer: the property member decision of the object the
+ * pattern destructures, resolved through the checker's property symbol. A
+ * host module or namespace answers `undefined` by its contract, and a source
+ * the analysis cannot name keeps the binding unproven. */
+function destructuredDropsAnswer(
+  checker: ts.TypeChecker,
+  decl: ts.BindingElement,
+  strict: boolean,
+): boolean {
+  const pattern = decl.parent;
+  if (pattern === undefined || !ts.isObjectBindingPattern(pattern)) return true;
+  const holder = pattern.parent;
+  if (holder === undefined || !ts.isVariableDeclaration(holder) || holder.initializer === undefined)
+    return true;
+  const nameNode = decl.propertyName ?? decl.name;
+  const name =
+    ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode) ? nameNode.text : undefined;
+  if (name === undefined) return true;
+  const property = checker.getPropertyOfType(checker.getTypeAtLocation(holder.initializer), name);
+  if (property === undefined) return true;
+  const member = property.valueDeclaration ?? property.declarations?.[0];
+  if (member === undefined || ts.getSourceFileOfNode(member).isDeclarationFile) return false;
+  return memberDeclarationDropsAnswer(checker, member, strict);
+}
+
+/** Whether a program member declaration drops a void-typed answer written
+ * into its slot. A method compiles the value its own body answers, so it
+ * keeps it. Every other program member stores whatever was written into its
+ * void-typed slot, and the lowering reads that stored value only where the
+ * consumer keeps it; the literal written there decides whether the answer is
+ * provably `undefined`. A member whose declaration is not in the program, or
+ * whose stored value provably completes with `undefined`, keeps the value
+ * the erased call carries. */
+function memberDeclarationDropsAnswer(
+  checker: ts.TypeChecker,
+  decl: ts.Node,
+  strict: boolean,
+): boolean {
+  if (ts.isMethodDeclaration(decl)) return false;
+  if (
+    (ts.isPropertyAssignment(decl) ||
+      ts.isPropertyDeclaration(decl) ||
+      ts.isPropertySignature(decl)) &&
+    decl.initializer !== undefined
+  ) {
+    let init: ts.Node = decl.initializer;
+    while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) init = init.expression;
+    if (ts.isFunctionExpression(init) || ts.isArrowFunction(init)) return !answersUndefined(init);
+    // A value written elsewhere; the member machinery keeps it in the
+    // consumers the corpora measure, and a boolean coercion keeps the
+    // refusal.
+    return strict;
+  }
+  return strict;
+}
+
+function memberDropsAnswer(checker: ts.TypeChecker, callee: ts.Node, strict: boolean): boolean {
+  const site = ts.isPropertyAccessExpression(callee)
+    ? callee.name
+    : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
+      ? callee.argumentExpression
+      : undefined;
+  if (site === undefined) return false;
+  let symbol = checker.getSymbolAtLocation(site);
+  if (symbol === undefined) return false;
+  if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+  if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
+  return memberDeclarationDropsAnswer(checker, decl, strict);
+}
+
 /** Whether the void-typed call `node`'s callee answers through an ABI that
  * drops its value. The lowered return ABI decides, not the callee's spelling:
  *
@@ -1161,7 +1240,14 @@ function literalDropsAnswer(
  *
  * A callee whose body provably completes with `undefined` answers what the
  * erased call carries, so its read is admitted. */
-export function voidCalleeDropsItsAnswer(node: ts.Node, program: ts.Program): boolean {
+export function voidCalleeDropsItsAnswer(
+  node: ts.Node,
+  program: ts.Program,
+  /** The read coerces to a boolean (an argument to `Boolean(...)`): a
+   * member the program wrote elsewhere answers through the member machinery
+   * and is unproven then, so it keeps the refusal. */
+  strict = false,
+): boolean {
   if (!ts.isCallExpression(node)) return false;
   const checker = program.getTypeChecker();
   let callee: ts.Node = node.expression;
@@ -1169,6 +1255,8 @@ export function voidCalleeDropsItsAnswer(node: ts.Node, program: ts.Program): bo
     callee = callee.expression;
   if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee))
     return literalDropsAnswer(checker, callee, callee.type !== undefined);
+  if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
+    return memberDropsAnswer(checker, callee, strict);
   if (!ts.isIdentifier(callee)) return false;
   let symbol = checker.getSymbolAtLocation(callee);
   if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
@@ -1176,6 +1264,9 @@ export function voidCalleeDropsItsAnswer(node: ts.Node, program: ts.Program): bo
   const decl = symbol?.valueDeclaration;
   if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
   if (ts.isParameter(decl)) return true;
+  // A destructured binding: the same member decision for the property it
+  // reads, or unproven when the pattern's source is not an object read.
+  if (ts.isBindingElement(decl)) return destructuredDropsAnswer(checker, decl, strict);
   if (ts.isFunctionDeclaration(decl)) return false;
   if (!ts.isVariableDeclaration(decl) || decl.initializer === undefined) return false;
   // A `let`/`var` binding can hold any function by the time it is called.

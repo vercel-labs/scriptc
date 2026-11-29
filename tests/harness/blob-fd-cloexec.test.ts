@@ -49,11 +49,15 @@ describe.skipIf(process.platform !== "linux")("fs.openAsBlob's descriptor", () =
   test("is opened close-on-exec, not flagged afterwards", async () => {
     if (!(await hasStrace())) return; // no tracer on this host: nothing to read
     const log = join(dir, "strace.log");
-    await execFileAsync("strace", ["-f", "-s", "4096", "-e", "trace=openat", "-o", log, binary, payload], {
-      timeout: 60_000,
-      // LeakSanitizer cannot run under a tracer; the trace is the check.
-      env: { ...process.env, ASAN_OPTIONS: "detect_leaks=0" },
-    });
+    await execFileAsync(
+      "strace",
+      ["-f", "-s", "4096", "-e", "trace=openat", "-o", log, binary, payload],
+      {
+        timeout: 60_000,
+        // LeakSanitizer cannot run under a tracer; the trace is the check.
+        env: { ...process.env, ASAN_OPTIONS: "detect_leaks=0" },
+      },
+    );
     const lines = readFileSync(log, "utf8")
       .split("\n")
       .filter((line) => line.includes(payload));

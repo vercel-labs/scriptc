@@ -14,6 +14,7 @@
  * parameters the walk consulted, so a recursive type closes on itself once
  * (a back-reference returns the node under construction). */
 import * as ts from "./ts7/adapter.js";
+import type { PackageMemberDemand } from "./lowering/package-member-reachability.js";
 
 export type CanonPrim = "number" | "string" | "boolean" | "bigint" | "symbol";
 
@@ -282,7 +283,27 @@ export class Normalizer {
    * with the same name are distinct keys. */
   private readonly paramIds = new Map<ts.Symbol, number>();
 
-  constructor(private readonly checker: ts.TypeChecker) {}
+  constructor(
+    private readonly checker: ts.TypeChecker,
+    /** Reachability narrowing (package-member-reachability.ts): the members
+     * a package record keeps. Absent: every property of every type. */
+    private readonly packageMembers?: {
+      demandFor: (type: ts.Type) => PackageMemberDemand | null;
+      isPackageProperty: (prop: ts.Symbol, owner: ts.Type) => boolean;
+    },
+  ) {}
+
+  /** The properties a record's canonical form carries: a narrowed package
+   * record keeps only the package members reachable code reads. */
+  private recordProps(type: ts.Type): readonly ts.Symbol[] {
+    const all = this.checker.getPropertiesOfType(type);
+    const demand = this.packageMembers?.demandFor(type) ?? null;
+    if (demand === null || demand.kind !== "subset") return all;
+    const members = demand.members;
+    return all.filter(
+      (p) => !this.packageMembers!.isPackageProperty(p, type) || members.has(ts.symbolName(p)),
+    );
+  }
 
   canon(type: ts.Type, env: CanonEnv = new Map()): Canon {
     const id = (type as { id?: number }).id;
@@ -521,7 +542,7 @@ export class Normalizer {
             ? checker.getTypeArguments(type as ts.TypeReference).map((a) => this.canon(a, env))
             : []),
       props: () =>
-        (props ??= checker.getPropertiesOfType(type).map((p) => ({
+        (props ??= this.recordProps(type).map((p) => ({
           name: ts.symbolName(p),
           optional: (p.flags & ts.SymbolFlags.Optional) !== 0,
           readonly: false,

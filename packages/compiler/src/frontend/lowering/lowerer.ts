@@ -18059,7 +18059,16 @@ export class Lowerer {
   ): IrType | null {
     try {
       const resolve = this.typeCtx.resolveTypeParamTs;
-      const c = new Normalizer(this.checker).canon(type, resolve ? (t) => resolve(t) : new Map());
+      const analysis = this.packageMembersAnalysis();
+      const c = new Normalizer(
+        this.checker,
+        analysis === null
+          ? undefined
+          : {
+              demandFor: (t) => analysis.demandFor(t),
+              isPackageProperty: (prop, owner) => analysis.isPackageProperty(prop, owner),
+            },
+      ).canon(type, resolve ? (t) => resolve(t) : new Map());
       if (c.k === "opaque" || c.k === "param") return null;
       const { typeMemo: _strictMemo, ...strict } = this.typeCtx;
       notes.generatorArraysMap = true;

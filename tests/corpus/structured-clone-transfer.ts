@@ -38,3 +38,15 @@ try {
 } catch (e: any) {
   console.log("invalid keeps", e.constructor.name, JSON.stringify(e.message), secondKept.byteLength, (secondKept as any).detached);
 }
+
+// A DataView built without an explicit byteLength takes its length from the
+// buffer it views, also when that buffer is transferred.
+const dvBuf = new ArrayBuffer(8);
+const dv = new DataView(dvBuf);
+new Uint8Array(dvBuf)[0] = 7;
+const c4: any = structuredClone({ dv }, { transfer: [dvBuf] });
+console.log("dataview clone", c4.dv.byteOffset, c4.dv.byteLength, c4.dv.buffer.byteLength, new Uint8Array(c4.dv.buffer)[0]);
+const dvOffBuf = new ArrayBuffer(8);
+const dvOff = new DataView(dvOffBuf, 2);
+const c5: any = structuredClone({ dvOff }, { transfer: [dvOffBuf] });
+console.log("dataview offset clone", c5.dvOff.byteOffset, c5.dvOff.byteLength);

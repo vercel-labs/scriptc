@@ -21955,6 +21955,9 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
         if (scr_js_buffer_ops->view_shape(src, &declared_offset, &declared_count)) {
           byte_offset = (double)declared_offset;
           if (declared_count == SIZE_MAX) {
+            /* A view built without an explicit length tracks its buffer:
+             * the clone derives its length from the buffer the transfer
+             * preserved instead of reading as empty. */
             has_length = false;
             length = 0;
           } else {
@@ -21966,7 +21969,7 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
       (void)moved;
 #endif
       ScrBytes *copy = src->is_data_view
-                           ? scr_dataview_new(storage, byte_offset, true, length)
+                           ? scr_dataview_new(storage, byte_offset, has_length, length)
                            : scr_bytes_buffer_view(storage, src->elem, byte_offset, has_length,
                                                    length);
       scr_bytes_release(storage);

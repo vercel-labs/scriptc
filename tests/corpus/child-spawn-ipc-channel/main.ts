@@ -42,6 +42,13 @@ function closedChannelCase(): void {
   });
   closed.on("error", (error: NodeJS.ErrnoException) => console.log("closed error", error.code));
   closed.on("exit", () => {
+    // Registered after the settle but before the send: an emit-time lookup
+    // sees it, a send-time snapshot cannot. A listener added AFTER the send
+    // must also see the error (Node defers the emit to the next tick); the
+    // runtime currently emits it inside send, which is the open fix.
     console.log("send", closed.send({ late: 1 }));
+    // Node resolves 'error' listeners at emit time: this one is added
+    // after the send and still sees the queued error.
+    closed.on("error", (error: NodeJS.ErrnoException) => console.log("late error", error.code));
   });
 }

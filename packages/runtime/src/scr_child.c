@@ -3797,6 +3797,13 @@ static void scr_child_settle_in(ScrChild *c) {
     return;
   }
   if (c->state == SCR_CHILD_SPAWN_FAILED) {
+    /* A failed launch never uses its channel: close the parent side here
+     * so a program that fails spawns in a loop cannot accumulate fds. */
+    if (c->ipc != NULL) {
+      scr_ipc_release(c->ipc);
+      c->ipc = NULL;
+      c->channel_reffed = false;
+    }
     if (c->n_err == 0 && c->exec_cb == NULL) {
       scr_stdout_settle();
       fflush(stdout);
@@ -8085,6 +8092,13 @@ static void scr_child_settle_in(ScrChild *c) {
     return;
   }
   if (c->state == SCR_CHILD_SPAWN_FAILED) {
+    /* A failed launch never uses its channel: close the parent side here
+     * so a program that fails spawns in a loop cannot accumulate fds. */
+    if (c->ipc != NULL) {
+      scr_ipc_release(c->ipc);
+      c->ipc = NULL;
+      c->channel_reffed = false;
+    }
     if (c->n_err == 0 && c->exec_cb == NULL) {
       /* Node: an 'error' event with no listener is an uncaught throw.
        * _Exit skips atexit handlers (the RC audit above all) on purpose —

@@ -1210,10 +1210,22 @@ function memberDeclarationDropsAnswer(
   return strict;
 }
 
-function memberDropsAnswer(checker: ts.TypeChecker, callee: ts.Node, strict: boolean): boolean {
+function memberDropsAnswer(
+  checker: ts.TypeChecker,
+  call: ts.CallExpression,
+  strict: boolean,
+): boolean {
+  const callee = call.expression;
+  if (ts.isElementAccessExpression(callee) && !ts.isStringLiteralLike(callee.argumentExpression)) {
+    // A key the program computes reaches a member the analysis cannot name.
+    // The call's own resolution still names the host declaration it reaches
+    // (`bound[Symbol.dispose]()`), whose answer is undefined by contract.
+    const resolved = checker.getResolvedSignature(call)?.declaration;
+    return !(resolved !== undefined && ts.getSourceFileOfNode(resolved).isDeclarationFile);
+  }
   const site = ts.isPropertyAccessExpression(callee)
     ? callee.name
-    : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
+    : ts.isElementAccessExpression(callee)
       ? callee.argumentExpression
       : undefined;
   if (site === undefined) return false;
@@ -1256,7 +1268,11 @@ export function voidCalleeDropsItsAnswer(
   if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee))
     return literalDropsAnswer(checker, callee, callee.type !== undefined);
   if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
-    return memberDropsAnswer(checker, callee, strict);
+    return memberDropsAnswer(checker, node, strict);
+  // A function value obtained from a call (`handlers.get(key)(...)`, a
+  // factory's answer) is not proven to keep its answer through the void
+  // return it is called with.
+  if (ts.isCallExpression(callee)) return true;
   if (!ts.isIdentifier(callee)) return false;
   let symbol = checker.getSymbolAtLocation(callee);
   if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)

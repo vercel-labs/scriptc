@@ -4367,17 +4367,19 @@ function voidCallResultReadDiags7(
     if (valueDropped(node)) return true;
     const parent = node.parent;
     if (parent === undefined) return false;
-    // A binding's initializer is the held-call shape the truthiness rule
-    // already judges (voidTruthinessHeldCall): the binding stores the value
-    // the lowering keeps checked-dynamic. An assignment stores it the same
-    // way (void-truthiness-reassigned-value.js).
-    if (ts.isVariableDeclaration(parent) && parent.initializer === node) return true;
+    // A binding or assignment slot the checker itself types void is the
+    // held-call shape the truthiness rule already judges
+    // (voidTruthinessHeldCall): the lowering keeps the stored value
+    // checked-dynamic. A slot typed `any` or `unknown` erases it, so it
+    // keeps the refusal.
+    if (ts.isVariableDeclaration(parent) && parent.initializer === node)
+      return voidType(checker.getTypeAtLocation(parent.name));
     if (
       ts.isBinaryExpression(parent) &&
       parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
       parent.right === node
     )
-      return true;
+      return voidType(checker.getTypeAtLocation(parent.left));
     return truthinessPosition(node);
   };
   for (const sf of files) {

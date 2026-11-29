@@ -218,6 +218,15 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     "buffer-codec-boundaries.ts",
     "text-encode-into-boundaries.ts",
     "object-key-indexes.js",
+    // Error program state assigned through a held Error value.
+    "error-program-state-held.cjs",
+    // A private-name write through an untyped receiver keeps the brand check.
+    "dyn-private-write-brand.js",
+    // A file-scope binding from a checked-dynamic CommonJS export.
+    "cjs-dynamic-export-file-binding/main.cjs",
+    // A narrowed dynamic receiver's member read converts to the dynamic ABI.
+    "dyn-member-call-narrowed-string.js",
+    "dyn-member-call-narrowed-bytes.js",
     // A UMD wrapper's function export with a member attached.
     "cjs-umd-export-members/main.ts",
     // A conditional whole export with members attached to the chosen value.

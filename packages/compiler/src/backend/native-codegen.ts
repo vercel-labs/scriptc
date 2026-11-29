@@ -45,7 +45,12 @@ import {
   type NativeProfileMatch,
   type NativeProfileOptions,
 } from "./native-profile.js";
-import { type TextPart, writeTextParts } from "../text-parts.js";
+import {
+  bytesOfPart,
+  isFileTextPart,
+  type TextPart,
+  writeTextParts,
+} from "../text-parts.js";
 import { ensureExecutable } from "../executable-mode.js";
 
 import {
@@ -112,7 +117,8 @@ export function isLlvmFile(llvm: LlvmInput): llvm is LlvmFile {
 export function llvmInputBytes(llvm: LlvmInput): number {
   if (isLlvmFile(llvm)) return llvm.bytes;
   return (typeof llvm === "string" ? [llvm] : llvm).reduce(
-    (bytes, part) => bytes + Buffer.byteLength(part),
+    (bytes, part) =>
+      bytes + (isFileTextPart(part) ? part.length : Buffer.byteLength(part)),
     0,
   );
 }
@@ -361,7 +367,7 @@ function cacheKey(
   if (isLlvmFile(options.llvm)) updateHashFromFile(hash, options.llvm.file);
   else
     for (const part of typeof options.llvm === "string" ? [options.llvm] : options.llvm)
-      hash.update(part);
+      hash.update(isFileTextPart(part) ? bytesOfPart(part) : part);
   return (
     hash
       .update("\0")

@@ -3,7 +3,12 @@ import { loopEntryInlines } from "./loop-entry-versions.js";
 import { alignFunctionEntries } from "./function-alignment.js";
 import type { FunctionLayout } from "./function-layout.js";
 import type { CompilationTiming } from "../../timing.js";
-import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
+import {
+  bytesOfText,
+  releaseTextParts,
+  type TextPart,
+  textOfPart,
+} from "../../text-parts.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
@@ -1163,15 +1168,21 @@ function verifyRetriedEmission(
 }
 
 export function emitLlvmModule(input: IrModule, options: LlvmTargetOptions = {}): string {
-  return emitModuleText(input, options).map(textOfPart).join("\n");
+  const parts = emitModuleText(input, options);
+  const text = parts.map(textOfPart).join("\n");
+  releaseTextParts(parts);
+  return text;
 }
 
 /** emitLlvmModule's text as parts that concatenate to it, without the copy
  * that joining them makes: a large program's text is 150 MB. */
 export function emitLlvmModuleParts(input: IrModule, options: LlvmTargetOptions = {}): string[] {
-  return emitModuleText(input, options).flatMap((part, index) =>
+  const parts = emitModuleText(input, options);
+  const out = parts.flatMap((part, index) =>
     index === 0 ? [textOfPart(part)] : ["\n", textOfPart(part)],
   );
+  releaseTextParts(parts);
+  return out;
 }
 
 /** Keep large translation units below the host's single-string limit. */
@@ -3570,14 +3581,18 @@ export class LlEmitter {
   }
 
   emit(): string {
-    return this.emitParts().map(textOfPart).join("\n");
+    const parts = this.emitParts();
+    const text = parts.map(textOfPart).join("\n");
+    releaseTextParts(parts);
+    return text;
   }
   emitParts(): TextPart[] {
     const parts = emitParts(this);
     const bridged = this.unwindAbi.size > 0 ? bridgePlainUnwindCalls(parts) : parts;
     // The CPU-copy passes read whole functions across a part, so a build that
-    // copies code (`--cpu-dispatch`) decodes its text as it always did;
-    // other builds keep the function texts as bytes when they are large.
+    // copies code (`--cpu-dispatch`) decodes its text as it always did. A
+    // large module keeps its function texts in a temporary file only when no
+    // such pass runs (keepsWholeText).
     const out =
       this.cpuCopies === null
         ? this.keepCopyBodiesOutOfLine
@@ -3714,6 +3729,14 @@ export class LlEmitter {
         : []),
       ``,
     ];
+  }
+  /** Whether a pass after the emission reads the module's whole text: the
+   * unwinding bridge and the CPU-copy passes rewrite every function they see,
+   * and they need each text as it was emitted. A build with one keeps the
+   * texts on the heap; otherwise a large module's texts are written to a
+   * temporary file as they are emitted (FunctionTexts). */
+  keepsWholeText(): boolean {
+    return this.unwindAbi.size > 0 || this.cpuCopies !== null || this.keepCopyBodiesOutOfLine;
   }
   emitModuleParts(): TextPart[] {
     return emitModuleParts(this);
@@ -3898,7 +3921,7 @@ export class LlEmitter {
    * through the resolution procedure, which never parks the body: a promise
    * it holds is adopted by a reaction on it (scr_promise_resolve_dyn). The
    * runtime traps if a stackless body ever parks. */
-  selectStacklessAsync(fnDefs: TextPart[]): void {
+  selectStacklessAsync(fnDefs: TextPart[], keepText?: (text: string) => TextPart): void {
     if (!this.stacklessAsyncAllowed) return;
     const parks = this.parkingFunctions();
     if (parks === null) return;
@@ -3930,7 +3953,8 @@ export class LlEmitter {
         this.stacklessAsync.delete(fn.name);
         return;
       }
-      const part = bytesOfText(coroText);
+      // A spilled module keeps the coroutine body on disk with the rest.
+      const part = keepText === undefined ? bytesOfText(coroText) : keepText(coroText);
       fnDefs[index] = part;
       this.fnDefText.set(fn.name, part);
     });

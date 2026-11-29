@@ -4,7 +4,13 @@ import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
 import { eachStringField } from "../../ir/fields.generated.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../../ir/node-index.js";
 import { InternalCompilerError } from "../../errors.js";
-import { flatText, bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
+import {
+  flatText,
+  bytesOfPart,
+  bytesOfText,
+  type TextPart,
+  textOfPart,
+} from "../../text-parts.js";
 
 /** The kinds of every recorded node, for eachNodeOfKinds over whole bodies. */
 const EVERY_KIND: ReadonlySet<string> = new Set();
@@ -643,7 +649,7 @@ export function bridgePlainUnwindCalls(parts: TextPart[]): TextPart[] {
         ? prefix
         : typeof first === "string"
           ? `${prefix}${first}`
-          : Buffer.concat([Buffer.from(prefix, "utf8"), Buffer.from(first.subarray(0))]);
+          : Buffer.concat([Buffer.from(prefix, "utf8"), Buffer.from(bytesOfPart(first))]);
   }
   return out;
 }

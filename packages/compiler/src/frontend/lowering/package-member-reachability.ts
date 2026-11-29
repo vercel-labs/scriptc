@@ -28,6 +28,7 @@
 
 import * as ts from "../ts7/adapter.js";
 import { isDeclBoundaryFile } from "../decl-projection.js";
+import { isJsSourceFile } from "../program.js";
 import { isProvenanceSourceFile } from "../provenance-registry.js";
 import { isInstalledPackagePath } from "../resolve.js";
 import { workspacePackageOfPath } from "../workspace-registry.js";
@@ -174,9 +175,19 @@ export class PackageMemberReachability {
     // constructs it and the compiled literal must keep every member.
     const symbol = type.getAliasSymbol() ?? type.getSymbol();
     const declarations = symbol?.declarations ?? [];
+    // Only a package's SOURCE declares records the compiler lowers: a .d.ts
+    // types a JavaScript body the analysis does not read, so those records
+    // keep their whole shape.
     const declaredByPackage =
       declarations.length > 0 &&
-      declarations.every((d) => isPackageFile(ts.getSourceFileOfNode(d), this.isStdlibFile));
+      declarations.every((d) => {
+        const sf = ts.getSourceFileOfNode(d);
+        // A JavaScript package's .d.ts types a body the analysis does not
+        // read, and its .js source declares values, not records: only a
+        // TypeScript package source declares records the compiler lowers
+        // with reads the walk can see.
+        return !sf.isDeclarationFile && !isJsSourceFile(sf) && isPackageFile(sf, this.isStdlibFile);
+      });
     if (declaredByPackage && (type.flags & ts.TypeFlags.Object) !== 0) {
       for (const prop of this.checker.getPropertiesOfType(type)) {
         if (!this.isPackageProperty(prop, type)) continue;
@@ -299,8 +310,65 @@ class ReachabilityWalker {
         if (sym !== undefined) this.packageDeclarations.set(sym, statement);
         continue;
       }
+      // A JavaScript package exports through assignments; an exported
+      // function's body is walked when reachable code names the export, so
+      // the members its code reads are reads.
+      if (
+        ts.isExpressionStatement(statement) &&
+        ts.isBinaryExpression(statement.expression) &&
+        statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        this.indexJsExport(statement.expression)
+      )
+        continue;
       this.walk(statement);
     }
+  }
+
+  /** Indexes `exports.x = …`, `module.exports.x = …` and
+   * `module.exports = { x: … }`: true when the assignment was one. */
+  private indexJsExport(assign: ts.BinaryExpression): boolean {
+    const left = assign.left;
+    const right = assign.right;
+    let nameNode: ts.Node | undefined;
+    if (ts.isPropertyAccessExpression(left)) {
+      const owner = left.expression;
+      const onExports =
+        (ts.isIdentifier(owner) && owner.text === "exports") ||
+        (ts.isPropertyAccessExpression(owner) &&
+          ts.isIdentifier(owner.expression) &&
+          owner.expression.text === "module" &&
+          owner.name.text === "exports");
+      if (onExports) nameNode = left.name;
+      else if (
+        ts.isIdentifier(owner) &&
+        owner.text === "module" &&
+        left.name.text === "exports" &&
+        ts.isObjectLiteralExpression(right)
+      ) {
+        for (const prop of right.properties.nodes) {
+          const name = (prop as { name?: ts.Node }).name;
+          if (name === undefined || !ts.isIdentifier(name)) continue;
+          const sym = this.checker.getSymbolAtLocation(name);
+          const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop;
+          const deferred =
+            ts.isFunctionExpression(value) ||
+            ts.isArrowFunction(value) ||
+            ts.isMethodDeclaration(prop);
+          if (deferred) {
+            if (sym !== undefined) this.packageDeclarations.set(sym, value);
+          } else this.walk(value);
+        }
+        return true;
+      }
+    }
+    if (nameNode === undefined) return false;
+    const sym = this.checker.getSymbolAtLocation(nameNode);
+    const deferred =
+      ts.isFunctionExpression(right) || ts.isArrowFunction(right) || ts.isClassExpression(right);
+    if (deferred) {
+      if (sym !== undefined) this.packageDeclarations.set(sym, right);
+    } else this.walk(right);
+    return true;
   }
 
   private walkList(nodes: readonly ts.Node[]): void {

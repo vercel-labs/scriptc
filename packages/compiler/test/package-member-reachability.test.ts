@@ -21,8 +21,8 @@ export interface Widget {
   render(): void;
   withLabel<T>(value: T): T;
 }
-export declare function make(): Widget;
-export declare function echo<S>(value: S): S;
+export function make(): Widget { return {} as Widget; }
+export function echo<S>(value: S): S { return value; }
 `;
 
 interface Loaded {
@@ -44,9 +44,9 @@ function load(main: string): Loaded {
   mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
   writeFileSync(
     join(dir, "node_modules", "pkg", "package.json"),
-    JSON.stringify({ name: "pkg", version: "1.0.0", types: "index.d.ts" }),
+    JSON.stringify({ name: "pkg", version: "1.0.0", types: "index.ts" }),
   );
-  writeFileSync(join(dir, "node_modules", "pkg", "index.d.ts"), PACKAGE_TYPES);
+  writeFileSync(join(dir, "node_modules", "pkg", "index.ts"), PACKAGE_TYPES);
   const entry = join(dir, "main.ts");
   writeFileSync(entry, main);
   const load = loadProgram(entry);
@@ -55,7 +55,7 @@ function load(main: string): Loaded {
   const isStdlib = (sf: ts.SourceFile): boolean => program.isSourceFileDefaultLibrary(sf);
   const widgetFile = program
     .getSourceFiles()
-    .find((sf) => sf.fileName.replaceAll("\\", "/").endsWith("node_modules/pkg/index.d.ts"));
+    .find((sf) => sf.fileName.replaceAll("\\", "/").endsWith("node_modules/pkg/index.ts"));
   if (widgetFile === undefined) throw new Error("package file not loaded");
   let widget: ts.Type | null = null;
   for (const statement of widgetFile.statements.nodes) {

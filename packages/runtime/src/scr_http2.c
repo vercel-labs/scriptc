@@ -2385,6 +2385,16 @@ static void scr_h2_fire_settings(ScrNetLs *ls, ScrH2Session *s, const ScrH2Setti
   free(snap);
 }
 
+/* A session that cannot continue ends its transport as soon as the last
+ * frame is out (see the memory-limit teardown). */
+static void scr_h2_session_sock_destroy_tick(ScrClosure *cb) {
+  ScrNetSocket *sock = scr_box_get_ref(cb->caps[0]);
+  if (sock != NULL) {
+    scr_net_sock_destroy(sock);
+    scr_net_sock_release(sock);
+  }
+}
+
 /* One complete frame. Returns false when the session tore down. */
 static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int32_t stream_id,
                                 const uint8_t *p, size_t n);
@@ -4852,7 +4862,23 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
         s->destroyed = true;
         scr_h2_session_abort_streams(s, 0 /* NGHTTP2_NO_ERROR */);
         scr_h2_session_queue_close(s);
-        if (scr_h2_sock_alive(s)) scr_net_sock_end(s->sock);
+        /* The frames above go out on the ended socket, and the descriptor
+         * closes as soon as the last one is through: a half-close alone would
+         * leave it waiting for the peer's FIN forever on a destroyed session
+         * (a peer withholding it keeps the socket, the session and its
+         * buffers allocated). */
+        if (scr_h2_sock_alive(s)) {
+          ScrNetSocket *sock = scr_net_sock_retain(s->sock);
+          /* arm the teardown for the drain first (the frames are queued),
+           * then flush and end the write half */
+          scr_net_sock_end(s->sock); /* flush the frames, then the FIN */
+          ScrClosure *cb = scr_closure_new((void *)&scr_h2_session_sock_destroy_tick, 1);
+          cb->caps[0] = scr_box_new_obj(scr_net_sock_retain_v, scr_net_sock_release_v, NULL);
+          scr_box_set_ref(cb->caps[0], sock);
+          /* the descriptor goes a turn later, once the flush has run: a peer
+           * that withholds its FIN cannot keep it */
+          scr_set_timeout(cb, 1);
+        }
         return;
       }
       st = scr_h2_stream_new(s, stream_id);

@@ -533,6 +533,7 @@ import {
   isStdlibGlobal,
   stdlibGlobalNameOf,
   stdlibGlobalMember,
+  isWebcryptoObject,
   nodeTypesOnlySymbol,
 } from "./surfaces.js";
 import {
@@ -5393,10 +5394,6 @@ export class Lowerer {
    * it away. An unread snapshot stays elided: reading a global has no
    * side effects. */
   readonly stdlibGlobalAliasDecls = new Map<ts.Symbol, { alias: string; name: ts.Identifier }>();
-  /** WebCrypto aliases whose initializer is not the module's own object: the
-   * receiver call the declaration still evaluates, so its side effects (and
-   * Node's own throws) happen even though the declaration stores nothing. */
-  readonly stdlibGlobalAliasEffects = new Map<ts.Symbol, ts.Expression>();
   /** Snapshots whose declaration-side refusal already reported (one
    * declaration, one report). */
   private readonly stdlibSnapshotReported = new Set<ts.Symbol>();
@@ -6668,7 +6665,6 @@ export class Lowerer {
       // The snapshots' own declarations and their one-report memory: both
       // grow with stdlibGlobalAliases, one entry per registered declaration.
       checkedTable("stdlibGlobalAliasDecls", () => this.stdlibGlobalAliasDecls.size),
-      checkedTable("stdlibGlobalAliasEffects", () => this.stdlibGlobalAliasEffects.size),
       checkedTable("stdlibSnapshotReported", () => this.stdlibSnapshotReported.size),
       checkedTable("cjsAccessorFns", () => this.cjsAccessorFns.size),
       checkedTable("cjsAccessorSnapshots", () => this.cjsAccessorSnapshots.size),
@@ -26053,8 +26049,10 @@ export class Lowerer {
       const callable = this.lowerBuiltinCallableValue(bi, loc);
       if (callable) return callable;
     }
-    // node:crypto's webcrypto is the WebCrypto global's object.
-    if (bi.module === "crypto" && bi.member === "webcrypto") {
+    // node:crypto's webcrypto is the WebCrypto global's object, read only
+    // through a receiver that provably names the module: a call result's
+    // static type alone could name a wrapper object.
+    if (bi.module === "crypto" && bi.member === "webcrypto" && isWebcryptoObject(this, expr)) {
       return { kind: "libCall", fn: "webcrypto.object", args: [], type: DYN, loc };
     }
     // crypto.fips is getFips() behind a once-per-process DEP0093 report:

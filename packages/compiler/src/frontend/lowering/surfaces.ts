@@ -4655,26 +4655,6 @@ export function stdlibGlobalMember(
  * nothing. Only the globals with lowered member surfaces alias this
  * way; aliasing, say, `Math` would change nothing (its members lower
  * by receiver too). Returns true when recognized. */
-/** The call in a WebCrypto initializer's receiver chain that the alias
- * declaration would otherwise drop (a factory returning the module, say).
- * Null when the chain bottoms out in an identifier, a require call or any
- * other expression: those either have provable provenance or are refused. */
-export function webcryptoAliasCall(expr: ts.Expression): ts.Expression | null {
-  let e = expr;
-  for (;;) {
-    e = withoutParenthesesTypeWrappers(e);
-    if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) {
-      e = e.expression;
-      continue;
-    }
-    if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
-      e = e.expression;
-      continue;
-    }
-    break;
-  }
-  return ts.isCallExpression(e) || ts.isAwaitExpression(e) ? e : null;
-}
 
 /** Whether `expr` is the node:crypto module object with provable provenance:
  * the crypto global, a namespace import of the module, a require binding of
@@ -4824,16 +4804,12 @@ function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | n
     // object) and a Crypto object all answer the module's subtle.
     if (isCryptoModuleReceiver(lowerer, e.expression)) return "crypto.subtle";
     if (isWebcryptoObject(lowerer, e.expression)) return "crypto.subtle";
-    // A receiver that bottoms out in a call keeps the alias; the call
-    // evaluates at the declaration (stdlibGlobalAliasEffects).
-    if (webcryptoAliasCall(e.expression) !== null) return "crypto.subtle";
     return null;
   }
   // Only the module's `webcrypto` member names the Crypto object; another
   // member of the same chain is not this alias.
   if (e.name.text !== "webcrypto") return null;
   if (isWebcryptoObject(lowerer, e)) return "crypto";
-  if (webcryptoAliasCall(e) !== null) return "crypto";
   return null;
 }
 
@@ -4955,13 +4931,6 @@ export function stdlibGlobalAliasDecl(
   lowerer.stdlibGlobalAliases.set(symbol, name);
   if (init !== undefined && castGlobalAliasSource(lowerer, init))
     lowerer.castGlobalAliases.add(symbol);
-  // A WebCrypto alias whose receiver is not the module's own object still
-  // evaluates that receiver's call where the declaration sits: dropping the
-  // evaluation would drop its effects, which Node runs.
-  if (init !== undefined && symbol !== undefined) {
-    const effect = webcryptoAliasCall(init);
-    if (effect !== null) lowerer.stdlibGlobalAliasEffects.set(symbol, effect);
-  }
   // The snapshot exists for reads, and its declaration emits nothing: a
   // read that needs its VALUE (an argument, a return) cannot resolve, so
   // register the declaration to report the cause there rather than at the

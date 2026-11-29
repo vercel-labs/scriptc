@@ -8004,18 +8004,7 @@ export function lowerVarDecl(
         const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
         return symbol !== undefined && bindingNeverReassigned(lowerer.bindingScope(), symbol, decl);
       })());
-  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) {
-    // A WebCrypto alias's unprovable receiver still evaluates here (a
-    // factory call its own throws and effects belong to), where the
-    // declaration sits.
-    const symbol = ts.isIdentifier(decl.name)
-      ? lowerer.checker.getSymbolAtLocation(decl.name)
-      : undefined;
-    const effect = symbol !== undefined ? lowerer.stdlibGlobalAliasEffects.get(symbol) : undefined;
-    return effect === undefined
-      ? null
-      : { kind: "exprStmt", expr: lowerer.lowerExpr(effect), loc: locOf(decl) };
-  }
+  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) return null;
 
   // `const f = <T>(x: T) => x` — a generic function value binding: the
   // initializer monomorphizes per call-site-resolved signature exactly

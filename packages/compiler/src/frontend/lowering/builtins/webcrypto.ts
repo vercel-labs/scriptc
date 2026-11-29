@@ -8,7 +8,6 @@ import {
   isCryptoModuleReceiver,
   isWebcryptoObject,
   stdlibGlobalNameOf,
-  webcryptoAliasCall,
 } from "../surfaces.js";
 import { WEBCRYPTO_DYN_TYPES } from "../../type-mapper.js";
 
@@ -77,14 +76,12 @@ function subtleReceiverOf(
   if (stdlibGlobalNameOf(lowerer, receiver) === "crypto") return { effect: null };
   if (isCryptoModuleReceiver(lowerer, receiver)) return { effect: null };
   if (isWebcryptoObject(lowerer, receiver)) return { effect: null };
-  // A receiver that bottoms out in a call is not the module's own object,
-  // so the call evaluates first. It counts only when its own type is the
-  // builtin WebCrypto surface: an application wrapper with a subtle member
-  // keeps its own method.
-  const effect = webcryptoAliasCall(receiver);
-  if (effect === null) return null;
-  if (!isWebCryptoMemberType(lowerer, lowerer.typeOf(node))) return null;
-  return { effect };
+  // A receiver that bottoms out in a call is not the module's own object:
+  // a static type alone cannot prove it, since a cast can name the builtin
+  // type for any object. Such a call keeps its ordinary lane, so an
+  // application wrapper's method runs and a builtin-typed value is refused
+  // rather than replaced.
+  return null;
 }
 
 function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {

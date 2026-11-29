@@ -140,3 +140,32 @@ run();
     rmSync(dir, { recursive: true, force: true });
   }
 }, 300_000);
+
+test("a retried CommonJS class installs its reflected statics after field initialization", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-class-static-retry-"));
+  try {
+    writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+    writeFileSync(
+      join(dir, "fields.cts"),
+      `function field(): number {
+  console.log("field");
+  if (process.env.SCRIPTC_TEST_FIELD === "fail") throw new Error("field failed");
+  return 7;
+}
+class Counter { static value = field(); }
+console.log("reflected", Reflect.get(Counter, "value"));
+`,
+    );
+    writeFileSync(
+      join(dir, "main.cjs"),
+      `for (const mode of ["fail", "retry", "cached"]) {
+  process.env.SCRIPTC_TEST_FIELD = mode;
+  try { require("./fields.cts"); } catch (error) { console.log(error.message); }
+}
+`,
+    );
+    await expectNativeOutput(dir, "main.cjs", "field\nfield failed\nfield\nreflected 7\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 300_000);

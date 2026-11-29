@@ -21574,10 +21574,205 @@ void scr_clone_value_error(const ScrDyn *v) {
   scr_throw_domex_str("DataCloneError", m); /* takes ownership of m */
 }
 
-/* The clone is a fresh tree (shared inputs are copied per path, cycles
- * throw), so it is tagged like a parse result (ScrDynRegion); a leaf the
- * region may not hold clears it. An error is the exception: it clones to
- * one error however often the input holds it. */
+/* The copies one structuredClone call has made, by source identity: a
+ * value the input holds twice clones once, as Node's serializer's memory
+ * map does. A copy entered here is shared by every holder, which an intact
+ * region may not reach, so a hit clears the call's region. Entries retain
+ * their copies; the call empties the table when it returns, and a getter
+ * that starts a clone of its own gets a table of its own. */
+/* What a source's identity pointer means: a typed array that owns its
+ * storage has the same pointer as the ArrayBuffer its .buffer answers, so
+ * the kind is part of the key and the two clone as what they are. */
+typedef enum {
+  SCR_SC_KEY_OBJECT, /* an object, array, record or a typed view of one */
+  SCR_SC_KEY_BYTES,  /* a byte view's own storage */
+  SCR_SC_KEY_HANDLE  /* a handle's storage (an ArrayBuffer, a Blob, ...) */
+} ScrScAliasKind;
+
+typedef struct {
+  const void *identity; /* NULL: an empty slot */
+  ScrScAliasKind kind;
+  ScrDyn *copy;
+} ScrScAliasSlot;
+
+/* Open addressing over a power-of-two slot count, rehashed at a load of one
+ * half, so a lookup and an insert stay amortized constant for the wide
+ * shallow trees a JSON parse produces. */
+static SCR_TL struct {
+  ScrScAliasSlot *slots; /* NULL until the first entry */
+  size_t capacity;       /* slots, a power of two */
+  size_t count;          /* used slots */
+} scr_sc_aliases;
+
+/* A pointer's address bits, spread so the low index bits are all mixed:
+ * allocations are aligned, and a tree's sources are usually adjacent. */
+static uintptr_t scr_sc_slot_mix(const void *identity) {
+  uintptr_t bits = (uintptr_t)identity >> 4;
+  bits *= UINT64_C(0x9E3779B97F4A7C15);
+  return bits ^ (bits >> 29);
+}
+
+static size_t scr_sc_slot_hash(const void *identity, size_t capacity) {
+  return (size_t)(scr_sc_slot_mix(identity) & (uintptr_t)(capacity - 1));
+}
+
+/* The alias key mixes the kind too, so a typed array and the ArrayBuffer its
+ * .buffer answers (one identity pointer) land in different slots. */
+static size_t scr_sc_alias_slot_hash(const void *identity, ScrScAliasKind kind, size_t capacity) {
+  uintptr_t bits = scr_sc_slot_mix(identity) ^ (uintptr_t)kind * UINT64_C(0x85EBCA6B);
+  return (size_t)(bits & (uintptr_t)(capacity - 1));
+}
+
+static void scr_sc_aliases_rehash(size_t capacity) {
+  ScrScAliasSlot *slots = calloc(capacity, sizeof *slots);
+  if (!slots) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < scr_sc_aliases.capacity; i++) {
+    ScrScAliasSlot entry = scr_sc_aliases.slots[i];
+    if (entry.identity == NULL) continue;
+    size_t at = scr_sc_alias_slot_hash(entry.identity, entry.kind, capacity);
+    while (slots[at].identity != NULL) at = (at + 1) & (capacity - 1);
+    slots[at] = entry;
+  }
+  free(scr_sc_aliases.slots);
+  scr_sc_aliases.slots = slots;
+  scr_sc_aliases.capacity = capacity;
+}
+
+static void scr_sc_aliases_drop(void) {
+  for (size_t i = 0; i < scr_sc_aliases.capacity; i++)
+    if (scr_sc_aliases.slots[i].identity != NULL) scr_dyn_release(scr_sc_aliases.slots[i].copy);
+  free(scr_sc_aliases.slots);
+  scr_sc_aliases.slots = NULL;
+  scr_sc_aliases.capacity = 0;
+  scr_sc_aliases.count = 0;
+}
+
+/* The source a clone is remembered under: the object the value stands for,
+ * so a record and a typed view of it answer the same copy. NULL for a value
+ * without identity, and for a handle whose kind has no clone hook (one that
+ * throws DataCloneError below). */
+static const void *scr_sc_identity(const ScrDyn *v) {
+  switch (v->kind) {
+  case SCR_DYN_OBJ:
+    return v->v.obj.source_identity != NULL ? v->v.obj.source_identity : (const void *)v;
+  case SCR_DYN_ARR:
+    return v;
+  case SCR_DYN_BYTES:
+    return v->v.bytes;
+  case SCR_DYN_HANDLE:
+    return scr_dyn_handle_ops_of(v)->clone != NULL ? v->v.handle.ptr : NULL;
+  case SCR_DYN_TYPED_REF:
+    return v->v.typed_ref.ptr;
+  default:
+    return NULL;
+  }
+}
+
+/* Whether `v` is a byte value or a handle, or anything else, whose identity
+ * pointer shares a space with them. */
+static ScrScAliasKind scr_sc_alias_kind(const ScrDyn *v) {
+  if (v->kind == SCR_DYN_BYTES) return SCR_SC_KEY_BYTES;
+  if (v->kind == SCR_DYN_HANDLE) return SCR_SC_KEY_HANDLE;
+  return SCR_SC_KEY_OBJECT;
+}
+
+/* The copy the call has already made for `v`, retained for the caller, or
+ * NULL. A hit makes the copy shared, so the call's region stops being
+ * intact. */
+static ScrDyn *scr_sc_alias_answer(const ScrDyn *v, ScrDynRegion *region) {
+  const void *identity = scr_sc_identity(v);
+  if (identity == NULL || scr_sc_aliases.capacity == 0) return NULL;
+  ScrScAliasKind kind = scr_sc_alias_kind(v);
+  size_t at = scr_sc_alias_slot_hash(identity, kind, scr_sc_aliases.capacity);
+  for (;;) {
+    ScrScAliasSlot slot = scr_sc_aliases.slots[at];
+    if (slot.identity == NULL) return NULL;
+    if (slot.identity == identity && slot.kind == kind) {
+      region->intact = false;
+      return scr_dyn_retain(slot.copy);
+    }
+    at = (at + 1) & (scr_sc_aliases.capacity - 1);
+  }
+}
+
+static void scr_sc_alias_record(const ScrDyn *v, ScrDyn *copy) {
+  const void *identity = scr_sc_identity(v);
+  if (identity == NULL) return;
+  ScrScAliasKind kind = scr_sc_alias_kind(v);
+  if (scr_sc_aliases.count + 1 > scr_sc_aliases.capacity / 2)
+    scr_sc_aliases_rehash(scr_sc_aliases.capacity ? scr_sc_aliases.capacity * 2 : 64);
+  size_t at = scr_sc_alias_slot_hash(identity, kind, scr_sc_aliases.capacity);
+  while (scr_sc_aliases.slots[at].identity != NULL) at = (at + 1) & (scr_sc_aliases.capacity - 1);
+  scr_sc_aliases.slots[at] = (ScrScAliasSlot){identity, kind, scr_dyn_retain(copy)};
+  scr_sc_aliases.count++;
+}
+
+/* The byte storage one structuredClone call has copied, by the source
+ * owner it copied: two views of one ArrayBuffer answer views of one fresh
+ * copy, as Node's do, and a buffer cloned after a view of it answers the
+ * copy the view already shares. Entries retain their copies; the call
+ * empties the table when it returns. */
+typedef struct {
+  const ScrBytes *source; /* NULL: an empty slot */
+  ScrBytes *copy;
+} ScrScBackingSlot;
+
+static SCR_TL struct {
+  ScrScBackingSlot *slots;
+  size_t capacity; /* slots, a power of two */
+  size_t count;    /* used slots */
+} scr_sc_backings;
+
+static void scr_sc_backings_rehash(size_t capacity) {
+  ScrScBackingSlot *slots = calloc(capacity, sizeof *slots);
+  if (!slots) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < scr_sc_backings.capacity; i++) {
+    ScrScBackingSlot entry = scr_sc_backings.slots[i];
+    if (entry.source == NULL) continue;
+    size_t at = scr_sc_slot_hash(entry.source, capacity);
+    while (slots[at].source != NULL) at = (at + 1) & (capacity - 1);
+    slots[at] = entry;
+  }
+  free(scr_sc_backings.slots);
+  scr_sc_backings.slots = slots;
+  scr_sc_backings.capacity = capacity;
+}
+
+static void scr_sc_backings_drop(void) {
+  for (size_t i = 0; i < scr_sc_backings.capacity; i++)
+    if (scr_sc_backings.slots[i].source != NULL) scr_bytes_release(scr_sc_backings.slots[i].copy);
+  free(scr_sc_backings.slots);
+  scr_sc_backings.slots = NULL;
+  scr_sc_backings.capacity = 0;
+  scr_sc_backings.count = 0;
+}
+
+static ScrBytes *scr_sc_backing_find(const ScrBytes *source) { /* +1 */
+  if (scr_sc_backings.capacity == 0) return NULL;
+  size_t at = scr_sc_slot_hash(source, scr_sc_backings.capacity);
+  for (;;) {
+    ScrScBackingSlot slot = scr_sc_backings.slots[at];
+    if (slot.source == NULL) return NULL;
+    if (slot.source == source) return scr_bytes_retain(slot.copy);
+    at = (at + 1) & (scr_sc_backings.capacity - 1);
+  }
+}
+
+static void scr_sc_backing_record(const ScrBytes *source, ScrBytes *copy) {
+  if (scr_sc_backings.count + 1 > scr_sc_backings.capacity / 2)
+    scr_sc_backings_rehash(scr_sc_backings.capacity ? scr_sc_backings.capacity * 2 : 64);
+  size_t at = scr_sc_slot_hash(source, scr_sc_backings.capacity);
+  while (scr_sc_backings.slots[at].source != NULL) at = (at + 1) & (scr_sc_backings.capacity - 1);
+  scr_sc_backings.slots[at] = (ScrScBackingSlot){source, scr_bytes_retain(copy)};
+  scr_sc_backings.count++;
+}
+
+/* The clone is a document tagged like a parse result (ScrDynRegion); a
+ * leaf the region may not hold clears it. A value the input holds twice
+ * answers one copy (the alias table above); a cycle still throws, since the
+ * checked-dynamic tree cannot represent one. An error also clones to one
+ * error however often the input holds it, in its own table so that a cause
+ * that leads back to it finds its copy. */
 static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion *region) {
   if (scr_uncloneable_count && scr_uncloneable_marked(v)) {
     scr_throw_domex("DataCloneError", "Cannot clone object of unsupported type.");
@@ -21622,34 +21817,48 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
     /* A fresh byte copy; the Buffer flavor drops (Node: structuredClone
      * of a Buffer answers a plain Uint8Array). A typed array view over a
      * larger ArrayBuffer, such as a pooled Buffer, clones the whole
-     * ArrayBuffer and keeps its offset and length, as Node does. */
+     * ArrayBuffer and keeps its offset and length, as Node does. The
+     * copies of one source buffer are shared: every view of it answers a
+     * view of the same copy, and the buffer itself answers that copy. */
+    ScrDyn *seen = scr_sc_alias_answer(v, region);
+    if (seen != NULL) return seen;
     region->intact = false;
     ScrBytes *src = v->v.bytes;
-    ScrBytes *copy;
-    if (src->backing && !src->is_data_view && !src->shared) {
-      ScrBytes *storage = scr_bytes_copy(src->backing);
-      copy = scr_bytes_buffer_view(storage, src->elem, scr_bytes_byte_offset(src), true,
-                                   (double)src->len);
+    ScrDyn *result;
+    if (src->backing && !src->shared) {
+      ScrBytes *storage = scr_sc_backing_find(src->backing);
+      if (storage == NULL) {
+        storage = scr_bytes_copy(src->backing);
+        scr_sc_backing_record(src->backing, storage);
+      }
+      /* A DataView keeps its kind; a typed array keeps its element kind,
+       * offset and length. */
+      ScrBytes *copy = src->is_data_view
+                           ? scr_dataview_new(storage, scr_bytes_byte_offset(src), true,
+                                              scr_bytes_byte_len(src))
+                           : scr_bytes_buffer_view(storage, src->elem, scr_bytes_byte_offset(src),
+                                                   true, (double)src->len);
       scr_bytes_release(storage);
+      if (copy == NULL) return NULL;
+      result = scr_dyn_new_bytes(copy);
+      scr_bytes_release(copy);
     } else {
-      copy = scr_bytes_copy(src);
+      ScrBytes *storage = !src->is_data_view && !src->shared ? scr_sc_backing_find(src) : NULL;
+      if (storage != NULL) {
+        result = scr_dyn_new_bytes(storage);
+        scr_bytes_release(storage);
+      } else {
+        ScrBytes *copy = scr_bytes_copy(src);
+        if (!src->is_data_view && !src->shared) scr_sc_backing_record(src, copy);
+        result = scr_dyn_new_bytes(copy);
+        scr_bytes_release(copy);
+      }
     }
-    ScrDyn *result = scr_dyn_new_bytes(copy);
-    scr_bytes_release(copy);
+    scr_sc_alias_record(v, result);
     return result;
   }
   case SCR_DYN_ARR:
   case SCR_DYN_OBJ: {
-    /* A primitive wrapper's [[PrimitiveValue]] is not an own property: the
-     * unit that owns the slot answers the copy. */
-    if (scr_js_wrapper_clone_hook != NULL) {
-      ScrDyn *wrapper = scr_js_wrapper_clone_hook(v);
-      if (wrapper != NULL) {
-        region->intact = false;
-        return wrapper;
-      }
-      if (scr_exc_pending()) return NULL;
-    }
     for (const ScrScParent *p = up; p != NULL; p = p->up) {
       if (p->node == v) {
         static const char msg[] =
@@ -21657,6 +21866,19 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
         scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
         return NULL;
       }
+    }
+    ScrDyn *seen = scr_sc_alias_answer(v, region);
+    if (seen != NULL) return seen;
+    /* A primitive wrapper's [[PrimitiveValue]] is not an own property: the
+     * unit that owns the slot answers the copy. */
+    if (scr_js_wrapper_clone_hook != NULL) {
+      ScrDyn *wrapper = scr_js_wrapper_clone_hook(v);
+      if (wrapper != NULL) {
+        region->intact = false;
+        scr_sc_alias_record(v, wrapper);
+        return wrapper;
+      }
+      if (scr_exc_pending()) return NULL;
     }
     ScrScParent self = {v, up};
     if (v->kind == SCR_DYN_ARR) {
@@ -21671,6 +21893,7 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
         scr_dyn_arr_push(out, c); /* ownership moves */
       }
       scr_dyn_region_join(out, region);
+      scr_sc_alias_record(v, out);
       return out;
     }
     ScrDyn *out = scr_dyn_new_obj();
@@ -21696,15 +21919,19 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
       scr_dyn_obj_set(out, e->key, e->key_len, c); /* ownership moves */
     }
     scr_dyn_region_join(out, region);
+    scr_sc_alias_record(v, out);
     return out;
   }
 
   case SCR_DYN_TYPED_REF: {
+    ScrDyn *seen = scr_sc_alias_answer(v, region);
+    if (seen != NULL) return seen;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(v);
     ScrDyn *out = scr_sc_error_view(v, materialized)
                       ? scr_sc_clone_error(v, materialized, (ScrError *)v->v.typed_ref.ptr, up, region)
                       : scr_sc_clone(materialized, up, region);
     scr_dyn_release(materialized);
+    if (out != NULL) scr_sc_alias_record(v, out);
     return out;
   }
   case SCR_DYN_HANDLE:
@@ -21719,6 +21946,8 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
           return NULL;
         }
       }
+      ScrDyn *seen = scr_sc_alias_answer(v, region);
+      if (seen != NULL) return seen;
       ScrScParent self = {v, up};
       const ScrScParent *saved_up = scr_sc_nested.up;
       ScrDynRegion *saved_region = scr_sc_nested.region;
@@ -21728,6 +21957,7 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
       ScrDyn *out = scr_dyn_handle_ops_of(v)->clone(v->v.handle.ptr);
       scr_sc_nested.up = saved_up;
       scr_sc_nested.region = saved_region;
+      if (out != NULL) scr_sc_alias_record(v, out);
       return out;
     }
     /* fall through */
@@ -21742,13 +21972,29 @@ ScrDyn *scr_structured_clone(const ScrDyn *value, const ScrDyn *options) {
   scr_sc_validate_options(options);
   if (scr_exc_pending()) return NULL;
   ScrDynRegion *region = scr_dyn_region_new();
-  /* Each call copies errors on its own: one a getter starts while this one
-   * runs shares none of its copies. */
+  /* Each call copies errors and aliases on its own: one a getter starts
+   * while this one runs shares none of its copies. */
   ScrScErrorCopy *outer_items = scr_sc_errors.items;
   size_t outer_count = scr_sc_errors.count, outer_capacity = scr_sc_errors.capacity;
   scr_sc_errors.items = NULL;
   scr_sc_errors.count = scr_sc_errors.capacity = 0;
+  ScrScAliasSlot *outer_alias_slots = scr_sc_aliases.slots;
+  size_t outer_alias_count = scr_sc_aliases.count, outer_alias_capacity = scr_sc_aliases.capacity;
+  scr_sc_aliases.slots = NULL;
+  scr_sc_aliases.count = scr_sc_aliases.capacity = 0;
+  ScrScBackingSlot *outer_backing_slots = scr_sc_backings.slots;
+  size_t outer_backing_count = scr_sc_backings.count, outer_backing_capacity = scr_sc_backings.capacity;
+  scr_sc_backings.slots = NULL;
+  scr_sc_backings.count = scr_sc_backings.capacity = 0;
   ScrDyn *out = scr_sc_clone(value, NULL, region);
+  scr_sc_aliases_drop();
+  scr_sc_aliases.slots = outer_alias_slots;
+  scr_sc_aliases.count = outer_alias_count;
+  scr_sc_aliases.capacity = outer_alias_capacity;
+  scr_sc_backings_drop();
+  scr_sc_backings.slots = outer_backing_slots;
+  scr_sc_backings.count = outer_backing_count;
+  scr_sc_backings.capacity = outer_backing_capacity;
   scr_sc_errors_drop();
   scr_sc_errors.items = outer_items;
   scr_sc_errors.count = outer_count;
@@ -25098,6 +25344,20 @@ static const ScrDynHandleMethod scr_shared_array_buffer_methods[] = {
 };
 #endif
 
+/* structuredClone of an ArrayBuffer: a fresh owner with a copy of the
+ * bytes, the one copy every view of the same source buffer shares. */
+static ScrDyn *scr_array_buffer_clone(void *ptr) {
+  ScrBytes *source = ptr;
+  ScrBytes *storage = scr_sc_backing_find(source);
+  if (storage == NULL) {
+    storage = scr_bytes_copy(source);
+    scr_sc_backing_record(source, storage);
+  }
+  ScrDyn *out = scr_dyn_new_handle(storage, SCR_DYNH_ARRAY_BUFFER);
+  scr_bytes_release(storage);
+  return out;
+}
+
 ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view) {
   static const ScrDynHandleOps ops = {
     "ArrayBuffer", &scr_bytes_retain_v, &scr_bytes_release_v,
@@ -25105,6 +25365,7 @@ ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view) {
 #ifdef SCR_JS_OBJECT_MODEL
     .methods = scr_array_buffer_methods,
 #endif
+    .clone = scr_array_buffer_clone,
     /* No own enumerable properties: JSON.stringify(ab) is "{}" (the TLSA
      * record's data is an ArrayBuffer). */
     .json_empty_object = true,

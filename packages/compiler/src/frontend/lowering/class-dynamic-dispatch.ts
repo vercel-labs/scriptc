@@ -68,6 +68,7 @@ import {
   findMethodOn,
   findStaticOn,
   genericOverrideBelow,
+  staticDeclarerOf,
   upcastTo,
   type ClassInfo,
 } from "./lower-classes.js";
@@ -3062,6 +3063,35 @@ export class ClassDynamicDispatch {
     return changed;
   }
   private readonly boxedConstructors = new Set<string>();
+  /** Per static name, the boxed constructors boxedConstructorsNaming answers
+   * and how many boxed constructors that list has seen. The set only grows,
+   * and sortAdded reorders only the constructors a wave added before any
+   * list reads them, so the list only extends with the constructors added
+   * since. */
+  private readonly boxedConstructorsNamingOf = new Map<string, { seen: number; list: string[] }>();
+
+  /** The boxed constructors, in their order, a static read or call of `name`
+   * can resolve on: every one for `prototype`, otherwise those whose chain
+   * declares the name and those whose class is not known yet. findStaticOn
+   * returns null for every other one. */
+  private boxedConstructorsNaming(lowerer: Lowerer, name: string): readonly string[] {
+    let entry = this.boxedConstructorsNamingOf.get(name);
+    if (!entry) {
+      entry = { seen: 0, list: [] };
+      this.boxedConstructorsNamingOf.set(name, entry);
+    }
+    if (entry.seen < this.boxedConstructors.size) {
+      let index = 0;
+      for (const constructor of this.boxedConstructors) {
+        if (index++ < entry.seen) continue;
+        const info = lowerer.classes.get(constructor);
+        if (!info || name === "prototype" || staticDeclarerOf(info, name) !== null)
+          entry.list.push(constructor);
+      }
+      entry.seen = this.boxedConstructors.size;
+    }
+    return entry.list;
+  }
   /** Every class a boxed value was statically typed as, runtime error
    * classes included: the value's capsule can be any of its subclasses. */
   private readonly boxedStatic = new Set<string>();
@@ -5335,7 +5365,7 @@ export class ClassDynamicDispatch {
     for (const dispatch of this.dispatches.values()) {
       // This body has every branch the current receiver plans and class
       // values call for.
-      for (const name of this.boxedConstructors) {
+      for (const name of this.boxedConstructorsNaming(lowerer, dispatch.source.method)) {
         const info = lowerer.classes.get(name);
         // The class value's property table answers a static its chain defines
         // there, computed names included; the declarer's method is not what
@@ -5633,7 +5663,7 @@ export class ClassDynamicDispatch {
     }
     for (const dispatch of this.properties.values()) {
       if (!dispatch.write)
-        for (const name of this.boxedConstructors) {
+        for (const name of this.boxedConstructorsNaming(lowerer, dispatch.name)) {
           const info = lowerer.classes.get(name);
           // A table the chain defines the name in answers the read itself.
           if (info && runtimeStaticDefines(lowerer, info, dispatch.name)) continue;

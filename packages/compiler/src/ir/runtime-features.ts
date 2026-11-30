@@ -2254,6 +2254,13 @@ const RUNTIME_FEATURE_RULES = {
    * record's kept source (scr_record_source_delete.c, a unit of its own so
    * scr_json.c keeps its layout). */
   recordSourceDelete: rule({ fns: ["record.sourceDelete"] }),
+  /** A program that can render a non-Error value through assert.ifError
+   * (scr_inspect.c's optional table): selects scr_inspect_install(), which
+   * the emitter calls from main() and the library initializer. The table is
+   * deliberately not a constructor: .init_array is a linker GC root, so a
+   * printing program would keep the whole renderer for a call it cannot
+   * make. */
+  assertInspect: rule({ fns: ["assert.ifErrorDyn"] }),
   /** A partial record assertion to a type whose values may be frozen
    * (scr_record_view_frozen.c): a view of such a type shares the frozen bit
    * with frozen records, and the unit tells the two apart. The frontend
@@ -3113,6 +3120,7 @@ for (const name in RUNTIME_FEATURE_RULES) RUNTIME_FEATURE_NAMES.push(name as Run
 function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
+    assertInspect: false,
     asyncContext: false,
     webSocket: false,
     asyncHooks: false,

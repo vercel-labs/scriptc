@@ -119,6 +119,11 @@ export interface NativeLinkFeatures {
   /** Calls into Node.js (@scriptc/node): scr_node_island.c and the
    * SCR_NODE_ISLANDS variant of the event loop unit. */
   nodeIsland?: boolean;
+  /** A program that can render a non-Error value through assert.ifError:
+   * the compiler emits scr_inspect_install() from main() and the library
+   * initializer, so the unit's optional table is installed without a
+   * constructor (a constructor is a linker GC root). */
+  assertInspect?: boolean;
   /** Module namespace objects as checked-dynamic values link
    * scr_module_namespace.c; absent (false) otherwise. */
   moduleNamespace?: boolean;

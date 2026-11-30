@@ -1005,6 +1005,14 @@ static void ni_crossed_mark_one(const ScrClassObj *obj) {
 static void ni_crossed_mark(const ScrDyn *cls) {
   if (cls == NULL || cls->kind != SCR_DYN_FUNC || cls->v.fn.class_obj == NULL) return;
   ni_crossed_mark_one(cls->v.fn.class_obj);
+  ScrDyn *base = scr_dyn_function_prototype_override(cls);
+  while (base != NULL) {
+    if (base->kind == SCR_DYN_FUNC && base->v.fn.class_obj != NULL)
+      ni_crossed_mark_one(base->v.fn.class_obj);
+    ScrDyn *next = base->kind == SCR_DYN_FUNC ? scr_dyn_function_prototype_override(base) : NULL;
+    scr_dyn_release(base);
+    base = next;
+  }
 }
 
 static bool ni_crossed_marked(const ScrClassObj *obj) {
@@ -1081,7 +1089,17 @@ bool scr_ni_class_crossed(const ScrDyn *cls) {
   /* The registry is main-thread state: off that thread a class value's
    * crossing is answered by the lock-free set the crossing recorded in. */
   if (!scr_ni_main_thread()) return ni_crossed_marked(cls->v.fn.class_obj);
-  return ni_methods_of_class(cls) != NULL;
+  if (ni_methods_of_class(cls) != NULL) return true;
+  /* An ancestor of a class the island holds answers instanceof there by the
+   * hierarchy interval: a hook on it now would be replaced by that answer
+   * for every registered subclass instance, so it counts as crossing
+   * too. */
+  const ScrClassObj *own = cls->v.fn.class_obj;
+  for (size_t i = 0; i < ni_nmethods; i++) {
+    const NiMethods *m = &ni_methods[i];
+    if (m->ranged && own->pre <= m->pre && m->pre <= own->post) return true;
+  }
+  return false;
 }
 
 

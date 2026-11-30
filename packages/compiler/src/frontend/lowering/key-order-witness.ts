@@ -877,6 +877,10 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   /** Partial record assertions: the literal a partial view keeps, and the
    * asserted shape whose key-order table the literal's own order indexes. */
   const viewPairs: { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[] = [];
+  /** Record literals built at each shape, whether or not the pass notes an
+   * order for them: a shape a partial view adds a hidden slot to must be
+   * built by nothing but those partial literals. */
+  const literalCounts = new Map<string, number>();
   const observedRoots: IrType[] = [];
   /** The receivers of the program's own-key presence tests. */
   const presenceRoots: IrType[] = [];
@@ -1053,6 +1057,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     switch (e.kind) {
       case "recordLit": {
         if (e.type.kind !== "record") return;
+        literalCounts.set(e.type.shapeId, (literalCounts.get(e.type.shapeId) ?? 0) + 1);
         const f = factsOf(e.type.shapeId);
         f.site ??= e.loc;
         const presentKeys = new Set<string>();
@@ -1187,11 +1192,15 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
             const sourceId = literal.type.shapeId;
             const sourceShape = shapes.get(sourceId);
             if (sourceShape !== undefined) {
-              factsOf(targetId).copies.push({
-                source: sourceId,
-                keys: new Set(sourceShape.fields.map((field) => field.name)),
-                loc: e.loc,
-              });
+              // The view keeps the literal's OWN key order: count it as a
+              // construction of the asserted type in that order, so a table
+              // holds every partial literal's order, not just the source
+              // shape's first one.
+              factsOf(targetId).literals.push(
+                literal.fields
+                  .filter((field) => field.name !== KEY_ORDER_FIELD)
+                  .map((field) => ({ kind: "key" as const, name: field.name, definite: true })),
+              );
               factsOf(targetId).site ??= literal.loc;
               viewPairs.push({ literal, target: targetId, loc: e.loc });
             }
@@ -2915,6 +2924,11 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     const literalShape = shapes.get(sourceId);
     if (literalShape === undefined) continue;
     if (literalShape.fields.some((field) => field.name === KEY_ORDER_FIELD)) continue;
+    // Every construction of this interned shape must be one of these partial
+    // literals: an ordinary literal sharing it would carry the added slot
+    // without a value, and the shape cannot take the slot for some of its
+    // literals only.
+    if ((literalCounts.get(sourceId) ?? 0) !== pairs.length) continue;
     const planned: { pair: (typeof pairs)[number]; index: number }[] = [];
     let blocked = false;
     for (const pair of pairs) {
@@ -2922,6 +2936,17 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
       const present = pair.literal.fields
         .map((field) => field.name)
         .filter((name) => name !== KEY_ORDER_FIELD);
+      // The materialized view records the SOURCE SHAPE's declared order, so
+      // a literal writing its keys in another order would enumerate in the
+      // shape's order afterwards: a silent wrong answer. Refuse that pair
+      // (the planner declines and the site keeps its named refusal).
+      const shapeOrder = (
+        literalShape.declaredOrder ?? literalShape.fields.map((f) => f.name)
+      ).filter((name) => name !== KEY_ORDER_FIELD);
+      if (shapeOrder.join("\u0000") !== present.join("\u0000")) {
+        blocked = true;
+        break;
+      }
       const presentKeys = new Set(present);
       const tables: string[][] = (target.orderVariants ?? [shapeKeyOrders(target)[0]!]).map(
         (row) => [...row],

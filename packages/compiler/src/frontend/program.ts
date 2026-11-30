@@ -4463,32 +4463,6 @@ function voidCallResultReadDiags7(
         .every((part) => (part.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !== 0)
     );
   };
-  // A type that carries void as one of its union members (`void | Effect`,
-  // the declared return type of a callback registration function): a
-  // void-typed call returned there answers undefined in Node and here. Only a
-  // DECLARED union admits: an inferred union (`void | false`) comes from the
-  // void-typed call itself, and a caller reading it would see the callee's
-  // answer where the erased call has none.
-  const includesVoid = (type: ts.Type | undefined): boolean => {
-    if (type === undefined) return false;
-    if ((type.flags & ts.TypeFlags.Void) !== 0) return true;
-    return (
-      type.isUnionType() &&
-      ts.constituentTypes(type).some((part) => (part.flags & ts.TypeFlags.Void) !== 0)
-    );
-  };
-  // The return type a function declaration writes or its argument position
-  // gives it, not the one inference derives from its body.
-  const declaredReturnOf = (fn: ts.SignatureDeclaration): ts.Type | undefined => {
-    const annotated = (fn as { type?: ts.TypeNode }).type;
-    if (annotated !== undefined) return checker.getTypeFromTypeNode(annotated);
-    if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return undefined;
-    const contextual = checker.getContextualType(fn);
-    if (contextual === undefined) return undefined;
-    const signatures = checker.getSignaturesOfType(contextual, ts.SignatureKind.Call);
-    if (signatures.length === 0) return undefined;
-    return checker.getReturnTypeOfSignature(signatures[0]!);
-  };
   const voidResult = (node: ts.Node): boolean => voidType(checker.getTypeAtLocation(node));
   const truthinessPosition = (node: ts.Node): boolean => {
     const parent = node.parent;
@@ -4543,13 +4517,13 @@ function voidCallResultReadDiags7(
       const signature = checker.getSignatureFromDeclaration(fn);
       const returns =
         signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
-      return voidType(returns) || includesVoid(declaredReturnOf(fn));
+      return voidType(returns);
     }
     if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && parent.body === node) {
       const signature = checker.getSignatureFromDeclaration(parent);
       const returns =
         signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
-      return voidType(returns) || includesVoid(declaredReturnOf(parent));
+      return voidType(returns);
     }
     return false;
   };

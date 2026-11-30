@@ -5007,13 +5007,15 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
   return ib_take(&indented);
 }
 
-/* assert.ifError reaches util.inspect's defaults through scr_optional.h
- * (a program links this unit only when one of its features needs it). */
+/* assert.ifError reaches util.inspect's defaults through scr_optional.h.
+ * The compiler emits scr_inspect_install() from main() (and the library
+ * initializer) only for a program that can call assert.ifError with a
+ * non-Error value. Deliberately not a constructor: .init_array is a linker
+ * GC root, so a constructor here kept this table, and through it the whole
+ * renderer, in every program that links this unit for its own printing. */
 static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
 
-__attribute__((constructor)) static void scr_inspect_install(void) {
-  scr_optional_inspect = &scr_inspect_ops;
-}
+void scr_inspect_install(void) { scr_optional_inspect = &scr_inspect_ops; }
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);

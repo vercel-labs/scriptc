@@ -79,6 +79,7 @@ export function executableLinkFeatures(
     ...(httpBodyIter ? { httpBodyIter: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
+    ...(features.assertInspect ? { assertInspect: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
     ...(features.moduleNamespaceDyn ? { moduleNamespaceDyn: true } : {}),
     ...(features.moduleClass ? { moduleClass: true } : {}),

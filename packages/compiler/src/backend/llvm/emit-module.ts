@@ -742,6 +742,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // sc_release_globals tail). Only when the dispatch unit is even
   // linked (defineProps is the only writer).
   const runtimeFeatures = emitter.runtimeFeatures;
+  const usesAssertInspect = runtimeFeatures.assertInspect === true;
   const fnValueProps = [...emitter.fnValues];
   if (fnValueProps.length > 0) emitter.declare(`declare void @scr_box_release(ptr)`);
   if (emitter.classObjs.size > 0)
@@ -914,6 +915,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (usesFsWatchFile) emitter.declare(`declare void @scr_watch_file_install()`);
   if (usesFsWatchEvents) emitter.declare(`declare void @scr_watch_events_install()`);
   if (usesNodeIsland) emitter.declare(`declare void @scr_node_island_install(ptr, ptr)`);
+  if (usesAssertInspect) emitter.declare(`declare void @scr_inspect_install()`);
   // Interned now: the C-string constants flush before main assembles.
   const nodeIslandConfig = usesNodeIsland
     ? [
@@ -1727,6 +1729,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // nullable event hooks before %main — scr_events.c links only when
     // this line is emitted (native/executable.ts gates on the same predicate).
     ...(usesEvents ? [`  call void @scr_events_install()`] : []),
+    // assert.ifError's inspect table: installed here, not from a constructor,
+    // so a program that only prints keeps the renderer out of its link.
+    ...(usesAssertInspect ? [`  call void @scr_inspect_install()`] : []),
     // The runtime prints a boxed function through the program's own source
     // rows, so a program with any installs its lookup before %main runs.
     ...(fnSources !== null
@@ -2811,6 +2816,9 @@ export function emitLibDefs(
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
+    ...(emitter.runtimeFeatures.assertInspect === true
+      ? [`  call void @scr_inspect_install()`]
+      : []),
     `  call void @${mangleFunction(emitter.mod.entry)}()`,
     `  call void @scr_library_check_exc()`,
     `  ret void`,

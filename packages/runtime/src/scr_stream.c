@@ -1384,8 +1384,12 @@ static void *scr_stream_read_n_kind(ScrStream *s, double size, ScrEntryKind *kin
   /* Node's read(): `if (n !== 0) state.emittedReadable = false` — the
    * absent form is NaN there, which also clears; only read(0) keeps it. */
   if (absent || !zero) st->r.emitted_readable = false;
+  /* Node's guard: with highWaterMark 0 the ask is "something arrived"
+   * (length > 0), not "the buffer reached the mark", so read(0) on an
+   * empty zero-mark stream leaves emittedReadable alone and the next
+   * push still reports 'readable'. */
   if (!absent && zero && st->r.need_readable &&
-      (st->r.length >= st->r.hwm || st->r.ended)) {
+      ((st->r.hwm != 0 ? st->r.length >= st->r.hwm : st->r.length > 0) || st->r.ended)) {
     if (st->r.length == 0 && st->r.ended) scr_stream_end_readable(s);
     else scr_stream_emit_readable_nt(s);
     return NULL;

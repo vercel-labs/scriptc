@@ -4028,7 +4028,8 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   ScrBytes *crl = NULL;
   const ScrDyn *crl_opt =
       rec != NULL && rec->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(rec, "crl", 3) : NULL;
-  if (crl_opt != NULL && crl_opt->kind != SCR_DYN_UNDEF) {
+  /* null reads as absent, as it does to Node (a falsy crl adds none). */
+  if (crl_opt != NULL && crl_opt->kind != SCR_DYN_UNDEF && crl_opt->kind != SCR_DYN_NULL) {
     crl = crl_opt->kind == SCR_DYN_STR && crl_opt->v.str->len == 0
               ? NULL
               : scr_tls_pem_dyn(crl_opt, "a https.request 'crl' option", true);

@@ -1086,6 +1086,12 @@ function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
 interface ModuleRequireWrites {
   slots: StatementSlot[];
   repeats: (StatementSlot | null)[];
+  /** The module object (or an alias or parameter that may hold it) is handed
+   * to code the analysis cannot follow: passed to a call, stored, spread,
+   * compared. Any of those can install the member through a spelling no
+   * census can enumerate, so every require site asks the effective member at
+   * run time. */
+  escaped: boolean;
 }
 
 const moduleRequireWrites = new WeakMap<ts.SourceFile, ModuleRequireWrites>();
@@ -1118,6 +1124,12 @@ function denotesModuleObject(
 ): boolean {
   const e = withoutParenthesesTypeWrappers(expr);
   if (isCjsModuleGlobal(lowerer, e)) return true;
+  // `const a = cond ? module : other`: either arm may be the module.
+  if (ts.isConditionalExpression(e))
+    return (
+      denotesModuleObject(lowerer, e.whenTrue, seen) ||
+      denotesModuleObject(lowerer, e.whenFalse, new Set(seen))
+    );
   if (!ts.isIdentifier(e)) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(e);
   if (symbol === undefined || seen.has(symbol)) return false;
@@ -1156,6 +1168,16 @@ function denotesModuleObject(
  * installed on the view would be bypassed. */
 function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression): boolean {
   if (denotesModuleObject(lowerer, receiver)) return true;
+  // A value the checker types as something that is neither the Module class
+  // nor untyped cannot be the module object: the `require` function itself,
+  // an ordinary object, a primitive. Without this every identifier in an
+  // untyped file would count as a possible escape.
+  const mayBeModuleType = (type: ts.Type): boolean => {
+    if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+    if (type.isUnionType()) return ts.constituentTypes(type).some(mayBeModuleType);
+    return isNodeModuleType(lowerer, type);
+  };
+  if (!mayBeModuleType(lowerer.checker.getNonNullableType(lowerer.typeOf(receiver)))) return false;
   // The receiver the census cannot follow — a call's answer (an alias made
   // in another function and returned), a conditional, a parameter of a
   // function the program passes one to indirectly — may still hold the
@@ -1405,10 +1427,52 @@ function destructuringNamesRequire(pattern: ts.ObjectLiteralExpression): boolean
   return false;
 }
 
+/** Whether `node` is the module object itself (directly, through a binding,
+ * or through a parameter a call hands one to) used in a position that is not
+ * one of the member reads and writes the census already understands. Such a
+ * value can reach a function that installs `require` through a spelling no
+ * census can enumerate (an aliased `Reflect.set`, a comma call, a
+ * destructuring target), so the module's require sites go dynamic. */
+function moduleValueEscapes(lowerer: Lowerer, node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (parent === undefined) return false;
+  // The NAME of a member or declaration is not a value that can escape.
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
+  if (ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent)) return false;
+  if (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent))
+    return false;
+  if (
+    ts.isImportSpecifier(parent) ||
+    ts.isImportClause(parent) ||
+    ts.isNamespaceImport(parent) ||
+    ts.isExportSpecifier(parent)
+  )
+    return false;
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === node)
+    return !requireWriteMayTargetModule(lowerer, node) ? false : false;
+  if (ts.isElementAccessExpression(parent) && parent.expression === node) return false;
+  // Only a value with module PROVENANCE escapes: an any-typed parameter or
+  // local that never touches the module is not an alias of it.
+  return denotesModuleObject(lowerer, node);
+}
+
+/** An array destructuring assignment whose elements write a member the census
+ * tracks (`[module.require] = [guard]`). */
+function arrayTargetWritesRequire(lowerer: Lowerer, n: ts.BinaryExpression): boolean {
+  const left = withoutParenthesesTypeWrappers(n.left);
+  if (!ts.isArrayLiteralExpression(left)) return false;
+  return left.elements.nodes.some(
+    (el) =>
+      (ts.isPropertyAccessExpression(el) || ts.isElementAccessExpression(el)) &&
+      isModuleRequireTarget(lowerer, el),
+  );
+}
+
 function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequireWrites {
   const cached = moduleRequireWrites.get(sf);
   if (cached !== undefined) return cached;
-  const found: ModuleRequireWrites = { slots: [], repeats: [] };
+  const found: ModuleRequireWrites = { slots: [], repeats: [], escaped: false };
   const note = (n: ts.Node): void => {
     const slot = statementSlotOf(n, sf);
     if (slot !== null && slot.ordered) {
@@ -1455,6 +1519,14 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
       destructuringTargetNamesRequire(lowerer, n)
     )
       note(n);
+    else if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      arrayTargetWritesRequire(lowerer, n)
+    )
+      note(n);
+    // The module object handed anywhere the analysis cannot follow.
+    else if (ts.isIdentifier(n) && moduleValueEscapes(lowerer, n)) found.escaped = true;
     else if (ts.isCallExpression(n) && isModulePrototypeSetCall(lowerer, n)) note(n);
     else if (ts.isCallExpression(n) && isModuleRequireInstallCall(lowerer, n)) note(n);
     return undefined;
@@ -1475,6 +1547,7 @@ export function writesModuleRequire(lowerer: Lowerer, node: ts.Node): boolean {
   if (lowerer.moduleRequireWritesIgnored > 0) return false;
   const sf = ts.getSourceFileOfNode(node);
   const writes = moduleRequireWritesOf(lowerer, sf);
+  if (writes.escaped) return true;
   if (writes.slots.length === 0 && writes.repeats.length === 0) return false;
   const call = statementSlotOf(node, sf);
   if (call === null || !call.ordered) return true;

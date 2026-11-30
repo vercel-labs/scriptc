@@ -7,6 +7,7 @@ import { classCaseBranches, isClassCaseDispatch } from "../../ir/class-case.js";
 import { constructedDynValue } from "./constructor-returns.js";
 import { descendantClasses } from "./class-descendants.js";
 import { classConstructHelper, classMethodsBuilder } from "./lower-node-island.js";
+import { classDeclaresHasInstanceHook } from "./lower-classes.js";
 import { eventTargetApiMembers, eventTargetInheritedMember } from "./lower-event-target.js";
 import {
   DATE_PROTOTYPE_METHOD_NAMES,
@@ -3260,6 +3261,17 @@ export class ClassDynamicDispatch {
       // anonymous expression has no name node, so the class itself is the
       // blame for a refused member table.
       const blame: ts.Node = info.decl.name ?? info.decl;
+      /* An island representative gets the bridge's own Symbol.hasInstance,
+       * so a hook the class (or an ancestor) defines would be silently
+       * replaced and island `instanceof` would answer by the class
+       * hierarchy where the hook would deny, or where it would throw.
+       * Refuse the crossing by name rather than swap the hook. */
+      if (classDeclaresHasInstanceHook(info))
+        lowerer.noLowering(
+          "a class with a Symbol.hasInstance hook that crosses into a Node island",
+          info.decl,
+          "island instanceof answers by the class hierarchy alone, so the hook would be silently replaced",
+        );
       const loc = locOf(info.decl);
       let builder: IrExpr | null = null;
       let ctor: IrExpr | null = null;

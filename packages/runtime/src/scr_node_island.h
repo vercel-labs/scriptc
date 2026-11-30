@@ -402,6 +402,14 @@ void scr_ni_host_export_release(uint32_t id);
 void scr_node_island_share(ScrStr *path, ScrStr *exports, ScrDyn *accessor);
 ScrDyn *scr_node_island_shared_tdz(void);
 ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *ctor);
+/* Whether the class value `cls` registered with the island runtime (it has
+ * crossed into island code, or is about to): a Symbol.hasInstance hook
+ * added to such a class afterwards would be replaced by the island
+ * representative's own hierarchy check. */
+bool scr_ni_class_crossed(const ScrDyn *cls);
+/* The same check for the units every program links (scr_json.c reads it;
+ * NULL when no island unit is linked). */
+extern bool (*scr_ni_class_crossed_hook)(const ScrDyn *cls);
 void scr_ni_shared_refresh(void);
 void scr_ni_exports_release_all(void); /* at exit, after Node stopped */
 void *scr_ni_value_out_begin(ScrDyn *v, struct ScrNodeValue *out, bool *ok);

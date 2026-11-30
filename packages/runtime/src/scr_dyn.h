@@ -2516,6 +2516,10 @@ double scr_dyn_math_fold(const ScrDyn *src, bool max, const ScrStr *what);
  * pending when a conversion throws. */
 double scr_dyn_math_fold_many(const ScrDyn *pack, double mode);
 int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee);
+/* Whether `callee` defines Symbol.hasInstance anywhere on its static chain,
+ * without calling it (an island class crossing asks before it registers a
+ * representative that would replace the hook). */
+int scr_dyn_has_instance_property(const ScrDyn *callee);
 /* JS String() over a dyn value (arrays join, [object Object], the error
  * encoding renders "name: message"); borrowed, result +1, never throws. */
 ScrStr *scr_dyn_display(const ScrDyn *d);

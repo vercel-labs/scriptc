@@ -94,6 +94,10 @@ static bool scr_dyn_class_reflection_fence(const ScrDyn *value) {
 
 /* Set by scr_node_island_handle.c in programs that link the island units. */
 const ScrNiDynOps *scr_ni_dyn_ops = NULL;
+/* Set by scr_node_island_export.c in programs that link the island units:
+ * whether a class value has crossed into an island. NULL in a program
+ * without islands, where nothing can replace a Symbol.hasInstance hook. */
+bool (*scr_ni_class_crossed_hook)(const ScrDyn *cls) = NULL;
 /* Set by the perf histogram unit the first time a thread builds a bucket
  * map: frees that thread's view as a worker thread exits (scr_worker.c reads
  * it). Defined here, in the unit every program links, so a program using
@@ -8636,6 +8640,20 @@ int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
   return truthy ? 1 : 0;
 }
 
+/* Whether `callee` defines Symbol.hasInstance anywhere on its static
+ * chain, without calling it. 0 when the runtime was never told the symbol. */
+int scr_dyn_has_instance_property(const ScrDyn *callee) {
+  if (!scr_has_instance_symbol || callee->kind != SCR_DYN_FUNC) return 0;
+  ScrDyn *hook = scr_dyn_symbol_key_get(callee, scr_has_instance_symbol, true);
+  if (scr_exc_pending()) {
+    scr_dyn_release(hook);
+    return 0;
+  }
+  int has = hook != NULL;
+  scr_dyn_release(hook);
+  return has;
+}
+
 /* `value instanceof Object`: whether Object.prototype is on the value's
  * prototype chain. Primitives answer false, and so does an object whose
  * chain ends in null first (Object.create(null), a null-prototype record).
@@ -13494,6 +13512,25 @@ void scr_dyn_symbol_field_set(ScrDyn *obj, ScrDyn *key, ScrDyn *value) {
 
 static ScrDyn *scr_dyn_define_symbol(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor) {
   if (target->kind == SCR_DYN_BYTES && !scr_bytes_symbol_write(target, key, false)) return NULL;
+  /* A class that crossed into a Node island answers `instanceof` through
+   * the island representative, which carries the hierarchy check; a
+   * Symbol.hasInstance hook added to it now would be silently replaced
+   * (the compiler refuses a hook declared on the class itself). */
+  if (scr_has_instance_symbol != NULL && target->kind == SCR_DYN_FUNC &&
+      scr_ni_class_crossed_hook != NULL && scr_ni_class_crossed_hook(target)) {
+    ScrStr *name = scr_dyn_symbol_storage_key(key);
+    ScrStr *wanted = scr_dyn_symbol_storage_key(scr_has_instance_symbol);
+    bool same = name != NULL && wanted != NULL && name->len == wanted->len &&
+                memcmp(name->data, wanted->data, name->len) == 0;
+    scr_str_release(name);
+    scr_str_release(wanted);
+    if (same) {
+      static const char message[] =
+          "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+      scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      return NULL;
+    }
+  }
   ScrDyn *receiver = scr_dyn_symbol_receiver(target);
   if (!receiver) {
     if (!scr_exc_pending()) {

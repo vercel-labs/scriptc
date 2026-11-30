@@ -44,6 +44,56 @@ exports.build = function (C) {
 };
 `;
 
+/* The same crossing with a class that defines its own instance test: the
+ * island representative would carry the bridge's Symbol.hasInstance instead,
+ * so the compiler refuses the crossing by name. */
+const hookedProgram = `"use strict";
+const { make } = require("island-ctor-pkg");
+class A {
+  constructor(n) {
+    this.v = n;
+  }
+  static [Symbol.hasInstance](value) {
+    return false;
+  }
+}
+const a = make(A);
+console.log("made", a.v, a instanceof A);
+`;
+
+/* An inherited hook is the same hazard: the subclass's representative would
+ * carry the bridge's check while the base class's hook should answer. */
+const inheritedHookProgram = `"use strict";
+const { make } = require("island-ctor-pkg");
+class Base {
+  static [Symbol.hasInstance](value) {
+    return false;
+  }
+}
+class A extends Base {
+  constructor(n) {
+    super();
+    this.v = n;
+  }
+}
+const a = make(A);
+console.log("made", a.v, a instanceof A);
+`;
+
+/* A hook added to the class value after the class statement is invisible to
+ * the compiler, so the crossing is refused when the class registers. */
+const definedHookProgram = `"use strict";
+const { make } = require("island-ctor-pkg");
+class A {
+  constructor(n) {
+    this.v = n;
+  }
+}
+Object.defineProperty(A, Symbol.hasInstance, { value: () => false });
+const a = make(A);
+console.log("made", a.v, a instanceof A);
+`;
+
 let dir = "";
 
 beforeAll(() => {
@@ -52,6 +102,9 @@ beforeAll(() => {
   mkdirSync(join(dir, "node_modules/island-ctor-pkg"), { recursive: true });
   writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}\n');
   writeFileSync(join(dir, "main.js"), program);
+  writeFileSync(join(dir, "hook.js"), hookedProgram);
+  writeFileSync(join(dir, "defined-hook.js"), definedHookProgram);
+  writeFileSync(join(dir, "inherited-hook.js"), inheritedHookProgram);
   writeFileSync(
     join(dir, "node_modules/island-ctor-pkg/package.json"),
     '{"name":"island-ctor-pkg","version":"1.0.0","main":"index.js"}\n',
@@ -77,6 +130,55 @@ describe("island code constructs a class the program passes in", () => {
     const native = await execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: dir });
     expect(native.stdout).toBe(node.stdout);
     expect(native.stdout).toBe("made 7 true\n");
+  });
+
+  test.skipIf(skip)("refuses a class whose Symbol.hasInstance hook would be replaced", async () => {
+    const result = await compile(join(dir, "hook.js"), {
+      outDir: join(dir, "out-hook"),
+      outPath: join(dir, "out-hook/main"),
+      sanitize,
+      libnode: pack!,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.diagnostics.map((d) => d.message).join("\n")).toContain(
+      "Symbol.hasInstance hook that crosses into a Node island",
+    );
+  });
+
+  test.skipIf(skip)("refuses a subclass that inherits the hook", async () => {
+    const result = await compile(join(dir, "inherited-hook.js"), {
+      outDir: join(dir, "out-inherited"),
+      outPath: join(dir, "out-inherited/main"),
+      sanitize,
+      libnode: pack!,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.diagnostics.map((d) => d.message).join("\n")).toContain(
+      "Symbol.hasInstance hook that crosses into a Node island",
+    );
+  });
+
+  test.skipIf(skip)("refuses a hook added to the class value before it crosses", async () => {
+    const result = await compile(join(dir, "defined-hook.js"), {
+      outDir: join(dir, "out-defined"),
+      outPath: join(dir, "out-defined/main"),
+      sanitize,
+      libnode: pack!,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    await expect(
+      execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: dir }),
+    ).rejects.toMatchObject({
+      stderr: expect.stringContaining(
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+      ),
+    });
+  });
+
+  test.skipIf(skip)("cleans up", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 });

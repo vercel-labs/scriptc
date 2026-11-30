@@ -1026,13 +1026,34 @@ static NiMethods *ni_methods_of_class(const ScrDyn *cls) {
   return NULL;
 }
 
+bool scr_ni_class_crossed(const ScrDyn *cls) {
+  return cls != NULL && cls->kind == SCR_DYN_FUNC && cls->v.fn.class_obj != NULL &&
+         ni_methods_of_class(cls) != NULL;
+}
+
+
 ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *ctor) {
+  /* The units every program links ask through this hook whether a class
+   * value has crossed (scr_json.c's symbol-keyed define). Installed here,
+   * on the registration path a class crosses through, before any hook can
+   * be defined on it: never from a constructor. */
+  scr_ni_class_crossed_hook = scr_ni_class_crossed;
   /* The island's thread only, as above (a shared module's accessor runs
    * there; nothing else calls this). */
   if (!scr_ni_main_thread()) return scr_dyn_retain(cls);
   if (cls->kind != SCR_DYN_FUNC || cls->v.fn.class_obj == NULL || cls->v.fn.sig == NULL ||
       strncmp(cls->v.fn.sig, "classval:", 9) != 0)
     return scr_dyn_retain(cls);
+  /* A class that defines Symbol.hasInstance (as a member or added to its
+   * value later) cannot cross: island code's `instanceof` asks the
+   * representative, which carries the bridge's hierarchy check, so the hook
+   * would be silently replaced where it would deny or throw. */
+  if (scr_dyn_has_instance_property(cls)) {
+    static const char message[] =
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return NULL;
+  }
   NiMethods *known = ni_methods_of_class(cls);
   if (known != NULL) {
     if (known->ctor == NULL && ctor->kind == SCR_DYN_FUNC) known->ctor = scr_dyn_retain(ctor);

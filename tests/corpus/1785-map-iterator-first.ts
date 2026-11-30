@@ -31,3 +31,26 @@ console.log(`after next delete: ${String(queue.keys().next().value)}`);
 queue.clear();
 queue.set(7, 70);
 console.log(`rebuilt: ${String(queue.keys().next().value)} ${String(queue.values().next().value)}`);
+
+// Non-simple receivers keep the checked receiver read: an array index, a call
+// result, a conditional, a record property and an optional chain.
+const maps: Map<string, number>[] = [new Map([["slot", 9]])];
+console.log(`array receiver: ${String(maps[0].keys().next().value)} ${String(maps[0].values().next().value)}`);
+const makeMap = (): Map<string, number> => new Map([["made", 4]]);
+console.log(`call receiver: ${String(makeMap().keys().next().value)}`);
+const left = new Map([["left", 1]]);
+const right = new Map([["right", 2]]);
+const chooseLeft = true;
+console.log(`conditional receiver: ${String((chooseLeft ? left : right).values().next().value)}`);
+const holder = { queue: new Map([["held", 3]]) };
+console.log(`record receiver: ${String(holder.queue.keys().next().value)}`);
+const maybe: Map<string, number> | undefined = new Map([["opt", 5]]);
+const noMap = (): Map<string, number> | undefined => undefined;
+console.log(`optional receiver: ${String(maybe?.keys().next().value)} ${String(noMap()?.keys().next().value)}`);
+const missing: Map<string, number>[] = [];
+try {
+  missing[0].keys();
+  console.log("missing receiver: no throw");
+} catch (error) {
+  console.log(`missing receiver: ${(error as Error).name}`);
+}

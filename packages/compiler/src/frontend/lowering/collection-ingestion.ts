@@ -742,6 +742,21 @@ export function lowerCollectionIteratorFirstValue(
   if (result === null || result.kind !== "union") return null;
   const undefinedTag = lowerer.armTag(result.unionId, UNDEFINED_T);
   if (undefinedTag < 0) return null;
+  // The fold reads the receiver as a typed map through the iteration
+  // primitives. A checked-dynamic or otherwise untyped receiver keeps the
+  // ordinary property-access lowering.
+  const expected = lowerer.mapTypeOf(lowerer.typeOf(input.source));
+  if (expected === null || expected.kind !== "map") return null;
+  // An array/tuple index read keeps an undefined arm in its lowered value
+  // even when the checker types the element as present. Keep the checked
+  // receiver read: the undefined arm throws Node's member-read TypeError and
+  // the present arm is the map the fold iterates.
+  const rawSource = lowerer.lowerExpr(input.source);
+  const checkedSource =
+    rawSource.type.kind === "map"
+      ? rawSource
+      : lowerer.runtimeOptionalPropertyReceiver(input.source, rawSource, expected, input.selection);
+  if (checkedSource === null || checkedSource.type.kind !== "map") return null;
   const source = lowerer.declareHiddenLocal("%mapIterSrc", collection);
   const index = lowerer.declareHiddenLocal("%mapIterIx", F64);
   index.mutable = true;
@@ -759,7 +774,7 @@ export function lowerCollectionIteratorFirstValue(
       ? intrinsic("iterKey", collection.key, [ixRef()])
       : intrinsic("iterValue", collection.value, [ixRef()]);
   const stmts: IrStmt[] = [
-    { kind: "varDecl", localId: source.id, init: lowerer.lowerExpr(input.source), loc },
+    { kind: "varDecl", localId: source.id, init: checkedSource, loc },
     {
       kind: "varDecl",
       localId: first.id,

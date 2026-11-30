@@ -12302,8 +12302,22 @@ static ScrDyn *scr_http_dynh_req_get(void *h, const char *key, size_t key_len) {
     scr_net_sock_release(s);
     return d;
   }
+  if (strcmp(key, "stream") == 0) {
+    /* Node's compat request exposes the HTTP/2 stream it is carried on. */
+    void *st = scr_http_req_h2_stream(r); /* +1 */
+    if (st == NULL) return scr_dyn_retain(scr_dyn_undefined());
+    ScrDyn *d = scr_dyn_new_handle(st, SCR_DYNH_H2_STREAM);
+    scr_http_h2_ops->release(st); /* the handle holds its own reference */
+    return d;
+  }
   if (strcmp(key, "aborted") == 0) return scr_dyn_new_bool(r->aborted);
-  if (strcmp(key, "complete") == 0) return scr_dyn_new_bool(r->ended);
+  if (strcmp(key, "complete") == 0) {
+    /* Over an HTTP/2 stream the compat request is complete once the message
+     * ended or was aborted, Node's IncomingMessage over h2 (a reset message
+     * takes no more body). */
+    if (r->http2) return scr_dyn_new_bool(r->ended || r->aborted);
+    return scr_dyn_new_bool(r->ended);
+  }
   if (strcmp(key, "destroyed") == 0) return scr_dyn_new_bool(scr_http_req_destroyed_flag(r));
   if (strcmp(key, "signal") == 0) return scr_http_req_signal(r);
   if (strcmp(key, "readable") == 0) return scr_dyn_new_bool(scr_http_req_readable(r));
@@ -12940,6 +12954,13 @@ static ScrDyn *scr_http_dynh_res_get(void *h, const char *key, size_t key_len) {
   (void)key_len;
   if (strcmp(key, "statusCode") == 0) return scr_dyn_new_num(scr_http_res_status_get(r));
   if (strcmp(key, "statusMessage") == 0) {
+    if (r->req_ref != NULL && r->req_ref->http2) {
+      /* HTTP/2 has no reason phrase: the compat response answers "". */
+      ScrStr *reason = scr_str_new("", 0);
+      ScrDyn *d = scr_dyn_new_str(reason);
+      scr_str_release(reason);
+      return d;
+    }
     ScrStr *s = scr_http_res_status_msg_get(r);
     if (!s) return scr_dyn_retain(scr_dyn_undefined());
     ScrDyn *d = scr_dyn_new_str(s);

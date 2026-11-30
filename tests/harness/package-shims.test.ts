@@ -474,7 +474,10 @@ describe("package shims", () => {
   }, 180_000);
 
   test("undici7: a generator body's failing return() does not kill the process", async () => {
-    const { dir, binary } = await buildInCase("undici7", "undici-stalled-body-generator-finally.ts");
+    const { dir, binary } = await buildInCase(
+      "undici7",
+      "undici-stalled-body-generator-finally.ts",
+    );
     const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
     const out = await run(binary, [], dir);
     expect(out).toBe("rejected UND_ERR_SOCKET\nsurvived\n");

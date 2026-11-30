@@ -1314,12 +1314,28 @@ static void scr_http_req_mark_destroyed(ScrHttpReq *r) {
   }
 }
 
+static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
+
 /* The transport half: the h2 stream or the socket, whichever backs the
  * message. */
 static void scr_http_req_teardown_transport(ScrHttpReq *r) {
   if (r->h2_stream != NULL) {
     scr_http_h2_ops->destroy(r->h2_stream);
     return;
+  }
+  /* A response whose held body completed parked the exchange's closes
+   * (close_after_end/close_client) for the drain that would fire 'end'.
+   * Destroying the message releases them now, through the response's own
+   * back-reference: once the socket is back in the agent's pool it no
+   * longer names the client, so the socket-teardown path cannot. */
+  if (r->close_after_end || r->close_client != NULL) {
+    r->close_after_end = false;
+    ScrHttpClientReq *held = r->close_client;
+    r->close_client = NULL;
+    if (held != NULL) {
+      scr_http_client_queue_close(held);
+      scr_http_client_release(held);
+    }
   }
   /* Node's order for a destroyed request: 'aborted', then the request's
    * 'close', and the response's close after it — the request's close is
@@ -9645,7 +9661,11 @@ static void scr_http_client_response_done(ScrHttpConn *conn) {
   /* Node's order: the REQUEST's 'close' precedes the response's. A held
    * body defers 'end' — and both closes follow it, so the drain that fires
    * 'end' queues them. */
-  if (res != NULL && res->end_pending) {
+  /* A message destroyed or already closed never parks: there is no drain
+   * left to fire its 'end', and the parked client reference would outlive
+   * the exchange (a paused response destroyed on a keep-alive agent). */
+  if (res != NULL && res->end_pending && !res->destroyed && !res->local_destroy &&
+      !res->close_emitted) {
     res->close_after_end = true;
     res->close_client = scr_http_client_retain(c);
   } else {

@@ -49,6 +49,68 @@ async function castWrapper(): Promise<void> {
   }
 }
 
-void moduleAlias();
-void globalDigest();
-void castWrapper();
+
+// A reassigned binding is not the module: its replacement object's own
+// methods run, and a factory's subtle and webcrypto members kept in const
+// aliases are application objects, not the native surface.
+let swapped: any = crypto;
+swapped = {
+  webcrypto: {
+    subtle: {
+      digest() {
+        throw new Error("reassigned-swap");
+      },
+    },
+  },
+};
+
+function appSurface(): { subtle: SubtleCrypto; webcrypto: Crypto } {
+  return {
+    subtle: {
+      digest() {
+        throw new Error("alias-subtle");
+      },
+    } as unknown as SubtleCrypto,
+    webcrypto: {
+      subtle: {
+        digest() {
+          throw new Error("alias-webcrypto");
+        },
+      },
+    } as unknown as Crypto,
+  };
+}
+
+async function provenanceCases(): Promise<void> {
+  try {
+    await swapped.webcrypto.subtle.digest("SHA-256", new Uint8Array([9]));
+    console.log("reassigned no throw");
+  } catch (e) {
+    console.log("reassigned threw", (e as Error).message);
+  }
+  const app = appSurface();
+  const s = app.subtle;
+  try {
+    await s.digest("SHA-256", new Uint8Array([10]));
+    console.log("alias subtle no throw");
+  } catch (e) {
+    console.log("alias subtle threw", (e as Error).message);
+  }
+  const w = app.webcrypto;
+  try {
+    await w.subtle.digest("SHA-256", new Uint8Array([11]));
+    console.log("alias webcrypto no throw");
+  } catch (e) {
+    console.log("alias webcrypto threw", (e as Error).message);
+  }
+}
+
+
+async function main(): Promise<void> {
+  await moduleAlias();
+  await globalDigest();
+  await castWrapper();
+  await provenanceCases();
+}
+
+void main();

@@ -5853,6 +5853,10 @@ export class Lowerer {
    * (noteDeferredRefusal), one per statement. Warnings, so they leave with
    * the divergences and never fail the build. */
   readonly deferredRefusalWarnings: ScrDiagnostic[] = [];
+  /** The statements of a JavaScript source whose compile fence stays a BUILD
+   * ERROR (refuseFenceDeferral): a top-level statement that always runs, or a
+   * check whose answer is a run-time fact, has no fence to defer to. */
+  readonly hardFenceStmts = new Set<ts.Node>();
   /** SC6016 warnings: `value as unknown as T` where T is a layout type the
    * value's static type cannot have (noteCastThroughUnknown), one per cast.
    * The cast is still checked when it runs; the warning names it first. */
@@ -17734,6 +17738,11 @@ export class Lowerer {
       )
     )
       this.deferredRefusalWarnings.push(diag);
+  }
+
+  /** Keep `stmt`'s compile fence a build error in a JavaScript source. */
+  refuseFenceDeferral(stmt: ts.Node): void {
+    this.hardFenceStmts.add(stmt);
   }
 
   /** SC6016 for a double assertion whose target layout the source's static

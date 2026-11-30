@@ -2799,13 +2799,33 @@ export function lowerInExpression(
       const info = lowerer.classes.get(receiverIr.className);
       const key = classSymbolKeyOf(lowerer, expr.left);
       const slot = key?.fieldName ?? literalRegistrySlot(lowerer, expr.left);
+      const instanceField = info !== undefined && slot !== null && info.fields.has(slot);
       const declared =
         info !== undefined &&
         slot !== null &&
         (lowerer.findMethodOn(info, slot) !== null ||
-          info.fields.has(slot) ||
+          instanceField ||
           (key !== null && info.symbolFields?.has(key.identity) === true));
       if (declared) {
+        // A method lives on the class prototype, which a replaced prototype
+        // takes away (`Object.setPrototypeOf(instance, null)`), and no
+        // runtime helper answers a symbol-keyed `in`: the answer is a
+        // run-time fact, so the check refuses instead of folding a wrong
+        // true. An instance field is an own property and survives.
+        if (!instanceField && reprototypedReceiver(lowerer, expr.right) !== null) {
+          // A JavaScript source defers an ordinary fence to run time, which
+          // would throw where the check runs: this one is a compile fence.
+          for (let p: ts.Node | undefined = expr.parent; p !== undefined; p = p.parent) {
+            if (!ts.isStatement(p)) continue;
+            lowerer.refuseFenceDeferral(p);
+            break;
+          }
+          lowerer.unsupported(
+            "SC1090",
+            expr,
+            "a symbol-keyed 'in' check on an instance with a replaced class prototype (for a prototype member the answer is a run-time fact)",
+          );
+        }
         return {
           kind: "seqExpr",
           stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(expr.right), loc }],

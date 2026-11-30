@@ -7742,6 +7742,14 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
       ScrBytes *raw = scr_bytes_raw_view(body->v.bytes);
       body_bytes = scr_bytes_copy(raw);
       scr_bytes_release(raw);
+    } else if (scr_array_buffer_is(body)) {
+      /* extractBody: an ArrayBuffer body is its bytes. A
+       * SharedArrayBuffer is not a BodyInit, so Node stringifies that one
+       * and it keeps the string arm below. */
+      ScrBytes *view = scr_bytes_buffer_source(body);
+      if (!view) goto fail;
+      body_bytes = scr_bytes_copy(view);
+      scr_bytes_release(view);
     } else {
       ScrStr *text =
           body->kind == SCR_DYN_STR
@@ -8718,6 +8726,16 @@ ScrPromise *scr_fetch_static(ScrStr *url, ScrDyn *init) {
     }
     body = coerced_body;
     form_body = true;
+  }
+  if (body_present && !form_body && !body_stream && body->kind != SCR_DYN_STR &&
+      body->kind != SCR_DYN_BYTES && scr_array_buffer_is(body)) {
+    /* A sent ArrayBuffer body is its bytes; a SharedArrayBuffer is
+     * stringified like any other non-BodyInit value. */
+    ScrBytes *view = scr_bytes_buffer_source(body);
+    if (!view) return sf_reject_now(promise, "fetch failed");
+    coerced_body = scr_dyn_new_bytes(view);
+    scr_bytes_release(view);
+    body = coerced_body;
   }
   if (body_present && !form_body && body->kind != SCR_DYN_STR &&
       body->kind != SCR_DYN_BYTES && !body_stream) {

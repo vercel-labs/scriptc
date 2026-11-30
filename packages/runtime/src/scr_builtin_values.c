@@ -174,10 +174,14 @@ ScrBytes *scr_buffer_alloc_value(const ScrDyn *size, const ScrDyn *fill, const S
  * encoding, whose name must be one Node knows. +1 or NULL. */
 ScrDyn *scr_fs_realpath_value(const ScrDyn *path, const ScrDyn *options, bool native) {
   const ScrDyn *encoding = NULL;
+  /* A typed object literal reaches this call as a typed reference; its
+   * ordinary view carries the field (Node accepts any object here). */
+  ScrDyn *view = NULL;
   if (options->kind == SCR_DYN_STR) {
     encoding = options;
-  } else if (options->kind == SCR_DYN_OBJ) {
-    encoding = scr_dyn_obj_get(options, "encoding", 8);
+  } else if (options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_TYPED_REF) {
+    if (options->kind == SCR_DYN_TYPED_REF) view = scr_dyn_typed_ref_materialize((ScrDyn *)options);
+    encoding = scr_dyn_obj_get(view ? view : options, "encoding", 8);
   } else if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_NULL &&
              options->kind != SCR_DYN_FUNC) {
     scr_dyn_arg_type_fail("options", "of type string or an instance of Object", options);
@@ -214,10 +218,12 @@ ScrDyn *scr_fs_realpath_value(const ScrDyn *path, const ScrDyn *options, bool na
                        (int)(shown->len > 160 ? 160 : shown->len), shown->data);
       scr_str_release(shown);
       scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_INVALID_ARG_VALUE");
+      scr_dyn_release(view);
       return NULL;
     }
     canonical = found;
   }
+  scr_dyn_release(view);
   ScrStr *p;
   if (scr_dyn_native_url_is(path)) {
     p = scr_url_to_path(path->v.handle.ptr);

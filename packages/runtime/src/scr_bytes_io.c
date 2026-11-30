@@ -2201,6 +2201,14 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
       ownedBuffer = scr_dyn_retain((ScrDyn *)options);
       options = ARG(2);
       buffer = ownedBuffer;
+    } else if (!readOp && (count == 2 || (count == 3 && ARG(2)->kind != SCR_DYN_NUM))) {
+      /* write(fd, buffer[, options], cb): the buffer is the first
+       * argument; the options object (absent in the three-argument form,
+       * where the buffer's whole length is written at the current offset)
+       * carries offset, length and position. */
+      ownedBuffer = scr_dyn_retain((ScrDyn *)options);
+      options = count == 3 && !scr_fs_dyn_absent(ARG(2)) ? ARG(2) : NULL;
+      buffer = ownedBuffer;
     } else buffer = options;
     ScrBytes *bytes = buffer && buffer->kind == SCR_DYN_BYTES ? scr_dyn_bytes_unbox(buffer) : NULL;
     if (!bytes) {
@@ -2213,15 +2221,17 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
       scr_dyn_release(ownedBuffer);
       return NULL;
     } else {
-      double offset = ownedBuffer ? scr_fs_cb_option_number(options, "offset", 0) : scr_fs_cb_number(ARG(2), "offset", 0);
+      double offset = ownedBuffer ? (options ? scr_fs_cb_option_number(options, "offset", 0) : 0)
+                                  : scr_fs_cb_number(ARG(2), "offset", 0);
       double length = bytes->len - offset;
-      if (ownedBuffer) length = scr_fs_cb_option_number(options, "length", length);
-      else if (readOp && count >= 4) length = readLength;
+      if (ownedBuffer) {
+        if (options) length = scr_fs_cb_option_number(options, "length", length);
+      } else if (readOp && count >= 4) length = readLength;
       else length = scr_fs_cb_number(ARG(3), "length", length);
       /* The position option is read once, so a getter runs once. A bigint
        * read position takes readSync's range check against `length |= 0`
        * and reads at its exact value: a double would round it past 2^53. */
-      ScrDyn *positionValue = ownedBuffer ? scr_fs_cb_option(options, "position")
+      ScrDyn *positionValue = ownedBuffer ? (options ? scr_fs_cb_option(options, "position") : NULL)
                                           : scr_dyn_retain(ARG(4));
       bool bigPosition = readOp && positionValue && positionValue->kind == SCR_DYN_BIGINT;
       double position = bigPosition || !positionValue

@@ -275,7 +275,14 @@ declare module "fs/promises" {
     path: string | Uint8Array | URL,
     options?: import("node:fs").StatFsOptions,
   ): Promise<import("node:fs").StatsFs | import("node:fs").BigIntStatsFs>;
-  export function realpath(path: string | URL): Promise<string>;
+  export function realpath(
+    path: string | URL,
+    options: { encoding: "buffer" } | "buffer",
+  ): Promise<Buffer>;
+  export function realpath(
+    path: string | URL,
+    options?: BufferEncoding | { encoding?: BufferEncoding },
+  ): Promise<string>;
   /* Node's promise lstat never reads throwIfNoEntry: a missing entry always
    * rejects, so the result never carries the undefined arm. */
   export function lstat(path: string | URL): Promise<import("node:fs").Stats>;

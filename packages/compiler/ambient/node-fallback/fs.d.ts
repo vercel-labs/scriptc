@@ -727,9 +727,23 @@ declare module "node:fs" {
   export function fstatSync(fd: number, options: StatSyncOptions): Stats | BigIntStats;
   /* realpath(3) — resolves symlinks, `.`/`..`, throwing Node's fs error
    * shapes for missing paths. */
-  export function realpathSync(path: string | URL): string;
+  /* The encoding options make the result a Buffer ("buffer" / the utf8
+   * default give a string); the Buffer overloads come first so a literal
+   * "buffer" picks them. */
+  export function realpathSync(
+    path: string | URL,
+    options: { encoding: "buffer" } | "buffer",
+  ): Buffer;
+  export function realpathSync(
+    path: string | URL,
+    options?: BufferEncoding | { encoding?: BufferEncoding },
+  ): string;
   export namespace realpathSync {
-    function native(path: string | URL): string;
+    function native(path: string | URL, options: { encoding: "buffer" } | "buffer"): Buffer;
+    function native(
+      path: string | URL,
+      options?: BufferEncoding | { encoding?: BufferEncoding },
+    ): string;
   }
   /* statfs(2)/statvfs(3) — the filesystem-capacity snapshot (the fields
    * Node's statfsSync reports; bavail × bsize is the free-space probe). */

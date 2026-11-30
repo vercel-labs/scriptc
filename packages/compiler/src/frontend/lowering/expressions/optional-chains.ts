@@ -46,7 +46,7 @@ import { constituentTypes } from "../../ts7/checker.js";
 function chainTailDot(
   lowerer: Lowerer,
   expr: ts.Expression,
-): ts.PropertyAccessExpression | ts.ElementAccessExpression | null {
+): ts.PropertyAccessExpression | ts.ElementAccessExpression | ts.CallExpression | null {
   let cur: ts.Expression = expr;
   for (;;) {
     // An active chain's bound receiver read is a LEAF — its own token
@@ -57,9 +57,26 @@ function chainTailDot(
       continue;
     }
     if (ts.isCallExpression(cur)) {
-      // `f?.()` steps route through their own entry (or are being
-      // handled); a deeper token under one is that chain's business.
-      if (cur.questionDotToken) return null;
+      if (cur.questionDotToken) {
+        // The token sits on a CALL under the tail (`x?.m?.().p()`): the
+        // guarded step is the CALLEE, and the steps above it run only when
+        // that callee was present. Guarding the call's RESULT instead
+        // cannot tell an absent callee (short-circuit) from a present
+        // callee that returned undefined (the steps above run and throw
+        // where Node throws). A step already being handled is this
+        // chain's own body re-lowering; its own token was consumed.
+        if (lowerer.chainHandled.has(cur)) {
+          cur = cur.expression;
+          continue;
+        }
+        // Only a checked-dynamic callee (an untyped one) takes this route:
+        // its value IS the chain's short-circuit answer, so the tail's
+        // guard can sit on the callee. A typed callee's tail keeps its own
+        // lowering.
+        const calleeType = lowerer.checker.getTypeAtLocation(cur.expression);
+        if ((calleeType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null;
+        return cur;
+      }
       cur = cur.expression;
       continue;
     }
@@ -670,7 +687,11 @@ export function lowerOptionalChain(
       }
       cur = next;
     }
-    if (!lowerer.chainNarrowedType.has(dotNode)) {
+    // A CALL dot is not narrowed: the guard proves the CALLEE present, not
+    // its result. A present callee answering undefined leaves the steps
+    // above it reading that value, where Node throws — the receiver keeps
+    // its checked union so the read traps.
+    if (!ts.isCallExpression(dotNode) && !lowerer.chainNarrowedType.has(dotNode)) {
       lowerer.chainNarrowedType.set(
         dotNode,
         lowerer.checker.getNonNullableType(lowerer.checker.getTypeAtLocation(dotNode)),

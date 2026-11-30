@@ -5198,6 +5198,20 @@ function lowerChainTailMethodCall(
   if (access.questionDotToken || call.questionDotToken) return null;
   if (lowerer.chainRecvByNode.has(access.expression)) return null;
   if (!hasOptionalChainGuard(access.expression, lowerer)) return null;
+  // A tail over an OPTIONAL CALL on a checked-dynamic callee
+  // (`x?.m?.().p()`, `x` untyped): guard the ORIGINAL callee, not the
+  // chain's result. The chain machinery binds the callee and lowers the
+  // call and the steps above it inside that guard, so a present callee
+  // answering undefined reaches those steps — and throws where Node
+  // throws — while a nullish callee short-circuits without evaluating
+  // them. A guard on the completed result cannot tell the two apart. A
+  // typed callee keeps the path below (its tail's chain type carries the
+  // member check).
+  if (ts.isCallExpression(access.expression) && access.expression.questionDotToken) {
+    const result = lowerer.checker.getTypeAtLocation(access.expression);
+    if ((result.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
+      return lowerer.lowerOptionalChain(call);
+  }
   const value = tryLowerExpression(lowerer, access.expression);
   if (value?.type.kind !== "union") return null;
   const unionId = value.type.unionId;

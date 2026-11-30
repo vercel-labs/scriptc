@@ -1814,7 +1814,11 @@ export interface IrClassDef {
   /** Stable symbol identities for public instance layout fields: the
    * module global holding the key, or the name of the well-known symbol
    * (`toStringTag` for `Symbol.toStringTag`). */
-  symbolFields?: ({ field: string } & ({ globalId: string } | { wellKnown: string }))[];
+  symbolFields?: ({ field: string } & (
+    | { globalId: string }
+    | { wellKnown: string }
+    | { registry: string }
+  ))[];
   /** RUNTIME-PROVIDED class (the builtin Error hierarchy): the struct, RC
    * helpers, and vtable live in the runtime (ScrError / scr_error_*), so
    * backends emit no definitions for it — only the preorder-interval

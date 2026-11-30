@@ -1,5 +1,11 @@
 import { primitiveConstructorOr } from "./lower-exprs.js";
-import { TO_STRING_TAG_FIELD, wellKnownSymbolOfField } from "./symbol-fields.js";
+import {
+  TO_STRING_TAG_FIELD,
+  registeredSymbolDescriptionOf,
+  symbolIdentityValue,
+  type ClassSymbolIdentity,
+  wellKnownSymbolOfField,
+} from "./symbol-fields.js";
 import { InternalCompilerError } from "../../errors.js";
 import { dynUndefinedExpr, helperLoc, nodeThrowExpr, numLit, varRef } from "../../ir/build.js";
 import { classKeyHash, classValueSlot, classValueSlotBits } from "../../ir/class-key-index.js";
@@ -335,15 +341,15 @@ function symbolMemberKey(
   if (info.symbolFields !== undefined) {
     for (const [symbol, member] of info.symbolFields) {
       if (member !== name) continue;
-      const global = lowerer.globalsBySymbol.get(symbol);
-      if (global) return lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN);
+      const value = symbolIdentityValue(lowerer, symbol, loc);
+      if (value) return lowerer.coerceToExpected(value, DYN);
     }
   }
   if (info.symbolMethods !== undefined) {
     for (const [symbol, member] of info.symbolMethods) {
       if (member !== name) continue;
-      const global = lowerer.globalsBySymbol.get(symbol);
-      if (global) return lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN);
+      const value = symbolIdentityValue(lowerer, symbol, loc);
+      if (value) return lowerer.coerceToExpected(value, DYN);
     }
   }
   return null;
@@ -3484,8 +3490,13 @@ export class ClassDynamicDispatch {
       if (info.symbolFields && info.def.symbolFields === undefined) {
         info.def.symbolFields = [...info.symbolFields].flatMap(
           ([symbol, field]): NonNullable<IrClassDef["symbolFields"]> => {
-            const global = lowerer.globalsBySymbol.get(symbol);
-            if (global?.type.kind === "symbol") return [{ field, globalId: global.id }];
+            if (typeof symbol !== "string") {
+              const global = lowerer.globalsBySymbol.get(symbol);
+              if (global?.type.kind === "symbol") return [{ field, globalId: global.id }];
+            } else {
+              const registry = registeredSymbolDescriptionOf(symbol);
+              if (registry !== null) return [{ field, registry }];
+            }
             const wellKnown = wellKnownSymbolOfField(field);
             return wellKnown === null ? [] : [{ field, wellKnown }];
           },
@@ -6240,13 +6251,13 @@ export class ClassDynamicDispatch {
         };
         if (dispatch.dynamicKey) {
           const symbols = new Map<string, IrExpr>();
-          const symbolEntries: [ts.Symbol, string][] = [];
+          const symbolEntries: [ClassSymbolIdentity, string][] = [];
           if (info.symbolFields)
             for (const [symbol, name] of info.symbolFields) symbolEntries.push([symbol, name]);
           if (info.symbolMethods)
             for (const [symbol, name] of info.symbolMethods) symbolEntries.push([symbol, name]);
           for (const [symbol, name] of symbolEntries) {
-            const declaration = symbol.valueDeclaration;
+            const declaration = typeof symbol === "string" ? undefined : symbol.valueDeclaration;
             // Module-scope consts and CommonJS key-table properties
             // (classSymbolKeyOfSymbol) both hold their key in a global.
             if (
@@ -6254,11 +6265,12 @@ export class ClassDynamicDispatch {
               ((ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)) ||
                 ts.isPropertyAssignment(declaration))
             ) {
-              const global = lowerer.globalsBySymbol.get(symbol);
-              if (global)
+              const symbolValue =
+                typeof symbol === "string" ? null : lowerer.globalsBySymbol.get(symbol);
+              if (symbolValue)
                 symbols.set(
                   name,
-                  lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN),
+                  lowerer.coerceToExpected(varRef(symbolValue.id, symbolValue.type, loc), DYN),
                 );
             } else if (wellKnownSymbolOfField(name) !== null) {
               // A field keyed by a well-known symbol (Symbol.toStringTag).

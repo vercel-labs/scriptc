@@ -1,5 +1,7 @@
 /* instanceof and in, including private-name and runtime-key in. */
 import { withoutParentheses } from "../../outer-expressions.js";
+import { classSymbolKeyOf } from "../symbol-fields.js";
+import { literalRegistrySlot } from "../symbol-methods.js";
 import { reprototypedGuard, reprototypedReceiver } from "../reprototyped-reads.js";
 import { mayReplacePrototype } from "../class-method-mutations.js";
 import { consoleHasKey, isConsoleExpression } from "../coercions/console-records.js";
@@ -2788,6 +2790,32 @@ export function lowerInExpression(
   // instance; a literal or a name is read where the guard needs it.
   const keyNode = withoutParentheses(expr.left);
   const keyType = lowerer.mapTypeOf(lowerer.typeOf(expr.left))?.kind;
+  // `Symbol.for(<name>) in instance` where the class declares that
+  // symbol-keyed member: its prototype carries the member, so the answer is
+  // true (the receiver still evaluates first).
+  if (keyType === "symbol") {
+    const receiverIr = lowerer.mapTypeOf(lowerer.typeOf(expr.right));
+    if (receiverIr?.kind === "object") {
+      const info = lowerer.classes.get(receiverIr.className);
+      const key = classSymbolKeyOf(lowerer, expr.left);
+      const slot = key?.fieldName ?? literalRegistrySlot(lowerer, expr.left);
+      const declared =
+        info !== undefined &&
+        slot !== null &&
+        (lowerer.findMethodOn(info, slot) !== null ||
+          info.fields.has(slot) ||
+          (key !== null && info.symbolFields?.has(key.identity) === true));
+      if (declared) {
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(expr.right), loc }],
+          result: { kind: "boolLit", value: true, type: BOOL, loc },
+          type: BOOL,
+          loc,
+        };
+      }
+    }
+  }
   if (keyType === "string" && !ts.isStringLiteralLike(keyNode) && !ts.isIdentifier(keyNode)) {
     const receiver = reprototypedReceiver(lowerer, expr.right);
     if (receiver !== null) {

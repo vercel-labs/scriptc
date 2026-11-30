@@ -4006,7 +4006,7 @@ export class Lowerer {
   readonly registeredClassSymbols = new Map<string, ts.Symbol>();
   /** Symbol-key identities by description, in resolution order (the slot
    * ordinals of key-table keys — symbolKeyOf). */
-  readonly symbolFieldIdentities = new Map<string, ts.Symbol[]>();
+  readonly symbolFieldIdentities = new Map<string, (ts.Symbol | string)[]>();
   readonly httpClientFnBindings = new Map<ts.Symbol, HttpClientFnBinding>();
   streamPropMutatedSyms: Set<ts.Symbol> | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */

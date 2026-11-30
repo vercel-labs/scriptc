@@ -3525,6 +3525,14 @@ static void ni_host_listen(uint32_t event, const char *name, uint32_t listener, 
   NI_MARK_END;
 }
 
+/* A signal listener of process.emit threw in the island: Node propagates
+ * it to the emitting caller, so it becomes the runtime's pending exception
+ * (the same way native listeners' throws already travel). */
+static void ni_host_emit_threw(const ScrNodeValue *value) {
+  ScrDyn *thrown = scr_ni_value_in(value);
+  scr_dyn_throw(thrown); /* moves */
+}
+
 static const ScrNodeBridgeHost ni_host = {
     &ni_host_settle,
     &ni_host_exit,
@@ -3556,6 +3564,7 @@ static const ScrNodeBridgeHost ni_host = {
     &scr_ni_host_bind,
     &scr_ni_host_holds,
     &scr_ni_host_export_symbol,
+    &ni_host_emit_threw,
 };
 
 typedef struct {
@@ -3869,7 +3878,7 @@ static void ni_start(void) {
     ni_fatal(message);
   }
   const ScrNodeBridge *bridge = entry();
-  if (bridge == NULL || bridge->abi != SCR_NODE_BRIDGE_ABI) {
+  if (bridge == NULL || !scr_node_bridge_abi_ok(bridge->abi)) {
     char message[8192];
     snprintf(message, sizeof message,
              "scriptc: the libnode pack at %s has an incompatible bridge (ABI %u; this program "

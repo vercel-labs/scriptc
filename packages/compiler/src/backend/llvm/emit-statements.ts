@@ -105,8 +105,13 @@ import {
   speculativeWriteTarget,
 } from "./speculative-integers.js";
 import {
+  emitConcatAddCheck,
+  emitConcatCheck,
   emitConcatInputs,
-  emitMixedConcat,
+  emitMixedConcatCall,
+  emitMixedConcatCheck,
+  emitMixedConcatInputs,
+  type MixedConcatSlots,
   numberPart,
   stringParts,
 } from "./string-construction.js";
@@ -551,7 +556,15 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (emitter.checkedInt32Array(s.arr)) {
         // An int32 array with checked stores: the int32 arm stores an int32
         // value, and widens the array for any other first.
-        emitter.emitPublishedArrayGuard(arr.name, s.arr.type, 0, idx.name);
+        emitter.emitPublishedArrayGuard(
+          arr.name,
+          s.arr.type,
+          0,
+          idx.name,
+          f64Lit(0),
+          null,
+          emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
+        );
         const elem = s.arr.type.elem;
         const proven = emitter.provenDenseIndex(s.arr, s.index);
         emitter.emitByElementKind(arr.name, null, (acc, widened) => {
@@ -563,19 +576,59 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       const acc = emitter.arrayAccess(s.arr, s.arr.type.elem);
       const int32 = emitter.emitInt32KindStoreCheck(s.arr, v, s.value);
-      emitter.emitPublishedArrayGuard(arr.name, s.arr.type, 0, idx.name);
-      if (acc === "ref") emitter.toHeap(v);
-      emitDenseArraySet(
-        emitter,
+      const noOp = emitter.emitPublishedArrayGuard(
         arr.name,
-        idx,
-        s.index,
-        acc,
-        s.arr.type.elem,
-        v.name,
-        emitter.provenDenseIndex(s.arr, s.index),
-        int32,
+        s.arr.type,
+        0,
+        idx.name,
+        f64Lit(0),
+        null,
+        emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
       );
+      if (noOp === null) {
+        if (acc === "ref") emitter.toHeap(v);
+        emitDenseArraySet(
+          emitter,
+          arr.name,
+          idx,
+          s.index,
+          acc,
+          s.arr.type.elem,
+          v.name,
+          emitter.provenDenseIndex(s.arr, s.index),
+          int32,
+        );
+        break;
+      }
+      {
+        // A sloppy-mode write to a frozen array is ignored: the guard
+        // answers "no write" there and the store is skipped. The value's
+        // reference moves into the array only on the storing path; the
+        // discarded write releases it, as the frame would have.
+        const B = emitter.B;
+        const skip = B.newLabel("arrset.skip");
+        const run = B.newLabel("arrset.run");
+        const join = B.newLabel("arrset.join");
+        B.condBr(noOp, skip, run);
+        B.startBlock(run);
+        if (acc === "ref") emitter.toHeap(v);
+        emitDenseArraySet(
+          emitter,
+          arr.name,
+          idx,
+          s.index,
+          acc,
+          s.arr.type.elem,
+          v.name,
+          emitter.provenDenseIndex(s.arr, s.index),
+          int32,
+        );
+        B.br(join);
+        B.startBlock(skip);
+        if (acc === "ref") emitter.releaseHeap(v.name, s.arr.type.elem);
+        B.br(join);
+        B.startBlock(join);
+      }
       break;
     }
     case "arraySetLength": {
@@ -600,7 +653,26 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         B.line(`call void @scr_arr_reserve_len(ptr ${arr.name}, double ${length.name})`);
         break;
       }
-      emitter.emitPublishedArrayGuard(arr.name, s.arr.type, s.pop === true ? 2 : 3);
+      // A sloppy-mode length store on a frozen array is ignored: the
+      // guard answers "no write" and the store is skipped.
+      const lengthNoOp =
+        s.pop === true
+          ? emitter.emitPublishedArrayGuard(arr.name, s.arr.type, 2)
+          : emitter.emitPublishedArrayGuard(
+              arr.name,
+              s.arr.type,
+              3,
+              f64Lit(0),
+              f64Lit(0),
+              null,
+              emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
+            );
+      const lengthDone = B.newLabel("arr.len.done");
+      if (lengthNoOp !== null) {
+        const run = B.newLabel("arr.len.run");
+        B.condBr(lengthNoOp, lengthDone, run);
+        B.startBlock(run);
+      }
       emitter.declare(`declare void @scr_arr_set_len(ptr, double)`);
       // Assigning the current length (a reused work array reset to where
       // it already is) changes nothing: the runtime's validation accepts
@@ -611,7 +683,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         lenNumber = B.tmp(),
         same = B.tmp();
       const resize = B.newLabel("arr.len.set"),
-        done = B.newLabel("arr.len.done");
+        done = lengthDone;
       B.line(`${lenPtr} = getelementptr inbounds %ScrArr, ptr ${arr.name}, i32 0, i32 1`);
       emitter.markMemoryPointer(lenPtr, "array:header");
       loadArrCount(emitter, len, lenPtr, emitter.fieldAliasAttachment(lenPtr));
@@ -3541,6 +3613,18 @@ export function emitStringSelfConcatAssign(
   const right = mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix])[0]!;
   const b = emitter.binding(localId);
   const B = emitter.B;
+  // The length check runs before the binding's reference goes (the unlink
+  // below is what lets the concat write in place): a result past Node's
+  // maximum string length throws its RangeError with the binding unchanged.
+  let slots: MixedConcatSlots | null = null;
+  if (charCode !== null) {
+    emitConcatAddCheck(emitter, snapshot.name);
+  } else if (right === null) {
+    slots = emitMixedConcatInputs(emitter, inputs);
+    emitMixedConcatCheck(emitter, snapshot.name, slots);
+  } else {
+    emitConcatCheck(emitter, snapshot.name, right.name);
+  }
   if (b.kind === "boxed") {
     // set_ref(NULL) unlinks then releases the binding's post-suffix value.
     emitter.boxSet(emitter.loadBox(b.slot), b.type, "null");
@@ -3561,7 +3645,7 @@ export function emitStringSelfConcatAssign(
       `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${snapshot.name}, double ${charCode.name})`,
     );
   } else if (right === null) {
-    raw = emitMixedConcat(emitter, snapshot.name, inputs);
+    raw = emitMixedConcatCall(emitter, snapshot.name, slots!);
   } else {
     emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
     raw = B.tmp();
@@ -3581,6 +3665,8 @@ export function emitStringSelfConcatAssign(
     if (b.kind === "boxed") emitter.boxSet(emitter.loadBox(b.slot), b.type, result.name);
     else B.line(`store ptr ${result.name}, ptr ${b.slot}`);
   }
+  // The binding owns the result before the mixed concat's pending check runs.
+  if (slots !== null) emitter.emitPendingCheck();
   return result;
 }
 

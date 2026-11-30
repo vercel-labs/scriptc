@@ -51,6 +51,7 @@ import {
   funcOf,
 } from "../../../ir/ir.js";
 import { lowerFfiMemoryModule } from "../native-ffi.js";
+import { StripUnsupportedSyntax, stripTypeScriptTypesStrip } from "../../strip-typescript-types.js";
 import {
   createRequireSpecOf,
   createRequireProgramModuleOf,
@@ -278,6 +279,222 @@ function lowerSourceMapsCall(
  * statement it refreshes the events module's ES module namespace copy of
  * defaultMaxListeners (lowerExprStatement), the one builtin export a program
  * can change. */
+/** Node's util.inspect-shaped description of a `code` argument that is not a
+ * string, or null for a shape this check does not reproduce. */
+function stripCodeReceivedText(lowerer: Lowerer, arg: ts.Expression): string | null {
+  const a = withoutParenthesesTypeWrappers(arg);
+  if (ts.isNumericLiteral(a)) return `type number (${a.text})`;
+  if (a.kind === ts.SyntaxKind.TrueKeyword) return "type boolean (true)";
+  if (a.kind === ts.SyntaxKind.FalseKeyword) return "type boolean (false)";
+  if (a.kind === ts.SyntaxKind.NullKeyword) return "null";
+  if (ts.isIdentifier(a) && lowerer.isStdlibGlobal(a, "undefined")) return "undefined";
+  if (ts.isObjectLiteralExpression(a) && a.properties.nodes.length === 0)
+    return "an instance of Object";
+  if (ts.isArrayLiteralExpression(a) && a.elements.nodes.length === 0)
+    return "an instance of Array";
+  return null;
+}
+
+/** One option as Node's Get reads it: the value the first level of the
+ * options literal chain carries under the name, `absent` when no level does,
+ * or null when a level could answer something this build cannot see — an
+ * accessor, a spread, a computed name, or a prototype computed at run time.
+ * Node reads `options.mode`, `options.sourceMap` and `options.sourceUrl`
+ * through the prototype chain, and an options literal sets that chain with
+ * `__proto__`; an inherited value that is silently ignored would answer a
+ * different mode than Node does. */
+function stripOptionValueOf(
+  root: ts.ObjectLiteralExpression,
+  name: string,
+): { kind: "absent" } | { kind: "value"; node: ts.Expression } | null {
+  let level: ts.ObjectLiteralExpression | null = root;
+  while (level !== null) {
+    let value: ts.Expression | null = null;
+    let proto: ts.PropertyAssignment | null = null;
+    for (const prop of level.properties.nodes) {
+      if (ts.isSpreadAssignment(prop)) return null;
+      if (prop.name === undefined || !ts.isIdentifier(prop.name)) return null;
+      const propName = prop.name.text;
+      // Only a `__proto__: <expr>` property assignment sets the prototype
+      // (a method or shorthand of that name is an ordinary property).
+      if (propName === "__proto__" && ts.isPropertyAssignment(prop)) {
+        proto = prop;
+        continue;
+      }
+      if (propName !== name) continue;
+      if (!ts.isPropertyAssignment(prop)) return null;
+      value = withoutParenthesesTypeWrappers(prop.initializer);
+    }
+    if (value !== null) return { kind: "value", node: value };
+    if (proto === null) return { kind: "absent" };
+    const inherited = withoutParenthesesTypeWrappers(proto.initializer);
+    if (inherited.kind === ts.SyntaxKind.NullKeyword) return { kind: "absent" };
+    if (!ts.isObjectLiteralExpression(inherited)) return null;
+    level = inherited;
+  }
+  return { kind: "absent" };
+}
+
+/** Whether the value's static type is undefined, so a binding shadowing the
+ * global name with another type is not mistaken for it: Node's Get on an
+ * option answers its default then, and an undefined argument is the
+ * undefined node util.inspect describes. */
+function isUndefinedTyped(lowerer: Lowerer, node: ts.Expression): boolean {
+  return (lowerer.typeOf(node).flags & ts.TypeFlags.Undefined) !== 0;
+}
+
+/** module.stripTypeScriptTypes(code, options): a compiled program strips the
+ * code at build time, so the code and the options must be written literally.
+ * Node's argument checks (the code's type, the mode, sourceMap, sourceUrl)
+ * and the strip-mode syntax refusals answer Node's own errors and messages;
+ * the options are read the way Node reads them — through the literal's
+ * `__proto__` chain, and before the first of them is checked —
+ * `mode: "transform"` is a named refusal (it re-prints the program through
+ * SWC's code generator). The first call reports Node's one-time
+ * ExperimentalWarning, then answers the stripped text. */
+export function lowerStripTypeScriptTypesCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  loc: SrcLoc,
+): IrExpr {
+  const args = call.arguments.nodes;
+  const refuse = (what: string, hint: string): never =>
+    lowerer.noLowering(`module.stripTypeScriptTypes ${what}`, call, hint);
+  // Node evaluates every argument before the call body runs, so an error the
+  // checks raise happens after them — an ignored option value or an extra
+  // argument keeps its side effects and its own exceptions on every path.
+  const evaluation: IrStmt[] = args.map((arg) => ({
+    kind: "exprStmt",
+    expr: lowerer.lowerExpr(arg),
+    loc: locOf(arg),
+  }));
+  const fail = (thrown: IrExpr): IrExpr =>
+    evaluation.length === 0
+      ? thrown
+      : { kind: "seqExpr", stmts: evaluation, result: thrown, type: thrown.type, loc };
+  if (args.some(ts.isSpreadElement))
+    refuse("with a spread argument", "stripTypeScriptTypes(code, options) takes written literals");
+  const codeNode = args[0];
+  let code: string | null = null;
+  if (codeNode !== undefined) {
+    const a = withoutParenthesesTypeWrappers(codeNode);
+    if (ts.isStringLiteralLike(a)) code = a.text;
+  }
+  if (code === null) {
+    const received =
+      codeNode === undefined ? "undefined" : stripCodeReceivedText(lowerer, codeNode);
+    if (received !== null)
+      return fail(
+        nodeThrowExpr(
+          1,
+          "ERR_INVALID_ARG_TYPE",
+          `The "code" argument must be of type string. Received ${received}`,
+          DYN,
+          loc,
+        ),
+      );
+    return refuse(
+      "with runtime-computed code",
+      "the code must be a string literal: a compiled program strips it at build time",
+    );
+  }
+  let sourceUrl: string | null = null;
+  const optionsNode = args[1];
+  if (optionsNode !== undefined) {
+    const o = withoutParenthesesTypeWrappers(optionsNode);
+    if (!ts.isObjectLiteralExpression(o))
+      return refuse(
+        "with runtime-computed options",
+        'pass an options literal: { mode: "strip" }, sourceMap or sourceUrl',
+      );
+    const mode = stripOptionValueOf(o, "mode");
+    const sourceMap = stripOptionValueOf(o, "sourceMap");
+    const url = stripOptionValueOf(o, "sourceUrl");
+    if (mode === null || sourceMap === null || url === null)
+      return refuse(
+        "with an option the object computes at run time",
+        'write each option by name: { mode: "strip" }, sourceMap, sourceUrl (a getter, a spread or a computed prototype cannot be folded)',
+      );
+    // Node reads the three options before it checks any of them, and checks
+    // them in this order: mode, sourceMap, sourceUrl. An undefined value is
+    // the option's default.
+    const modeValue =
+      mode.kind === "value" && !isUndefinedTyped(lowerer, mode.node) ? mode.node : null;
+    if (modeValue !== null) {
+      if (!ts.isStringLiteralLike(modeValue))
+        return refuse("with a runtime-computed mode", 'write the mode as a string: "strip"');
+      if (modeValue.text === "transform") {
+        return refuse(
+          "in transform mode",
+          "transform mode re-prints the program through SWC's code generator; only strip mode is implemented",
+        );
+      }
+      if (modeValue.text !== "strip") {
+        return fail(
+          nodeThrowExpr(
+            1,
+            "ERR_INVALID_ARG_VALUE",
+            "The property 'options.mode' must be one of: 'strip', 'transform'. " +
+              `Received '${modeValue.text}'`,
+            DYN,
+            loc,
+          ),
+        );
+      }
+    }
+    const mapValue =
+      sourceMap.kind === "value" && !isUndefinedTyped(lowerer, sourceMap.node)
+        ? sourceMap.node
+        : null;
+    if (mapValue !== null) {
+      if (mapValue.kind === ts.SyntaxKind.TrueKeyword)
+        return fail(
+          nodeThrowExpr(
+            1,
+            "ERR_INVALID_ARG_VALUE",
+            "The property 'options.sourceMap' must be one of: false, undefined. Received true",
+            DYN,
+            loc,
+          ),
+        );
+      if (mapValue.kind !== ts.SyntaxKind.FalseKeyword)
+        return refuse("with a runtime-computed sourceMap", "write sourceMap as false");
+    }
+    const urlValue = url.kind === "value" && !isUndefinedTyped(lowerer, url.node) ? url.node : null;
+    if (urlValue !== null) {
+      if (ts.isStringLiteralLike(urlValue)) sourceUrl = urlValue.text;
+      else
+        return refuse("with a runtime-computed sourceUrl", "write sourceUrl as a string literal");
+    }
+  }
+  let stripped: string;
+  try {
+    stripped = stripTypeScriptTypesStrip(code as string);
+  } catch (err) {
+    if (!(err instanceof StripUnsupportedSyntax)) throw err;
+    // The refusal carries Node's own code: the strip-only syntax errors are
+    // ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX, and pre-strip validation (an
+    // `override` with no base class) is ERR_INVALID_TYPESCRIPT_SYNTAX.
+    return fail(nodeThrowExpr(3, err.code, err.message, DYN, loc));
+  }
+  const text = sourceUrl === null ? stripped : `${stripped}\n\n//# sourceURL=${sourceUrl}`;
+  // Node evaluates every argument before the call returns: an ignored option
+  // value, an extra argument, their side effects and their exceptions all
+  // happen where the call stands.
+  const warning: IrStmt = {
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "module.stripTypesWarning", args: [], type: VOID, loc },
+    loc,
+  };
+  return {
+    kind: "seqExpr",
+    stmts: [...evaluation, warning],
+    result: { kind: "strLit", value: text, type: STRING, loc },
+    type: STRING,
+    loc,
+  };
+}
+
 export function lowerNodeModuleCall(
   lowerer: Lowerer,
   expr: ts.CallExpression,
@@ -289,6 +506,8 @@ export function lowerNodeModuleCall(
     return lowerCompileCacheCall(lowerer, expr, bi.member as CompileCacheMember, loc);
   }
   if (bi.member === "findPackageJSON") return lowerFindPackageJsonCall(lowerer, expr, loc);
+  if (bi.member === "stripTypeScriptTypes")
+    return lowerStripTypeScriptTypesCall(lowerer, expr, loc);
   if (Object.hasOwn(SOURCE_MAP_CALLS, bi.member)) {
     return lowerSourceMapsCall(lowerer, expr, bi.member as SourceMapMember, loc);
   }

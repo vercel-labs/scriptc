@@ -191,6 +191,14 @@ function emitsWhereItStands(id: ts.Identifier): boolean {
         continue;
       default:
         if (ts.isTypeNode(p)) {
+          // An instantiation expression (`f<T>` in a value position) is an
+          // ExpressionWithTypeArguments too, but its name is read as a value.
+          // Heritage clauses are the type positions that node kind spells.
+          if (
+            ts.isExpressionWithTypeArguments(p) &&
+            (p.parent === undefined || !ts.isHeritageClause(p.parent))
+          )
+            continue;
           if (!computedName && !isClassExtendsOperand(p)) return false;
           continue;
         }

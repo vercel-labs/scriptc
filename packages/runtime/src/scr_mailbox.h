@@ -48,7 +48,8 @@ ScrChannel *scr_channel_new(void);
 ScrChannel *scr_channel_retain(ScrChannel *channel);
 void scr_channel_release(ScrChannel *channel);
 void scr_channel_set_owner(ScrChannel *channel, int side, ScrMailbox *owner, unsigned wake_kind);
-/* Consumes message; false when either end has closed (the message is dropped). */
+/* Consumes message; false when the sender's end has closed or the receiver's
+ * close notice reached it (the message is dropped). */
 bool scr_channel_post(ScrChannel *channel, int side, ScrMessage *message, unsigned message_kind,
                       unsigned wake_kind);
 /* close() stops posting both ways; notify_close, once the closed port's

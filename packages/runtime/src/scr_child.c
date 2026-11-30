@@ -509,6 +509,44 @@ static ScrDyn *scr_child_abort_thunk(ScrClosure *clo, ScrDyn *const *args, size_
  * signal unless it installs the subscription. */
 static void scr_child_arm_signal(ScrChild *c, ScrDyn *signal, ScrAbortAddFn add);
 
+/* Starts the loop's read of a stream (defined with the stream machinery
+ * below). */
+static void scr_child_stream_capture_begin(ScrChildStream *s);
+
+/* A failed spawn's husks are ended on the NEXT tick, not inside the settle:
+ * an 'error' handler runs in the settle and may attach 'end'/'close'
+ * listeners of its own, and Node still delivers both to them. */
+typedef struct ScrFailEnd {
+  struct ScrFailEnd *next;
+  ScrChildStream *stream; /* retained */
+} ScrFailEnd;
+static SCR_TL ScrFailEnd *scr_fail_end_head = NULL, *scr_fail_end_tail = NULL;
+static void scr_child_stream_fail_end(ScrChildStream *s);
+static void scr_fail_end_drain(void);
+
+static void scr_fail_end_schedule(ScrChildStream *s) {
+  if (s == NULL) return;
+  ScrFailEnd *item = calloc(1, sizeof *item);
+  if (!item) scr_child_oom();
+  item->stream = scr_child_stream_retain(s);
+  if (scr_fail_end_tail) scr_fail_end_tail->next = item;
+  else scr_fail_end_head = item;
+  scr_fail_end_tail = item;
+  scr_next_tick_raw(&scr_fail_end_drain);
+}
+
+/* One husk per tick, like Node's own per-handle close queue. */
+static void scr_fail_end_drain(void) {
+  ScrFailEnd *item = scr_fail_end_head;
+  if (item == NULL) return;
+  scr_fail_end_head = item->next;
+  if (scr_fail_end_head == NULL) scr_fail_end_tail = NULL;
+  scr_child_stream_fail_end(item->stream);
+  scr_child_stream_release(item->stream);
+  free(item);
+  if (scr_fail_end_head != NULL) scr_next_tick_raw(&scr_fail_end_drain);
+}
+
 #ifdef _WIN32
 /* ── Windows arm: real children via CreateProcessW ────────────────────
  * The POSIX arm below owns the corresponding implementation; this arm
@@ -1045,25 +1083,85 @@ static void scr_win_create_process(ScrStr *cmd, ScrArr *args, ScrWinSpawn *sp,
   free(command_w);
   scr_str_release(shell_line);
 
-  STARTUPINFOW si;
+  STARTUPINFOEXW si;
   memset(&si, 0, sizeof si);
-  si.cb = sizeof si;
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = sp->in_child;
-  si.hStdOutput = sp->out_child;
-  si.hStdError = sp->err_child;
+  si.StartupInfo.cb = sizeof si;
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = sp->in_child;
+  si.StartupInfo.hStdOutput = sp->out_child;
+  si.StartupInfo.hStdError = sp->err_child;
   DWORD flags = CREATE_UNICODE_ENVIRONMENT;
   if (sp->detached) flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+  /* The child inherits the three stdio handles and nothing else: a handle
+   * this process holds for a file (an openAsBlob's descriptor, say) is not
+   * offered to it. The list names this call's own inheritable duplicates of
+   * those descriptors, and the STARTUPINFO names only what the list holds.
+   * A spawn that cannot build that list fails — it never falls back to
+   * inheriting every inheritable handle the process holds. */
+  HANDLE listed[3];
+  DWORD listed_count = 0;
+  LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
+  SIZE_T attribute_size = 0;
+  const HANDLE slots[3] = {sp->in_child, sp->out_child, sp->err_child};
+  HANDLE *const targets[3] = {&si.StartupInfo.hStdInput, &si.StartupInfo.hStdOutput,
+                              &si.StartupInfo.hStdError};
+  for (int i = 0; i < 3; i++) *targets[i] = NULL;
+  bool prepared = true;
+  DWORD failure = 0;
+  (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_size);
+  if (attribute_size > 0) attributes = malloc(attribute_size);
+  if (attributes == NULL) {
+    prepared = false;
+    failure = ERROR_NOT_ENOUGH_MEMORY;
+  } else if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_size)) {
+    prepared = false;
+    failure = GetLastError();
+    free(attributes);
+    attributes = NULL;
+  }
+  for (int i = 0; prepared && i < 3; i++) {
+    if (slots[i] == NULL || slots[i] == INVALID_HANDLE_VALUE) continue;
+    HANDLE copy = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), slots[i], GetCurrentProcess(), &copy, 0, TRUE,
+                         DUPLICATE_SAME_ACCESS)) {
+      prepared = false;
+      failure = GetLastError();
+      break;
+    }
+    *targets[i] = copy;
+    listed[listed_count++] = copy;
+  }
+  /* An empty list needs no attribute list at all: the child inherits
+   * nothing (bInheritHandles stays FALSE). */
+  BOOL inherit = FALSE;
+  if (prepared && listed_count > 0) {
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, listed,
+                                   listed_count * sizeof(HANDLE), NULL, NULL)) {
+      prepared = false;
+      failure = GetLastError();
+    } else {
+      si.lpAttributeList = attributes;
+      flags |= EXTENDED_STARTUPINFO_PRESENT;
+      inherit = TRUE;
+    }
+  }
 
   PROCESS_INFORMATION pi;
-  if (!CreateProcessW(app, cmdline, NULL, NULL, TRUE, flags, env_block,
-                      sp->cwd != NULL ? cwd_w : NULL, &si, &pi)) {
+  if (!prepared) {
+    sp->errname = scr_win_errname(failure);
+  } else if (!CreateProcessW(app, cmdline, NULL, NULL, inherit, flags, env_block,
+                             sp->cwd != NULL ? cwd_w : NULL, &si.StartupInfo, &pi)) {
     sp->errname = scr_win_errname(GetLastError());
   } else {
     CloseHandle(pi.hThread);
     sp->proc = pi.hProcess;
     sp->pid = pi.dwProcessId;
   }
+  if (attributes != NULL) {
+    DeleteProcThreadAttributeList(attributes);
+    free(attributes);
+  }
+  for (DWORD i = 0; i < listed_count; i++) CloseHandle(listed[i]);
   free(cmdline);
   free(app);
   free(file_w);
@@ -2294,6 +2392,33 @@ static ScrChildStream *scr_child_stream_new(HANDLE h) {
   s->next = scr_child_streams;
   scr_child_streams = scr_child_stream_retain(s);
   return s;
+}
+
+/* A failed spawn's husk: the pipe can never deliver to a program that
+ * never had a child, so drop the registry's reference (the ended sweep
+ * would do it only for an armed stream, which a husk never becomes), close
+ * the read end, and answer EOF from here on. The child's own reference
+ * keeps the husk object for child.stdout/stderr reads. */
+static void scr_child_stream_fail_end(ScrChildStream *s) {
+  if (s == NULL || s->h == NULL) return;
+  /* Both write ends closed with the failure, so the pipe is at EOF. A husk
+   * with a consumer is left to the read path; one without a consumer has
+   * nothing to deliver and would sit in the registry forever, so it is
+   * ended here. (The Windows arm has no capture entry point.) */
+  if (s->n_end > 0 || s->n_data > 0) return;
+  ScrChildStream **link = &scr_child_streams;
+  while (*link != NULL) {
+    if (*link == s) {
+      *link = s->next;
+      s->next = NULL;
+      scr_child_stream_release(s); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+  CloseHandle(s->h);
+  s->h = NULL;
+  s->eof = true;
 }
 
 static void scr_child_stream_capture_begin(ScrChildStream *s) {
@@ -5999,6 +6124,40 @@ static ScrChildStream *scr_child_stream_new(int fd) {
   return s;
 }
 
+/* A failed spawn's husk: the pipe can never deliver to a program that
+ * never had a child, so drop the registry's reference (the ended sweep
+ * would do it only for an armed stream, which a husk never becomes), close
+ * the read end, and answer EOF from here on. The child's own reference
+ * keeps the husk object for child.stdout/stderr reads. */
+static void scr_child_stream_fail_end(ScrChildStream *s) {
+  if (s == NULL || s->fd < 0) return;
+  /* Both write ends closed with the failure, so the pipe is at EOF. A husk
+   * with a consumer is armed and the loop's read path delivers Node's
+   * 'end' and closes it; one without a consumer has nothing to deliver and
+   * would sit in the registry forever, so it is ended right here. */
+  if (s->n_end > 0 || s->n_data > 0) {
+    /* A consumer subscribes: start the capture the loop reads through, so
+     * the pipe's EOF is actually read, 'end' fires and the stream ends
+     * (arming alone registers readiness but never reads a husk nobody
+     * pulled from, which left 'end'-only consumers leaking). */
+    scr_child_stream_capture_begin(s);
+    return;
+  }
+  ScrChildStream **link = &scr_child_streams;
+  while (*link != NULL) {
+    if (*link == s) {
+      *link = s->next;
+      s->next = NULL;
+      scr_child_stream_release(s); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+  close(s->fd);
+  s->fd = -1;
+  s->eof = true;
+}
+
 static void scr_child_stream_capture_begin(ScrChildStream *s) {
   if (s == NULL || s->eof || s->fd < 0 || s->capture) return;
   bool was_watching = scr_child_stream_watching(s);
@@ -8001,6 +8160,8 @@ static void scr_child_settle_in(ScrChild *c) {
     return;
   }
   if (c->state == SCR_CHILD_SPAWN_FAILED) {
+    scr_fail_end_schedule(c->out_stream);
+    scr_fail_end_schedule(c->err_stream);
     if (c->n_err == 0 && c->exec_cb == NULL) {
       /* Node: an 'error' event with no listener is an uncaught throw.
        * _Exit skips atexit handlers (the RC audit above all) on purpose —

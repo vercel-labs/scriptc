@@ -1324,6 +1324,9 @@ export interface IrModule {
    * their dyn.keySet/keySetComputed calls ignore an assignment that strict
    * mode refuses with a TypeError. */
   sloppyDynWrites?: string[];
+  /** Array element writes in sloppy-mode code (loc keys): a write to a
+   * frozen array is ignored there, where strict code throws. */
+  sloppyArrayWrites?: string[];
   /** The program freezes, seals or prevents extensions of untyped values
    * (frontend frozen-records.ts noteUntypedIntegrity). Class hierarchies
    * that can be held there carry an integrity word, which the runtime sets
@@ -2860,6 +2863,9 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
+  // Array.prototype.join raises Node's RangeError for a result past the
+  // maximum string length.
+  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw
@@ -3137,6 +3143,9 @@ export type IrBytesIntrinsicMethod =
  * may-throw analyses seed on these exactly like MAY_THROW_LIB_FNS. */
 export const MAY_THROW_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new Set([
   "sortCompare",
+  // Buffer#toString raises ERR_STRING_TOO_LONG for a result past the
+  // maximum string length, whichever encoding form.
+  "toString",
   "toStringVar",
   "with",
   "setFrom",

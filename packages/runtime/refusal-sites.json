@@ -19,6 +19,12 @@
  },
  {
   "file": "scr_async.c",
+  "function": "scr_promise_race_dyn_entry",
+  "message": "Promise.race over a dynamic entry that holds a thenable is not supported yet",
+  "code": "SC1090"
+ },
+ {
+  "file": "scr_async.c",
   "function": "scr_gen_slot_transfer",
   "message": "yield* completing with a value outside the delegating generator's return type is not supported",
   "code": "SC1071"
@@ -621,6 +627,12 @@
   "file": "scr_ecdh.c",
   "function": "se_set",
   "message": "Writing ECDH properties has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_error.c",
+  "function": "scr_error_stack",
+  "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
   "code": "SC2020"
  },
  {
@@ -2163,6 +2175,12 @@
   "file": "scr_worker_events.c",
   "function": "scr_worker_transfer_list_form",
   "message": "This postMessage transfer argument is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_worker_events.c",
+  "function": "scr_worker_view_invoke",
+  "message": "prependListener is not supported on a MessagePort",
   "code": "SC2020"
  },
  {

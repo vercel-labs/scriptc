@@ -5634,16 +5634,27 @@ static ScrStr *sf_proxy_authorization(const ScrStr *userinfo) {
   return result;
 }
 
+/* undici 7's EnvHttpProxyAgent NO_PROXY matching (Node's bundled undici
+ * under NODE_USE_ENV_PROXY): entries split on commas and any whitespace, a
+ * leading `.` or `*.` is stripped, and `*` exempts every host only when it
+ * is the whole value — an entry `*` beside other entries names a host that
+ * matches nothing. A bare hostname exempts its apex and its subdomains
+ * alike. */
+static bool sf_no_proxy_space(char c) {
+  return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+         c == '\f' || c == '\v';
+}
+
 static bool sf_no_proxy_match(const char *list, const ScrStr *host,
                               int port) {
+  if (strcmp(list, "*") == 0) return true;
   const char *p = list;
   while (*p) {
-    while (*p == ',' || *p == ' ' || *p == '\t') p++;
+    while (*p != '\0' && sf_no_proxy_space(*p)) p++;
     const char *start = p;
-    while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+    while (*p != '\0' && !sf_no_proxy_space(*p)) p++;
     size_t len = (size_t)(p - start);
     if (len == 0) continue;
-    if (len == 1 && start[0] == '*') return true;
     size_t host_len = len;
     long entry_port = -1;
     if (start[0] == '[') {

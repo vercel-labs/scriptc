@@ -437,7 +437,11 @@ import { constituentTypes } from "../ts7/checker.js";
 import { npmStaticAccessorExport, npmStaticPackageOfPath } from "../npm-static.js";
 import { constructorStaticValue } from "./builtin-statics.js";
 import { packageBuiltWithoutMember } from "./package-built-values.js";
-import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module.js";
+import {
+  fenceNodeModuleMutation,
+  isCjsRequireGlobal,
+  isNodeModuleHandle,
+} from "./lower-node-module.js";
 import { builtinConstantsModuleOf } from "./builtins/constants.js";
 import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
@@ -11951,6 +11955,10 @@ export function lowerExprStatement(
     requireSpecOf(expr) !== null &&
     ts.isCallExpression(expr) &&
     ts.isIdentifier(expr.expression) &&
+    // Only the module's own `require` is plumbing: a locally declared
+    // function of that name is an ordinary call, with its own effects and
+    // throws.
+    isCjsRequireGlobal(lowerer, expr.expression) &&
     // A binding NAMED require made by createRequire is not the CJS
     // global — the expression path owns it (lowerCreateRequireCall).
     createRequireCalleeFileOf(lowerer, expr.expression) === null

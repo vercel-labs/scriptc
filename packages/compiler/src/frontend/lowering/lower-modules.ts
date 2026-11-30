@@ -4589,7 +4589,10 @@ function registerRequireDeclBindings(
   if (
     ts.isIdentifier(decl.name) &&
     (list.flags & ts.NodeFlags.Const) !== 0 &&
-    isJsSourceFile(sf) &&
+    // A `.ts` file Node runs as CommonJS takes the same require bindings:
+    // its binding leaves the TDZ where the require returns, exactly like the
+    // JavaScript form.
+    (isJsSourceFile(sf) || isNodeCjsSourceFile(sf, lowerer.program)) &&
     decl.initializer !== undefined &&
     requireSpecOf(decl.initializer) !== null
   ) {

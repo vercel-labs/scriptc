@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/ts-cjs-shadowed-require-call/main.ts"],
+  "diags": []
+}

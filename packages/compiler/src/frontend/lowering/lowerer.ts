@@ -6906,6 +6906,10 @@ export class Lowerer {
     "define",
     "startupCrash",
     "projectCheckJs",
+    // A memo of the compiler-owned export-member symbols a Node-CommonJS
+    // TypeScript source's member writes key on: every entry derives from the
+    // file's own syntax, so it is a cache, not analysis state.
+    "cjsExportMemberSymbols",
     // The load's dependency-JavaScript predicate (LoadResult.dependencyJs):
     // fixed for the program, like projectCheckJs.
     "dependencyJs",
@@ -9801,12 +9805,15 @@ export class Lowerer {
     }
     let symbol = byName.get(name);
     if (symbol === undefined) {
-      symbol = {
-        escapedName: ts.escapedSymbolName(name),
-        name,
-        flags: ts.SymbolFlags.Property,
-        declarations: [],
-      } as unknown as ts.Symbol;
+      // Built through an index-signature object: the compiler's own
+      // self-build cannot match the checker's Symbol record shape exactly
+      // (SC2002), and nothing here needs the object to be statically typed.
+      const obj: Record<string, unknown> = Object.create(null);
+      obj["escapedName"] = ts.escapedSymbolName(name);
+      obj["name"] = name;
+      obj["flags"] = ts.SymbolFlags.Property;
+      obj["declarations"] = [];
+      symbol = obj as unknown as ts.Symbol;
       byName.set(name, symbol);
     }
     return symbol;

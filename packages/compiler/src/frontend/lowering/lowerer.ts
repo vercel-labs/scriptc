@@ -7016,6 +7016,7 @@ export class Lowerer {
     "jsWidenedFields",
     "jsWidenedAccessors",
     "jsWidenedReturnDecls",
+    "jsWidenedGeneratorReturnDecls",
     "voidTruthinessValueCalls",
     // Preflight's admitted opinions are a program fact computed before any
     // unit lowers.

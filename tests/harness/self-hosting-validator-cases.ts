@@ -348,7 +348,9 @@ export function validatorCases(): ValidatorCase[] {
       );
     }
   }
-  const unsupportedElement: IrType = { kind: "child" };
+  // A child handle is a supported identity element (Set element and Map
+  // key); the regular-expression kind has no key representation.
+  const unsupportedElement: IrType = { kind: "regex" };
   for (const value of [F64, mapOf(STRING, F64), unsupportedElement]) {
     add(
       `map valueSet ${value.kind}`,

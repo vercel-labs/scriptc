@@ -1406,6 +1406,19 @@ export function voidValueDropped(checker: ts.TypeChecker, node: ts.Node): boolea
   if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
   if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken)
     return parent.left === node || voidValueDropped(checker, parent);
+  // `a && b`, `a || b` and `a ?? b` answer their right operand's value when
+  // they evaluate it, so a right operand whose whole expression is dropped is
+  // dropped too; the left operand's value is read as the condition.
+  if (ts.isBinaryExpression(parent)) {
+    const kind = parent.operatorToken.kind;
+    if (
+      parent.right === node &&
+      (kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        kind === ts.SyntaxKind.BarBarToken ||
+        kind === ts.SyntaxKind.QuestionQuestionToken)
+    )
+      return voidValueDropped(checker, parent);
+  }
   if (ts.isConditionalExpression(parent) && (parent.whenTrue === node || parent.whenFalse === node))
     return voidValueDropped(checker, parent);
   if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken)
@@ -1828,10 +1841,27 @@ function methodReturnsOwnValue(checker: ts.TypeChecker, decl: ts.MethodDeclarati
  * row, because the lowering has no runtime value for it. */
 const voidTruthinessKnown = (node: ts.Node, _d: ts.Diagnostic, program: ts.Program): boolean =>
   discardedVoidNegation(node) ||
+  discardedLogicalOperand(node, program) ||
   undefinedAtRunTime(node, program) ||
   voidTruthinessNeedsRuntimeValue(node, program) ||
   voidTruthinessHeldCall(node, program) !== null ||
   voidTruthinessAwaitedCall(node, program);
+
+/** A void-typed operand of `&&`, `||` or `??` whose whole logical expression
+ * is dropped (`a || voidCall();` as a statement): the answer is evaluated and
+ * discarded, exactly as Node discards it, so no runtime value is needed. */
+const discardedLogicalOperand = (node: ts.Node, program: ts.Program): boolean => {
+  const parent = node.parent;
+  if (parent === undefined || !ts.isBinaryExpression(parent)) return false;
+  const kind = parent.operatorToken.kind;
+  if (
+    kind !== ts.SyntaxKind.AmpersandAmpersandToken &&
+    kind !== ts.SyntaxKind.BarBarToken &&
+    kind !== ts.SyntaxKind.QuestionQuestionToken
+  )
+    return false;
+  return voidValueDropped(program.getTypeChecker(), parent);
+};
 
 /* ---- family reasons ---- */
 

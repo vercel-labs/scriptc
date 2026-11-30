@@ -5,7 +5,7 @@ import { programCreatesWrappers, routeWrapperConsumers } from "./primitive-wrapp
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import { markInferredFactChecks, shapeOverlayFileNames } from "../shape-inference/index.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
-import { globalMemberValue } from "./global-values.js";
+import { globalMemberValue, jsGlobalValueByName } from "./global-values.js";
 import { unionNarrowFailureMessage } from "./union-narrow.js";
 import {
   arrayClassFieldsFn,
@@ -463,6 +463,7 @@ import {
   VOID,
 } from "../../ir/ir.js";
 import { provenanceActive } from "../provenance-registry.js";
+import { cjsGetterTableOf, type CjsGetterTable } from "../cjs-getter-table.js";
 import {
   canonicalBuiltinModule,
   type StartupCrash,
@@ -5861,7 +5862,7 @@ export class Lowerer {
    * `start:end:file`: refused when the lowered program gives a function its
    * own `call` or `apply` (refuseForwardsToOwnCall). */
   readonly receiverForwardSites = new Set<string>();
-  readonly sharedInitFlags = new Map<ts.Statement, string[]>();
+  readonly sharedInitFlags = new Map<ts.VariableDeclaration, string[]>();
   /** Per-directory answers of experimental-import.ts's declaration-file test. */
   readonly experimentalFiles = new Map<string, boolean>();
   /** Interned LifetimeRegion.run helpers, by callback type key. */
@@ -7039,6 +7040,10 @@ export class Lowerer {
     "cjsInFileExportMemberGlobals",
     "cjsWholeExportSymbols",
     "cjsLiveMemberExports",
+    // Each module's esbuild getter-table export is a pure function of the
+    // module's source text: recognized on first use and read again when a
+    // unit replays.
+    "cjsGetterTables",
     "cjsNamespaceTargets",
     "cjsReceiverProofs",
     "cjsExportsShapes",
@@ -8722,6 +8727,25 @@ export class Lowerer {
    * function of the module graph, shared by every namespace key census. */
   private readonly runtimeExports = new Map<ts.SourceFile, Set<string>>();
 
+  /** Each module's esbuild getter-table whole export (cjs-getter-table.ts),
+   * recognized once. Null entries are files without the shape. */
+  private readonly cjsGetterTables = new Map<ts.SourceFile, CjsGetterTable | null>();
+
+  /** The esbuild getter-table whole export of a module
+   * (`var T = {}; __export(T, { name: () => value }); module.exports =
+   * T` / `= __toCommonJS(T)`), or null. Node's `require()` answers its
+   * entries like plain member exports, which the checker does not model
+   * (`module.exports` names an identifier), so the require-binding paths
+   * resolve members through this shape from the syntax. */
+  getterTableOf(sf: ts.SourceFile): CjsGetterTable | null {
+    let table = this.cjsGetterTables.get(sf);
+    if (table === undefined) {
+      table = cjsGetterTableOf(sf);
+      this.cjsGetterTables.set(sf, table);
+    }
+    return table;
+  }
+
   cjsNamespaceOf(dep: ts.SourceFile): {
     names: ReadonlySet<string>;
     assignedLater: ReadonlySet<string> | "all";
@@ -9737,9 +9761,22 @@ export class Lowerer {
     // any-typed namespace can recover the same property symbols an
     // ordinary direct require receives from checker inference.
     const root = exports?.get("export=" as ts.__String);
-    return root
-      ? this.checker.getPropertyOfType(this.checker.getTypeOfSymbol(root), name)
-      : undefined;
+    if (root) {
+      const member = this.checker.getPropertyOfType(this.checker.getTypeOfSymbol(root), name);
+      if (member !== undefined) return member;
+    }
+    // esbuild's getter table: `module.exports` names an identifier the
+    // checker types as an empty object, so the export map has no member.
+    // The getter's returned expression is the exported value, and an
+    // identifier there names the module-level binding Node's getter reads
+    // — the same symbol a plain `exports.name = name` export answers with.
+    const value = this.getterTableOf(sf)?.entries.get(name);
+    if (value !== undefined && ts.isIdentifier(value)) {
+      const symbol = this.checker.getSymbolAtLocation(value);
+      if (symbol !== undefined)
+        return symbol.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(symbol) : symbol;
+    }
+    return undefined;
   }
 
   /** The local VALUE symbol behind a CJS export-table property symbol —
@@ -26193,8 +26230,15 @@ export class Lowerer {
     }
     // Members that are global objects (`require("stream/web").ReadableStream
     // === globalThis.ReadableStream`) read in JavaScript sources as their
-    // global spelling does.
-    if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+    // global spelling does. The timer and base64 members answer the same
+    // interned function values in TypeScript: the module member and the
+    // global are one function in Node, so identity across the spellings has
+    // to hold there too.
+    if (
+      isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+      bi.module === "timers" ||
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+    ) {
       const global = globalMemberValue(this, bi, expr, loc);
       if (global) return global;
     }
@@ -26266,6 +26310,17 @@ export class Lowerer {
   lowerBuiltinCallableValue(bi: { module: string; member: string }, loc: SrcLoc): IrExpr | null {
     const assertion = assertFunctionValue(bi, loc);
     if (assertion) return assertion;
+    // A module member that is the same function as a global (the timer
+    // functions and the base64 helpers) answers the global's interned
+    // value in TypeScript too: the named import, the module member and the
+    // global spelling are one function in Node.
+    if (
+      bi.module === "timers" ||
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+    ) {
+      const global = jsGlobalValueByName(this, bi.member, loc);
+      if (global) return global;
+    }
     if (bi.module === "util" && bi.member === "types") return utilTypesModuleValue(this, loc);
     // util.inspect: the function custom inspect methods receive, one
     // identity per thread.

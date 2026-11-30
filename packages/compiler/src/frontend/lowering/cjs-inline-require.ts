@@ -1868,10 +1868,16 @@ export function cjsRequireSnapshotBindingsOf(
   // exports object's member at this statement — the value Node
   // destructures, undefined included.
   const partial = lowerer.program.analysis.partialCjsCycleMembers.has(dep);
+  // esbuild's getter table: every entry is a getter Node runs once at the
+  // destructuring read, so the binding snapshots the value here even when
+  // the getter returns a plain module-level binding nothing ever writes at
+  // the export property (a later reassignment of that binding must not
+  // reach the destructured copy).
+  const getterTable = lowerer.getterTableOf(dep) !== null;
   for (const element of decl.name.elements.nodes) {
     const binding = cjsNamedBindingOf(lowerer, element);
     if (binding === null) continue;
-    if (partial) {
+    if (partial || getterTable) {
       bindings.set(element, binding);
       continue;
     }

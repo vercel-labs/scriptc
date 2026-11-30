@@ -5,7 +5,7 @@ import { programCreatesWrappers, routeWrapperConsumers } from "./primitive-wrapp
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import { markInferredFactChecks, shapeOverlayFileNames } from "../shape-inference/index.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
-import { globalMemberValue } from "./global-values.js";
+import { globalMemberValue, jsGlobalValueByName } from "./global-values.js";
 import { unionNarrowFailureMessage } from "./union-narrow.js";
 import {
   arrayClassFieldsFn,
@@ -463,6 +463,7 @@ import {
   VOID,
 } from "../../ir/ir.js";
 import { provenanceActive } from "../provenance-registry.js";
+import { cjsGetterTableOf, type CjsGetterTable } from "../cjs-getter-table.js";
 import {
   canonicalBuiltinModule,
   type StartupCrash,
@@ -516,6 +517,7 @@ import {
   type SymbolProvenance,
   type TypeMapperCtx,
   UnionRegistry,
+  withNullArm as withNullArmCanonical,
   withUndefinedArm as withUndefinedArmCanonical,
 } from "../type-mapper.js";
 import {
@@ -5077,6 +5079,17 @@ export class Lowerer {
     if (actual.kind !== "union" || this.armTag(actual.unionId, UNDEFINED_T) < 0) return null;
     const present = this.stripUndefinedArm(actual);
     if (typeEquals(present, expected)) return actual;
+    // A checked-dynamic dictionary read can hold a null cell whatever its
+    // index value type or the assertion says. A slot typed as the read
+    // without its unit arms widens to the value it actually receives, so
+    // the storage keeps the null arm beside the undefined one.
+    const arms = this.unions.get(actual.unionId)?.arms;
+    const data = arms?.filter((arm) => arm.kind !== "nullT" && arm.kind !== "undefinedT");
+    if (arms !== undefined && data !== undefined && data.length > 0 && data.length < arms.length) {
+      const dataOnly: IrType =
+        data.length === 1 ? data[0]! : { kind: "union", unionId: this.unions.intern(data) };
+      if (typeEquals(dataOnly, expected)) return actual;
+    }
     // Only a bare expected arm gains runtime-optional storage. A slot that
     // already admits undefined keeps its own checked representation.
     if (expected.kind === "union" && this.armTag(expected.unionId, UNDEFINED_T) >= 0) return null;
@@ -5849,7 +5862,7 @@ export class Lowerer {
    * `start:end:file`: refused when the lowered program gives a function its
    * own `call` or `apply` (refuseForwardsToOwnCall). */
   readonly receiverForwardSites = new Set<string>();
-  readonly sharedInitFlags = new Map<ts.Statement, string[]>();
+  readonly sharedInitFlags = new Map<ts.VariableDeclaration, string[]>();
   /** Per-directory answers of experimental-import.ts's declaration-file test. */
   readonly experimentalFiles = new Map<string, boolean>();
   /** Interned LifetimeRegion.run helpers, by callback type key. */
@@ -7027,6 +7040,10 @@ export class Lowerer {
     "cjsInFileExportMemberGlobals",
     "cjsWholeExportSymbols",
     "cjsLiveMemberExports",
+    // Each module's esbuild getter-table export is a pure function of the
+    // module's source text: recognized on first use and read again when a
+    // unit replays.
+    "cjsGetterTables",
     "cjsNamespaceTargets",
     "cjsReceiverProofs",
     "cjsExportsShapes",
@@ -8710,6 +8727,25 @@ export class Lowerer {
    * function of the module graph, shared by every namespace key census. */
   private readonly runtimeExports = new Map<ts.SourceFile, Set<string>>();
 
+  /** Each module's esbuild getter-table whole export (cjs-getter-table.ts),
+   * recognized once. Null entries are files without the shape. */
+  private readonly cjsGetterTables = new Map<ts.SourceFile, CjsGetterTable | null>();
+
+  /** The esbuild getter-table whole export of a module
+   * (`var T = {}; __export(T, { name: () => value }); module.exports =
+   * T` / `= __toCommonJS(T)`), or null. Node's `require()` answers its
+   * entries like plain member exports, which the checker does not model
+   * (`module.exports` names an identifier), so the require-binding paths
+   * resolve members through this shape from the syntax. */
+  getterTableOf(sf: ts.SourceFile): CjsGetterTable | null {
+    let table = this.cjsGetterTables.get(sf);
+    if (table === undefined) {
+      table = cjsGetterTableOf(sf);
+      this.cjsGetterTables.set(sf, table);
+    }
+    return table;
+  }
+
   cjsNamespaceOf(dep: ts.SourceFile): {
     names: ReadonlySet<string>;
     assignedLater: ReadonlySet<string> | "all";
@@ -9725,9 +9761,22 @@ export class Lowerer {
     // any-typed namespace can recover the same property symbols an
     // ordinary direct require receives from checker inference.
     const root = exports?.get("export=" as ts.__String);
-    return root
-      ? this.checker.getPropertyOfType(this.checker.getTypeOfSymbol(root), name)
-      : undefined;
+    if (root) {
+      const member = this.checker.getPropertyOfType(this.checker.getTypeOfSymbol(root), name);
+      if (member !== undefined) return member;
+    }
+    // esbuild's getter table: `module.exports` names an identifier the
+    // checker types as an empty object, so the export map has no member.
+    // The getter's returned expression is the exported value, and an
+    // identifier there names the module-level binding Node's getter reads
+    // — the same symbol a plain `exports.name = name` export answers with.
+    const value = this.getterTableOf(sf)?.entries.get(name);
+    if (value !== undefined && ts.isIdentifier(value)) {
+      const symbol = this.checker.getSymbolAtLocation(value);
+      if (symbol !== undefined)
+        return symbol.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(symbol) : symbol;
+    }
+    return undefined;
   }
 
   /** The local VALUE symbol behind a CJS export-table property symbol —
@@ -10885,6 +10934,67 @@ export class Lowerer {
    * TypeScript's default indexed-access type is a useful source annotation,
    * but it is not a runtime proof; promoting only the affected slots keeps
    * the rest of the dense ABI unchanged. */
+  /** Whether `JSON.stringify` can answer undefined for its root: an untyped
+   * root (a JavaScript parameter has no mapping yet), an instance of a class
+   * with a toJSON method, or a checked-dictionary read the checker calls
+   * present (a missing key answers undefined; `read!` performs no check). */
+  jsonStringifyMayAnswerUndefined(e: ts.CallExpression): boolean {
+    const argNode = e.arguments.nodes[0];
+    if (!argNode || ts.isSpreadElement(argNode)) return false;
+    const root = this.typeOf(argNode);
+    const mapped = this.mapTypeOf(root);
+    if (
+      mapped?.kind === "dyn" ||
+      (mapped === null && (root.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) ||
+      (mapped?.kind === "union" && this.armTag(mapped.unionId, UNDEFINED_T) >= 0) ||
+      (mapped?.kind === "object" &&
+        this.findMethodOn(this.classes.get(mapped.className) ?? null, "toJSON") !== null)
+    )
+      return true;
+    const readRoot = withoutParenthesesAssertionsNonNull(argNode);
+    return (
+      (ts.isElementAccessExpression(readRoot) || ts.isPropertyAccessExpression(readRoot)) &&
+      (this.dynIndexSignatureValueRead(readRoot) !== null ||
+        (ts.isElementAccessExpression(readRoot) &&
+          this.optionalIndexSignatureRead(readRoot) !== null))
+    );
+  }
+
+  /** An unannotated binding initialized by a `JSON.stringify` that may answer
+   * undefined keeps `string | undefined`: the checker types the call
+   * `string`, but the absent root's result is stored as it runs, and a
+   * `string` slot would trap at the declaration. A module-level binding
+   * widens its global storage the same way. */
+  analyzeJsonStringifyBindings(parts: FileParts[]): void {
+    for (const { sf } of parts) {
+      if (!ts.sourceTextIncludes(sf, "stringify")) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isVariableDeclaration(node) || node.type || !node.initializer) return undefined;
+        if (!ts.isIdentifier(node.name)) return undefined;
+        let init: ts.Expression = node.initializer;
+        while (ts.isParenthesizedExpression(init)) init = init.expression;
+        // The syntactic guard keeps every other call's arguments out of the
+        // type queries below: an object literal passed elsewhere must keep
+        // the layout ordinary lowering gives it.
+        if (
+          !ts.isCallExpression(init) ||
+          !ts.isPropertyAccessExpression(init.expression) ||
+          init.expression.name.text !== "stringify" ||
+          !this.isStdlibGlobal(init.expression.expression, "JSON")
+        )
+          return undefined;
+        if (!this.jsonStringifyMayAnswerUndefined(init)) return undefined;
+        const symbol = this.checker.getSymbolAtLocation(node.name);
+        if (!symbol) return undefined;
+        const widened = this.withUndefinedArm(STRING);
+        this.runtimeOptionalBindingTypes.set(symbol, widened);
+        const global = this.globalOf(node.name);
+        if (global && !typeEquals(global.type, widened)) global.type = widened;
+        return undefined;
+      });
+    }
+  }
+
   /** A Date's `toJSON()` answers null for an invalid date while the lib
    * types say `string`: unannotated bindings initialized by such a call,
    * and object-literal fields holding one, keep `string | null`. */
@@ -12468,6 +12578,9 @@ export class Lowerer {
         // reads the result as text (jsonResultTextOnly).
         if (!jsonResultTextOnly(this, e) && jsonStringifyRootMaybeUndefined(this, rootNode))
           return true;
+        // A checked dictionary read the checker calls present: a missing
+        // key answers undefined.
+        if (!jsonResultTextOnly(this, e) && this.jsonStringifyMayAnswerUndefined(e)) return true;
       }
       if (
         ts.isCallExpression(e) &&
@@ -15455,6 +15568,7 @@ export class Lowerer {
       for (const symbol of this.jsWidenedBindings)
         this.runtimeOptionalBindingTypes.set(symbol, DYN);
       this.analyzeDateJsonResults(parts);
+      this.analyzeJsonStringifyBindings(parts);
       this.analyzeGuardedRecordReadGlobals(parts);
       this.analyzeJsWidenedBindings(parts);
       this.widenRetypedOperatorBindings(parts);
@@ -16306,6 +16420,7 @@ export class Lowerer {
         for (const symbol of this.jsWidenedBindings)
           this.runtimeOptionalBindingTypes.set(symbol, DYN);
         this.analyzeDateJsonResults(parts);
+        this.analyzeJsonStringifyBindings(parts);
         this.analyzeGuardedRecordReadGlobals(parts);
         this.analyzeJsWidenedBindings(parts);
         this.widenRetypedOperatorBindings(parts);
@@ -21811,6 +21926,14 @@ export class Lowerer {
     return type;
   }
 
+  /** IR-level `t | null` through the shared canonicalizer. Null when the
+   * type cannot take the arm. A checked-dynamic dictionary read answers a
+   * null cell whatever the index value type says, so the read's value type
+   * keeps it beside the undefined arm. */
+  withNullArmOf(t: IrType): IrType | null {
+    return withNullArmCanonical(t, this.unions);
+  }
+
   /** The join of two IR arm types under the union-mapping rules
    * (mergePromiseArms), or null when they have none. The checker sometimes
    * types a conditional by ONE arm: a union of module namespace types
@@ -26107,8 +26230,15 @@ export class Lowerer {
     }
     // Members that are global objects (`require("stream/web").ReadableStream
     // === globalThis.ReadableStream`) read in JavaScript sources as their
-    // global spelling does.
-    if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+    // global spelling does. The timer and base64 members answer the same
+    // interned function values in TypeScript: the module member and the
+    // global are one function in Node, so identity across the spellings has
+    // to hold there too.
+    if (
+      isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+      bi.module === "timers" ||
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+    ) {
       const global = globalMemberValue(this, bi, expr, loc);
       if (global) return global;
     }
@@ -26180,6 +26310,17 @@ export class Lowerer {
   lowerBuiltinCallableValue(bi: { module: string; member: string }, loc: SrcLoc): IrExpr | null {
     const assertion = assertFunctionValue(bi, loc);
     if (assertion) return assertion;
+    // A module member that is the same function as a global (the timer
+    // functions and the base64 helpers) answers the global's interned
+    // value in TypeScript too: the named import, the module member and the
+    // global spelling are one function in Node.
+    if (
+      bi.module === "timers" ||
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+    ) {
+      const global = jsGlobalValueByName(this, bi.member, loc);
+      if (global) return global;
+    }
     if (bi.module === "util" && bi.member === "types") return utilTypesModuleValue(this, loc);
     // util.inspect: the function custom inspect methods receive, one
     // identity per thread.

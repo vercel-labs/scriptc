@@ -149,7 +149,6 @@ import {
   inlineProgramRequireOf,
   requireNestedPatternsOf,
   requireRestElementsOf,
-  cjsDynamicExportStorage,
   splitRequireAssignmentOf,
   splitRequireBindingOf,
   splitRequireBindingOfIdent,
@@ -445,6 +444,7 @@ import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { sharedInitFlagStores } from "./lower-shared-modules.js";
 
 interface UsingRegistration {
   acquire: IrStmt[];
@@ -1784,13 +1784,9 @@ function lowerJsVarFromExisting(
   };
 }
 
-/** Whether a JavaScript declaration's object value changes shape after its
- * initializer (jsOpenObjectType, jsObjectBindingExpands) or carries
- * methods, so only the checked-dynamic representation holds it.
- * `inferred` is the declaration's mapped checker type. */
 /** Whether `access` reads a member on a binding whose storage is a
- * checked-dynamic value (React's internals bag): the read yields the stored
- * value, so a binding initialized by it holds the dynamic value. */
+ * checked-dynamic value (a JS object another module fills): the read yields
+ * the stored value, so a binding initialized by it holds the dynamic value. */
 function dynamicStorageReceiver(lowerer: Lowerer, access: ts.PropertyAccessExpression): boolean {
   const recv = access.expression;
   if (!ts.isIdentifier(recv)) return false;
@@ -1798,6 +1794,10 @@ function dynamicStorageReceiver(lowerer: Lowerer, access: ts.PropertyAccessExpre
   return storage?.kind === "dyn";
 }
 
+/** Whether a JavaScript declaration's object value changes shape after its
+ * initializer (jsOpenObjectType, jsObjectBindingExpands) or carries
+ * methods, so only the checked-dynamic representation holds it.
+ * `inferred` is the declaration's mapped checker type. */
 function jsDeclarationExpandsObject(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -1813,8 +1813,7 @@ function jsDeclarationExpandsObject(
     (isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
       decl.initializer !== undefined &&
       ts.isPropertyAccessExpression(decl.initializer) &&
-      (cjsDynamicExportStorage(lowerer, decl.initializer, true) !== null ||
-        dynamicStorageReceiver(lowerer, decl.initializer))) ||
+      dynamicStorageReceiver(lowerer, decl.initializer)) ||
     (!decl.type &&
       !hasJsTypeAnnotation(decl) &&
       inferred !== null &&
@@ -3053,7 +3052,8 @@ export function lowerVarStatement(lowerer: Lowerer, stmt: ts.VariableStatement):
     // A require binding earlier code can read is initialized from here on
     // (require-initialization.ts).
     const initialized = requireInitFlagStmt(lowerer, decl);
-    return initialized ? [...lowered, initialized] : lowered;
+    const sharedFlags = sharedInitFlagStores(lowerer, decl);
+    return [...lowered, ...(initialized ? [initialized] : []), ...sharedFlags];
   });
 }
 

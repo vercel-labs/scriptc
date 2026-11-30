@@ -1051,7 +1051,7 @@ ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *c
   if (scr_dyn_has_instance_property(cls)) {
     static const char message[] =
         "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
-    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
     return NULL;
   }
   NiMethods *known = ni_methods_of_class(cls);

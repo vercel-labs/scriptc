@@ -13532,7 +13532,7 @@ static ScrDyn *scr_dyn_define_symbol(ScrDyn *target, ScrDyn *key, ScrDyn *descri
     if (same) {
       static const char message[] =
           "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
-      scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
       return NULL;
     }
   }

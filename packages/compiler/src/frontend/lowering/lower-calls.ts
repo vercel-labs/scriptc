@@ -7123,7 +7123,14 @@ function lowerUnionToStringCall(
   call: ts.CallExpression,
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
-  if (call.questionDotToken || access.questionDotToken) return null;
+  // An optional step the chain already guarded (`s?.toString()`,
+  // `chunk?.toString()` on a `Buffer | string | undefined` slot) arrives
+  // with its receiver proven non-nullish.
+  if (
+    (call.questionDotToken && !lowerer.chainHandled.has(call)) ||
+    (access.questionDotToken && !lowerer.chainHandled.has(access))
+  )
+    return null;
   if (access.name.text !== "toString") return null;
   // `.toString("utf8")` on `string | Buffer` (a Buffer's default decode;
   // String.prototype.toString ignores its arguments): the same helper.
@@ -7131,7 +7138,13 @@ function lowerUnionToStringCall(
   const utf8Arg =
     args.length === 1 && ts.isStringLiteralLike(args[0]!) && /^utf-?8$/i.test(args[0].text);
   if (args.length !== 0 && !utf8Arg) return null;
-  const recvT = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
+  const rawRecvTs = lowerer.typeOf(access.expression);
+  const recvTs =
+    (access.questionDotToken !== undefined && lowerer.chainHandled.has(access)) ||
+    (call.questionDotToken !== undefined && lowerer.chainHandled.has(call))
+      ? lowerer.checker.getNonNullableType(rawRecvTs)
+      : rawRecvTs;
+  const recvT = lowerer.mapTypeOf(recvTs);
   if (recvT?.kind !== "union") return null;
   if (!lowerer.isStdlibMember(access)) return null;
   const def = lowerer.unions.get(recvT.unionId);

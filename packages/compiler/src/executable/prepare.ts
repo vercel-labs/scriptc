@@ -830,7 +830,13 @@ function prepareRound(
       ...(islandDecision?.notes ?? []),
       ...(fe.warnings ?? []),
       ...(lowered.divergences ?? []),
-      ...(lowered.strictDynamic === undefined ? [] : [lowered.strictDynamic]),
+      // Strict mode's dynamic-tier finding (SC6107) is not a divergence an
+      // ordinary build reports: only --strict keeps it (diagnostics/
+      // build-warnings.ts), and the coverage path promotes it from
+      // `coverage.strictDynamic`.
+      ...(opts.strict !== true || lowered.strictDynamic === undefined
+        ? []
+        : [lowered.strictDynamic]),
       ...(lowered.performance ?? []),
       ...contractWarnings,
     ],

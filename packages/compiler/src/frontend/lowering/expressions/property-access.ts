@@ -5,6 +5,7 @@ import { lowerIteratorMemberValue } from "../iterator-prototype.js";
 import { widensReducedRecords } from "../function-returns.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
+import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
@@ -192,7 +193,10 @@ import {
 import {
   isCjsModuleGlobal,
   lowerModuleClassStatic,
+  lowerModuleViewMember,
   lowerNodeModuleProperty,
+  lowerRequireCacheValue,
+  lowerRequireExtensionsProperty,
   lowerRequireMainProperty,
 } from "../lower-node-module.js";
 import { dynUndefinedExpr, nodeThrowExpr, numLit, strLit, varRef } from "../../../ir/build.js";
@@ -248,6 +252,7 @@ import { lowerProtocolPropertyRead } from "../class-protocol-dispatch.js";
 import { lowerReadlineProperty } from "../builtins/readline.js";
 import { lowerAsyncLocalStorageProperty } from "../builtins/async-context.js";
 import { lowerDOMExceptionStaticProperty, lowerEventStaticProperty } from "../builtins/numbers.js";
+import { lowerWebSocketStaticProperty } from "../builtins/websocket.js";
 import { lowerStreamProperty, lowerStreamStateProperty, streamSidesOf } from "../lower-stream.js";
 import { lowerValueStreamProperty } from "../builtins/hash-stream.js";
 import { lowerEventObjectProperty } from "../lower-event-target.js";
@@ -562,6 +567,16 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
+  // read takes the export dispatch a computed read takes (the receiver
+  // evaluates first). Bound namespaces keep their identifier paths.
+  const namespaceValueRead = lowerModuleNamespaceProperty(lowerer, expr);
+  if (namespaceValueRead !== null) return namespaceValueRead;
+  // `require.cache[file].member` (and the same read through a binding): the
+  // Module view's live member, from the registry — Node's view is the
+  // module's own object, so `exports` is the module's exports object.
+  const moduleViewMember = lowerModuleViewMember(lowerer, expr);
+  if (moduleViewMember) return moduleViewMember;
   // worker.performance: the Worker's event-loop utilization object. It is a
   // runtime call rather than a plain handle read so a program that reads it
   // links the loop metrics and marks the loop's start, which is what the
@@ -890,6 +905,14 @@ export function lowerPropertyAccessExpr(
     const ref = builtinClassRefOf(lowerer, expr.expression);
     if (ref !== null) return { kind: "strLit", value: ref.name, type: STRING, loc };
   }
+  // `Event.name`, `EventTarget.name`: a stdlib global class with an interned
+  // constructor value (GLOBAL_CONSTRUCTOR_VALUES) answers the name the
+  // runtime's own value carries, which is the global's name in Node.
+  if (expr.name.text === "name" && !expr.questionDotToken) {
+    const canonical = stdlibGlobalNameOf(lowerer, expr.expression);
+    if (canonical !== null && GLOBAL_CONSTRUCTOR_VALUES.has(canonical))
+      return { kind: "strLit", value: canonical, type: STRING, loc };
+  }
   // `x.constructor.name` and `x.constructor` on an instance of
   // EventEmitter or a stream class (builtins/runtime-constructor.ts).
   if (expr.name.text === "name" && !expr.questionDotToken) {
@@ -899,6 +922,33 @@ export function lowerPropertyAccessExpr(
   {
     const ctor = runtimeConstructorReceiver(lowerer, expr);
     if (ctor) return lowerRuntimeConstructor(lowerer, expr, ctor.info);
+  }
+  // `x.constructor` on an instance of a builtin class (Date, Map, Set,
+  // RegExp, Error, a URL, a Response, a typed array's element view, an
+  // HTTP handle, ...): the class object the runtime answers a `.constructor`
+  // read with, read through the checked-dynamic value. That answer is
+  // Node's own — a program subclass of the class reports itself — and it is
+  // the interned constructor `Date === Date` compares equal to, so identity
+  // and `.name` both work. Program classes and the runtime constructor
+  // classes above are claimed before this point.
+  if (expr.name.text === "constructor" && !expr.questionDotToken) {
+    const mapped = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+    const info = mapped?.kind === "object" ? lowerer.classes.get(mapped.className) : undefined;
+    const value = mapped?.kind === "object" ? lowerer.lowerExpr(expr.expression) : null;
+    if (
+      value !== null &&
+      (info === undefined || info.decl === null) &&
+      value.type.kind !== "dyn" &&
+      lowerer.dynConvertible(value.type)
+    ) {
+      return {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(value, DYN),
+        key: { kind: "strLit", value: "constructor", type: STRING, loc },
+        type: DYN,
+        loc,
+      };
+    }
   }
   // `C.name` through a runtime-provided class VALUE (a `typeof Readable`
   // parameter): the class object's stored name.
@@ -966,6 +1016,12 @@ export function lowerPropertyAccessExpr(
   }
   const requireMain = lowerRequireMainProperty(lowerer, expr);
   if (requireMain) return requireMain;
+  // `require.cache` as a value: the live cache object (Module._cache is the
+  // same object in Node).
+  const requireCacheValue = lowerRequireCacheValue(lowerer, expr);
+  if (requireCacheValue) return requireCacheValue;
+  const requireExtensions = lowerRequireExtensionsProperty(lowerer, expr);
+  if (requireExtensions) return requireExtensions;
   const moduleProperty = lowerNodeModuleProperty(lowerer, expr);
   if (moduleProperty) return moduleProperty;
   const moduleStatic = lowerModuleClassStatic(lowerer, expr);
@@ -1498,6 +1554,11 @@ export function lowerPropertyAccessExpr(
           loc: value.loc,
         };
       }
+      // A DYNAMIC namespace receiver (`(await import("./m.mjs")).default`):
+      // the module's export dispatch answers the member by name (the same
+      // path a computed read takes), after the receiver evaluates.
+      const namespaceRead = lowerModuleNamespaceProperty(lowerer, expr);
+      if (namespaceRead !== null) return namespaceRead;
     }
     // Expando function members (`foo.bar` after `foo.bar = 12`) read
     // through the closure's own-property table (the callable-member path
@@ -1593,6 +1654,7 @@ export function lowerPropertyAccessExpr(
     lowerer.lowerNumberStaticProperty(expr) ??
     lowerEventStaticProperty(lowerer, expr) ??
     lowerDOMExceptionStaticProperty(lowerer, expr) ??
+    lowerWebSocketStaticProperty(lowerer, expr) ??
     lowerer.lowerMathProperty(expr) ??
     lowerer.lowerIntrinsicProperty(expr) ??
     // The _readableState/_writableState scalar READS (the suite's
@@ -4915,7 +4977,26 @@ export function lowerFieldRead(lowerer: Lowerer, expr: ts.PropertyAccessExpressi
   }
   const target = lowerer.fieldTarget(expr);
   if (target) return lowerer.fieldGetExpr(target, locOf(expr), expr);
-  if (expr.questionDotToken) return null;
+  if (expr.questionDotToken) {
+    // `tuple?.length` on the chain's narrowed receiver: the same arity
+    // constant the plain read folds. The checker's element list is the
+    // arity, and the chain's guard answers undefined for a nullish receiver.
+    if (expr.name.text === "length") {
+      const type = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(expr.expression));
+      if (lowerer.checker.isTupleType(type)) {
+        const arity = lowerer.checker.getTypeArguments(type as ts.TypeReference).length;
+        const receiver = lowerer.lowerExpr(expr.expression);
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: receiver, loc: locOf(expr.expression) }],
+          result: { kind: "numLit", value: arity, type: F64, loc: locOf(expr) },
+          type: F64,
+          loc: locOf(expr),
+        };
+      }
+    }
+    return null;
+  }
   let receiverIr = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
   // The readonly-tuple Array.isArray narrow has no directly mappable
   // checker type (`Result & any[]`), but maybeNarrow extracted the tuple
@@ -5865,6 +5946,10 @@ export function lowerUnionKeyedRead(
     push(t);
     return true;
   };
+  // A record arm that answers the key with the checked-dynamic type: the
+  // IR stores no field table for that value (a `dyn` field), so the read
+  // hands the caller the stored box itself.
+  let dynAnswer = false;
   for (const arm of def.arms) {
     if (isUnitType(arm)) {
       push(UNDEFINED_T);
@@ -5886,6 +5971,10 @@ export function lowerUnionKeyedRead(
     const declared =
       literalField !== null ? shape.fields.find((f) => f.name === literalField)?.type : undefined;
     if (declared) {
+      if (declared.kind === "dyn") {
+        dynAnswer = true;
+        continue;
+      }
       if (!pushAnswer(declared)) return null;
       continue;
     }
@@ -5908,10 +5997,22 @@ export function lowerUnionKeyedRead(
     }
     if (!pushAnswer(shape.indexValue)) return null;
   }
-  if (joinArms.length === 0) return null;
+  if (joinArms.length === 0 && !dynAnswer) return null;
+  // A checked-dynamic answer absorbs the unit answers: `dyn` represents
+  // undefined and null directly, so the read keeps the field's own box
+  // (no conversion, no copy) and a missing key or a unit arm answers the
+  // dyn unit value. Any OTHER static answer would have to convert a
+  // record into a fresh dynamic tree, which would split the object from
+  // the one Node returns, so it keeps the fence.
+  const unitsOnly = (t: IrType): boolean =>
+    isUnitType(t) ||
+    (t.kind === "union" && (lowerer.unions.get(t.unionId)?.arms ?? []).every(isUnitType));
+  const dynJoin = dynAnswer && joinArms.every(unitsOnly);
+  if (dynAnswer && !dynJoin) return null;
   // The join must satisfy native union invariants. The caller owns the
   // diagnostic when a container or opaque arm prevents that join.
   if (
+    !dynJoin &&
     joinArms.length > 1 &&
     (!unionContainerArmsOk(joinArms) ||
       joinArms.some((a) => a.kind === "dyn" || a.kind === "generator" || a.kind === "caught"))
@@ -5919,8 +6020,9 @@ export function lowerUnionKeyedRead(
     return null;
   }
   sortArms(joinArms);
-  const type: IrType =
-    joinArms.length === 1
+  const type: IrType = dynJoin
+    ? DYN
+    : joinArms.length === 1
       ? joinArms[0]!
       : { kind: "union", unionId: lowerer.unions.intern(joinArms) };
   // Pass 2: every arm's answer must SURFACE as the join, and index arms
@@ -5932,7 +6034,8 @@ export function lowerUnionKeyedRead(
     exactUnionWidening(lowerer, t, type);
   for (const arm of def.arms) {
     if (isUnitType(arm)) {
-      if (!(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0)) return null;
+      if (!dynJoin && !(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+        return null;
       continue;
     }
     if (key.type.kind === "f64") {
@@ -5942,8 +6045,10 @@ export function lowerUnionKeyedRead(
     if (arm.kind !== "record") {
       if (primitiveArmAnswers(arm)) {
         // The primitive's answer above must surface as the join's
-        // undefined arm (the backend's missing-key path stores it).
-        if (!(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0)) return null;
+        // undefined arm (the backend's missing-key path stores it), or as
+        // the dyn unit value of a dyn join.
+        if (!dynJoin && !(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+          return null;
         continue;
       }
       return null;
@@ -5953,13 +6058,19 @@ export function lowerUnionKeyedRead(
     const declared =
       literalField !== null ? shape.fields.find((f) => f.name === literalField)?.type : undefined;
     if (declared) {
+      // A dyn join keeps the dyn answer itself and converts a units-only
+      // answer into the dyn unit value (both are the value the field
+      // holds, in the checked-dynamic representation).
+      if (dynJoin && (declared.kind === "dyn" || unitsOnly(declared))) continue;
       if (!surfaces(declared)) return null;
       continue;
     }
     if (literalField !== null && !shape.indexValue && missingFieldAsUndefined) {
       // The missing-field answer above must surface as the join's
-      // undefined arm (the backend's keyed-read miss path stores it).
-      if (!(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0)) return null;
+      // undefined arm (the backend's keyed-read miss path stores it), or
+      // as the dyn unit value of a dyn join.
+      if (!dynJoin && !(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+        return null;
       continue;
     }
     const ovfShape: IrRecordShape =
@@ -7121,6 +7232,16 @@ const GLOBAL_CONSTRUCTOR_VALUES: ReadonlySet<string> = new Set([
   "BigUint64Array",
   "Proxy",
   ...ERROR_CONSTRUCTOR_VALUES,
+  // The DOM classes the runtime interns a constructor value for (the event
+  // and abort units register them): a program reads `Event` as a value for
+  // identity (`x.constructor === Event`), `.name`, or storage, and the
+  // interned value is what the runtime's own `constructor` reads answer.
+  "Event",
+  "CustomEvent",
+  "EventTarget",
+  "AbortController",
+  "DOMException",
+  "MessageChannel",
 ]);
 
 /** The builtin global functions JavaScript sources read as interned

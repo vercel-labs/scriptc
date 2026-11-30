@@ -163,6 +163,8 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.reqUrl": "scr_http_req_url_opt",
     "http2.pairsValues": "scr_http2_pairs_values",
     "http2.streamSession": "scr_http2_stream_session",
+    "http2.sessionAltsvc": "scr_http2_session_altsvc",
+    "http2.sessionOrigin": "scr_http2_session_origin",
     "http2.statusMessageUnsupported": "scr_http2_status_message_unsupported",
     "http2.statusMessageRead": "scr_http2_status_message_read",
     "http2.streamSentHeaders": "scr_http2_stream_sent_headers",
@@ -303,6 +305,18 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     case "http2.streamSetTimeoutCb":
       host.toHeap(args[2]!);
       return finishRuntimeCall(host, e, "scr_http2_stream_set_timeout_cb", [a[0]!, a[1]!, a[2]!]);
+    case "http2.serverSetTimeoutCb": {
+      const cbValue = args[2]!;
+      const thunk =
+        callbackType(cbValue).params.length === 0
+          ? "scr_http2_session_thunk0"
+          : "scr_http2_session_thunk";
+      return finishRuntimeCall(host, e, "scr_http2_server_set_timeout_cb", [
+        a[0]!,
+        a[1]!,
+        ...callbackAdapter(host, cbValue, thunk, ["ptr", "ptr"]),
+      ]);
+    }
     case "http2.sessionSettings0":
     case "http2.sessionSettings":
     case "http2.sessionSettingsCb0": {
@@ -337,6 +351,10 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
       break;
     case "http2.serverOnSession":
       runtime = "scr_http2_server_on_session";
+      thunk = arity === 0 ? "scr_http2_session_thunk0" : "scr_http2_session_thunk";
+      break;
+    case "http2.serverOnTimeout":
+      runtime = "scr_http2_server_on_timeout";
       thunk = arity === 0 ? "scr_http2_session_thunk0" : "scr_http2_session_thunk";
       break;
     case "http2.serverOnSessionError":
@@ -395,6 +413,16 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
       break;
     case "http2.sessionOnClose":
       runtime = "scr_http2_session_on_close";
+      break;
+    case "http2.sessionOnAltsvc":
+      runtime = "scr_http2_session_on_altsvc";
+      thunk = `scr_http2_altsvc_thunk${Math.min(arity, 3)}`;
+      params = ["ptr", "ptr", "ptr", "double"];
+      break;
+    case "http2.sessionOnOrigin":
+      runtime = "scr_http2_session_on_origin";
+      thunk = arity === 0 ? "scr_http2_origin_thunk0" : "scr_http2_origin_thunk";
+      params = ["ptr", "ptr"];
       break;
     case "http2.sessionOnTimeout":
       runtime = "scr_http2_session_on_timeout";

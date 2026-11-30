@@ -69,10 +69,11 @@
  * clients send a cert and key when asked. A `ca` also completes the
  * chain its owner sends, as OpenSSL's automatic chain does.
  *
- * Bounds (SEMANTICS.md divergence 55): no session resumption or
- * tickets, no renegotiation/post-handshake auth, and non-verify client
- * handshake failures carry a generic message where Node prints an
- * OpenSSL one.
+ * Bounds (SEMANTICS.md divergence 55): no renegotiation/post-handshake
+ * auth, and non-verify client handshake failures carry a generic message
+ * where Node prints an OpenSSL one. Sessions resume through tickets in
+ * both versions — tls.connect's session option and isSessionReused — and a
+ * session Buffer is the engine's own serialization, not OpenSSL's bytes.
  *
  * Certificate names: a client always checks the leaf against one name,
  * the servername when it is non-empty and the host otherwise. SNI carries
@@ -711,6 +712,17 @@ static void scr_tls_ticket_install(ScrTlsSrv *s) {
 
 /* The ticket key context every server config needs: the engine's own
  * ticket module writes and parses them, minted under a key kept here. */
+/* The socket whose handshake this unit is driving (defined with the SNI
+ * pre-parse below): the ticket callbacks record a resumed session on it. */
+typedef struct ScrTlsSock ScrTlsSock;
+static SCR_TL ScrTlsSock *scr_tls_current;
+/* A server resumes a connection when the ticket its peer offers parses:
+ * the engine's ticket callback runs during the handshake, so the socket
+ * being driven records it (isSessionReused answers it, and a resumed
+ * handshake re-sends no certificate). Defined after the socket struct. */
+static int scr_tls_ticket_parse(void *ticket_ctx, mbedtls_ssl_session *session,
+                                unsigned char *buf, size_t len);
+
 static void scr_tls_srv_session_tickets(ScrTlsSrv *s) {
 #if defined(MBEDTLS_SSL_TICKET_C)
   /* Node answers 48 bytes of random key material per server; the engine
@@ -725,8 +737,17 @@ static void scr_tls_srv_session_tickets(ScrTlsSrv *s) {
   }
   s->ticket_ready = true;
   scr_tls_ticket_install(s);
+  /* tickets: Node's servers issue them and resume from them (the engine
+   * enables them for clients only by default) */
+  mbedtls_ssl_conf_session_tickets(&s->conf, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+  /* Node's TLS 1.3 server sends two NewSessionTickets after a full
+   * handshake and none after a resumed one (the engine's count is zero by
+   * default; it zeroes it on a resumed handshake itself) */
+  mbedtls_ssl_conf_new_session_tickets(&s->conf, 2);
+#endif
   mbedtls_ssl_conf_session_tickets_cb(&s->conf, mbedtls_ssl_ticket_write,
-                                      mbedtls_ssl_ticket_parse, &s->ticket_ctx);
+                                      scr_tls_ticket_parse, &s->ticket_ctx);
 #else
   (void)s;
 #endif
@@ -858,6 +879,7 @@ typedef struct {
 
 static mbedtls_x509_crt *scr_tls_system_ca(void);
 
+
 /* Applies a server's client-certificate options. A `ca` also completes the
  * server's own chain, as OpenSSL's automatic chain sends it. */
 static void scr_tls_srv_client_auth(ScrTlsSrv *s, const ScrTlsClientAuth *auth) {
@@ -929,6 +951,19 @@ typedef struct ScrTlsCli {
   bool has_own;
   mbedtls_x509_crt own;
   mbedtls_pk_context own_pk;
+  /* tls.connect's checkServerIdentity (+1): the caller's verifier, which
+   * replaces the builtin name check; NULL keeps the builtin. */
+  ScrDyn *check_identity;
+  /* tls.connect's session option: the serialized session (getSession's
+   * Buffer, mbedTLS's own format) the handshake offers for resumption.
+   * A session the engine cannot load is ignored, as Node's engine ignores
+   * what it cannot decode. */
+  bool has_resume;
+  mbedtls_ssl_session resume;
+  /* the verification result the offered session was captured with: a resumed
+   * handshake verifies no certificate, so this verdict stands, and a session
+   * captured unverified is not offered to a connection that now verifies */
+  uint32_t resume_verify;
 } ScrTlsCli;
 
 /* The default trust anchors when no `ca` option is given: the host trust
@@ -1025,12 +1060,19 @@ static ScrTlsCli *scr_tls_cli_new2(ScrStr *host, bool reject_unauthorized, const
   mbedtls_x509_crl_init(&c->crl);
   mbedtls_x509_crt_init(&c->own);
   mbedtls_pk_init(&c->own_pk);
+  mbedtls_ssl_session_init(&c->resume);
   if (mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
                                   MBEDTLS_SSL_TRANSPORT_STREAM,
                                   MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
     scr_tls_oom();
   }
   mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &scr_tls_drbg);
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+  /* Node's client surfaces every ticket it receives (the 'session' event);
+   * the engine reports the receipt instead of swallowing it */
+  mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(
+      &c->conf, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+#endif
   /* Node refuses a server's finite-field Diffie-Hellman group under 2048
    * bits (OpenSSL's default security level: "dh key too small"); the
    * mbedTLS default accepts 1024. Every client configuration is built
@@ -1105,11 +1147,13 @@ static ScrTlsCli *scr_tls_cli_new(ScrStr *host, bool reject_unauthorized, const 
 
 static void scr_tls_cli_free(ScrTlsCli *c) {
   mbedtls_ssl_config_free(&c->conf);
+  mbedtls_ssl_session_free(&c->resume);
   scr_tls_alpn_free(c->alpn);
   mbedtls_x509_crt_free(&c->ca);
   mbedtls_x509_crl_free(&c->crl);
   mbedtls_x509_crt_free(&c->own);
   mbedtls_pk_free(&c->own_pk);
+  scr_dyn_release(c->check_identity);
   free(c->hostname);
   free(c->verify_name);
   free(c);
@@ -1129,6 +1173,29 @@ static void scr_tls_cli_set_own(ScrTlsCli *c, const ScrBytes *cert, const ScrByt
   c->has_own = true;
 }
 
+/* tls.connect's session option: the serialized session the handshake
+ * offers for resumption. A session the engine cannot load is ignored, as
+ * Node's engine ignores bytes it cannot decode. */
+static void scr_tls_cli_set_session(ScrTlsCli *c, const ScrBytes *session) {
+  if (session == NULL || session->len == 0) return;
+  if (mbedtls_ssl_session_load(&c->resume, (const unsigned char *)session->data, session->len) != 0) {
+    mbedtls_ssl_session_free(&c->resume);
+    mbedtls_ssl_session_init(&c->resume);
+    c->has_resume = false;
+    return;
+  }
+  if (c->resume.MBEDTLS_PRIVATE(tls_version) == MBEDTLS_SSL_VERSION_TLS1_3) {
+    /* the 1.3 format carries no verification result: the marker an
+     * unverified origin set is the only trace of it */
+    c->resume_verify = (c->resume.MBEDTLS_PRIVATE(ticket_flags) & 0x80u)
+                           ? MBEDTLS_X509_BADCERT_NOT_TRUSTED
+                           : 0;
+  } else {
+    c->resume_verify = c->resume.MBEDTLS_PRIVATE(verify_result);
+  }
+  c->has_resume = true;
+}
+
 /* ── the per-socket transport ────────────────────────────────────────── */
 
 /* The SNI pre-parse states: NONE (no callback on the server — the
@@ -1144,6 +1211,32 @@ typedef struct ScrTlsSock {
   ScrTlsCli *cli;     /* owned client side, NULL server side */
   bool notify_sent;
   bool established; /* the handshake stood — socket.authorized reads gate on it */
+  /* the handshake returned success but establishment has not run yet: a
+   * custom checkServerIdentity reads the peer certificate in that window */
+  bool handshake_done;
+  /* the custom verifier's Error when it ran with rejectUnauthorized:false
+   * (the socket stays connected and answers unauthorized); +1 */
+  ScrDyn *check_identity_err;
+  /* the handshake that stood resumed the session its peer offered (a server's
+   * ticket parse ran successfully): isSessionReused answers it */
+  bool session_resumed;
+  /* the handshake has begun (set when a client socket is created — Node's
+   * tls.connect starts it at once — and when the driver first runs): a
+   * session set after this point is not offered */
+  bool handshake_started;
+  /* the verification result that describes the standing handshake, captured
+   * when it completes (a later ticket exchange replaces the engine's session
+   * object, whose own field is then 'not available'). Until then the
+   * snapshot does not exist and the engine's live result is the answer. */
+  uint32_t standing_verify;
+  bool standing_verify_set;
+  /* the connection's handshake presented a certificate: a resumed handshake
+   * presents none, which is how a client knows its offered session was taken
+   * (the engine keeps the resumed session's certificate). Set when the chain
+   * is parsed and never cleared for the connection — the handshake driver
+   * runs step by step, so clearing per call would lose the fact after the
+   * final step. */
+  bool peer_cert_parsed;
   /* the client 'session' event: listeners + the fired-once latch (Node
    * fires per received ticket; this surface fires once per socket) */
   ScrNetLs session_ls;
@@ -1246,6 +1339,16 @@ typedef struct ScrTlsSock {
   unsigned char *held;
   size_t held_len, held_off, held_cap;
 } ScrTlsSock;
+
+/* A server resumes a connection when the ticket its peer offers parses: the
+ * engine's ticket callback runs during the handshake (scr_tls_current names
+ * the socket being driven), so the socket records it. */
+static int scr_tls_ticket_parse(void *ticket_ctx, mbedtls_ssl_session *session,
+                                unsigned char *buf, size_t len) {
+  int r = mbedtls_ssl_ticket_parse(ticket_ctx, session, buf, len);
+  if (r == 0 && scr_tls_current != NULL) scr_tls_current->session_resumed = true;
+  return r;
+}
 
 static bool scr_tls_alert_error(ScrTlsSock *t, unsigned char alert);
 
@@ -1753,6 +1856,7 @@ static bool scr_tls_pathlen_exceeded(ScrTlsSock *t, mbedtls_x509_crt *crt, int d
 
 static int scr_tls_vrfy_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
   ScrTlsSock *t = (ScrTlsSock *)ctx;
+  t->peer_cert_parsed = true;
   t->vrfy_seen = true;
   /* Keep the chain mbedTLS built: the CRL check walks these certificates,
    * not the peer's presented list, whose extra entries it never verified. */
@@ -1760,7 +1864,10 @@ static int scr_tls_vrfy_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t
     t->vrfy_chain[depth] = crt;
     if ((size_t)depth + 1 > t->vrfy_chain_len) t->vrfy_chain_len = (size_t)depth + 1;
   }
-  if (depth == 0 && t->cli != NULL && t->cli->hostname == NULL) {
+  if (depth == 0 && t->cli != NULL && t->cli->hostname == NULL &&
+      t->cli->check_identity == NULL) {
+    /* a custom checkServerIdentity replaces the builtin name check (the
+     * chain verdict below still applies) */
     const char *name = t->cli->verify_name;
     if (name == NULL || name[0] == '\0') {
       *flags |= MBEDTLS_X509_BADCERT_CN_MISMATCH;
@@ -1812,6 +1919,11 @@ static int scr_tls_vrfy_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t
    * seen every flag of the walk. The hostname check runs outside Node's
    * X509_verify_cert, so a name mismatch alone leaves the chain verified and
    * the peer list unread: the name error stands. */
+  /* A custom checkServerIdentity replaces the builtin name check: mbedTLS's
+   * own hostname verdict is masked so the caller's verifier decides the
+   * identity (the chain verdict below still applies). */
+  if (t->cli != NULL && t->cli->check_identity != NULL)
+    *flags &= ~(uint32_t)MBEDTLS_X509_BADCERT_CN_MISMATCH;
   t->vrfy_flags |= *flags;
   if (depth == 0 && !t->vrfy_blocked && (t->vrfy_flags & ~(uint32_t) MBEDTLS_X509_BADCERT_CN_MISMATCH) != 0) {
     for (const mbedtls_x509_crt *c = crt->next; c != NULL; c = c->next) {
@@ -1970,6 +2082,8 @@ static void scr_tls_drain_unread(ScrTlsSock *t) {
 /* ── the transport ops ───────────────────────────────────────────────── */
 
 static void scr_tls_fire_session(ScrTlsSock *t);
+static void scr_tls_fire_ticket_session(ScrTlsSock *t);
+static uint32_t scr_tls_read_verdict(const ScrTlsSock *t);
 
 static ssize_t scr_tls_xread(void *tctx, char *buf, size_t n) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
@@ -1982,7 +2096,7 @@ static ssize_t scr_tls_xread(void *tctx, char *buf, size_t n) {
 #if defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
     if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
       /* a 1.3 ticket, not app data: the client 'session' event's moment */
-      if (!scr_exc_pending()) scr_tls_fire_session(t);
+      if (!scr_exc_pending()) scr_tls_fire_ticket_session(t);
       continue;
     }
 #endif
@@ -2007,6 +2121,15 @@ static ssize_t scr_tls_xwrite(void *tctx, const char *buf, size_t n) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
   int r = mbedtls_ssl_write(&t->ssl, (const unsigned char *)buf, n);
   if (r >= 0) return r;
+#if defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+  if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+    /* a ticket read while writing: its 'session' event fires now, and the
+     * write retries once the engine is ready */
+    if (!scr_exc_pending()) scr_tls_fire_ticket_session(t);
+    errno = EAGAIN;
+    return -1;
+  }
+#endif
   if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
     errno = EAGAIN;
     return -1;
@@ -2549,8 +2672,73 @@ static void scr_tls_hold_until_immediate(ScrTlsSock *t) {
   (void)scr_set_immediate(cb);
 }
 
+/* tls.connect's checkServerIdentity: the caller's verifier decides the
+ * identity, so the builtin name check is disabled for it (the chain check
+ * stands). Its returned Error fails the connection with that error's
+ * message and code. False when the connection must fail. */
+/* The verified chain as getPeerCertificate's legacy object, leaf linked to
+ * its issuers through vrfy_chain alone. +1 (an object; {} without a chain). */
+static ScrDyn *scr_tls_verified_certificate(ScrTlsSock *t) {
+  ScrDyn *leaf = NULL;
+  ScrDyn *previous = NULL;
+  for (size_t i = 0; i < t->vrfy_chain_len; i++) {
+    const mbedtls_x509_crt *c = t->vrfy_chain[i];
+    if (c == NULL || c->raw.len == 0) break;
+    ScrBytes *der = scr_bytes_new(SCR_BYTES_U8, (double)c->raw.len);
+    memcpy(der->data, c->raw.p, c->raw.len);
+    ScrDyn *object = scr_crypto_x509_legacy_object(der);
+    scr_bytes_release(der);
+    if (leaf == NULL) leaf = object;
+    else scr_dyn_obj_set(previous, "issuerCertificate", 17, object);
+    previous = object;
+  }
+  return leaf != NULL ? leaf : scr_dyn_new_obj();
+}
+
+static bool scr_tls_run_check_identity(ScrTlsSock *t) {
+  /* Node runs the caller's verifier only when the chain verified: a chain
+   * failure stands on its own (the socket answers unauthorized and the
+   * chain's error), and the caller's function never sees a certificate the
+   * chain rejected. */
+  if (mbedtls_ssl_get_verify_result(&t->ssl) != 0) return true;
+  const char *name = t->cli->verify_name != NULL ? t->cli->verify_name : "";
+  ScrStr *host = scr_str_new(name, strlen(name));
+  ScrDyn *hostv = scr_dyn_new_str(host);
+  scr_str_release(host);
+  /* The verifier's certificate is the chain mbedTLS VERIFIED — the verify
+   * callback's walk, leaf at depth 0 — with issuerCertificate built from
+   * those entries only: a peer cannot hang a forged cross-certificate (or a
+   * pasted genuine root) off it the way the metadata-linked public accessor
+   * allows, so issuer pinning inspects the authenticated chain. */
+  ScrDyn *cert = scr_tls_verified_certificate(t);
+  if (cert == NULL) {
+    scr_dyn_release(hostv);
+    return false;
+  }
+  ScrDyn *argv[2] = {hostv, cert};
+  ScrDyn *verdict = scr_dyn_call(t->cli->check_identity, argv, 2, "checkServerIdentity");
+  scr_dyn_release(hostv);
+  scr_dyn_release(cert);
+  if (verdict == NULL) return false; /* the verifier threw: that exception stands */
+  bool ok = verdict->kind == SCR_DYN_UNDEF || verdict->kind == SCR_DYN_NULL;
+  if (ok) {
+    scr_dyn_release(verdict);
+    return true;
+  }
+  if (t->cli->reject) {
+    scr_net_sock_transport_error_obj(t->sock, verdict); /* moves */
+    return false;
+  }
+  /* rejectUnauthorized:false: the verdict leaves the socket unauthorized
+   * and the connection proceeds — Node still fires secureConnect. */
+  scr_dyn_release(t->check_identity_err);
+  t->check_identity_err = verdict; /* moves */
+  return true;
+}
+
 static int scr_tls_handshake(void *tctx) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
+  t->handshake_started = true;
   if (t->cli != NULL && t->cli->no_protocols) {
     /* OpenSSL's reason without its per-process prefix (SEMANTICS.md
      * divergence 55); scr_error_message_code gives Node's code. */
@@ -2570,6 +2758,24 @@ static int scr_tls_handshake(void *tctx) {
               ? scr_tls_handshake_requiring_cert(t)
               : mbedtls_ssl_handshake(&t->ssl);
   scr_tls_current = NULL;
+#if defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+  if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+    /* a TLS 1.3 ticket that rode the final handshake flight: its 'session'
+     * event is owed now (the read path was not the caller that saw it, and
+     * waiting for another read stalls when nothing more arrives) */
+    if (!scr_exc_pending()) scr_tls_fire_ticket_session(t);
+    r = MBEDTLS_ERR_SSL_WANT_READ;
+  }
+#endif
+  /* A resumed handshake exchanges no certificate, and Node does not run
+   * the caller's verifier for it (the session carries the verdict of the
+   * connection that established it): a pinning callback would otherwise be
+   * handed an empty certificate and reject a valid resumption. */
+  bool resumed = t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed;
+  if (r == 0 && t->cli != NULL && t->cli->check_identity != NULL && !resumed) {
+    t->handshake_done = true; /* the peer certificate is readable now */
+    if (!scr_tls_run_check_identity(t)) return -1;
+  }
   if (r == 0) {
     scr_tls_hold_until_immediate(t);
   } else {
@@ -2717,6 +2923,7 @@ static void scr_tls_shutdown_write(void *tctx) {
 static void scr_tls_free(void *tctx) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
   mbedtls_ssl_free(&t->ssl);
+  scr_dyn_release(t->check_identity_err);
   if (t->srv) scr_tls_srv_release(t->srv);
   if (t->cli) scr_tls_cli_free(t->cli);
   scr_net_ls_drop(&t->session_ls);
@@ -2744,13 +2951,24 @@ static void scr_tls_drain(void *tctx) {
  * emits it. */
 static void scr_tls_after_established(void *tctx) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
+  /* the verdict this handshake stands on: recorded now, before a TLS 1.3
+   * ticket exchange swaps the engine's session object. A resumed handshake
+   * verified nothing, so the verdict the offered session carries stands. */
+  t->standing_verify = t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed
+                           ? t->cli->resume_verify
+                           : mbedtls_ssl_get_verify_result(&t->ssl);
+  t->standing_verify_set = true;
   /* The 1.2 session arrives after secureConnect and before 'secure', as
    * Node emits it. A 1.3 ticket comes after the handshake, so a listener
    * added during secureConnect still sees that session. */
   if (t->cli != NULL && !scr_exc_pending()) {
     const char *ver = mbedtls_ssl_get_version(&t->ssl);
     bool tls13 = ver != NULL && strcmp(ver, "TLSv1.3") == 0;
-    if (tls13 ? t->session_ls.n > 0 : t->session_armed) scr_tls_fire_session(t);
+    bool resumed = t->srv != NULL ? t->session_resumed
+                  : (t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed);
+    /* TLS 1.2's session rides the handshake; a TLS 1.3 ticket arrives
+     * later and fires the event when it does */
+    if (!resumed && !tls13 && t->session_armed) scr_tls_fire_session(t);
   }
   if (scr_exc_pending()) return;
   scr_net_fire0_this(&t->secure_ls, t->sock, SCR_DYNH_NET_SOCKET);
@@ -2764,6 +2982,15 @@ static void scr_tls_after_established(void *tctx) {
 static void scr_tls_settle(void *tctx) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
   t->settled = true;
+  /* break the cycle a connection-scoped verifier can form with this
+   * socket: the closure (and the stored verdict) drop at settlement */
+  if (t->cli != NULL) {
+    scr_dyn_release(t->cli->check_identity);
+    t->cli->check_identity = NULL;
+  }
+  /* the stored verdict STAYS: socket.authorized must keep answering false
+   * after 'close' for an identity the verifier rejected (the transport free
+   * releases it) */
   scr_net_ls_drop(&t->secure_ls);
   scr_net_ls_drop(&t->session_ls);
   scr_net_ls_drop(&t->keylog_ls);
@@ -2937,6 +3164,14 @@ static void scr_tls_cli_wrap(ScrNetSocket *sock, void *ctx) {
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
+  /* the session option: offered for resumption from the first handshake. A
+   * session captured before its peer verified is not offered under settings
+   * that now verify: the full handshake re-checks the chain and fails the way
+   * the original verification did (Node/OpenSSL does not carry an unverified
+   * session into a verifying connection). */
+  if (cli->has_resume && !(cli->reject && cli->resume_verify != 0))
+    (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
+  t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
   /* NULL sends no SNI and skips mbedTLS's name check; the verify callback
    * checks cli->verify_name instead */
@@ -3035,6 +3270,14 @@ static ScrTlsSock *scr_tls_cli_sock(ScrNetSocket *sock, ScrTlsCli *cli) {
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
+  /* the session option: offered for resumption from the first handshake. A
+   * session captured before its peer verified is not offered under settings
+   * that now verify: the full handshake re-checks the chain and fails the way
+   * the original verification did (Node/OpenSSL does not carry an unverified
+   * session into a verifying connection). */
+  if (cli->has_resume && !(cli->reject && cli->resume_verify != 0))
+    (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
+  t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
   (void)mbedtls_ssl_set_hostname(&t->ssl, cli->hostname);
   mbedtls_ssl_set_verify(&t->ssl, &scr_tls_vrfy_cb, t);
@@ -4897,7 +5140,7 @@ static const char *const SCR_TLS_CONNECT_FENCED_OPTIONS[] = {
   "honorCipherOrder", "keepAlive", "keepAliveInitialDelay",
   "localAddress", "localPort", "lookup", "minDHSize", "noDelay", "onread", "passphrase", "pfx",
   "privateKeyEngine", "privateKeyIdentifier", "pskCallback", "readable",
-  "secureContext", "secureOptions", "secureProtocol", "session",
+  "secureContext", "secureOptions", "secureProtocol",
   "sessionIdContext", "sigalgs", "signal", "ticketKeys",
   "writable", NULL,
 };
@@ -4947,6 +5190,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   ScrBytes *ca = NULL;
   ScrBytes *crl = NULL;
   ScrBytes *own_cert = NULL, *own_key = NULL; /* the client certificate */
+  ScrBytes *session_opt = NULL; /* options.session: the session to resume */
   const ScrStr *servername = NULL;
   const ScrStr *opt_host = NULL;
   char **alpn = NULL;
@@ -4954,6 +5198,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   const ScrDyn *timeout_value = NULL;
   int min_version = 12, max_version = 13;
   ScrNetSocket *wrap = NULL; /* options.socket: the open socket to take over */
+  ScrDyn *check_identity = NULL; /* options.checkServerIdentity (+1) */
   bool ok = true;
   if (opts != NULL && opts->kind != SCR_DYN_UNDEF && opts->kind != SCR_DYN_NULL) {
     if (opts->kind != SCR_DYN_OBJ) {
@@ -4976,9 +5221,9 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
           scr_dyn_prop_type_fail("options.checkServerIdentity", "of type function", v);
           ok = false;
         } else {
-          scr_tls_opt_fence("tls.connect", "checkServerIdentity",
-                            "custom identity verification has no lowering — the runtime verifies against the servername/host");
-          ok = false;
+          /* kept for the handshake: it replaces the builtin name check */
+          scr_dyn_release(check_identity);
+          check_identity = scr_dyn_retain((ScrDyn *)v);
         }
         continue;
       }
@@ -5062,6 +5307,15 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         }
         continue;
       }
+      if (strcmp(e.key, "session") == 0) {
+        /* Node hands the option to the engine as-is: a Buffer that decodes
+         * resumes the handshake, anything else is ignored */
+        scr_bytes_release(session_opt);
+        session_opt = scr_dyn_bytes_is(v, SCR_BYTES_U8)
+                          ? (v->v.bytes->shared ? scr_bytes_copy(v->v.bytes) : scr_dyn_bytes_unbox(v))
+                          : NULL;
+        continue;
+      }
       if (strcmp(e.key, "servername") == 0) {
         if (v->kind == SCR_DYN_STR) servername = v->v.str;
         else {
@@ -5073,7 +5327,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
       for (size_t k = 0; SCR_TLS_CONNECT_FENCED_OPTIONS[k] != NULL; k++) {
         if (strcmp(e.key, SCR_TLS_CONNECT_FENCED_OPTIONS[k]) == 0) {
           scr_tls_opt_fence("tls.connect", e.key,
-                            "port/host/socket/rejectUnauthorized/ca/crl/servername/ALPNProtocols/minVersion/maxVersion/timeout are the implemented members of a runtime options record");
+                            "port/host/socket/rejectUnauthorized/ca/crl/cert/key/servername/ALPNProtocols/minVersion/maxVersion/timeout/session are the implemented members of a runtime options record");
           ok = false;
           break;
         }
@@ -5118,6 +5372,8 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
     scr_bytes_release(crl);
     scr_bytes_release(own_cert);
     scr_bytes_release(own_key);
+    scr_dyn_release(check_identity);
+    scr_bytes_release(session_opt);
     scr_closure_release(cb);
     return NULL;
   }
@@ -5143,6 +5399,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
       scr_bytes_release(ca);
       scr_bytes_release(own_cert);
       scr_bytes_release(own_key);
+      scr_bytes_release(session_opt);
       scr_closure_release(cb);
       scr_str_release(localhost_fallback);
       scr_str_release(socket_host);
@@ -5163,7 +5420,18 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   ScrTlsCli *cli = scr_tls_cli_new2(verify_host, reject, scr_tls_ca_data(ca),
                                      ca != NULL ? ca->len : 0, scr_tls_crl_data(crl),
                                      crl != NULL ? crl->len : 0, !reject);
+  cli->check_identity = check_identity; /* moves */
+  check_identity = NULL;
+  if (cli->check_identity != NULL) {
+    /* The caller's verifier reads the peer certificate: record the chain
+     * even when rejectUnauthorized is false (an OPTIONAL verdict never
+     * fails the handshake; the caller's function decides the identity). */
+    if (!cli->reject) mbedtls_ssl_conf_authmode(&cli->conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+    mbedtls_ssl_conf_ca_chain(&cli->conf, cli->has_ca ? &cli->ca : scr_tls_system_ca(), NULL);
+  }
   if (servername != NULL) scr_tls_cli_set_servername(cli, servername);
+  if (session_opt != NULL) scr_tls_cli_set_session(cli, session_opt);
+  scr_bytes_release(session_opt);
   if (own_cert != NULL) scr_tls_cli_set_own(cli, own_cert, own_key);
   scr_bytes_release(own_cert);
   scr_bytes_release(own_key);
@@ -5713,12 +5981,37 @@ ScrDyn *scr_tls_check_server_identity(ScrStr *hostname /*borrowed*/, const ScrDy
 
 /* ── the checked-dynamic TLSSocket members (scr_net.c's hook table) ──── */
 
+/* The verdict the socket's authorization answers read: the standing
+ * handshake's own result, or, for a resumed handshake (which verifies no
+ * certificate and reads as success from the engine), the verdict the offered
+ * session was captured with. */
+static uint32_t scr_tls_read_verdict(const ScrTlsSock *t) {
+  if (t->established && t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed)
+    return t->cli->resume_verify;
+  return mbedtls_ssl_get_verify_result(&t->ssl);
+}
+
+/* The verdict a saved session carries. A TLS 1.3 ticket exchange swaps the
+ * engine's session object after the handshake, so the engine's live result
+ * no longer describes it: the value recorded when the handshake completed
+ * stands instead. */
+static uint32_t scr_tls_saved_verdict(const ScrTlsSock *t) {
+  if (t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed)
+    return t->cli->resume_verify;
+  /* the connection's ACTUAL result: the snapshot once the handshake has
+   * completed, the engine's live result before that (getSession() inside
+   * secureConnect runs before the snapshot exists), and "not available"
+   * when neither has one — which the resumption filter counts as unverified */
+  if (t->standing_verify_set) return t->standing_verify;
+  return mbedtls_ssl_get_verify_result(&t->ssl);
+}
+
 /* Node's authorizationError: the verify-failure CODE string (null when
  * authorized). Chain errors dominate the identity check — Node records
  * ssl.verifyError() first and only reaches checkServerIdentity's
  * ERR_TLS_CERT_ALTNAME_INVALID on a VERIFIED chain. */
 static const char *scr_tls_auth_code(ScrTlsSock *t) {
-  uint32_t vr = mbedtls_ssl_get_verify_result(&t->ssl);
+  uint32_t vr = scr_tls_read_verdict(t);
   if (t->vrfy_blocked) return "CERT_REVOKED";
   if (t->vrfy_crl_revoked) return "CERT_REVOKED";
   if (t->vrfy_crl_missing) return "UNABLE_TO_GET_CRL";
@@ -5768,12 +6061,11 @@ static ScrBytes *scr_tls_bytes_copy(const ScrBytes *b) {
   return copy;
 }
 
-/* The client 'session' event: fires ONCE per socket with the serialized
- * mbedTLS session — the established session for TLS 1.2 (its ticket rides
- * the handshake), the ticket receipt for TLS 1.3. Node delivers the event
- * once per received ticket and replays nothing to later listeners; this
- * surface's server issues one session, and resumption stays out
- * (SEMANTICS.md divergence 55). */
+/* The client 'session' event with the serialized session: TLS 1.2 fires
+ * it once (its ticket rides the handshake), TLS 1.3 once per received
+ * ticket (Node's server sends two after a full handshake and none after a
+ * resumed one), and a resumed handshake fires none. Later listeners see no
+ * replay, as in Node. */
 /* The current session as a Buffer (+1), NULL when the handshake has no
  * resumable session yet (a TLS 1.3 client before its ticket). */
 static ScrBytes *scr_tls_session_bytes(ScrTlsSock *t) {
@@ -5791,6 +6083,14 @@ static ScrBytes *scr_tls_session_bytes(ScrTlsSock *t) {
     memcpy(tk->data, sess.MBEDTLS_PRIVATE(ticket), sess.MBEDTLS_PRIVATE(ticket_len));
     t->ticket_cached = tk;
   }
+  /* the session carries the connection's verdict, so a later connection can
+   * tell whether resuming it is safe under its own settings. mbedTLS's TLS
+   * 1.3 session format has no verification field: an unverified origin rides
+   * a ticket flag bit the engine's own mask ignores. */
+  sess.MBEDTLS_PRIVATE(verify_result) = scr_tls_saved_verdict(t);
+  if (sess.MBEDTLS_PRIVATE(tls_version) == MBEDTLS_SSL_VERSION_TLS1_3 &&
+      scr_tls_saved_verdict(t) != 0)
+    sess.MBEDTLS_PRIVATE(ticket_flags) |= 0x80u;
   size_t need = 0;
   (void)mbedtls_ssl_session_save(&sess, NULL, 0, &need);
   ScrBytes *buf = scr_bytes_new(SCR_BYTES_U8, (double)need);
@@ -5905,11 +6205,10 @@ static void scr_tls_keylog_cb(void *ctx, mbedtls_ssl_key_export_type type,
   scr_tls_keylog_line(t, label, secret, secret_len, client_random);
 }
 
-static void scr_tls_fire_session(ScrTlsSock *t) {
-  if (t->session_fired || t->session_ls.n == 0 || t->cli == NULL) return;
+/* Emits the 'session' event with the socket's current session. */
+static void scr_tls_session_emit(ScrTlsSock *t) {
   ScrBytes *buf = scr_tls_session_bytes(t);
   if (buf == NULL) return; /* no resumable session yet (1.3 pre-ticket) */
-  t->session_fired = true;
   ScrNetL *snap;
   size_t n = scr_net_ls_snapshot(&t->session_ls, &snap);
   scr_dyn_this_push(t->sock, SCR_DYNH_NET_SOCKET);
@@ -5920,6 +6219,31 @@ static void scr_tls_fire_session(ScrTlsSock *t) {
   scr_dyn_this_pop();
   free(snap);
   scr_bytes_release(buf);
+}
+
+/* TLS 1.2's session rides the handshake: one 'session' event per socket. */
+static void scr_tls_fire_session(ScrTlsSock *t) {
+  if (t->session_fired || t->session_ls.n == 0 || t->cli == NULL) return;
+  t->session_fired = true;
+  scr_tls_session_emit(t);
+}
+
+/* TLS 1.3 tickets arrive one by one: Node fires 'session' for each and
+ * getSession() then answers the latest. A handshake that resumed fires
+ * none (Node's engine issues no ticket a program sees there), though the
+ * ticket it carries is kept for the next connection. */
+static void scr_tls_fire_ticket_session(ScrTlsSock *t) {
+  if (t->cli == NULL) return;
+  bool resumed = t->cli->has_resume && !t->peer_cert_parsed;
+  /* the newest ticket replaces both caches whether or not a listener is
+   * there: getSession()/getTLSTicket() answer it on the next call (Node's
+   * getters read the connection's current session) */
+  scr_bytes_release(t->session_cached);
+  t->session_cached = NULL;
+  scr_bytes_release(t->ticket_cached);
+  t->ticket_cached = NULL;
+  if (resumed || t->session_ls.n == 0) return;
+  scr_tls_session_emit(t);
 }
 
 /* The STATIC-lane TLSSocket members (the lowered socket surface). */
@@ -6123,6 +6447,43 @@ ScrDyn *scr_tls_sock_get_tls_ticket(ScrNetSocket *s) {
   return d;
 }
 
+/* tlsSocket.isSessionReused(): whether the handshake that stands resumed a
+ * session. A server answers the ticket its peer's handshake parsed; a client
+ * answers true when it offered a session and the server resumed it (a
+ * resumed handshake presents no certificate). */
+bool scr_tls_sock_is_session_reused(ScrNetSocket *s) {
+  ScrTlsSock *t = scr_tls_sock_of(s);
+  if (t == NULL || !t->established) return false;
+  if (t->srv != NULL) return t->session_resumed;
+  return t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed;
+}
+
+/* tlsSocket.setSession(session): Node converts a string from latin1 and
+ * hands the rest to the engine, which uses it only if the handshake has not
+ * started and ignores bytes it cannot decode; a raw session Buffer is
+ * ignored on a verified client (Node's reuse filter). Every socket a
+ * program can hold here has already started its handshake — tls.connect
+ * starts it at once, as Node's does — so the call validates and answers
+ * nothing, exactly like Node's (measured). */
+void scr_tls_sock_set_session(ScrNetSocket *s, const ScrDyn *session) {
+  ScrTlsSock *t = scr_tls_sock_of(s);
+  if (s == NULL || t == NULL || scr_net_sock_destroyed(s)) return;
+  if (t->handshake_started) return;
+  if (t->cli != NULL && t->cli->reject) return; /* the raw-session rule */
+  const ScrDyn *v = session != NULL ? session : scr_dyn_undefined();
+  ScrBytes *bytes = NULL;
+  if (v->kind == SCR_DYN_STR) {
+    ScrStr *latin1 = scr_str_new("latin1", 6);
+    bytes = scr_bytes_from_str_checked(v->v.str, latin1);
+    scr_str_release(latin1);
+  } else if (scr_dyn_bytes_is(v, SCR_BYTES_U8)) {
+    bytes = v->v.bytes->shared ? scr_bytes_copy(v->v.bytes) : scr_dyn_bytes_unbox(v);
+  }
+  if (bytes == NULL) return; /* ignored, as the engine ignores it */
+  if (t->cli != NULL) scr_tls_cli_set_session(t->cli, bytes);
+  scr_bytes_release(bytes);
+}
+
 /* tlsSocket.getEphemeralKeyInfo(): Node answers the negotiated ephemeral
  * key's facts (null on a server-side socket, before the handshake and
  * after destroy). The bundled provider does not surface the negotiated
@@ -6175,12 +6536,28 @@ ScrDyn *scr_tls_sock_dyn_member(ScrNetSocket *s, double which) {
 
 bool scr_tls_sock_authorized(ScrNetSocket *s) {
   ScrTlsSock *t = scr_tls_sock_of(s);
-  return t != NULL && scr_tls_sock_verifies(t) && mbedtls_ssl_get_verify_result(&t->ssl) == 0;
+  if (t != NULL && t->check_identity_err != NULL) return false;
+  return t != NULL && scr_tls_sock_verifies(t) && scr_tls_read_verdict(t) == 0;
 }
 
 ScrStr *scr_tls_sock_auth_error(ScrNetSocket *s) {
   ScrTlsSock *t = scr_tls_sock_of(s);
-  if (t == NULL || !scr_tls_sock_verdict(t) || mbedtls_ssl_get_verify_result(&t->ssl) == 0) {
+  if (t != NULL && t->check_identity_err != NULL) {
+    /* the caller's verifier rejected: Node answers the error's code, or its
+     * message when it carries none */
+    ScrDyn *c = scr_dyn_obj_read(t->check_identity_err, "code", 4);
+    if (c != NULL && c->kind == SCR_DYN_STR) {
+      ScrStr *code = scr_str_retain(c->v.str);
+      scr_dyn_release(c);
+      return code;
+    }
+    scr_dyn_release(c);
+    ScrDyn *m = scr_dyn_obj_read(t->check_identity_err, "message", 7);
+    ScrStr *text = m != NULL && m->kind == SCR_DYN_STR ? scr_str_retain(m->v.str) : NULL;
+    scr_dyn_release(m);
+    if (text != NULL) return text;
+  }
+  if (t == NULL || !scr_tls_sock_verdict(t) || scr_tls_read_verdict(t) == 0) {
     return NULL; /* the null arm — authorized, or never verified */
   }
   const char *code = t->srv != NULL ? scr_tls_client_cert_code(t) : scr_tls_auth_code(t);
@@ -6202,7 +6579,7 @@ bool scr_tls_sock_has_handle(ScrNetSocket *s) {
  * none before the handshake. Answers the count. */
 size_t scr_tls_sock_peer_chain(ScrNetSocket *s, const uint8_t **der, size_t *len, size_t max) {
   ScrTlsSock *t = scr_tls_sock_of(s);
-  if (t == NULL || !t->established) return 0;
+  if (t == NULL || (!t->established && !t->handshake_done)) return 0;
   size_t n = 0;
   for (const mbedtls_x509_crt *c = mbedtls_ssl_get_peer_cert(&t->ssl); c != NULL && c->raw.len > 0 && n < max;
        c = c->next) {

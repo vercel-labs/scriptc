@@ -28,7 +28,13 @@ import {
   packageShimFor,
   throughBundledShimForwarder,
 } from "./package-shims.js";
-import { provenanceEntryFor } from "./provenance-registry.js";
+import {
+  isProvenanceSourceFile,
+  provenanceEntryFor,
+  provenancePublishedSpecifier,
+  provenanceRealmEntry,
+  provenanceStrictLane,
+} from "./provenance-registry.js";
 import { SCRIPTC_CONDITION, scriptcConditionFirst } from "./scriptc-condition.js";
 import {
   trackedAccessibleEntries,
@@ -728,7 +734,13 @@ export function resolveProjectImport(fromFile: string, specifier: string): strin
   }
   if (target === null) return null;
   const path = join(pkgDir, target);
-  return normalizeResolvedAnswer(loadAsFile(path) ?? (isFile(path) ? path : null));
+  // A target spelling `./x.mjs` beside `x.d.mts` answers the declaration:
+  // bundler resolution substitutes .mjs -> .mts -> .d.mts. Node loads the
+  // .mjs, so project code takes the declaration's runtime sibling (the
+  // same rule relative imports and tsconfig paths apply), while a
+  // third-party declaration keeps its types-only answer.
+  const answer = normalizeResolvedAnswer(loadAsFile(path) ?? (isFile(path) ? path : null));
+  return answer === null ? null : (projectDtsRuntimeSibling(answer) ?? answer);
 }
 
 /** The one resolver entry point for source modules that compile into the
@@ -1031,8 +1043,8 @@ export function resolveBareModule(
     return withWorkspace(packageAnswer(answerDir, name, file));
   };
 
-  const passOnce = (pass: ResolutionPass): BareResolution | null => {
-    for (let dir = dirname(resolve(fromFile)); ;) {
+  const passOnce = (pass: ResolutionPass, from = fromFile): BareResolution | null => {
+    for (let dir = dirname(resolve(from)); ;) {
       const nm = join(dir, "node_modules");
       if (isDirectory(nm)) {
         // 1. The package directory.
@@ -1064,10 +1076,25 @@ export function resolveBareModule(
     }
   };
 
-  if (mode === "types-only" || byPath) return passOnce("types");
-  if (mode === "runtime-source") return passOnce("source");
-  if (mode === "runtime-js") return passOnce("js");
-  return npmStatic ? passOnce("js") : (passOnce("types") ?? passOnce("js"));
+  const resolveFrom = (from: string): BareResolution | null => {
+    if (mode === "types-only" || byPath) return passOnce("types", from);
+    if (mode === "runtime-source") return passOnce("source", from);
+    if (mode === "runtime-js") return passOnce("js", from);
+    return npmStatic ? passOnce("js", from) : (passOnce("types", from) ?? passOnce("js", from));
+  };
+  const answer = resolveFrom(fromFile);
+  if (answer !== null) return answer;
+  // --provenance-sources: a mapped source lives inside its attested source
+  // tree, which has no installed node_modules. The published packages it
+  // imports are the APP's installs — the realm the declaration mapping
+  // reads — so a lookup the fetched tree cannot answer retries from the
+  // app's entry. Only the specifiers recorded as published imports of a
+  // mapped source take this path.
+  const realm = provenanceRealmEntry();
+  if (realm === null || !provenanceStrictLane()) return null;
+  if (!provenancePublishedSpecifier(specifier)) return null;
+  if (!isProvenanceSourceFile(fromFile)) return null;
+  return resolveFrom(realm);
 }
 
 /** A name under one of a project's `typeRoots`. tsc resolves the name under

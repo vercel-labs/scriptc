@@ -35,6 +35,8 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   "http2.getPackedSettings0",
   // Copies the values a name has in a string pairs array.
   "http2.pairsValues",
+  "http2.sessionOnAltsvc",
+  "http2.sessionOnOrigin",
   "http2.statusMessageUnsupported",
   "http2.statusMessageRead",
   "http2.streamEndAfterHeaders",
@@ -60,4 +62,10 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   // 'warning' listener it reaches, runs after the call returned.
   "http2.streamPriority",
   "http2.streamPriority0",
+  // The session's timeout listener and its ref state: an internal list
+  // insert and a refcount change — no user code runs inside the call, and a
+  // failed allocation ends the process.
+  "http2.sessionOnTimeout",
+  "http2.sessionRef",
+  "http2.sessionUnref",
 ];

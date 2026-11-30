@@ -81,6 +81,8 @@ export interface CcOptions {
    * target the socket units reach: hosts, linux cross, win32 cross.
    * Fetch-free builds keep their exact link line. */
   fetch?: boolean;
+  /** The WebSocket client (scr_websocket.c): the global WebSocket class. */
+  webSocket?: boolean;
   /** The program uses zlib (index.ts detects zlib.* libCalls on the IR):
    * compiles scr_zlib.c — the regex gating precedent, so zlib-free
    * binaries keep their exact link line. Every driver compiles the vendored
@@ -323,6 +325,10 @@ export interface CcOptions {
   /** The program pipes or unpipes a stream: compiles
    * scr_stream_pipe_events.c (Node's pipe lifecycle). */
   streamPipeEvents?: boolean;
+  /** SCR_HTTP_BODY_ITER: scr_http.c's IncomingMessage body bridge, the
+   * unit's only code that reaches the stream unit (a program that can reach
+   * a message's Symbol.asyncIterator). */
+  httpBodyIter?: boolean;
   /** SCR_FS_STREAM_SIGNAL: fs.ReadStream and fs.WriteStream apply their
    * options' `signal` (a program whose stream options can hold one). */
   fsStreamSignal?: boolean;
@@ -456,6 +462,7 @@ export interface CcOptions {
   /** The program uses filehandle.readableWebStream: compiles
    * scr_fs_web_stream.c into the binary, and scr_webstreams.c with it. */
   fsWebStream?: boolean;
+  fsUtf8Stream?: boolean;
   /** The executable manifest has a format-5 foreign callback descriptor:
    * compiles the MPSC queue/self-pipe unit. Other FFI and non-FFI binaries
    * keep their existing runtime size class. */
@@ -580,6 +587,9 @@ export interface LibArchiveOptions {
   dynBuffer?: boolean;
   /** See CompileOptions.dynTier: the scr_js_* units. */
   dynTier?: boolean;
+  /** See CcOptions.hostAbsentGlobals: scr_global_host_absent.c and the
+   * SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit. */
+  hostAbsentGlobals?: boolean;
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;

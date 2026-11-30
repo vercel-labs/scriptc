@@ -3852,9 +3852,27 @@ static void scr_child_fire_close_in(ScrChild *c) {
    * channel disconnected from this side never reports one, so 'close'
    * never fires. */
   size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : c->n_close;
+  /* Node dispatches to the listener list as it stands when the emit starts:
+   * a listener may remove the rest (or all) of them from inside the emit,
+   * and those entries must stay alive until the dispatch returns. Retain a
+   * snapshot and release it after the loop; removal before the emit still
+   * leaves n at zero and the emit runs nothing. */
+  ScrChildExitEntry *snapshot = NULL;
+  if (n > 0) {
+    snapshot = malloc(n * sizeof *snapshot);
+    if (snapshot == NULL) scr_child_oom();
+    for (size_t i = 0; i < n; i++) {
+      snapshot[i].cb = scr_closure_retain(c->close_cbs[i].cb);
+      snapshot[i].fn = c->close_cbs[i].fn;
+    }
+  }
   for (size_t i = 0; i < n; i++) {
-    c->close_cbs[i].fn(c->close_cbs[i].cb, has_code, code, c->exit_signal);
+    snapshot[i].fn(snapshot[i].cb, has_code, code, c->exit_signal);
     if (scr_exc_pending()) break;
+  }
+  if (snapshot != NULL) {
+    for (size_t i = 0; i < n; i++) scr_closure_release(snapshot[i].cb);
+    free(snapshot);
   }
   scr_child_drop_close_listeners(c);
   scr_child_release(c); /* the closing/settle registry's reference */
@@ -3960,9 +3978,25 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    /* Snapshot with retained entries: an 'error' listener may remove the
+     * others from inside the emit. */
+    size_t err_n = c->n_err;
+    ScrChildErrEntry *err_snapshot = NULL;
+    if (err_n > 0) {
+      err_snapshot = malloc(err_n * sizeof *err_snapshot);
+      if (err_snapshot == NULL) scr_child_oom();
+      for (size_t i = 0; i < err_n; i++) {
+        err_snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
+        err_snapshot[i].fn = c->err_cbs[i].fn;
+      }
+    }
+    for (size_t i = 0; i < err_n; i++) {
+      err_snapshot[i].fn(err_snapshot[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
+    }
+    if (err_snapshot != NULL) {
+      for (size_t i = 0; i < err_n; i++) scr_closure_release(err_snapshot[i].cb);
+      free(err_snapshot);
     }
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
@@ -3971,9 +4005,25 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_err_code = NULL;
     if (!scr_exc_pending()) scr_exec_file_fire(c);
   } else {
-    for (size_t i = 0; i < c->n_exit; i++) {
-      c->exit_cbs[i].fn(c->exit_cbs[i].cb, c->has_code, c->code, c->exit_signal);
+    /* Snapshot with retained entries: an 'exit' listener may remove the
+     * others from inside the emit. */
+    size_t exit_n = c->n_exit;
+    ScrChildExitEntry *exit_snapshot = NULL;
+    if (exit_n > 0) {
+      exit_snapshot = malloc(exit_n * sizeof *exit_snapshot);
+      if (exit_snapshot == NULL) scr_child_oom();
+      for (size_t i = 0; i < exit_n; i++) {
+        exit_snapshot[i].cb = scr_closure_retain(c->exit_cbs[i].cb);
+        exit_snapshot[i].fn = c->exit_cbs[i].fn;
+      }
+    }
+    for (size_t i = 0; i < exit_n; i++) {
+      exit_snapshot[i].fn(exit_snapshot[i].cb, c->has_code, c->code, c->exit_signal);
       if (scr_exc_pending()) break;
+    }
+    if (exit_snapshot != NULL) {
+      for (size_t i = 0; i < exit_n; i++) scr_closure_release(exit_snapshot[i].cb);
+      free(exit_snapshot);
     }
 #ifdef SCR_CHILD_STREAM_FLOW
     if (!scr_exc_pending() && c->exec_cb != NULL) {
@@ -8118,9 +8168,27 @@ static void scr_child_fire_close_in(ScrChild *c) {
    * channel disconnected from this side never reports one, so 'close'
    * never fires. */
   size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : c->n_close;
+  /* Node dispatches to the listener list as it stands when the emit starts:
+   * a listener may remove the rest (or all) of them from inside the emit,
+   * and those entries must stay alive until the dispatch returns. Retain a
+   * snapshot and release it after the loop; removal before the emit still
+   * leaves n at zero and the emit runs nothing. */
+  ScrChildExitEntry *snapshot = NULL;
+  if (n > 0) {
+    snapshot = malloc(n * sizeof *snapshot);
+    if (snapshot == NULL) scr_child_oom();
+    for (size_t i = 0; i < n; i++) {
+      snapshot[i].cb = scr_closure_retain(c->close_cbs[i].cb);
+      snapshot[i].fn = c->close_cbs[i].fn;
+    }
+  }
   for (size_t i = 0; i < n; i++) {
-    c->close_cbs[i].fn(c->close_cbs[i].cb, has_code, code, c->exit_signal);
+    snapshot[i].fn(snapshot[i].cb, has_code, code, c->exit_signal);
     if (scr_exc_pending()) break;
+  }
+  if (snapshot != NULL) {
+    for (size_t i = 0; i < n; i++) scr_closure_release(snapshot[i].cb);
+    free(snapshot);
   }
   scr_child_drop_close_listeners(c);
   scr_child_release(c); /* the closing/settle registry's reference */
@@ -8221,9 +8289,25 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    /* Snapshot with retained entries: an 'error' listener may remove the
+     * others from inside the emit. */
+    size_t err_n = c->n_err;
+    ScrChildErrEntry *err_snapshot = NULL;
+    if (err_n > 0) {
+      err_snapshot = malloc(err_n * sizeof *err_snapshot);
+      if (err_snapshot == NULL) scr_child_oom();
+      for (size_t i = 0; i < err_n; i++) {
+        err_snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
+        err_snapshot[i].fn = c->err_cbs[i].fn;
+      }
+    }
+    for (size_t i = 0; i < err_n; i++) {
+      err_snapshot[i].fn(err_snapshot[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
+    }
+    if (err_snapshot != NULL) {
+      for (size_t i = 0; i < err_n; i++) scr_closure_release(err_snapshot[i].cb);
+      free(err_snapshot);
     }
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
@@ -8232,9 +8316,25 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_err_code = NULL;
     if (!scr_exc_pending()) scr_exec_file_fire(c);
   } else {
-    for (size_t i = 0; i < c->n_exit; i++) {
-      c->exit_cbs[i].fn(c->exit_cbs[i].cb, c->has_code, c->code, c->exit_signal);
+    /* Snapshot with retained entries: an 'exit' listener may remove the
+     * others from inside the emit. */
+    size_t exit_n = c->n_exit;
+    ScrChildExitEntry *exit_snapshot = NULL;
+    if (exit_n > 0) {
+      exit_snapshot = malloc(exit_n * sizeof *exit_snapshot);
+      if (exit_snapshot == NULL) scr_child_oom();
+      for (size_t i = 0; i < exit_n; i++) {
+        exit_snapshot[i].cb = scr_closure_retain(c->exit_cbs[i].cb);
+        exit_snapshot[i].fn = c->exit_cbs[i].fn;
+      }
+    }
+    for (size_t i = 0; i < exit_n; i++) {
+      exit_snapshot[i].fn(exit_snapshot[i].cb, c->has_code, c->code, c->exit_signal);
       if (scr_exc_pending()) break;
+    }
+    if (exit_snapshot != NULL) {
+      for (size_t i = 0; i < exit_n; i++) scr_closure_release(exit_snapshot[i].cb);
+      free(exit_snapshot);
     }
 #ifdef SCR_CHILD_STREAM_FLOW
     if (!scr_exc_pending() && c->exec_cb != NULL) {

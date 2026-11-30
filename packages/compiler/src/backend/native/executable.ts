@@ -396,6 +396,15 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.mime === true, "scr_mime.c"),
   unit((u) => u.opts.largePages === true, "scr_text_pages.c"),
   unit((u) => u.opts.webStreams === true, "scr_webstreams.c"),
+  // The CompressionStream class unit the pack matrix gates with the same
+  // web-streams, zlib and brotli columns (runtime-pack-matrix.mjs): a
+  // source build compiles its units itself and must name it too, or a
+  // sanitized program that constructs CompressionStream links without the
+  // class and fails on scr_webstream_compress_class.
+  unit(
+    (u) => u.opts.webStreams === true && u.opts.zlib === true && u.opts.brotli === true,
+    "scr_webstream_compress.c",
+  ),
   // filehandle.readableWebStream's byte stream over the handle's reads,
   // its own gate (it links the FileHandle and web stream units with it).
   unit((u) => u.opts.fsWebStream === true, "scr_fs_web_stream.c"),

@@ -26,8 +26,16 @@ function tlsSecureVersion(value: string | undefined, what: "minimum" | "maximum"
 /** undici types an ALPN list as string[] or Buffer[]; node:tls takes a
  * string list or one length-prefixed view. A buffer list is normalized into
  * that wire form — the same list tls reads from either representation. */
-function tlsAlpnProtocols(value: string[] | Uint8Array[] | undefined) {
+function tlsAlpnProtocols(value: string[] | Uint8Array[] | Uint8Array | undefined) {
   if (value === undefined) return undefined;
+  /* node:tls accepts the already-encoded, length-prefixed protocol list as
+   * one Buffer or Uint8Array; such a value is already the wire form and
+   * only a LIST of protocols needs normalizing. */
+  if (!Array.isArray(value)) return value;
+  return tlsAlpnList(value);
+}
+
+function tlsAlpnList(value: string[] | Uint8Array[]) {
   const strings: string[] = [];
   let views = false;
   for (let i = 0; i < value.length; i++) {

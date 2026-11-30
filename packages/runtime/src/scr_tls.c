@@ -4008,6 +4008,7 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
     if (ca) scr_bytes_release(ca);
     scr_bytes_release(own_cert);
     scr_bytes_release(own_key);
+    if (servername != NULL) scr_str_release(servername);
     scr_http_req_opts_free(&o);
     if (cb) scr_closure_release(cb);
     return NULL;
@@ -4019,6 +4020,7 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
     if (ca) scr_bytes_release(ca);
     scr_bytes_release(own_cert);
     scr_bytes_release(own_key);
+    if (servername != NULL) scr_str_release(servername);
     scr_http_req_opts_free(&o);
     if (cb) scr_closure_release(cb);
     return NULL;
@@ -4038,6 +4040,7 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
       if (ca) scr_bytes_release(ca);
       scr_bytes_release(own_cert);
       scr_bytes_release(own_key);
+      if (servername != NULL) scr_str_release(servername);
       scr_http_req_opts_free(&o);
       if (cb) scr_closure_release(cb);
       return NULL;
@@ -4058,6 +4061,9 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
                       "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering");
     scr_tls_cli_free(cli);
     if (ca) scr_bytes_release(ca);
+    scr_bytes_release(own_cert);
+    scr_bytes_release(own_key);
+    if (servername != NULL) scr_str_release(servername);
     scr_http_req_opts_free(&o);
     if (cb) scr_closure_release(cb);
     return NULL;

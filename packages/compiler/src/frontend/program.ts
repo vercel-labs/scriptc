@@ -5247,21 +5247,141 @@ function nsBindingUsesAreBareStatements7(
  * checked lowering and keeps the SC1016 fence. A self-import's references
  * all live in the importing file, so one file-local scan answers
  * completely. */
+/** The call an immediately invoked function runs at: `(function(){…})()`,
+ * `(() => …)()`, and the `.call`/`.apply` spellings. Null when the function
+ * is a binding or an argument, which runs later (or elsewhere). */
+function immediatelyInvokedCallOf7(fn: ts.Node): ts.CallExpression | null {
+  let value: ts.Node = fn;
+  let parent = value.parent;
+  while (
+    parent !== undefined &&
+    (ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isSatisfiesExpression(parent) ||
+      ts.isNonNullExpression(parent))
+  ) {
+    value = parent;
+    parent = value.parent;
+  }
+  if (parent !== undefined && ts.isCallExpression(parent) && parent.expression === value)
+    return parent;
+  // `(function(){ … }).call(this)` and `.apply(...)` run at that call.
+  if (
+    parent !== undefined &&
+    ts.isPropertyAccessExpression(parent) &&
+    parent.expression === value &&
+    ts.isIdentifier(parent.name) &&
+    (parent.name.text === "call" || parent.name.text === "apply")
+  ) {
+    const call = parent.parent;
+    if (call !== undefined && ts.isCallExpression(call) && call.expression === parent) return call;
+  }
+  return null;
+}
+
+/** The call a function is an ARGUMENT of: a callback may run synchronously
+ * there (`[0].map(() => ns.C)`), and the analysis cannot prove it does not,
+ * so the read is judged by the call's own position. */
+function argumentCallOf7(fn: ts.Node): ts.CallExpression | ts.NewExpression | null {
+  let value: ts.Node = fn;
+  let parent = value.parent;
+  while (
+    parent !== undefined &&
+    (ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isSatisfiesExpression(parent) ||
+      ts.isNonNullExpression(parent))
+  ) {
+    value = parent;
+    parent = value.parent;
+  }
+  if (
+    parent !== undefined &&
+    (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
+    parent.arguments !== undefined &&
+    parent.arguments.nodes.some((arg) => (arg as ts.Node) === value)
+  )
+    return parent;
+  return null;
+}
+
+/** Whether a static method of a class is called from the class's own static
+ * initialization (`static x = this.init()` / `Class.init()`), so a read in
+ * its body runs while the class is still being defined. */
+function staticMethodRunsDuringDefinition7(fn: ts.Node): boolean {
+  if (
+    !ts.isMethodDeclaration(fn) ||
+    (ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Static) === 0 ||
+    fn.name === undefined ||
+    !ts.isIdentifier(fn.name)
+  )
+    return false;
+  const owner = fn.parent;
+  if (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner)) return false;
+  const methodName = fn.name.text;
+  let called = false;
+  const visit = (node: ts.Node): void => {
+    if (called) return;
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const callee = node.expression;
+      if (ts.isIdentifier(callee.name) && callee.name.text === methodName) {
+        const receiver = withoutParenthesesTypeWrappers(callee.expression);
+        if (
+          receiver.kind === ts.SyntaxKind.ThisKeyword ||
+          (owner.name !== undefined && ts.isIdentifier(receiver) && receiver.text === owner.name.text)
+        )
+          called = true;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const member of owner.members.nodes) {
+    if (ts.isClassStaticBlockDeclaration(member)) visit(member);
+    else if (
+      ts.isPropertyDeclaration(member) &&
+      (ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) !== 0
+    )
+      visit(member);
+  }
+  return called;
+}
+
 /** Whether `node` evaluates while its class is being DEFINED: a static
  * field initializer, a static block, a computed member name, a heritage
  * clause or a decorator. The class's own binding is not initialized yet
  * then (Node throws its temporal-dead-zone ReferenceError), and a namespace
  * read there has no checked lowering, so it keeps the fence exactly like
  * the direct read does. A method, accessor, constructor, instance field
- * initializer or any nested function runs later and stays admitted. */
-function evaluatesDuringClassDefinition7(node: ts.Node): boolean {
-  for (let p: ts.Node | undefined = node.parent; p !== undefined; p = p.parent) {
-    if (ts.isFunctionLike(p)) return false;
+ * initializer or a function that is not immediately invoked runs later and
+ * stays admitted — except that an immediately invoked function runs at its
+ * call, and a static method the class's own static initialization calls
+ * runs then too, so both are judged by where they run. */
+export function evaluatesDuringClassDefinition7(node: ts.Node): boolean {
+  let current: ts.Node = node;
+  while (current.parent !== undefined) {
+    const p = current.parent;
+    if (ts.isFunctionLike(p)) {
+      const call = immediatelyInvokedCallOf7(p);
+      if (call !== null) {
+        current = call;
+        continue;
+      }
+      if (staticMethodRunsDuringDefinition7(p)) return true;
+      // A callback handed to a call in a definition-time position may run
+      // synchronously there, which no static analysis can rule out.
+      const callbackCall = argumentCallOf7(p);
+      if (callbackCall !== null) {
+        current = callbackCall;
+        continue;
+      }
+      return false;
+    }
     if (ts.isClassStaticBlockDeclaration(p)) return true;
     if (ts.isPropertyDeclaration(p))
       return (ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Static) !== 0;
     if (ts.isHeritageClause(p) || ts.isDecorator(p)) return true;
     if (ts.isClassDeclaration(p) || ts.isClassExpression(p)) return false;
+    current = p;
   }
   return false;
 }

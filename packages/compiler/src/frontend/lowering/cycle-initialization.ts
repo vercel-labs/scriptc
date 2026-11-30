@@ -12,6 +12,7 @@ import {
   locOf,
   moduleEarlyBindings,
   referenceNameKeyOf,
+  evaluatesDuringClassDefinition7,
   type CycleEarlyBinding,
 } from "../program.js";
 import { unsupportedDiag } from "../../diagnostics/diagnostic.js";
@@ -555,9 +556,18 @@ function classReferences(
     const named: { order: number; node: ts.Identifier }[] = [];
     for (const text of names) for (const entry of identifiers.get(text) ?? []) named.push(entry);
     if (names.size > 1) named.sort((a, b) => a.order - b.order);
-    for (const { node } of named)
-      if (!within(node, declaration) && resolvesTo(lowerer, node, symbol, cycle))
-        out.push({ loc: locOf(node), name: node.text });
+    for (const { node } of named) {
+      // A reference inside the class's OWN declaration normally runs later
+      // (a method body, an instance field initializer). One that EVALUATES
+      // during the definition — an immediately invoked function, a static
+      // method the static initialization calls — reads the binding while it
+      // is still in its temporal dead zone, so it needs the same check a
+      // reference from anywhere else gets.
+      if (!within(node, declaration) || evaluatesDuringClassDefinition7(node)) {
+        if (resolvesTo(lowerer, node, symbol, cycle))
+          out.push({ loc: locOf(node), name: node.text });
+      }
+    }
   }
   return out;
 }

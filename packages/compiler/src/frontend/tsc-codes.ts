@@ -1860,7 +1860,21 @@ const discardedLogicalOperand = (node: ts.Node, program: ts.Program): boolean =>
     kind !== ts.SyntaxKind.QuestionQuestionToken
   )
     return false;
-  return voidValueDropped(program.getTypeChecker(), parent);
+  if (!voidValueDropped(program.getTypeChecker(), parent)) return false;
+  // The LEFT operand decides whether the right one runs: its value is read,
+  // so the exemption needs its answer carried (an admitted callee) or the
+  // call proven undefined — otherwise the refusal stays.
+  if (parent.right !== node) {
+    if (!ts.isCallExpression(node)) return true;
+    const form = voidCalleeForm(node, program);
+    return (
+      form === "named" ||
+      form === "method" ||
+      form === "dynamic" ||
+      voidCallAnswerProvablyUndefined(node, program)
+    );
+  }
+  return true;
 };
 
 /* ---- family reasons ---- */

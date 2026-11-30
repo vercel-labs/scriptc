@@ -20617,26 +20617,50 @@ export class Lowerer {
     return copied;
   }
 
-  /** Whether `node` is a call's argument, through parentheses, a `satisfies`
-   * and a non-null assertion: the conversion there reads the value for the
-   * call rather than storing it (coerceInto). */
+  /** Whether `node` is a call's argument, through parentheses, a `satisfies`,
+   * a non-null assertion, and the value-selecting forms of a conditional, a
+   * logical or a comma expression: the conversion there reads the value for
+   * the call rather than storing it (coerceInto). A conditional's selected
+   * operand, either side of `&&`/`||`/`??`, and a comma expression's last
+   * operand ARE the value the call receives, so a conversion inside one
+   * happens at the call — an evolving array passed as `f(flag ? xs : ys)`
+   * keeps its dynamic element representation like `f(xs)`. */
   private callBoundaryValue(node: ts.Node): boolean {
     let n: ts.Node = node;
-    while (
-      n.parent !== undefined &&
-      (ts.isParenthesizedExpression(n.parent) ||
-        ts.isSatisfiesExpression(n.parent) ||
-        ts.isNonNullExpression(n.parent))
-    )
-      n = n.parent;
-    const parent = n.parent;
-    if (parent === undefined) return false;
-    const args = ts.isCallExpression(parent)
-      ? parent.arguments.nodes
-      : ts.isNewExpression(parent)
-        ? (parent.arguments?.nodes ?? [])
-        : undefined;
-    return args !== undefined && args.some((arg) => arg === n);
+    for (;;) {
+      const parent = n.parent;
+      if (parent === undefined) return false;
+      if (
+        ts.isParenthesizedExpression(parent) ||
+        ts.isSatisfiesExpression(parent) ||
+        ts.isNonNullExpression(parent)
+      ) {
+        n = parent;
+        continue;
+      }
+      if (ts.isConditionalExpression(parent) && (parent.whenTrue === n || parent.whenFalse === n)) {
+        n = parent;
+        continue;
+      }
+      if (ts.isBinaryExpression(parent)) {
+        const op = parent.operatorToken.kind;
+        const logical =
+          op === ts.SyntaxKind.AmpersandAmpersandToken ||
+          op === ts.SyntaxKind.BarBarToken ||
+          op === ts.SyntaxKind.QuestionQuestionToken;
+        if (logical || (op === ts.SyntaxKind.CommaToken && parent.right === n)) {
+          n = parent;
+          continue;
+        }
+        return false;
+      }
+      const args = ts.isCallExpression(parent)
+        ? parent.arguments.nodes
+        : ts.isNewExpression(parent)
+          ? (parent.arguments?.nodes ?? [])
+          : undefined;
+      return args !== undefined && args.some((arg) => arg === n);
+    }
   }
 
   coerceIntoTyped(node: ts.Node, expr: IrExpr, expected: IrType, payloadSite?: IrType): IrExpr {

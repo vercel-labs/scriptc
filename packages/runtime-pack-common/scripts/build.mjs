@@ -431,8 +431,8 @@ async function build() {
       );
     }
     const flavorPlan = [
-      ...Object.entries(matrix.flavors),
-      ...("release" in matrix.flavors && unitHelper !== null
+      ...Object.entries(matrix.flavors).filter(([flavor]) => process.env.SCRIPTC_PACK_ONLY === undefined || process.env.SCRIPTC_PACK_ONLY.split(",").includes(flavor)),
+      ...(process.env.SCRIPTC_PACK_ONLY === undefined && "release" in matrix.flavors && unitHelper !== null
         ? [["speed", matrix.flavors.release]]
         : []),
     ];

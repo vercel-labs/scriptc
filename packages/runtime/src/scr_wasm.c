@@ -358,13 +358,79 @@ typedef void *ScrWasmJmp[5];
 #define SCR_WASM_SETJMP(buf) __builtin_setjmp(buf)
 #define SCR_WASM_LONGJMP(buf) __builtin_longjmp(buf, 1)
 #elif defined(_WIN32)
-typedef jmp_buf ScrWasmJmp;
-#define SCR_WASM_SETJMP(buf) setjmp(buf)
-#define SCR_WASM_LONGJMP(buf) longjmp(buf, 1)
+/* The runtime's own jump pair: the CRT's longjmp unwinds through ntdll,
+ * which cannot run once the stack a trap came from is exhausted (it answers
+ * STATUS_UNWIND_CONSOLIDATE and the process dies), and the compiler's
+ * builtins are only valid in the functions built for them. A trap only ever
+ * returns to the export's frame of the same thread, past frames that hold
+ * nothing to clean up, so restoring the callee-saved registers and the
+ * stack pointer is the whole of it: no unwind, no handler, no ntdll. */
+#define SCR_WASM_JUMP_WORDS 8
+typedef void *ScrWasmJmp[SCR_WASM_JUMP_WORDS + 20];
+int scr_wasm_setjmp_win(void **buf);
+void scr_wasm_longjmp_win(void **buf);
+#define SCR_WASM_SETJMP(buf) scr_wasm_setjmp_win(buf)
+#define SCR_WASM_LONGJMP(buf) scr_wasm_longjmp_win(buf)
 #else
 typedef sigjmp_buf ScrWasmJmp;
 #define SCR_WASM_SETJMP(buf) sigsetjmp(buf, 0)
 #define SCR_WASM_LONGJMP(buf) siglongjmp(buf, 1)
+#endif
+
+#if defined(_WIN32)
+/* See the jump pair above: the buffer holds the return address, the stack
+ * pointer it resumes with, the callee-saved registers and the callee-saved
+ * SSE registers, restored as they were when the jump was recorded. */
+__attribute__((naked)) int scr_wasm_setjmp_win(void **buf) {
+  __asm__ volatile(
+      "movq (%rsp), %rax\n\t"
+      "movq %rax, 0(%rcx)\n\t"
+      "leaq 8(%rsp), %rax\n\t"
+      "movq %rax, 8(%rcx)\n\t"
+      "movq %rbp, 16(%rcx)\n\t"
+      "movq %rbx, 24(%rcx)\n\t"
+      "movq %r12, 32(%rcx)\n\t"
+      "movq %r13, 40(%rcx)\n\t"
+      "movq %r14, 48(%rcx)\n\t"
+      "movq %r15, 56(%rcx)\n\t"
+      "movups %xmm6, 64(%rcx)\n\t"
+      "movups %xmm7, 80(%rcx)\n\t"
+      "movups %xmm8, 96(%rcx)\n\t"
+      "movups %xmm9, 112(%rcx)\n\t"
+      "movups %xmm10, 128(%rcx)\n\t"
+      "movups %xmm11, 144(%rcx)\n\t"
+      "movups %xmm12, 160(%rcx)\n\t"
+      "movups %xmm13, 176(%rcx)\n\t"
+      "movups %xmm14, 192(%rcx)\n\t"
+      "movups %xmm15, 208(%rcx)\n\t"
+      "xorl %eax, %eax\n\t"
+      "ret\n\t");
+}
+
+__attribute__((naked, noreturn)) void scr_wasm_longjmp_win(void **buf) {
+  __asm__ volatile(
+      "movups 64(%rcx), %xmm6\n\t"
+      "movups 80(%rcx), %xmm7\n\t"
+      "movups 96(%rcx), %xmm8\n\t"
+      "movups 112(%rcx), %xmm9\n\t"
+      "movups 128(%rcx), %xmm10\n\t"
+      "movups 144(%rcx), %xmm11\n\t"
+      "movups 160(%rcx), %xmm12\n\t"
+      "movups 176(%rcx), %xmm13\n\t"
+      "movups 192(%rcx), %xmm14\n\t"
+      "movups 208(%rcx), %xmm15\n\t"
+      "movq 16(%rcx), %rbp\n\t"
+      "movq 24(%rcx), %rbx\n\t"
+      "movq 32(%rcx), %r12\n\t"
+      "movq 40(%rcx), %r13\n\t"
+      "movq 48(%rcx), %r14\n\t"
+      "movq 56(%rcx), %r15\n\t"
+      "movq 0(%rcx), %rax\n\t"
+      "movq 8(%rcx), %rdx\n\t"
+      "movq %rdx, %rsp\n\t"
+      "pushq %rax\n\t"
+      "ret\n\t");
+}
 #endif
 
 typedef struct ScrWasmEntry {
@@ -434,10 +500,25 @@ static void scr_wasm_guard_fiber(uintptr_t frame);
  * (thread or async fiber), read at each outermost export call. */
 _Thread_local uint64_t scr_wasm_stack_limit;
 
+/* Windows knows the running stack's extent too (GetCurrentThreadStackLimits,
+ * in scr_context.c), so the check is armed there as well: without it a
+ * module that recurses past the stack faults on the guard page instead of
+ * trapping. The trap must fire while there is still room to build the
+ * RangeError and unwind to the export's frame, so the limit sits this much
+ * above the runtime's guard reserve. */
+#if defined(_WIN32)
+#define SCR_WASM_STACK_MARGIN ((uint64_t)1 << 20)
+#endif
+
 static void scr_wasm_set_stack_limit(void) {
-#if !defined(_WIN32) && !defined(__wasi__)
+#if !defined(__wasi__)
   if (!scr_stack_guard) scr_stack_guard_init();
+#if defined(_WIN32)
+  if (scr_stack_guard != 0)
+    scr_wasm_stack_limit = (uint64_t)scr_stack_guard + SCR_WASM_STACK_MARGIN;
+#else
   scr_wasm_stack_limit = scr_stack_guard;
+#endif
 #endif
 }
 

@@ -487,6 +487,18 @@ void scr_stack_guard_init(void) {
   if (page == 0 || (page & (page - 1)) != 0) page = 4096;
   high = (high + page - 1) & ~(page - 1);
   if (high > size) scr_stack_guard = scr_stack_guard_for(high - size, size);
+#elif defined(_WIN32)
+  /* The reserved extent of the running thread's stack (a fiber points it at
+   * the fiber's own stack). The guard keeps the usual reserve above the
+   * extent's low end, which is the room a trap or an exception handler runs
+   * in once code traps below it; the thread guarantee below the guard page
+   * is what lets Windows run that handler at all when the frames above it
+   * were the ones that overflowed. */
+  ULONG_PTR low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);
+  if (high > low) SCR_STACK_GUARD_SET(scr_stack_guard_for((uintptr_t)low, (size_t)(high - low)));
+  ULONG guarantee = 128UL << 10;
+  SetThreadStackGuarantee(&guarantee);
 #endif
 }
 

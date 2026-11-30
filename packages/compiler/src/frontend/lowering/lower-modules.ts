@@ -3213,7 +3213,14 @@ export function collectGlobals(
         // holding the identifier's value at the require.
         const aliasEntries = isJsSourceFile(sf);
         for (const prop of cjs.obj.properties.nodes) {
-          if (ts.isShorthandPropertyAssignment(prop)) continue; // alias plumbing
+          if (ts.isShorthandPropertyAssignment(prop)) {
+            // A JavaScript member is alias plumbing; a Node-CommonJS
+            // TypeScript source's member has real storage (the statement
+            // lowering fills the snapshot at this table).
+            if (!aliasEntries && prop.name !== undefined)
+              registerExport(prop.name, prop.name.text ?? "", prop.name);
+            continue;
+          }
           if (aliasEntries && ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.initializer))
             continue;
           if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {

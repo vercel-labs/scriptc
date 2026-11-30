@@ -11233,10 +11233,40 @@ function lowerCjsExportStatement(
   if (replace !== null) body.push(replace);
   // Accessor entries installed on the live exports object once per key.
   const accessorDefined = new Set<string>();
+  /** The export global a table entry registered, when the entry has real
+   * storage: a Node-CommonJS TypeScript source's member takes a snapshot
+   * slot or shares the source binding's, and the snapshot of a mutable
+   * source is this statement's to fill — Node copies the value the table
+   * reads here, so an importer sees it even when the source changes later.
+   * A JavaScript member stays alias plumbing with no global. */
+  const entryStorage = (nameNode: ts.Node, name: string): IrGlobal | undefined => {
+    const symbol = lowerer.cjsExportMemberSymbol(
+      ts.getSourceFileOfNode(cjs.expr),
+      nameNode,
+      name,
+    )?.symbol;
+    return symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol);
+  };
   for (const prop of table.properties.nodes) {
     if (ts.isShorthandPropertyAssignment(prop)) {
       const shorthandName = prop.name as ts.Identifier;
-      fenceMutable(shorthandName);
+      const g = entryStorage(shorthandName, shorthandName.text);
+      // A registered snapshot is filled with the value the table reads
+      // here, which is Node's copy: a later reassignment of the source
+      // never reaches it. Only an entry with no storage (a JavaScript
+      // member, alias plumbing) can lie about a changed binding.
+      if (g === undefined) fenceMutable(shorthandName);
+      if (g !== undefined) {
+        const value = lowerer.lowerExprExpecting(shorthandName, g.type);
+        body.push({
+          kind: "assign",
+          localId: g.id,
+          value: typeEquals(value.type, g.type)
+            ? value
+            : lowerer.coerceInto(shorthandName, value, g.type),
+          loc: locOf(prop),
+        });
+      }
       body.push(
         ...cjsPartialExportMirror(
           lowerer,
@@ -11247,12 +11277,25 @@ function lowerCjsExportStatement(
           locOf(prop),
         ),
       );
-      continue; // alias plumbing
+      continue;
     }
     if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.initializer)) {
-      fenceMutable(prop.initializer);
       const name = prop.name;
-      if (ts.isIdentifier(name) || ts.isStringLiteralLike(name))
+      const named = ts.isIdentifier(name) || ts.isStringLiteralLike(name);
+      const g = named ? entryStorage(name, name.text) : undefined;
+      if (g === undefined) fenceMutable(prop.initializer);
+      if (named) {
+        if (g !== undefined) {
+          const value = lowerer.lowerExprExpecting(prop.initializer, g.type);
+          body.push({
+            kind: "assign",
+            localId: g.id,
+            value: typeEquals(value.type, g.type)
+              ? value
+              : lowerer.coerceInto(prop.initializer, value, g.type),
+            loc: locOf(prop),
+          });
+        }
         body.push(
           ...cjsPartialExportMirror(
             lowerer,
@@ -11263,6 +11306,7 @@ function lowerCjsExportStatement(
             locOf(prop),
           ),
         );
+      }
       continue;
     }
     if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {

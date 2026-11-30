@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/ts-cjs-export-table-shorthand/dep.ts",
+  "<repo>/tests/corpus/ts-cjs-export-table-shorthand/main.cjs"
+ ],
+ "diags": []
+}

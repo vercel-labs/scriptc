@@ -3798,7 +3798,15 @@ static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
 
 static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) {
   ScrH2FifoWait *w = st->fifo_wait;
-  if (w == NULL) return;
+  if (w == NULL) {
+    /* No wait outstanding (a completed source, an error): the watch
+     * descriptor still belongs to the stream and closes here. */
+    if (st->fifo_ino_fd > 2) {
+      scr_h2_close_fd(st->fifo_ino_fd);
+      st->fifo_ino_fd = 0;
+    }
+    return;
+  }
   atomic_store_explicit(&w->cancel, 1, memory_order_relaxed);
   if (st->file_fd >= 0) {
     w->close_fd = st->file_fd;

@@ -6580,7 +6580,10 @@ export class LlEmitter {
         layout = this.nullableUnions.fieldBase(arm.shapeId) === 2 ? "record:tagged;" : "record:";
         for (let i = 0; i <= index; i++) {
           const type = shape.fields[i]!.type;
-          layout += `${llFieldType(type, this.inlineUnions.record(type))};`;
+          // An optional field's slot carries its presence, so two shapes
+          // whose fields differ only in optionality do not share offsets:
+          // a shared read block would read one shape's slot in the other.
+          layout += `${llFieldType(type, this.inlineUnions.record(type))}${shape.fields[i]!.optional ? "opt" : ""};`;
         }
       }
       const group = groups.get(layout);

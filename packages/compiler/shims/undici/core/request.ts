@@ -1,6 +1,7 @@
 // undici's per-dispatch request record (lib/core/request.js): option
 // validation, header processing, and the handler callbacks with their
 // diagnostics_channel publications.
+import { Readable } from "node:stream";
 import { channels } from "./diagnostics.ts";
 import { InvalidArgumentError, NotSupportedError } from "./errors.ts";
 import type { DispatchHandlers, DispatchOptions, Profile } from "./types.ts";
@@ -24,6 +25,10 @@ export class Request {
    * transfer encoding unless a content-length header was given). Null when
    * the body was a string or bytes. */
   bodyStream: AsyncIterable<Uint8Array | string> | null = null;
+  /** The body when it is a node Readable: a socket teardown destroys it, as
+   * undici's util.destroy(body) does, so a stalled source cannot outlive
+   * the rejected request. */
+  bodyReadable: Readable | null = null;
   /** Bytes handed to the wire so far, for onBodySent's running total. */
   bodyBytesSent: number = 0;
   /** Header name/value pairs in insertion order (host and content-length
@@ -111,6 +116,7 @@ export class Request {
         );
       }
       this.bodyStream = stream;
+      if (body instanceof Readable) this.bodyReadable = body;
     }
 
     this.completed = false;

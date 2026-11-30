@@ -1,6 +1,7 @@
 // undici's Client (lib/dispatcher/client.js + client-h1.js): HTTP/1.1 over
 // one TCP/TLS connection at a time, with keep-alive reuse, a request queue,
 // headers/body/idle timeouts and the same request lifecycle callbacks.
+import type { Readable } from "node:stream";
 import type { Socket } from "node:net";
 import { buildConnector } from "./connector.ts";
 import { channels } from "./diagnostics.ts";
@@ -77,7 +78,12 @@ export class Client extends DispatcherBase {
   /** The streamed uploads in flight. A socket teardown aborts them and
    * frees the connection slot: a source that never yields another chunk
    * must not keep the client busy (and the pool's only slot) forever. */
-  __uploads: { stream: AsyncIterable<Uint8Array | string> }[];
+  __uploads: {
+    stream: AsyncIterable<Uint8Array | string>;
+    request: Request;
+    readable: Readable | null;
+    cancel: () => void;
+  }[];
   __sockCounter: number;
   /** Resolvers waiting for the socket's next 'drain' (streamed request
    * bodies). The 'drain' listener in __onConnected flushes them. */
@@ -545,15 +551,44 @@ export class Client extends DispatcherBase {
   }
 
   /** A socket teardown releases every upload it carried: the request was
-   * failed above, the source is abandoned where it awaits its next chunk,
-   * and the busy count is cleared so the pool can replace the connection.
-   * (The normalized body stream keeps no destroy() the client could call;
-   * a source that never yields again must not pin the slot.) */
+   * failed above, the source is destroyed with the socket's error as
+   * undici's util.destroy(body, err) does (so a stalled Readable reports
+   * the error and closes, and its pending read stops holding the request),
+   * and the busy count is cleared so the pool can replace the connection. */
   __abortUploads(err: Error): void {
-    void err;
     if (this.__uploads.length === 0) return;
+    const uploads = this.__uploads;
     this.__uploads = [];
     this.__bodyUploads = 0;
+    for (const upload of uploads) {
+      /* undici's util.destroy(body, err): a Readable reports the socket's
+       * error and closes, releasing everything it holds with the request. */
+      try {
+        if (upload.readable !== null) upload.readable.destroy(err);
+        else upload.cancel();
+      } catch {
+        /* a source whose teardown throws still releases with the request */
+      }
+    }
+  }
+
+  /** undici's writeStream abort: the request's own source is destroyed with
+   * the error that ended it, so the body observes a user abort's AbortError
+   * exactly as Node's Readable does, while the other uploads keep going. */
+  __abortUpload(request: Request, err: Error): void {
+    for (let i = 0; i < this.__uploads.length; i++) {
+      const upload = this.__uploads[i];
+      if (upload === undefined || upload.request !== request) continue;
+      this.__uploads.splice(i, 1);
+      this.__bodyUploads -= 1;
+      try {
+        if (upload.readable !== null) upload.readable.destroy(err);
+        else upload.cancel();
+      } catch {
+        /* a source whose teardown throws still releases with the request */
+      }
+      return;
+    }
   }
 
   __emitDrain(): void {
@@ -680,7 +715,9 @@ export class Client extends DispatcherBase {
 
     const abort = (err?: Error): void => {
       if (request.aborted || request.completed) return;
-      this.__errorRequest(request, err ?? new RequestAbortedError());
+      const reason = err ?? new RequestAbortedError();
+      this.__errorRequest(request, reason);
+      this.__abortUpload(request, reason);
       this.__destroySocket(socket, new InformationalError("aborted"));
     };
     try {
@@ -761,13 +798,25 @@ export class Client extends DispatcherBase {
     if (stream === null) return;
     const declared = request.contentLength;
     const chunked = declared === null;
-    const upload = { stream };
+    const iterator = stream[Symbol.asyncIterator]();
+    const upload = {
+      stream,
+      request,
+      readable: request.bodyReadable,
+      /* A non-Readable iterable stops through its iterator. */
+      cancel: (): void => {
+        if (iterator.return !== undefined) void iterator.return();
+      },
+    };
     this.__uploads.push(upload);
     const pump = async (): Promise<void> => {
       let failed = false;
       let written = 0;
       try {
-        for await (const chunk of stream) {
+        for (;;) {
+          const step = await iterator.next();
+          if (step.done === true) break;
+          const chunk = step.value;
           if (request.aborted || socket.destroyed) break;
           const bytes = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
           if (bytes.length === 0) continue;
@@ -794,6 +843,8 @@ export class Client extends DispatcherBase {
       } catch (err) {
         failed = true;
         this.__errorRequest(request, err as Error);
+        /* undici's onFinished destroys the body with the write error. */
+        this.__abortUpload(request, err as Error);
         this.__destroySocket(socket, new InformationalError("aborted"));
       } finally {
         /* A teardown already dropped this upload's token (and the count);

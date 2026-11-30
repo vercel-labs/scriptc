@@ -11134,20 +11134,7 @@ export class Lowerer {
               ? callee.name
               : undefined;
           if (name === undefined) continue;
-          const declaration = this.resolveValueSymbol(name)?.valueDeclaration;
-          const fn =
-            declaration === undefined
-              ? undefined
-              : ts.isFunctionDeclaration(declaration) ||
-                  ts.isFunctionExpression(declaration) ||
-                  ts.isMethodDeclaration(declaration)
-                ? declaration
-                : ts.isVariableDeclaration(declaration) &&
-                    declaration.initializer !== undefined &&
-                    (ts.isArrowFunction(declaration.initializer) ||
-                      ts.isFunctionExpression(declaration.initializer))
-                  ? declaration.initializer
-                  : undefined;
+          const fn = this.jsFunctionOfName(name);
           if (fn === undefined || !isJsSourceFileName(ts.getSourceFileOfNode(fn).fileName))
             continue;
           let slot = -1;
@@ -11172,6 +11159,54 @@ export class Lowerer {
         return undefined;
       });
     }
+    // A binding that stores a widened JavaScript function's result holds
+    // what the function answered (`const out = take({ a: "1" })`): the
+    // checker types it from the callee's declared result, which the widened
+    // body no longer keeps.
+    if (this.jsWidenedReturnDecls.size === 0) return;
+    for (const { sf } of parts) {
+      if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (
+          !ts.isVariableDeclaration(node) ||
+          !ts.isIdentifier(node.name) ||
+          node.initializer === undefined ||
+          (!ts.isCallExpression(node.initializer) && !ts.isNewExpression(node.initializer))
+        )
+          return undefined;
+        const callee = node.initializer.expression;
+        const name = ts.isIdentifier(callee)
+          ? callee
+          : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
+            ? callee.name
+            : undefined;
+        if (name === undefined) return undefined;
+        const fn = this.jsFunctionOfName(name);
+        if (fn === undefined || !this.jsWidenedReturnDecls.has(fn)) return undefined;
+        const symbol = this.resolveValueSymbol(node.name);
+        if (symbol !== null) widen(symbol);
+        return undefined;
+      });
+    }
+  }
+
+  /** The JavaScript function a callee name refers to: a declaration, or the
+   * variable a function expression or arrow initializes. */
+  private jsFunctionOfName(name: ts.Identifier): ts.SignatureDeclaration | undefined {
+    const declaration = this.resolveValueSymbol(name)?.valueDeclaration;
+    if (declaration === undefined) return undefined;
+    if (
+      ts.isFunctionDeclaration(declaration) ||
+      ts.isFunctionExpression(declaration) ||
+      ts.isMethodDeclaration(declaration)
+    )
+      return declaration;
+    return ts.isVariableDeclaration(declaration) &&
+      declaration.initializer !== undefined &&
+      (ts.isArrowFunction(declaration.initializer) ||
+        ts.isFunctionExpression(declaration.initializer))
+      ? declaration.initializer
+      : undefined;
   }
 
   /** The array a `push`/`unshift` call appends to, when preflight admitted

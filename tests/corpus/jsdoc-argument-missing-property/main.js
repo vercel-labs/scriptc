@@ -24,6 +24,8 @@ function readUntyped(candidate) {
 console.log(readMissingTwo({ first: "one" }))
 console.log(readMissingOne({ first: "one" }))
 console.log(readUntyped({ first: "one" }))
+const stored = readMissingTwo({ first: "one" })
+console.log(stored)
 
 // An element appended to a JSDoc-typed array: the array holds the value the
 // program pushed.

@@ -5,6 +5,7 @@ import { dynUndefinedExpr, helperLoc, nodeThrowExpr, numLit, varRef } from "../.
 import { classKeyHash, classValueSlot, classValueSlotBits } from "../../ir/class-key-index.js";
 import { classCaseBranches, isClassCaseDispatch } from "../../ir/class-case.js";
 import { constructedDynValue } from "./constructor-returns.js";
+import { descendantClasses } from "./class-descendants.js";
 import { eventTargetApiMembers, eventTargetInheritedMember } from "./lower-event-target.js";
 import {
   DATE_PROTOTYPE_METHOD_NAMES,
@@ -2115,6 +2116,19 @@ export function groupStaticFieldBranches(
   return rebuilt ?? body;
 }
 
+/** The superclasses `isSubclassOf` (lower-classes.ts) recognizes for `info`:
+ * each class up its `base` chain, and each generic family of every class on
+ * that chain. */
+function superclassNames(info: ClassInfo): string[] {
+  const names: string[] = [];
+  for (let c: ClassInfo | null = info; c !== null; c = c.base) {
+    if (c.def.name !== info.def.name) names.push(c.def.name);
+    for (let family = c.genericInstance?.family; family; family = family.base ?? undefined)
+      names.push(family.def.name);
+  }
+  return names;
+}
+
 /** A static field a class value can write: one per class the value can hold
  * on which `name` is a static field of a class whose table is installed.
  * `own` says the class itself declares it. */
@@ -2404,11 +2418,9 @@ export class ClassDynamicDispatch {
    * compiled code that reads the field sees what reflection sees. */
   private branchComputedStaticWrites(lowerer: Lowerer): boolean {
     if (this.staticTablesInstalled.size === 0) return false;
-    const names = new Set<string>();
-    for (const className of this.staticTablesInstalled) {
-      const info = lowerer.classes.get(className);
-      if (info) for (const field of staticTableFields(lowerer, info)) names.add(field.name);
-    }
+    // The field names the installed tables list, built once and only when a
+    // dispatch actually has a wave to scan.
+    let names: Set<string> | null = null;
     const index = this.waveIndex(lowerer);
     let changed = false;
     for (const dispatch of this.computed.values()) {
@@ -2420,11 +2432,21 @@ export class ClassDynamicDispatch {
       const scan = `${index.boxed}:${index.tables}`;
       if (this.computedScans.get(dispatch) === scan) continue;
       this.computedScans.set(dispatch, scan);
+      if (names === null) {
+        names = new Set<string>();
+        for (const className of this.staticTablesInstalled) {
+          const info = lowerer.classes.get(className);
+          if (info) for (const field of staticTableFields(lowerer, info)) names.add(field.name);
+        }
+      }
       const reflect = fn.params.some((param) => param.localId === "p.reflectReceiver");
       const loc = fn.loc;
       const value = varRef("p.0", DYN, loc);
       const stored = varRef("p.1", DYN, loc);
       const keyRead = varRef(dispatch.keyLocal, STRING, loc);
+      // The branches go in after the statement that computes the key's string,
+      // if any: one copy of the body for the wave instead of one per branch.
+      const branches: IrStmt[] = [];
       for (const keyClass of this.boxedConstructors)
         for (const name of names) {
           if (index.writeKeys.get(name)?.has(keyClass) !== true) continue;
@@ -2553,15 +2575,19 @@ export class ClassDynamicDispatch {
               actual: target.actual,
               ready: false,
             });
-            // After the statement that computes the key's string, if any.
-            const at = fn.body.findIndex(
-              (statement) =>
-                statement.kind === "varDecl" && statement.localId === dispatch.keyLocal,
-            );
-            fn.body = [...fn.body.slice(0, at + 1), branch, ...fn.body.slice(at + 1)];
+            branches.push(branch);
             changed = true;
           }
         }
+      if (branches.length > 0) {
+        const at =
+          fn.body.findIndex(
+            (statement) => statement.kind === "varDecl" && statement.localId === dispatch.keyLocal,
+          ) + 1;
+        // Successive insertions at the same index left the branches in reverse
+        // order; keep that order in one pass over the body.
+        fn.body = [...fn.body.slice(0, at), ...branches.reverse(), ...fn.body.slice(at)];
+      }
     }
     return changed;
   }
@@ -2734,9 +2760,17 @@ export class ClassDynamicDispatch {
       loc: at,
     });
     const match = matches ?? keyIs;
+    // The wave index already holds each boxed class's installed descendants in
+    // installation order (the per-pair subclass walk's answer), so a helper
+    // visits its own classes instead of every installed table.
+    const index = this.waveIndex(lowerer);
+    // After the key's conversion, which leads the helper's body; the branches
+    // are spliced in together at the end (one shift of the body, not one per
+    // branch, and successive insertions at this index reversed their order).
+    const at = isStaticKeyConversion(helper.body[0]) ? 1 : 0;
+    const added: IrStmt[] = [];
     for (const keyClass of this.boxedConstructors)
-      for (const actual of [keyClass, ...this.staticTablesInstalled]) {
-        if (actual !== keyClass && !lowerer.isSubclassOf(actual, keyClass)) continue;
+      for (const actual of [keyClass, ...(index.descendants.get(keyClass) ?? [])]) {
         const info = lowerer.classes.get(actual);
         if (!info || !this.staticTablesInstalled.has(actual)) continue;
         for (let owner: ClassInfo | null = info; owner; owner = owner.base) {
@@ -2745,8 +2779,6 @@ export class ClassDynamicDispatch {
             const id = `${helper.name}\0${keyClass}\0${actual}\0${field.name}`;
             if (this.computedStaticWrites.has(id)) continue;
             this.computedStaticWrites.add(id);
-            // After the key's conversion, which leads the helper's body.
-            const at = isStaticKeyConversion(helper.body[0]) ? 1 : 0;
             const branch: IrStmt = {
               kind: "if",
               cond: {
@@ -2781,11 +2813,24 @@ export class ClassDynamicDispatch {
             };
             this.staticFieldBranches.set(branch, { value: target, keyClass, actual, ready: true });
             this.fenceBranches.add(branch);
-            helper.body.splice(at, 0, branch);
+            added.push(branch);
             changed = true;
           }
         }
       }
+    if (added.length > 0) {
+      // The batch is one branch per class and static field, so a large program
+      // reaches tens of thousands of entries: spreading them into splice()
+      // passes them as call arguments and overflows the engine's argument
+      // limit. Assemble the body instead, in the order successive insertions
+      // at this index left.
+      const body: IrStmt[] = [];
+      for (let index = 0; index < at && index < helper.body.length; index++)
+        body.push(helper.body[index]!);
+      for (let index = added.length - 1; index >= 0; index--) body.push(added[index]!);
+      for (let index = at; index < helper.body.length; index++) body.push(helper.body[index]!);
+      helper.body = body;
+    }
     return changed;
   }
 
@@ -3131,20 +3176,39 @@ export class ClassDynamicDispatch {
     const add = (info: ClassInfo | null): void => {
       if (info) candidates.set(info.def.name, info);
     };
+    // A boxed class's descendants are found by walking a reverse map of the
+    // chain `isSubclassOf` follows (each class's bases and generic families)
+    // instead of testing every class in the program against every boxed
+    // class, which grew with the product of the two.
+    const children = new Map<string, string[]>();
+    const order = new Map<string, number>();
+    for (const other of lowerer.classes.values()) {
+      order.set(other.def.name, order.size);
+      for (const parent of superclassNames(other)) {
+        let list = children.get(parent);
+        if (list === undefined) children.set(parent, (list = []));
+        list.push(other.def.name);
+      }
+    }
+    const descendants = (className: string): string[] =>
+      // The scan this replaces visited classes in declaration order.
+      descendantClasses(children, className).sort(
+        (left, right) => (order.get(left) ?? 0) - (order.get(right) ?? 0),
+      );
     for (const name of this.boxedConstructors) {
       const info = lowerer.classes.get(name);
       if (!info) continue;
       add(info);
       for (let base = info.base; base; base = base.base) add(base);
-      for (const other of lowerer.classes.values()) {
-        if (other === info || !lowerer.isSubclassOf(other.def.name, info.def.name)) continue;
+      for (const otherName of descendants(info.def.name)) {
+        const other = lowerer.classes.get(otherName);
         // A slot typed with the boxed class can only hold a descendant this
         // build retains (classCanBeConstructed). A descendant whose
         // constructor the reachable graph dropped has no instance and no
         // class value to reflect on, and installing its table would name its
         // class value — pulling its declaration-time code into a library
         // graph that does not reach it.
-        if (lowerer.classCanBeConstructed(other)) add(other);
+        if (other !== undefined && lowerer.classCanBeConstructed(other)) add(other);
       }
     }
     // Ancestors install first: a table links to its base's, so the base's
@@ -5165,15 +5229,10 @@ export class ClassDynamicDispatch {
             lowerer.liftedFns.push(helper);
             changed = true;
           }
-          // The helper's parameters are the dynamic ABI: a typed receiver
-          // or value (a narrowed use, a primitive argument) converts here,
-          // so a typed argument never reaches the dynamic helper as-is.
-          const dynArg = (arg: IrExpr): IrExpr =>
-            arg.type.kind === "dyn" ? arg : lowerer.coerceToExpected(arg, DYN);
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [dynArg(read.value)] : [dynArg(write!.args[0]!), dynArg(write!.args[2]!)],
+            args: read ? [read.value] : [write!.args[0]!, write!.args[2]!],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };

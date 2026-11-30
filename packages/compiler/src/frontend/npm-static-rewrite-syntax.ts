@@ -210,8 +210,10 @@ function getterReturnOf(fn: ts.Node): ts.Expression | null {
 
 /** The `__export(IDENT, { name: () => value, ... })` call's parts, or null.
  * Every property must be a `name: <function>` assignment (identifier or
- * string-literal name) — anything else is not the esbuild table. */
-function exportCallOf(
+ * string-literal name) — anything else is not the esbuild table. Shared
+ * with the program-level getter-table recognizer (cjs-getter-table.ts),
+ * which needs the same shape without the rewrite host. */
+export function exportCallOf(
   call: ts.CallExpression,
 ): { target: string; entries: [string, ts.Expression | null][] } | null {
   if (calleeNameOf(call) !== "__export") return null;

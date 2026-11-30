@@ -37,6 +37,7 @@ import {
   splitRequireCallOf,
 } from "../program.js";
 import { createRequireCalleeFileOf } from "./builtins/module-bindings.js";
+import { cjsGetterTableOf } from "../cjs-getter-table.js";
 import { isCjsRequireGlobal } from "./lower-node-module.js";
 import {
   BOOL,
@@ -612,6 +613,11 @@ export function cjsWholeExportValueOf(
     if (cjs?.kind === "table" && cjsExportDiscardReason(stmt) === null) kept = cjs.expr;
   }
   if (kept === null) return null;
+  // esbuild's getter table is an export TABLE: `__export(T, {...})` defines
+  // the members on T, and `module.exports = T` names it, so requiring
+  // modules read its members like a `module.exports = {...}` table rather
+  // than one whole value.
+  if (cjsGetterTableOf(sf)?.install === kept) return null;
   let rhs: ts.Expression = kept.right;
   while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
   if (ts.isObjectLiteralExpression(rhs) || cjsExportTargetLiteral(rhs, sf) !== null) return null;
@@ -1637,15 +1643,23 @@ export function cjsTableExportNamesOf(
       for (const name of innerNames) add(name);
     } else {
       const lit = table.obj ?? cjsExportTargetLiteral(rhs, dep);
-      if (lit === null) return null;
-      for (const prop of lit.properties.nodes) {
-        if (ts.isSpreadAssignment(prop)) return null;
-        const nameNode = prop.name;
-        if (nameNode === undefined || ts.isComputedPropertyName(nameNode)) return null;
-        if (!(ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode))) return null;
-        // `__proto__: value` sets the prototype; it is not an own key.
-        if (nameNode.text === "__proto__" && !ts.isShorthandPropertyAssignment(prop)) continue;
-        add(nameNode.text);
+      if (lit === null) {
+        // esbuild's getter table (`var T = {}; __export(T, {...});
+        // module.exports = T`): the getters are the exports object's own
+        // enumerable keys, in table order.
+        const getter = cjsGetterTableOf(dep);
+        if (getter === null || getter.install !== table.expr) return null;
+        for (const name of getter.entries.keys()) add(name);
+      } else {
+        for (const prop of lit.properties.nodes) {
+          if (ts.isSpreadAssignment(prop)) return null;
+          const nameNode = prop.name;
+          if (nameNode === undefined || ts.isComputedPropertyName(nameNode)) return null;
+          if (!(ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode))) return null;
+          // `__proto__: value` sets the prototype; it is not an own key.
+          if (nameNode.text === "__proto__" && !ts.isShorthandPropertyAssignment(prop)) continue;
+          add(nameNode.text);
+        }
       }
     }
     for (let i = lastTable + 1; i < stmts.length; i++) {
@@ -1854,10 +1868,16 @@ export function cjsRequireSnapshotBindingsOf(
   // exports object's member at this statement — the value Node
   // destructures, undefined included.
   const partial = lowerer.program.analysis.partialCjsCycleMembers.has(dep);
+  // esbuild's getter table: every entry is a getter Node runs once at the
+  // destructuring read, so the binding snapshots the value here even when
+  // the getter returns a plain module-level binding nothing ever writes at
+  // the export property (a later reassignment of that binding must not
+  // reach the destructured copy).
+  const getterTable = lowerer.getterTableOf(dep) !== null;
   for (const element of decl.name.elements.nodes) {
     const binding = cjsNamedBindingOf(lowerer, element);
     if (binding === null) continue;
-    if (partial) {
+    if (partial || getterTable) {
       bindings.set(element, binding);
       continue;
     }
@@ -1939,7 +1959,40 @@ export function cjsExportValueByName(
     if ((ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d)) && d.name !== undefined)
       if (declarationIsModuleLevel(lowerer, d)) return lowerer.lowerExpr(d.name);
   }
+  // esbuild's getter table: a getter body that is not one module-level
+  // identifier (`metaTag: () => pkgmeta.tag`) has no export symbol of its
+  // own. Node runs the getter on every read, so the value is the returned
+  // expression evaluated here, at the read site.
+  const getterValue = lowerer.getterTableOf(dep)?.entries.get(key);
+  if (getterValue !== undefined) return lowerer.lowerExpr(getterValue);
   return null;
+}
+
+/** The export symbol a member of a CommonJS require binding names when the
+ * checker's module shape omits it: esbuild's getter table defines its
+ * exports with `__export(T, { name: () => value })`, so the checker sees
+ * only `module.exports = T` (an empty object) and resolves no member.
+ * The getter's returned identifier is the module-level binding Node's
+ * getter reads — the symbol a plain `exports.name = name` export resolves
+ * to, which every member path (heritage, calls, reads) already handles.
+ * Null for other members and for getter values that are not a single
+ * identifier (those lower through cjsExportValueByName). */
+export function cjsTableMemberSymbolOf(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+): ts.Symbol | null {
+  if (access.questionDotToken !== undefined || !ts.isIdentifier(access.name)) return null;
+  const recv = access.expression;
+  if (!lowerer.cjsLocalModuleBindingOf(recv)) return null;
+  const dep = ts.isIdentifier(recv)
+    ? lowerer.cjsModuleBindingDepOf(recv)
+    : lowerer.cjsModuleRefDepOf(recv);
+  if (dep === null) return null;
+  const value = lowerer.getterTableOf(dep)?.entries.get(access.name.text);
+  if (value === undefined || !ts.isIdentifier(value)) return null;
+  const symbol = lowerer.checker.getSymbolAtLocation(value);
+  if (symbol === undefined) return null;
+  return symbol.flags & ts.SymbolFlags.Alias ? lowerer.checker.getAliasedSymbol(symbol) : symbol;
 }
 
 /** The own property names of Object.prototype: a plain CommonJS exports
@@ -2021,6 +2074,11 @@ export function cjsModuleLacksExport(
   if (cjsExportsObjectIsProxy(target)) return false;
   if (lowerer.cjsModuleExportSymbol(target, name) !== undefined) return false;
   if (lowerer.cjsInFileExportMemberGlobals.get(target)?.has(name) === true) return false;
+  // esbuild's getter table defines its entries as enumerable getters on the
+  // exports object, so `require()` answers them like plain member exports;
+  // Node's lexer does not see them (the ESM facade needs esbuild's dead
+  // `0 && (module.exports = {...})` annotation), but a require read does.
+  if (lowerer.getterTableOf(target)?.entries.has(name) === true) return false;
   return !lowerer.cjsNamespaceOf(target).names.has(name);
 }
 
@@ -2069,48 +2127,6 @@ export function cjsExportIsRuntimeOptional(
     lowerer.cjsInFileExportMemberGlobals.get(target)?.get(name) ??
     (symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol));
   return g !== undefined && lowerer.isRuntimeOptionalGlobal(g);
-}
-
-/** The storage of a CommonJS module member whose value is a checked-dynamic
- * object (a JS object other modules may write), read through a require or
- * default-import binding (`m.name`, `require("./m").name`). A binding that
- * copies that read must hold the same dynamic value, or its writes would
- * be checked against the checker's static shape. Null for every other
- * member read. */
-export function cjsDynamicExportStorage(
-  lowerer: Lowerer,
-  access: ts.PropertyAccessExpression,
-  /** A type-only question (does this read reach a checked-dynamic export
-   * slot?): answer the storage without the module-init lowering a read at
-   * this position would need. Collection asks before any module's %init is
-   * named, so a require at file scope must not lower its initializer there. */
-  probe = false,
-): IrExpr | null {
-  if (lowerer.cjsInFileExportMemberGlobals.size === 0) return null;
-  const recv = access.expression;
-  let dep: ts.SourceFile | null = null;
-  if (ts.isCallExpression(recv)) {
-    const req = inlineProgramRequireOf(lowerer, recv);
-    dep = req === null ? null : req.dep;
-  } else if (ts.isIdentifier(recv)) {
-    dep = lowerer.cjsModuleBindingDepOf(recv);
-  } else if (ts.isPropertyAccessExpression(recv)) {
-    dep = lowerer.cjsModuleRefDepOf(recv);
-  }
-  if (dep === null) return null;
-  const target = cjsNamespaceTargetOf(lowerer, dep) ?? dep;
-  const symbol = lowerer.cjsModuleExportSymbol(target, access.name.text);
-  const g =
-    lowerer.cjsInFileExportMemberGlobals.get(target)?.get(access.name.text) ??
-    (symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol));
-  if (g === undefined || g.type.kind !== "dyn") return null;
-  const storage: IrExpr = { kind: "varRef", localId: g.id, type: g.type, loc: locOf(access) };
-  if (!probe && ts.isCallExpression(access.expression)) {
-    const req = inlineProgramRequireOf(lowerer, access.expression);
-    if (req !== null && !lowerer.inlineRequireInitDone.has(req.call))
-      return withRequireInit(lowerer, req, storage);
-  }
-  return storage;
 }
 
 /** The storage of a CommonJS module member the module may leave unassigned

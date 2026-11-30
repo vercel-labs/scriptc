@@ -1213,7 +1213,9 @@ function isModuleRequireInstallCall(lowerer: Lowerer, node: ts.CallExpression): 
     if (key === undefined) return false;
     const k = withoutParenthesesTypeWrappers(key);
     return (
-      ts.isStringLiteralLike(k) && k.text === "require" && requireWriteMayTargetModule(lowerer, target)
+      ts.isStringLiteralLike(k) &&
+      k.text === "require" &&
+      requireWriteMayTargetModule(lowerer, target)
     );
   }
   if (callee.name.text !== "assign" || !lowerer.isStdlibGlobal(receiver, "Object")) return false;

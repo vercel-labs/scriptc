@@ -967,6 +967,55 @@ typedef struct {
 static NiMethods *ni_methods = NULL;
 static size_t ni_nmethods = 0, ni_methods_cap = 0;
 
+#include <stdatomic.h>
+/* The classes whose value crossed, by class-object address: a lock-free set
+ * the main thread appends to at registration (release stores) and a worker
+ * thread reads when it defines a fenced symbol on a class value it holds.
+ * The registry itself is main-thread state and may be reallocated by a
+ * crossing, so it is never read off that thread. Compiler-emitted class
+ * objects are static binaries, which is why the set is keyed by address
+ * rather than carried in the object. */
+#define NI_CROSSED_CAP 4096
+static _Atomic(uintptr_t) ni_crossed_ptrs[NI_CROSSED_CAP];
+static _Atomic(size_t) ni_crossed_len;
+static _Atomic(int) ni_crossed_overflow;
+
+static void ni_crossed_mark_one(const ScrClassObj *obj) {
+  if (obj == NULL) return;
+  uintptr_t p = (uintptr_t)obj;
+  size_t n = atomic_load_explicit(&ni_crossed_len, memory_order_relaxed);
+  for (size_t i = 0; i < n; i++)
+    if (atomic_load_explicit(&ni_crossed_ptrs[i], memory_order_acquire) == p) return;
+  if (n == NI_CROSSED_CAP) {
+    /* More crossed classes than the set holds: a worker's answer then errs
+     * toward the refusal. */
+    atomic_store_explicit(&ni_crossed_overflow, 1, memory_order_release);
+    return;
+  }
+  atomic_store_explicit(&ni_crossed_ptrs[n], p, memory_order_release);
+  atomic_store_explicit(&ni_crossed_len, n + 1, memory_order_release);
+}
+
+/* Marks the class and every ancestor of it: the island answers instanceof
+ * for a subclass instance by the hierarchy interval, so a hook on an
+ * ancestor is replaced exactly like one on the class itself, and a worker
+ * defining it must be refused too. Runs on the main thread at registration;
+ * the walk reads the class value's [[Prototype]] chain (B extends A links
+ * B's table to A's) without creating anything. */
+static void ni_crossed_mark(const ScrDyn *cls) {
+  if (cls == NULL || cls->kind != SCR_DYN_FUNC || cls->v.fn.class_obj == NULL) return;
+  ni_crossed_mark_one(cls->v.fn.class_obj);
+}
+
+static bool ni_crossed_marked(const ScrClassObj *obj) {
+  if (atomic_load_explicit(&ni_crossed_overflow, memory_order_acquire) != 0) return true;
+  uintptr_t p = (uintptr_t)obj;
+  size_t n = atomic_load_explicit(&ni_crossed_len, memory_order_acquire);
+  for (size_t i = 0; i < n; i++)
+    if (atomic_load_explicit(&ni_crossed_ptrs[i], memory_order_acquire) == p) return true;
+  return false;
+}
+
 static ScrDyn *ni_methods_of(const ScrDyn *v) {
   if (v->kind != SCR_DYN_TYPED_REF || v->v.typed_ref.type_key == NULL) return NULL;
   const char *key = v->v.typed_ref.type_key;
@@ -1003,6 +1052,7 @@ ScrDyn *scr_node_island_class_methods(ScrDyn *value, ScrDyn *builder) {
     ni_methods[ni_nmethods].ctor = NULL;
     ni_methods[ni_nmethods].ranged = false;
     ni_nmethods++;
+    ni_crossed_mark(value);
   }
   return scr_dyn_retain(value);
 }
@@ -1027,8 +1077,11 @@ static NiMethods *ni_methods_of_class(const ScrDyn *cls) {
 }
 
 bool scr_ni_class_crossed(const ScrDyn *cls) {
-  return cls != NULL && cls->kind == SCR_DYN_FUNC && cls->v.fn.class_obj != NULL &&
-         ni_methods_of_class(cls) != NULL;
+  if (cls == NULL || cls->kind != SCR_DYN_FUNC || cls->v.fn.class_obj == NULL) return false;
+  /* The registry is main-thread state: off that thread a class value's
+   * crossing is answered by the lock-free set the crossing recorded in. */
+  if (!scr_ni_main_thread()) return ni_crossed_marked(cls->v.fn.class_obj);
+  return ni_methods_of_class(cls) != NULL;
 }
 
 
@@ -1095,6 +1148,7 @@ ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *c
   ni_methods[ni_nmethods].pre = cls->v.fn.class_obj->pre;
   ni_methods[ni_nmethods].post = cls->v.fn.class_obj->post;
   ni_nmethods++;
+  ni_crossed_mark(cls);
   return scr_dyn_retain(cls);
 }
 

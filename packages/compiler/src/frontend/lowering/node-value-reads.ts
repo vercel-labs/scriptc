@@ -418,6 +418,9 @@ export function unloweredModuleMemberValue(
   loc: SrcLoc,
   esmNamed: boolean,
 ): IrExpr {
+  // node:crypto's subtle export: the Crypto object's own SubtleCrypto,
+  // read through the same object the direct path initializes.
+  if (bi.module === "crypto" && bi.member === "subtle") return lowerer.webcryptoSubtleValue(loc);
   // async_hooks.asyncWrapProviders: Node's published provider table, which
   // the runtime builds exactly (scr_ah_providers).
   if (bi.module === "async_hooks" && bi.member === "asyncWrapProviders")

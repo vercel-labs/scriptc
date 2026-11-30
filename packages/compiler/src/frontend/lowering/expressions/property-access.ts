@@ -1774,6 +1774,10 @@ export function lowerPropertyAccessExpr(
   if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     if (object !== null) {
+      // The Crypto object's subtle member is the module's SubtleCrypto
+      // instance, read through the object the direct path initializes.
+      if (object === "crypto" && expr.name.text === "subtle")
+        return lowerer.webcryptoSubtleValue(loc);
       const value = unloweredGlobalObjectMember(
         lowerer,
         object,

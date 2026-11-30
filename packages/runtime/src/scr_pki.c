@@ -6712,7 +6712,7 @@ static ScrDyn *sp_dsa_sign(SpSigKey *key, mbedtls_md_type_t md, const unsigned c
     sp_dsa_ffc_error();
     return NULL;
   }
-  mbedtls_mpi P, Q, G, X, KIND, R, S, E, T, W, bound;
+  mbedtls_mpi P, Q, G, X, KIND, R, S, E, T, W, bound, Blind, BlindMax, Xb;
   mbedtls_mpi_init(&P);
   mbedtls_mpi_init(&Q);
   mbedtls_mpi_init(&G);
@@ -6724,9 +6724,24 @@ static ScrDyn *sp_dsa_sign(SpSigKey *key, mbedtls_md_type_t md, const unsigned c
   mbedtls_mpi_init(&T);
   mbedtls_mpi_init(&W);
   mbedtls_mpi_init(&bound);
+  mbedtls_mpi_init(&Blind);
+  mbedtls_mpi_init(&BlindMax);
+  mbedtls_mpi_init(&Xb);
   ScrDyn *out = NULL;
   bool ok = sp_dsa_read(k, &P, &Q, &G, &X, NULL) && sp_dsa_e(k, hash, hash_len, &Q, &E) &&
             mbedtls_mpi_sub_int(&bound, &Q, 1) == 0;
+  /* x joins a random multiple of q, so the product and the reduction below
+   * run on bits unrelated to x. The multiple carries a set top bit, so the
+   * blinded width does not depend on x either. */
+  if (ok) {
+    size_t qbits = mbedtls_mpi_bitlen(&Q);
+    ok = mbedtls_mpi_lset(&BlindMax, 1) == 0 &&
+         mbedtls_mpi_shift_l(&BlindMax, qbits + 63) == 0 &&
+         mbedtls_mpi_random(&Blind, 0, &BlindMax, sp_random, NULL) == 0 &&
+         mbedtls_mpi_set_bit(&Blind, qbits + 63, 1) == 0 &&
+         mbedtls_mpi_mul_mpi(&Xb, &Blind, &Q) == 0 &&
+         mbedtls_mpi_add_mpi(&Xb, &Xb, &X) == 0;
+  }
   for (unsigned attempt = 0; ok && attempt < 64; attempt++) {
     /* k in [2, q - 2]; r = (g^k mod p) mod q must not be 0. */
     if (mbedtls_mpi_random(&KIND, 2, &bound, sp_random, NULL) != 0) {
@@ -6739,7 +6754,7 @@ static ScrDyn *sp_dsa_sign(SpSigKey *key, mbedtls_md_type_t md, const unsigned c
     }
     if (mbedtls_mpi_cmp_int(&R, 0) == 0) continue;
     /* s = k^-1 (e + x r) mod q must not be 0. */
-    if (mbedtls_mpi_inv_mod(&W, &KIND, &Q) != 0 || mbedtls_mpi_mul_mpi(&S, &X, &R) != 0 ||
+    if (mbedtls_mpi_inv_mod(&W, &KIND, &Q) != 0 || mbedtls_mpi_mul_mpi(&S, &Xb, &R) != 0 ||
         mbedtls_mpi_add_mpi(&S, &S, &E) != 0 || mbedtls_mpi_mod_mpi(&S, &S, &Q) != 0 ||
         mbedtls_mpi_mul_mpi(&S, &W, &S) != 0 || mbedtls_mpi_mod_mpi(&S, &S, &Q) != 0) {
       ok = false;
@@ -6771,6 +6786,10 @@ static ScrDyn *sp_dsa_sign(SpSigKey *key, mbedtls_md_type_t md, const unsigned c
     mbedtls_platform_zeroize(X.MBEDTLS_PRIVATE(p), X.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
   if (KIND.MBEDTLS_PRIVATE(p))
     mbedtls_platform_zeroize(KIND.MBEDTLS_PRIVATE(p), KIND.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  if (Blind.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(Blind.MBEDTLS_PRIVATE(p), Blind.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
+  if (Xb.MBEDTLS_PRIVATE(p))
+    mbedtls_platform_zeroize(Xb.MBEDTLS_PRIVATE(p), Xb.MBEDTLS_PRIVATE(n) * sizeof(mbedtls_mpi_uint));
   mbedtls_mpi_free(&P);
   mbedtls_mpi_free(&Q);
   mbedtls_mpi_free(&G);
@@ -6782,6 +6801,9 @@ static ScrDyn *sp_dsa_sign(SpSigKey *key, mbedtls_md_type_t md, const unsigned c
   mbedtls_mpi_free(&T);
   mbedtls_mpi_free(&W);
   mbedtls_mpi_free(&bound);
+  mbedtls_mpi_free(&Blind);
+  mbedtls_mpi_free(&BlindMax);
+  mbedtls_mpi_free(&Xb);
   if (!out) sp_unsupported_input();
   return out;
 }

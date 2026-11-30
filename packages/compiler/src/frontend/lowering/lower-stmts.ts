@@ -18,7 +18,7 @@ import {
 } from "./structural-instances.js";
 import { partialFieldRead } from "./partial-assertions.js";
 import { answerLinkedCopies, registerLinkedHelper } from "./record-links.js";
-import { recordSourceTest } from "./record-sources.js";
+import { recordMayKeepSource, recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
 import { jsGlobalValueByName } from "./global-values.js";
@@ -7143,7 +7143,73 @@ function objectRestValue(
       ),
     };
   });
-  return lowerer.keyOrder.copy({ kind: "recordLit", fields, type: restT, loc }, srcType.shapeId);
+  const packed = lowerer.keyOrder.copy(
+    { kind: "recordLit", fields, type: restT, loc },
+    srcType.shapeId,
+  );
+  // The copy's own-key surfaces are the source's ENUMERABLE keys minus the
+  // consumed ones. The source's kept view names the attributes (a declared
+  // member the source held non-enumerable is not one of them); note the
+  // rest record against it, then drop the consumed keys from the rest
+  // record's own view so serialization, Object.keys and a later spread see
+  // exactly Node's key set.
+  if (!recordMayKeepSource(lowerer, srcType)) return packed;
+  const builtLocal = lowerer.declareHiddenLocal("%restBuilt", restT);
+  const viewLocal = lowerer.declareHiddenLocal("%restView", DYN);
+  const builtRef = varRef(builtLocal.id, restT, loc);
+  const viewRef = varRef(viewLocal.id, DYN, loc);
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: builtLocal.id, init: packed, loc },
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "record.sourceNote",
+        args: [
+          builtRef,
+          // A live capsule: the note materializes it into the record's view,
+          // whose entries carry the source's keys and attributes (a record
+          // view's view enumerates the viewed object's keys).
+          { kind: "dynFrom", value: srcRef(), liveRef: true, type: DYN, loc },
+        ],
+        type: VOID,
+        loc,
+      },
+      loc,
+    },
+    {
+      kind: "varDecl",
+      localId: viewLocal.id,
+      init: { kind: "libCall", fn: "record.sourceView", args: [builtRef], type: DYN, loc },
+      loc,
+    },
+    {
+      // Only a rest record that kept a view has keys to drop; the common
+      // record keeps none and answers the dyn undefined here.
+      kind: "if",
+      cond: {
+        kind: "libCall",
+        fn: "record.sourceHas",
+        args: [builtRef],
+        type: BOOL,
+        loc,
+      },
+      then: [...consumed].map((name): IrStmt => ({
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "dyn.keyDelete",
+          args: [viewRef, strLit(name, loc), { kind: "boolLit", value: false, type: BOOL, loc }],
+          type: VOID,
+          loc,
+        },
+        loc,
+      })),
+      else_: null,
+      loc,
+    },
+  ];
+  return { kind: "seqExpr", stmts, result: builtRef, type: restT, loc };
 }
 
 /** The fresh record for `{ a, ...rest }` over a CLASS-INSTANCE source:

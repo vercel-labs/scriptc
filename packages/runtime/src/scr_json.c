@@ -6238,11 +6238,17 @@ static __attribute__((noinline)) void scr_record_source_hide(ScrDyn *view, const
  * whose map already holds every own key: there the source is kept only for
  * a member attribute the map cannot hold (non-enumerable or accessor).
  * Borrows both. */
-void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
-                            const size_t *lens, size_t count) {
+static void scr_record_source_note_dyn(void *rec, const ScrDyn *src, const char *const *names,
+                                       const size_t *lens, size_t count) {
   if (!rec || !src || src->kind != SCR_DYN_OBJ || src->v.obj.source_identity) return;
   ScrRecordSource probe = { rec, NULL, (const char *)names, (const char *)lens,
                             sizeof *names, sizeof *lens, count };
+  /* A record's address may reuse one whose entry outlived it: a release
+   * that ran with an exception pending can skip the dispose observer, and
+   * the next record of the same size lands there. The entry then describes
+   * the old record's source (a symbol, a hidden key), not this one. */
+  ScrRecordSource *stale = scr_record_source_find(rec);
+  if (stale) scr_record_source_drop(stale);
   bool keep = false;
   size_t next = 0;
   if (!names) {
@@ -6268,6 +6274,18 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
       next = index + 1;
     }
   }
+  /* An own ENUMERABLE symbol-keyed member is part of the object Node has:
+   * the record's view keeps it (and the URLSearchParams record branch
+   * rejects it, as Node does). A non-enumerable symbol key is invisible to
+   * every key walk and needs no view. */
+  if (!keep) {
+    ScrDyn *symbols = scr_dyn_get_own_property_symbols(src);
+    for (size_t i = 0; i < symbols->v.arr.len && !keep; i++) {
+      ScrDynProp prop;
+      keep = scr_dyn_own_symbol_prop(src, symbols->v.arr.items[i], &prop) && prop.enumerable;
+    }
+    scr_dyn_release(symbols);
+  }
   if (!keep) return;
   ScrDyn *view = scr_dyn_new_obj();
   for (size_t i = 0; i < src->v.obj.len; i++) {
@@ -6291,8 +6309,39 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
       scr_str_release(name);
     }
   }
+  /* The enumerable symbol-keyed members ride on the view: a dynamic copy
+   * of the record (spread, the URLSearchParams record branch) sees them as
+   * Node's own object answers them. */
+  ScrDyn *source_symbols = scr_dyn_get_own_property_symbols(src);
+  for (size_t i = 0; i < source_symbols->v.arr.len; i++) {
+    ScrDyn *symbol = source_symbols->v.arr.items[i];
+    ScrDynProp prop;
+    if (!scr_dyn_own_symbol_prop(src, symbol, &prop) || !prop.enumerable || prop.accessor) continue;
+    scr_dyn_symbol_key_set(view, symbol, scr_dyn_retain(prop.value));
+  }
+  scr_dyn_release(source_symbols);
   probe.view = view;
   scr_record_source_put(&probe);
+}
+
+/* Records the source of a checked record. A TYPED REF source (a live
+ * record capsule) is materialized first: its view carries the record's own
+ * keys with the attributes the kept source holds (the first view merges
+ * it), and a record VIEW's view enumerates the viewed object's keys. */
+void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
+                            const size_t *lens, size_t count) {
+  ScrDyn *materialized = NULL;
+  const ScrDyn *view = src;
+  if (src && src->kind == SCR_DYN_TYPED_REF) {
+    materialized = scr_dyn_typed_ref_materialize(src);
+    if (scr_exc_pending()) {
+      if (materialized) scr_dyn_release(materialized);
+      return;
+    }
+    view = materialized;
+  }
+  scr_record_source_note_dyn(rec, view, names, lens, count);
+  if (materialized) scr_dyn_release(materialized);
 }
 
 void scr_record_source_spread(void *dst, const void *src, const char *const *names,
@@ -6523,6 +6572,18 @@ static ScrDyn *scr_record_source_merge(const ScrRecordSource *source, const ScrD
     const ScrDynProp *entry = &entry_prop;
     if (scr_dyn_obj_get(out, entry->key, entry->key_len)) continue;
     scr_dyn_obj_set(out, entry->key, entry->key_len, scr_dyn_retain(entry->value));
+  }
+  /* Symbol-keyed members ride the source view (scr_record_source_note):
+   * Node keeps them on the object, so the record's dynamic copies — the
+   * URLSearchParams record branch, a spread — see the enumerable ones. */
+  if (cached->symbol_keys) {
+    for (size_t i = 0; i < cached->symbol_keys->v.arr.len; i++) {
+      ScrDyn *symbol = cached->symbol_keys->v.arr.items[i];
+      ScrDynProp prop;
+      if (!scr_dyn_own_symbol_prop(cached, symbol, &prop) || !prop.enumerable || prop.accessor)
+        continue;
+      scr_dyn_symbol_key_set(out, symbol, scr_dyn_retain(prop.value));
+    }
   }
   return out;
 }
@@ -7184,6 +7245,20 @@ ScrDyn *scr_dyn_typed_ref_materialize(const ScrDyn *d) {
    * copies; they follow its own fields. */
   scr_record_view_extras_apply(fresh, capsule->v.typed_ref.ptr);
   if (!capsule->v.typed_ref.materialized) {
+    /* A record's FIRST dynamic view carries its kept source too: a declared
+     * member the source held non-enumerable must not enter the view's
+     * enumerable set (every later refresh merges the same way), or the
+     * first spread of the record would copy it while a second would not. */
+    bool record_view = fresh->kind == SCR_DYN_OBJ &&
+                       capsule->v.typed_ref.type_key_len >= 7 &&
+                       memcmp(capsule->v.typed_ref.type_key, "record:", 7) == 0;
+    ScrRecordSource *source =
+        record_view ? scr_record_source_find(capsule->v.typed_ref.ptr) : NULL;
+    if (source && source->view) {
+      ScrDyn *ordered = scr_record_source_merge(source, source->view, fresh);
+      scr_dyn_release(fresh);
+      fresh = ordered;
+    }
     capsule->v.typed_ref.materialized = fresh;
   } else {
     /* Keep the stable dyn object identity while refreshing its contents
@@ -24167,8 +24242,17 @@ static void scr_dyn_assign_from(ScrDyn *target, const ScrDyn *src, bool define) 
   const ScrDynTypedRecordOps *record =
       src->kind == SCR_DYN_TYPED_REF ? scr_typed_ref_record_ops(src) : NULL;
   if (record) {
-    /* The record view has only enumerable string-keyed data fields. */
+    /* A record view has only enumerable string-keyed data fields — unless
+     * the record kept its checked source, which holds attributes the typed
+     * slots cannot: copy through the materialized view, whose entries carry
+     * them, so a non-enumerable member stays out of the copy. */
     void *rec = src->v.typed_ref.ptr;
+    if (scr_record_source_has(rec)) {
+      ScrDyn *view = scr_dyn_typed_ref_materialize(src);
+      if (view) scr_dyn_assign_from(target, view, define);
+      scr_dyn_release(view);
+      return;
+    }
     for (size_t i = 0; i < record->count && !scr_exc_pending(); i++) {
       if (!record->has(rec, i)) continue;
       ScrDyn *value = record->get(rec, i);

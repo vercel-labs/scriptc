@@ -30,10 +30,24 @@ async function callbackChain(): Promise<void> {
   });
 }
 
+// A binding of the webcrypto object has no `webcrypto` member, so a chain
+// through it reads undefined and throws, as in Node.
+async function webcryptoOfWebcrypto(): Promise<void> {
+  const w = crypto.webcrypto;
+  let m: any = w;
+  try {
+    await m.webcrypto.subtle.digest("SHA-256", new Uint8Array([4]));
+    console.log("webcrypto member ok");
+  } catch (e) {
+    console.log("webcrypto member threw", (e as Error).constructor.name, (e as Error).message);
+  }
+}
+
 async function main(): Promise<void> {
   await moduleChain();
   await bindingItself();
   await callbackChain();
+  await webcryptoOfWebcrypto();
 }
 
 void main();

@@ -4752,11 +4752,9 @@ function bindingInitializerDominates(
   );
 }
 
-/** Whether a never-reassigned let binding's initializer provably names the
- * module's own object or its webcrypto member. Such a binding can hold only
- * the module, or be in its temporal dead zone, so a use may take the fast
- * path after reading the binding: the read throws where Node throws. */
-export function letBindingNamesCrypto(lowerer: Lowerer, id: ts.Identifier): boolean {
+/** The initializer of a never-reassigned `let` binding declared directly
+ * with a value. Null for any other binding. */
+function letBindingInitializer(lowerer: Lowerer, id: ts.Identifier): ts.Expression | null {
   const symbol = lowerer.checker.getSymbolAtLocation(id);
   const decl = symbol?.declarations[0];
   if (
@@ -4765,14 +4763,31 @@ export function letBindingNamesCrypto(lowerer: Lowerer, id: ts.Identifier): bool
     !ts.isVariableDeclaration(decl) ||
     decl.initializer === undefined
   )
-    return false;
+    return null;
   const list = decl.parent;
-  if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Let) === 0) return false;
-  if (!bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) return false;
+  if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Let) === 0) return null;
+  if (!bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)) return null;
+  return decl.initializer;
+}
+
+/** Whether a never-reassigned let binding's initializer provably names the
+ * module's own object or its webcrypto member. Such a binding can hold only
+ * the module, or be in its temporal dead zone, so a use may take the fast
+ * path after reading the binding: the read throws where Node throws. */
+export function letBindingNamesCrypto(lowerer: Lowerer, id: ts.Identifier): boolean {
+  const init = letBindingInitializer(lowerer, id);
   return (
-    isCryptoModuleReceiver(lowerer, decl.initializer, new Set(), undefined, true) ||
-    isWebcryptoObject(lowerer, decl.initializer, new Set(), undefined, true)
+    init !== null &&
+    (isCryptoModuleReceiver(lowerer, init, new Set(), undefined, true) ||
+      isWebcryptoObject(lowerer, init, new Set(), undefined, true))
   );
+}
+
+/** Whether a never-reassigned let binding's initializer provably names the
+ * module object itself, not its webcrypto member. */
+export function letBindingNamesModule(lowerer: Lowerer, id: ts.Identifier): boolean {
+  const init = letBindingInitializer(lowerer, id);
+  return init !== null && isCryptoModuleReceiver(lowerer, init, new Set(), undefined, true);
 }
 
 /** Whether `expr` is the node:crypto module object with provable provenance:
@@ -4789,7 +4804,6 @@ export function isCryptoModuleReceiver(
   trusted = false,
 ): boolean {
   const e = withoutParenthesesTypeWrappers(expr);
-  if (stdlibGlobalNameOf(lowerer, e) === "crypto") return true;
   const cryptoSpecifier = (spec: string | null | undefined): boolean =>
     spec === "crypto" || spec === "node:crypto";
   if (ts.isCallExpression(e)) return cryptoSpecifier(requireSpecOf(e));
@@ -4948,6 +4962,7 @@ function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | n
   if (e.name.text === "subtle") {
     // The crypto global, the module namespace (its `subtle` is the same
     // object) and a Crypto object all answer the module's subtle.
+    if (stdlibGlobalNameOf(lowerer, e.expression) === "crypto") return "crypto.subtle";
     if (isCryptoModuleReceiver(lowerer, e.expression, new Set(), expr)) return "crypto.subtle";
     if (isWebcryptoObject(lowerer, e.expression, new Set(), expr)) return "crypto.subtle";
     return null;

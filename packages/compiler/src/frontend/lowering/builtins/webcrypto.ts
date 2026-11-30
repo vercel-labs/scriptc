@@ -7,6 +7,7 @@ import {
   cryptoModuleMemberOfBinding,
   isCryptoModuleReceiver,
   letBindingNamesCrypto,
+  letBindingNamesModule,
   isWebcryptoObject,
   stdlibGlobalNameOf,
 } from "../surfaces.js";
@@ -61,7 +62,9 @@ function letBindingReceiverOf(lowerer: Lowerer, expr: ts.Expression): ts.Identif
     !e.questionDotToken &&
     e.name.text === "webcrypto" &&
     ts.isIdentifier(e.expression) &&
-    letBindingNamesCrypto(lowerer, e.expression)
+    // The member read needs the module itself: a binding of the webcrypto
+    // object has no `webcrypto` member in Node.
+    letBindingNamesModule(lowerer, e.expression)
   )
     return e.expression;
   return null;

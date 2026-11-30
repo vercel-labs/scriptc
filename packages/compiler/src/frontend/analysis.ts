@@ -53,6 +53,7 @@ export function analyzeWithFrontend(
   const fe = createFrontend(entryPath, opts.npmStatic, opts.externalTypes, undefined, {
     nodeIslands: true,
     ...(opts.define !== undefined ? { define: opts.define } : {}),
+    ...(opts.strict === true ? { strict: true } : {}),
   });
   // The reload lowering may run on, once the island set is known (see
   // lowerFrontend): null when the first load already excludes every island.
@@ -197,6 +198,7 @@ export function analyzeWithFrontend(
           // The reload re-reads the program: the define values still decide
           // its branches, so the coverage report sees what the build compiles.
           ...(opts.define !== undefined ? { define: opts.define } : {}),
+          ...(opts.strict === true ? { strict: true } : {}),
         });
         lowerLoad.key = key;
       }
@@ -335,6 +337,7 @@ export function analyzeWithFrontend(
         ...(lowered.runtimeFences.length > 0 ? { runtimeFences: lowered.runtimeFences } : {}),
         ...(divergences !== undefined && divergences.length > 0 ? { divergences } : {}),
         ...(lowered.performance !== undefined ? { performance: lowered.performance } : {}),
+        ...(lowered.strictDynamic !== undefined ? { strictDynamic: lowered.strictDynamic } : {}),
         ...(lowered.dynamicSlots !== undefined ? { dynamicSlots: lowered.dynamicSlots } : {}),
         ...(lowered.typeClaims !== undefined ? { typeClaims: lowered.typeClaims } : {}),
         ...(lowered.unreached ? { unreached: lowered.unreached } : {}),

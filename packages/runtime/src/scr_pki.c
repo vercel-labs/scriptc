@@ -444,6 +444,174 @@ static void sp_evp_decode_error(void) {
   scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
 }
 
+/* The ASN.1 errors libcrypto's PKCS#8 decoder reports for malformed DER
+ * private key material, with Node's code, library, reason and message. */
+typedef struct {
+  const char *hex;
+  const char *reason;
+  const char *code;
+} SpAsn1Error;
+
+static const SpAsn1Error SP_ASN1_NOT_ENOUGH_DATA = {"0680008E", "not enough data",
+                                                    "ERR_OSSL_ASN1_NOT_ENOUGH_DATA"};
+static const SpAsn1Error SP_ASN1_WRONG_TAG = {"068000A8", "wrong tag", "ERR_OSSL_ASN1_WRONG_TAG"};
+static const SpAsn1Error SP_ASN1_FIELD_MISSING = {"06800079", "field missing",
+                                                  "ERR_OSSL_ASN1_FIELD_MISSING"};
+static const SpAsn1Error SP_ASN1_ILLEGAL_ZERO_CONTENT = {"068000DE", "illegal zero content",
+                                                         "ERR_OSSL_ASN1_ILLEGAL_ZERO_CONTENT"};
+static const SpAsn1Error SP_ASN1_ILLEGAL_PADDING = {"068000DD", "illegal padding",
+                                                    "ERR_OSSL_ASN1_ILLEGAL_PADDING"};
+static const SpAsn1Error SP_ASN1_AUX_ERROR = {"06800064", "aux error", "ERR_OSSL_ASN1_AUX_ERROR"};
+static const SpAsn1Error SP_ASN1_TOO_LONG = {"0680009B", "too long", "ERR_OSSL_ASN1_TOO_LONG"};
+static const SpAsn1Error SP_ASN1_HEADER_TOO_LONG = {"0680007B", "header too long",
+                                                    "ERR_OSSL_ASN1_HEADER_TOO_LONG"};
+
+static void sp_asn1_throw(const SpAsn1Error *err) {
+  char message[128];
+  int n = snprintf(message, sizeof message, "error:%s:asn1 encoding routines::%s", err->hex,
+                   err->reason);
+  ScrStr *text = scr_str_new(message, n > 0 ? (size_t)n : 0);
+  ScrError *e = scr_error_new(SCR_ERR_ERROR, text);
+  scr_str_release(text);
+  static const char library[] = "asn1 encoding routines";
+  scr_error_set_prop(e, "library", 7, sp_dyn_str(scr_str_new(library, sizeof library - 1)));
+  scr_error_set_prop(e, "reason", 6, sp_dyn_str(scr_str_new(err->reason, strlen(err->reason))));
+  scr_error_set_code(e, err->code);
+  scr_error_set_prop(e, "code", 4, sp_dyn_str(scr_str_new(err->code, strlen(err->code))));
+  scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+
+/** One DER length octet run. */
+static bool sp_der_read_len(const unsigned char **p, const unsigned char *end, size_t *out) {
+  if (*p >= end) return false;
+  unsigned char b = *(*p)++;
+  if (b < 0x80) {
+    *out = b;
+    return true;
+  }
+  size_t count = b & 0x7f;
+  if (count == 0 || count > 4 || (size_t)(end - *p) < count) return false;
+  size_t value = 0;
+  for (size_t i = 0; i < count; i++) value = (value << 8) | *(*p)++;
+  *out = value;
+  return true;
+}
+
+/** One DER element: its tag and body bounds, advanced past it.
+ * `header_bad` reports a malformed length header (a reserved long form or
+ * missing length bytes), which OpenSSL answers as a header error rather
+ * than a value one. */
+static bool sp_der_element(const unsigned char **p, const unsigned char *end, unsigned char *tag,
+                           const unsigned char **body, size_t *body_len, bool *header_bad) {
+  if (header_bad) *header_bad = false;
+  if (*p >= end) return false;
+  *tag = *(*p)++;
+  if (!sp_der_read_len(p, end, body_len)) {
+    if (header_bad) *header_bad = true;
+    return false;
+  }
+  if ((size_t)(end - *p) < *body_len) return false;
+  *body = *p;
+  *p += *body_len;
+  return true;
+}
+
+/** The ASN.1 error OpenSSL's PKCS#8 decoder reports for malformed DER private
+ * key material, thrown when the shape is classified. False leaves the
+ * caller's own error in place (a well-formed key this runtime cannot read). */
+static bool sp_pkcs8_asn1_error(const unsigned char *der, size_t len) {
+  if (len == 0) {
+    static const char message[] = "Failed to read private key";
+    scr_throw_error_msg(SCR_ERR_ERROR, message, sizeof message - 1);
+    return true;
+  }
+  const unsigned char *p = der, *end = der + len;
+  if (*p != 0x30) {
+    sp_asn1_throw(&SP_ASN1_WRONG_TAG);
+    return true;
+  }
+  p++;
+  size_t seq_len;
+  if (!sp_der_read_len(&p, end, &seq_len) || (size_t)(end - p) < seq_len) {
+    sp_asn1_throw(&SP_ASN1_NOT_ENOUGH_DATA);
+    return true;
+  }
+  const unsigned char *seq_end = p + seq_len;
+  unsigned char tag;
+  const unsigned char *body;
+  size_t body_len;
+  if (p == seq_end) {
+    sp_asn1_throw(&SP_ASN1_FIELD_MISSING);
+    return true;
+  }
+  /* The version INTEGER: a missing or malformed length header is a header
+   * error, an over-claiming body a value one. */
+  {
+    bool header_bad = false;
+    if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, &header_bad)) {
+      sp_asn1_throw(header_bad ? &SP_ASN1_HEADER_TOO_LONG : &SP_ASN1_TOO_LONG);
+      return true;
+    }
+  }
+  if (tag != 0x02) {
+    sp_asn1_throw(&SP_ASN1_WRONG_TAG);
+    return true;
+  }
+  if (body_len == 0) {
+    sp_asn1_throw(&SP_ASN1_ILLEGAL_ZERO_CONTENT);
+    return true;
+  }
+  if (body[0] & 0x80) {
+    sp_asn1_throw(&SP_ASN1_AUX_ERROR);
+    return true;
+  }
+  if (body_len >= 2 && body[0] == 0 && (body[1] & 0x80) == 0) {
+    sp_asn1_throw(&SP_ASN1_ILLEGAL_PADDING);
+    return true;
+  }
+  /* The AlgorithmIdentifier SEQUENCE. */
+  if (p == seq_end) {
+    sp_asn1_throw(&SP_ASN1_FIELD_MISSING);
+    return true;
+  }
+  {
+    bool header_bad = false;
+    if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, &header_bad)) {
+      sp_asn1_throw(header_bad ? &SP_ASN1_HEADER_TOO_LONG : &SP_ASN1_TOO_LONG);
+      return true;
+    }
+  }
+  if (tag != 0x30) {
+    /* A PKCS#1 RSAPrivateKey (an INTEGER next) and a SEC1 ECPrivateKey (an
+     * OCTET STRING next) are not PKCS#8 structures; their decoders read
+     * them and keep their own errors. */
+    if (tag == 0x02 || tag == 0x04) return false;
+    sp_asn1_throw(&SP_ASN1_WRONG_TAG);
+    return true;
+  }
+  /* The private key OCTET STRING. */
+  if (p == seq_end) {
+    sp_asn1_throw(&SP_ASN1_FIELD_MISSING);
+    return true;
+  }
+  {
+    bool header_bad = false;
+    if (!sp_der_element(&p, seq_end, &tag, &body, &body_len, &header_bad)) {
+      sp_asn1_throw(header_bad ? &SP_ASN1_HEADER_TOO_LONG : &SP_ASN1_TOO_LONG);
+      return true;
+    }
+  }
+  if (tag != 0x04) {
+    sp_asn1_throw(&SP_ASN1_WRONG_TAG);
+    return true;
+  }
+  if (p != seq_end) {
+    sp_asn1_throw(&SP_ASN1_HEADER_TOO_LONG);
+    return true;
+  }
+  return false;
+}
+
 /* FIPS 203's public-key modulus check: each 12-bit packed coefficient of
  * the encoded t̂ is below q = 3329 (the trailing 32-byte seed is not
  * checked). Node applies it on every import path. */
@@ -3904,6 +4072,16 @@ static SpKey *sp_parse_with(const unsigned char *data, size_t len, bool private_
       bool dh_unreadable = !ed && !failed && !private_key && sp_dh_spki_shape(der, der_len);
       bool dsa_unreadable = !ed && !failed && !private_key && sp_dsa_spki_shape(der, der_len);
       bool from_pem = decoded != NULL;
+      /* Malformed DER private key material answers OpenSSL's ASN.1 errors
+       * before a decoder that is more lenient than OpenSSL reads it. */
+      if (!ed && !failed && private_key && !from_pem && pass == NULL) {
+        bool asn1 = sp_pkcs8_asn1_error(der, der_len);
+        if (asn1 && decoded) {
+          mbedtls_platform_zeroize(decoded, der_len);
+          free(decoded);
+        }
+        if (asn1) return NULL;
+      }
       if (decoded) {
         mbedtls_platform_zeroize(decoded, der_len);
         free(decoded);
@@ -3983,6 +4161,9 @@ static SpKey *sp_parse_with(const unsigned char *data, size_t len, bool private_
         if (again) return again;
         if (scr_exc_pending()) return NULL;
       }
+      /* Malformed DER private key material answers OpenSSL's ASN.1 errors;
+       * PEM, passphrase and public inputs keep their own errors. */
+      if (!pem && private_key && pass == NULL && sp_pkcs8_asn1_error(data, len)) return NULL;
       sp_unsupported_key_input(data, len);
     }
     return NULL;

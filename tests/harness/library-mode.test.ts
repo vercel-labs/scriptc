@@ -311,6 +311,19 @@ wrap empty: len 2 bytes 60 62
     expect(run.stdout).toBe(BUFFERS_EXPECTED);
   });
 
+  /* ── K16: dynamic constructor hooks in a library session ─────────────── */
+
+  test("K16: a library entry answers a dynamic constructor read", async () => {
+    const { archive, outDir } = await buildLibrary("dyn-constructors", emission);
+    const probe = buildProbe("dyn-constructors", archive, outDir);
+    const run = runProbe(probe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(`dyn-constructors ready
+ctor: DOMException
+`);
+  });
+
   /* ── K15: export facades — a re-exported function is an export ───────── */
 
   test("K15: re-export facades supply the entry's exports (Node order and state)", async () => {
@@ -883,6 +896,28 @@ describe("K9: library-mode refusals", () => {
     );
     expect(diags[0]!.code).toBe("SC4005");
     expect(diags[0]!.message).toContain("process.features as a value");
+  });
+
+  test("SC4005: process.nextTick refuses instead of leaving an undefined scr_next_tick", async () => {
+    // process.nextTick lowers to scr_next_tick in scr_async.c, which a sync
+    // library archive does not link. Before the gate named it, the graph
+    // passed async_free and the archive carried an undefined reference that
+    // only failed at the embedder's link. Refuse it at compile time.
+    const diags = await refusal(
+      `process.nextTick(() => console.log("t"));\nexport function f(): number { return 1; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.nextTick");
+  });
+
+  test("SC4005: an imported nextTick refuses too", async () => {
+    const diags = await refusal(
+      `import { nextTick } from "node:process";\nnextTick(() => console.log("t"));\nexport function f(): number { return 1; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.nextTick");
   });
 
   test("SC4007: a generic export", async () => {

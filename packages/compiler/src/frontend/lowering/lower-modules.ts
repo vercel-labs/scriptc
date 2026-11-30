@@ -23,10 +23,7 @@ import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-f
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
 import { bindingSource } from "../binding-source.js";
 import type { Lowerer } from "./lowerer.js";
-import {
-  sharedModulePlans,
-  sharedModuleRegistrations,
-} from "./lower-shared-modules.js";
+import { sharedModulePlans, sharedModuleRegistrations } from "./lower-shared-modules.js";
 import { dirname as dirnamePath, resolve as resolvePath } from "node:path";
 import {
   packageNameOfPath,

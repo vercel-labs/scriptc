@@ -588,10 +588,7 @@ export function sharedModulePlans(lowerer: Lowerer): SharedModulePlan[] {
 }
 
 /** The flag stores after a shared module's variable declarator ran. */
-export function sharedInitFlagStores(
-  lowerer: Lowerer,
-  decl: ts.VariableDeclaration,
-): IrStmt[] {
+export function sharedInitFlagStores(lowerer: Lowerer, decl: ts.VariableDeclaration): IrStmt[] {
   const flags = lowerer.sharedInitFlags.get(decl);
   if (flags === undefined) return [];
   const loc = locOf(decl);

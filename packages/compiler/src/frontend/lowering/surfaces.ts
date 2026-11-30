@@ -4682,15 +4682,15 @@ function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | n
  * be dropped; such declarations keep their ordinary lane. */
 function containsAwait(node: ts.Node): boolean {
   let found = false;
-  const visit = (n: ts.Node): void => {
-    if (found) return;
-    if (ts.isAwaitExpression(n)) {
+  // Iterative walking keeps absurd nesting (the binderBinaryExpressionStress
+  // program) from overflowing the stack before the lowering's nesting fence.
+  ts.walkPreorder(node, (child) => {
+    if (ts.isAwaitExpression(child)) {
       found = true;
-      return;
+      return "stop";
     }
-    ts.forEachChild(n, visit);
-  };
-  visit(node);
+    return undefined;
+  });
   return found;
 }
 

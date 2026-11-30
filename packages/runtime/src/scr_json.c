@@ -8641,7 +8641,12 @@ int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
 }
 
 /* Whether `callee` defines Symbol.hasInstance anywhere on its static
- * chain, without calling it. 0 when the runtime was never told the symbol. */
+ * chain, without calling it. Every function reads the intrinsic
+ * Function.prototype[Symbol.hasInstance] through that chain, and this
+ * runtime models no default hook: a read that finds no entry answers
+ * undefined (a value, not a null lookup), which is no hook. Only a class
+ * that defines one — itself, or through a class it extends — answers a
+ * value here. 0 when the runtime was never told the symbol. */
 int scr_dyn_has_instance_property(const ScrDyn *callee) {
   if (!scr_has_instance_symbol || callee->kind != SCR_DYN_FUNC) return 0;
   ScrDyn *hook = scr_dyn_symbol_key_get(callee, scr_has_instance_symbol, true);
@@ -8649,7 +8654,7 @@ int scr_dyn_has_instance_property(const ScrDyn *callee) {
     scr_dyn_release(hook);
     return 0;
   }
-  int has = hook != NULL;
+  int has = hook != NULL && hook->kind != SCR_DYN_UNDEF;
   scr_dyn_release(hook);
   return has;
 }

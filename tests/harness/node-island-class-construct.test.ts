@@ -80,6 +80,25 @@ const a = make(A);
 console.log("made", a.v, a instanceof A);
 `;
 
+/* Evaluating Symbol.hasInstance makes the runtime read a class's instance
+ * test when the class registers. A class that only defines members of its
+ * own (a static method here) inherits Function.prototype's, which is no
+ * hook: it crosses exactly as the plain program's does. */
+const readInstanceTestProgram = `"use strict";
+const { make } = require("island-ctor-pkg");
+console.log("sym", typeof Symbol.hasInstance);
+class A {
+  constructor(n) {
+    this.v = n;
+  }
+  static tag() {
+    return "t";
+  }
+}
+const a = make(A);
+console.log("made", a.v, a instanceof A, A.tag());
+`;
+
 /* A hook added to the class value after the class statement is invisible to
  * the compiler, so the crossing is refused when the class registers. */
 const definedHookProgram = `"use strict";
@@ -105,6 +124,7 @@ beforeAll(() => {
   writeFileSync(join(dir, "hook.js"), hookedProgram);
   writeFileSync(join(dir, "defined-hook.js"), definedHookProgram);
   writeFileSync(join(dir, "inherited-hook.js"), inheritedHookProgram);
+  writeFileSync(join(dir, "read-instance-test.js"), readInstanceTestProgram);
   writeFileSync(
     join(dir, "node_modules/island-ctor-pkg/package.json"),
     '{"name":"island-ctor-pkg","version":"1.0.0","main":"index.js"}\n',
@@ -131,6 +151,27 @@ describe("island code constructs a class the program passes in", () => {
     expect(native.stdout).toBe(node.stdout);
     expect(native.stdout).toBe("made 7 true\n");
   });
+
+  test.skipIf(skip)(
+    "an ordinary class crosses after its inherited instance test is read",
+    async () => {
+      const node = await execFileAsync(process.execPath, [join(dir, "read-instance-test.js")], {
+        encoding: "utf8",
+        cwd: dir,
+      });
+      const result = await compile(join(dir, "read-instance-test.js"), {
+        outDir: join(dir, "out-read"),
+        outPath: join(dir, "out-read/main"),
+        sanitize,
+        libnode: pack!,
+      });
+      if (!result.ok)
+        throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      const native = await execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: dir });
+      expect(native.stdout).toBe(node.stdout);
+      expect(native.stdout).toBe("sym symbol\nmade 7 true t\n");
+    },
+  );
 
   test.skipIf(skip)("refuses a class whose Symbol.hasInstance hook would be replaced", async () => {
     const result = await compile(join(dir, "hook.js"), {

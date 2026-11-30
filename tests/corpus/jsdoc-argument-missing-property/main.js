@@ -106,10 +106,40 @@ class AsyncReader {
     return readMissingTwo({ first: "n" })
   }
 }
+const asyncObject = {
+  async method() {
+    return readMissingTwo({ first: "o" })
+  },
+}
+asyncObject.method().then((value) => console.log("async-object-method", value))
 asyncForward().then((value) => console.log("async", value))
 asyncAwait().then((value) => console.log("asyncAwait", value))
 asyncArrow().then((value) => console.log("asyncArrow", value))
 new AsyncReader().read().then((value) => console.log("asyncMethod", value))
+
+// A class field arrow carries the same value and is called through the field.
+class FieldReader {
+  read = () => readMissingTwo({ first: "p" })
+  static staticRead = () => readMissingTwo({ first: "q" })
+  asyncRead = async () => readMissingTwo({ first: "r" })
+}
+const fieldReader = new FieldReader()
+console.log("fieldArrow", fieldReader.read())
+console.log("staticFieldArrow", FieldReader.staticRead())
+fieldReader.asyncRead().then((value) => console.log("asyncFieldArrow", value))
+
+// A generator hands the value to a for-of consumer, sync and async.
+function* generated() {
+  yield readMissingTwo({ first: "s" })
+}
+for (const value of generated()) console.log("generator", value)
+async function* asyncGenerated() {
+  yield readMissingTwo({ first: "y" })
+}
+async function drainAsyncGenerator() {
+  for await (const value of asyncGenerated()) console.log("asyncGenerator", value)
+}
+drainAsyncGenerator()
 
 // A class value where a generic declaration requires a typed record.
 function TagClass() {}

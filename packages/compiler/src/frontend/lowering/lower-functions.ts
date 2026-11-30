@@ -384,35 +384,6 @@ export function lowerLambda(
   const signature = lowerer.lambdaSignature(node);
   const { shapes } = signature;
   let { funcType } = signature;
-  // Reflected JS methods receive the caller's actual `this`, which may
-  // be a Proxy or a descriptor-created object rather than the class.
-  // Fluent methods must return that receiver without a class cast.
-  if (
-    ts.isMethodDeclaration(node) &&
-    isJsSourceFile(ts.getSourceFileOfNode(node)) &&
-    !node.type &&
-    !node.asteriskToken &&
-    !hasExplicitJsDocReturn(node) &&
-    returnsOnlyThis(node)
-  ) {
-    funcType = {
-      ...funcType,
-      ret: funcType.ret.kind === "promise" ? { ...funcType.ret, inner: DYN } : DYN,
-    };
-  }
-  // An ASYNC lambda whose signature answered a bare checked-dynamic result
-  // (`retry(async () => loose())` against a library slot typed
-  // `(...) => A | Promise<A>` with A = any — the union collapses to `any`):
-  // calling it still produces a promise, so the value's result is
-  // Promise<unknown>, the payload the dyn the body returns.
-  if (
-    funcType.ret.kind === "dyn" &&
-    !ts.isAccessor(node) &&
-    node.asteriskToken === undefined &&
-    node.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
-  ) {
-    funcType = { ...funcType, ret: { kind: "promise", inner: DYN } };
-  }
   // A lambda IS a value: the completed-ABI rule applies at birth. The
   // contextual (target) type decides — `(x?: number) => void` may flow
   // into a slot annotated `(x: number | undefined) => void` (same ABI
@@ -462,6 +433,59 @@ export function lowerLambda(
   // signature as its ABI, so the value needs no adapter.
   const adoption = slotSignatureAdoption(lowerer, node, shapes, funcType);
   if (adoption) funcType = adoption.funcType;
+
+  // A JavaScript function whose result follows a widened value
+  // (analyzeJsMissingPropertyArguments): the value answers the widened
+  // promise or value, including an object-literal method's, whose signature
+  // otherwise comes from the checker's declared result.
+  if (isJsSourceFile(ts.getSourceFileOfNode(node)) && lowerer.jsWidenedReturnDecls.has(node)) {
+    const asyncNode =
+      !ts.isAccessor(node) &&
+      node.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true;
+    const generator = (node as ts.FunctionLikeDeclaration).asteriskToken !== undefined;
+    if (generator)
+      funcType = {
+        ...funcType,
+        ret: {
+          kind: "generator",
+          ...(asyncNode ? { async: true as const } : {}),
+          yieldT: DYN,
+          retT: DYN,
+          nextT: DYN,
+        },
+      };
+    else if (asyncNode) funcType = { ...funcType, ret: { kind: "promise", inner: DYN } };
+    else funcType = { ...funcType, ret: DYN };
+  }
+  // Reflected JS methods receive the caller's actual `this`, which may
+  // be a Proxy or a descriptor-created object rather than the class.
+  // Fluent methods must return that receiver without a class cast.
+  if (
+    ts.isMethodDeclaration(node) &&
+    isJsSourceFile(ts.getSourceFileOfNode(node)) &&
+    !node.type &&
+    !node.asteriskToken &&
+    !hasExplicitJsDocReturn(node) &&
+    returnsOnlyThis(node)
+  ) {
+    funcType = {
+      ...funcType,
+      ret: funcType.ret.kind === "promise" ? { ...funcType.ret, inner: DYN } : DYN,
+    };
+  }
+  // An ASYNC lambda whose signature answered a bare checked-dynamic result
+  // (`retry(async () => loose())` against a library slot typed
+  // `(...) => A | Promise<A>` with A = any — the union collapses to `any`):
+  // calling it still produces a promise, so the value's result is
+  // Promise<unknown>, the payload the dyn the body returns.
+  if (
+    funcType.ret.kind === "dyn" &&
+    !ts.isAccessor(node) &&
+    node.asteriskToken === undefined &&
+    node.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
+  ) {
+    funcType = { ...funcType, ret: { kind: "promise", inner: DYN } };
+  }
   const nameIdent =
     !ts.isArrowFunction(node) && node.name && ts.isIdentifier(node.name) ? node.name : null;
   const baseName = nameIdent ? nameIdent.text : "";

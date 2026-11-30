@@ -1116,6 +1116,24 @@ export function lowerObjectLiteral(
   ) {
     return lowerDynObjectLiteral(lowerer, expr);
   }
+  // A JavaScript literal whose method answers a widened value: the method's
+  // function type carries the checker's declared result, so keeping the
+  // literal's record shape would adapt each call back through it. The value
+  // holds the function Node holds.
+  if (
+    !expected &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    expr.properties.nodes.some(
+      (prop) =>
+        ((ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) &&
+          lowerer.jsWidenedReturnDecls.has(prop)) ||
+        (ts.isPropertyAssignment(prop) &&
+          (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer)) &&
+          lowerer.jsWidenedReturnDecls.has(prop.initializer)),
+    )
+  ) {
+    return lowerDynObjectLiteral(lowerer, expr);
+  }
   // JavaScript object methods/accessors carry a live receiver. Keep the
   // literal in checked native storage instead of erasing its prototype ABI.
   if (

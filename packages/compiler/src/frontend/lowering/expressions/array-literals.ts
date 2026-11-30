@@ -135,6 +135,16 @@ export function jsHoldsDynObject(lowerer: Lowerer, expr: ts.Expression): boolean
   if (ts.isObjectLiteralExpression(expr))
     return expr.properties.nodes.some(
       (property) =>
+        // A method or function-valued property whose result follows a
+        // widened value holds the function Node holds; the checker's
+        // function type would adapt each call back through its declared
+        // result.
+        ((ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property)) &&
+          lowerer.jsWidenedReturnDecls.has(property)) ||
+        (ts.isPropertyAssignment(property) &&
+          (ts.isArrowFunction(property.initializer) ||
+            ts.isFunctionExpression(property.initializer)) &&
+          lowerer.jsWidenedReturnDecls.has(property.initializer)) ||
         (ts.isPropertyAssignment(property) && jsHoldsDynObject(lowerer, property.initializer)) ||
         (ts.isShorthandPropertyAssignment(property) &&
           ts.isIdentifier(property.name) &&

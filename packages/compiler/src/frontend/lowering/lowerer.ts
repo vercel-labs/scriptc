@@ -11199,6 +11199,11 @@ export class Lowerer {
       while (ts.isParenthesizedExpression(value)) value = value.expression;
       if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
         if (widenedCalleeOf(value.expression) !== undefined) return true;
+        // A call through a widened field or accessor (`this.#handler()`):
+        // the field holds the widened function, so the call answers it.
+        if (ts.isCallExpression(value) && this.readsWidenedJsMember(value.expression)) return true;
+        if (ts.isCallExpression(value) && this.jsCallThroughWidenedField(value.expression))
+          return true;
         const receiver = ts.isCallExpression(value) ? promiseReceiverOf(value) : undefined;
         return receiver !== undefined && carriesWidenedValue(receiver);
       }
@@ -11206,6 +11211,20 @@ export class Lowerer {
         const symbol = this.resolveValueSymbol(value);
         return symbol !== null && this.jsWidenedBindings.has(symbol);
       }
+      if (ts.isObjectLiteralExpression(value))
+        return value.properties.nodes.some((property) => {
+          if (
+            (ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property)) &&
+            this.jsWidenedReturnDecls.has(property)
+          )
+            return true;
+          return (
+            ts.isPropertyAssignment(property) &&
+            (ts.isArrowFunction(property.initializer) ||
+              ts.isFunctionExpression(property.initializer)) &&
+            this.jsWidenedReturnDecls.has(property.initializer)
+          );
+        });
       if (ts.isConditionalExpression(value))
         return carriesWidenedValue(value.whenTrue) || carriesWidenedValue(value.whenFalse);
       if (ts.isAwaitExpression(value)) return carriesWidenedValue(value.expression);
@@ -11240,6 +11259,38 @@ export class Lowerer {
               widen(symbol);
               changed = true;
             }
+            return undefined;
+          }
+          // A loop over a widened generator (`for (const v of gen())`): the
+          // checker types the element from the generator's declared yield
+          // channel, which the widened body no longer keeps, so the loop
+          // binding takes checked-dynamic storage.
+          if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
+            if (!carriesWidenedValue(node.expression)) return undefined;
+            const declaration = node.initializer.declarations.nodes[0];
+            if (declaration === undefined || !ts.isIdentifier(declaration.name)) return undefined;
+            const symbol = this.resolveValueSymbol(declaration.name);
+            if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+              widen(symbol);
+              changed = true;
+            }
+            return undefined;
+          }
+          // A class field initialized with a widened function (an async
+          // field arrow, say): the field holds the function the initializer
+          // produced, so its slot takes checked-dynamic storage.
+          if (
+            ts.isPropertyDeclaration(node) &&
+            node.initializer !== undefined &&
+            (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) &&
+            this.jsWidenedReturnDecls.has(node.initializer) &&
+            (ts.isIdentifier(node.name) || ts.isPrivateIdentifier(node.name)) &&
+            node.parent !== undefined &&
+            ts.isClassLikeDeclaration(node.parent) &&
+            !this.jsFieldWidened(node.parent, node.name.text)
+          ) {
+            this.markJsWidenedField(node.parent, node.name.text);
+            changed = true;
             return undefined;
           }
           if (
@@ -11391,6 +11442,22 @@ export class Lowerer {
       while (ts.isParenthesizedExpression(source)) source = source.expression;
       if (this.widenedRuntimeValue(source)) return true;
       return ts.isArrayLiteralExpression(source) && this.spreadsWidenedJsValue(source);
+    });
+  }
+
+  /** Whether a callee is a property access naming a field this analysis
+   * widened in its declaring class (`this.#h()`, `new C().h()`): the field
+   * holds the widened function, so the call answers it. */
+  jsCallThroughWidenedField(callee: ts.Expression): boolean {
+    if (!ts.isPropertyAccessExpression(callee)) return false;
+    const name = callee.name;
+    if (!ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) return false;
+    const symbol = this.checker.getSymbolAtLocation(name);
+    if (symbol === undefined) return false;
+    return symbol.declarations.some((decl) => {
+      if (!ts.isPropertyDeclaration(decl) || decl.parent === undefined) return false;
+      const owner = decl.parent;
+      return ts.isClassLikeDeclaration(owner) && this.jsFieldWidened(owner, name.text);
     });
   }
 

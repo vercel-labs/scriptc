@@ -1805,10 +1805,10 @@ static void scr_h2_iter_error(ScrH2Stream *st, ScrStr *msg) {
   ScrError *err = scr_h2_stream_error(msg);
   it->done = true;
   if (it->nwaiting > 0) {
-    /* A settled read can run its continuation before the next one is
-     * rejected; that continuation may leave the loop and release the last
-     * reference to this state. Hold it across the drain, as notify_end
-     * does, and settle whoever is left through that reference. */
+    /* A settled read can run its continuation before the next waiter is
+     * rejected; that continuation can leave the loop and release the last
+     * reference to this state. Hold it across the drain, as the end
+     * notification does, and settle the rest through that reference. */
     ScrH2Iter *held = scr_h2_iter_retain_v(it);
     scr_h2_iter_drain_reject(held, err);
     scr_h2_iter_release_v(held);

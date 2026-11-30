@@ -1,0 +1,10 @@
+{
+ "order": [
+  "<repo>/tests/corpus/8112-cjs-getter-table-heritage/table.cjs",
+  "<repo>/tests/corpus/8112-cjs-getter-table-heritage/tcm.cjs",
+  "<repo>/tests/corpus/8112-cjs-getter-table-heritage/live.cjs",
+  "<repo>/tests/corpus/8112-cjs-getter-table-heritage/index.cjs",
+  "<repo>/tests/corpus/8112-cjs-getter-table-heritage/main.cjs"
+ ],
+ "diags": []
+}

@@ -24713,6 +24713,14 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
     return has;
   }
   if (v->kind == SCR_DYN_HANDLE) {
+    /* The global object's own-property checks are not modeled: answer the
+     * named refusal 0.4.17 raised instead of a silent false (the handle has
+     * no own-property table, while Node reports every global as own). */
+    if (v->v.handle.tag == SCR_DYNH_GLOBAL) {
+      const char *m = "Own-property checks on this checked-dynamic kind are not supported yet";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, m, strlen(m), "SC1090");
+      return false;
+    }
     ScrDyn *props = scr_dyn_handle_added_props(v);
     if (props != NULL) return scr_dyn_has_own(props, key);
 #ifdef SCR_JS_OBJECT_MODEL

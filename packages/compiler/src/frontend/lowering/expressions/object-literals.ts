@@ -2052,6 +2052,12 @@ export function lowerObjectLiteral(
   const fields: { name: string; value: IrExpr; overflow?: true }[] = [];
   const spreadStmts: IrStmt[] = [];
   const hasSpread = expr.properties.nodes.some(ts.isSpreadAssignment);
+  // A pruned member whose initializer has side effects is evaluated in
+  // source order; from then on every retained value is snapshotted in that
+  // same order, so a pruned side effect never runs ahead of a retained
+  // value (or its throw).
+  let orderedValues = false;
+  const ordered = (value: IrExpr): IrExpr => (orderedValues ? capture(value) : value);
   const captured = new Set<IrExpr>();
   const capture = (value: IrExpr): IrExpr => {
     const local = lowerer.declareHiddenLocal("%spreadValue", value.type);
@@ -2851,7 +2857,7 @@ export function lowerObjectLiteral(
       }
       const closure = lowerer.coerceInto(prop, lowerer.lowerLambda(prop), slotT);
       if (!typeEquals(closure.type, slotT)) lowerer.badType(prop, lowerer.typeOf(prop));
-      fields.push({ name: slotName, value: closure });
+      fields.push({ name: slotName, value: ordered(closure) });
       continue;
     }
     const name = propNameText(lowerer, prop.name!); // key-form-checked above
@@ -2899,6 +2905,13 @@ export function lowerObjectLiteral(
       if (pruned) {
         if (purePrunedMember(prop)) continue;
         if (ts.isPropertyAssignment(prop)) {
+          if (!orderedValues) {
+            orderedValues = true;
+            for (let i = 0; i < fields.length; i++) {
+              const field = fields[i]!;
+              fields[i] = { ...field, value: capture(field.value) };
+            }
+          }
           const value = lowerer.lowerExpr(prop.initializer);
           spreadStmts.push({ kind: "exprStmt", expr: value, loc: locOf(prop) });
           continue;
@@ -2991,7 +3004,7 @@ export function lowerObjectLiteral(
       // are last-write-wins already; a duplicate literal key is a tsc
       // error anyway).
       const slotted = lowerer.intoIndexValueSlot(value, shape.indexValue!, valueNode);
-      fields.push({ name, value: slotted, overflow: true });
+      fields.push({ name, value: ordered(slotted), overflow: true });
       continue;
     }
     // A nested literal whose own fields widened for missing-element reads
@@ -3024,7 +3037,7 @@ export function lowerObjectLiteral(
     }
     const at = fields.findIndex((x) => x.name === name);
     if (at >= 0) fields.splice(at, 1);
-    fields.push({ name, value });
+    fields.push({ name, value: ordered(value) });
     orderSegments.push({ kind: "key", name, definite: true });
     widthSegments.push({ kind: "key", name });
   }

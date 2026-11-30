@@ -24,11 +24,9 @@ import {
   arrayOf,
   funcOf,
   isUnitType,
-  shapeKeyOrders,
   typeKey,
 } from "../../../ir/ir.js";
 import { optionalStringTags } from "./arguments.js";
-import { perKeyOrder } from "../key-order-witness.js";
 import { type BuiltinModuleFn } from "../surfaces.js";
 import { lowerDynDispatchMethodCall } from "../lower-calls.js";
 import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
@@ -230,205 +228,6 @@ function isIndexKey(key: string): boolean {
   return /^(?:0|[1-9][0-9]*)$/.test(key) && Number(key) < 4294967295;
 }
 
-/** `acc` with one entry appended: the constructor's own append, converting
- * the value with ToString. */
-function urlspEntry(acc: IrExpr, key: string, keyLoc: SrcLoc, value: IrExpr, loc: SrcLoc): IrExpr {
-  return {
-    kind: "libCall",
-    fn: "sp.with",
-    args: [acc, { kind: "strLit", value: key, type: STRING, loc: keyLoc }, value],
-    type: SEARCH_PARAMS_T,
-    loc,
-  };
-}
-
-/** A spread field's entry value: a string is already the entry; any other
- * string-convertible value crosses into the checked-dynamic tree and
- * stringifies there, at append time like Node's ToString. */
-function spreadEntryValue(type: IrType, raw: IrExpr): IrExpr {
-  if (type.kind === "string") return raw;
-  return {
-    kind: "libCall",
-    fn: "dyn.toStringCoerce",
-    args: [{ kind: "dynFrom", value: raw, type: DYN, loc: raw.loc }],
-    type: STRING,
-    loc: raw.loc,
-  };
-}
-
-/** The lifted appender for one spread source shape: `(acc, rec, values,
- * presences)` appends the group's own present fields in the order `rec`
- * enumerates its keys. Its body reads the shape's key table and is rebuilt
- * when the key orders settle, so a source shape whose values enumerate in
- * more than one order appends each value in the order that value carries
- * (key-order-witness.ts). The caller appends index keys itself: they sort
- * first, ascending, whichever value they came from. */
-function spreadAppender(lowerer: Lowerer, shapeId: string, loc: SrcLoc): string {
-  const key = `sp.record:${shapeId}`;
-  const known = lowerer.arrHofHelpers.get(key);
-  if (known !== undefined) return known;
-  const name = keyedHelperName(lowerer, "%sp.record", key);
-  lowerer.arrHofHelpers.set(key, name);
-  const shape = lowerer.shapes.get(shapeId)!;
-  const recordType: IrType = { kind: "record", shapeId };
-  const fields = shape.fields.filter((field) => !field.name.startsWith("%"));
-  const params: IrParam[] = [
-    { localId: "acc.0", name: "acc", type: SEARCH_PARAMS_T },
-    { localId: "rec.0", name: "rec", type: recordType },
-  ];
-  const locals: IrLocal[] = [
-    { id: "acc.0", name: "acc", type: SEARCH_PARAMS_T, mutable: true },
-    { id: "rec.0", name: "rec", type: recordType, mutable: false },
-  ];
-  fields.forEach((field, index) => {
-    params.push({ localId: `v.${index}`, name: `v${index}`, type: field.type });
-    locals.push({ id: `v.${index}`, name: `v${index}`, type: field.type, mutable: false });
-  });
-  fields.forEach((_field, index) => {
-    params.push({ localId: `has.${index}`, name: `has${index}`, type: BOOL });
-    locals.push({ id: `has.${index}`, name: `has${index}`, type: BOOL, mutable: false });
-  });
-  const keysType = arrayOf(STRING);
-  params.push({ localId: "src.0", name: "src", type: BOOL });
-  locals.push({ id: "src.0", name: "src", type: BOOL, mutable: false });
-  params.push({ localId: "keys.0", name: "keys", type: keysType });
-  locals.push({ id: "keys.0", name: "keys", type: keysType, mutable: false });
-  params.push({ localId: "snap.0", name: "snap", type: DYN });
-  locals.push({ id: "snap.0", name: "snap", type: DYN, mutable: false });
-  locals.push({ id: "i.0", name: "i", type: F64, mutable: true });
-  const fn: IrFunction = { name, params, returnType: SEARCH_PARAMS_T, locals, body: [], loc };
-  const finalize = (): void => {
-    const current = lowerer.shapes.get(shapeId);
-    if (current === undefined) return;
-    const walks = shapeKeyOrders(current).map((order): IrStmt[] => {
-      const steps: IrStmt[] = [];
-      for (const fieldName of order) {
-        if (fieldName.startsWith("%") || isIndexKey(fieldName)) continue;
-        const index = fields.findIndex((field) => field.name === fieldName);
-        if (index < 0) continue;
-        const field = fields[index]!;
-        steps.push({
-          kind: "if",
-          cond: varRef(`has.${index}`, BOOL, loc),
-          then: [
-            {
-              kind: "assign",
-              localId: "acc.0",
-              value: urlspEntry(
-                varRef("acc.0", SEARCH_PARAMS_T, loc),
-                field.name,
-                loc,
-                spreadEntryValue(field.type, varRef(`v.${index}`, field.type, loc)),
-                loc,
-              ),
-              loc,
-            },
-          ],
-          else_: null,
-          loc,
-        });
-      }
-      return steps;
-    });
-    // The value's own order, one rule: per-instance orders first
-    // (KEY_ORDER_FIELD), else the kept source's own-key order, else the
-    // shape's declared order.
-    let order: IrStmt;
-    if (shapeKeyOrders(current).length > 1) {
-      order = {
-        kind: "block",
-        body: perKeyOrder(current, varRef("rec.0", recordType, loc), walks, loc),
-        loc,
-      };
-    } else {
-      // The snapshot copied at the spread position carries the record's own
-      // keys and values in the order the record enumerates them. Append
-      // every key it lists with the copied value; a declared index-key field
-      // was appended, ascending first, by the caller.
-      const keyAt = (): IrExpr => ({
-        kind: "arrayGet",
-        arr: varRef("keys.0", keysType, loc),
-        index: varRef("i.0", F64, loc),
-        type: STRING,
-        loc,
-      });
-      const appendKey: IrStmt = {
-        kind: "assign",
-        localId: "acc.0",
-        value: {
-          kind: "libCall",
-          fn: "sp.with",
-          args: [
-            varRef("acc.0", SEARCH_PARAMS_T, loc),
-            keyAt(),
-            {
-              kind: "libCall",
-              fn: "dyn.toStringCoerce",
-              args: [
-                {
-                  kind: "dynKeyGet",
-                  key: keyAt(),
-                  value: varRef("snap.0", DYN, loc),
-                  type: DYN,
-                  loc,
-                },
-              ],
-              type: STRING,
-              loc,
-            },
-          ],
-          type: SEARCH_PARAMS_T,
-          loc,
-        },
-        loc,
-      };
-      let chain: IrStmt = appendKey;
-      for (let index = fields.length - 1; index >= 0; index--) {
-        const field = fields[index]!;
-        if (!isIndexKey(field.name)) continue;
-        chain = {
-          kind: "if",
-          cond: {
-            kind: "strEq",
-            negated: false,
-            left: keyAt(),
-            right: { kind: "strLit", value: field.name, type: STRING, loc },
-            type: BOOL,
-            loc,
-          },
-          then: [],
-          else_: [chain],
-          loc,
-        };
-      }
-      const fromSource = countedFor(
-        loc,
-        {
-          kind: "arrIntrinsic",
-          method: "length",
-          receiver: varRef("keys.0", keysType, loc),
-          args: [],
-          type: F64,
-          loc,
-        },
-        () => [chain],
-      );
-      order = {
-        kind: "if",
-        cond: varRef("src.0", BOOL, loc),
-        then: [fromSource],
-        else_: walks[0] ?? [],
-        loc,
-      };
-    }
-    fn.body = [order, { kind: "return", value: varRef("acc.0", SEARCH_PARAMS_T, loc), loc }];
-  };
-  finalize();
-  lowerer.shapeOrderHelperFinalizers.push(finalize);
-  lowerer.liftedFns.push(fn);
-  return name;
-}
-
 function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc): IrExpr {
   let inner = arg;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
@@ -484,19 +283,12 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
      * diagnostic, and its value. */
     type LiteralPair = { key: string; keyLoc: SrcLoc; value: ValueOf };
     /** A spread of a CLOSED record: the source expression, evaluated once
-     * at the spread's position, the declared fields it copies, and the
-     * lifted appender that appends them in the source's own key order. */
+     * at the spread's position, and the declared fields that bound what the
+     * fold accepts. The copy itself is the runtime's own-property copy. */
     type SpreadGroup = {
-      shapeId: string;
       source: { id: string; type: IrType };
       decl: IrStmt;
-      fields: { name: string; type: IrType }[];
-      appender: string;
     };
-    /** One spread group's captured own-key order: whether the value kept a
-     * source, and that source's key strings in the order it created them
-     * (empty when it kept none). */
-    type SourceOrder = { hasSource: IrExpr; keys: IrExpr; snapshot: IrExpr };
     type Part = { pair: LiteralPair } | { group: SpreadGroup };
     const pairs: LiteralPair[] = [];
     // The literal's parts in SOURCE order: Node evaluates them in this
@@ -504,18 +296,6 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
     // then does the constructor append entries in the merged record's key
     // order.
     const parts: Part[] = [];
-    // A key names one entry: a spread that overlaps another entry (a later
-    // duplicate would only replace the value) is outside the fold.
-    const keys = new Set<string>();
-    const addKey = (key: string, node: ts.Node): void => {
-      if (keys.has(key))
-        lowerer.unsupported(
-          "SC1090",
-          node,
-          "URLSearchParams record inits that name a key twice (a spread overlapping another entry)",
-        );
-      keys.add(key);
-    };
     let hasSpread = false;
     // One property of the init literal, in source order. A property of an
     // object literal the init spreads enters here in place: Node evaluates
@@ -525,7 +305,6 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
       // the `{ model: model }` spelling.
       if (ts.isShorthandPropertyAssignment(prop)) {
         const key = (prop.name as ts.Identifier | ts.StringLiteral).text;
-        addKey(key, prop.name);
         const pair: LiteralPair = {
           key,
           keyLoc: locOf(prop.name),
@@ -581,15 +360,11 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
               prop,
               "URLSearchParams record inits whose spread source holds a non-string field",
             );
-          addKey(field.name, prop);
         }
         const local = lowerer.declareHiddenLocal("%spSpread", type);
         const group: SpreadGroup = {
-          shapeId: type.shapeId,
           source: { id: local.id, type },
           decl: { kind: "varDecl", localId: local.id, init: src, loc: locOf(prop) },
-          fields,
-          appender: spreadAppender(lowerer, type.shapeId, locOf(prop)),
         };
         hasSpread = true;
         parts.push({ group });
@@ -616,7 +391,6 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
           "non-literal keys in a URLSearchParams record init",
         );
       }
-      addKey(key, prop.name);
       const pair: LiteralPair = {
         key,
         keyLoc: locOf(prop.name),
@@ -630,219 +404,86 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
     // other string keys in source order. (tsc rejects a literal that names
     // one property twice, so every key here is distinct.)
     if (hasSpread) {
-      // Node evaluates the literal's parts in SOURCE order — each
-      // property's initializer, and at a spread its source expression
-      // followed by the copy of that source's own present fields — and only
-      // then does the constructor append entries in the merged record's
-      // Reflect.ownKeys order: integer index keys ascending, then the other
-      // keys in creation order. Every part's value and every spread field's
-      // own-key presence are captured where they stand, so a later
-      // initializer that mutates the source cannot change what the spread
-      // contributed, and an omitted optional property contributes no entry.
+      // Node builds the literal's object in SOURCE order: a property stores
+      // its value where it stands, and a spread copies the source's own
+      // enumerable properties there. The constructor then appends in the
+      // merged object's own-key order (integer index keys ascending, then
+      // creation order), and a later part that names an existing key
+      // overwrites it in place. Building that object in the checked-dynamic
+      // tree answers all of it through the runtime's record enumeration,
+      // including keys a spread source holds beyond its declared type (a
+      // value converted from dynamic data keeps them).
       const stmts: IrStmt[] = [];
-      const captured = new Map<LiteralPair, IrExpr>();
-      const copied = new Map<
-        SpreadGroup,
-        { values: IrExpr[]; presence: IrExpr[]; order: SourceOrder }
-      >();
+      const merged = lowerer.declareHiddenLocal("%spMerge", DYN);
+      stmts.push({
+        kind: "varDecl",
+        localId: merged.id,
+        init: { kind: "dynObjLit", fields: [], type: DYN, loc },
+        loc,
+      });
       for (const part of parts) {
         if ("pair" in part) {
           const pair = part.pair;
           const value = pair.value.value;
-          // A bare unit (`{ c: null }`) has no local slot: locals may not
-          // carry a bare unit type. A literal needs no read; a unit-typed
-          // value with effects (a call answering undefined) keeps them in
-          // the statement list, and the append below converts the literal.
-          if (isUnitType(value.type)) {
-            if (value.kind !== "unitLit") stmts.push({ kind: "exprStmt", expr: value, loc });
-            captured.set(
-              pair,
-              value.kind === "unitLit"
-                ? value
-                : {
-                    kind: "unitLit",
-                    unit: value.type.kind === "nullT" ? "null" : "undefined",
-                    type: value.type,
-                    loc: value.loc,
-                  },
-            );
-            continue;
-          }
-          const local = lowerer.declareHiddenLocal("%spValue", value.type);
-          stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
-          captured.set(pair, varRef(local.id, value.type, loc));
+          stmts.push({
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "dyn.keySet",
+              args: [
+                varRef(merged.id, DYN, loc),
+                { kind: "strLit", value: pair.key, type: STRING, loc: pair.keyLoc },
+                value.type.kind === "dyn"
+                  ? value
+                  : { kind: "dynFrom", value, type: DYN, loc: value.loc },
+              ],
+              type: VOID,
+              loc: pair.keyLoc,
+            },
+            loc,
+          });
           continue;
         }
         const group = part.group;
         stmts.push(group.decl);
-        const sourceRef = varRef(group.source.id, group.source.type, group.decl.loc);
-        const values: IrExpr[] = [];
-        const presence: IrExpr[] = [];
-        for (const field of group.fields) {
-          // Node copies only the source's OWN keys: an omitted optional
-          // property is no entry at all. The presence is captured here,
-          // with the value, so later writes cannot change either.
-          const owned = lowerer.recordFieldPresent(
-            sourceRef,
-            group.shapeId,
-            field.name,
-            group.decl.loc,
-          );
-          const has = lowerer.declareHiddenLocal("%spHas", BOOL);
-          stmts.push({ kind: "varDecl", localId: has.id, init: owned, loc: owned.loc });
-          presence.push(varRef(has.id, BOOL, loc));
-          const read: IrExpr = {
-            kind: "recordGet",
-            obj: sourceRef,
-            shapeId: group.shapeId,
-            field: field.name,
-            type: field.type,
-            loc: group.decl.loc,
-          };
-          const local = lowerer.declareHiddenLocal("%spField", field.type);
-          stmts.push({ kind: "varDecl", localId: local.id, init: read, loc: read.loc });
-          values.push(varRef(local.id, field.type, loc));
-        }
-        // A record converted from dynamic data keeps the source object's
-        // own-key order; capture whether it kept one and that order here,
-        // with the values, so a later write cannot change either.
-        const hasSource = lowerer.declareHiddenLocal("%spHasSource", BOOL);
+        // The spread's copy reads the live view of the source at this
+        // position: an omitted optional field contributes no entry, a field
+        // written after the conversion keeps its current value, and a write
+        // a later initializer makes cannot reach the copy.
         stmts.push({
-          kind: "varDecl",
-          localId: hasSource.id,
-          init: {
+          kind: "exprStmt",
+          expr: {
             kind: "libCall",
-            fn: "record.sourceHas",
-            args: [sourceRef],
-            type: BOOL,
+            fn: "dyn.copyDataProperties",
+            args: [
+              varRef(merged.id, DYN, loc),
+              {
+                kind: "dynFrom",
+                value: varRef(group.source.id, group.source.type, group.decl.loc),
+                liveRef: true,
+                type: DYN,
+                loc: group.decl.loc,
+              },
+            ],
+            type: DYN,
             loc: group.decl.loc,
           },
-          loc: group.decl.loc,
-        });
-        // The record's own live view is the own-key answer every surface
-        // reads: it carries the retained source's keys and every field the
-        // record holds now, including one written after the conversion (the
-        // kept source itself does not receive that write). Copy it HERE, at
-        // the spread's position, so a later initializer that mutates the
-        // record cannot change what the spread copies.
-        const view = lowerer.declareHiddenLocal("%spLive", DYN);
-        stmts.push({
-          kind: "varDecl",
-          localId: view.id,
-          init: { kind: "dynFrom", value: sourceRef, liveRef: true, type: DYN, loc },
           loc,
-        });
-        const snapshot = lowerer.declareHiddenLocal("%spSnapshot", DYN);
-        stmts.push({
-          kind: "varDecl",
-          localId: snapshot.id,
-          init: {
-            kind: "ternary",
-            cond: varRef(hasSource.id, BOOL, loc),
-            then: {
-              kind: "libCall",
-              fn: "dyn.copyDataProperties",
-              args: [{ kind: "dynObjLit", fields: [], type: DYN, loc }, varRef(view.id, DYN, loc)],
-              type: DYN,
-              loc,
-            },
-            else_: dynUndefinedExpr(loc),
-            type: DYN,
-            loc,
-          },
-          loc,
-        });
-        const keysType = arrayOf(STRING);
-        const keys = lowerer.declareHiddenLocal("%spKeys", keysType);
-        stmts.push({
-          kind: "varDecl",
-          localId: keys.id,
-          init: {
-            kind: "ternary",
-            cond: varRef(hasSource.id, BOOL, loc),
-            then: {
-              kind: "libCall",
-              fn: "dyn.objKeyStrings",
-              args: [varRef(snapshot.id, DYN, loc)],
-              type: keysType,
-              loc,
-            },
-            else_: { kind: "arrayLit", elems: [], type: keysType, loc },
-            type: keysType,
-            loc,
-          },
-          loc,
-        });
-        copied.set(group, {
-          values,
-          presence,
-          order: {
-            hasSource: varRef(hasSource.id, BOOL, loc),
-            keys: varRef(keys.id, keysType, loc),
-            snapshot: varRef(snapshot.id, DYN, loc),
-          },
         });
       }
-      const indexEntries: { key: string; append: (acc: IrExpr) => IrExpr }[] = [];
-      const orderedEntries: { append: (acc: IrExpr) => IrExpr }[] = [];
-      for (const part of parts) {
-        if ("pair" in part) {
-          const pair = part.pair;
-          const value = pair.value.coerce(captured.get(pair)!);
-          const entry = {
-            key: pair.key,
-            append: (acc: IrExpr) => urlspEntry(acc, pair.key, pair.keyLoc, value, loc),
-          };
-          if (isIndexKey(pair.key)) indexEntries.push(entry);
-          else orderedEntries.push(entry);
-          continue;
-        }
-        const group = part.group;
-        const { values, presence, order } = copied.get(group)!;
-        // Index keys sort first, ascending, whichever entry they came from.
-        group.fields.forEach((field, index) => {
-          if (!isIndexKey(field.name)) return;
-          const value = spreadEntryValue(field.type, values[index]!);
-          const owned = presence[index]!;
-          indexEntries.push({
-            key: field.name,
-            append: (acc) => ({
-              kind: "ternary",
-              cond: owned,
-              then: urlspEntry(acc, field.name, group.decl.loc, value, loc),
-              else_: acc,
-              type: SEARCH_PARAMS_T,
-              loc,
-            }),
-          });
-        });
-        // The source's other fields append in the order its own value
-        // enumerates them; the appender reads that order from the record.
-        orderedEntries.push({
-          append: (acc) => ({
-            kind: "call",
-            callee: group.appender,
-            args: [
-              acc,
-              varRef(group.source.id, group.source.type, group.decl.loc),
-              ...values,
-              ...presence,
-              order.hasSource,
-              order.keys,
-              order.snapshot,
-            ],
-            type: SEARCH_PARAMS_T,
-            loc,
-          }),
-        });
-      }
-      const ordered = [
-        ...indexEntries.sort((a, b) => Number(a.key) - Number(b.key)),
-        ...orderedEntries,
-      ];
-      let chain: IrExpr = { kind: "libCall", fn: "sp.new", args: [], type: SEARCH_PARAMS_T, loc };
-      for (const entry of ordered) chain = entry.append(chain);
-      return { kind: "seqExpr", stmts, result: chain, type: SEARCH_PARAMS_T, loc };
+      return {
+        kind: "seqExpr",
+        stmts,
+        result: {
+          kind: "libCall",
+          fn: "sp.newChecked",
+          args: [varRef(merged.id, DYN, loc)],
+          type: SEARCH_PARAMS_T,
+          loc,
+        },
+        type: SEARCH_PARAMS_T,
+        loc,
+      };
     }
     const indexed = pairs.map((pair, source) => ({ pair, source }));
     const ordered = [

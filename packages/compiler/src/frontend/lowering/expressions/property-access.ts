@@ -7354,6 +7354,9 @@ export function builtinGlobalValueAt(
   loc: SrcLoc,
   js: boolean,
 ): IrExpr | null {
+  // node:crypto's subtle export bound to a name: the Crypto object's own
+  // SubtleCrypto, through the object the direct path initializes.
+  if (canonical === "crypto.subtle") return lowerer.webcryptoSubtleValue(loc);
   // A namespace object models its own properties, so member reads and
   // reflection read it like any object.
   const namespace = js ? builtinNamespaceValue(lowerer, canonical, loc) : null;

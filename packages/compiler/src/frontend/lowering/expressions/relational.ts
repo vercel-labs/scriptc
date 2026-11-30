@@ -2811,8 +2811,10 @@ export function lowerInExpression(
         // takes away (`Object.setPrototypeOf(instance, null)`), and no
         // runtime helper answers a symbol-keyed `in`: the answer is a
         // run-time fact, so the check refuses instead of folding a wrong
-        // true. An instance field is an own property and survives.
-        if (!instanceField && reprototypedReceiver(lowerer, expr.right) !== null) {
+        // true. A call or property-access receiver can hold the replaced
+        // instance too, which the name guard cannot judge, so the class-level
+        // fact decides. An instance field is an own property and survives.
+        if (!instanceField && mayReplacePrototype(lowerer, info)) {
           // A JavaScript source defers an ordinary fence to run time, which
           // would throw where the check runs: this one is a compile fence.
           for (let p: ts.Node | undefined = expr.parent; p !== undefined; p = p.parent) {

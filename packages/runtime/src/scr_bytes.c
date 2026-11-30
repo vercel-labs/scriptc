@@ -5446,6 +5446,21 @@ bool scr_bytes_storage_movable(const ScrBytes *owner) {
 
 /* scr_bytes.h. Here for the same reason: the descriptor I/O unit is built
  * once, so it asks the build of this unit the program links. */
+bool scr_bytes_detach_owner(ScrBytes *owner) {
+#ifdef SCR_JS_OBJECT_MODEL
+  if (owner == NULL || owner->backing != NULL || owner->shared || owner->untransferable)
+    return false;
+  if (scr_js_buffer_ops == NULL || scr_js_buffer_ops->transfer == NULL) return false;
+  ScrDyn *moved = scr_js_buffer_ops->transfer(owner, true, 0, false);
+  if (moved == NULL) return false;
+  scr_dyn_release(moved);
+  return true;
+#else
+  (void)owner;
+  return false;
+#endif
+}
+
 bool scr_bytes_view_usable(const ScrBytes *b) {
 #ifdef SCR_JS_OBJECT_MODEL
   return scr_js_bytes_live(b);

@@ -1379,21 +1379,57 @@ static size_t ws_pull_into_write(WsPullInto *d, const ScrBytes *src, size_t offs
   return take;
 }
 
+/* A BYOB read hands the caller's buffer to the stream: when the read
+ * settles the buffer is detached, so the view the program passed can no
+ * longer read the stream's bytes (Node: buffer.detached true, byteLength
+ * 0) and a second user of the buffer cannot alias them. A length-form
+ * typed array (new Uint8Array(8)) IS its own storage — there is no
+ * separate ArrayBuffer to detach — so the view itself is the owner; a
+ * view over an ArrayBuffer detaches that owner. Either way any alias of
+ * the storage (a subarray made before the read) loses the bytes too. */
+static void ws_pull_into_detach(WsPullInto *d) {
+  if (!d->byob || d->view == NULL) return;
+  ScrBytes *owner = d->view->backing ? d->view->backing : d->view;
+  (void)scr_bytes_detach_owner(owner);
+}
+
+/* The read's result: a fresh view holding the bytes written (the caller's
+ * buffer is detached right after, so the answer cannot alias it). */
+static ScrBytes *ws_pull_into_copy(const ScrBytes *view, size_t bytes) {
+  size_t width = scr_bytes_elem_size(view->elem);
+  ScrBytes *copy = scr_bytes_new(view->elem, (double)(width ? bytes / width : bytes));
+  if (copy == NULL) return NULL;
+  ws_copy_bytes(copy, 0, view, 0, bytes);
+  if (view->is_data_view) {
+    copy->is_data_view = true;
+    copy->elem = SCR_BYTES_U8;
+    copy->len = bytes;
+  }
+  return copy;
+}
+
+static void ws_pull_into_fail(WsPullInto *d, ScrDyn *error);
+
 /* Answers the read: the bytes written, or the stream's end (an empty view of
  * the destination's element type for a BYOB read, undefined for a default
  * read's own buffer). */
 static void ws_pull_into_finish(WsPullInto *d, bool done) {
   ScrDyn *result;
-  if (done && !d->filled) {
-    ScrDyn *value;
-    if (d->byob) {
-      ScrBytes *empty = ws_view_prefix(d->view, 0);
-      if (!empty) return;
-      value = scr_dyn_new_bytes(empty);
-      scr_bytes_release(empty); /* the value holds its own reference */
-    } else {
-      value = ws_undef();
+  if (d->byob) {
+    /* the answer is a fresh view: the caller's buffer is detached below */
+    size_t filled = done && !d->filled ? 0 : d->filled;
+    ScrBytes *bytes = ws_pull_into_copy(d->view, filled);
+    if (bytes == NULL) {
+      ws_pull_into_fail(d, ws_released_error);
+      return;
     }
+    ScrDyn *value = scr_dyn_new_bytes(bytes);
+    scr_bytes_release(bytes); /* the value holds its own reference */
+    result = ws_read_result(value, done && !d->filled);
+    scr_dyn_release(value);
+    ws_pull_into_detach(d);
+  } else if (done && !d->filled) {
+    ScrDyn *value = ws_undef();
     result = ws_read_result(value, true);
     scr_dyn_release(value);
   } else {
@@ -1411,6 +1447,7 @@ static void ws_pull_into_finish(WsPullInto *d, bool done) {
 }
 
 static void ws_pull_into_fail(WsPullInto *d, ScrDyn *error) {
+  ws_pull_into_detach(d);
   ws_reject(d->promise, error);
   scr_promise_release(d->promise);
   d->promise = NULL;
@@ -1627,6 +1664,23 @@ static ScrDyn *ws_bytes_read(WsReader *r) {
   return ws_promise_box(result);
 }
 
+/* Node's ERR_INVALID_ARG_VALUE.TypeError for a BYOB read whose view is
+ * backed by a SharedArrayBuffer: the bytes cannot be transferred, so the
+ * read rejects before the stream sees it — and before the zero-length
+ * check, as Node orders the two. The view is named by its constructor and
+ * length (Node appends util.inspect's contents to that line). */
+static void ws_shared_view_error(const ScrBytes *view) {
+  const char *name =
+      view->is_data_view ? "DataView"
+      : view->is_buffer   ? "Buffer"
+                          : scr_bytes_elem_name(view->elem);
+  char buf[160];
+  int n = snprintf(buf, sizeof buf,
+                   "The argument 'view' must not be backed by a SharedArrayBuffer. Received %s(%zu)",
+                   name, view->len);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, buf, (size_t)n, "ERR_INVALID_ARG_VALUE");
+}
+
 /* ReadableStreamBYOBReaderRead: read(view, { min }). */
 static ScrDyn *ws_byob_read(WsReader *r, ScrDyn *view_arg, ScrDyn *options) {
   WsReadable *s = r->stream;
@@ -1636,6 +1690,10 @@ static ScrDyn *ws_byob_read(WsReader *r, ScrDyn *view_arg, ScrDyn *options) {
     return ws_rejected_pending_box();
   }
   ScrBytes *view = view_arg->v.bytes;
+  if (view->shared != NULL || (view->backing != NULL && view->backing->shared != NULL)) {
+    ws_shared_view_error(view);
+    return ws_rejected_pending_box();
+  }
   if (scr_bytes_byte_len(view) == 0) {
     ws_state_error("View or Viewed ArrayBuffer is zero-length or detached");
     return ws_rejected_pending_box();

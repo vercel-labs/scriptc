@@ -47,4 +47,7 @@ export const httpNeverThrow: readonly IrLibFn[] = [
   "http.reqUnpipeRes",
   "http.reqUnpipeClient",
   "http.reqUnpipeSock",
+  // The async-iteration bridge's handle: a plain field read of the request,
+  // with no allocation or program code.
+  "http.reqBodyStream",
 ];

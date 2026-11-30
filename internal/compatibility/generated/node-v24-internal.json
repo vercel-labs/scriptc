@@ -123352,6 +123352,7 @@
           "tests/corpus/webstream-byob-partial-elements-js.mjs",
           "tests/corpus/webstream-byob-reader-js.mjs",
           "tests/corpus/webstream-byob-reader.ts",
+          "tests/corpus/webstream-byob-uncovered.mjs",
           "tests/corpus/webstream-byte-stream-js.mjs",
           "tests/corpus/webstream-byte-stream.ts",
           "tests/corpus/webstream-byte-streams.ts",
@@ -124044,7 +124045,7 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:webstreams.ReadableStreamBYOBReader",
         "tests": [
           "tests/corpus/webstream-byte-streams.ts",
@@ -124052,7 +124053,8 @@
           "tests/corpus/webstream-byob-reader-js.mjs",
           "tests/corpus/webstream-byte-stream.ts",
           "tests/corpus/webstream-byte-stream-js.mjs",
-          "tests/corpus/webstream-byob-partial-elements-js.mjs"
+          "tests/corpus/webstream-byob-partial-elements-js.mjs",
+          "tests/corpus/webstream-byob-uncovered.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -124336,7 +124338,7 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:webstreams.ReadableByteStreamController",
         "tests": [
           "tests/corpus/webstream-byte-streams.ts",
@@ -124344,7 +124346,8 @@
           "tests/corpus/webstream-byob-reader-js.mjs",
           "tests/corpus/webstream-byte-stream.ts",
           "tests/corpus/webstream-byte-stream-js.mjs",
-          "tests/corpus/webstream-byob-partial-elements-js.mjs"
+          "tests/corpus/webstream-byob-partial-elements-js.mjs",
+          "tests/corpus/webstream-byob-uncovered.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -124522,7 +124525,7 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:webstreams.ReadableStreamBYOBRequest",
         "tests": [
           "tests/corpus/webstream-byte-streams.ts",
@@ -124530,7 +124533,8 @@
           "tests/corpus/webstream-byob-reader-js.mjs",
           "tests/corpus/webstream-byte-stream.ts",
           "tests/corpus/webstream-byte-stream-js.mjs",
-          "tests/corpus/webstream-byob-partial-elements-js.mjs"
+          "tests/corpus/webstream-byob-partial-elements-js.mjs",
+          "tests/corpus/webstream-byob-uncovered.mjs"
         ]
       },
       "anchorSource": "exact"

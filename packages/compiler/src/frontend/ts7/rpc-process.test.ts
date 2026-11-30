@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import { Ts7FifoIo } from "./rpc-process.js";
+import { Ts7Wire } from "./rpc-wire.js";
 
 const execFileAsync = promisify(execFile);
 const posix = process.platform !== "win32";
@@ -31,6 +32,25 @@ test.skipIf(!posix)("a FIFO server echoes, and exits when its transport closes",
   const deadline = Date.now() + 5000;
   while (alive(io.pid) && Date.now() < deadline) execFileSync("sleep", ["0.01"]);
   expect(alive(io.pid)).toBe(false);
+});
+
+test.skipIf(!posix)("an end-of-stream error names a server that crashed", async () => {
+  const io = new Ts7FifoIo("/bin/cat", []);
+  try {
+    process.kill(io.pid, "SIGKILL");
+    // The supervisor that parents the server keeps it unreaped, so wait for
+    // the state probe to see it rather than for a signal-0 answer.
+    const deadline = Date.now() + 5000;
+    while (!io.serverExited() && Date.now() < deadline)
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(io.serverExited()).toBe(true);
+    const wire = new Ts7Wire(io);
+    expect(() => wire.read()).toThrow(
+      `unexpected end of stream: the TypeScript server process (pid ${io.pid}) has exited`,
+    );
+  } finally {
+    io.close();
+  }
 });
 
 test.skipIf(!posix)("a missing FIFO server fails at construction and tracks nothing", () => {

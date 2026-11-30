@@ -7147,12 +7147,11 @@ function objectRestValue(
     { kind: "recordLit", fields, type: restT, loc },
     srcType.shapeId,
   );
-  // The copy's own-key surfaces are the source's ENUMERABLE keys minus the
-  // consumed ones. The source's kept view names the attributes (a declared
-  // member the source held non-enumerable is not one of them); note the
-  // rest record against it, then drop the consumed keys from the rest
-  // record's own view so serialization, Object.keys and a later spread see
-  // exactly Node's key set.
+  // The rest record's own-key surfaces are the source's ENUMERABLE keys
+  // minus the consumed ones. Note the source value itself (the runtime
+  // materializes its view, whose entries carry the attributes), then drop
+  // the consumed keys from the rest record's own view so serialization,
+  // Object.keys and a later spread see exactly Node's key set.
   if (!recordMayKeepSource(lowerer, srcType)) return packed;
   const builtLocal = lowerer.declareHiddenLocal("%restBuilt", restT);
   const viewLocal = lowerer.declareHiddenLocal("%restView", DYN);
@@ -7165,13 +7164,7 @@ function objectRestValue(
       expr: {
         kind: "libCall",
         fn: "record.sourceNote",
-        args: [
-          builtRef,
-          // A live capsule: the note materializes it into the record's view,
-          // whose entries carry the source's keys and attributes (a record
-          // view's view enumerates the viewed object's keys).
-          { kind: "dynFrom", value: srcRef(), liveRef: true, type: DYN, loc },
-        ],
+        args: [builtRef, { kind: "dynFrom", value: srcRef(), liveRef: true, type: DYN, loc }],
         type: VOID,
         loc,
       },
@@ -7187,13 +7180,7 @@ function objectRestValue(
       // Only a rest record that kept a view has keys to drop; the common
       // record keeps none and answers the dyn undefined here.
       kind: "if",
-      cond: {
-        kind: "libCall",
-        fn: "record.sourceHas",
-        args: [builtRef],
-        type: BOOL,
-        loc,
-      },
+      cond: { kind: "libCall", fn: "record.sourceHas", args: [builtRef], type: BOOL, loc },
       then: [...consumed].map((name): IrStmt => ({
         kind: "exprStmt",
         expr: {

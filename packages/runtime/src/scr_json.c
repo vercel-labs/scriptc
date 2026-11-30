@@ -6296,7 +6296,11 @@ static void scr_record_source_note_dyn(void *rec, const ScrDyn *src, const char 
       /* The placeholder keeps the source member's enumerability: a
        * non-enumerable declared member, accessor or data, stays hidden. */
       if (!entry->enumerable) scr_record_source_hide(view, entry->key, entry->key_len);
-    } else if (!entry->accessor && entry->writable && entry->enumerable && entry->configurable) {
+    } else if (!entry->accessor && entry->enumerable) {
+      /* A plain enumerable member enters the private view by an ordinary
+       * store: the view is this record's own copy, and its entries stay
+       * removable even when the source was frozen (a frozen source's
+       * attributes describe the source, not this view). */
       scr_dyn_obj_set(view, entry->key, entry->key_len, scr_dyn_retain(entry->value));
     } else {
       ScrStr *name = scr_str_new(entry->key, entry->key_len);
@@ -6332,7 +6336,33 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
                             const size_t *lens, size_t count) {
   ScrDyn *materialized = NULL;
   const ScrDyn *view = src;
-  if (src && src->kind == SCR_DYN_TYPED_REF) {
+  if (src && src->kind == SCR_DYN_PROXY) {
+    /* A proxy answers its own keys and attributes through its traps: the
+     * note reads a snapshot built from each declared property's descriptor
+     * (getOwnPropertyDescriptor is proxy-aware), so a member the proxy
+     * reports non-enumerable stays hidden in the copy. */
+    ScrDyn *snap = scr_dyn_new_obj();
+    if (names) {
+      for (size_t i = 0; i < count; i++) {
+        ScrStr *name = scr_str_new(names[i], lens[i]);
+        ScrDyn *key = scr_dyn_new_str(name);
+        ScrDyn *desc = scr_dyn_get_own_property_descriptor((ScrDyn *)src, key);
+        if (desc != NULL && desc->kind != SCR_DYN_UNDEF) {
+          ScrDyn *defined = scr_dyn_define_property(snap, key, desc);
+          scr_dyn_release(defined);
+        }
+        scr_dyn_release(desc);
+        scr_dyn_release(key);
+        scr_str_release(name);
+        if (scr_exc_pending()) {
+          scr_dyn_release(snap);
+          return;
+        }
+      }
+    }
+    materialized = snap;
+    view = snap;
+  } else if (src && src->kind == SCR_DYN_TYPED_REF) {
     materialized = scr_dyn_typed_ref_materialize(src);
     if (scr_exc_pending()) {
       if (materialized) scr_dyn_release(materialized);

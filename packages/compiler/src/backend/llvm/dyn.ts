@@ -1362,6 +1362,37 @@ export class LlDyn {
    * they count as present. The checked value is a +1 union; replacing it
    * with the immortal absent instance releases nothing (unit instances are
    * immortal too). */
+  /** Whether the source holds `name` as an own NON-ENUMERABLE accessor: a
+   * copy never invokes such a getter (Node copies own enumerable keys only),
+   * so an optional declared field stores the absent state instead of a read. */
+  private hiddenAccessorTest(B: BlockBuilder, name: string): string {
+    const S = this.S;
+    const host = this.host;
+    host.declare(`declare ptr @scr_dyn_obj_accessor_fn(ptr, ptr, ${S}, i1 zeroext)`);
+    host.declare(`declare ptr @scr_dyn_undefined()`);
+    host.declare(`declare void @scr_dyn_release(ptr)`);
+    host.declare(`declare i1 @scr_dyn_obj_enumerable(ptr, ptr, ${S})`);
+    const len = Buffer.byteLength(name, "utf8");
+    const getter = B.tmp();
+    B.line(
+      `${getter} = call ptr @scr_dyn_obj_accessor_fn(ptr %d, ptr ${host.cstr(name)}, ${S} ${len}, i1 false)`,
+    );
+    const undef = B.tmp();
+    B.line(`${undef} = call ptr @scr_dyn_undefined()`);
+    const isAccessor = B.tmp();
+    B.line(`${isAccessor} = icmp ne ptr ${getter}, ${undef}`);
+    B.line(`call void @scr_dyn_release(ptr ${getter})`);
+    const enumerable = B.tmp();
+    B.line(
+      `${enumerable} = call i1 @scr_dyn_obj_enumerable(ptr %d, ptr ${host.cstr(name)}, ${S} ${len})`,
+    );
+    const notEnumerable = B.tmp();
+    B.line(`${notEnumerable} = xor i1 ${enumerable}, true`);
+    const hidden = B.tmp();
+    B.line(`${hidden} = and i1 ${isAccessor}, ${notEnumerable}`);
+    return hidden;
+  }
+
   private presenceOf(
     B: BlockBuilder,
     d: string,
@@ -4270,57 +4301,81 @@ export class LlDyn {
         // when it differs from the table.
         for (const f of shape.fields) {
           if (f.name === KEY_ORDER_FIELD) continue;
-          const { value: m, release } = this.memberRead(B, f.name, f.type);
-          this.pendingBail(
-            B,
-            "dcr.read",
-            () => {
-              B.line(`call void @${release}(ptr ${m})`);
-              releaseR();
-              this.releaseIslandSource(B, src, srcOwned);
-            },
-            "ptr null",
-          );
-          setPath(f.name, "0");
-          if (sole && this.entryKeepsReferences(f.type))
-            this.soleOwnerGuard(
+          const emitRead = (): void => {
+            const { value: m, release } = this.memberRead(B, f.name, f.type);
+            this.pendingBail(
               B,
-              f.type,
-              m,
-              this.memberOwners(B, f.name, m),
-              pathSlot,
-              "Map or Set",
+              "dcr.read",
               () => {
                 B.line(`call void @${release}(ptr ${m})`);
                 releaseR();
                 this.releaseIslandSource(B, src, srcOwned);
               },
+              "ptr null",
             );
-          const value = B.tmp();
-          B.line(
-            `${value} = call ${this.valTy(f.type)} @${this.dynCheckHelper(f.type, preserveRefs, sole)}(ptr ${m}, ptr ${pathSlot})`,
-          );
-          B.line(`call void @${release}(ptr ${m})`);
-          storeInto(f.name, f.type, value);
-          this.pendingBail(
-            B,
-            "dcr",
-            () => {
-              releaseInline(f.type, value);
-              releaseR();
-              this.releaseIslandSource(B, src, srcOwned);
-            },
-            "ptr null",
-          );
-          if (f.type.kind === "union") {
-            const stored = this.presenceOf(B, src, f.name, f.type, value);
-            if (stored !== value) storeInto(f.name, f.type, stored);
-          } else if (f.optional === true && f.type.kind === "dyn") {
-            // A missing key stores the ABSENT marker; a present undefined
-            // keeps the dyn undefined the read produced.
-            storeInto(f.name, f.type, this.dynPresenceOf(B, "%d", f.name, value));
+            setPath(f.name, "0");
+            if (sole && this.entryKeepsReferences(f.type))
+              this.soleOwnerGuard(
+                B,
+                f.type,
+                m,
+                this.memberOwners(B, f.name, m),
+                pathSlot,
+                "Map or Set",
+                () => {
+                  B.line(`call void @${release}(ptr ${m})`);
+                  releaseR();
+                  this.releaseIslandSource(B, src, srcOwned);
+                },
+              );
+            const value = B.tmp();
+            B.line(
+              `${value} = call ${this.valTy(f.type)} @${this.dynCheckHelper(f.type, preserveRefs, sole)}(ptr ${m}, ptr ${pathSlot})`,
+            );
+            B.line(`call void @${release}(ptr ${m})`);
+            storeInto(f.name, f.type, value);
+            this.pendingBail(
+              B,
+              "dcr",
+              () => {
+                releaseInline(f.type, value);
+                releaseR();
+                this.releaseIslandSource(B, src, srcOwned);
+              },
+              "ptr null",
+            );
+            if (f.type.kind === "union") {
+              const stored = this.presenceOf(B, src, f.name, f.type, value);
+              if (stored !== value) storeInto(f.name, f.type, stored);
+            } else if (f.optional === true && f.type.kind === "dyn") {
+              // A missing key stores the ABSENT marker; a present undefined
+              // keeps the dyn undefined the read produced.
+              storeInto(f.name, f.type, this.dynPresenceOf(B, "%d", f.name, value));
+            }
+            releaseInline(f.type, value);
+          };
+          const unionId = f.type.kind === "union" ? f.type.unionId : "";
+          const optionalUnion =
+            f.type.kind === "union" &&
+            (this.host.unionsById
+              .get(f.type.unionId)
+              ?.arms.some((arm) => arm.kind === "undefinedT") ??
+              false);
+          if (optionalUnion) {
+            const lAbsent = B.newLabel("dcr.ha");
+            const lRead = B.newLabel("dcr.hr");
+            const lJoined = B.newLabel("dcr.hj");
+            B.condBr(this.hiddenAccessorTest(B, f.name), lAbsent, lRead);
+            B.startBlock(lAbsent);
+            storeInto(f.name, f.type, this.host.absentInstanceRef(unionId));
+            B.br(lJoined);
+            B.startBlock(lRead);
+            emitRead();
+            B.br(lJoined);
+            B.startBlock(lJoined);
+            continue;
           }
-          releaseInline(f.type, value);
+          emitRead();
         }
         // A closed layout cannot store undeclared keys: a source object
         // that has them stays beside the record so its reflective

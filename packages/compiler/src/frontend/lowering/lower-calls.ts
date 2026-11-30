@@ -3817,10 +3817,21 @@ function lowerNumberConstructorValue(
   // A call the program reads may answer a value the producer kept: it is
   // not statically undefined, so it lowers through its checked-dynamic
   // result instead of the undefined shortcut.
+  // Parentheses and type-only wrappers leave the value alone: `Number((f()))`
+  // reads the same call's answer.
+  let carrierNode: ts.Expression = argNode;
+  while (
+    ts.isParenthesizedExpression(carrierNode) ||
+    ts.isAsExpression(carrierNode) ||
+    ts.isTypeAssertion(carrierNode) ||
+    ts.isNonNullExpression(carrierNode) ||
+    ts.isSatisfiesExpression(carrierNode)
+  )
+    carrierNode = carrierNode.expression;
   const mayAnswer =
-    ts.isCallExpression(argNode) &&
-    voidTypedResult(lowerer.checker, lowerer.typeOf(argNode)) &&
-    !voidCallProvablyUndefined(argNode, lowerer.program);
+    ts.isCallExpression(carrierNode) &&
+    voidTypedResult(lowerer.checker, lowerer.typeOf(carrierNode)) &&
+    !voidCallProvablyUndefined(carrierNode, lowerer.program);
   const undefinedArg = mayAnswer ? null : lowerStaticallyUndefinedArgument(lowerer, argNode);
   if (undefinedArg) {
     return defaultAfterUndefined(undefinedArg, {

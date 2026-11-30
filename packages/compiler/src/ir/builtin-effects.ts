@@ -977,6 +977,11 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // The unguarded h2-only stream call: always throws Node's TypeError.
   "http2.streamUndefCall",
   "http.reqH2StreamOrThrow",
+  // req.destroy(error)/res.destroy(error): the runtime stores the error and
+  // the close delivers the 'error' event, whose listeners run program code
+  // (and one that throws surfaces from there).
+  "http.reqDestroyError",
+  "http.resDestroyError",
   // A read of a declare-d const nothing defines: always throws Node's
   // catchable ReferenceError.
   "global.undefRead",
@@ -2018,6 +2023,13 @@ const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
   "str.replaceChars",
   "str.growthCheck",
   "string.raw",
+  // The fs stat option ladders raise their catchable errors before the
+  // promise is built; inspectQuoted builds a copy that can pass the maximum
+  // string length.
+  "fsp.statOpts",
+  "fsp.lstatOpts",
+  "fileHandle.statOpts",
+  "str.inspectQuoted",
 ];
 
 /** The may-throw seed: libCall members that can raise. Every fs.* member

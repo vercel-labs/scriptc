@@ -8,4 +8,7 @@ export const textNeverThrow: readonly IrLibFn[] = [
   // own check, and running out of memory ends it too. The call reports no
   // error the emitter could deliver.
   "text.encodeIntoStr",
+  // scr_str_includes scans two strings for a substring: both operands are
+  // strings, the scan allocates nothing and runs no program code.
+  "string.includes",
 ];

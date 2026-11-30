@@ -3158,18 +3158,42 @@ ScrNetServer *scr_https_create_server_sni(const char *cert, size_t cert_len, con
 
 /* ── the client surface (https.request) ──────────────────────────────── */
 
+/* Node/OpenSSL refuses to carry a session captured before its peer verified
+ * into a connection that now verifies: the handshake fails with the verdict
+ * the session recorded (the full handshake is NOT attempted, even when the
+ * new settings would trust the peer). The error is the session's own
+ * verification result, with Node's openssl text and hint. */
+static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict) {
+  static const char hint[] =
+      "; if the root CA is installed locally, try running Node.js with --use-system-ca";
+  const char *code = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+  char text[160];
+  if (verdict & MBEDTLS_X509_BADCERT_EXPIRED) {
+    code = "CERT_HAS_EXPIRED";
+    snprintf(text, sizeof text, "certificate has expired");
+  } else if (verdict & MBEDTLS_X509_BADCERT_FUTURE) {
+    code = "CERT_NOT_YET_VALID";
+    snprintf(text, sizeof text, "certificate is not yet valid");
+  } else {
+    snprintf(text, sizeof text, "unable to verify the first certificate%s", hint);
+  }
+  scr_net_sock_transport_error_code(sock, text, code);
+}
+
 static void scr_tls_cli_wrap(ScrNetSocket *sock, void *ctx) {
   ScrTlsCli *cli = (ScrTlsCli *)ctx;
   ScrTlsSock *t = calloc(1, sizeof *t);
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
-  /* the session option: offered for resumption from the first handshake. A
-   * session captured before its peer verified is not offered under settings
-   * that now verify: the full handshake re-checks the chain and fails the way
-   * the original verification did (Node/OpenSSL does not carry an unverified
-   * session into a verifying connection). */
-  if (cli->has_resume && !(cli->reject && cli->resume_verify != 0))
+  /* The session option. A session captured before its peer verified is
+   * refused under settings that now verify, as Node/OpenSSL refuses it: the
+   * connection fails with the verdict the session recorded (it does NOT
+   * fall back to a full handshake, even when the new settings would trust
+   * the peer). */
+  if (cli->has_resume && cli->reject && cli->resume_verify != 0)
+    scr_tls_resume_refused(sock, cli->resume_verify);
+  else if (cli->has_resume)
     (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
   t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
@@ -3270,12 +3294,14 @@ static ScrTlsSock *scr_tls_cli_sock(ScrNetSocket *sock, ScrTlsCli *cli) {
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
-  /* the session option: offered for resumption from the first handshake. A
-   * session captured before its peer verified is not offered under settings
-   * that now verify: the full handshake re-checks the chain and fails the way
-   * the original verification did (Node/OpenSSL does not carry an unverified
-   * session into a verifying connection). */
-  if (cli->has_resume && !(cli->reject && cli->resume_verify != 0))
+  /* The session option. A session captured before its peer verified is
+   * refused under settings that now verify, as Node/OpenSSL refuses it: the
+   * connection fails with the verdict the session recorded (it does NOT
+   * fall back to a full handshake, even when the new settings would trust
+   * the peer). */
+  if (cli->has_resume && cli->reject && cli->resume_verify != 0)
+    scr_tls_resume_refused(sock, cli->resume_verify);
+  else if (cli->has_resume)
     (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
   t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
@@ -5395,10 +5421,14 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   if (wrap != NULL) {
     s = scr_net_sock_adopt(wrap);
     if (s == NULL) {
+      /* the failed adoption releases every owned option reference it took:
+       * the custom verifier and the CRL list included */
       scr_tls_alpn_free(alpn);
       scr_bytes_release(ca);
+      scr_bytes_release(crl);
       scr_bytes_release(own_cert);
       scr_bytes_release(own_key);
+      scr_dyn_release(check_identity);
       scr_bytes_release(session_opt);
       scr_closure_release(cb);
       scr_str_release(localhost_fallback);
@@ -6805,9 +6835,9 @@ static bool scr_tls_dynh_get(ScrNetSocket *s, const char *key, ScrDyn **out) {
   ScrTlsSock *t = scr_tls_sock_of(s);
   if (t == NULL) return false; /* a plain socket: the net dispatch answers */
   if (strcmp(key, "authorized") == 0) {
-    bool a = t->established && t->cli != NULL && t->cli->verify_recorded &&
-             mbedtls_ssl_get_verify_result(&t->ssl) == 0;
-    *out = scr_dyn_new_bool(a);
+    /* the same answer the static member gives: a server socket's
+     * client-certificate verdict is a verdict too */
+    *out = scr_dyn_new_bool(scr_tls_sock_authorized(s));
     return true;
   }
   if (strcmp(key, "alpnProtocol") == 0) {
@@ -6815,15 +6845,13 @@ static bool scr_tls_dynh_get(ScrNetSocket *s, const char *key, ScrDyn **out) {
     return true;
   }
   if (strcmp(key, "authorizationError") == 0) {
-    if (!t->established || t->cli == NULL || !t->cli->verify_recorded ||
-        mbedtls_ssl_get_verify_result(&t->ssl) == 0) {
+    ScrStr *error = scr_tls_sock_auth_error(s);
+    if (error == NULL) {
       *out = scr_dyn_new_null();
       return true;
     }
-    const char *code = scr_tls_auth_code(t);
-    ScrStr *str = scr_str_new(code, strlen(code));
-    *out = scr_dyn_new_str(str);
-    scr_str_release(str);
+    *out = scr_dyn_new_str(error);
+    scr_str_release(error);
     return true;
   }
   return false;

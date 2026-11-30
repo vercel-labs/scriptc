@@ -22610,6 +22610,16 @@ export class Lowerer {
    * miss (process.env reads). "undefined" sorts last among all arm typeKeys,
    * so the sorted pair is always [t, undefined]. */
   withUndefinedArm(t: IrType): IrType {
+    // Already admits undefined (its own arm or a union that carries one):
+    // adding it again would intern a union with two undefined arms, which no
+    // checked conversion accepts.
+    if (t.kind === "undefinedT") return t;
+    if (
+      t.kind === "union" &&
+      (this.unions.get(t.unionId)?.arms ?? []).some((a) => a.kind === "undefinedT")
+    ) {
+      return t;
+    }
     const arms = sortArms([t, UNDEFINED_T]);
     return { kind: "union", unionId: this.unions.intern(arms) };
   }

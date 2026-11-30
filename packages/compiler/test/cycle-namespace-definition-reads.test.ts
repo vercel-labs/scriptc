@@ -19,6 +19,11 @@ const BODY = [
   "export class Sink { static init() { return ns.Sink; } static own = Sink.init(); }",
   "export class Sink { static own = (function () { return ns.Sink; }).call(null); }",
   "export class Sink { static own = [0].map(() => ns.Sink)[0]; }",
+  // An async function runs to its first await when it is called, so the read
+  // happens during the definition and Node's rejection fails the load: the
+  // site keeps the fence like the synchronous forms.
+  "export class Sink { static own = (async () => ns.Sink)(); }",
+  "export class Sink { static own = (async () => { return ns.Sink; })(); }",
 ];
 
 async function compileCycle(body: string) {

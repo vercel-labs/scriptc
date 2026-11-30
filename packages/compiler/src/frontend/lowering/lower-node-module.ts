@@ -1067,11 +1067,11 @@ function statementSlotOf(node: ts.Node, sf: ts.SourceFile): StatementSlot | null
 function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
   const e = withoutParenthesesTypeWrappers(node);
   if (ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "require")
-    return isCjsModuleGlobal(lowerer, e.expression);
+    return requireWriteMayTargetModule(lowerer, e.expression);
   if (
     ts.isElementAccessExpression(e) &&
     !e.questionDotToken &&
-    isCjsModuleGlobal(lowerer, e.expression)
+    requireWriteMayTargetModule(lowerer, e.expression)
   ) {
     const key = withoutParenthesesTypeWrappers(e.argumentExpression);
     return ts.isStringLiteralLike(key) && key.text === "require";
@@ -1149,6 +1149,96 @@ function denotesModuleObject(
   return passed;
 }
 
+/** Whether a write to `<receiver>.require` may install the replacement on
+ * the module object itself: the receiver denotes the module view (directly,
+ * through a binding, or through a parameter a call hands it to), or its
+ * type is one the compiler cannot exclude — an untyped JavaScript value or
+ * a Module-typed alias. A write the census cannot attribute must still make
+ * every later bare require ask the EFFECTIVE member, or a custom loader
+ * installed on the view would be bypassed. */
+function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression): boolean {
+  if (denotesModuleObject(lowerer, receiver)) return true;
+  // The receiver the census cannot follow — a call's answer (an alias made
+  // in another function and returned), a conditional, a parameter of a
+  // function the program passes one to indirectly — may still hold the
+  // module view. Only a value that provably is not it is excluded: a
+  // literal, a function or class expression, a `new` answer. Everything
+  // else leaves the replacement possible, and the site asks the EFFECTIVE
+  // member at run time.
+  const provablyNotModule = (e: ts.Expression, seen: Set<ts.Symbol> = new Set()): boolean => {
+    const v = withoutParenthesesTypeWrappers(e);
+    if (
+      ts.isObjectLiteralExpression(v) ||
+      ts.isArrayLiteralExpression(v) ||
+      ts.isFunctionExpression(v) ||
+      ts.isArrowFunction(v) ||
+      ts.isClassExpression(v) ||
+      ts.isNewExpression(v) ||
+      ts.isStringLiteralLike(v) ||
+      ts.isNumericLiteral(v) ||
+      ts.isTemplateExpression(v) ||
+      ts.isNoSubstitutionTemplateLiteral(v) ||
+      v.kind === ts.SyntaxKind.TrueKeyword ||
+      v.kind === ts.SyntaxKind.FalseKeyword ||
+      v.kind === ts.SyntaxKind.NullKeyword
+    )
+      return true;
+    if (!ts.isIdentifier(v)) return false;
+    const symbol = lowerer.checker.getSymbolAtLocation(v);
+    if (symbol === undefined || seen.has(symbol)) return false;
+    seen.add(symbol);
+    const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+    if (decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined)
+      return provablyNotModule(decl.initializer, seen);
+    return false;
+  };
+  return !provablyNotModule(receiver);
+}
+
+/** `Object.defineProperty(alias, "require", …)`, `Reflect.defineProperty`
+ * and `Object.assign(alias, { require: … })`: member installs the
+ * assignment census cannot see as a write. A source the call cannot read is
+ * treated as one that may carry the member. */
+function isModuleRequireInstallCall(lowerer: Lowerer, node: ts.CallExpression): boolean {
+  const callee = node.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken) return false;
+  const receiver = callee.expression;
+  if (!ts.isIdentifier(receiver)) return false;
+  const target = node.arguments.nodes[0];
+  if (target === undefined) return false;
+  if (callee.name.text === "defineProperty") {
+    if (!lowerer.isStdlibGlobal(receiver, "Object") && !lowerer.isStdlibGlobal(receiver, "Reflect"))
+      return false;
+    const key = node.arguments.nodes[1];
+    if (key === undefined) return false;
+    const k = withoutParenthesesTypeWrappers(key);
+    return (
+      ts.isStringLiteralLike(k) && k.text === "require" && requireWriteMayTargetModule(lowerer, target)
+    );
+  }
+  if (callee.name.text !== "assign" || !lowerer.isStdlibGlobal(receiver, "Object")) return false;
+  if (!requireWriteMayTargetModule(lowerer, target)) return false;
+  for (const source of node.arguments.nodes.slice(1)) {
+    const s = withoutParenthesesTypeWrappers(source);
+    if (ts.isObjectLiteralExpression(s)) {
+      for (const prop of s.properties.nodes) {
+        if (ts.isSpreadAssignment(prop)) return true;
+        const name =
+          prop.name !== undefined && ts.isIdentifier(prop.name)
+            ? prop.name.text
+            : prop.name !== undefined && ts.isStringLiteralLike(prop.name)
+              ? prop.name.text
+              : null;
+        if (name === null) return true;
+        if (name === "require") return true;
+      }
+      continue;
+    }
+    return true; // a source the call cannot read may carry the member
+  }
+  return false;
+}
+
 /** `module.__proto__ = p` (by name or a literal computed key): Node's
  * prototype setter, which replaces the member a require call delegates to. */
 function isModuleProtoTarget(lowerer: Lowerer, node: ts.Expression): boolean {
@@ -1218,6 +1308,7 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
     )
       note(n);
     else if (ts.isCallExpression(n) && isModulePrototypeSetCall(lowerer, n)) note(n);
+    else if (ts.isCallExpression(n) && isModuleRequireInstallCall(lowerer, n)) note(n);
     return undefined;
   });
   moduleRequireWrites.set(sf, found);

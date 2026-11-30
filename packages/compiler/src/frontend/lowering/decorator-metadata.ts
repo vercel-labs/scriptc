@@ -295,18 +295,27 @@ function isTypeOnlyImportSymbol(symbol: ts.Symbol): boolean {
   for (let hop = 0; hop < 8; hop++) {
     if (ts.isImportSpecifier(node)) {
       if (node.isTypeOnly) return true;
-      const clause = node.parent?.parent as { phaseModifier?: ts.SyntaxKind } | undefined;
-      return clause?.phaseModifier === ts.SyntaxKind.TypeKeyword;
+      // The clause sits above the specifier's NamedImports; reach it through
+      // the node guards rather than casting the parent chain, so the
+      // compiler can compile itself here.
+      const named = node.parent;
+      const clause =
+        named !== undefined && ts.isNamedImports(named) ? named.parent : undefined;
+      return (
+        clause !== undefined &&
+        ts.isImportClause(clause) &&
+        clause.phaseModifier === ts.SyntaxKind.TypeKeyword
+      );
     }
     if (ts.isNamespaceImport(node)) {
-      const clause = node.parent as { phaseModifier?: ts.SyntaxKind } | undefined;
-      return clause?.phaseModifier === ts.SyntaxKind.TypeKeyword;
-    }
-    if (ts.isImportClause(node))
+      const clause = node.parent;
       return (
-        (node as unknown as { phaseModifier?: ts.SyntaxKind }).phaseModifier ===
-        ts.SyntaxKind.TypeKeyword
+        clause !== undefined &&
+        ts.isImportClause(clause) &&
+        clause.phaseModifier === ts.SyntaxKind.TypeKeyword
       );
+    }
+    if (ts.isImportClause(node)) return node.phaseModifier === ts.SyntaxKind.TypeKeyword;
     if (ts.isImportEqualsDeclaration(node)) return node.isTypeOnly;
     if (node.parent === undefined) return false;
     node = node.parent;

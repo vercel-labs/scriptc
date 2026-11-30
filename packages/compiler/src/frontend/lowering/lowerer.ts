@@ -6909,6 +6909,10 @@ export class Lowerer {
     // What the class-identity helpers were last built as: rebuilt from the
     // class graph whenever an entry is missing.
     "classIdentityBuilt",
+    // The demand cycles the package-member analysis reported, by type id:
+    // derived from the program's type graph, and reported again by any
+    // replay that maps the same types.
+    "packageMemberCycles",
     // settings
     "frontendServices",
     "nodeIslands",

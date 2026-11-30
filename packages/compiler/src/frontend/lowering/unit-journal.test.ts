@@ -84,6 +84,9 @@ const sized: Record<string, readonly string[]> = {
 const scratch = new Set([
   "shapes.inProgress",
   "shapes.currentDeclaredOrderPriority",
+  // The shapes a package-member narrowing marked: a derived mark the type
+  // mapping sets again whenever it interns the same narrowed shape.
+  "shapes.narrowedPackageShapes",
   "unions.inProgress",
 ]);
 

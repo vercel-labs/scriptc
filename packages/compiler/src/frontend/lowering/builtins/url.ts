@@ -318,7 +318,20 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
         let inner = prop.expression;
         while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
         if (ts.isObjectLiteralExpression(inner)) {
-          for (const property of inner.properties.nodes) addProperty(property);
+          // An inline literal source is evaluated here, as JavaScript
+          // evaluates it, and its own properties are copied into the merge:
+          // computed keys, nested spreads and accessors all come through the
+          // checked-dynamic object the literal builds, so a later entry
+          // replaces its keys in place like any other spread's.
+          const lowered = lowerDynObjectLiteral(lowerer, inner);
+          const local = lowerer.declareHiddenLocal("%spSpread", DYN);
+          hasSpread = true;
+          parts.push({
+            group: {
+              source: { id: local.id, type: DYN },
+              decl: { kind: "varDecl", localId: local.id, init: lowered, loc: locOf(prop) },
+            },
+          });
           return;
         }
         // A spread of a CLOSED record whose keys no other entry names: the
@@ -457,13 +470,15 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
             fn: "dyn.copyDataProperties",
             args: [
               varRef(merged.id, DYN, loc),
-              {
-                kind: "dynFrom",
-                value: varRef(group.source.id, group.source.type, group.decl.loc),
-                liveRef: true,
-                type: DYN,
-                loc: group.decl.loc,
-              },
+              group.source.type.kind === "dyn"
+                ? varRef(group.source.id, group.source.type, group.decl.loc)
+                : {
+                    kind: "dynFrom",
+                    value: varRef(group.source.id, group.source.type, group.decl.loc),
+                    liveRef: true,
+                    type: DYN,
+                    loc: group.decl.loc,
+                  },
             ],
             type: DYN,
             loc: group.decl.loc,

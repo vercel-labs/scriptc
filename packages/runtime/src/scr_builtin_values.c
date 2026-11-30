@@ -231,8 +231,15 @@ static void scr_fs_unknown_encoding(const ScrDyn *value) {
  * the decoder's name -- or once for the native form (the binding's
  * encoding). *canonical is the encoding the result is built with. False
  * with the exception pending. */
-static bool scr_fs_realpath_option_ladder(const ScrDyn *object, bool native, const char **canonical) {
+/* getOptions' reads and checks (encoding once, then again unless the first
+ * answer is exactly 'buffer', then signal). For the native form the
+ * binding's one encoding read happens here too, before the path resolves;
+ * the JavaScript form's encodeRealpathResult reads happen after resolution
+ * (scr_fs_realpath_encode_options), as Node orders them. */
+static bool scr_fs_realpath_get_options(const ScrDyn *object, bool native, const char **canonical,
+                                        bool *needs_encode) {
   *canonical = "utf8";
+  *needs_encode = false;
   ScrDyn *first = scr_fs_option_field(object, "encoding", 8);
   if (first == NULL) return false;
   bool first_buffer = first->kind == SCR_DYN_STR && scr_fs_realpath_str_is(first->v.str, "buffer");
@@ -270,6 +277,14 @@ static bool scr_fs_realpath_option_ladder(const ScrDyn *object, bool native, con
     scr_dyn_release(chosen);
     return ok;
   }
+  *needs_encode = true;
+  return true;
+}
+
+/* encodeRealpathResult's reads, in Node's order: truthy, 'utf8', 'buffer',
+ * then the decoder's name. They run after the path resolves, so a getter
+ * that throws here can never replace the resolution's error. */
+static bool scr_fs_realpath_encode_options(const ScrDyn *object, const char **canonical) {
   ScrDyn *truthy = scr_fs_option_field(object, "encoding", 8);
   if (truthy == NULL) return false;
   bool present = scr_dyn_truthy(truthy);
@@ -305,8 +320,10 @@ static bool scr_fs_realpath_option_ladder(const ScrDyn *object, bool native, con
 ScrDyn *scr_fs_realpath_value(const ScrDyn *path, const ScrDyn *options, bool native) {
   const char *canonical = "utf8";
   /* A typed object literal reaches this call as a typed reference; its
-   * ordinary view carries the member (Node accepts any object here). */
+   * ordinary view carries the member (Node accepts any object here), and it
+   * stays alive until the result conversion's reads. */
   ScrDyn *view = NULL;
+  bool needs_encode = false;
   if (options->kind == SCR_DYN_STR) {
     /* getOptions turns a string into { encoding: string }; only the result
      * conversion reads it, and it is a data property, so no getter can
@@ -328,9 +345,11 @@ ScrDyn *scr_fs_realpath_value(const ScrDyn *path, const ScrDyn *options, bool na
              options->kind == SCR_DYN_PROXY || options->kind == SCR_DYN_ARR ||
              options->kind == SCR_DYN_BYTES) {
     if (options->kind == SCR_DYN_TYPED_REF) view = scr_dyn_typed_ref_materialize((ScrDyn *)options);
-    bool ok = scr_fs_realpath_option_ladder(view ? view : options, native, &canonical);
-    scr_dyn_release(view);
-    if (!ok) return NULL;
+    bool ok = scr_fs_realpath_get_options(view ? view : options, native, &canonical, &needs_encode);
+    if (!ok) {
+      scr_dyn_release(view);
+      return NULL;
+    }
   } else if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_NULL &&
              options->kind != SCR_DYN_FUNC) {
     scr_dyn_arg_type_fail("options", "of type string or an instance of Object", options);
@@ -348,14 +367,30 @@ ScrDyn *scr_fs_realpath_value(const ScrDyn *path, const ScrDyn *options, bool na
     scr_str_release(utf8);
   } else if (native) {
     scr_dyn_arg_type_fail("path", "of type string or an instance of Buffer or URL", path);
+    scr_dyn_release(view);
     return NULL;
   } else {
     p = scr_dyn_string_coerce_js(path);
   }
-  if (!p) return NULL;
+  if (!p) {
+    scr_dyn_release(view);
+    return NULL;
+  }
   ScrStr *resolved = native ? scr_fs_realpath_promise(p) : scr_fs_realpath(p);
   scr_str_release(p);
-  if (!resolved) return NULL;
+  if (!resolved) {
+    /* The resolution's error (ENOENT and friends) wins: Node's
+     * encodeRealpathResult never reads the options after a failed resolve. */
+    scr_dyn_release(view);
+    return NULL;
+  }
+  /* The JavaScript form reads the encoding again after the path resolves. */
+  if (needs_encode && !scr_fs_realpath_encode_options(view ? view : options, &canonical)) {
+    scr_dyn_release(view);
+    scr_str_release(resolved);
+    return NULL;
+  }
+  scr_dyn_release(view);
   ScrDyn *out;
   if (!strcmp(canonical, "utf8")) {
     out = scr_dyn_new_str(resolved);

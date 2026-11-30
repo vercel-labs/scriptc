@@ -830,6 +830,13 @@ function prepareRound(
       ...(islandDecision?.notes ?? []),
       ...(fe.warnings ?? []),
       ...(lowered.divergences ?? []),
+      // Strict mode's dynamic-tier finding (SC6107) rides with the build's
+      // warnings so its cache entry keeps it; whether the build reports it
+      // is decided where the result and the command's output are assembled
+      // (a --strict build of a cached ordinary build still sees it). An
+      // ordinary compile leaves it out (index.ts, withCompileWarnings) and
+      // the command drops it while printing (diagnostics/build-warnings.ts);
+      // --strict keeps it and promotes it to an error.
       ...(lowered.strictDynamic === undefined ? [] : [lowered.strictDynamic]),
       ...(lowered.performance ?? []),
       ...contractWarnings,

@@ -395,6 +395,26 @@ export function lowerBuiltinModuleCall(
   if (bi.module === "fs/promises" && bi.member === "mkdir" && expr.arguments.nodes.length === 2) {
     return lowerFsPromisesMkdirCall(lowerer, expr, loc);
   }
+  // fs.promises.realpath(path, options): the synchronous form's option
+  // ladder and resolution, settled into a promise. A getter's throw is the
+  // promise's rejection, which is how Node's async entry point reports it.
+  if (
+    bi.module === "fs/promises" &&
+    bi.member === "realpath" &&
+    expr.arguments.nodes.length === 2 &&
+    !expr.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    return {
+      kind: "libCall",
+      fn: "fsp.realpathDyn",
+      args: [
+        lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, DYN),
+        lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, DYN),
+      ],
+      type: { kind: "promise", inner: DYN },
+      loc,
+    };
+  }
   // realpathSync(path[, options]) and its .native: the options carry the
   // encoding, so the result is a string or a Buffer (DYN). The value form
   // (fs.realpathSync stored as a function) lowers to the same runtime call.

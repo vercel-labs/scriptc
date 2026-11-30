@@ -746,9 +746,11 @@ export interface TypeWorldDifferences {
   projectSources: ReadonlySet<string> | null;
   /** Every file whose tsconfig sets `experimentalDecorators`: its classes
    * and their decorators take the legacy calling convention, evaluation
-   * order and descriptor rules (lowering reads the set through LowerOptions).
-   * A file compiled with `emitDecoratorMetadata` is still refused (SC0016). */
+   * order and descriptor rules (lowering reads the set through LowerOptions). */
   legacyDecoratorFiles: ReadonlySet<string>;
+  /** The files whose tsconfig also sets `emitDecoratorMetadata`: their
+   * decorated declarations carry the design-type metadata decorators. */
+  decoratorMetadataFiles: ReadonlySet<string>;
   /** The project's `module` setting, or null. */
   projectModule: string | null;
 }
@@ -1600,8 +1602,6 @@ function entryPackageProgramRoots7(
  * programs whose sources name the global (programNamesTemporal7). */
 const TEMPORAL_LIB = "lib.esnext.temporal.d.ts";
 
-const DECORATORS: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.Decorator]);
-
 /** True when a program source (user code or compiled npm JavaScript)
  * contains the temporal global's name as a whole word. A cheap syntactic
  * scan of the implementation files root discovery already materialized; a
@@ -2437,8 +2437,7 @@ function loadProgram7(
     // with its own support.
     const parameterPropertiesFirst = new Set<string>();
     const legacyDecoratorFiles = new Set<string>();
-    let metadataDecorators = 0;
-    let firstMetadataDecorator: ts.Node | null = null;
+    const decoratorMetadataFiles = new Set<string>();
     for (const sf of program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile || !/\.(?:[mc]?ts|tsx)$/.test(sf.fileName)) continue;
       const dialect = dialectOf(sf.fileName);
@@ -2449,31 +2448,7 @@ function loadProgram7(
       // the lowering's class-statement order and calling convention follow
       // the file's dialect, and only files with the setting have one.
       legacyDecoratorFiles.add(sf.fileName);
-      if (dialect.legacyDecorators !== "all") continue;
-      ts.walkPreorder(
-        sf,
-        (node) => {
-          metadataDecorators++;
-          firstMetadataDecorator ??= node;
-        },
-        DECORATORS,
-      );
-    }
-    if (firstMetadataDecorator !== null) {
-      const at: ts.Node = firstMetadataDecorator;
-      config.diags.push(
-        unfollowedSettingDiag(
-          '"emitDecoratorMetadata"',
-          'this project sets "emitDecoratorMetadata", and scriptc does not emit the design-type metadata it asks for yet',
-          {
-            file: ts.getSourceFileOfNode(at).fileName,
-            start: ts.tokenStartOfNode(at),
-            end: at.end,
-          },
-          metadataDecorators,
-          'remove "emitDecoratorMetadata" from the tsconfig until metadata support lands, or drop the decorators it covers',
-        ),
-      );
+      if (dialect.legacyDecorators === "all") decoratorMetadataFiles.add(sf.fileName);
     }
     const entry = program.getSourceFile(entryPath);
     if (!entry) throw new Error(`could not load ${entryPath}`);
@@ -2517,6 +2492,7 @@ function loadProgram7(
         projectCheckJs: config.checkJs ?? false,
         projectSources,
         legacyDecoratorFiles,
+        decoratorMetadataFiles,
         projectModule: config.module ?? null,
       },
       externalTypes,
@@ -4499,6 +4475,19 @@ function voidCallResultReadDiags7(
     if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
     if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken)
       return parent.left === node || valueDropped(parent);
+    // `a && b`, `a || b` and `a ?? b` answer their right operand's value when
+    // they evaluate it, so a right operand whose whole expression is dropped
+    // is dropped too. The left operand's value is read as the condition.
+    if (ts.isBinaryExpression(parent)) {
+      const kind = parent.operatorToken.kind;
+      if (
+        parent.right === node &&
+        (kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          kind === ts.SyntaxKind.BarBarToken ||
+          kind === ts.SyntaxKind.QuestionQuestionToken)
+      )
+        return valueDropped(parent);
+    }
     if (
       ts.isConditionalExpression(parent) &&
       (parent.whenTrue === node || parent.whenFalse === node)

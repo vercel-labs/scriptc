@@ -172,64 +172,189 @@ ScrBytes *scr_buffer_alloc_value(const ScrDyn *size, const ScrDyn *fill, const S
  * ERR_INVALID_ARG_TYPE for other values. The result is a string for
  * utf8, a Buffer for "buffer", and the UTF-8 bytes decoded in any other
  * encoding, whose name must be one Node knows. +1 or NULL. */
+/* A semantic property read for an option object, as Node reads it: the own
+ * data property is the fast path, an own accessor's getter runs with the
+ * option object as receiver, an inherited member is found on the prototype
+ * chain the same way, and a throwing getter leaves its exception pending and
+ * answers NULL so the call site sees it as Node does. */
+static ScrDyn *scr_fs_option_field(const ScrDyn *object, const char *key, size_t key_len) {
+  return scr_dyn_option_read(object, key, key_len);
+}
+
+
+/* Exact match of a string value against ASCII text. */
+static bool scr_fs_realpath_str_is(const ScrStr *s, const char *text) {
+  size_t n = strlen(text);
+  return s->len == n && memcmp(s->data, text, n) == 0;
+}
+
+/* The canonical spelling of a Buffer encoding name, or NULL when the value
+ * is not a string naming one ('buffer' is not a Buffer encoding; Node's
+ * encodeRealpathResult checks it separately). */
+static const char *scr_fs_encoding_canonical(const ScrDyn *value) {
+  static const struct { const char *from; const char *to; } names[] = {
+    {"utf8", "utf8"}, {"utf-8", "utf8"}, {"hex", "hex"}, {"base64", "base64"},
+    {"base64url", "base64url"}, {"latin1", "latin1"}, {"binary", "latin1"},
+    {"ascii", "ascii"}, {"utf16le", "utf16le"}, {"utf-16le", "utf16le"},
+    {"ucs2", "utf16le"}, {"ucs-2", "utf16le"},
+  };
+  if (!value || value->kind != SCR_DYN_STR) return NULL;
+  for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+    size_t n = strlen(names[i].from);
+    if (value->v.str->len != n) continue;
+    bool same = true;
+    for (size_t k = 0; k < n && same; k++) {
+      char c = value->v.str->data[k];
+      if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+      same = c == names[i].from[k];
+    }
+    if (same) return names[i].to;
+  }
+  return NULL;
+}
+
+/* Buffer.toString's unknown-encoding TypeError: "Unknown encoding: name". */
+static void scr_fs_unknown_encoding(const ScrDyn *value) {
+  ScrStr *shown = scr_dyn_string_coerce_js(value);
+  if (!shown) return;
+  char msg[160];
+  int n = snprintf(msg, sizeof msg, "Unknown encoding: %.*s",
+                   (int)(shown->len > 120 ? 120 : shown->len), shown->data);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_UNKNOWN_ENCODING");
+}
+
+/* Node's realpath option ladder over an object, read for read: getOptions
+ * reads encoding, and reads it again to validate it unless the first answer
+ * is exactly 'buffer'; it then reads signal. The result conversion reads
+ * encoding again for the JavaScript form -- truthy, 'utf8', 'buffer', and
+ * the decoder's name -- or once for the native form (the binding's
+ * encoding). *canonical is the encoding the result is built with. False
+ * with the exception pending. */
+/* getOptions' reads and checks (encoding once, then again unless the first
+ * answer is exactly 'buffer', then signal). For the native form the
+ * binding's one encoding read happens here too, before the path resolves;
+ * the JavaScript form's encodeRealpathResult reads happen after resolution
+ * (scr_fs_realpath_encode_options), as Node orders them. */
+static bool scr_fs_realpath_get_options(const ScrDyn *object, bool native, const char **canonical,
+                                        bool *needs_encode) {
+  *canonical = "utf8";
+  *needs_encode = false;
+  ScrDyn *first = scr_fs_option_field(object, "encoding", 8);
+  if (first == NULL) return false;
+  bool first_buffer = first->kind == SCR_DYN_STR && scr_fs_realpath_str_is(first->v.str, "buffer");
+  scr_dyn_release(first);
+  if (!first_buffer) {
+    ScrDyn *validated = scr_fs_option_field(object, "encoding", 8);
+    if (validated == NULL) return false;
+    bool ok = true;
+    if (scr_dyn_truthy(validated)) {
+      ok = validated->kind == SCR_DYN_STR && scr_bytes_is_encoding(validated->v.str);
+      if (!ok) scr_dyn_arg_value_fail("encoding", "is invalid encoding", validated);
+    }
+    scr_dyn_release(validated);
+    if (!ok) return false;
+  }
+  /* getOptions reads options.signal; the synchronous realpath only
+   * validates it, it does not act on an aborted signal. */
+  ScrDyn *signal = scr_fs_option_field(object, "signal", 6);
+  if (signal == NULL) return false;
+  scr_dyn_release(signal);
+  if (native) {
+    ScrDyn *chosen = scr_fs_option_field(object, "encoding", 8);
+    if (chosen == NULL) return false;
+    bool ok = true;
+    if (scr_dyn_truthy(chosen)) {
+      if (chosen->kind == SCR_DYN_STR && scr_fs_realpath_str_is(chosen->v.str, "buffer")) {
+        *canonical = "buffer";
+      } else if (scr_fs_encoding_canonical(chosen) != NULL) {
+        *canonical = scr_fs_encoding_canonical(chosen);
+      } else {
+        scr_fs_unknown_encoding(chosen);
+        ok = false;
+      }
+    }
+    scr_dyn_release(chosen);
+    return ok;
+  }
+  *needs_encode = true;
+  return true;
+}
+
+/* encodeRealpathResult's reads, in Node's order: truthy, 'utf8', 'buffer',
+ * then the decoder's name. They run after the path resolves, so a getter
+ * that throws here can never replace the resolution's error. */
+static bool scr_fs_realpath_encode_options(const ScrDyn *object, const char **canonical) {
+  ScrDyn *truthy = scr_fs_option_field(object, "encoding", 8);
+  if (truthy == NULL) return false;
+  bool present = scr_dyn_truthy(truthy);
+  scr_dyn_release(truthy);
+  if (!present) return true;
+  ScrDyn *utf8_check = scr_fs_option_field(object, "encoding", 8);
+  if (utf8_check == NULL) return false;
+  bool is_utf8 = utf8_check->kind == SCR_DYN_STR && scr_fs_realpath_str_is(utf8_check->v.str, "utf8");
+  scr_dyn_release(utf8_check);
+  if (is_utf8) return true;
+  ScrDyn *buffer_check = scr_fs_option_field(object, "encoding", 8);
+  if (buffer_check == NULL) return false;
+  bool is_buffer = buffer_check->kind == SCR_DYN_STR && scr_fs_realpath_str_is(buffer_check->v.str, "buffer");
+  scr_dyn_release(buffer_check);
+  if (is_buffer) {
+    *canonical = "buffer";
+    return true;
+  }
+  ScrDyn *decoder = scr_fs_option_field(object, "encoding", 8);
+  if (decoder == NULL) return false;
+  const char *name = scr_fs_encoding_canonical(decoder);
+  bool ok = true;
+  if (name == NULL) {
+    scr_fs_unknown_encoding(decoder);
+    ok = false;
+  } else {
+    *canonical = name;
+  }
+  scr_dyn_release(decoder);
+  return ok;
+}
+
 ScrDyn *scr_fs_realpath_value(const ScrDyn *path, const ScrDyn *options, bool native) {
-  const ScrDyn *encoding = NULL;
+  const char *canonical = "utf8";
   /* A typed object literal reaches this call as a typed reference; its
-   * ordinary view carries the field (Node accepts any object here). */
+   * ordinary view carries the member (Node accepts any object here), and it
+   * stays alive until the result conversion's reads. */
   ScrDyn *view = NULL;
+  bool needs_encode = false;
   if (options->kind == SCR_DYN_STR) {
-    encoding = options;
-  } else if (options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_TYPED_REF) {
+    /* getOptions turns a string into { encoding: string }; only the result
+     * conversion reads it, and it is a data property, so no getter can
+     * observe those reads. An empty string is falsy there and stays utf8. */
+    const char *name = scr_fs_encoding_canonical(options);
+    if (name == NULL && options->v.str->len == 0) {
+      canonical = "utf8";
+    } else if (name == NULL) {
+      if (!scr_fs_realpath_str_is(options->v.str, "buffer")) {
+        /* Node's assertEncoding error for a string options argument. */
+        scr_dyn_arg_value_fail("encoding", "is invalid encoding", options);
+        return NULL;
+      }
+      canonical = "buffer";
+    } else {
+      canonical = name;
+    }
+  } else if (options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_TYPED_REF ||
+             options->kind == SCR_DYN_PROXY || options->kind == SCR_DYN_ARR ||
+             options->kind == SCR_DYN_BYTES) {
     if (options->kind == SCR_DYN_TYPED_REF) view = scr_dyn_typed_ref_materialize((ScrDyn *)options);
-    encoding = scr_dyn_obj_get(view ? view : options, "encoding", 8);
+    bool ok = scr_fs_realpath_get_options(view ? view : options, native, &canonical, &needs_encode);
+    if (!ok) {
+      scr_dyn_release(view);
+      return NULL;
+    }
   } else if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_NULL &&
              options->kind != SCR_DYN_FUNC) {
     scr_dyn_arg_type_fail("options", "of type string or an instance of Object", options);
     return NULL;
   }
-  static const struct { const char *from; const char *to; } names[] = {
-    {"utf8", "utf8"}, {"utf-8", "utf8"}, {"hex", "hex"}, {"base64", "base64"},
-    {"base64url", "base64url"}, {"latin1", "latin1"}, {"binary", "latin1"},
-    {"ascii", "ascii"}, {"utf16le", "utf16le"}, {"utf-16le", "utf16le"},
-    {"ucs2", "utf16le"}, {"ucs-2", "utf16le"}, {"buffer", "buffer"},
-  };
-  const char *canonical = "utf8";
-  if (encoding && encoding->kind != SCR_DYN_UNDEF && encoding->kind != SCR_DYN_NULL &&
-      !(encoding->kind == SCR_DYN_STR && encoding->v.str->len == 0)) {
-    const char *found = NULL;
-    if (encoding->kind == SCR_DYN_STR) {
-      for (size_t i = 0; i < sizeof names / sizeof names[0] && !found; i++) {
-        size_t n = strlen(names[i].from);
-        if (encoding->v.str->len != n) continue;
-        bool same = true;
-        for (size_t k = 0; k < n && same; k++) {
-          char c = encoding->v.str->data[k];
-          if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
-          same = c == names[i].from[k];
-        }
-        if (same) found = names[i].to;
-      }
-    }
-    if (!found) {
-      ScrStr *shown = scr_dyn_string_coerce_js(encoding);
-      if (!shown) {
-        /* A value that cannot become a primitive: the failed coercion's
-         * exception reaches the caller, and the materialized view this
-         * call holds is released on the way out. */
-        scr_dyn_release(view);
-        return NULL;
-      }
-      char msg[256];
-      int n = snprintf(msg, sizeof msg, "The argument 'encoding' is invalid encoding. Received '%.*s'",
-                       (int)(shown->len > 160 ? 160 : shown->len), shown->data);
-      scr_str_release(shown);
-      scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_INVALID_ARG_VALUE");
-      scr_dyn_release(view);
-      return NULL;
-    }
-    canonical = found;
-  }
-  scr_dyn_release(view);
   ScrStr *p;
   if (scr_dyn_native_url_is(path)) {
     p = scr_url_to_path(path->v.handle.ptr);
@@ -242,14 +367,30 @@ ScrDyn *scr_fs_realpath_value(const ScrDyn *path, const ScrDyn *options, bool na
     scr_str_release(utf8);
   } else if (native) {
     scr_dyn_arg_type_fail("path", "of type string or an instance of Buffer or URL", path);
+    scr_dyn_release(view);
     return NULL;
   } else {
     p = scr_dyn_string_coerce_js(path);
   }
-  if (!p) return NULL;
+  if (!p) {
+    scr_dyn_release(view);
+    return NULL;
+  }
   ScrStr *resolved = native ? scr_fs_realpath_promise(p) : scr_fs_realpath(p);
   scr_str_release(p);
-  if (!resolved) return NULL;
+  if (!resolved) {
+    /* The resolution's error (ENOENT and friends) wins: Node's
+     * encodeRealpathResult never reads the options after a failed resolve. */
+    scr_dyn_release(view);
+    return NULL;
+  }
+  /* The JavaScript form reads the encoding again after the path resolves. */
+  if (needs_encode && !scr_fs_realpath_encode_options(view ? view : options, &canonical)) {
+    scr_dyn_release(view);
+    scr_str_release(resolved);
+    return NULL;
+  }
+  scr_dyn_release(view);
   ScrDyn *out;
   if (!strcmp(canonical, "utf8")) {
     out = scr_dyn_new_str(resolved);

@@ -224,17 +224,21 @@ declare module "node:fs" {
     options: string | { encoding?: string | null } | null,
     callback: (err: NodeJS.ErrnoException | null, target: string | Buffer) => void,
   ): void;
-  export function readlinkSync(
+  export function readlinkSync<U extends { readonly __untyped: never }>(
     path: string | Uint8Array | URL,
-    options: "buffer" | { encoding: "buffer" },
-  ): Buffer;
+    options: U,
+  ): string | Buffer;
   export function readlinkSync(
     path: string | Uint8Array | URL,
     options?: BufferEncoding | { encoding?: BufferEncoding | null } | null,
   ): string;
   export function readlinkSync(
     path: string | Uint8Array | URL,
-    options: string | { encoding?: string | null } | null,
+    options: "buffer" | { encoding: "buffer" },
+  ): Buffer;
+  export function readlinkSync(
+    path: string | Uint8Array | URL,
+    options?: string | { encoding?: string | null } | null,
   ): string | Buffer;
   export function chownSync(path: string | URL, uid: number, gid: number): void;
   export function lchownSync(path: string | URL, uid: number, gid: number): void;
@@ -727,23 +731,42 @@ declare module "node:fs" {
   export function fstatSync(fd: number, options: StatSyncOptions): Stats | BigIntStats;
   /* realpath(3) — resolves symlinks, `.`/`..`, throwing Node's fs error
    * shapes for missing paths. */
-  /* The encoding options make the result a Buffer ("buffer" / the utf8
-   * default give a string); the Buffer overloads come first so a literal
-   * "buffer" picks them. */
+  /* The encoding options decide the result: a literal "buffer" answers a
+   * Buffer, a known string encoding a string, and an answer the checker
+   * cannot prove -- an untyped argument, or a getter typed string -- the
+   * union Node's runtime can produce. The first overload matches only an
+   * argument with no static type (any): its phantom member is never
+   * satisfiable by a typed value. */
+  export function realpathSync<U extends { readonly __untyped: never }>(
+    path: string | URL,
+    options: U,
+  ): string | Buffer;
   export function realpathSync(
     path: string | URL,
-    options: { encoding: "buffer" } | "buffer",
+    options?: BufferEncoding | { encoding?: BufferEncoding | null } | null,
+  ): string;
+  export function realpathSync(
+    path: string | URL,
+    options: "buffer" | { encoding: "buffer" },
   ): Buffer;
   export function realpathSync(
     path: string | URL,
-    options?: BufferEncoding | { encoding?: BufferEncoding },
-  ): string;
+    options?: string | { encoding?: string | null } | null,
+  ): string | Buffer;
   export namespace realpathSync {
-    function native(path: string | URL, options: { encoding: "buffer" } | "buffer"): Buffer;
+    function native<U extends { readonly __untyped: never }>(
+      path: string | URL,
+      options: U,
+    ): string | Buffer;
     function native(
       path: string | URL,
-      options?: BufferEncoding | { encoding?: BufferEncoding },
+      options?: BufferEncoding | { encoding?: BufferEncoding | null } | null,
     ): string;
+    function native(path: string | URL, options: "buffer" | { encoding: "buffer" }): Buffer;
+    function native(
+      path: string | URL,
+      options?: string | { encoding?: string | null } | null,
+    ): string | Buffer;
   }
   /* statfs(2)/statvfs(3) — the filesystem-capacity snapshot (the fields
    * Node's statfsSync reports; bavail × bsize is the free-space probe). */

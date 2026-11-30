@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/void-result-discarded-getter.js"
+ ],
+ "diags": []
+}

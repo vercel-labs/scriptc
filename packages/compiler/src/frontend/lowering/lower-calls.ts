@@ -14500,11 +14500,13 @@ function lowerObjectMethodCallOn(
       !(found.declarer.decl && isJsSourceFile(ts.getSourceFileOfNode(found.declarer.decl)))
         ? widened
         : null;
+    const surplusPrelude: IrStmt[] = [];
     const args = lowerer.completeArgs(
       call.arguments.nodes,
       own?.params ?? found.sig.params,
       loc,
       call,
+      surplusPrelude,
     );
     if (virtual) lowerer.noteVirtualEdge(info, method);
     else lowerer.noteEdge(`%${found.declarer.def.name}.${method}`);
@@ -14541,12 +14543,25 @@ function lowerObjectMethodCallOn(
             originalId: (): string | undefined => found.declarer.prototypeOriginals?.get(method),
             directCall: (): IrExpr => fallback,
           };
+    // JavaScript evaluates the surplus arguments before the call and drops
+    // them: the declared lane runs them here, and the dynamic lane lowers
+    // its own copy inside the call.
+    const directLane: IrExpr =
+      surplusPrelude.length === 0
+        ? fallback
+        : {
+            kind: "seqExpr",
+            stmts: surplusPrelude,
+            result: fallback,
+            type: fallback.type,
+            loc,
+          };
     const result = classCallbackCall(
       lowerer,
       value,
       method,
       call.arguments.nodes,
-      fallback,
+      directLane,
       loc,
       ts.getTextOfNode(access),
       original,

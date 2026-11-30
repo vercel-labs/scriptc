@@ -2892,7 +2892,10 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   // assertion whose type can have no view — a shared or published type, a
   // traced one — leaves the shape alone, and every assertion keeping it
   // keeps the compile-time refusal.
-  const pairsBySource = new Map<string, { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[]>();
+  const pairsBySource = new Map<
+    string,
+    { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[]
+  >();
   const sourceEligible = new Map<string, boolean>();
   for (const pair of viewPairs) {
     const sourceId = (pair.literal.type as IrType & { kind: "record" }).shapeId;

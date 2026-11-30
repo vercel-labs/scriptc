@@ -5146,7 +5146,7 @@ function selfImportTdzFences7(
         node !== bindingName &&
         node.text === bindingName.text &&
         ts.tokenStartOfNode(node) < end &&
-        !insideFunction(node) &&
+        (!insideFunction(node) || evaluatesDuringClassDefinition7(node)) &&
         checker.getSymbolAtLocation(node) === sym
       ) {
         fence(node, bindingName.text);
@@ -5172,7 +5172,7 @@ function selfImportTdzFences7(
         ts.isIdentifier(node.expression) &&
         node.expression.text === nsName.text &&
         ts.isIdentifier(node.name) &&
-        !insideFunction(node) &&
+        (!insideFunction(node) || evaluatesDuringClassDefinition7(node)) &&
         checker.getSymbolAtLocation(node.expression) === nsSym
       ) {
         const memberSym = checker.getSymbolAtLocation(node.name);

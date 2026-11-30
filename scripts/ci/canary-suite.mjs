@@ -14,7 +14,7 @@
 //
 // usage: node scripts/ci/canary-suite.mjs [--shards N] [--list | --shard-plan | --print-command]
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,6 +92,30 @@ function wholeFileCosts(files) {
  * whole-file suites; the whole files are placed longest first on the shard
  * with the least planned cost.
  */
+/** A fresh private directory under `parent`, with a `tmp` inside it, and the
+ * check that it is private: the shard writes its caches there and the test
+ * processes build and execute from it, so a directory another local user
+ * prepared under a predictable name would be code of their choosing running as
+ * this user. `mkdtemp` makes the name, and a fresh directory is mode 0700. */
+export function privateTemporaryDirectory(parent, prefix) {
+  const root = mkdtempSync(join(parent, prefix));
+  assertPrivateDirectory(root);
+  mkdirSync(join(root, "tmp"), { recursive: true, mode: 0o700 });
+  assertPrivateDirectory(join(root, "tmp"));
+  return root;
+}
+
+/** Refuses a path that is not this user's own, mode 0700 directory. */
+export function assertPrivateDirectory(path) {
+  const info = lstatSync(path);
+  if (info.isSymbolicLink() || !info.isDirectory())
+    throw new Error(`refusing ${path}: not a directory`);
+  if (typeof process.getuid === "function" && info.uid !== process.getuid())
+    throw new Error(`refusing ${path}: owned by another user`);
+  if ((info.mode & 0o777) !== 0o700) throw new Error(`refusing ${path}: not mode 0700`);
+  return path;
+}
+
 export function canaryShardPlan(shards = 1) {
   if (!Number.isInteger(shards) || shards < 1)
     throw new Error(`--shards must be a positive integer, got ${shards}`);
@@ -110,8 +134,7 @@ export function canaryShardPlan(shards = 1) {
     // the shard processes run at once, and a path they share is read and
     // written by all of them (a build reading another's half-written cache
     // entry is how the island matrix's cases lost their expectations).
-    const work = join(tmpdir(), `scriptc-canary-${index + 1}-of-${shards}`);
-    mkdirSync(join(work, "tmp"), { recursive: true });
+    const work = privateTemporaryDirectory(tmpdir(), `scriptc-canary-${index + 1}-of-${shards}-`);
     return {
       label: `canary ${index + 1}/${shards}`,
       files: [...CANARY_CASE_SHARDED, ...assigned[index]],

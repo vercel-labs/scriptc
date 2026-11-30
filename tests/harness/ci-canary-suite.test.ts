@@ -1,11 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { load } from "js-yaml";
 import { expect, test } from "vitest";
 import {
   CANARY_CASE_SHARDED,
   CANARY_SUITES,
+  assertPrivateDirectory,
   canaryCommand,
+  privateTemporaryDirectory,
   canaryShardPlan,
   canarySuites,
   canaryWholeFiles,
@@ -104,4 +108,25 @@ test("the script lists its suites", () => {
   );
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout.trim().split("\n")).toEqual(CANARY_SUITES);
+});
+
+test("a shard root is made fresh under a name no other user can predict", () => {
+  const a = privateTemporaryDirectory(tmpdir(), "scriptc-canary-test-");
+  const b = privateTemporaryDirectory(tmpdir(), "scriptc-canary-test-");
+  expect(a).not.toBe(b);
+  expect(() => assertPrivateDirectory(a)).not.toThrow();
+  expect(() => assertPrivateDirectory(join(a, "tmp"))).not.toThrow();
+});
+
+test("the check refuses a shard root that is a symlink", () => {
+  const target = mkdtempSync(join(tmpdir(), "scriptc-canary-test-"));
+  const link = join(mkdtempSync(join(tmpdir(), "scriptc-canary-test-")), "root");
+  symlinkSync(target, link);
+  expect(() => assertPrivateDirectory(link)).toThrow(/not a directory/);
+});
+
+test("the check refuses a shard root another user could open", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-canary-test-"));
+  chmodSync(dir, 0o755);
+  expect(() => assertPrivateDirectory(dir)).toThrow(/not mode 0700/);
 });

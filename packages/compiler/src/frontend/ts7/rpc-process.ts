@@ -4,6 +4,7 @@ import { closeSync, constants, mkdtempSync, openSync, readSync, rmSync, writeSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ts7Wire, type Ts7WireIo } from "./rpc-wire.js";
+import { processHasExited } from "./process-exit.js";
 import { ensureExecutable } from "../../executable-mode.js";
 
 // Node's public spawn API does not expose synchronous pipe descriptors, so
@@ -64,6 +65,13 @@ class Ts7NamedPipeIo implements Ts7WireIo {
   get pid(): number | undefined {
     return this.child.pid;
   }
+
+  /** The server is this process's child; Windows has no zombies, so a
+   * signal-0 probe answers exactly (see process-exit.ts). */
+  readonly serverExited = (): boolean => {
+    const pid = this.pid;
+    return pid !== undefined && processHasExited(pid);
+  };
 
   constructor(executable: string, args: string[]) {
     const pipe = `\\\\.\\pipe\\scriptc-ts7-${process.pid}-${randomUUID()}`;
@@ -241,6 +249,11 @@ export class Ts7FifoIo implements Ts7WireIo {
   private closed = false;
   /** The server's process ID, for tests: this process never signals it. */
   readonly pid: number;
+
+  /** Whether the server has exited. The supervisor that parents it keeps it
+   * unreaped while this transport is open, so the probe reads the process
+   * state rather than signalling it (process-exit.ts). */
+  readonly serverExited = (): boolean => processHasExited(this.pid);
 
   constructor(executable: string, args: string[]) {
     const directory = mkdtempSync(join(tmpdir(), "scriptc-ts7-"));

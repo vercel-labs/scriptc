@@ -325,6 +325,10 @@ export interface CcOptions {
   /** The program pipes or unpipes a stream: compiles
    * scr_stream_pipe_events.c (Node's pipe lifecycle). */
   streamPipeEvents?: boolean;
+  /** SCR_HTTP_BODY_ITER: scr_http.c's IncomingMessage body bridge, the
+   * unit's only code that reaches the stream unit (a program that can reach
+   * a message's Symbol.asyncIterator). */
+  httpBodyIter?: boolean;
   /** SCR_FS_STREAM_SIGNAL: fs.ReadStream and fs.WriteStream apply their
    * options' `signal` (a program whose stream options can hold one). */
   fsStreamSignal?: boolean;

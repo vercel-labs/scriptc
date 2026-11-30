@@ -73,6 +73,24 @@ describe("async_free detection over the IR", () => {
     );
   });
 
+  /* process.nextTick lowers to scr_next_tick in scr_async.c, which a sync
+   * library archive does not link; the gate names it so the archive is never
+   * emitted with an undefined reference. */
+  test("process.nextTick refuses as the microtask surface", async () => {
+    expect(await surfaceOf("nexttick", `process.nextTick(() => console.log("t"));\n`)).toContain(
+      "process.nextTick",
+    );
+  });
+
+  test("an imported nextTick refuses as the microtask surface", async () => {
+    expect(
+      await surfaceOf(
+        "nexttick-import",
+        `import { nextTick } from "node:process";\nnextTick(() => console.log("t"));\n`,
+      ),
+    ).toContain("process.nextTick");
+  });
+
   test("the event-loop metrics refuse", async () => {
     expect(
       await surfaceOf(

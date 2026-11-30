@@ -2283,15 +2283,11 @@ static bool scr_warning_is_deprecation(const ScrDyn *w) {
   return deprecation;
 }
 
-/* NODE_NO_WARNINGS=1: Node reads it once at startup (a value whose first
- * character is "1") and leaves out its default report, while 'warning'
- * listeners still run. The process's own environment table is not the
- * program's `process.env`, so an assignment at run time changes nothing
- * here, as in Node. */
-static bool scr_warnings_silenced(void) {
-  const char *value = scr_getenv("NODE_NO_WARNINGS");
-  return value != NULL && value[0] == '1';
-}
+/* NODE_NO_WARNINGS=1: Node reads it once at startup (exactly the value "1")
+ * and leaves out its default report, while 'warning' listeners still run. The
+ * process's own environment table is not the program's `process.env`, so an
+ * assignment at run time changes nothing here, as in Node. */
+static bool scr_warnings_silenced(void) { return scr_env_no_warnings(); }
 
 /* The default stderr report + dispatch over a built warning dyn node.
  * Borrowed. A listener throw propagates (the dc publish stance). */

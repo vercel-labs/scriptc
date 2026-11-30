@@ -197,7 +197,18 @@ export class PackageMemberReachability {
         // read, and its .js source declares values, not records: only a
         // TypeScript package source declares records the compiler lowers
         // with reads the walk can see.
-        return !sf.isDeclarationFile && !isJsSourceFile(sf) && isPackageFile(sf, this.isStdlibFile);
+        if (sf.isDeclarationFile || isJsSourceFile(sf)) return false;
+        if (!isPackageFile(sf, this.isStdlibFile)) return false;
+        // Only a NAMED record is narrowed. An anonymous type literal in
+        // package source is a value shape the package builds itself (a
+        // toJSON result, an options object) whose members may be read
+        // reflectively, and a narrowed shape would drop them.
+        return (
+          ts.isInterfaceDeclaration(d) ||
+          ts.isTypeAliasDeclaration(d) ||
+          ts.isClassDeclaration(d) ||
+          ts.isClassExpression(d)
+        );
       });
     if (declaredByPackage && (type.flags & ts.TypeFlags.Object) !== 0) {
       for (const prop of this.checker.getPropertiesOfType(type)) {
@@ -731,8 +742,29 @@ class ReachabilityWalker {
     }
   }
 
-  private addFlow(from: ts.Type, to: ts.Type, _site: SrcLoc): void {
+  private addFlow(from: ts.Type, to: ts.Type, site: SrcLoc): void {
+    // A destination that takes its value as an opaque object (unknown, any,
+    // object, {}) can read any member, implicit hooks such as toJSON
+    // included: the whole source record is demanded.
+    if (this.isOpaqueDestination(to)) {
+      this.widenTypeRecursive(from, "escape-to-dynamic", site);
+      return;
+    }
     this.state.pendingFlows.push({ from, to, depth: 0 });
+  }
+
+  /** Whether a slot takes its value as an opaque object: unknown, any,
+   * object, or an object type with no members and no signatures. */
+  private isOpaqueDestination(type: ts.Type): boolean {
+    const flags = type.flags;
+    if ((flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) !== 0) return true;
+    if ((flags & ts.TypeFlags.NonPrimitive) !== 0) return true;
+    if ((flags & ts.TypeFlags.Object) === 0) return false;
+    return (
+      this.checker.getPropertiesOfType(type).length === 0 &&
+      this.checker.getCallSignatures(type).length === 0 &&
+      this.checker.getConstructSignatures(type).length === 0
+    );
   }
 
   private constituents(type: ts.Type): ts.Type[] {
@@ -780,7 +812,10 @@ class ReachabilityWalker {
     this.widenTypeRecursive(this.typeOf(node), reason, site);
   }
 
-  /** A whole-object observation of a type and every data value under it. */
+  /** A whole-object observation of a type and every data value under it:
+   * object members, and the element types of arrays, tuples and index
+   * signatures, so stringifying an array of records reaches each element's
+   * own members. */
   private widenTypeRecursive(type: ts.Type, reason: WholeObjectReason, site: SrcLoc): void {
     const seen = new Set<number>();
     const visit = (current: ts.Type, depth: number): void => {
@@ -788,6 +823,11 @@ class ReachabilityWalker {
       if (id === undefined || seen.has(id) || depth > MAX_FLOW_INDUCTION_DEPTH) return;
       seen.add(id);
       this.widenType(current, reason, site);
+      // Arrays, tuples and other references: their element types are data
+      // the value holds.
+      if (current.isTypeReference())
+        for (const arg of this.checker.getTypeArguments(current)) visit(arg, depth + 1);
+      for (const info of this.checker.getIndexInfosOfType(current)) visit(info.type, depth + 1);
       for (const prop of this.checker.getPropertiesOfType(current)) {
         const propType = this.checker.getTypeOfSymbol(prop);
         if (this.checker.getCallSignatures(propType).length > 0) continue;

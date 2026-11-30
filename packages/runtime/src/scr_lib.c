@@ -803,7 +803,14 @@ static void scr_module_dyn_children_remove(ScrModuleRecord *m, double child_id) 
 /* Node's Module.prototype, from the module-class unit: a program that never
  * names `Module` links none of it, and its module views keep the plain
  * object prototype. */
-extern ScrDyn *scr_module_class_prototype(void) __attribute__((weak));
+/* A program that links no Module class unit resolves this private stub; the
+ * module-class unit's strong definition overrides it at link. A weak
+ * *declaration* alone left an undefined weak reference in a localized
+ * library archive, where the embedder's linker could bind it to another
+ * instance's copy. */
+__attribute__((weak)) ScrDyn *scr_module_class_prototype(void) {
+  return NULL;
+}
 
 /* require.extensions (node:module's Module._extensions): Node's loader
  * table. A compiled program loads no module at run time, so the three

@@ -1127,6 +1127,8 @@ export function checkedNativeCallableValue(
       fn.valueName ?? display.slice(display.lastIndexOf(".") + 1),
     );
     if (fn.valueNameMainThreadOnly) lowerer.builtinCallableValueMainThreadNames.add(fnName);
+    if (fn.valueLength !== undefined)
+      lowerer.builtinCallableValueLengths.set(fnName, fn.valueLength);
     const params = valueParams.map((_, index) => ({
       localId: `arg.${index}`,
       name: `arg${index}`,
@@ -1192,7 +1194,11 @@ export function checkedNativeCallableValue(
     const call: IrExpr = {
       kind: "libCall",
       fn: callee,
-      args: [...args, ...(fn.checked?.args ?? []).map((value) => boolLit(value, loc))],
+      args: [
+        ...(fn.checked?.leadingArgs ?? []).map((value) => boolLit(value, loc)),
+        ...args,
+        ...(fn.checked?.args ?? []).map((value) => boolLit(value, loc)),
+      ],
       type: result,
       loc,
     };
@@ -1232,7 +1238,8 @@ function checkedTwinSignature(fn: BuiltinModuleFn): {
     type: DYN,
   }));
   const funcType = funcTypeFromParamShapes(shapes, result);
-  const key = `checked:${callee}:${JSON.stringify(fn.checked?.args ?? [])}:${typeKey(funcType)}`;
+  const leading = fn.checked?.leadingArgs;
+  const key = `checked:${callee}:${leading === undefined ? "" : `${JSON.stringify(leading)}:`}${JSON.stringify(fn.checked?.args ?? [])}:${typeKey(funcType)}`;
   return { callee, result, funcType, key };
 }
 

@@ -299,8 +299,7 @@ function isTypeOnlyImportSymbol(symbol: ts.Symbol): boolean {
       // the node guards rather than casting the parent chain, so the
       // compiler can compile itself here.
       const named = node.parent;
-      const clause =
-        named !== undefined && ts.isNamedImports(named) ? named.parent : undefined;
+      const clause = named !== undefined && ts.isNamedImports(named) ? named.parent : undefined;
       return (
         clause !== undefined &&
         ts.isImportClause(clause) &&

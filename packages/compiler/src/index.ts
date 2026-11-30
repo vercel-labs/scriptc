@@ -211,6 +211,7 @@ import {
 import { clearResolveCaches } from "./frontend/resolve.js";
 import { loadFfiProfile, type FfiProfile } from "./ffi/ffi-manifest.js";
 import { carriesDebugSources, executableLinkFeatures } from "./backend/executable-features.js";
+import { noLinkFeatures } from "./backend/native-link-info-core.js";
 import { sourceTextLoader } from "./backend/source-text-loader.js";
 import { youngNurseryRequested } from "./backend/young-nursery.js";
 import { heapCensusRequested } from "./backend/llvm/heap-census.js";
@@ -2667,30 +2668,35 @@ async function compileTracked(
 
 function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNativeFeatures {
   const features = moduleRuntimeFeatures(mod);
-  return {
+  // The key set lives once, in NativeLinkFeatures: start from the shared
+  // all-off link list and turn on what this program links, so this function
+  // spells no list of keys of its own.
+  const out: EarlyLibraryNativeFeatures = {
+    ...noLinkFeatures(),
     backend,
-    regex: features.regex,
-    assert: features.assert,
-    inspect: features.inspect,
-    symbol: features.symbol,
-    bigint: features.bigint,
-    searchParams: features.searchParams,
-    emitter: features.emitter,
-    zlib: features.zlib,
-    x509: features.x509,
-    copying: features.copying,
-    textDecoderLegacy: features.legacyTextDecoder,
-    bigintBytes: features.bigintBytes,
-    dynInvoke: features.dynInvoke,
-    ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
-    ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
-    ...(features.dynBuffer ? { dynBuffer: true } : {}),
-    ...(features.dynTier ? { dynTier: true } : {}),
-    ...(features.hostAbsentGlobals ? { hostAbsentGlobals: true } : {}),
     mutableBuffers: features.mutableBuffers,
     fnMemberProps: features.fnMemberProps,
-    ...(mod.lib?.identity !== undefined ? { buildId: mod.lib.identity.buildId } : {}),
   };
+  out.regex = features.regex;
+  out.assert = features.assert;
+  out.inspect = features.inspect;
+  out.symbol = features.symbol;
+  out.bigint = features.bigint;
+  out.searchParams = features.searchParams;
+  out.emitter = features.emitter;
+  out.zlib = features.zlib;
+  out.x509 = features.x509;
+  out.copying = features.copying;
+  out.textDecoderLegacy = features.legacyTextDecoder;
+  out.bigintBytes = features.bigintBytes;
+  out.dynInvoke = features.dynInvoke;
+  if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.arrJoinStr) out.arrJoinStr = true;
+  if (features.dynBuffer) out.dynBuffer = true;
+  if (features.dynTier) out.dynTier = true;
+  if (features.hostAbsentGlobals) out.hostAbsentGlobals = true;
+  if (mod.lib?.identity !== undefined) out.buildId = mod.lib.identity.buildId;
+  return out;
 }
 
 async function compileLibraryNative(
@@ -2771,27 +2777,29 @@ async function compileLibraryNative(
     optimization: profile.optimization,
     ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
     ...(profile.instancePerThread ? { threadInstances: true } : {}),
-    regex: features.regex,
-    assert: features.assert,
-    inspect: features.inspect,
-    symbol: features.symbol,
-    bigint: features.bigint,
-    searchParams: features.searchParams,
-    emitter: features.emitter,
-    zlib: features.zlib,
-    x509: features.x509,
-    copying: features.copying,
-    textDecoderLegacy: features.textDecoderLegacy,
-    bigintBytes: features.bigintBytes,
-    dynInvoke: features.dynInvoke,
-    ...(features.recordSourceGet === true ? { recordSourceGet: true } : {}),
-    ...(features.arrJoinStr === true ? { arrJoinStr: true } : {}),
-    ...(features.dynBuffer === true ? { dynBuffer: true } : {}),
-    ...(features.dynTier === true ? { dynTier: true } : {}),
-    ...(features.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
-    ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
-    ...(features.fnMemberProps === true ? { fnMemberProps: true } : {}),
   };
+  // The record's link features are turned on here; their names live in the
+  // interface (and in noLinkFeatures()), not as a list in this literal.
+  archiveOptions.regex = features.regex;
+  archiveOptions.assert = features.assert;
+  archiveOptions.inspect = features.inspect;
+  archiveOptions.symbol = features.symbol;
+  archiveOptions.bigint = features.bigint;
+  archiveOptions.searchParams = features.searchParams;
+  archiveOptions.emitter = features.emitter;
+  archiveOptions.zlib = features.zlib;
+  archiveOptions.x509 = features.x509;
+  archiveOptions.copying = features.copying;
+  archiveOptions.textDecoderLegacy = features.textDecoderLegacy;
+  archiveOptions.bigintBytes = features.bigintBytes;
+  archiveOptions.dynInvoke = features.dynInvoke;
+  if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
+  if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;
+  if (features.dynBuffer === true) archiveOptions.dynBuffer = true;
+  if (features.dynTier === true) archiveOptions.dynTier = true;
+  if (features.hostAbsentGlobals === true) archiveOptions.hostAbsentGlobals = true;
+  if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
+  if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);
 }

@@ -193,6 +193,7 @@ import {
   isCjsModuleGlobal,
   lowerModuleClassStatic,
   lowerModuleRequireMember,
+  fenceEscapedRequireMemberRead,
   lowerModuleRequireResultMember,
   lowerModuleViewMember,
   lowerNodeModuleProperty,
@@ -568,6 +569,9 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // `require("<builtin>").member` in a file whose module object escapes: the
+  // static chain would answer the loader whatever the program installed.
+  fenceEscapedRequireMemberRead(lowerer, expr);
   // A member on a stored written-module.require result reads dynamically:
   // the checker typed the binding from the module the specifier names.
   const requireResultMember = lowerModuleRequireResultMember(lowerer, expr);

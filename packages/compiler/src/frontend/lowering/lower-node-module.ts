@@ -27,9 +27,10 @@ import {
   VOID,
   arrayOf,
 } from "../../ir/ir.js";
-import { boolLit, numLit, strLit, varRef } from "../../ir/build.js";
+import { boolLit, nodeThrowExpr, numLit, strLit, varRef } from "../../ir/build.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { dynUndefinedExpr } from "../../ir/build.js";
+import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 
 const MODULE_FIELDS = new Set([
   "children",
@@ -1135,7 +1136,11 @@ function denotesModuleObject(
   if (symbol === undefined || seen.has(symbol)) return false;
   seen.add(symbol);
   const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
-  if (decl === undefined) return false;
+  if (decl === undefined || seen.size > 8) return false;
+  // An ambient declaration (the standard library's `require`, `module`,
+  // `console`) is not a program alias: its initializer, when it has one, is
+  // library plumbing, not a value the module object reached.
+  if (ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
   if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined)
     return denotesModuleObject(lowerer, decl.initializer, seen);
   if (!ts.isParameter(decl)) return false;
@@ -1208,6 +1213,8 @@ function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression):
     if (symbol === undefined || seen.has(symbol)) return false;
     seen.add(symbol);
     const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+    if (decl !== undefined && seen.size > 8) return false;
+    if (decl !== undefined && ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
     if (decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined)
       return provablyNotModule(decl.initializer, seen);
     // A parameter is not the module when EVERY call of its function passes a
@@ -1449,9 +1456,71 @@ function moduleValueEscapes(lowerer: Lowerer, node: ts.Identifier): boolean {
     ts.isExportSpecifier(parent)
   )
     return false;
-  if (ts.isPropertyAccessExpression(parent) && parent.expression === node)
-    return !requireWriteMayTargetModule(lowerer, node) ? false : false;
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === node) return false;
   if (ts.isElementAccessExpression(parent) && parent.expression === node) return false;
+  // A call that only READS the value (String(module), console.log(module),
+  // JSON.stringify(module)) cannot install the member.
+  if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments !== undefined) {
+    const argIndex = parent.arguments.nodes.findIndex((a) => a === node);
+    if (argIndex >= 0 && parent.expression !== undefined) {
+      const callee = parent.expression;
+      const stdlib = (e: ts.Expression, name: string): boolean =>
+        ts.isIdentifier(e) && lowerer.isStdlibGlobal(e, name);
+      const readOnly =
+        (ts.isIdentifier(callee) &&
+          (callee.text === "String" || callee.text === "Number" || callee.text === "Boolean") &&
+          lowerer.isStdlibGlobal(callee, callee.text)) ||
+        (ts.isPropertyAccessExpression(callee) &&
+          ts.isIdentifier(callee.name) &&
+          ((stdlib(callee.expression, "console") &&
+            (callee.name.text === "log" ||
+              callee.name.text === "info" ||
+              callee.name.text === "warn" ||
+              callee.name.text === "error" ||
+              callee.name.text === "debug" ||
+              callee.name.text === "dir")) ||
+            (stdlib(callee.expression, "JSON") && callee.name.text === "stringify") ||
+            (stdlib(callee.expression, "Array") && callee.name.text === "isArray") ||
+            (stdlib(callee.expression, "Object") &&
+              (callee.name.text === "keys" ||
+                callee.name.text === "values" ||
+                callee.name.text === "entries" ||
+                callee.name.text === "getOwnPropertyNames" ||
+                callee.name.text === "getOwnPropertyDescriptor" ||
+                callee.name.text === "getOwnPropertyDescriptors" ||
+                callee.name.text === "getPrototypeOf" ||
+                callee.name.text === "is" ||
+                callee.name.text === "hasOwn" ||
+                callee.name.text === "isExtensible" ||
+                callee.name.text === "isFrozen" ||
+                callee.name.text === "isSealed")) ||
+            (stdlib(callee.expression, "Reflect") &&
+              (callee.name.text === "get" ||
+                callee.name.text === "getOwnPropertyDescriptor" ||
+                callee.name.text === "getPrototypeOf" ||
+                callee.name.text === "has" ||
+                callee.name.text === "isExtensible" ||
+                callee.name.text === "ownKeys"))));
+      if (readOnly) return false;
+    }
+  }
+  // A write to the binding, and an `in` operand, read/assign the value
+  // without handing it to code that could install the member.
+  if (ts.isBinaryExpression(parent) && parent.left === node) return false;
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.InKeyword)
+    return false;
+  // A comparison or `typeof` reads the value; it does not hand it to code
+  // that could install the member. `require.main === module` and the other
+  // identity checks stay on the static loader.
+  if (ts.isTypeOfExpression(parent)) return false;
+  if (
+    ts.isBinaryExpression(parent) &&
+    (parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken ||
+      parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
+  )
+    return false;
   // Only a value with module PROVENANCE escapes: an any-typed parameter or
   // local that never touches the module is not an alias of it.
   return denotesModuleObject(lowerer, node);
@@ -1473,6 +1542,10 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
   const cached = moduleRequireWrites.get(sf);
   if (cached !== undefined) return cached;
   const found: ModuleRequireWrites = { slots: [], repeats: [], escaped: false };
+  // Cached BEFORE the walk: a checker query during it (`typeOf` asks
+  // readsWrittenModuleRequireValue) re-enters this census, and the partial
+  // answer is the one a site lowering may see. The walk only adds.
+  moduleRequireWrites.set(sf, found);
   const note = (n: ts.Node): void => {
     const slot = statementSlotOf(n, sf);
     if (slot !== null && slot.ordered) {
@@ -1535,6 +1608,36 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
   return found;
 }
 
+/** Whether the file's module object is handed to code the census cannot
+ * follow, so an install through a spelling it cannot name is possible. */
+export function moduleRequireEscapePossible(lowerer: Lowerer, node: ts.Node): boolean {
+  return moduleRequireWritesOf(lowerer, ts.getSourceFileOfNode(node)).escaped;
+}
+
+/** A member READ on a literal builtin require result in a file whose module
+ * object escapes: the static chain would answer the loader whatever the
+ * program installed, so the read refuses by name like the call does. */
+export function fenceEscapedRequireMemberRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+): void {
+  const recv = withoutParenthesesTypeWrappers(expr.expression);
+  if (!ts.isCallExpression(recv) || recv.questionDotToken) return;
+  const callee = recv.expression;
+  if (!ts.isIdentifier(callee) || callee.text !== "require") return;
+  if (!isCjsRequireGlobal(lowerer, callee)) return;
+  if (recv.arguments.nodes.length !== 1) return;
+  const spec = recv.arguments.nodes[0]!;
+  if (!ts.isStringLiteralLike(spec) || canonicalBuiltinModule(spec.text) === null) return;
+  if (writesModuleRequire(lowerer, recv)) return;
+  if (!moduleRequireEscapePossible(lowerer, recv)) return;
+  lowerer.noLowering(
+    "a require whose answer depends on a module object that escapes",
+    expr,
+    "keep the module object from escaping (no alias, no call argument that may install `require`), or require the builtin before the module object is handed on",
+  );
+}
+
 /** Whether a require site may see a REPLACED `module.require` when it runs.
  * Node's require delegates to that member at call time, so the answer is only
  * "no" when every write provably runs after the site: the site is an ordered
@@ -1547,7 +1650,6 @@ export function writesModuleRequire(lowerer: Lowerer, node: ts.Node): boolean {
   if (lowerer.moduleRequireWritesIgnored > 0) return false;
   const sf = ts.getSourceFileOfNode(node);
   const writes = moduleRequireWritesOf(lowerer, sf);
-  if (writes.escaped) return true;
   if (writes.slots.length === 0 && writes.repeats.length === 0) return false;
   const call = statementSlotOf(node, sf);
   if (call === null || !call.ordered) return true;
@@ -1705,15 +1807,24 @@ export function possiblyUnwrittenBuiltinRequire(
   const spec = call.arguments.nodes[0]!;
   if (!ts.isStringLiteralLike(spec) || canonicalBuiltinModule(spec.text) === null) return null;
   const loc = locOf(call);
+  return moduleRequireLiveView(lowerer, call, loc);
+}
+
+/** The module object's live view and the run-time question "is its require
+ * the loader's still". Node's require delegates to the module's EFFECTIVE
+ * `require` when it runs. The loader's member is the one the Module class
+ * prototype carries, so the member is still the loader when the module
+ * object owns no `require` AND its prototype is that class prototype. A
+ * program can replace the member (an own write) or the whole prototype
+ * (`Object.setPrototypeOf(module, …)`, `Reflect.setPrototypeOf`,
+ * `module.__proto__ = …`); both take the dynamic read. */
+function moduleRequireLiveView(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  loc: SrcLoc,
+): { view: IrExpr; replaced: IrExpr } | null {
   const view = moduleViewValue(lowerer, call, loc);
   if (view === null) return null;
-  // Node's require delegates to the module's EFFECTIVE `require` when it
-  // runs. The loader's member is the one the Module class prototype carries,
-  // so the member is still the loader when the module object owns no
-  // `require` AND its prototype is that class prototype. A program can
-  // replace the member (an own write) or the whole prototype
-  // (`Object.setPrototypeOf(module, …)`, `Reflect.setPrototypeOf`,
-  // `module.__proto__ = …`); both take the dynamic read.
   const protoView = moduleViewValue(lowerer, call, loc);
   if (protoView === null) return null;
   return {
@@ -1757,7 +1868,29 @@ export function lowerWrittenRequireCall(lowerer: Lowerer, call: ts.CallExpressio
   const callee = call.expression;
   if (!ts.isIdentifier(callee) || callee.text !== "require") return null;
   if (!isCjsRequireGlobal(lowerer, callee)) return null;
-  if (!writesModuleRequire(lowerer, call)) return null;
+  // Only a write the census TRACKS makes a bare require answer the member on
+  // its own. A file whose module object escapes may hold an install the
+  // census cannot name: the MEMBER-CHAIN dispatch lowers this call as its
+  // dynamic arm (hybridRequireSiteDepth > 0) and asks the effective member at
+  // run time; a bare VALUE use cannot carry the live choice between a typed
+  // loader answer and the replacement, so it refuses by name, and an
+  // expression statement (a graph edge the compiled program runs anyway)
+  // keeps the loader.
+  const tracked = writesModuleRequire(lowerer, call);
+  const escaped = moduleRequireWritesOf(lowerer, ts.getSourceFileOfNode(call)).escaped;
+  if (!tracked && escaped && lowerer.hybridRequireSiteDepth === 0) {
+    const parent = call.parent;
+    const statement =
+      parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === call;
+    if (!statement)
+      lowerer.noLowering(
+        "a require whose value is used after the module object escapes",
+        call,
+        "keep the module object from escaping (no alias, no call argument that may install `require`), or load this specifier before the module object is handed on",
+      );
+    return null;
+  }
+  if (!tracked && !escaped) return null;
   if (call.arguments.nodes.some((arg) => ts.isSpreadElement(arg))) return null;
   const ref = cjsModuleRef(lowerer, call);
   if (ref === null) return null;
@@ -1781,9 +1914,60 @@ export function lowerWrittenRequireCall(lowerer: Lowerer, call: ts.CallExpressio
     type: DYN,
     loc,
   };
+  // Escaped without a tracked write: this call is the member-chain
+  // dispatch's DYNAMIC arm, and the member call IS its answer (the dispatch
+  // wraps it in the live choice against the loader's arm).
+  if (!tracked)
+    return {
+      kind: "seqExpr",
+      stmts: [
+        {
+          kind: "exprStmt",
+          expr: { kind: "libCall", fn: "module.ctorPrototype", args: [], type: DYN, loc },
+          loc,
+        },
+      ],
+      result: invoked,
+      type: DYN,
+      loc,
+    };
   // The loader's member lives on the Module class prototype; a file that
   // escapes the module object dispatches here even when no member was
-  // written, and the member must answer the loader then.
+  // written, and the member answers the loader then — at run time the class
+  // carries no loader, so the site asks which answer it has: the member's
+  // when the program replaced it, the compiled loader answer otherwise.
+  const hit = moduleRequireLiveView(lowerer, call, loc);
+  if (hit === null) return null;
+  const diagsBefore = lowerer.diags.length;
+  const fencesBefore = lowerer.runtimeFences.length;
+  let loaded: IrExpr | null = null;
+  let usedFence: IrExpr | null = null;
+  lowerer.moduleRequireWritesIgnored += 1;
+  try {
+    loaded = lowerer.lowerExpr(call);
+  } catch {
+    loaded = null;
+  } finally {
+    lowerer.moduleRequireWritesIgnored -= 1;
+  }
+  if (
+    loaded === null ||
+    lowerer.diags.length !== diagsBefore ||
+    lowerer.runtimeFences.length !== fencesBefore
+  ) {
+    lowerer.diags.length = diagsBefore;
+    lowerer.runtimeFences.length = fencesBefore;
+    // The loader's answer for this specifier has no lowering (a computed
+    // specifier, say). The replacement's answer is still exact: only a site
+    // that RUNS without a replacement throws, and it throws this named
+    // refusal instead of answering with the loader's value.
+    const d = noLoweringDiag(
+      "a require whose loader answer cannot be compiled once the module object escapes",
+      loc,
+    );
+    lowerer.runtimeFences.push(d);
+    usedFence = nodeThrowExpr(1, "", `${d.message} [SC2020]`, DYN, loc);
+  }
   return {
     kind: "seqExpr",
     stmts: [
@@ -1793,7 +1977,14 @@ export function lowerWrittenRequireCall(lowerer: Lowerer, call: ts.CallExpressio
         loc,
       },
     ],
-    result: invoked,
+    result: {
+      kind: "ternary",
+      cond: hit.replaced,
+      then: lowerer.coerceInto(call, invoked, DYN),
+      else_: usedFence ?? lowerer.coerceInto(call, loaded as IrExpr, DYN),
+      type: DYN,
+      loc,
+    },
     type: DYN,
     loc,
   };

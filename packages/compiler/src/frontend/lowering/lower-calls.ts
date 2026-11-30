@@ -385,9 +385,12 @@ import {
   lowerModuleRequireCall,
   lowerRequireCacheKeys,
   lowerWrittenRequireCall,
+  moduleRequireEscapePossible,
   possiblyUnwrittenBuiltinRequire,
   readsWrittenModuleRequireValue,
+  writesModuleRequire,
 } from "./lower-node-module.js";
+import { canonicalBuiltinModule } from "../builtin-modules.js";
 import { builtinConstantsObject, pathModuleValue } from "./lower-builtin-values.js";
 import {
   defaultAfterUndefined,
@@ -635,7 +638,26 @@ function lowerLiveRequireDispatch(lowerer: Lowerer, expr: ts.CallExpression): Ir
   const inner = callee.expression;
   if (!ts.isCallExpression(inner) || inner.questionDotToken) return null;
   const hit = possiblyUnwrittenBuiltinRequire(lowerer, inner);
-  if (hit === null) return null;
+  if (hit === null) {
+    // The module object escapes: the program may have installed a
+    // replacement through a spelling the census cannot see, and this site's
+    // static chain would answer the loader regardless. Refuse by name.
+    if (
+      !writesModuleRequire(lowerer, inner) &&
+      moduleRequireEscapePossible(lowerer, inner) &&
+      ts.isIdentifier(inner.expression) &&
+      inner.expression.text === "require" &&
+      inner.arguments.nodes.length === 1 &&
+      ts.isStringLiteralLike(inner.arguments.nodes[0]!) &&
+      canonicalBuiltinModule(inner.arguments.nodes[0]!.text) !== null
+    )
+      lowerer.noLowering(
+        "a require whose answer depends on a module object that escapes",
+        expr,
+        "keep the module object from escaping (no alias, no call argument that may install `require`), or require the builtin before the module object is handed on",
+      );
+    return null;
+  }
   const loc = locOf(expr);
   lowerer.hybridRequireSiteDepth += 1;
   // The unwritten arm is a second, speculative lowering: when IT cannot be

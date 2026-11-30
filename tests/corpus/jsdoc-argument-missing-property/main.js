@@ -151,6 +151,14 @@ function* delegated() {
   yield* generated()
 }
 for (const value of delegated()) console.log("delegate", value)
+// A generator whose body also returns a widened value: its first step's
+// value is read through a stored result, exactly as Node reads it.
+function* returning() {
+  yield readMissingTwo({ first: "z" })
+  return readMissingTwo({ first: "w" })
+}
+const step = returning().next()
+console.log("storedStep", step.value, step.done)
 
 // A class value where a generic declaration requires a typed record.
 function TagClass() {}

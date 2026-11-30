@@ -122,7 +122,7 @@ import {
   lowerTaggedTemplate,
 } from "./lower-calls.js";
 import { unitOnlyUnion } from "../type-mapper.js";
-import { lowerYield } from "./lower-generators.js";
+import { isWidenedReturnGeneratorReference, lowerYield } from "./lower-generators.js";
 import { unionWideningTags } from "../../ir/analysis.js";
 import { isSafeToDiscard, isSafeToRepeat } from "./expressions/evaluation-safety.js";
 import { everyExprChild } from "../../ir/traverse.js";
@@ -424,6 +424,28 @@ function requireReceiverDoneCheck(
 }
 
 export function lowerExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr {
+  // A member read directly on a step result (`it.next().value`) of a
+  // JavaScript generator whose body returns a value its declared return type
+  // does not describe: the step's IteratorResult carries that value through
+  // the declared return channel, and reading it converts the widened value
+  // back and throws. Refuse the read by name instead of trapping; a stored
+  // result (`const r = it.next()`) keeps its own reads, and for...of drives
+  // the generator without reading the returned value.
+  if (
+    ts.isPropertyAccessExpression(expr) &&
+    expr.name.text === "value" &&
+    ts.isCallExpression(expr.expression) &&
+    ts.isPropertyAccessExpression(expr.expression.expression) &&
+    ts.isIdentifier(expr.expression.expression.name) &&
+    expr.expression.expression.name.text === "next" &&
+    isWidenedReturnGeneratorReference(lowerer, expr.expression.expression.expression)
+  ) {
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      ".value on the result of .next() on a JavaScript generator whose body returns a value its declared return type does not describe (the returned value is undefined at run time; iterate it with for...of, or drop the value it returns)",
+    );
+  }
   if (lowerExprDepth >= LOWER_EXPR_MAX_DEPTH) {
     lowerer.unsupported(
       "SC1090",

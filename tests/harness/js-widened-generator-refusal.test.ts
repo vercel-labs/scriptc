@@ -83,7 +83,21 @@ console.log("early", early.return().value)
     expect(result.err).not.toContain("SC1090");
   });
 
-  test("a binding driven with .next() is refused by name", { timeout: 600_000 }, async () => {
+  test(
+    "a stored first step of that generator keeps Node's read",
+    { timeout: 600_000 },
+    async () => {
+      const result = await buildAndRun(`${HEADER}const r = gen().next()
+console.log("stored", r.value, r.done)
+`);
+      expect(result.build, result.err).toBe(0);
+      expect(result.run, result.err).toBe(0);
+      expect(result.out).toBe("stored undefined false\n");
+      expect(result.err).not.toContain("SC1090");
+    },
+  );
+
+  test("a binding driven with .next().value is refused by name", { timeout: 600_000 }, async () => {
     const result = await buildAndRun(`${HEADER}const it = gen()
 console.log("first", it.next().value)
 `);

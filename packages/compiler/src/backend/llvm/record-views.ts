@@ -320,6 +320,14 @@ export function planRecordViews(mod: IrModule, options: ViewOptions): RecordView
       decline("layout");
       continue;
     }
+    // A source shape that tracks orders of its own keeps an index into ITS
+    // table; the asserted type reads the viewed slot as an index into its
+    // own table, and the two need not agree — the view would enumerate in
+    // the wrong order. Such a pair keeps the named refusal.
+    if (shapeKeyOrders(source).length > 1) {
+      decline("layout");
+      continue;
+    }
     // A view writes its record's slots through the target type and is frozen
     // through either name, so both types guard their writes or neither does
     // (frozen-records.ts keeps the two in step).

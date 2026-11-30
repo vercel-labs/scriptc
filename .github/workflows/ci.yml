@@ -861,6 +861,13 @@ jobs:
           echo "self-build lowering: reachable-emit=$emits relowers=$relowers"
           test "$emits" -eq 1
           test "$relowers" -eq 0
+      # A view-cast program the width-copies pass rewrites: the pass's probe
+      # of every expression is an identity lookup, and an asserted subtype
+      # there is a checked conversion that throws only in the native compiler.
+      - name: Compile the view-cast fixture with the native compiler
+        env:
+          SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
+        run: pnpm exec vitest run tests/harness/native-compiler-view-cast.test.ts
 
   effects:
     needs: [validation_scope, lanes, native_linux]

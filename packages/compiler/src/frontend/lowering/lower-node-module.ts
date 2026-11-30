@@ -1184,7 +1184,26 @@ function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression):
     // view, so a policy installed through it must be recorded.
     if ((type.flags & ts.TypeFlags.NonPrimitive) !== 0) return true;
     if (type.isUnionType()) return ts.constituentTypes(type).some(mayBeModuleType);
-    return isNodeModuleType(lowerer, type);
+    if (isNodeModuleType(lowerer, type)) return true;
+    // The remaining supertypes of the Module class: the empty object type
+    // (what a JSDoc `unknown` or `{}` annotation narrows a value to) and the
+    // library's `Object` interface. A type with members of its own cannot
+    // hold the module view: the assignment would be a type error.
+    if ((type.flags & ts.TypeFlags.Object) !== 0) {
+      const symbol = type.getSymbol();
+      // A member-free object type (`{}`, what a JSDoc `unknown` or `{{}}`
+      // annotation narrows to) admits any object, the module included.
+      if (lowerer.checker.getPropertiesOfType(type).length === 0) return true;
+      if (
+        symbol !== undefined &&
+        ts.symbolName(symbol) === "Object" &&
+        (symbol.declarations ?? []).some((declaration) =>
+          lowerer.isStdlibFile(ts.getSourceFileOfNode(declaration)),
+        )
+      )
+        return true;
+    }
+    return false;
   };
   if (!mayBeModuleType(lowerer.checker.getNonNullableType(lowerer.typeOf(receiver)))) return false;
   // The receiver the census cannot follow — a call's answer (an alias made

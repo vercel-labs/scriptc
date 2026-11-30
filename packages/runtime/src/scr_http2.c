@@ -57,6 +57,7 @@
 #include <math.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <math.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -66,6 +67,9 @@
 #ifndef _WIN32
 #include <poll.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/inotify.h>
+#endif
 #else
 #include <io.h>
 #include <process.h> /* _getpid */
@@ -757,6 +761,10 @@ struct ScrH2Stream {
    * writer-less FIFO from one whose writer closed without writing). */
   bool file_is_fifo;
   bool file_saw_writer;
+  /* FIFO sources only: the wait that watches for a writer off the loop. */
+  struct ScrH2FifoWait *fifo_wait; /* the outstanding wait job (borrowed) */
+  char *fifo_path;                 /* the source's path (owned, NULL when none) */
+  int fifo_ino_fd;                 /* inotify fd (> 2) or 0 when none */
   scr_h2_file_off file_off;
   scr_h2_file_off file_remaining;
   double file_retry_handle; /* a pending backpressure retry timer (0 none) */
@@ -3653,7 +3661,12 @@ static void scr_h2_respond_with_content(ScrH2Stream *st, ScrArr *pairs, const ch
   scr_http2_stream_end(st);
 }
 
+static void scr_h2_fifo_wait_cancel(ScrH2Stream *st);
+
 static void scr_h2_file_close(ScrH2Stream *st) {
+  /* A wait job may still poll these numbers: it closes them in its destroy,
+   * after the worker has stopped, so they are never closed under it. */
+  scr_h2_fifo_wait_cancel(st);
   if (st->file_retry_handle > 0) {
     scr_clear_interval(st->file_retry_handle);
     st->file_retry_handle = 0;
@@ -3668,6 +3681,8 @@ static void scr_h2_file_close(ScrH2Stream *st) {
     }
     st->file_fd = -1;
   }
+  free(st->fifo_path);
+  st->fifo_path = NULL;
   st->file_done = true;
   st->file_remaining = 0;
 }
@@ -3675,6 +3690,133 @@ static void scr_h2_file_close(ScrH2Stream *st) {
 /* Feed the peer's windows from the descriptor source. False when this pass
  * stopped (window exhausted, or the stream reset); true when there is
  * nothing more to do now. */
+static void scr_h2_close_fd(int fd);
+
+#if !defined(_WIN32)
+/* A FIFO with no writer yet: Node's blocking open/read waits off the loop.
+ * The wait runs on the shared work queue for at most one 100 ms poll and
+ * never blocks in a syscall that cannot be interrupted; an inotify watch
+ * catches a writer that opens and closes between polls (kernel-queued
+ * events), so a zero read after a writer lived is EOF. `after` re-runs the
+ * pump, which reads the bytes and ends the source; the stream keeps owning
+ * the descriptors until the job is destroyed. */
+typedef struct ScrH2FifoWait {
+  ScrH2Stream *st; /* +1 */
+  int fd;          /* borrowed while the job lives */
+  int ino_fd;      /* borrowed likewise, 0 when unavailable */
+  int close_fd;    /* a cancelled stream hands its descriptor over here */
+  int close_ino;
+  _Atomic int cancel;
+  int saw_writer;
+} ScrH2FifoWait;
+
+static int scr_h2_fifo_wait_inflight = 0; /* main thread: one wait at a time */
+
+static void scr_h2_fifo_wait_work(void *p) {
+  ScrH2FifoWait *w = p;
+  if (atomic_load_explicit(&w->cancel, memory_order_relaxed)) return;
+  struct pollfd pfds[2];
+  nfds_t n = 0;
+  if (w->ino_fd > 2) {
+    pfds[n].fd = w->ino_fd;
+    pfds[n].events = POLLIN;
+    pfds[n].revents = 0;
+    n++;
+  }
+  if (w->fd >= 0) {
+    pfds[n].fd = w->fd;
+    pfds[n].events = POLLIN;
+    pfds[n].revents = 0;
+    n++;
+  }
+  if (n == 0) return;
+  if (w->ino_fd > 2) {
+    if (poll(pfds, n, 100) <= 0) return;
+    if (pfds[0].revents & POLLIN) {
+#if defined(__linux__)
+      char evbuf[4096];
+      ssize_t got;
+      while ((got = read(w->ino_fd, evbuf, sizeof evbuf)) > 0) {
+        for (char *q = evbuf; q < evbuf + got;) {
+          struct inotify_event *ev = (struct inotify_event *)(void *)q;
+          if (ev->mask & (IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE)) w->saw_writer = 1;
+          q += sizeof *ev + ev->len;
+        }
+      }
+#endif
+    }
+    return;
+  }
+  (void)poll(pfds, n, 100);
+}
+
+static void scr_h2_fifo_wait_after(void *p) {
+  ScrH2FifoWait *w = p;
+  scr_h2_fifo_wait_inflight = 0;
+  ScrH2Stream *st = w->st;
+  if (st == NULL) return;
+  if (st->fifo_wait == w) st->fifo_wait = NULL;
+  if (atomic_load_explicit(&w->cancel, memory_order_relaxed)) return;
+  if (w->saw_writer) st->file_saw_writer = true;
+  if (st->destroyed || st->close_queued) return;
+  if (scr_h2_file_pump(st)) scr_h2_stream_flush(st);
+}
+
+static void scr_h2_fifo_wait_destroy(void *p) {
+  ScrH2FifoWait *w = p;
+  if (w->close_fd >= 0) scr_h2_close_fd(w->close_fd);
+  if (w->close_ino > 2) scr_h2_close_fd(w->close_ino);
+  if (w->st != NULL) scr_http2_stream_release(w->st);
+  free(w);
+}
+
+static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
+  if (st->fifo_wait != NULL || scr_h2_fifo_wait_inflight != 0) return false;
+  ScrH2FifoWait *w = calloc(1, sizeof *w);
+  if (!w) scr_h2_oom();
+  w->fd = st->file_fd;
+  w->close_fd = -1;
+  w->close_ino = -1;
+  if (st->fifo_path != NULL && st->fifo_ino_fd <= 2) {
+#if defined(__linux__)
+    int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ino > 2) {
+      if (inotify_add_watch(ino, st->fifo_path, IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE) >= 0)
+        st->fifo_ino_fd = ino;
+      else
+        scr_h2_close_fd(ino);
+    }
+#endif
+  }
+  w->ino_fd = st->fifo_ino_fd;
+  w->st = scr_http2_stream_retain(st);
+  st->fifo_wait = w;
+  scr_h2_fifo_wait_inflight = 1;
+  scr_work_submit(w, scr_h2_fifo_wait_work, scr_h2_fifo_wait_after, scr_h2_fifo_wait_destroy);
+  return true;
+}
+
+static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) {
+  ScrH2FifoWait *w = st->fifo_wait;
+  if (w == NULL) return;
+  atomic_store_explicit(&w->cancel, 1, memory_order_relaxed);
+  if (st->file_fd >= 0) {
+    w->close_fd = st->file_fd;
+    st->file_fd = -1;
+  }
+  if (st->fifo_ino_fd > 2) {
+    w->close_ino = st->fifo_ino_fd;
+    st->fifo_ino_fd = 0;
+  }
+}
+#else
+static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
+  (void)st;
+  return false;
+}
+static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) { (void)st; }
+#endif
+
 static bool scr_h2_file_pump(ScrH2Stream *st) {
   if (st->file_fd < 0 || st->file_done) return true;
   ScrH2Session *s = st->sess;
@@ -3741,6 +3883,9 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
 #endif
         }
         if (!ends) {
+          /* Wait for the writer off the loop: one bounded poll per job, and
+           * the loop retry stays as the fallback when a job cannot start. */
+          if (scr_h2_fifo_wait_start(st)) return false;
           scr_h2_file_schedule_retry(st);
           return false;
         }
@@ -4094,6 +4239,13 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
     st->file_is_fifo = S_ISFIFO(info.st_mode);
 #else
     st->file_is_fifo = false;
+#endif
+#ifndef _WIN32
+    if (st->file_is_fifo && st->fifo_path == NULL && cpath != NULL) {
+      size_t plen = strlen(cpath);
+      st->fifo_path = malloc(plen + 1);
+      if (st->fifo_path != NULL) memcpy(st->fifo_path, cpath, plen + 1);
+    }
 #endif
     st->file_saw_writer = false;
     st->file_off = start;

@@ -40,6 +40,7 @@ import {
   warmNativeCaches,
 } from "./native-toolchain.js";
 import { splitLlvmProgram } from "./llvm/split.js";
+import { SANITIZER_FLAG } from "./sanitizer-checks.js";
 import { implicitToolchainFingerprints } from "./native/compiler-fingerprint.js";
 import { fingerprintDependencyPaths } from "./native/dependency-files.js";
 
@@ -4599,7 +4600,7 @@ process.exit(result.status ?? 1);
         );
         expect(runtimeCompiles).toHaveLength(1);
         expect(runtimeCompiles[0]!.filter((arg) => /^-O\d$/.test(arg)).at(-1)).toBe("-O1");
-        expect(runtimeCompiles[0]).toContain("-fsanitize=address");
+        expect(runtimeCompiles[0]).toContain(SANITIZER_FLAG);
         expect(runtimeCompiles[0]).toContain("-DSCR_RC_AUDIT");
       } finally {
         for (const [key, value] of previous) {

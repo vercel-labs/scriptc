@@ -1068,13 +1068,11 @@ function isModuleRequireTarget(lowerer: Lowerer, node: ts.Expression): boolean {
   const e = withoutParenthesesTypeWrappers(node);
   if (ts.isPropertyAccessExpression(e) && !e.questionDotToken && e.name.text === "require")
     return requireWriteMayTargetModule(lowerer, e.expression);
-  if (
-    ts.isElementAccessExpression(e) &&
-    !e.questionDotToken &&
-    requireWriteMayTargetModule(lowerer, e.expression)
-  ) {
-    const key = withoutParenthesesTypeWrappers(e.argumentExpression);
-    return ts.isStringLiteralLike(key) && key.text === "require";
+  if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
+    if (!requireWriteMayTargetModule(lowerer, e.expression)) return false;
+    // `module[key] = f`: a computed key the analysis cannot decide may name
+    // `require`, and the dispatch asks the effective member at run time.
+    return keyMayBeRequire(lowerer, e.argumentExpression);
   }
   return false;
 }
@@ -1190,9 +1188,97 @@ function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression):
     const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
     if (decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined)
       return provablyNotModule(decl.initializer, seen);
+    // A parameter is not the module when EVERY call of its function passes a
+    // value that provably is not one (`install({})`): an ordinary mock keeps
+    // its plain member write. A function value that escapes may be called
+    // anywhere, so its parameters stay possible.
+    if (decl !== undefined && ts.isParameter(decl)) {
+      const fn = decl.parent;
+      if (fn === undefined || fn.parameters === undefined) return false;
+      const index = fn.parameters.nodes.indexOf(decl);
+      if (index < 0) return false;
+      const name = ts.isFunctionDeclaration(fn) ? fn.name : undefined;
+      if (name === undefined) return false;
+      const fnSymbol = lowerer.checker.getSymbolAtLocation(name);
+      if (fnSymbol === undefined) return false;
+      const sf = ts.getSourceFileOfNode(fn);
+      let escapes = false;
+      let calls = 0;
+      let allPlain = true;
+      ts.walkPreorder(sf, (n) => {
+        if (!ts.isIdentifier(n) || n === name || n.text !== name.text) return undefined;
+        if (lowerer.checker.getSymbolAtLocation(n) !== fnSymbol) return undefined;
+        const parent = n.parent;
+        if (parent === undefined || !ts.isCallExpression(parent) || parent.expression !== n) {
+          escapes = true;
+          return undefined;
+        }
+        calls += 1;
+        const arg = parent.arguments.nodes[index];
+        if (arg === undefined || !provablyNotModule(arg, new Set(seen))) allPlain = false;
+        return undefined;
+      });
+      return !escapes && calls > 0 && allPlain;
+    }
     return false;
   };
   return !provablyNotModule(receiver);
+}
+
+/** Whether the key expression can name `require`: a string literal compares
+ * directly, a string-literal-typed key is decided by its values, anything
+ * else may name it. */
+function keyMayBeRequire(lowerer: Lowerer, key: ts.Expression): boolean {
+  const k = withoutParenthesesTypeWrappers(key);
+  if (ts.isStringLiteralLike(k)) return k.text === "require";
+  if (ts.isNumericLiteral(k)) return false;
+  const type = lowerer.typeOf(k);
+  const arms = type.isUnionType() ? ts.constituentTypes(type) : [type];
+  if (arms.every((arm) => (arm.flags & ts.TypeFlags.StringLiteral) !== 0))
+    return arms.some((arm) => (arm as ts.StringLiteralType).value === "require");
+  return true;
+}
+
+/** `alias.__proto__.require = f`, `Object.getPrototypeOf(alias).require = f`
+ * and `module.constructor.prototype.require = f`: a write to the member of
+ * the PROTOTYPE the module object inherits. The exact dispatch models a
+ * replaced prototype object, not a member replaced on the class prototype,
+ * so a write there is refused by name when the base may be the module. */
+function modulePrototypeMemberWrite(lowerer: Lowerer, target: ts.Expression): boolean {
+  const e = withoutParenthesesTypeWrappers(target);
+  if ((!ts.isPropertyAccessExpression(e) && !ts.isElementAccessExpression(e)) || e.questionDotToken)
+    return false;
+  const namesRequire = ts.isPropertyAccessExpression(e)
+    ? ts.isIdentifier(e.name) && e.name.text === "require"
+    : keyMayBeRequire(lowerer, e.argumentExpression);
+  if (!namesRequire) return false;
+  const receiver = withoutParenthesesTypeWrappers(e.expression);
+  if (ts.isPropertyAccessExpression(receiver) && !receiver.questionDotToken) {
+    if (receiver.name.text === "__proto__")
+      return requireWriteMayTargetModule(lowerer, receiver.expression);
+    if (receiver.name.text === "prototype") {
+      const ctor = withoutParenthesesTypeWrappers(receiver.expression);
+      if (
+        ts.isPropertyAccessExpression(ctor) &&
+        !ctor.questionDotToken &&
+        ctor.name.text === "constructor"
+      )
+        return requireWriteMayTargetModule(lowerer, ctor.expression);
+    }
+  }
+  if (ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression)) {
+    const callee = receiver.expression;
+    if (
+      callee.name.text === "getPrototypeOf" &&
+      ts.isIdentifier(callee.expression) &&
+      (lowerer.isStdlibGlobal(callee.expression, "Object") ||
+        lowerer.isStdlibGlobal(callee.expression, "Reflect"))
+    ) {
+      const arg = receiver.arguments.nodes[0];
+      return arg !== undefined && requireWriteMayTargetModule(lowerer, arg);
+    }
+  }
+  return false;
 }
 
 /** `Object.defineProperty(alias, "require", …)`, `Reflect.defineProperty`
@@ -1206,17 +1292,36 @@ function isModuleRequireInstallCall(lowerer: Lowerer, node: ts.CallExpression): 
   if (!ts.isIdentifier(receiver)) return false;
   const target = node.arguments.nodes[0];
   if (target === undefined) return false;
-  if (callee.name.text === "defineProperty") {
+  if (callee.name.text === "defineProperty" || callee.name.text === "set") {
+    const isSet = callee.name.text === "set";
     if (!lowerer.isStdlibGlobal(receiver, "Object") && !lowerer.isStdlibGlobal(receiver, "Reflect"))
       return false;
+    if (isSet && !lowerer.isStdlibGlobal(receiver, "Reflect")) return false;
     const key = node.arguments.nodes[1];
-    if (key === undefined) return false;
-    const k = withoutParenthesesTypeWrappers(key);
-    return (
-      ts.isStringLiteralLike(k) &&
-      k.text === "require" &&
-      requireWriteMayTargetModule(lowerer, target)
-    );
+    if (key === undefined || !requireWriteMayTargetModule(lowerer, target)) return false;
+    // A literal `"require"` installs it; a key the analysis cannot decide may
+    // install it too, and the dispatch asks the effective member at run time.
+    return keyMayBeRequire(lowerer, key);
+  }
+  if (callee.name.text === "defineProperties") {
+    if (!lowerer.isStdlibGlobal(receiver, "Object")) return false;
+    if (!requireWriteMayTargetModule(lowerer, target)) return false;
+    const descriptors = node.arguments.nodes[1];
+    if (descriptors === undefined) return false;
+    const d = withoutParenthesesTypeWrappers(descriptors);
+    if (!ts.isObjectLiteralExpression(d)) return true;
+    for (const prop of d.properties.nodes) {
+      if (ts.isSpreadAssignment(prop)) return true;
+      const name =
+        prop.name !== undefined && ts.isIdentifier(prop.name)
+          ? prop.name.text
+          : prop.name !== undefined && ts.isStringLiteralLike(prop.name)
+            ? prop.name.text
+            : null;
+      if (name === null) return true;
+      if (name === "require") return true;
+    }
+    return false;
   }
   if (callee.name.text !== "assign" || !lowerer.isStdlibGlobal(receiver, "Object")) return false;
   if (!requireWriteMayTargetModule(lowerer, target)) return false;
@@ -1273,6 +1378,33 @@ function isModulePrototypeSetCall(lowerer: Lowerer, node: ts.CallExpression): bo
   return target !== undefined && denotesModuleObject(lowerer, target);
 }
 
+/** A destructuring assignment whose pattern names `require` writes it on
+ * the object on the right. */
+function destructuringTargetNamesRequire(lowerer: Lowerer, n: ts.BinaryExpression): boolean {
+  const left = withoutParenthesesTypeWrappers(n.left);
+  return (
+    ts.isObjectLiteralExpression(left) &&
+    destructuringNamesRequire(left) &&
+    requireWriteMayTargetModule(lowerer, n.right)
+  );
+}
+
+/** Whether an assignment pattern written as an object literal names the
+ * `require` member (or carries a spread that may). */
+function destructuringNamesRequire(pattern: ts.ObjectLiteralExpression): boolean {
+  for (const prop of pattern.properties.nodes) {
+    if (ts.isSpreadAssignment(prop)) return true;
+    const name =
+      prop.name !== undefined && ts.isIdentifier(prop.name)
+        ? prop.name.text
+        : prop.name !== undefined && ts.isStringLiteralLike(prop.name)
+          ? prop.name.text
+          : null;
+    if (name === null || name === "require") return true;
+  }
+  return false;
+}
+
 function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequireWrites {
   const cached = moduleRequireWrites.get(sf);
   if (cached !== undefined) return cached;
@@ -1295,18 +1427,32 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
     found.repeats.push(outer === null ? null : statementSlotOf(outer, sf));
   };
   ts.walkPreorder(sf, (n) => {
-    if (
+    const assignment =
       ts.isBinaryExpression(n) &&
       n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-      n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-      isModuleRequireTarget(lowerer, n.left)
-    )
-      note(n);
+      n.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+    if (assignment && isModuleRequireTarget(lowerer, n.left)) note(n);
     else if (ts.isDeleteExpression(n) && isModuleRequireTarget(lowerer, n.expression)) note(n);
     else if (
       ts.isBinaryExpression(n) &&
       n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
       isModuleProtoTarget(lowerer, n.left)
+    )
+      note(n);
+    // `for (alias.require of …)` writes the member on every pass.
+    else if (
+      (ts.isForOfStatement(n) || ts.isForInStatement(n)) &&
+      (ts.isPropertyAccessExpression(n.initializer) ||
+        ts.isElementAccessExpression(n.initializer)) &&
+      isModuleRequireTarget(lowerer, n.initializer)
+    )
+      note(n);
+    // A destructuring assignment whose pattern names `require` writes it on
+    // the source object.
+    else if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      destructuringTargetNamesRequire(lowerer, n)
     )
       note(n);
     else if (ts.isCallExpression(n) && isModulePrototypeSetCall(lowerer, n)) note(n);
@@ -1632,6 +1778,19 @@ export function fenceNodeModuleMutation(
   target: ts.PropertyAccessExpression | ts.ElementAccessExpression,
   action: "assignment" | "delete",
 ): void {
+  // A write to the PROTOTYPE's `require` member: the exact dispatch models a
+  // replaced prototype object, not a member replaced on the prototype the
+  // module inherits, so the write refuses by name instead of leaving the
+  // loader answering the calls it meant to guard.
+  if (modulePrototypeMemberWrite(lowerer, target)) {
+    lowerer.noLowering(
+      action === "delete"
+        ? "a delete of the module object's prototype's require member"
+        : "a write to the module object's prototype's require member",
+      target,
+      "the prototype carries the loader; write the member on the module object itself (module.require = f) or keep it on a plain object",
+    );
+  }
   if (ts.isElementAccessExpression(target) && isRequireCacheExpr(lowerer, target.expression)) {
     lowerer.noLowering(
       `${action} through require.cache`,

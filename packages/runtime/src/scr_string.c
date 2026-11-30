@@ -3553,9 +3553,15 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
   double target = scr_to_integer_or_infinity(maxLength);
   size_t len16 = scr_str_len16(s);
   if (!(target > (double)len16) || fill->len == 0) return scr_str_retain(s);
-  /* Reject pad sizes malloc could not satisfy before the double→size_t
-   * conversion can overflow (each unit is at most 3 bytes here: BMP chars
-   * and lone surrogates; astral chars are 4 bytes for 2 units). */
+  /* The target length IS the result's UTF-16 length: past Node's maximum it
+   * throws its catchable RangeError. A large width must not reach the OOM
+   * abort below, which ends the process instead of raising. */
+  if (target > (double)SCR_STR_MAX_UNITS) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
+  /* Unreachable after the length check (each unit is at most 3 bytes here:
+   * BMP chars and lone surrogates; astral chars are 4 bytes for 2 units). */
   if (target > (double)((SIZE_MAX - sizeof(ScrStr) - 1) / 4)) scr_oom();
   size_t pad16 = (size_t)target - len16;
   size_t fill16 = scr_str_len16(fill);

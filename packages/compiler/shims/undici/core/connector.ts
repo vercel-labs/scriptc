@@ -10,6 +10,49 @@ import type {
   LookupAddress,
 } from "./types.ts";
 
+/** undici types minVersion/maxVersion as plain strings; node:tls wants a
+ * secure version. The value is checked here so tls.connect receives one,
+ * and an invalid value keeps tls.connect's own error. */
+function tlsSecureVersion(value: string | undefined, what: "minimum" | "maximum") {
+  if (value === undefined) return undefined;
+  if (value === "TLSv1.3" || value === "TLSv1.2" || value === "TLSv1.1" || value === "TLSv1") {
+    return value;
+  }
+  const error = new TypeError(`"${value}" is not a valid ${what} TLS protocol version`);
+  (error as TypeError & { code: string }).code = "ERR_TLS_INVALID_PROTOCOL_VERSION";
+  throw error;
+}
+
+/** undici types an ALPN list as string[] or Buffer[]; node:tls takes a
+ * string list or one length-prefixed view. A buffer list is normalized into
+ * that wire form — the same list tls reads from either representation. */
+function tlsAlpnProtocols(value: string[] | Uint8Array[] | Uint8Array | undefined) {
+  if (value === undefined) return undefined;
+  /* node:tls accepts the already-encoded, length-prefixed protocol list as
+   * one Buffer or Uint8Array; such a value is already the wire form and
+   * only a LIST of protocols needs normalizing. */
+  if (!Array.isArray(value)) return value;
+  return tlsAlpnList(value);
+}
+
+function tlsAlpnList(value: string[] | Uint8Array[]) {
+  const strings: string[] = [];
+  let views = false;
+  for (let i = 0; i < value.length; i++) {
+    const protocol = value[i]!;
+    if (typeof protocol === "string") strings.push(protocol);
+    else views = true;
+  }
+  if (!views) return strings;
+  const parts: Buffer[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const protocol = value[i]!;
+    const bytes = typeof protocol === "string" ? Buffer.from(protocol) : Buffer.from(protocol);
+    parts.push(Buffer.from([bytes.byteLength]), bytes);
+  }
+  return Buffer.concat(parts);
+}
+
 export function buildConnector(options: ConnectorBuildOptions): Connector {
   const maxCachedSessions = options.maxCachedSessions;
   if (
@@ -98,8 +141,17 @@ export function buildConnector(options: ConnectorBuildOptions): Connector {
           : defaultServername !== undefined
             ? defaultServername
             : serverNameOf(params.host ?? params.hostname);
+      const { ALPNProtocols, minVersion, maxVersion, ...tlsRest } = tlsOptions;
+      const alpn = tlsAlpnProtocols(ALPNProtocols);
       socket = tls.connect({
-        ...tlsOptions,
+        ...tlsRest,
+        ...(alpn !== undefined ? { ALPNProtocols: alpn } : {}),
+        ...(minVersion !== undefined
+          ? { minVersion: tlsSecureVersion(minVersion, "minimum") }
+          : {}),
+        ...(maxVersion !== undefined
+          ? { maxVersion: tlsSecureVersion(maxVersion, "maximum") }
+          : {}),
         port,
         host: params.hostname,
         servername,

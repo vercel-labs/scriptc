@@ -132,7 +132,9 @@ export interface ConnectorBuildOptions {
   maxVersion?: string;
   ciphers?: string;
   crl?: string | Buffer | (string | Buffer)[];
-  ALPNProtocols?: string[] | Uint8Array[];
+  /* node:tls also takes the already-encoded, length-prefixed list as one
+   * Buffer/Uint8Array; undici forwards it to tls.connect unchanged. */
+  ALPNProtocols?: string[] | Uint8Array[] | Uint8Array;
   localAddress?: string;
   /** any other field of the connect record is forwarded too */
   [option: string]: unknown;

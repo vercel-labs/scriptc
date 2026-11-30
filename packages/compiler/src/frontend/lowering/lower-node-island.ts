@@ -1957,6 +1957,10 @@ function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
       );
     return value;
   };
+  if (ts.isIdentifier(inner)) {
+    const binding = islandBindingOf(lowerer, inner);
+    if (binding !== null) return islandBindingValue(lowerer, binding, node, locOf(node));
+  }
   if (
     (ts.isIdentifier(inner) && islandHandleBinding(lowerer, inner)) ||
     isIslandHandleExpr(lowerer, inner)
@@ -2777,7 +2781,7 @@ export function lowerIslandExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr |
     }
     if (!isForeignExpr(lowerer, callee)) return null;
     lowerer.usesNodeIsland = true;
-    const fn = lowerer.lowerExpr(callee);
+    const fn = toIsland(lowerer, callee);
     return fromIsland(
       lowerer,
       {
@@ -2793,7 +2797,7 @@ export function lowerIslandExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr |
   if (ts.isNewExpression(expr)) {
     if (!isForeignExpr(lowerer, expr.expression)) return null;
     lowerer.usesNodeIsland = true;
-    const ctor = lowerer.lowerExpr(expr.expression);
+    const ctor = toIsland(lowerer, expr.expression);
     return fromIsland(
       lowerer,
       {

@@ -6277,6 +6277,14 @@ export class ClassDynamicDispatch {
                   name,
                   lowerer.coerceToExpected(varRef(symbolValue.id, symbolValue.type, loc), DYN),
                 );
+            } else if (typeof symbol === "string") {
+              // A registered identity (`registered:<name>`) has no binding;
+              // its runtime key is the registry entry, which
+              // symbolIdentityValue spells. Without this branch a dynamic
+              // symbol key fell to the property bag and a native symbol field
+              // read as undefined.
+              const registry = symbolIdentityValue(lowerer, symbol, loc);
+              if (registry) symbols.set(name, lowerer.coerceToExpected(registry, DYN));
             } else if (wellKnownSymbolOfField(name) !== null) {
               // A field keyed by a well-known symbol (Symbol.toStringTag).
               symbols.set(name, {

@@ -95,7 +95,7 @@ import {
 import { usesStaticReceiver } from "../static-this.js";
 import { classSymbolKeyOf, symbolFieldDisplayName } from "../symbol-fields.js";
 import { literalRegistrySlot } from "../symbol-methods.js";
-import { classMethodValue } from "../class-method-values.js";
+import { lowerMethodValueSelector } from "../class-method-values.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import {
   assertedMemberRead,
@@ -474,7 +474,16 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         const key = classSymbolKeyOf(lowerer, expr.argumentExpression);
         const slot = key?.fieldName ?? literalRegistrySlot(lowerer, expr.argumentExpression);
         if (methodInfo && slot !== null && lowerer.findMethodOn(methodInfo, slot) !== null) {
-          const methodValue = classMethodValue(lowerer, expr, methodInfo, slot, locOf(expr));
+          // The selector dispatches on the instance's class, so an override
+          // answers (a classMethodValue of the static class would not).
+          const methodValue = lowerMethodValueSelector(
+            lowerer,
+            expr.argumentExpression,
+            expr.expression,
+            methodInfo,
+            slot,
+            locOf(expr),
+          );
           if (methodValue !== null)
             return lowerer.maybeNarrow(
               {

@@ -886,7 +886,20 @@ function lowerVoidValueCall(
     type: DYN,
     loc,
   };
-  return stmts.length === 0 ? call : { kind: "seqExpr", stmts, result: call, type: DYN, loc };
+  // An optional call keeps its guard: `cb?.()` answers undefined when the
+  // callee is absent, and Node never calls it then.
+  const value: IrExpr =
+    expr.questionDotToken === undefined
+      ? call
+      : {
+          kind: "ternary",
+          cond: { kind: "dynTest", test: "nullish", value: callee, type: BOOL, loc },
+          then: dynUndefinedExpr(loc),
+          else_: call,
+          type: DYN,
+          loc,
+        };
+  return stmts.length === 0 ? value : { kind: "seqExpr", stmts, result: value, type: DYN, loc };
 }
 
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {

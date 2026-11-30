@@ -803,7 +803,14 @@ static void scr_module_dyn_children_remove(ScrModuleRecord *m, double child_id) 
 /* Node's Module.prototype, from the module-class unit: a program that never
  * names `Module` links none of it, and its module views keep the plain
  * object prototype. */
-extern ScrDyn *scr_module_class_prototype(void) __attribute__((weak));
+/* A program that links no Module class unit resolves this private stub; the
+ * module-class unit's strong definition overrides it at link. A weak
+ * *declaration* alone left an undefined weak reference in a localized
+ * library archive, where the embedder's linker could bind it to another
+ * instance's copy. */
+__attribute__((weak)) ScrDyn *scr_module_class_prototype(void) {
+  return NULL;
+}
 
 /* require.extensions (node:module's Module._extensions): Node's loader
  * table. A compiled program loads no module at run time, so the three
@@ -1012,6 +1019,28 @@ ScrDyn *scr_module_cache_object(void) {
   }
   scr_module_cache_obj_sync();
   return scr_dyn_retain(scr_module_cache_obj);
+}
+
+/* module.stripTypeScriptTypes reports Node's one-time experimental warning on
+ * its first call, byte for byte: the pid-prefixed line and the
+ * --trace-warnings hint. */
+void scr_module_strip_types_warning(void) {
+  static SCR_TL bool emitted = false;
+  if (emitted) return;
+  /* NODE_NO_WARNINGS=1 silences warnings, as it does in Node (exactly the
+   * value "1", read through the environment accessor like every other read:
+   * a worker sees its own environment and the process read takes the lock). */
+  if (scr_env_no_warnings()) {
+    emitted = true;
+    return;
+  }
+  emitted = true;
+  fprintf(stderr,
+          "(node:%ld) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and "
+          "might change at any time\n",
+          (long)scr_process_pid());
+  fputs("(Use `node --trace-warnings ...` to show where the warning was created)\n", stderr);
+  fflush(stderr);
 }
 
 int scr_lib_arg_count(void) {
@@ -18456,6 +18485,17 @@ ScrDyn *scr_dyn_native_date_new_fields(const ScrDyn *arguments) {
     scr_date_new_local(fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6]));
 }
 
+/* `new Date(...)` through a stored global constructor: installed from main()
+ * only for programs whose features reach Date (date.* calls, a date IR type,
+ * a read of the global Date, or a Node island). */
+static ScrDyn *dyn_ctor_date(const ScrDyn *args, size_t argc) {
+  return argc == 0 ? scr_dyn_native_date_new(args)
+       : argc == 1 ? scr_dyn_native_date_new_value(args)
+       : scr_dyn_native_date_new_fields(args);
+}
+
+ScrDynGlobalCtorFn scr_dyn_ctor_date_vtable(void) { return dyn_ctor_date; }
+
 /* The Date.prototype methods scr_native_date_invoke answers. */
 static const char *const scr_native_date_methods[] = {
   "getTime", "valueOf", "toISOString", "toJSON", "toString", scr_date_to_date_string_name,
@@ -18653,3 +18693,4 @@ ScrDyn *scr_crypto_get_random_values_dyn(ScrDyn *value) {
  * a constructor. */
 const ScrEventTargetOps *scr_optional_event_target = NULL;
 const ScrDcOps *scr_optional_dc = NULL;
+const ScrInspectOps *scr_optional_inspect = NULL;

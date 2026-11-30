@@ -197,7 +197,7 @@ import {
 import { type IrModule, type SrcLoc } from "./ir/ir.js";
 import { jsObjectModelFact, moduleRuntimeFeatures } from "./ir/runtime-features.js";
 import { serializeModuleParts } from "./ir/serialize.js";
-import { readTextParts, type TextPart, writeTextParts } from "./text-parts.js";
+import { isFileTextPart, readTextParts, type TextPart, writeTextParts } from "./text-parts.js";
 import { validateModule } from "./ir/validate.js";
 import { compilerOwnedFileRoots } from "./frontend/dts-paths.js";
 import { loadProgramWithServices } from "./frontend/program-node.js";
@@ -883,6 +883,9 @@ async function compileExecutableNative(
     ...(features.ttyColors ? { ttyColors: true } : {}),
     ...(features.consoleOptions ? { consoleOptions: true } : {}),
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
+    // The IncomingMessage body bridge (SCR_HTTP_BODY_ITER): the same fact
+    // executableLinkFeatures selects the pack's variant with.
+    ...(features.httpBodyIter ? { httpBodyIter: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -2683,6 +2686,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.dynBuffer ? { dynBuffer: true } : {}),
     ...(features.dynTier ? { dynTier: true } : {}),
+    ...(features.hostAbsentGlobals ? { hostAbsentGlobals: true } : {}),
     mutableBuffers: features.mutableBuffers,
     fnMemberProps: features.fnMemberProps,
     ...(mod.lib?.identity !== undefined ? { buildId: mod.lib.identity.buildId } : {}),
@@ -2784,6 +2788,7 @@ async function compileLibraryNative(
     ...(features.arrJoinStr === true ? { arrJoinStr: true } : {}),
     ...(features.dynBuffer === true ? { dynBuffer: true } : {}),
     ...(features.dynTier === true ? { dynTier: true } : {}),
+    ...(features.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
     ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
     ...(features.fnMemberProps === true ? { fnMemberProps: true } : {}),
   };
@@ -3123,7 +3128,11 @@ async function compileLibraryTracked(
       output_bytes:
         typeof ll === "string"
           ? Buffer.byteLength(ll)
-          : ll.reduce((bytes, part) => bytes + Buffer.byteLength(part), 0),
+          : ll.reduce(
+              (bytes, part) =>
+                bytes + (isFileTextPart(part) ? part.length : Buffer.byteLength(part)),
+              0,
+            ),
     });
     await writeTextParts(llvmPath, ll);
     timing("llvm-write");

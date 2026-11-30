@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/class-extends-alias-before-init/main.ts"
+ ],
+ "diags": []
+}

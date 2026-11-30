@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/8197-cjs-getter-destructure-snapshot/table.cjs",
+  "<repo>/tests/corpus/8197-cjs-getter-destructure-snapshot/main.cjs"
+ ],
+ "diags": []
+}

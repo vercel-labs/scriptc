@@ -108,6 +108,7 @@ export function stageNativeCliAssets(options: {
     "scriptc-node-fallback.d.ts",
     "scriptc-dom-exception.d.ts",
     "scriptc-web-streams.d.ts",
+    "scriptc-web-socket.d.ts",
   ]) {
     cpSync(join(repository, "packages/compiler/ambient", name), join(declarations, name));
   }

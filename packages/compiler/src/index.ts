@@ -197,7 +197,7 @@ import {
 import { type IrModule, type SrcLoc } from "./ir/ir.js";
 import { jsObjectModelFact, moduleRuntimeFeatures } from "./ir/runtime-features.js";
 import { serializeModuleParts } from "./ir/serialize.js";
-import { readTextParts, type TextPart, writeTextParts } from "./text-parts.js";
+import { isFileTextPart, readTextParts, type TextPart, writeTextParts } from "./text-parts.js";
 import { validateModule } from "./ir/validate.js";
 import { compilerOwnedFileRoots } from "./frontend/dts-paths.js";
 import { loadProgramWithServices } from "./frontend/program-node.js";
@@ -3128,7 +3128,11 @@ async function compileLibraryTracked(
       output_bytes:
         typeof ll === "string"
           ? Buffer.byteLength(ll)
-          : ll.reduce((bytes, part) => bytes + Buffer.byteLength(part), 0),
+          : ll.reduce(
+              (bytes, part) =>
+                bytes + (isFileTextPart(part) ? part.length : Buffer.byteLength(part)),
+              0,
+            ),
     });
     await writeTextParts(llvmPath, ll);
     timing("llvm-write");

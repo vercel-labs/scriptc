@@ -117,7 +117,10 @@ const FIXTURES: readonly Fixture[] = [
     // An http program whose handlers read the body through data listeners:
     // it never reaches an IncomingMessage's Symbol.asyncIterator, so it
     // links the default scr_http.o and none of the stream unit the body
-    // bridge needs (the #4448 follow-up).
+    // bridge needs (the #4448 follow-up). It does link TLS, so it carries
+    // the x509/TLS-verifier units the connection links for
+    // checkServerIdentity (scr_x509.o, scr_tls_x509.o): that is what the
+    // recorded ceiling includes.
     forbidden: [
       /^scr_stream\.o$/,
       /^scr_events_emitter\.o$/,

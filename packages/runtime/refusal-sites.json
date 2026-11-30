@@ -1099,6 +1099,12 @@
  },
  {
   "file": "scr_json.c",
+  "function": "scr_dyn_get_prototype_unsupported",
+  "message": "Object.getPrototypeOf on this value is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
   "function": "scr_dyn_class_integrity_fence",
   "message": " of an object held in an untyped value is not supported yet",
   "code": "SC2020"
@@ -2007,12 +2013,6 @@
   "file": "scr_tls.c",
   "function": "scr_tls_wrap_socket",
   "message": "new tls.TLSSocket over a socket that is not connected, or is already wrapped, is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_tls.c",
-  "function": "scr_tls_connect_plain",
-  "message": "custom identity verification has no lowering — the runtime verifies against the servername/host",
   "code": "SC2020"
  },
  {

@@ -4354,6 +4354,13 @@ ScrDyn *scr_dyn_primitive_prototype(double kind) {
   return scr_dyn_retain(scr_dyn_primitive_protos[k]);
 }
 
+/* The prototype of a builtin kind the runtime does not model. The answer is
+ * a named refusal, never a plain object Node's chain would disagree with. */
+static void scr_dyn_get_prototype_unsupported(void) {
+  static const char message[] = "Object.getPrototypeOf on this value is not supported yet";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+}
+
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object == scr_builtin_object_prototype) return scr_dyn_new_null();
   if (object->kind == SCR_DYN_OBJ && scr_dyn_error_view_on_error_prototype(object)) return scr_dyn_error_prototype();
@@ -4448,7 +4455,13 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
     /* Any other capsule reflects through the view it shows, whose own
      * prototype is the class's or the value's. */
     ScrDyn *view = scr_dyn_typed_ref_materialize(object);
-    if (!view) return NULL;
+    if (!view) {
+      if (scr_exc_pending()) return NULL;
+      /* A capsule no ordinary view of the kind exists for (a generator
+       * object): Node's prototype of it has no value here. */
+      scr_dyn_get_prototype_unsupported();
+      return NULL;
+    }
     ScrDyn *result = scr_dyn_get_prototype(view);
     scr_dyn_release(view);
     return result;
@@ -4516,26 +4529,12 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
       ScrDyn *collection = scr_dyn_collection_proto_hook(object);
       if (collection) return collection;
     }
-    /* A handle whose class the program does not link (and Buffer views and
-     * typed arrays): the kind's own ordinary object, so the plain-object
-     * test answers false as Node does and kinds stay distinct. */
-    {
-      int tag = (int)object->v.handle.tag;
-      if (tag < 0 || tag >= SCR_DYNH_CAPACITY) tag = 0;
-      if (!scr_dyn_handle_protos[tag]) {
-        bool first = true;
-        for (int i = 0; i < SCR_DYNH_CAPACITY; i++)
-          if (scr_dyn_handle_protos[i]) {
-            first = false;
-            break;
-          }
-        ScrDyn *prototype = scr_dyn_new_obj();
-        prototype->prototype = scr_dyn_object_prototype();
-        scr_dyn_handle_protos[tag] = prototype;
-        if (first) scr_atexit(scr_dyn_primitive_protos_cleanup);
-      }
-      return scr_dyn_retain(scr_dyn_handle_protos[tag]);
-    }
+    /* A handle whose class the program does not link (Buffer views, typed
+     * arrays, and the host classes without a modeled prototype): neither
+     * its class's prototype nor a plain object matches Node's chain, so the
+     * edge keeps the named refusal instead of answering a stand-in. */
+    scr_dyn_get_prototype_unsupported();
+    return NULL;
   }
   if (object == scr_builtin_array_prototype) return scr_dyn_object_prototype();
   if (object->kind == SCR_DYN_NULL || object->kind == SCR_DYN_UNDEF) {
@@ -4550,9 +4549,10 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object->kind == SCR_DYN_BOOL) return scr_dyn_primitive_prototype(2);
   if (object->kind == SCR_DYN_BIGINT) return scr_dyn_primitive_prototype(3);
   if (object->kind == SCR_DYN_SYMBOL) return scr_dyn_primitive_prototype(4);
-  /* A promise and any other checked-dynamic value: an object, so the edge
-   * never refuses a value Node answers for. */
-  return scr_dyn_primitive_prototype(5);
+  /* A promise, a byte view and every other checked-dynamic value whose
+   * prototype this runtime does not model: the named refusal. */
+  scr_dyn_get_prototype_unsupported();
+  return NULL;
 }
 
 /* scr_dyn_get_prototype for a walk that compares each prototype with a

@@ -4866,23 +4866,33 @@ function voidAdoptedValueDiags7(
         const tagType = checker.getTypeAtLocation(node.tag);
         // A discarded tagged template observes nothing: its tag may answer a
         // value without the program ever reading it.
-        if (voidFuncType(tagType) && refMayAnswer(node.tag) && !voidValueDropped(checker, node))
+        // A tagged template dropped as its own statement observes nothing;
+        // one whose value is read (a `Boolean(...)` argument, a binding) keeps
+        // the refusal.
+        let templateSite: ts.Node = node;
+        while (
+          templateSite.parent !== undefined &&
+          ts.isParenthesizedExpression(templateSite.parent)
+        )
+          templateSite = templateSite.parent;
+        const templateDropped =
+          templateSite.parent !== undefined && ts.isExpressionStatement(templateSite.parent);
+        if (voidFuncType(tagType) && refMayAnswer(node.tag) && !templateDropped)
           refuses(sf, node.tag, "whose tag result is typed void");
       }
       if (ts.isGetAccessorDeclaration(node) && node.body !== undefined) {
         const body: ts.Block = node.body;
         // A call whose result the getter body discards (a side effect only)
         // observes nothing: the getter's own answer is what the reader sees.
+        // A call the getter body drops as its own statement (a side effect
+        // only) observes nothing; a call consumed inside a larger expression
+        // (a `Promise.resolve` argument, a conditional arm) is read.
         const discardedInside = (call: ts.Node, body: ts.Node): boolean => {
-          for (
-            let current: ts.Node | undefined = call.parent;
-            current !== undefined && current !== body;
-            current = current.parent
-          ) {
-            if (ts.isExpressionStatement(current)) return true;
-            if (ts.isReturnStatement(current) || ts.isFunctionLike(current)) return false;
-          }
-          return false;
+          let current: ts.Node = call;
+          while (current.parent !== undefined && ts.isParenthesizedExpression(current.parent))
+            current = current.parent;
+          const parent = current.parent;
+          return parent !== undefined && parent !== body && ts.isExpressionStatement(parent);
         };
         let offender: ts.CallExpression | undefined;
         const visit = (current: ts.Node): void => {

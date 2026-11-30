@@ -1,0 +1,13 @@
+void-read-cached-promise-getter.mjs:3:23 - error SC1090: reading the result of a void-typed call through Promise.resolve (the declared promise type erases the value the call answers) is not supported yet
+
+  2 | function answer() { return 42; }
+  3 | const o = { get g() { Promise.resolve(answer()).then((v) => console.log("v", v)); return 1; } };
+    |                       ^~~~~~~~~~~~~~~~~~~~~~~~~
+  4 | console.log("g", o.g);
+
+void-read-cached-promise-getter.mjs:3:39 - error SC1090: reading the result of a void-typed call returned from a getter (the native result type erases the value the call answers) is not supported yet
+
+  2 | function answer() { return 42; }
+  3 | const o = { get g() { Promise.resolve(answer()).then((v) => console.log("v", v)); return 1; } };
+    |                                       ^~~~~~~~
+  4 | console.log("g", o.g);

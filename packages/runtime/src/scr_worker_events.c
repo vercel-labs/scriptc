@@ -1279,9 +1279,9 @@ static ScrDyn *scr_worker_view_invoke(void *ptr, ScrDyn *self, const char *metho
   if (method_is(method, "getMaxListeners"))
     return scr_dyn_new_num(scr_emitter_get_max(view->events));
   if (view->port && method_is(method, "close")) {
-    if (argc && args[0]->kind != SCR_DYN_UNDEF) {
-      scr_dyn_check_listener(args[0], "callback");
-      if (scr_exc_pending()) return NULL;
+    /* Node's close(callback) registers a one-shot 'close' listener; a value
+     * that is not callable is ignored. */
+    if (argc && scr_dyn_is_callable(args[0])) {
       ScrStr *name = scr_str_new("close", 5);
       scr_emitter_release(scr_emitter_on_flex(view->events, name, args[0], true, false));
       scr_str_release(name);
@@ -2313,7 +2313,15 @@ static ScrMailEvent *scr_port_take(ScrWorkerView *view) {
  * undefined */
 ScrDyn *scr_worker_receive_message_on_port(ScrDyn *port) {
   ScrWorkerView *view = scr_port_view_of(port);
-  if (!view) {
+  bool broadcast = false;
+  /* A BroadcastChannel carries a port of its own: an open one answers its
+   * queued messages, and a closed one has no port left to answer for, so it
+   * fails the check as any other value does. */
+  if (!view && port && port->kind == SCR_DYN_HANDLE && port->v.handle.tag == SCR_DYNH_BROADCAST_CHANNEL) {
+    view = port->v.handle.ptr;
+    broadcast = true;
+  }
+  if (!view || (broadcast && view->closed)) {
     static const char message[] = "The \"port\" argument must be a MessagePort instance";
     scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_TYPE");
     return NULL;

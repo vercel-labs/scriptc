@@ -2150,7 +2150,13 @@ static void scr_h2_iter_error(ScrH2Stream *st, ScrStr *msg) {
   ScrError *err = scr_h2_stream_error(msg);
   it->done = true;
   if (it->nwaiting > 0) {
-    scr_h2_iter_drain_reject(it, err);
+    /* A settled read can run its continuation before the next waiter is
+     * rejected; that continuation can leave the loop and release the last
+     * reference to this state. Hold it across the drain, as the end
+     * notification does, and settle the rest through that reference. */
+    ScrH2Iter *held = scr_h2_iter_retain_v(it);
+    scr_h2_iter_drain_reject(held, err);
+    scr_h2_iter_release_v(held);
   } else if (it->error == NULL) {
     it->error = scr_error_retain(err);
   }
@@ -2172,7 +2178,9 @@ static void scr_h2_iter_close(ScrH2Stream *st) {
     ScrError *err = scr_h2_premature_close();
     it->done = true;
     if (it->nwaiting > 0) {
-      scr_h2_iter_drain_reject(it, err);
+      ScrH2Iter *held = scr_h2_iter_retain_v(it);
+      scr_h2_iter_drain_reject(held, err);
+      scr_h2_iter_release_v(held);
     } else if (it->error == NULL) {
       it->error = scr_error_retain(err);
     }
@@ -2181,7 +2189,11 @@ static void scr_h2_iter_close(ScrH2Stream *st) {
   }
   if (it->error != NULL) return;
   it->done = true;
-  scr_h2_iter_drain_done(it);
+  {
+    ScrH2Iter *held = scr_h2_iter_retain_v(it);
+    scr_h2_iter_drain_done(held);
+    scr_h2_iter_release_v(held);
+  }
 }
 
 static ScrDyn *scr_h2_iter_next(ScrClosure *clo, ScrDyn *const *args, size_t argc) {

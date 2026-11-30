@@ -30661,7 +30661,8 @@
           "tests/corpus/diagnostics-channel-console-instance.cjs",
           "tests/corpus/diagnostics-channel-console.cjs",
           "tests/corpus/diagnostics-channel-store-mutation.cjs",
-          "tests/corpus/diagnostics-channel-store-order.cjs"
+          "tests/corpus/diagnostics-channel-store-order.cjs",
+          "tests/corpus/http-server-diagnostics-channels.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -31375,8 +31376,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.request.start'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31398,8 +31402,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.response.created'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31421,8 +31428,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.response.finish'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -75059,6 +75069,7 @@
         "status": "partial",
         "evidence": "derived:descendants",
         "tests": [
+          "packages/compiler/src/frontend/strip-typescript-types.test.ts",
           "packages/compiler/test/find-package-json.test.ts",
           "tests/corpus/2631-create-require/main.ts",
           "tests/corpus/2637-create-require-bare/main.ts",
@@ -75078,8 +75089,11 @@
           "tests/corpus/module-source-map-class.ts",
           "tests/corpus/module-source-maps-values.mjs",
           "tests/corpus/module-source-maps.ts",
+          "tests/corpus/module-strip-types-options-chain/main.cjs",
+          "tests/corpus/module-strip-typescript-types/main.cjs",
           "tests/harness/module-compile-cache.test.ts",
           "tests/harness/module-source-maps.test.ts",
+          "tests/harness/module-strip-types-warning.test.ts",
           "tests/harness/npm-static.test.ts"
         ]
       },
@@ -75244,8 +75258,14 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:module"
+        "status": "partial",
+        "evidence": "compiler-feature:module.module.stripTypeScriptTypes",
+        "tests": [
+          "tests/corpus/module-strip-typescript-types/main.cjs",
+          "tests/corpus/module-strip-types-options-chain/main.cjs",
+          "packages/compiler/src/frontend/strip-typescript-types.test.ts",
+          "tests/harness/module-strip-types-warning.test.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -126016,6 +126036,7 @@
           "tests/corpus/5990-worker-uncloneable.mjs",
           "tests/corpus/5991-worker-async-dispose.mjs",
           "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/broadcast-channel-receive-message.mjs",
           "tests/corpus/native-worker-clone-errors.ts",
           "tests/corpus/native-worker-commonjs.cjs",
           "tests/corpus/native-worker-delayed-messages.ts",
@@ -126034,6 +126055,7 @@
           "tests/corpus/native-worker-terminate-wait.ts",
           "tests/corpus/port-add-listener-order.mjs",
           "tests/corpus/port-clone-error-text.mjs",
+          "tests/corpus/port-close-argument.mjs",
           "tests/corpus/port-event-name-coercion.mjs",
           "tests/corpus/port-handler-attribute.mjs",
           "tests/corpus/port-listener-bookkeeping.mjs",
@@ -126360,7 +126382,8 @@
           "tests/corpus/5797-worker-message-port-transfer.ts",
           "tests/corpus/5805-worker-receive-message-parent-port.ts",
           "tests/corpus/port-receive-closed.mjs",
-          "tests/corpus/worker-receive-closed-parent-port.mjs"
+          "tests/corpus/worker-receive-closed-parent-port.mjs",
+          "tests/corpus/broadcast-channel-receive-message.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126420,7 +126443,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.close",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126529,7 +126553,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.hasRef",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126555,7 +126580,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.ref",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126581,7 +126607,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.start",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126607,7 +126634,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.unref",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -127552,7 +127580,8 @@
           "tests/corpus/5797-worker-message-port-transfer.ts",
           "tests/corpus/5805-worker-receive-message-parent-port.ts",
           "tests/corpus/port-receive-closed.mjs",
-          "tests/corpus/worker-receive-closed-parent-port.mjs"
+          "tests/corpus/worker-receive-closed-parent-port.mjs",
+          "tests/corpus/broadcast-channel-receive-message.mjs"
         ]
       },
       "anchorSource": "exact"

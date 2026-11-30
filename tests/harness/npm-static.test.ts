@@ -2017,6 +2017,27 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     180_000,
   );
 
+  // 2471: a package whose internal CLASS HERITAGE reads a getter-table
+  // export through a require binding — @vercel/drives' api-client.js shape.
+  // api-client.js installs its table by naming it (`module.exports = T`)
+  // and tcm-client.js through __toCommonJS(T); both extend BaseClient from
+  // a sibling getter-table module, so the heritage clause resolves like a
+  // plain `exports.BaseClient = BaseClient` export.
+  test("bundler-emitted CJS 2471-getter-table-heritage compiles statically and byte-matches Node", async () => {
+    const entry = join(fixturesRoot, "npm/cases/2471-getter-table-heritage/main.ts");
+    const { coverage } = analyze(entry, { npmStatic: ["gtheritage"] });
+    expect(coverage.npmStatic).toEqual([{ package: "gtheritage", status: "static" }]);
+    expect(coverage.preflightFailed).toBe(false);
+    expect(coverage.diagnostics).toHaveLength(0);
+    const binary = await buildStatic(entry, ["gtheritage"]);
+    const [nodeRes, nativeRes] = await Promise.all([
+      runBinary("node", [entry]),
+      runBinary(binary, []),
+    ]);
+    expect(nativeRes.stdout.toString("utf8")).toBe(nodeRes.stdout.toString("utf8"));
+    expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+  }, 180_000);
+
   /* ── 2556-2557: esbuild's __toESM interop around EXTERNAL (unbundled)
    * dependencies ─ the wrapper erases (the recognized helper pads down to
    * the bare require it wraps), member accesses model on the required

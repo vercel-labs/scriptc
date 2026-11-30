@@ -9857,6 +9857,16 @@ static bool scr_net_sock_settle(ScrNetSocket *sock) {
     scr_net_server_release(sock->conn_pending);
     sock->conn_pending = NULL;
   }
+  /* A settled socket dispatches no further listener, so the AsyncLocalStorage
+   * snapshots it captured with it are dead weight — and keeping them can
+   * form a cycle the collector cannot see: a Set (or Map key) holding the
+   * socket, stored in a store reached through the socket's own snapshot
+   * (Set -> socket -> snapshot -> store -> Set). Drop them with the
+   * listeners. */
+  scr_als_ctx_release(sock->als);
+  sock->als = NULL;
+  scr_als_ctx_release(sock->end_ctx);
+  sock->end_ctx = NULL;
   scr_net_sock_unregister(sock);
   return !scr_exc_pending();
 }

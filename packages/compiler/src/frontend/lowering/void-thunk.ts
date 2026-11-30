@@ -57,7 +57,11 @@ export function voidThunkValue(lowerer: Lowerer, value: IrExpr, loc: SrcLoc): Ir
     ],
     loc,
   };
-  lowerer.liftedFns.push(lifted);
+  // A generic instantiation lowers the same site again with the same key: a
+  // listener whose signature does not mention the type parameter shares the
+  // helper name, and its body is the same thunk. Register one function per
+  // name.
+  if (!lowerer.liftedFns.some((fn) => fn.name === fnName)) lowerer.liftedFns.push(lifted);
   const thunkType: IrType = { kind: "func", params: hasChunk ? [chunkType] : [], ret: VOID };
   return {
     kind: "seqExpr",

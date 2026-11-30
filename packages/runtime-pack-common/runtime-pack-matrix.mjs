@@ -753,6 +753,17 @@ export function variantsFor(source) {
       defines: ["SCR_FS_STREAM_SIGNAL"],
     });
   }
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through the
+  // pointer its constructor installs. The constructor keeps the dyn renderer
+  // alive across --gc-sections, so it lives in its own build: every other
+  // program links the default inspect object and no dyn renderer.
+  if (source === "scr_inspect.c") {
+    variants.push({
+      id: "assert-ops",
+      when: { assertIfErrorDyn: true },
+      defines: ["SCR_ASSERT_INSPECT_OPS"],
+    });
+  }
   if (source === "scr_cycle.c") {
     // The young-in nursery (SCRIPTC_YOUNG_NURSERY=1): the collector with
     // nursery collections; programs built without it link the default.

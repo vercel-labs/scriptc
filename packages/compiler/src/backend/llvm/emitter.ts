@@ -2054,6 +2054,11 @@ export class LlEmitter {
    * Promise.withResolvers): main runs the event loop, whose end reports an
    * unhandled rejection as Node does, even without async functions. */
   usesPromises = false;
+  /** A lib call schedules work on the event loop from the synchronous main
+   * body (fs.Utf8Stream's open completion and its events): main must run
+   * the loop even in a program with no timers, promises or async functions,
+   * or that work never runs. */
+  needsLoop = false;
   /** The program calls mock.timers members (moduleUsesMockTimers): timer
    * calls emit scr_test.c's mock-aware entry points. */
   readonly mockTimers: boolean;

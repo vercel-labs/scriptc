@@ -8155,7 +8155,17 @@ export function lowerVarDecl(
         const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
         return symbol !== undefined && bindingNeverReassigned(lowerer.bindingScope(), symbol, decl);
       })());
-  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) return null;
+  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) {
+    // A WebCrypto alias names a member of an initializer's receiver. When
+    // that receiver is not a plain spelling, evaluate it where it is
+    // written: a call, its arguments, getters and exceptions are Node's,
+    // and alias plumbing that emits no code would drop them.
+    const effectBase =
+      decl.initializer !== undefined ? webcryptoAliasEffectBase(lowerer, decl.initializer) : null;
+    if (effectBase !== null)
+      return { kind: "exprStmt", expr: lowerer.lowerExpr(effectBase), loc: locOf(effectBase) };
+    return null;
+  }
 
   // `const f = <T>(x: T) => x` — a generic function value binding: the
   // initializer monomorphizes per call-site-resolved signature exactly
@@ -9260,6 +9270,37 @@ export function lowerVarDecl(
  * lowering built the map from every entry, so the initializer's layout is
  * the one the value really has; there is no layout mapping between the two,
  * and converting would store a map the program did not build. */
+/** The expression a WebCrypto alias initializer must evaluate where it is
+ * written: the receiver of the member the alias names, when that receiver is
+ * not a plain spelling. Null for an identifier or a property chain over one,
+ * which evaluates nothing. */
+function webcryptoAliasEffectBase(lowerer: Lowerer, init: ts.Expression): ts.Expression | null {
+  const name = stdlibGlobalAliasNameOf(lowerer, init);
+  if (name !== "crypto" && name !== "crypto.subtle") return null;
+  let e: ts.Expression = init;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isPropertyAccessExpression(e) || e.questionDotToken) return null;
+  let base: ts.Expression = e.expression;
+  while (ts.isParenthesizedExpression(base)) base = base.expression;
+  if (
+    ts.isPropertyAccessExpression(base) &&
+    !base.questionDotToken &&
+    base.name.text === "webcrypto"
+  ) {
+    base = base.expression;
+    while (ts.isParenthesizedExpression(base)) base = base.expression;
+  }
+  let probe: ts.Expression = base;
+  for (;;) {
+    if (ts.isPropertyAccessExpression(probe) && !probe.questionDotToken) {
+      probe = probe.expression;
+      while (ts.isParenthesizedExpression(probe)) probe = probe.expression;
+      continue;
+    }
+    return ts.isIdentifier(probe) ? null : base;
+  }
+}
+
 function jsCollectionKeepsLayout(
   decl: ts.VariableDeclaration,
   actual: IrType,

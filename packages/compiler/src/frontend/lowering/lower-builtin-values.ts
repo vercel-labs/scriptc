@@ -174,6 +174,19 @@ export function isNativeBuiltinValueInitializer(
     builtinModuleFnOf(lowerer, builtin.module, builtin.member)?.fn === "fs.callbackCall"
   )
     return true;
+  // fs.realpathSync and its .native read as values answer the runtime's
+  // validated realpath callable (fs.realpathValue, via
+  // lowerBuiltinCallableValue), whatever the ambient declaration's shape is.
+  // #4689 gave the member an overload set with a generic arm, which the type
+  // mapper cannot intern: without this the binding's declared type maps to
+  // null and the module's `var origRealpathSync = fs.realpathSync` is
+  // refused (and every read of it cascades as SC1030).
+  if (
+    builtin?.module === "fs" &&
+    (builtin.member === "realpathSync" || builtin.member === "realpathSync.native") &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr))
+  )
+    return true;
   // JS global snapshots may use an opaque builtin identity rather than
   // the ambient constructor's callable ABI. Store that actual value in
   // the checked representation, including optional capability probes.

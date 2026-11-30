@@ -6010,7 +6010,7 @@ function cjsCycleAdmission7(
             [],
             (id) =>
               partialBindingValueRead7(id) ||
-              partialMemberCallRead7(id) ||
+              partialMemberCallRead7(program, id) ||
               functionExportRead7(id, dep) ||
               observableExportRead7(program, id),
           );
@@ -6121,9 +6121,15 @@ function partialBindingValueRead7(id: ts.Identifier): boolean {
  * the call reads the live exports object (cjs-exports-object.ts), which
  * answers the member as it stands: calling it early behaves as Node's call
  * of the partial object does. */
-function partialMemberCallRead7(id: ts.Identifier): boolean {
+function partialMemberCallRead7(program: ts.Program, id: ts.Identifier): boolean {
   const access = id.parent;
   if (!ts.isPropertyAccessExpression(access) || access.expression !== id) return false;
+  // The call is exact only when the callee is a function whose body the
+  // checker resolves and which reads no top-level lexical binding of its own
+  // module. `peek() { return LIMIT }` called while the module initializes
+  // reads LIMIT in its temporal dead zone and Node throws, and a callee the
+  // analysis cannot see may do the same: both keep SC1016.
+  if (!exportedMemberCallIsExact7(program, id, access)) return false;
   let use: ts.Node = access;
   for (;;) {
     const p = use.parent;
@@ -6137,6 +6143,93 @@ function partialMemberCallRead7(id: ts.Identifier): boolean {
     else break;
   }
   return ts.isCallExpression(use.parent) && use.parent.expression === use;
+}
+
+/** Whether an early call of the member `name` is an exact read: the callee
+ * resolves to a function whose body is visible and which reads no top-level
+ * `const`, `let`, `class` (or `using`) binding of its own module. Anything
+ * the analysis cannot see is not exact — Node's answer would depend on the
+ * cycle's evaluation order. */
+function exportedMemberCallIsExact7(
+  program: ts.Program,
+  id: ts.Identifier,
+  access: ts.PropertyAccessExpression,
+): boolean {
+  const checker = program.getTypeChecker();
+  const member = access.name;
+  if (!ts.isIdentifier(member)) return false;
+  // The dependency the binding requires: `var import_index = require("./index")`.
+  const binding = checker.getSymbolAtLocation(id);
+  const decl = binding?.valueDeclaration ?? binding?.declarations?.[0];
+  let spec: string | undefined;
+  if (decl !== undefined && ts.isVariableDeclaration(decl)) {
+    const init = decl.initializer;
+    if (init !== undefined && ts.isCallExpression(init) && ts.isIdentifier(init.expression)) {
+      const arg = init.arguments.nodes[0];
+      if (arg !== undefined && ts.isStringLiteralLike(arg)) spec = arg.text;
+    }
+  }
+  if (spec === undefined) return false;
+  const from = ts.getSourceFileOfNode(id);
+  const dirName = from.fileName.includes("/")
+    ? from.fileName.slice(0, from.fileName.lastIndexOf("/"))
+    : "";
+  const candidates = spec.startsWith(".")
+    ? [spec, `${spec}.js`, `${spec}.cjs`, `${spec}.mjs`, `${spec}/index.js`].map((s) =>
+        `${dirName}/${s}`
+          .replace(/\/\//g, "/")
+          .split("/")
+          .reduce<string[]>((acc, part) => {
+            if (part === "." || part === "") return acc;
+            if (part === "..") return acc.slice(0, -1);
+            return [...acc, part];
+          }, [])
+          .join("/"),
+      )
+    : [];
+  const files = program.getSourceFiles().filter((sf) => !sf.isDeclarationFile);
+  const target =
+    files.find((sf) => candidates.some((c) => sf.fileName.endsWith(c))) ??
+    (spec.startsWith(".")
+      ? undefined
+      : files.find((sf) => sf.fileName.includes(`node_modules/${spec}/`)));
+  if (target === undefined) return false;
+  let body: ts.Node | undefined;
+  ts.walkPreorder(target, (n) => {
+    if (body !== undefined) return "stop";
+    if (
+      ts.isFunctionDeclaration(n) &&
+      n.name !== undefined &&
+      n.name.text === member.text &&
+      n.body !== undefined
+    )
+      body = n.body;
+    return undefined;
+  });
+  if (body === undefined) return false;
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isIdentifier(node)) {
+      const sym = checker.getSymbolAtLocation(node);
+      const d = sym?.valueDeclaration ?? sym?.declarations?.[0];
+      if (d !== undefined && ts.getSourceFileOfNode(d) === target) {
+        if (ts.isClassDeclaration(d)) found = true;
+        else if (ts.isVariableDeclaration(d)) {
+          const list = d.parent;
+          if (
+            list !== undefined &&
+            ts.isVariableDeclarationList(list) &&
+            (list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0
+          )
+            found = true;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+  return !found;
 }
 
 /** True for a plain read `binding.name` of the cycle member `dep` used only

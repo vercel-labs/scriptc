@@ -1384,8 +1384,12 @@ static void *scr_stream_read_n_kind(ScrStream *s, double size, ScrEntryKind *kin
   /* Node's read(): `if (n !== 0) state.emittedReadable = false` — the
    * absent form is NaN there, which also clears; only read(0) keeps it. */
   if (absent || !zero) st->r.emitted_readable = false;
+  /* Node's guard: with highWaterMark 0 the ask is "something arrived"
+   * (length > 0), not "the buffer reached the mark", so read(0) on an
+   * empty zero-mark stream leaves emittedReadable alone and the next
+   * push still reports 'readable'. */
   if (!absent && zero && st->r.need_readable &&
-      (st->r.length >= st->r.hwm || st->r.ended)) {
+      ((st->r.hwm != 0 ? st->r.length >= st->r.hwm : st->r.length > 0) || st->r.ended)) {
     if (st->r.length == 0 && st->r.ended) scr_stream_end_readable(s);
     else scr_stream_emit_readable_nt(s);
     return NULL;
@@ -10091,7 +10095,7 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
     scr_box_set_ref(cb->caps[1], scr_str_new("constructor", 11));
     scr_dyn_obj_set(prototype, "constructor", 11,
                     scr_dyn_new_func(cb, scr_stream_view_call, 0, "()", stream->cls));
-    scr_dyn_obj_dict_entries(prototype)[prototype->v.obj.len - 1].enumerable = false;
+    scr_dyn_obj_set_attrs_at(prototype, scr_dyn_obj_count(prototype) - 1, true, false, true);
   }
   ScrDyn *attached = scr_dyn_set_prototype(view, prototype);
   scr_dyn_release(attached);

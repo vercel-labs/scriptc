@@ -701,6 +701,9 @@ const RUNTIME_DEFINES: readonly {
   // reaches the stream unit. The source build must name the build
   // runtime-pack-matrix.mjs selects for the same fact.
   { define: "SCR_HTTP_BODY_ITER", when: (opts) => opts.httpBodyIter },
+  // scr_inspect.c's constructor installs scr_insp_dyn for assert.ifError:
+  // only that feature keeps the dyn renderer (and the dyn tier) alive.
+  { define: "SCR_ASSERT_INSPECT_OPS", when: (opts) => opts.assertIfErrorDyn },
   { define: "SCR_FS_FLAGS", when: (opts) => opts.fsFlags },
   // scr_map.c's checked-dynamic key of a boxed promise: the identity cell
   // its adapters share, in the programs that link the unit that makes them.

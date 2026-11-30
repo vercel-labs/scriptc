@@ -348,10 +348,6 @@ test.for([
     "const Main = require('./main.cjs');\nmodule.exports = { Dep: 1 };\n",
   ],
   [
-    "a top-level use of the cycle binding",
-    "module.exports = 1;\nconst Main = require('./main.cjs');\nnew Main();\n",
-  ],
-  [
     "an escaping export object",
     "module.exports = 1;\nconst Main = require('./main.cjs');\nObject.assign(exports, {});\n",
   ],
@@ -369,6 +365,23 @@ const dep = require('./dep.cjs');
     dependency,
   );
   expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
+test("a require cycle admits a top-level use after the binding's own export", () => {
+  // Node runs this program: main.cjs initializes the class and exports it
+  // BEFORE it requires the dependency, so the dependency's `new Main()` runs
+  // after the export settled (Node exits 0 with no output, and the corpus
+  // program `cjs-cycle-use-after-export` compares the compiled answer with
+  // Node's). The cycle analysis admits the same shape.
+  const diagnostics = requireOrderDiagnostics(
+    `
+class Main {}
+module.exports = Main;
+const dep = require('./dep.cjs');
+`,
+    "module.exports = 1;\nconst Main = require('./main.cjs');\nnew Main();\n",
+  );
+  expect(diagnostics).toEqual([]);
 });
 
 test("function publication does not admit CommonJS cycles", () => {

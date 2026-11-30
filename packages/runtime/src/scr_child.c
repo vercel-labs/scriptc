@@ -11082,6 +11082,50 @@ static ScrDyn *scr_child_dyn_invoke(
       return scr_dyn_retain(self);
     }
   }
+  /* EventEmitter.listenerCount / removeAllListeners over the child's own
+   * event lists. Node counts and clears the listeners it dispatched to
+   * ('spawn', 'error', 'exit' and 'close'); the checked-dynamic lane keeps
+   * exactly those. */
+  if (!strcmp(method, "listenerCount")) {
+    const ScrDyn *event = argc ? args[0] : scr_dyn_undefined();
+    size_t count = 0;
+    if (event->kind == SCR_DYN_STR) {
+      const ScrStr *name = event->v.str;
+      if (name->len == 5 && !memcmp(name->data, "spawn", 5)) count = child->n_spawn;
+      else if (name->len == 4 && !memcmp(name->data, "exit", 4)) count = child->n_exit;
+      else if (name->len == 5 && !memcmp(name->data, "close", 5)) count = child->n_close;
+      else if (name->len == 5 && !memcmp(name->data, "error", 5)) count = child->n_err;
+    }
+    return scr_dyn_new_num((double)count);
+  }
+  if (!strcmp(method, "removeAllListeners")) {
+    const ScrDyn *event = argc ? args[0] : scr_dyn_undefined();
+    if (event->kind != SCR_DYN_STR && event->kind != SCR_DYN_UNDEF) {
+      scr_dyn_arg_type_fail("event", "of type string", event);
+      return NULL;
+    }
+    const bool all = event->kind == SCR_DYN_UNDEF;
+    const ScrStr *name = all ? NULL : event->v.str;
+    const bool spawn = all || (name->len == 5 && !memcmp(name->data, "spawn", 5));
+    const bool exit = all || (name->len == 4 && !memcmp(name->data, "exit", 4));
+    const bool close = all || (name->len == 5 && !memcmp(name->data, "close", 5));
+    const bool error = all || (name->len == 5 && !memcmp(name->data, "error", 5));
+    if (spawn) scr_child_drop_spawn_listeners(child);
+    if (error) {
+      for (size_t i = 0; i < child->n_err; i++) scr_closure_release(child->err_cbs[i].cb);
+      child->n_err = 0;
+    }
+    if (exit) {
+      for (size_t i = 0; i < child->n_exit; i++) scr_closure_release(child->exit_cbs[i].cb);
+      child->n_exit = 0;
+    }
+    if (close) {
+      for (size_t i = 0; i < child->n_close; i++) scr_closure_release(child->close_cbs[i].cb);
+      child->n_close = 0;
+    }
+    /* Node answers the emitter, so a chained call reads the same handle. */
+    return scr_dyn_retain(self);
+  }
   static const char msg[] = "This ChildProcess method or event has no native lowering";
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
   return NULL;

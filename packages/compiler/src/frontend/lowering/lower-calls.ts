@@ -2,7 +2,11 @@ import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
-import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
+import {
+  voidCallProvablyUndefined,
+  voidTruthinessNeedsRuntimeValue,
+  voidTypedResult,
+} from "../tsc-codes.js";
 import { awaitDynThenable } from "./thenables.js";
 import { checkedIterableSpread } from "./checked-iterable-spread.js";
 import { mayReplacePrototype } from "./class-method-mutations.js";
@@ -716,10 +720,8 @@ export function lowerCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   // itself or a variable that held its result (the analysis marks those
   // calls, lowerer.ts analyzeJsWidenedBindings).
   const voidValue =
-    lowerVoidTruthinessCall(lowerer, expr) ??
-    (lowerer.voidTruthinessValueCalls.has(expr)
-      ? lowerVoidTruthinessCall(lowerer, expr, true)
-      : null);
+    lowerVoidValueCall(lowerer, expr) ??
+    (lowerer.voidTruthinessValueCalls.has(expr) ? lowerVoidValueCall(lowerer, expr, true) : null);
   if (voidValue !== null) return voidValue;
   // A call that asks an arguments object what it is (arguments-object.ts).
   return (
@@ -767,7 +769,7 @@ export function lowerAwaitedVoidTruthinessCall(
   let inner: ts.Expression = expr.expression;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
   if (!ts.isCallExpression(inner)) return null;
-  const call = lowerVoidTruthinessCall(lowerer, inner, true);
+  const call = lowerVoidValueCall(lowerer, inner, true);
   if (call === null) return null;
   // Node's await is PromiseResolve over the value the call answered, so a
   // lazy thenable the callee returns has its then called: adopt it here,
@@ -775,15 +777,14 @@ export function lowerAwaitedVoidTruthinessCall(
   return awaitDynThenable(lowerer, call, loc);
 }
 
-/** A void-typed call whose result a truthiness test reads (preflight
- * admitted the test, tsc-codes.ts TS1345, because the callee is one the
- * analysis cannot prove answers undefined). Node's ToBoolean reads the value
- * the call answered, so the call goes through the checked-dynamic
- * invocation: the receiver and the callee are read once, in source order,
- * the arguments follow, and the runtime applies the callee's own `this` and
- * returns its value — which the test then reads. Null for every other call,
- * so a program that admitted no such site keeps its IR. */
-function lowerVoidTruthinessCall(
+/** A void-typed call whose result is read as a value (analyzeVoidValueReads)
+ * or by a truthiness test (preflight admitted the test, tsc-codes.ts
+ * TS1345). Node reads the value the call answered, so the call goes through
+ * the checked-dynamic invocation: the receiver and the callee are read once,
+ * in source order, the arguments follow, and the runtime applies the callee's
+ * own `this` and returns its value — which the reader then sees. Null for
+ * every other call, so a program that reads no void result keeps its IR. */
+function lowerVoidValueCall(
   lowerer: Lowerer,
   expr: ts.CallExpression,
   /** The call is a variable's initializer whose truthiness the program
@@ -791,13 +792,42 @@ function lowerVoidTruthinessCall(
    * voidTruthinessHeldCall), so the call's own node carries no opinion. */
   held = false,
 ): IrExpr | null {
-  if (expr.questionDotToken !== undefined) return null;
-  if (!held && !lowerer.opinionAt(expr, 1345)) return null;
+  const carrier = lowerer.voidValueReadCalls.has(expr);
+  if (!carrier && expr.questionDotToken !== undefined) return null;
+  if (!carrier && !held && !lowerer.opinionAt(expr, 1345)) return null;
   const result = lowerer.mapTypeOf(lowerer.typeOf(expr));
   if (result?.kind !== "void") return null;
-  if (!voidTruthinessNeedsRuntimeValue(expr, lowerer.program)) return null;
-  const calleeNode = expr.expression;
+  if (!carrier && !voidTruthinessNeedsRuntimeValue(expr, lowerer.program)) return null;
+  // Parentheses and type-only wrappers (a non-null assertion, a cast, a
+  // `satisfies`) name the same callee value.
+  let calleeNode: ts.Expression = expr.expression;
+  while (
+    ts.isParenthesizedExpression(calleeNode) ||
+    ts.isAsExpression(calleeNode) ||
+    ts.isTypeAssertion(calleeNode) ||
+    ts.isNonNullExpression(calleeNode) ||
+    ts.isSatisfiesExpression(calleeNode)
+  )
+    calleeNode = calleeNode.expression;
   if (calleeNode.questionDotToken !== undefined) return null;
+  if (carrier) {
+    // A callee whose signature cannot cross the dynamic boundary is refused
+    // here rather than silently dropping the answer.
+    const calleeType = lowerer.mapTypeOf(lowerer.typeOf(calleeNode));
+    if (
+      calleeType?.kind === "func" &&
+      !canBoxFuncIntoDyn(
+        calleeType,
+        (id) => lowerer.shapes.get(id),
+        (id) => lowerer.unions.get(id),
+      )
+    )
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        "reading the result of a void-typed call whose callee signature cannot cross the dynamic boundary",
+      );
+  }
   const loc = locOf(expr);
   const stmts: IrStmt[] = [];
   const save = (value: IrExpr, name: string): IrExpr => {
@@ -820,7 +850,9 @@ function lowerVoidTruthinessCall(
         )
       : lowerer.lowerExprExpecting(calleeNode.argumentExpression, DYN);
     callee = save({ kind: "dynKeyGet", value: receiver, key, type: DYN, loc }, "%voidCallee");
-  } else if (ts.isIdentifier(calleeNode)) {
+  } else if (ts.isIdentifier(calleeNode) || ts.isCallExpression(calleeNode)) {
+    // A function value a call answers (`handlers.get(k)(...)`) is reached
+    // the same way.
     callee = save(
       lowerer.coerceInto(calleeNode, lowerer.lowerExpr(calleeNode), DYN),
       "%voidCallee",
@@ -828,9 +860,16 @@ function lowerVoidTruthinessCall(
   } else {
     return null;
   }
+  if (expr.arguments.nodes.some((argument) => ts.isSpreadElement(argument))) {
+    // Spread arguments ride the runtime-arity lane; a property callee keeps
+    // its receiver on the call.
+    const spread = lowerSpreadArgsCall(lowerer, expr, callee, loc);
+    if (spread === null) return null;
+    if (receiver !== undefined && spread.kind === "dynCall") spread.receiver = receiver;
+    return stmts.length === 0 ? spread : { kind: "seqExpr", stmts, result: spread, type: DYN, loc };
+  }
   const args: IrExpr[] = [];
   for (const argument of expr.arguments.nodes) {
-    if (ts.isSpreadElement(argument)) return null;
     args.push(lowerer.lowerExprExpecting(argument, DYN));
   }
   const call: IrExpr = {
@@ -840,7 +879,9 @@ function lowerVoidTruthinessCall(
     calleeName:
       ts.isPropertyAccessExpression(calleeNode) || ts.isElementAccessExpression(calleeNode)
         ? ts.getTextOfNode(calleeNode)
-        : calleeNode.text,
+        : ts.isIdentifier(calleeNode)
+          ? calleeNode.text
+          : "value",
     args,
     type: DYN,
     loc,
@@ -3698,7 +3739,14 @@ function lowerNumberConstructorValue(
   argNode: ts.Expression,
   loc: SrcLoc,
 ): IrExpr {
-  const undefinedArg = lowerStaticallyUndefinedArgument(lowerer, argNode);
+  // A call the program reads may answer a value the producer kept: it is
+  // not statically undefined, so it lowers through its checked-dynamic
+  // result instead of the undefined shortcut.
+  const mayAnswer =
+    ts.isCallExpression(argNode) &&
+    voidTypedResult(lowerer.checker, lowerer.typeOf(argNode)) &&
+    !voidCallProvablyUndefined(argNode, lowerer.program);
+  const undefinedArg = mayAnswer ? null : lowerStaticallyUndefinedArgument(lowerer, argNode);
   if (undefinedArg) {
     return defaultAfterUndefined(undefinedArg, {
       kind: "bin",

@@ -1,0 +1,6 @@
+void-result-member-read.mjs:8:21 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  7 | };
+  8 | console.log(Boolean(o.cb({ path: "/admin" })));
+    |                     ^~~~~~~~~~~~~~~~~~~~~~~~
+  9 | 

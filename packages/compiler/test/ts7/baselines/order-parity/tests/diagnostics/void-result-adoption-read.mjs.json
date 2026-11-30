@@ -1,0 +1,127 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/void-result-adoption-read.mjs"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call passed to a host call (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 1321,
+    "end": 1331
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call passed to a host call (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 1298,
+    "end": 1308
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call passed to a host call (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 1275,
+    "end": 1285
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 1157,
+    "end": 1160
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call as an array element (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 1157,
+    "end": 1160
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 1038,
+    "end": 1041
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call passed to a promise resolver (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 1038,
+    "end": 1041
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call returned from a collected callback (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 887,
+    "end": 890
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 469,
+    "end": 472
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call as an array element (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 469,
+    "end": 472
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 342,
+    "end": 345
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call as an array element (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-adoption-read.mjs",
+    "start": 342,
+    "end": 345
+   },
+   "milestone": "later"
+  }
+ ]
+}

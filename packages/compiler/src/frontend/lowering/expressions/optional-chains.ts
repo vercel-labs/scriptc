@@ -626,14 +626,26 @@ export function lowerOptionalChain(
     // the guard, so a nullish callee still evaluates no argument.
     const completed = completeFuncValueArgs(lowerer, expr, narrowed, loc);
     const supplied = optionalCallReceivers.get(expr);
-    const body: IrExpr = {
-      kind: "callValue",
-      callee: recvRef,
-      ...(supplied ? { receiver: supplied } : {}),
-      args: completed,
-      type: narrowed.ret,
-      loc,
-    };
+    // A void result the program reads as a value rides the checked-dynamic
+    // invocation; finishOptionalChain keeps the dyn body, so a nullish
+    // callee short-circuits to undefined.
+    const body: IrExpr = lowerer.voidValueReadCalls.has(expr)
+      ? {
+          kind: "dynCall",
+          callee: lowerer.coerceInto(recvNode, recvRef, DYN),
+          args: completed.map((arg) => lowerer.coerceInto(expr, arg, DYN)),
+          calleeName: ts.isIdentifier(expr.expression) ? expr.expression.text : "value",
+          type: DYN,
+          loc,
+        }
+      : {
+          kind: "callValue",
+          callee: recvRef,
+          ...(supplied ? { receiver: supplied } : {}),
+          args: completed,
+          type: narrowed.ret,
+          loc,
+        };
     // A callee VALUE of an overloaded type holds the set's erased function:
     // the call's result converts to the resolved overload's type inside the
     // guard, exactly as the same call without `?.` does (lower-calls.ts).

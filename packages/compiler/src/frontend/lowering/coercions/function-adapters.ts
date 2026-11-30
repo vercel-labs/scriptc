@@ -771,6 +771,7 @@ function funcIntoDynRestAdapter(
   if (existing) return existing;
   const name = keyedHelperName(lowerer, "%fn.adapt", key);
   lowerer.coercions.retags.set(key, name);
+  lowerer.coercions.signatureAdapters.set(name, "");
   lowerer.freshClosureAdapters.add(name);
   const params: IrParam[] = [{ localId: "rest.0", name: "args", type: DYN }];
   const call: IrExpr = {

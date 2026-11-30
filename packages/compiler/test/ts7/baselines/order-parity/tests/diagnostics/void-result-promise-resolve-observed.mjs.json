@@ -1,0 +1,67 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/void-result-promise-resolve-observed.mjs"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through Promise.resolve (the declared promise type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-promise-resolve-observed.mjs",
+    "start": 415,
+    "end": 435
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through Promise.resolve (the declared promise type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-promise-resolve-observed.mjs",
+    "start": 305,
+    "end": 325
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-promise-resolve-observed.mjs",
+    "start": 431,
+    "end": 434
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call passed to a promise resolver (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-promise-resolve-observed.mjs",
+    "start": 431,
+    "end": 434
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-promise-resolve-observed.mjs",
+    "start": 321,
+    "end": 324
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call passed to a promise resolver (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-promise-resolve-observed.mjs",
+    "start": 321,
+    "end": 324
+   },
+   "milestone": "later"
+  }
+ ]
+}

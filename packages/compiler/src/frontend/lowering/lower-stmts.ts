@@ -3448,7 +3448,8 @@ function lowerVarDeclarator(
     decl.initializer !== undefined &&
     ts.isIdentifier(decl.name) &&
     (voidDeclaredDynCall(lowerer, decl.initializer) ||
-      initializerAnswersCheckedDynamic(lowerer, decl.initializer))
+      initializerAnswersCheckedDynamic(lowerer, decl.initializer) ||
+      initializerCarriesVoidValue(lowerer, decl.initializer))
   ) {
     const symbol = lowerer.resolveValueSymbol(decl.name);
     if (symbol !== null) {
@@ -3461,6 +3462,27 @@ function lowerVarDeclarator(
   }
   const lowered = lowerer.lowerVarDecl(decl, isLet);
   return lowered ? [lowered] : [];
+}
+
+/** Whether the initializer is a void-typed call whose result the program
+ * reads as a value (analyzeVoidValueReads), directly or under `await`: the
+ * binding stores the checked-dynamic answer rather than the checker's void
+ * type, so a later read sees it. */
+function initializerCarriesVoidValue(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  for (;;) {
+    if (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e)) {
+      e = e.expression;
+      continue;
+    }
+    break;
+  }
+  if (ts.isAwaitExpression(e)) {
+    let inner: ts.Expression = e.expression;
+    while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    return ts.isCallExpression(inner) && lowerer.voidValueReadCalls.has(inner);
+  }
+  return ts.isCallExpression(e) && lowerer.voidValueReadCalls.has(e);
 }
 
 /** Whether `expr` answers a checked-dynamic value because a truthiness

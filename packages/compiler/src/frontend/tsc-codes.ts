@@ -645,7 +645,7 @@ const discardedVoidNegation = (node: ts.Node): boolean => {
  * function or method with a block body and no `return` of a value. An
  * async function answers a promise, a generator an iterator, and an arrow
  * with an expression body answers that expression, so none qualifies. */
-const answersUndefined = (decl: ts.Node): boolean => {
+export const answersUndefined = (decl: ts.Node): boolean => {
   if (
     !(
       ts.isFunctionDeclaration(decl) ||
@@ -1020,6 +1020,30 @@ const memberWriteTarget = (node: ts.Node): boolean => {
   }
 };
 
+/** Whether the program assigns to `symbol` anywhere: a direct or compound
+ * assignment, `++`/`--`, a destructuring target, a for-in/of head or a
+ * `delete`. A binding no code writes holds the function it was initialized
+ * with for the whole run. */
+const bindingWriteCache = new WeakMap<ts.Program, Set<ts.Symbol>>();
+function bindingWritten(program: ts.Program, symbol: ts.Symbol): boolean {
+  let cached = bindingWriteCache.get(program);
+  if (cached === undefined) {
+    const written = new Set<ts.Symbol>();
+    const checker = program.getTypeChecker();
+    for (const sf of program.getImplementationSourceFiles()) {
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isIdentifier(node) || !memberWriteTarget(node)) return undefined;
+        const target = checker.getSymbolAtLocation(node);
+        if (target !== undefined) written.add(target);
+        return undefined;
+      });
+    }
+    bindingWriteCache.set(program, written);
+    cached = written;
+  }
+  return cached.has(symbol);
+}
+
 /** Whether some implementation file can replace the member named `name`
  * on any receiver: a write or `delete` of a property access or a
  * string-keyed element access of that name, a call argument naming it (a
@@ -1232,7 +1256,12 @@ function memberDeclarationDropsAnswer(
     // refusal.
     return strict;
   }
-  return strict;
+  // A property declaration or signature of the program's own types compiles
+  // a void slot: whatever the program stores there answers through that
+  // void ABI, whether the member is initialized here or elsewhere. A host
+  // member is a declaration file's and keeps its value (`memberDropsAnswer`
+  // returns false for one before this point), and a method keeps its own.
+  return strict || ts.isPropertyDeclaration(decl) || ts.isPropertySignature(decl);
 }
 
 function memberDropsAnswer(
@@ -1348,6 +1377,272 @@ export function voidCalleeDropsItsAnswer(
   // An alias of anything else keeps the refusal: the value it answers is not
   // proven.
   return true;
+}
+
+/** The checker types `type` void, or a union of void and undefined (an
+ * optional call through a void-typed callee, `cb?.(req)`). */
+export function voidTypedResult(checker: ts.TypeChecker, type: ts.Type | undefined): boolean {
+  if (type === undefined) return false;
+  if ((type.flags & ts.TypeFlags.Void) !== 0) return true;
+  return (
+    type.isUnionType() &&
+    ts
+      .constituentTypes(type)
+      .every((part) => (part.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !== 0)
+  );
+}
+
+/** Whether `node`'s value is dropped outright: an expression statement, a
+ * `void` operand, a `for` head, a comma operand the comma itself drops, an
+ * arm of a conditional whose own value is dropped, a chain of `!` over a
+ * dropped expression, or the return/concise body of a function whose own
+ * signature returns void (Node drops the value at that boundary). */
+export function voidValueDropped(checker: ts.TypeChecker, node: ts.Node): boolean {
+  const parent = node.parent;
+  if (parent === undefined) return false;
+  if (ts.isParenthesizedExpression(parent)) return voidValueDropped(checker, parent);
+  if (ts.isForStatement(parent) && (parent.initializer === node || parent.incrementor === node))
+    return true;
+  if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken)
+    return parent.left === node || voidValueDropped(checker, parent);
+  if (ts.isConditionalExpression(parent) && (parent.whenTrue === node || parent.whenFalse === node))
+    return voidValueDropped(checker, parent);
+  if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken)
+    return voidValueDropped(checker, parent);
+  if (ts.isReturnStatement(parent)) {
+    let fn: ts.Node | undefined = parent.parent;
+    while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
+    if (fn === undefined || !ts.isFunctionLikeDeclaration(fn)) return false;
+    const signature = checker.getSignatureFromDeclaration(fn);
+    return voidTypedResult(
+      checker,
+      signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
+    );
+  }
+  if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && parent.body === node) {
+    const signature = checker.getSignatureFromDeclaration(parent);
+    return voidTypedResult(
+      checker,
+      signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
+    );
+  }
+  return false;
+}
+
+/** Whether `node` is the operand of a truthiness test (`if`, `while`, `for`,
+ * `?:`, `!`, `&&`, `||`). The TS1345 rule judges that position. */
+export function voidTruthinessPosition(node: ts.Node): boolean {
+  const parent = node.parent;
+  if (parent === undefined) return false;
+  if (
+    ts.isIfStatement(parent) ||
+    ts.isWhileStatement(parent) ||
+    ts.isDoStatement(parent) ||
+    ts.isForStatement(parent)
+  )
+    return parent.expression === node;
+  if (ts.isConditionalExpression(parent)) return parent.condition === node;
+  if (ts.isPrefixUnaryExpression(parent)) return parent.operator === ts.SyntaxKind.ExclamationToken;
+  if (ts.isBinaryExpression(parent)) {
+    const kind = parent.operatorToken.kind;
+    return kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken;
+  }
+  return false;
+}
+
+/** Whether the read coerces the answer to a boolean: the call is an
+ * argument to `Boolean(...)`. */
+export function booleanConsumerOf(node: ts.Node): boolean {
+  let consumed: ts.Node = node;
+  while (consumed.parent !== undefined && ts.isParenthesizedExpression(consumed.parent))
+    consumed = consumed.parent;
+  const parent = consumed.parent;
+  return (
+    parent !== undefined &&
+    ts.isCallExpression(parent) &&
+    ts.isIdentifier(parent.expression) &&
+    parent.expression.text === "Boolean" &&
+    parent.arguments.nodes.includes(consumed as ts.Expression)
+  );
+}
+
+/** How the carrier may treat a call's callee, by the declared signature a
+ * static resolution proves:
+ *  - "named": a direct call to a named function declaration whose declared
+ *    result is exactly void;
+ *  - "method": a call to a method declaration on a statically typed receiver
+ *    whose declared result is exactly void;
+ *  - "dynamic": a method on a checked-dynamic / interface / union receiver,
+ *    left to the existing dynamic member dispatch;
+ *  - "other": everything else (parameters, aliases, fields, getters, choices,
+ *    calls returning functions, unresolved callees). */
+export type VoidCalleeForm = "named" | "method" | "dynamic" | "other";
+
+export function voidCalleeForm(call: ts.CallExpression, program: ts.Program): VoidCalleeForm {
+  if (call.questionDotToken !== undefined) return "other";
+  const checker = program.getTypeChecker();
+  let callee: ts.Node = call.expression;
+  while (
+    ts.isParenthesizedExpression(callee) ||
+    ts.isAsExpression(callee) ||
+    ts.isTypeAssertion(callee) ||
+    ts.isNonNullExpression(callee) ||
+    ts.isSatisfiesExpression(callee)
+  )
+    callee = callee.expression;
+  const calleeType = checker.getTypeAtLocation(callee);
+  if ((calleeType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return "other";
+  if (calleeType.isUnionType()) return "other";
+  const signatures = checker.getSignaturesOfType(calleeType, ts.SignatureKind.Call);
+  if (signatures.length !== 1) return "other";
+  if (ts.isIdentifier(callee)) {
+    let symbol = checker.getSymbolAtLocation(callee);
+    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+      symbol = checker.getAliasedSymbol(symbol);
+    const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+    if (decl === undefined) return "other";
+    // A free function a declaration file provides is the host's own: its
+    // native lowering already answers undefined and its refusals stand.
+    if (ts.getSourceFileOfNode(decl).isDeclarationFile) return "dynamic";
+    if (ts.isFunctionDeclaration(decl))
+      return declaresVoidResult(decl, checker) ? "named" : "other";
+    // A function expression or arrow a program variable holds, called
+    // through that binding: a binding no code writes keeps the function it
+    // was initialized with, so the callee is as known as a named function.
+    // The call is void-typed by the binding's type (an annotation or JSDoc);
+    // the producer keeps whatever its body answers.
+    if (ts.isVariableDeclaration(decl) && symbol !== undefined) {
+      const initializer = decl.initializer;
+      if (
+        initializer !== undefined &&
+        (ts.isFunctionExpression(initializer) || ts.isArrowFunction(initializer)) &&
+        !bindingWritten(program, symbol)
+      )
+        return "named";
+    }
+    return "other";
+  }
+  if (
+    !ts.isPropertyAccessExpression(callee) &&
+    !(ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression))
+  )
+    return "other";
+  const receiverType = checker.getTypeAtLocation(callee.expression);
+  const receiverObject = receiverType as ts.ObjectType;
+  const dynamicReceiver =
+    (receiverType.flags & ts.TypeFlags.Any) !== 0 ||
+    receiverType.isUnionType() ||
+    (receiverType.flags & ts.TypeFlags.TypeParameter) !== 0 ||
+    ((receiverObject.flags & ts.TypeFlags.Object) !== 0 &&
+      (receiverObject.objectFlags & ts.ObjectFlags.Interface) !== 0);
+  // A member on a checked-dynamic / interface / union receiver is left to
+  // the existing member dispatch, which either carries it or refuses it.
+  if (dynamicReceiver) return "dynamic";
+  const site = ts.isPropertyAccessExpression(callee) ? callee.name : callee.argumentExpression;
+  let symbol = checker.getSymbolAtLocation(site);
+  if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+    symbol = checker.getAliasedSymbol(symbol);
+  if (symbol === undefined) return "other";
+  const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+  if (decl === undefined) return "other";
+  // A host method keeps its own native lowering and refusal.
+  const declFile = ts.getSourceFileOfNode(decl);
+  if (declFile.isDeclarationFile || declFile.fileName.endsWith(".d.ts")) return "dynamic";
+  if ((symbol.flags & ts.SymbolFlags.Method) === 0) return "other";
+  if (!ts.isSignatureDeclaration(decl)) return "other";
+  return declaresVoidResult(decl, checker) ? "method" : "other";
+}
+
+/** Whether the declaration's own declared result is exactly void (or a
+ * promise whose fulfillment is void). */
+function declaresVoidResult(decl: ts.SignatureDeclaration, checker: ts.TypeChecker): boolean {
+  const signature = checker.getSignatureFromDeclaration(decl);
+  const declared =
+    signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+  if (declared === undefined) return false;
+  if ((declared.flags & ts.TypeFlags.Void) !== 0) return true;
+  const awaited = checker.getAwaitedType(declared);
+  return awaited !== undefined && (awaited.flags & ts.TypeFlags.Void) !== 0;
+}
+
+/** Whether a void-typed call is proven to answer undefined: a host callee
+ * (a declaration file's result is undefined by contract) or a program
+ * function that always completes with undefined. Anything else may answer a
+ * value a reader needs. */
+export function voidCallProvablyUndefined(call: ts.CallExpression, program: ts.Program): boolean {
+  if (undefinedAtRunTime(call, program)) return true;
+  const decl = program.getTypeChecker().getResolvedSignature(call)?.declaration;
+  if (decl === undefined) return false;
+  if (ts.getSourceFileOfNode(decl).isDeclarationFile) return true;
+  return ts.isFunctionLikeDeclaration(decl) && answersUndefined(decl);
+}
+
+/** Whether the call's answer is provably undefined without a carrier: a
+ * program body with no valued return (or one that just returns such a call),
+ * or a host declaration whose own result is literally void. A generic
+ * invocation primitive such as `Function.prototype.call` declares a
+ * type-parameter result the callee fills in (the callee's value), so it is
+ * not proof. */
+export function voidCallAnswerProvablyUndefined(
+  call: ts.CallExpression,
+  program: ts.Program,
+): boolean {
+  const checker = program.getTypeChecker();
+  const seen = new Set<ts.SignatureDeclaration>();
+  // The function written right at the call site, or one a chain of `const`
+  // bindings reaches: every link is a binding no write can replace, so the
+  // body being judged is the body that runs. A property or a rebindable
+  // name can hold another function by the time the call happens.
+  const holdsBody = (callee: ts.Node, decl: ts.SignatureDeclaration): boolean => {
+    let current: ts.Node = callee;
+    while (ts.isParenthesizedExpression(current)) current = current.expression;
+    const chain = new Set<ts.Node>();
+    while (current !== decl) {
+      if (!ts.isIdentifier(current) || chain.has(current)) return false;
+      chain.add(current);
+      const symbol = calleeSymbolOf(current, checker);
+      const named = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      if (named === undefined || !ts.isVariableDeclaration(named)) return false;
+      if (((named.parent?.flags ?? 0) & ts.NodeFlags.Const) === 0) return false;
+      if (named.initializer === undefined) return false;
+      current = named.initializer;
+      while (ts.isParenthesizedExpression(current)) current = current.expression;
+    }
+    return true;
+  };
+  const answers = (current: ts.CallExpression): boolean => {
+    if (undefinedAtRunTime(current, program)) return true;
+    const decl = checker.getResolvedSignature(current)?.declaration;
+    if (decl === undefined) return false;
+    if (ts.getSourceFileOfNode(decl).isDeclarationFile)
+      return ts.isSignatureDeclaration(decl) && declaresVoidResult(decl, checker);
+    if (!ts.isFunctionLikeDeclaration(decl) || decl.body === undefined) return false;
+    if (!holdsBody(current.expression, decl)) return false;
+    if (answersUndefined(decl)) return true;
+    if (seen.has(decl)) return false;
+    seen.add(decl);
+    const body = decl.body;
+    if (ts.isBlock(body)) return false;
+    return ts.isCallExpression(body) && answers(body);
+  };
+  return answers(call);
+}
+
+/** Whether the void-typed call `call`'s result reaches a position that keeps
+ * it: not a statement, `void` operand, `for` head, dropped comma operand,
+ * dropped conditional arm, or the discarded return of a void-typed function,
+ * and not only a truthiness test. Says nothing about the callee's ABI. */
+export function voidCallResultRead(call: ts.CallExpression, program: ts.Program): boolean {
+  const checker = program.getTypeChecker();
+  if (!voidTypedResult(checker, checker.getTypeAtLocation(call))) return false;
+  // `super(...)` is not a value-producing call.
+  if (call.expression.kind === ts.SyntaxKind.SuperKeyword) return false;
+  // An awaited result is read where the await is.
+  let consumed: ts.Node = call;
+  while (consumed.parent !== undefined && ts.isAwaitExpression(consumed.parent))
+    consumed = consumed.parent;
+  return !voidValueDropped(checker, consumed) && !voidTruthinessPosition(consumed);
 }
 
 /** A void-typed truthiness operand whose value Node reads at run time: a

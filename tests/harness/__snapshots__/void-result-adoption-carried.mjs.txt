@@ -1,0 +1,27 @@
+void-result-adoption-carried.mjs:10:34 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+   9 | 
+  10 | new Promise((resolve) => resolve(value())).then((v) => console.log("executor", v));
+     |                                  ^~~~~~~
+  11 | 
+
+void-result-adoption-carried.mjs:12:26 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  11 | 
+  12 | const record = { answer: value() };
+     |                          ^~~~~~~
+  13 | console.log("record", record.answer);
+
+void-result-adoption-carried.mjs:16:19 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  15 | const map = new Map();
+  16 | map.set("answer", value());
+     |                   ^~~~~~~
+  17 | console.log("map", map.get("answer"));
+
+void-result-adoption-carried.mjs:20:9 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  19 | const set = new Set();
+  20 | set.add(value());
+     |         ^~~~~~~
+  21 | console.log("set", set.values().next().value);

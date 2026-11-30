@@ -1,0 +1,27 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/void-result-union-return.ts"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-union-return.ts",
+    "start": 409,
+    "end": 415
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-union-return.ts",
+    "start": 338,
+    "end": 344
+   },
+   "milestone": "later"
+  }
+ ]
+}

@@ -1,0 +1,6 @@
+void-result-parameter-read.mjs:12:18 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  11 | function guard(req, check) {
+  12 |   return Boolean(check(req));
+     |                  ^~~~~~~~~~
+  13 | }

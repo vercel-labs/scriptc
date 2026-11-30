@@ -7424,11 +7424,22 @@ export class LlEmitter {
     for (const fn of this.fnByName.values()) {
       const source = fn.captures?.[0]?.type;
       if (fn.boxesSource !== true || source?.kind !== "func") continue;
+      // The factory that makes this view is the function whose name the
+      // implementation extends. Its return type is the view's own signature,
+      // which names a rest parameter's ABI; the implementation's parameter
+      // list has the rest array expanded, so a rest view would otherwise
+      // read as a fixed one.
+      const factory = fn.name.endsWith(".impl")
+        ? this.fnByName.get(fn.name.slice(0, -".impl".length))?.returnType
+        : undefined;
+      const target = factory?.kind === "func" ? factory : undefined;
       list.push({
         closure: this.callTarget(fn.name),
-        params: fn.params.map((p) => p.type),
+        params: target?.rest === true ? target.params : fn.params.map((p) => p.type),
         ret: fn.returnType,
         source,
+        ...(target?.rest === true ? { rest: true as const } : {}),
+        ...(target?.restAbi === "typed" ? { restAbi: "typed" as const } : {}),
       });
     }
     list.sort((a, b) => (a.closure < b.closure ? -1 : a.closure > b.closure ? 1 : 0));

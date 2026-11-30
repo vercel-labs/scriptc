@@ -457,11 +457,20 @@ export class FunctionViews {
     const boundaryHelpers =
       lowerer.arrHofRecipes.size > 0 &&
       (lowerer.coercions.variadicAdapterSources.size > 0 || lowerer.notedVariadicStores.size > 0);
+    // A view whose slot drops the return the function answers: a dynamic
+    // caller of the slot must still reach that return where the program
+    // reads a void call's result (programHasVoidValueReads), so the view is
+    // boxed as the function it forwards to, like the views below.
+    const dropsReturn = (view: Adapter): boolean =>
+      lowerer.programHasVoidValueReads &&
+      view.target.ret.kind === "void" &&
+      view.source.ret.kind !== "void";
     if (
       wideners.length === 0 &&
       this.holders.size === 0 &&
       this.converters.size === 0 &&
-      !boundaryHelpers
+      !boundaryHelpers &&
+      !this.adapters.some(dropsReturn)
     )
       return;
     // A dynamic caller passes more arguments than a view's type has, and
@@ -469,21 +478,35 @@ export class FunctionViews {
     // box as the function they forward to, in a program that boxes a
     // function of the view's type.
     let boxed: Set<string> | null = null;
-    for (const view of this.adapters) {
-      const typed = [...view.converts].some((index) => view.target.params[index]!.kind !== "dyn");
-      if (!typed && !this.holding.has(view)) continue;
-      boxed ??= this.boxedTypes(lowerer, functions);
-      if (!boxed.has(typeKey(view.target))) continue;
-      if (
-        !canBoxFuncIntoDyn(
-          view.source,
-          (id) => lowerer.shapes.get(id),
-          (id) => lowerer.unions.get(id),
+    const marked = new Set<Adapter>();
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const view of this.adapters) {
+        if (marked.has(view)) continue;
+        const typed = [...view.converts].some((index) => view.target.params[index]!.kind !== "dyn");
+        const drops = dropsReturn(view);
+        if (!typed && !this.holding.has(view) && !drops) continue;
+        boxed ??= this.boxedTypes(lowerer, functions);
+        if (!boxed.has(typeKey(view.target))) continue;
+        if (
+          !canBoxFuncIntoDyn(
+            view.source,
+            (id) => lowerer.shapes.get(id),
+            (id) => lowerer.unions.get(id),
+          )
         )
-      )
-        continue;
-      const body = lowerer.liftedFnNamed(view.body);
-      if (body !== undefined) body.boxesSource = true;
+          continue;
+        const body = lowerer.liftedFnNamed(view.body);
+        if (body === undefined) continue;
+        body.boxesSource = true;
+        marked.add(view);
+        // The view answers a value of the type it forwards to, so a view of
+        // that type boxes as its source too: a chain of views unwinds one
+        // link per round to the value-returning function. Only a program
+        // that reads a void call's result pays for the extra mark.
+        if (lowerer.programHasVoidValueReads) boxed.add(typeKey(view.source));
+        grew = true;
+      }
     }
     if (this.converters.size > 0) this.untypedCalls(lowerer, functions);
     if (wideners.length === 0 && !boundaryHelpers) return;

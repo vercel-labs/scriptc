@@ -1,0 +1,147 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/void-result-callback-slots.mjs"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 1053,
+    "end": 1065
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 1003,
+    "end": 1015
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 919,
+    "end": 931
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 862,
+    "end": 874
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 832,
+    "end": 840
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 813,
+    "end": 821
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 749,
+    "end": 754
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 733,
+    "end": 738
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 645,
+    "end": 669
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 610,
+    "end": 634
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 454,
+    "end": 463
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 434,
+    "end": 443
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 314,
+    "end": 326
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-callback-slots.mjs",
+    "start": 291,
+    "end": 303
+   },
+   "milestone": "later"
+  }
+ ]
+}

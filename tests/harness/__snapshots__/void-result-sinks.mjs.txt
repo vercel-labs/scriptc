@@ -1,0 +1,111 @@
+void-result-sinks.mjs:14:29 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  13 | 
+  14 | console.log("arg", identity(call(() => 42)()));
+     |                             ^~~~~~~~~~~~~~~~
+  15 | console.log("tmpl", `v=${call(() => 42)()}`, `u=${call(() => {})()}`);
+
+void-result-sinks.mjs:15:26 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  14 | console.log("arg", identity(call(() => 42)()));
+  15 | console.log("tmpl", `v=${call(() => 42)()}`, `u=${call(() => {})()}`);
+     |                          ^~~~~~~~~~~~~~~~
+  16 | console.log("boolean", Boolean(call(() => true)()), Boolean(call(() => false)()));
+
+void-result-sinks.mjs:15:51 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  14 | console.log("arg", identity(call(() => 42)()));
+  15 | console.log("tmpl", `v=${call(() => 42)()}`, `u=${call(() => {})()}`);
+     |                                                   ^~~~~~~~~~~~~~~~
+  16 | console.log("boolean", Boolean(call(() => true)()), Boolean(call(() => false)()));
+
+void-result-sinks.mjs:16:32 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  15 | console.log("tmpl", `v=${call(() => 42)()}`, `u=${call(() => {})()}`);
+  16 | console.log("boolean", Boolean(call(() => true)()), Boolean(call(() => false)()));
+     |                                ^~~~~~~~~~~~~~~~~~
+  17 | console.log("nullish", call(() => 42)() ?? "fallback", call(() => {})() ?? "fallback");
+
+void-result-sinks.mjs:16:61 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  15 | console.log("tmpl", `v=${call(() => 42)()}`, `u=${call(() => {})()}`);
+  16 | console.log("boolean", Boolean(call(() => true)()), Boolean(call(() => false)()));
+     |                                                             ^~~~~~~~~~~~~~~~~~~
+  17 | console.log("nullish", call(() => 42)() ?? "fallback", call(() => {})() ?? "fallback");
+
+void-result-sinks.mjs:17:24 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  16 | console.log("boolean", Boolean(call(() => true)()), Boolean(call(() => false)()));
+  17 | console.log("nullish", call(() => 42)() ?? "fallback", call(() => {})() ?? "fallback");
+     |                        ^~~~~~~~~~~~~~~~
+  18 | console.log("nullish-zero", call(() => 0)() ?? "fallback");
+
+void-result-sinks.mjs:17:56 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  16 | console.log("boolean", Boolean(call(() => true)()), Boolean(call(() => false)()));
+  17 | console.log("nullish", call(() => 42)() ?? "fallback", call(() => {})() ?? "fallback");
+     |                                                        ^~~~~~~~~~~~~~~~
+  18 | console.log("nullish-zero", call(() => 0)() ?? "fallback");
+
+void-result-sinks.mjs:18:29 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  17 | console.log("nullish", call(() => 42)() ?? "fallback", call(() => {})() ?? "fallback");
+  18 | console.log("nullish-zero", call(() => 0)() ?? "fallback");
+     |                             ^~~~~~~~~~~~~~~
+  19 | console.log("prop", call(object)().a);
+
+void-result-sinks.mjs:19:21 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  18 | console.log("nullish-zero", call(() => 0)() ?? "fallback");
+  19 | console.log("prop", call(object)().a);
+     |                     ^~~~~~~~~~~~~~
+  20 | console.log(
+
+void-result-sinks.mjs:24:14 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  23 |     try {
+  24 |       return call(empty)().a;
+     |              ^~~~~~~~~~~~~
+  25 |     } catch (error) {
+
+void-result-sinks.mjs:30:15 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  29 | );
+  30 | const { a } = call(object)();
+     |               ^~~~~~~~~~~~~~
+  31 | console.log("destr", a);
+
+void-result-sinks.mjs:35:31 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  34 | }
+  35 | console.log("spread", take(...call(list)()));
+     |                               ^~~~~~~~~~~~
+  36 | console.log("native", JSON.stringify(call(object)()));
+
+void-result-sinks.mjs:36:38 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  35 | console.log("spread", take(...call(list)()));
+  36 | console.log("native", JSON.stringify(call(object)()));
+     |                                      ^~~~~~~~~~~~~~
+  37 | console.log("native-str", String(call(() => 42)()));
+
+void-result-sinks.mjs:37:34 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  36 | console.log("native", JSON.stringify(call(object)()));
+  37 | console.log("native-str", String(call(() => 42)()));
+     |                                  ^~~~~~~~~~~~~~~~
+  38 | 
+
+void-result-sinks.mjs:40:30 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  39 | async function awaited() {
+  40 |   console.log("await", await call(() => 42)());
+     |                              ^~~~~~~~~~~~~~~~
+  41 |   console.log("await-promise", await call(() => Promise.resolve(99))());
+
+void-result-sinks.mjs:41:38 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  40 |   console.log("await", await call(() => 42)());
+  41 |   console.log("await-promise", await call(() => Promise.resolve(99))());
+     |                                      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  42 | }

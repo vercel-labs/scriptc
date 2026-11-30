@@ -21,6 +21,7 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 import { isJsSourceFile, isNodeEsmFile, locOf } from "../program.js";
+import { answersUndefined } from "../tsc-codes.js";
 import {
   genResultRecord,
   restTupleParamTypes,
@@ -1845,6 +1846,10 @@ export function lambdaSignature(
       !inferredLiteral &&
       ret.kind !== "void" &&
       ctxSigs.length === 1 &&
+      // A program that reads a void call's result keeps this lambda's
+      // answer where the slot is the program's own (voidContextualSlot); a
+      // host slot keeps the void ABI the runtime calls.
+      !(lowerer.programHasVoidValueReads && userDeclaredSlot(ctxSigs[0]!)) &&
       !(ts.isMethodDeclaration(node) ? false : jsDynStoredLambda(lowerer, node)) &&
       !!(lowerer.checker.getReturnTypeOfSignature(ctxSigs[0]!).flags & ts.TypeFlags.Void) &&
       !(
@@ -1855,6 +1860,22 @@ export function lambdaSignature(
       ret = VOID;
     }
   }
+  // A lambda whose body answers a read void call keeps that answer too:
+  // its inferred result is the void the call is typed with, so the checked
+  // dynamic value is what a reader of the slot asks for.
+  if (
+    ret.kind === "void" &&
+    lowerer.programHasVoidValueReads &&
+    lambdaReturnsVoidValueRead(lowerer, node)
+  )
+    ret = isAsyncLike ? { kind: "promise", inner: DYN } : DYN;
+  else if (
+    ret.kind === "promise" &&
+    ret.inner.kind === "void" &&
+    lowerer.programHasVoidValueReads &&
+    lambdaReturnsVoidValueRead(lowerer, node)
+  )
+    ret = { kind: "promise", inner: DYN };
   ret = lowerer.contextualFunctionReturns.get(node) ?? ret;
   appendArgumentsParameter(lowerer, node, shapes, "arguments");
   const funcType = funcTypeFromParamShapes(shapes, ret);
@@ -1873,6 +1894,42 @@ function isSatisfiesOperand(literal: ts.Node): boolean {
     else return ts.isSatisfiesExpression(parent) && parent.expression === n;
   }
   return false;
+}
+
+/** Whether the lambda's own returns answer a call whose void result the
+ * program reads (analyzeVoidValueReads), directly or under `await`. Such a
+ * lambda carries the checked-dynamic answer rather than the void its
+ * inferred signature settles on. */
+function lambdaReturnsVoidValueRead(lowerer: Lowerer, node: ts.SignatureDeclaration): boolean {
+  const isRead = (expr: ts.Node): boolean => {
+    let hit = false;
+    const walk = (n: ts.Node): void => {
+      if (hit) return;
+      if (ts.isCallExpression(n) && lowerer.voidValueReadCalls.has(n)) {
+        hit = true;
+        return;
+      }
+      if (n !== expr && ts.isFunctionLike(n)) return;
+      ts.forEachChild(n, walk);
+    };
+    walk(expr);
+    return hit;
+  };
+  const body = (node as ts.FunctionLikeDeclaration).body;
+  if (body === undefined) return false;
+  if (!ts.isBlock(body)) return isRead(body);
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (n !== body && ts.isFunctionLike(n)) return;
+    if (ts.isReturnStatement(n) && n.expression !== undefined && isRead(n.expression)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  ts.forEachChild(body, visit);
+  return found;
 }
 
 /** Whether `node` — an unannotated, synchronous arrow or function
@@ -1914,11 +1971,33 @@ function voidContextualSlot(
   )
     return false;
   const sigs = contextualSigs();
-  return (
+  // A program that reads a void call's result keeps the answer this lambda
+  // produces, where the slot is the program's own: the slot's void adapts a
+  // value any reader may ask for, so the lambda compiles what it answers
+  // and the adapter keeps it. A host slot (a declaration file's callback,
+  // a C runtime shim) keeps the void ABI: nothing on the other side reads a
+  // return, and the callee's shape stays the one the runtime calls. A
+  // lambda whose body answers nothing keeps the void ABI at zero cost.
+  if (
+    lowerer.programHasVoidValueReads &&
+    !answersUndefined(node) &&
+    sigs.length === 1 &&
+    userDeclaredSlot(sigs[0]!)
+  )
+    return false;
+  const inVoidSlot =
     sigs.length === 1 &&
     (lowerer.checker.getReturnTypeOfSignature(sigs[0]!).flags & ts.TypeFlags.Void) !== 0 &&
-    !finallyObservesResult(lowerer, node)
-  );
+    !finallyObservesResult(lowerer, node);
+  return inVoidSlot;
+}
+
+/** Whether the call signature is declared by the program rather than by a
+ * declaration file (a host callback whose ABI the program must match). A
+ * synthetic signature answers true. */
+function userDeclaredSlot(sig: ts.Signature): boolean {
+  const decl = sig.declaration;
+  return decl === undefined || !ts.getSourceFileOfNode(decl).isDeclarationFile;
 }
 
 /** A JavaScript lambda written into a member of a binding whose storage is

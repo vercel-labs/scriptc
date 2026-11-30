@@ -188,6 +188,21 @@ try { console.log(wide({})); } catch (error) { console.log("threw"); }
   expect(ownType.functions.some((fn) => fn.boxesSource === true)).toBe(false);
 });
 
+test("a return-dropping view boxes as its source only when a void result is read", async () => {
+  // The adapter drops `() => number`'s return for a `() => void` slot, and
+  // the program boxes a value of the slot's type. No call's result is read,
+  // so the adapter keeps its zero-cost shape: no mark, no unwrapping.
+  const mod = await compileToIr(
+    `function f(cb: () => void): void { cb(); }
+const g = (): number => 42;
+const loose: any = f;
+loose(g);
+console.log("done");
+`,
+  );
+  expect(mod.functions.some((fn) => fn.boxesSource === true)).toBe(false);
+});
+
 test("typed conversions of a parameter, one after the other, have no test", async () => {
   // A function of a base class in a slot of a subclass, read at a slot of a
   // further subclass: each step narrows what callers pass, so no caller

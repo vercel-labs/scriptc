@@ -1,0 +1,6 @@
+typed-void-promise-return-value.ts:5:15 - error SC1090: console.log of a void call result (TypeScript types the result void; when the callee returns a value Node prints it, so logging undefined instead would change the output — return the value from the callee) is not supported yet
+
+  4 | async function main(): Promise<void> {
+  5 |   console.log(await answer());
+    |               ^~~~~~~~~~~~~~
+  6 | }

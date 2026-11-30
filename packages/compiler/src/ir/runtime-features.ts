@@ -2260,7 +2260,17 @@ const RUNTIME_FEATURE_RULES = {
    * deliberately not a constructor: .init_array is a linker GC root, so a
    * printing program would keep the whole renderer for a call it cannot
    * make. */
-  assertInspect: rule({ fns: ["assert.ifErrorDyn"] }),
+  assertInspect: rule({
+    fns: ["assert.ifErrorDyn"],
+    // assert.ifError used as a VALUE — stored, passed to another function,
+    // destructured, or run through Reflect.apply/call/bind — reaches the
+    // same runtime entry through the dynamic tier, where the direct-call
+    // libCall above does not exist. The value read itself names the method.
+    libCall: (node) =>
+      node.fn === "assert.methodValue" &&
+      node.args[0]?.kind === "strLit" &&
+      node.args[0].value === "ifError",
+  }),
   /** A partial record assertion to a type whose values may be frozen
    * (scr_record_view_frozen.c): a view of such a type shares the frozen bit
    * with frozen records, and the unit tells the two apart. The frontend

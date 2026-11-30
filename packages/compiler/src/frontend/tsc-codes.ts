@@ -117,6 +117,16 @@ export type OpinionView = "checker" | "widen" | "throw" | "island";
 
 export interface Opinion {
   readonly view: OpinionView;
+  /** The view this row takes at one site, when a code's stance depends on
+   * the file's JavaScript checking (the JavaScript type-annotation rows: a
+   * checked file widens storage, an unchecked one keeps the checker's
+   * opinion). The recorded admitted site carries the answer. */
+  readonly viewAt?: (
+    node: ts.Node,
+    diagnostic: ts.Diagnostic,
+    program: ts.Program,
+    projectCheckJs?: boolean,
+  ) => OpinionView;
   /** The row admits only the constructs this guard accepts at the
    * diagnostic's node. The program is the one the diagnostic came from, for
    * a guard that asks the checker about the node's types, and
@@ -1992,17 +2002,32 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
     ),
   ], // 2322's elaborated form
   // 2740's sibling elaboration, and 2739's: the value lacks ONE required
-  // property. Node stores the value as written, so a JSDoc-typed target
-  // takes the storage the value has (the row above), checked JavaScript
-  // included; every other site keeps the diagnostic.
+  // property. In an unchecked JavaScript file every site keeps the checker
+  // opinion it always had (the WebAssembly and crypto error-handling
+  // programs pass builtin options that miss a property on purpose). In a
+  // checked file a JSDoc-typed target takes the storage the value has (the
+  // row above) and a call argument whose destination the lowering widens
+  // passes, as Node does; every other checked site keeps the diagnostic.
   [
     2741,
-    at(
-      jsStorageWriteTarget,
-      WIDEN("the storage follows the value a JavaScript program stores in a typed target", [
-        "tests/corpus/jsdoc-missing-property/main.js",
-      ]),
-    ),
+    {
+      ...at(
+        (node, d, program, projectCheckJs) =>
+          !isCheckedJsSourceFile(ts.getSourceFileOfNode(node), projectCheckJs === true) ||
+          jsStorageWriteTarget(node, d, program, projectCheckJs) ||
+          jsWidenableArgument(node, program),
+        WIDEN("the storage follows the value a JavaScript program stores in a typed target", [
+          "tests/corpus/jsdoc-missing-property/main.js",
+          "tests/corpus/jsdoc-argument-missing-property/main.js",
+          "tests/corpus/webassembly-jsapi.mjs",
+          "tests/corpus/5446-crypto-secret-key-errors.js",
+        ]),
+      ),
+      viewAt: (node, _d, _program, projectCheckJs) =>
+        isCheckedJsSourceFile(ts.getSourceFileOfNode(node), projectCheckJs === true)
+          ? "widen"
+          : "checker",
+    },
   ],
   [
     2559,

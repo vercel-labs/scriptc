@@ -4288,13 +4288,29 @@ export class Lowerer {
     return this.dependencyJs?.(sf.fileName) === true;
   }
 
+  /** The view preflight recorded for an admitted checker diagnostic at
+   * exactly this node, or null when the site was not admitted. */
+  private admittedViewAt(node: ts.Node, code: number): AdmittedOpinion["view"] | null {
+    if (this.admittedOpinions.length === 0) return null;
+    const file = ts.getSourceFileOfNode(node).fileName;
+    const start = ts.tokenStartOfNode(node);
+    const list = this.admittedOpinionSites().get(`${file}\0${code}`);
+    if (list === undefined) return null;
+    for (const site of list) if (site.pos === start && site.end === node.end) return site.view;
+    return null;
+  }
+
   /** Whether preflight admitted a value that lacks a property its JSDoc
-   * target declares (tsc-codes.ts, TS2739/TS2741), at exactly this node.
-   * Node checks no declared type, so the binding, field or accessor the
-   * value is stored in takes checked-dynamic storage — in a checked
-   * JavaScript file as well, where every other checker diagnostic stays. */
+   * target declares (tsc-codes.ts, TS2739/TS2741) at exactly this node with
+   * the widen view. Node checks no declared type, so the binding, field or
+   * accessor the value is stored in takes checked-dynamic storage — in a
+   * checked JavaScript file as well, where every other checker diagnostic
+   * stays. An unchecked file's site keeps the checker view and the ordinary
+   * lowering. */
   private missingPropertySite(node: ts.Node): boolean {
-    return this.opinionAtNode(node, 2739) || this.opinionAtNode(node, 2741);
+    return (
+      this.admittedViewAt(node, 2739) === "widen" || this.admittedViewAt(node, 2741) === "widen"
+    );
   }
 
   jsFieldWidened(classDecl: ts.ClassLikeDeclaration | undefined, name: string): boolean {

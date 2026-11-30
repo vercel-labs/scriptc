@@ -22417,6 +22417,26 @@ ScrDyn *scr_dyn_obj_read_with_receiver(const ScrDyn *d, const char *key, size_t 
   return scr_dyn_obj_read_receiver(d, key, key_len, receiver);
 }
 
+/* A runtime reader's semantic read of an option object (scr_dyn.h). An own
+ * data property answers from the receiver's first entry; anything else --
+ * an own accessor, an inherited data member or accessor, a Proxy -- takes
+ * the checked-dynamic property get with the option object as receiver, so a
+ * getter runs exactly once per read and its throw stays pending for the
+ * call site. A typed reference materializes its view first. */
+ScrDyn *scr_dyn_option_read(const ScrDyn *options, const char *key, size_t key_len) {
+  if (options == NULL) return NULL;
+  if (options->kind == SCR_DYN_UNDEF || options->kind == SCR_DYN_NULL)
+    return scr_dyn_retain(scr_dyn_undefined());
+  if (options->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize((ScrDyn *)options);
+    if (view == NULL) return NULL;
+    ScrDyn *value = scr_dyn_option_read(view, key, key_len);
+    scr_dyn_release(view);
+    return value;
+  }
+  return scr_dyn_obj_read(options, key, key_len);
+}
+
 /* A program's computed-key read of an ordinary object (`o[k]`, a Proxy get
  * trap forwarding `t[k]`) whose ordinary read missed: an Object.prototype
  * name the object's own chain does not define answers the builtin member,

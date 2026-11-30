@@ -212,7 +212,13 @@ ScrDyn *scr_fs_realpath_value(const ScrDyn *path, const ScrDyn *options, bool na
     }
     if (!found) {
       ScrStr *shown = scr_dyn_string_coerce_js(encoding);
-      if (!shown) return NULL;
+      if (!shown) {
+        /* A value that cannot become a primitive: the failed coercion's
+         * exception reaches the caller, and the materialized view this
+         * call holds is released on the way out. */
+        scr_dyn_release(view);
+        return NULL;
+      }
       char msg[256];
       int n = snprintf(msg, sizeof msg, "The argument 'encoding' is invalid encoding. Received '%.*s'",
                        (int)(shown->len > 160 ? 160 : shown->len), shown->data);

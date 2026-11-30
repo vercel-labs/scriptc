@@ -35,6 +35,8 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   "http2.getPackedSettings0",
   // Copies the values a name has in a string pairs array.
   "http2.pairsValues",
+  "http2.sessionOnAltsvc",
+  "http2.sessionOnOrigin",
   "http2.statusMessageUnsupported",
   "http2.statusMessageRead",
   "http2.streamEndAfterHeaders",

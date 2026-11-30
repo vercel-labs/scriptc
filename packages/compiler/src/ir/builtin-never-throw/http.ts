@@ -13,6 +13,7 @@ export const httpNeverThrow: readonly IrLibFn[] = [
   // Reads the stored client request header record and answers the value as
   // set; no program code runs.
   "http.clientGetHeaderDyn",
+  "http.headerArrayElement",
   // The OutgoingMessage write-buffer readers compare and sum stored byte
   // counts (the corked buffer's length, the held head's, the socket's
   // pending bytes) and a boolean flag; registering a 'drain' listener
@@ -37,4 +38,13 @@ export const httpNeverThrow: readonly IrLibFn[] = [
   "http.serverListeners",
   "http.clientMaxHeadersCountGet",
   "http.clientMaxHeadersCountSet",
+  // req.off(event, cb) / res.off(event, cb): the last entry standing for
+  // the function leaves the event's list; no 'removeListener' event runs.
+  "http.reqOff",
+  "http.resOff",
+  // request.unpipe(destination): the matching pipe edge is released and
+  // the request pauses when nothing else consumes it; no listener runs.
+  "http.reqUnpipeRes",
+  "http.reqUnpipeClient",
+  "http.reqUnpipeSock",
 ];

@@ -366,6 +366,11 @@ jobs:
     # A hang detector: native packages take 13 minutes at the 99th percentile
     # and 21 at most (native_linux), the related tests about five.
     timeout-minutes: 45
+    # Downloading the base commit's native-package artifact (a merge queue
+    # batch that changes no native build input) reads this run's actions.
+    permissions:
+      contents: read
+      actions: read
     env:
       SCRIPTC_TEST_WORKERS: "4"
     steps:
@@ -383,9 +388,113 @@ jobs:
       - uses: ./.github/actions/llvm-linux
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+      # A merge queue batch is a fresh ref (`gh-readonly-queue/canary/pr-...`), which cannot read the
+      # native-package caches saved on `refs/heads/canary`, so every batch used to rebuild both native
+      # families (~10 minutes). Split the reuse decision by input family:
+      #   helper  native/llvm-codegen, quickjs-ng, scr_ieee754, the llvm package, the LLVM pin and these actions
+      #   pack    every runtime source and vendor input, plus the helper's inputs and the Zig action (the helper
+      #           compiles the speed units and the pack is built with Zig)
+      # A batch that changes runtime sources only reuses the helper; one that changes neither reuses both.
+      # A changed input, a missing or incomplete artifact, or no valid push run builds that family.
+      - name: Reuse the base commit's native packages
+        id: native-handoff
+        if: github.event_name == 'merge_group' && needs.validation_scope.outputs.tier == 'canary'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD: ${{ github.sha }}
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "The base commit is not in this checkout: build both."
+            exit 0
+          fi
+          changed=$(git diff --name-only --no-color "$BASE" "$HEAD" || true)
+          helper_changed=false
+          pack_changed=false
+          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|native/llvm-codegen/|packages/llvm-[^/]+/|packages/runtime/vendor/quickjs-ng/|packages/runtime/src/scr_ieee754\.)'; then
+            helper_changed=true
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/zig/|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|native/llvm-codegen/|packages/llvm-[^/]+/)'; then
+            pack_changed=true
+          fi
+          helper_restored=false
+          pack_restored=false
+          # Only this repository's own push to refs/heads/canary at exactly the base commit may seed the
+          # queue's build: never a pull request or queue run, and never another commit. Check every field on
+          # the run itself, not just the list query.
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&head_sha=$BASE&per_page=5" --jq '.workflow_runs[].id' 2>/dev/null || true)
+          for run in $runs; do
+            need_helper=false
+            need_pack=false
+            if [ "$helper_changed" = false ] && [ "$helper_restored" = false ]; then need_helper=true; fi
+            if [ "$pack_changed" = false ] && [ "$pack_restored" = false ]; then need_pack=true; fi
+            if [ "$need_helper" = false ] && [ "$need_pack" = false ]; then break; fi
+            meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.repository.full_name, .head_repository.full_name, .event, .head_branch, .head_sha] | @tsv' 2>/dev/null || true)
+            IFS=$'\t' read -r meta_repo meta_head_repo meta_event meta_branch meta_sha <<< "$meta"
+            if [ "$meta_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_head_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_event" != "push" ] || [ "$meta_branch" != "canary" ] || [ "$meta_sha" != "$BASE" ]; then
+              echo "Run $run is not this repository's canary push at $BASE: skip."
+              continue
+            fi
+            # Each artifact is one tar: upload-artifact does not carry file modes, and the helper binary must
+            # stay executable.
+            if [ "$need_helper" = true ]; then
+              rm -rf "$RUNNER_TEMP/helper"
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "native-helper-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/helper" &&
+                 tar -xzf "$RUNNER_TEMP/helper/native-helper-linux-x64-gnu.tar.gz" -C .; then
+                if [ -x packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen ]; then
+                  helper_restored=true
+                  echo "LLVM helper reused from the canary push of $BASE (run $run)."
+                fi
+              fi
+            fi
+            if [ "$need_pack" = true ]; then
+              rm -rf "$RUNNER_TEMP/pack"
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "native-pack-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/pack" &&
+                 tar -xzf "$RUNNER_TEMP/pack/native-pack-linux-x64-gnu.tar.gz" -C .; then
+                if [ -f packages/runtime-linux-x64-gnu/runtime-pack.json ]; then
+                  pack_restored=true
+                  echo "Runtime pack reused from the canary push of $BASE (run $run)."
+                fi
+              fi
+            fi
+          done
+          echo "helper=$helper_restored" >> "$GITHUB_OUTPUT"
+          echo "pack=$pack_restored" >> "$GITHUB_OUTPUT"
+          if [ "$helper_restored" = false ]; then echo "The LLVM helper is built (changed input or no usable artifact)."; fi
+          if [ "$pack_restored" = false ]; then echo "The runtime pack is built (changed input or no usable artifact)."; fi
       - uses: ./.github/actions/native-packages
+        if: steps.native-handoff.outputs.helper != 'true' || steps.native-handoff.outputs.pack != 'true'
         with:
           target: linux-x64-gnu
+          helper: ${{ steps.native-handoff.outputs.helper != 'true' }}
+          runtime: ${{ steps.native-handoff.outputs.pack != 'true' }}
+      # Publish both families for the merge queue: a batch whose diff leaves a
+      # family's inputs alone reuses that commit's artifact instead of
+      # rebuilding it. Tars keep the helper's executable bit; helper 23 MB,
+      # runtime pack 70 MB.
+      - name: Package the native build for the merge queue
+        if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
+        run: |
+          tar -czf "$RUNNER_TEMP/native-helper-linux-x64-gnu.tar.gz" packages/llvm-linux-x64-gnu/bin
+          tar -czf "$RUNNER_TEMP/native-pack-linux-x64-gnu.tar.gz" \
+            packages/runtime-linux-x64-gnu/artifacts \
+            packages/runtime-linux-x64-gnu/runtime-pack.json
+      - name: Save the LLVM helper for the merge queue
+        if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-helper-linux-x64-gnu-${{ github.sha }}
+          path: ${{ runner.temp }}/native-helper-linux-x64-gnu.tar.gz
+          retention-days: 2
+          compression-level: 6
+      - name: Save the runtime pack for the merge queue
+        if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-pack-linux-x64-gnu-${{ github.sha }}
+          path: ${{ runner.temp }}/native-pack-linux-x64-gnu.tar.gz
+          retention-days: 2
+          compression-level: 6
       - uses: ./.github/actions/icu-downloads
       - name: Typecheck (TypeScript build)
         run: pnpm build
@@ -398,6 +507,12 @@ jobs:
           # A push's before is all zeros when the branch is new: compare the commit before the head instead.
           if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE=$(git rev-parse "$HEAD^" 2>/dev/null || echo "$HEAD")
+          fi
+          # A branch from before the fast tier has no selector; its full tier
+          # still runs once the reviews pass.
+          if [ ! -f scripts/ci-fast-tests.mjs ]; then
+            echo "This branch predates scripts/ci-fast-tests.mjs; the full test tier covers it."
+            exit 0
           fi
           node scripts/ci-fast-tests.mjs --base "$BASE" --head "$HEAD" --smoke
       # Canary's merge queue and post-merge tier: the fast PR jobs plus the compiler source-rule and snapshot tests.
@@ -749,6 +864,13 @@ jobs:
           echo "self-build lowering: reachable-emit=$emits relowers=$relowers"
           test "$emits" -eq 1
           test "$relowers" -eq 0
+      # A view-cast program the width-copies pass rewrites: the pass's probe
+      # of every expression is an identity lookup, and an asserted subtype
+      # there is a checked conversion that throws only in the native compiler.
+      - name: Compile the view-cast fixture with the native compiler
+        env:
+          SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
+        run: pnpm exec vitest run tests/harness/native-compiler-view-cast.test.ts
 
   effects:
     needs: [validation_scope, lanes, native_linux]

@@ -219,6 +219,18 @@ export function narrowUnionToClassUnion(
     if (sourceTag < 0) return null;
     plan.push({ sourceTag, targetTag, arm });
   }
+  // A dropped arm that is a unit type (undefined, void, null) is not a
+  // stranded class: an untyped JavaScript read can still hold it where the
+  // checker narrowed to the class arms (three.js hands a possibly-undefined
+  // `geometry.attributes.uv` to a parameter the checker types as the class
+  // pair). Keep the stored union for those; only a dropped non-unit arm is
+  // the Map-beside-classes case this helper answers.
+  const kept = new Set(plan.map((entry) => entry.sourceTag));
+  for (let tag = 0; tag < sourceArms.length; tag++) {
+    if (kept.has(tag)) continue;
+    const arm = sourceArms[tag]!;
+    if (arm.kind === "undefinedT" || arm.kind === "void" || arm.kind === "nullT") return null;
+  }
   const loc = value.loc;
   const key = `union.classUnion:${value.type.unionId}:${target.unionId}`;
   let helper = lowerer.valueHelpers.get(key);

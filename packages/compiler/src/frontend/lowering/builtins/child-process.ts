@@ -823,34 +823,99 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
           (ts.isPropertyAssignment(cs.props[0]!) || ts.isShorthandPropertyAssignment(cs.props[0]!))
         ) {
           const member = cs.props[0]!;
-          const value = lowerer.lowerExprExpecting(
-            ts.isPropertyAssignment(member) ? member.initializer : member.name,
-            STRING,
-          );
+          const valueNode = ts.isPropertyAssignment(member) ? member.initializer : member.name;
           const previousValue = input;
           const previousHas = hasInput;
           const cond = lowerer.lowerCondition(cs.cond);
-          const condLocal = lowerer.declareHiddenLocal("%spawnSyncInputCond", BOOL);
-          const condRef = (): IrExpr => varRef(condLocal.id, BOOL, loc);
-          pushInputStage(
-            [{ kind: "varDecl", localId: condLocal.id, init: cond, loc }],
-            {
-              kind: "ternary",
-              cond: condRef(),
-              then: cs.whenTrue ? value : previousValue,
-              else_: cs.whenTrue ? previousValue : value,
-              type: STRING,
+          // A selected spread whose value is undefined contributes an ABSENT
+          // input, exactly as the explicit `input: undefined` member does —
+          // it also clears an earlier contributor. The value is still read
+          // once, in the selected arm, where Node's object literal evaluates
+          // it; the unselected arm reads nothing.
+          const value = lowerer.declareHiddenLocal("%spawnSyncInputValue", STRING, true);
+          const has = lowerer.declareHiddenLocal("%spawnSyncInputHas", BOOL, true);
+          const valueType = lowerer.typeOf(valueNode);
+          const it = lowerer.mapTypeOf(valueType);
+          const uTag = it?.kind === "union" ? lowerer.armTag(it.unionId, UNDEFINED_T) : -1;
+          const sTag = it?.kind === "union" ? lowerer.armTag(it.unionId, STRING) : -1;
+          const selected: IrStmt[] = [];
+          if (it?.kind === "union" && uTag >= 0 && sTag >= 0) {
+            // `string | undefined`: one read decides both the value and
+            // whether the input exists.
+            const read = lowerer.lowerExpr(valueNode);
+            const raw = lowerer.declareHiddenLocal("%spawnSyncInputRaw", read.type);
+            const rawRef = (): IrExpr => varRef(raw.id, read.type, loc);
+            selected.push({ kind: "varDecl", localId: raw.id, init: read, loc });
+            selected.push({
+              kind: "assign",
+              localId: has.id,
+              value: {
+                kind: "unionIsTag",
+                unionId: it.unionId,
+                tag: uTag,
+                negated: true,
+                value: rawRef(),
+                type: BOOL,
+                loc,
+              },
               loc,
-            },
-            {
-              kind: "ternary",
-              cond: condRef(),
-              then: cs.whenTrue ? boolLit(true, loc) : previousHas,
-              else_: cs.whenTrue ? previousHas : boolLit(true, loc),
-              type: BOOL,
+            });
+            selected.push({
+              kind: "assign",
+              localId: value.id,
+              value: {
+                kind: "ternary",
+                cond: {
+                  kind: "unionIsTag",
+                  unionId: it.unionId,
+                  tag: uTag,
+                  negated: false,
+                  value: rawRef(),
+                  type: BOOL,
+                  loc,
+                },
+                then: previousValue,
+                else_: {
+                  kind: "unionNarrow",
+                  unionId: it.unionId,
+                  tag: sTag,
+                  value: rawRef(),
+                  type: STRING,
+                  loc,
+                },
+                type: STRING,
+                loc,
+              },
               loc,
-            },
-          );
+            });
+          } else if (valueType.flags & ts.TypeFlags.Undefined) {
+            // The undefined type: the value still evaluates (a bare
+            // undefined literal has nothing to run), and the selected spread
+            // contributes an absent input.
+            const read = lowerer.lowerExpr(valueNode);
+            if (read.kind !== "unitLit") selected.push({ kind: "exprStmt", expr: read, loc });
+            selected.push({ kind: "assign", localId: value.id, value: emptyStr, loc });
+            selected.push({ kind: "assign", localId: has.id, value: boolLit(false, loc), loc });
+          } else {
+            selected.push({
+              kind: "assign",
+              localId: value.id,
+              value: lowerer.lowerExprExpecting(valueNode, STRING),
+              loc,
+            });
+            selected.push({ kind: "assign", localId: has.id, value: boolLit(true, loc), loc });
+          }
+          const stage: IrStmt[] = [
+            { kind: "varDecl", localId: value.id, init: previousValue, loc },
+            { kind: "varDecl", localId: has.id, init: previousHas, loc },
+            cs.whenTrue
+              ? { kind: "if", cond, then: selected, else_: null, loc }
+              : { kind: "if", cond, then: [], else_: selected, loc },
+          ];
+          inputStages.push(stage);
+          input = varRef(value.id, STRING, loc);
+          hasInput = varRef(has.id, BOOL, loc);
+          optionOrder.push("input");
           extOptions = true;
           plain = false;
           continue;

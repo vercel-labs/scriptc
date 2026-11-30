@@ -865,12 +865,6 @@
  },
  {
   "file": "scr_http2.c",
-  "function": "scr_http2_perform_server_handshake_opts",
-  "message": "http2 maxSessionMemory is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http2.c",
   "function": "scr_h2_settings_validate",
   "message": "HTTP/2 customSettings are not supported yet",
   "code": "SC2020"

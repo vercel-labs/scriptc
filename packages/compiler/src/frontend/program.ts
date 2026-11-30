@@ -4451,6 +4451,59 @@ function voidCallResultReadDiags7(
       parent.arguments.nodes.includes(consumed as ts.Expression)
     );
   };
+  // A function declaration no source references cannot run: a refusal
+  // inside its body would refuse a program that never reaches the read (a
+  // polyfill installed only when a host API is missing, a dead helper). This
+  // narrows only where the refusal fires; lowering is unchanged.
+  let referencedSymbols: Set<ts.Symbol> | undefined;
+  const references = (): Set<ts.Symbol> => {
+    if (referencedSymbols !== undefined) return referencedSymbols;
+    const seen = new Set<ts.Symbol>();
+    for (const sf of program.getSourceFiles()) {
+      if (sf.isDeclarationFile) continue;
+      const stack: ts.Node[] = [sf];
+      while (stack.length > 0) {
+        const node = stack.pop()!;
+        if (
+          ts.isIdentifier(node) &&
+          !(ts.isFunctionDeclaration(node.parent) && node.parent.name === node)
+        ) {
+          let symbol = checker.getSymbolAtLocation(node);
+          if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+            symbol = checker.getAliasedSymbol(symbol);
+          if (symbol !== undefined) seen.add(symbol);
+        }
+        ts.forEachChild(node, (child) => {
+          stack.push(child);
+          return undefined;
+        });
+      }
+    }
+    referencedSymbols = seen;
+    return seen;
+  };
+  const unreachableFunctionBody = (node: ts.Node): boolean => {
+    for (
+      let current: ts.Node | undefined = node.parent;
+      current !== undefined;
+      current = current.parent
+    ) {
+      if (!ts.isFunctionDeclaration(current)) continue;
+      if (
+        current.modifiers?.nodes.some(
+          (modifier) =>
+            modifier.kind === ts.SyntaxKind.ExportKeyword ||
+            modifier.kind === ts.SyntaxKind.DefaultKeyword,
+        )
+      )
+        continue;
+      const name = current.name;
+      if (name === undefined) continue;
+      const symbol = checker.getSymbolAtLocation(name);
+      if (symbol !== undefined && !references().has(symbol)) return true;
+    }
+    return false;
+  };
   // A void return, or a union of void and undefined (an optional call
   // through a void-typed callee, `cb?.(req)`).
   const voidType = (type: ts.Type | undefined): boolean => {
@@ -4562,7 +4615,8 @@ function voidCallResultReadDiags7(
         // alias are unproven, while a function declaration keeps the value
         // its body answers and a host function answers undefined by its
         // contract.
-        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node))
+        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node)) &&
+        !unreachableFunctionBody(node)
       ) {
         // An awaited result is read where the await is: walk out of it, then
         // judge that node's position.

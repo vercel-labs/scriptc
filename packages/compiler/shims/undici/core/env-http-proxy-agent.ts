@@ -151,7 +151,17 @@ export class EnvHttpProxyAgent extends DispatcherBase {
   }
 
   __agentForURL(url: URL): Dispatcher {
-    let hostname = url.host.replace(/:\d*$/, "").toLowerCase();
+    let hostname = url.host.replace(/:\d*$/, "");
+    if (this.__profile.major >= 8) {
+      /* 8.x normalises the host the way it parses the entries: IPv6
+       * brackets off and a trailing root-label dot dropped, so the
+       * unbracketed entry form matches. */
+      hostname = hostname.replace(/^\[(.+)\]$/, "$1");
+      if (hostname.length > 1 && hostname.charCodeAt(hostname.length - 1) === 46) {
+        hostname = hostname.slice(0, -1);
+      }
+    }
+    hostname = hostname.toLowerCase();
     const port = Number.parseInt(url.port, 10) || DEFAULT_PORTS.get(url.protocol) || 0;
     if (!this.__shouldProxy(hostname, port)) return this.__noProxyAgent;
     if (url.protocol === "https:") return this.__httpsProxyAgent;

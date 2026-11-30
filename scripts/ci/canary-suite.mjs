@@ -14,7 +14,8 @@
 //
 // usage: node scripts/ci/canary-suite.mjs [--shards N] [--list | --shard-plan | --print-command]
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -104,11 +105,24 @@ export function canaryShardPlan(shards = 1) {
     assigned[index].push(file);
     loads[index] += costs.get(file);
   }
-  return Array.from({ length: shards }, (_, index) => ({
-    label: `canary ${index + 1}/${shards}`,
-    files: [...CANARY_CASE_SHARDED, ...assigned[index]],
-    env: { SCRIPTC_CANARY_SHARD: `${index + 1}/${shards}`, SCRIPTC_TEST_WORKERS: "1" },
-  }));
+  return Array.from({ length: shards }, (_, index) => {
+    // Each shard caches and falls back to a temporary directory of its own:
+    // the shard processes run at once, and a path they share is read and
+    // written by all of them (a build reading another's half-written cache
+    // entry is how the island matrix's cases lost their expectations).
+    const work = join(tmpdir(), `scriptc-canary-${index + 1}-of-${shards}`);
+    mkdirSync(join(work, "tmp"), { recursive: true });
+    return {
+      label: `canary ${index + 1}/${shards}`,
+      files: [...CANARY_CASE_SHARDED, ...assigned[index]],
+      env: {
+        SCRIPTC_CANARY_SHARD: `${index + 1}/${shards}`,
+        SCRIPTC_TEST_WORKERS: "1",
+        SCRIPTC_CACHE_DIR: join(work, "cache"),
+        TMPDIR: join(work, "tmp"),
+      },
+    };
+  });
 }
 
 function missingSuites() {

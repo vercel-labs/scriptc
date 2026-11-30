@@ -49,6 +49,7 @@ import {
   entryPackageFilePredicate,
   isCjsJsFile,
   isJsSourceFile,
+  isNodeCjsSourceFile,
   isRequireStatement,
   locOf,
   makeCycleAdmission,
@@ -2231,14 +2232,21 @@ function registerCjsExportGlobal(
     // tsgo answers no symbol at the attachment site's NAME (no
     // expando synthesis); the module symbol's exports table still
     // names the member — the same identity use sites resolve.
-    const symbol =
-      lowerer.checker.getSymbolAtLocation(nameNode) ?? lowerer.cjsModuleExportSymbol(sf, name);
-    if (!symbol || lowerer.globalsBySymbol.has(symbol)) return;
+    const found = lowerer.cjsExportMemberSymbol(sf, nameNode, name);
+    if (found === undefined || lowerer.globalsBySymbol.has(found.symbol)) return;
+    const symbol = found.symbol;
     // JS exports whose strict type has no mapping take the
     // checked-dynamic fallback (implicit-any function exports —
     // common/tls's `exports.check = function (certs) {...}` —
     // keep func-ness with dyn pieces; everything else is dyn).
-    const strict = lowerer.checker.getTypeOfSymbol(symbol);
+    // The slot takes whatever the statement assigns, so a literal type
+    // widens to its base type (`module.exports = { n: 7 }` in a TypeScript
+    // CommonJS source stores a number slot, as the same table's JavaScript
+    // inference does). A compiler-owned member symbol has no checker type:
+    // the assigned value's own type is the slot's.
+    const strict = lowerer.checker.getBaseTypeOfLiteralType(
+      found.synthetic ? lowerer.typeOf(typeNode) : lowerer.checker.getTypeOfSymbol(symbol),
+    );
     let t = lowerer.mapTypeOf(strict) ?? dynFallbackType(lowerer, nameNode, strict);
     if (!t || t.kind === "void") lowerer.badType(typeNode, strict);
     // A module of a partial require() cycle stores members that are not
@@ -3021,7 +3029,8 @@ export function collectGlobals(
     // one for each EXPRESSION-valued property; identifier/shorthand
     // properties are pure alias plumbing (resolveValueSymbol re-resolves
     // importers to the referenced declarations — no storage needed).
-    if (isJsSourceFile(sf)) {
+    // A `.ts` file Node runs as CommonJS takes the same statements.
+    if (isJsSourceFile(sf) || isNodeCjsSourceFile(sf, lowerer.program)) {
       // Statements Node would DISCARD (a replaced export object) never
       // register storage — importer reads must not bind to values Node's
       // importers never see. The statement lowering owns the diagnostic.
@@ -3197,9 +3206,16 @@ export function collectGlobals(
         if (cjsExportDeclaratorOf(cjs.expr) === null) continue;
       }
       if (cjs?.kind === "table" && cjs.obj) {
+        // A JavaScript file's identifier-valued entry is alias plumbing
+        // (importers re-resolve through the checker's expando symbol). A
+        // Node-CommonJS TypeScript source has no expando property symbol —
+        // the compiler owns the member — so its entry takes real storage,
+        // holding the identifier's value at the require.
+        const aliasEntries = isJsSourceFile(sf);
         for (const prop of cjs.obj.properties.nodes) {
           if (ts.isShorthandPropertyAssignment(prop)) continue; // alias plumbing
-          if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.initializer)) continue;
+          if (aliasEntries && ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.initializer))
+            continue;
           if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
             registerExport(prop.name, prop.name.text, prop.initializer);
           }
@@ -4534,7 +4550,8 @@ function requireAliasDecl(lowerer: Lowerer, decl: ts.VariableDeclaration): boole
     requireSpecOf(decl.initializer) !== null &&
     !isNativeFfiRequire(lowerer, decl.initializer) &&
     !isJsonRequireDecl(lowerer, decl) &&
-    isJsSourceFile(decl.getSourceFile())
+    (isJsSourceFile(decl.getSourceFile()) ||
+      isNodeCjsSourceFile(decl.getSourceFile(), lowerer.program))
   );
 }
 

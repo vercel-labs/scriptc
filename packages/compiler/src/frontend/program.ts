@@ -1275,6 +1275,42 @@ function programNamesWebStreams7(program: ts.Program): boolean {
   return false;
 }
 
+/** Program roots named by a literal `require()` in a Node-CommonJS
+ * TypeScript source: tsgo treats a `.ts` file as a module, so a `require`
+ * call there is no edge it follows, and the required project file must join
+ * the program explicitly (a `.js`/`.cjs` require is tsgo's own edge). */
+function cjsRequireRoots7(program: ts.Program): string[] {
+  const known = new Set(program.getSourceFileNames().map((name) => tsgoPath(resolve(name))));
+  const roots = new Set<string>();
+  for (const sf of program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile || sf.fileName.endsWith(".json")) continue;
+    if (
+      !sf.fileName.endsWith(".ts") &&
+      !sf.fileName.endsWith(".mts") &&
+      !sf.fileName.endsWith(".cts")
+    )
+      continue;
+    if (!isNodeCjsSourceFile(sf, program)) continue;
+    for (const node of moduleSourceCandidates(program, sf).calls) {
+      if (
+        !ts.isIdentifier(node.expression) ||
+        node.expression.text !== "require" ||
+        node.arguments.nodes.length !== 1
+      )
+        continue;
+      const argument = node.arguments.nodes[0]!;
+      if (!ts.isStringLiteralLike(argument)) continue;
+      const spec = argument.text;
+      if (canonicalBuiltinModule(spec) !== null) continue;
+      const target = resolveProjectModule(sf.fileName, spec);
+      if (target === null || target.endsWith(".json") || target.endsWith(".node")) continue;
+      const normalized = tsgoPath(resolve(target));
+      if (!known.has(normalized)) roots.add(normalized);
+    }
+  }
+  return [...roots].sort();
+}
+
 /** Program roots hidden behind canonical createRequire bindings. tsgo
  * discovers ordinary import/require edges itself, but a source binding
  * returned by createRequire is intentionally just a function to the type
@@ -2124,6 +2160,7 @@ function loadProgram7(
         ...declarationTwinRoots7(program),
         ...entryPackageProgramRoots7(program, entryPath, packageRoots, options),
         ...createRequireProgramRoots7(program),
+        ...cjsRequireRoots7(program),
         ...boundedDynamicImportRoots7(program),
         ...forkTargetPaths(program, program.getImplementationSourceFiles()),
         ...workerTargetPaths(program, program.getImplementationSourceFiles()),
@@ -5043,6 +5080,19 @@ function isNodeEsmFile7(sf: ts.SourceFile, program?: ts.Program): boolean {
   }
   program?.analysis.nodeEsmFiles.set(sf, result);
   return result;
+}
+
+/** True when Node runs this source file as a CommonJS module: a `.cjs` or
+ * `.cts` file, or an ambiguous `.js`/`.ts` file whose nearest package type
+ * or whose syntax (no import or export, no import.meta, no top-level await)
+ * Node's own detection marks CommonJS. Declaration files and JSON documents
+ * are not modules. */
+export function isNodeCjsSourceFile(sf: ts.SourceFile, program?: ts.Program): boolean {
+  if (sf.isDeclarationFile || sf.fileName.endsWith(".json")) return false;
+  const name = sf.fileName;
+  const ts = name.endsWith(".ts") || name.endsWith(".mts") || name.endsWith(".cts");
+  if (!isJsSourceFileName(name) && !ts) return false;
+  return !isNodeEsmFile7(sf, program);
 }
 
 /** A JavaScript source file Node treats as CommonJS (not an ES module):
@@ -8407,6 +8457,10 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
     }
     {
       const jsRequireFile = isJsSourceFileName(sf.fileName);
+      // A TypeScript file Node runs as CommonJS takes the same require edges:
+      // the checker resolves no `require()` for it, so the order and the
+      // lowering get the dependency from this walk.
+      const cjsRequireFile = jsRequireFile || isNodeCjsSourceFile(sf, program);
       const stmts = sf.statements.nodes;
       // A binding that code running before the require can reach. Node
       // initializes it AT the require: a const/let read earlier throws
@@ -8455,7 +8509,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
           // canonical createRequire bridge. Their ordinary require-shaped
           // calls retain the existing checker/lowering diagnostics; JS
           // files keep the full CommonJS scan.
-          if (!jsRequireFile && bindingKind !== "createRequire") continue;
+          if (!cjsRequireFile && bindingKind !== "createRequire") continue;
           if (isNodeEsmFile7(sf, program)) {
             if (bindingKind !== "createRequire") {
               diags.push(unsupportedDiag("SC1013", loc, esmRequireFeature7(bindingKind)));
@@ -8619,7 +8673,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
         const spec = requireSpecOf7(call)!;
         const loc = { file: sf.fileName, start: ts.tokenStartOfNode(call), end: call.end };
         const bindingKind = requireCallBindingKind7(program, call);
-        if (!jsRequireFile && bindingKind !== "createRequire") continue;
+        if (!cjsRequireFile && bindingKind !== "createRequire") continue;
         if (isNodeEsmFile7(sf, program)) {
           if (bindingKind !== "createRequire") {
             diags.push(unsupportedDiag("SC1013", loc, esmRequireFeature7(bindingKind)));
@@ -8668,7 +8722,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
       // %init at its position). Only the CommonJS global in a CommonJS file
       // counts, and targets outside the compiled graph add nothing here:
       // their use sites keep their existing lowering fences.
-      if (jsRequireFile && !isNodeEsmFile7(sf, program)) {
+      if (cjsRequireFile && !isNodeEsmFile7(sf, program)) {
         // A split require binding's assignment is a statement-level require
         // edge (requiresOf7 above), parenthesized or not.
         const splitCalls = new Set(splitRequireBindings7(program, sf).values());

@@ -238,7 +238,7 @@ import {
   type CjsVoidInitPreamble,
   cjsExportDiscardReason,
   cjsExportTargetLiteral,
-  isCjsJsFile,
+  isNodeCjsSourceFile,
   isEsModuleStamp,
   isJsSourceFile,
   locOf,
@@ -3343,7 +3343,8 @@ function lowerVarDeclarator(
     requireSpecOf(decl.initializer) !== null &&
     !isNativeFfiRequire(lowerer, decl.initializer) &&
     !isJsonRequireDecl(lowerer, decl) &&
-    isJsSourceFile(ts.getSourceFileOfNode(decl))
+    (isJsSourceFile(ts.getSourceFileOfNode(decl)) ||
+      isNodeCjsSourceFile(ts.getSourceFileOfNode(decl), lowerer.program))
   ) {
     const spec = requireSpecOf(decl.initializer)!;
     if (lowerer.externalTypes.has(spec)) lowerer.externalHostFence(spec, decl, false);
@@ -10968,10 +10969,11 @@ function lowerCjsExportStatement(
   }
   const assignExport = (nameNode: ts.Node, value: ts.Expression, root?: IrGlobal): IrStmt => {
     const symbol =
-      lowerer.checker.getSymbolAtLocation(nameNode) ??
-      (ts.isIdentifier(nameNode) || ts.isPrivateIdentifier(nameNode)
-        ? lowerer.cjsModuleExportSymbol(ts.getSourceFileOfNode(cjs.expr), nameNode.text)
-        : undefined);
+      lowerer.cjsExportMemberSymbol(
+        ts.getSourceFileOfNode(cjs.expr),
+        nameNode,
+        ts.isIdentifier(nameNode) || ts.isPrivateIdentifier(nameNode) ? nameNode.text : "",
+      )?.symbol ?? undefined;
     const g = symbol ? lowerer.globalsBySymbol.get(symbol) : undefined;
     if (!g) {
       // Registration reported the blocker (or the name form is beyond
@@ -11870,7 +11872,8 @@ export function lowerExprStatement(
     stmtNode !== undefined &&
     ts.isExpressionStatement(stmtNode) &&
     ts.isSourceFile(stmtNode.parent) &&
-    isJsSourceFile(stmtNode.parent);
+    // A `.ts` file Node runs as CommonJS takes the same statement forms.
+    (isJsSourceFile(stmtNode.parent) || isNodeCjsSourceFile(stmtNode.parent, lowerer.program));
   // createRequire's side-effect program-module form uses the same inline
   // run-once initializer as a CommonJS require statement. The expression
   // has no represented namespace value in statement position.
@@ -11917,7 +11920,7 @@ export function lowerExprStatement(
     // site (message with the one-entry require stack), CATCHABLE — the
     // optional-dependency try/require pattern. The compiled statement
     // IS that throw, wherever it sits.
-    if (isCjsJsFile(sf, lowerer.program)) {
+    if (isNodeCjsSourceFile(sf, lowerer.program)) {
       if (!isRelativeSpecifier(spec) && canonicalBuiltinModule(spec) === null) {
         const refusal = probeNodeRequireRefusal(sf.fileName, spec);
         if (refusal !== null) {
@@ -11932,7 +11935,7 @@ export function lowerExprStatement(
         }
       }
     }
-    if (isCjsJsFile(sf, lowerer.program)) {
+    if (isNodeCjsSourceFile(sf, lowerer.program)) {
       const init = lowerer.requireInitStmt(spec, expr);
       if (init) return init;
       // A relative path that names no file throws the same way; a builtin

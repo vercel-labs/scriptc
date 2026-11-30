@@ -28,7 +28,7 @@ import {
   cjsExportAssignmentOf,
   cjsExportDiscardReason,
   cjsExportTargetLiteral,
-  isCjsJsFile,
+  isNodeCjsSourceFile,
   isJsSourceFile,
   isModuleExportsAccess,
   locOf,
@@ -163,7 +163,7 @@ function computeSplitRequireBinding(
   decl: ts.VariableDeclaration,
 ): SplitRequireBinding | null {
   const sf = ts.getSourceFileOfNode(decl);
-  if (!isCjsJsFile(sf, lowerer.program)) return null;
+  if (!isNodeCjsSourceFile(sf, lowerer.program)) return null;
   if (!ts.sourceTextIncludes(sf, "require")) return null;
   const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
   if (symbol === undefined) return null;
@@ -416,7 +416,7 @@ export function inlineProgramRequireOf(
   const spec = requireSpecOf(e);
   if (spec === null || canonicalBuiltinModule(spec) !== null) return null;
   const sf = ts.getSourceFileOfNode(e);
-  if (!isCjsJsFile(sf, lowerer.program)) return null;
+  if (!isNodeCjsSourceFile(sf, lowerer.program)) return null;
   if (!isCjsRequireGlobal(lowerer, e.expression)) return null;
   if (createRequireCalleeFileOf(lowerer, e.expression) !== null) return null;
   const dep =
@@ -899,7 +899,7 @@ function computeConditionalAlias(lowerer: Lowerer, symbol: ts.Symbol): CjsCondit
   const stmt = list.parent;
   if (!ts.isVariableStatement(stmt) || !ts.isSourceFile(stmt.parent)) return null;
   const sf = ts.getSourceFileOfNode(decl);
-  if (!isCjsJsFile(sf, lowerer.program)) return null;
+  if (!isNodeCjsSourceFile(sf, lowerer.program)) return null;
   if (!ts.sourceTextIncludes(sf, "require")) return null;
   const writes: { assign: ts.BinaryExpression; req: InlineRequire }[] = [];
   const readNames = new Set<string>();
@@ -1490,7 +1490,7 @@ export function unresolvedRequireThrow(
 ): IrExpr | null {
   if (!isRelativeSpecifier(spec)) return null;
   const sf = ts.getSourceFileOfNode(node);
-  if (!isCjsJsFile(sf, lowerer.program)) return null;
+  if (!isNodeCjsSourceFile(sf, lowerer.program)) return null;
   if (
     lowerer.facts.importedModule(sf, spec, "require") ??
     lowerer.facts.npmStaticModule(sf, spec, "require")
@@ -1513,7 +1513,7 @@ export function lowerUncompiledRequireCall(
 ): IrExpr | null {
   if (!ts.isIdentifier(call.expression) || call.expression.text !== "require") return null;
   const sf = ts.getSourceFileOfNode(call);
-  if (!isCjsJsFile(sf, lowerer.program) || !isCjsRequireGlobal(lowerer, call.expression))
+  if (!isNodeCjsSourceFile(sf, lowerer.program) || !isCjsRequireGlobal(lowerer, call.expression))
     return null;
   if (createRequireCalleeFileOf(lowerer, call.expression) !== null) return null;
   const spec = requireSpecOf(call);

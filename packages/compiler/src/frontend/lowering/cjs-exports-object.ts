@@ -24,7 +24,7 @@ import {
   cjsExportAssignmentOf,
   cjsExportDiscardReason,
   cjsExportTargetLiteral,
-  isCjsJsFile,
+  isNodeCjsSourceFile,
   isJsSourceFile,
   isEsModuleStamp,
   isModuleExportsAccess,
@@ -56,7 +56,7 @@ import {
  * source declaration) in a CommonJS JS file. */
 export function isCjsExportsIdentifier(lowerer: Lowerer, node: ts.Expression): boolean {
   if (!ts.isIdentifier(node) || node.text !== "exports") return false;
-  if (!isCjsJsFile(ts.getSourceFileOfNode(node), lowerer.program)) return false;
+  if (!isNodeCjsSourceFile(ts.getSourceFileOfNode(node), lowerer.program)) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(node);
   const decls = symbol ? symbol.declarations : [];
   return !decls.some(
@@ -92,7 +92,7 @@ export function isCjsModuleExports(lowerer: Lowerer, node: ts.Expression): boole
   return (
     isModuleExportsAccess(node) &&
     isCjsModuleGlobal(lowerer, node.expression) &&
-    isCjsJsFile(ts.getSourceFileOfNode(node), lowerer.program)
+    isNodeCjsSourceFile(ts.getSourceFileOfNode(node), lowerer.program)
   );
 }
 
@@ -112,10 +112,12 @@ export function cjsInFileExportGlobalOf(
       access.expression.text === "exports" &&
       !lowerer.resolveLocal(access.expression) &&
       !lowerer.globalOf(access.expression));
-  if (!recv || !isCjsJsFile(sf, lowerer.program)) return null;
-  const sym =
-    lowerer.checker.getSymbolAtLocation(access.name) ??
-    lowerer.cjsModuleExportSymbol(sf, access.name.text);
+  if (!recv || !isNodeCjsSourceFile(sf, lowerer.program)) return null;
+  const sym = lowerer.cjsExportMemberSymbol(
+    sf,
+    access.name,
+    ts.isIdentifier(access.name) ? access.name.text : "",
+  )?.symbol;
   const resolved =
     sym !== undefined && sym.flags & ts.SymbolFlags.Alias
       ? lowerer.checker.getAliasedSymbol(sym)
@@ -284,7 +286,7 @@ export function isCjsExportsObjectValue(lowerer: Lowerer, node: ts.Expression): 
 /** Files whose exports object is observed by identity somewhere: their top-
  * level `this` object must exist (lowerFileInit creates it). */
 export function usesCjsExportsIdentity(lowerer: Lowerer, sf: ts.SourceFile): boolean {
-  if (!isCjsJsFile(sf, lowerer.program)) return false;
+  if (!isNodeCjsSourceFile(sf, lowerer.program)) return false;
   let found = false;
   ts.walkPreorder(sf, (node) => {
     if (
@@ -343,7 +345,7 @@ export function lowerCjsExportsObjectValue(lowerer: Lowerer, node: ts.Expression
  * the same, so the statement is a no-op (semver's internal/re.js). */
 export function isFreshExportsReset(lowerer: Lowerer, stmt: ts.ExpressionStatement): boolean {
   const sf = stmt.parent;
-  if (!ts.isSourceFile(sf) || !isCjsJsFile(sf, lowerer.program)) return false;
+  if (!ts.isSourceFile(sf) || !isNodeCjsSourceFile(sf, lowerer.program)) return false;
   let e: ts.Expression = stmt.expression;
   const targets: ts.Expression[] = [];
   for (;;) {
@@ -389,7 +391,7 @@ export function cjsExportMemberWriteGlobalOf(
   target: ts.PropertyAccessExpression,
 ): IrGlobal | null {
   const sf = ts.getSourceFileOfNode(target);
-  if (!isCjsJsFile(sf, lowerer.program)) return null;
+  if (!isNodeCjsSourceFile(sf, lowerer.program)) return null;
   const assigned = exportsAssignments(lowerer, sf);
   if (assigned.exports || assigned.moduleExports) return null;
   return cjsInFileExportGlobalOf(lowerer, target);
@@ -651,7 +653,7 @@ function memberWritesIn(
   name: string,
   depth: number,
 ): { value: ts.Expression | null; writes: number } | null {
-  if (depth > 32 || sf.isDeclarationFile || !isCjsJsFile(sf, lowerer.program)) return null;
+  if (depth > 32 || sf.isDeclarationFile || !isNodeCjsSourceFile(sf, lowerer.program)) return null;
   const whole = cjsWholeExportValueOf(sf);
   if (whole === null) return null;
   let value: ts.Expression | null = null;

@@ -35,7 +35,7 @@
  * `.call`) is compiled as before: the function body does not change. */
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
-import { isCjsJsFile, locOf } from "../program.js";
+import { isNodeCjsSourceFile, locOf } from "../program.js";
 import { withoutParentheses } from "../outer-expressions.js";
 import {
   cjsExportCallIgnoresThis,
@@ -249,7 +249,7 @@ function exportsShapeOf(lowerer: Lowerer, sf: ts.SourceFile): CjsExportsShape | 
 }
 
 function computeExportsShape(lowerer: Lowerer, sf: ts.SourceFile): CjsExportsShape | null {
-  if (!isCjsJsFile(sf, lowerer.program)) return null;
+  if (!isNodeCjsSourceFile(sf, lowerer.program)) return null;
   // Top-level `this` is the exports object too, and it is used as a value.
   if (usesCjsTopLevelThis(lowerer, sf)) return null;
   const writes = new Map<string, ts.Expression[]>();

@@ -14,7 +14,10 @@ import {
   type IrExpr,
   type IrStmt,
   type IrType,
+  NULL_T,
   STRING,
+  typeKey,
+  UNDEFINED_T,
   VOID,
 } from "../../../ir/ir.js";
 
@@ -176,10 +179,19 @@ export function lowerErrorCodeProperty(
     // signal. withUnitArm sorts the arms, which the union's tag mapping
     // and the checked conversion depend on.
     const declared = lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? DYN;
+    // `code` is the exit status (a number, null after a signal) or the
+    // errno name of a spawn failure (a string, e.g. ENOENT), whichever
+    // @types/node declares: the lowered type names every value Node
+    // answers, sorted the way the union's tag mapping requires.
+    const codeArms = [F64, STRING, NULL_T, UNDEFINED_T].sort((a, b) =>
+      typeKey(a) < typeKey(b) ? -1 : typeKey(a) > typeKey(b) ? 1 : 0,
+    );
     const type: IrType =
       expr.name.text === "killed"
         ? declared
-        : (withUnitArm(declared, "nullT", lowerer.unions) ?? declared);
+        : expr.name.text === "signal"
+          ? (withUnitArm(declared, "nullT", lowerer.unions) ?? declared)
+          : { kind: "union", unionId: lowerer.unions.intern(codeArms) };
     return lowerer.coerceToExpected(value, type);
   }
   // %AggregateError's `errors` list lives in the runtime slot beyond the

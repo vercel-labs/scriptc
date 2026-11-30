@@ -9210,6 +9210,10 @@ static void scr_stream_run_tick(ScrStreamTick *t) {
            * error reaches the next() even when none is parked right now,
            * never an unhandled 'error' event) */
           scr_stream_settle_next(s);
+          /* The iterator consuming it does not displace the finished()
+           * watchers: Node's eos reports the error from its own 'error'
+           * handler, which the loop's rejection leaves in place. */
+          if (!scr_exc_pending()) scr_stream_notify_finished(s);
           break;
         }
         if (st->fin.n > 0 && !scr_emitter_has((ScrEmitter *)s, "error")) {

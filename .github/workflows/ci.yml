@@ -520,7 +520,10 @@ jobs:
       # scripts/ci/canary-suite.mjs, so a local check of the canary tier runs the same command this job does.
       - name: Canary source-rule and snapshot tests
         if: needs.validation_scope.outputs.tier == 'canary'
-        run: node scripts/ci/canary-suite.mjs
+        # Four processes: the case-sharded heavy suites split their tests by
+        # SCRIPTC_CANARY_SHARD, the small files are placed whole. Every test
+        # still runs exactly once (scripts/ci/canary-suite.mjs --shard-plan).
+        run: node scripts/ci/canary-suite.mjs --shards 4
 
   native_macos:
     needs: [validation_scope, lanes, code_quality]
@@ -861,6 +864,13 @@ jobs:
           echo "self-build lowering: reachable-emit=$emits relowers=$relowers"
           test "$emits" -eq 1
           test "$relowers" -eq 0
+      # A view-cast program the width-copies pass rewrites: the pass's probe
+      # of every expression is an identity lookup, and an asserted subtype
+      # there is a checked conversion that throws only in the native compiler.
+      - name: Compile the view-cast fixture with the native compiler
+        env:
+          SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
+        run: pnpm exec vitest run tests/harness/native-compiler-view-cast.test.ts
 
   effects:
     needs: [validation_scope, lanes, native_linux]

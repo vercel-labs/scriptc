@@ -299,6 +299,13 @@ struct ScrHttpReq {
   struct ScrDyn *headers_view;
   bool sock_held; /* this request stopped its socket's reads */
   ScrNetLs aborted_ls; /* req.on('aborted') — the h2 compat event */
+  /* A client response whose body completed while the message was holding
+   * (paused, or never consumed): Node emits the request's 'close' and the
+   * response's 'close' after 'end' (probed), so the exchange parks both
+   * here, and the drain that fires the deferred 'end' queues them in
+   * Node's order. close_client holds +1 until then. */
+  bool close_after_end;
+  struct ScrHttpClientReq *close_client;
   /* req.destroy(err): the error the message reports to its 'error'
    * listeners (Node emits the given error, not the teardown's) (+1). */
   ScrError *destroy_error;
@@ -439,6 +446,7 @@ void scr_http_req_release(ScrHttpReq *r) {
     scr_net_ls_drop(&r->close_ls);
     scr_net_ls_drop(&r->timeout_ls);
     scr_net_ls_drop(&r->aborted_ls);
+    if (r->close_client != NULL) scr_http_client_release(r->close_client);
     if (r->destroy_error != NULL) scr_error_release(r->destroy_error);
     scr_http_res_release(r->pipe_res);
     scr_http_client_release(r->pipe_client);
@@ -1306,12 +1314,28 @@ static void scr_http_req_mark_destroyed(ScrHttpReq *r) {
   }
 }
 
+static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
+
 /* The transport half: the h2 stream or the socket, whichever backs the
  * message. */
 static void scr_http_req_teardown_transport(ScrHttpReq *r) {
   if (r->h2_stream != NULL) {
     scr_http_h2_ops->destroy(r->h2_stream);
     return;
+  }
+  /* A response whose held body completed parked the exchange's closes
+   * (close_after_end/close_client) for the drain that would fire 'end'.
+   * Destroying the message releases them now, through the response's own
+   * back-reference: once the socket is back in the agent's pool it no
+   * longer names the client, so the socket-teardown path cannot. */
+  if (r->close_after_end || r->close_client != NULL) {
+    r->close_after_end = false;
+    ScrHttpClientReq *held = r->close_client;
+    r->close_client = NULL;
+    if (held != NULL) {
+      scr_http_client_queue_close(held);
+      scr_http_client_release(held);
+    }
   }
   /* Node's order for a destroyed request: 'aborted', then the request's
    * 'close', and the response's close after it — the request's close is
@@ -1464,16 +1488,20 @@ static bool scr_http_token_span(const char *p, size_t n) {
   return all != 0;
 }
 
+/* Whether `name` is a non-empty RFC 9110 token: Node's validateHeaderName
+ * rule. The h2 field checks share it (they build their own lowercased
+ * message, as Node does). */
+bool scr_http_header_name_is_token(const ScrStr *name /*borrowed*/) {
+  return name->len > 0 && scr_http_token_span(name->data, name->len);
+}
+
 static void scr_http_throw_invalid_header_name(ScrStr *name /*borrowed*/, ScrStr *label /*borrowed*/);
 
 /* node:http's public validators use the same token and field-vchar rules
  * as OutgoingMessage. Strings are UTF-8 here, so the Latin-1 obs-text
  * range accepted by Node's JS regex is C2/C3 plus one continuation byte. */
 void scr_http_validate_header_name(ScrStr *name /*borrowed*/, ScrStr *label /*borrowed*/) {
-  bool valid = name->len > 0;
-  for (size_t i = 0; i < name->len && valid; i++)
-    valid = scr_http_token_char((unsigned char)name->data[i]);
-  if (valid) return;
+  if (scr_http_header_name_is_token(name)) return;
   scr_http_throw_invalid_header_name(name, label);
 }
 
@@ -1664,6 +1692,9 @@ struct ScrHttpRes {
   bool destroyed; /* res.destroy()/teardown — res.destroyed (true in 'close') */
   bool unflushed; /* the socket closed before the body went out: no 'finish' */
   bool socket_detached; /* finish/close removes the response's socket view */
+  bool socket_assigned; /* the parser handed the socket over after the
+                         * response.created/request.start publishes, before
+                         * the 'request' listeners (Node's assignSocket) */
   /* cork()/uncork(): corked counts the nesting (res.writableCorked);
    * writes while corked coalesce in cork_buf and flush as ONE write when
    * the count reaches zero (or at end()) — Node's coalescing, and the
@@ -1803,7 +1834,8 @@ bool scr_http_res_strict_content_length(ScrHttpRes *r) { return r->strict_conten
 void scr_http_res_set_strict_content_length(ScrHttpRes *r, bool value) { r->strict_content_length = value; }
 ScrHttpReq *scr_http_res_request(ScrHttpRes *r) { return scr_http_req_retain(r->req_ref); }
 ScrNetSocket *scr_http_res_socket(ScrHttpRes *r) {
-  return r->sock && !r->socket_detached ? scr_net_sock_retain(r->sock) : NULL;
+  return r->sock && r->socket_assigned && !r->socket_detached ? scr_net_sock_retain(r->sock)
+                                                              : NULL;
 }
 /* HTTP/1 writableFinished turns true where 'finish' is emitted, not when
  * end() returns; the h2 compat response keeps its stream's answer. */
@@ -4056,6 +4088,7 @@ static SCR_TL size_t scr_http_emits_head = 0, scr_http_emits_len = 0, scr_http_e
 
 static void scr_http_client_release_internal(struct ScrHttpClientReq *c);
 static void scr_http_client_settle(struct ScrHttpClientReq *c);
+static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
 static void scr_http_client_fire_error_cb(ScrClosure *listener, const char *code,
                                           const char *message);
 static void scr_http_client_emit_socket(struct ScrHttpClientReq *c);
@@ -4352,6 +4385,125 @@ static ScrAlsCtx *scr_http_emit_ctx(const ScrHttpEmit *e) {
   }
 }
 
+/* ── the HTTP/1 server's diagnostics channels ────────────────────────────
+ *
+ * Node's _http_server publishes three process-global channels for every
+ * request that reaches parserOnIncoming:
+ *
+ *   http.server.response.created  { request, response }
+ *   http.server.request.start     { request, response, socket, server }
+ *   http.server.response.finish   { request, response, socket, server }
+ *
+ * response.created publishes from the ServerResponse constructor and
+ * request.start just after it, both before the 'request' listeners run (and
+ * before the maxRequestsPerSocket and Expect decisions, so a request the
+ * server drops or answers 417 still publishes them). response.finish
+ * publishes from the server's own 'finish' listener, which Node registers
+ * ahead of any the program adds. CONNECT and Upgrade requests never reach
+ * the response creation — 'connect'/'upgrade' take the socket raw — so they
+ * publish none of these, and the HTTP/2 compatibility layer's responses
+ * are not ServerResponses in Node either, so they are excluded here too.
+ *
+ * Each publish is guarded by hasSubscribers and the message is built only
+ * then. The channels belong to the diagnostics-channel unit, which a
+ * program links only when it imports node:diagnostics_channel:
+ * `scr_optional_dc` is NULL otherwise. Handles resolve lazily and are
+ * cached, the registry interning a name for the process. */
+
+enum {
+  SCR_HTTP_SRV_DC_RESPONSE_CREATED,
+  SCR_HTTP_SRV_DC_REQUEST_START,
+  SCR_HTTP_SRV_DC_RESPONSE_FINISH,
+  SCR_HTTP_SRV_DC_CHANNELS,
+};
+
+static const char *const scr_http_srv_dc_names[SCR_HTTP_SRV_DC_CHANNELS] = {
+  "http.server.response.created",
+  "http.server.request.start",
+  "http.server.response.finish",
+};
+
+static SCR_TL double scr_http_srv_dc_handles[SCR_HTTP_SRV_DC_CHANNELS];
+static SCR_TL bool scr_http_srv_dc_resolved[SCR_HTTP_SRV_DC_CHANNELS];
+
+/* The channel's handle, or NaN when the unit is not linked. */
+static double scr_http_srv_dc_handle(int index) {
+  if (!scr_http_srv_dc_resolved[index]) {
+    scr_http_srv_dc_resolved[index] = true;
+    scr_http_srv_dc_handles[index] = NAN;
+    if (scr_optional_dc != NULL) {
+      const char *name = scr_http_srv_dc_names[index];
+      ScrStr *text = scr_str_new(name, strlen(name));
+      ScrDyn *key = scr_dyn_new_str(text);
+      scr_str_release(text);
+      double handle = scr_optional_dc->channel(key);
+      scr_dyn_release(key);
+      if (handle == handle) scr_http_srv_dc_handles[index] = handle;
+    }
+  }
+  return scr_http_srv_dc_handles[index];
+}
+
+static bool scr_http_srv_dc_active(int index) {
+  double handle = scr_http_srv_dc_handle(index);
+  return handle == handle && scr_optional_dc != NULL &&
+         scr_optional_dc->chan_has_subscribers(handle);
+}
+
+static void scr_http_srv_dc_publish(int index, ScrDyn *message /*+1*/) {
+  double handle = scr_http_srv_dc_handle(index);
+  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
+  scr_dyn_release(message);
+}
+
+/* The message's first two fields, in Node's key order: the request and the
+ * response the program holds (the same handles its listeners receive). */
+static ScrDyn *scr_http_srv_dc_pair(ScrHttpReq *req, ScrHttpRes *res) {
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(req, SCR_DYNH_HTTP_REQ));
+  scr_dyn_obj_set(message, "response", 8, scr_dyn_new_handle(res, SCR_DYNH_HTTP_RES));
+  return message;
+}
+
+/* Appends {socket, server}, the parser's connection and its server. */
+static void scr_http_srv_dc_add_conn(ScrDyn *message, ScrNetSocket *sock) {
+  scr_dyn_obj_set(message, "socket", 6,
+                  sock != NULL ? scr_dyn_new_handle(sock, SCR_DYNH_NET_SOCKET)
+                               : scr_dyn_retain(scr_dyn_undefined()));
+  ScrNetServer *server = sock != NULL ? scr_net_sock_server(sock) : NULL;
+  scr_dyn_obj_set(message, "server", 6,
+                  server != NULL ? scr_dyn_new_handle(server, SCR_DYNH_NET_SERVER)
+                                 : scr_dyn_retain(scr_dyn_undefined()));
+}
+
+/* ServerResponse's constructor: { request, response }, before request.start. */
+static void scr_http_srv_dc_response_created(ScrHttpReq *req, ScrHttpRes *res) {
+  if (!scr_http_srv_dc_active(SCR_HTTP_SRV_DC_RESPONSE_CREATED)) return;
+  scr_http_srv_dc_publish(SCR_HTTP_SRV_DC_RESPONSE_CREATED, scr_http_srv_dc_pair(req, res));
+}
+
+/* parserOnIncoming after the response exists: the 'request' listeners run
+ * next. */
+static void scr_http_srv_dc_request_start(ScrHttpReq *req, ScrHttpRes *res, ScrNetSocket *sock) {
+  if (!scr_http_srv_dc_active(SCR_HTTP_SRV_DC_REQUEST_START)) return;
+  ScrDyn *message = scr_http_srv_dc_pair(req, res);
+  scr_http_srv_dc_add_conn(message, sock);
+  scr_http_srv_dc_publish(SCR_HTTP_SRV_DC_REQUEST_START, message);
+}
+
+/* The response's 'finish' (Node's resOnFinish listener): { request,
+ * response, socket, server }, ahead of the program's finish listeners. Only
+ * an HTTP/1 response has a parsed request behind it; the HTTP/2
+ * compatibility response is not a ServerResponse in Node. */
+static void scr_http_srv_dc_response_finish(ScrHttpRes *res) {
+  if (!scr_http_srv_dc_active(SCR_HTTP_SRV_DC_RESPONSE_FINISH)) return;
+  ScrHttpReq *req = res->req_ref;
+  if (req == NULL || req->h2_stream != NULL) return;
+  ScrDyn *message = scr_http_srv_dc_pair(req, res);
+  scr_http_srv_dc_add_conn(message, res->sock);
+  scr_http_srv_dc_publish(SCR_HTTP_SRV_DC_RESPONSE_FINISH, message);
+}
+
 /* A 'finish' held up by the socket's buffer re-queues when the buffer
  * empties: Node's 'finish' follows afterWrite, not a timer. */
 
@@ -4546,6 +4698,16 @@ static void scr_http_proto_sweep(void) {
         if (!scr_exc_pending() && !req->paused && req->end_pending) {
           req->end_pending = false;
           scr_http_req_finish(req, true);
+          if (req->close_after_end) {
+            req->close_after_end = false;
+            /* Node's order: the request's 'close' precedes the response's. */
+            if (req->close_client != NULL) {
+              scr_http_client_queue_close(req->close_client);
+              scr_http_client_release(req->close_client);
+              req->close_client = NULL;
+            }
+            scr_http_queue_req_close(req);
+          }
         }
       }
       break;
@@ -4662,8 +4824,18 @@ static void scr_http_proto_sweep(void) {
       res->endcb_ls = (ScrNetLs){0};
       scr_net_fire0_this(&endcbs, res, SCR_DYNH_HTTP_RES);
       scr_net_ls_drop(&endcbs);
+      if (!scr_exc_pending()) {
+        /* Node's server registers its own 'finish' listener (resOnFinish)
+         * before parserOnIncoming reaches the 'request' event: it publishes
+         * the response channel while the response still holds the socket,
+         * detaches the socket, and only then do the program's listeners
+         * run. */
+        scr_http_srv_dc_response_finish(res);
+      }
       res->socket_detached = true;
-      if (!scr_exc_pending()) scr_net_fire0_this(&res->finish_ls, res, SCR_DYNH_HTTP_RES);
+      if (!scr_exc_pending()) {
+        scr_net_fire0_this(&res->finish_ls, res, SCR_DYNH_HTTP_RES);
+      }
       /* a 'close' that arrived while these bytes were still buffered runs
        * now, after the finish listeners — Node's order */
       if (res->close_after_finish) {
@@ -6022,9 +6194,13 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
       has_upgrade_hdr = true;
     } else if (n->len == 10 && memcmp(n->data, "connection", 10) == 0) {
       /* token scan, case-insensitive enough for close/keep-alive */
-      if (strcasestr(v->data, "upgrade") != NULL) conn_upgrade_token = true;
-      if (strcasestr(v->data, "close") != NULL) req_keep_alive = false;
-      else if (strcasestr(v->data, "keep-alive") != NULL) req_keep_alive = true;
+      /* Node's parser compares these as a comma-separated token list, each
+       * token case-insensitively and exactly: "xupgrade" or "notclose" is
+       * not the token (the substring test that used to stand here made them
+       * count). */
+      if (scr_http_header_has_token(v, "upgrade")) conn_upgrade_token = true;
+      if (scr_http_header_has_token(v, "close")) req_keep_alive = false;
+      else if (scr_http_header_has_token(v, "keep-alive")) req_keep_alive = true;
     }
   }
 
@@ -6150,6 +6326,16 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
   conn->req = req; /* conn's +1 */
   conn->res = res;
   conn->close_after = !req_keep_alive;
+
+  /* Node's parserOnIncoming: the response's constructor publishes
+   * response.created, then request.start goes out — both before the
+   * 'request' listeners and before the maxRequestsPerSocket and Expect
+   * decisions (a dropped or 417 request still publishes them). */
+  scr_http_srv_dc_response_created(req, res);
+  scr_http_srv_dc_request_start(req, res, conn->sock);
+  /* Node's assignSocket runs after those publishes, so the response they
+   * carry has no socket; the 'request' listeners below see it attached. */
+  res->socket_assigned = true;
 
   if (chunked) {
     conn->state = SCR_HTTP_CHUNK_SIZE;
@@ -7295,6 +7481,7 @@ ScrHttpRes *scr_http_h2_res_new(ScrNetSocket *sock /*borrowed, nullable*/,
   res->als = scr_als_capture();
   res->hwm = scr_stream_get_default_hwm(false);
   res->sock = sock ? scr_net_sock_retain(sock) : NULL;
+  res->socket_assigned = true; /* the compat response reads the session's socket */
   res->h2_stream = scr_http_h2_ops->retain(stream);
   res->keep_alive = true; /* inert on h2 — no Connection header exists */
 #ifdef SCR_RC_AUDIT
@@ -9471,10 +9658,21 @@ static void scr_http_client_response_done(ScrHttpConn *conn) {
     scr_http_req_retain(res);
     scr_http_req_finish(res, true); /* fires 'end' */
   }
-  /* Node's order: the REQUEST's 'close' precedes the response's */
-  scr_http_client_queue_close(c);
+  /* Node's order: the REQUEST's 'close' precedes the response's. A held
+   * body defers 'end' — and both closes follow it, so the drain that fires
+   * 'end' queues them. */
+  /* A message destroyed or already closed never parks: there is no drain
+   * left to fire its 'end', and the parked client reference would outlive
+   * the exchange (a paused response destroyed on a keep-alive agent). */
+  if (res != NULL && res->end_pending && !res->destroyed && !res->local_destroy &&
+      !res->close_emitted) {
+    res->close_after_end = true;
+    res->close_client = scr_http_client_retain(c);
+  } else {
+    scr_http_client_queue_close(c);
+  }
   if (res) {
-    scr_http_queue_req_close(res);
+    if (!res->close_after_end) scr_http_queue_req_close(res);
     scr_http_req_release(res);
     /* drop the conn's ref NOW: the response outlives the exchange only
      * through user refs / c->res — a retained conn->req would cycle
@@ -9565,6 +9763,19 @@ static void scr_http_client_closed(ScrHttpConn *conn) {
   ScrHttpClientReq *c = conn->client;
   if (!c) return;
   scr_http_client_agent_detach(c);
+  /* The socket is gone: a response whose body completed with bytes still
+   * held closes now, Node's socket-teardown close (the drain that would
+   * have queued it after 'end' is moot). Node's order: the request's
+   * 'close' precedes the response's. */
+  if (c->response_done && c->res != NULL && !c->res->close_emitted && !c->res->destroyed) {
+    c->res->close_after_end = false;
+    if (c->res->close_client != NULL) {
+      scr_http_client_release(c->res->close_client);
+      c->res->close_client = NULL;
+    }
+    scr_http_client_queue_close(c);
+    scr_http_queue_req_close(c->res);
+  }
   scr_http_client_premature(conn);
   /* the connection is gone: break the ctx→client edge (the client stays
    * alive through user refs / the queue until its 'close' settles) */
@@ -9746,7 +9957,9 @@ static bool scr_http_request_path_valid(const ScrStr *path /*borrowed*/) {
  * name may contain — is Node's array-valued request header (the lowering's
  * convention, needed even for a one-element array: the wire is one line, but
  * getHeader(s) must answer the array). Answers the name without the marker
- * (+1), or NULL when unmarked. */
+ * (+1), or NULL when unmarked. A name that is exactly one NUL is not a
+ * marked name: scr_http_request_checks reads it as the lowering's sentinel
+ * for a literal name Node rejects, before this runs. */
 static ScrStr *scr_http_pairs_array_name(const ScrStr *raw) {
   if (raw->len == 0 || raw->data[0] != '\0') return NULL;
   return scr_str_new(raw->data + 1, raw->len - 1);
@@ -9787,6 +10000,17 @@ static bool scr_http_request_checks(const ScrStr *host /*borrowed, nullable*/,
   for (size_t i = 0; i + 1 < npairs; i += 2) {
     ScrStr *name = (ScrStr *)scr_arr_get_ref(header_pairs, (double)i);
     ScrStr *value = (ScrStr *)scr_arr_get_ref(header_pairs, (double)(i + 1));
+    /* A lone NUL name is the lowering's sentinel for a literal header name
+     * Node rejects: it cannot travel as a pair name, because a leading NUL
+     * is this array's marker. The value is that name, quoted in Node's
+     * error. Checking at this entry's turn keeps earlier entries' own errors
+     * first, as Node's setHeader loop does; nothing is stored or sent. */
+    if (name->len == 1 && name->data[0] == '\0') {
+      scr_http_throw_invalid_header_name(value, NULL);
+      scr_str_release(name);
+      scr_str_release(value);
+      return false;
+    }
     ScrStr *array_name = scr_http_pairs_array_name(name);
     bool empty_array = array_name != NULL && scr_http_pairs_empty_array(value);
     if (array_name != NULL) {
@@ -12298,8 +12522,22 @@ static ScrDyn *scr_http_dynh_req_get(void *h, const char *key, size_t key_len) {
     scr_net_sock_release(s);
     return d;
   }
+  if (strcmp(key, "stream") == 0) {
+    /* Node's compat request exposes the HTTP/2 stream it is carried on. */
+    void *st = scr_http_req_h2_stream(r); /* +1 */
+    if (st == NULL) return scr_dyn_retain(scr_dyn_undefined());
+    ScrDyn *d = scr_dyn_new_handle(st, SCR_DYNH_H2_STREAM);
+    scr_http_h2_ops->release(st); /* the handle holds its own reference */
+    return d;
+  }
   if (strcmp(key, "aborted") == 0) return scr_dyn_new_bool(r->aborted);
-  if (strcmp(key, "complete") == 0) return scr_dyn_new_bool(r->ended);
+  if (strcmp(key, "complete") == 0) {
+    /* Over an HTTP/2 stream the compat request is complete once the message
+     * ended or was aborted, Node's IncomingMessage over h2 (a reset message
+     * takes no more body). */
+    if (r->http2) return scr_dyn_new_bool(r->ended || r->aborted);
+    return scr_dyn_new_bool(r->ended);
+  }
   if (strcmp(key, "destroyed") == 0) return scr_dyn_new_bool(scr_http_req_destroyed_flag(r));
   if (strcmp(key, "signal") == 0) return scr_http_req_signal(r);
   if (strcmp(key, "readable") == 0) return scr_dyn_new_bool(scr_http_req_readable(r));
@@ -12936,6 +13174,13 @@ static ScrDyn *scr_http_dynh_res_get(void *h, const char *key, size_t key_len) {
   (void)key_len;
   if (strcmp(key, "statusCode") == 0) return scr_dyn_new_num(scr_http_res_status_get(r));
   if (strcmp(key, "statusMessage") == 0) {
+    if (r->req_ref != NULL && r->req_ref->http2) {
+      /* HTTP/2 has no reason phrase: the compat response answers "". */
+      ScrStr *reason = scr_str_new("", 0);
+      ScrDyn *d = scr_dyn_new_str(reason);
+      scr_str_release(reason);
+      return d;
+    }
     ScrStr *s = scr_http_res_status_msg_get(r);
     if (!s) return scr_dyn_retain(scr_dyn_undefined());
     ScrDyn *d = scr_dyn_new_str(s);

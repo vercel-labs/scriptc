@@ -219,18 +219,20 @@ export function narrowUnionToClassUnion(
     if (sourceTag < 0) return null;
     plan.push({ sourceTag, targetTag, arm });
   }
-  // A dropped arm that is a unit type (undefined, void, null) is not a
-  // stranded class: an untyped JavaScript read can still hold it where the
-  // checker narrowed to the class arms (three.js hands a possibly-undefined
-  // `geometry.attributes.uv` to a parameter the checker types as the class
-  // pair). Keep the stored union for those; only a dropped non-unit arm is
-  // the Map-beside-classes case this helper answers.
+  // A retag is needed only when an arm the checker dropped changes the
+  // union's representation (a Map beside node classes). A dropped unit arm
+  // (undefined, void, null) does not: an untyped JavaScript read can still
+  // hold it where the checker narrowed to the class arms (three.js hands a
+  // possibly-undefined `geometry.attributes.uv` to a parameter the checker
+  // types as the class pair), and retagging it would trap. Decline only
+  // when every dropped arm is a unit; a dropped non-unit arm keeps the
+  // retag even when a unit is dropped beside it.
   const kept = new Set(plan.map((entry) => entry.sourceTag));
-  for (let tag = 0; tag < sourceArms.length; tag++) {
-    if (kept.has(tag)) continue;
-    const arm = sourceArms[tag]!;
-    if (arm.kind === "undefinedT" || arm.kind === "void" || arm.kind === "nullT") return null;
-  }
+  const dropsNonUnit = sourceArms.some(
+    (arm, tag) =>
+      !kept.has(tag) && arm.kind !== "undefinedT" && arm.kind !== "void" && arm.kind !== "nullT",
+  );
+  if (!dropsNonUnit) return null;
   const loc = value.loc;
   const key = `union.classUnion:${value.type.unionId}:${target.unionId}`;
   let helper = lowerer.valueHelpers.get(key);

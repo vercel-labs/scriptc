@@ -862,9 +862,17 @@ export interface BuiltinModuleFn {
   /** The runtime entry point an untyped caller's adapter calls with every
    * argument as given, when it validates them itself (resolve's last-first
    * walk) or the value has no typed form (`only`: parse's record result,
-   * format's untyped pathObject). `args` are constants passed after the
-   * arguments (the win32 flag of an entry both path families share). */
-  checked?: { fn: IrLibFn; args: readonly boolean[]; result?: IrType; only?: true };
+   * format's untyped pathObject). `leadingArgs` are constants passed before
+   * the arguments (a shared entry point's mode flag); `args` are constants
+   * passed after them (the win32 flag of an entry both path families
+   * share). */
+  checked?: {
+    fn: IrLibFn;
+    leadingArgs?: readonly boolean[];
+    args: readonly boolean[];
+    result?: IrType;
+    only?: true;
+  };
   /** The function value's `name` when it is not the member's
    * (`process.cwd` is Node's `wrappedCwd`). */
   valueName?: string;
@@ -1722,22 +1730,162 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "crypto.randomBytes",
         params: [F64],
         result: BYTES_U8,
-        valueParams: exactValueParams(F64),
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.randomBytesAnyCb",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 2,
       },
       // The crypto utility surface is special-cased for overloads and
       // string/Buffer splits in lowerCryptoModuleCall. These rows carry the
       // canonical signatures for manifest projection and fallback dispatch.
-      createHash: { fn: "crypto.hashNew", params: [STRING], result: CRYPTOHASH_T },
-      createHmac: { fn: "crypto.hmacNewStr", params: [STRING, STRING], result: CRYPTOHMAC_T },
+      createHash: {
+        fn: "crypto.hashNew",
+        params: [STRING],
+        result: CRYPTOHASH_T,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.hashNewAny",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      createHmac: {
+        fn: "crypto.hmacNewStr",
+        params: [STRING, STRING],
+        result: CRYPTOHMAC_T,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.hmacNewAny",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
       // createMac is special-cased in lowerCryptoModuleCall (any-value
       // key and options); this row carries its canonical signature.
-      createMac: { fn: "crypto.macNewDyn", params: [DYN, DYN, DYN], result: DYN },
-      secureHeapUsed: { fn: "crypto.secureHeapUsed", params: [], result: DYN },
-      hash: { fn: "crypto.hashDigestStr", params: [STRING, STRING, STRING], result: STRING },
-      timingSafeEqual: { fn: "crypto.timingSafeEqual", params: [BYTES_U8, BYTES_U8], result: BOOL },
-      randomFillSync: { fn: "crypto.randomFill", params: [BYTES_U8, F64, F64], result: BYTES_U8 },
-      getRandomValues: { fn: "crypto.getRandomValues", params: [BYTES_U8], result: BYTES_U8 },
-      randomInt: { fn: "crypto.randomInt", params: [F64, F64], result: F64 },
+      createMac: {
+        fn: "crypto.macNewDyn",
+        params: [DYN, DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.macNewDyn",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
+      secureHeapUsed: {
+        fn: "crypto.secureHeapUsed",
+        params: [],
+        result: DYN,
+        valueParams: [],
+        checked: {
+          fn: "crypto.secureHeapUsed",
+          args: [],
+          only: true,
+        },
+        valueLength: 0,
+      },
+      hash: {
+        fn: "crypto.hashDigestStr",
+        params: [STRING, STRING, STRING],
+        result: STRING,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.hashOneshotAny",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 3,
+      },
+      timingSafeEqual: {
+        fn: "crypto.timingSafeEqual",
+        params: [BYTES_U8, BYTES_U8],
+        result: BOOL,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.timingSafeEqualDyn",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 0,
+      },
+      randomFillSync: {
+        fn: "crypto.randomFill",
+        params: [BYTES_U8, F64, F64],
+        result: BYTES_U8,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.randomFillSyncDyn",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 1,
+      },
+      getRandomValues: {
+        fn: "crypto.getRandomValues",
+        params: [BYTES_U8],
+        result: BYTES_U8,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.getRandomValuesDyn",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 1,
+      },
+      randomInt: {
+        fn: "crypto.randomInt",
+        params: [F64, F64],
+        result: F64,
+        valueParams: [
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.randomIntAnyCb",
+          args: [],
+          result: DYN,
+          only: true,
+        },
+        valueLength: 3,
+      },
       randomFill: { fn: "crypto.randomFillCb", params: [], result: VOID },
       randomUUIDv7: {
         fn: "crypto.randomUUIDv7",
@@ -1745,67 +1893,548 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         result: STRING,
         valueParams: [{ mode: "optional", type: DYN, defaultValue: undefined }],
       },
-      createSecretKey: { fn: "crypto.createSecretKey", params: [DYN, DYN], result: DYN },
-      generateKeySync: { fn: "crypto.generateKeySync", params: [DYN, DYN], result: DYN },
+      createSecretKey: {
+        fn: "crypto.createSecretKey",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.createSecretKey",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      generateKeySync: {
+        fn: "crypto.generateKeySync",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.generateKeySync",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
       generateKey: { fn: "crypto.generateKeyCb", params: [], result: VOID },
       // Asymmetric keys and signatures (lowerPkiCall): checked-dynamic
       // arguments, results converted to the call site's type.
-      createPrivateKey: { fn: "crypto.createPrivateKey", params: [DYN], result: DYN },
-      createPublicKey: { fn: "crypto.createPublicKey", params: [DYN], result: DYN },
+      createPrivateKey: {
+        fn: "crypto.createPrivateKey",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.createPrivateKey",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
+      createPublicKey: {
+        fn: "crypto.createPublicKey",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.createPublicKey",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
       // Special-cased (lowerParsePKCS12): the parsed bundle's parts compose
       // the result record, whose X509Certificate members are records built
       // from the certificates' DER.
       parsePKCS12: { fn: "crypto.parsePKCS12", params: [], result: VOID },
-      createSign: { fn: "crypto.createSign", params: [DYN, DYN], result: DYN },
-      createVerify: { fn: "crypto.createVerify", params: [DYN, DYN], result: DYN },
-      generateKeyPairSync: { fn: "crypto.generateKeyPairSync", params: [], result: DYN },
-      generateKeyPair: { fn: "crypto.generateKeyPairCb", params: [], result: VOID },
-      sign: { fn: "crypto.signOneshot", params: [], result: DYN },
-      verify: { fn: "crypto.verifyOneshot", params: [], result: DYN },
-      publicEncrypt: { fn: "crypto.publicEncrypt", params: [], result: DYN },
-      privateDecrypt: { fn: "crypto.privateDecrypt", params: [], result: DYN },
-      privateEncrypt: { fn: "crypto.privateEncrypt", params: [], result: DYN },
-      publicDecrypt: { fn: "crypto.publicDecrypt", params: [], result: DYN },
-      diffieHellman: { fn: "crypto.diffieHellman", params: [], result: DYN },
-      encapsulate: { fn: "crypto.encapsulate", params: [], result: DYN },
-      decapsulate: { fn: "crypto.decapsulate", params: [], result: DYN },
+      createSign: {
+        fn: "crypto.createSign",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.createSign",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      createVerify: {
+        fn: "crypto.createVerify",
+        params: [DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.createVerify",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      generateKeyPairSync: {
+        fn: "crypto.generateKeyPairSync",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.generateKeyPairSync",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      generateKeyPair: {
+        fn: "crypto.generateKeyPairCb",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.generateKeyPairCb",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
+      sign: {
+        fn: "crypto.signOneshot",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.signOneshotMaybe",
+          args: [],
+          only: true,
+        },
+        valueName: "signOneShot",
+        valueLength: 4,
+      },
+      verify: {
+        fn: "crypto.verifyOneshot",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.verifyOneshotMaybe",
+          args: [],
+          only: true,
+        },
+        valueName: "verifyOneShot",
+        valueLength: 5,
+      },
+      publicEncrypt: {
+        fn: "crypto.publicEncrypt",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.publicEncrypt",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 2,
+      },
+      privateDecrypt: {
+        fn: "crypto.privateDecrypt",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.privateDecrypt",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 2,
+      },
+      privateEncrypt: {
+        fn: "crypto.privateEncrypt",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.privateEncrypt",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 2,
+      },
+      publicDecrypt: {
+        fn: "crypto.publicDecrypt",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.publicDecrypt",
+          args: [],
+          only: true,
+        },
+        valueName: "",
+        valueLength: 2,
+      },
+      diffieHellman: {
+        fn: "crypto.diffieHellman",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.diffieHellman",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      encapsulate: {
+        fn: "crypto.encapsulate",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.encapsulate",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
+      decapsulate: {
+        fn: "crypto.decapsulate",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.decapsulate",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
       pbkdf2Sync: {
         fn: "crypto.pbkdf2",
         params: [BYTES_U8, BYTES_U8, F64, F64, STRING],
         result: BYTES_U8,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.pbkdf2Any",
+          args: [],
+          only: true,
+        },
+        valueLength: 5,
       },
-      pbkdf2: { fn: "crypto.pbkdf2Cb", params: [], result: VOID },
+      pbkdf2: {
+        fn: "crypto.pbkdf2Cb",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.pbkdf2AnyCb",
+          args: [],
+          only: true,
+        },
+        valueLength: 6,
+      },
       hkdfSync: {
         fn: "crypto.hkdf",
         params: [STRING, BYTES_U8, BYTES_U8, BYTES_U8, F64],
         result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.hkdfAny",
+          args: [],
+          only: true,
+        },
+        valueLength: 5,
       },
-      hkdf: { fn: "crypto.hkdfCb", params: [], result: VOID },
-      scryptSync: { fn: "crypto.scrypt", params: [BYTES_U8, BYTES_U8, F64, DYN], result: BYTES_U8 },
-      scrypt: { fn: "crypto.scryptCb", params: [], result: VOID },
+      hkdf: {
+        fn: "crypto.hkdfCb",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.hkdfAnyCb",
+          args: [],
+          only: true,
+        },
+        valueLength: 6,
+      },
+      scryptSync: {
+        fn: "crypto.scrypt",
+        params: [BYTES_U8, BYTES_U8, F64, DYN],
+        result: BYTES_U8,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.scryptAny",
+          args: [],
+          only: true,
+        },
+        valueLength: 3,
+      },
+      scrypt: {
+        fn: "crypto.scryptCb",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "required", type: DYN },
+        ],
+        checked: {
+          fn: "crypto.scryptAnyCb",
+          args: [],
+          only: true,
+        },
+        valueLength: 4,
+      },
       // Checked-dynamic arguments; the result is a native Cipheriv or
       // Decipheriv handle (lowerCryptoModuleCall).
-      createCipheriv: { fn: "crypto.cipherNew", params: [BOOL, DYN, DYN, DYN, DYN], result: DYN },
-      createDecipheriv: { fn: "crypto.cipherNew", params: [BOOL, DYN, DYN, DYN, DYN], result: DYN },
+      createCipheriv: {
+        fn: "crypto.cipherNew",
+        params: [BOOL, DYN, DYN, DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.cipherNew",
+          leadingArgs: [false],
+          args: [],
+          only: true,
+        },
+        valueLength: 4,
+      },
+      createDecipheriv: {
+        fn: "crypto.cipherNew",
+        params: [BOOL, DYN, DYN, DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.cipherNew",
+          leadingArgs: [true],
+          args: [],
+          only: true,
+        },
+        valueLength: 4,
+      },
       // A checked-dynamic curve name; the result is a native ECDH handle
       // (lowerCreateEcdh).
-      createECDH: { fn: "crypto.ecdhNew", params: [DYN], result: DYN },
+      createECDH: {
+        fn: "crypto.ecdhNew",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.ecdhNew",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
       // Checked-dynamic arguments; the result is a native DiffieHellman or
       // DiffieHellmanGroup handle (lowerCreateDiffieHellman and
       // lowerGetDiffieHellman).
-      createDiffieHellman: { fn: "crypto.dhNew", params: [DYN, DYN, DYN, DYN], result: DYN },
-      getDiffieHellman: { fn: "crypto.dhGroupNew", params: [DYN], result: DYN },
-      createDiffieHellmanGroup: { fn: "crypto.dhGroupNew", params: [DYN], result: DYN },
+      createDiffieHellman: {
+        fn: "crypto.dhNew",
+        params: [DYN, DYN, DYN, DYN],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.dhNew",
+          args: [],
+          only: true,
+        },
+        valueLength: 4,
+      },
+      getDiffieHellman: {
+        fn: "crypto.dhGroupNew",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.dhGroupNew",
+          args: [],
+          only: true,
+        },
+        valueName: "createDiffieHellmanGroup",
+        valueLength: 1,
+      },
+      createDiffieHellmanGroup: {
+        fn: "crypto.dhGroupNew",
+        params: [DYN],
+        result: DYN,
+        valueParams: [{ mode: "required", type: DYN }],
+        checked: {
+          fn: "crypto.dhGroupNew",
+          args: [],
+          only: true,
+        },
+        valueName: "createDiffieHellmanGroup",
+        valueLength: 1,
+      },
       // Prime checks and generation (lowerPrimeCall): checked-dynamic
       // arguments, results converted to the call site's type.
-      checkPrimeSync: { fn: "crypto.checkPrimeSync", params: [], result: DYN },
+      checkPrimeSync: {
+        fn: "crypto.checkPrimeSync",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.checkPrimeSync",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
       // Checked-dynamic arguments, the result converted to the call site's
       // type (lowerPrimeCall).
-      getCipherInfo: { fn: "crypto.getCipherInfo", params: [], result: DYN },
+      getCipherInfo: {
+        fn: "crypto.getCipherInfo",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.getCipherInfo",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
       // Node's message and error for every engine but "dynamic".
-      setEngine: { fn: "crypto.setEngine", params: [], result: VOID },
+      setEngine: {
+        fn: "crypto.setEngine",
+        params: [],
+        result: VOID,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.setEngine",
+          args: [],
+          only: true,
+        },
+        valueLength: 2,
+      },
       checkPrime: { fn: "crypto.checkPrimeCb", params: [], result: VOID },
-      generatePrimeSync: { fn: "crypto.generatePrimeSync", params: [], result: DYN },
+      generatePrimeSync: {
+        fn: "crypto.generatePrimeSync",
+        params: [],
+        result: DYN,
+        valueParams: [
+          { mode: "required", type: DYN },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        checked: {
+          fn: "crypto.generatePrimeSync",
+          args: [],
+          only: true,
+        },
+        valueLength: 1,
+      },
       generatePrime: { fn: "crypto.generatePrimeCb", params: [], result: VOID },
     },
     zlib: {

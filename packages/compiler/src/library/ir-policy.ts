@@ -42,6 +42,10 @@ const LIB_MODE_REFUSED_PREFIXES: readonly [string, string][] = [
   ["spawnRes.", "the child_process surface"],
   ["process.on", "process signal/exit listeners"],
   ["process.off", "process signal/exit listeners"],
+  // process.nextTick lowers to scr_next_tick in scr_async.c, a unit library
+  // links exclude. Left unrefused it passed this gate and produced an archive
+  // with an undefined reference that failed only at embedder link time.
+  ["process.nextTick", "the microtask surface (process.nextTick)"],
   // The flags object lives in a gated runtime unit (scr_process_features.c)
   // that library archives do not carry. A flag read by name
   // (process.features.tls) is a constant and links nothing.

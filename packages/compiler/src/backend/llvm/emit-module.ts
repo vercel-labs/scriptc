@@ -59,6 +59,7 @@ import {
 } from "./map-number-lookup.js";
 import { RUNTIME_ABI_MARKER } from "../runtime-abi.js";
 import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
+import { FunctionTexts } from "./function-texts.js";
 import { threadSlotsBlockDefinitions } from "./thread-slots.js";
 import {
   ABSENT_FIELD_PAYLOAD,
@@ -570,7 +571,11 @@ function siteUses(def: string): SiteUse[] {
  * partition the LLVM helper could reuse (native-codegen.ts). Named by its
  * function, a site keeps its name wherever its function lands. A site
  * another function or a helper also names keeps its number. */
-function nameSitesByOwner(emitter: LlEmitter, fnDefs: TextPart[]): Map<string, string> {
+function nameSitesByOwner(
+  emitter: LlEmitter,
+  fnDefs: TextPart[],
+  spill?: (text: string) => TextPart,
+): Map<string, string> {
   const owner = new Map<string, number>();
   const usesOf: (SiteUse[] | undefined)[] = [];
   fnDefs.forEach((part, index) => {
@@ -612,41 +617,59 @@ function nameSitesByOwner(emitter: LlEmitter, fnDefs: TextPart[]): Map<string, s
     if (parts.length === 0) return;
     parts.push(def.slice(from));
     const text = parts.join("");
-    const rewritten: TextPart = typeof original === "string" ? text : bytesOfText(text);
+    // A spilled module keeps the rewritten text on disk too: only its range
+    // stays in memory.
+    const rewritten: TextPart =
+      spill !== undefined ? spill(text) : typeof original === "string" ? text : bytesOfText(text);
     fnDefs[index] = rewritten;
     if (emitter.fnDefText.get(fn.name) === original) emitter.fnDefText.set(fn.name, rewritten);
   });
   return renames;
 }
 
-/** The emitted function texts past this many characters are kept as UTF-8
- * bytes, off the V8 heap: on a large program they are most of the heap the
- * build holds while it emits (see `emitModuleParts`). A program whose text
- * stays under it keeps the strings and pays no re-decoding. */
+/** The emitted function texts past this many characters leave the V8 heap: on
+ * a large program they are most of the heap the build holds while it emits
+ * (see `emitModuleParts`). They are written to a temporary file, and only
+ * their byte ranges stay in memory. A program whose text stays under the
+ * threshold keeps its strings and touches no file. */
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
 export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
   const chunks = emitter.targetOptions.functionChunks ?? 1;
+  let texts: FunctionTexts | null = null;
   const fnDefs: TextPart[] =
     (chunks > 1 ? emitFunctionsInChunks(emitter, chunks) : null) ??
     emitFunctionsOnWorkers(emitter, emitter.targetOptions.functionWorkers ?? 1) ??
     [];
   if (fnDefs.length === 0) {
     // A function's whole text is built once and then held until the file is
-    // written; on a very large program that holding is the heap's peak, and a
-    // 2 GB heap cannot hold the text beside the typed IR. Past the threshold,
-    // every text emitted so far and every later one is kept as UTF-8 bytes,
-    // which V8 does not count in its heap; the passes that read a text then
-    // decode it one at a time.
+    // written; on a very large program that holding is the heap's peak. Past
+    // the threshold every text emitted so far and every later one is written
+    // to a temporary file, and the passes that read a text read it back one at
+    // a time (FunctionTexts). A build with a pass that reads the module's
+    // whole text after the emission (the unwinding bridge, the CPU-copy
+    // passes) keeps the texts on the heap instead, as it always has: those
+    // passes need the text as it was emitted, before its entry alignment.
+    const spill = !emitter.keepsWholeText();
     const offHeapChars = emitter.targetOptions.offHeapTextChars ?? OFF_HEAP_TEXT_CHARS;
     let chars = 0;
     let offHeap = false;
     for (const fn of emitter.mod.functions) {
       const def = emitter.emitFunction(fn);
       chars += def.length;
-      if (!offHeap && chars >= offHeapChars) {
+      if (spill && texts === null && chars >= offHeapChars) {
+        texts = new FunctionTexts();
+        for (let i = 0; i < fnDefs.length; i++) {
+          const spilled = texts.add(textOfPart(fnDefs[i]!));
+          fnDefs[i] = spilled;
+          emitter.fnDefText.set(emitter.mod.functions[i]!.name, spilled);
+        }
+      }
+      // Without a spill, a very large text is kept as UTF-8 bytes past the
+      // threshold, which V8 does not count in its heap.
+      if (!spill && !offHeap && chars >= offHeapChars) {
         offHeap = true;
         for (const [name, part] of emitter.fnDefText) {
           if (typeof part === "string") emitter.fnDefText.set(name, bytesOfText(part));
@@ -656,14 +679,17 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           if (converted !== undefined) fnDefs[i] = converted;
         }
       }
-      const part = offHeap ? bytesOfText(def) : def;
+      const part: TextPart = texts !== null ? texts.add(def) : offHeap ? bytesOfText(def) : def;
       fnDefs.push(part);
       emitter.fnDefText.set(fn.name, part);
       relieveHeapPressure();
     }
   }
-  emitter.selectStacklessAsync(fnDefs);
-  const siteNames = nameSitesByOwner(emitter, fnDefs);
+  const store = texts;
+  const spillText = store === null ? undefined : (text: string): TextPart => store.add(text);
+  emitter.selectStacklessAsync(fnDefs, spillText);
+  const siteNames = nameSitesByOwner(emitter, fnDefs, spillText);
+  if (store !== null) store.finish();
   const errorViews: string[] = [];
   for (const property of ERROR_READER_PROPERTIES) {
     const reader = errorReaderName(property);

@@ -1006,6 +1006,12 @@ typedef struct {
    * slot stays whatever CreateProcess gives a detached-from-console
    * child — callers always fill all three). */
   HANDLE in_child, out_child, err_child;
+  /* Handles the child inherits beside stdio, listed as themselves: fork's
+   * two IPC ends travel as handle values in its startup marker, so a
+   * duplicate (a different value) would not be the handle the child opens.
+   * Empty for every spawn that is not a fork. */
+  HANDLE inherit_extra[2];
+  int inherit_extra_count;
   const ScrStr *cwd; /* NULL: inherit */
   ScrArr *env_pairs; /* NULL: inherit */
   bool detached;
@@ -1088,25 +1094,100 @@ static void scr_win_create_process(ScrStr *cmd, ScrArr *args, ScrWinSpawn *sp,
   free(command_w);
   scr_str_release(shell_line);
 
-  STARTUPINFOW si;
+  STARTUPINFOEXW si;
   memset(&si, 0, sizeof si);
-  si.cb = sizeof si;
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = sp->in_child;
-  si.hStdOutput = sp->out_child;
-  si.hStdError = sp->err_child;
+  si.StartupInfo.cb = sizeof si;
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = sp->in_child;
+  si.StartupInfo.hStdOutput = sp->out_child;
+  si.StartupInfo.hStdError = sp->err_child;
   DWORD flags = CREATE_UNICODE_ENVIRONMENT;
   if (sp->detached) flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+  /* The child inherits the three stdio handles and, for a fork, the two
+   * ends of its IPC channel — nothing else: a handle this process holds for
+   * a file (an openAsBlob's descriptor, say) is not offered to it. The list
+   * names this call's own inheritable duplicates of the stdio descriptors,
+   * and the fork ends as the handles themselves, because the child's
+   * startup marker names their values. The STARTUPINFO names only what the
+   * list holds. A spawn that cannot build that list fails — it never falls
+   * back to inheriting every inheritable handle the process holds. */
+  HANDLE listed[5];
+  DWORD listed_count = 0;
+  /* The stdio duplicates this call made: only they are closed here. The
+   * fork's IPC ends in `listed` belong to the caller, which closes them. */
+  HANDLE copies[3];
+  DWORD copy_count = 0;
+  LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
+  SIZE_T attribute_size = 0;
+  const HANDLE slots[3] = {sp->in_child, sp->out_child, sp->err_child};
+  HANDLE *const targets[3] = {&si.StartupInfo.hStdInput, &si.StartupInfo.hStdOutput,
+                              &si.StartupInfo.hStdError};
+  for (int i = 0; i < 3; i++) *targets[i] = NULL;
+  bool prepared = true;
+  DWORD failure = 0;
+  (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_size);
+  if (attribute_size > 0) attributes = malloc(attribute_size);
+  if (attributes == NULL) {
+    prepared = false;
+    failure = ERROR_NOT_ENOUGH_MEMORY;
+  } else if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_size)) {
+    prepared = false;
+    failure = GetLastError();
+    free(attributes);
+    attributes = NULL;
+  }
+  for (int i = 0; prepared && i < 3; i++) {
+    if (slots[i] == NULL || slots[i] == INVALID_HANDLE_VALUE) continue;
+    HANDLE copy = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), slots[i], GetCurrentProcess(), &copy, 0, TRUE,
+                         DUPLICATE_SAME_ACCESS)) {
+      prepared = false;
+      failure = GetLastError();
+      break;
+    }
+    *targets[i] = copy;
+    copies[copy_count++] = copy;
+    listed[listed_count++] = copy;
+  }
+  /* The fork IPC ends are inherited as themselves (their values are the
+   * ones its startup marker names), beside the three stdio slots and
+   * nothing else. */
+  for (int i = 0; prepared && i < sp->inherit_extra_count; i++) {
+    HANDLE extra = sp->inherit_extra[i];
+    if (extra == NULL || extra == INVALID_HANDLE_VALUE) continue;
+    listed[listed_count++] = extra;
+  }
+  /* An empty list needs no attribute list at all: the child inherits
+   * nothing (bInheritHandles stays FALSE). */
+  BOOL inherit = FALSE;
+  if (prepared && listed_count > 0) {
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, listed,
+                                   listed_count * sizeof(HANDLE), NULL, NULL)) {
+      prepared = false;
+      failure = GetLastError();
+    } else {
+      si.lpAttributeList = attributes;
+      flags |= EXTENDED_STARTUPINFO_PRESENT;
+      inherit = TRUE;
+    }
+  }
 
   PROCESS_INFORMATION pi;
-  if (!CreateProcessW(app, cmdline, NULL, NULL, TRUE, flags, env_block,
-                      sp->cwd != NULL ? cwd_w : NULL, &si, &pi)) {
+  if (!prepared) {
+    sp->errname = scr_win_errname(failure);
+  } else if (!CreateProcessW(app, cmdline, NULL, NULL, inherit, flags, env_block,
+                             sp->cwd != NULL ? cwd_w : NULL, &si.StartupInfo, &pi)) {
     sp->errname = scr_win_errname(GetLastError());
   } else {
     CloseHandle(pi.hThread);
     sp->proc = pi.hProcess;
     sp->pid = pi.dwProcessId;
   }
+  if (attributes != NULL) {
+    DeleteProcThreadAttributeList(attributes);
+    free(attributes);
+  }
+  for (DWORD i = 0; i < copy_count; i++) CloseHandle(copies[i]);
   free(cmdline);
   free(app);
   free(file_w);
@@ -3237,10 +3318,14 @@ static void scr_child_record_spawn(ScrChild *c, ScrStr *cmd, ScrArr *args, bool 
   c->spawnargs = spawnargs;
 }
 
-ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
-                         double out_mode, double err_mode, double out_fd,
-                         double err_fd, bool detached, bool shell, bool has_env,
-                         ScrArr *env_pairs, ScrStr *cwd) {
+/* The spawn core, with the fork's two IPC ends: only scr_fork (same arm,
+ * below) passes them, so the exported scr_spawn_opts keeps its twelve
+ * parameters for the emitted calls. */
+static ScrChild *scr_win_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
+                                    double out_mode, double err_mode, double out_fd,
+                                    double err_fd, bool detached, bool shell, bool has_env,
+                                    ScrArr *env_pairs, ScrStr *cwd,
+                                    intptr_t ipc_child_in, intptr_t ipc_child_out) {
   if ((int)out_mode == 1 || (int)err_mode == 1 || (int)out_mode == 2 || (int)err_mode == 2) {
     scr_stdout_settle();
     fflush(stdout);
@@ -3277,10 +3362,16 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
     if (err_child == NULL) err_child = scr_win_nul(true);
   }
 
+  int ipc_extra_count = 0;
+  HANDLE ipc_extra[2] = {NULL, NULL};
+  if (ipc_child_in != 0) ipc_extra[ipc_extra_count++] = (HANDLE)ipc_child_in;
+  if (ipc_child_out != 0) ipc_extra[ipc_extra_count++] = (HANDLE)ipc_child_out;
   ScrWinSpawn sp = {
       .in_child = in_child,
       .out_child = out_child,
       .err_child = err_child,
+      .inherit_extra = {ipc_extra[0], ipc_extra[1]},
+      .inherit_extra_count = ipc_extra_count,
       .cwd = cwd != NULL && cwd->len > 0 ? cwd : NULL,
       .env_pairs = has_env ? env_pairs : NULL,
       .detached = detached,
@@ -3328,6 +3419,14 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
   return c;
 }
 
+ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
+                         double out_mode, double err_mode, double out_fd,
+                         double err_fd, bool detached, bool shell, bool has_env,
+                         ScrArr *env_pairs, ScrStr *cwd) {
+  return scr_win_spawn_opts(cmd, args, in_mode, out_mode, err_mode, out_fd, err_fd,
+                            detached, shell, has_env, env_pairs, cwd, 0, 0);
+}
+
 ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
                    double out_mode, double err_mode, bool has_env,
                    ScrArr *env_pairs, ScrStr *cwd) {
@@ -3344,9 +3443,10 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
   ScrArr *spawn_args = scr_fork_argv(
       target, (uintptr_t)child_read, (uintptr_t)child_write, args);
   ScrStr *command = scr_process_exec_path();
-  ScrChild *child = scr_spawn_opts(
+  ScrChild *child = scr_win_spawn_opts(
       command, spawn_args, in_mode, out_mode, err_mode, 0, 0, false,
-      false, has_env, env_pairs, cwd);
+      false, has_env, env_pairs, cwd, (intptr_t)child_read,
+      (intptr_t)child_write);
   scr_str_release(command);
   scr_arr_release(spawn_args);
   CloseHandle(child_read);

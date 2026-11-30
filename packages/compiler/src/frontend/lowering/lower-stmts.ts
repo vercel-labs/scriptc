@@ -3,6 +3,7 @@ import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
   cjsExportStatementObjectWrites,
+  cjsExportsObjectRef,
   lowerCjsExportsObjectWrite,
 } from "./cjs-exports-object-value.js";
 import { lowerStaticPrivateAssignment } from "./private-statics.js";
@@ -444,6 +445,7 @@ import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { sharedInitFlagStores } from "./lower-shared-modules.js";
 
 interface UsingRegistration {
   acquire: IrStmt[];
@@ -3051,7 +3053,8 @@ export function lowerVarStatement(lowerer: Lowerer, stmt: ts.VariableStatement):
     // A require binding earlier code can read is initialized from here on
     // (require-initialization.ts).
     const initialized = requireInitFlagStmt(lowerer, decl);
-    return initialized ? [...lowered, initialized] : lowered;
+    const sharedFlags = sharedInitFlagStores(lowerer, decl);
+    return [...lowered, ...(initialized ? [initialized] : []), ...sharedFlags];
   });
 }
 
@@ -3108,27 +3111,50 @@ function lowerRequireDeclaration(
       });
   }
   // A require binding the file reassigns: the module's value is stored in
-  // the checked-dynamic global collectGlobals registered, and the
-  // assignment replaces it (rebindable-requires.ts).
+  // the checked-dynamic storage the binding owns, and the assignment
+  // replaces it (rebindable-requires.ts). A top-level binding stores it in
+  // the module global collectGlobals registered; a `var` inside a function
+  // (React's development jsx-runtime reassigns its IIFE's require result)
+  // stores it in the function-scoped hoisted slot.
   if (ts.isIdentifier(decl.name) && isRebindableRequireDecl(lowerer, decl)) {
     const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
     const global = symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol);
-    const stored =
-      global === undefined ? null : requireReboundValue(lowerer, decl, decl.name, spec);
-    if (global === undefined || stored === null) {
-      lowerer.unsupported(
-        "SC1090",
-        decl,
-        `reassigning '${decl.name.text}', a require() binding whose module value has no static representation`,
-      );
+    // A declaration in a block at the module's top level owns no global and
+    // no function slot; it keeps the alias plumbing, and the assignment
+    // keeps its own named refusal.
+    const nested = global === undefined && nestedRequireRebindPosition(decl);
+    if (global !== undefined || nested) {
+      const stored =
+        symbol === undefined ? null : requireReboundValue(lowerer, decl, decl.name, spec);
+      if (stored === null) {
+        lowerer.unsupported(
+          "SC1090",
+          decl,
+          `reassigning '${decl.name.text}', a require() binding whose module value has no static representation`,
+        );
+      }
+      if (global !== undefined) {
+        out.push({
+          kind: "assign",
+          localId: global.id,
+          value: stored!,
+          loc: locOf(decl),
+        });
+        return out;
+      }
+      lowerer.runtimeOptionalBindingTypes.set(symbol!, DYN);
+      lowerer.jsWidenedBindings.add(symbol!);
+      const local = hoistVarBinding(lowerer, symbol!, decl.name, stored!.type);
+      if (local.type.kind !== "dyn") {
+        lowerer.unsupported(
+          "SC1090",
+          decl,
+          `reassigning '${decl.name.text}', a require() binding the function reads before its declaration`,
+        );
+      }
+      out.push({ kind: "assign", localId: local.id, value: stored!, loc: locOf(decl) });
+      return out;
     }
-    out.push({
-      kind: "assign",
-      localId: global!.id,
-      value: stored!,
-      loc: locOf(decl),
-    });
-    return out;
   }
   // Snapshot bindings and nested patterns evaluate in pattern order,
   // immediately after the required module has initialized.
@@ -3253,6 +3279,17 @@ function lowerRequireDeclaration(
     );
   }
   return out;
+}
+
+/** Whether a declaration sits inside a function body (its rebound require
+ * storage is a function-scoped local) rather than at the module's top
+ * level (where collectGlobals registered a module global). */
+function nestedRequireRebindPosition(decl: ts.VariableDeclaration): boolean {
+  for (let node: ts.Node | undefined = decl.parent; node !== undefined; node = node.parent) {
+    if (ts.isFunctionLike(node)) return true;
+    if (ts.isSourceFile(node)) return false;
+  }
+  return false;
 }
 
 function lowerVarDeclarator(
@@ -18405,6 +18442,16 @@ function requireReboundValue(
     };
     const boxed = lowerer.moduleNamespaceDyn(ns);
     if (boxed !== null) return boxed;
+  }
+  // A table module's real `module.exports` object: the pre-pass gives one to
+  // every module a rebound require names (cjs-exports-object-value.ts), so
+  // the binding stores the object Node's require answers — the identity
+  // every require of the module sees, extensible and in write order. A
+  // module whose export a condition chooses between static tables (React's
+  // index.js) hands out the chosen table's object the same way.
+  if (dep !== null) {
+    const object = cjsExportsObjectRef(lowerer, dep, locOf(decl));
+    if (object !== null) return object;
   }
   // A module whose exports are one object literal (`module.exports = { … }`)
   // has no first-class exports object in the lowering, so a checked-dynamic

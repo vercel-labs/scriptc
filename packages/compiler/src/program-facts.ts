@@ -784,6 +784,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "held-constructor-values",
   ),
   scan(
+    "frontend/cjs-getter-table.ts#cjsGetterTableOf",
+    1,
+    "prefilter",
+    "an esbuild getter table's module has to spell `__export`; the walk behind it decides the shape from the module's syntax tree (the `__export(T, {...})` call and the kept `module.exports = T`), one module at a time",
+  ),
+  scan(
     "frontend/fork-target.ts#namesChildProcess",
     4,
     "discovery",
@@ -1030,9 +1036,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    1,
+    2,
     "prefilter",
-    "analyzeDateJsonResults: a toJSON call spells `toJSON`; the result types individual bindings",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

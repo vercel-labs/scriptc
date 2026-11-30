@@ -4028,12 +4028,23 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   ScrBytes *crl = NULL;
   const ScrDyn *crl_opt =
       rec != NULL && rec->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(rec, "crl", 3) : NULL;
-  /* null reads as absent, as it does to Node (a falsy crl adds none). */
+  /* null reads as absent, as it does to Node (a falsy crl adds none). An
+   * EMPTY ARRAY is no list at all and is accepted (only arrays of entries
+   * are parsed), exactly as on the tls.connect path. */
+  bool crl_empty_list = false;
   if (crl_opt != NULL && crl_opt->kind != SCR_DYN_UNDEF && crl_opt->kind != SCR_DYN_NULL) {
-    crl = crl_opt->kind == SCR_DYN_STR && crl_opt->v.str->len == 0
-              ? NULL
-              : scr_tls_pem_dyn(crl_opt, "a https.request 'crl' option", true);
-    if (crl == NULL || !scr_tls_crl_valid(crl)) {
+    ScrDyn *crl_plain =
+        crl_opt->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(crl_opt) : NULL;
+    if (crl_opt->kind != SCR_DYN_TYPED_REF || crl_plain != NULL) {
+      const ScrDyn *cv = crl_plain != NULL ? crl_plain : crl_opt;
+      crl_empty_list = cv->kind == SCR_DYN_ARR && cv->v.arr.len == 0;
+      if (!crl_empty_list)
+        crl = cv->kind == SCR_DYN_STR && cv->v.str->len == 0
+                  ? NULL
+                  : scr_tls_pem_dyn(cv, "a https.request 'crl' option", true);
+    }
+    scr_dyn_release(crl_plain);
+    if (!crl_empty_list && (crl == NULL || !scr_tls_crl_valid(crl))) {
       static const char msg[] = "Failed to parse CRL";
       scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_CRYPTO_OPERATION_FAILED");
       scr_bytes_release(crl);
@@ -5464,12 +5475,24 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
       }
       if (strcmp(e.key, "crl") == 0) {
         /* Node parses the option whatever its shape: an empty string or
-         * Buffer is a parse failure, not "no CRL". */
+         * Buffer is a parse failure, not "no CRL". An EMPTY ARRAY is no
+         * list at all and is accepted (only arrays of entries are parsed). */
         scr_bytes_release(crl);
-        crl = v->kind == SCR_DYN_STR && v->v.str->len == 0
-                  ? NULL
-                  : scr_tls_pem_dyn(v, "a tls.connect 'crl' option", true);
-        if (crl == NULL || !scr_tls_crl_valid(crl)) {
+        crl = NULL;
+        ScrDyn *plain = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
+        bool empty_list = false;
+        if (v->kind == SCR_DYN_TYPED_REF && plain == NULL) {
+          ok = false;
+        } else {
+          const ScrDyn *cv = plain != NULL ? plain : v;
+          empty_list = cv->kind == SCR_DYN_ARR && cv->v.arr.len == 0;
+          if (!empty_list)
+            crl = cv->kind == SCR_DYN_STR && cv->v.str->len == 0
+                      ? NULL
+                      : scr_tls_pem_dyn(cv, "a tls.connect 'crl' option", true);
+        }
+        scr_dyn_release(plain);
+        if (!empty_list && (crl == NULL || !scr_tls_crl_valid(crl))) {
           static const char msg[] = "Failed to parse CRL";
           scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1,
                                    "ERR_CRYPTO_OPERATION_FAILED");

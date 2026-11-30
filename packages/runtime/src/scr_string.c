@@ -2849,6 +2849,15 @@ static ScrStr *scr_str_slice_units(ScrStr *s, ScrSidx *e,
   return r;
 }
 
+/* Node's maximum string length (SCR_STR_MAX_UNITS): every operation in
+ * this unit that can exceed it throws this catchable RangeError instead of
+ * trapping, and returns the empty string generated code never observes (it
+ * polls the pending exception after the call). */
+SCR_COLD static void scr_str_throw_too_long(void) {
+  static const char message[] = "Invalid string length";
+  scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+}
+
 ScrStr *scr_str_repeat(ScrStr *s, double count) {
   double n = scr_to_integer_or_infinity(count);
   if (n < 0 || (isinf(n) && n > 0)) {
@@ -2863,8 +2872,20 @@ ScrStr *scr_str_repeat(ScrStr *s, double count) {
     return scr_str_empty();
   }
   if (n == 0 || s->len == 0) return scr_str_empty();
-  /* n is a finite non-negative integer here. Reject sizes malloc could not
-   * satisfy anyway before the double→size_t conversion can overflow. */
+  /* n is a finite non-negative integer here. Node's maximum length counts
+   * UTF-16 units, and the result holds n times the source's unit length:
+   * compare against the limit divided by that length (integer division,
+   * exact below 2^29), so no count whose byte product would wrap a 64-bit
+   * size can pass. The byte-size guard below compares a double-rounded
+   * SIZE_MAX bound, which admitted "ab".repeat(2^63): its product wrapped
+   * to zero and the source was copied into a zero-capacity buffer. */
+  const size_t units = scr_str_len16(s);
+  if (units != 0 && n > (double)(SCR_STR_MAX_UNITS / units)) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
+  /* Unreachable after the unit check: at most SCR_STR_MAX_UNITS units, and a
+   * legal string carries at most three bytes per unit. */
   if (n > (double)((SIZE_MAX - sizeof(ScrStr) - 1) / s->len)) scr_oom();
   size_t total = (size_t)n * s->len;
   ScrStr *r = scr_str_alloc(total, total);

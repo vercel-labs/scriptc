@@ -4814,6 +4814,33 @@ function voidAdoptedValueDiags7(
     const stack: ts.Node[] = [sf];
     while (stack.length > 0) {
       const node = stack.pop()!;
+      // A void call read as the RIGHT operand of `&&`/`||`/`??` whose logical
+      // value the program reads: the carried answer must reach the test, which
+      // the lowering does not model (it throws at run time), so the read
+      // refuses by name.
+      if (ts.isCallExpression(node) && voidTypedResult(checker, checker.getTypeAtLocation(node))) {
+        let logicalSite: ts.Node = node;
+        while (logicalSite.parent !== undefined && ts.isParenthesizedExpression(logicalSite.parent))
+          logicalSite = logicalSite.parent;
+        const logical = logicalSite.parent;
+        if (
+          logical !== undefined &&
+          ts.isBinaryExpression(logical) &&
+          logical.right === logicalSite &&
+          (logical.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+            logical.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+            logical.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) &&
+          !voidValueDropped(checker, logical) &&
+          (voidCalleeForm(node, program) === "named" ||
+            voidCalleeForm(node, program) === "method") &&
+          !voidCallAnswerProvablyUndefined(node, program)
+        )
+          refuses(
+            sf,
+            node,
+            "read through a logical operand (the operand decides control flow and its answer must be materialised)",
+          );
+      }
       if (ts.isCallExpression(node) && voidCallResultRead(node, program)) {
         // A call the truthiness rule serves (a direct or held operand) keeps
         // its existing lowering; this refusal is only for the value carrier.

@@ -1871,6 +1871,7 @@ const discardedLogicalOperand = (node: ts.Node, program: ts.Program): boolean =>
       form === "named" ||
       form === "method" ||
       form === "dynamic" ||
+      voidTruthinessNeedsRuntimeValue(node, program) ||
       voidCallAnswerProvablyUndefined(node, program)
     );
   }

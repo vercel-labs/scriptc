@@ -722,17 +722,21 @@ export function collectClassMethodMutations(
   const methodNamesOf = (cls: ClassNode): Set<string> => {
     const cached = ancestryMethodNames.get(cls);
     if (cached !== undefined) return cached;
+    // Walk up to a cached ancestor, which stays out of the chain: filling must
+    // never write a descendant's names onto an ancestor's entry (siblings of a
+    // cached base each added their own name to it, so time and memory grew
+    // with the square of the class count), or to a class already in the walk,
+    // which makes the heritage cyclic.
     const chain: ClassNode[] = [];
     const seen = new Set<ClassNode>();
     let inherited: Set<string> | null = null;
-    for (
-      let current: ClassNode | undefined = cls;
-      current !== undefined;
-      current = classOfBase(current)
-    ) {
-      if (seen.has(current)) break;
+    let cyclic = false;
+    for (let current: ClassNode | undefined = cls; current !== undefined;) {
+      if (seen.has(current)) {
+        cyclic = true;
+        break;
+      }
       seen.add(current);
-      chain.push(current);
       if (current !== cls) {
         const known = ancestryMethodNames.get(current);
         if (known !== undefined) {
@@ -740,10 +744,31 @@ export function collectClassMethodMutations(
           break;
         }
       }
+      chain.push(current);
+      current = classOfBase(current);
     }
-    const names = new Set<string>(inherited ?? []);
-    for (const node of chain) for (const name of declaredMethodNames(node)) names.add(name);
-    for (const node of chain) ancestryMethodNames.set(node, names);
+    if (cyclic) {
+      // Every class of a cycle inherits every name the cycle declares.
+      const names = new Set<string>(inherited ?? []);
+      for (const node of chain) for (const name of declaredMethodNames(node)) names.add(name);
+      for (const node of chain) ancestryMethodNames.set(node, names);
+      return names;
+    }
+    // Fill ancestors first, so each entry holds exactly that class's ancestry
+    // and a class that declares no method shares its base's set instead of
+    // copying it.
+    let base = inherited;
+    let names = new Set<string>();
+    for (let index = chain.length - 1; index >= 0; index--) {
+      const declared = declaredMethodNames(chain[index]!);
+      if (declared.length === 0 && base !== null) names = base;
+      else {
+        names = new Set<string>(base ?? []);
+        for (const name of declared) names.add(name);
+      }
+      ancestryMethodNames.set(chain[index]!, names);
+      base = names;
+    }
     return names;
   };
   const methodOwners = (name: string): ts.Type[] | null => {

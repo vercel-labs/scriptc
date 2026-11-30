@@ -1179,6 +1179,10 @@ function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression):
   // untyped file would count as a possible escape.
   const mayBeModuleType = (type: ts.Type): boolean => {
     if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+    // The `object` type is a supertype of the Module class: a JSDoc
+    // `@type {object}` alias of require.main still holds the live module
+    // view, so a policy installed through it must be recorded.
+    if ((type.flags & ts.TypeFlags.NonPrimitive) !== 0) return true;
     if (type.isUnionType()) return ts.constituentTypes(type).some(mayBeModuleType);
     return isNodeModuleType(lowerer, type);
   };

@@ -617,6 +617,10 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
   // presence test and its value share, so a getter or a call in the
   // member runs exactly once, as the options object's evaluation does.
   let inputRead: { id: string; init: IrExpr } | null = null;
+  // `...(c ? { input } : {})`: the condition runs once, where the spread
+  // sits among the members, and both the presence flag and the value read
+  // its result.
+  let inputConditionRead: { id: string; init: IrExpr } | null = null;
   // The options whose values reach the call, in source order: the
   // extended entry point's prelude evaluates them in this order. `stdio`
   // stands for a tuple whose slots resolve at the call.
@@ -792,6 +796,59 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
       );
     };
     for (const p of optsNode.properties.nodes) {
+      if (ts.isSpreadAssignment(p)) {
+        // `...(c ? { input } : {})` (either orientation): the condition
+        // picks whether the input pipe exists, and `input` is the value the
+        // true branch names. The condition is read once into a hidden local
+        // at the spread's position in the options, so its side effects (and
+        // the value's) run exactly once, in Node's order.
+        const cs = conditionalSpreadOf(p.expression);
+        if (
+          cs !== null &&
+          cs !== "unsupported" &&
+          cs.props.length === 1 &&
+          cs.props[0]!.name.text === "input" &&
+          (ts.isPropertyAssignment(cs.props[0]!) ||
+            ts.isShorthandPropertyAssignment(cs.props[0]!))
+        ) {
+          const member = cs.props[0]!;
+          const value = lowerer.lowerExprExpecting(
+            ts.isPropertyAssignment(member) ? member.initializer : member.name,
+            STRING,
+          );
+          const cond = lowerer.lowerCondition(cs.cond);
+          const slot = lowerer.declareHiddenLocal("%spawnSyncInputCond", BOOL);
+          inputConditionRead = { id: slot.id, init: cond };
+          const condRef = (): IrExpr => varRef(slot.id, BOOL, loc);
+          input = {
+            kind: "ternary",
+            cond: condRef(),
+            then: cs.whenTrue ? value : emptyStr,
+            else_: cs.whenTrue ? emptyStr : value,
+            type: STRING,
+            loc,
+          };
+          hasInput = cs.whenTrue
+            ? condRef()
+            : {
+                kind: "bin",
+                op: "===",
+                left: condRef(),
+                right: boolLit(false, loc),
+                type: BOOL,
+                loc,
+              };
+          optionOrder.push("input");
+          extOptions = true;
+          plain = false;
+          continue;
+        }
+        lowerer.noLowering(
+          "spawnSync with this options spread",
+          p,
+          "the one supported spread is the conditional `...(c ? { input } : {})` (either orientation) — write other members inline",
+        );
+      }
       const m = optionMember(p);
       if (!m) {
         lowerer.noLowering(
@@ -1054,6 +1111,13 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         outModeArg = bind("%spawnSyncStdoutMode", outMode);
         errModeArg = bind("%spawnSyncStderrMode", errMode);
       } else if (option === "input") {
+        if (inputConditionRead !== null)
+          prelude.push({
+            kind: "varDecl",
+            localId: inputConditionRead.id,
+            init: inputConditionRead.init,
+            loc,
+          });
         if (inputRead !== null)
           prelude.push({ kind: "varDecl", localId: inputRead.id, init: inputRead.init, loc });
         else inputArg = bind("%spawnSyncInput", input);

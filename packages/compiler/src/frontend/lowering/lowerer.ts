@@ -463,6 +463,7 @@ import {
   VOID,
 } from "../../ir/ir.js";
 import { provenanceActive } from "../provenance-registry.js";
+import { cjsGetterTableOf, type CjsGetterTable } from "../cjs-getter-table.js";
 import {
   canonicalBuiltinModule,
   type StartupCrash,
@@ -7039,6 +7040,10 @@ export class Lowerer {
     "cjsInFileExportMemberGlobals",
     "cjsWholeExportSymbols",
     "cjsLiveMemberExports",
+    // Each module's esbuild getter-table export is a pure function of the
+    // module's source text: recognized on first use and read again when a
+    // unit replays.
+    "cjsGetterTables",
     "cjsNamespaceTargets",
     "cjsReceiverProofs",
     "cjsExportsShapes",
@@ -8722,6 +8727,25 @@ export class Lowerer {
    * function of the module graph, shared by every namespace key census. */
   private readonly runtimeExports = new Map<ts.SourceFile, Set<string>>();
 
+  /** Each module's esbuild getter-table whole export (cjs-getter-table.ts),
+   * recognized once. Null entries are files without the shape. */
+  private readonly cjsGetterTables = new Map<ts.SourceFile, CjsGetterTable | null>();
+
+  /** The esbuild getter-table whole export of a module
+   * (`var T = {}; __export(T, { name: () => value }); module.exports =
+   * T` / `= __toCommonJS(T)`), or null. Node's `require()` answers its
+   * entries like plain member exports, which the checker does not model
+   * (`module.exports` names an identifier), so the require-binding paths
+   * resolve members through this shape from the syntax. */
+  getterTableOf(sf: ts.SourceFile): CjsGetterTable | null {
+    let table = this.cjsGetterTables.get(sf);
+    if (table === undefined) {
+      table = cjsGetterTableOf(sf);
+      this.cjsGetterTables.set(sf, table);
+    }
+    return table;
+  }
+
   cjsNamespaceOf(dep: ts.SourceFile): {
     names: ReadonlySet<string>;
     assignedLater: ReadonlySet<string> | "all";
@@ -9737,9 +9761,22 @@ export class Lowerer {
     // any-typed namespace can recover the same property symbols an
     // ordinary direct require receives from checker inference.
     const root = exports?.get("export=" as ts.__String);
-    return root
-      ? this.checker.getPropertyOfType(this.checker.getTypeOfSymbol(root), name)
-      : undefined;
+    if (root) {
+      const member = this.checker.getPropertyOfType(this.checker.getTypeOfSymbol(root), name);
+      if (member !== undefined) return member;
+    }
+    // esbuild's getter table: `module.exports` names an identifier the
+    // checker types as an empty object, so the export map has no member.
+    // The getter's returned expression is the exported value, and an
+    // identifier there names the module-level binding Node's getter reads
+    // — the same symbol a plain `exports.name = name` export answers with.
+    const value = this.getterTableOf(sf)?.entries.get(name);
+    if (value !== undefined && ts.isIdentifier(value)) {
+      const symbol = this.checker.getSymbolAtLocation(value);
+      if (symbol !== undefined)
+        return symbol.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(symbol) : symbol;
+    }
+    return undefined;
   }
 
   /** The local VALUE symbol behind a CJS export-table property symbol —

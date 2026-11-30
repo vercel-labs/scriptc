@@ -8640,22 +8640,31 @@ int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
   return truthy ? 1 : 0;
 }
 
+static ScrDyn *scr_dyn_symbol_receiver(const ScrDyn *value);
+static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *key, bool own);
+
 /* Whether `callee` defines Symbol.hasInstance anywhere on its static
- * chain, without calling it. Every function reads the intrinsic
- * Function.prototype[Symbol.hasInstance] through that chain, and this
- * runtime models no default hook: a read that finds no entry answers
- * undefined (a value, not a null lookup), which is no hook. Only a class
- * that defines one — itself, or through a class it extends — answers a
- * value here. 0 when the runtime was never told the symbol. */
+ * chain, without calling it. The entry decides, not a read: an accessor is
+ * a hook a read cannot see (it may answer undefined while the class
+ * registers and a function later), so it counts without being called. A
+ * data entry counts when its value is not undefined. Every function reads
+ * the intrinsic Function.prototype[Symbol.hasInstance] through that chain,
+ * and this runtime models no default hook, so only a class that defines
+ * one — itself, or through a class it extends — answers here. 0 when the
+ * runtime was never told the symbol. */
 int scr_dyn_has_instance_property(const ScrDyn *callee) {
   if (!scr_has_instance_symbol || callee->kind != SCR_DYN_FUNC) return 0;
-  ScrDyn *hook = scr_dyn_symbol_key_get(callee, scr_has_instance_symbol, true);
+  ScrDyn *table = scr_dyn_symbol_receiver(callee);
+  if (table == NULL) return 0;
   if (scr_exc_pending()) {
-    scr_dyn_release(hook);
+    scr_dyn_release(table);
     return 0;
   }
-  int has = hook != NULL && hook->kind != SCR_DYN_UNDEF;
-  scr_dyn_release(hook);
+  ScrDynEntry *entry = scr_dyn_symbol_entry(table, scr_has_instance_symbol, false);
+  /* Read the entry before the table is released: it is the table's storage. */
+  bool has = entry != NULL &&
+             (entry->accessor || (entry->value != NULL && entry->value->kind != SCR_DYN_UNDEF));
+  scr_dyn_release(table);
   return has;
 }
 

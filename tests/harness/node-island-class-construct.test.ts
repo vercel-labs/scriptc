@@ -113,6 +113,49 @@ const a = make(A);
 console.log("made", a.v, a instanceof A);
 `;
 
+/* An accessor answers whatever its getter returns when it is read: here
+ * undefined while the class registers, a denying function afterwards. A
+ * read cannot see that hook, so the crossing is refused on the entry
+ * itself — the island representative would answer by the hierarchy while
+ * the class denies it. */
+const accessorLaterProgram = `"use strict";
+const { make } = require("island-ctor-pkg");
+class A {
+  constructor(n) {
+    this.v = n;
+  }
+}
+let hook;
+Object.defineProperty(A, Symbol.hasInstance, {
+  configurable: true,
+  get() {
+    return hook;
+  },
+});
+const a = make(A);
+hook = () => false;
+console.log("made", a.v, a instanceof A);
+`;
+
+/* A getter that throws is refused the same way and its throw does not
+ * escape the registration check. */
+const accessorThrowsProgram = `"use strict";
+const { make } = require("island-ctor-pkg");
+class A {
+  constructor(n) {
+    this.v = n;
+  }
+}
+Object.defineProperty(A, Symbol.hasInstance, {
+  configurable: true,
+  get() {
+    throw new Error("boom");
+  },
+});
+const a = make(A);
+console.log("made", a.v);
+`;
+
 let dir = "";
 
 beforeAll(() => {
@@ -123,6 +166,8 @@ beforeAll(() => {
   writeFileSync(join(dir, "main.js"), program);
   writeFileSync(join(dir, "hook.js"), hookedProgram);
   writeFileSync(join(dir, "defined-hook.js"), definedHookProgram);
+  writeFileSync(join(dir, "accessor-later.js"), accessorLaterProgram);
+  writeFileSync(join(dir, "accessor-throws.js"), accessorThrowsProgram);
   writeFileSync(join(dir, "inherited-hook.js"), inheritedHookProgram);
   writeFileSync(join(dir, "read-instance-test.js"), readInstanceTestProgram);
   writeFileSync(
@@ -205,6 +250,50 @@ describe("island code constructs a class the program passes in", () => {
     const result = await compile(join(dir, "defined-hook.js"), {
       outDir: join(dir, "out-defined"),
       outPath: join(dir, "out-defined/main"),
+      sanitize,
+      libnode: pack!,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    await expect(
+      execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: dir }),
+    ).rejects.toMatchObject({
+      stderr: expect.stringContaining(
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+      ),
+    });
+  });
+
+  /* A read cannot see an accessor hook (it answers undefined while the class
+   * registers), so the entry itself is what refuses the crossing. Node runs
+   * the same program and the hook denies the instance afterwards. */
+  test.skipIf(skip)("refuses an accessor hook that only answers later", async () => {
+    const node = await execFileAsync(process.execPath, [join(dir, "accessor-later.js")], {
+      encoding: "utf8",
+      cwd: dir,
+    });
+    expect(node.stdout).toBe("made 7 false\n");
+    const result = await compile(join(dir, "accessor-later.js"), {
+      outDir: join(dir, "out-accessor-later"),
+      outPath: join(dir, "out-accessor-later/main"),
+      sanitize,
+      libnode: pack!,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    await expect(
+      execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: dir }),
+    ).rejects.toMatchObject({
+      stderr: expect.stringContaining(
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+      ),
+    });
+  });
+
+  test.skipIf(skip)("refuses an accessor hook whose getter throws", async () => {
+    const result = await compile(join(dir, "accessor-throws.js"), {
+      outDir: join(dir, "out-accessor-throws"),
+      outPath: join(dir, "out-accessor-throws/main"),
       sanitize,
       libnode: pack!,
     });

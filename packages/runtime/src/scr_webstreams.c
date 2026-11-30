@@ -623,6 +623,7 @@ struct WsPullInto {
   size_t filled;       /* bytes of view written so far */
   size_t min;          /* the read answers once this many bytes are written */
   bool byob;           /* the result keeps view's element type */
+  bool transferred;    /* view is over the storage the read took */
   ScrPromise *promise; /* +1 */
 };
 
@@ -657,6 +658,8 @@ struct WsRController {
   double queue_total_size;
   double high_water_mark;
   bool started, close_requested, pull_again, pulling, algorithms_cleared;
+  bool cancelled; /* the stream is being cancelled: a pending byob read's
+                   * empty answer is undefined, not an empty view */
   /* The underlying source's algorithms (user source), or native ones. */
   ScrDyn *source;
   ScrDyn *pull_fn;
@@ -967,6 +970,7 @@ static ScrPromise *ws_readable_cancel(WsReadable *s, ScrDyn *reason) {
     return p;
   }
   if (s->state == WS_STATE_ERRORED) return ws_promise_rejected(s->stored_error);
+  if (s->controller) s->controller->cancelled = true;
   ws_readable_close(s);
   ScrPromise *source = ws_rcontroller_cancel_steps(s->controller, reason);
   ScrPromise *result = ws_then_void(source);
@@ -1345,11 +1349,13 @@ static void ws_copy_bytes(ScrBytes *dst, size_t dst_off, const ScrBytes *src, si
   }
 }
 
-static WsPullInto *ws_pull_into_new(ScrBytes *view, size_t min, bool byob, ScrPromise *promise) {
+static WsPullInto *ws_pull_into_new(ScrBytes *view, size_t min, bool byob, bool transferred,
+                                    ScrPromise *promise) {
   WsPullInto *d = ws_alloc(sizeof *d);
   d->view = scr_bytes_retain(view);
   d->min = min;
   d->byob = byob;
+  d->transferred = transferred;
   d->promise = scr_promise_retain(promise);
   return d;
 }
@@ -1379,18 +1385,37 @@ static size_t ws_pull_into_write(WsPullInto *d, const ScrBytes *src, size_t offs
   return take;
 }
 
-/* A BYOB read hands the caller's buffer to the stream: when the read
- * settles the buffer is detached, so the view the program passed can no
- * longer read the stream's bytes (Node: buffer.detached true, byteLength
- * 0) and a second user of the buffer cannot alias them. A length-form
- * typed array (new Uint8Array(8)) IS its own storage — there is no
- * separate ArrayBuffer to detach — so the view itself is the owner; a
- * view over an ArrayBuffer detaches that owner. Either way any alias of
- * the storage (a subarray made before the read) loses the bytes too. */
-static void ws_pull_into_detach(WsPullInto *d) {
-  if (!d->byob || d->view == NULL) return;
-  ScrBytes *owner = d->view->backing ? d->view->backing : d->view;
-  (void)scr_bytes_detach_owner(owner);
+/* A BYOB read takes the caller's buffer as pull-into runs, before any byte
+ * arrives: Node transfers the destination's buffer into the promise, so the
+ * caller's buffer is detached (its bytes are gone; the storage now belongs
+ * to the answer) and the read writes into a view over the transferred
+ * storage at the destination's own offset, with its element type and brand.
+ * A length-form typed array (new Uint8Array(8)) IS its own storage, so the
+ * destination itself is the owner; any alias of the storage loses the bytes
+ * with it. Answers the view (+1), or NULL with Node's TypeError pending when
+ * the storage cannot be transferred (a pooled Buffer, a WebAssembly.Memory
+ * view); NULL with nothing pending means the build cannot transfer (the read
+ * then writes the destination and answers a copy). */
+static ScrBytes *ws_byob_take_destination(ScrBytes *dest, bool *transferred) {
+  ScrBytes *owner = dest->backing ? dest->backing : dest;
+  /* the destination's range is read BEFORE the transfer: taking the owner
+   * leaves it detached with length 0 */
+  size_t offset = (size_t)(dest->data - owner->data);
+  double capacity = dest->is_data_view ? scr_bytes_byte_len(dest) : (double)dest->len;
+  ScrBytes *fresh = scr_bytes_take_owner(owner);
+  *transferred = fresh != NULL;
+  if (fresh == NULL) return NULL;
+  ScrBytes *answer =
+      scr_bytes_buffer_view(fresh, dest->elem, (double)offset, true, capacity);
+  scr_bytes_release(fresh);
+  if (answer == NULL) return NULL;
+  if (dest->is_data_view) {
+    answer->is_data_view = true;
+    answer->elem = SCR_BYTES_U8;
+    answer->len = (size_t)capacity;
+  }
+  if (dest->is_buffer) answer->is_buffer = true;
+  return answer;
 }
 
 /* The read's result: a fresh view holding the bytes written (the caller's
@@ -1413,21 +1438,57 @@ static void ws_pull_into_fail(WsPullInto *d, ScrDyn *error);
 /* Answers the read: the bytes written, or the stream's end (an empty view of
  * the destination's element type for a BYOB read, undefined for a default
  * read's own buffer). */
-static void ws_pull_into_finish(WsPullInto *d, bool done) {
+static void ws_pull_into_finish(WsPullInto *d, bool done, bool cancelled) {
   ScrDyn *result;
   if (d->byob) {
-    /* the answer is a fresh view: the caller's buffer is detached below */
-    size_t filled = done && !d->filled ? 0 : d->filled;
-    ScrBytes *bytes = ws_pull_into_copy(d->view, filled);
-    if (bytes == NULL) {
-      ws_pull_into_fail(d, ws_released_error);
-      return;
+    /* the answer holds the WHOLE elements filled — floor of the filled bytes
+     * over the element size, so a partly filled multi-byte element can never
+     * run past the answer's view */
+    size_t width = scr_bytes_elem_size(d->view->elem);
+    size_t count = width ? d->filled / width : d->filled;
+    ScrDyn *value;
+    if (!d->transferred) {
+      ScrBytes *copy = ws_pull_into_copy(d->view, count * width);
+      if (copy == NULL) {
+        ws_pull_into_fail(d, ws_released_error);
+        return;
+      }
+      value = scr_dyn_new_bytes(copy);
+      scr_bytes_release(copy); /* the value holds its own reference */
+    } else if (count == 0) {
+      /* a cancelled read answers undefined; a closed one answers an empty
+       * view of the destination's element type, as Node does */
+      if (cancelled) value = ws_undef();
+      else {
+        ScrBytes *empty = scr_bytes_subarray(d->view, 0, 0);
+        if (empty == NULL) {
+          ws_pull_into_fail(d, ws_released_error);
+          return;
+        }
+        if (d->view->is_data_view) {
+          empty->is_data_view = true;
+          empty->elem = SCR_BYTES_U8;
+          empty->len = 0;
+        }
+        value = scr_dyn_new_bytes(empty);
+        scr_bytes_release(empty); /* the value holds its own reference */
+      }
+    } else {
+      ScrBytes *answer = scr_bytes_subarray(d->view, 0, (double)count);
+      if (answer == NULL) {
+        ws_pull_into_fail(d, ws_released_error);
+        return;
+      }
+      if (d->view->is_data_view) {
+        answer->is_data_view = true;
+        answer->elem = SCR_BYTES_U8;
+        answer->len = count * width;
+      }
+      value = scr_dyn_new_bytes(answer);
+      scr_bytes_release(answer); /* the value holds its own reference */
     }
-    ScrDyn *value = scr_dyn_new_bytes(bytes);
-    scr_bytes_release(bytes); /* the value holds its own reference */
-    result = ws_read_result(value, done && !d->filled);
+    result = ws_read_result(value, done && count == 0);
     scr_dyn_release(value);
-    ws_pull_into_detach(d);
   } else if (done && !d->filled) {
     ScrDyn *value = ws_undef();
     result = ws_read_result(value, true);
@@ -1447,7 +1508,8 @@ static void ws_pull_into_finish(WsPullInto *d, bool done) {
 }
 
 static void ws_pull_into_fail(WsPullInto *d, ScrDyn *error) {
-  ws_pull_into_detach(d);
+  /* a destination the read took is already detached (the transfer ran when
+   * the read was issued); nothing else is owned here */
   ws_reject(d->promise, error);
   scr_promise_release(d->promise);
   d->promise = NULL;
@@ -1536,7 +1598,7 @@ static void ws_bytes_commit(WsRController *c) {
       d->filled -= remainder;
     }
   }
-  ws_pull_into_finish(d, false);
+  ws_pull_into_finish(d, false, false);
   scr_bytes_release(d->view);
   free(d);
   ws_bytes_process_queue(c);
@@ -1545,12 +1607,13 @@ static void ws_bytes_commit(WsRController *c) {
 /* Settles every pending read: with `error`, or as the stream's end. */
 static void ws_bytes_settle(WsRController *c, ScrDyn *error, bool done) {
   WsPullInto *d = c->into_head;
+  bool cancelled = c->cancelled;
   c->into_head = c->into_tail = NULL;
   ws_byob_invalidate(c);
   while (d) {
     WsPullInto *next = d->next;
     if (error) ws_pull_into_fail(d, error);
-    else ws_pull_into_finish(d, done);
+    else ws_pull_into_finish(d, done, cancelled);
     scr_bytes_release(d->view);
     free(d);
     d = next;
@@ -1647,7 +1710,7 @@ static ScrDyn *ws_bytes_read(WsReader *r) {
       scr_bytes_release(view);
       return ws_promise_box(result);
     }
-    WsPullInto *d = ws_pull_into_new(view, 1, false, p);
+    WsPullInto *d = ws_pull_into_new(view, 1, false, false, p);
     scr_bytes_release(view);
     ws_pull_into_enqueue(c, d);
     ScrPromise *result = scr_promise_retain(p);
@@ -1719,22 +1782,39 @@ static ScrDyn *ws_byob_read(WsReader *r, ScrDyn *view_arg, ScrDyn *options) {
     }
     scr_dyn_release(m);
   }
+  WsRController *c = s->controller;
+  if (s->state == WS_STATE_ERRORED) {
+    /* an already-errored stream rejects before pull-into: the buffer is not
+     * taken (Node leaves it attached) */
+    ScrPromise *rejected = ws_promise_rejected(s->stored_error);
+    ws_set_handled(rejected);
+    return ws_promise_box(rejected);
+  }
+  /* pull-into takes the destination's buffer now, as Node's does */
+  bool transferred = false;
+  ScrBytes *taken = ws_byob_take_destination(view, &transferred);
+  if (taken == NULL && scr_exc_pending()) return ws_rejected_pending_box();
+  ScrBytes *dest = taken != NULL ? taken : view;
   if (s->state == WS_STATE_CLOSED) {
-    ScrBytes *empty = ws_view_prefix(view, 0);
-    if (!empty) return ws_rejected_pending_box();
+    ScrBytes *empty = scr_bytes_subarray(dest, 0, 0);
+    if (empty == NULL) {
+      scr_bytes_release(dest);
+      return ws_rejected_pending_box();
+    }
+    if (dest->is_data_view) {
+      empty->is_data_view = true;
+      empty->elem = SCR_BYTES_U8;
+      empty->len = 0;
+    }
+    if (dest->is_buffer) empty->is_buffer = true;
     ScrDyn *value = scr_dyn_new_bytes(empty);
     scr_bytes_release(empty); /* the value holds its own reference */
     ScrDyn *result = ws_read_result(value, true);
     scr_dyn_release(value);
-    ScrPromise *p = ws_promise_resolved(result);
+    ScrPromise *p0 = ws_promise_resolved(result);
     scr_dyn_release(result);
-    return ws_promise_box(p);
-  }
-  WsRController *c = s->controller;
-  if (s->state == WS_STATE_ERRORED) {
-    ScrPromise *rejected = ws_promise_rejected(s->stored_error);
-    ws_set_handled(rejected);
-    return ws_promise_box(rejected);
+    scr_bytes_release(dest);
+    return ws_promise_box(p0);
   }
   ScrPromise *p = scr_promise_new();
   if (r->stream == NULL) {
@@ -1742,13 +1822,15 @@ static ScrDyn *ws_byob_read(WsReader *r, ScrDyn *view_arg, ScrDyn *options) {
     ws_reject(p, ws_reader_releasing_error());
     ScrPromise *result = scr_promise_retain(p);
     scr_promise_release(p);
+    if (taken != NULL) scr_bytes_release(taken);
     return ws_promise_box(result);
   }
   /* `min` counts elements of the destination's type (bytes for a DataView),
    * as Node's read does: minimumFill = min * elementSize. */
   size_t min_elements = min > 0 ? (size_t)min : 1;
-  size_t min_count = min_elements * scr_bytes_elem_size(view->elem);
-  WsPullInto *d = ws_pull_into_new(view, min_count, true, p);
+  size_t min_count = min_elements * scr_bytes_elem_size(dest->elem);
+  WsPullInto *d = ws_pull_into_new(dest, min_count, true, transferred, p);
+  if (taken != NULL) scr_bytes_release(taken); /* d->view retains it */
   ScrPromise *result = scr_promise_retain(p);
   scr_promise_release(p);
   ws_pull_into_enqueue(c, d);

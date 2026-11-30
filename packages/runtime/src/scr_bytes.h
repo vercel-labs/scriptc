@@ -348,12 +348,14 @@ bool scr_bytes_storage_movable(const ScrBytes *owner);
  * links. */
 bool scr_bytes_view_usable(const ScrBytes *b);
 
-/* Detach an owner's storage, as a fulfilled or failed BYOB read does when it
- * takes the caller's buffer: every view over it turns unusable and its byte
- * length answers 0. False when the owner cannot be detached (a fixed buffer
- * in a build without the JavaScript object model, or shared/untransferable
- * storage), in which case nothing changed. */
-bool scr_bytes_detach_owner(ScrBytes *owner);
+/* Take an owner's storage, as a fulfilled or failed BYOB read does when it
+ * takes the caller's buffer: the storage moves into a fresh owner of the
+ * same byte length (the caller's old buffer is left detached and every view
+ * over it turns unusable). Answers the fresh owner (+1), or NULL with Node's
+ * TypeError pending when the storage cannot be transferred (a Buffer pool
+ * slab, a WebAssembly.Memory view, a SharedArrayBuffer). NULL with nothing
+ * pending means the build has no JavaScript object model to transfer with. */
+ScrBytes *scr_bytes_take_owner(ScrBytes *owner);
 
 /* `view.byteLength` at the points Node reads it: a DataView whose owner is
  * detached or out of bounds throws its byteLength getter's TypeError, which

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/partial-assertion-mixed-literal-orders.ts"
+ ],
+ "diags": []
+}

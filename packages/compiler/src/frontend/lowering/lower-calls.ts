@@ -10614,7 +10614,13 @@ function lowerObjectStaticCall(
       member === "getOwnPropertyNames" &&
       object.type.kind === "record" &&
       lowerer.shapes.get(object.type.shapeId)?.tuple !== true;
-    if (!staticWalk && object.type.kind !== "dyn" && lowerer.dynConvertible(object.type))
+    // A class value reaches the reflection through the runtime's interned constructor (a
+    // runtime-provided class such as `Symbol` has no other untyped form).
+    if (
+      !staticWalk &&
+      object.type.kind !== "dyn" &&
+      (lowerer.dynConvertible(object.type) || object.type.kind === "classval")
+    )
       object = lowerer.coerceToExpected(object, DYN);
     if (object.type.kind === "dyn")
       return {

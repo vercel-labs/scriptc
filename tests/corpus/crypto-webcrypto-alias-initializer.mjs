@@ -17,17 +17,16 @@ function deny() {
 
 async function main() {
   try {
-    const denied = deny().subtle;
-    console.log("deny did not run", denied === undefined);
+    const s = deny().subtle;
+    const d = await s.digest("SHA-256", new Uint8Array([1]));
+    console.log("deny did not throw", d.byteLength);
   } catch (e) {
     console.log("alias threw", e.message);
   }
   console.log("calls after deny", calls);
-  const countedAlias = counted().subtle;
-  console.log("calls after counted", calls);
-  const direct = crypto.webcrypto.subtle;
-  const d = await direct.digest("SHA-256", new Uint8Array([1]));
-  console.log("direct digest", d.byteLength);
+  const t = counted().subtle;
+  const d2 = await t.digest("SHA-256", new Uint8Array([2]));
+  console.log("calls after counted", calls, d2.byteLength);
 }
 
 await main();

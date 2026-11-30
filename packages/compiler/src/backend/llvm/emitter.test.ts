@@ -8,6 +8,7 @@ import {
   VOID,
   type IrExpr,
   type IrFunction,
+  type IrLocal,
   type IrModule,
   type IrStmt,
   type IrType,
@@ -260,6 +261,56 @@ test("a statement's throw sites share the releases of the values it holds", () =
   const growth = stringReleases(large!) - stringReleases(medium!);
   expect(growth).toBeGreaterThan(0);
   expect(growth).toBeLessThan(3 * (stringReleases(medium!) - stringReleases(small!)));
+});
+
+/** `n` owned string bindings, each followed by a may-throw call: every call
+ * site sees one more live binding than the previous site, the shape of a
+ * factory that declares a binding between two concatenations. */
+function wideModule(n: number): IrModule {
+  const module = moduleFor([]);
+  const work = module.functions[1]!;
+  const locals: IrLocal[] = [];
+  const body: IrStmt[] = [];
+  for (let i = 0; i < n; i++) {
+    locals.push({ id: `w${i}`, name: `w${i}`, type: STRING, mutable: true });
+    const owned: IrExpr = {
+      kind: "strConcat",
+      left: literal("x"),
+      right: literal("y"),
+      type: STRING,
+      loc,
+    };
+    body.push({ kind: "varDecl", localId: `w${i}`, init: owned, loc });
+    body.push(call());
+  }
+  work.locals = [...work.locals, ...locals];
+  // The param rebinds moduleFor appends stay: they make the parameters owned.
+  work.body = [...body, ...work.body];
+  return module;
+}
+
+test("throw sites with many live bindings release from a shared chain", () => {
+  // Few live bindings keep one cleanup block per site.
+  const few = workBody(emitLlvmModule(wideModule(8)));
+  expect(few).not.toMatch(/^exc\.release\d+:$/m);
+  const releases = (n: number) => stringReleases(workBody(emitLlvmModule(wideModule(n))));
+  // Each site adds one binding and continues into the previous site's
+  // releases: the calls grow with the bindings, not with their square.
+  const small = releases(100);
+  const medium = releases(200);
+  const large = releases(400);
+  expect(medium - small).toBeGreaterThan(0);
+  expect(large - medium).toBeLessThan(2.5 * (medium - small));
+  // Whichever statement values each site also holds add a few per site; the
+  // bindings alone would be one per site. The old emission wrote the whole
+  // live list at every site: quadratic, about 20,000 calls at 200 bindings.
+  expect(large).toBeLessThan(6 * 400);
+  // The chain keeps every release in its own block with the no-merge mark.
+  const blocks = [
+    ...workBody(emitLlvmModule(wideModule(200))).matchAll(/^exc\.release\d+:\n((?:  [^\n]*\n)+)/gm),
+  ];
+  expect(blocks.length).toBeGreaterThan(0);
+  for (const block of blocks) expect(block[1]!).toMatch(/br label %exc\.(?:release|cleanup)\d+\n$/);
 });
 
 test("detached exit defines the runtime opt-in symbol only when requested", () => {

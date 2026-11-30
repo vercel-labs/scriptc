@@ -295,10 +295,60 @@ function stripCodeReceivedText(lowerer: Lowerer, arg: ts.Expression): string | n
   return null;
 }
 
+/** One option as Node's Get reads it: the value the first level of the
+ * options literal chain carries under the name, `absent` when no level does,
+ * or null when a level could answer something this build cannot see — an
+ * accessor, a spread, a computed name, or a prototype computed at run time.
+ * Node reads `options.mode`, `options.sourceMap` and `options.sourceUrl`
+ * through the prototype chain, and an options literal sets that chain with
+ * `__proto__`; an inherited value that is silently ignored would answer a
+ * different mode than Node does. */
+function stripOptionValueOf(
+  root: ts.ObjectLiteralExpression,
+  name: string,
+): { kind: "absent" } | { kind: "value"; node: ts.Expression } | null {
+  let level: ts.ObjectLiteralExpression | null = root;
+  while (level !== null) {
+    let value: ts.Expression | null = null;
+    let proto: ts.PropertyAssignment | null = null;
+    for (const prop of level.properties.nodes) {
+      if (ts.isSpreadAssignment(prop)) return null;
+      if (prop.name === undefined || !ts.isIdentifier(prop.name)) return null;
+      const propName = prop.name.text;
+      // Only a `__proto__: <expr>` property assignment sets the prototype
+      // (a method or shorthand of that name is an ordinary property).
+      if (propName === "__proto__" && ts.isPropertyAssignment(prop)) {
+        proto = prop;
+        continue;
+      }
+      if (propName !== name) continue;
+      if (!ts.isPropertyAssignment(prop)) return null;
+      value = withoutParenthesesTypeWrappers(prop.initializer);
+    }
+    if (value !== null) return { kind: "value", node: value };
+    if (proto === null) return { kind: "absent" };
+    const inherited = withoutParenthesesTypeWrappers(proto.initializer);
+    if (inherited.kind === ts.SyntaxKind.NullKeyword) return { kind: "absent" };
+    if (!ts.isObjectLiteralExpression(inherited)) return null;
+    level = inherited;
+  }
+  return { kind: "absent" };
+}
+
+/** Whether the value's static type is undefined, so a binding shadowing the
+ * global name with another type is not mistaken for it: Node's Get on an
+ * option answers its default then, and an undefined argument is the
+ * undefined node util.inspect describes. */
+function isUndefinedTyped(lowerer: Lowerer, node: ts.Expression): boolean {
+  return (lowerer.typeOf(node).flags & ts.TypeFlags.Undefined) !== 0;
+}
+
 /** module.stripTypeScriptTypes(code, options): a compiled program strips the
  * code at build time, so the code and the options must be written literally.
  * Node's argument checks (the code's type, the mode, sourceMap, sourceUrl)
  * and the strip-mode syntax refusals answer Node's own errors and messages;
+ * the options are read the way Node reads them — through the literal's
+ * `__proto__` chain, and before the first of them is checked —
  * `mode: "transform"` is a named refusal (it re-prints the program through
  * SWC's code generator). The first call reports Node's one-time
  * ExperimentalWarning, then answers the stripped text. */
@@ -357,61 +407,64 @@ export function lowerStripTypeScriptTypesCall(
         "with runtime-computed options",
         'pass an options literal: { mode: "strip" }, sourceMap or sourceUrl',
       );
-    for (const prop of o.properties?.nodes ?? []) {
-      if (
-        !ts.isPropertyAssignment(prop) ||
-        prop.name === undefined ||
-        !ts.isIdentifier(prop.name) ||
-        prop.initializer === undefined
-      )
+    const mode = stripOptionValueOf(o, "mode");
+    const sourceMap = stripOptionValueOf(o, "sourceMap");
+    const url = stripOptionValueOf(o, "sourceUrl");
+    if (mode === null || sourceMap === null || url === null)
+      return refuse(
+        "with an option the object computes at run time",
+        'write each option by name: { mode: "strip" }, sourceMap, sourceUrl (a getter, a spread or a computed prototype cannot be folded)',
+      );
+    // Node reads the three options before it checks any of them, and checks
+    // them in this order: mode, sourceMap, sourceUrl. An undefined value is
+    // the option's default.
+    const modeValue =
+      mode.kind === "value" && !isUndefinedTyped(lowerer, mode.node) ? mode.node : null;
+    if (modeValue !== null) {
+      if (!ts.isStringLiteralLike(modeValue))
+        return refuse("with a runtime-computed mode", 'write the mode as a string: "strip"');
+      if (modeValue.text === "transform") {
         return refuse(
-          "with a computed option",
-          'write each option by name: { mode: "strip" }, sourceMap, sourceUrl',
+          "in transform mode",
+          "transform mode re-prints the program through SWC's code generator; only strip mode is implemented",
         );
-      const name = prop.name.text;
-      const value = withoutParenthesesTypeWrappers(prop.initializer);
-      if (name === "mode") {
-        if (!ts.isStringLiteralLike(value))
-          return refuse("with a runtime-computed mode", 'write the mode as a string: "strip"');
-        if (value.text === "transform")
-          return refuse(
-            "in transform mode",
-            "transform mode re-prints the program through SWC's code generator; only strip mode is implemented",
-          );
-        if (value.text !== "strip")
-          return fail(
-            nodeThrowExpr(
-              1,
-              "ERR_INVALID_ARG_VALUE",
-              "The property 'options.mode' must be one of: 'strip', 'transform'. " +
-                `Received '${value.text}'`,
-              DYN,
-              loc,
-            ),
-          );
-      } else if (name === "sourceMap") {
-        if (value.kind === ts.SyntaxKind.TrueKeyword)
-          return fail(
-            nodeThrowExpr(
-              1,
-              "ERR_INVALID_ARG_VALUE",
-              "The property 'options.sourceMap' must be one of: false, undefined. Received true",
-              DYN,
-              loc,
-            ),
-          );
-        if (
-          value.kind !== ts.SyntaxKind.FalseKeyword &&
-          !(ts.isIdentifier(value) && lowerer.isStdlibGlobal(value, "undefined"))
-        )
-          return refuse("with a runtime-computed sourceMap", "write sourceMap as false");
-      } else if (name === "sourceUrl") {
-        if (ts.isStringLiteralLike(value)) sourceUrl = value.text;
-        else if (ts.isIdentifier(value) && lowerer.isStdlibGlobal(value, "undefined"))
-          sourceUrl = null;
-        else
-          return refuse("with a runtime-computed sourceUrl", "write sourceUrl as a string literal");
       }
+      if (modeValue.text !== "strip") {
+        return fail(
+          nodeThrowExpr(
+            1,
+            "ERR_INVALID_ARG_VALUE",
+            "The property 'options.mode' must be one of: 'strip', 'transform'. " +
+              `Received '${modeValue.text}'`,
+            DYN,
+            loc,
+          ),
+        );
+      }
+    }
+    const mapValue =
+      sourceMap.kind === "value" && !isUndefinedTyped(lowerer, sourceMap.node)
+        ? sourceMap.node
+        : null;
+    if (mapValue !== null) {
+      if (mapValue.kind === ts.SyntaxKind.TrueKeyword)
+        return fail(
+          nodeThrowExpr(
+            1,
+            "ERR_INVALID_ARG_VALUE",
+            "The property 'options.sourceMap' must be one of: false, undefined. Received true",
+            DYN,
+            loc,
+          ),
+        );
+      if (mapValue.kind !== ts.SyntaxKind.FalseKeyword)
+        return refuse("with a runtime-computed sourceMap", "write sourceMap as false");
+    }
+    const urlValue = url.kind === "value" && !isUndefinedTyped(lowerer, url.node) ? url.node : null;
+    if (urlValue !== null) {
+      if (ts.isStringLiteralLike(urlValue)) sourceUrl = urlValue.text;
+      else
+        return refuse("with a runtime-computed sourceUrl", "write sourceUrl as a string literal");
     }
   }
   let stripped: string;

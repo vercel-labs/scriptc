@@ -335,7 +335,11 @@ static bool scr_cl_env_entries(const ScrDyn *env, ScrStr ***keys_out, ScrStr ***
     ScrStr *key = scr_arr_get_ref(names, (double)i); /* +1 */
     ScrDyn *value = scr_dyn_obj_get(env, key->data, key->len); /* borrowed */
     if (value != NULL && value->kind != SCR_DYN_UNDEF) {
-      ScrStr *text = scr_dyn_to_string(value, NULL); /* +1 */
+      /* The conversion runs code that may drop the entry holding this
+       * borrowed value (a Symbol.toPrimitive hook or a getter): hold it. */
+      ScrDyn *held = scr_dyn_retain(value);
+      ScrStr *text = scr_dyn_to_string(held, NULL); /* +1 */
+      scr_dyn_release(held);
       if (text == NULL) {
         scr_str_release(key);
         for (size_t j = 0; j < count; j++) {

@@ -3,6 +3,7 @@ import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
+import { awaitDynThenable } from "./thenables.js";
 import { checkedIterableSpread } from "./checked-iterable-spread.js";
 import { mayReplacePrototype } from "./class-method-mutations.js";
 import { lowerIteratorFromDyn } from "./iterator-prototype.js";
@@ -291,6 +292,7 @@ import {
   templateRawTextOf,
   primitiveConversionCallback,
 } from "./lower-exprs.js";
+import type { FieldTarget } from "./lower-exprs.js";
 import { isSafeToDiscard } from "./expressions/evaluation-safety.js";
 import {
   nullishLiteral,
@@ -574,6 +576,78 @@ function lowerCallableMemberCall(lowerer: Lowerer, call: ts.CallExpression): IrE
   return lowerCallThroughValue(lowerer, call, callee, locOf(call));
 }
 
+/** A call on a chain's BOUND receiver whose checker type has no IR mapping:
+ * `connection?.close(code)` where the interface the checker names maps to
+ * nothing, while the value the chain bound is a record whose shape declares
+ * the member as a function. The chain read the receiver once and narrowed it
+ * non-nullish; the call is that record's field read, called through its
+ * value — no second receiver evaluation, no copy, no dynamic dispatch. */
+function lowerChainedRecordFieldCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
+  const access = call.expression;
+  if (!ts.isPropertyAccessExpression(access)) return null;
+  if (lowerer.chainBlocked(call)) return null;
+  const bound = lowerer.chainRecvByNode.get(access.expression);
+  if (bound === undefined || bound.type.kind !== "record") return null;
+  const shape = lowerer.shapes.get(bound.type.shapeId);
+  const field = shape?.fields.find((f) => f.name === access.name.text);
+  if (field === undefined || field.type.kind !== "func") return null;
+  const loc = locOf(call);
+  const target: FieldTarget = {
+    container: "record",
+    obj: bound,
+    shapeId: bound.type.shapeId,
+    field: access.name.text,
+    fieldType: field.type,
+  };
+  const callee = lowerer.fieldGetExpr(target, locOf(access), access);
+  if (callee.type.kind !== "func") return null;
+  // `o.f()` binds o: the field call keeps the record as its receiver, so a
+  // member that reads `this` sees it, as under Node. A call value carries
+  // its receiver as a checked-dynamic value; a record that cannot box one
+  // keeps the fence instead of losing `this`.
+  if (!lowerer.dynConvertible(bound.type)) return null;
+  const receiver = lowerer.coerceToExpected(bound, DYN);
+  // A checked-dynamic rest signature packs the arguments the call supplies
+  // into its hidden rest array: one array argument is ONE element, and a
+  // spread expands. Building the call directly would drop that rule (an
+  // array argument would become the argument list), so the rest lane rides
+  // the shared dispatch the other call sites use, with the bound receiver.
+  const restLane =
+    callee.type.rest === true &&
+    callee.type.restAbi === undefined &&
+    canBoxFuncIntoDyn(
+      callee.type,
+      (id) => lowerer.shapes.get(id),
+      (id) => lowerer.unions.get(id),
+    );
+  if (restLane && !call.arguments.nodes.some(ts.isSpreadElement)) {
+    const nativeArgs = checkedRestCallArgs(lowerer, call, callee.type, loc);
+    if (nativeArgs !== null)
+      return { kind: "callValue", callee, receiver, args: nativeArgs, type: callee.type.ret, loc };
+  }
+  if (restLane) {
+    const boxed: IrExpr = { kind: "dynFrom", value: callee, type: DYN, loc };
+    return {
+      kind: "dynCall",
+      callee: boxed,
+      receiver,
+      calleeName: v8CalleeText(call.expression),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
+      type: DYN,
+      loc,
+    };
+  }
+  const args = completeFuncValueArgs(lowerer, call, callee.type, loc);
+  return {
+    kind: "callValue",
+    callee,
+    receiver,
+    args,
+    type: callee.type.ret,
+    loc,
+  };
+}
+
 /** The identifier that names the built-in global a call calls: the bare
  * identifier (`fetch(…)`), or the member name of a direct read of the
  * global object (`globalThis.fetch(…)`, `global.fetch(…)`:
@@ -663,6 +737,42 @@ function staticallyStringPattern(lowerer: Lowerer, pattern: ts.Expression | unde
   return (
     type !== null && (type.kind === "string" || type.kind === "undefinedT" || type.kind === "void")
   );
+}
+
+/** `await call` whose awaited result a truthiness test reads and whose
+ * call the checker types void (tsc-codes.ts voidTruthinessAwaitedCall):
+ * Node awaits the value the call answered. The call runs through the
+ * checked-dynamic invocation and the await adopts that value, so the test
+ * reads the value Node reads. Null for every other await. */
+export function lowerAwaitedVoidTruthinessCall(
+  lowerer: Lowerer,
+  expr: ts.AwaitExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  // The diagnostic can sit on an enclosing parenthesized expression
+  // (`(await obj.f()) || fallback`), so the site may be the await itself or
+  // one of the parentheses around it.
+  let admitted = lowerer.opinionAt(expr, 1345);
+  if (!admitted) {
+    let parent: ts.Node | undefined = expr.parent;
+    while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+      if (lowerer.opinionAtNode(parent, 1345)) {
+        admitted = true;
+        break;
+      }
+      parent = parent.parent;
+    }
+  }
+  if (!admitted) return null;
+  let inner: ts.Expression = expr.expression;
+  while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+  if (!ts.isCallExpression(inner)) return null;
+  const call = lowerVoidTruthinessCall(lowerer, inner, true);
+  if (call === null) return null;
+  // Node's await is PromiseResolve over the value the call answered, so a
+  // lazy thenable the callee returns has its then called: adopt it here,
+  // as the typed and checked-dynamic awaits do.
+  return awaitDynThenable(lowerer, call, loc);
 }
 
 /** A void-typed call whose result a truthiness test reads (preflight
@@ -2579,6 +2689,10 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     {
       const presentCall = lowerPresentArmReceiverMethodCall(lowerer, expr, expr.expression);
       if (presentCall) return presentCall;
+    }
+    {
+      const chainedField = lowerChainedRecordFieldCall(lowerer, expr);
+      if (chainedField !== null) return chainedField;
     }
     lowerer.unsupported("SC1090", expr, `method calls like '${ts.getTextOfNode(expr.expression)}'`);
   }
@@ -7009,7 +7123,14 @@ function lowerUnionToStringCall(
   call: ts.CallExpression,
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
-  if (call.questionDotToken || access.questionDotToken) return null;
+  // An optional step the chain already guarded (`s?.toString()`,
+  // `chunk?.toString()` on a `Buffer | string | undefined` slot) arrives
+  // with its receiver proven non-nullish.
+  if (
+    (call.questionDotToken && !lowerer.chainHandled.has(call)) ||
+    (access.questionDotToken && !lowerer.chainHandled.has(access))
+  )
+    return null;
   if (access.name.text !== "toString") return null;
   // `.toString("utf8")` on `string | Buffer` (a Buffer's default decode;
   // String.prototype.toString ignores its arguments): the same helper.
@@ -7017,7 +7138,13 @@ function lowerUnionToStringCall(
   const utf8Arg =
     args.length === 1 && ts.isStringLiteralLike(args[0]!) && /^utf-?8$/i.test(args[0].text);
   if (args.length !== 0 && !utf8Arg) return null;
-  const recvT = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
+  const rawRecvTs = lowerer.typeOf(access.expression);
+  const recvTs =
+    (access.questionDotToken !== undefined && lowerer.chainHandled.has(access)) ||
+    (call.questionDotToken !== undefined && lowerer.chainHandled.has(call))
+      ? lowerer.checker.getNonNullableType(rawRecvTs)
+      : rawRecvTs;
+  const recvT = lowerer.mapTypeOf(recvTs);
   if (recvT?.kind !== "union") return null;
   if (!lowerer.isStdlibMember(access)) return null;
   const def = lowerer.unions.get(recvT.unionId);

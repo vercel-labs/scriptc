@@ -116,10 +116,22 @@ static SCR_TL size_t scr_fiber_spares_low;
 static SCR_TL double scr_fiber_trimmed_at;
 #endif
 
+/* See scr_async.h: the wasm trap guard's record of guarded mappings must
+ * forget a mapping when it is unmapped, or a later mmap at the same address
+ * would skip its guard page. */
+void (*scr_wasm_stack_unmapped)(uintptr_t low) = NULL;
+
+static void scr_fiber_stack_forget(void *stack) {
+  if (scr_wasm_stack_unmapped != NULL) scr_wasm_stack_unmapped((uintptr_t)stack);
+}
+
+
 static void scr_fiber_stacks_clear(void) {
 #ifndef SCR_ASAN_FIBERS
   while (scr_fiber_nspares > 0) {
-    (void)munmap(scr_fiber_spares[--scr_fiber_nspares], SCR_FIBER_STACK);
+    void *stack = scr_fiber_spares[--scr_fiber_nspares];
+    scr_fiber_stack_forget(stack);
+    (void)munmap(stack, SCR_FIBER_STACK);
     scr_fiber_spares[scr_fiber_nspares] = NULL;
   }
   scr_fiber_spares_low = 0;
@@ -136,7 +148,10 @@ static void scr_fiber_stacks_trim(double now, double wait) {
   }
   if (now - scr_fiber_trimmed_at < SCR_FIBER_TRIM_MS) return;
   size_t unused = scr_fiber_spares_low;
-  for (size_t i = 0; i < unused; i++) (void)munmap(scr_fiber_spares[i], SCR_FIBER_STACK);
+  for (size_t i = 0; i < unused; i++) {
+    scr_fiber_stack_forget(scr_fiber_spares[i]);
+    (void)munmap(scr_fiber_spares[i], SCR_FIBER_STACK);
+  }
   scr_fiber_nspares -= unused;
   memmove(scr_fiber_spares, scr_fiber_spares + unused, scr_fiber_nspares * sizeof *scr_fiber_spares);
   memset(scr_fiber_spares + scr_fiber_nspares, 0, unused * sizeof *scr_fiber_spares);
@@ -148,9 +163,11 @@ static void scr_fiber_stacks_trim(double now, double wait) {
 #endif
 }
 
-static void *scr_fiber_stack_new(void) {
+static void *scr_fiber_stack_new(size_t size) {
 #ifndef SCR_ASAN_FIBERS
-  if (scr_fiber_nspares > 0) {
+  /* Only an ordinary fiber's stack is pooled: module evaluation bodies'
+   * larger stacks are rare and single-use, so they map and unmap directly. */
+  if (size == SCR_FIBER_STACK && scr_fiber_nspares > 0) {
     void *stack = scr_fiber_spares[--scr_fiber_nspares];
     scr_fiber_spares[scr_fiber_nspares] = NULL;
     if (scr_fiber_nspares < scr_fiber_spares_low) scr_fiber_spares_low = scr_fiber_nspares;
@@ -161,27 +178,28 @@ static void *scr_fiber_stack_new(void) {
     scr_atexit(scr_fiber_stacks_clear);
   }
 #endif
-  void *stack = mmap(NULL, SCR_FIBER_STACK, PROT_READ | PROT_WRITE,
+  void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANON, -1, 0);
   if (stack == MAP_FAILED) scr_trap("scriptc: out of memory\n");
 #ifdef SCR_ASAN_FIBERS
-  if (__lsan_register_root_region) __lsan_register_root_region(stack, SCR_FIBER_STACK);
+  if (__lsan_register_root_region) __lsan_register_root_region(stack, size);
 #endif
   return stack;
 }
 
-static void scr_fiber_stack_free(void *stack) {
+static void scr_fiber_stack_free(void *stack, size_t size) {
   if (!stack) return;
 #ifndef SCR_ASAN_FIBERS
-  if (scr_fiber_nspares < SCR_FIBER_SPARES) {
+  if (size == SCR_FIBER_STACK && scr_fiber_nspares < SCR_FIBER_SPARES) {
     scr_fiber_spares[scr_fiber_nspares++] = stack;
     return;
   }
 #endif
 #ifdef SCR_ASAN_FIBERS
-  if (__lsan_unregister_root_region) __lsan_unregister_root_region(stack, SCR_FIBER_STACK);
+  if (__lsan_unregister_root_region) __lsan_unregister_root_region(stack, size);
 #endif
-  (void)munmap(stack, SCR_FIBER_STACK);
+  scr_fiber_stack_forget(stack);
+  (void)munmap(stack, size);
 }
 #endif
 
@@ -1016,6 +1034,11 @@ struct ScrFiber {
   void *coro;
   ScrCtx *return_to; /* whoever resumed us last (spawner or the loop) */
   char *stack;       /* POSIX only; Windows fibers own their stack (NULL) */
+  /* Bytes of this fiber's native stack: SCR_FIBER_STACK for an ordinary
+   * body, SCR_MODULE_STACK for a module evaluation body that stays a fiber
+   * (scr_async_spawn_module). The guard, the sanitizer switch and the free
+   * path all use it. */
+  size_t stack_size;
   ScrPromise *promise; /* the promise this fiber settles (owned +1); NULL
                         * for generator fibers (gen non-NULL instead) */
   ScrGen *gen;         /* the generator this fiber runs (borrowed — the
@@ -1563,6 +1586,26 @@ static void scr_fiber_track(ScrFiber *fiber) { (void)fiber; }
 
 long scr_abandoned_fiber_count(void) { return scr_fibers_abandoned; }
 
+/* The running fiber's own stack mapping, for the wasm trap guard: it
+ * protects the real lowest page instead of reconstructing the mapping from
+ * SCR_FIBER_STACK, which stopped matching once a module evaluation body's
+ * fiber got SCR_MODULE_STACK. False on a thread's own stack, inside a
+ * stackless body, and where the fiber owns no mapping the runtime can name
+ * (Windows fibers come with the system's own guard page). */
+bool scr_fiber_native_stack(uintptr_t *low, size_t *size) {
+#if !defined(_WIN32) && !defined(__wasi__)
+  ScrFiber *f = scr_current;
+  if (f == NULL || f->stack == NULL || f->stack_size == 0) return false;
+  *low = (uintptr_t)f->stack;
+  *size = f->stack_size;
+  return true;
+#else
+  (void)low;
+  (void)size;
+  return false;
+#endif
+}
+
 #ifdef SCR_RC_AUDIT
 /* Reactions of the dynamic promise unit that are subscribed and have not
  * run (scr_async_dyn.c). Each stands where a parked fiber stood: one left
@@ -1761,7 +1804,7 @@ static void scr_lsan_keep_fiber_values(ScrFiber *fiber) {
     const void *begin = __sanitizer_get_allocated_begin(fiber->coro);
     if (begin) scr_lsan_push_range(&s, begin, __sanitizer_get_allocated_size(begin));
   }
-  scr_lsan_push_range(&s, fiber->stack, SCR_FIBER_STACK);
+  scr_lsan_push_range(&s, fiber->stack, fiber->stack_size);
   scr_lsan_scan(&s);
   free(s.seen);
   free(s.range);
@@ -2783,7 +2826,8 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
   /* The stack guard follows the running stack. A fresh fiber starts with
    * its own; every resumed context restores the guard it saved here. */
   uintptr_t guard = scr_stack_guard;
-  if (to_fiber) SCR_STACK_GUARD_SET(scr_stack_guard_for((uintptr_t)to_fiber->stack, SCR_FIBER_STACK));
+  if (to_fiber)
+    SCR_STACK_GUARD_SET(scr_stack_guard_for((uintptr_t)to_fiber->stack, to_fiber->stack_size));
 #endif
 #ifdef SCR_NODE_ISLANDS
   /* Leaving Node's stack keeps this frame and those above it live. */
@@ -2805,7 +2849,7 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
   void **save = from_fiber ? (from_fiber->done ? NULL : &from_fiber->fake_stack)
                            : &scr_main_fake_stack;
   const void *bottom = to_fiber ? to_fiber->stack : NULL;
-  size_t size = to_fiber ? SCR_FIBER_STACK : 0;
+  size_t size = to_fiber ? to_fiber->stack_size : 0;
   __sanitizer_start_switch_fiber(save, bottom, size);
 #ifdef SCR_FAST_CTX
   scr_ctx_swap(from, to);
@@ -3505,8 +3549,8 @@ static void scr_trampoline(void) {
  * trampoline with an ABI-conforming stack. The stack itself is only
  * written at its top word, so the mapping stays lazily committed. */
 static void scr_fiber_context_start(ScrFiber *f, void (*start)(void)) {
-  f->stack = scr_fiber_stack_new();
-  uintptr_t top = ((uintptr_t)f->stack + SCR_FIBER_STACK) & ~(uintptr_t)15;
+  f->stack = scr_fiber_stack_new(f->stack_size);
+  uintptr_t top = ((uintptr_t)f->stack + f->stack_size) & ~(uintptr_t)15;
   memset(&f->ctx, 0, sizeof f->ctx);
 #if defined(__x86_64__)
   /* The trampoline starts like a called function: rsp ≡ 8 (mod 16) with a
@@ -3531,23 +3575,23 @@ static void scr_fiber_context_start(ScrFiber *f, void (*start)(void)) {
  * stack. Initialize that window, then publish the FULL stack bounds before
  * any execution or sanitizer switch. The stack top and saved SP are the
  * same as when initializing the full mapping; ordinary calls can still
- * use all of SCR_FIBER_STACK.
+ * use all of the fiber's stack.
  * See libplatform/src/ucontext/generic/makecontext.c's arm64 implementation. */
 static void scr_fiber_context_start(ScrFiber *f, void (*start)(void)) {
-  f->stack = scr_fiber_stack_new();
+  f->stack = scr_fiber_stack_new(f->stack_size);
   if (getcontext(&f->ctx) != 0) scr_trap("scriptc: getcontext failed\n");
   f->ctx.uc_stack.ss_sp = f->stack;
-  f->ctx.uc_stack.ss_size = SCR_FIBER_STACK;
+  f->ctx.uc_stack.ss_size = f->stack_size;
   f->ctx.uc_stack.ss_flags = 0;
   f->ctx.uc_link = NULL;
 #if defined(__APPLE__) && defined(__aarch64__)
   const size_t bootstrap = 16 * 1024;
-  f->ctx.uc_stack.ss_sp = f->stack + SCR_FIBER_STACK - bootstrap;
+  f->ctx.uc_stack.ss_sp = f->stack + f->stack_size - bootstrap;
   f->ctx.uc_stack.ss_size = bootstrap;
 #endif
   makecontext(&f->ctx, start, 0);
   f->ctx.uc_stack.ss_sp = f->stack;
-  f->ctx.uc_stack.ss_size = SCR_FIBER_STACK;
+  f->ctx.uc_stack.ss_size = f->stack_size;
 }
 #endif
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -3582,7 +3626,7 @@ static void scr_fiber_destroy(ScrFiber *f) {
   scr_als_ctx_release(f->als);
   if (f->region != NULL) atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed)->drop(f->region);
 #if !defined(_WIN32) && !defined(__wasi__)
-  scr_fiber_stack_free(f->stack);
+  scr_fiber_stack_free(f->stack, f->stack_size);
 #else
   free(f->stack);
 #endif
@@ -3602,13 +3646,14 @@ static void scr_fiber_destroy(ScrFiber *f) {
  * runs, as the child may then finish and be reaped by the loop before the
  * awaiter resumes. */
 static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void *argpack,
-                                        ScrFiber *awaiter) {
+                                        ScrFiber *awaiter, size_t stack_size) {
   ScrFiber *f = scr_mem_calloc(sizeof *f);
   if (!f) scr_oom();
   scr_fiber_track(f);
   f->promise = scr_promise_new();
   f->entry = entry;
   f->argpack = argpack;
+  f->stack_size = stack_size;
   /* AsyncLocalStorage: the child runs in the SPAWNER's context (Node's
    * init-time capture); snapshots are immutable, so a retain suffices. */
   f->als = scr_als_ctx_retain(*SCR_ALS_SLOT());
@@ -3618,10 +3663,12 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
 
 #ifdef _WIN32
   /* Commit one page initially; Windows commits further pages as the stack
-   * grows. Keep the executable's stack reserve, as with CreateFiber,
-   * without committing SCR_FIBER_STACK for every idle fiber. */
+   * grows. An ordinary fiber keeps the executable's stack reserve, as with
+   * CreateFiber; a module evaluation body's fiber asks for SCR_MODULE_STACK,
+   * the process stack budget its synchronous import graph needs. */
   ScrCtx here = scr_win_self();
-  f->ctx = CreateFiberEx(4096, 0, 0, scr_trampoline, NULL);
+  const SIZE_T reserve = stack_size == SCR_MODULE_STACK ? (SIZE_T)SCR_MODULE_STACK : 0;
+  f->ctx = CreateFiberEx(4096, reserve, 0, scr_trampoline, NULL);
   if (f->ctx == NULL) scr_oom();
 #elif defined(__wasi__)
   (void)awaiter;
@@ -3689,7 +3736,11 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
 }
 
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack) {
-  return scr_async_spawn_impl(entry, argpack, NULL);
+  return scr_async_spawn_impl(entry, argpack, NULL, SCR_FIBER_STACK);
+}
+
+ScrPromise *scr_async_spawn_module(void (*entry)(ScrFiber *, void *), void *argpack) {
+  return scr_async_spawn_impl(entry, argpack, NULL, SCR_MODULE_STACK);
 }
 
 #ifndef __wasi__
@@ -3741,6 +3792,7 @@ static void scr_prefix_on_fresh_stack(ScrFiber *f, void (*entry)(ScrFiber *, voi
                                       void *argpack) {
   ScrFiber carrier;
   memset(&carrier, 0, sizeof carrier);
+  carrier.stack_size = SCR_FIBER_STACK;
   scr_fiber_context_start(&carrier, scr_prefix_trampoline);
   ScrCtx here;
   carrier.return_to = &here;
@@ -3748,7 +3800,7 @@ static void scr_prefix_on_fresh_stack(ScrFiber *f, void (*entry)(ScrFiber *, voi
   scr_prefix_call.entry = entry;
   scr_prefix_call.argpack = argpack;
   scr_switch(&here, &carrier.ctx, &carrier);
-  scr_fiber_stack_free(carrier.stack);
+  scr_fiber_stack_free(carrier.stack, carrier.stack_size);
 }
 #endif
 
@@ -3847,7 +3899,7 @@ static ScrPromise *scr_async_spawn_await(void (*entry)(ScrFiber *, void *), void
 #ifdef SCR_SPAWN_AWAIT
   ScrFiber *self = scr_current;
   if (self != NULL && self->gen == NULL && self->inline_depth == 0 && !self->stackless) {
-    ScrPromise *p = scr_async_spawn_impl(entry, argpack, self);
+    ScrPromise *p = scr_async_spawn_impl(entry, argpack, self, SCR_FIBER_STACK);
     if (self->await_parked) {
       self->await_parked = false;
       while (p->state == SCR_PROM_PENDING) scr_await_park(p);
@@ -4095,6 +4147,36 @@ bool scr_coro_await_prepare(ScrFiber *self, ScrPromise *p) {
   return scr_coro_hop_needed(self);
 }
 
+#ifdef SCR_WORKERS
+/* Shutdown resumes suspended stacks without settling their dependencies
+ * (scr_loop_context_shutdown). A resumed stack must leave the promise's
+ * waiter list first, as a resumed fiber's park epilogue does, or a later
+ * settlement would wake a fiber that is gone. */
+static void scr_coro_waiter_drop(ScrPromise *p) {
+  ScrFiber *self = scr_current;
+  for (size_t i = 0; i < p->nwaiters; i++) {
+    if (p->waiters[i] != self) continue;
+    memmove(p->waiters + i, p->waiters + i + 1, (--p->nwaiters - i) * sizeof(*p->waiters));
+    break;
+  }
+}
+#endif
+
+/* Every stackless await extraction uses this before it reads the promise:
+ * a stopping worker resumed the body without settling the dependency, so
+ * the body leaves the waiter list and unwinds through the termination
+ * sentinel instead of trapping on a still-pending promise. */
+bool scr_coro_await_abort(ScrPromise *p) {
+#ifdef SCR_WORKERS
+  if (!scr_context_checkpoint()) return false;
+  scr_coro_waiter_drop(p);
+  return true;
+#else
+  (void)p;
+  return false;
+#endif
+}
+
 bool scr_coro_hop_prepare(ScrFiber *self) { return scr_coro_hop_needed(self); }
 
 /* A directly awaited body's end: its awaiter is the promise's only waiter,
@@ -4129,6 +4211,7 @@ void scr_coro_async_finish(ScrFiber *self) {
 
 /* Extraction after the await's suspension: the promise has settled. */
 static bool scr_coro_await_settled(ScrPromise *p) {
+  if (scr_coro_await_abort(p)) return false;
   if (p->state == SCR_PROM_PENDING)
     scr_trap("scriptc: internal error: resumed before awaited promise settled\n");
   scr_prom_observe(p);
@@ -4359,6 +4442,24 @@ void scr_module_await(ScrPromise *p) {
   if (p->state == SCR_PROM_REJECTED) scr_promise_rethrow(p);
 }
 
+/* The same internal module wait in a stackless coroutine body, which has no
+ * stack to park: a pending dependency records the continuation and suspends
+ * the coroutine, and a completed one lets the importer continue in place. */
+bool scr_coro_module_await_prepare(ScrFiber *self, ScrPromise *p) {
+  if (p->state == SCR_PROM_PENDING) {
+    scr_promise_add_waiter(p, self);
+    scr_promise_reacted(p);
+    return true;
+  }
+  return false;
+}
+
+void scr_module_await_settled(ScrPromise *p) {
+  if (scr_coro_await_abort(p)) return;
+  scr_prom_observe(p);
+  if (p->state == SCR_PROM_REJECTED) scr_promise_rethrow(p);
+}
+
 int scr_promise_finish_top_level(ScrPromise *p) {
   if (p->state == SCR_PROM_PENDING) {
     /* ECMAScript module evaluation is still pending, but Node's ref'd
@@ -4513,6 +4614,68 @@ ScrPromise *scr_promise_settled_ref(void *v, void *(*retain)(void *), void (*rel
   }
   ScrPromise *p = scr_promise_new();
   scr_promise_fulfill_ref(p, v, retain, release, trace); /* moves in */
+  return p;
+}
+
+/* A dynamic Promise.race entry. A native promise is passed through by the
+ * lowering's run-time test; a THENABLE would be adopted by Node's
+ * PromiseResolve, and the dynamic resolve path does not model that adoption
+ * yet, so the entry REFUSES by name rather than settling the race with the
+ * thenable object as if it were the winner. */
+/* A dynamic race entry whose reads throw. Node's PromiseResolve rejects the
+ * promise it makes for the entry with the thrown value, so the race joins
+ * that rejection (a handler on the race promise runs); the throw must not
+ * escape the Promise.race call. The pending exception becomes the entry
+ * promise's reason. */
+static ScrPromise *scr_promise_race_entry_rejected(void) {
+  ScrPromise *rejected = scr_promise_settled_common();
+  if (rejected != NULL) return rejected;
+  /* No pending exception: no such path exists today; answer a fulfilled
+   * undefined entry rather than a NULL the caller would crash on. */
+  ScrPromise *p = scr_promise_new();
+  scr_promise_fulfill_void(p);
+  return p;
+}
+
+ScrPromise *scr_promise_race_dyn_entry(ScrDyn *value) {
+  /* PromiseResolve reads `then` only from an OBJECT: a primitive fulfills as
+   * itself without a property read. A typed capsule answers through its
+   * materialized view, as every checked-dynamic member read does. */
+  ScrDyn *subject = value;
+  ScrDyn *view = NULL;
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize(value);
+    if (view == NULL) return scr_promise_race_entry_rejected();
+    subject = view;
+  }
+  bool objectLike = subject->kind == SCR_DYN_OBJ || subject->kind == SCR_DYN_ARR ||
+                    subject->kind == SCR_DYN_HANDLE || subject->kind == SCR_DYN_FUNC ||
+                    subject->kind == SCR_DYN_PROXY;
+  bool thenable = false;
+  if (objectLike) {
+    ScrStr *name = scr_str_new("then", 4);
+    ScrDyn *boxed = scr_dyn_new_str(name);
+    scr_str_release(name);
+    ScrDyn *thenValue = scr_dyn_reflect_get(subject, boxed, subject);
+    scr_dyn_release(boxed);
+    if (thenValue == NULL) {
+      if (view != NULL) scr_dyn_release(view);
+      return scr_promise_race_entry_rejected();
+    }
+    thenable = thenValue->kind != SCR_DYN_UNDEF && thenValue->kind != SCR_DYN_NULL &&
+               scr_dyn_is_callable(thenValue);
+    scr_dyn_release(thenValue);
+  }
+  if (view != NULL) scr_dyn_release(view);
+  if (thenable) {
+    static const char message[] =
+      "Promise.race over a dynamic entry that holds a thenable is not supported yet";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC1090");
+    return NULL;
+  }
+  ScrPromise *p = scr_promise_new();
+  scr_promise_fulfill_ref(p, scr_dyn_retain(value), scr_dyn_retain_v, scr_dyn_release_v,
+                          scr_dyn_trace_v);
   return p;
 }
 
@@ -8734,6 +8897,7 @@ static ScrGen *scr_gen_new_common(void (*entry)(ScrFiber *, void *), void *argpa
   f->als = scr_als_ctx_retain(*SCR_ALS_SLOT());
   scr_fibers_live++;
   f->stackless = stackless;
+  f->stack_size = SCR_FIBER_STACK;
 #ifdef _WIN32
   if (!stackless) {
     f->ctx = CreateFiberEx(4096, 0, 0, scr_trampoline, NULL);

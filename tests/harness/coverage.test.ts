@@ -1009,7 +1009,7 @@ test("inferred JavaScript compiles natively", async () => {
   );
 });
 
-test("JavaScript builtin aliases keep their deferred value fence", async () => {
+test("a JavaScript builtin alias reads the same function value as the call target", async () => {
   await expect(report(fixture("js-builtin-callable-alias.js"))).toMatchFileSnapshot(
     "__snapshots__/coverage-js-builtin-callable-alias.txt",
   );

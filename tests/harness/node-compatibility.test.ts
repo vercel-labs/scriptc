@@ -21,7 +21,8 @@ const snapshot = JSON.parse(
  * fsPromises row now carries `compiler-feature:fs.fsPromises.<member>`
  * while the manifest-proxied rows keep the older
  * `surface-manifest:node-builtin.fs.promises.<member>`. */
-const FS_PROMISES_EVIDENCE = /^(?:surface-manifest:node-builtin\.fs\.promises\.|compiler-feature:fs\.fsPromises\.)/;
+const FS_PROMISES_EVIDENCE =
+  /^(?:surface-manifest:node-builtin\.fs\.promises\.|compiler-feature:fs\.fsPromises\.)/;
 
 describe("Node compatibility generator", () => {
   test("does not attribute bare fs APIs to fs/promises lowering", () => {

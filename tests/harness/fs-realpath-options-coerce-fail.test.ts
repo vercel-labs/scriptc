@@ -17,7 +17,12 @@ test("a failing encoding coercion leaves no retained options record", async () =
   const outDir = mkdtempSync(join(tmpdir(), "scriptc-rp-coerce-"));
   const entry = join(outDir, "main.ts");
   writeFileSync(entry, readFileSync(fixture, "utf8"));
-  const result = await compile(entry, { backend: "llvm", sanitize, outDir, outPath: join(outDir, "program") });
+  const result = await compile(entry, {
+    backend: "llvm",
+    sanitize,
+    outDir,
+    outPath: join(outDir, "program"),
+  });
   expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
   if (!result.ok) return;
   try {

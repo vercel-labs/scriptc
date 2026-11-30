@@ -1173,6 +1173,28 @@ export function lowerClassPrototypeData(
   // Object.create(Error.prototype)`).
   if (isErrorPrototypeValue(lowerer, expr))
     return { kind: "libCall", fn: "dyn.errorPrototype", args: [], type: DYN, loc: locOf(expr) };
+  // A standard error subclass's prototype object as a value: the stdlib unit
+  // models Error's six standard subclasses' prototypes.
+  if (
+    info.builtinError &&
+    [
+      "%TypeError",
+      "%RangeError",
+      "%SyntaxError",
+      "%ReferenceError",
+      "%EvalError",
+      "%URIError",
+    ].includes(info.def.name)
+  ) {
+    const className = info.def.name.replace(/^%/, "");
+    return {
+      kind: "libCall",
+      fn: "dyn.stdlibPrototype",
+      args: [{ kind: "strLit", value: className, type: STRING, loc: locOf(expr) }],
+      type: DYN,
+      loc: locOf(expr),
+    };
+  }
   // EventEmitter.prototype and the stream prototypes: the untyped
   // constructor's prototype object (builtin-class-dyn.ts).
   const builtinKind = builtinClassKind(info.def.name);

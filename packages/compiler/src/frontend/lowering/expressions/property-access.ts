@@ -3381,6 +3381,26 @@ export function lowerIntrinsicProperty(
       loc: locOf(expr),
     };
   }
+  // The standard error subclasses' prototype objects as values: ordinary
+  // objects whose parent is Error.prototype (Error.prototype itself has its
+  // own lowering above).
+  for (const errorClass of [
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "EvalError",
+    "URIError",
+  ]) {
+    if (lowerer.stdlibGlobalMember(expr, errorClass) !== "prototype") continue;
+    return {
+      kind: "libCall",
+      fn: "dyn.stdlibPrototype",
+      args: [{ kind: "strLit", value: errorClass, type: STRING, loc: locOf(expr) }],
+      type: DYN,
+      loc: locOf(expr),
+    };
+  }
   if (
     ts.isPropertyAccessExpression(expr.expression) &&
     lowerer.stdlibGlobalMember(expr.expression, "Date") === "prototype"

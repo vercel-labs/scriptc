@@ -3707,6 +3707,83 @@ ScrDyn *scr_dyn_error_prototype(void) {
   return scr_dyn_retain(scr_builtin_error_prototype);
 }
 
+/* The standard error subclasses' prototype objects, indexed by the SCR_ERR_*
+ * vtable kind. Error keeps its own modelled object above; each subclass is an
+ * ordinary object parented by Error.prototype with own constructor, name and
+ * message in Node's order. Core (always linked) so the checked-dynamic
+ * prototype edge answers a subclass instance's class without the caller
+ * having read that prototype object first. */
+static SCR_TL ScrDyn *scr_error_prototypes[SCR_ERR_COUNT];
+static SCR_TL bool scr_error_prototypes_registered;
+
+static void scr_error_prototypes_cleanup(void) {
+  for (int i = 0; i < SCR_ERR_COUNT; i++) {
+    ScrDyn *prototype = scr_error_prototypes[i];
+    if (!prototype) continue;
+    /* Break the prototype <-> constructor cycle (the constructor's seeded
+     * `prototype` property and the prototype's `constructor`), so the
+     * reference count can free both once the interned constructors are
+     * released. */
+    scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_undefined());
+    scr_dyn_release(prototype);
+    scr_error_prototypes[i] = NULL;
+  }
+  scr_error_prototypes_registered = false;
+}
+
+static const char *scr_error_prototype_class_name(int kind) {
+  switch (kind) {
+  case SCR_ERR_TYPE: return "TypeError";
+  case SCR_ERR_RANGE: return "RangeError";
+  case SCR_ERR_SYNTAX: return "SyntaxError";
+  case SCR_ERR_REFERENCE: return "ReferenceError";
+  case SCR_ERR_EVAL: return "EvalError";
+  case SCR_ERR_URI: return "URIError";
+  default: return NULL;
+  }
+}
+
+/* The prototype object of the standard error class `kind`: Error's modelled
+ * object for SCR_ERR_ERROR, the subclass's object otherwise, or Error's when
+ * the kind has no modelled standard class. +1. */
+ScrDyn *scr_dyn_error_prototype_for_kind(int kind) {
+  if (kind <= SCR_ERR_ERROR || kind >= SCR_ERR_COUNT) return scr_dyn_error_prototype();
+  const char *class_name = scr_error_prototype_class_name(kind);
+  if (class_name == NULL) return scr_dyn_error_prototype();
+  if (!scr_error_prototypes[kind]) {
+    ScrDyn *parent = scr_dyn_error_prototype(); /* +1 */
+    ScrDyn *prototype = scr_dyn_obj_create(parent);
+    scr_dyn_release(parent);
+    ScrDyn *ctor = scr_dyn_error_constructor(class_name); /* +1, moved below */
+    if (ctor) {
+      scr_dyn_obj_set(prototype, "constructor", 11, ctor);
+      scr_error_prototype_hide(prototype, "constructor", 11);
+      scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    }
+    ScrStr *name = scr_str_new(class_name, strlen(class_name));
+    scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(name));
+    scr_str_release(name);
+    scr_error_prototype_hide(prototype, "name", 4);
+    ScrStr *empty = scr_str_new("", 0);
+    scr_dyn_obj_set(prototype, "message", 7, scr_dyn_new_str(empty));
+    scr_str_release(empty);
+    scr_error_prototype_hide(prototype, "message", 7);
+    scr_error_prototypes[kind] = prototype;
+    if (!scr_error_prototypes_registered) {
+      scr_error_prototypes_registered = true;
+      scr_atexit(scr_error_prototypes_cleanup);
+    }
+  }
+  return scr_dyn_retain(scr_error_prototypes[kind]);
+}
+
+/* The SCR_ERR_* kind of the vtable behind a dyn error view, or -1. */
+static int scr_error_kind_of_vt(const ScrVt *vt) {
+  for (int i = 0; i < SCR_ERR_COUNT; i++)
+    if (vt == &scr_error_vts[i]) return i;
+  return -1;
+}
+
 /* ── Node module class values (http.IncomingMessage, …) ────────────────
  * A module's class member read as a value is an ordinary function carrying
  * the prototype object Node's class has: one value per (module, name) per
@@ -4356,6 +4433,16 @@ ScrDyn *scr_dyn_primitive_prototype(double kind) {
 
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object == scr_builtin_object_prototype) return scr_dyn_new_null();
+  if (object->kind == SCR_DYN_OBJ) {
+    /* scr_errdyn_err_of answers +1: release it before returning the
+     * prototype it selected. */
+    ScrError *view_error = scr_errdyn_err_of(object);
+    if (view_error) {
+      ScrDyn *prototype = scr_dyn_error_prototype_for_kind(scr_error_kind_of_vt(view_error->vt));
+      scr_error_release(view_error);
+      return prototype;
+    }
+  }
   if (object->kind == SCR_DYN_OBJ && scr_dyn_error_view_on_error_prototype(object)) return scr_dyn_error_prototype();
   if (object->kind == SCR_DYN_PROXY) {
     /* A trap-less Proxy forwards [[GetPrototypeOf]] to its target; a

@@ -743,6 +743,14 @@ class ReachabilityWalker {
   }
 
   private addFlow(from: ts.Type, to: ts.Type, site: SrcLoc): void {
+    // A conversion into a record the analysis does not narrow copies that
+    // record's members: each is a read of the source.
+    if (
+      (from as { id?: number }).id !== (to as { id?: number }).id &&
+      this.isLocalRecordShape(to) &&
+      this.isRecordShape(from)
+    )
+      for (const name of this.memberNamesOf(to)) this.demand(from, name, site);
     // A destination that takes its value as an opaque object (unknown, any,
     // object, {}) can read any member, implicit hooks such as toJSON
     // included: the whole source record is demanded.
@@ -751,6 +759,38 @@ class ReachabilityWalker {
       return;
     }
     this.state.pendingFlows.push({ from, to, depth: 0 });
+  }
+
+  /** A record the analysis does not narrow (a local interface or any other
+   * record outside package records). */
+  private isLocalRecordShape(type: ts.Type): boolean {
+    return this.isRecordShape(type) && this.analysis.packagePropertyNames(type) === null;
+  }
+
+  /** A record shape a conversion copies field by field. */
+  private isRecordShape(type: ts.Type): boolean {
+    if ((type.flags & ts.TypeFlags.Object) === 0) return false;
+    return (
+      this.memberNamesOf(type).length > 0 &&
+      this.checker.getCallSignatures(type).length === 0 &&
+      this.checker.getConstructSignatures(type).length === 0
+    );
+  }
+
+  private readonly memberNamesByType = new Map<number, string[]>();
+  private memberNamesOf(type: ts.Type): string[] {
+    const id = (type as { id?: number }).id;
+    if (id !== undefined) {
+      const known = this.memberNamesByType.get(id);
+      if (known !== undefined) return known;
+    }
+    const names: string[] = [];
+    for (const prop of this.checker.getPropertiesOfType(type)) {
+      const name = ts.symbolName(prop);
+      if (!name.startsWith("__@")) names.push(name);
+    }
+    if (id !== undefined) this.memberNamesByType.set(id, names);
+    return names;
   }
 
   /** Whether a slot takes its value as an opaque object: unknown, any,
@@ -973,8 +1013,13 @@ class DemandFixpoint {
     let seen = this.carried.get(key);
     if (seen === undefined) this.carried.set(key, (seen = new Set()));
     const toWhole = this.state.whole.get(toId);
-    const members =
+    const demanded =
       toWhole !== undefined ? this.memberNames(edge.to) : (this.state.demands.get(toId) ?? []);
+    // A conversion between two record shapes COPIES the destination's
+    // members, so each of them is a read of the source: a package record
+    // assigned to a local interface must keep the members that interface
+    // declares even when the program never reads them.
+    const members = demanded;
     for (const member of members) {
       if (seen.has(member)) continue;
       seen.add(member);

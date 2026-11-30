@@ -105,6 +105,21 @@ console.log(JSON.stringify([makeRow()]));
     for (const [, , fields] of records) expect(fields).not.toBe("");
   });
 
+  test("a conversion into a local interface demands the members it copies", async () => {
+    // The local interface's shape needs `value`; the program never reads it,
+    // but the conversion copies it, so the source must keep it.
+    const text = await ir(
+      ROW_PACKAGE,
+      `import { makeRow } from "pkg";
+interface Local { value: number }
+const row = makeRow();
+const local: Local = row;
+console.log(typeof local);
+`,
+    );
+    expect(text).toContain('"value"');
+  });
+
   test("a pruned initializer's effect runs before a retained value", async () => {
     const text = await ir(
       `export interface Data { value: number; other: number }`,

@@ -4,7 +4,7 @@ import { isJsSourceFile, locOf } from "../../program.js";
 import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { dynUndefinedExpr } from "../../../ir/build.js";
 import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
-import { builtinErrorNew, classHasIndexSignature } from "../lower-classes.js";
+import { builtinErrorNew, classHasIndexSignature, type ClassInfo } from "../lower-classes.js";
 import {
   BOOL,
   CAUGHT,
@@ -291,7 +291,17 @@ function programClassMayOwnCode(lowerer: Lowerer, className: string): boolean {
     if (info.def.fields.some((f) => f.name === "code" || f.name === DYN_CLASS_PROPERTIES))
       return true;
     if (classHasIndexSignature(info) || info.erasedFields?.has("code") === true) return true;
+    if (classChainHasCodeAccessor(info)) return true;
   }
+  return false;
+}
+
+/** Whether the class or an ancestor declares a `code` accessor: its getter
+ * or setter is an own property of the instance in Node, so the read must go
+ * through the value's dynamic view rather than the runtime errno slot. */
+function classChainHasCodeAccessor(info: ClassInfo): boolean {
+  for (let c: ClassInfo | null = info; c; c = c.base)
+    if (c.methods.has("get:code") || c.methods.has("set:code")) return true;
   return false;
 }
 
@@ -303,6 +313,7 @@ export function classHoldsOwnCode(lowerer: Lowerer, className: string): boolean 
   const info = lowerer.classes.get(className);
   if (!info || info.def.runtime) return false;
   if (info.def.fields.some((f) => f.name === "code") || classHasIndexSignature(info)) return true;
+  if (classChainHasCodeAccessor(info)) return true;
   for (let c: typeof info | null = info; c; c = c.base)
     if (c.erasedFields?.has("code") === true) return true;
   return false;

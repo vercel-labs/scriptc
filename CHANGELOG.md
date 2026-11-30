@@ -54,6 +54,7 @@ All notable changes to scriptc will be documented in this file.
 
 ### Fixed
 
+- A WebCrypto namespace alias initializer no longer drops its call, arguments or exceptions.
 - **fetch:** a buffered body's read now settles its job after its chunks, matching Node's order.
 - **http:** a destroyed request reports its own `'close'` before the response's, `getHeader()` returns the value as set, pipelined responses finish when their bytes are written, writes to `IncomingMessage` members land like Node, header values survive reentrant coercion, a header array with holes writes like Node, `off`/`removeListener`/`unpipe` work on messages, and a `createConnection` dial for an Agent the program did not create is refused.
 - **http2:** session state around connect, settings and timeouts matches Node, CONNECT `req.url` and untyped `dropRequest` listeners match Node, a second `sendTrailers` answers like Node, and pseudo- and connection-specific headers are validated.

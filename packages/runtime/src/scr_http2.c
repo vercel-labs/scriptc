@@ -3178,7 +3178,8 @@ static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
     /* Node lowercases every key before any check, so the messages below
      * carry the lowercased field name. A pseudo-header is validated first
      * (processHeader's ':' branch): only the fields the specification
-     * defines may appear. */
+     * defines may appear. An empty name is dropped at encoding, as Node
+     * drops it; any other name must be an HTTP token. */
     if (name->len > 0 && name->data[0] == ':' && !scr_h2_pseudo_allowed(name)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
@@ -3193,7 +3194,7 @@ static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
                                "ERR_HTTP2_INVALID_PSEUDOHEADER");
       scr_str_release(msg);
       valid = false;
-    } else if (memchr(name->data, ' ', name->len) != NULL) {
+    } else if (name->len > 0 && name->data[0] != ':' && !scr_http_header_name_is_token(name)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
       scr_jb_puts(&b, "Header name must be a valid HTTP token [\"");

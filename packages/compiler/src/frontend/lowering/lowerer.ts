@@ -11803,6 +11803,7 @@ export class Lowerer {
           const symbol = this.resolveValueSymbol(node.name);
           if (symbol && !this.runtimeOptionalBindingTypes.has(symbol)) {
             this.runtimeOptionalBindingTypes.set(symbol, DYN);
+            this.jsWidenedBindings.add(symbol);
             const global = this.globalsBySymbol.get(symbol);
             if (global) global.type = DYN;
           }

@@ -38,6 +38,8 @@ console.log(list.length, list[0].second)
 // property read on a copy element answers what the element holds.
 const copy = [...list]
 console.log(copy.length, copy[0].first, typeof copy[0].second)
+const again = [...copy]
+console.log(again.length, again[0].first, typeof again[0].second)
 const mixed = [{ first: "b", second: "b" }, ...list]
 console.log(mixed.length, mixed[1].first, typeof mixed[1].second)
 const nested = [...[...list]]

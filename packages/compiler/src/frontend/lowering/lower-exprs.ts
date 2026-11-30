@@ -4234,6 +4234,7 @@ export function staticStringOf(lowerer: Lowerer, e: ts.Expression, depth = 0): s
       ts.isPropertyAccessExpression(tag) &&
       ts.isIdentifier(tag.expression) &&
       tag.expression.text === "String" &&
+      lowerer.isStdlibGlobal(tag.expression, "String") &&
       tag.name.text === "raw"
     ) {
       const template = expr.template;

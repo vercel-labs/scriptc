@@ -20,3 +20,14 @@ if (match !== undefined && match.groups !== undefined) {
 
 const none = matchSeparated("abc42");
 console.log(none === undefined);
+
+// A helper returning a GLOBAL match: String.prototype.match with the `g`
+// flag answers whole matches without a groups property, so the traced
+// helper keeps that shape even though its pattern names a group.
+const ALL_WORDS = /(?<word>[a-z]+)/g;
+const matchWords = (text: string) => text.match(ALL_WORDS);
+
+const words = matchWords("abc def");
+if (words !== null) {
+  console.log("global", words.length, words.groups === undefined, words[0], words[1]);
+}

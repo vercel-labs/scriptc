@@ -263,7 +263,7 @@ import {
   globalObjectInherits,
   globalObjectMember,
 } from "../global-object-names.js";
-import { nullishGenericBindingUnitOf } from "../binding-analysis.js";
+import { bindingNeverReassigned, nullishGenericBindingUnitOf } from "../binding-analysis.js";
 import { blockedBindingUseDiag } from "../../../diagnostics/diagnostic.js";
 import { npmStaticPackageOfPath } from "../../npm-static.js";
 import { packageBuiltWithoutMember } from "../package-built-values.js";
@@ -4438,27 +4438,22 @@ export function matchResultNamedGroupsOf(
   lowerer: Lowerer,
   e: ts.Expression,
 ): { name: string; index: number }[] | null {
-  let producer = e;
-  while (ts.isParenthesizedExpression(producer) || ts.isNonNullExpression(producer))
-    producer = producer.expression;
-  if (ts.isIdentifier(producer)) {
-    const init = constInitializerOf(lowerer, producer);
+  let expr = e;
+  while (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)) expr = expr.expression;
+  if (ts.isIdentifier(expr)) {
+    const init = constInitializerOf(lowerer, expr);
     if (init !== null) return matchResultNamedGroupsOf(lowerer, init);
   }
-  const reExpr = matchProducerRegexOf(lowerer, e);
-  if (reExpr === null) return null;
-  if (
-    ts.isCallExpression(producer) &&
-    ts.isPropertyAccessExpression(producer.expression) &&
-    producer.expression.name.text === "match"
-  ) {
-    const flags = staticRegexFlagsOf(lowerer, reExpr);
+  const producer = matchProducerRegexOf(lowerer, e);
+  if (producer === null) return null;
+  // Global String.match returns whole matches without a groups property,
+  // even when the pattern contains named captures.
+  if (producer.matchCall) {
+    const flags = staticRegexFlagsOf(lowerer, producer.regex);
     if (flags === null) return null;
-    // Global String.match returns whole matches without a groups
-    // property, even when the pattern contains named captures.
     if (flags.includes("g")) return [];
   }
-  const pattern = staticRegexPatternOf(lowerer, reExpr);
+  const pattern = staticRegexPatternOf(lowerer, producer.regex);
   if (pattern === null) return null;
   return namedCaptureGroupsOfPattern(pattern);
 }
@@ -4515,7 +4510,9 @@ function unwrapUndefinedDefault(expr: ts.Expression): ts.Expression | null {
 
 /** The function a local binding names: its const initializer when that is a
  * function expression or an arrow, else the function declaration behind the
- * symbol. Null for anything else. */
+ * symbol. Null for anything else, including a binding the file reassigns:
+ * a call then runs the replacement, whose returned expression is not this
+ * declaration's body. */
 function functionExpressionOf(
   lowerer: Lowerer,
   ident: ts.Identifier,
@@ -4523,14 +4520,29 @@ function functionExpressionOf(
   const sym = lowerer.resolveValueSymbol(ident);
   const decl = sym ? sym.valueDeclaration : undefined;
   if (decl !== undefined && (ts.isFunctionDeclaration(decl) || ts.isFunctionExpression(decl))) {
+    if (sym && !bindingNeverReassigned(lowerer.bindingScope(), sym, decl)) return null;
     return decl;
   }
   return constInitializerOf(lowerer, ident);
 }
 
+/** A traced match producer: the regex expression, and whether a
+ * `String.prototype.match` call is the one that produced the result. That
+ * call's global form answers whole matches without a groups property, so
+ * the caller needs the call's identity, not just the regex behind it. */
+interface MatchProducer {
+  regex: ts.Expression;
+  matchCall: boolean;
+}
+
+function producerOf(regex: ts.Expression | null, matchCall: boolean): MatchProducer | null {
+  return regex === null ? null : { regex, matchCall };
+}
+
 /** The regex EXPRESSION whose match produced `e` (see
- * matchResultNamedGroupsOf for the traced shapes). */
-function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression, depth = 0): ts.Expression | null {
+ * matchResultNamedGroupsOf for the traced shapes), with whether the traced
+ * call is String.prototype.match. */
+function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression, depth = 0): MatchProducer | null {
   let expr = e;
   for (;;) {
     if (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)) {
@@ -4566,7 +4578,7 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression, depth = 0): ts
     const name = expr.expression.name.text;
     const recvT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression.expression));
     if (name === "exec" && expr.arguments.nodes.length === 1 && recvT?.kind === "regex") {
-      return expr.expression.expression;
+      return { regex: expr.expression.expression, matchCall: false };
     }
     if (
       name === "match" &&
@@ -4575,13 +4587,13 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression, depth = 0): ts
         (recvT !== null && recvT !== undefined && nullableStringType(lowerer, recvT))) &&
       lowerer.mapTypeOf(lowerer.typeOf(expr.arguments.nodes[0]!))?.kind === "regex"
     ) {
-      return expr.arguments.nodes[0]!;
+      return { regex: expr.arguments.nodes[0]!, matchCall: true };
     }
   }
   // A matchAll ROW by element access: rows[i] with rows tracing to the
   // drain call — or the direct s.matchAll(re)[i] spelling.
   if (ts.isElementAccessExpression(expr)) {
-    return matchAllRegexOf(lowerer, expr.expression);
+    return producerOf(matchAllRegexOf(lowerer, expr.expression), false);
   }
   // A row picked by `rows.find(cb)`, `rows.findLast(cb)` or `rows.at(i)`.
   if (
@@ -4590,7 +4602,7 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression, depth = 0): ts
     MATCH_ROW_PICK_METHODS.has(expr.expression.name.text) &&
     lowerer.isStdlibMember(expr.expression)
   ) {
-    return matchAllRegexOf(lowerer, expr.expression.expression);
+    return producerOf(matchAllRegexOf(lowerer, expr.expression.expression), false);
   }
   if (ts.isIdentifier(expr)) {
     // The for-of binding over a matchAll drain: `for (const m of
@@ -4603,7 +4615,7 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression, depth = 0): ts
       ts.isVariableDeclarationList(decl.parent) &&
       ts.isForOfStatement(decl.parent.parent)
     ) {
-      return matchAllRegexOf(lowerer, decl.parent.parent.expression);
+      return producerOf(matchAllRegexOf(lowerer, decl.parent.parent.expression), false);
     }
     // A stored const match result: `const m = re.exec(s)`.
     const init = constInitializerOf(lowerer, expr);
@@ -4611,7 +4623,8 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression, depth = 0): ts
     // The element parameter of an array callback over matchAll rows:
     // `[...s.matchAll(re)].map((m) => m.groups)`, and Array.from's
     // mapping function over `s.matchAll(re)`.
-    if (decl !== undefined && ts.isParameter(decl)) return matchAllCallbackRegexOf(lowerer, decl);
+    if (decl !== undefined && ts.isParameter(decl))
+      return producerOf(matchAllCallbackRegexOf(lowerer, decl), false);
   }
   return null;
 }

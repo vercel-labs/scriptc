@@ -40,6 +40,17 @@ const TIMEOUT_HEADERS = 1;
 const TIMEOUT_BODY = 2;
 const TIMEOUT_IDLE = 3;
 
+/** undici's util.bodyIteratorReturn: let a failed source's return() settle
+ * without the rejection becoming an unhandled one — a Web-stream source can
+ * reject it after the destination disconnected or the request aborted. */
+async function settleReturn(returned: Promise<unknown>): Promise<void> {
+  try {
+    await returned;
+  } catch {
+    /* the source already failed; the request carries its own error */
+  }
+}
+
 export class Client extends DispatcherBase {
   __url: URL;
   __connector: Connector;
@@ -803,9 +814,18 @@ export class Client extends DispatcherBase {
       stream,
       request,
       readable: request.bodyReadable,
-      /* A non-Readable iterable stops through its iterator. */
+      /* A non-Readable iterable stops through its iterator. undici's
+       * util.bodyIteratorReturn takes the returned promise without letting a
+       * source that already failed surface as an unhandled rejection: a
+       * Web-stream source can reject return() after the request ended. */
       cancel: (): void => {
-        if (iterator.return !== undefined) void iterator.return();
+        if (iterator.return === undefined) return;
+        try {
+          const returned = iterator.return();
+          if (returned !== undefined && returned !== null) void settleReturn(returned);
+        } catch {
+          /* a source whose return() throws synchronously still releases */
+        }
       },
     };
     this.__uploads.push(upload);

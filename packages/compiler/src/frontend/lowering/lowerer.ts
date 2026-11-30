@@ -11672,6 +11672,22 @@ export class Lowerer {
         return undefined;
       });
     }
+    // A forwarded call may itself forward (a chain of wrappers): iterate
+    // until every hop through a void-returning callee is noted, so the whole
+    // chain keeps what the innermost call answers.
+    const seen = new Set<ts.CallExpression>();
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const call of [...this.voidValueReadCalls]) {
+        if (seen.has(call)) continue;
+        seen.add(call);
+        const decl = this.voidForwardingDecl(call);
+        if (decl === null || this.voidForwardingReturnDecls.has(decl)) continue;
+        this.voidForwardingReturnDecls.add(decl);
+        this.noteForwardedVoidCalls(decl);
+        changed = true;
+      }
+    }
     this.programHasVoidValueReads =
       this.voidValueReadCalls.size > 0 || this.voidForwardingReturnDecls.size > 0;
   }
@@ -11701,7 +11717,22 @@ export class Lowerer {
     let symbol = this.checker.getSymbolAtLocation(site);
     if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
       symbol = this.checker.getAliasedSymbol(symbol);
-    const decl = symbol?.valueDeclaration;
+    let decl: ts.Node | undefined = symbol?.valueDeclaration;
+    // A binding holds its function too: `const inner = () => answer()` names
+    // the same body a declaration would.
+    while (decl !== undefined && ts.isVariableDeclaration(decl)) {
+      let init: ts.Node | undefined = decl.initializer;
+      while (
+        init !== undefined &&
+        (ts.isParenthesizedExpression(init) ||
+          ts.isAsExpression(init) ||
+          ts.isTypeAssertion(init) ||
+          ts.isNonNullExpression(init) ||
+          ts.isSatisfiesExpression(init))
+      )
+        init = init.expression;
+      decl = init;
+    }
     if (
       decl === undefined ||
       !(ts.isFunctionDeclaration(decl) || ts.isFunctionExpression(decl) || ts.isArrowFunction(decl))

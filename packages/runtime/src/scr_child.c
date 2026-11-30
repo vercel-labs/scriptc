@@ -10918,6 +10918,43 @@ static bool scr_child_dyn_matches(ScrClosure *cb, void *fire, const ScrDyn *fn) 
   return matches;
 }
 
+/* Drops one lifecycle list's listeners (removeAllListeners' named form and
+ * its all-events form): spawn entries are bare closures, the others carry
+ * their typed invoke alongside. */
+/* Node's listener-filtered count: a checked-dynamic registration matches
+ * its original function; a typed registration matches by the closure
+ * identity the lifecycle unit removes by (an adapter keeps its original's
+ * identity). */
+static bool scr_child_entry_matches_fn(ScrClosure *cb, void *fire, const ScrDyn *fn) {
+  if (scr_child_dyn_matches(cb, fire, fn)) return true;
+  return cb->fn != fire && fn->kind == SCR_DYN_FUNC &&
+         scr_closure_identity_equal(cb, fn->v.fn.clo);
+}
+
+static void scr_child_dyn_clear(ScrChild *c, int kind) {
+  if (kind == 1) {
+    for (size_t i = 0; i < c->n_spawn; i++) scr_closure_release(c->spawn_cbs[i]);
+    free(c->spawn_cbs);
+    c->spawn_cbs = NULL;
+    c->n_spawn = c->cap_spawn = 0;
+  } else if (kind == 4) {
+    for (size_t i = 0; i < c->n_err; i++) scr_closure_release(c->err_cbs[i].cb);
+    free(c->err_cbs);
+    c->err_cbs = NULL;
+    c->n_err = c->cap_err = 0;
+  } else if (kind == 3) {
+    for (size_t i = 0; i < c->n_close; i++) scr_closure_release(c->close_cbs[i].cb);
+    free(c->close_cbs);
+    c->close_cbs = NULL;
+    c->n_close = c->cap_close = 0;
+  } else {
+    for (size_t i = 0; i < c->n_exit; i++) scr_closure_release(c->exit_cbs[i].cb);
+    free(c->exit_cbs);
+    c->exit_cbs = NULL;
+    c->n_exit = c->cap_exit = 0;
+  }
+}
+
 static ScrDyn *scr_child_dyn_invoke(
     void *h, ScrDyn *self, const char *method,
     ScrDyn *const *args, size_t argc, const char *what) {
@@ -10986,6 +11023,62 @@ static ScrDyn *scr_child_dyn_invoke(
       }
       return scr_dyn_retain(self);
     }
+  }
+  /* Node's removal and count over the four lifecycle lists (the whole
+   * vocabulary the checked-dynamic dispatcher stores). removeAllListeners
+   * with NO argument clears every event; a string names one (an unknown
+   * name, undefined, null or any other type is Node's no-op); the call
+   * answers the child. listenerCount answers the event's listeners, and 0
+   * for an unknown name or a type that is not a string (Node's answer for
+   * a number, null, undefined or no argument). Every other method keeps the
+   * refusal below. */
+  if (!strcmp(method, "removeAllListeners")) {
+    const ScrDyn *event = argc ? args[0] : scr_dyn_undefined();
+    if (argc == 0) {
+      scr_child_dyn_clear(child, 1);
+      scr_child_dyn_clear(child, 2);
+      scr_child_dyn_clear(child, 3);
+      scr_child_dyn_clear(child, 4);
+    } else if (event->kind == SCR_DYN_STR) {
+      const ScrStr *name = event->v.str;
+      if (name->len == 5 && !memcmp(name->data, "spawn", 5)) scr_child_dyn_clear(child, 1);
+      else if (name->len == 4 && !memcmp(name->data, "exit", 4)) scr_child_dyn_clear(child, 2);
+      else if (name->len == 5 && !memcmp(name->data, "close", 5)) scr_child_dyn_clear(child, 3);
+      else if (name->len == 5 && !memcmp(name->data, "error", 5)) scr_child_dyn_clear(child, 4);
+    }
+    return scr_dyn_retain(self);
+  }
+  if (!strcmp(method, "listenerCount")) {
+    const ScrDyn *event = argc ? args[0] : scr_dyn_undefined();
+    if (event->kind != SCR_DYN_STR) return scr_dyn_new_num(0);
+    const ScrStr *name = event->v.str;
+    const ScrDyn *fn = argc > 1 ? args[1] : scr_dyn_undefined();
+    size_t n = 0;
+    void *fire = NULL;
+    if (name->len == 5 && !memcmp(name->data, "spawn", 5)) { n = child->n_spawn; fire = (void *)scr_child_dyn_spawn; }
+    else if (name->len == 4 && !memcmp(name->data, "exit", 4)) { n = child->n_exit; fire = (void *)scr_child_dyn_exit; }
+    else if (name->len == 5 && !memcmp(name->data, "close", 5)) { n = child->n_close; fire = (void *)scr_child_dyn_exit; }
+    else if (name->len == 5 && !memcmp(name->data, "error", 5)) { n = child->n_err; fire = (void *)scr_child_dyn_error; }
+    if (fn->kind != SCR_DYN_UNDEF) {
+      /* Node's listener-filtered form: only a function entry matches; a
+       * non-function matches none. */
+      if (fn->kind != SCR_DYN_FUNC) return scr_dyn_new_num(0);
+      n = 0;
+      if (fire == (void *)scr_child_dyn_spawn) {
+        for (size_t i = 0; i < child->n_spawn; i++)
+          if (scr_child_entry_matches_fn(child->spawn_cbs[i], fire, fn)) n++;
+      } else if (fire == (void *)scr_child_dyn_error) {
+        for (size_t i = 0; i < child->n_err; i++)
+          if (scr_child_entry_matches_fn(child->err_cbs[i].cb, fire, fn)) n++;
+      } else if (fire == (void *)scr_child_dyn_exit) {
+        bool close = name->len == 5 && !memcmp(name->data, "close", 5);
+        ScrChildExitEntry *entries = close ? child->close_cbs : child->exit_cbs;
+        size_t total = close ? child->n_close : child->n_exit;
+        for (size_t i = 0; i < total; i++)
+          if (scr_child_entry_matches_fn(entries[i].cb, fire, fn)) n++;
+      }
+    }
+    return scr_dyn_new_num((double)n);
   }
   static const char msg[] = "This ChildProcess method or event has no native lowering";
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");

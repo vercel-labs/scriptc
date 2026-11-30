@@ -8860,8 +8860,19 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
 
     // arity ABI selected by lambdaSignature. Treating an inferred any[]
     // declaration as a typed packed-array closure would bypass its boxed
-    // spread/error semantics and change coverage classification.
-    if (rest && decl !== undefined && isJsSourceFile(ts.getSourceFileOfNode(decl))) return null;
+    // spread/error semantics and change coverage classification. A
+    // JavaScript rest parameter with no static element type maps instead
+    // as the variadic dyn form, the same ABI its declaration gets
+    // (call-signatures.ts): the callee receives its surplus arguments as
+    // one dyn array, which is what the JavaScript implementation does.
+    if (rest && decl !== undefined && isJsSourceFile(ts.getSourceFileOfNode(decl))) {
+      const restType = checker.getTypeOfSymbol(p);
+      if (!mapType(restType, ctx) || isAnyArrayType(restType, checker)) {
+        dynRest = true;
+        continue;
+      }
+      return null;
+    }
     // A fixed-tuple rest (`...args: [A, B]`, `...args: Parameters<F>` over
     // a bound F) flattens to its positional parameters. Pattern rests keep
     // their packed-record ABI and stay unmapped as values.
@@ -9005,11 +9016,19 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     // node:test's default mock function type, `(...args: any[]) =>
     // undefined` (the type parameter default of mock.fn), takes the same
     // ABI: mock.fn() without an original records whatever its callers pass.
+    // A package's published declaration takes it too: es-toolkit's
+    // `(object, key, ...partialArgs: any[])` implementations and the
+    // `(...args: any[]) => any` functions they return are called with
+    // whatever a program passes, and a typed slot cannot hold that. The
+    // standard library keeps its existing paths: its callback slots such
+    // as String#replace's `(substring, ...args: any[])` have intrinsic
+    // lowerings that inspect the unmapped type.
     if (
       rest &&
       decl !== undefined &&
       (!ts.getSourceFileOfNode(decl).isDeclarationFile ||
-        isNodeTestDefaultFunctionParam(decl, ctx)) &&
+        isNodeTestDefaultFunctionParam(decl, ctx) ||
+        !ctx.isStdlibFile(ts.getSourceFileOfNode(decl))) &&
       (pt?.kind === "dyn" || (!pt && isAnyArrayType(checker.getTypeOfSymbol(p), checker)))
     ) {
       dynRest = true;

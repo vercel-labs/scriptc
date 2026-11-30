@@ -521,6 +521,10 @@ function declaredReturnTypeInner(
       ts.forEachChild(node, scan);
     };
     scan(decl);
+    // A concise arrow body is a return too: `() => answer()` answers what
+    // answer returns, and the void signature would drop it.
+    if (!returnsValue && ts.isArrowFunction(decl) && !ts.isBlock(decl.body))
+      returnsValue = !ts.isVoidExpression(decl.body);
     if (returnsValue) return DYN;
   }
   // An async JavaScript function declared to resolve void that returns an

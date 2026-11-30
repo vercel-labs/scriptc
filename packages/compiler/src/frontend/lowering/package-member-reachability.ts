@@ -215,7 +215,8 @@ export class PackageMemberReachability {
         if (!this.isPackageProperty(prop, type)) continue;
         const name = ts.symbolName(prop);
         if (name.startsWith("__@")) continue;
-        (names ??= new Set()).add(name);
+        if (names === null) names = new Set();
+        names.add(name);
       }
     }
     this.state.packageProps.set(id, names);
@@ -1011,28 +1012,26 @@ class DemandFixpoint {
     if (fromId === undefined || toId === undefined) return;
     const key = `${fromId}>${toId}`;
     let seen = this.carried.get(key);
-    if (seen === undefined) this.carried.set(key, (seen = new Set()));
+    if (seen === undefined) {
+      seen = new Set();
+      this.carried.set(key, seen);
+    }
     const toWhole = this.state.whole.get(toId);
-    const demanded =
-      toWhole !== undefined ? this.memberNames(edge.to) : (this.state.demands.get(toId) ?? []);
+    const site = toWhole === undefined ? null : toWhole.site;
     // A conversion between two record shapes COPIES the destination's
     // members, so each of them is a read of the source: a package record
     // assigned to a local interface must keep the members that interface
-    // declares even when the program never reads them.
-    const members = demanded;
-    for (const member of members) {
-      if (seen.has(member)) continue;
-      seen.add(member);
-      this.work++;
-      this.demand(edge.from, member, toWhole?.site ?? null);
-      const fromProp = this.prop(edge.from, member);
-      const toProp = this.prop(edge.to, member);
-      if (fromProp !== undefined && toProp !== undefined)
-        this.addEdge({
-          from: this.checker.getTypeOfSymbol(fromProp),
-          to: this.checker.getTypeOfSymbol(toProp),
-          depth: edge.depth + 1,
-        });
+    // declares even when the program never reads them. A whole-object
+    // demand reads every member the target declares; a subset demand reads
+    // the members recorded for it. The two sets are walked as themselves —
+    // their element type differs, and a union of them has no single
+    // iteration layout.
+    if (toWhole !== undefined) {
+      for (const member of this.memberNames(edge.to)) this.demandMember(edge, member, seen, site);
+    } else {
+      const stored = this.state.demands.get(toId);
+      if (stored !== undefined)
+        for (const member of stored) this.demandMember(edge, member, seen, site);
     }
     if (edge.depth > 0) {
       if (this.walkedInduced.has(key)) return;
@@ -1063,6 +1062,28 @@ class DemandFixpoint {
     const toArgs = this.typeArguments(edge.to);
     for (let i = 0; i < Math.min(fromArgs.length, toArgs.length); i++)
       this.addEdge({ from: fromArgs[i]!, to: toArgs[i]!, depth: edge.depth + 1 });
+  }
+
+  /** One member of a propagation edge: the source is read for it, and the
+   * pair's property types get their own edge. */
+  private demandMember(
+    edge: FlowEdge,
+    member: string,
+    seen: Set<string>,
+    site: SrcLoc | null,
+  ): void {
+    if (seen.has(member)) return;
+    seen.add(member);
+    this.work++;
+    this.demand(edge.from, member, site);
+    const fromProp = this.prop(edge.from, member);
+    const toProp = this.prop(edge.to, member);
+    if (fromProp !== undefined && toProp !== undefined)
+      this.addEdge({
+        from: this.checker.getTypeOfSymbol(fromProp),
+        to: this.checker.getTypeOfSymbol(toProp),
+        depth: edge.depth + 1,
+      });
   }
 
   private prop(type: ts.Type, member: string): ts.Symbol | undefined {
@@ -1107,7 +1128,8 @@ class DemandFixpoint {
   private recordCycle(type: ts.Type): void {
     const id = (type as { id?: number }).id;
     if (id === undefined || this.state.cycles.has(id)) return;
-    const members = [...(this.state.demands.get(id) ?? [])].sort();
+    const stored = this.state.demands.get(id);
+    const members: string[] = stored === undefined ? [] : [...stored].sort();
     const symbol = type.getSymbol();
     this.state.cycles.set(id, {
       member: members[0] ?? "?",

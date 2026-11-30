@@ -60,6 +60,7 @@ import {
   typeKey,
 } from "../../ir/ir.js";
 import { dynDesc, streamTypedRefEligible } from "../../ir/analysis.js";
+import { classValueSlot, classValueSlotBits } from "../../ir/class-key-index.js";
 import { mangleClassHeldTest, mangleRecordNew, mangleRecordStruct } from "../mangle.js";
 import { BlockBuilder } from "./blocks.js";
 import {
@@ -228,18 +229,18 @@ const MAP_HEADER_FIELDS: readonly { name: string; type: string | null }[] = [
   { name: "val_kind", type: "i8" },
   { name: "traced", type: "i8" },
   { name: "flags", type: "i8" },
-  { name: "iter_depth", type: "i32" },
-  { name: "ops", type: "ptr" },
-  { name: "dyn_ops", type: "ptr" },
   { name: "nentries", type: "i32" },
   { name: "nlive", type: "i32" },
-  { name: "filter", type: "i64" },
-  { name: "entries", type: "ptr" },
-  { name: "ecap", type: "i32" },
   { name: "nbuckets", type: "i32" },
+  { name: "entries", type: "ptr" },
   { name: "buckets", type: "ptr" },
+  { name: "filter", type: "i64" },
   { name: "dense", type: "ptr" },
   { name: "ndense", type: "i32" },
+  { name: "ecap", type: "i32" },
+  { name: "ops", type: "ptr" },
+  { name: "dyn_ops", type: "ptr" },
+  { name: "iter_depth", type: "i32" },
   { name: "head", type: "i32" },
 ];
 const MAP_HEADER = {
@@ -247,15 +248,15 @@ const MAP_HEADER = {
   keyKind: 1,
   valKind: 2,
   traced: 3,
-  iterDepth: 5,
-  dynOps: 7,
-  nentries: 8,
-  nlive: 9,
+  iterDepth: 16,
+  dynOps: 15,
+  nentries: 5,
+  nlive: 6,
 } as const;
 /** The header fields that describe a storage's layout and hold its entries:
  * everything but the reference count, `traced`, the flags and the iteration
  * depth, which belong to the collection object. */
-const MAP_HEADER_LAYOUT: readonly number[] = [1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+const MAP_HEADER_LAYOUT: readonly number[] = [1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17];
 
 /** Union arm kinds whose matchers reject every plain dyn object
  * (trustedArmByLiteral). */
@@ -1503,7 +1504,7 @@ export class LlDyn {
   private mapHeaderField(B: BlockBuilder, map: string, index: number): string {
     const p = B.tmp();
     B.line(
-      `${p} = getelementptr inbounds { ${this.S}, i8, i8, i8, i8, i32, ptr, ptr, i32, i32, i64, ptr, i32, i32, ptr, ptr, i32, i32 }, ptr ${map}, i32 0, i32 ${index} ; ${MAP_HEADER_FIELDS[index]!.name}`,
+      `${p} = getelementptr inbounds { ${this.S}, i8, i8, i8, i8, i32, i32, i32, ptr, ptr, i64, ptr, i32, i32, ptr, ptr, i32, i32 }, ptr ${map}, i32 0, i32 ${index} ; ${MAP_HEADER_FIELDS[index]!.name}`,
     );
     return p;
   }
@@ -3535,10 +3536,56 @@ export class LlDyn {
       // construction through the slot can call its thunk with the base
       // constructor's arguments; any other subclass fails the check.
       const subclasses = host.classValueSubtypes(t.className);
-      if (subclasses.length > 0) {
+      const subKeyOf = (className: string) => host.cstr(typeKey({ kind: "classval", className }));
+      if (subclasses.length >= 8) {
+        // An indexed table rather than one exact key test per subclass: the
+        // class value's key selects a slot with the same fold the generated
+        // class tables use, and the slot's classes keep their exact key
+        // tests, so a slot shared by two keys, and a value that is no
+        // compiled class, reach the base check exactly as the chain did.
+        host.declare(`declare zeroext i1 @scr_dyn_class_is(ptr, ptr)`);
+        host.declare(`declare i32 @scr_dyn_class_value_slot(ptr, i32)`);
+        const keys = subclasses.map(subKeyOf);
+        const slotBits = classValueSlotBits(subclasses.length + 1);
+        const bySlot = new Map<number, number[]>();
+        for (let i = 0; i < subclasses.length; i++) {
+          const slot = classValueSlot(
+            typeKey({ kind: "classval", className: subclasses[i]! }),
+            slotBits,
+          );
+          const ofSlot = bySlot.get(slot);
+          if (ofSlot === undefined) bySlot.set(slot, [i]);
+          else ofSlot.push(i);
+        }
+        const hashed = B.tmp();
+        B.line(`${hashed} = call i32 @scr_dyn_class_value_slot(ptr %d, i32 ${slotBits})`);
+        const base = B.newLabel("cv.base");
+        const cases = [...bySlot.keys()].sort((left, right) => left - right);
+        const entries = cases.map((slot) => `i32 ${slot}, label %${B.newLabel("cv.c")}`);
+        const caseLabels = entries.map((entry) => entry.slice(entry.indexOf("label %") + 7));
+        B.line(`switch i32 ${hashed}, label %${base} [ ${entries.join(" ")} ]`);
+        cases.forEach((slot, at) => {
+          const ofSlot = bySlot.get(slot)!;
+          // Every key of a slot keeps its exact test, in the chain's order;
+          // the last one falls through to the base check.
+          const tests = ofSlot.map((_, k) => (k === 0 ? caseLabels[at]! : B.newLabel("cv.n")));
+          ofSlot.forEach((i, k) => {
+            B.startBlock(tests[k]!);
+            const matched = B.tmp();
+            B.line(`${matched} = call zeroext i1 @scr_dyn_class_is(ptr %d, ptr ${keys[i]})`);
+            const yes = B.newLabel("cv.yes");
+            B.condBr(matched, yes, k + 1 < ofSlot.length ? tests[k + 1]! : base);
+            B.startBlock(yes);
+            const sub = B.tmp();
+            B.line(`${sub} = call ptr @scr_dyn_class_check(ptr %d, ptr ${keys[i]}, ptr %path)`);
+            B.line(`ret ptr ${sub}`);
+          });
+        });
+        B.startBlock(base);
+      } else if (subclasses.length > 0) {
         host.declare(`declare zeroext i1 @scr_dyn_class_is(ptr, ptr)`);
         for (const className of subclasses) {
-          const subKey = host.cstr(typeKey({ kind: "classval", className }));
+          const subKey = subKeyOf(className);
           const matched = B.tmp();
           B.line(`${matched} = call zeroext i1 @scr_dyn_class_is(ptr %d, ptr ${subKey})`);
           const yes = B.newLabel("sub.yes");

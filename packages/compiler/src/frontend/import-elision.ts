@@ -713,10 +713,19 @@ function elideCandidates(
               ]
             : (node as ts.UnionTypeNode).types.nodes;
         let name: ts.EntityName | null = null;
+        const isIntersection = node.kind === ts.SyntaxKind.IntersectionType;
         for (const raw of parts) {
           let part = raw;
           while (ts.isParenthesizedTypeNode(part)) part = part.type;
-          if (part.kind === ts.SyntaxKind.NeverKeyword) continue;
+          // The serializer reads never and unknown the way tsc's metadata
+          // serializer does: `never` is skipped in a union and answers
+          // void 0 (naming no value) in an intersection; `unknown` answers
+          // Object in a union and is skipped in an intersection.
+          if (part.kind === ts.SyntaxKind.NeverKeyword) {
+            if (isIntersection) return;
+            continue;
+          }
+          if (part.kind === ts.SyntaxKind.UnknownKeyword && isIntersection) continue;
           if (!ts.isTypeReferenceNode(part) || !isClassValueReference(part)) return;
           if (name === null) name = part.typeName;
           else if (name.getText() !== part.typeName.getText()) return;

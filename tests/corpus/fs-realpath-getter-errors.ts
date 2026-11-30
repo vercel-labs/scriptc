@@ -49,6 +49,14 @@ for (const at of [1, 2, 3]) {
     console.log("existing throw", at, error.code, options.reads);
   }
 }
+for (const at of [1, 2, 3, 4]) {
+  const options = stateful(at);
+  try {
+    console.log("native missing throw", at, "ok", realpathSync.native(missing, options as any));
+  } catch (error: any) {
+    console.log("native missing throw", at, error.code, options.reads);
+  }
+}
 let counted = 0;
 const counting = { get encoding() { counted += 1; return "utf8"; } };
 try {
@@ -57,11 +65,13 @@ try {
   console.log("missing count", error.code, counted);
 }
 (async () => {
-  const options = stateful(2);
-  try {
-    await fspRealpath(missing, options as any);
-  } catch (error: any) {
-    console.log("promise missing", error.code, options.reads);
+  for (const at of [1, 2, 3, 4]) {
+    const options = stateful(at);
+    try {
+      console.log("promise missing throw", at, "ok", await fspRealpath(missing, options as any));
+    } catch (error: any) {
+      console.log("promise missing throw", at, error.code, options.reads);
+    }
   }
   rmSync(dir, { recursive: true, force: true });
 })();

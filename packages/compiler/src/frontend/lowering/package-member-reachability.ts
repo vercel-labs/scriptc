@@ -66,6 +66,17 @@ export type PackageMemberDemand =
 /** The most flow edges one demand propagates through before the analysis
  * stops and calls it a self-embedding cycle. */
 const MAX_FLOW_INDUCTION_DEPTH = 16;
+/** The (edge, member) carries demand re-propagation may take before the
+ * analysis gives up and keeps every member (SCRIPTC_PACKAGE_MEMBER_BUDGET
+ * lowers it for tests). */
+/** The most types one analysis walks before it keeps every member: a larger
+ * program's demand propagation is not bounded by a useful budget. */
+const MAX_ANALYSIS_TYPES = 20_000;
+function flowWorkBudget(): number {
+  const text = process.env["SCRIPTC_PACKAGE_MEMBER_BUDGET"];
+  const parsed = text === undefined ? NaN : Number(text);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 500_000;
+}
 /** The most literal keys an element access or `in` may enumerate. */
 const MAX_LITERAL_KEYS = 64;
 /** The most rounds of fixpoint + deferred-method waking. */
@@ -222,9 +233,15 @@ export function computePackageMemberReachability(
   const analysis = new PackageMemberReachability(checker, isStdlibFile, state);
   const walker = new ReachabilityWalker(checker, isStdlibFile, state, analysis);
   walker.run(moduleOrder, entry);
+  // A program with a very large package-record surface keeps every member:
+  // re-propagating its demands is not bounded by any useful budget, and the
+  // analysis never trades a package field for narrowing.
+  // A cheap size gate: the property enumeration that would name the package
+  // records exactly is itself too expensive at this scale.
+  if (state.types.size > MAX_ANALYSIS_TYPES) return null;
   const fixpoint = new DemandFixpoint(checker, state);
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    fixpoint.run();
+    if (!fixpoint.run()) return null;
     if (!walker.wakeDeferredMembers(analysis, state)) break;
   }
   return analysis;
@@ -826,73 +843,123 @@ class ReachabilityWalker {
  * ---------------------------------------------------------------------- */
 
 class DemandFixpoint {
-  private readonly processed = new Set<string>();
+  /** Every edge ever added, by the target type id. */
+  private readonly incoming = new Map<number, FlowEdge[]>();
+  /** Per edge, the target members already carried into the source: an edge
+   * is re-walked when the target's demand set or whole-object status grows,
+   * so a member demanded later still flows back through it. */
+  private readonly carried = new Map<string, Set<string>>();
+  /** Edges whose function and container flows were induced (once each). */
+  private readonly composites = new Set<string>();
+  /** Induced edges (depth > 0) are walked once: their targets' demands were
+   * settled when they were induced, and re-walking them multiplies the work
+   * without covering a source-level path. Walk edges (depth 0) are the ones a
+   * later demand flows back through. */
+  private readonly walkedInduced = new Set<string>();
+  /** Targets whose demands grew since their edges were last walked. */
+  private readonly dirty: number[] = [];
+  private readonly dirtySet = new Set<number>();
   private readonly sources = new Map<number, ts.Type[]>();
+  /** Whole-object targets already queued for their sources. */
+  private readonly wholeScheduled = new Set<number>();
+  /** (edge, member) pairs carried this run, against the work budget. */
+  private work = 0;
+  /** getPropertyOfType answers by type id and member: every edge asks the
+   * checker the same questions. */
+  private readonly propCache = new Map<number, Map<string, ts.Symbol | undefined>>();
 
   constructor(
     private readonly checker: ts.TypeChecker,
     private readonly state: DemandState,
   ) {}
 
-  run(): void {
-    let changed = true;
-    let guard = 0;
-    while (changed && this.state.pendingFlows.length > 0) {
-      if (guard++ > 256) break;
-      changed = false;
-      const edges = this.state.pendingFlows;
-      this.state.pendingFlows = [];
-      for (const edge of edges) {
-        if (edge.depth > MAX_FLOW_INDUCTION_DEPTH) {
-          this.recordCycle(edge.to);
-          continue;
-        }
-        if (this.propagate(edge)) changed = true;
+  /** True when the demands settled. A false answer means the analysis could
+   * not settle them inside its work budget and the caller keeps every
+   * member: an over-budget program loses the narrowing, never a field a
+   * package can read. */
+  run(): boolean {
+    for (const id of this.state.demands.keys()) this.markDirty(id);
+    this.work = 0;
+    for (;;) {
+      if (this.state.pendingFlows.length > 0) {
+        for (const edge of this.state.pendingFlows) this.addEdge(edge);
+        this.state.pendingFlows = [];
       }
-      // A whole-object target demands its property names on every source
-      // flowing into it.
-      for (const [id, whole] of this.state.whole) {
-        const target = this.state.types.get(id);
-        if (target === undefined) continue;
-        for (const source of this.sources.get(id) ?? []) {
-          for (const name of this.memberNames(target))
-            if (this.demand(source, name, whole.site)) changed = true;
+      // A whole-object target demands all its names from every source, once.
+      for (const id of this.state.whole.keys())
+        if (!this.wholeScheduled.has(id)) {
+          this.wholeScheduled.add(id);
+          this.markDirty(id);
         }
-      }
+      if (this.dirty.length === 0) return true;
+      if (this.work > flowWorkBudget()) return false;
+      const id = this.dirty.pop()!;
+      this.dirtySet.delete(id);
+      const edges = this.incoming.get(id) ?? [];
+      // Walking an edge costs whatever it enumerates, so the budget counts
+      // edge walks as well as carried members.
+      this.work += edges.length;
+      for (const edge of edges) this.propagate(edge);
     }
   }
 
-  private propagate(edge: FlowEdge): boolean {
-    const fromId = (edge.from as { id?: number }).id;
+  private markDirty(id: number): void {
+    if (this.dirtySet.has(id)) return;
+    this.dirtySet.add(id);
+    this.dirty.push(id);
+  }
+
+  private addEdge(edge: FlowEdge): void {
     const toId = (edge.to as { id?: number }).id;
-    if (fromId === undefined || toId === undefined) return false;
+    if (toId === undefined) return;
+    if (edge.depth > MAX_FLOW_INDUCTION_DEPTH) {
+      this.recordCycle(edge.to);
+      return;
+    }
+    let edges = this.incoming.get(toId);
+    if (edges === undefined) this.incoming.set(toId, (edges = []));
+    edges.push(edge);
     let sources = this.sources.get(toId);
     if (sources === undefined) this.sources.set(toId, (sources = []));
     if (!sources.includes(edge.from)) sources.push(edge.from);
-    const key = `${fromId}>${toId}`;
-    if (this.processed.has(key)) return false;
-    this.processed.add(key);
+    this.markDirty(toId);
+  }
 
-    let changed = false;
-    const toDemand = this.state.demands.get(toId);
+  private propagate(edge: FlowEdge): void {
+    const fromId = (edge.from as { id?: number }).id;
+    const toId = (edge.to as { id?: number }).id;
+    if (fromId === undefined || toId === undefined) return;
+    const key = `${fromId}>${toId}`;
+    let seen = this.carried.get(key);
+    if (seen === undefined) this.carried.set(key, (seen = new Set()));
     const toWhole = this.state.whole.get(toId);
-    const members = toWhole !== undefined ? this.memberNames(edge.to) : [...(toDemand ?? [])];
+    const members =
+      toWhole !== undefined ? this.memberNames(edge.to) : (this.state.demands.get(toId) ?? []);
     for (const member of members) {
-      if (this.demand(edge.from, member, toWhole?.site ?? null)) changed = true;
-      const fromProp = this.checker.getPropertyOfType(edge.from, member);
-      const toProp = this.checker.getPropertyOfType(edge.to, member);
+      if (seen.has(member)) continue;
+      seen.add(member);
+      this.work++;
+      this.demand(edge.from, member, toWhole?.site ?? null);
+      const fromProp = this.prop(edge.from, member);
+      const toProp = this.prop(edge.to, member);
       if (fromProp !== undefined && toProp !== undefined)
-        this.state.pendingFlows.push({
+        this.addEdge({
           from: this.checker.getTypeOfSymbol(fromProp),
           to: this.checker.getTypeOfSymbol(toProp),
           depth: edge.depth + 1,
         });
     }
+    if (edge.depth > 0) {
+      if (this.walkedInduced.has(key)) return;
+      this.walkedInduced.add(key);
+    }
+    if (this.composites.has(key)) return;
+    this.composites.add(key);
     // Functions: returns covariant, parameters contravariant.
     const fromSigs = this.checker.getCallSignatures(edge.from);
     const toSigs = this.checker.getCallSignatures(edge.to);
     for (let i = 0; i < Math.min(fromSigs.length, toSigs.length); i++) {
-      this.state.pendingFlows.push({
+      this.addEdge({
         from: this.checker.getReturnTypeOfSignature(toSigs[i]!),
         to: this.checker.getReturnTypeOfSignature(fromSigs[i]!),
         depth: edge.depth + 1,
@@ -900,7 +967,7 @@ class DemandFixpoint {
       const fromParams = fromSigs[i]!.getParameters();
       const toParams = toSigs[i]!.getParameters();
       for (let p = 0; p < Math.min(fromParams.length, toParams.length); p++)
-        this.state.pendingFlows.push({
+        this.addEdge({
           from: this.checker.getTypeOfSymbol(toParams[p]!),
           to: this.checker.getTypeOfSymbol(fromParams[p]!),
           depth: edge.depth + 1,
@@ -910,8 +977,17 @@ class DemandFixpoint {
     const fromArgs = this.typeArguments(edge.from);
     const toArgs = this.typeArguments(edge.to);
     for (let i = 0; i < Math.min(fromArgs.length, toArgs.length); i++)
-      this.state.pendingFlows.push({ from: fromArgs[i]!, to: toArgs[i]!, depth: edge.depth + 1 });
-    return changed;
+      this.addEdge({ from: fromArgs[i]!, to: toArgs[i]!, depth: edge.depth + 1 });
+  }
+
+  private prop(type: ts.Type, member: string): ts.Symbol | undefined {
+    const id = (type as { id?: number }).id;
+    const answer = this.checker.getPropertyOfType(type, member);
+    if (id === undefined) return answer;
+    let byMember = this.propCache.get(id);
+    if (byMember === undefined) this.propCache.set(id, (byMember = new Map()));
+    byMember.set(member, answer);
+    return answer;
   }
 
   private typeArguments(type: ts.Type): readonly ts.Type[] {
@@ -936,6 +1012,7 @@ class DemandFixpoint {
     if (set === undefined) this.state.demands.set(id, (set = new Set()));
     if (set.has(member)) return false;
     set.add(member);
+    this.markDirty(id);
     void site;
     return true;
   }

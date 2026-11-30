@@ -3740,6 +3740,29 @@ void scr_child_bridge_stream_closed(ScrChild *c) {
 
 static void scr_child_fire_close_in(ScrChild *c);
 
+/* The exit/close lists an emission delivers to, retained one reference each:
+ * a listener that removes listeners (removeAllListeners included) from its
+ * callback empties the live registry but cannot end the array under the
+ * loop, and every listener the emission began with still runs — Node's
+ * snapshot semantics. */
+static ScrChildExitEntry *scr_child_exit_snapshot(ScrChildExitEntry *entries, size_t n,
+                                                  size_t *held) {
+  *held = n;
+  if (n == 0) return NULL;
+  ScrChildExitEntry *snapshot = malloc(n * sizeof *snapshot);
+  if (snapshot == NULL) scr_child_oom();
+  for (size_t i = 0; i < n; i++) {
+    snapshot[i].cb = scr_closure_retain(entries[i].cb);
+    snapshot[i].fn = entries[i].fn;
+  }
+  return snapshot;
+}
+
+static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t n) {
+  for (size_t i = 0; i < n; i++) scr_closure_release(snapshot[i].cb);
+  free(snapshot);
+}
+
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
   ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
@@ -3756,11 +3779,14 @@ static void scr_child_fire_close_in(ScrChild *c) {
   /* Node counts the channel toward 'close' only through its EOF read; a
    * channel disconnected from this side never reports one, so 'close'
    * never fires. */
-  size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : c->n_close;
+  size_t held = 0;
+  ScrChildExitEntry *snapshot = scr_child_exit_snapshot(c->close_cbs, c->n_close, &held);
+  size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : held;
   for (size_t i = 0; i < n; i++) {
-    c->close_cbs[i].fn(c->close_cbs[i].cb, has_code, code, c->exit_signal);
+    snapshot[i].fn(snapshot[i].cb, has_code, code, c->exit_signal);
     if (scr_exc_pending()) break;
   }
+  scr_child_exit_snapshot_release(snapshot, held);
   scr_child_drop_close_listeners(c);
   scr_child_release(c); /* the closing/settle registry's reference */
 }
@@ -3865,10 +3891,22 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    size_t err_held = c->n_err;
+    ScrChildErrEntry *err_snapshot = NULL;
+    if (err_held > 0) {
+      err_snapshot = malloc(err_held * sizeof *err_snapshot);
+      if (err_snapshot == NULL) scr_child_oom();
+      for (size_t i = 0; i < err_held; i++) {
+        err_snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
+        err_snapshot[i].fn = c->err_cbs[i].fn;
+      }
+    }
+    for (size_t i = 0; i < err_held; i++) {
+      err_snapshot[i].fn(err_snapshot[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
+    for (size_t i = 0; i < err_held; i++) scr_closure_release(err_snapshot[i].cb);
+    free(err_snapshot);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);
@@ -3876,10 +3914,13 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_err_code = NULL;
     if (!scr_exc_pending()) scr_exec_file_fire(c);
   } else {
-    for (size_t i = 0; i < c->n_exit; i++) {
-      c->exit_cbs[i].fn(c->exit_cbs[i].cb, c->has_code, c->code, c->exit_signal);
+    size_t exit_held = 0;
+    ScrChildExitEntry *exit_snapshot = scr_child_exit_snapshot(c->exit_cbs, c->n_exit, &exit_held);
+    for (size_t i = 0; i < exit_held; i++) {
+      exit_snapshot[i].fn(exit_snapshot[i].cb, c->has_code, c->code, c->exit_signal);
       if (scr_exc_pending()) break;
     }
+    scr_child_exit_snapshot_release(exit_snapshot, exit_held);
 #ifdef SCR_CHILD_STREAM_FLOW
     if (!scr_exc_pending() && c->exec_cb != NULL) {
       scr_child_flow_exec_flush(c->out_stream);
@@ -8006,6 +8047,29 @@ void scr_child_bridge_stream_closed(ScrChild *c) {
 
 static void scr_child_fire_close_in(ScrChild *c);
 
+/* The exit/close lists an emission delivers to, retained one reference each:
+ * a listener that removes listeners (removeAllListeners included) from its
+ * callback empties the live registry but cannot end the array under the
+ * loop, and every listener the emission began with still runs — Node's
+ * snapshot semantics. */
+static ScrChildExitEntry *scr_child_exit_snapshot(ScrChildExitEntry *entries, size_t n,
+                                                  size_t *held) {
+  *held = n;
+  if (n == 0) return NULL;
+  ScrChildExitEntry *snapshot = malloc(n * sizeof *snapshot);
+  if (snapshot == NULL) scr_child_oom();
+  for (size_t i = 0; i < n; i++) {
+    snapshot[i].cb = scr_closure_retain(entries[i].cb);
+    snapshot[i].fn = entries[i].fn;
+  }
+  return snapshot;
+}
+
+static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t n) {
+  for (size_t i = 0; i < n; i++) scr_closure_release(snapshot[i].cb);
+  free(snapshot);
+}
+
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
   ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
@@ -8022,11 +8086,14 @@ static void scr_child_fire_close_in(ScrChild *c) {
   /* Node counts the channel toward 'close' only through its EOF read; a
    * channel disconnected from this side never reports one, so 'close'
    * never fires. */
-  size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : c->n_close;
+  size_t held = 0;
+  ScrChildExitEntry *snapshot = scr_child_exit_snapshot(c->close_cbs, c->n_close, &held);
+  size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : held;
   for (size_t i = 0; i < n; i++) {
-    c->close_cbs[i].fn(c->close_cbs[i].cb, has_code, code, c->exit_signal);
+    snapshot[i].fn(snapshot[i].cb, has_code, code, c->exit_signal);
     if (scr_exc_pending()) break;
   }
+  scr_child_exit_snapshot_release(snapshot, held);
   scr_child_drop_close_listeners(c);
   scr_child_release(c); /* the closing/settle registry's reference */
 }
@@ -8126,10 +8193,22 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    size_t err_held = c->n_err;
+    ScrChildErrEntry *err_snapshot = NULL;
+    if (err_held > 0) {
+      err_snapshot = malloc(err_held * sizeof *err_snapshot);
+      if (err_snapshot == NULL) scr_child_oom();
+      for (size_t i = 0; i < err_held; i++) {
+        err_snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
+        err_snapshot[i].fn = c->err_cbs[i].fn;
+      }
+    }
+    for (size_t i = 0; i < err_held; i++) {
+      err_snapshot[i].fn(err_snapshot[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
+    for (size_t i = 0; i < err_held; i++) scr_closure_release(err_snapshot[i].cb);
+    free(err_snapshot);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);
@@ -8137,10 +8216,13 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_err_code = NULL;
     if (!scr_exc_pending()) scr_exec_file_fire(c);
   } else {
-    for (size_t i = 0; i < c->n_exit; i++) {
-      c->exit_cbs[i].fn(c->exit_cbs[i].cb, c->has_code, c->code, c->exit_signal);
+    size_t exit_held = 0;
+    ScrChildExitEntry *exit_snapshot = scr_child_exit_snapshot(c->exit_cbs, c->n_exit, &exit_held);
+    for (size_t i = 0; i < exit_held; i++) {
+      exit_snapshot[i].fn(exit_snapshot[i].cb, c->has_code, c->code, c->exit_signal);
       if (scr_exc_pending()) break;
     }
+    scr_child_exit_snapshot_release(exit_snapshot, exit_held);
 #ifdef SCR_CHILD_STREAM_FLOW
     if (!scr_exc_pending() && c->exec_cb != NULL) {
       scr_child_flow_exec_flush(c->out_stream);

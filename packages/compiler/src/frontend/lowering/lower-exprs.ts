@@ -2,6 +2,10 @@ import {
   lowerCjsExportsObjectCall,
   lowerCjsExportsObjectRead,
 } from "./cjs-exports-object-value.js";
+import {
+  lowerCjsPartialCycleMemberCall,
+  lowerCjsPartialCycleMemberRead,
+} from "./cjs-exports-object.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import {
   arrayClassMemberOwner,
@@ -28,7 +32,7 @@ import { InternalCompilerError } from "../../errors.js";
  * ToBoolean/ToString coercion helpers, and field/element reads and writes
  * (FieldTarget). */
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses } from "../outer-expressions.js";
+import { withoutParentheses, withoutParenthesesAsSatisfiesNonNull } from "../outer-expressions.js";
 import { checkedPrivateReceiver, localPrivateBrandClass } from "./private-brands.js";
 import { staticCondition } from "./static-typeof.js";
 import { noteBuiltinMemberWrite } from "./builtin-member-writes.js";
@@ -112,7 +116,11 @@ import {
 import { cjsNamespaceImportDep, nsMemberIdentOf } from "./lower-namespaces.js";
 import { bindingNeverReassigned } from "./binding-analysis.js";
 import { implicitMonoFile } from "./generic-functions.js";
-import { lowerPrimitiveUnionNumber, lowerTaggedTemplate } from "./lower-calls.js";
+import {
+  lowerAwaitedVoidTruthinessCall,
+  lowerPrimitiveUnionNumber,
+  lowerTaggedTemplate,
+} from "./lower-calls.js";
 import { unitOnlyUnion } from "../type-mapper.js";
 import { lowerYield } from "./lower-generators.js";
 import { unionWideningTags } from "../../ir/analysis.js";
@@ -120,6 +128,7 @@ import { isSafeToDiscard, isSafeToRepeat } from "./expressions/evaluation-safety
 import { everyExprChild } from "../../ir/traverse.js";
 import { importMetaValue } from "./import-meta.js";
 import { declareContextLocal } from "./function-context.js";
+import { mayResolveThroughThen } from "./promise-resolution.js";
 import { hasOptionalChainGuard, isOptionalChainTail } from "./expressions/optional-chains.js";
 import { classToStringConversion, classUnionToString } from "./class-to-primitive.js";
 import { lowerCjsTopLevelThis, lowerRequireCacheElement } from "./lower-node-module.js";
@@ -199,7 +208,12 @@ export {
   lowerPrefixUnary,
 } from "./expressions/updates.js";
 import { lowerDeleteExpression } from "./primitive-throws.js";
-import { awaitDynThenable, awaitTypedThenable, programMayDefineThenables } from "./thenables.js";
+import {
+  awaitDynThenable,
+  awaitTypedThenable,
+  programMayDefineThenables,
+  thenableParts,
+} from "./thenables.js";
 import { awaitsChildThenable } from "./handle-properties.js";
 export { lowerInstanceOf } from "./expressions/relational.js";
 
@@ -372,6 +386,41 @@ function lowerExprAttemptsExceeded(lowerer: Lowerer): void {
   }
   lowerExprAttemptsSpent = true;
   refuseSpentLowering(lowerer);
+}
+
+/** Node's ReferenceError for a member read whose receiver is a require
+ * binding that has not returned yet. The binding is alias plumbing with no
+ * storage, and a module-member read resolves the member without reading the
+ * binding, so the check is emitted before the read instead: module.tdzCheck
+ * throws while the binding is in its TDZ. */
+function requireReceiverDoneCheck(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  loc: SrcLoc,
+): { check: IrStmt; id: ts.Identifier; flag: IrGlobal } | null {
+  if (lowerer.requireTdzDone.size === 0) return null;
+  const id = withoutParenthesesAsSatisfiesNonNull(receiver);
+  if (!ts.isIdentifier(id)) return null;
+  const flag = lowerer.requireTdzDone.get(id);
+  if (flag === undefined) return null;
+  return {
+    id,
+    flag,
+    check: {
+      kind: "exprStmt",
+      expr: {
+        kind: "intrinsic",
+        name: "module.tdzCheck",
+        args: [
+          { kind: "varRef", localId: flag.id, type: BOOL, loc },
+          { kind: "strLit", value: id.text, type: STRING, loc },
+        ],
+        type: VOID,
+        loc,
+      },
+      loc,
+    },
+  };
 }
 
 export function lowerExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr {
@@ -646,6 +695,39 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     const element = assertedElementOperand(lowerer, expr, loc);
     if (element) return element;
     const inner = lowerer.lowerExpr(expr.expression);
+    // `record[key]!` on a checked-dynamic dictionary: `!` performs no check,
+    // so the read keeps its runtime value (undefined for a missing key) and
+    // the consumer decides what it observes. A numeric use coerces with
+    // ToNumber (one inline unbox for a present number; NaN for a missing
+    // key, exactly what `undefined + n` computes), while a value or string
+    // use sees the undefined itself (String(x) is "undefined"). This is the
+    // fast path the scalar-union extraction replaced.
+    if (inner.type.kind === "dyn" && assertedDictionaryRead(lowerer, expr.expression)) {
+      const asserted = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      if (assertedDictionaryReadUse(lowerer, expr) === "raw") {
+        // A value or string use observes the runtime value, so the read
+        // keeps the index value's own arms and the undefined arm: typeof
+        // answers "undefined", String() and templates print it, JSON omits
+        // an object member, and a typed argument receives the absence as
+        // the record's own missing-key read does. The armed value only
+        // serves non-hot uses.
+        const declared = assertedDictionaryReadType(lowerer, expr.expression);
+        // The dictionary crossed the checker through a cast, so a present
+        // cell may hold null whatever the index value type says: the raw
+        // value keeps the null arm beside the undefined one, and String(),
+        // templates, equality and JSON observe it as Node does.
+        const withNull = declared === null ? null : (lowerer.withNullArmOf(declared) ?? declared);
+        const armed = withNull === null ? null : (lowerer.withUndefinedArmOf(withNull) ?? withNull);
+        return armed !== null ? lowerer.coerceToExpected(inner, armed) : inner;
+      }
+      if (asserted !== null && numericAssertionType(lowerer, asserted))
+        // ToNumber with the missing key answered as NaN on the inline fast
+        // path (js.toNumberOrNaN), so the read stays unboxed: a present
+        // number unboxes in place, `undefined` is NaN and `null` is 0,
+        // exactly what the arithmetic computes.
+        return { kind: "libCall", fn: "dyn.toNumberOrNaN", args: [inner], type: F64, loc };
+      return inner;
+    }
     if (inner.type.kind === "union") {
       // `!` performs no runtime check: a missing array element stays
       // undefined where its destination can hold it.
@@ -909,7 +991,27 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     }
     const uniformAll = lowerAwaitedUniformPromiseAll(lowerer, expr);
     if (uniformAll) return uniformAll;
+    // A void-typed call whose awaited result a truthiness test reads: the
+    // call runs through the checked-dynamic invocation and the await
+    // adopts its value, which the test reads (lower-calls.ts).
+    const awaitedVoid = lowerAwaitedVoidTruthinessCall(lowerer, expr, loc);
+    if (awaitedVoid !== null) return awaitedVoid;
     const value = lowerer.lowerExpr(expr.expression);
+    // A module namespace whose static type shows no `then` but may HOLD a
+    // callable one at run time: Node's await adopts it, and a namespace has
+    // no promise lowering, so the plain path would resolve with the
+    // namespace itself and fail on the first use that needs a primitive.
+    // The awaited value could not fit the declared type either, so the shape
+    // refuses by name.
+    if (
+      value.type.kind === "moduleNs" &&
+      mayResolveThroughThen(lowerer, lowerer.typeOf(expr.expression))
+    )
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        "awaiting a module namespace whose static type shows no `then` but may hold a callable one at run time (Node adopts it as a thenable, so the awaited value would not be the namespace)",
+      );
     // A promise-or-absent union (`Promise<T> | undefined` values, calls
     // of `(...) => Promise<void> | void` callbacks): the await handles
     // both arms — the promise arm parks like any await, a unit arm takes
@@ -1002,6 +1104,16 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
         const adopted = awaitTypedThenable(lowerer, expr, value, loc);
         if (adopted !== null) return adopted;
       }
+      // A thenable this lowering cannot carry into checked-dynamic form (a
+      // union with a thenable arm, a value whose type has no dynamic
+      // representation) would otherwise take the non-thenable hop below
+      // and never call its `then`: refuse by name instead.
+      if (thenableParts(lowerer, lowerer.typeOf(expr.expression), expr.expression).length > 0)
+        lowerer.unsupported(
+          "SC1090",
+          expr,
+          "awaiting a thenable whose value has no checked-dynamic form (the await would not call its 'then')",
+        );
       // A TYPED non-promise operand (`await 42`, an awaited record):
       // JS awaits non-thenables through exactly one microtask turn and
       // yields the value itself — evaluate the operand, hop, answer it.
@@ -1070,34 +1182,92 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
   if (ts.isBinaryExpression(expr))
     return lowerNewTargetComparison(lowerer, expr) ?? lowerer.lowerBinary(expr);
   if (ts.isCallExpression(expr)) {
-    // A member call of a module whose exports object some code takes calls
-    // through that object (cjs-exports-object-value.ts).
-    if (lowerer.cjsExportsObjects.size > 0) {
-      const viaObject = lowerCjsExportsObjectCall(lowerer, expr);
-      if (viaObject) return viaObject;
+    const call = (): IrExpr => {
+      // A member call of a module of a partial require() cycle calls the
+      // value the live exports object holds as it stands now.
+      if (lowerer.program.analysis.partialCjsCycleMembers.size > 0) {
+        const viaPartial = lowerCjsPartialCycleMemberCall(lowerer, expr);
+        if (viaPartial) return viaPartial;
+      }
+      // A member call of a module whose exports object some code takes calls
+      // through that object (cjs-exports-object-value.ts).
+      if (lowerer.cjsExportsObjects.size > 0) {
+        const viaObject = lowerCjsExportsObjectCall(lowerer, expr);
+        if (viaObject) return viaObject;
+      }
+      // `h.return?.()` on a helper object: the method exists, so the
+      // optional call is the call.
+      const helperReturn = lowerHelperReturnCall(lowerer, expr);
+      if (helperReturn) return helperReturn;
+      // The tail of an optional chain whose `?.` sits deeper
+      // (`x?.trim().toLowerCase()`): the whole tail short-circuits together.
+      if (isOptionalChainTail(lowerer, expr)) return lowerer.lowerOptionalChain(expr);
+      return lowerer.lowerCall(expr);
+    };
+    // A call evaluates its callee reference before its arguments: a
+    // require binding still in its TDZ throws here, however the callee
+    // itself is resolved.
+    const callee = expr.expression;
+    const early = requireReceiverDoneCheck(
+      lowerer,
+      ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)
+        ? callee.expression
+        : callee,
+      loc,
+    );
+    if (early === null) return call();
+    lowerer.requireTdzDone.delete(early.id);
+    try {
+      const result = call();
+      return { kind: "seqExpr", stmts: [early.check], result, type: result.type, loc };
+    } finally {
+      lowerer.requireTdzDone.set(early.id, early.flag);
     }
-    // `h.return?.()` on a helper object: the method exists, so the
-    // optional call is the call.
-    const helperReturn = lowerHelperReturnCall(lowerer, expr);
-    if (helperReturn) return helperReturn;
-    // The tail of an optional chain whose `?.` sits deeper
-    // (`x?.trim().toLowerCase()`): the whole tail short-circuits together.
-    if (isOptionalChainTail(lowerer, expr)) return lowerer.lowerOptionalChain(expr);
-    return lowerer.lowerCall(expr);
   }
   if (ts.isArrayLiteralExpression(expr)) return lowerer.lowerArrayLiteral(expr);
   if (ts.isObjectLiteralExpression(expr)) return lowerer.lowerObjectLiteral(expr);
-  if (ts.isElementAccessExpression(expr)) return lowerer.lowerElementAccess(expr);
+  if (ts.isElementAccessExpression(expr)) {
+    // The receiver of a member read is evaluated: a require binding still
+    // in its TDZ throws here, however the member itself is resolved.
+    const early = requireReceiverDoneCheck(lowerer, expr.expression, loc);
+    if (early === null) return lowerer.lowerElementAccess(expr);
+    lowerer.requireTdzDone.delete(early.id);
+    try {
+      const read = lowerer.lowerElementAccess(expr);
+      return { kind: "seqExpr", stmts: [early.check], result: read, type: read.type, loc };
+    } finally {
+      lowerer.requireTdzDone.set(early.id, early.flag);
+    }
+  }
   if (ts.isConditionalExpression(expr)) return lowerTernary(lowerer, expr);
 
   if (ts.isPropertyAccessExpression(expr)) {
-    // A member of a module whose exports object some code takes reads
-    // through that object (cjs-exports-object-value.ts).
-    if (lowerer.cjsExportsObjects.size > 0) {
-      const viaObject = lowerCjsExportsObjectRead(lowerer, expr);
-      if (viaObject) return viaObject;
+    const read = (): IrExpr => {
+      // A member of a module of a partial require() cycle reads the live
+      // exports object as it stands (cjs-exports-object.ts).
+      if (lowerer.program.analysis.partialCjsCycleMembers.size > 0) {
+        const viaPartial = lowerCjsPartialCycleMemberRead(lowerer, expr);
+        if (viaPartial) return viaPartial;
+      }
+      // A member of a module whose exports object some code takes reads
+      // through that object (cjs-exports-object-value.ts).
+      if (lowerer.cjsExportsObjects.size > 0) {
+        const viaObject = lowerCjsExportsObjectRead(lowerer, expr);
+        if (viaObject) return viaObject;
+      }
+      return lowerNewTargetName(lowerer, expr) ?? lowerPropertyAccessExpr(lowerer, expr, loc);
+    };
+    // The receiver of a member read is evaluated: a require binding still
+    // in its TDZ throws here, however the member itself is resolved.
+    const early = requireReceiverDoneCheck(lowerer, expr.expression, loc);
+    if (early === null) return read();
+    lowerer.requireTdzDone.delete(early.id);
+    try {
+      const member = read();
+      return { kind: "seqExpr", stmts: [early.check], result: member, type: member.type, loc };
+    } finally {
+      lowerer.requireTdzDone.set(early.id, early.flag);
     }
-    return lowerNewTargetName(lowerer, expr) ?? lowerPropertyAccessExpr(lowerer, expr, loc);
   }
 
   // Meta-properties, named: `new.target` reflects HOW a function was
@@ -1902,6 +2072,80 @@ function scalarUnion(lowerer: Lowerer, unionId: string): boolean {
  * value to a string (a template span, `+` with a string), "value" where the
  * consumer lowers the union itself (equality, truthiness, a comparison with
  * a string), null for other uses. */
+/** Whether the asserted type of a dictionary read is a number, or a union of
+ * a number with null and undefined: ToNumber has a value for every arm
+ * (undefined and null both convert), so a numeric use can lower inline. */
+function numericAssertionType(lowerer: Lowerer, type: IrType): boolean {
+  if (type.kind === "f64") return true;
+  if (type.kind !== "union") return false;
+  return (lowerer.unions.get(type.unionId)?.arms ?? []).every(
+    (arm) => arm.kind === "f64" || isUnitType(arm),
+  );
+}
+
+/** Whether `node` reads a checked-dynamic dictionary through its string
+ * index signature (the read #4192 arms with an undefined arm), so a
+ * surrounding non-null assertion keeps the runtime value for the consumer. */
+function assertedDictionaryRead(lowerer: Lowerer, node: ts.Expression): boolean {
+  return assertedDictionaryReadType(lowerer, node) !== null;
+}
+
+/** The declared index-signature value type of a dictionary read, or null
+ * when `node` is not one. The runtime value may be absent (undefined) or the
+ * index value's own null arm whatever the assertion claims. */
+function assertedDictionaryReadType(lowerer: Lowerer, node: ts.Expression): IrType | null {
+  let read = node;
+  while (ts.isParenthesizedExpression(read)) read = read.expression;
+  if (!ts.isElementAccessExpression(read) && !ts.isPropertyAccessExpression(read)) return null;
+  return lowerer.dynIndexSignatureValueRead(read);
+}
+
+/** How the consumer of a non-null asserted checked-dynamic dictionary read
+ * observes it: "raw" keeps the runtime value (a missing key is undefined, so
+ * String(x) is "undefined" and JSON.stringify answers undefined), "number"
+ * coerces it with ToNumber (a missing key is NaN, a present number unboxes
+ * in place). */
+function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression): "raw" | "number" {
+  const use = convertingUseOf(lowerer, expr);
+  if (use === "string" || use === "value") return "raw";
+  let outer: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  // An object literal property holds the value itself: a missing read keeps
+  // its undefined arm, so the record field widens and JSON drops it (or
+  // typeof answers "undefined"), as Node does.
+  if (ts.isPropertyAssignment(parent) && parent.initializer === outer) return "raw";
+  if (ts.isShorthandPropertyAssignment(parent)) return "raw";
+  if (ts.isCallExpression(parent) && parent.arguments.nodes.includes(outer)) {
+    const callee = parent.expression;
+    if (
+      ts.isIdentifier(callee) &&
+      callee.text === "String" &&
+      lowerer.isStdlibGlobal(callee, "String")
+    )
+      return "raw";
+    if (
+      ts.isPropertyAccessExpression(callee) &&
+      callee.name.text === "stringify" &&
+      lowerer.isStdlibGlobal(callee.expression, "JSON")
+    )
+      return "raw";
+    // The Number statics never coerce: Number.isNaN(undefined) is false, and
+    // a NaN from ToNumber would answer true.
+    if (
+      ts.isPropertyAccessExpression(callee) &&
+      lowerer.isStdlibGlobal(callee.expression, "Number")
+    )
+      return "raw";
+    // A parameter typed unknown or any receives the value itself: a typeof
+    // test through such a call must observe the undefined, not a number.
+    const contextual = lowerer.checker.getContextualType(outer);
+    if (contextual && (contextual.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) !== 0)
+      return "raw";
+  }
+  return "number";
+}
+
 function convertingUseOf(
   lowerer: Lowerer,
   expr: ts.NonNullExpression,
@@ -3178,7 +3422,9 @@ const NODE_CONSTRUCTOR_GLOBALS: ReadonlySet<string> = new Set([
   "Blob",
   "BroadcastChannel",
   "CloseEvent",
+  "CompressionStream",
   "CustomEvent",
+  "DecompressionStream",
   "DOMException",
   "Event",
   "EventTarget",
@@ -3196,6 +3442,7 @@ const NODE_CONSTRUCTOR_GLOBALS: ReadonlySet<string> = new Set([
   "TransformStream",
   "URL",
   "URLSearchParams",
+  "WebSocket",
   "WritableStream",
 ]);
 
@@ -4315,10 +4562,30 @@ export function representedClassFieldTarget(
     value.type.kind === "union"
       ? lowerer.unions.get(value.type.unionId)?.arms.filter((arm) => !isUnitType(arm))
       : [value.type];
-  const objectType = arms?.length === 1 ? arms[0] : null;
-  return objectType?.kind === "object"
-    ? classFieldTarget(lowerer, receiverNode, objectType, fieldName, value)
-    : null;
+  if (!arms?.length || !arms.every((arm) => arm.kind === "object")) return null;
+  const objectArms = arms as (IrType & { kind: "object" })[];
+  const objectType = objectArms.length === 1 ? objectArms[0]! : null;
+  if (objectType) return classFieldTarget(lowerer, receiverNode, objectType, fieldName, value);
+  // Several class arms: every arm's instance holds its nearest common
+  // base's layout, so a field that base declares is one slot in all of
+  // them. Write through the value upcast to the base (classFieldTarget's
+  // union receiver narrows to it). The chain is walked from the FIRST
+  // arm's base: the nearest base every arm shares.
+  const first = lowerer.classes.get(objectArms[0]!.className);
+  for (let base = first?.base ?? null; base !== null; base = base.base) {
+    if (
+      base.fields.has(fieldName) &&
+      objectArms.every((arm) => lowerer.isSubclassOf(arm.className, base!.def.name))
+    )
+      return classFieldTarget(
+        lowerer,
+        receiverNode,
+        { kind: "object", className: base.def.name },
+        fieldName,
+        value,
+      );
+  }
+  return null;
 }
 
 /** A STATICALLY-RESOLVABLE unique-symbol key: an identifier whose value

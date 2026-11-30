@@ -146,6 +146,12 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     "js-default-listener-arguments.cjs",
     "js-reflect-receivers.js",
     "js-loose-dynamic-primitives.js",
+    // The dictionary read lowering's jsval conversion reads the checked-
+    // dynamic layout, whose kind and value offsets follow the pointer width.
+    "asserted-dictionary-read.ts",
+    // A dictionary read with a null arm keeps its runtime value through
+    // String, JSON and numeric uses; the null cell's ToNumber is 0.
+    "json-null-arm-missing-read.ts",
     "js-promise-pending-reactions.js",
     "js-promise-all-values.js",
     "js-promise-catch-handler.js",
@@ -215,6 +221,25 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     "buffer-codec-boundaries.ts",
     "text-encode-into-boundaries.ts",
     "object-key-indexes.js",
+    // Error program state assigned through a held Error value.
+    "error-program-state-held.cjs",
+    // A private-name write through an untyped receiver keeps the brand check.
+    "dyn-private-write-brand.js",
+    // A file-scope binding from a checked-dynamic CommonJS export.
+    "cjs-dynamic-export-file-binding/main.cjs",
+    // A narrowed dynamic receiver's member read converts to the dynamic ABI.
+    "dyn-member-call-narrowed-string.js",
+    "dyn-member-call-narrowed-bytes.js",
+    // A UMD wrapper's function export with a member attached.
+    "cjs-umd-export-members/main.ts",
+    // A conditional whole export with members attached to the chosen value.
+    "cjs-conditional-whole-export-members/main.cjs",
+    // Error.prepareStackTrace program state.
+    "error-prepare-stack-trace-state.js",
+    // A private name never answers through a string key.
+    "private-name-string-key.js",
+    // The FinalizationRegistry loader shape.
+    "finalization-registry-loader-shape.js",
     "record-key-order.ts",
     "typed-array-bulk-conversion.mjs",
     "typed-array-numeric-import.ts",
@@ -307,6 +332,13 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi differential"
     "5710-map-number-keys-hashed.ts",
     // JSON writers read array slots as pointers.
     "5305-json-stringify-typed-arrays.ts",
+    // An Array subclass instance keeps its class word in the ext struct, a
+    // pointer field, and its base-typed dispatch reads the class at run time.
+    "array-subclass-base-typed-overrides.ts",
+    // An own field shadowing an Array method is read off the class view.
+    "array-subclass-field-shadowing.ts",
+    // A generic map override monomorphizes per call site on 32-bit pointers.
+    "array-subclass-generic-map.ts",
     // Comparator sorts move 64-bit slots of 32-bit pointers.
     "5360-array-sort-comparator-calls.ts",
     "5363-array-sort-comparator-writes.ts",

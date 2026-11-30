@@ -8733,8 +8733,13 @@ ScrPromise *scr_fetch_static(ScrStr *url, ScrDyn *init) {
      * stringified like any other non-BodyInit value. */
     ScrBytes *view = scr_bytes_buffer_source(body);
     if (!view) return sf_reject_now(promise, "fetch failed");
-    coerced_body = scr_dyn_new_bytes(view);
+    /* fetch() copies the body when it is called, as Node does: a mutation
+     * of the caller's ArrayBuffer afterwards must not reach the send, nor
+     * the body a 307/308 redirect replays. */
+    ScrBytes *copy = scr_bytes_copy(view);
     scr_bytes_release(view);
+    coerced_body = scr_dyn_new_bytes(copy);
+    scr_bytes_release(copy);
     body = coerced_body;
   }
   if (body_present && !form_body && body->kind != SCR_DYN_STR &&

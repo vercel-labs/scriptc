@@ -6212,8 +6212,59 @@ static bool sp_sig_key(const ScrDyn *value, const SpSigContext *ctx, SpSigKey *o
   return ok;
 }
 
+/* A DER length read strictly: short form below 0x80, otherwise the minimal
+ * long form (no leading zero byte, and a value that needed the long form). */
+static bool sp_der_len_canonical(const unsigned char **p, const unsigned char *end, size_t *out) {
+  if (*p >= end) return false;
+  unsigned char b = *(*p)++;
+  if (b < 0x80) {
+    *out = b;
+    return true;
+  }
+  size_t count = b & 0x7f;
+  if (count == 0 || count > 4 || (size_t)(end - *p) < count) return false;
+  if (**p == 0) return false;
+  size_t value = 0;
+  for (size_t i = 0; i < count; i++) value = (value << 8) | *(*p)++;
+  if (value < 0x80) return false;
+  *out = value;
+  return true;
+}
+
+/* One canonical DER INTEGER: minimal length, minimal non-negative content
+ * (one zero byte only before a value whose top bit is set). */
+static bool sp_der_int_canonical(const unsigned char **p, const unsigned char *end) {
+  if (*p >= end || **p != 0x02) return false;
+  (*p)++;
+  size_t len;
+  if (!sp_der_len_canonical(p, end, &len)) return false;
+  if ((size_t)(end - *p) < len || len == 0) return false;
+  const unsigned char *body = *p;
+  if (len >= 2 && body[0] == 0x00 && !(body[1] & 0x80)) return false;
+  if (body[0] & 0x80) return false;
+  *p = body + len;
+  return true;
+}
+
+/* A signature whose DER encoding is canonical, as OpenSSL decodes it for DSA
+ * and ECDSA: one SEQUENCE of exactly two INTEGERs, minimal and with no bytes
+ * after it. */
+static bool sp_der_sig_canonical(const unsigned char *sig, size_t len) {
+  const unsigned char *p = sig, *end = sig + len;
+  if (len < 2 || p[0] != 0x30) return false;
+  p++;
+  size_t seq;
+  if (!sp_der_len_canonical(&p, end, &seq)) return false;
+  if ((size_t)(end - p) != seq) return false;
+  const unsigned char *seq_end = p + seq;
+  if (!sp_der_int_canonical(&p, seq_end)) return false;
+  if (!sp_der_int_canonical(&p, seq_end)) return false;
+  return p == seq_end;
+}
+
 /* DER ECDSA-Sig-Value ⇄ IEEE P1363 r || s. */
 static bool sp_der_to_p1363(const unsigned char *der, size_t len, size_t size, unsigned char *out) {
+  if (!sp_der_sig_canonical(der, len)) return false;
   unsigned char *p = (unsigned char *)der;
   const unsigned char *end = der + len;
   size_t seq;
@@ -6763,6 +6814,7 @@ static bool sp_dsa_verify(SpSigKey *key, mbedtls_md_type_t md, const unsigned ch
         mbedtls_mpi_read_binary(&S, sig + q_len, q_len) != 0)
       goto done;
   } else {
+    if (!sp_der_sig_canonical(sig, sig_len)) goto done;
     unsigned char *p = (unsigned char *)sig;
     const unsigned char *end = sig + sig_len;
     size_t seq_len;
@@ -6926,6 +6978,9 @@ static bool sp_verify_hash(SpSigKey *key, mbedtls_md_type_t md, const unsigned c
     if (n < 0) return false;
     return mbedtls_pk_verify(&key->key->pk, md, hash, hash_len, der + sizeof der - n, (size_t)n) == 0;
   }
+  /* mbedTLS's own DER decoder accepts non-minimal encodings; OpenSSL's
+   * refuses them, so an EC signature must be canonical first. */
+  if (sp_is_ec(key->key) && !sp_der_sig_canonical(sig, sig_len)) return false;
   return mbedtls_pk_verify(&key->key->pk, md, hash, hash_len, sig, sig_len) == 0;
 }
 

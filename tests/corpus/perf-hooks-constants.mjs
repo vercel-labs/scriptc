@@ -1,3 +1,4 @@
+// @deferred-fences: 1
 // perf_hooks.constants: every name reads Node's value at the access site
 // (the GC kind and flag numbers @types/node declares, plus the entry-type
 // and milestone numbers the runtime object also carries), destructuring

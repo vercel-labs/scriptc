@@ -1,0 +1,17 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/void-read-boolean-tag.mjs"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call whose tag result is typed void (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-read-boolean-tag.mjs",
+    "start": 158,
+    "end": 161
+   },
+   "milestone": "later"
+  }
+ ]
+}

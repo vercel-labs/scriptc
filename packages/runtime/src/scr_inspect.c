@@ -5015,7 +5015,9 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
  * renderer, in every program that links this unit for its own printing. */
 static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
 
-void scr_inspect_install(void) { scr_optional_inspect = &scr_inspect_ops; }
+void scr_inspect_install(void) {
+  scr_optional_inspect = &scr_inspect_ops;
+}
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);

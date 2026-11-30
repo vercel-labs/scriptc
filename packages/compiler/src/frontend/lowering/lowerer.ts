@@ -11676,7 +11676,7 @@ export class Lowerer {
     // until every hop through a void-returning callee is noted, so the whole
     // chain keeps what the innermost call answers.
     const seen = new Set<ts.CallExpression>();
-    for (let changed = true; changed; ) {
+    for (let changed = true; changed;) {
       changed = false;
       for (const call of [...this.voidValueReadCalls]) {
         if (seen.has(call)) continue;

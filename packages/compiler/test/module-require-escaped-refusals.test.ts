@@ -22,7 +22,7 @@ const ESCAPES = [
   'Reflect["set"](module, "require", guard);',
   '(0, Reflect.set)(module, "require", guard);',
   'const O = ({}).constructor; O.defineProperty(module, "require", { value: guard, configurable: true, writable: true });',
-  "const fns = [Reflect.set]; fns[0](module, \"require\", guard);",
+  'const fns = [Reflect.set]; fns[0](module, "require", guard);',
   'Reflect.set.bind(null)(module, "require", guard);',
   'Reflect.set?.call(null, module, "require", guard);',
   'const holder = { module }; Object.defineProperty(holder.module, "require", { value: guard, configurable: true, writable: true });',
@@ -35,7 +35,7 @@ async function runProgram(body: string): Promise<{ ok: boolean; stderr: string }
     await writeFile(
       entry,
       [
-        'const guard = (id) => ({ readFileSync: () => `guard:${id}` });',
+        "const guard = (id) => ({ readFileSync: () => `guard:${id}` });",
         body,
         'console.log("site", String(require("fs").readFileSync.length >= 0));',
         "",

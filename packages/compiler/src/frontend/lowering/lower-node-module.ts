@@ -1460,7 +1460,10 @@ function moduleValueEscapes(lowerer: Lowerer, node: ts.Identifier): boolean {
   if (ts.isElementAccessExpression(parent) && parent.expression === node) return false;
   // A call that only READS the value (String(module), console.log(module),
   // JSON.stringify(module)) cannot install the member.
-  if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments !== undefined) {
+  if (
+    (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
+    parent.arguments !== undefined
+  ) {
     const argIndex = parent.arguments.nodes.findIndex((a) => a === node);
     if (argIndex >= 0 && parent.expression !== undefined) {
       const callee = parent.expression;

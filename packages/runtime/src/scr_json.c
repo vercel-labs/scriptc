@@ -6234,7 +6234,10 @@ static __attribute__((noinline)) void scr_record_source_hide(ScrDyn *view, const
  * the declared ones in another order than the record serializes them, or
  * holds a declared one as a non-enumerable data property: the record has
  * no place for that attribute, so the view's entry for the key keeps it
- * (scr_record_source_hide). Borrows both. */
+ * (scr_record_source_hide). A NULL table marks an index-signature shape,
+ * whose map already holds every own key: there the source is kept only for
+ * a member attribute the map cannot hold (non-enumerable or accessor).
+ * Borrows both. */
 void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
                             const size_t *lens, size_t count) {
   if (!rec || !src || src->kind != SCR_DYN_OBJ || src->v.obj.source_identity) return;
@@ -6242,15 +6245,28 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
                             sizeof *names, sizeof *lens, count };
   bool keep = false;
   size_t next = 0;
-  for (size_t i = 0; i < src->v.obj.len && !keep; i++) {
-    const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
-    const ScrDynProp *entry = &entry_prop;
-    size_t index = scr_record_source_index(&probe, entry->key, entry->key_len);
-    /* A declared accessor has no native field form: the record keeps the
-     * source so the conversion can tell adoption to refuse it. */
-    keep = index == count || index < next || !entry->enumerable ||
-           (entry->accessor && index < count);
-    next = index + 1;
+  if (!names) {
+    /* An index-signature record (no declared-field table) captures every
+     * own string key in its overflow map, in the source's own order, so
+     * the source view is needed only for an attribute the map cannot
+     * hold: a non-enumerable or accessor member, which Object.keys,
+     * URLSearchParams and the serializer must still filter. */
+    for (size_t i = 0; i < src->v.obj.len && !keep; i++) {
+      const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
+      const ScrDynProp *entry = &entry_prop;
+      keep = !entry->enumerable || entry->accessor;
+    }
+  } else {
+    for (size_t i = 0; i < src->v.obj.len && !keep; i++) {
+      const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
+      const ScrDynProp *entry = &entry_prop;
+      size_t index = scr_record_source_index(&probe, entry->key, entry->key_len);
+      /* A declared accessor has no native field form: the record keeps the
+       * source so the conversion can tell adoption to refuse it. */
+      keep = index == count || index < next || !entry->enumerable ||
+             (entry->accessor && index < count);
+      next = index + 1;
+    }
   }
   if (!keep) return;
   ScrDyn *view = scr_dyn_new_obj();
@@ -6482,10 +6498,10 @@ static ScrDyn *scr_record_source_merge(const ScrRecordSource *source, const ScrD
     ScrDyn *value = scr_dyn_obj_get(fresh, entry->key, entry->key_len);
     if (value) {
       scr_dyn_obj_set(out, entry->key, entry->key_len, scr_dyn_retain(value));
-      /* A hidden declared key stays hidden across refreshes. (The fresh
-       * snapshot holds the record's fields, so a key it has is declared.) */
-      if (!entry->enumerable && !entry->accessor)
-        scr_record_source_hide(out, entry->key, entry->key_len);
+      /* A hidden source member stays hidden across refreshes, whether it
+       * was a data property or an accessor (the copy holds the getter's
+       * value, and Node's key walks never saw the key). */
+      if (!entry->enumerable) scr_record_source_hide(out, entry->key, entry->key_len);
       continue;
     }
     if (scr_record_source_declared(source, entry->key, entry->key_len)) continue;

@@ -4324,17 +4324,27 @@ export class LlDyn {
         }
         // A closed layout cannot store undeclared keys: a source object
         // that has them stays beside the record so its reflective
-        // surfaces still observe them (scr_record_source_note).
-        if (recordMayKeepSource(shape)) {
+        // surfaces still observe them (scr_record_source_note). An
+        // index-signature layout captures every own key, so it needs the
+        // source only for the property ATTRIBUTES the overflow map has no
+        // place for (a non-enumerable or accessor member): the null name
+        // table asks for exactly that.
+        if (recordMayKeepSource(shape) || shape.indexValue) {
           this.keepsRecordSources = true;
           this.keptSourceShapes.add(t.shapeId);
-          const names = this.recordNameTable(t.shapeId, shape);
           host.declare(
             `declare void @scr_record_source_note(ptr, ptr, ptr, ptr, ${host.sizeType})`,
           );
-          B.line(
-            `call void @scr_record_source_note(ptr %r0, ptr %d, ptr ${names.names}, ptr ${names.lens}, ${host.sizeType} ${shape.fields.length})`,
-          );
+          if (shape.indexValue) {
+            B.line(
+              `call void @scr_record_source_note(ptr %r0, ptr %d, ptr null, ptr null, ${host.sizeType} 0) ; attribute capture`,
+            );
+          } else {
+            const names = this.recordNameTable(t.shapeId, shape);
+            B.line(
+              `call void @scr_record_source_note(ptr %r0, ptr %d, ptr ${names.names}, ptr ${names.lens}, ${host.sizeType} ${shape.fields.length})`,
+            );
+          }
         }
         // Index-signature shapes CAPTURE undeclared keys into the
         // overflow map.
@@ -4390,42 +4400,68 @@ export class LlDyn {
               B.br(lNo);
               B.startBlock(lNo);
             }
-            // Node's record conversion is Object.keys: only OWN
-            // ENUMERABLE string keys become entries. A source object can
-            // hold a non-enumerable data property (a credential hidden
-            // with Object.defineProperty), which must not reach the
-            // record's index-signature storage and then a query string.
-            host.declare(
-              `declare i1 @scr_dyn_obj_enumerable(ptr, ptr, ${host.sizeType})`,
-            );
-            const enumerable = B.tmp();
+            // Every own string key is captured: a keyed read of the record
+            // answers it, as Node's object does — including a non-enumerable
+            // one. The source's property attributes stay beside the record
+            // (scr_record_source_note below), so the surfaces Node filters
+            // by enumerability (Object.keys, URLSearchParams) still skip it.
+            // An ACCESSOR member stores no data value (its entry reads
+            // undefined): its property Get runs the getter, as one read of
+            // the object does.
+            host.declare(`declare ptr @scr_dyn_undefined()`);
+            host.declare(`declare ptr @scr_dyn_obj_read(ptr, ptr, ${host.sizeType})`);
+            host.declare(`declare void @scr_dyn_release(ptr)`);
+            const undef = B.tmp();
+            B.line(`${undef} = call ptr @scr_dyn_undefined()`);
+            const storedUndef = B.tmp();
+            B.line(`${storedUndef} = icmp eq ptr ${ent.value}, ${undef}`);
+            const lPre = B.currentLabel();
+            const lRead = B.newLabel("dcv.get");
+            const lHave = B.newLabel("dcv.val");
+            B.condBr(storedUndef, lRead, lHave);
+            B.startBlock(lRead);
+            const read = B.tmp();
             B.line(
-              `${enumerable} = call i1 @scr_dyn_obj_enumerable(ptr ${src}, ptr ${ent.key}, ${host.sizeType} ${ent.keyLen})`,
+              `${read} = call ptr @scr_dyn_obj_read(ptr ${src}, ptr ${ent.key}, ${host.sizeType} ${ent.keyLen}) ; value (+1)`,
             );
-            const lSkipEntry = B.newLabel("dcv.ne");
-            const lCopyEntry = B.newLabel("dcv.ec");
-            B.condBr(enumerable, lCopyEntry, lSkipEntry);
-            B.startBlock(lSkipEntry);
-            brNext();
-            B.startBlock(lCopyEntry);
+            B.br(lHave);
+            B.startBlock(lHave);
+            const held = B.tmp();
+            B.line(`${held} = phi ptr [ ${ent.value}, %${lPre} ], [ ${read}, %${lRead} ]`);
+            const owned = B.tmp();
+            B.line(`${owned} = phi ptr [ null, %${lPre} ], [ ${read}, %${lRead} ]`);
+            /** Releases the property-Get reference on every path out. */
+            const dropOwned = (): void => {
+              const lDrop = B.newLabel("dcv.drop");
+              const lDropped = B.newLabel("dcv.dropped");
+              const some = B.tmp();
+              B.line(`${some} = icmp ne ptr ${owned}, null`);
+              B.condBr(some, lDrop, lDropped);
+              B.startBlock(lDrop);
+              B.line(`call void @scr_dyn_release(ptr ${owned})`);
+              B.br(lDropped);
+              B.startBlock(lDropped);
+            };
             let ev: string;
             if (iv.kind === "dyn") {
-              ev = this.retainDyn(B, ent.value);
+              ev = this.retainDyn(B, held);
             } else {
               setPathKeyPtr(ent.key);
               if (sole)
-                this.soleOwnerGuard(B, iv, ent.value, "1", pathSlot, "Map or Set", () => {
+                this.soleOwnerGuard(B, iv, held, "1", pathSlot, "Map or Set", () => {
+                  dropOwned();
                   releaseR();
                   this.releaseIslandSource(B, src, srcOwned);
                 });
               ev = B.tmp();
               B.line(
-                `${ev} = call ${this.valTy(iv)} @${this.dynCheckHelper(iv, preserveRefs, sole)}(ptr ${ent.value}, ptr ${pathSlot})`,
+                `${ev} = call ${this.valTy(iv)} @${this.dynCheckHelper(iv, preserveRefs, sole)}(ptr ${held}, ptr ${pathSlot})`,
               );
               this.pendingBail(
                 B,
                 "dcv",
                 () => {
+                  dropOwned();
                   releaseR();
                   this.releaseIslandSource(B, src, srcOwned);
                 },
@@ -4449,6 +4485,7 @@ export class LlDyn {
               );
             }
             B.line(`call void @scr_str_release(ptr ${ek})`);
+            dropOwned();
           });
         }
         // A record built from a frozen object is frozen too, as the object it
@@ -5555,9 +5592,11 @@ export class LlDyn {
         }
         if (cyclicRec) B.line(`call void @scr_dyn_from_leave()`);
         let snapshot = d;
-        if (!shape.indexValue && !recordDynKeepsIdentity(shape)) {
+        if (!recordDynKeepsIdentity(shape)) {
           // Undeclared properties the record kept from its checked source
-          // rejoin the copy in their own-key positions.
+          // rejoin the copy in their own-key positions, and an
+          // index-signature entry the source held non-enumerable (or as an
+          // accessor) keeps that attribute in the copy.
           host.declare(`declare ptr @scr_record_source_apply(ptr, ptr)`);
           snapshot = B.tmp();
           B.line(`${snapshot} = call ptr @scr_record_source_apply(ptr ${d}, ptr %v)`);

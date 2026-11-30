@@ -10469,26 +10469,22 @@ function staticRequests7(sf: ts.SourceFile): StaticRequest7[] {
     if (ts.isImportDeclaration(stmt)) {
       if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
       const clause = stmt.importClause;
-      if (clause !== undefined) {
-        if (clause.isTypeOnly || clause.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
-        const named = clause.namedBindings;
-        const bindsValue =
-          clause.name !== undefined ||
-          named === undefined ||
-          (ts.isNamedImports(named) && named.elements.nodes.some((e) => !e.isTypeOnly));
-        if (!bindsValue) continue;
-      }
-      out.push({ stmt, spec: stmt.moduleSpecifier.text });
-    } else if (ts.isExportDeclaration(stmt)) {
-      if (stmt.isTypeOnly) continue;
-      if (stmt.moduleSpecifier === undefined || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
-      const clause = stmt.exportClause;
+      // Node's TypeScript strip mode erases a whole-statement `import type`
+      // and nothing else: an empty clause (`import {}`), a clause whose
+      // specifiers are all inline type-only (`import { type T }`), and a
+      // namespace import each leave a real `import ... from` that the
+      // loader still fetches and validates.
       if (
         clause !== undefined &&
-        ts.isNamedExports(clause) &&
-        clause.elements.nodes.every((e) => e.isTypeOnly)
+        (clause.isTypeOnly || clause.phaseModifier === ts.SyntaxKind.TypeKeyword)
       )
         continue;
+      out.push({ stmt, spec: stmt.moduleSpecifier.text });
+    } else if (ts.isExportDeclaration(stmt)) {
+      // `export type { T } from` is erased; `export { type T } from`
+      // leaves `export {} from`, which loads the target.
+      if (stmt.isTypeOnly) continue;
+      if (stmt.moduleSpecifier === undefined || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
       out.push({ stmt, spec: stmt.moduleSpecifier.text });
     }
   }
@@ -10502,7 +10498,9 @@ function requestTargetUrl7(program: ts.Program, from: ts.SourceFile, spec: strin
   const dep = resolveImport7(program, from, spec) ?? npmStaticDepSf7(program, from, spec);
   if (dep !== null) return pathToFileURL(dep.fileName).href;
   const builtin = canonicalBuiltinModule(spec);
-  return builtin === null ? null : builtin;
+  if (builtin === null) return null;
+  // Node names a builtin by its `node:` spelling in these messages.
+  return builtin.startsWith("node:") ? builtin : `node:${builtin}`;
 }
 
 function requestTargetFile7(
@@ -10553,10 +10551,46 @@ function jsonAttributeCrash7(program: ts.Program, entry: ts.SourceFile): Startup
     const json = dep !== null && dep.fileName.endsWith(".json");
     const url = requestTargetUrl7(program, sf, request.spec);
     if (url === null) return null;
-    if (dep !== null && isTypeScriptTarget7(dep.fileName)) return null;
     const loc = locOf7(request.stmt);
     const attributes = request.stmt.attributes;
     const list = attributes === undefined ? [] : attributes.attributes.nodes;
+    // A repeated attribute key is a SyntaxError of the import-attributes
+    // grammar itself, raised before any module loads.
+    {
+      const seen = new Set<string>();
+      for (const attribute of list) {
+        const key = attribute.name.text;
+        if (!seen.has(key)) {
+          seen.add(key);
+          continue;
+        }
+        return {
+          message: `Import attribute has duplicate key '${key}'`,
+          className: "%SyntaxError",
+          loc: locOf7(attribute),
+        };
+      }
+    }
+    if (dep !== null && isTypeScriptTarget7(dep.fileName)) {
+      // Node's type-stripping loader ignores an attribute VALUE on a
+      // TypeScript target (`type: "css"` still loads), but it still
+      // refuses an attribute it does not know the name of.
+      for (const attribute of list) {
+        if (attribute.name.text === "type") continue;
+        const value = ts.isStringLiteralLike(attribute.value)
+          ? attribute.value.text
+          : attribute.value.getText();
+        return {
+          message: `Import attribute "${attribute.name.text}" with value "${value}" is not supported in ${url}`,
+          className: "%TypeError",
+          code: "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+          url,
+          loc: locOf7(attribute),
+          hint: "Node's TypeScript loader ignores attribute values but not unknown attribute names",
+        };
+      }
+      return null;
+    }
     if (list.length === 0) {
       if (!json) return null;
       return {

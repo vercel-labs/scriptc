@@ -184,9 +184,9 @@ console.log(/${"(a)".repeat(300)}/.test("a"));
 
   test("a reassigned JavaScript helper's match is not traced through its old body", async () => {
     // The call runs the replacement, so the original declaration's regex
-    // says nothing about the returned match. The groups read has no
-    // lowering then; it throws its refusal instead of projecting the old
-    // body's `first` key. Node prints "ABC".
+    // says nothing about the returned match. Without the trace the groups
+    // read keeps the runtime match's own groups (`second`), never a
+    // projection of the old body's `first` key. Node prints "ABC".
     const run = await runProgram(
       "reassigned-helper.js",
       [
@@ -199,11 +199,8 @@ console.log(/${"(a)".repeat(300)}/.test("a"));
         "",
       ].join("\n"),
     );
-    expect(run.stdout).toBe("");
-    expect(run.code).not.toBe(0);
-    expect(run.stderr).toContain(
-      "'RegExpExecArray.groups' is part of the standard library types but has no scriptc lowering yet",
-    );
+    expect(run.stdout).toBe("ABC\n");
+    expect(run.code).toBe(0);
   });
 
   test("a locally shadowed String.raw tag is not folded as the built-in tag", async () => {

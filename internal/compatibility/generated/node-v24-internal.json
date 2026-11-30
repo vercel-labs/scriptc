@@ -30664,7 +30664,8 @@
           "tests/corpus/diagnostics-channel-store-order.cjs",
           "tests/corpus/http2-server-file-error-channel.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-stream-diagnostics-channels.ts"
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -31475,7 +31476,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31503,7 +31505,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31531,7 +31534,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31559,7 +31563,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31587,7 +31592,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31615,7 +31621,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31643,7 +31650,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31671,7 +31679,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31699,7 +31708,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31727,7 +31737,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31755,7 +31766,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"
@@ -31783,7 +31795,8 @@
         "tests": [
           "tests/corpus/http2-stream-diagnostics-channels.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
-          "tests/corpus/http2-server-file-error-channel.ts"
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "exact"

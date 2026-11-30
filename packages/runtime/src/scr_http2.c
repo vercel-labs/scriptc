@@ -6406,6 +6406,11 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
     end = end_stream > 0;
   }
   ScrH2Stream *st = scr_h2_stream_new(s, s->next_stream_id);
+  /* Node submits from requestOnConnect before the stream initializes: the id
+   * is taken and the HEADERS go out before anything program-visible runs, so
+   * a start or bodySent subscriber that opens another request gets the next
+   * id instead of reusing this one. */
+  s->next_stream_id += 2;
   /* sentHeaders reads back the request block Node would have sent. */
   {
     const char *def_scheme = s->sock != NULL && scr_net_sock_encrypted(s->sock) ? "https" : "http";
@@ -6430,18 +6435,6 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
     st->sent_headers_dom = scr_h2_pairs_to_dom(sent, 0);
     scr_arr_release(sent);
   }
-  /* Node's request() ends the writable for an empty payload before the
-   * stream initializes: bodySent then precedes start, and start precedes
-   * created. */
-  if (end) {
-    st->dc_ended = true;
-    if (s->connected) {
-      st->dc_body_sent = true;
-      scr_h2_dc_publish_stream(SCR_H2_DC_CLIENT_BODY_SENT, st);
-    }
-  }
-  if (s->connected) scr_h2_stream_fire_ready(st);
-  s->next_stream_id += 2;
   st->want_trailers = wait_trailers;
   ScrH2Buf block = {0};
   scr_h2_hpack_encode(&block, ":method", 7, method ? method->data : "GET", method ? method->len : 3);
@@ -6471,6 +6464,17 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
      * ended at its HEADERS block; a client stream always answers false. */
     scr_h2_stream_mark_local_closed(st);
   }
+  /* Node's request() ends the writable for an empty payload before the
+   * stream initializes: bodySent then precedes start, and start precedes
+   * created. */
+  if (end) {
+    st->dc_ended = true;
+    if (s->connected) {
+      st->dc_body_sent = true;
+      scr_h2_dc_publish_stream(SCR_H2_DC_CLIENT_BODY_SENT, st);
+    }
+  }
+  if (s->connected) scr_h2_stream_fire_ready(st);
   if (s->connected) {
     /* Node initializes a request stream on the next tick, so its state is
      * IDLE until then. */

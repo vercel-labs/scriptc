@@ -2317,6 +2317,7 @@ const RUNTIME_FEATURE_RULES = {
       "buffer.byteLenValue",
       "buffer.allocValue",
       "fs.realpathValue",
+      "fsp.realpathDyn",
       "buffer.constructor",
       "buffer.installValue",
       "buffer.staticValue",

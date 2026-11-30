@@ -953,9 +953,16 @@ static bool scr_u8_option_number(const ScrDyn *value, const char *name, double *
   return true;
 }
 
+/* One option member as Node's Get reads it (own or inherited, an accessor
+ * runs once); +1, or NULL with the getter's exception pending. */
+static ScrDyn *scr_u8_option(const ScrDyn *options, const char *key, size_t key_len) {
+  return scr_dyn_option_read(options, key, key_len);
+}
+
 static void scr_u8_option_bool(const ScrDyn *options, const char *key, size_t key_len, bool *out) {
-  const ScrDyn *v = scr_dyn_obj_get(options, key, key_len);
+  ScrDyn *v = scr_u8_option(options, key, key_len);
   if (v != NULL && v->kind != SCR_DYN_UNDEF) *out = scr_dyn_truthy(v);
+  scr_dyn_release(v);
 }
 
 ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
@@ -976,45 +983,64 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
       scr_u8_release(s);
       return NULL;
     }
-    const ScrDyn *v;
+    ScrDyn *v;
     scr_u8_option_bool(options, "append", 6, &s->append);
     scr_u8_option_bool(options, "fsync", 5, &s->fsync);
     scr_u8_option_bool(options, "mkdir", 5, &s->mkdir);
     scr_u8_option_bool(options, "sync", 4, &s->sync);
-    if ((v = scr_dyn_obj_get(options, "contentMode", 11)) != NULL && v->kind == SCR_DYN_STR) {
+    v = scr_u8_option(options, "contentMode", 11);
+    if (v != NULL && v->kind == SCR_DYN_STR) {
       s->content_mode = v->v.str->len == 6 && memcmp(v->v.str->data, "buffer", 6) == 0 ? 1 : 0;
     }
+    scr_dyn_release(v);
     double option = 0;
-    if ((v = scr_dyn_obj_get(options, "maxLength", 9)) != NULL && v->kind != SCR_DYN_UNDEF) {
+    v = scr_u8_option(options, "maxLength", 9);
+    if (v != NULL && v->kind != SCR_DYN_UNDEF) {
       if (!scr_u8_option_number(v, "options.maxLength", &option)) {
+        scr_dyn_release(v);
         scr_u8_release(s);
         return NULL;
       }
       s->max_length = (size_t)option;
     }
-    if ((v = scr_dyn_obj_get(options, "minLength", 9)) != NULL && v->kind != SCR_DYN_UNDEF) {
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "minLength", 9);
+    if (v != NULL && v->kind != SCR_DYN_UNDEF) {
       if (!scr_u8_option_number(v, "options.minLength", &option)) {
+        scr_dyn_release(v);
         scr_u8_release(s);
         return NULL;
       }
       s->min_length = (size_t)option;
     }
-    if ((v = scr_dyn_obj_get(options, "periodicFlush", 13)) != NULL && v->kind != SCR_DYN_UNDEF) {
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "periodicFlush", 13);
+    if (v != NULL && v->kind != SCR_DYN_UNDEF) {
       if (!scr_u8_option_number(v, "options.periodicFlush", &option)) {
+        scr_dyn_release(v);
         scr_u8_release(s);
         return NULL;
       }
       s->periodic_flush = option;
     }
+    scr_dyn_release(v);
     if (scr_exc_pending()) {
       scr_u8_release(s);
       return NULL;
     }
     if (s->min_length > s->hwm) s->hwm = s->min_length;
-    if ((v = scr_dyn_obj_get(options, "mode", 4)) != NULL && v->kind != SCR_DYN_UNDEF) {
-      s->mode_value = scr_dyn_retain((ScrDyn *)v);
+    v = scr_u8_option(options, "mode", 4);
+    if (v != NULL && v->kind != SCR_DYN_UNDEF) {
+      s->mode_value = scr_dyn_retain(v);
     }
-    if ((v = scr_dyn_obj_get(options, "fd", 2)) != NULL && v->kind != SCR_DYN_UNDEF) {
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "fd", 2);
+    if (v == NULL) {
+      scr_u8_release(s);
+      return NULL;
+    }
+    bool fd_present = v->kind != SCR_DYN_UNDEF;
+    if (fd_present) {
       /* Node accepts a number (an open descriptor) or a path string. */
       if (v->kind == SCR_DYN_NUM) {
         s->fd = v->v.num;
@@ -1023,11 +1049,24 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
         s->file = scr_str_retain(v->v.str);
       } else {
         scr_dyn_arg_type_fail("fd", "one of type number or string", v);
+        scr_dyn_release(v);
         scr_u8_release(s);
         return NULL;
       }
-    } else if ((v = scr_dyn_obj_get(options, "dest", 4)) != NULL && v->kind == SCR_DYN_STR) {
-      s->file = scr_str_retain(v->v.str);
+    }
+    scr_dyn_release(v);
+    if (!fd_present) {
+      v = scr_u8_option(options, "dest", 4);
+      if (v == NULL) {
+        scr_u8_release(s);
+        return NULL;
+      }
+      if (v->kind == SCR_DYN_STR) s->file = scr_str_retain(v->v.str);
+      scr_dyn_release(v);
+    }
+    if (scr_exc_pending()) {
+      scr_u8_release(s);
+      return NULL;
     }
   }
 

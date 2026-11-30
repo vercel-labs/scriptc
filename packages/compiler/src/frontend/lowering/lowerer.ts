@@ -11178,51 +11178,80 @@ export class Lowerer {
           : undefined;
       if (name === undefined) return undefined;
       const fn = this.jsFunctionOfName(name);
-      return fn !== undefined && fn.asteriskToken === undefined && this.jsWidenedReturnDecls.has(fn)
-        ? fn
+      return fn !== undefined && this.jsWidenedReturnDecls.has(fn) ? fn : undefined;
+    };
+    // The receiver of a `.then`, `.catch` or `.finally` call: the promise
+    // whose settled value flows through it.
+    const promiseReceiverOf = (call: ts.CallExpression): ts.Expression | undefined => {
+      const callee = call.expression;
+      if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.name)) return undefined;
+      const name = callee.name.text;
+      return name === "then" || name === "catch" || name === "finally"
+        ? callee.expression
         : undefined;
     };
-    const isWidenedCall = (expression: ts.Expression): boolean => {
+    // Whether an expression's value can be a widened value: a widened
+    // call, a binding that holds one, through parentheses and `await`, a
+    // conditional's branches, the operands of `||`, `&&`, `??` and `,`, and
+    // a promise-method chain over one.
+    const carriesWidenedValue = (expression: ts.Expression): boolean => {
       let value: ts.Expression = expression;
       while (ts.isParenthesizedExpression(value)) value = value.expression;
-      if (!ts.isCallExpression(value) && !ts.isNewExpression(value)) return false;
-      return widenedCalleeOf(value.expression) !== undefined;
-    };
-    // The binding a widened call's value is stored in: a declaration's name
-    // (the call may sit inside parentheses) or an assignment's identifier
-    // target.
-    const storeTargetOf = (call: ts.CallExpression | ts.NewExpression): ts.Node | undefined => {
-      let child: ts.Node = call;
-      let parent: ts.Node | undefined = call.parent;
-      while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
-        child = parent;
-        parent = parent.parent;
+      if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
+        if (widenedCalleeOf(value.expression) !== undefined) return true;
+        const receiver = ts.isCallExpression(value) ? promiseReceiverOf(value) : undefined;
+        return receiver !== undefined && carriesWidenedValue(receiver);
       }
-      if (parent !== undefined && ts.isVariableDeclaration(parent) && parent.initializer === child)
-        return parent.name;
-      if (
-        parent !== undefined &&
-        ts.isBinaryExpression(parent) &&
-        parent.right === child &&
-        parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
-      )
-        return parent.left;
-      return undefined;
+      if (ts.isIdentifier(value)) {
+        const symbol = this.resolveValueSymbol(value);
+        return symbol !== null && this.jsWidenedBindings.has(symbol);
+      }
+      if (ts.isConditionalExpression(value))
+        return carriesWidenedValue(value.whenTrue) || carriesWidenedValue(value.whenFalse);
+      if (ts.isAwaitExpression(value)) return carriesWidenedValue(value.expression);
+      if (ts.isBinaryExpression(value)) {
+        const kind = value.operatorToken.kind;
+        if (
+          kind === ts.SyntaxKind.BarBarToken ||
+          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          kind === ts.SyntaxKind.QuestionQuestionToken ||
+          kind === ts.SyntaxKind.CommaToken
+        )
+          return carriesWidenedValue(value.left) || carriesWidenedValue(value.right);
+      }
+      return false;
     };
     for (let changed = true; changed;) {
       changed = false;
       for (const { sf } of parts) {
         if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
         ts.walkPreorder(sf, (node) => {
-          if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-            if (widenedCalleeOf(node.expression) === undefined) return undefined;
-            const target = storeTargetOf(node);
-            if (target !== undefined && ts.isIdentifier(target)) {
-              const symbol = this.resolveValueSymbol(target);
-              if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
-                widen(symbol);
-                changed = true;
-              }
+          // A binding that stores the value (`const out = <expression>`,
+          // `out = <expression>`): the checker typed it from the callee's
+          // declared result.
+          if (
+            ts.isVariableDeclaration(node) &&
+            ts.isIdentifier(node.name) &&
+            node.initializer !== undefined
+          ) {
+            if (!carriesWidenedValue(node.initializer)) return undefined;
+            const symbol = this.resolveValueSymbol(node.name);
+            if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+              widen(symbol);
+              changed = true;
+            }
+            return undefined;
+          }
+          if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(node.left)
+          ) {
+            if (!carriesWidenedValue(node.right)) return undefined;
+            const symbol = this.resolveValueSymbol(node.left);
+            if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+              widen(symbol);
+              changed = true;
             }
             return undefined;
           }
@@ -11231,20 +11260,64 @@ export class Lowerer {
             !ts.isBlock(node.body) &&
             node.asteriskToken === undefined
           ) {
-            if (isWidenedCall(node.body) && !this.jsWidenedReturnDecls.has(node)) {
+            if (carriesWidenedValue(node.body) && !this.jsWidenedReturnDecls.has(node)) {
               this.jsWidenedReturnDecls.add(node);
               changed = true;
             }
             return undefined;
           }
-          if (ts.isReturnStatement(node) && node.expression !== undefined) {
-            if (!isWidenedCall(node.expression)) return undefined;
+          // The settled value a `.then` or `.catch` callback receives over a
+          // widened promise: the checker types the parameter from the
+          // promise's declared result, which the widened body no longer
+          // keeps, so the parameter takes checked-dynamic storage.
+          if (ts.isCallExpression(node)) {
+            const receiver = promiseReceiverOf(node);
+            const callee = node.expression;
+            const method =
+              ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
+                ? callee.name.text
+                : "";
+            if (receiver !== undefined && method !== "finally" && carriesWidenedValue(receiver)) {
+              const callback = node.arguments?.nodes[0];
+              if (
+                callback !== undefined &&
+                (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))
+              ) {
+                const parameter = callback.parameters.nodes[0];
+                if (parameter !== undefined && ts.isIdentifier(parameter.name)) {
+                  const symbol = this.resolveValueSymbol(parameter.name);
+                  if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+                    widen(symbol);
+                    changed = true;
+                  }
+                }
+              }
+            }
+            return undefined;
+          }
+          if (ts.isYieldExpression(node)) {
+            if (node.expression === undefined || !carriesWidenedValue(node.expression))
+              return undefined;
             let owner = node.parent;
             while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
             if (
               owner !== undefined &&
               ts.isSignatureDeclaration(owner) &&
-              owner.asteriskToken === undefined &&
+              owner.asteriskToken !== undefined &&
+              !this.jsWidenedReturnDecls.has(owner)
+            ) {
+              this.jsWidenedReturnDecls.add(owner);
+              changed = true;
+            }
+            return undefined;
+          }
+          if (ts.isReturnStatement(node) && node.expression !== undefined) {
+            if (!carriesWidenedValue(node.expression)) return undefined;
+            let owner = node.parent;
+            while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+            if (
+              owner !== undefined &&
+              ts.isSignatureDeclaration(owner) &&
               !this.jsWidenedReturnDecls.has(owner)
             ) {
               this.jsWidenedReturnDecls.add(owner);

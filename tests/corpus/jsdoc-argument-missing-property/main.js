@@ -65,6 +65,52 @@ console.log(JSON.stringify(list))
 const [head = { first: "none", second: "none" }] = list
 console.log(head.first, typeof head.second)
 
+// Return-position forms of the same result: a conditional, a logical
+// operand, a comma expression, try/finally, a method, an async function,
+// an awaited call, an async arrow, an async method and a promise chain.
+function condValue(flag) {
+  return flag ? readMissingTwo({ first: "c" }) : readMissingTwo({ first: "d" })
+}
+console.log("cond", condValue(true), condValue(false))
+function logicalValue() {
+  return readMissingTwo({ first: "l" }) || "fallback"
+}
+console.log("logical", logicalValue())
+function commaValue() {
+  return (0, readMissingTwo({ first: "m" }))
+}
+console.log("comma", commaValue())
+function tryValue() {
+  try {
+    return readMissingTwo({ first: "t" })
+  } finally {
+    /* no-op */
+  }
+}
+console.log("try", tryValue())
+class Reader {
+  read() {
+    return readMissingTwo({ first: "h" })
+  }
+}
+console.log("method", new Reader().read())
+async function asyncForward() {
+  return readMissingTwo({ first: "i" })
+}
+async function asyncAwait() {
+  return await readMissingTwo({ first: "j" })
+}
+const asyncArrow = async () => readMissingTwo({ first: "k" })
+class AsyncReader {
+  async read() {
+    return readMissingTwo({ first: "n" })
+  }
+}
+asyncForward().then((value) => console.log("async", value))
+asyncAwait().then((value) => console.log("asyncAwait", value))
+asyncArrow().then((value) => console.log("asyncArrow", value))
+new AsyncReader().read().then((value) => console.log("asyncMethod", value))
+
 // A class value where a generic declaration requires a typed record.
 function TagClass() {}
 TagClass.value = 1

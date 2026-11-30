@@ -901,9 +901,15 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/cycle-initialization.ts#classLocalNames",
-    1,
+    2,
     "prefilter",
-    "a file that never spells the class's name does not refer to it by that name",
+    "a file that never spells the class's name, or a name its exports give it, does not refer to it by those names",
+  ),
+  scan(
+    "frontend/lowering/cycle-initialization.ts#classExportNames",
+    1,
+    "closed-world",
+    "the exported names one class carries (`export { C as Alias }`, `default`), which a namespace read of that class can spell",
   ),
   scan(
     "frontend/lowering/cycle-initialization.ts#classReferences",

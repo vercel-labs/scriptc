@@ -2194,11 +2194,29 @@ export class LlEmitter {
   /** Scope slots dominate every throw site. Share their exceptional cleanup
    * for identical live bindings and handlers; statement temporaries stay at
    * their own throw sites because their SSA values are path-dependent,
-   * unless a site holds many of them (unwindReleases). */
+   * unless a site holds many of them (unwindReleases). A live list longer
+   * than UNWIND_CHAIN_MIN_VALUES bindings releases from a shared chain
+   * instead (unwindChainBlocks): a throw site adds only a block for the bindings
+   * declared since the previous site rather than one full release sequence
+   * per site. */
   readonly unwindCleanups = new Map<
     string,
     { label: string; entries: LlScopeEntry[]; terminator: string }
   >();
+  /** The blocks of the many-binding cleanup chain (emitUnwind), in creation
+   * order: each releases its bindings in order and branches to `next`. */
+  readonly unwindChainBlocks: { label: string; entries: LlScopeEntry[]; next: string }[] = [];
+  /** A scope's chain blocks by the block they continue to: each entry
+   * releases the scope's first `count` bindings and then continues. A throw
+   * site whose scope has grown since releases only the new bindings and
+   * continues into the previous chain. */
+  readonly unwindScopeChains = new Map<
+    LlScopeEntry[],
+    Map<string, { count: number; label: string }[]>
+  >();
+  /** The block ending a chain (the handler branch or the dummy return), by
+   * its terminator text. */
+  readonly unwindTerminators = new Map<string, string>();
   /** The shared release blocks of throw sites that hold more than
    * UNWIND_CHAIN_MIN_VALUES statement values (emitUnwind), in creation
    * order: each releases one value and branches to `next`. */
@@ -5340,15 +5358,16 @@ export class LlEmitter {
                   ? "ret i1 false"
                   : "ret ptr null";
     }
-    // Copy the entries now: later declarations extend these lexical scopes.
-    // Release order and the handler are part of the shared block's identity.
+    // Copy the scopes now: later declarations extend these lexical scopes.
+    // Their bindings release in releaseScope's order: each scope's bindings
+    // in declaration order, its arena list after them.
+    const liveScopes: LlScopeEntry[][] = [];
     const entries: LlScopeEntry[] = [];
-    let key = terminator;
     for (let i = this.scopes.length - 1; i >= scopeDepth; i--) {
-      for (const entry of this.scopes[i]!) {
-        entries.push(entry);
-        key += `\0${entry.slot}\0${entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
-      }
+      const scope = this.scopes[i]!;
+      liveScopes.push(scope);
+      for (const entry of scope) if (entry.arena !== true) entries.push(entry);
+      for (const entry of scope) if (entry.arena === true) entries.push(entry);
     }
     if (entries.length === 0 && !chained) {
       if (
@@ -5364,14 +5383,88 @@ export class LlEmitter {
       this.B.terminate(terminator);
       return;
     }
-    let cleanup = this.unwindCleanups.get(key);
-    if (!cleanup) {
-      cleanup = { label: this.B.newLabel("exc.cleanup"), entries, terminator };
-      this.unwindCleanups.set(key, cleanup);
+    let cleanup: string;
+    const chainedScopes =
+      entries.length > UNWIND_CHAIN_MIN_VALUES && !entries.some((entry) => entry.arena === true);
+    if (!chainedScopes) {
+      // Few live bindings: one block releases them all and ends in the
+      // handler (or the dummy return). Release order and the handler are
+      // part of the block's identity.
+      let key = terminator;
+      for (const entry of entries)
+        key += `\0${entry.slot}\0${entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
+      let shared = this.unwindCleanups.get(key);
+      if (!shared) {
+        shared = { label: this.B.newLabel("exc.cleanup"), entries, terminator };
+        this.unwindCleanups.set(key, shared);
+      }
+      cleanup = shared.label;
+    } else {
+      // Many live bindings: release from the shared chain, so a site adds
+      // only the bindings declared since the previous site rather than one
+      // full release sequence per site.
+      cleanup = this.unwindScopeChain(liveScopes, 0, terminator);
     }
-    // The shared blocks end in the cleanup, which is then the scope's
-    // releases (none for a function without bindings) and the terminator.
-    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanup.label) : cleanup.label);
+    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanup) : cleanup);
+  }
+
+  /** The head of the shared blocks that release the live scopes from
+   * `depth` outward, innermost first, and then end with `terminator`.
+   *
+   * A scope's bindings live in its scope array, which only ever gains
+   * entries at the end, so the release of an earlier throw site is a prefix
+   * of a later site's. Each block releases the bindings a site added since
+   * the last block at that scope and continues into the previous chain; a
+   * function that declares a binding between every two throw sites emits
+   * one block per site instead of one full release sequence per site.
+   * Scopes with arena lists keep the single-block cleanup (emitUnwind):
+   * their lists drop after all the scope's bindings, which a prefix chain
+   * cannot order across sites. */
+  private unwindScopeChain(
+    scopes: readonly LlScopeEntry[][],
+    depth: number,
+    terminator: string,
+  ): string {
+    const next =
+      depth + 1 < scopes.length
+        ? this.unwindScopeChain(scopes, depth + 1, terminator)
+        : this.unwindTerminator(terminator);
+    const scope = scopes[depth]!;
+    if (scope.length === 0) return next;
+    let byNext = this.unwindScopeChains.get(scope);
+    if (byNext === undefined) {
+      byNext = new Map();
+      this.unwindScopeChains.set(scope, byNext);
+    }
+    let chains = byNext.get(next);
+    if (chains === undefined) {
+      chains = [];
+      byNext.set(next, chains);
+    }
+    let previous: { count: number; label: string } | undefined;
+    for (const chain of chains)
+      if (chain.count <= scope.length && (previous === undefined || chain.count > previous.count))
+        previous = chain;
+    if (previous !== undefined && previous.count === scope.length) return previous.label;
+    const label = this.B.newLabel("exc.release");
+    this.unwindChainBlocks.push({
+      label,
+      entries: scope.slice(previous?.count ?? 0),
+      next: previous?.label ?? next,
+    });
+    chains.push({ count: scope.length, label });
+    return label;
+  }
+
+  /** The label of the block that only ends the chain: the handler branch or
+   * the dummy return, shared by every chain with the same terminator. */
+  private unwindTerminator(terminator: string): string {
+    let label = this.unwindTerminators.get(terminator);
+    if (label === undefined) {
+      label = this.B.newLabel("exc.cleanup");
+      this.unwindTerminators.set(terminator, label);
+    }
+    return label;
   }
 
   /** The label of the shared blocks that release the statement frames from

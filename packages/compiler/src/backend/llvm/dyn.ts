@@ -4390,6 +4390,24 @@ export class LlDyn {
               B.br(lNo);
               B.startBlock(lNo);
             }
+            // Node's record conversion is Object.keys: only OWN
+            // ENUMERABLE string keys become entries. A source object can
+            // hold a non-enumerable data property (a credential hidden
+            // with Object.defineProperty), which must not reach the
+            // record's index-signature storage and then a query string.
+            host.declare(
+              `declare i1 @scr_dyn_obj_enumerable(ptr, ptr, ${host.sizeType})`,
+            );
+            const enumerable = B.tmp();
+            B.line(
+              `${enumerable} = call i1 @scr_dyn_obj_enumerable(ptr ${src}, ptr ${ent.key}, ${host.sizeType} ${ent.keyLen})`,
+            );
+            const lSkipEntry = B.newLabel("dcv.ne");
+            const lCopyEntry = B.newLabel("dcv.ec");
+            B.condBr(enumerable, lCopyEntry, lSkipEntry);
+            B.startBlock(lSkipEntry);
+            brNext();
+            B.startBlock(lCopyEntry);
             let ev: string;
             if (iv.kind === "dyn") {
               ev = this.retainDyn(B, ent.value);

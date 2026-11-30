@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10006-urlparams-hidden-record/hidden.mjs",
+  "<repo>/tests/corpus/10006-urlparams-hidden-record/main.ts"
+ ],
+ "diags": []
+}

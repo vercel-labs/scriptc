@@ -74,6 +74,10 @@ export class Client extends DispatcherBase {
    * flag, because a pump on a socket that is being replaced may finish
    * after a new one starts. */
   __bodyUploads: number;
+  /** The streamed uploads in flight. A socket teardown aborts them and
+   * frees the connection slot: a source that never yields another chunk
+   * must not keep the client busy (and the pool's only slot) forever. */
+  __uploads: { stream: AsyncIterable<Uint8Array | string> }[];
   __sockCounter: number;
   /** Resolvers waiting for the socket's next 'drain' (streamed request
    * bodies). The 'drain' listener in __onConnected flushes them. */
@@ -190,6 +194,7 @@ export class Client extends DispatcherBase {
     this.__sockReset = false;
     this.__sockBlocking = false;
     this.__bodyUploads = 0;
+    this.__uploads = [];
     this.__sockCounter = 0;
     this.__drainWaiters = [];
     this.__parser = null;
@@ -531,8 +536,24 @@ export class Client extends DispatcherBase {
       if (request !== null && request !== undefined) this.__errorRequest(request, err);
     }
     this.__pendingIdx = this.__runningIdx;
+    /* The socket is gone: abort any streamed upload it was still writing
+     * and free its slot, so a stalled source cannot keep the connection
+     * reserved (the request itself was failed above). */
+    this.__abortUploads(err);
     this.emit("disconnect", this.__url, [this as Dispatcher], err);
     this.__resume(false);
+  }
+
+  /** A socket teardown releases every upload it carried: the request was
+   * failed above, the source is abandoned where it awaits its next chunk,
+   * and the busy count is cleared so the pool can replace the connection.
+   * (The normalized body stream keeps no destroy() the client could call;
+   * a source that never yields again must not pin the slot.) */
+  __abortUploads(err: Error): void {
+    void err;
+    if (this.__uploads.length === 0) return;
+    this.__uploads = [];
+    this.__bodyUploads = 0;
   }
 
   __emitDrain(): void {
@@ -740,6 +761,8 @@ export class Client extends DispatcherBase {
     if (stream === null) return;
     const declared = request.contentLength;
     const chunked = declared === null;
+    const upload = { stream };
+    this.__uploads.push(upload);
     const pump = async (): Promise<void> => {
       let failed = false;
       let written = 0;
@@ -773,8 +796,14 @@ export class Client extends DispatcherBase {
         this.__errorRequest(request, err as Error);
         this.__destroySocket(socket, new InformationalError("aborted"));
       } finally {
-        this.__bodyUploads -= 1;
-        if (!this.destroyed && !failed) this.__resume(false);
+        /* A teardown already dropped this upload's token (and the count);
+         * the pump only keeps the books for an upload still registered. */
+        const idx = this.__uploads.indexOf(upload);
+        if (idx !== -1) {
+          this.__uploads.splice(idx, 1);
+          this.__bodyUploads -= 1;
+        }
+        if (!this.destroyed && (idx !== -1 || failed)) this.__resume(false);
       }
     };
     pump();

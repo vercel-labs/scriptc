@@ -1,18 +1,48 @@
 /* A large module's function texts kept on disk while the module emits. */
-import { closeSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
+import { closeSync, lstatSync, mkdtempSync, openSync, rmSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { FileTextPart } from "../../text-parts.js";
+import { type FileTextPart, setTemporaryDirectoryReleaser } from "../../text-parts.js";
 import { alignFunctionText } from "./function-alignment.js";
 
 /** The stores whose temporary files may still be on disk: a build that ends
  * without writing its parts (an error, a cached artifact, a pass that reads
  * the text from the parts) removes them at exit. */
 const live: FunctionTexts[] = [];
+/** Each store whose directory has not been released, with the device and inode
+ * it was created as: the exit cleanup removes a directory only while it is
+ * still that directory, never a path something else has taken since. */
+const owned = new Map<string, { dev: number; ino: number }>();
+
+/** Whether `dir` is still the directory recorded as `identity` (not a link,
+ * not a replacement). */
+function stillOwned(dir: string, identity: { dev: number; ino: number }): boolean {
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  return (
+    info !== undefined &&
+    info.isDirectory() &&
+    !info.isSymbolicLink() &&
+    info.dev === identity.dev &&
+    info.ino === identity.ino
+  );
+}
+
+// A release removes a directory once: the release says so, and the exit
+// cleanup no longer knows the path.
+setTemporaryDirectoryReleaser((dir) => {
+  const identity = owned.get(dir);
+  if (identity === undefined) return false;
+  owned.delete(dir);
+  return stillOwned(dir, identity);
+});
 let hooked = false;
 
 function removeAll(): void {
   for (const texts of live.splice(0)) texts.dispose();
+  for (const [dir, identity] of [...owned]) {
+    owned.delete(dir);
+    if (stillOwned(dir, identity)) rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** A module's function texts in a temporary file: each text is written as it
@@ -31,6 +61,8 @@ export class FunctionTexts {
     this.dir = mkdtempSync(join(tmpdir(), "scriptc-emit-text-"));
     this.file = join(this.dir, "functions.ll");
     this.fd = openSync(this.file, "w");
+    const info = statSync(this.dir);
+    owned.set(this.dir, { dev: info.dev, ino: info.ino });
     live.push(this);
     if (!hooked) {
       hooked = true;
@@ -68,7 +100,10 @@ export class FunctionTexts {
   /** Removes the file (and stops writing). */
   dispose(): void {
     this.finish();
-    rmSync(this.dir, { recursive: true, force: true });
+    const identity = owned.get(this.dir);
+    owned.delete(this.dir);
+    if (identity !== undefined && stillOwned(this.dir, identity))
+      rmSync(this.dir, { recursive: true, force: true });
     const at = live.indexOf(this);
     if (at >= 0) live.splice(at, 1);
   }

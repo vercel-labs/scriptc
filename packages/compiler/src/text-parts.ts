@@ -76,12 +76,23 @@ export function partIncludes(part: TextPart, needle: string): boolean {
   return Buffer.from(part.subarray(0)).includes(needle);
 }
 
+/** Tells a part's owner that its directory is being released, and whether the
+ * owner still has it: the module that made a temporary directory records it,
+ * and a directory that has been released already — or replaced since by
+ * another process or a link — is not removed a second time. */
+let releaseTemporaryDirectory: (dir: string) => boolean = () => true;
+
+export function setTemporaryDirectoryReleaser(release: (dir: string) => boolean): void {
+  releaseTemporaryDirectory = release;
+}
+
 /** The directories of the temporary files the parts name, once each. */
 export function releaseTextParts(parts: readonly TextPart[]): void {
   const dirs = new Set<string>();
   for (const part of parts)
     if (isFileTextPart(part) && part.temporary === true) dirs.add(dirname(part.file));
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs)
+    if (releaseTemporaryDirectory(dir)) rmSync(dir, { recursive: true, force: true });
 }
 
 /** Text as a part kept off the V8 heap. */

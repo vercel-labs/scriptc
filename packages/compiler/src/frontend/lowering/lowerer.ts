@@ -11160,33 +11160,100 @@ export class Lowerer {
       });
     }
     // A binding that stores a widened JavaScript function's result holds
-    // what the function answered (`const out = take({ a: "1" })`): the
-    // checker types it from the callee's declared result, which the widened
-    // body no longer keeps.
+    // what the function answered (`const out = take({ a: "1" })`, with or
+    // without parentheses, in a declaration or an assignment), and a
+    // function that forwards such a call answers it too (`return take(x)`,
+    // a concise arrow). The checker typed each from the callee's declared
+    // result, which the widened body no longer keeps. Widening one target
+    // widens further calls and returns, so the walk repeats until nothing
+    // changes.
     if (this.jsWidenedReturnDecls.size === 0) return;
-    for (const { sf } of parts) {
-      if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
-      ts.walkPreorder(sf, (node) => {
-        if (
-          !ts.isVariableDeclaration(node) ||
-          !ts.isIdentifier(node.name) ||
-          node.initializer === undefined ||
-          (!ts.isCallExpression(node.initializer) && !ts.isNewExpression(node.initializer))
-        )
+    const widenedCalleeOf = (expression: ts.Expression): ts.SignatureDeclaration | undefined => {
+      let callee: ts.Expression = expression;
+      while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+      const name = ts.isIdentifier(callee)
+        ? callee
+        : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
+          ? callee.name
+          : undefined;
+      if (name === undefined) return undefined;
+      const fn = this.jsFunctionOfName(name);
+      return fn !== undefined && fn.asteriskToken === undefined && this.jsWidenedReturnDecls.has(fn)
+        ? fn
+        : undefined;
+    };
+    const isWidenedCall = (expression: ts.Expression): boolean => {
+      let value: ts.Expression = expression;
+      while (ts.isParenthesizedExpression(value)) value = value.expression;
+      if (!ts.isCallExpression(value) && !ts.isNewExpression(value)) return false;
+      return widenedCalleeOf(value.expression) !== undefined;
+    };
+    // The binding a widened call's value is stored in: a declaration's name
+    // (the call may sit inside parentheses) or an assignment's identifier
+    // target.
+    const storeTargetOf = (call: ts.CallExpression | ts.NewExpression): ts.Node | undefined => {
+      let child: ts.Node = call;
+      let parent: ts.Node | undefined = call.parent;
+      while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+        child = parent;
+        parent = parent.parent;
+      }
+      if (parent !== undefined && ts.isVariableDeclaration(parent) && parent.initializer === child)
+        return parent.name;
+      if (
+        parent !== undefined &&
+        ts.isBinaryExpression(parent) &&
+        parent.right === child &&
+        parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      )
+        return parent.left;
+      return undefined;
+    };
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const { sf } of parts) {
+        if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
+        ts.walkPreorder(sf, (node) => {
+          if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+            if (widenedCalleeOf(node.expression) === undefined) return undefined;
+            const target = storeTargetOf(node);
+            if (target !== undefined && ts.isIdentifier(target)) {
+              const symbol = this.resolveValueSymbol(target);
+              if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+                widen(symbol);
+                changed = true;
+              }
+            }
+            return undefined;
+          }
+          if (
+            ts.isArrowFunction(node) &&
+            !ts.isBlock(node.body) &&
+            node.asteriskToken === undefined
+          ) {
+            if (isWidenedCall(node.body) && !this.jsWidenedReturnDecls.has(node)) {
+              this.jsWidenedReturnDecls.add(node);
+              changed = true;
+            }
+            return undefined;
+          }
+          if (ts.isReturnStatement(node) && node.expression !== undefined) {
+            if (!isWidenedCall(node.expression)) return undefined;
+            let owner = node.parent;
+            while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+            if (
+              owner !== undefined &&
+              ts.isSignatureDeclaration(owner) &&
+              owner.asteriskToken === undefined &&
+              !this.jsWidenedReturnDecls.has(owner)
+            ) {
+              this.jsWidenedReturnDecls.add(owner);
+              changed = true;
+            }
+          }
           return undefined;
-        const callee = node.initializer.expression;
-        const name = ts.isIdentifier(callee)
-          ? callee
-          : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
-            ? callee.name
-            : undefined;
-        if (name === undefined) return undefined;
-        const fn = this.jsFunctionOfName(name);
-        if (fn === undefined || !this.jsWidenedReturnDecls.has(fn)) return undefined;
-        const symbol = this.resolveValueSymbol(node.name);
-        if (symbol !== null) widen(symbol);
-        return undefined;
-      });
+        });
+      }
     }
   }
 

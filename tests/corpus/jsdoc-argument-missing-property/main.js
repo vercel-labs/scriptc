@@ -26,6 +26,12 @@ console.log(readMissingOne({ first: "one" }))
 console.log(readUntyped({ first: "one" }))
 const stored = readMissingTwo({ first: "one" })
 console.log(stored)
+const parenthesized = (readMissingTwo({ first: "one" }))
+console.log(parenthesized)
+function forwardMissing() {
+  return readMissingTwo({ first: "one" })
+}
+console.log(forwardMissing())
 
 // An element appended to a JSDoc-typed array: the array holds the value the
 // program pushed.

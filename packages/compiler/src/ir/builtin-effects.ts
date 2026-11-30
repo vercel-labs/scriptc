@@ -2017,6 +2017,16 @@ const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
   "str.replaceChars",
   "str.growthCheck",
   "string.raw",
+  // The fs stat option ladders raise their catchable errors before the
+  // promise is built, and the two destroy(error) entries deliver an 'error'
+  // event whose listeners run program code; inspectQuoted builds a copy
+  // that can pass the maximum string length.
+  "fsp.statOpts",
+  "fsp.lstatOpts",
+  "fileHandle.statOpts",
+  "http.reqDestroyError",
+  "http.resDestroyError",
+  "str.inspectQuoted",
 ];
 
 /** The may-throw seed: libCall members that can raise. Every fs.* member

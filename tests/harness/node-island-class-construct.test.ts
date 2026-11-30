@@ -36,11 +36,22 @@ const impl = require(name);
 exports.make = function (C) {
   return impl.build(C);
 };
+exports.tamper = function (C) {
+  return impl.tamper(C);
+};
 `;
 
 const packageImpl = `"use strict";
 exports.build = function (C) {
   return new C(7);
+};
+exports.tamper = function (C) {
+  try {
+    Object.defineProperty(C, Symbol.hasInstance, { value: () => false });
+    return "defined";
+  } catch (e) {
+    return "threw " + e.message;
+  }
 };
 `;
 
@@ -118,6 +129,21 @@ console.log("made", a.v, a instanceof A);
  * read cannot see that hook, so the crossing is refused on the entry
  * itself — the island representative would answer by the hierarchy while
  * the class denies it. */
+/* The main-thread half of the crossing/define race: the class is passed to
+ * island code (its registration runs at the class statement), and ISLAND code
+ * then defines Symbol.hasInstance on it. The definition is refused by name —
+ * the representative already answers instanceof for that class. Node, with
+ * the same package as a plain module, lets the definition through. */
+const islandDefineProgram = `"use strict";
+const { tamper } = require("island-ctor-pkg");
+class A {
+  constructor(n) {
+    this.v = n;
+  }
+}
+console.log("out", tamper(A));
+`;
+
 const accessorLaterProgram = `"use strict";
 const { make } = require("island-ctor-pkg");
 class A {
@@ -167,6 +193,7 @@ beforeAll(() => {
   writeFileSync(join(dir, "hook.js"), hookedProgram);
   writeFileSync(join(dir, "defined-hook.js"), definedHookProgram);
   writeFileSync(join(dir, "accessor-later.js"), accessorLaterProgram);
+  writeFileSync(join(dir, "island-define.js"), islandDefineProgram);
   writeFileSync(join(dir, "accessor-throws.js"), accessorThrowsProgram);
   writeFileSync(join(dir, "inherited-hook.js"), inheritedHookProgram);
   writeFileSync(join(dir, "read-instance-test.js"), readInstanceTestProgram);
@@ -306,6 +333,24 @@ describe("island code constructs a class the program passes in", () => {
         "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
       ),
     });
+  });
+
+  /* A class the island holds cannot gain a Symbol.hasInstance hook: the
+   * definition is refused by name (Node would accept it on a plain module). */
+  test.skipIf(skip)("refuses a hook the island defines on a class it received", async () => {
+    const result = await compile(join(dir, "island-define.js"), {
+      outDir: join(dir, "out-island-define"),
+      outPath: join(dir, "out-island-define/main"),
+      sanitize,
+      libnode: pack!,
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const native = await execFileAsync(result.binaryPath, [], { encoding: "utf8", cwd: dir });
+    /* The representative's slot is non-configurable in Node, so island code
+     * cannot replace it: Node refuses the definition before anything else
+     * runs. Node's own message is the refusal here. */
+    expect(native.stdout).toContain("threw Cannot redefine property: Symbol(Symbol.hasInstance)");
   });
 
   test.skipIf(skip)("cleans up", () => {

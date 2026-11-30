@@ -4888,25 +4888,38 @@ function voidAdoptedValueDiags7(
       }
       if (ts.isTaggedTemplateExpression(node)) {
         const tagType = checker.getTypeAtLocation(node.tag);
-        if (voidFuncType(tagType) && refMayAnswer(node.tag))
+        // A discarded tagged template observes nothing: its tag may answer a
+        // value without the program ever reading it.
+        if (voidFuncType(tagType) && refMayAnswer(node.tag) && !voidValueDropped(checker, node))
           refuses(sf, node.tag, "whose tag result is typed void");
       }
       if (ts.isGetAccessorDeclaration(node) && node.body !== undefined) {
+        const body: ts.Block = node.body;
+        // A call whose result the getter body discards (a side effect only)
+        // observes nothing: the getter's own answer is what the reader sees.
+        const discardedInside = (call: ts.Node, body: ts.Node): boolean => {
+          for (let current: ts.Node | undefined = call.parent; current !== undefined && current !== body; current = current.parent) {
+            if (ts.isExpressionStatement(current)) return true;
+            if (ts.isReturnStatement(current) || ts.isFunctionLike(current)) return false;
+          }
+          return false;
+        };
         let offender: ts.CallExpression | undefined;
         const visit = (current: ts.Node): void => {
           if (offender !== undefined) return;
-          if (current !== node.body && ts.isFunctionLike(current)) return;
+          if (current !== body && ts.isFunctionLike(current)) return;
           if (
             ts.isCallExpression(current) &&
             voidTypedResult(checker, checker.getTypeAtLocation(current)) &&
-            mayAnswerValue(current)
+            mayAnswerValue(current) &&
+            !discardedInside(current, body)
           ) {
             offender = current;
             return;
           }
           ts.forEachChild(current, visit);
         };
-        visit(node.body);
+        visit(body);
         if (offender !== undefined) refuses(sf, offender, "returned from a getter");
       }
       if (

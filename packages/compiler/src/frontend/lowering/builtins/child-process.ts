@@ -616,11 +616,13 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
   // A union-typed `input` is read once into a hidden local that its
   // presence test and its value share, so a getter or a call in the
   // member runs exactly once, as the options object's evaluation does.
-  let inputRead: { id: string; init: IrExpr } | null = null;
-  // `...(c ? { input } : {})`: the condition runs once, where the spread
-  // sits among the members, and both the presence flag and the value read
-  // its result.
-  let inputConditionRead: { id: string; init: IrExpr } | null = null;
+  // Every `input` contributor — an explicit member or a conditional spread —
+  // stages its own value and presence at its position among the options, in
+  // source order, so several contributors behave like JS object spreads: a
+  // later PRESENT one overrides, an absent one leaves the earlier input
+  // standing, and every condition and value still runs once, where the
+  // options object evaluates it.
+  const inputStages: IrStmt[][] = [];
   // The options whose values reach the call, in source order: the
   // extended entry point's prelude evaluates them in this order. `stdio`
   // stands for a tuple whose slots resolve at the call.
@@ -795,6 +797,16 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         'stdio takes a "pipe"/"ignore"/"inherit" literal (or a value typed as a union of those), or a 3-tuple of literals',
       );
     };
+    const pushInputStage = (stmts: IrStmt[], valueInit: IrExpr, hasInit: IrExpr): void => {
+      const value = lowerer.declareHiddenLocal("%spawnSyncInputValue", STRING);
+      const has = lowerer.declareHiddenLocal("%spawnSyncInputHas", BOOL);
+      stmts.push({ kind: "varDecl", localId: value.id, init: valueInit, loc });
+      stmts.push({ kind: "varDecl", localId: has.id, init: hasInit, loc });
+      inputStages.push(stmts);
+      input = varRef(value.id, STRING, loc);
+      hasInput = varRef(has.id, BOOL, loc);
+      optionOrder.push("input");
+    };
     for (const p of optsNode.properties.nodes) {
       if (ts.isSpreadAssignment(p)) {
         // `...(c ? { input } : {})` (either orientation): the condition
@@ -808,37 +820,37 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
           cs !== "unsupported" &&
           cs.props.length === 1 &&
           cs.props[0]!.name.text === "input" &&
-          (ts.isPropertyAssignment(cs.props[0]!) ||
-            ts.isShorthandPropertyAssignment(cs.props[0]!))
+          (ts.isPropertyAssignment(cs.props[0]!) || ts.isShorthandPropertyAssignment(cs.props[0]!))
         ) {
           const member = cs.props[0]!;
           const value = lowerer.lowerExprExpecting(
             ts.isPropertyAssignment(member) ? member.initializer : member.name,
             STRING,
           );
+          const previousValue = input;
+          const previousHas = hasInput;
           const cond = lowerer.lowerCondition(cs.cond);
-          const slot = lowerer.declareHiddenLocal("%spawnSyncInputCond", BOOL);
-          inputConditionRead = { id: slot.id, init: cond };
-          const condRef = (): IrExpr => varRef(slot.id, BOOL, loc);
-          input = {
-            kind: "ternary",
-            cond: condRef(),
-            then: cs.whenTrue ? value : emptyStr,
-            else_: cs.whenTrue ? emptyStr : value,
-            type: STRING,
-            loc,
-          };
-          hasInput = cs.whenTrue
-            ? condRef()
-            : {
-                kind: "bin",
-                op: "===",
-                left: condRef(),
-                right: boolLit(false, loc),
-                type: BOOL,
-                loc,
-              };
-          optionOrder.push("input");
+          const condLocal = lowerer.declareHiddenLocal("%spawnSyncInputCond", BOOL);
+          const condRef = (): IrExpr => varRef(condLocal.id, BOOL, loc);
+          pushInputStage(
+            [{ kind: "varDecl", localId: condLocal.id, init: cond, loc }],
+            {
+              kind: "ternary",
+              cond: condRef(),
+              then: cs.whenTrue ? value : previousValue,
+              else_: cs.whenTrue ? previousValue : value,
+              type: STRING,
+              loc,
+            },
+            {
+              kind: "ternary",
+              cond: condRef(),
+              then: cs.whenTrue ? boolLit(true, loc) : previousHas,
+              else_: cs.whenTrue ? previousHas : boolLit(true, loc),
+              type: BOOL,
+              loc,
+            },
+          );
           extOptions = true;
           plain = false;
           continue;
@@ -958,55 +970,62 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
           // presence test and the value share ONE read (the hidden local
           // below), so any expression qualifies and a getter or call in it
           // runs exactly once, as the options object's evaluation does.
-          if (lowerer.typeOf(m.value).flags & ts.TypeFlags.Undefined) break;
+          if (lowerer.typeOf(m.value).flags & ts.TypeFlags.Undefined) {
+            // Node reads an undefined input as ABSENT, so an explicit
+            // `input: undefined` after a spread CLEARS the earlier input
+            // (the property exists with the undefined value). The stage
+            // records that, and a program with only this member keeps the
+            // plain entry (no pipe either way).
+            pushInputStage([], emptyStr, boolLit(false, loc));
+            break;
+          }
           const it = lowerer.mapTypeOf(lowerer.typeOf(m.value));
           const uTag = it?.kind === "union" ? lowerer.armTag(it.unionId, UNDEFINED_T) : -1;
           const sTag = it?.kind === "union" ? lowerer.armTag(it.unionId, STRING) : -1;
           if (it?.kind === "union" && uTag >= 0 && sTag >= 0) {
             const readValue = lowerer.lowerExpr(m.value);
             const slot = lowerer.declareHiddenLocal("%spawnSyncInput", readValue.type);
-            inputRead = { id: slot.id, init: readValue };
             const read: IrExpr = varRef(slot.id, readValue.type, loc);
-            hasInput = {
-              kind: "unionIsTag",
-              unionId: it.unionId,
-              tag: uTag,
-              negated: true,
-              value: read,
-              type: BOOL,
-              loc,
-            };
-            input = {
-              kind: "ternary",
-              cond: {
+            pushInputStage(
+              [{ kind: "varDecl", localId: slot.id, init: readValue, loc }],
+              {
+                kind: "ternary",
+                cond: {
+                  kind: "unionIsTag",
+                  unionId: it.unionId,
+                  tag: uTag,
+                  negated: false,
+                  value: read,
+                  type: BOOL,
+                  loc,
+                },
+                then: emptyStr,
+                else_: {
+                  kind: "unionNarrow",
+                  unionId: it.unionId,
+                  tag: sTag,
+                  value: read,
+                  type: STRING,
+                  loc,
+                },
+                type: STRING,
+                loc,
+              },
+              {
                 kind: "unionIsTag",
                 unionId: it.unionId,
                 tag: uTag,
-                negated: false,
+                negated: true,
                 value: read,
                 type: BOOL,
                 loc,
               },
-              then: emptyStr,
-              else_: {
-                kind: "unionNarrow",
-                unionId: it.unionId,
-                tag: sTag,
-                value: read,
-                type: STRING,
-                loc,
-              },
-              type: STRING,
-              loc,
-            };
-            optionOrder.push("input");
+            );
             extOptions = true;
             plain = false;
             break;
           }
-          input = lowerer.lowerExprExpecting(m.value, STRING);
-          optionOrder.push("input");
-          hasInput = boolLit(true, loc);
+          pushInputStage([], lowerer.lowerExprExpecting(m.value, STRING), boolLit(true, loc));
           extOptions = true;
           plain = false;
           break;
@@ -1094,7 +1113,7 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
     const argvArg = bind("%spawnSyncArgs", argv);
     let timeoutArg = timeout;
     let cwdArg = cwd;
-    let inputArg = input;
+    const inputArg = input;
     let envArg = envPairs;
     let stdinModeArg = inMode;
     let outModeArg = outMode;
@@ -1111,16 +1130,8 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         outModeArg = bind("%spawnSyncStdoutMode", outMode);
         errModeArg = bind("%spawnSyncStderrMode", errMode);
       } else if (option === "input") {
-        if (inputConditionRead !== null)
-          prelude.push({
-            kind: "varDecl",
-            localId: inputConditionRead.id,
-            init: inputConditionRead.init,
-            loc,
-          });
-        if (inputRead !== null)
-          prelude.push({ kind: "varDecl", localId: inputRead.id, init: inputRead.init, loc });
-        else inputArg = bind("%spawnSyncInput", input);
+        const stage = inputStages.shift();
+        if (stage !== undefined) prelude.push(...stage);
       } else if (option === "windowsHide") {
         const value = windowsHideValues.shift();
         if (value !== undefined) bind("%spawnSyncWindowsHide", value);

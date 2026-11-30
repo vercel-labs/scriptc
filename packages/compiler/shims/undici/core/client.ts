@@ -765,7 +765,18 @@ export class Client extends DispatcherBase {
       } else {
         socket.write(`${header}transfer-encoding: chunked\r\n\r\n`);
       }
-      this.__streamBody(request, socket);
+      try {
+        this.__streamBody(request, socket);
+      } catch (err) {
+        /* undici's writeIterable: a source whose Symbol.asyncIterator
+         * throws fails the request — the upload was never registered, so
+         * its slot comes back — instead of escaping the dispatch path. */
+        this.__bodyUploads -= 1;
+        this.__errorRequest(request, err as Error);
+        this.__destroySocket(socket, err as Error);
+        if (!this.destroyed) this.__resume(false);
+        return false;
+      }
       return true;
     }
     if (body === null) {

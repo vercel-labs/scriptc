@@ -473,6 +473,14 @@ describe("package shims", () => {
     expect(expected).toBe(out);
   }, 180_000);
 
+  test("undici7: a throwing async iterator fails the request instead of crashing", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-throwing-async-iterator.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("rejected iter fail\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
   test("undici5: a Host value with CR or LF throws before the request is written", async () => {
     const { dir, binary } = await buildInCase("undici5", "undici5-host.ts");
     // undici 5.29.0's output.

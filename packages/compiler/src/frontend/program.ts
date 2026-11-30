@@ -5328,7 +5328,9 @@ function staticMethodRunsDuringDefinition7(fn: ts.Node): boolean {
         const receiver = withoutParenthesesTypeWrappers(callee.expression);
         if (
           receiver.kind === ts.SyntaxKind.ThisKeyword ||
-          (owner.name !== undefined && ts.isIdentifier(receiver) && receiver.text === owner.name.text)
+          (owner.name !== undefined &&
+            ts.isIdentifier(receiver) &&
+            receiver.text === owner.name.text)
         )
           called = true;
       }

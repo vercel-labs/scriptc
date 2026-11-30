@@ -14,17 +14,17 @@ import { expect, test } from "vitest";
 import { compile } from "../src/index.js";
 
 const BODY = [
-  'export class Sink { static own = (() => ns.Sink)(); }',
-  'export class Sink { static init() { return ns.Sink; } static own = this.init(); }',
-  'export class Sink { static init() { return ns.Sink; } static own = Sink.init(); }',
-  'export class Sink { static own = (function () { return ns.Sink; }).call(null); }',
-  'export class Sink { static own = [0].map(() => ns.Sink)[0]; }',
+  "export class Sink { static own = (() => ns.Sink)(); }",
+  "export class Sink { static init() { return ns.Sink; } static own = this.init(); }",
+  "export class Sink { static init() { return ns.Sink; } static own = Sink.init(); }",
+  "export class Sink { static own = (function () { return ns.Sink; }).call(null); }",
+  "export class Sink { static own = [0].map(() => ns.Sink)[0]; }",
 ];
 
 async function compileCycle(body: string) {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-definition-read-"));
   try {
-    await writeFile(join(dir, "main.mjs"), 'import * as ns from "./re.mjs";\n' + body + '\n');
+    await writeFile(join(dir, "main.mjs"), 'import * as ns from "./re.mjs";\n' + body + "\n");
     await writeFile(join(dir, "re.mjs"), 'export { Sink } from "./main.mjs";\n');
     return await compile(join(dir, "main.mjs"), {
       outDir: dir,

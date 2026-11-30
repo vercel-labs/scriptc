@@ -8640,8 +8640,20 @@ int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
   return truthy ? 1 : 0;
 }
 
-static ScrDyn *scr_dyn_symbol_receiver(const ScrDyn *value);
 static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *key, bool own);
+
+/* A function's own-property table when it already exists (+1), or NULL. The
+ * presence probe must not create one: a name/length-only table marks the
+ * class's static_data, and reflection then answers from an empty table
+ * instead of refusing. */
+static ScrDyn *scr_dyn_fn_properties_if_present(const ScrDyn *function) {
+  ScrClosure *owner = scr_closure_identity(function->v.fn.clo);
+  const ScrBox *box = owner->props != NULL ? owner->props
+                     : function->v.fn.class_obj && function->v.fn.class_obj->static_data
+                         ? function->v.fn.class_obj->static_data
+                         : NULL;
+  return box != NULL ? (ScrDyn *)scr_box_get_ref(box) : NULL;
+}
 
 /* Whether `callee` defines Symbol.hasInstance anywhere on its static
  * chain, without calling it. The entry decides, not a read: an accessor is
@@ -8654,7 +8666,7 @@ static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *k
  * runtime was never told the symbol. */
 int scr_dyn_has_instance_property(const ScrDyn *callee) {
   if (!scr_has_instance_symbol || callee->kind != SCR_DYN_FUNC) return 0;
-  ScrDyn *table = scr_dyn_symbol_receiver(callee);
+  ScrDyn *table = scr_dyn_fn_properties_if_present(callee);
   if (table == NULL) return 0;
   if (scr_exc_pending()) {
     scr_dyn_release(table);

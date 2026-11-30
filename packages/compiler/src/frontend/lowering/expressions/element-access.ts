@@ -484,19 +484,9 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
             slot,
             locOf(expr),
           );
-          if (methodValue !== null)
-            return lowerer.maybeNarrow(
-              {
-                kind: "seqExpr",
-                stmts: [
-                  { kind: "exprStmt", expr: lowerer.lowerExpr(expr.expression), loc: locOf(expr) },
-                ],
-                result: methodValue,
-                type: methodValue.type,
-                loc: locOf(expr),
-              },
-              expr,
-            );
+          // The selector evaluates the receiver once; a side-effecting
+          // receiver (a call or a getter) must not run twice.
+          if (methodValue !== null) return lowerer.maybeNarrow(methodValue, expr);
         }
       }
     }

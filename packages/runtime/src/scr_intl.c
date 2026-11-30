@@ -953,12 +953,6 @@ static bool scr_intl_language_tag_valid(const char *s, size_t n) {
   return !extension_needs_subtag && !private_use_needs_subtag;
 }
 
-/** Node's RangeError for a tag that is not structurally valid. */
-static void scr_intl_throw_bad_locale(void) {
-  static const char message[] = "Incorrect locale information provided";
-  scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
-}
-
 /* ── CLDR language aliases ────────────────────────────────────────────
  * Node canonicalizes a requested tag before it negotiates it: V8's
  * CanonicalizeLanguageTag runs ICU's Locale::canonicalize, which applies
@@ -1351,28 +1345,13 @@ static bool scr_intl_locale_of(const ScrStr *tag, char *out, size_t size) {
   }
   memcpy(text, tag->data, tag->len);
   text[tag->len] = '\0';
-  /* ECMA-402's IsStructurallyValidLanguageTag: alphanumeric subtags
-   * separated by single hyphens, each non-empty. Node refuses anything
-   * else with the RangeError below, before any negotiation. */
-  size_t subtag = 0;
-  for (size_t i = 0; i < tag->len; i++) {
-    char c = text[i];
-    if (c == '-') {
-      if (subtag == 0) {
-        scr_intl_bad_locale();
-        return false;
-      }
-      subtag = 0;
-      continue;
-    }
-    bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-    if (!alnum) {
-      scr_intl_bad_locale();
-      return false;
-    }
-    subtag++;
-  }
-  if (subtag == 0) {
+  /* ECMA-402's IsStructurallyValidLanguageTag (scr_intl_language_tag_valid):
+   * the locale identifier grammar. Node refuses a tag outside it — a
+   * private-use-only tag ("x-private"), a four-letter language ("abcd",
+   * "root"), a repeated variant, a grandfathered tag — with the RangeError
+   * below, before any negotiation. (ICU's parser is not the grammar: it
+   * accepts several of these, so it cannot stand in here.) */
+  if (!scr_intl_language_tag_valid(text, tag->len)) {
     scr_intl_bad_locale();
     return false;
   }

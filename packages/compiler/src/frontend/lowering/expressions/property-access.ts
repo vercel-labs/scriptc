@@ -7269,6 +7269,24 @@ const GLOBAL_FUNCTION_VALUES: ReadonlySet<string> = new Set([
   "queueMicrotask",
 ]);
 
+/** The builtin global function values a TypeScript source reads too: the
+ * timer functions and the base64 helpers are one interned runtime function
+ * per name, the same function the module member reads, so identity holds
+ * across the spellings in TypeScript (`timers.setImmediate ===
+ * globalThis.setImmediate`). */
+const TS_GLOBAL_FUNCTION_VALUES: ReadonlySet<string> = new Set([
+  "atob",
+  "btoa",
+  "structuredClone",
+  "setTimeout",
+  "setInterval",
+  "setImmediate",
+  "clearTimeout",
+  "clearInterval",
+  "clearImmediate",
+  "queueMicrotask",
+]);
+
 /** A builtin function value: one interned runtime function per name. */
 export function builtinFunctionValue(name: string, loc: SrcLoc): IrExpr {
   return {
@@ -7285,7 +7303,8 @@ export function builtinFunctionValue(name: string, loc: SrcLoc): IrExpr {
  * null when no lowering has a value for it (JavaScript reads answer by
  * node-value-reads.ts; TypeScript reads are fenced). */
 export function builtinGlobalValue(canonical: string, loc: SrcLoc, js = false): IrExpr | null {
-  if (js && GLOBAL_FUNCTION_VALUES.has(canonical)) return builtinFunctionValue(canonical, loc);
+  if (GLOBAL_FUNCTION_VALUES.has(canonical) && (js || TS_GLOBAL_FUNCTION_VALUES.has(canonical)))
+    return builtinFunctionValue(canonical, loc);
   if (js && canonical === "Buffer")
     return { kind: "libCall", fn: "buffer.constructor", args: [], type: DYN, loc };
   if (GLOBAL_CONSTRUCTOR_VALUES.has(canonical)) {

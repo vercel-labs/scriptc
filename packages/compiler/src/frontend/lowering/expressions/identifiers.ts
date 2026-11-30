@@ -386,13 +386,14 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       );
     }
     if (projection?.kind === "builtin-function") {
-      if (!isJsSourceFile(ts.getSourceFileOfNode(expr))) {
-        const callable = lowerer.lowerBuiltinCallableValue(
-          { module: projection.module, member: projection.member },
-          loc,
-        );
-        if (callable) return callable;
-      }
+      const callable = lowerer.lowerBuiltinCallableValue(
+        { module: projection.module, member: projection.member },
+        loc,
+      );
+      if (callable)
+        return isJsSourceFile(ts.getSourceFileOfNode(expr))
+          ? lowerer.checkedBuiltinValue(callable)
+          : callable;
       lowerer.unsupported(
         "SC1090",
         expr,

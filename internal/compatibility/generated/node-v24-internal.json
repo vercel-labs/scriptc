@@ -30661,7 +30661,8 @@
           "tests/corpus/diagnostics-channel-console-instance.cjs",
           "tests/corpus/diagnostics-channel-console.cjs",
           "tests/corpus/diagnostics-channel-store-mutation.cjs",
-          "tests/corpus/diagnostics-channel-store-order.cjs"
+          "tests/corpus/diagnostics-channel-store-order.cjs",
+          "tests/corpus/http-server-diagnostics-channels.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -31375,8 +31376,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.request.start'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31398,8 +31402,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.response.created'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31421,8 +31428,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.response.finish'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },

@@ -2131,7 +2131,8 @@ static bool scr_net_sock_ip_blocked(ScrNetSocket *s, const char *ip, int family)
 /* the dial's local-address bind (defined with the address chain) */
 static int scr_net_sock_bind_local(ScrNetSocket *s, int fd, int family, char *err, size_t errcap);
 /* the Unix/Windows-pipe listener (defined with the listen path entry) */
-static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog, ScrClosure *cb);
+static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog,
+                                      unsigned mode, ScrClosure *cb);
 /* libuv's spelling of an errno for the adopted-fd listen path */
 static int scr_net_fd_uv_errno(int err);
 static const char *scr_net_uv_reason(int err);
@@ -5511,7 +5512,8 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       scr_dyn_release(made);
       return;
     }
-    scr_net_listen_path_impl(s, o.path->v.str, backlog, NULL);
+    unsigned mode = ra && wa ? 0666u : ra ? 0444u : wa ? 0222u : 0755u;
+    scr_net_listen_path_impl(s, o.path->v.str, backlog, mode, NULL);
     scr_net_listen_bag_drop(&o);
     scr_dyn_release(made);
     return;
@@ -5727,7 +5729,11 @@ void scr_net_server_address_check(ScrNetServer *s) {
 /* server.listen(path[, cb]): binds a Unix socket now; a failure is the
  * deferred 'error', success the deferred 'listening', as for a port. */
 static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
-                                     ScrClosure *cb /*moves, nullable*/) {
+                                     unsigned mode, ScrClosure *cb /*moves, nullable*/) {
+  /* Node's pipe mode: libuv chmods the bound path with exactly this value
+   * (it is not filtered through the umask), so `readableAll`/`writableAll`
+   * decide the whole mode and the default is 0o755. */
+  (void)mode;
   /* Node's isPipeName: a string that reads as a non-negative number is a port */
   double port = scr_string_to_number(path);
   if (port >= 0) {
@@ -5757,6 +5763,7 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
     scr_net_nonblock(fd);
     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) == 0 &&
         listen(fd, backlog > 0 ? backlog : 511) == 0) {
+      if (sa.sun_path[0] != '\0') chmod(sa.sun_path, (mode_t)mode);
       s->fd = fd;
       s->listening = true;
       s->emit_listening = true;
@@ -5789,7 +5796,7 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
 
 void scr_net_listen_path(ScrNetServer *s, ScrStr *path /*borrowed*/,
                          ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_path_impl(s, path, 0, cb);
+  scr_net_listen_path_impl(s, path, 0, 0755u, cb);
 }
 
 /* ── the caller-lookup dial (net.connect with a lookup option) ─────────

@@ -20,6 +20,13 @@
 // server, the status, and whether the response had finished. The client's
 // own result closes each block, so the blocks are comparable whatever order
 // the two ends' events land in.
+//
+// The response's own socket view follows Node's assignSocket: it is null in
+// the created and start messages (the response exists before the parser
+// hands it the socket) and the message's socket at finish, since the server
+// publishes that channel before detaching the socket. The program's own
+// 'finish' listener, registered after the server's, runs after the detach
+// and sees null.
 import * as http from "node:http";
 import * as dc from "node:diagnostics_channel";
 import type { AddressInfo } from "node:net";
@@ -33,10 +40,12 @@ interface Seen {
   keys: string[];
   status: number;
   finished: boolean;
+  resSocket: string;
 }
 
 const seen: Seen[] = [];
 const handlerReqs: { url: string; req: any; res: any }[] = [];
+const handlerSockets: { url: string; socket: string }[] = [];
 const clientLines: { url: string; text: string }[] = [];
 
 const names = [
@@ -55,6 +64,12 @@ for (const name of names) {
       keys: Object.keys(msg),
       status: msg.response.statusCode,
       finished: msg.response.writableFinished,
+      resSocket:
+        msg.response.socket === null
+          ? "null"
+          : msg.response.socket === msg.socket
+            ? "same"
+            : "other",
     });
   });
 }
@@ -63,6 +78,9 @@ let server: http.Server;
 const serverSockets: any[] = [];
 server = http.createServer((req: http.IncomingMessage, res: http.ServerResponse) => {
   handlerReqs.push({ url: req.url ?? "", req, res });
+  res.on("finish", () => {
+    handlerSockets.push({ url: req.url ?? "", socket: res.socket === null ? "null" : "socket" });
+  });
   if (req.url === "/post") {
     let body = "";
     req.setEncoding("utf8");
@@ -92,9 +110,11 @@ function flush(): void {
         parts.push(`server=${s.server === server}`);
         parts.push(`socket=${serverSockets.indexOf(s.socket) >= 0 ? "connection" : "other"}`);
       }
-      parts.push(`status=${s.status} finished=${s.finished}`);
+      parts.push(`status=${s.status} finished=${s.finished} resSocket=${s.resSocket}`);
       console.log(parts.join(" "));
     }
+    const handlerSocket = handlerSockets.find((h) => h.url === label);
+    if (handlerSocket) console.log(`${label} handler-finish socket=${handlerSocket.socket}`);
   }
   // the 417 request never reaches the handler: report it from its identifier
   for (const s of seen) {
@@ -104,7 +124,7 @@ function flush(): void {
     console.log(`${s.request.url} sequence=${mine.map((m) => shortName(m.name)).join(",")}`);
     for (const m of mine) {
       console.log(
-        `${s.request.url} ${shortName(m.name)} keys=${m.keys.join(",")} status=${m.status} finished=${m.finished}`,
+        `${s.request.url} ${shortName(m.name)} keys=${m.keys.join(",")} status=${m.status} finished=${m.finished} resSocket=${m.resSocket}`,
       );
     }
   }

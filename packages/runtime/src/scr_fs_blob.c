@@ -161,7 +161,9 @@ static void scr_fs_blob_close_on_exec(ScrFileHandle *h) {
  * descriptor the creation open took (never from a path opened afterwards).
  * Every read takes the held file's stat (it must still have the size and
  * modification time the Blob was created with) and checks that the path
- * still names the same file (its device and inode). */
+ * still names the same file (its device and inode). A NULL destination asks
+ * only whether the range can still be read, so a caller can validate a
+ * window before it allocates that much output. */
 static bool scr_fs_blob_read(void *ctx, size_t off, size_t len, uint8_t *dst) {
   ScrFsBlob *b = ctx;
   int error = 0;
@@ -186,7 +188,7 @@ static bool scr_fs_blob_read(void *ctx, size_t off, size_t len, uint8_t *dst) {
     }
     if (path_st != NULL) scr_stats_release(path_st);
   }
-  if (ok && len) {
+  if (ok && len && dst != NULL) {
     ScrBytes *buf = scr_bytes_new(SCR_BYTES_U8, (double)len);
     double got = scr_file_handle_read(b->handle, buf, 0, (double)len, (double)off, false);
     if (scr_exc_pending()) {

@@ -27,7 +27,8 @@ import { extendsElementOf } from "../heritage-elements.js";
 import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
 import { PoisonError, newFnCtx, type Lowerer } from "./lowerer.js";
-import { genericOverrideBelow } from "./lower-classes.js";
+import { exactClassCrossing } from "./exact-class.js";
+import { findMethodOn, genericOverrideBelow } from "./lower-classes.js";
 import { isOptionalChainTail } from "./expressions/optional-chains.js";
 import {
   BOOL,
@@ -769,7 +770,7 @@ function islandImportSite(
     // `const { name } = require("pkg")`: a member of module.exports, read
     // at each use (shortcut: not copied once at the declaration).
     const property = requiredPropertyOf(decl);
-    if (property !== null && loadsAtStatement(property.declaration)) {
+    if (property !== null && islandMemberBindingSite(property.declaration)) {
       const spec = requireInitSpecOf(checker, property.declaration);
       if (spec === null) return null;
       const file = ts.getSourceFileOfNode(decl).fileName;
@@ -1921,6 +1922,30 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
   if (kind !== null) lowerer.refuseIslandWorkerValue(node, kind);
 }
 
+/** An argument of a call whose callee is a checked-dynamic (island) value: a class-typed argument
+ * crosses with the class it has at run time, and that class's method table is registered beside
+ * it. Everything else crosses as it always did. (This runs before the island analysis a full
+ * crossing needs, so it uses the class tables directly rather than toIsland.) */
+export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  const lowered = lowerer.lowerExpr(node);
+  if (lowered.type.kind === "object") {
+    const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+      withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
+    );
+    if (exact !== null) return exact;
+    // A class below no other has one class to cross at, its own: the tests have nothing to
+    // tell apart, but its method table still has to be registered beside it (an app class's
+    // table exists nowhere else), or the island's call reads undefined.
+    return withClassMethods(
+      lowerer,
+      lowerer.coerceInto(node, lowered, DYN),
+      lowered.type.className,
+      node,
+    );
+  }
+  return lowerer.coerceInto(node, lowered, DYN);
+}
+
 function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
   const islands = lowerer.nodeIslands!;
   const inner = withoutParenthesesTypeWrappers(node);
@@ -1948,6 +1973,14 @@ function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
   // that is the named refusal, where the unboxed value reached the IR
   // validator as an internal error.
   const boxed = (lowered: IrExpr): IrExpr => {
+    // A class-typed value crosses at the class it has at run time, and each branch registers that
+    // class's method table beside the value (an app class's table exists nowhere else).
+    if (lowered.type.kind === "object") {
+      const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+        withClassMethods(lowerer, lowerer.coerceToExpected(v, DYN), className, node),
+      );
+      if (exact !== null) return exact;
+    }
     const value = lowerer.coerceToExpected(lowered, DYN);
     if (value.type.kind !== "dyn")
       boundaryFail(
@@ -2146,7 +2179,13 @@ function classMethodsBuilderOf(
       // class decides — and the lowering refuses the value: the table leaves
       // the member out instead of failing the build that shares the class.
       if (genericOverrideBelow(info, m)) continue;
-      const method = classMethodValue(lowerer, blame, info, m, loc);
+      // An abstract member has no body to answer with. A class with instances overrides it, and
+      // the class that declares it has none, so the table leaves it out rather than refusing the
+      // build (a value typed as the abstract class still crosses, with its concrete methods).
+      if (findMethodOn(lowerer, info, m)?.sig.abstract === true) continue;
+      // A method an island calls returns its class-typed result with the class it has at run
+      // time, so a canvas obtained as HTMLElement answers getContext and its fields.
+      const method = classMethodValue(lowerer, blame, info, m, loc, { exactReturn: true });
       if (method === null) continue;
       fields.push({
         key: { kind: "strLit", value: m, type: STRING, loc },
@@ -3673,6 +3712,17 @@ function requireSpecOf(checker: ts.TypeChecker, decl: ts.VariableDeclaration): s
   return requireInitSpecOf(checker, decl);
 }
 
+/** The specifier a `const { a, b: c } = require("spec")` declaration takes
+ * when every element is a plain member (islandPatternBindable): the names
+ * read the required module's members at each use. */
+function patternRequireSpecOf(
+  checker: ts.TypeChecker,
+  decl: ts.VariableDeclaration,
+): string | null {
+  if (!ts.isObjectBindingPattern(decl.name) || !islandPatternBindable(decl.name)) return null;
+  return requireInitSpecOf(checker, decl);
+}
+
 /** Whether the names `decl` binds hold the required module for good, so
  * each is the module (or its member) at every use: a `const`, or a `let` or
  * `var` that nothing in its file writes again (binding-writes.ts: an
@@ -3758,6 +3808,22 @@ function loadsAtStatement(decl: ts.VariableDeclaration): boolean {
   return ts.isObjectBindingPattern(decl.name) && islandPatternBindable(decl.name);
 }
 
+/** Whether a top-level `const { name } = require("<island>")` binds a
+ * member read at each use: a JavaScript module loads the island module at
+ * the statement (loadsAtStatement), any other module loads it in its %init
+ * prelude (collectIslandRequires), so the names read the module global
+ * either way. A declaration inside a function is the function's own
+ * binding and keeps the ordinary lowering. */
+function islandMemberBindingSite(decl: ts.VariableDeclaration): boolean {
+  if (loadsAtStatement(decl)) return true;
+  const list = decl.parent;
+  if (list === undefined || !ts.isVariableDeclarationList(list)) return false;
+  const statement = list.parent;
+  if (statement === undefined || !ts.isVariableStatement(statement)) return false;
+  if (!ts.isSourceFile(statement.parent)) return false;
+  return ts.isObjectBindingPattern(decl.name) && islandPatternBindable(decl.name);
+}
+
 /** The top-level statement `const x = require("<island>")` or `const { a,
  * b: c } = require("<island>")` of a JavaScript module: assigns the island
  * module (deferred like any top-level require) to its module global at the
@@ -3808,12 +3874,13 @@ function requireInitSpecOf(checker: ts.TypeChecker, decl: ts.VariableDeclaration
   return ts.isStringLiteralLike(arg) ? arg.text : null;
 }
 
-/** Top-level `const x = require("pkg")` statements of island packages in a
- * compiled module (a native package requiring an island package): load the
- * island module in the module's %init prelude (shortcut: before the body,
- * not at the statement; JavaScript `const` declarations load at the
- * statement instead, loadsAtStatement), deferred exactly like a static import (scope-B
- * NI-7d: the build decides from the probe, stubs stand in until first use). */
+/** Top-level `const x = require("pkg")` and `const { name } = require("pkg")`
+ * statements of island packages in a compiled module (a native package
+ * requiring an island package): load the island module in the module's
+ * %init prelude (shortcut: before the body, not at the statement; JavaScript
+ * `const` declarations load at the statement instead, loadsAtStatement),
+ * deferred exactly like a static import (scope-B NI-7d: the build decides
+ * from the probe, stubs stand in until first use). */
 export function collectIslandRequires(lowerer: Lowerer, sf: ts.SourceFile): void {
   const islands = lowerer.nodeIslands;
   if (islands === null) return;
@@ -3833,7 +3900,8 @@ export function collectIslandRequires(lowerer: Lowerer, sf: ts.SourceFile): void
         }
         continue;
       }
-      const spec = requireSpecOf(lowerer.checker, decl);
+      const spec =
+        requireSpecOf(lowerer.checker, decl) ?? patternRequireSpecOf(lowerer.checker, decl);
       if (spec === null) continue;
       const path = islandModuleFile(islands, sf.fileName, spec, "require");
       if (path === null || !keepsRequiredModule(islands, lowerer.checker, decl)) continue;

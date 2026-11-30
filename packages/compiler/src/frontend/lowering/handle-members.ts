@@ -15,7 +15,7 @@
  * signature agrees with the declaration, or is one of the members a
  * dedicated lowering compiles. A member with no row and no dedicated
  * lowering is refused by name where it is used. */
-import { libFnSignatures } from "../../ir/builtin-signatures.js";
+import { libFnSignature } from "../../ir/builtin-signatures.js";
 import type { IrLibFn, IrType } from "../../ir/ir.js";
 
 export interface HandleMember {
@@ -57,7 +57,8 @@ export interface HandleMemberSignature {
 }
 
 export function handleMemberSignature(member: HandleMember): HandleMemberSignature {
-  const signature = libFnSignatures()[member.fn];
+  const signature = libFnSignature(member.fn);
+  if (signature === undefined) throw new Error(`handle member names unknown builtin ${member.fn}`);
   // The handle comes first; a member with omittable parameters ends with
   // the builtin's "was the last one given" flag.
   const end = signature.argTypes.length - (member.optional === undefined ? 0 : 1);

@@ -1014,6 +1014,27 @@ ScrDyn *scr_module_cache_object(void) {
   return scr_dyn_retain(scr_module_cache_obj);
 }
 
+/* module.stripTypeScriptTypes reports Node's one-time experimental warning on
+ * its first call, byte for byte: the pid-prefixed line and the
+ * --trace-warnings hint. */
+void scr_module_strip_types_warning(void) {
+  static SCR_TL bool emitted = false;
+  if (emitted) return;
+  /* NODE_NO_WARNINGS silences warnings, as it does in Node. */
+  const char *no_warnings = getenv("NODE_NO_WARNINGS");
+  if (no_warnings != NULL && no_warnings[0] != '\0') {
+    emitted = true;
+    return;
+  }
+  emitted = true;
+  fprintf(stderr,
+          "(node:%ld) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and "
+          "might change at any time\n",
+          (long)scr_process_pid());
+  fputs("(Use `node --trace-warnings ...` to show where the warning was created)\n", stderr);
+  fflush(stderr);
+}
+
 int scr_lib_arg_count(void) {
 #if defined(_WIN32) && !defined(SCR_LIB)
   scr_lib_prepare_utf8_argv();
@@ -18456,6 +18477,17 @@ ScrDyn *scr_dyn_native_date_new_fields(const ScrDyn *arguments) {
     scr_date_new_local(fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6]));
 }
 
+/* `new Date(...)` through a stored global constructor: installed from main()
+ * only for programs whose features reach Date (date.* calls, a date IR type,
+ * a read of the global Date, or a Node island). */
+static ScrDyn *dyn_ctor_date(const ScrDyn *args, size_t argc) {
+  return argc == 0 ? scr_dyn_native_date_new(args)
+       : argc == 1 ? scr_dyn_native_date_new_value(args)
+       : scr_dyn_native_date_new_fields(args);
+}
+
+ScrDynGlobalCtorFn scr_dyn_ctor_date_vtable(void) { return dyn_ctor_date; }
+
 /* The Date.prototype methods scr_native_date_invoke answers. */
 static const char *const scr_native_date_methods[] = {
   "getTime", "valueOf", "toISOString", "toJSON", "toString", scr_date_to_date_string_name,
@@ -18653,3 +18685,4 @@ ScrDyn *scr_crypto_get_random_values_dyn(ScrDyn *value) {
  * a constructor. */
 const ScrEventTargetOps *scr_optional_event_target = NULL;
 const ScrDcOps *scr_optional_dc = NULL;
+const ScrInspectOps *scr_optional_inspect = NULL;

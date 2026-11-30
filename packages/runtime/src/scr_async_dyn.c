@@ -2113,6 +2113,10 @@ static ScrDyn *scr_dyn_promise_payload(ScrPromise *p);
 ScrDyn *scr_coro_await_dyn_value(ScrDyn *value) {
   if (value->kind != SCR_DYN_PROMISE) return scr_dyn_retain(value);
   ScrPromise *p = value->v.promise;
+  /* A stopping worker resumed the body without settling the promise: leave
+   * the waiter list and let the body's pending check unwind it with the
+   * termination sentinel instead of trapping (scr_coro_await_abort). */
+  if (scr_coro_await_abort(p)) return NULL;
   if (!scr_promise_settled_now(p))
     scr_trap("scriptc: internal error: resumed before awaited promise settled\n");
   if (scr_promise_is_rejected(p)) return NULL;

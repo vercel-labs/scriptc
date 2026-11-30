@@ -523,6 +523,10 @@ typedef struct ScrFailEnd {
 static SCR_TL ScrFailEnd *scr_fail_end_head = NULL, *scr_fail_end_tail = NULL;
 static void scr_child_stream_fail_end(ScrChildStream *s);
 static void scr_fail_end_drain(void);
+/* The closing list's poll (each arm defines it): a failed child's 'close'
+ * waits on these husk ends, and the loop does not poll the child unit
+ * again once nothing reffed is left, so the end polls it here. */
+static void scr_children_closing_poll(void);
 
 static void scr_fail_end_schedule(ScrChildStream *s) {
   if (s == NULL) return;
@@ -544,6 +548,7 @@ static void scr_fail_end_drain(void) {
   scr_child_stream_fail_end(item->stream);
   scr_child_stream_release(item->stream);
   free(item);
+  scr_children_closing_poll();
   if (scr_fail_end_head != NULL) scr_next_tick_raw(&scr_fail_end_drain);
 }
 

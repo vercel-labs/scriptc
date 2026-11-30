@@ -5,6 +5,12 @@
  * the value carrier lands. Node answers: v-false and v-param deny true with
  * the predicate returning true; v-true denies true; the method wrapper denies
  * true; the async wrapper resolves true.
+ *
+ * Not covered here, unchanged and pre-existing: a union return of a DIRECT
+ * call to a void-declared function compiles and fails loudly at run time
+ * ("expected number | undefined at $, got boolean") where Node prints the
+ * value. The refusal in this file covers the callback-parameter shape, where
+ * the erased answer would otherwise read as a silent denial bypass.
  */
 const denied = new Set(["/admin"]);
 const isBlocked = (req) => denied.has(req.path);

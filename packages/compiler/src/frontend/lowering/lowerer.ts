@@ -4259,6 +4259,10 @@ export class Lowerer {
    * converted back to that type; the return slot follows the value instead
    * (declaredReturnType). */
   readonly jsWidenedReturnDecls = new Set<ts.SignatureDeclaration>();
+
+  /** Generators whose `return` statement answers a widened value: the
+   * declared return channel does not describe what the body returns. */
+  readonly jsWidenedGeneratorReturnDecls = new Set<ts.SignatureDeclaration>();
   /** JavaScript class fields written values outside their JSDoc type
    * (analyzeJsWidenedFields), by declaring class and field name: checked-
    * dynamic storage, like the fields the checker leaves untyped. Keyed by
@@ -11374,6 +11378,15 @@ export class Lowerer {
               this.jsWidenedReturnDecls.add(owner);
               changed = true;
             }
+            // A generator's return value rides the IteratorResult a consumer
+            // reads; that read cannot be typed where the declared return
+            // channel cannot hold what the body answers.
+            if (
+              owner !== undefined &&
+              ts.isSignatureDeclaration(owner) &&
+              (owner as ts.FunctionLikeDeclaration).asteriskToken !== undefined
+            )
+              this.jsWidenedGeneratorReturnDecls.add(owner);
           }
           return undefined;
         });

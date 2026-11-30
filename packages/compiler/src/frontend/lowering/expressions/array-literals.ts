@@ -3,6 +3,7 @@ import { indexedUnionArms, lowerIndexedUnionToArray } from "../indexed-unions.js
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer, neverTaintedJsType } from "../lowerer.js";
 import { notIterableSpelling } from "../iterable-spelling.js";
+import { isWidenedGeneratorReference } from "../lower-generators.js";
 import {
   emptyArrayLiteralPlaceType,
   isUntypedArrayType,
@@ -825,6 +826,17 @@ export function lowerArrayLiteral(
       // `[...it]` over a generator (or an iterator adapted into one):
       // drain it once, in order, into a fresh element array.
       if (src.type.kind === "generator") {
+        // A generator whose body yields a widened value answers elements its
+        // declared yield channel cannot hold: the drain would convert each
+        // back and throw. Refuse the spread by name; for...of reads the
+        // elements as the widened values they are.
+        if (isWidenedGeneratorReference(lowerer, el.expression)) {
+          lowerer.unsupported(
+            "SC1090",
+            el,
+            "spreading a JavaScript generator whose body yields a value its declared yield type does not describe (its elements are undefined at run time; iterate it with for...of, or annotate the generator)",
+          );
+        }
         const drained = generatorDrain(
           lowerer,
           src,

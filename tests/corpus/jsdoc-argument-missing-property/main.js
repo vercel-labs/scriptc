@@ -141,6 +141,17 @@ async function drainAsyncGenerator() {
 }
 drainAsyncGenerator()
 
+// The iterator protocol's typed reads: a fresh generator's first step, its
+// done flag, an early return, and a delegating generator driven by for-of.
+console.log("iteratorYield", generated().next().value)
+console.log("iteratorDone", generated().next().done)
+const early = generated()
+console.log("iteratorReturn", early.return().value, early.return().done)
+function* delegated() {
+  yield* generated()
+}
+for (const value of delegated()) console.log("delegate", value)
+
 // A class value where a generic declaration requires a typed record.
 function TagClass() {}
 TagClass.value = 1

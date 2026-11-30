@@ -105,7 +105,7 @@ import {
 } from "./cjs-inline-require.js";
 import { cjsExportCallIgnoresThis, cjsInFileExportGlobalOf } from "./cjs-exports-object.js";
 import { lowerCjsExportsReceiver } from "./cjs-exports-receiver.js";
-import { lowerGenMethodCall } from "./lower-generators.js";
+import { isWidenedReturnGeneratorReference, lowerGenMethodCall } from "./lower-generators.js";
 import { lowerClassSymbolMethodCall } from "./symbol-methods.js";
 import { lowerReadlineDisposeCall } from "./builtins/readline.js";
 import { errorToStringCall } from "./error-methods.js";
@@ -696,6 +696,26 @@ export function refuseWrittenBuiltin(
 }
 
 export function lowerCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
+  // A JavaScript generator whose body returns a value its declared return
+  // type does not describe (`const it = gen()` with `return take(...)`)
+  // cannot be driven with .next(): the step's IteratorResult carries that
+  // value through the declared return channel, and reading it converts the
+  // widened value back and throws. Refuse the step by name instead of
+  // trapping; for...of drives the same generator without reading the
+  // returned value, and a generator with no widened return keeps every
+  // .next() read.
+  if (
+    ts.isPropertyAccessExpression(expr.expression) &&
+    ts.isIdentifier(expr.expression.name) &&
+    expr.expression.name.text === "next" &&
+    isWidenedReturnGeneratorReference(lowerer, expr.expression.expression)
+  ) {
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      ".next() on a JavaScript generator whose body returns a value its declared return type does not describe (the returned value is undefined at run time; iterate it with for...of, or drop the value it returns)",
+    );
+  }
   // The declaration projection's iteration marker wraps a package-produced
   // iterable so the checker types the loop binding from the declaration
   // world; the call's value is the wrapped expression.

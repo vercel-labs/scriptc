@@ -2318,7 +2318,9 @@ ScrDyn *scr_worker_receive_message_on_port(ScrDyn *port) {
     scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_TYPE");
     return NULL;
   }
-  ScrMailEvent *event = view->closed || view->detached ? NULL : scr_port_take(view);
+  /* A closed port keeps the messages queued before the close: Node drains
+   * them here. A detached port's queue went with the transfer. */
+  ScrMailEvent *event = view->detached ? NULL : scr_port_take(view);
   if (!event) return scr_dyn_retain(scr_dyn_undefined());
   ScrDyn *value = event->message ? scr_message_decode(event->message) : NULL;
   scr_mail_event_free(event);

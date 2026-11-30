@@ -51,6 +51,7 @@ import {
   lowerStaticallyUndefinedArgument,
 } from "../optional-arguments.js";
 import { lowerArraySpreadItems, lowerCheckedArrayFrom } from "./array-construction.js";
+import { lowerBuiltinOptionalDefault } from "../builtins/arguments.js";
 import { lowerOptionalNumber, lowerToNumberArgument } from "../lower-exprs.js";
 import { lowerBytesIteratorValue } from "../iterator-adapters.js";
 import { lowerArrayCallback } from "./callback-arguments.js";
@@ -1926,6 +1927,20 @@ export function streamEncodingArg(
       loc,
     });
   }
+  // A value the checker calls `any` (or gives no static type) is the
+  // checked-dynamic encoding: the runtime's StringDecoder normalization
+  // reads nullish and "" as utf8 and throws ERR_UNKNOWN_ENCODING for an
+  // unknown name, exactly Node's ladder.
+  const checkerIr = lowerer.mapTypeOf(lowerer.typeOf(encNode));
+  if (checkerIr === null || checkerIr.kind === "dyn") {
+    return {
+      kind: "libCall",
+      fn: "strdec.encoding",
+      args: [lowerer.lowerExprExpecting(encNode, DYN)],
+      type: STRING,
+      loc,
+    };
+  }
   if (!stringOrUnitEncodingType(lowerer, encNode)) {
     lowerer.noLowering(
       `${what} with this encoding`,
@@ -1933,14 +1948,14 @@ export function streamEncodingArg(
       'a literal "utf8", "hex", "base64", "base64url", "latin1", "binary", "ascii", "utf16le", or "ucs2" spelling, or a string value, is the lowered encoding surface',
     );
   }
-  const raw = lowerOptionalArgument(
+  const raw = lowerBuiltinOptionalDefault(
     lowerer,
     encNode,
     STRING,
     { kind: "strLit", value: "utf8", type: STRING, loc },
-    // Node's StringDecoder reads only a string as a name: a null in the
-    // union takes the utf8 default rather than becoming the "null" spelling.
-    { nullArm: "default" },
+    // Node's StringDecoder reads a nullish encoding as the utf8 default
+    // rather than converting it (ToString(null) would be "null").
+    true,
   );
   return {
     kind: "libCall",

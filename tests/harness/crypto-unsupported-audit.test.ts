@@ -1,11 +1,12 @@
 /* The audited boundary of node:crypto's key types and WebCrypto's
  * algorithms. Node 24 implements each shape exercised here; this runtime
- * refuses them, and the refusal is what users can rely on: a coded SC2020
- * error naming the surface, raised where the call runs. The program is
- * JavaScript because the bundled declarations already exclude most of these
- * names from the typed surface; the audit pins the run-time behavior that
- * JavaScript reaches, and is the evidence the compatibility ledger cites for
- * the partial key-creation and SubtleCrypto rows.
+ * implements DH key generation, whose shape is asserted to work, and refuses
+ * the rest, and the refusal is what users can rely on: a coded SC2020 error
+ * naming the surface, raised where the call runs. The program is JavaScript
+ * because the bundled declarations already exclude most of these names from
+ * the typed surface; the audit pins the run-time behavior that JavaScript
+ * reaches, and is the evidence the compatibility ledger cites for the
+ * partial key-creation and SubtleCrypto rows.
  *
  * The setFips call is the compile-time fence: a deferred statement that
  * throws when it runs (SCRIPTC_DEFERRED_REPORT=0 keeps the one-time stderr
@@ -45,7 +46,7 @@ await attempt("subtle mldsa", () =>
 
 const KEY_TYPE = "is part of the standard library types but has no scriptc lowering yet";
 
-test("the audited crypto key-type and WebCrypto algorithm boundary is refused with SC2020", async () => {
+test("the audited crypto key-type and WebCrypto algorithm boundary is refused with SC2020, except DH key generation", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-crypto-audit-"));
   try {
     const entry = join(dir, "main.mjs");
@@ -66,7 +67,7 @@ test("the audited crypto key-type and WebCrypto algorithm boundary is refused wi
     expect(run.stdout).toBe(
       [
         `dsa keygen SC2020 | 'generateKeyPairSync for this key type' ${KEY_TYPE}`,
-        `dh keygen SC2020 | 'generateKeyPairSync for this key type' ${KEY_TYPE}`,
+        "dh keygen ok value",
         `ed448 keygen SC2020 | 'generateKeyPairSync for this key type' ${KEY_TYPE}`,
         `setFips SC2020 | 'crypto.setFips' ${KEY_TYPE}`,
         "subtle ed448 SC2020 | crypto.subtle.generateKey with the Ed448 algorithm is not supported yet",

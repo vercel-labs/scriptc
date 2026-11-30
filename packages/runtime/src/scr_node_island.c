@@ -3527,10 +3527,12 @@ static void ni_host_listen(uint32_t event, const char *name, uint32_t listener, 
 
 /* A signal listener of process.emit threw in the island: Node propagates
  * it to the emitting caller, so it becomes the runtime's pending exception
- * (the same way native listeners' throws already travel). */
+ * (the same way native listeners' throws already travel). An island Error
+ * becomes the native error of its nearest class — a native catch block
+ * sees `instanceof Error`/`instanceof TypeError`, the message, stack and
+ * code, exactly as it does when a native listener throws. */
 static void ni_host_emit_threw(const ScrNodeValue *value) {
-  ScrDyn *thrown = scr_ni_value_in(value);
-  scr_dyn_throw(thrown); /* moves */
+  scr_ni_throw_value_in(value);
 }
 
 static const ScrNodeBridgeHost ni_host = {

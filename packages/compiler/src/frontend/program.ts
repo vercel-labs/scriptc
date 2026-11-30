@@ -5177,7 +5177,13 @@ function selfImportTdzFences7(
       ) {
         const memberSym = checker.getSymbolAtLocation(node.name);
         if (memberSym !== undefined) {
-          const end = tdzEndOf(memberSym);
+          // A re-exported name (`export { late as renamed }`) answers the
+          // ALIAS symbol; the TDZ horizon is the re-exported declaration's.
+          const target =
+            (memberSym.flags & ts.SymbolFlags.Alias) !== 0
+              ? checker.getAliasedSymbol(memberSym)
+              : memberSym;
+          const end = tdzEndOf(target);
           if (end !== null && ts.tokenStartOfNode(node) < end)
             fence(node.expression, `${nsName.text}.${node.name.text}`);
         }
@@ -5241,6 +5247,25 @@ function nsBindingUsesAreBareStatements7(
  * checked lowering and keeps the SC1016 fence. A self-import's references
  * all live in the importing file, so one file-local scan answers
  * completely. */
+/** Whether `node` evaluates while its class is being DEFINED: a static
+ * field initializer, a static block, a computed member name, a heritage
+ * clause or a decorator. The class's own binding is not initialized yet
+ * then (Node throws its temporal-dead-zone ReferenceError), and a namespace
+ * read there has no checked lowering, so it keeps the fence exactly like
+ * the direct read does. A method, accessor, constructor, instance field
+ * initializer or any nested function runs later and stays admitted. */
+function evaluatesDuringClassDefinition7(node: ts.Node): boolean {
+  for (let p: ts.Node | undefined = node.parent; p !== undefined; p = p.parent) {
+    if (ts.isFunctionLike(p)) return false;
+    if (ts.isClassStaticBlockDeclaration(p)) return true;
+    if (ts.isPropertyDeclaration(p))
+      return (ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Static) !== 0;
+    if (ts.isHeritageClause(p) || ts.isDecorator(p)) return true;
+    if (ts.isClassDeclaration(p) || ts.isClassExpression(p)) return false;
+  }
+  return false;
+}
+
 function nsBindingUsesAreCycleReads7(
   program: ts.Program,
   sf: ts.SourceFile,
@@ -5262,8 +5287,19 @@ function nsBindingUsesAreCycleReads7(
         child = p;
         continue;
       }
+      // A member chain keeps the position of its outermost access: `x[ns.a.b]`
+      // and `[ns.a.b]` fold the whole chain.
+      if (
+        (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) &&
+        p.expression === child
+      ) {
+        child = p;
+        continue;
+      }
       if (ts.isElementAccessExpression(p)) return p.argumentExpression === child;
       if (ts.isComputedPropertyName(p)) return true;
+      // A template substitution stringifies the value from its type.
+      if (ts.isTemplateSpan(p) || ts.isTemplateExpression(p)) return true;
       if (ts.isBinaryExpression(p))
         return p.operatorToken.kind === ts.SyntaxKind.InKeyword && p.left === child;
       return false;
@@ -5294,6 +5330,7 @@ function nsBindingUsesAreCycleReads7(
         ts.isIdentifier(parent.name) &&
         !inTypePosition7(node) &&
         !foldableAccess(parent) &&
+        !evaluatesDuringClassDefinition7(parent) &&
         !isJsWriteTarget7(parent) &&
         !(
           parent.parent !== undefined &&

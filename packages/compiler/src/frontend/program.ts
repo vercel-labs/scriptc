@@ -4455,23 +4455,24 @@ function voidCallResultReadDiags7(
   // inside its body would refuse a program that never reaches the read (a
   // polyfill installed only when a host API is missing, a dead helper). This
   // narrows only where the refusal fires; lowering is unchanged.
-  let referencedSymbols: Set<ts.Symbol> | undefined;
-  const references = (): Set<ts.Symbol> => {
-    if (referencedSymbols !== undefined) return referencedSymbols;
-    const seen = new Set<ts.Symbol>();
+  // EVERY identifier that spells a name counts as a reference: a shorthand
+  // property (`{ f }`), an export specifier, `typeof f`, a computed key, a
+  // class field initializer, a destructured default — any binding use. A
+  // function is dead only when its name appears nowhere else, so no use can
+  // be missed (a spelling that names an unrelated value only keeps the
+  // refusal, which is the safe direction).
+  let referencedNames: Set<string> | undefined;
+  const references = (): Set<string> => {
+    if (referencedNames !== undefined) return referencedNames;
+    const seen = new Set<string>();
     for (const sf of program.getSourceFiles()) {
       if (sf.isDeclarationFile) continue;
       const stack: ts.Node[] = [sf];
       while (stack.length > 0) {
         const node = stack.pop()!;
-        if (
-          ts.isIdentifier(node) &&
-          !(ts.isFunctionDeclaration(node.parent) && node.parent.name === node)
-        ) {
-          let symbol = checker.getSymbolAtLocation(node);
-          if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
-            symbol = checker.getAliasedSymbol(symbol);
-          if (symbol !== undefined) seen.add(symbol);
+        if (ts.isIdentifier(node)) {
+          const ownName = ts.isFunctionDeclaration(node.parent) && node.parent.name === node;
+          if (!ownName) seen.add(node.text);
         }
         ts.forEachChild(node, (child) => {
           stack.push(child);
@@ -4479,7 +4480,7 @@ function voidCallResultReadDiags7(
         });
       }
     }
-    referencedSymbols = seen;
+    referencedNames = seen;
     return seen;
   };
   const unreachableFunctionBody = (node: ts.Node): boolean => {
@@ -4499,8 +4500,7 @@ function voidCallResultReadDiags7(
         continue;
       const name = current.name;
       if (name === undefined) continue;
-      const symbol = checker.getSymbolAtLocation(name);
-      if (symbol !== undefined && !references().has(symbol)) return true;
+      if (!references().has(name.text)) return true;
     }
     return false;
   };

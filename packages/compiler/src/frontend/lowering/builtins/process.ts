@@ -1336,21 +1336,21 @@ export function processDataMemberValue(
  * what `process.<member>` read as a value answers, and what the same member
  * of a stored process object answers (node-value-reads.ts), so the two are
  * one function. Null for the members that are call-only or have no
- * lowering. `js` is whether the read is in a JavaScript source; `held` is
- * whether the member is built for a stored process object, not spelled. */
+ * lowering. `held` is whether the member is built for a stored process
+ * object, not spelled. */
 export function processFunctionMemberValue(
   lowerer: Lowerer,
   member: string,
   loc: SrcLoc,
-  js: boolean,
   held = false,
 ): IrExpr | null {
   if (member === "hrtime") {
     return { kind: "libCall", fn: "process.hrtimeValue", args: [], type: DYN, loc };
   }
-  // A stored process.nextTick in JavaScript (`cond ? setImmediate :
-  // process.nextTick`): the interned builtin function value.
-  if (member === "nextTick" && js) return builtinFunctionValue("process.nextTick", loc);
+  // A stored process.nextTick (`cond ? setImmediate : process.nextTick`):
+  // the interned builtin function value, the same function the direct call
+  // runs.
+  if (member === "nextTick") return builtinFunctionValue("process.nextTick", loc);
   if (member === "getBuiltinModule") {
     // Keep the native loader's argument validation when the function is
     // stored. The declaration's string signature must not insert a checked
@@ -1703,12 +1703,7 @@ export function lowerProcessProperty(
     return strLit(`v${NODE_COMPAT_VERSION}`, loc);
   }
   {
-    const value = processFunctionMemberValue(
-      lowerer,
-      member,
-      loc,
-      isJsSourceFile(ts.getSourceFileOfNode(expr)),
-    );
+    const value = processFunctionMemberValue(lowerer, member, loc);
     if (value !== null) return value;
   }
   if (member === "argv") {

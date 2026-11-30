@@ -1093,6 +1093,11 @@ interface ModuleRequireWrites {
    * census can enumerate, so every require site asks the effective member at
    * run time. */
   escaped: boolean;
+  /** A `require` was installed on the Module PROTOTYPE (through
+   * `Object.getPrototypeOf(module)`, `Module.prototype`, or a reflective
+   * call): the prototype identity is unchanged, so every require site must
+   * take the effective member. */
+  prototypeInstall: boolean;
 }
 
 const moduleRequireWrites = new WeakMap<ts.SourceFile, ModuleRequireWrites>();
@@ -1350,6 +1355,14 @@ function isModuleRequireInstallCall(lowerer: Lowerer, node: ts.CallExpression): 
       return false;
     if (isSet && !lowerer.isStdlibGlobal(receiver, "Reflect")) return false;
     const key = node.arguments.nodes[1];
+    if (process.env["SCRIPTC_DBG_INS"] === "1")
+      console.error(
+        "DBG ins",
+        target.getText().slice(0, 40),
+        key?.getText(),
+        requireWriteMayTargetModule(lowerer, target),
+        key === undefined ? null : keyMayBeRequire(lowerer, key),
+      );
     if (key === undefined || !requireWriteMayTargetModule(lowerer, target)) return false;
     // A literal `"require"` installs it; a key the analysis cannot decide may
     // install it too, and the dispatch asks the effective member at run time.
@@ -1564,10 +1577,15 @@ function arrayTargetWritesRequire(lowerer: Lowerer, n: ts.BinaryExpression): boo
   );
 }
 
-function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequireWrites {
+export function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequireWrites {
   const cached = moduleRequireWrites.get(sf);
   if (cached !== undefined) return cached;
-  const found: ModuleRequireWrites = { slots: [], repeats: [], escaped: false };
+  const found: ModuleRequireWrites = {
+    slots: [],
+    repeats: [],
+    escaped: false,
+    prototypeInstall: false,
+  };
   // Cached BEFORE the walk: a checker query during it (`typeOf` asks
   // readsWrittenModuleRequireValue) re-enters this census, and the partial
   // answer is the one a site lowering may see. The walk only adds.
@@ -1627,7 +1645,16 @@ function moduleRequireWritesOf(lowerer: Lowerer, sf: ts.SourceFile): ModuleRequi
     // The module object handed anywhere the analysis cannot follow.
     else if (ts.isIdentifier(n) && moduleValueEscapes(lowerer, n)) found.escaped = true;
     else if (ts.isCallExpression(n) && isModulePrototypeSetCall(lowerer, n)) note(n);
-    else if (ts.isCallExpression(n) && isModuleRequireInstallCall(lowerer, n)) note(n);
+    else if (ts.isCallExpression(n) && isModuleRequireInstallCall(lowerer, n)) {
+      note(n);
+      // An install whose target is not the module view itself — the
+      // prototype reached through `Object.getPrototypeOf(module)`, a
+      // reflective set — changes no own member and no prototype identity:
+      // the sites take the effective member from then on.
+      const target = n.arguments.nodes[0];
+      if (target !== undefined && isModulePrototypeInstallTarget(lowerer, target))
+        found.prototypeInstall = true;
+    }
     return undefined;
   });
   moduleRequireWrites.set(sf, found);
@@ -1853,6 +1880,8 @@ function moduleRequireLiveView(
   if (view === null) return null;
   const protoView = moduleViewValue(lowerer, call, loc);
   if (protoView === null) return null;
+  if (moduleRequireWritesOf(lowerer, ts.getSourceFileOfNode(call)).prototypeInstall)
+    return { view, replaced: { kind: "boolLit", value: true, type: BOOL, loc } };
   return {
     view,
     replaced: {
@@ -1885,6 +1914,33 @@ function moduleRequireLiveView(
       loc,
     },
   };
+}
+
+/** Whether an install target names the Module PROTOTYPE: `Module.prototype`,
+ * `Object.getPrototypeOf(module)`, or a binding holding either. A member
+ * installed there changes no own member and no prototype identity. */
+function isModulePrototypeInstallTarget(lowerer: Lowerer, target: ts.Expression): boolean {
+  const t = withoutParenthesesTypeWrappers(target);
+  const viaPrototypeCall = (e: ts.Expression): boolean => {
+    if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression)) return false;
+    const callee = e.expression;
+    const object = ts.isIdentifier(callee.expression) ? callee.expression : null;
+    if (object === null || !lowerer.isStdlibGlobal(object, "Object")) return false;
+    if (callee.name.text !== "getPrototypeOf") return false;
+    const arg = e.arguments.nodes[0];
+    return arg !== undefined && denotesModuleObject(lowerer, arg);
+  };
+  if (viaPrototypeCall(t)) return true;
+  if (ts.isPropertyAccessExpression(t) && t.name.text === "prototype") {
+    const base = withoutParenthesesTypeWrappers(t.expression);
+    return ts.isIdentifier(base) && base.text === "Module" && isCjsRequireGlobal(lowerer, base);
+  }
+  if (!ts.isIdentifier(t)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(t);
+  const decl = symbol?.valueDeclaration;
+  if (decl === undefined || !ts.isVariableDeclaration(decl) || decl.initializer === undefined)
+    return false;
+  return isModulePrototypeInstallTarget(lowerer, decl.initializer);
 }
 
 /** A bare `require(...)` in a file that writes the module object's own

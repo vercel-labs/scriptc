@@ -112,7 +112,11 @@ import {
 import { cjsNamespaceImportDep, nsMemberIdentOf } from "./lower-namespaces.js";
 import { bindingNeverReassigned } from "./binding-analysis.js";
 import { implicitMonoFile } from "./generic-functions.js";
-import { lowerPrimitiveUnionNumber, lowerTaggedTemplate } from "./lower-calls.js";
+import {
+  lowerLiveRequireMemberRead,
+  lowerPrimitiveUnionNumber,
+  lowerTaggedTemplate,
+} from "./lower-calls.js";
 import { unitOnlyUnion } from "../type-mapper.js";
 import { lowerYield } from "./lower-generators.js";
 import { unionWideningTags } from "../../ir/analysis.js";
@@ -1097,6 +1101,10 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
       const viaObject = lowerCjsExportsObjectRead(lowerer, expr);
       if (viaObject) return viaObject;
     }
+    // `require("<builtin>").<member>` in a file that replaces the module's
+    // require reads the replacement's answer at run time.
+    const liveMember = lowerLiveRequireMemberRead(lowerer, expr);
+    if (liveMember !== null) return liveMember;
     return lowerNewTargetName(lowerer, expr) ?? lowerPropertyAccessExpr(lowerer, expr, loc);
   }
 

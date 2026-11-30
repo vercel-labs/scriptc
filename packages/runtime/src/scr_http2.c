@@ -1908,8 +1908,12 @@ static ScrDyn *scr_h2_iter_return(ScrClosure *clo, ScrDyn *const *args, size_t a
    * other reader, which Node rejects with the AbortError the destroy
    * carries. */
   ScrError *abort = scr_h2_iter_abort_error();
-  scr_h2_iter_drain_reject(it, abort);
-  if (it->error == NULL) it->error = scr_error_retain(abort);
+  /* Settling a parked read runs its continuation, which can leave the loop
+   * and drop the last reference to this state: hold it across the drain, as
+   * the error and close paths do, and read through the held pointer. */
+  ScrH2Iter *held = scr_h2_iter_retain_v(it);
+  scr_h2_iter_drain_reject(held, abort);
+  if (held->error == NULL) held->error = scr_error_retain(abort);
   scr_error_release(abort);
   if (!st->destroyed && !st->close_queued && !st->close_emitted) {
     st->api_destroyed = true;
@@ -1920,6 +1924,7 @@ static ScrDyn *scr_h2_iter_return(ScrClosure *clo, ScrDyn *const *args, size_t a
   scr_h2_iter_settle_done(p);
   ScrDyn *out = scr_dyn_new_promise(p);
   scr_promise_release(p);
+  scr_h2_iter_release_v(held);
   return out;
 }
 

@@ -6,6 +6,8 @@
 
 #include "scr_dyn.h"
 
+#include <stdatomic.h>
+
 /* ── node:timers/promises (scr_async.c) ──────────────────────────────
  * The promisified pair: a PENDING void promise a one-shot heap timer /
  * the immediate queue fulfills (the armed entry keeps the loop alive
@@ -28,7 +30,8 @@ ScrPromise *scr_promise_new(void);
  * process.onUnhandledRejection, any process-event registration, or a Node
  * island); the queue's code is otherwise unreachable and dropped. */
 typedef struct ScrRjhOwedOps ScrRjhOwedOps;
-extern const ScrRjhOwedOps *scr_rjh_owed_ops;
+/* Written by every thread's entry and read by any thread, so an atomic. */
+extern _Atomic(const ScrRjhOwedOps *) scr_rjh_owed_ops;
 void scr_rjh_owed_install(void);
 /* The identity cell of a promise: what a promise adopted across inner types
  * shares with its source (scr_promise_share_identity) and what a Set or a

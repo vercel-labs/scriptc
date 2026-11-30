@@ -640,14 +640,23 @@ static void scr_rjh_owed_clear(void) {
 
 static const ScrRjhOwedOps scr_rjh_owed_impl = {scr_rjh_owed_drain, scr_rjh_owe,
                                                 scr_rjh_owed_clear};
-const ScrRjhOwedOps *scr_rjh_owed_ops = NULL;
-void scr_rjh_owed_install(void) { scr_rjh_owed_ops = &scr_rjh_owed_impl; }
+/* Every thread's entry, and the library initializer, install the hooks, so
+ * the pointer is written while other threads read it. Its value is one
+ * immutable address once installed, and the reads are relaxed atomics. */
+_Atomic(const ScrRjhOwedOps *) scr_rjh_owed_ops = NULL;
+void scr_rjh_owed_install(void) {
+  atomic_store_explicit(&scr_rjh_owed_ops, &scr_rjh_owed_impl, memory_order_relaxed);
+}
+static const ScrRjhOwedOps *scr_rjh_owed_ops_load(void) {
+  return atomic_load_explicit(&scr_rjh_owed_ops, memory_order_relaxed);
+}
 
 /* Drops what no checkpoint delivered (loop exit, context shutdown). */
 static void scr_rjh_clear(void) {
   for (size_t i = scr_rjh_head; i < scr_rjh_len; i++) scr_promise_release(scr_rjh_queue[i]);
   scr_rjh_head = scr_rjh_len = 0;
-  if (scr_rjh_owed_ops) scr_rjh_owed_ops->clear();
+  const ScrRjhOwedOps *owed = scr_rjh_owed_ops_load();
+  if (owed) owed->clear();
 }
 
 /* Delivers what was queued since the previous checkpoint. A listener
@@ -660,7 +669,8 @@ static void scr_rjh_clear(void) {
 static bool scr_drain_rejection_handled(void) {
   /* Events a recovered throw stopped earlier run first: Node resumes its
    * rejection queue where the handler left off, in the same order. */
-  if (scr_rjh_owed_ops && !scr_rjh_owed_ops->drain()) return false;
+  const ScrRjhOwedOps *owed = scr_rjh_owed_ops_load();
+  if (owed && !owed->drain()) return false;
   if (!scr_rjh_pending()) return true;
   bool ok = true;
   ScrPromise **batch = scr_rjh_queue;
@@ -675,7 +685,8 @@ static bool scr_drain_rejection_handled(void) {
       /* A throwing listener stops delivery here and keeps the rest of the
        * batch for the next drain, so a handler that recovers still sees
        * every event. */
-      if (scr_rjh_owed_ops) scr_rjh_owed_ops->owe(batch + i + 1, len - i - 1);
+      const ScrRjhOwedOps *owed_ops = scr_rjh_owed_ops_load();
+      if (owed_ops) owed_ops->owe(batch + i + 1, len - i - 1);
       ok = false;
       break;
     }

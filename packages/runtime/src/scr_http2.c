@@ -1339,6 +1339,16 @@ static double scr_h2_dc_server_flags(const ScrH2Stream *st) {
 
 static ScrError *scr_h2_stream_error(ScrStr *msg);
 
+/* { stream, error } for an error this unit built itself (a filesystem
+ * failure): Node's destroy publishes it ahead of the 'error' listeners. */
+static void scr_h2_dc_publish_error_value(ScrH2Stream *st, const ScrError *error) {
+  int index = scr_h2_dc_side(st, SCR_H2_DC_CLIENT_ERROR, SCR_H2_DC_SERVER_ERROR);
+  if (!scr_h2_dc_active(index)) return;
+  ScrDyn *message = scr_h2_dc_message(st);
+  scr_dyn_obj_set(message, "error", 5, scr_dyn_from_error(error));
+  scr_h2_dc_publish(index, message);
+}
+
 /* { stream, error }: the stream's own error object, exactly as its 'error'
  * listeners receive it (ERR_HTTP2_STREAM_ERROR per the wire code, or the
  * error a local destroy carried). */
@@ -3950,6 +3960,10 @@ static void scr_h2_stream_fail_file(ScrH2Stream *st, int err, const char *action
   ScrStr *m = scr_h2_file_error_message(err, action, path, pathlen, &name);
   ScrError *e = scr_error_from_event_message(m);
   scr_error_set_code(e, name);
+  /* This path reports its own error, and the reset it submits afterwards
+   * suppresses the shared error path: the channel publish belongs here,
+   * where Node's destroy would emit it, ahead of the listeners. */
+  scr_h2_dc_publish_error_value(st, e);
   scr_h2_err_override = e;
   scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
   scr_h2_err_override = NULL;

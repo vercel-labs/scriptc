@@ -750,7 +750,7 @@ export function lowerCollectionIteratorFirstValue(
   const mapRef = (): IrExpr => varRef(source.id, collection, loc);
   const ixRef = (): IrExpr => varRef(index.id, F64, loc);
   const intrinsic = (
-    method: "iterCount" | "iterLive" | "iterKey" | "iterValue",
+    method: "iterCount" | "iterStart" | "iterLive" | "iterKey" | "iterValue",
     type: IrType,
     args: IrExpr[],
   ): IrExpr => ({ kind: "mapIntrinsic", method, receiver: mapRef(), args, type, loc });
@@ -773,9 +773,13 @@ export function lowerCollectionIteratorFirstValue(
       },
       loc,
     },
-    { kind: "varDecl", localId: index.id, init: numLit(0, loc), loc },
+    /* The iterator's first live entry is the map's cached live head: the
+     * same index its own iterator would start at. Starting at physical slot
+     * 0 would rescan the deleted prefix on every call and make a FIFO drain
+     * quadratic. */
+    { kind: "varDecl", localId: index.id, init: intrinsic("iterStart", F64, []), loc },
     {
-      kind: "while",
+      kind: "if",
       cond: {
         kind: "bin",
         op: "<",
@@ -784,44 +788,15 @@ export function lowerCollectionIteratorFirstValue(
         type: BOOL,
         loc,
       },
-      body: [
+      then: [
         {
-          kind: "if",
-          cond: intrinsic("iterLive", BOOL, [ixRef()]),
-          then: [
-            {
-              kind: "assign",
-              localId: first.id,
-              value: lowerer.coerceInto(expr, read, result),
-              loc,
-            },
-            /* the first live entry ends the scan: move the cursor past the
-             * bound instead of breaking out of the expression. */
-            {
-              kind: "assign",
-              localId: index.id,
-              value: intrinsic("iterCount", F64, []),
-              loc,
-            },
-          ],
-          else_: [
-            {
-              kind: "assign",
-              localId: index.id,
-              value: {
-                kind: "bin",
-                op: "+",
-                left: ixRef(),
-                right: numLit(1, loc),
-                type: F64,
-                loc,
-              },
-              loc,
-            },
-          ],
+          kind: "assign",
+          localId: first.id,
+          value: lowerer.coerceInto(expr, read, result),
           loc,
         },
       ],
+      else_: null,
       loc,
     },
   ];

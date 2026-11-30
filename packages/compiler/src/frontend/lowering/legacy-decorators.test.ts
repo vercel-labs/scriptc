@@ -776,3 +776,36 @@ test("a type-only imported class serializes as Function", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a class in a type-only namespace import serializes as Function", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-legacy-decorators-typeonly-ns-"));
+  try {
+    const entry = join(dir, "main.ts");
+    await writeFile(join(dir, "dep.ts"), "export class Dep {}\n");
+    await writeFile(
+      entry,
+      [
+        'import type * as dep from "./dep.js";',
+        "function dec(..._a: any[]): any { return undefined; }",
+        "class Box { @dec p!: dep.Dep; }",
+        "console.log(new Box() !== undefined);",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(join(dir, "tsconfig.json"), JSON.stringify(metadataTsconfig));
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "main.ir.json"),
+      outputKind: "ir",
+    });
+    if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
+    const mod = deserializeModule(await readFile(join(dir, "main.ir.json"), "utf8"));
+    // The namespace import is type-only, so no namespace value exists at the
+    // decoration site: tsc serializes the class as Function, not `dep.Dep`.
+    const body = JSON.stringify(initFunction(mod).body);
+    expect(body).toContain('"Function"');
+    expect(body).not.toContain('"classRef"');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

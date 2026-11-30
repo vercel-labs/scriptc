@@ -9,6 +9,7 @@
 // the values; the program prints the token each design type serialized to.
 
 import "reflect-metadata";
+import type * as ns from "./ns-dep.js";
 
 class Dep {}
 
@@ -217,6 +218,16 @@ type AliasDep = Dep;
 
 void new GetterCase();
 void new AliasCase();
+
+// A class reached through a type-only namespace import has no run-time
+// binding at all: tsc elides the import and serializes the design:type as
+// Function, which is what a decorated field of this type reads back.
+class NamespaceCase {
+  @meta("nsTypeOnly")
+  value: ns.NsDep = null as any;
+}
+
+void new NamespaceCase();
 
 const paramOnly = Reflect.getMetadata("design:paramtypes", ParamOnly);
 console.log("paramonly", paramOnly[0] === Dep);

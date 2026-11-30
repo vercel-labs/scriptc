@@ -248,15 +248,14 @@ function typeReferenceToken(
   const aliased = setSymbol !== undefined && (setSymbol.flags & ts.SymbolFlags.Alias) !== 0;
   const symbol = aliased ? lowerer.checker.getAliasedSymbol(setSymbol) : setSymbol;
   // A type-only import has no run-time binding at all (tsc elides it): a
-  // class reached through one serializes as Function, the one token whose
-  // value every program has.
-  if (
+  // class reached through one — imported directly (`import type { Dep }`) or
+  // as a member of a type-only namespace import (`import type * as ns`, then
+  // `ns.Dep`) — serializes as Function, the one token whose value every
+  // program has.
+  const typeOnlyImport =
     setSymbol !== undefined &&
-    aliased &&
-    symbol !== undefined &&
-    (symbol.flags & ts.SymbolFlags.Class) !== 0 &&
-    isTypeOnlyImportSymbol(setSymbol)
-  )
+    ((aliased && isTypeOnlyImportSymbol(setSymbol)) || isTypeOnlyNamespaceImport(lowerer, name));
+  if (typeOnlyImport && symbol !== undefined && (symbol.flags & ts.SymbolFlags.Class) !== 0)
     return { k: "global", name: "Function" };
   if (symbol !== undefined) {
     const info = lowerer.classBySymbol.get(symbol);
@@ -284,6 +283,18 @@ function typeReferenceToken(
     if ((flags & ts.SymbolFlags.Value) !== 0) return { k: "entity", node: name };
   }
   return OBJ;
+}
+
+/** Whether a qualified type name is reached through a namespace imported
+ * type-only (`import type * as ns`): the namespace has no run-time binding,
+ * so nothing the name resolves to can be read at the decoration site. */
+function isTypeOnlyNamespaceImport(lowerer: Lowerer, name: ts.EntityName): boolean {
+  if (!ts.isQualifiedName(name)) return false;
+  let root = name.left;
+  while (ts.isQualifiedName(root)) root = root.left;
+  if (!ts.isIdentifier(root)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(root);
+  return symbol !== undefined && isTypeOnlyImportSymbol(symbol);
 }
 
 /** Whether the import alias was spelled type-only (`import type …`,

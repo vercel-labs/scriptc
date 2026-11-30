@@ -1188,8 +1188,18 @@ function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression):
     // `@type {object}` alias of require.main still holds the live module
     // view, so a policy installed through it must be recorded.
     if ((type.flags & ts.TypeFlags.NonPrimitive) !== 0) return true;
-    if (type.isUnionType()) return ts.constituentTypes(type).some(mayBeModuleType);
+    // A generic identity (`@template T` / `<T>(x: T) => T`) hands the
+    // module back as an unresolved type parameter.
+    if ((type.flags & ts.TypeFlags.TypeParameter) !== 0) return true;
+    if (type.isUnionType() || type.isIntersectionType())
+      return ts.constituentTypes(type).some(mayBeModuleType);
     if (isNodeModuleType(lowerer, type)) return true;
+    // The node:module NAMESPACE type (`typeof import("node:module")`) names
+    // the module surface and can hold the module object at run time.
+    {
+      const symbol = type.getSymbol();
+      if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Module) !== 0) return true;
+    }
     // The remaining supertypes of the Module class: the empty object type
     // (what a JSDoc `unknown` or `{}` annotation narrows a value to) and the
     // library's `Object` interface. A type with members of its own cannot
@@ -1220,6 +1230,17 @@ function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression):
   // member at run time.
   const provablyNotModule = (e: ts.Expression, seen: Set<ts.Symbol> = new Set()): boolean => {
     const v = withoutParenthesesTypeWrappers(e);
+    // The prototype of a standard library constructor is not the module
+    // view: `Object.prototype.require` sits below the Module prototype the
+    // loader's own `require` resolves through.
+    if (
+      ts.isPropertyAccessExpression(v) &&
+      ts.isIdentifier(v.name) &&
+      v.name.text === "prototype"
+    ) {
+      const base = withoutParenthesesTypeWrappers(v.expression);
+      if (ts.isIdentifier(base) && lowerer.isStdlibGlobal(base, base.text)) return true;
+    }
     if (
       ts.isObjectLiteralExpression(v) ||
       ts.isArrayLiteralExpression(v) ||

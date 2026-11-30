@@ -4898,7 +4898,11 @@ function voidAdoptedValueDiags7(
         // A call whose result the getter body discards (a side effect only)
         // observes nothing: the getter's own answer is what the reader sees.
         const discardedInside = (call: ts.Node, body: ts.Node): boolean => {
-          for (let current: ts.Node | undefined = call.parent; current !== undefined && current !== body; current = current.parent) {
+          for (
+            let current: ts.Node | undefined = call.parent;
+            current !== undefined && current !== body;
+            current = current.parent
+          ) {
             if (ts.isExpressionStatement(current)) return true;
             if (ts.isReturnStatement(current) || ts.isFunctionLike(current)) return false;
           }

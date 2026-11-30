@@ -1119,6 +1119,12 @@ ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *c
    * value later) cannot cross: island code's `instanceof` asks the
    * representative, which carries the bridge's hierarchy check, so the hook
    * would be silently replaced where it would deny or throw. */
+  /* The mark is published before the hook is looked for: a worker defining
+   * Symbol.hasInstance while this registration runs reads it from its own
+   * thread and is refused, and this check catches a hook that completed
+   * before the mark (the define re-checks after installing one too, so
+   * neither order admits it). */
+  ni_crossed_mark(cls);
   if (scr_dyn_has_instance_property(cls)) {
     static const char message[] =
         "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
@@ -1147,6 +1153,15 @@ ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *c
   ScrDyn *table = builder->kind == SCR_DYN_FUNC ? scr_dyn_call(builder, NULL, 0, "class methods")
                                                 : scr_dyn_new_obj();
   if (table == NULL) return NULL;
+  /* The builder ran JavaScript: a hook defined while it ran is refused
+   * before the class is recorded. */
+  if (scr_dyn_has_instance_property(cls)) {
+    scr_dyn_release(table);
+    static const char message[] =
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
+    return NULL;
+  }
   if (ni_nmethods == ni_methods_cap) {
     ni_methods_cap = ni_methods_cap ? ni_methods_cap * 2 : 8;
     NiMethods *grown = realloc(ni_methods, ni_methods_cap * sizeof *grown);

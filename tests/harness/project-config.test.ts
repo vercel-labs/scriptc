@@ -921,10 +921,7 @@ test("node-types: exec's ExecException.code reads compile; `in` and typeof stay 
   if (result.ok) return;
   // The direct read answers the runtime's numeric/null/errno value; the
   // presence test and the typeof still refuse (both read the errno slot).
-  expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
-    "SC2020",
-    "SC2020",
-  ]);
+  expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["SC2020", "SC2020"]);
   for (const diagnostic of result.diagnostics) {
     expect(diagnostic.message).toContain("ExecException.code");
   }

@@ -1,0 +1,7 @@
+{
+  "order": [
+    "<repo>/tests/corpus/ts-cjs-require-binding-tdz/dep.cjs",
+    "<repo>/tests/corpus/ts-cjs-require-binding-tdz/main.ts"
+  ],
+  "diags": []
+}

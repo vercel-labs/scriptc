@@ -87,6 +87,7 @@ import {
   cjsExportDiscardReason,
   cjsExportTargetLiteral,
   isCjsJsFile,
+  isNodeCjsSourceFile,
   isJsSourceFile,
   locOf,
   orderedImportsOf,
@@ -950,7 +951,12 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     // the read answers the strict-mode plain-call undefined, the old
     // constant. TypeScript keeps the fence (noImplicitThis makes it a
     // compile-time story there).
-    if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+    if (
+      isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+      // A `.ts` file Node runs as CommonJS (its nearest package type or the
+      // file's own syntax decides): same wrapper, same `this`.
+      isNodeCjsSourceFile(ts.getSourceFileOfNode(expr), lowerer.program)
+    ) {
       // Module scope of a CommonJS file: `this` is module.exports.
       const exportsThis = lowerCjsTopLevelThis(lowerer, expr);
       if (exportsThis) return exportsThis;

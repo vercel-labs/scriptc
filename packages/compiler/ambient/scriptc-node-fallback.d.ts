@@ -699,6 +699,10 @@ interface ScriptcModule {
   require(id: string): any;
 }
 declare var module: ScriptcModule;
+/* The wrapper's `exports` binding (module.exports when the module starts):
+ * @types/node declares it globally and the fallback mirrors that, so a
+ * CommonJS source's `exports.name = ...` typechecks. */
+declare var exports: any;
 
 /* `global` IS globalThis (Node's alias), and `declare var process` above
  * puts process on `typeof globalThis` — so `globalThis.process` and

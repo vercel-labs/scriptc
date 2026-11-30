@@ -29,7 +29,7 @@ import { PoisonError, type Lowerer } from "./lowerer.js";
 import {
   cjsExportAssignmentOf,
   cjsExportDiscardReason,
-  isCjsJsFile,
+  isNodeCjsSourceFile,
   isEsModuleStamp,
   locOf,
 } from "../program.js";
@@ -292,7 +292,7 @@ export function cjsExportsObjectModules(lowerer: Lowerer): Set<ts.SourceFile> {
  * entries. Anything else (compound writes, `Object.defineProperty(exports,
  * …)`, top-level `this`, rebinding `exports`) keeps the namespace view. */
 function mirrorable(lowerer: Lowerer, sf: ts.SourceFile): boolean {
-  if (sf.isDeclarationFile || !isCjsJsFile(sf, lowerer.program)) return false;
+  if (sf.isDeclarationFile || !isNodeCjsSourceFile(sf, lowerer.program)) return false;
   if (usesCjsTopLevelThis(lowerer, sf)) return false;
   let ok = true;
   ts.walkPreorder(sf, (node) => {

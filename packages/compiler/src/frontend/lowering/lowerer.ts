@@ -478,6 +478,7 @@ import {
   isJsSourceFile,
   isModuleExportsAccess,
   isNodeEsmFile,
+  isNodeCjsSourceFile,
   locOf,
   orderedImportsOf,
   requireSpecOf,
@@ -3560,6 +3561,13 @@ export class Lowerer {
     ts.SourceFile,
     { exports: boolean; moduleExports: boolean }
   >();
+
+  /** Export-member symbols the checker does not synthesize: a TypeScript
+   * CommonJS source writes `exports.name = …` through an `any`-typed
+   * `exports`, so tsgo creates no property symbol for the member. The
+   * compiler owns one per (file, name), shared by export registration and
+   * the statement lowering. */
+  private readonly cjsExportMemberSymbols = new Map<ts.SourceFile, Map<string, ts.Symbol>>();
   /** JavaScript checker diagnostics preflight admitted under an opinion row
    * (LoadResult.admittedOpinions): the sites opinionAt answers for. */
   readonly admittedOpinions: readonly AdmittedOpinion[];
@@ -6909,6 +6917,10 @@ export class Lowerer {
     "define",
     "startupCrash",
     "projectCheckJs",
+    // A memo of the compiler-owned export-member symbols a Node-CommonJS
+    // TypeScript source's member writes key on: every entry derives from the
+    // file's own syntax, so it is a cache, not analysis state.
+    "cjsExportMemberSymbols",
     // The load's dependency-JavaScript predicate (LoadResult.dependencyJs):
     // fixed for the program, like projectCheckJs.
     "dependencyJs",
@@ -9792,6 +9804,59 @@ export class Lowerer {
       if (symbol !== undefined)
         return symbol.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(symbol) : symbol;
     }
+    // A Node-CommonJS TypeScript source writes through an `any`-typed
+    // exports, so the checker has no member symbol: the compiler's own
+    // (cjsExportMemberSymbol) is the identity every path shares.
+    return isJsSourceFile(sf) ? undefined : this.syntheticExportMemberSymbol(sf, name);
+  }
+
+  /** The compiler-owned export-member symbol for a Node-CommonJS TypeScript
+   * source's member, or undefined for any other file. */
+  private syntheticExportMemberSymbol(sf: ts.SourceFile, name: string): ts.Symbol | undefined {
+    if (!isNodeCjsSourceFile(sf, this.program)) return undefined;
+    let byName = this.cjsExportMemberSymbols.get(sf);
+    if (byName === undefined) {
+      byName = new Map<string, ts.Symbol>();
+      this.cjsExportMemberSymbols.set(sf, byName);
+    }
+    let symbol = byName.get(name);
+    if (symbol === undefined) {
+      // Built through an index-signature object: the compiler's own
+      // self-build cannot match the checker's Symbol record shape exactly
+      // (SC2002), and nothing here needs the object to be statically typed.
+      const obj: Record<string, unknown> = Object.create(null);
+      obj["escapedName"] = ts.escapedSymbolName(name);
+      obj["name"] = name;
+      obj["flags"] = ts.SymbolFlags.Property;
+      obj["declarations"] = [];
+      symbol = obj as unknown as ts.Symbol;
+      byName.set(name, symbol);
+    }
+    return symbol;
+  }
+
+  /** The export-member symbol for `name` written at `nameNode` in `sf`: the
+   * checker's own, else the module's export-table symbol, else (a
+   * Node-CommonJS TypeScript source) a compiler-owned one so registration
+   * and the statement lowering meet on the same key. */
+  cjsExportMemberSymbol(
+    sf: ts.SourceFile,
+    nameNode: ts.Node | undefined,
+    name: string,
+  ): { symbol: ts.Symbol; synthetic: boolean } | undefined {
+    // A Node-CommonJS TypeScript source's table member is the identity every
+    // path shares (the object literal's own property symbol lives only at
+    // the attachment site, which importers cannot see): ask the module's
+    // exports table first.
+    const cjsTs = !isJsSourceFile(sf) && isNodeCjsSourceFile(sf, this.program);
+    if (cjsTs) {
+      const table = this.cjsModuleExportSymbol(sf, name);
+      if (table !== undefined) return { symbol: table, synthetic: true };
+    }
+    const own = nameNode === undefined ? undefined : this.checker.getSymbolAtLocation(nameNode);
+    if (own !== undefined) return { symbol: own, synthetic: false };
+    const table = this.cjsModuleExportSymbol(sf, name);
+    if (table !== undefined) return { symbol: table, synthetic: false };
     return undefined;
   }
 

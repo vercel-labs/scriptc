@@ -239,7 +239,7 @@ import {
   type CjsVoidInitPreamble,
   cjsExportDiscardReason,
   cjsExportTargetLiteral,
-  isCjsJsFile,
+  isNodeCjsSourceFile,
   isEsModuleStamp,
   isJsSourceFile,
   locOf,
@@ -438,7 +438,11 @@ import { constituentTypes } from "../ts7/checker.js";
 import { npmStaticAccessorExport, npmStaticPackageOfPath } from "../npm-static.js";
 import { constructorStaticValue } from "./builtin-statics.js";
 import { packageBuiltWithoutMember } from "./package-built-values.js";
-import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module.js";
+import {
+  fenceNodeModuleMutation,
+  isCjsRequireGlobal,
+  isNodeModuleHandle,
+} from "./lower-node-module.js";
 import { builtinConstantsModuleOf } from "./builtins/constants.js";
 import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
@@ -3378,7 +3382,8 @@ function lowerVarDeclarator(
     requireSpecOf(decl.initializer) !== null &&
     !isNativeFfiRequire(lowerer, decl.initializer) &&
     !isJsonRequireDecl(lowerer, decl) &&
-    isJsSourceFile(ts.getSourceFileOfNode(decl))
+    (isJsSourceFile(ts.getSourceFileOfNode(decl)) ||
+      isNodeCjsSourceFile(ts.getSourceFileOfNode(decl), lowerer.program))
   ) {
     const spec = requireSpecOf(decl.initializer)!;
     if (lowerer.externalTypes.has(spec)) lowerer.externalHostFence(spec, decl, false);
@@ -11003,10 +11008,11 @@ function lowerCjsExportStatement(
   }
   const assignExport = (nameNode: ts.Node, value: ts.Expression, root?: IrGlobal): IrStmt => {
     const symbol =
-      lowerer.checker.getSymbolAtLocation(nameNode) ??
-      (ts.isIdentifier(nameNode) || ts.isPrivateIdentifier(nameNode)
-        ? lowerer.cjsModuleExportSymbol(ts.getSourceFileOfNode(cjs.expr), nameNode.text)
-        : undefined);
+      lowerer.cjsExportMemberSymbol(
+        ts.getSourceFileOfNode(cjs.expr),
+        nameNode,
+        ts.isIdentifier(nameNode) || ts.isPrivateIdentifier(nameNode) ? nameNode.text : "",
+      )?.symbol ?? undefined;
     const g = symbol ? lowerer.globalsBySymbol.get(symbol) : undefined;
     if (!g) {
       // Registration reported the blocker (or the name form is beyond
@@ -11266,10 +11272,40 @@ function lowerCjsExportStatement(
   if (replace !== null) body.push(replace);
   // Accessor entries installed on the live exports object once per key.
   const accessorDefined = new Set<string>();
+  /** The export global a table entry registered, when the entry has real
+   * storage: a Node-CommonJS TypeScript source's member takes a snapshot
+   * slot or shares the source binding's, and the snapshot of a mutable
+   * source is this statement's to fill — Node copies the value the table
+   * reads here, so an importer sees it even when the source changes later.
+   * A JavaScript member stays alias plumbing with no global. */
+  const entryStorage = (nameNode: ts.Node, name: string): IrGlobal | undefined => {
+    const symbol = lowerer.cjsExportMemberSymbol(
+      ts.getSourceFileOfNode(cjs.expr),
+      nameNode,
+      name,
+    )?.symbol;
+    return symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol);
+  };
   for (const prop of table.properties.nodes) {
     if (ts.isShorthandPropertyAssignment(prop)) {
       const shorthandName = prop.name as ts.Identifier;
-      fenceMutable(shorthandName);
+      const g = entryStorage(shorthandName, shorthandName.text);
+      // A registered snapshot is filled with the value the table reads
+      // here, which is Node's copy: a later reassignment of the source
+      // never reaches it. Only an entry with no storage (a JavaScript
+      // member, alias plumbing) can lie about a changed binding.
+      if (g === undefined) fenceMutable(shorthandName);
+      if (g !== undefined) {
+        const value = lowerer.lowerExprExpecting(shorthandName, g.type);
+        body.push({
+          kind: "assign",
+          localId: g.id,
+          value: typeEquals(value.type, g.type)
+            ? value
+            : lowerer.coerceInto(shorthandName, value, g.type),
+          loc: locOf(prop),
+        });
+      }
       body.push(
         ...cjsPartialExportMirror(
           lowerer,
@@ -11280,12 +11316,25 @@ function lowerCjsExportStatement(
           locOf(prop),
         ),
       );
-      continue; // alias plumbing
+      continue;
     }
     if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.initializer)) {
-      fenceMutable(prop.initializer);
       const name = prop.name;
-      if (ts.isIdentifier(name) || ts.isStringLiteralLike(name))
+      const named = ts.isIdentifier(name) || ts.isStringLiteralLike(name);
+      const g = named ? entryStorage(name, name.text) : undefined;
+      if (g === undefined) fenceMutable(prop.initializer);
+      if (named) {
+        if (g !== undefined) {
+          const value = lowerer.lowerExprExpecting(prop.initializer, g.type);
+          body.push({
+            kind: "assign",
+            localId: g.id,
+            value: typeEquals(value.type, g.type)
+              ? value
+              : lowerer.coerceInto(prop.initializer, value, g.type),
+            loc: locOf(prop),
+          });
+        }
         body.push(
           ...cjsPartialExportMirror(
             lowerer,
@@ -11296,6 +11345,7 @@ function lowerCjsExportStatement(
             locOf(prop),
           ),
         );
+      }
       continue;
     }
     if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
@@ -11905,7 +11955,8 @@ export function lowerExprStatement(
     stmtNode !== undefined &&
     ts.isExpressionStatement(stmtNode) &&
     ts.isSourceFile(stmtNode.parent) &&
-    isJsSourceFile(stmtNode.parent);
+    // A `.ts` file Node runs as CommonJS takes the same statement forms.
+    (isJsSourceFile(stmtNode.parent) || isNodeCjsSourceFile(stmtNode.parent, lowerer.program));
   // createRequire's side-effect program-module form uses the same inline
   // run-once initializer as a CommonJS require statement. The expression
   // has no represented namespace value in statement position.
@@ -11939,6 +11990,10 @@ export function lowerExprStatement(
     requireSpecOf(expr) !== null &&
     ts.isCallExpression(expr) &&
     ts.isIdentifier(expr.expression) &&
+    // Only the module's own `require` is plumbing: a locally declared
+    // function of that name is an ordinary call, with its own effects and
+    // throws.
+    isCjsRequireGlobal(lowerer, expr.expression) &&
     // A binding NAMED require made by createRequire is not the CJS
     // global — the expression path owns it (lowerCreateRequireCall).
     createRequireCalleeFileOf(lowerer, expr.expression) === null
@@ -11952,7 +12007,7 @@ export function lowerExprStatement(
     // site (message with the one-entry require stack), CATCHABLE — the
     // optional-dependency try/require pattern. The compiled statement
     // IS that throw, wherever it sits.
-    if (isCjsJsFile(sf, lowerer.program)) {
+    if (isNodeCjsSourceFile(sf, lowerer.program)) {
       if (!isRelativeSpecifier(spec) && canonicalBuiltinModule(spec) === null) {
         const refusal = probeNodeRequireRefusal(sf.fileName, spec);
         if (refusal !== null) {
@@ -11967,7 +12022,7 @@ export function lowerExprStatement(
         }
       }
     }
-    if (isCjsJsFile(sf, lowerer.program)) {
+    if (isNodeCjsSourceFile(sf, lowerer.program)) {
       const init = lowerer.requireInitStmt(spec, expr);
       if (init) return init;
       // A relative path that names no file throws the same way; a builtin

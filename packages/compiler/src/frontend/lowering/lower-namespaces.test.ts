@@ -69,16 +69,15 @@ pick().then((f) => console.log(typeof f));
 `,
     "command.ts": COMMAND,
   });
-  const read = expressions(fnNamed(mod, "pick")).filter(
-    (e) => e.kind === "varRef" && e.localId.endsWith(".default"),
+  // The read is the module's element dispatcher; its receiver argument is
+  // the awaited import, so the module evaluates before the member answer.
+  const reads = expressions(fnNamed(mod, "pick")).filter(
+    (e) => e.kind === "call" && e.callee.startsWith("%module.element:file:"),
   );
-  expect(read).toHaveLength(1);
-  // The read is the result of a sequence whose statements run the import.
-  const sequences = expressions(fnNamed(mod, "pick")).filter(
-    (e) => e.kind === "seqExpr" && e.result === read[0],
-  );
-  expect(sequences).toHaveLength(1);
-  expect(runsAnInitializer(sequences[0]!)).toBe(true);
+  expect(reads).toHaveLength(1);
+  const receiver = (reads[0] as IrExpr & { kind: "call" }).args[0]!;
+  expect(receiver.kind).toBe("awaitExpr");
+  expect(runsAnInitializer(receiver)).toBe(true);
 });
 
 test("a member called off a dynamic import evaluates the import first", async () => {

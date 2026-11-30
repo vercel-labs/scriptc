@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/ts-cjs-module-mode/dep.ts",
+  "<repo>/tests/corpus/ts-cjs-module-mode/main.ts"
+ ],
+ "diags": []
+}

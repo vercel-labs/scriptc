@@ -9,7 +9,7 @@ import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
 import type { FileParts } from "./lower-modules.js";
 import { lowerCjsExportsObjectValue } from "./cjs-exports-object.js";
-import { isCjsJsFile, isNodeEsmFile, locOf } from "../program.js";
+import { isNodeCjsSourceFile, isNodeEsmFile, locOf } from "../program.js";
 import { runtimePathForTarget } from "../runtime-resolve.js";
 import {
   BOOL,
@@ -412,11 +412,11 @@ export function isCjsTopLevelThis(lowerer: Lowerer, node: ts.Node): boolean {
     )
       return false;
   }
-  return isCjsJsFile(ts.getSourceFileOfNode(node), lowerer.program);
+  return isNodeCjsSourceFile(ts.getSourceFileOfNode(node), lowerer.program);
 }
 
 export function usesCjsTopLevelThis(lowerer: Lowerer, sf: ts.SourceFile): boolean {
-  if (!isCjsJsFile(sf, lowerer.program)) return false;
+  if (!isNodeCjsSourceFile(sf, lowerer.program)) return false;
   let found = false;
   ts.walkPreorder(sf, (node) => {
     if (
@@ -554,7 +554,10 @@ export function lowerRequireMainProperty(
   const loc = locOf(expr);
   // JavaScript types `require.main` as `any`: Node's Module object, the same
   // one `module.children[i]` answers, so identity comparisons hold.
-  if (isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) {
+  if (
+    isAnyTyped(lowerer, expr) ||
+    isNodeCjsSourceFile(ts.getSourceFileOfNode(expr), lowerer.program)
+  ) {
     if (entryId === undefined) return dynUndefined(loc);
     return {
       kind: "libCall",
@@ -659,7 +662,8 @@ export function lowerNodeModuleIdentifier(lowerer: Lowerer, expr: ts.Identifier)
     // the checked-dynamic view of this module, the same object its children
     // and `require.main` answer.
     if (
-      (isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) &&
+      (isAnyTyped(lowerer, expr) ||
+        isNodeCjsSourceFile(ts.getSourceFileOfNode(expr), lowerer.program)) &&
       ref.type.kind === "f64"
     ) {
       return { kind: "libCall", fn: "module.dynObject", args: [ref], type: DYN, loc: locOf(expr) };
@@ -667,7 +671,7 @@ export function lowerNodeModuleIdentifier(lowerer: Lowerer, expr: ts.Identifier)
     if (!keepsModuleTyped(lowerer, expr)) untypedModuleValueFence(lowerer, expr);
     return ref;
   }
-  if (isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) {
+  if (isNodeCjsSourceFile(ts.getSourceFileOfNode(expr), lowerer.program)) {
     lowerer.unsupported(
       "SC1090",
       expr,
@@ -802,7 +806,8 @@ export function lowerNodeModuleProperty(
       // the member is `any`: Node's array of Module objects as checked
       // values, where `children[i].id` and identity comparisons answer what
       // Node answers (the static handle array is for typed programs).
-      return isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)
+      return isAnyTyped(lowerer, expr) ||
+        isNodeCjsSourceFile(ts.getSourceFileOfNode(expr), lowerer.program)
         ? { kind: "libCall", fn: "module.dynChildren", args: [moduleRef], type: DYN, loc }
         : call("module.children", arrayOf(F64));
     case "loaded":
@@ -810,7 +815,10 @@ export function lowerNodeModuleProperty(
     case "isPreloading":
       return boolLit(false, loc);
     case "parent": {
-      if (isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) {
+      if (
+        isAnyTyped(lowerer, expr) ||
+        isNodeCjsSourceFile(ts.getSourceFileOfNode(expr), lowerer.program)
+      ) {
         // The runtime keeps Node's two absent cases apart: the entry is
         // `null` and a module with no CommonJS parent is `undefined`.
         return { kind: "libCall", fn: "module.dynParent", args: [moduleRef], type: DYN, loc };

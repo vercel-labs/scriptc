@@ -808,7 +808,9 @@ static void scr_module_dyn_children_remove(ScrModuleRecord *m, double child_id) 
  * *declaration* alone left an undefined weak reference in a localized
  * library archive, where the embedder's linker could bind it to another
  * instance's copy. */
-__attribute__((weak)) ScrDyn *scr_module_class_prototype(void) { return NULL; }
+__attribute__((weak)) ScrDyn *scr_module_class_prototype(void) {
+  return NULL;
+}
 
 /* require.extensions (node:module's Module._extensions): Node's loader
  * table. A compiled program loads no module at run time, so the three

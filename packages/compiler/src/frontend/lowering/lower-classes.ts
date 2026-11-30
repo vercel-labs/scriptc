@@ -14299,7 +14299,11 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
   // which a JavaScript source defers to the throw at this statement.
   {
     const hostGlobal = hostGlobalNameOfRead(lowerer, expr.expression);
-    if (hostGlobal !== null) lowerer.hostGlobalFence(hostGlobal, expr.expression);
+    /* WebSocket keeps its native client: `new WebSocket(url)` lowers below
+     * (builtins/websocket.ts) and only the value read answers the
+     * constructor value. Every other listed global refuses construction. */
+    if (hostGlobal !== null && hostGlobal !== "WebSocket")
+      lowerer.hostGlobalFence(hostGlobal, expr.expression);
   }
   // The deprecated `new Buffer(...)` (containers/bytes.ts).
   {

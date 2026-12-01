@@ -95,7 +95,7 @@
       "name": "logical operators on mixed operand types",
       "status": "unsupported",
       "code": "SC1042",
-      "note": "give both operands the same type (number, string, or boolean)"
+      "note": "a left operand the checker proves truthy or falsy compiles (the pair answers the operand JS picks); a result with no representable type — a `never` operand or an unmappable union — still stops here"
     },
     {
       "id": "diagnostic.sc1043",

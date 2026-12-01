@@ -4066,6 +4066,82 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
       loc,
     };
   }
+  // The CHECKER's type can settle the pair before a shared representation is
+  // chosen. A left operand whose type has only truthy values (`true`, a
+  // non-zero or non-empty literal, an object or a function) answers the
+  // RIGHT operand of `&&` and the LEFT operand of `||`; one whose type has
+  // only falsy values (`false`, `0`, `""`, `null`, `undefined`, and unions
+  // of those) the other way round. JS evaluates the left either way, and
+  // the answered operand is the one the checker typed the pair as, so the
+  // two operand types never need a shared result: a pair like `1 && "x"`
+  // used to have no representation at all (SC1042), and a pair whose result
+  // union the left could not enter through any arm trapped on the left value
+  // (`1 && (c ? "a" : { … })`).
+  const leftTsType = lowerer.typeOf(expr.left);
+  const leftTruthy = truthyValuesOnly(leftTsType);
+  const leftFalsy = falsyValuesOnly(leftTsType);
+  if (
+    leftTruthy !== leftFalsy &&
+    // A union-typed left keeps the union lowering below, whose retag and
+    // lift paths already carry a decided left; the fold covers the plain
+    // operands that had no representation there.
+    left.type.kind !== "union" &&
+    // A read that can be absent at run time (an unchecked element read, a
+    // deferred-init field) is typed present: it can still be `undefined`,
+    // and the absent-aware lowering below keeps its fallback reachable.
+    !absentDespiteType(lowerer, expr.left)
+  ) {
+    const and = op === ts.SyntaxKind.AmpersandAmpersandToken;
+    const answersLeft = and === leftFalsy;
+    const resultType = resultHoldingBuilt(
+      lowerer,
+      lowerer.mapTypeOf(lowerer.typeOf(expr)),
+      right.type,
+      op === ts.SyntaxKind.BarBarToken ? left.type : null,
+    );
+    // Leave every pair the existing lowering already carries to it: a
+    // union result that holds both operands is lifted as before, and a
+    // same-kind scalar pair needs no fold. The fold is for the shapes that
+    // used to refuse (SC1042) or trap: a result that is not a union although
+    // the operand kinds differ, and one whose union cannot hold an operand
+    // the old lift would store (`1 && (c ? "a" : { … })` — the left has no
+    // arm there).
+    const holdsBoth =
+      resultType !== null &&
+      conversionKeepsValue(lowerer, left.type, resultType) &&
+      conversionKeepsValue(lowerer, right.type, resultType);
+    const plainScalarPair =
+      left.type.kind === right.type.kind &&
+      (left.type.kind === "f64" || left.type.kind === "string" || left.type.kind === "bool");
+    const uncovered =
+      resultType === null || (resultType.kind === "union" ? !holdsBoth : !plainScalarPair);
+    // `0 && x` and `"" && x` answer the left; `1 || x` and `"x" || x` do
+    // too. The other pairs answer the right operand, after the left runs
+    // for its effects. The shapes match the always-truthy reference branch
+    // below. A result the answered operand cannot enter is left to the old
+    // lowering, which names the conversion it cannot do.
+    if (uncovered && answersLeft) {
+      const answerType = resultType ?? left.type;
+      if (resultType === null || conversionKeepsValue(lowerer, left.type, resultType))
+        return lowerer.coerceInto(expr.left, left, answerType);
+    }
+    if (uncovered && !answersLeft) {
+      const answerType = resultType ?? right.type;
+      if (
+        answerType.kind !== "void" &&
+        (resultType === null || conversionKeepsValue(lowerer, right.type, answerType))
+      ) {
+        const value = lowerer.coerceInto(expr.right, right, answerType);
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: left, loc }],
+          result: value,
+          type: answerType,
+          loc,
+        };
+      }
+    }
+  }
   if (left.type.kind === "union" || right.type.kind === "union") {
     // Test the deciding operand in its own representation. The result
     // contains only the values that can survive short-circuit evaluation.
@@ -4673,6 +4749,36 @@ function canBeNonUnitFalsy(type: ts.Type): boolean {
   if (flags & ts.TypeFlags.BigIntLiteral) return (type as ts.BigIntLiteralType).value === BigInt(0);
   if (flags & ts.TypeFlags.Object) return false;
   return true;
+}
+
+/** Whether EVERY value the checker gives `type` is truthy: `true`, a
+ * non-empty string or non-zero number/bigint literal, an object, a symbol.
+ * A union answers true when all its arms do; `never` has no value at all and
+ * answers false here and for `falsyValuesOnly`, so a `never` operand never
+ * satisfies the exactly-one test the caller makes. */
+function truthyValuesOnly(type: ts.Type): boolean {
+  if (type.isUnionType()) return ts.constituentTypes(type).every(truthyValuesOnly);
+  const flags = type.flags;
+  if (flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) return false;
+  if (flags & ts.TypeFlags.BooleanLiteral) return (type as ts.BooleanLiteralType).value === true;
+  if (flags & ts.TypeFlags.StringLiteral) return (type as ts.StringLiteralType).value !== "";
+  if (flags & ts.TypeFlags.NumberLiteral) return (type as ts.NumberLiteralType).value !== 0;
+  if (flags & ts.TypeFlags.BigIntLiteral) return (type as ts.BigIntLiteralType).value !== BigInt(0);
+  return (flags & (ts.TypeFlags.Object | ts.TypeFlags.ESSymbolLike)) !== 0;
+}
+
+/** Whether EVERY value the checker gives `type` is falsy: the unit types,
+ * `false`, the empty string and the zero literals. A union answers true when
+ * all its arms do. */
+function falsyValuesOnly(type: ts.Type): boolean {
+  if (type.isUnionType()) return ts.constituentTypes(type).every(falsyValuesOnly);
+  const flags = type.flags;
+  if (flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) return true;
+  if (flags & ts.TypeFlags.BooleanLiteral) return (type as ts.BooleanLiteralType).value === false;
+  if (flags & ts.TypeFlags.StringLiteral) return (type as ts.StringLiteralType).value === "";
+  if (flags & ts.TypeFlags.NumberLiteral) return (type as ts.NumberLiteralType).value === 0;
+  if (flags & ts.TypeFlags.BigIntLiteral) return (type as ts.BigIntLiteralType).value === BigInt(0);
+  return false;
 }
 
 function lowerAbsenceAwareOrChain(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr | null {

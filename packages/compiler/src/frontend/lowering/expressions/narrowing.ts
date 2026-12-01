@@ -34,6 +34,7 @@ import {
 import { isJsSourceFile, isNodeTypesPath, locOf } from "../../program.js";
 import { lowerPartialAssertion, partialAssertionSite } from "../partial-assertions.js";
 import { hasRuntimeStatics } from "../class-runtime-statics.js";
+import { dynUndefinedExpr } from "../../../ir/build.js";
 import { jsBindingHasOpenWrites } from "../lower-stmts.js";
 import { conditionRunsNothing, constantCondition } from "../constant-conditions.js";
 import { documentedParameter, prototypeAssignedFunction } from "../call-signatures.js";
@@ -241,6 +242,30 @@ export function lowerTernary(
     const constant = constantCondition(lowerer, expr.condition);
     if (constant !== null && conditionRunsNothing(lowerer, expr.condition, cond)) {
       return lowerer.lowerExprExpecting(constant ? expr.whenTrue : expr.whenFalse, expected);
+    }
+    // A void-typed conditional has no value: evaluate the taken arm for its
+    // effect and answer checked-dynamic undefined, because IR forbids a
+    // void-typed ternary (`(err) => err ? reject(err) : resolve()` in a void
+    // host slot).
+    const ownType = lowerer.mapTypeOf(lowerer.typeOf(expr));
+    if (ownType?.kind === "void") {
+      const thenArm = lowerer.lowerExprExpecting(expr.whenTrue, DYN);
+      const elseArm = lowerer.lowerExprExpecting(expr.whenFalse, DYN);
+      return {
+        kind: "seqExpr",
+        stmts: [
+          {
+            kind: "if",
+            cond,
+            then: [{ kind: "exprStmt", expr: thenArm, loc }],
+            else_: [{ kind: "exprStmt", expr: elseArm, loc }],
+            loc,
+          },
+        ],
+        result: dynUndefinedExpr(loc),
+        type: DYN,
+        loc,
+      };
     }
     // A pattern-position ternary whose leaves spread a variable-length
     // array is the array those leaves build: its length is a run-time

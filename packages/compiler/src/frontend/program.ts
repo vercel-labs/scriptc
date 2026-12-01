@@ -6314,11 +6314,80 @@ function exportedFunctionExpressionBody7(sf: ts.SourceFile, name: string): ts.No
   return undefined;
 }
 
+/** The body behind a member whose exported value is an IDENTIFIER of the
+ * same file (`exports.ready = later; function later() { … }`, or a binding
+ * that holds a function expression). The callee is the same function, so its
+ * reads decide exactness the same way a written-out function expression's
+ * would. */
+function exportedFunctionBodyByIdentifier7(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  name: string,
+): ts.Node | undefined {
+  const checker = program.getTypeChecker();
+  const bodyOf = (id: ts.Identifier): ts.Node | undefined => {
+    const sym = checker.getSymbolAtLocation(id);
+    const d = sym?.valueDeclaration ?? sym?.declarations?.[0];
+    if (d === undefined || ts.getSourceFileOfNode(d) !== sf) return undefined;
+    if (ts.isFunctionDeclaration(d)) return d.body;
+    if (ts.isVariableDeclaration(d)) {
+      const init = d.initializer;
+      if (init !== undefined && (ts.isFunctionExpression(init) || ts.isArrowFunction(init)))
+        return init.body;
+    }
+    return undefined;
+  };
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExpressionStatement(stmt)) continue;
+    const e = stmt.expression;
+    if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) continue;
+    const left = e.left;
+    if (
+      !ts.isPropertyAccessExpression(left) ||
+      left.questionDotToken ||
+      !ts.isIdentifier(left.name) ||
+      left.name.text !== name ||
+      !ts.isIdentifier(e.right)
+    )
+      continue;
+    const recv = left.expression;
+    const exportsRef =
+      (ts.isIdentifier(recv) && recv.text === "exports") ||
+      (ts.isPropertyAccessExpression(recv) &&
+        ts.isIdentifier(recv.name) &&
+        recv.name.text === "exports" &&
+        ts.isIdentifier(recv.expression) &&
+        recv.expression.text === "module");
+    if (!exportsRef) continue;
+    const body = bodyOf(e.right);
+    if (body !== undefined) return body;
+  }
+  return undefined;
+}
+
 /** Whether an early call of the member `name` is an exact read: the callee
  * resolves to a function whose body is visible and which reads no top-level
  * `const`, `let`, `class` (or `using`) binding of its own module. Anything
  * the analysis cannot see is not exact — Node's answer would depend on the
  * cycle's evaluation order. */
+/** A module-scope lexical whose initializer is a `require("<spec>")` call:
+ * the binding of the cycle itself. An early call that reads it reads in its
+ * temporal dead zone and Node throws a ReferenceError there, which the
+ * require-cycle TDZ check reproduces; once the declaration has run the read
+ * answers the module handle. Either answer is exact, so such a read does not
+ * make the call inexact. */
+function requireCycleBindingOf7(d: ts.VariableDeclaration): boolean {
+  const init = d.initializer;
+  return (
+    init !== undefined &&
+    ts.isCallExpression(init) &&
+    ts.isIdentifier(init.expression) &&
+    init.expression.text === "require" &&
+    init.arguments.nodes.length === 1 &&
+    ts.isStringLiteralLike(init.arguments.nodes[0]!)
+  );
+}
+
 function exportedMemberCallIsExact7(
   program: ts.Program,
   id: ts.Identifier,
@@ -6376,6 +6445,7 @@ function exportedMemberCallIsExact7(
   // (`exports.authorize = () => { … }`, or a table entry of the same shape)
   // carries a visible body too: its reads decide exactness the same way.
   if (body === undefined) body = exportedFunctionExpressionBody7(target, member.text);
+  if (body === undefined) body = exportedFunctionBodyByIdentifier7(program, target, member.text);
   if (body === undefined) return false;
   let found = false;
   const visit = (node: ts.Node): void => {
@@ -6401,7 +6471,8 @@ function exportedMemberCallIsExact7(
             statement !== undefined &&
             ts.isVariableStatement(statement) &&
             ts.isSourceFile(statement.parent) &&
-            (list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0
+            (list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0 &&
+            !requireCycleBindingOf7(d)
           )
             found = true;
         }

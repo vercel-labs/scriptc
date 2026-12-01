@@ -92,6 +92,11 @@ void scr_stack_limit_set(double limit);
  * returns +1; set takes its own +1 (a NULL value stores undefined). */
 ScrDyn *scr_error_prepare_stack_trace_get(void);
 void scr_error_prepare_stack_trace_set(ScrDyn *value);
+/* Whether the program installed a formatter this build cannot run: a
+ * callable value other than the default formatter the getter answers. V8
+ * calls it when a stack is formatted; native stacks are formatted here, so
+ * formatting refuses by name instead of ignoring the formatter. */
+bool scr_error_prepare_stack_trace_custom(void);
 
 typedef struct ScrExcCell {
   ScrExcKind kind;
@@ -212,6 +217,9 @@ void scr_exc_keep_first(ScrCaught *first);
 bool scr_exc_suppressed_values(const void *error_object, const ScrCaught **error,
                                const ScrCaught **suppressed);
 void scr_exc_suppressed_forget(const void *error_object);
+/* The collector's detach: removes the entry WITHOUT releasing the two
+ * snapshots, which its trace visits as edges. */
+void scr_exc_suppressed_detach(const void *error_object);
 /* Borrows the box; re-raises the saved exception exactly (payload RETAINED
  * — the binding stays live until its scope exits). */
 void scr_rethrow(const ScrCaught *c);

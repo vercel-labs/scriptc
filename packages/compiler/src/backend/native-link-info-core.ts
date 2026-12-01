@@ -27,9 +27,15 @@ export interface NativeLinkFeatures {
    * jsObjectModelFact ORs this fact into. */
   bigintBytes: boolean;
   fileHandle: boolean;
+  /** fs.openAsBlob: scr_fs_blob.c, the Blob unit over a file's reads. */
+  fsOpenAsBlob?: boolean;
   /** filehandle.readableWebStream: scr_fs_web_stream.c. */
   fsWebStream?: boolean;
+  /** fs.Utf8Stream: scr_fs_utf8_stream.c, the buffered file writer. */
+  fsUtf8Stream?: boolean;
   fetch: boolean;
+  /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
+  webSocket?: boolean;
   eventTarget?: boolean;
   /** The WebAssembly API (scr_wasm.c). Absent when unused, so programs
    * without it keep their link identity. */
@@ -61,6 +67,11 @@ export interface NativeLinkFeatures {
   fsExistsValue?: boolean;
   /** node:module's compile cache family: scr_module_cache.c. */
   moduleCompileCache?: boolean;
+  /** node:module's SourceMap class: scr_source_map.c. */
+  sourceMap?: boolean;
+  /** node:module's Module class object: scr_module_class.c and the
+   * class installs in scr_dyn_handle_class.c. */
+  moduleClass?: boolean;
   /** The program writes, defines or deletes a function's inherited member
    * name (`fn.call = f`): links the SCR_FN_MEMBER_PROPS builds of scr_json.c
    * and scr_dyn_invoke.c. Absent for every other program, so their objects
@@ -94,6 +105,19 @@ export interface NativeLinkFeatures {
   /** The program pipes or unpipes a stream: links scr_stream_pipe_events.c,
    * which installs Node's pipe lifecycle into the stream unit. */
   streamPipeEvents?: boolean;
+  /** The program can reach an IncomingMessage's Symbol.asyncIterator (a
+   * typed for-await over the message, a dynamic for-await, or a dynamic
+   * member read that can name the symbol): links the SCR_HTTP_BODY_ITER
+   * build of scr_http.c, whose body bridge is what needs the stream unit.
+   * Absent for every other program, so a program that never iterates a
+   * message keeps the default scr_http.o and does not link the stream. */
+  httpBodyIter?: boolean;
+  /** assert.ifError needs the inspect unit's scr_insp_dyn entry: links the
+   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose constructor
+   * installs it. Absent for every other program, so a program that only
+   * logs records keeps the default inspect object, whose constructor-free
+   * build drops the dyn renderer and the dyn tier with it. */
+  assertIfErrorDyn?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
    * event-target unit its abort listener comes from. */
@@ -101,6 +125,11 @@ export interface NativeLinkFeatures {
   /** Calls into Node.js (@scriptc/node): scr_node_island.c and the
    * SCR_NODE_ISLANDS variant of the event loop unit. */
   nodeIsland?: boolean;
+  /** A program that can render a non-Error value through assert.ifError:
+   * the compiler emits scr_inspect_install() from main() and the library
+   * initializer, so the unit's optional table is installed without a
+   * constructor (a constructor is a linker GC root). */
+  assertInspect?: boolean;
   /** Module namespace objects as checked-dynamic values link
    * scr_module_namespace.c; absent (false) otherwise. */
   moduleNamespace?: boolean;
@@ -469,11 +498,26 @@ interface LinkFeatureRequirement {
  * scr_symbol.c, and its object keeps those functions when Windows links
  * it. */
 export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
-  { feature: "http2", requires: ["http", "net"] },
+  // The SCR_HTTP_BODY_ITER build of scr_http.c bridges an IncomingMessage
+  // body to a Readable for `for await` and pushes each body chunk through the
+  // stream unit. Only a program that can reach the message's
+  // Symbol.asyncIterator links that build, so an http program that never
+  // iterates a message keeps the stream unit off its link line.
+  { feature: "httpBodyIter", requires: ["stream"] },
+  // scr_stream.c dispatches every stream event through the emitter unit, so
+  // the stream feature links it whatever selected the stream.
+  { feature: "stream", requires: ["emitter"] },
+  // scr_http2.c reports DEP0194 (stream.priority) through scr_emit_warning
+  // (scr_async_dyn.c, Node's process warning report and listeners).
+  { feature: "http2", requires: ["http", "net", "dynAsync"] },
   // scr_dgram.c reads the options' net.BlockList members through scr_net.c's
   // matcher (createSocket's checks and the send/connect filters), so the
   // block-list unit comes with the dgram unit.
   { feature: "dgram", requires: ["net"] },
+  // scr_tls.c builds its peer-certificate object for tls.connect's
+  // checkServerIdentity through scr_tls_x509.c, which builds the legacy
+  // object with scr_x509.c: the certificate units come with the TLS unit.
+  { feature: "tls", requires: ["x509"] },
   // scr_dns_resolve.c encodes query names with scr_idna.c's ToASCII (the
   // unit that rides the regex engine), and its queries ride the dgram
   // unit's poller.
@@ -488,7 +532,21 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // it.
   { feature: "eventTarget", requires: ["emitter", "symbol"] },
   { feature: "abortSignal", requires: ["emitter", "symbol"] },
-  { feature: "fetch", requires: ["emitter", "symbol"] },
+  // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
+  // bridge as http's, so fetch links http (and, through it, stream).
+  { feature: "fetch", requires: ["emitter", "symbol", "http"] },
+  // scr_websocket.c dials through scr_net.c and sc_http.c's client, wraps
+  // wss connections with scr_tls.c, and dispatches its events through
+  // scr_event_target.c (with the emitter and symbol units that unit needs).
+  { feature: "webSocket", requires: ["net", "http", "tls", "emitter", "symbol", "dynAsync"] },
+  // A Blob (built, or produced by a body read) is a native handle of the
+  // blob unit, which the checked-dynamic tier links; the fetch unit's
+  // SCR_WEB_BODIES build reads its bytes through that unit.
+  { feature: "webBodies", requires: ["dynAsync"] },
+  // scr_sqlite.c interns DatabaseSync's Symbol(sqlite-type) brand through
+  // the symbol unit's registry, and reflection and util.inspect show it
+  // whatever the program does with symbols.
+  { feature: "sqlite", requires: ["symbol"] },
   // events.once with options registers the await through the emitter unit.
   { feature: "eventsOnceSignal", requires: ["emitter"] },
   // scr_perf.c resolves performance.measure's Node timing milestone names
@@ -507,9 +565,8 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // still needs the hook when it can reach one.
   { feature: "pki", requires: ["mlkem"] },
   { feature: "mlkem", requires: ["pki"] },
-  // scr_fs_web_stream.c reads through the FileHandle unit; the web stream
-  // unit comes with it through executable-features' webStreams OR.
   { feature: "fsWebStream", requires: ["fileHandle"] },
+  { feature: "fsUtf8Stream", requires: ["fileHandle", "dynAsync"] },
   // scr_stream_dyn.c tests values and calls JavaScript stream members through
   // the dyn-invoke unit (the checked-dynamic stream slots).
   { feature: "streamDyn", requires: ["dynInvoke"] },
@@ -517,6 +574,13 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // inspect unit's console entries, and colorMode 'auto' reads the
   // environment's color depth (scr_tty_colors.c).
   { feature: "consoleOptions", requires: ["inspect"] },
+  // scr_webstreams.c runs its stream algorithms through the checked-dynamic
+  // async unit (promise reactions, scratch streams) and calls the program's
+  // callbacks through the dyn-invoke unit; the compression streams'
+  // webstream.compressClass reaches the unit without any other call that
+  // would select them, so the requirement is stated here.
+  { feature: "webStreams", requires: ["dynAsync", "dynInvoke"] },
+  { feature: "fsOpenAsBlob", requires: ["fileHandle", "dynAsync"] },
 ];
 
 /** Turns on, in `features`, every feature that one of its features

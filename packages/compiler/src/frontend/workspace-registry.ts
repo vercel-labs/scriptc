@@ -51,6 +51,24 @@ export function workspacePackageOfPath(path: string): string | null {
   return null;
 }
 
+/** The real directory of the innermost registered workspace package `path`
+ * lies inside, or null. This is the package ROOT for provenance: a nested
+ * package.json inside the package (a build-format marker such as
+ * `dist/esm/package.json` holding `{"type": "module"}`) does not change
+ * which package a file belongs to, or the path relative to it. */
+export function workspacePackageDirOfPath(path: string): string | null {
+  const norm = path.split("\\").join("/");
+  let innermost: string | null = null;
+  for (const dir of workspacePackageDirs.keys()) {
+    if (
+      (norm === dir || (norm.startsWith(dir) && norm[dir.length] === "/")) &&
+      (innermost === null || dir.length > innermost.length)
+    )
+      innermost = dir;
+  }
+  return innermost;
+}
+
 /** True when the innermost registered workspace package containing `path`
  * compiles from its TypeScript source (registerWorkspaceSourcePackage). A
  * workspace package nested in a source package's directory answers for

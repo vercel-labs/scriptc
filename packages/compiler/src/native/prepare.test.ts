@@ -946,8 +946,12 @@ const WARNED = {
 test("a build with warnings is reused after an edit of a file no warning names", () => {
   const p = project(WARNED);
   const first = p.build(p.root, p.cache);
-  // The program must warn for this test to mean anything.
+  // The program must warn for this test to mean anything. SC6107 is the
+  // strict-mode dynamic-tier finding, which the ledger keeps so a --strict
+  // build answered from this cache entry still sees it (#4690); ordinary
+  // builds leave it out when they report warnings.
   expect(first.warnings.map((warning) => [warning.code, warning.loc.file])).toEqual([
+    ["SC6107", join(p.root, "hot.ts")],
     ["SC6101", join(p.root, "hot.ts")],
   ]);
   expect(rebuilt(WARNED, { "value.ts": "// The exported value.\n" + VALUE })).toEqual({

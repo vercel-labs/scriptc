@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cluster-fork-sole-owner-to-primitive/main.cjs"
+ ],
+ "diags": []
+}

@@ -8752,6 +8752,14 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return false;
   }
+  /* A bound function's [[HasInstance]] is its target's (the bound function
+   * has no prototype property of its own). */
+  if (callee->v.fn.sig && strcmp(callee->v.fn.sig, "%bound") == 0) {
+    ScrDyn *target = scr_box_get_ref(callee->v.fn.clo->caps[0]);
+    bool found = scr_bytes_instanceof_at(value, target, refusal);
+    scr_dyn_release(target);
+    return found;
+  }
   int hooked = scr_dyn_has_instance_hook(value, callee);
   if (hooked >= 0) return hooked == 1;
   if (callee->v.fn.sig && callee->v.fn.name) {
@@ -11654,6 +11662,22 @@ ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr
   if (callee->kind == SCR_DYN_FUNC && callee->v.fn.thunk == scr_function_constructor_call) {
     (void)scr_function_constructor_refuse(args->v.arr.items, args->v.arr.len);
     return NULL;
+  }
+  /* A bound function constructs its target with the bound arguments first;
+   * the bound this is ignored (ECMA-402 Function.prototype.bind, [[Construct]]). */
+  if (callee->kind == SCR_DYN_FUNC && callee->v.fn.sig && strcmp(callee->v.fn.sig, "%bound") == 0) {
+    ScrDyn *boundArgs = scr_box_get_ref(callee->v.fn.clo->caps[2]);
+    ScrDyn *all = scr_dyn_new_arr();
+    for (size_t i = 0; i < boundArgs->v.arr.len; i++)
+      scr_dyn_arr_push(all, scr_dyn_retain(boundArgs->v.arr.items[i]));
+    for (size_t i = 0; i < args->v.arr.len; i++)
+      scr_dyn_arr_push(all, scr_dyn_retain(args->v.arr.items[i]));
+    ScrDyn *target = scr_box_get_ref(callee->v.fn.clo->caps[0]);
+    ScrDyn *result = scr_dyn_construct(target, all, what);
+    scr_dyn_release(target);
+    scr_dyn_release(boundArgs);
+    scr_dyn_release(all);
+    return result;
   }
   if (callee->kind != SCR_DYN_FUNC || callee->v.fn.class_obj ||
       (scr_closure_identity(callee->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_MASK) != SCR_CLOSURE_KIND_OWN_PROTOTYPE)

@@ -1,3 +1,5 @@
+import { strictUndeclaredGlobalTarget } from "../strict-undeclared-writes.js";
+
 /* Binary operators: arithmetic, comparisons and equality, logical and nullish pairs, and string conversion for concatenation. */
 import { lowerSloppyGlobalReceiver } from "../lower-global-value.js";
 import { lowerCjsExportsObjectWrite } from "../cjs-exports-object-value.js";
@@ -1882,6 +1884,41 @@ export function strictUndeclaredWriteExpr(
   };
 }
 
+/** A strict compound assignment (`x += v`) to a name nothing declares: the
+ * published global's old value reads first (an absent name throws Node's
+ * ReferenceError there, before the right side evaluates), then the operator
+ * runs on the checked-dynamic values and the property is written. */
+export function strictUndeclaredCompound(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  expr: ts.BinaryExpression,
+  compound: CompoundOp,
+  loc: SrcLoc,
+): IrExpr | null {
+  const target = strictUndeclaredGlobalTarget(lowerer, name, loc);
+  if (target === null) return null;
+  const old = lowerer.declareHiddenLocal("%globalOld", DYN);
+  const next = lowerer.declareHiddenLocal("%globalNew", DYN);
+  const rhs = lowerer.lowerExprExpecting(expr.right, DYN);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      target.guard,
+      { kind: "varDecl", localId: old.id, init: target.read, loc },
+      {
+        kind: "varDecl",
+        localId: next.id,
+        init: dynCompoundValue(compound, varRef(old.id, DYN, loc), rhs, loc),
+        loc,
+      },
+      target.write(varRef(next.id, DYN, loc)),
+    ],
+    result: varRef(next.id, DYN, loc),
+    type: DYN,
+    loc,
+  };
+}
+
 /** A strict-mode `=` on a name nothing declares: Node evaluates the
  * right-hand side, then PutValue resolves the reference through the global
  * object — updating the property when the program created one
@@ -2030,6 +2067,14 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (indexedCompound !== undefined && ts.isIdentifier(expr.left)) {
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
+        const compoundWrite = strictUndeclaredCompound(
+          lowerer,
+          expr.left,
+          expr,
+          indexedCompound,
+          loc,
+        );
+        if (compoundWrite) return compoundWrite;
         const referenceError = strictUndeclaredWrite(lowerer, expr.left, null, loc);
         if (referenceError) return referenceError;
         lowerer.rejectUnresolved(expr.left, "assignment to an unresolved variable");

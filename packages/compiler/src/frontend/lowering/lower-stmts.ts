@@ -9,6 +9,7 @@ import {
 import { lowerStaticPrivateAssignment } from "./private-statics.js";
 import { strictUndeclaredWriteExpr } from "./expressions/binary.js";
 import { strictUndeclaredWriteValue } from "./expressions/binary.js";
+import { strictUndeclaredCompound } from "./expressions/binary.js";
 import { requireLiveBytes } from "./buffers.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import {
@@ -13323,6 +13324,15 @@ export function lowerExprStatement(
       }
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
+        const compoundWrite = strictUndeclaredCompound(
+          lowerer,
+          expr.left,
+          expr,
+          compound,
+          locOf(expr),
+        );
+        if (compoundWrite !== null)
+          return { kind: "exprStmt", expr: compoundWrite, loc: locOf(expr) };
         const referenceError = strictUndeclaredWriteExpr(lowerer, expr.left, locOf(expr));
         if (referenceError !== null)
           return {

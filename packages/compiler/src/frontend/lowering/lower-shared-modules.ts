@@ -48,6 +48,7 @@ import {
   classMethodsBuilder,
   islandSharedPath,
 } from "./lower-node-island.js";
+import { exactClassCrossing } from "./exact-class.js";
 import { dynUndefinedExpr } from "../../ir/build.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import { bindingNeverReassigned } from "./binding-analysis.js";
@@ -365,6 +366,17 @@ export function statefulReason(sf: ts.SourceFile): string | null {
       }
       continue;
     }
+    // A function or class declaration binds a mutable module-level name
+    // (like `var`): a function body that reassigns it changes shared state,
+    // and the island must see the binding it reassigns to. Record them so
+    // the write scan below finds one.
+    if (
+      (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+      stmt.name !== undefined
+    ) {
+      moduleLevel.set(stmt.name.text, ts.isFunctionDeclaration(stmt) ? "function" : "class");
+      continue;
+    }
     if (
       ts.isFunctionDeclaration(stmt) ||
       ts.isClassDeclaration(stmt) ||
@@ -548,6 +560,10 @@ export function sharedModulePlans(lowerer: Lowerer): SharedModulePlan[] {
       const flag = `%g.shared.${plans.length}.${e.name}%initialized`;
       lowerer.globalsList.push({ id: flag, name: "%initialized", type: BOOL, mutable: true });
       e.flag = flag;
+      // The flag publishes with the declarator that initializes the binding:
+      // a later declarator of the same statement can call island code, which
+      // must then read the earlier binding's value. Export aliases of one
+      // declaration share its ident, so they publish together.
       const decl = e.ident.parent;
       if (decl !== undefined && ts.isVariableDeclaration(decl)) {
         const list = lowerer.sharedInitFlags.get(decl) ?? [];
@@ -571,7 +587,7 @@ export function sharedModulePlans(lowerer: Lowerer): SharedModulePlan[] {
   return plans;
 }
 
-/** Each declarator publishes its binding before the next initializer can call an island. */
+/** The flag stores after a shared module's variable declarator ran. */
 export function sharedInitFlagStores(lowerer: Lowerer, decl: ts.VariableDeclaration): IrStmt[] {
   const flags = lowerer.sharedInitFlags.get(decl);
   if (flags === undefined) return [];
@@ -618,7 +634,12 @@ export function sharedModuleRegistrations(lowerer: Lowerer): IrStmt[] {
       for (const e of plan.exports) {
         let value: IrExpr;
         try {
-          value = lowerer.coerceToExpected(lowerer.lowerExpr(e.ident), DYN);
+          // A class-typed export crosses with the class the value has at run time, as every other
+          // crossing does: a derived instance exported as its base answers the derived class's
+          // members and fields in the island.
+          const lowered = lowerer.lowerExpr(e.ident);
+          value =
+            exactClassCrossing(lowerer, lowered, loc) ?? lowerer.coerceToExpected(lowered, DYN);
         } catch (error) {
           if (!(error instanceof PoisonError)) throw error;
           continue;

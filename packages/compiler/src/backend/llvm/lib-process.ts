@@ -10,6 +10,7 @@ import {
   STRING,
   typeKey,
 } from "../../ir/ir.js";
+import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 import { mockTimerSym } from "./lib-shared.js";
@@ -77,14 +78,23 @@ export function emitChildProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr
     const envPairs = host.emitExpr(e.args[6]!);
     const timeout = host.emitExpr(e.args[7]!);
     const killSignal = host.emitExpr(e.args[8]!);
+    const signal = host.emitExpr(e.args[9]!);
+    const hasSignal = host.emitExpr(e.args[10]!);
+    // The abort-listener seam: the call sites pass a literal flag beside
+    // the value, since option evaluation can hold the value in a local.
+    let add = "null";
+    if (!(e.args[10]!.kind === "boolLit" && !e.args[10]!.value)) {
+      host.declare(`declare ptr @scr_events_add_abort_listener(ptr, ptr)`);
+      add = "@scr_events_add_abort_listener";
+    }
     const adapter = host.execFileThunkFor(cbT);
     host.usesTimers = true;
     const out = B.tmp();
     host.declare(
-      `declare ptr @scr_exec_file_opts(ptr, ptr, ptr, ptr, i1, ptr, i1, ptr, double, ptr)`,
+      `declare ptr @scr_exec_file_opts(ptr, ptr, ptr, ptr, i1, ptr, i1, ptr, double, ptr, ptr, i1 zeroext, ptr)`,
     );
     B.line(
-      `${out} = call ptr @scr_exec_file_opts(ptr ${cmd.name}, ptr ${argv.name}, ptr ${cb.name}, ptr @${adapter}, i1 ${shell.name}, ptr ${cwd.name}, i1 ${hasEnv.name}, ptr ${envPairs.name}, double ${timeout.name}, ptr ${killSignal.name})`,
+      `${out} = call ptr @scr_exec_file_opts(ptr ${cmd.name}, ptr ${argv.name}, ptr ${cb.name}, ptr @${adapter}, i1 ${shell.name}, ptr ${cwd.name}, i1 ${hasEnv.name}, ptr ${envPairs.name}, double ${timeout.name}, ptr ${killSignal.name}, ptr ${signal.name}, i1 ${hasSignal.name}, ptr ${add})`,
     );
     const value = host.own({ name: out, type: e.type });
     host.emitPendingCheck();
@@ -542,14 +552,16 @@ export function emitAsyncContextLibCall(host: LlvmEmitterContext, e: LibCallExpr
     // *_als entry points, which carry the active stores into the callback.
     const sym =
       (mockTimerSym(host, e) ??
-        {
-          "timers.setTimeout": "scr_set_timeout",
-          "timers.setInterval": "scr_set_interval",
-          "timers.setTimeoutHandle": "scr_set_timeout_handle",
-          "timers.setImmediate": "scr_set_immediate",
-          "process.nextTick": "scr_next_tick",
-          "timers.queueMicrotask": "scr_queue_microtask",
-        }[e.fn]!) + (host.schedulesInContext ? "_als" : "");
+        (
+          {
+            "timers.setTimeout": "scr_set_timeout",
+            "timers.setInterval": "scr_set_interval",
+            "timers.setTimeoutHandle": "scr_set_timeout_handle",
+            "timers.setImmediate": "scr_set_immediate",
+            "process.nextTick": "scr_next_tick",
+            "timers.queueMicrotask": "scr_queue_microtask",
+          } as Record<IrLibFn, string>
+        )[e.fn]!) + (host.schedulesInContext ? "_als" : "");
     const rest = e.args.slice(1).map((a) => host.emitExpr(a));
     const argList = [`ptr ${cb.name}`, ...rest.map((a) => `${host.llType(a.type)} ${a.name}`)].join(
       ", ",
@@ -579,15 +591,17 @@ export function emitAsyncContextLibCall(host: LlvmEmitterContext, e: LibCallExpr
     const h = host.emitExpr(e.args[0]!);
     const sym =
       mockTimerSym(host, e) ??
-      {
-        "timers.unref": "scr_timer_unref",
-        "timers.ref": "scr_timer_ref",
-        "timers.refresh": "scr_timer_refresh",
-        "timers.close": "scr_clear_interval",
-        "timers.immediateClose": "scr_clear_immediate",
-        "timers.immediateUnref": "scr_immediate_unref",
-        "timers.immediateRef": "scr_immediate_ref",
-      }[e.fn];
+      (
+        {
+          "timers.unref": "scr_timer_unref",
+          "timers.ref": "scr_timer_ref",
+          "timers.refresh": "scr_timer_refresh",
+          "timers.close": "scr_clear_interval",
+          "timers.immediateClose": "scr_clear_immediate",
+          "timers.immediateUnref": "scr_immediate_unref",
+          "timers.immediateRef": "scr_immediate_ref",
+        } as Record<IrLibFn, string>
+      )[e.fn]!;
     host.declare(`declare void @${sym}(double)`);
     B.line(`call void @${sym}(double ${h.name})`);
     return { name: h.name, type: e.type };
@@ -994,7 +1008,7 @@ export function emitErrorsEventsLibCall(host: LlvmEmitterContext, e: LibCallExpr
         fn.sourceName !== undefined &&
         !host.unframedFunctions.has(fn.name)
       )
-        through = host.cstr(frameText(fn.sourceName, fn.loc.file));
+        through = host.cstr(frameText(fn.sourceName, host.emittedSourceFile(fn.loc.file)));
     }
     host.declare(`declare void @scr_error_capture_stack_trace(ptr, ptr, i1)`);
     B.line(

@@ -311,6 +311,19 @@ wrap empty: len 2 bytes 60 62
     expect(run.stdout).toBe(BUFFERS_EXPECTED);
   });
 
+  /* ── K16: dynamic constructor hooks in a library session ─────────────── */
+
+  test("K16: a library entry answers a dynamic constructor read", async () => {
+    const { archive, outDir } = await buildLibrary("dyn-constructors", emission);
+    const probe = buildProbe("dyn-constructors", archive, outDir);
+    const run = runProbe(probe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(`dyn-constructors ready
+ctor: DOMException
+`);
+  });
+
   /* ── K15: export facades — a re-exported function is an export ───────── */
 
   test("K15: re-export facades supply the entry's exports (Node order and state)", async () => {
@@ -885,6 +898,28 @@ describe("K9: library-mode refusals", () => {
     expect(diags[0]!.message).toContain("process.features as a value");
   });
 
+  test("SC4005: process.nextTick refuses instead of leaving an undefined scr_next_tick", async () => {
+    // process.nextTick lowers to scr_next_tick in scr_async.c, which a sync
+    // library archive does not link. Before the gate named it, the graph
+    // passed async_free and the archive carried an undefined reference that
+    // only failed at the embedder's link. Refuse it at compile time.
+    const diags = await refusal(
+      `process.nextTick(() => console.log("t"));\nexport function f(): number { return 1; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.nextTick");
+  });
+
+  test("SC4005: an imported nextTick refuses too", async () => {
+    const diags = await refusal(
+      `import { nextTick } from "node:process";\nnextTick(() => console.log("t"));\nexport function f(): number { return 1; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.nextTick");
+  });
+
   test("SC4007: a generic export", async () => {
     const diags = await refusal(
       `export function id<T>(x: T): T { return x; }\nconsole.log(id(1));\n`,
@@ -1221,19 +1256,21 @@ describe.each(EMISSIONS)("K14: determinism fences, %s emission", (emission) => {
   });
 
   test("a code-keyed teachings entry rides a non-fence refusal as the attributed note", async () => {
+    // The surface is the refusal the static tier makes in every environment: a locale call now lowers
+    // through the ICU-enabled runtime pack, where the graph-wide async_free gate (SC4005) answers instead.
     const diags = await refusal(
-      `export function f(): number { return (1234.5).toLocaleString("de-DE").length; }\n`,
+      `import { createRequire } from "node:module";\nexport function f(): number { return createRequire("/x") === undefined ? 0 : 1; }\n`,
       {
         exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }],
         determinism: {
-          teachings: { SC2020: "locale comes from the host; never infer it in a core" },
+          teachings: { SC2020: "module state is the host's; request it as an effect" },
         },
       },
       emission,
     );
     expect(diags[0]!.code).toBe("SC2020");
     expect(diags[0]!.note).toBe(
-      "from the 'refusal-fixture' profile: locale comes from the host; never infer it in a core",
+      "from the 'refusal-fixture' profile: module state is the host's; request it as an effect",
     );
   });
 

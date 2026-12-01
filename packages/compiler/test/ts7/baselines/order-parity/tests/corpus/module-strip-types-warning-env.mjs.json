@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-strip-types-warning-env.mjs"
+ ],
+ "diags": []
+}

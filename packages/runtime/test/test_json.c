@@ -1031,12 +1031,86 @@ static void instance_prototype_release_tests(void) {
   check(a->rc == SIZE_MAX, "the instance is freed");
 }
 
+/* A runtime option read is a semantic Get: an own or inherited accessor runs
+ * its getter with the option object as receiver, exactly once per read,
+ * while the borrowed own-member lookup keeps answering the accessor's
+ * placeholder without running code (compiler-emitted presence probes call
+ * it, and a second getter call there would be observable). */
+static int option_getter_calls;
+static ScrDyn *option_getter_this;
+static ScrDyn *option_getter_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  option_getter_calls++;
+  ScrDyn *self = scr_dyn_this_get();
+  scr_dyn_release(option_getter_this);
+  option_getter_this = self; /* the receiver the runtime pushed */
+  ScrStr *text = S("got");
+  ScrDyn *out = scr_dyn_new_str(text);
+  scr_str_release(text);
+  return out;
+}
+
+static void test_object_accessor_reads(void) {
+  ScrDyn *options = scr_dyn_new_obj();
+  ScrDyn *getter =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), option_getter_call, 0, "native:test", "get");
+  scr_dyn_obj_set_accessor(options, "encoding", 8, scr_dyn_retain(getter), NULL);
+  scr_dyn_release(getter);
+
+  const ScrDyn *raw = scr_dyn_obj_get(options, "encoding", 8);
+  check(raw != NULL && raw->kind == SCR_DYN_UNDEF,
+        "the borrowed own-member lookup answers an accessor's placeholder");
+  check(option_getter_calls == 0, "the borrowed own-member lookup never runs the getter");
+
+  ScrDyn *value = scr_dyn_option_read(options, "encoding", 8);
+  check(value && value->kind == SCR_DYN_STR && str_is(value->v.str, "got"),
+        "the option read answers the getter's value");
+  check(option_getter_calls == 1, "the option read runs the getter once");
+  check(option_getter_this == options, "the getter runs with the option object as receiver");
+  scr_dyn_release(value);
+
+  value = scr_dyn_option_read(options, "encoding", 8);
+  check(value && option_getter_calls == 2, "each option read runs the getter again");
+  scr_dyn_release(value);
+
+  /* An inherited accessor answers the same way. */
+  ScrDyn *child = scr_dyn_new_obj();
+  ScrDyn *previous = scr_dyn_set_prototype(child, options);
+  scr_dyn_release(previous);
+  value = scr_dyn_option_read(child, "encoding", 8);
+  check(value && option_getter_calls == 3, "an inherited accessor answers the option read");
+  scr_dyn_release(value);
+  scr_dyn_release(child);
+
+  /* A setter-only property answers undefined. */
+  ScrDyn *set_only = scr_dyn_new_obj();
+  ScrDyn *setter =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), option_getter_call, 1, "native:test", "set");
+  scr_dyn_obj_set_accessor(set_only, "encoding", 8, NULL, scr_dyn_retain(setter));
+  scr_dyn_release(setter);
+  value = scr_dyn_option_read(set_only, "encoding", 8);
+  check(value && value->kind == SCR_DYN_UNDEF, "a setter-only property answers undefined");
+  scr_dyn_release(value);
+  scr_dyn_release(set_only);
+
+  /* A missing member answers undefined too. */
+  value = scr_dyn_option_read(options, "missing", 7);
+  check(value && value->kind == SCR_DYN_UNDEF, "a missing member answers undefined");
+  scr_dyn_release(value);
+  scr_dyn_release(options);
+  scr_dyn_release(option_getter_this);
+  option_getter_this = NULL;
+}
+
 int main(void) {
   test_class_values();
   scr_init();
   test_primitive_owners();
   test_copy_property_descriptors();
   test_class_view_accessors();
+  test_object_accessor_reads();
   test_class_test_walk();
 
   /* ── primitives ─────────────────────────────────────────────────── */

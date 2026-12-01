@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-exported-mutable-object-late-fill/main.ts"
+ ],
+ "diags": []
+}

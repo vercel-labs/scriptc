@@ -16,6 +16,7 @@ import {
   type SrcLoc,
   VOID,
   funcOf,
+  isUnitType,
   mapOf,
   typeKey,
 } from "../../../ir/ir.js";
@@ -35,6 +36,8 @@ import {
   uvMetricsShape,
 } from "../../type-mapper.js";
 import { builtinImportOf } from "./module-bindings.js";
+import { nullishBranches } from "../lower-exprs.js";
+import { nullishReadTypeError } from "../primitive-throws.js";
 import { lowerOptionalArgument } from "../optional-arguments.js";
 import { checkedIterableSpread } from "../checked-iterable-spread.js";
 
@@ -184,62 +187,101 @@ export function lowerPerfHooksCall(
     if (expr.arguments.nodes.length !== 0) {
       lowerer.noLowering("PerformanceEntry toJSON with arguments", expr);
     }
-    const entry = lowerer.lowerExpr(access.expression);
-    if (entry.type.kind !== "record")
-      lowerer.badType(access.expression, lowerer.typeOf(access.expression));
-    const entryT = entry.type;
-    if (perfValueIsResourceTiming(lowerer, access.expression)) {
-      return {
-        kind: "dynFrom",
-        value: perfResourceJson(lowerer, entry, entryT, loc),
-        type: DYN,
-        loc,
-      };
-    }
     // A PerformanceEntry-typed value may be any entry class: answer the
     // resource toJSON for a resource entry and the base one otherwise,
     // exactly as the class's own toJSON would. The receiver is bound once,
     // so a call expression runs once.
-    const local = lowerer.declareHiddenLocal("%perfEntryToJson", entryT);
-    const ref = (): IrExpr => varRef(local.id, entryT, loc);
-    return {
-      kind: "seqExpr",
-      stmts: [{ kind: "varDecl", localId: local.id, init: entry, loc }],
-      result: {
-        kind: "ternary",
-        cond: {
-          kind: "strEq",
-          negated: false,
-          left: {
-            kind: "recordGet",
-            obj: ref(),
-            shapeId: entryT.shapeId,
-            field: "entryType",
-            type: STRING,
-            loc,
-          },
-          right: { kind: "strLit", value: "resource", type: STRING, loc },
-          type: BOOL,
-          loc,
-        },
-        then: {
+    const buildJson = (value: IrExpr, entryT: IrType & { kind: "record" }): IrExpr => {
+      if (perfValueIsResourceTiming(lowerer, access.expression)) {
+        return {
           kind: "dynFrom",
-          value: perfResourceJson(lowerer, ref(), entryT, loc),
+          value: perfResourceJson(lowerer, value, entryT, loc),
           type: DYN,
           loc,
-        },
-        else_: {
-          kind: "dynFrom",
-          value: perfEntryJson(lowerer, ref(), entryT, loc),
+        };
+      }
+      const local = lowerer.declareHiddenLocal("%perfEntryToJson", entryT);
+      const ref = (): IrExpr => varRef(local.id, entryT, loc);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: local.id, init: value, loc }],
+        result: {
+          kind: "ternary",
+          cond: {
+            kind: "strEq",
+            negated: false,
+            left: {
+              kind: "recordGet",
+              obj: ref(),
+              shapeId: entryT.shapeId,
+              field: "entryType",
+              type: STRING,
+              loc,
+            },
+            right: { kind: "strLit", value: "resource", type: STRING, loc },
+            type: BOOL,
+            loc,
+          },
+          then: {
+            kind: "dynFrom",
+            value: perfResourceJson(lowerer, ref(), entryT, loc),
+            type: DYN,
+            loc,
+          },
+          else_: {
+            kind: "dynFrom",
+            value: perfEntryJson(lowerer, ref(), entryT, loc),
+            type: DYN,
+            loc,
+          },
           type: DYN,
           loc,
         },
         type: DYN,
         loc,
-      },
-      type: DYN,
-      loc,
+      };
     };
+    const entry = lowerer.lowerExpr(access.expression);
+    if (entry.type.kind === "record") return buildJson(entry, entry.type);
+    // An indexed read of an entry list (`getEntries()[0]`, `entries[0]`)
+    // lowers to the entry beside an absent arm; Node throws its TypeError
+    // when the element is missing, and the entry's own toJSON otherwise.
+    if (entry.type.kind === "union") {
+      const unionType = entry.type;
+      const arms = lowerer.unions.get(unionType.unionId)?.arms ?? [];
+      const present = arms.filter((arm) => !isUnitType(arm));
+      const only = present[0];
+      if (
+        present.length === 1 &&
+        only !== undefined &&
+        only.kind === "record" &&
+        isPerfEntryType(lowerer, only)
+      ) {
+        const unit = arms.some((arm) => arm.kind === "nullT") ? "null" : "undefined";
+        return nullishBranches(
+          lowerer,
+          entry,
+          unionType,
+          arms,
+          DYN,
+          loc,
+          () => nullishReadTypeError(unit, "toJSON", DYN, loc),
+          (stable) =>
+            buildJson(
+              {
+                kind: "unionNarrow",
+                unionId: unionType.unionId,
+                tag: arms.indexOf(only),
+                value: stable,
+                type: only,
+                loc,
+              },
+              only,
+            ),
+        );
+      }
+    }
+    lowerer.badType(access.expression, lowerer.typeOf(access.expression));
   }
   if (
     access.name.text === "toJSON" &&
@@ -553,23 +595,91 @@ function perfEntryRecord(
   for (const field of PERF_RESOURCE_FIELDS) {
     const selectorById = PERF_RESOURCE_NUM_SELECTORS.get(field.name);
     if (selectorById !== undefined) {
-      values[field.name] = {
+      const number: IrExpr = {
         kind: "libCall",
         fn: "perf.entryResourceNum",
         args: [index, numLit(selectorById, loc)],
         type: F64,
         loc,
       };
+      /* A timing the caller's timing info omits is absent, not 0: the slot
+       * is an undefined-armed union, so the record carries absence and a
+       * read answers undefined as Node's getters do. */
+      const shapeField = lowerer.shapes.get(t.shapeId)?.fields.find((f) => f.name === field.name);
+      const absent = shapeField ? lowerer.absentFieldValue(shapeField, loc) : null;
+      if (shapeField && absent?.kind === "fieldAbsent") {
+        const present = lowerer.coerceToExpected(number, shapeField.type);
+        /* Node's getters live on the class prototype, so an omitted timing
+         * is `in` the entry (with the value undefined) even though it is no
+         * own property; the slot holds the undefined arm rather than the
+         * absent state, and JSON still drops it. */
+        const undefinedValue = lowerer.wrappedUndefined(shapeField.type, loc) ?? absent;
+        values[field.name] = {
+          kind: "ternary",
+          cond: {
+            kind: "bin",
+            op: "!==",
+            left: {
+              kind: "libCall",
+              fn: "perf.entryResourceHas",
+              args: [index, numLit(selectorById, loc)],
+              type: F64,
+              loc,
+            },
+            right: numLit(0, loc),
+            type: BOOL,
+            loc,
+          },
+          then: present,
+          else_: undefinedValue,
+          type: shapeField.type,
+          loc,
+        };
+      } else {
+        values[field.name] = number;
+      }
       continue;
     }
     const selector = PERF_RESOURCE_STR_SELECTORS.get(field.name)!;
-    values[field.name] = {
+    const text: IrExpr = {
       kind: "libCall",
       fn: "perf.entryResourceStr",
       args: [index, numLit(selector, loc)],
       type: STRING,
       loc,
     };
+    /* nextHopProtocol is the connection's negotiated protocol: absent when
+     * the timing info carries no connection (Node's optional-chain read). */
+    const presenceById = PERF_RESOURCE_STR_PRESENCE.get(field.name);
+    const shapeField = lowerer.shapes.get(t.shapeId)?.fields.find((f) => f.name === field.name);
+    const absent = shapeField ? lowerer.absentFieldValue(shapeField, loc) : null;
+    if (presenceById !== undefined && shapeField && absent?.kind === "fieldAbsent") {
+      const present = lowerer.coerceToExpected(text, shapeField.type);
+      const undefinedValue = lowerer.wrappedUndefined(shapeField.type, loc) ?? absent;
+      values[field.name] = {
+        kind: "ternary",
+        cond: {
+          kind: "bin",
+          op: "!==",
+          left: {
+            kind: "libCall",
+            fn: "perf.entryResourceHas",
+            args: [index, numLit(presenceById, loc)],
+            type: F64,
+            loc,
+          },
+          right: numLit(0, loc),
+          type: BOOL,
+          loc,
+        },
+        then: present,
+        else_: undefinedValue,
+        type: shapeField.type,
+        loc,
+      };
+    } else {
+      values[field.name] = text;
+    }
   }
   return {
     kind: "recordLit",
@@ -604,6 +714,10 @@ const PERF_RESOURCE_NUM_SELECTORS: ReadonlyMap<string, number> = new Map([
 ]);
 
 /** The string PerformanceResourceTiming fields, as scr_perf.c's selectors. */
+/** The string resource fields whose presence the timing info decides, as the
+ * runtime's presence ids (18 = the connection's negotiated protocol). */
+const PERF_RESOURCE_STR_PRESENCE: ReadonlyMap<string, number> = new Map([["nextHopProtocol", 18]]);
+
 const PERF_RESOURCE_STR_SELECTORS: ReadonlyMap<string, number> = new Map([
   ["initiatorType", 0],
   ["nextHopProtocol", 1],

@@ -33,6 +33,7 @@ import {
   type SrcLoc,
   UNDEFINED_T,
   VOID,
+  isUnitType,
   arrayOf,
   funcOf,
   typeKey,
@@ -95,6 +96,97 @@ export function armedMaxBuffer(value: IrExpr | null, sync: boolean): ChildMaxBuf
   return value === null ? undefined : { value, arm: true, sync };
 }
 
+/** Node's `input` member for a CHECKED-DYNAMIC value (an `any`/`unknown`
+ * member). Node moves a truthy input into stdio[0] and leaves a falsy one
+ * absent — `""`, 0, NaN, false, null and undefined all pipe no input — so
+ * the rule is truthiness, not nullishness; a truthy value that is not a
+ * string throws Node's ERR_INVALID_ARG_TYPE under the "options.stdio[0]"
+ * name. (A truthy view is accepted by Node; the byte-input form adds that
+ * arm.)
+ *
+ * The returned statements read the member ONCE into hidden locals — the
+ * caller emits them where the member sits, so its side effects run in
+ * Node's option order. `check` is the type refusal: Node raises it only
+ * after every other option is known (and after the file, argument, cwd,
+ * shell, environment and maxBuffer checks), so the caller passes it to
+ * withChildArgsCheck, which emits it after those checks and before the
+ * launch. */
+export function lowerDynamicInput(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  read: IrExpr,
+  loc: SrcLoc,
+): { stmts: IrStmt[]; input: IrExpr; hasInput: IrExpr; check: IrStmt } {
+  const value = lowerer.declareHiddenLocal("%dynInputValue", read.type);
+  const present = lowerer.declareHiddenLocal("%dynInputPresent", BOOL);
+  const text = lowerer.declareHiddenLocal("%dynInputText", STRING);
+  const valueRef = (): IrExpr => varRef(value.id, read.type, loc);
+  const isString = (negated: boolean): IrExpr => ({
+    kind: "dynTest",
+    test: "string",
+    value: valueRef(),
+    type: BOOL,
+    loc,
+    ...(negated ? { negated: true as const } : {}),
+  });
+  return {
+    stmts: [
+      { kind: "varDecl", localId: value.id, init: read, loc },
+      {
+        kind: "varDecl",
+        localId: present.id,
+        init: { kind: "dynTest", test: "truthy", value: valueRef(), type: BOOL, loc },
+        loc,
+      },
+      {
+        kind: "varDecl",
+        localId: text.id,
+        init: {
+          kind: "ternary",
+          cond: isString(false),
+          then: lowerer.coerceInto(node, valueRef(), STRING),
+          else_: { kind: "strLit", value: "", type: STRING, loc },
+          type: STRING,
+          loc,
+        },
+        loc,
+      },
+    ],
+    input: varRef(text.id, STRING, loc),
+    hasInput: varRef(present.id, BOOL, loc),
+    check: {
+      kind: "if",
+      cond: {
+        kind: "logical",
+        op: "&&",
+        left: varRef(present.id, BOOL, loc),
+        right: isString(true),
+        type: BOOL,
+        loc,
+      },
+      then: [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "error.propTypeThrow",
+            args: [
+              strLit("options.stdio[0]", loc),
+              strLit("of type string or an instance of Buffer, TypedArray, or DataView", loc),
+              valueRef(),
+            ],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    },
+  };
+}
+
 /** Node checks what a child launch hands to the operating system before
  * it starts a process (normalizeSpawnArguments and normalizeExecArgs): a
  * NUL in the file or command, an argument, `cwd` or an environment key or
@@ -130,6 +222,19 @@ export function withChildArgsCheck(
   },
   loc: SrcLoc,
   sourceOrder?: readonly ChildEvalStep[],
+  /** Rewrites the launch's arguments from the held ones, after every
+   * evaluation step and every check: the runtime-`shell` form picks the
+   * command and argv at run time while the checks still see the file and
+   * its list. */
+  adaptArgs?: (args: readonly IrExpr[]) => readonly IrExpr[],
+  /** The derived shell path of the runtime-`shell` form: Node checks it for
+   * an embedded NUL under the option's own name, between the working
+   * directory and the environment. */
+  shellPath?: IrExpr,
+  /** Checks Node raises only once every other option is known, after the
+   * file, argument, cwd, shell, environment and maxBuffer checks and before
+   * the launch — the captured-stdin value's stdio[0] type refusal. */
+  beforeLaunch?: readonly IrStmt[],
 ): IrExpr {
   const passes = (e: IrExpr | undefined, mayBeEmpty: boolean): boolean =>
     e === undefined ||
@@ -173,7 +278,15 @@ export function withChildArgsCheck(
       sourceOrder.filter(
         (step) => typeof step === "number" && step > 2 && evaluates(launch.args[step]!),
       ).length > 1);
-  if (fileAndArgsPass && optionsPass && !limited && !ordered) return launch;
+  if (
+    fileAndArgsPass &&
+    optionsPass &&
+    !limited &&
+    !ordered &&
+    shellPath === undefined &&
+    (beforeLaunch === undefined || beforeLaunch.length === 0)
+  )
+    return launch;
   const stmts: IrStmt[] = [];
   const hold = (value: IrExpr): IrExpr => {
     const local = lowerer.declareHiddenLocal("%childArg", value.type);
@@ -238,8 +351,64 @@ export function withChildArgsCheck(
     },
     loc,
   });
+  const noPairs = (): IrExpr => ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc });
   const checkAll = (): IrStmt =>
     check(form, form === 3 ? strLit("", loc) : args[0]!, args[1]!, held.envPairs, held.cwd);
+  // Node's normalizeSpawnArguments order: the file and its arguments, then
+  // the working directory, then the shell string, then the environment.
+  const checkFileCwd = (): IrStmt =>
+    check(form, form === 3 ? strLit("", loc) : args[0]!, args[1]!, noPairs(), held.cwd);
+  // options.shell with an embedded NUL truncates the exec path, so Node
+  // refuses it under the option's own name (ERR_INVALID_ARG_VALUE) before
+  // the environment checks. Emitted here from existing runtime pieces, so
+  // a program links against the same runtime pack as before.
+  const checkShellNul = (): IrStmt => {
+    const contains: IrExpr = {
+      kind: "libCall",
+      fn: "string.includes",
+      args: [shellPath!, strLit("\0", loc)],
+      type: BOOL,
+      loc,
+    };
+    const quoted: IrExpr = {
+      kind: "libCall",
+      fn: "str.inspectQuoted",
+      args: [shellPath!, boolLit(false, loc)],
+      type: STRING,
+      loc,
+    };
+    const message: IrExpr = {
+      kind: "strConcat",
+      left: strLit(
+        "The property 'options.shell' must be a string without null bytes. Received ",
+        loc,
+      ),
+      right: quoted,
+      type: STRING,
+      loc,
+    };
+    return {
+      kind: "if",
+      cond: contains,
+      then: [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "error.throwCoded",
+            args: [numLit(1, loc), strLit("ERR_INVALID_ARG_VALUE", loc), message],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    };
+  };
+  const checkEnv = (): IrStmt =>
+    check(0, strLit("x", loc), noPairs(), held.envPairs, strLit("", loc));
   const maxBufferCall = (value: IrExpr, arm: boolean): IrStmt => ({
     kind: "exprStmt",
     expr: {
@@ -257,13 +426,50 @@ export function withChildArgsCheck(
   // step, before the checks, and they and the launch read the local.
   let limit = limited ? held.maxBuffer : undefined;
   if (limit !== undefined && ownLimitHeld !== undefined) limit = { ...limit, value: ownLimitHeld };
-  if (limit === undefined) {
+  // The captured-stdin refusal (beforeLaunch) runs where Node runs it: after
+  // the file, argument, cwd, shell, environment and maxBuffer checks. The
+  // limit is validated just before it and armed only after it passes, so a
+  // refusal never leaves a limit behind for another capture.
+  const preLaunch = beforeLaunch ?? [];
+  const checkLimit = (): void => {
+    if (limit !== undefined) stmts.push(maxBufferCall(limit.value, false));
+  };
+  const armLimit = (): void => {
+    if (limit !== undefined && limit.arm) stmts.push(maxBufferCall(limit.value, true));
+  };
+  const splitLimit = preLaunch.length > 0;
+  if (shellPath !== undefined) {
+    // The runtime-`shell` form always runs the checks, in Node's order: the
+    // shell path is validated under "options.shell" after cwd and before the
+    // environment, so a string carrying a NUL byte is refused instead of
+    // truncating the exec path.
+    stmts.push(checkFileCwd(), checkShellNul(), checkEnv());
+    if (!splitLimit) {
+      if (limit !== undefined) stmts.push(maxBufferCall(limit.value, limit.arm));
+    } else {
+      checkLimit();
+      stmts.push(...preLaunch);
+      armLimit();
+    }
+  } else if (limit === undefined) {
     // Reached with nothing to check only for an `effect`'s order.
     if (!(fileAndArgsPass && optionsPass)) stmts.push(checkAll());
+    stmts.push(...preLaunch);
   } else if (fileAndArgsPass && optionsPass) {
-    stmts.push(maxBufferCall(limit.value, limit.arm));
+    if (!splitLimit) stmts.push(maxBufferCall(limit.value, limit.arm));
+    else {
+      checkLimit();
+      stmts.push(...preLaunch);
+      armLimit();
+    }
   } else if (limit.sync || limitPasses) {
-    stmts.push(checkAll(), maxBufferCall(limit.value, limit.arm));
+    stmts.push(checkAll());
+    if (!splitLimit) stmts.push(maxBufferCall(limit.value, limit.arm));
+    else {
+      checkLimit();
+      stmts.push(...preLaunch);
+      armLimit();
+    }
   } else {
     // exec and execFile, callback or promisified, where the limit and a
     // launch value can both be refused. The limit is validated first and
@@ -279,9 +485,11 @@ export function withChildArgsCheck(
     } else {
       stmts.push(maxBufferCall(value, false), checkAll());
     }
+    stmts.push(...preLaunch);
     if (limit.arm) stmts.push(maxBufferCall(value, true));
   }
-  return { kind: "seqExpr", stmts, result: { ...launch, args }, type: launch.type, loc };
+  const result = { ...launch, args: [...(adaptArgs === undefined ? args : adaptArgs(args))] };
+  return { kind: "seqExpr", stmts, result, type: launch.type, loc };
 }
 
 /** A stdio value whose TYPE is a union of supported literals — the
@@ -539,10 +747,14 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
   let shell: IrExpr = boolLit(false, loc);
   let extOptions = false; // cwd, input, or shell present: the extended entry point
   let plain = true; // no behavior-changing option: the historical libCall
-  // A union-typed `input` is read once into a hidden local that its
-  // presence test and its value share, so a getter or a call in the
-  // member runs exactly once, as the options object's evaluation does.
-  let inputRead: { id: string; init: IrExpr } | null = null;
+  // A union-typed or checked-dynamic `input` is read once into hidden
+  // locals that its presence test and its value share, so a getter or a
+  // call in the member runs exactly once, as the options object's
+  // evaluation does. `inputStage` holds the member's statements (emitted
+  // where it sits); `inputCheck` holds Node's stdio[0] refusal, raised
+  // only after the launch's other checks.
+  let inputStage: IrStmt[] | null = null;
+  let inputCheck: IrStmt[] | null = null;
   // The options whose values reach the call, in source order: the
   // extended entry point's prelude evaluates them in this order. `stdio`
   // stands for a tuple whose slots resolve at the call.
@@ -834,7 +1046,7 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
           if (it?.kind === "union" && uTag >= 0 && sTag >= 0) {
             const readValue = lowerer.lowerExpr(m.value);
             const slot = lowerer.declareHiddenLocal("%spawnSyncInput", readValue.type);
-            inputRead = { id: slot.id, init: readValue };
+            inputStage = [{ kind: "varDecl", localId: slot.id, init: readValue, loc }];
             const read: IrExpr = varRef(slot.id, readValue.type, loc);
             hasInput = {
               kind: "unionIsTag",
@@ -873,7 +1085,33 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
             plain = false;
             break;
           }
-          input = lowerer.lowerExprExpecting(m.value, STRING);
+          // The LOWERED value decides a checked-dynamic member: `any` has
+          // no mapped type of its own, and an assertion keeps the value's
+          // own kind. Node's stdio[0] rule applies there (see
+          // lowerDynamicInput), with the type refusal raised only after the
+          // launch's other checks.
+          const read = lowerer.lowerExpr(m.value);
+          if (read.type.kind === "dyn") {
+            const dynamic = lowerDynamicInput(lowerer, m.value, read, loc);
+            inputStage = dynamic.stmts;
+            inputCheck = [dynamic.check];
+            input = dynamic.input;
+            hasInput = dynamic.hasInput;
+            optionOrder.push("input");
+            extOptions = true;
+            plain = false;
+            break;
+          }
+          if (isUnitType(read.type)) {
+            // A null or undefined value is an ABSENT option; the expression
+            // still evaluates for its side effects.
+            if (read.kind !== "unitLit") inputStage = [{ kind: "exprStmt", expr: read, loc }];
+            optionOrder.push("input");
+            extOptions = true;
+            plain = false;
+            break;
+          }
+          input = lowerer.coerceInto(m.value, read, STRING);
           optionOrder.push("input");
           hasInput = boolLit(true, loc);
           extOptions = true;
@@ -980,8 +1218,7 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         outModeArg = bind("%spawnSyncStdoutMode", outMode);
         errModeArg = bind("%spawnSyncStderrMode", errMode);
       } else if (option === "input") {
-        if (inputRead !== null)
-          prelude.push({ kind: "varDecl", localId: inputRead.id, init: inputRead.init, loc });
+        if (inputStage !== null) prelude.push(...inputStage);
         else inputArg = bind("%spawnSyncInput", input);
       } else if (option === "windowsHide") {
         const value = windowsHideValues.shift();
@@ -1048,6 +1285,10 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         maxBuffer: armedMaxBuffer(maxBufferArg, true),
       }),
       loc,
+      undefined,
+      undefined,
+      undefined,
+      inputCheck ?? undefined,
     );
     return prelude.length === 0
       ? call

@@ -28,6 +28,20 @@ test("mixed program: percentage and grouped blockers", async () => {
   await expect(report(fixture("mixed.ts"))).toMatchFileSnapshot("__snapshots__/coverage-mixed.txt");
 });
 
+test("a package refused for a run-time-computed require reports as an island, not SC2013", async () => {
+  // A build under the default auto policy islands a refused package on its
+  // first load (executable/prepare.ts refusalIslands), so coverage reports it
+  // in the island section with the class and reason that path gives
+  // (node-islands/classify.ts classifyRefusal) instead of failing preflight.
+  const text = report(fixture("island-refused-create-require/main.mjs"));
+  // The island section names the package with the build's class and rule...
+  expect(text).toContain("runtime  dyn-loader@1.0.0");
+  expect(text).toContain("R1.2");
+  expect(text).toContain("--explain-island");
+  // ...and it is not a blocker: the build islands it on its first load.
+  expect(text).not.toContain("cannot compile npm package");
+});
+
 test("unsupported operations appear as native compilation blockers", async () => {
   // constructs no flag fixes stay under "blockers".
   await expect(report(fixture("dynamic-mix.ts"))).toMatchFileSnapshot(
@@ -1009,7 +1023,7 @@ test("inferred JavaScript compiles natively", async () => {
   );
 });
 
-test("JavaScript builtin aliases keep their deferred value fence", async () => {
+test("a JavaScript builtin alias reads the same function value as the call target", async () => {
   await expect(report(fixture("js-builtin-callable-alias.js"))).toMatchFileSnapshot(
     "__snapshots__/coverage-js-builtin-callable-alias.txt",
   );

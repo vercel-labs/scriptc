@@ -312,7 +312,12 @@ export function classMethodValue(
   const exactReturn =
     options?.exactReturn === true &&
     (ret.kind === "object" || (ret.kind === "union" && classArmOf(lowerer, ret) !== null));
-  const name = `%method.value:${callee}${exactReturn ? ".exact" : ""}`;
+  // The exact-return variant's name carries a prefix a source method name
+  // cannot spell (a method named `read.exact` produces the plain name
+  // `%method.value:%C.read.exact`, which the old suffix form gave the exact
+  // variant of `read` as well: one helper, one body, whichever request ran
+  // first).
+  const name = exactReturn ? `%method.value:exact:${callee}` : `%method.value:${callee}`;
   if (exactReturn) lowerer.exactReturnMethodValues.add(name);
   const member = classMethodMember(lowerer, owner, method, false);
   // The value is the method the class declares, so its `length` is that
@@ -984,14 +989,13 @@ export function finalizeClassMethodValues(lowerer: Lowerer, functions: IrFunctio
     // An island's exact-return variant carries the suffix in its helper name;
     // its call is the same method, and a method that never reads `this` must
     // stay callable detached there too.
-    const methodName = fn.name.slice("%method.value:".length);
-    // Only the adapter this pass built with the variant carries the suffix.
-    // A method the source names `exact` reads `%C.exact` and is that method,
-    // not a variant of `%C`.
+    // Only the adapter this pass built with the variant carries the
+    // `exact:` prefix; every other name is the method's own callee.
+    const EXACT_PREFIX = "%method.value:exact:";
     const target = byName.get(
-      lowerer.exactReturnMethodValues.has(fn.name)
-        ? methodName.slice(0, -".exact".length)
-        : methodName,
+      lowerer.exactReturnMethodValues.has(fn.name) && fn.name.startsWith(EXACT_PREFIX)
+        ? fn.name.slice(EXACT_PREFIX.length)
+        : fn.name.slice("%method.value:".length),
     );
     const thisParam = target?.params[0];
     if (!target || !thisParam || target.async || target.generator) continue;

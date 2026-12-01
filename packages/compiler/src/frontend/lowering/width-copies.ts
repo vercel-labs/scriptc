@@ -421,7 +421,7 @@ export function viewObservedRecordCopies(lowerer: Lowerer, functions: IrFunction
   // pairs are settled together.
   const observed = survivingPairs(lowerer, functions, candidates);
   if (observed.size === 0) return 0;
-  const views = new Map<IrExpr & { kind: "call" }, IrType>();
+  const views = new Map<IrExpr, IrType>();
   for (const site of sites) {
     if (site.call === undefined || !site.aliasable) continue;
     if (!observed.has(pairOf(site))) continue;
@@ -434,10 +434,17 @@ export function viewObservedRecordCopies(lowerer: Lowerer, functions: IrFunction
     fn.body = transformStmtList(fn.body, {
       stmt: (stmt) => stmt,
       expr: (expr) => {
-        const target = views.get(expr as IrExpr & { kind: "call" });
-        if (target === undefined) return expr;
+        // The map holds the copy-helper calls this pass rewrites and is
+        // probed with every expression of the program: the probe is an
+        // identity lookup, not a claim that the expression is a call. It
+        // reads through the expression's own union type and tests the
+        // discriminant; an asserted subtype here would be a checked
+        // conversion in the native compiler, which throws for the other arms
+        // the probe visits.
+        const target = views.get(expr);
+        if (target === undefined || expr.kind !== "call") return expr;
         rewritten++;
-        const call = expr as IrExpr & { kind: "call" };
+        const call = expr;
         return {
           kind: "dynCheck",
           value: { kind: "dynFrom", value: call.args[0]!, liveRef: true, type: DYN, loc: call.loc },

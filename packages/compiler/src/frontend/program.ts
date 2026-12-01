@@ -6376,7 +6376,7 @@ function exportedFunctionBodyByIdentifier7(
  * require-cycle TDZ check reproduces; once the declaration has run the read
  * answers the module handle. Either answer is exact, so such a read does not
  * make the call inexact. */
-function requireCycleBindingOf7(d: ts.VariableDeclaration): boolean {
+function isRequireInitializer7(d: ts.VariableDeclaration): boolean {
   const init = d.initializer;
   return (
     init !== undefined &&
@@ -6385,6 +6385,20 @@ function requireCycleBindingOf7(d: ts.VariableDeclaration): boolean {
     init.expression.text === "require" &&
     init.arguments.nodes.length === 1 &&
     ts.isStringLiteralLike(init.arguments.nodes[0]!)
+  );
+}
+
+function requireCycleBindingOf7(d: ts.VariableDeclaration): boolean {
+  if (!isRequireInitializer7(d)) return false;
+  // Only a block-scoped binding has a runtime TDZ check (the done flag the
+  // declaration sets and the reads test); a `var` binding is hoisted and an
+  // early read answers undefined in Node, which the alias plumbing cannot
+  // represent yet, so its early call keeps the refusal.
+  const list = d.parent;
+  return (
+    list !== undefined &&
+    ts.isVariableDeclarationList(list) &&
+    (list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0
   );
 }
 
@@ -6470,11 +6484,17 @@ function exportedMemberCallIsExact7(
             ts.isVariableDeclarationList(list) &&
             statement !== undefined &&
             ts.isVariableStatement(statement) &&
-            ts.isSourceFile(statement.parent) &&
-            (list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0 &&
-            !requireCycleBindingOf7(d)
-          )
-            found = true;
+            ts.isSourceFile(statement.parent)
+          ) {
+            if ((list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0) {
+              if (!requireCycleBindingOf7(d)) found = true;
+            }
+            // A `var` require alias is hoisted: an early read answers
+            // undefined in Node, and the alias plumbing has no done flag to
+            // answer that with yet, so the call keeps the refusal instead
+            // of reading the module view
+            else if (isRequireInitializer7(d)) found = true;
+          }
         }
       }
     }

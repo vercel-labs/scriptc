@@ -422,6 +422,42 @@ function read() {
   expect(diagnostics).toEqual([]);
 });
 
+test("an early call whose function reads a let require alias is admitted", () => {
+  // The alias is the cycle's own require binding: an early read is its TDZ
+  // ReferenceError, which the require done flag reproduces at run time, and
+  // a later read answers the module object.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return alias;
+}
+let alias = require('./dep.cjs');
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a var require alias keeps SC1016", () => {
+  // A var alias is hoisted: an early read answers undefined in Node, and the
+  // alias plumbing has no done flag to answer that with yet, so the call
+  // keeps the refusal instead of reading the module view.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return alias;
+}
+var alias = require('./dep.cjs');
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
 test("function publication does not admit CommonJS cycles", () => {
   const diagnostics = requireOrderDiagnostics(
     `

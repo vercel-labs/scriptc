@@ -20998,8 +20998,27 @@ export class Lowerer {
       // the callee only reads must keep its dynamic element representation, so
       // a later write of another element type still works).
       if (ts.isArrayLiteralExpression(parent) && parent.elements.nodes.some((e) => e === n)) {
-        const spread = parent.parent;
-        if (spread === undefined || !ts.isSpreadElement(spread) || spread.expression !== parent)
+        // The literal may sit inside parentheses, `as const`, a type
+        // assertion, `satisfies` or a non-null assertion before the spread:
+        // `f(...([xs] as const))` reads the same elements for the call.
+        let operand: ts.Node = parent;
+        for (;;) {
+          const up = operand.parent;
+          if (up === undefined) return false;
+          if (
+            ts.isParenthesizedExpression(up) ||
+            ts.isAsExpression(up) ||
+            ts.isTypeAssertion(up) ||
+            ts.isSatisfiesExpression(up) ||
+            ts.isNonNullExpression(up)
+          ) {
+            operand = up;
+            continue;
+          }
+          break;
+        }
+        const spread = operand.parent;
+        if (spread === undefined || !ts.isSpreadElement(spread) || spread.expression !== operand)
           return false;
         const spreadArgs = ts.isCallExpression(spread.parent)
           ? spread.parent.arguments.nodes

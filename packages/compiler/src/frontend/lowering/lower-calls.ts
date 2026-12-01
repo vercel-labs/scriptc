@@ -5319,8 +5319,13 @@ function lowerOptionalMemberCall(
   } else if (!isJsSourceFile(ts.getSourceFileOfNode(call))) {
     return null;
   }
+  // A UNION receiver keeps the existing dispatch fence: a primitive method
+  // that only one arm carries must stay the named unsupported-operation
+  // diagnostic (a checked-dynamic call cannot run a string's own methods, so
+  // it would throw where Node answers). The union path decides.
+  if (lowerer.mapTypeOf(lowerer.typeOf(access.expression))?.kind === "union") return null;
   const value = tryLowerExpression(lowerer, access.expression);
-  if (!value || !lowerer.dynConvertible(value.type)) return null;
+  if (!value || value.type.kind === "union" || !lowerer.dynConvertible(value.type)) return null;
   const loc = locOf(call);
   const boxed = lowerer.coerceToExpected(value, DYN);
   const local = lowerer.declareHiddenLocal("%optionalReceiver", DYN);

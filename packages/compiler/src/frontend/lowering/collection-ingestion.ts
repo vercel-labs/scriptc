@@ -8,6 +8,7 @@ import {
   CAUGHT,
   DYN,
   F64,
+  UNDEFINED_T,
   VOID,
   typeEquals,
   type IrExpr,
@@ -702,4 +703,117 @@ function cursorConsumption(
       loc,
     },
   ];
+}
+
+/** `map.keys().next().value` / `map.values().next().value` on a FRESH
+ * iterator: the first key (or value) in insertion order, or undefined for an
+ * empty map. The iterator itself is never materialized — a checked iterator
+ * needs the map boxed as a dynamic value (SC1101 when the map's value type has
+ * no dynamic representation, an opaque native handle), while the native
+ * iteration primitives walk it typed. Only the exact chain folds: a stored
+ * iterator, `.next()` anywhere else, or `entries()` keeps its own refusal.
+ * Null for any other read. */
+export function lowerCollectionIteratorFirstValue(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.questionDotToken || expr.name.text !== "value") return null;
+  const step = expr.expression;
+  if (
+    !ts.isCallExpression(step) ||
+    step.questionDotToken ||
+    step.arguments.nodes.length !== 0 ||
+    !ts.isPropertyAccessExpression(step.expression) ||
+    step.expression.questionDotToken ||
+    step.expression.name.text !== "next"
+  )
+    return null;
+  const input = collectionInput(lowerer, step.expression.expression);
+  if (
+    input === null ||
+    input.collection === null ||
+    input.collection.kind !== "map" ||
+    (input.selection !== "keys" && input.selection !== "values")
+  )
+    return null;
+  const collection = input.collection;
+  const result = lowerer.mapTypeOf(lowerer.typeOf(expr));
+  if (result === null || result.kind !== "union") return null;
+  const undefinedTag = lowerer.armTag(result.unionId, UNDEFINED_T);
+  if (undefinedTag < 0) return null;
+  // The fold reads the receiver as a typed map through the iteration
+  // primitives. A checked-dynamic or otherwise untyped receiver keeps the
+  // ordinary property-access lowering.
+  const expected = lowerer.mapTypeOf(lowerer.typeOf(input.source));
+  if (expected === null || expected.kind !== "map") return null;
+  // An array/tuple index read keeps an undefined arm in its lowered value
+  // even when the checker types the element as present. Keep the checked
+  // receiver read: the undefined arm throws Node's member-read TypeError and
+  // the present arm is the map the fold iterates.
+  const rawSource = lowerer.lowerExpr(input.source);
+  const checkedSource =
+    rawSource.type.kind === "map"
+      ? rawSource
+      : lowerer.runtimeOptionalPropertyReceiver(input.source, rawSource, expected, input.selection);
+  if (checkedSource === null || checkedSource.type.kind !== "map") return null;
+  const source = lowerer.declareHiddenLocal("%mapIterSrc", collection);
+  const index = lowerer.declareHiddenLocal("%mapIterIx", F64);
+  index.mutable = true;
+  const first = lowerer.declareHiddenLocal("%mapIterFirst", result);
+  first.mutable = true;
+  const mapRef = (): IrExpr => varRef(source.id, collection, loc);
+  const ixRef = (): IrExpr => varRef(index.id, F64, loc);
+  const intrinsic = (
+    method: "iterCount" | "iterStart" | "iterLive" | "iterKey" | "iterValue",
+    type: IrType,
+    args: IrExpr[],
+  ): IrExpr => ({ kind: "mapIntrinsic", method, receiver: mapRef(), args, type, loc });
+  const read: IrExpr =
+    input.selection === "keys"
+      ? intrinsic("iterKey", collection.key, [ixRef()])
+      : intrinsic("iterValue", collection.value, [ixRef()]);
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: source.id, init: checkedSource, loc },
+    {
+      kind: "varDecl",
+      localId: first.id,
+      init: {
+        kind: "unionWrap",
+        unionId: result.unionId,
+        tag: undefinedTag,
+        value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+        type: result,
+        loc,
+      },
+      loc,
+    },
+    /* The iterator's first live entry is the map's cached live head: the
+     * same index its own iterator would start at. Starting at physical slot
+     * 0 would rescan the deleted prefix on every call and make a FIFO drain
+     * quadratic. */
+    { kind: "varDecl", localId: index.id, init: intrinsic("iterStart", F64, []), loc },
+    {
+      kind: "if",
+      cond: {
+        kind: "bin",
+        op: "<",
+        left: ixRef(),
+        right: intrinsic("iterCount", F64, []),
+        type: BOOL,
+        loc,
+      },
+      then: [
+        {
+          kind: "assign",
+          localId: first.id,
+          value: lowerer.coerceInto(expr, read, result),
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    },
+  ];
+  return { kind: "seqExpr", stmts, result: varRef(first.id, result, loc), type: result, loc };
 }

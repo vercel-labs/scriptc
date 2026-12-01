@@ -527,6 +527,8 @@ ScrPromise *scr_fsp_read_file_bytes(ScrStr *path) {
 static bool scr_fs_dyn_absent(const ScrDyn *value);
 static bool scr_fs_cb_chk(const ScrDyn *callback, const char *name);
 static bool scr_fs_path_chk(const ScrDyn *value, const char *name);
+static ScrBytes *scr_fs_write_data_bytes(const ScrDyn *data, const ScrDyn *encoding,
+                                         const ScrStr *codec);
 static ScrDyn *scr_fs_cb_arg(ScrDyn *const *args, size_t argc, size_t index) {
   return index < argc ? args[index] : scr_dyn_undefined();
 }
@@ -2095,7 +2097,7 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
     const ScrDyn *options = ARG(2);
     ScrDyn *encoding = options->kind == SCR_DYN_STR ? scr_dyn_retain((ScrDyn *)options) : scr_fs_cb_option(options, "encoding");
     ScrStr *codec = encoding && encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str) : scr_str_new("utf8", 4);
-    ScrBytes *data = encoding ? scr_buffer_from_dyn(ARG(1), codec) : NULL;
+    ScrBytes *data = scr_fs_write_data_bytes(ARG(1), encoding, codec);
     scr_str_release(codec);
     scr_dyn_release(encoding);
     if (data) {
@@ -2671,12 +2673,12 @@ static ScrBytes *scr_buffer_from_dyn_str(const ScrStr *s, const ScrStr *encoding
   return out;
 }
 
-/* The bytes a view covers, as Buffer.from answers them: a TypedArray or a
- * DataView copies its raw window (byteOffset/byteLength) whatever its
- * element type — a Uint16Array's elements are not narrowed to Uint8 bytes.
- * Shared storage is read through scr_bytes_copy, the same relaxed-atomic
- * copy the other readers use. +1; NULL after OOM. */
-static ScrBytes *scr_buffer_from_view(const ScrBytes *view) {
+/* writeFile/appendFile's view data: the binding writes the bytes the view
+ * covers (byteOffset/byteLength) raw, whatever its element type — unlike
+ * Buffer.from, which narrows each element to one byte. Shared storage is
+ * read through scr_bytes_copy, the same relaxed-atomic copy the other
+ * readers use. +1; NULL after OOM. */
+static ScrBytes *scr_write_view_bytes(const ScrBytes *view) {
   size_t bytes = view->len * scr_bytes_elem_size(view->elem);
   const ScrBytes *source = view;
   ScrBytes *copy = NULL;
@@ -2688,6 +2690,15 @@ static ScrBytes *scr_buffer_from_view(const ScrBytes *view) {
   ScrBytes *out = scr_bytes_from_data(source->data, bytes);
   scr_bytes_release(copy);
   return out;
+}
+
+/* writeFile/appendFile's data as bytes: a view writes its raw window, a
+ * string converts through Buffer.from and the options' encoding. +1; NULL
+ * with the exception pending. */
+static ScrBytes *scr_fs_write_data_bytes(const ScrDyn *data, const ScrDyn *encoding,
+                                         const ScrStr *codec) {
+  if (data->kind == SCR_DYN_BYTES) return scr_write_view_bytes(data->v.bytes);
+  return encoding ? scr_buffer_from_dyn(data, codec) : NULL;
 }
 
 /* Buffer.from(value) and Buffer.from(value, second[, third]) for a value
@@ -2711,7 +2722,7 @@ static ScrBytes *scr_buffer_from_dyn_impl(const ScrDyn *value, const ScrStr *enc
   if (scr_buffer_storage_is(value))
     return second ? scr_buffer_from_storage(value, second, third)
                   : scr_buffer_from_storage(value, NULL, NULL);
-  if (value->kind == SCR_DYN_BYTES) return scr_buffer_from_view(value->v.bytes);
+  if (value->kind == SCR_DYN_BYTES) return scr_bytes_convert(SCR_BYTES_U8, value->v.bytes);
   if (value->kind == SCR_DYN_ARR || (value->kind == SCR_DYN_TYPED_REF &&
       scr_dyn_typed_ref_array_ops(value) != NULL)) {
     ScrDyn *materialized;
@@ -4331,7 +4342,7 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
                                                   : scr_fs_cb_option(options, "encoding");
   ScrStr *codec = encoding && encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str)
                                                             : scr_str_new("utf8", 4);
-  ScrBytes *bytes = encoding ? scr_buffer_from_dyn(data, codec) : NULL;
+  ScrBytes *bytes = scr_fs_write_data_bytes(data, encoding, codec);
   scr_str_release(codec);
   scr_dyn_release(encoding);
   if (!bytes) {

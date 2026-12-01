@@ -4590,18 +4590,30 @@ export class ClassDynamicDispatch {
                     {
                       kind: "return",
                       value: {
-                        ...expr,
-                        args: [
+                        kind: "seqExpr",
+                        stmts: [
                           {
-                            kind: "call",
-                            callee: this.propertyBag!.name,
-                            args: [target],
-                            type: DYN,
+                            kind: "exprStmt",
+                            expr: {
+                              ...expr,
+                              args: [
+                                {
+                                  kind: "call",
+                                  callee: this.propertyBag!.name,
+                                  args: [target],
+                                  type: DYN,
+                                  loc,
+                                },
+                                key,
+                                descriptor,
+                              ],
+                            },
                             loc,
                           },
-                          key,
-                          descriptor,
                         ],
+                        result: target,
+                        type: DYN,
+                        loc,
                       },
                       loc,
                     },

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/defineproperty-accessor-return-identity.js"
+ ],
+ "diags": []
+}

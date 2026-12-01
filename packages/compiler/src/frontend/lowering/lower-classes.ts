@@ -2373,7 +2373,7 @@ function jsAccessorAllFields(lowerer: Lowerer): boolean {
         ts.isObjectLiteralExpression(desc) &&
         desc.properties.nodes.some(
           (p) =>
-            ts.isPropertyAssignment(p) &&
+            (ts.isPropertyAssignment(p) || p.kind === ts.SyntaxKind.MethodDeclaration) &&
             ts.isIdentifier(p.name) &&
             (p.name.text === "get" || p.name.text === "set"),
         );
@@ -2385,6 +2385,20 @@ function jsAccessorAllFields(lowerer: Lowerer): boolean {
   jsAccessorAllFieldsCache.set(lowerer, all);
   return all;
 }
+/** A demoted field makes its whole class hierarchy track own fields: a base
+ * constructor's own fields must stay in the same bag the subclass view and
+ * reflection read. */
+function trackOwnFieldsHierarchy(info: ClassInfo | null): void {
+  if (!info) return;
+  let root = info;
+  while (root.base) root = root.base;
+  const walk = (current: ClassInfo): void => {
+    current.def.tracksOwnFields = true;
+    current.subclasses.forEach(walk);
+  };
+  walk(root);
+}
+
 function jsDemotedClasses(lowerer: Lowerer): Set<string> {
   let set = jsDemotedClassCache.get(lowerer);
   if (!set) jsDemotedClassCache.set(lowerer, (set = new Set()));
@@ -2400,7 +2414,7 @@ function jsAccessorFieldNames(lowerer: Lowerer): ReadonlySet<string> {
     if (!node || !ts.isObjectLiteralExpression(node)) return false;
     return node.properties.nodes.some(
       (p) =>
-        ts.isPropertyAssignment(p) &&
+        (ts.isPropertyAssignment(p) || p.kind === ts.SyntaxKind.MethodDeclaration) &&
         ts.isIdentifier(p.name) &&
         (p.name.text === "get" || p.name.text === "set"),
     );
@@ -5955,6 +5969,7 @@ export function collectClassShapeInner(
                 jsAccessorFieldNames(lowerer).has(name))
             ) {
               jsDemotedClasses(lowerer).add(lowerer.classNamer(decl));
+              trackOwnFieldsHierarchy(base);
               continue;
             }
             type = inheritedJsFieldType(lowerer, decl, name, type);
@@ -6133,6 +6148,7 @@ export function collectClassShapeInner(
             jsAccessorFieldNames(lowerer).has(ts.symbolName(p))
           ) {
             jsDemotedClasses(lowerer).add(lowerer.classNamer(decl));
+            trackOwnFieldsHierarchy(base);
             continue;
           }
           const original = undefArmedFieldType(lowerer, p);
@@ -6326,7 +6342,8 @@ export function collectClassShapeInner(
             }
           : {}),
         loc: locOf(decl),
-        ...(jsDemotedClasses(lowerer).has(lowerer.classNamer(decl))
+        ...(jsDemotedClasses(lowerer).has(lowerer.classNamer(decl)) ||
+        base?.def.tracksOwnFields === true
           ? { tracksOwnFields: true as const }
           : {}),
       },

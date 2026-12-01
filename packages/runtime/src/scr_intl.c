@@ -25,25 +25,20 @@
  * Symbols: ICU builds with symbol renaming on (the default), so every ICU
  * entry point carries the version suffix (_78, _u_strFromUTF8_78, ...).
  * That is what lets the zero-cost gate assert that a non-Intl binary links
- * no ICU symbol at all. */
+ * no ICU symbol at all.
+ *
+ * On macOS the pack links no ICU: the system libicucore is the same ICU 78
+ * C API built with renaming off, so scr_intl_icu_system.c opens it once,
+ * scr_intl_icu.h sends each call below through a resolved pointer, and the
+ * pack's data file is installed over the library's own (older) release with
+ * udata_setCommonData. A darwin binary links no ICU symbol either. */
 #include "scr_runtime.h"
 #include "scr_intl_utf16.h"
 #include "scr_number.h"
 
-#include <unicode/ubrk.h>
-#include <unicode/ucal.h>
-#include <unicode/ucurr.h>
-#include <unicode/udat.h>
-#include <unicode/udatpg.h>
-#include <unicode/udata.h>
-#include <unicode/uenum.h>
-#include <unicode/uloc.h>
-#include <unicode/ulistformatter.h>
-#include <unicode/unum.h>
-#include <unicode/ures.h>
-#include <unicode/unumberformatter.h>
-#include <unicode/unumsys.h>
-#include <unicode/ustring.h>
+/* ICU's headers, or the macOS seam that calls the system library through
+ * resolved pointers (scr_intl_icu.h explains which pack does what). */
+#include "scr_intl_icu.h"
 
 #include <limits.h>
 #include <math.h>
@@ -69,6 +64,12 @@
 
 static pthread_once_t scr_intl_data_once = PTHREAD_ONCE_INIT;
 static bool scr_intl_data_ready;
+#if defined(__APPLE__)
+/* Set when the system ICU could not be opened at all, so every caller
+ * reports that (with the loader's reason) instead of the missing-data
+ * message. */
+static bool scr_intl_library_failed;
+#endif
 
 /* The default locale every formatter and the default word segmenter use,
  * resolved with the data (scr_intl_default_locale). */
@@ -132,19 +133,57 @@ static void scr_intl_default_locale(void) {
   snprintf(scr_intl_locale, sizeof scr_intl_locale, "%s", name);
 }
 
+/** The macOS refusal: that pack links no ICU, so a macOS whose library the
+ * runtime cannot use is a named error, never a format from the library's
+ * own, older data. */
+#if defined(__APPLE__)
+static void scr_intl_no_library(void) {
+  ScrJsonBuf message;
+  scr_jb_init(&message);
+  scr_jb_puts(&message, "scriptc: this macOS cannot provide the ICU the Intl runtime needs: ");
+  scr_jb_puts(&message, scr_intl_icu_detail());
+  ScrStr *text = scr_jb_finish(&message);
+  scr_throw_error_msg_code(SCR_ERR_ERROR, text->data, text->len, "SC2020");
+  scr_str_release(text);
+}
+#endif
+
 /** Points ICU at its data (the file beside the executable, else whatever
  * ICU's own search finds, ICU_DATA), probes it and resolves the default
  * locale. Runs once per process (scr_intl_data). */
 static void scr_intl_data_load(void) {
   char dir[PATH_MAX];
-  if (scr_intl_exe_dir(dir, sizeof dir)) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof path, "%s/%s", dir, SCR_INTL_DATA_FILE) < (int)sizeof path &&
-        scr_intl_file_exists(path)) {
-      /* ICU opens <dir>/icudt78l.dat itself from here on. */
-      u_setDataDirectory(dir);
-    }
+  char path[PATH_MAX] = "";
+  bool found = false;
+  if (scr_intl_exe_dir(dir, sizeof dir))
+    found = snprintf(path, sizeof path, "%s/%s", dir, SCR_INTL_DATA_FILE) < (int)sizeof path &&
+            scr_intl_file_exists(path);
+#if defined(__APPLE__)
+  /* macOS carries its own ICU (78.1, CLDR 48.0) and the pack carries the
+   * data the Linux pack ships (78.3, CLDR 48.2). Open the library, then put
+   * the pack's data in place of its own before any ICU call: a binary that
+   * formats prints what the Linux pack prints, and one that has no data file
+   * beside it refuses rather than print another release's formats. */
+  if (!scr_intl_icu_open()) {
+    /* The once-initializer records the failure and the callers throw it, so
+     * every thread's first Intl call reports the same reason. */
+    scr_intl_library_failed = true;
+    return;
   }
+#if defined(SCR_INTL_SYSTEM_DATA)
+  /* The pack ships no data file (the opt-in system-only build): the
+   * library's own data is what the program formats with. There is nothing
+   * to find beside the executable, and finding nothing is not a refusal. */
+  (void)found;
+#else
+  if (!found || !scr_intl_icu_data(path)) return;
+#endif
+#else
+  if (found) {
+    /* ICU opens <dir>/icudt78l.dat itself from here on. */
+    u_setDataDirectory(dir);
+  }
+#endif
   /* Probe one ordinary resource: the default locale's decimal format.
    * Everything else this unit formats resolves through the same data. */
   UErrorCode status = U_ZERO_ERROR;
@@ -165,6 +204,12 @@ static bool scr_intl_data(void) {
 /** Throw the missing-data Error (Node cannot reach this: its ICU data is
  * inside the binary). Callers return NULL with the exception pending. */
 static void scr_intl_no_data(void) {
+#if defined(__APPLE__)
+  if (scr_intl_library_failed) {
+    scr_intl_no_library();
+    return;
+  }
+#endif
   static const char message[] =
     "scriptc: ICU data (icudt78l.dat) was not found next to the executable; this program uses "
     "Intl, so ship the runtime pack's icudt78l.dat beside the binary or point ICU_DATA at it";
@@ -1372,6 +1417,7 @@ static bool scr_intl_locale_of(const ScrStr *tag, char *out, size_t size) {
   scr_intl_resolve_locale(canonical, out, size);
   return true;
 }
+
 
 /* The tag a locales argument the program computed stands for: ECMA-402's
  * CanonicalizeLocaleList, as far as this runtime models it. Undefined and

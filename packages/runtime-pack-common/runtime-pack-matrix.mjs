@@ -539,6 +539,19 @@ export function variantsFor(source) {
   if (source === "scr_dyn_invoke.c") {
     withBuildColumn(variants, "fn-member-props", "fnMemberProps", "SCR_FN_MEMBER_PROPS");
   }
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through the
+  // pointer its constructor installs. The constructor keeps the dyn renderer
+  // alive across --gc-sections, so it lives in its own build: every other
+  // program links the default inspect object and no dyn renderer. Declared
+  // before the js-object-model twins below, so a program with both features
+  // links the build carrying both defines.
+  if (source === "scr_inspect.c") {
+    variants.push({
+      id: "assert-ops",
+      when: { assertIfErrorDyn: true },
+      defines: ["SCR_ASSERT_INSPECT_OPS"],
+    });
+  }
   if (source === "scr_inspect.c" || source === "scr_assert.c" || source === "scr_dyn_invoke.c") {
     withJsObjectModel(variants);
   }
@@ -751,17 +764,6 @@ export function variantsFor(source) {
       id: "signal",
       when: { fsStreamSignal: true },
       defines: ["SCR_FS_STREAM_SIGNAL"],
-    });
-  }
-  // assert.ifError reaches the inspect unit's scr_insp_dyn through the
-  // pointer its constructor installs. The constructor keeps the dyn renderer
-  // alive across --gc-sections, so it lives in its own build: every other
-  // program links the default inspect object and no dyn renderer.
-  if (source === "scr_inspect.c") {
-    variants.push({
-      id: "assert-ops",
-      when: { assertIfErrorDyn: true },
-      defines: ["SCR_ASSERT_INSPECT_OPS"],
     });
   }
   if (source === "scr_cycle.c") {

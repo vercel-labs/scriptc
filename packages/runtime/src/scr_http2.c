@@ -4477,9 +4477,13 @@ ScrH2Session *scr_http2_stream_session(ScrH2Stream *st) {
 bool scr_http2_req_complete(ScrHttpReq *r) {
   ScrH2Stream *st = scr_http_req_h2_stream(r);
   if (st == NULL) return scr_http_req_complete(r);
-  bool over = st->aborted || st->close_emitted || st->api_destroyed;
+  /* The compatibility request answers through the request itself: the
+   * stream's abort and close callbacks mark it over, and a message the
+   * program destroyed stays incomplete until one of them runs. A session
+   * close() is not the message finishing: a body still arriving keeps
+   * complete false until its own end or close arrives. */
   scr_http2_stream_release(st);
-  return over || scr_http_req_complete(r);
+  return scr_http_req_complete(r);
 }
 
 /* ── headers dispatch (both roles) ───────────────────────────────────── */

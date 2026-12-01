@@ -64050,6 +64050,7 @@
           "tests/corpus/http2-perform-handshake-upgrade-repeat.ts",
           "tests/corpus/http2-perform-handshake-upgrade.ts",
           "tests/corpus/http2-perform-handshake.ts",
+          "tests/corpus/http2-request-destroy.ts",
           "tests/corpus/http2-respond-with-file/main.ts",
           "tests/corpus/http2-send-trailers-shapes.ts",
           "tests/corpus/http2-server-close-late-stream.ts",
@@ -67578,8 +67579,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:http2.request.destroy"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.request.destroy",
+        "tests": [
+          "tests/corpus/http2-request-destroy.ts"
+        ]
       },
       "anchorSource": "exact"
     },

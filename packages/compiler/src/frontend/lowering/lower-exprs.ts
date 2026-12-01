@@ -117,6 +117,7 @@ import { cjsNamespaceImportDep, nsMemberIdentOf } from "./lower-namespaces.js";
 import { bindingNeverReassigned } from "./binding-analysis.js";
 import { implicitMonoFile } from "./generic-functions.js";
 import {
+  lowerLiveRequireMemberRead,
   lowerAwaitedVoidTruthinessCall,
   lowerPrimitiveUnionNumber,
   lowerTaggedTemplate,
@@ -1255,6 +1256,10 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
         const viaObject = lowerCjsExportsObjectRead(lowerer, expr);
         if (viaObject) return viaObject;
       }
+      // `require("<builtin>").<member>` in a file that replaces the module's
+      // require reads the replacement's answer at run time.
+      const liveMember = lowerLiveRequireMemberRead(lowerer, expr);
+      if (liveMember !== null) return liveMember;
       return lowerNewTargetName(lowerer, expr) ?? lowerPropertyAccessExpr(lowerer, expr, loc);
     };
     // The receiver of a member read is evaluated: a require binding still

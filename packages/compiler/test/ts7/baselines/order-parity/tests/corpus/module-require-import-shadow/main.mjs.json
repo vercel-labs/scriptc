@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-require-import-shadow/policy.mjs",
+  "<repo>/tests/corpus/module-require-import-shadow/main.mjs"
+ ],
+ "diags": []
+}

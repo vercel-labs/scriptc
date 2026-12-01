@@ -198,7 +198,11 @@ import {
   mixinInstantiationNewType,
   mixinResultBindingClassOf,
 } from "./lower-mixins.js";
-import { cjsModuleRef, cjsModuleRegistryPrelude } from "./lower-node-module.js";
+import {
+  cjsModuleRef,
+  cjsModuleRegistryPrelude,
+  writesModuleRequire,
+} from "./lower-node-module.js";
 import { forkTargetPaths } from "../fork-target.js";
 import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
@@ -3117,7 +3121,7 @@ export function collectGlobals(
           !ts.isClassExpression(rhs) &&
           !ts.isObjectLiteralExpression(rhs) &&
           !(
-            requireSpecOf(rhs) !== null &&
+            requireSpecOf(rhs, lowerer.checker) !== null &&
             inlineProgramRequireOf(lowerer, rhs) !== null &&
             !hasMemberExports
           ) &&
@@ -3294,7 +3298,7 @@ export function collectGlobals(
     // (stdlibGlobalAliasDecl's require form) so reads through the
     // binding lower via the process surface.
     if (
-      isRequireStatement(stmt) &&
+      isRequireStatement(stmt, lowerer.checker) &&
       !(
         ts.isVariableStatement(stmt) &&
         stmt.declarationList.declarations.nodes.some(
@@ -3553,7 +3557,7 @@ export function collectGlobals(
       // named import in const clothing (builtinImportOf resolves uses)
       // — no global storage; the statement lowering skips it by the
       // same test.
-      if (builtinMemberRequireDecl(decl.name, decl.initializer)) continue;
+      if (builtinMemberRequireDecl(lowerer, decl.name, decl.initializer)) continue;
       // `const require = createRequire(import.meta.url)` at file scope:
       // compile-time plumbing — no global storage; the statement
       // lowering skips it by the same test.
@@ -4519,8 +4523,12 @@ function noteVarGlobalEntryInit(lowerer: Lowerer, sf: ts.SourceFile, g: IrGlobal
 
 /** A JavaScript require declaration the statement lowering treats as alias
  * plumbing (lowerVarDeclarator): no storage, the reads resolve through to
- * the module. JSON documents and native FFI requires keep their storage. */
+ * the module. JSON documents and native FFI requires keep their storage, and
+ * so does every require in a file that writes module.require: Node's require
+ * delegates to that member, so the binding holds the replacement's value. */
 function requireAliasDecl(lowerer: Lowerer, decl: ts.VariableDeclaration): boolean {
+  if (decl.initializer !== undefined && writesModuleRequire(lowerer, decl.initializer))
+    return false;
   if (splitRequireBindingOf(lowerer, decl) !== null) return true;
   // A binding of a module whose whole export is chosen at run time keeps its
   // own storage: Node's require answered a value at THIS position, and a
@@ -4531,7 +4539,7 @@ function requireAliasDecl(lowerer: Lowerer, decl: ts.VariableDeclaration): boole
   }
   return (
     decl.initializer !== undefined &&
-    requireSpecOf(decl.initializer) !== null &&
+    requireSpecOf(decl.initializer, lowerer.checker) !== null &&
     !isNativeFfiRequire(lowerer, decl.initializer) &&
     !isJsonRequireDecl(lowerer, decl) &&
     isJsSourceFile(decl.getSourceFile())
@@ -4567,7 +4575,7 @@ function registerRequireDeclBindings(
     (list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0 &&
     isJsSourceFile(sf) &&
     decl.initializer !== undefined &&
-    requireSpecOf(decl.initializer) !== null
+    requireSpecOf(decl.initializer, lowerer.checker) !== null
   ) {
     const symbol =
       lowerer.checker.getSymbolAtLocation(decl.name) ??
@@ -4611,7 +4619,7 @@ function registerRequireDeclBindings(
       }
     }
   }
-  const names = requireNestedPatternsOf(decl).flatMap((element) =>
+  const names = requireNestedPatternsOf(decl, lowerer.checker).flatMap((element) =>
     boundIdentifiersOf(element.name!),
   );
   const snapshots = cjsRequireSnapshotBindingsOf(lowerer, decl);
@@ -4726,7 +4734,7 @@ function collectNestedVarGlobals(
       // statement sits (lowerVarDeclarator), so they own no storage.
       if (
         requireAliasDecl(lowerer, decl) &&
-        canonicalBuiltinModule(requireSpecOf(decl.initializer!)!) !== null
+        canonicalBuiltinModule(requireSpecOf(decl.initializer!, lowerer.checker)!) !== null
       )
         continue;
       for (const nameNode of boundIdentifiersOf(decl.name)) {

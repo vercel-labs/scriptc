@@ -10,7 +10,7 @@ import {
   requireSpecOf,
 } from "../../program.js";
 import { staticString } from "./module-resolution.js";
-import { isCjsRequireGlobal } from "../lower-node-module.js";
+import { isCjsRequireGlobal, writesModuleRequire } from "../lower-node-module.js";
 import { builtinModuleHasMember } from "../builtin-module-members.js";
 import { namespaceNonExportDiag, type ScrDiagnostic } from "../../../diagnostics/diagnostic.js";
 
@@ -42,6 +42,18 @@ export function builtinImportOf(
 export function streamWebImportOf(lowerer: Lowerer, ident: ts.Identifier): string | null {
   const binding = builtinModuleBindingOf(lowerer, ident);
   return binding?.module === "stream/web" ? binding.member : null;
+}
+
+/** The specifier of a require call that reaches Node's own loader: a bare
+ * `require`, or `module.require` on the module object. A file that assigns
+ * `module.require` answers EVERY require call (bare included) with that
+ * function — Node's require delegates to the member — so the bindings it
+ * takes out of such a call hold the replacement's result, never a builtin's
+ * members. */
+function loaderRequireSpecOf(lowerer: Lowerer, node: ts.Expression): string | null {
+  const spec = requireSpecOf(node, lowerer.checker);
+  if (spec === null) return null;
+  return writesModuleRequire(lowerer, node) ? null : spec;
 }
 
 function builtinModuleBindingOf(
@@ -85,7 +97,7 @@ function builtinModuleBindingOf(
       ts.isVariableDeclaration(varDecl) &&
       varDecl.initializer !== undefined
     ) {
-      const spec = requireSpecOf(varDecl.initializer);
+      const spec = loaderRequireSpecOf(lowerer, varDecl.initializer);
       let module =
         spec !== null
           ? canonicalBuiltinModule(spec)
@@ -121,7 +133,7 @@ function builtinModuleBindingOf(
     ts.isPropertyAccessExpression(decl.initializer) &&
     !decl.initializer.questionDotToken
   ) {
-    const spec = requireSpecOf(decl.initializer.expression);
+    const spec = loaderRequireSpecOf(lowerer, decl.initializer.expression);
     const module = spec !== null ? canonicalBuiltinModule(spec) : null;
     if (module === null) return null;
     return { module, member: decl.initializer.name.text };
@@ -272,12 +284,13 @@ export function isBuiltinEsmNamespaceOf(lowerer: Lowerer, expr: ts.Expression): 
  * named import, the binding is alias plumbing with no storage — call
  * sites lower through the module tables, value uses fence per site. */
 export function builtinMemberRequireDecl(
+  lowerer: Lowerer,
   nameNode: ts.Node,
   init: ts.Expression | undefined,
 ): boolean {
   if (!ts.isIdentifier(nameNode) || !init) return false;
   if (!ts.isPropertyAccessExpression(init) || init.questionDotToken) return false;
-  const spec = requireSpecOf(init.expression);
+  const spec = loaderRequireSpecOf(lowerer, init.expression);
   return spec !== null && canonicalBuiltinModule(spec) !== null;
 }
 
@@ -294,7 +307,7 @@ export function builtinMemberBindingTarget(
   if (
     decl === undefined ||
     !ts.isVariableDeclaration(decl) ||
-    !builtinMemberRequireDecl(decl.name, decl.initializer)
+    !builtinMemberRequireDecl(lowerer, decl.name, decl.initializer)
   )
     return symbol;
   const init = decl.initializer as ts.PropertyAccessExpression;
@@ -343,7 +356,7 @@ export function builtinNamespaceDestructureModuleOf(
   const init = withoutParenthesesTypeWrappers(decl.initializer);
   if (ts.isCallExpression(init)) {
     if (ts.isIdentifier(init.expression) && isCjsRequireGlobal(lowerer, init.expression)) {
-      const spec = requireSpecOf(init);
+      const spec = loaderRequireSpecOf(lowerer, init);
       module = spec !== null ? canonicalBuiltinModule(spec) : null;
     } else {
       const cr = createRequireSpecOf(lowerer, init);
@@ -770,7 +783,7 @@ export function fencedBuiltinImportOf(lowerer: Lowerer, ident: ts.Identifier): s
         ? decl.parent.parent
         : decl;
     if (ts.isVariableDeclaration(varDecl) && varDecl.initializer !== undefined) {
-      const spec = requireSpecOf(varDecl.initializer);
+      const spec = loaderRequireSpecOf(lowerer, varDecl.initializer);
       if (spec !== null) {
         if (isNativeFfiRequire(lowerer, varDecl.initializer)) return null;
         const isBuiltin = spec.startsWith("node:") || builtinModules.includes(spec);

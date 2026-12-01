@@ -5354,7 +5354,7 @@ export function stdlibGlobalAliasNameOf(
   // it.
   const webcrypto = webcryptoAliasNameOf(lowerer, aliasExpr);
   if (webcrypto !== null) return webcrypto;
-  const requireSpec = requireSpecOf(aliasExpr);
+  const requireSpec = requireSpecOf(aliasExpr, lowerer.checker);
   const name =
     requireSpec === "process" || requireSpec === "node:process"
       ? "process"

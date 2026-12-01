@@ -1,4 +1,5 @@
 import { memberCallReceivers, type MemberCallReceivers } from "./member-call-receivers.js";
+import { isRequireCallee } from "../require-callee.js";
 import { writeFileSync } from "node:fs";
 import { unshareAcrossFunctions } from "../../ir/unshare.js";
 import { programCreatesWrappers, routeWrapperConsumers } from "./primitive-wrappers.js";
@@ -566,8 +567,10 @@ import {
   isCjsRequireGlobal,
   isNodeModuleHandle,
   prepareCjsModuleGraph,
+  readsWrittenModuleRequireValue,
   untypedModuleValueFence,
   usesCjsTopLevelThis,
+  writesModuleRequire,
 } from "./lower-node-module.js";
 import {
   cjsRuntimeWholeExportValueWritesOf,
@@ -5657,6 +5660,13 @@ export class Lowerer {
    * (arrows inside methods lower within this window, so they see it too). */
   currentClass: ClassInfo | null = null;
   readonly globalsBySymbol = new Map<ts.Symbol, IrGlobal>();
+  /** Nonzero while a lowering asks whether the module object's `require` was
+   * replaced as if it never was: the static arm of a call that branches on
+   * the live member (lower-calls.ts). */
+  moduleRequireWritesIgnored = 0;
+  /** Nonzero inside such a branch, so the branch's own hook does not re-enter
+   * for its arms. */
+  hybridRequireSiteDepth = 0;
   /** Expando function members (`foo.bar = 12` on a module-level function
    * or callable const): per function symbol, each written member's module
    * global — string keys for spelled/folded names, ts.Symbols for
@@ -7637,14 +7647,23 @@ export class Lowerer {
    * optional chain taken in hand, a narrowed type, a staged argument, a
    * scope. A recorded refusal stands only while it is unchanged. */
   private probeSurroundings(): number {
-    return (
+    const base =
       this.chainRecvByNode.size +
       this.chainHandled.size +
       this.chainNarrowedType.size +
       this.runtimeOptionalBindingTypes.size +
       this.stagedArguments.size +
       this.receiverTypeOverrides.size +
-      this.ctx.scopes.length
+      this.ctx.scopes.length;
+    // The require-replacement analysis changes what the SAME expression
+    // lowers to: a call that may run before `module.require` is replaced
+    // lowers twice, once as the loader answers and once as the replacement
+    // does. A kept operand or a recorded refusal from one pass must not
+    // stand in the other.
+    return (
+      base * 4 +
+      (this.moduleRequireWritesIgnored > 0 ? 1 : 0) +
+      (this.hybridRequireSiteDepth > 0 ? 2 : 0)
     );
   }
 
@@ -9533,11 +9552,7 @@ export class Lowerer {
           ? spec.text
           : null;
       }
-      if (
-        ts.isIdentifier(value.expression) &&
-        value.expression.text === "require" &&
-        value.arguments.nodes.length === 1
-      ) {
+      if (isRequireCallee(value.expression) && value.arguments.nodes.length === 1) {
         const spec = value.arguments.nodes[0]!;
         if (ts.isStringLiteralLike(spec) && this.externalTypes.has(spec.text)) return spec.text;
       }
@@ -10083,7 +10098,11 @@ export class Lowerer {
       const interop = tscInteropModuleOf(this, expr);
       if (interop !== null) return cjsNamespaceModule(this, interop.dep) ? interop.dep : null;
     }
-    const directSpec = requireSpecOf(decl.initializer);
+    // A file that writes module.require answers its require calls with that
+    // function, so the binding does not hold the required module's table.
+    const directSpec = writesModuleRequire(this, decl.initializer)
+      ? null
+      : requireSpecOf(decl.initializer, this.checker);
     if (directSpec !== null) {
       if (isJsonRequireDecl(this, decl)) return null;
       return (
@@ -10107,7 +10126,9 @@ export class Lowerer {
     if (stmt === undefined || !ts.isVariableStatement(stmt) || !ts.isSourceFile(stmt.parent))
       return null;
     if (!isJsSourceFile(stmt.parent) || decl.initializer === undefined) return null;
-    const spec = requireSpecOf(decl.initializer);
+    const spec = writesModuleRequire(this, decl.initializer)
+      ? null
+      : requireSpecOf(decl.initializer, this.checker);
     if (spec === null) return null;
     const sf = stmt.parent;
     const dep =
@@ -18707,6 +18728,11 @@ export class Lowerer {
     // A binding initialized from such a read (and every use of it) holds
     // the read's value, not the type the checker inferred through the
     // original module.
+    // A value read out of the module.require a file writes — the call, a
+    // member read through its result, or a binding initialized with one —
+    // holds whatever the replacement returned.
+    if (isJsSourceFile(ts.getSourceFileOfNode(node)) && readsWrittenModuleRequireValue(this, node))
+      return this.checker.getAnyType();
     if (
       this.rebindableRequireDecls.size > 0 &&
       ts.isIdentifier(node) &&
@@ -25695,6 +25721,12 @@ export class Lowerer {
    * member access that IS a module in its own right (`fs.promises` — the
    * same object as node:fs/promises, Node's rule). Null otherwise. */
   builtinNamespaceModuleOf(expr: ts.Expression): string | null {
+    // A require call that runs after the module object's own `require` was
+    // written calls the replacement: it is not a namespace require.
+    if (ts.isCallExpression(expr) && writesModuleRequire(this, expr)) return null;
+    // A binding that holds a written module.require(...) result is not a
+    // builtin namespace.
+    if (readsWrittenModuleRequireValue(this, expr)) return null;
     // A require binding the file reassigns owns checked-dynamic storage
     // (rebindable-requires.ts): its member reads and calls read that storage,
     // never the builtin's static surface.
@@ -25794,7 +25826,9 @@ export class Lowerer {
       // createRequire binding, the fallback-typed cast idiom stripped)
       // binds it too.
       if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer) {
-        const spec = requireSpecOf(decl.initializer);
+        const spec = writesModuleRequire(this, decl.initializer)
+          ? null
+          : requireSpecOf(decl.initializer, this.checker);
         if (spec !== null) return canonicalBuiltinModule(spec);
         const init = withoutParenthesesTypeWrappers(decl.initializer);
         if (ts.isCallExpression(init)) {
@@ -25820,7 +25854,7 @@ export class Lowerer {
         const name = decl.name;
         if (name === undefined || !ts.isIdentifier(name)) return null;
         const init = decl.parent.parent.initializer;
-        const spec = requireSpecOf(init);
+        const spec = writesModuleRequire(this, init) ? null : requireSpecOf(init, this.checker);
         const outer =
           spec !== null
             ? canonicalBuiltinModule(spec)
@@ -25836,7 +25870,7 @@ export class Lowerer {
     // off the module object; a supported module's members key the same
     // tables as any namespace binding).
     {
-      const spec = requireSpecOf(expr);
+      const spec = requireSpecOf(expr, this.checker);
       if (spec !== null) return canonicalBuiltinModule(spec);
     }
     // The createRequire spelling of the same inline form:
@@ -25873,7 +25907,7 @@ export class Lowerer {
     if (
       ts.isPropertyAccessExpression(expr) &&
       !expr.questionDotToken &&
-      (ts.isIdentifier(expr.expression) || requireSpecOf(expr.expression) !== null)
+      (ts.isIdentifier(expr.expression) || requireSpecOf(expr.expression, this.checker) !== null)
     ) {
       const outer = this.builtinNamespaceModuleOf(expr.expression);
       if (outer === null) return null;
@@ -25920,7 +25954,7 @@ export class Lowerer {
       if (e.expression.kind === ts.SyntaxKind.ImportKeyword) return "esm";
       // require() and process.getBuiltinModule() answer the CommonJS
       // exports object.
-      if (requireSpecOf(e) !== null) return "cjs";
+      if (requireSpecOf(e, this.checker) !== null) return "cjs";
       const cr = createRequireSpecOf(this, e);
       if (cr !== null && cr.spec !== null) return "cjs";
       if (
@@ -25978,6 +26012,9 @@ export class Lowerer {
     // A member read through a require binding the file reassigns reads that
     // binding's storage, not the builtin's static surface.
     if (reboundRequireBindingOf(this, access.expression) !== null) return null;
+    // A binding that holds a written module.require(...) result answers the
+    // program's replacement, not the module the checker inferred.
+    if (readsWrittenModuleRequireValue(this, access.expression)) return null;
     // A guarded step keeps its chain lowering, except one the chain lowering
     // has already found to be a plain access (a namespace is never nullish).
     if (access.questionDotToken && !this.chainHandled.has(access)) return null;

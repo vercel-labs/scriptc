@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-require-object-prototype-policy/main.js"
+ ],
+ "diags": []
+}

@@ -1,5 +1,6 @@
 import { declIterationSource } from "./decl-iteration.js";
 import { lowerHistogramStatsMethodCall } from "./builtins/histogram-stats.js";
+import { isCjsRequireCallee } from "./require-callee-lowering.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { reboundRequireBindingOf } from "./rebindable-requires.js";
 import { voidTruthinessNeedsRuntimeValue } from "../tsc-codes.js";
@@ -59,7 +60,14 @@ import { lowerUnionSearchMethodCall } from "./union-receiver-methods.js";
 /** Dispatch source calls, builtin members and receiver-specific operations.
  * Signature collection, argument completion and function bodies have their
  * own owners; this module selects the applicable call path. */
-import { dynUndefinedExpr, nodeThrowExpr, countedFor, numLit, varRef } from "../../ir/build.js";
+import {
+  dynUndefinedExpr,
+  nodeThrowExpr,
+  countedFor,
+  numLit,
+  varRef,
+  strLit,
+} from "../../ir/build.js";
 import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
@@ -200,7 +208,11 @@ import {
 } from "./containers/indexed-objects.js";
 import { lowerTupleReadMethodCall } from "./containers/array-methods.js";
 import { tryFuseIndexRead } from "./array-values.js";
-import { builtinGlobalValue, isPrimitivePrototypeRead } from "./expressions/property-access.js";
+import {
+  builtinGlobalValue,
+  isPrimitivePrototypeRead,
+  lowerPropertyAccessExpr,
+} from "./expressions/property-access.js";
 import { globalObjectWrites } from "./global-object-writes.js";
 import { staticallySelected } from "./static-typeof.js";
 import {
@@ -388,10 +400,17 @@ import {
 import { fenceExpandoRead } from "./lower-expando.js";
 import {
   fenceNodeModuleMutationCall,
-  isCjsRequireGlobal,
   lowerModuleClassStaticCall,
+  lowerModuleRequireCall,
   lowerRequireCacheKeys,
+  lowerWrittenRequireCall,
+  moduleRequireEscapePossible,
+  moduleRequireWritesOf,
+  possiblyUnwrittenBuiltinRequire,
+  readsWrittenModuleRequireValue,
+  writesModuleRequire,
 } from "./lower-node-module.js";
+import { canonicalBuiltinModule } from "../builtin-modules.js";
 import { builtinConstantsObject, pathModuleValue } from "./lower-builtin-values.js";
 import {
   defaultAfterUndefined,
@@ -696,7 +715,141 @@ export function refuseWrittenBuiltin(
   );
 }
 
+/** A call whose receiver is `module.require(<literal builtin>)` on a site
+ * that may run before the program replaces that member — the call-before
+ * shape a handler declared above the assignment has. Node's require
+ * delegates to whatever the member holds when it runs, so the call lowers
+ * TWICE: the replacement's function when the program wrote the member, the
+ * loader's own answer when it did not. The module view selects at run time,
+ * so both regimes answer exactly as Node does and no trap stands in for
+ * either. Null everywhere else. */
+function lowerLiveRequireDispatch(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
+  if (lowerer.hybridRequireSiteDepth > 0) return null;
+  const callee = expr.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken) return null;
+  const inner = callee.expression;
+  if (!ts.isCallExpression(inner) || inner.questionDotToken) return null;
+  const hit = possiblyUnwrittenBuiltinRequire(lowerer, inner);
+  if (hit === null) {
+    // The module object escapes: the program may have installed a
+    // replacement through a spelling the census cannot see, and this site's
+    // static chain would answer the loader regardless. Refuse by name.
+    if (
+      !writesModuleRequire(lowerer, inner) &&
+      moduleRequireEscapePossible(lowerer, inner) &&
+      ts.isIdentifier(inner.expression) &&
+      inner.expression.text === "require" &&
+      inner.arguments.nodes.length === 1 &&
+      ts.isStringLiteralLike(inner.arguments.nodes[0]!) &&
+      canonicalBuiltinModule(inner.arguments.nodes[0]!.text) !== null
+    )
+      lowerer.noLowering(
+        "a require whose answer depends on a module object that escapes",
+        expr,
+        "keep the module object from escaping (no alias, no call argument that may install `require`), or require the builtin before the module object is handed on",
+      );
+    return null;
+  }
+  const loc = locOf(expr);
+  lowerer.hybridRequireSiteDepth += 1;
+  // The unwritten arm is a second, speculative lowering: when IT cannot be
+  // lowered cleanly (a member the builtin module does not have, a shape its
+  // tables refuse), its diagnostics are not the program's — the replacement
+  // answers instead — so they are dropped and the call keeps the dynamic
+  // lowering alone.
+  const diagsBefore = lowerer.diags.length;
+  const fencesBefore = lowerer.runtimeFences.length;
+  let staticArm: IrExpr | null = null;
+  let dynamicArm: IrExpr;
+  try {
+    lowerer.moduleRequireWritesIgnored += 1;
+    try {
+      staticArm = lowerCall(lowerer, expr);
+    } catch {
+      staticArm = null;
+    } finally {
+      lowerer.moduleRequireWritesIgnored -= 1;
+    }
+    if (
+      staticArm === null ||
+      lowerer.diags.length !== diagsBefore ||
+      lowerer.runtimeFences.length !== fencesBefore
+    ) {
+      lowerer.diags.length = diagsBefore;
+      lowerer.runtimeFences.length = fencesBefore;
+      return null;
+    }
+    dynamicArm = lowerCall(lowerer, expr);
+  } finally {
+    lowerer.hybridRequireSiteDepth -= 1;
+  }
+  return {
+    kind: "ternary",
+    cond: hit.replaced,
+    then: lowerer.coerceInto(expr, dynamicArm, DYN),
+    else_: lowerer.coerceInto(expr, staticArm, DYN),
+    type: DYN,
+    loc,
+  };
+}
+
+/** `require("<builtin>").<member>` READ in a file that replaces the module's
+ * `require`: Node calls the replacement and reads the member off its answer,
+ * so the loader's namespace member is only the unwritten answer. */
+export function lowerLiveRequireMemberRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (expr.questionDotToken !== undefined || !ts.isIdentifier(expr.name)) return null;
+  const inner = expr.expression;
+  if (!ts.isCallExpression(inner) || inner.questionDotToken) return null;
+  const hit = possiblyUnwrittenBuiltinRequire(lowerer, inner);
+  if (hit === null) return null;
+  // Only a PROTOTYPE install needs this path: an own-write site already
+  // takes the member-chain dispatch, whose run-time identity test sees it.
+  if (!moduleRequireWritesOf(lowerer, ts.getSourceFileOfNode(expr)).prototypeInstall) return null;
+  const loc = locOf(expr);
+  const staticArm = lowerPropertyAccessExpr(lowerer, expr, loc);
+  const spec = inner.arguments.nodes[0]!;
+  const called: IrExpr = {
+    kind: "dynCall",
+    callee: {
+      kind: "dynKeyGet",
+      key: strLit("require", loc),
+      value: hit.view,
+      type: DYN,
+      loc,
+    },
+    receiver: hit.view,
+    calleeName: "require",
+    args: [lowerer.coerceInto(spec, lowerer.lowerExpr(spec), DYN)],
+    type: DYN,
+    loc,
+  };
+  const dynamicArm: IrExpr = {
+    kind: "dynKeyGet",
+    key: strLit(expr.name.text, loc),
+    value: called,
+    type: DYN,
+    loc,
+  };
+  return {
+    kind: "ternary",
+    cond: hit.replaced,
+    then: dynamicArm,
+    else_: lowerer.coerceInto(expr, staticArm, DYN),
+    type: DYN,
+    loc,
+  };
+}
+
 export function lowerCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
+  // `module.require(<builtin>)` that may run before the member is replaced:
+  // the live dispatch Node performs (see lowerLiveRequireDispatch).
+  {
+    const live = lowerLiveRequireDispatch(lowerer, expr);
+    if (live !== null) return live;
+  }
   // The declaration projection's iteration marker wraps a package-produced
   // iterable so the checker types the loop binding from the declaration
   // world; the call's value is the wrapped expression.
@@ -710,6 +863,10 @@ export function lowerCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   // the method is read and called through that checked-dynamic value.
   const reboundCall = lowerReboundRequireCall(lowerer, expr);
   if (reboundCall !== null) return reboundCall;
+  // A method call on the value a written module.require (or the bare require
+  // global there) answered: its members are the replacement's.
+  const writtenResultCall = lowerWrittenRequireResultCall(lowerer, expr);
+  if (writtenResultCall !== null) return writtenResultCall;
   // A void-typed call whose result a truthiness test reads (tsc-codes.ts
   // TS1345): Node's test reads what the call answered, and the callee may
   // answer any value, so the call runs through the checked-dynamic
@@ -1020,6 +1177,15 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     if (emitterMethod) return emitterMethod;
   }
 
+  // A file that writes the module object's own `require` answers every
+  // require call with that function (Node's require delegates to the
+  // member), so the bare global is that replacement call — not a module
+  // edge.
+  {
+    const writtenRequire = lowerWrittenRequireCall(lowerer, expr);
+    if (writtenRequire !== null) return writtenRequire;
+  }
+
   // require() of a JSON document: the shared parsed object.
   const json = lowerJsonRequireCall(lowerer, expr);
   if (json) return json;
@@ -1105,22 +1271,52 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   // module has no `require`, so there the call reads the binding and throws
   // Node's ReferenceError (lowerIdentifierExpr).
   if (
-    ts.isIdentifier(expr.expression) &&
-    expr.expression.text === "require" &&
-    isCjsRequireGlobal(lowerer, expr.expression) &&
+    isCjsRequireCallee(lowerer, expr.expression) &&
     !isNodeEsmFile(ts.getSourceFileOfNode(expr), lowerer.program)
   ) {
     const module = lowerer.builtinNamespaceModuleOf(expr);
+    let staticValue: IrExpr | null = null;
     // The platform namespaces are the path module objects.
     if (module === "path/posix" || module === "path/win32")
-      return pathModuleValue(lowerer, module, loc);
+      staticValue = pathModuleValue(lowerer, module, loc);
     // node:constants is one checked-dynamic object (its members are the
     // platform's C tables, merged by the runtime), so an inline require of
     // it answers that object, the same value a namespace binding reads.
-    if (module === "constants") return builtinConstantsObject(lowerer, loc);
-    if (module !== null) {
+    else if (module === "constants") staticValue = builtinConstantsObject(lowerer, loc);
+    else if (module !== null) {
       const moduleId = `builtin:${module}`;
-      return { kind: "moduleNsRef", moduleId, type: { kind: "moduleNs", moduleId }, loc };
+      staticValue = { kind: "moduleNsRef", moduleId, type: { kind: "moduleNs", moduleId }, loc };
+    }
+    if (staticValue !== null) {
+      // A file that replaces the module's `require` runs the bare call
+      // through the effective member at run time: Node's require delegates
+      // to it, so the loader's namespace is only the unwritten answer.
+      const live = possiblyUnwrittenBuiltinRequire(lowerer, expr);
+      if (live === null) return staticValue;
+      const spec = expr.arguments.nodes[0]!;
+      const called: IrExpr = {
+        kind: "dynCall",
+        callee: {
+          kind: "dynKeyGet",
+          key: strLit("require", loc),
+          value: live.view,
+          type: DYN,
+          loc,
+        },
+        receiver: live.view,
+        calleeName: "require",
+        args: [lowerer.coerceInto(spec, lowerer.lowerExpr(spec), DYN)],
+        type: DYN,
+        loc,
+      };
+      return {
+        kind: "ternary",
+        cond: live.replaced,
+        then: called,
+        else_: staticValue,
+        type: DYN,
+        loc,
+      };
     }
   }
 
@@ -1369,7 +1565,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     const receiver =
       access &&
       !lowerer.isStdlibGlobal(access.expression, "console") &&
-      requireSpecOf(access.expression) === null &&
+      requireSpecOf(access.expression, lowerer.checker) === null &&
       created?.spec !== "node:console" &&
       created?.spec !== "console"
         ? lowerer.lowerExpr(access.expression)
@@ -2695,6 +2891,11 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     // (m.keys(), p.then(f), Object.keys(o)) or an unlowered call FORM of
     // a lowered one (Math.min with three arguments, s.padStart(8),
     // x.toFixed()).
+    // A file that writes the module object's own `require` calls the
+    // replacement (Node's require function delegates to it), so the callee is
+    // an ordinary member read rather than the loader.
+    const writtenRequire = lowerModuleRequireCall(lowerer, expr);
+    if (writtenRequire !== null) return writtenRequire;
     lowerer.stdlibMemberFence(expr.expression);
     // The npm METHOD-CALL chokepoint: a call on a package-typed receiver
     // in a static build — attributed to the package.
@@ -15973,25 +16174,22 @@ export function lowerBase64Call(
   };
 }
 
-/** A method call whose callee is read off a require binding the file
- * reassigns (rebindable-requires.ts): its storage holds whatever the program
- * stored, so the receiver and the method are read from that checked-dynamic
- * value and the call is Node's dynamic invocation. Null for every other
- * call. */
-function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
-  if (expr.questionDotToken !== undefined) return null;
-  const access = expr.expression;
-  if (
-    (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) ||
-    access.questionDotToken !== undefined
-  )
-    return null;
-  if (reboundRequireBindingOf(lowerer, access.expression) === null) return null;
+/** The dynamic member call a written or reassigned require binding's method
+ * call lowers to: the receiver and the method are read from the
+ * checked-dynamic value and the call is Node's dynamic invocation. Null when
+ * the shape is not a plain member call. */
+function lowerDynamicMemberCall(
+  lowerer: Lowerer,
+  expr: ts.CallExpression,
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  receiverName: string,
+  calleeName: string,
+): IrExpr | null {
   // A private name is never a string key (see the property read).
   if (ts.isPropertyAccessExpression(access) && ts.isPrivateIdentifier(access.name)) return null;
   const loc = locOf(expr);
-  const receiver = lowerer.declareHiddenLocal("%reboundReceiver", DYN);
-  const callee = lowerer.declareHiddenLocal("%reboundCallee", DYN);
+  const receiver = lowerer.declareHiddenLocal(receiverName, DYN);
+  const callee = lowerer.declareHiddenLocal(calleeName, DYN);
   const stmts: IrStmt[] = [
     {
       kind: "varDecl",
@@ -16039,4 +16237,38 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
     type: DYN,
     loc,
   };
+}
+
+function memberCallAccess(
+  expr: ts.CallExpression,
+): ts.PropertyAccessExpression | ts.ElementAccessExpression | null {
+  if (expr.questionDotToken !== undefined) return null;
+  const access = expr.expression;
+  if (
+    (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) ||
+    access.questionDotToken !== undefined
+  )
+    return null;
+  return access;
+}
+
+/** A method call whose callee is read off a require binding the file
+ * reassigns (rebindable-requires.ts): its storage holds whatever the program
+ * stored, so the call is Node's dynamic invocation. Null for every other
+ * call. */
+function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
+  const access = memberCallAccess(expr);
+  if (access === null) return null;
+  if (reboundRequireBindingOf(lowerer, access.expression) === null) return null;
+  return lowerDynamicMemberCall(lowerer, expr, access, "%reboundReceiver", "%reboundCallee");
+}
+
+/** A method call on a binding that holds the module.require a file writes
+ * (or the bare require global there): the program's replacement answered the
+ * call, so its members are read dynamically like any other value's. */
+function lowerWrittenRequireResultCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr | null {
+  const access = memberCallAccess(expr);
+  if (access === null) return null;
+  if (!readsWrittenModuleRequireValue(lowerer, access.expression)) return null;
+  return lowerDynamicMemberCall(lowerer, expr, access, "%writtenReceiver", "%writtenCallee");
 }

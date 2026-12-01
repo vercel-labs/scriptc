@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-require-main-intersection-alias-policy/main.js"
+ ],
+ "diags": []
+}

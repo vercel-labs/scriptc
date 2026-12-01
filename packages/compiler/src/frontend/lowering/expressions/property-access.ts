@@ -198,6 +198,9 @@ import {
 import {
   isCjsModuleGlobal,
   lowerModuleClassStatic,
+  lowerModuleRequireMember,
+  fenceEscapedRequireMemberRead,
+  lowerModuleRequireResultMember,
   lowerModuleViewMember,
   lowerNodeModuleProperty,
   lowerRequireCacheValue,
@@ -602,6 +605,13 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // `require("<builtin>").member` in a file whose module object escapes: the
+  // static chain would answer the loader whatever the program installed.
+  fenceEscapedRequireMemberRead(lowerer, expr);
+  // A member on a stored written-module.require result reads dynamically:
+  // the checker typed the binding from the module the specifier names.
+  const requireResultMember = lowerModuleRequireResultMember(lowerer, expr);
+  if (requireResultMember) return requireResultMember;
   // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
   // read takes the export dispatch a computed read takes (the receiver
   // evaluates first). Bound namespaces keep their identifier paths.
@@ -1056,6 +1066,9 @@ export function lowerPropertyAccessExpr(
   }
   const requireMain = lowerRequireMainProperty(lowerer, expr);
   if (requireMain) return requireMain;
+  // `module.require` in a file that writes that member reads the replacement.
+  const moduleRequire = lowerModuleRequireMember(lowerer, expr);
+  if (moduleRequire) return moduleRequire;
   // `require.cache` as a value: the live cache object (Module._cache is the
   // same object in Node).
   const requireCacheValue = lowerRequireCacheValue(lowerer, expr);

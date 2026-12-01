@@ -47,7 +47,7 @@ export function collectRebindableRequireDecls(
       return undefined;
     for (const decl of node.declarationList.declarations.nodes) {
       if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue;
-      if (requireSpecOf(decl.initializer) === null) continue;
+      if (requireSpecOf(decl.initializer, lowerer.checker) === null) continue;
       const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
       if (symbol !== undefined) bySymbol.set(symbol, decl);
     }

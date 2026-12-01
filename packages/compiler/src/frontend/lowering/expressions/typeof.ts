@@ -20,7 +20,10 @@ import { lowerPerfHooksTypeof } from "../builtins/performance.js";
 import {
   isNodeModuleValue,
   lowerModuleParentTypeof,
+  lowerModuleRequireCall,
   lowerModuleValueTypeof,
+  lowerWrittenRequireCall,
+  possiblyUnwrittenBuiltinRequire,
 } from "../lower-node-module.js";
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { builtinModuleMemberCensus } from "../builtin-module-members.js";
@@ -118,12 +121,68 @@ export function lowerTypeofExpr(lowerer: Lowerer, expr: ts.TypeOfExpression, loc
   return withCycleBindingRead(lowerer, expr.expression, lowerTypeofAnswer(lowerer, expr, loc), loc);
 }
 
+/** The live dispatch for `typeof require("<builtin>").member` (either
+ * require spelling) on a possible-replacement site: the dynamic arm asks the
+ * runtime for the require's answer's member type; the unwritten arm is the
+ * ordinary typeof answer with the replacement analysis switched off. */
+function lowerLiveRequireTypeof(
+  lowerer: Lowerer,
+  expr: ts.TypeOfExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  const operand = withoutParenthesesTypeWrappers(expr.expression);
+  if (!ts.isPropertyAccessExpression(operand) || operand.questionDotToken) return null;
+  if (!ts.isIdentifier(operand.name)) return null;
+  const recv = withoutParenthesesTypeWrappers(operand.expression);
+  if (!ts.isCallExpression(recv) || recv.questionDotToken) return null;
+  const hit = possiblyUnwrittenBuiltinRequire(lowerer, recv);
+  if (hit === null) return null;
+  const dynamicCall =
+    lowerWrittenRequireCall(lowerer, recv) ?? lowerModuleRequireCall(lowerer, recv);
+  if (dynamicCall === null) return null;
+  lowerer.hybridRequireSiteDepth += 1;
+  let unwritten: IrExpr;
+  try {
+    lowerer.moduleRequireWritesIgnored += 1;
+    try {
+      unwritten = lowerTypeofAnswer(lowerer, expr, loc, true);
+    } finally {
+      lowerer.moduleRequireWritesIgnored -= 1;
+    }
+  } finally {
+    lowerer.hybridRequireSiteDepth -= 1;
+  }
+  const member = {
+    kind: "dynKeyGet" as const,
+    value: dynamicCall,
+    key: { kind: "strLit" as const, value: operand.name.text, type: STRING, loc },
+    type: DYN,
+    loc,
+  };
+  return {
+    kind: "ternary",
+    cond: hit.replaced,
+    then: { kind: "libCall", fn: "dyn.typeof", args: [member], type: STRING, loc },
+    else_: unwritten,
+    type: STRING,
+    loc,
+  };
+}
+
 function lowerTypeofAnswer(
   lowerer: Lowerer,
   expr: ts.TypeOfExpression,
   loc: SrcLoc,
   skipRebound = false,
 ): IrExpr {
+  // `typeof require("<builtin>").member` on a site that may run before the
+  // program replaces module.require: the answer is the replacement's member
+  // (or missing) when the member was written, the loader's member when it
+  // was not — Node's delegation, selected at run time (lower-node-module.ts).
+  if (!skipRebound && lowerer.hybridRequireSiteDepth === 0) {
+    const live = lowerLiveRequireTypeof(lowerer, expr, loc);
+    if (live !== null) return live;
+  }
   // A `require()` binding the file REASSIGNS no longer holds the module
   // (rebindable-requires.ts): the program's own storage answers every
   // read of it and of its members, so typeof must read the value. The

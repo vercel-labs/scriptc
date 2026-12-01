@@ -2000,7 +2000,7 @@ static ScrStr *scr_intl_number_format_run(const ScrIntlNumberFormat *format, dou
     scr_intl_no_data();
     return NULL;
   }
-  unumf_formatDouble(format->formatter, x, formatted, &status);
+  unumf_formatDouble(format->formatter, isnan(x) ? fabs(x) : x, formatted, &status);
   int32_t len = 0;
   const UChar *text = NULL;
   if (U_SUCCESS(status)) {
@@ -2139,6 +2139,7 @@ static const char *scr_intl_number_part_type(int32_t field, const UChar *text, i
   case UNUM_PERCENT_FIELD: return "percentSign";
   case UNUM_PERMILL_FIELD: return "permille";
   case UNUM_SIGN_FIELD: return end > begin && text[begin] == '+' ? "plusSign" : "minusSign";
+  case UNUM_EXPONENT_SYMBOL_FIELD: return "exponentSeparator";
   case UNUM_EXPONENT_FIELD: return "exponentInteger";
   case UNUM_EXPONENT_SIGN_FIELD:
     return end > begin && text[begin] == '+' ? "exponentPlusSign" : "exponentMinusSign";
@@ -2321,10 +2322,10 @@ static ScrDyn *scr_intl_range_parts(const ScrIntlRangeFields *fields, const UCha
     const char *type =
       numbers ? scr_intl_number_part_type(field->field, text, field->start, field->limit)
               : scr_intl_date_part_type(field->field);
-    if (type != NULL)
-      scr_dyn_arr_push(parts, scr_intl_range_part(type, scr_intl_range_source(fields, field->start,
-                                                                            field->limit),
-                                                  text, field->start, field->limit));
+    scr_dyn_arr_push(parts, scr_intl_range_part(type != NULL ? type : "literal",
+                                                scr_intl_range_source(fields, field->start,
+                                                                      field->limit),
+                                                text, field->start, field->limit));
     if (field->limit > position) position = field->limit;
   }
   if (position < len)
@@ -2348,7 +2349,7 @@ static ScrDyn *scr_intl_number_format_parts(ScrIntlNumberFormat *format, const S
     scr_intl_no_data();
     return NULL;
   }
-  unumf_formatDouble(format->formatter, x, formatted, &status);
+  unumf_formatDouble(format->formatter, isnan(x) ? fabs(x) : x, formatted, &status);
   const UFormattedValue *value = NULL;
   int32_t len = 0;
   const UChar *text = NULL;
@@ -2358,12 +2359,6 @@ static ScrDyn *scr_intl_number_format_parts(ScrIntlNumberFormat *format, const S
     unumf_closeResult(formatted);
     scr_intl_no_data();
     return NULL;
-  }
-  if (isnan(x)) {
-    ScrDyn *parts = scr_dyn_new_arr();
-    scr_dyn_arr_push(parts, scr_intl_part_object("nan", text, 0, len));
-    unumf_closeResult(formatted);
-    return parts;
   }
   UFieldPositionIterator *iter = ufieldpositer_open(&status);
   if (U_FAILURE(status) || iter == NULL) {
@@ -2415,6 +2410,19 @@ static ScrDyn *scr_intl_number_format_parts(ScrIntlNumberFormat *format, const S
   int32_t position = 0;
   for (int32_t i = 0; i < count; i++) {
     if (begins[i] < 0 || begins[i] < position) continue;  // nested, already emitted
+    // NaN and the infinities: the digit field IS the nan/infinity part and
+    // everything else (currency, percent, sign) keeps its own type.
+    if (isnan(x) || infinite) {
+      if (begins[i] > position)
+        scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begins[i]));
+      const char *type = fields[i] == UNUM_INTEGER_FIELD
+                           ? (isnan(x) ? "nan" : "infinity")
+                           : scr_intl_number_part_type(fields[i], text, begins[i], ends[i]);
+      scr_dyn_arr_push(parts,
+                       scr_intl_part_object(type != NULL ? type : "literal", text, begins[i], ends[i]));
+      if (ends[i] > position) position = ends[i];
+      continue;
+    }
     // ICU's integer field spans the grouping separators inside it; ECMA-402
     // (and Node) split it at each of them, so the group parts stand alone.
     if (fields[i] == UNUM_INTEGER_FIELD) {
@@ -2437,7 +2445,8 @@ static ScrDyn *scr_intl_number_format_parts(ScrIntlNumberFormat *format, const S
     if (begins[i] > position)
       scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begins[i]));
     const char *type = scr_intl_number_part_type(fields[i], text, begins[i], ends[i]);
-    if (type != NULL) scr_dyn_arr_push(parts, scr_intl_part_object(type, text, begins[i], ends[i]));
+    scr_dyn_arr_push(parts,
+                     scr_intl_part_object(type != NULL ? type : "literal", text, begins[i], ends[i]));
     if (ends[i] > position) position = ends[i];
   }
   if (position < len)
@@ -2455,6 +2464,12 @@ static ScrDyn *scr_intl_number_format_parts(ScrIntlNumberFormat *format, const S
 static bool scr_intl_range_number(const ScrDyn *arg, const char *which, double *out) {
   if (arg->kind == SCR_DYN_NUM) {
     *out = arg->v.num;
+    if (isnan(*out)) {
+      char message[64];
+      int length = snprintf(message, sizeof message, "Invalid %s : NaN", which);
+      scr_throw_error(SCR_ERR_RANGE, scr_str_new(message, (size_t)length));
+      return false;
+    }
     return true;
   }
   if (arg->kind == SCR_DYN_UNDEF) {
@@ -3141,7 +3156,9 @@ static const char *scr_intl_date_part_type(int32_t field) {
   case UDAT_DAY_OF_WEEK_FIELD:
   case UDAT_DOW_LOCAL_FIELD:
   case UDAT_STANDALONE_DAY_FIELD: return "weekday";
-  case UDAT_AM_PM_FIELD: return "dayPeriod";
+  case UDAT_AM_PM_FIELD:
+  case UDAT_AM_PM_MIDNIGHT_NOON_FIELD:
+  case UDAT_FLEXIBLE_DAY_PERIOD_FIELD: return "dayPeriod";
   case UDAT_TIMEZONE_FIELD:
   case UDAT_TIMEZONE_RFC_FIELD:
   case UDAT_TIMEZONE_GENERIC_FIELD:
@@ -3194,7 +3211,7 @@ static ScrDyn *scr_intl_date_time_format_parts(ScrIntlDateTimeFormat *format, co
     if (begin > position)
       scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begin));
     const char *type = scr_intl_date_part_type(field);
-    if (type != NULL) scr_dyn_arr_push(parts, scr_intl_part_object(type, text, begin, end));
+    scr_dyn_arr_push(parts, scr_intl_part_object(type != NULL ? type : "literal", text, begin, end));
     if (end > position) position = end;
   }
   ufieldpositer_close(iter);

@@ -76,6 +76,7 @@ import {
   type AdmittedOpinion,
   isJsSourceFileName,
   jsArrayFieldAppendOwner,
+  jsCallArgumentImplementationParameter,
   jsFieldDeclaringClass,
   jsStoresWrittenValue,
   jsWritableBindingDeclaration,
@@ -11531,6 +11532,38 @@ export class Lowerer {
     }
   }
 
+  /** The JavaScript parameters an admitted TS2739 call argument reaches
+   * (jsCallArgumentImplementationParameter): a value missing properties its
+   * parameter's declared type requires is legal JavaScript, and Node passes
+   * it as it is, so the parameter's storage follows the value and every
+   * read of a missing property answers undefined (checked-dynamic
+   * storage). This runs with the other pre-collection scans because
+   * paramShape fixes each parameter's storage while collectProgram builds
+   * its signature. A callee declared only in a declaration file widens the
+   * runtime sibling's parameter; a callee with no JavaScript implementation
+   * never reached this pass because preflight did not admit its site. */
+  analyzeJsCallArgumentParameters(parts: FileParts[]): void {
+    if (!this.admittedOpinions.some((site) => site.code === 2739)) return;
+    const files = parts.map((part) => part.sf);
+    for (const { sf } of parts) {
+      if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
+      if (this.checkedJsFile(sf)) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+        for (const argument of node.arguments?.nodes ?? []) {
+          if (!this.opinionAtNode(argument, 2739)) continue;
+          const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
+          if (parameter === null) continue;
+          const symbol = this.checker.getSymbolAtLocation(parameter.name);
+          if (symbol === null || symbol === undefined) continue;
+          this.runtimeOptionalBindingTypes.set(symbol, DYN);
+          this.jsWidenedBindings.add(symbol);
+        }
+        return undefined;
+      });
+    }
+  }
+
   /** A JavaScript `let`/`var` binding assigned a value its declared type
    * does not admit (`let t = parseInt(s); if (isNaN(t)) t = undefined`):
    * TypeScript types the binding from its initializer and reports the
@@ -15569,6 +15602,7 @@ export class Lowerer {
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
       this.analyzeJsForInKeyBindings(parts);
+      this.analyzeJsCallArgumentParameters(parts);
     });
     this.collectProgram(parts);
     this.speculativeTypeQueries(() => {
@@ -16418,6 +16452,7 @@ export class Lowerer {
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
         this.analyzeJsForInKeyBindings(parts);
+        this.analyzeJsCallArgumentParameters(parts);
       });
       const collectStarted = performance.now();
       this.collectProgram(parts);

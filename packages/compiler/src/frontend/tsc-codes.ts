@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import * as ts from "./ts7/adapter.js";
 import { bodyReadsArguments } from "./arguments-usage.js";
 import { isNodeModulesPath } from "./resolve.js";
@@ -829,6 +830,238 @@ const jsArrayFieldAppend = (node: ts.Node, _d: ts.Diagnostic, program: ts.Progra
   );
 };
 
+/** The runtime file Node loads for a declaration file, or null when the
+ * file is not a declaration file. */
+function runtimeSiblingOfDeclaration(fileName: string): string | null {
+  const siblings: readonly (readonly [string, string])[] = [
+    [".d.ts", ".js"],
+    [".d.mts", ".mjs"],
+    [".d.cts", ".cjs"],
+  ];
+  for (const [declaration, runtime] of siblings)
+    if (fileName.endsWith(declaration)) return fileName.slice(0, -declaration.length) + runtime;
+  return null;
+}
+
+/** The function-shaped statement a runtime module implements by `name`: a
+ * function declaration, a `const`/`var` arrow or function expression, a
+ * class constructor, or a class method or function-valued field.
+ * `member` names the class member a declaration-file method signature
+ * describes, and is null for a plain function or constructor. */
+function runtimeImplementationDeclaration(
+  sf: ts.SourceFile,
+  name: string,
+  member: string | null,
+): ts.SignatureDeclaration | null {
+  const functionValue = (initializer: ts.Expression | undefined) =>
+    initializer !== undefined &&
+    (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) &&
+    initializer.body !== undefined
+      ? initializer
+      : null;
+  const memberNameOf = (node: ts.Node): string | null =>
+    node.name !== undefined && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
+      ? node.name.text
+      : null;
+  for (const statement of sf.statements.nodes) {
+    if (
+      ts.isFunctionDeclaration(statement) &&
+      statement.name?.text === name &&
+      statement.body !== undefined
+    )
+      return statement;
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations.nodes)
+        if (ts.isIdentifier(declaration.name) && declaration.name.text === name) {
+          const implementation = functionValue(declaration.initializer);
+          if (implementation !== null) return implementation;
+        }
+    }
+    if (!ts.isClassDeclaration(statement) || statement.name?.text !== name) continue;
+    if (member === null) {
+      for (const classMember of statement.members.nodes)
+        if (ts.isConstructorDeclaration(classMember) && classMember.body !== undefined)
+          return classMember;
+      continue;
+    }
+    for (const classMember of statement.members.nodes) {
+      if (memberNameOf(classMember) !== member) continue;
+      if (
+        (ts.isMethodDeclaration(classMember) ||
+          ts.isGetAccessorDeclaration(classMember) ||
+          ts.isSetAccessorDeclaration(classMember)) &&
+        classMember.body !== undefined
+      )
+        return classMember;
+      if (ts.isPropertyDeclaration(classMember)) {
+        const implementation = functionValue(classMember.initializer);
+        if (implementation !== null) return implementation;
+      }
+    }
+  }
+  return null;
+}
+
+/** The class or binding a declaration-file signature describes in its
+ * runtime module: a function's name, a constructor's class name, or a
+ * method signature's class and member names. */
+function runtimeImplementationTarget(
+  declaration: ts.SignatureDeclaration,
+): { name: string; member: string | null } | null {
+  const identifierName = (node: ts.Node): string | null =>
+    node.name !== undefined && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
+      ? node.name.text
+      : null;
+  if (ts.isConstructorDeclaration(declaration)) {
+    const owner = declaration.parent;
+    return owner !== undefined &&
+      ts.isClassLikeDeclaration(owner) &&
+      owner.name !== undefined &&
+      ts.isIdentifier(owner.name)
+      ? { name: owner.name.text, member: null }
+      : null;
+  }
+  // A function type is the declaration of a `declare const f: (…) => …`
+  // whose runtime module implements `f` as a function value, or of a
+  // function-valued class member.
+  if (ts.isFunctionTypeNode(declaration) || ts.isConstructorTypeNode(declaration)) {
+    const owner = declaration.parent;
+    if (
+      owner !== undefined &&
+      (ts.isVariableDeclaration(owner) ||
+        ts.isPropertyDeclaration(owner) ||
+        ts.isPropertySignatureDeclaration(owner)) &&
+      owner.name !== undefined &&
+      ts.isIdentifier(owner.name)
+    ) {
+      const holder = owner.parent;
+      if (
+        (ts.isPropertyDeclaration(owner) || ts.isPropertySignatureDeclaration(owner)) &&
+        holder !== undefined &&
+        ts.isClassLikeDeclaration(holder) &&
+        holder.name !== undefined &&
+        ts.isIdentifier(holder.name)
+      )
+        return { name: holder.name.text, member: owner.name.text };
+      return { name: owner.name.text, member: null };
+    }
+    return null;
+  }
+  if (
+    ts.isMethodDeclaration(declaration) ||
+    ts.isMethodSignatureDeclaration(declaration) ||
+    ts.isGetAccessorDeclaration(declaration) ||
+    ts.isSetAccessorDeclaration(declaration) ||
+    ts.isPropertyDeclaration(declaration) ||
+    ts.isPropertySignatureDeclaration(declaration)
+  ) {
+    const member = identifierName(declaration);
+    const owner = declaration.parent;
+    return member !== null &&
+      owner !== undefined &&
+      ts.isClassLikeDeclaration(owner) &&
+      owner.name !== undefined &&
+      ts.isIdentifier(owner.name)
+      ? { name: owner.name.text, member }
+      : null;
+  }
+  const name = identifierName(declaration);
+  return name === null ? null : { name, member: null };
+}
+
+/** The JavaScript implementation a resolved signature declaration names:
+ * the declaration itself in a JavaScript source, or the runtime sibling of
+ * a declaration file, found by the name the declaration exports. `files`
+ * names the runtime modules the lowering compiles when the checking
+ * program does not hold the sibling. */
+function jsImplementationOf(
+  declaration: ts.SignatureDeclaration,
+  program: ts.Program,
+  files?: readonly ts.SourceFile[],
+): ts.SignatureDeclaration | undefined {
+  const sf = ts.getSourceFileOfNode(declaration);
+  if (isJsSourceFileName(sf.fileName))
+    return declaration.body !== undefined ? declaration : undefined;
+  if (!sf.isDeclarationFile) return undefined;
+  const target = runtimeImplementationTarget(declaration);
+  if (target === null) return undefined;
+  const siblingPath = runtimeSiblingOfDeclaration(sf.fileName);
+  if (siblingPath === null) return undefined;
+  const runtime =
+    program.getSourceFile(siblingPath) ?? files?.find((file) => file.fileName === siblingPath);
+  if (runtime === undefined || runtime.isDeclarationFile) return undefined;
+  return runtimeImplementationDeclaration(runtime, target.name, target.member) ?? undefined;
+}
+
+/** Where a call or `new` argument lands: the resolved signature
+ * declaration and the argument's index in its parameter list. */
+function callArgumentSite(
+  node: ts.Node,
+  program: ts.Program,
+): { declaration: ts.SignatureDeclaration; index: number } | null {
+  const call = node.parent;
+  if (call === undefined) return null;
+  if (!ts.isCallExpression(call) && !ts.isNewExpression(call)) return null;
+  const args = call.arguments;
+  if (args === undefined) return null;
+  const index = args.nodes.indexOf(node as ts.Expression);
+  if (index < 0) return null;
+  const signature = program.getTypeChecker().getResolvedSignature(call);
+  const declaration = signature?.declaration;
+  if (declaration === undefined || !ts.isSignatureDeclaration(declaration)) return null;
+  return { declaration, index };
+}
+
+/** The JavaScript parameter a call or `new` argument reaches, when the
+ * callee's runtime implementation is JavaScript in the program: the
+ * parameter whose declared type the checker says the argument lacks
+ * properties of. A value missing declared properties is legal JavaScript,
+ * and a JavaScript function's parameter storage follows what its callers
+ * pass, so preflight admits the diagnostic and the lowering widens that
+ * parameter to checked-dynamic storage (analyzeJsCallArgumentParameters).
+ * `files`, the lowering's modules, finds a declaration file's runtime
+ * sibling when the checking program does not hold it. Null for a callee
+ * declared only in TypeScript, a generic implementation, a rest or
+ * destructuring parameter, and a declaration file whose runtime sibling is
+ * not found. */
+export function jsCallArgumentImplementationParameter(
+  node: ts.Node,
+  program: ts.Program,
+  files?: readonly ts.SourceFile[],
+): ts.ParameterDeclaration | null {
+  const site = callArgumentSite(node, program);
+  if (site === null) return null;
+  const implementation = jsImplementationOf(site.declaration, program, files);
+  if (implementation === undefined) return null;
+  if (implementation.typeParameters !== undefined && implementation.typeParameters.nodes.length > 0)
+    return null;
+  const parameters = implementation.parameters.nodes;
+  const parameter =
+    parameters[site.index] ??
+    (parameters[parameters.length - 1]?.dotDotDotToken !== undefined
+      ? parameters[parameters.length - 1]
+      : undefined);
+  return parameter !== undefined && ts.isIdentifier(parameter.name) ? parameter : null;
+}
+
+/** Whether a call or `new` argument reaches a JavaScript implementation
+ * the program lowers: the implementation's parameter when the program
+ * holds it (jsCallArgumentImplementationParameter), or a declaration
+ * file's runtime sibling Node loads when that file is not part of the
+ * checking program yet. The parameter of an unannotated JavaScript
+ * implementation is already checked-dynamic; one the program holds is
+ * widened (analyzeJsCallArgumentParameters). Null for a callee declared
+ * only in TypeScript. */
+export function jsCallArgumentReachesJavaScript(node: ts.Node, program: ts.Program): boolean {
+  if (jsCallArgumentImplementationParameter(node, program) !== null) return true;
+  const site = callArgumentSite(node, program);
+  if (site === null) return false;
+  const sf = ts.getSourceFileOfNode(site.declaration);
+  if (!sf.isDeclarationFile) return false;
+  const sibling = runtimeSiblingOfDeclaration(sf.fileName);
+  return sibling !== null && existsSync(sibling);
+}
+
 /** Whether `node` writes a JavaScript accessor property whose setter is
  * declared in a JavaScript class (`this.depthTexture = texture` over a
  * `set depthTexture(value)` documented `@type {?DepthTexture}`): the value
@@ -882,6 +1115,14 @@ const jsStorageWriteTarget = (node: ts.Node, d: ts.Diagnostic, program: ts.Progr
   // a `const` keeps its inferred type, so its write stays refused.
   return (decl.parent.flags & ts.NodeFlags.Const) === 0;
 };
+
+/** TS2739 at a site whose storage follows the value: a write into a
+ * JavaScript binding or field (jsStorageWriteTarget), or a call argument
+ * reaching a JavaScript implementation's parameter, which holds whatever
+ * its callers pass (jsCallArgumentImplementationParameter, widened by
+ * analyzeJsCallArgumentParameters before signatures are collected). */
+const jsWidenedValueSite = (node: ts.Node, d: ts.Diagnostic, program: ts.Program): boolean =>
+  jsStorageWriteTarget(node, d, program) || jsCallArgumentReachesJavaScript(node, program);
 
 /** Whether a JavaScript method joins its override family's checked-dynamic
  * slot: an ordinary method with a body, no type parameters, rest parameter
@@ -1763,17 +2004,27 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   // the storage follows the values the program writes to it
   // (analyzeJsWidenedBindings and analyzeJsWidenedFields), including a
   // JavaScript accessor pair's values and the elements a program appends to
-  // a JSDoc-typed array field. Every other 2739 site keeps its triage row.
+  // a JSDoc-typed array field. A call argument reaches a JavaScript
+  // implementation's parameter, which holds whatever its callers pass
+  // (analyzeJsCallArgumentParameters widens it before signatures are
+  // collected, and a declaration file's runtime sibling is the JavaScript
+  // module the program lowers). Every other 2739 site keeps its triage row.
   [
     2739,
     at(
-      jsStorageWriteTarget,
+      jsWidenedValueSite,
       inCheckedJs(
-        WIDEN("the storage follows the values a JavaScript program writes to a typed target", [
-          "tests/corpus/jsdoc-field-foreign-instance/main.js",
-          "tests/corpus/js-frozen-object-reassignment.js",
-          "tests/corpus/jsdoc-accessor-and-array-field-writes/main.ts",
-        ]),
+        WIDEN(
+          "the storage follows the values a JavaScript program writes to a typed target, or passes to a JavaScript function's parameter",
+          [
+            "tests/corpus/jsdoc-field-foreign-instance/main.js",
+            "tests/corpus/js-frozen-object-reassignment.js",
+            "tests/corpus/jsdoc-accessor-and-array-field-writes/main.ts",
+            "tests/corpus/jsdoc-call-argument-missing-properties/main.js",
+            "tests/corpus/jsdoc-call-argument-imported-parameter/main.js",
+            "tests/corpus/jsdoc-call-argument-declaration-twin/main.js",
+          ],
+        ),
       ),
     ),
   ],

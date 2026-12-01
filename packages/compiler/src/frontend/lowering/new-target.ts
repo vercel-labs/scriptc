@@ -293,7 +293,12 @@ function escapeOfFunction(
       if (ts.isTypeOfExpression(parent)) return;
       if (ts.isCallExpression(parent) && parent.expression === node) return;
       // `f.x`, `f.x = v`: members on the function value, not the value itself.
-      if (ts.isPropertyAccessExpression(parent) && parent.expression === node) return;
+      // `.prototype` is the exception: its `constructor` is the function
+      // again, so `f.prototype.constructor` could be constructed with new.
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+        if (parent.name.text === "prototype") reason = "its prototype exposes its constructor";
+        return;
+      }
       if (ts.isNewExpression(parent) && parent.expression === node) {
         reason = "a 'new' site names it";
         return;
@@ -326,6 +331,16 @@ function escapeOfFunction(
 function plainFunctionNeverConstructed(lowerer: Lowerer, expr: ts.MetaProperty): boolean {
   const fn = enclosingPlainFunction(expr);
   if (fn === null) return false;
+  // Only a function declaration, or a function expression that IS the
+  // initializer of a named variable, is followed through its binding. An
+  // expression stored in a property, an argument, an array or a return value
+  // is reachable through that container, which the scan cannot follow: such a
+  // value could be constructed by whoever holds the container.
+  if (!ts.isFunctionDeclaration(fn)) {
+    const parent = fn.parent;
+    if (parent === undefined || !ts.isVariableDeclaration(parent) || parent.initializer !== fn)
+      return false;
+  }
   // `export function f`, `export default function f`: an export by modifier.
   const exported = (node: ts.Node | undefined): boolean => {
     const modifiers = (

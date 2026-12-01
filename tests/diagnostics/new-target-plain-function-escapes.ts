@@ -20,3 +20,19 @@ function constructed(): boolean {
 console.log(new (constructed as unknown as new () => boolean)());
 
 console.log(exported(), box);
+
+// Its prototype exposes its constructor: the alias could be constructed.
+function withPrototype(): boolean {
+  return new.target === undefined;
+}
+const viaPrototype = withPrototype.prototype.constructor;
+
+// A named function expression stored in an object property is reachable
+// through the object, not only through its internal name.
+const holder = {
+  method: function inner(): boolean {
+    return new.target === undefined;
+  },
+};
+
+console.log(viaPrototype, holder);

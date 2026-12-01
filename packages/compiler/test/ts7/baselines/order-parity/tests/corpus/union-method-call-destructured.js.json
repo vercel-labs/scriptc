@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/union-method-call-destructured.js"
+ ],
+ "diags": []
+}

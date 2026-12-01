@@ -3060,7 +3060,7 @@ function jsOpinionOf7(
   d: ts.Diagnostic,
   projectCheckJs: boolean,
   syntacticOf: (sf: ts.SourceFile) => readonly ts.Diagnostic[],
-): Opinion | null {
+): { opinion: Opinion; view: OpinionView } | null {
   if (d.fileName === undefined) return null;
   // A fetched package's TypeScript source (--provenance-sources) is checked
   // in the app's world: scriptc's deliberate checker differences apply to it
@@ -3073,7 +3073,11 @@ function jsOpinionOf7(
   // suppression): a row whose construct the lowering does differently for
   // typed code (TS2366's ending-return fallthrough compiles into the
   // unreachable trap) must keep its diagnostic.
-  if (provenanceSource && !(opinion.view === "checker" && d.code === 2578)) return null;
+  if (
+    provenanceSource &&
+    !(opinion.viewAt === undefined && opinion.view === "checker" && d.code === 2578)
+  )
+    return null;
   const sf = p.getSourceFile(d.fileName);
   if (
     sf !== undefined &&
@@ -3088,14 +3092,17 @@ function jsOpinionOf7(
   // not carry, cannot be placed in the AST. A row with no node guard needs
   // no node, so the admission applies exactly as it always has; the caller
   // records nothing (there is no site a view could be gated on).
-  const nodeFree = opinion.site === undefined && opinion.view !== "island";
-  if (spanless || sf === undefined) return nodeFree ? opinion : null;
+  const nodeFree =
+    opinion.site === undefined && opinion.view !== "island" && opinion.viewAt === undefined;
+  if (spanless || sf === undefined) return nodeFree ? { opinion, view: opinion.view } : null;
   if (syntacticOf(sf).some((s) => s.code === d.code && s.pos === pos && s.end === end)) return null;
-  if (nodeFree) return opinion;
+  if (nodeFree) return { opinion, view: opinion.view };
   const node = diagnosticNode7(sf, pos, end);
   if (opinion.site !== undefined && !opinion.site(node, d, p, projectCheckJs)) return null;
-  if (opinion.view === "island" && isStrictCode(node)) return null;
-  return opinion;
+  const view =
+    opinion.viewAt === undefined ? opinion.view : opinion.viewAt(node, d, p, projectCheckJs);
+  if (view === "island" && isStrictCode(node)) return null;
+  return { opinion, view };
 }
 
 /** The specifier of a `require("...")` call: the callee is the bare
@@ -9821,7 +9828,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
       if (jsTscCodeTriage(d.code) !== null) return false;
       return !syntacticOf(sf).some((s) => s.code === d.code && s.pos === d.pos && s.end === d.end);
     };
-    const admitted: { d: ts.Diagnostic; opinion: Opinion }[] = [];
+    const admitted: { d: ts.Diagnostic; opinion: Opinion; view: OpinionView }[] = [];
     const kept = all.filter((d) => {
       if (d.category !== ts.DiagnosticCategory.Error) return false;
       // The 8xxx range is TypeScript's JSDoc-specific diagnostic family
@@ -9847,14 +9854,14 @@ function preflightGate7(load: LoadResult): PreflightGate {
         );
         return false;
       }
-      const opinion = jsOpinionOf7(p, d, projectCheckJs, syntacticOf);
-      if (opinion !== null) {
-        admitted.push({ d, opinion });
+      const admittedRow = jsOpinionOf7(p, d, projectCheckJs, syntacticOf);
+      if (admittedRow !== null) {
+        admitted.push({ d, opinion: admittedRow.opinion, view: admittedRow.view });
         return false;
       }
       return keptApartFromOpinion(d) && !dependencyJsCheckDiagnostic(d);
     });
-    for (const { d, opinion } of admitted) {
+    for (const { d, view } of admitted) {
       // No span, no site: nothing a view's lowering could be gated on.
       if (d.fileName === undefined || d.pos === undefined || d.end === undefined) continue;
       if (keptApartFromOpinionTextually(d))
@@ -9864,7 +9871,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
             pos: d.pos,
             end: d.end,
             code: d.code,
-            view: opinion.view,
+            view,
           }),
         );
     }

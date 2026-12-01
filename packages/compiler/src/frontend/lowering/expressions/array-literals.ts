@@ -3,6 +3,7 @@ import { indexedUnionArms, lowerIndexedUnionToArray } from "../indexed-unions.js
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer, neverTaintedJsType } from "../lowerer.js";
 import { notIterableSpelling } from "../iterable-spelling.js";
+import { isWidenedGeneratorReference } from "../lower-generators.js";
 import {
   emptyArrayLiteralPlaceType,
   isUntypedArrayType,
@@ -135,6 +136,16 @@ export function jsHoldsDynObject(lowerer: Lowerer, expr: ts.Expression): boolean
   if (ts.isObjectLiteralExpression(expr))
     return expr.properties.nodes.some(
       (property) =>
+        // A method or function-valued property whose result follows a
+        // widened value holds the function Node holds; the checker's
+        // function type would adapt each call back through its declared
+        // result.
+        ((ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property)) &&
+          lowerer.jsWidenedReturnDecls.has(property)) ||
+        (ts.isPropertyAssignment(property) &&
+          (ts.isArrowFunction(property.initializer) ||
+            ts.isFunctionExpression(property.initializer)) &&
+          lowerer.jsWidenedReturnDecls.has(property.initializer)) ||
         (ts.isPropertyAssignment(property) && jsHoldsDynObject(lowerer, property.initializer)) ||
         (ts.isShorthandPropertyAssignment(property) &&
           ts.isIdentifier(property.name) &&
@@ -237,6 +248,19 @@ function patternTupleContext(lowerer: Lowerer, expr: ts.ArrayLiteralExpression):
     lowerer.checker
       .getTypeArguments(ctx as ts.TypeReference)
       .some((type) => (type.flags & ts.TypeFlags.Any) !== 0)
+  );
+}
+
+/** Whether an expression spreads a binding whose storage a missing-property
+ * admission widened, through any nesting of array literals. */
+function spreadsWidenedRuntimeValue(lowerer: Lowerer, expression: ts.Expression): boolean {
+  let value: ts.Expression = expression;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  if (lowerer.widenedRuntimeValue(value)) return true;
+  if (!ts.isArrayLiteralExpression(value)) return false;
+  return value.elements.nodes.some(
+    (element) =>
+      ts.isSpreadElement(element) && spreadsWidenedRuntimeValue(lowerer, element.expression),
   );
 }
 
@@ -528,6 +552,21 @@ export function lowerArrayLiteral(
   )
     mapped = DYN;
 
+  // A JavaScript literal that spreads a binding whose storage a
+  // missing-property admission widened: the copy holds the elements the
+  // source holds, so its element slot follows them (checked-dynamic) instead
+  // of validating each into the checker's declared element type, where a
+  // missing member would throw at its first read.
+  if (
+    mapped?.kind === "array" &&
+    mapped.elem.kind !== "dyn" &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    expr.elements.nodes.some(
+      (el) => ts.isSpreadElement(el) && spreadsWidenedRuntimeValue(lowerer, el.expression),
+    )
+  )
+    mapped = DYN;
+
   // A TUPLE-typed slot (`const t: [string, number] = ["a", 1]`): the
   // literal constructs the tuple's record shape — one positional field
   // per element, source order (which IS index order, so evaluation order
@@ -787,6 +826,17 @@ export function lowerArrayLiteral(
       // `[...it]` over a generator (or an iterator adapted into one):
       // drain it once, in order, into a fresh element array.
       if (src.type.kind === "generator") {
+        // A generator whose body yields a widened value answers elements its
+        // declared yield channel cannot hold: the drain would convert each
+        // back and throw. Refuse the spread by name; for...of reads the
+        // elements as the widened values they are.
+        if (isWidenedGeneratorReference(lowerer, el.expression)) {
+          lowerer.unsupported(
+            "SC1090",
+            el,
+            "spreading a JavaScript generator whose body yields a value its declared yield type does not describe (its elements are undefined at run time; iterate it with for...of, or annotate the generator)",
+          );
+        }
         const drained = generatorDrain(
           lowerer,
           src,

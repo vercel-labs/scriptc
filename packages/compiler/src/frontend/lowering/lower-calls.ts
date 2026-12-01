@@ -8439,6 +8439,59 @@ function markNamespaceHandlerParams(
   }
 }
 
+/** Whether a promise expression's settled value follows a widened value
+ * (a JavaScript binding or a call whose declaration
+ * analyzeJsMissingPropertyArguments widened): the checker's declared
+ * payload no longer describes what the promise settles with, so a
+ * `.then`/`.catch`/`.finally` over it goes through the checked-dynamic
+ * invocation instead of converting the receiver to the declared promise. */
+function receiverFollowsWidenedResult(lowerer: Lowerer, expression: ts.Expression): boolean {
+  let value: ts.Expression = expression;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  if (ts.isIdentifier(value)) {
+    const symbol = lowerer.resolveValueSymbol(value);
+    return symbol !== null && lowerer.jsWidenedBindings.has(symbol);
+  }
+  if (!ts.isCallExpression(value) && !ts.isNewExpression(value)) return false;
+  const callee = value.expression;
+  const name = ts.isIdentifier(callee)
+    ? callee
+    : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
+      ? callee.name
+      : undefined;
+  if (name === undefined) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(name);
+  // A call through a field this analysis widened (an async field arrow on a
+  // class instance or the class value): the field holds the widened
+  // function, so the call answers it.
+  if (
+    symbol !== undefined &&
+    symbol.declarations.some((decl) => {
+      if (!ts.isPropertyDeclaration(decl) || decl.parent === undefined) return false;
+      const owner = decl.parent;
+      return (
+        ts.isClassLikeDeclaration(owner) &&
+        lowerer.jsWidenedFields.get(owner)?.has(name.text) === true
+      );
+    })
+  )
+    return true;
+  let declaration: ts.Node | undefined = symbol?.valueDeclaration;
+  if (
+    declaration !== undefined &&
+    ts.isVariableDeclaration(declaration) &&
+    declaration.initializer !== undefined &&
+    (ts.isArrowFunction(declaration.initializer) ||
+      ts.isFunctionExpression(declaration.initializer))
+  )
+    declaration = declaration.initializer;
+  return (
+    declaration !== undefined &&
+    ts.isSignatureDeclaration(declaration) &&
+    lowerer.jsWidenedReturnDecls.has(declaration)
+  );
+}
+
 export function lowerPromiseMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -8447,6 +8500,7 @@ export function lowerPromiseMethodCall(
   if (lowerer.chainBlocked(access, call)) return null;
   const member = access.name.text;
   if (member !== "then" && member !== "catch" && member !== "finally") return null;
+
   // A call that ENDS an optional chain (`refreshing?.catch(h)`,
   // `client?.close().catch(h)`) checker-types as the chain's
   // undefined-armed union while the body this lowering builds is the
@@ -8465,6 +8519,12 @@ export function lowerPromiseMethodCall(
   // storage type. Direct `import("./m").then(...)` needs no binding.
   if (!recvT) recvT = modulePromiseStorageTypeOf(lowerer, access.expression);
   if (recvT?.kind !== "promise") return null;
+  // A receiver whose settled value follows a widened value (a JavaScript
+  // binding or call widened by analyzeJsMissingPropertyArguments): the
+  // checker's declared payload is not what the promise settles with, so the
+  // payload is checked-dynamic and the handler sees that value.
+  if (receiverFollowsWidenedResult(lowerer, access.expression))
+    recvT = { kind: "promise", inner: DYN };
   if (!lowerer.isStdlibMember(access)) return null;
   const loc = locOf(call);
   // Handler-less spellings — `p.then()`, `p.catch()`, `p.finally()`,

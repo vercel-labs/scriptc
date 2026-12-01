@@ -149,6 +149,95 @@ function awaitedTypeIsNever(lowerer: Lowerer, node: ts.Expression): boolean {
   return (awaitedTs.flags & ts.TypeFlags.Never) !== 0;
 }
 
+/** Whether `expression` is a call to, or a binding of, a JavaScript
+ * generator whose body carries a widened value (its declared channels do
+ * not describe what it yields or returns). */
+export function isWidenedGeneratorReference(lowerer: Lowerer, expression: ts.Expression): boolean {
+  let value: ts.Expression = expression;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  let callee: ts.Expression;
+  if (ts.isCallExpression(value)) {
+    callee = value.expression;
+  } else if (ts.isIdentifier(value)) {
+    const binding = lowerer.checker.getSymbolAtLocation(value)?.valueDeclaration;
+    if (
+      binding === undefined ||
+      !ts.isVariableDeclaration(binding) ||
+      binding.initializer === undefined
+    )
+      return false;
+    let initializer: ts.Expression = binding.initializer;
+    while (ts.isParenthesizedExpression(initializer)) initializer = initializer.expression;
+    if (!ts.isCallExpression(initializer)) return false;
+    callee = initializer.expression;
+  } else {
+    return false;
+  }
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  if (!ts.isIdentifier(callee)) return false;
+  const target = lowerer.checker.getSymbolAtLocation(callee)?.valueDeclaration;
+  if (target === undefined) return false;
+  const fn: ts.SignatureDeclaration | undefined =
+    ts.isFunctionDeclaration(target) ||
+    ts.isFunctionExpression(target) ||
+    ts.isMethodDeclaration(target)
+      ? target
+      : ts.isVariableDeclaration(target) &&
+          target.initializer !== undefined &&
+          (ts.isArrowFunction(target.initializer) || ts.isFunctionExpression(target.initializer))
+        ? target.initializer
+        : undefined;
+  return (
+    fn !== undefined &&
+    lowerer.jsWidenedReturnDecls.has(fn) &&
+    (fn as ts.FunctionLikeDeclaration).asteriskToken !== undefined
+  );
+}
+
+/** Whether `expression` is a call to, or a binding of, a generator whose body
+ * returns a widened value: the completion step's IteratorResult carries that
+ * value through a declared return channel that cannot hold it. */
+export function isWidenedReturnGeneratorReference(
+  lowerer: Lowerer,
+  expression: ts.Expression,
+): boolean {
+  let value: ts.Expression = expression;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  let callee: ts.Expression;
+  if (ts.isCallExpression(value)) {
+    callee = value.expression;
+  } else if (ts.isIdentifier(value)) {
+    const binding = lowerer.checker.getSymbolAtLocation(value)?.valueDeclaration;
+    if (
+      binding === undefined ||
+      !ts.isVariableDeclaration(binding) ||
+      binding.initializer === undefined
+    )
+      return false;
+    let initializer: ts.Expression = binding.initializer;
+    while (ts.isParenthesizedExpression(initializer)) initializer = initializer.expression;
+    if (!ts.isCallExpression(initializer)) return false;
+    callee = initializer.expression;
+  } else {
+    return false;
+  }
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  if (!ts.isIdentifier(callee)) return false;
+  const target = lowerer.checker.getSymbolAtLocation(callee)?.valueDeclaration;
+  if (target === undefined) return false;
+  const fn: ts.SignatureDeclaration | undefined =
+    ts.isFunctionDeclaration(target) ||
+    ts.isFunctionExpression(target) ||
+    ts.isMethodDeclaration(target)
+      ? target
+      : ts.isVariableDeclaration(target) &&
+          target.initializer !== undefined &&
+          (ts.isArrowFunction(target.initializer) || ts.isFunctionExpression(target.initializer))
+        ? target.initializer
+        : undefined;
+  return fn !== undefined && lowerer.jsWidenedGeneratorReturnDecls.has(fn);
+}
+
 /** `g.next(v)` / `g.return(v)` / `g.throw(e)` on a generator-typed
  * receiver → genResume. Null when this is not that call (the dispatch
  * chain moves on). */

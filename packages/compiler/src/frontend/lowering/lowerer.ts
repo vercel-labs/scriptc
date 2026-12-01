@@ -4272,6 +4272,10 @@ export class Lowerer {
    * converted back to that type; the return slot follows the value instead
    * (declaredReturnType). */
   readonly jsWidenedReturnDecls = new Set<ts.SignatureDeclaration>();
+
+  /** Generators whose `return` statement answers a widened value: the
+   * declared return channel does not describe what the body returns. */
+  readonly jsWidenedGeneratorReturnDecls = new Set<ts.SignatureDeclaration>();
   /** JavaScript class fields written values outside their JSDoc type
    * (analyzeJsWidenedFields), by declaring class and field name: checked-
    * dynamic storage, like the fields the checker leaves untyped. Keyed by
@@ -4299,6 +4303,31 @@ export class Lowerer {
    * program writes even when the slot is scalar or a collection. */
   jsAnnotationIsAdvisory(sf: ts.SourceFile): boolean {
     return this.dependencyJs?.(sf.fileName) === true;
+  }
+
+  /** The view preflight recorded for an admitted checker diagnostic at
+   * exactly this node, or null when the site was not admitted. */
+  private admittedViewAt(node: ts.Node, code: number): AdmittedOpinion["view"] | null {
+    if (this.admittedOpinions.length === 0) return null;
+    const file = ts.getSourceFileOfNode(node).fileName;
+    const start = ts.tokenStartOfNode(node);
+    const list = this.admittedOpinionSites().get(`${file}\0${code}`);
+    if (list === undefined) return null;
+    for (const site of list) if (site.pos === start && site.end === node.end) return site.view;
+    return null;
+  }
+
+  /** Whether preflight admitted a value that lacks a property its JSDoc
+   * target declares (tsc-codes.ts, TS2739/TS2741) at exactly this node with
+   * the widen view. Node checks no declared type, so the binding, field or
+   * accessor the value is stored in takes checked-dynamic storage — in a
+   * checked JavaScript file as well, where every other checker diagnostic
+   * stays. An unchecked file's site keeps the checker view and the ordinary
+   * lowering. */
+  private missingPropertySite(node: ts.Node): boolean {
+    return (
+      this.admittedViewAt(node, 2739) === "widen" || this.admittedViewAt(node, 2741) === "widen"
+    );
   }
 
   jsFieldWidened(classDecl: ts.ClassLikeDeclaration | undefined, name: string): boolean {
@@ -7012,6 +7041,7 @@ export class Lowerer {
     "jsWidenedFields",
     "jsWidenedAccessors",
     "jsWidenedReturnDecls",
+    "jsWidenedGeneratorReturnDecls",
     "voidTruthinessValueCalls",
     // Preflight's admitted opinions are a program fact computed before any
     // unit lowers.
@@ -11101,11 +11131,29 @@ export class Lowerer {
    * class holds that instance, as Node does. Scalar, array and collection
    * annotations keep their declared lowering. The class layout asks this
    * set (lower-classes.ts), so it is computed before the program collects
-   * its classes. Checked JavaScript keeps its checker errors. */
+   * its classes. Checked JavaScript keeps its checker errors, except at the
+   * JSDoc-typed field or field initializer preflight admitted as a value
+   * lacking a declared property (TS2739/TS2741). */
   analyzeJsWidenedFields(parts: FileParts[]): void {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
-      if (this.checkedJsFile(sf)) continue;
+      // A JSDoc-typed field whose initializer preflight admitted as a value
+      // lacking a declared property (TS2739/TS2741, jsStorageWriteTarget):
+      // the field holds the value the initializer produced. A checked file
+      // reaches this path too, where that admitted site is the only one the
+      // checker forgives.
+      if (this.admittedOpinions.length > 0) {
+        ts.walkPreorder(sf, (node) => {
+          if (!ts.isPropertyDeclaration(node) || node.initializer === undefined) return undefined;
+          if (!ts.isIdentifier(node.name) || !ts.isClassLikeDeclaration(node.parent))
+            return undefined;
+          if (!this.missingPropertySite(node.name)) return undefined;
+          this.markJsWidenedField(node.parent, node.name.text);
+          return undefined;
+        });
+      }
+      const checked = this.checkedJsFile(sf);
+      if (checked && !this.admittedOpinions.some((site) => site.file === sf.fileName)) continue;
       ts.walkPreorder(sf, (node) => {
         // An element appended to a JSDoc-typed array field that preflight
         // admitted outside the element type (TS2739, jsArrayFieldAppend):
@@ -11126,6 +11174,10 @@ export class Lowerer {
           !ts.isIdentifier(node.left.name)
         )
           return undefined;
+        // A checked file widens only the write preflight admitted (a value
+        // lacking a declared property, TS2739/TS2741): every other checker
+        // diagnostic there stays.
+        if (checked && !this.missingPropertySite(node.left)) return undefined;
         const field = this.checker.getSymbolAtLocation(node.left.name);
         if (!field) return undefined;
         // A write through a JavaScript setter of a value outside the
@@ -11144,7 +11196,8 @@ export class Lowerer {
           if (
             jsTypeIsTyped(declared) &&
             (this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) ||
-              this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node))) &&
+              this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node)) ||
+              (checked && this.missingPropertySite(node.left))) &&
             !this.jsParsedDataKeepsStorage(declared, node.right) &&
             !jsValueFits(this.checker, declared, this.checker.getTypeAtLocation(node.right))
           )
@@ -11158,7 +11211,8 @@ export class Lowerer {
         if (!jsTypeIsTyped(declared)) return undefined;
         if (
           !this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) &&
-          !this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node))
+          !this.jsAnnotationIsAdvisory(ts.getSourceFileOfNode(node)) &&
+          !(checked && this.missingPropertySite(node.left))
         )
           return undefined;
         if (
@@ -11169,6 +11223,382 @@ export class Lowerer {
         return undefined;
       });
     }
+  }
+
+  /** A call argument preflight admitted as a value lacking a property its
+   * declared type requires (tsc-codes.ts, jsCallArgument): the destination
+   * slot holds what Node passes. A JavaScript callee's parameter widens to
+   * checked-dynamic storage, and a `push`/`unshift` call's array receiver
+   * widens the same way, so the argument crosses without a checked
+   * conversion. A destination neither covers keeps its compile-time
+   * refusal (coerceIntoTyped). Runs before collection: parameter shapes and
+   * global storage are fixed there. */
+  analyzeJsMissingPropertyArguments(parts: FileParts[]): void {
+    if (this.admittedOpinions.length === 0) return;
+    const widen = (symbol: ts.Symbol): void => {
+      if (this.runtimeOptionalBindingTypes.has(symbol)) return;
+      this.runtimeOptionalBindingTypes.set(symbol, DYN);
+      this.jsWidenedBindings.add(symbol);
+    };
+    for (const { sf } of parts) {
+      if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+        const args = node.arguments;
+        if (!args) return undefined;
+        for (let index = 0; index < args.nodes.length; index++) {
+          const argument = args.nodes[index]!;
+          if (!this.missingPropertySite(argument)) continue;
+          if (
+            ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.name) &&
+            (node.expression.name.text === "push" || node.expression.name.text === "unshift")
+          ) {
+            this.widenMissingPropertyArrayReceiver(node.expression.expression);
+            continue;
+          }
+          const callee = node.expression;
+          const name = ts.isIdentifier(callee)
+            ? callee
+            : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
+              ? callee.name
+              : undefined;
+          if (name === undefined) continue;
+          const fn = this.jsFunctionOfName(name);
+          if (fn === undefined || !isJsSourceFileName(ts.getSourceFileOfNode(fn).fileName))
+            continue;
+          let slot = -1;
+          for (const param of fn.parameters.nodes) {
+            if (isThisParameter(param)) continue;
+            if (param.dotDotDotToken) break;
+            slot++;
+            if (slot !== index) continue;
+            if (!ts.isIdentifier(param.name)) break;
+            const symbol = this.resolveValueSymbol(param.name);
+            if (symbol !== null) {
+              widen(symbol);
+              // The checker infers the body's result from the parameter's
+              // declared type, so a result read through the widened slot
+              // would be converted back to it. The function answers the
+              // value Node's body produces (jsWidenedReturnDecls).
+              this.jsWidenedReturnDecls.add(fn);
+            }
+            break;
+          }
+        }
+        return undefined;
+      });
+    }
+    // A binding that stores a widened JavaScript function's result holds
+    // what the function answered (`const out = take({ a: "1" })`, with or
+    // without parentheses, in a declaration or an assignment), and a
+    // function that forwards such a call answers it too (`return take(x)`,
+    // a concise arrow). The checker typed each from the callee's declared
+    // result, which the widened body no longer keeps. Widening one target
+    // widens further calls and returns, so the walk repeats until nothing
+    // changes.
+    if (this.jsWidenedReturnDecls.size === 0) return;
+    const widenedCalleeOf = (expression: ts.Expression): ts.SignatureDeclaration | undefined => {
+      let callee: ts.Expression = expression;
+      while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+      const name = ts.isIdentifier(callee)
+        ? callee
+        : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
+          ? callee.name
+          : undefined;
+      if (name === undefined) return undefined;
+      const fn = this.jsFunctionOfName(name);
+      return fn !== undefined && this.jsWidenedReturnDecls.has(fn) ? fn : undefined;
+    };
+    // The receiver of a `.then`, `.catch` or `.finally` call: the promise
+    // whose settled value flows through it.
+    const promiseReceiverOf = (call: ts.CallExpression): ts.Expression | undefined => {
+      const callee = call.expression;
+      if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.name)) return undefined;
+      const name = callee.name.text;
+      return name === "then" || name === "catch" || name === "finally"
+        ? callee.expression
+        : undefined;
+    };
+    // Whether an expression's value can be a widened value: a widened
+    // call, a binding that holds one, through parentheses and `await`, a
+    // conditional's branches, the operands of `||`, `&&`, `??` and `,`, and
+    // a promise-method chain over one.
+    const carriesWidenedValue = (expression: ts.Expression): boolean => {
+      let value: ts.Expression = expression;
+      while (ts.isParenthesizedExpression(value)) value = value.expression;
+      if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
+        if (widenedCalleeOf(value.expression) !== undefined) return true;
+        // A call through a widened field or accessor (`this.#handler()`):
+        // the field holds the widened function, so the call answers it.
+        if (ts.isCallExpression(value) && this.readsWidenedJsMember(value.expression)) return true;
+        if (ts.isCallExpression(value) && this.jsCallThroughWidenedField(value.expression))
+          return true;
+        const receiver = ts.isCallExpression(value) ? promiseReceiverOf(value) : undefined;
+        return receiver !== undefined && carriesWidenedValue(receiver);
+      }
+      if (ts.isIdentifier(value)) {
+        const symbol = this.resolveValueSymbol(value);
+        return symbol !== null && this.jsWidenedBindings.has(symbol);
+      }
+      if (ts.isObjectLiteralExpression(value))
+        return value.properties.nodes.some((property) => {
+          if (
+            (ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property)) &&
+            this.jsWidenedReturnDecls.has(property)
+          )
+            return true;
+          return (
+            ts.isPropertyAssignment(property) &&
+            (ts.isArrowFunction(property.initializer) ||
+              ts.isFunctionExpression(property.initializer)) &&
+            this.jsWidenedReturnDecls.has(property.initializer)
+          );
+        });
+      if (ts.isConditionalExpression(value))
+        return carriesWidenedValue(value.whenTrue) || carriesWidenedValue(value.whenFalse);
+      if (ts.isAwaitExpression(value)) return carriesWidenedValue(value.expression);
+      if (ts.isBinaryExpression(value)) {
+        const kind = value.operatorToken.kind;
+        if (
+          kind === ts.SyntaxKind.BarBarToken ||
+          kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          kind === ts.SyntaxKind.QuestionQuestionToken ||
+          kind === ts.SyntaxKind.CommaToken
+        )
+          return carriesWidenedValue(value.left) || carriesWidenedValue(value.right);
+      }
+      return false;
+    };
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const { sf } of parts) {
+        if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
+        ts.walkPreorder(sf, (node) => {
+          // A binding that stores the value (`const out = <expression>`,
+          // `out = <expression>`): the checker typed it from the callee's
+          // declared result.
+          if (
+            ts.isVariableDeclaration(node) &&
+            ts.isIdentifier(node.name) &&
+            node.initializer !== undefined
+          ) {
+            if (!carriesWidenedValue(node.initializer)) return undefined;
+            const symbol = this.resolveValueSymbol(node.name);
+            if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+              widen(symbol);
+              changed = true;
+            }
+            return undefined;
+          }
+          // A loop over a widened generator (`for (const v of gen())`): the
+          // checker types the element from the generator's declared yield
+          // channel, which the widened body no longer keeps, so the loop
+          // binding takes checked-dynamic storage.
+          if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
+            if (!carriesWidenedValue(node.expression)) return undefined;
+            const declaration = node.initializer.declarations.nodes[0];
+            if (declaration === undefined || !ts.isIdentifier(declaration.name)) return undefined;
+            const symbol = this.resolveValueSymbol(declaration.name);
+            if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+              widen(symbol);
+              changed = true;
+            }
+            return undefined;
+          }
+          // A class field initialized with a widened function (an async
+          // field arrow, say): the field holds the function the initializer
+          // produced, so its slot takes checked-dynamic storage.
+          if (
+            ts.isPropertyDeclaration(node) &&
+            node.initializer !== undefined &&
+            (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) &&
+            this.jsWidenedReturnDecls.has(node.initializer) &&
+            (ts.isIdentifier(node.name) || ts.isPrivateIdentifier(node.name)) &&
+            node.parent !== undefined &&
+            ts.isClassLikeDeclaration(node.parent) &&
+            !this.jsFieldWidened(node.parent, node.name.text)
+          ) {
+            this.markJsWidenedField(node.parent, node.name.text);
+            changed = true;
+            return undefined;
+          }
+          if (
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(node.left)
+          ) {
+            if (!carriesWidenedValue(node.right)) return undefined;
+            const symbol = this.resolveValueSymbol(node.left);
+            if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+              widen(symbol);
+              changed = true;
+            }
+            return undefined;
+          }
+          if (
+            ts.isArrowFunction(node) &&
+            !ts.isBlock(node.body) &&
+            node.asteriskToken === undefined
+          ) {
+            if (carriesWidenedValue(node.body) && !this.jsWidenedReturnDecls.has(node)) {
+              this.jsWidenedReturnDecls.add(node);
+              changed = true;
+            }
+            return undefined;
+          }
+          // The settled value a `.then` or `.catch` callback receives over a
+          // widened promise: the checker types the parameter from the
+          // promise's declared result, which the widened body no longer
+          // keeps, so the parameter takes checked-dynamic storage.
+          if (ts.isCallExpression(node)) {
+            const receiver = promiseReceiverOf(node);
+            const callee = node.expression;
+            const method =
+              ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name)
+                ? callee.name.text
+                : "";
+            if (receiver !== undefined && method !== "finally" && carriesWidenedValue(receiver)) {
+              const callback = node.arguments?.nodes[0];
+              if (
+                callback !== undefined &&
+                (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))
+              ) {
+                const parameter = callback.parameters.nodes[0];
+                if (parameter !== undefined && ts.isIdentifier(parameter.name)) {
+                  const symbol = this.resolveValueSymbol(parameter.name);
+                  if (symbol !== null && !this.runtimeOptionalBindingTypes.has(symbol)) {
+                    widen(symbol);
+                    changed = true;
+                  }
+                }
+              }
+            }
+            return undefined;
+          }
+          if (ts.isYieldExpression(node)) {
+            if (node.expression === undefined || !carriesWidenedValue(node.expression))
+              return undefined;
+            let owner = node.parent;
+            while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+            if (
+              owner !== undefined &&
+              ts.isSignatureDeclaration(owner) &&
+              owner.asteriskToken !== undefined &&
+              !this.jsWidenedReturnDecls.has(owner)
+            ) {
+              this.jsWidenedReturnDecls.add(owner);
+              changed = true;
+            }
+            return undefined;
+          }
+          if (ts.isReturnStatement(node) && node.expression !== undefined) {
+            if (!carriesWidenedValue(node.expression)) return undefined;
+            let owner = node.parent;
+            while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+            if (
+              owner !== undefined &&
+              ts.isSignatureDeclaration(owner) &&
+              !this.jsWidenedReturnDecls.has(owner)
+            ) {
+              this.jsWidenedReturnDecls.add(owner);
+              changed = true;
+            }
+            // A generator's return value rides the IteratorResult a consumer
+            // reads; that read cannot be typed where the declared return
+            // channel cannot hold what the body answers.
+            if (
+              owner !== undefined &&
+              ts.isSignatureDeclaration(owner) &&
+              (owner as ts.FunctionLikeDeclaration).asteriskToken !== undefined
+            )
+              this.jsWidenedGeneratorReturnDecls.add(owner);
+          }
+          return undefined;
+        });
+      }
+    }
+  }
+
+  /** The JavaScript function a callee name refers to: a declaration, or the
+   * variable a function expression or arrow initializes. */
+  private jsFunctionOfName(name: ts.Identifier): ts.SignatureDeclaration | undefined {
+    const declaration = this.resolveValueSymbol(name)?.valueDeclaration;
+    if (declaration === undefined) return undefined;
+    if (
+      ts.isFunctionDeclaration(declaration) ||
+      ts.isFunctionExpression(declaration) ||
+      ts.isMethodDeclaration(declaration)
+    )
+      return declaration;
+    return ts.isVariableDeclaration(declaration) &&
+      declaration.initializer !== undefined &&
+      (ts.isArrowFunction(declaration.initializer) ||
+        ts.isFunctionExpression(declaration.initializer))
+      ? declaration.initializer
+      : undefined;
+  }
+
+  /** The array a `push`/`unshift` call appends to, when preflight admitted
+   * the element: a binding or class field the lowering can give
+   * checked-dynamic element storage. */
+  private widenMissingPropertyArrayReceiver(receiver: ts.Expression): void {
+    let target: ts.Expression = receiver;
+    while (ts.isParenthesizedExpression(target)) target = target.expression;
+    if (ts.isIdentifier(target)) {
+      const symbol = this.resolveValueSymbol(target);
+      if (symbol === null) return;
+      if (!this.runtimeOptionalBindingTypes.has(symbol)) {
+        this.runtimeOptionalBindingTypes.set(symbol, DYN);
+        this.jsWidenedBindings.add(symbol);
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.name)) {
+      const symbol = this.checker.getSymbolAtLocation(target.name);
+      if (symbol === undefined) return;
+      const owner = jsFieldDeclaringClass(symbol);
+      if (owner !== undefined) this.markJsWidenedField(owner, target.name.text);
+    }
+  }
+
+  /** Whether `expression` reads a JavaScript binding whose storage a
+   * missing-property admission widened (checked-dynamic). */
+  widenedRuntimeValue(expression: ts.Expression): boolean {
+    let value: ts.Expression = expression;
+    while (ts.isParenthesizedExpression(value)) value = value.expression;
+    if (!ts.isIdentifier(value)) return false;
+    const symbol = this.resolveValueSymbol(value);
+    return symbol !== null && this.jsWidenedBindings.has(symbol);
+  }
+
+  /** Whether an array literal spreads a binding whose storage preflight
+   * widened (analyzeJsMissingPropertyArguments, analyzeJsWidenedBindings). */
+  private spreadsWidenedJsValue(literal: ts.ArrayLiteralExpression): boolean {
+    return literal.elements.nodes.some((element) => {
+      if (!ts.isSpreadElement(element)) return false;
+      let source: ts.Expression = element.expression;
+      while (ts.isParenthesizedExpression(source)) source = source.expression;
+      if (this.widenedRuntimeValue(source)) return true;
+      return ts.isArrayLiteralExpression(source) && this.spreadsWidenedJsValue(source);
+    });
+  }
+
+  /** Whether a callee is a property access naming a field this analysis
+   * widened in its declaring class (`this.#h()`, `new C().h()`): the field
+   * holds the widened function, so the call answers it. */
+  jsCallThroughWidenedField(callee: ts.Expression): boolean {
+    if (!ts.isPropertyAccessExpression(callee)) return false;
+    const name = callee.name;
+    if (!ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) return false;
+    const symbol = this.checker.getSymbolAtLocation(name);
+    if (symbol === undefined) return false;
+    return symbol.declarations.some((decl) => {
+      if (!ts.isPropertyDeclaration(decl) || decl.parent === undefined) return false;
+      const owner = decl.parent;
+      return ts.isClassLikeDeclaration(owner) && this.jsFieldWidened(owner, name.text);
+    });
   }
 
   /** Whether `expression` reads a JavaScript field or accessor whose storage
@@ -11559,7 +11989,9 @@ export class Lowerer {
       // Checked JavaScript keeps its checker errors: a value outside the
       // declared type is reported there, not stored. An unchecked file
       // stores whatever the code writes, so a JSDoc annotation there is a
-      // hint for storage and not a promise about the value.
+      // hint for storage and not a promise about the value. The one checked
+      // site preflight admits — a value lacking a property its JSDoc target
+      // declares (TS2739/TS2741) — stores the value Node does.
       const checked = this.checkedJsFile(sf);
       const widenBinding = (symbol: ts.Symbol): void => {
         this.runtimeOptionalBindingTypes.set(symbol, DYN);
@@ -11702,15 +12134,40 @@ export class Lowerer {
           if (symbol && !this.runtimeOptionalBindingTypes.has(symbol)) widenBinding(symbol);
           return undefined;
         }
-        // An annotated binding whose initializer the checker cannot show
-        // fits the annotation (`/** @type {Base|undefined} */ const b = v;`
-        // with `v` an `any`) holds the value it is given.
+        // An array literal that spreads a widened JavaScript value
+        // (`const copy = [...list]` over an admitted push target): the copy
+        // holds the elements the source holds, so its element slot follows
+        // them (an array of checked-dynamic values) and a read of a missing
+        // member answers undefined. The checker types the copy from the
+        // source's declaration, which the widened source no longer keeps.
         if (
-          !checked &&
           ts.isVariableDeclaration(node) &&
           ts.isIdentifier(node.name) &&
           node.initializer !== undefined &&
-          hasJsTypeAnnotation(node)
+          ts.isArrayLiteralExpression(node.initializer) &&
+          this.spreadsWidenedJsValue(node.initializer)
+        ) {
+          const symbol = this.resolveValueSymbol(node.name);
+          if (symbol && !this.runtimeOptionalBindingTypes.has(symbol)) {
+            this.runtimeOptionalBindingTypes.set(symbol, DYN);
+            this.jsWidenedBindings.add(symbol);
+            const global = this.globalsBySymbol.get(symbol);
+            if (global) global.type = DYN;
+          }
+          return undefined;
+        }
+        // An annotated binding whose initializer the checker cannot show
+        // fits the annotation (`/** @type {Base|undefined} */ const b = v;`
+        // with `v` an `any`) holds the value it is given. Checked JavaScript
+        // reaches this path only where preflight admitted the value lacking
+        // a declared property (TS2739/TS2741): Node stores it as written,
+        // and a read of the missing property answers undefined.
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.initializer !== undefined &&
+          hasJsTypeAnnotation(node) &&
+          (!checked || this.missingPropertySite(node.name))
         ) {
           const symbol = this.resolveValueSymbol(node.name);
           if (symbol && !this.runtimeOptionalBindingTypes.has(symbol)) {
@@ -11718,7 +12175,8 @@ export class Lowerer {
             if (
               jsTypeIsTyped(declared) &&
               (this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) ||
-                this.jsAnnotationIsAdvisory(sf)) &&
+                this.jsAnnotationIsAdvisory(sf) ||
+                (checked && this.missingPropertySite(node.name))) &&
               !this.jsParsedDataKeepsStorage(declared, node.initializer) &&
               !jsValueFits(this.checker, declared, this.checker.getTypeAtLocation(node.initializer))
             )
@@ -11746,13 +12204,22 @@ export class Lowerer {
         )
           return undefined;
         const annotated = hasJsTypeAnnotation(decl);
-        if (annotated ? checked : (decl.parent.flags & ts.NodeFlags.Const) !== 0) return undefined;
+        // Checked JavaScript keeps its checker errors, except at the
+        // assignment preflight admitted the value lacking a declared
+        // property at (TS2739/TS2741).
+        if (
+          annotated
+            ? checked && !this.missingPropertySite(node.left)
+            : (decl.parent.flags & ts.NodeFlags.Const) !== 0
+        )
+          return undefined;
         const declared = this.checker.getTypeOfSymbol(symbol);
         if (!jsTypeIsTyped(declared)) return undefined;
         if (
           annotated &&
           !this.jsStorageHoldsForeignValues(this.mapTypeOf(declared)) &&
-          !this.jsAnnotationIsAdvisory(sf)
+          !this.jsAnnotationIsAdvisory(sf) &&
+          !(checked && this.missingPropertySite(node.left))
         )
           return undefined;
         if (annotated && this.jsParsedDataKeepsStorage(declared, node.right)) return undefined;
@@ -15568,6 +16035,7 @@ export class Lowerer {
     // collected, since their storage is fixed there.
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
+      this.analyzeJsMissingPropertyArguments(parts);
       this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
@@ -16417,6 +16885,7 @@ export class Lowerer {
       // collected, since their storage is fixed there.
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
+        this.analyzeJsMissingPropertyArguments(parts);
         this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();
@@ -20967,6 +21436,20 @@ export class Lowerer {
   }
 
   coerceIntoTyped(node: ts.Node, expr: IrExpr, expected: IrType, payloadSite?: IrType): IrExpr {
+    // A value preflight admitted as lacking a property its declared type
+    // requires, reaching a slot that needs a checked conversion: the
+    // destination is one the argument analysis could not widen, so the
+    // conversion would build a value whose missing member traps at run
+    // time. Refuse at compile time instead; Node passes the value through.
+    if (
+      expected.kind !== "dyn" &&
+      (this.opinionAtNode(node, 2739) || this.opinionAtNode(node, 2741))
+    )
+      this.unsupported(
+        "SC1090",
+        node,
+        "a value lacking a property its declared type requires, in a position that needs a checked conversion",
+      );
     if (expected.kind === "dyn") {
       const kind = expr.type.kind;
       if (

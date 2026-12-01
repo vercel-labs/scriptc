@@ -318,17 +318,24 @@ function declaredReturnTypeInner(
   blame: ts.Node,
 ): IrType {
   if (isJsSourceFile(ts.getSourceFileOfNode(decl)) && ts.isGetAccessorDeclaration(decl)) return DYN;
-  // A JavaScript function that returns a binding a for-in head writes a key
-  // into (analyzeJsForInKeyBindings) answers the key string Node stored;
-  // the checker typed the return from the binding's declaration, so
-  // converting the returned value back to it would throw. An async function
-  // resolves that value. (A generator's result channel keeps the checker's
-  // generator shape, which its consumers are typed against; the prepass
-  // does not record one.)
+  // A JavaScript function whose result follows a widened value
+  // (analyzeJsMissingPropertyArguments, analyzeJsForInKeyBindings) answers
+  // what its body produces; the checker typed the result from the widened
+  // declaration, so converting it back would throw. An async function
+  // resolves that value, and a generator's yield and return channels hold
+  // it.
   if (isJsSourceFile(ts.getSourceFileOfNode(decl)) && lowerer.jsWidenedReturnDecls.has(decl)) {
     const isAsync =
       decl.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) ===
       true;
+    if ((decl as ts.SignatureDeclaration).asteriskToken !== undefined)
+      return {
+        kind: "generator",
+        ...(isAsync ? { async: true as const } : {}),
+        yieldT: DYN,
+        retT: DYN,
+        nextT: DYN,
+      };
     return isAsync ? { kind: "promise", inner: DYN } : DYN;
   }
   // A JavaScript body that returns a call of a function declaration the

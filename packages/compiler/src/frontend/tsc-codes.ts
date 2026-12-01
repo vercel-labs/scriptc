@@ -117,6 +117,16 @@ export type OpinionView = "checker" | "widen" | "throw" | "island";
 
 export interface Opinion {
   readonly view: OpinionView;
+  /** The view this row takes at one site, when a code's stance depends on
+   * the file's JavaScript checking (the JavaScript type-annotation rows: a
+   * checked file widens storage, an unchecked one keeps the checker's
+   * opinion). The recorded admitted site carries the answer. */
+  readonly viewAt?: (
+    node: ts.Node,
+    diagnostic: ts.Diagnostic,
+    program: ts.Program,
+    projectCheckJs?: boolean,
+  ) => OpinionView;
   /** The row admits only the constructs this guard accepts at the
    * diagnostic's node. The program is the one the diagnostic came from, for
    * a guard that asks the checker about the node's types, and
@@ -848,19 +858,118 @@ const jsAccessorWriteTarget = (node: ts.Node, program: ts.Program): boolean => {
   );
 };
 
+/** Whether a call argument's destination slot can follow the value Node
+ * passes: a JavaScript implementation the lowering widens
+ * (analyzeJsMissingPropertyArguments), a generic signature whose per-call
+ * instantiation binds the argument's own type, or a `push`/`unshift` call
+ * whose array receiver the lowering widens. Any other destination keeps its
+ * refusal, so the admitted site never lands in a checked conversion that
+ * traps. */
+const jsWidenableArgument = (node: ts.Node, program: ts.Program): boolean => {
+  const call = node.parent;
+  if (call === undefined || !(ts.isCallExpression(call) || ts.isNewExpression(call))) return false;
+  if (call.arguments?.nodes.includes(node as ts.Expression) !== true) return false;
+  const checker = program.getTypeChecker();
+  if (
+    ts.isCallExpression(call) &&
+    ts.isPropertyAccessExpression(call.expression) &&
+    ts.isIdentifier(call.expression.name) &&
+    (call.expression.name.text === "push" || call.expression.name.text === "unshift")
+  ) {
+    let receiver: ts.Expression = call.expression.expression;
+    while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+    if (ts.isIdentifier(receiver)) return true;
+    if (ts.isPropertyAccessExpression(receiver) && ts.isIdentifier(receiver.name)) {
+      const symbol = checker.getSymbolAtLocation(receiver.name);
+      return symbol !== undefined && jsFieldDeclaringClass(symbol) !== undefined;
+    }
+    return false;
+  }
+  const declaration = checker.getResolvedSignature(call)?.declaration;
+  if (declaration === undefined) return false;
+  // A generic declaration's per-call instantiation binds the argument's own
+  // type; the resolved signature itself is already instantiated.
+  if (declaration.typeParameters !== undefined && declaration.typeParameters.nodes.length > 0)
+    return true;
+  return isJsSourceFileName(ts.getSourceFileOfNode(declaration).fileName);
+};
+
+/** Whether the diagnostic at `node` names a target whose type is a JSDoc
+ * annotation: a `@type` on a JavaScript binding or class field (the field's
+ * own declaration, or a write through it). These are the targets a checked
+ * JavaScript file stores Node's value in: the annotation is advisory, while
+ * a type the checker inferred keeps its diagnostic. */
+const jsJSDocTypedStorageTarget = (node: ts.Node, program: ts.Program): boolean => {
+  const checker = program.getTypeChecker();
+  if (
+    ts.isIdentifier(node) &&
+    node.parent !== undefined &&
+    ts.isPropertyDeclaration(node.parent) &&
+    node.parent.name === node
+  )
+    return jsFieldDeclaresTypeTag(node.parent);
+  if (ts.isIdentifier(node)) {
+    const decl = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (decl === undefined || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name))
+      return false;
+    return decl.parent?.parent !== undefined && jsTypeTagIn(decl, decl.parent.parent.pos);
+  }
+  if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)) {
+    const symbol = checker.getSymbolAtLocation(node.name);
+    if (symbol === undefined) return false;
+    return jsFieldDeclaringClass(symbol) !== undefined;
+  }
+  return false;
+};
+
 /** Whether `node` is the target of a write into a JavaScript binding or
  * field whose storage follows the values the program writes: a JSDoc-typed
- * target, or an unannotated `let`/`var`. TS2739 is the elaborated form of
- * the assignability diagnostics for a class or record target; in JavaScript
- * the value is legal and the storage follows what the program writes
- * (analyzeJsWidenedBindings and analyzeJsWidenedFields). The same holds
- * for a write through a JavaScript accessor (jsAccessorWriteTarget) and a
- * value appended to a JSDoc-typed array field (jsArrayFieldAppend). A
- * `const` keeps its inferred type, and a write the scans do not reach keeps
- * the code's triage decision, which refuses it instead of failing in the
- * lowering. */
-const jsStorageWriteTarget = (node: ts.Node, d: ts.Diagnostic, program: ts.Program): boolean => {
+ * target, or an unannotated `let`/`var`. TS2739/TS2741 are the elaborated
+ * form of the assignability diagnostics for a class or record target; in
+ * JavaScript the value is legal — Node checks no declared type — and the
+ * storage follows what the program stores (analyzeJsWidenedBindings and
+ * analyzeJsWidenedFields). The same holds for a write through a JavaScript
+ * accessor (jsAccessorWriteTarget), a value appended to a JSDoc-typed array
+ * field (jsArrayFieldAppend), and a JSDoc-typed class field's initializer.
+ * A `const` still takes the storage its initializer has; only its later
+ * assignments stay refused. A write the scans do not reach keeps the code's
+ * triage decision, which refuses it instead of failing in the lowering. */
+const jsStorageWriteTarget = (
+  node: ts.Node,
+  d: ts.Diagnostic,
+  program: ts.Program,
+  projectCheckJs?: boolean,
+): boolean => {
   if (jsAccessorWriteTarget(node, program) || jsArrayFieldAppend(node, d, program)) return true;
+  // A JSDoc-typed class field's initializer (`/** @type {{...}} */ field =
+  // {...}`): the checker reports the missing properties at the field's name,
+  // and the field holds the value the initializer produced
+  // (analyzeJsWidenedFields).
+  if (
+    ts.isIdentifier(node) &&
+    node.parent !== undefined &&
+    ts.isPropertyDeclaration(node.parent) &&
+    node.parent.name === node &&
+    node.parent.initializer !== undefined &&
+    jsFieldDeclaresTypeTag(node.parent)
+  )
+    return true;
+  // A call argument whose destination slot the lowering can widen (the
+  // callee's parameter, a generic instantiation that binds the argument's
+  // own type, or a push/unshift array receiver): Node passes the value
+  // whatever the declaration says. A destination it cannot widen keeps its
+  // refusal, so an admitted site never lands in a checked conversion.
+  if (jsWidenableArgument(node, program)) return true;
+  // A checked JavaScript file admits only a target the project's own JSDoc
+  // annotation typed: that annotation is the project's promise about the
+  // value, and Node stores the value regardless. A target the checker
+  // inferred (an unannotated `var` assigned a frozen object) keeps its
+  // diagnostic, so the ordinary refusal still names the construct.
+  if (
+    isCheckedJsSourceFile(ts.getSourceFileOfNode(node), projectCheckJs === true) &&
+    !jsJSDocTypedStorageTarget(node, program)
+  )
+    return false;
   if (!jsWideningWriteTarget(node)) return false;
   const checker = program.getTypeChecker();
   if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)) {
@@ -1759,22 +1868,23 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
     ),
   ],
   // 2322's elaborated form when the target is a class or record: the value
-  // lacks a required property. In JavaScript the assignment is legal, and
-  // the storage follows the values the program writes to it
+  // lacks a required property (2741 when it lacks one). Node checks no
+  // declared type, so in JavaScript the value is legal: the storage follows
+  // the value the program stores in the JSDoc-typed target
   // (analyzeJsWidenedBindings and analyzeJsWidenedFields), including a
   // JavaScript accessor pair's values and the elements a program appends to
-  // a JSDoc-typed array field. Every other 2739 site keeps its triage row.
+  // a JSDoc-typed array field. A checked JavaScript file takes the row too.
+  // Every other 2739 site keeps its triage row.
   [
     2739,
     at(
       jsStorageWriteTarget,
-      inCheckedJs(
-        WIDEN("the storage follows the values a JavaScript program writes to a typed target", [
-          "tests/corpus/jsdoc-field-foreign-instance/main.js",
-          "tests/corpus/js-frozen-object-reassignment.js",
-          "tests/corpus/jsdoc-accessor-and-array-field-writes/main.ts",
-        ]),
-      ),
+      WIDEN("the storage follows the value a JavaScript program stores in a typed target", [
+        "tests/corpus/jsdoc-field-foreign-instance/main.js",
+        "tests/corpus/js-frozen-object-reassignment.js",
+        "tests/corpus/jsdoc-accessor-and-array-field-writes/main.ts",
+        "tests/corpus/jsdoc-missing-property/main.js",
+      ]),
     ),
   ],
   // for-in's head, both sides. Node assigns the key string to the head's
@@ -1891,15 +2001,34 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
       ]),
     ),
   ], // 2322's elaborated form
+  // 2740's sibling elaboration, and 2739's: the value lacks ONE required
+  // property. In an unchecked JavaScript file every site keeps the checker
+  // opinion it always had (the WebAssembly and crypto error-handling
+  // programs pass builtin options that miss a property on purpose). In a
+  // checked file a JSDoc-typed target takes the storage the value has (the
+  // row above) and a call argument whose destination the lowering widens
+  // passes, as Node does; every other checked site keeps the diagnostic.
   [
     2741,
-    inCheckedJs(
-      CHECKER(DYNAMIC_SHAPE, [
-        "tests/corpus/webassembly-jsapi.mjs",
-        "tests/corpus/5446-crypto-secret-key-errors.js",
-      ]),
-    ),
-  ], // 2740's sibling elaboration
+    {
+      ...at(
+        (node, d, program, projectCheckJs) =>
+          !isCheckedJsSourceFile(ts.getSourceFileOfNode(node), projectCheckJs === true) ||
+          jsStorageWriteTarget(node, d, program, projectCheckJs) ||
+          jsWidenableArgument(node, program),
+        WIDEN("the storage follows the value a JavaScript program stores in a typed target", [
+          "tests/corpus/jsdoc-missing-property/main.js",
+          "tests/corpus/jsdoc-argument-missing-property/main.js",
+          "tests/corpus/webassembly-jsapi.mjs",
+          "tests/corpus/5446-crypto-secret-key-errors.js",
+        ]),
+      ),
+      viewAt: (node, _d, _program, projectCheckJs) =>
+        isCheckedJsSourceFile(ts.getSourceFileOfNode(node), projectCheckJs === true)
+          ? "widen"
+          : "checker",
+    },
+  ],
   [
     2559,
     inCheckedJs(

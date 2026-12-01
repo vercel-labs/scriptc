@@ -1035,6 +1035,10 @@ jobs:
           name: ci-native-linux-x64-gnu
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz"
+      # three/webgpu reaches a Node island through a void-typed call read
+      # (SC1090); the lane installs the pack the island needs, as the
+      # canary-postmerge lane does.
+      - uses: ./.github/actions/libnode
       - run: pnpm test tests/harness/three.test.ts -t "'nodes' runs statically through LLVM on 'native'"
       - name: Keep the failure report
         if: failure()

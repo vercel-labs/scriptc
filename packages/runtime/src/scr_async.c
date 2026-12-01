@@ -4507,8 +4507,8 @@ void scr_promise_fulfill_str(ScrPromise *p, ScrStr *v) {
   p->state = SCR_PROM_FULFILLED;
   p->payload_kind = SCR_EXC_STR;
   p->payload = v; /* ownership moves in */
-  p->retain_fn = (void *(*)(void *))scr_str_retain;
-  p->release_fn = (void (*)(void *))scr_str_release;
+  p->retain_fn = scr_str_retain_v;
+  p->release_fn = scr_str_release_v;
   scr_promise_settle_wake(p);
 }
 ScrStr *scr_await_str(ScrPromise *p) {

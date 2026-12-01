@@ -65,14 +65,16 @@ export function lowerChildMethodCall(
       loc,
     };
   }
-  // child.removeAllListeners([event]) and child.listenerCount(event): Node's
-  // ChildProcess extends EventEmitter, and the runtime keeps one live list
-  // per event for both lanes. Lower them through the checked-dynamic child
-  // dispatch (the same code the JavaScript lane uses), so a typed program
-  // compiles them and answers Node's removals and counts.
+  // child.removeAllListeners([event]) and
+  // child.listenerCount(event[, listener]): Node's ChildProcess extends
+  // EventEmitter, and the runtime keeps one live list per event for both
+  // lanes. Lower them through the checked-dynamic child dispatch (the same
+  // code the JavaScript lane uses), so a typed program compiles them and
+  // answers Node's removals and counts — including the listener filter.
+  const listenerArgs = name === "listenerCount" ? 2 : 1;
   if (
     (name === "removeAllListeners" || name === "listenerCount") &&
-    call.arguments.nodes.length <= 1 &&
+    call.arguments.nodes.length <= listenerArgs &&
     !call.arguments.nodes.some(ts.isSpreadElement)
   ) {
     const invoke: IrExpr = {

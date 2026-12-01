@@ -181,11 +181,7 @@ import {
   type ScrDiagnostic,
 } from "./diagnostics/diagnostic.js";
 import { libnodeCacheKey, libnodeTarget } from "./node-islands/libnode.js";
-import {
-  emittedSourcePath,
-  loadLibraryProfile,
-  type LibraryProfile,
-} from "./library/library-profile.js";
+import { loadLibraryProfile, type LibraryProfile } from "./library/library-profile.js";
 import { clearFenceEvalCaches, decorateLibraryRefusals } from "./library/fence-eval.js";
 import {
   canonicalModuleGraph,
@@ -3136,9 +3132,7 @@ async function compileLibraryTracked(
       // A dev library carries the sources a dev executable does, so native
       // debuggers and stack frames name the TypeScript lines.
       ...(carriesDebugSources(profile.optimization, false) ? { debugSources: sourceTexts } : {}),
-      ...(profile.filePrefixMap.length === 0
-        ? {}
-        : { sourcePathMap: (file: string) => emittedSourcePath(profile, file) }),
+      ...(profile.filePrefixMap.length === 0 ? {} : { sourcePathMap: profile }),
     });
     timing("llvm-emit", {
       output_bytes:

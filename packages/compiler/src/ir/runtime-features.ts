@@ -2897,6 +2897,11 @@ const RUNTIME_FEATURE_RULES = {
           node.executor.type.params[1].params[0] !== undefined &&
           node.executor.type.params[1].params[0].kind === "dyn"
         );
+      /* Promise.reject with a checked-dynamic reason: the reason rides the
+       * promise's REF payload and the default unhandled-rejection report
+       * renders it through this build's scr_urj_reason_text. */
+      if (node.kind === "intrinsic" && node.name === "promise.reject")
+        return node.args[0] !== undefined && node.args[0].type.kind === "dyn";
       if (node.kind !== "promiseWithResolvers" || node.type.kind !== "record") return false;
       const shape = tables().records.get(node.type.shapeId);
       const promT = shape?.fields.find((f) => f.name === "promise")?.type;

@@ -4,5 +4,6 @@
   "moduleVersion": 137,
   "configureFlags": ["--shared", "--ninja"],
   "linuxConfigureFlags": ["--partly-static"],
+  "linuxLinkFlags": ["-Wl,-Bsymbolic-functions"],
   "icu": "full"
 }

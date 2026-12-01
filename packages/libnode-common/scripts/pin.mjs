@@ -29,6 +29,7 @@ const BUILD_RECIPE = 1;
  *   moduleVersion: number,
  *   configureFlags: string[],
  *   linuxConfigureFlags?: string[],
+ *   linuxLinkFlags?: string[],
  *   icu: "full" | "small",
  * }} LibnodePin
  */
@@ -55,6 +56,12 @@ export function readPin() {
 export function configureFlagsFor(platform, pin = readPin()) {
   const extra = platformInfo(platform).os === "linux" ? (pin.linuxConfigureFlags ?? []) : [];
   return [...pin.configureFlags, ...extra];
+}
+
+/** Additional linker flags for libnode itself. Linux uses this because Node's
+ * configure script has no general pass-through for shared-library link flags. */
+export function linkFlagsFor(platform, pin = readPin()) {
+  return platformInfo(platform).os === "linux" ? (pin.linuxLinkFlags ?? []) : [];
 }
 
 /** Pack platforms: the npm package suffix, the Node `os`/`arch`, and the
@@ -142,6 +149,7 @@ export function libnodeCacheKey(platform, toolchain = process.env.SCRIPTC_LIBNOD
       nodeVersion: pin.nodeVersion,
       tarballSha256: pin.tarballSha256,
       configureFlags: configureFlagsFor(platform, pin),
+      linkFlags: linkFlagsFor(platform, pin),
       icu: pin.icu,
       platform,
       toolchain: toolchain ?? "default",

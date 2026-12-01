@@ -21,7 +21,14 @@
  * hand, this is the bridge-only rebuild path (seconds) and the way a
  * self-builder pairs the bridge with a compatible Node build of their own. */
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,6 +83,16 @@ export function buildBridge({ headers, libnode, out, cxx }) {
   const darwin = process.platform === "darwin";
   const compiler = cxx ?? process.env.CXX ?? (darwin ? "clang++" : "g++");
   const staticCxx = !darwin && cxxRuntimeDependencies(elfRequirements(libnode)).length === 0;
+  let staticCxxArchive = null;
+  if (staticCxx) {
+    const resolved = execFileSync(compiler, ["-print-file-name=libstdc++.a"], {
+      encoding: "utf8",
+    }).trim();
+    if (!existsSync(resolved)) {
+      throw new Error(`${compiler} does not provide a static libstdc++ archive for the bridge`);
+    }
+    staticCxxArchive = resolved;
+  }
   const link = darwin
     ? [
         "-dynamiclib",
@@ -85,6 +102,9 @@ export function buildBridge({ headers, libnode, out, cxx }) {
       ]
     : [
         "-shared",
+        // Archive members must be selected before libnode can satisfy the same symbols;
+        // otherwise stripping or binding libnode can remove definitions the bridge used.
+        ...(staticCxxArchive === null ? [] : [staticCxxArchive]),
         `-L${dirname(libnode)}`,
         `-l:${basename(libnode)}`,
         // The statically linked C++ runtime stays private to the bridge:

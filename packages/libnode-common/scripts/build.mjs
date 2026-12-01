@@ -50,6 +50,7 @@ import {
   bridgeHash,
   configureFlagsFor,
   libnodeCacheKey,
+  linkFlagsFor,
   packFileNames,
   platformInfo,
   readPin,
@@ -105,6 +106,20 @@ function moduleVersionOf(headers) {
   return Number(/#define NODE_MODULE_VERSION (\d+)/.exec(text)?.[1]);
 }
 
+/** Adds pin-controlled link flags to the generated libnode link. Node's
+ * configure script has no general LDFLAGS pass-through for this target. */
+function applyLinkFlags(tree, platform, pin) {
+  const flags = linkFlagsFor(platform, pin);
+  if (flags.length === 0) return;
+  const ninjaPath = join(tree, "out", "Release", "obj", "libnode.ninja");
+  const text = readFileSync(ninjaPath, "utf8");
+  const match = /^ldflags =[^\n]*$/m.exec(text);
+  if (match === null) throw new Error(`no ldflags line in ${ninjaPath}`);
+  const missing = flags.filter((flag) => !match[0].split(/\s+/).includes(flag));
+  if (missing.length === 0) return;
+  writeFileSync(ninjaPath, text.replace(match[0], `${match[0]} ${missing.join(" ")}`));
+}
+
 /** Configures and builds libnode in `tree`, then stages it into `stage`. */
 function buildLibnode(tree, stage, platform, pin) {
   const { os } = platformInfo(platform);
@@ -124,6 +139,7 @@ function buildLibnode(tree, stage, platform, pin) {
       .endsWith(`configure ${flags.join(" ")}`);
   const started = Date.now();
   if (!configured) run("./configure", flags, { cwd: tree });
+  applyLinkFlags(tree, platform, pin);
   const gypi = readFileSync(join(tree, "config.gypi"), "utf8");
   for (const [setting, expected] of [
     ["node_shared", "true"],
@@ -215,6 +231,7 @@ function buildLibnode(tree, stage, platform, pin) {
         nodeVersion: pin.nodeVersion,
         moduleVersion,
         configureFlags: flags,
+        linkFlags: linkFlagsFor(platform, pin),
         icu: pin.icu,
         toolchain: process.env.SCRIPTC_LIBNODE_TOOLCHAIN ?? "default",
         buildSeconds,

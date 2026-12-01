@@ -480,6 +480,17 @@ bool g_trace = false; // SCRIPTC_NODE_ISLANDS_TRACE=loop: the I/O state on stder
 bool g_dispatched = false; // the runtime's stations ran this iteration
 std::unordered_map<int, PollEntry *> g_polls;
 
+struct IoMirror {
+  bool valid = false;
+  int nfds = 0;
+  int fds[SCR_NODE_IO_MAX_FDS] = {};
+  int alive = 0;
+  int ready = 0;
+  int cap_ms = -1;
+};
+
+IoMirror g_io_mirror;
+
 void Dispatch() {
   if (g_dispatched) return;
   g_dispatched = true;
@@ -541,39 +552,53 @@ void SyncIo(int phase) {
     for (int i = 0; i < state.nfds; i++) std::fprintf(stderr, "%s%d", i ? "," : "", state.fds[i]);
     std::fprintf(stderr, "\n");
   }
-  uv_loop_t *loop = g_setup->event_loop();
-  for (auto &entry : g_polls) entry.second->seen = false;
-  for (int i = 0; i < state.nfds; i++) {
-    int fd = state.fds[i];
-    auto found = g_polls.find(fd);
-    PollEntry *entry;
-    if (found != g_polls.end()) {
-      entry = found->second;
-    } else {
-      entry = new PollEntry();
-      entry->fd = fd;
-      entry->active = false;
-      if (uv_poll_init(loop, &entry->handle, fd) != 0) {
-        delete entry;
-        continue;
+  const bool unchanged = g_io_mirror.valid && g_io_mirror.nfds == state.nfds &&
+                         g_io_mirror.alive == state.alive && g_io_mirror.ready == state.ready &&
+                         g_io_mirror.cap_ms == state.cap_ms &&
+                         std::memcmp(g_io_mirror.fds, state.fds, sizeof(int) * state.nfds) == 0;
+  if (!unchanged) {
+    uv_loop_t *loop = g_setup->event_loop();
+    for (auto &entry : g_polls) entry.second->seen = false;
+    for (int i = 0; i < state.nfds; i++) {
+      int fd = state.fds[i];
+      auto found = g_polls.find(fd);
+      PollEntry *entry;
+      if (found != g_polls.end()) {
+        entry = found->second;
+      } else {
+        entry = new PollEntry();
+        entry->fd = fd;
+        entry->active = false;
+        if (uv_poll_init(loop, &entry->handle, fd) != 0) {
+          delete entry;
+          continue;
+        }
+        entry->handle.data = entry;
+        uv_unref(reinterpret_cast<uv_handle_t *>(&entry->handle));
+        g_polls.emplace(fd, entry);
       }
-      entry->handle.data = entry;
-      uv_unref(reinterpret_cast<uv_handle_t *>(&entry->handle));
-      g_polls.emplace(fd, entry);
+      entry->seen = true;
+      if (!entry->active && uv_poll_start(&entry->handle, UV_READABLE, OnPoll) == 0)
+        entry->active = true;
     }
-    entry->seen = true;
-    if (!entry->active && uv_poll_start(&entry->handle, UV_READABLE, OnPoll) == 0)
-      entry->active = true;
+    for (auto &it : g_polls) {
+      if (it.second->seen || !it.second->active) continue;
+      uv_poll_stop(&it.second->handle);
+      it.second->active = false;
+    }
+    if (state.alive) uv_ref(reinterpret_cast<uv_handle_t *>(&g_prepare));
+    else uv_unref(reinterpret_cast<uv_handle_t *>(&g_prepare));
+    if (state.ready) uv_idle_start(&g_idle, OnIdle);
+    else uv_idle_stop(&g_idle);
+    g_io_mirror.valid = true;
+    g_io_mirror.nfds = state.nfds;
+    std::memset(g_io_mirror.fds, 0, sizeof(g_io_mirror.fds));
+    std::memcpy(g_io_mirror.fds, state.fds, sizeof(int) * state.nfds);
+    g_io_mirror.alive = state.alive;
+    g_io_mirror.ready = state.ready;
+    g_io_mirror.cap_ms = state.cap_ms;
   }
-  for (auto &it : g_polls) {
-    if (it.second->seen || !it.second->active) continue;
-    uv_poll_stop(&it.second->handle);
-    it.second->active = false;
-  }
-  if (state.alive) uv_ref(reinterpret_cast<uv_handle_t *>(&g_prepare));
-  else uv_unref(reinterpret_cast<uv_handle_t *>(&g_prepare));
-  if (state.ready) uv_idle_start(&g_idle, OnIdle);
-  else uv_idle_stop(&g_idle);
+  // The cap timer is one-shot: even an unchanged state must restart it after OnCap.
   if (state.cap_ms >= 0) {
     if (!uv_is_active(reinterpret_cast<uv_handle_t *>(&g_cap)))
       uv_timer_start(&g_cap, OnCap, static_cast<uint64_t>(state.cap_ms), 0);
@@ -608,6 +633,7 @@ void HostLoop() {
   const char *trace = std::getenv("SCRIPTC_NODE_ISLANDS_TRACE");
   g_trace = trace != nullptr && std::strcmp(trace, "loop") == 0;
   g_hosted = true;
+  g_io_mirror.valid = false;
   SyncIo(SCR_NODE_IO_JOBS);
 }
 

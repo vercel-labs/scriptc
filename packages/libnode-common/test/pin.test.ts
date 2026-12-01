@@ -9,6 +9,7 @@ import {
   configureFlagsFor,
   isReleasePackManifest,
   libnodeCacheKey,
+  linkFlagsFor,
   packFileNames,
   readPin,
   repoRoot,
@@ -22,8 +23,15 @@ const readJson = (path: string) => JSON.parse(readFileSync(join(repoRoot, path),
 describe("the libnode pin", () => {
   test("is the repository's pinned Node release", () => {
     const pin = readPin();
-    expect(pin.nodeVersion).toBe(readJson("internal/compatibility/node-v24.json").version);
-    expect(pin.nodeVersion).toBe(readFileSync(join(repoRoot, ".node-version"), "utf8").trim());
+    // The embedded runtime may take a newer patch release than the compatibility
+    // oracle and development runtime; the minor line must remain the pinned one.
+    const minor = (version: string) => version.split(".").slice(0, 2).join(".");
+    expect(minor(pin.nodeVersion)).toBe(
+      minor(readJson("internal/compatibility/node-v24.json").version),
+    );
+    expect(minor(pin.nodeVersion)).toBe(
+      minor(readFileSync(join(repoRoot, ".node-version"), "utf8").trim()),
+    );
     expect(pin.tarballSha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -48,8 +56,11 @@ describe("the libnode pin", () => {
       ...pin.configureFlags,
       "--partly-static",
     ]);
+    expect(pin.linuxLinkFlags).toContain("-Wl,-Bsymbolic-functions");
+    expect(linkFlagsFor("linux-x64-gnu", pin)).toEqual(["-Wl,-Bsymbolic-functions"]);
     // macOS has no libstdc++ to carry.
     expect(configureFlagsFor("darwin-arm64", pin)).toEqual(pin.configureFlags);
+    expect(linkFlagsFor("darwin-arm64", pin)).toEqual([]);
   });
 });
 

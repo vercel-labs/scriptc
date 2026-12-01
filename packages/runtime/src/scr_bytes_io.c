@@ -2671,6 +2671,25 @@ static ScrBytes *scr_buffer_from_dyn_str(const ScrStr *s, const ScrStr *encoding
   return out;
 }
 
+/* The bytes a view covers, as Buffer.from answers them: a TypedArray or a
+ * DataView copies its raw window (byteOffset/byteLength) whatever its
+ * element type — a Uint16Array's elements are not narrowed to Uint8 bytes.
+ * Shared storage is read through scr_bytes_copy, the same relaxed-atomic
+ * copy the other readers use. +1; NULL after OOM. */
+static ScrBytes *scr_buffer_from_view(const ScrBytes *view) {
+  size_t bytes = view->len * scr_bytes_elem_size(view->elem);
+  const ScrBytes *source = view;
+  ScrBytes *copy = NULL;
+  if (view->shared) {
+    copy = scr_bytes_copy(view);
+    if (!copy) return NULL;
+    source = copy;
+  }
+  ScrBytes *out = scr_bytes_from_data(source->data, bytes);
+  scr_bytes_release(copy);
+  return out;
+}
+
 /* Buffer.from(value) and Buffer.from(value, second[, third]) for a value
  * that is not a string or an ArrayBuffer. Node's own from() recursion: an
  * object's valueOf() answer that is a string or an object converts with the
@@ -2692,7 +2711,7 @@ static ScrBytes *scr_buffer_from_dyn_impl(const ScrDyn *value, const ScrStr *enc
   if (scr_buffer_storage_is(value))
     return second ? scr_buffer_from_storage(value, second, third)
                   : scr_buffer_from_storage(value, NULL, NULL);
-  if (value->kind == SCR_DYN_BYTES) return scr_bytes_convert(SCR_BYTES_U8, value->v.bytes);
+  if (value->kind == SCR_DYN_BYTES) return scr_buffer_from_view(value->v.bytes);
   if (value->kind == SCR_DYN_ARR || (value->kind == SCR_DYN_TYPED_REF &&
       scr_dyn_typed_ref_array_ops(value) != NULL)) {
     ScrDyn *materialized;

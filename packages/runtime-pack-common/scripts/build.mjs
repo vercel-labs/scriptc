@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { availableParallelism, tmpdir } from "node:os";
 import { existsSync } from "node:fs";
@@ -51,6 +51,50 @@ if (!packageRoot || !configText)
   throw new Error("runtime-pack build requires package wrapper configuration");
 const config = JSON.parse(configText);
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+
+/** The revision this pack is built from, recorded in the manifest so a
+ * compiler that cannot serve a feature from the pack (SC3002) can name the
+ * pack's tree instead of reading as a compiler bug. The commit date, not the
+ * wall clock, keeps two builds of one tree byte-identical; a dirty tree is
+ * marked. A build outside a git checkout (an unpacked tarball) records
+ * "unknown". */
+function packProvenance() {
+  try {
+    const commit = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const date = execFileSync("git", ["-C", repoRoot, "show", "-s", "--format=%cI", commit], {
+      encoding: "utf8",
+    }).trim();
+    // Only the sources the pack is made of: a release stamps package.json
+    // versions before building, and that is not a source change.
+    const status = execFileSync(
+      "git",
+      [
+        "-C",
+        repoRoot,
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+        "--",
+        "packages/runtime",
+        "packages/runtime-pack-common",
+        "packages/runtime-darwin-arm64/scripts",
+        "packages/runtime-linux-x64-gnu/scripts",
+        "packages/runtime-linux-arm64-gnu/scripts",
+        "packages/runtime-linux-x64-musl/scripts",
+        "packages/runtime-linux-arm64-musl/scripts",
+        "packages/runtime-darwin-x64/scripts",
+        "packages/runtime-win32-x64-msvc/scripts",
+      ],
+      { encoding: "utf8" },
+    );
+    return { commit, date, dirty: status.trim().length > 0 };
+  } catch {
+    return { commit: "unknown", date: "", dirty: true };
+  }
+}
+
 const runtimeRoot = join(repoRoot, "packages/runtime");
 const runtimeSrc = join(runtimeRoot, "src");
 const vendorRoot = join(runtimeRoot, "vendor");
@@ -898,6 +942,7 @@ async function build() {
       format: 1,
       package: packageManifest.name,
       version: packageManifest.version,
+      built_from: packProvenance(),
       target: matrix.target,
       runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
       compiler: {

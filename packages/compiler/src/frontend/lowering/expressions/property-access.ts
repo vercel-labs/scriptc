@@ -4479,20 +4479,33 @@ function staticRegexFlagsOf(lowerer: Lowerer, node: ts.Expression): string | nul
 }
 
 /** The ONE expression a helper returns when that is all it can return: an
- * arrow's expression body, or a block body whose return statements carry an
- * expression at exactly one place (other returns answer undefined and give
- * no match). `X ?? undefined` and `X || undefined` unwrap to X. */
+ * arrow's expression body, or a block body whose returns carry an expression
+ * at exactly one place (other returns answer undefined and give no match).
+ * EVERY return in the body counts, nested in an `if` or a loop as much as at
+ * the top: a nested return runs on its own path, and trusting the top-level
+ * return alone would name the other pattern's groups on a match the nested
+ * one produced. `X ?? undefined` and `X || undefined` unwrap to X. */
 function returnedMatchExpression(body: ts.ConciseBody): ts.Expression | null {
   if (!ts.isBlock(body)) return unwrapUndefinedDefault(body);
   let found: ts.Expression | null = null;
-  for (const stmt of body.statements.nodes) {
-    if (!ts.isReturnStatement(stmt)) continue;
-    const expr = stmt.expression;
-    if (expr === undefined) continue;
-    if (found !== null) return null;
-    found = expr;
-  }
-  return found === null ? null : unwrapUndefinedDefault(found);
+  let ambiguous = false;
+  const visit = (node: ts.Node): void => {
+    if (ambiguous) return;
+    if (ts.isReturnStatement(node)) {
+      if (node.expression !== undefined) {
+        if (found !== null) ambiguous = true;
+        else found = node.expression;
+      }
+      return;
+    }
+    // A nested function runs later (or not at all) and a class body is its
+    // own scope: their returns are not this body's.
+    if (ts.isFunctionLike(node) || ts.isClassDeclaration(node) || ts.isClassExpression(node))
+      return;
+    ts.forEachChild(node, visit);
+  };
+  for (const stmt of body.statements.nodes) visit(stmt);
+  return ambiguous || found === null ? null : unwrapUndefinedDefault(found);
 }
 
 function unwrapUndefinedDefault(expr: ts.Expression): ts.Expression | null {

@@ -230,6 +230,37 @@ console.log(/${"(a)".repeat(300)}/.test("a"));
     expect(codes).toContain("SC2020");
   });
 
+  test("a conditional helper's match is not traced through one of its returns", async () => {
+    // The early return sits inside an `if`; tracing only the body's top-level
+    // return would trust the other regex's group names on a match the early
+    // return produced. Without a trace the read answers the runtime match's
+    // own groups (Node's "undefined 123") or is refused — it never projects
+    // the top-level return's `a` key onto the `b` match.
+    const run = await runProgram(
+      "conditional-helper.js",
+      [
+        "const A = new RegExp('(?<a>[a-z]+)');",
+        "const B = new RegExp('(?<b>[0-9]+)');",
+        "function pick(text, useB) {",
+        "  if (useB) return B.exec(text);",
+        "  return A.exec(text);",
+        "}",
+        "const m = pick('123', true);",
+        "if (m !== null && m.groups !== undefined) console.log(m.groups['a'], m.groups['b']);",
+        "",
+      ].join("\n"),
+    );
+    expect(run.stdout).not.toBe("123 undefined\n");
+    if (run.code === 0) {
+      expect(run.stdout).toBe("undefined 123\n");
+    } else {
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain(
+        "'RegExpExecArray.groups' is part of the standard library types but has no scriptc lowering yet",
+      );
+    }
+  });
+
   test("repeated const references do not make the pattern fold exponential", async () => {
     // Every level references the previous one 1000 times, annotated `string`
     // so the checker does no literal-type work: without a memo each

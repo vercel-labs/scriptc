@@ -164,13 +164,18 @@ test("the forms the tuple form does not take stay refused by name", async () => 
       console.log(a.v, b.title);
     `),
   ).toMatch(/^SC2020: 'Promise\.all over this argument shape'/);
+  // #4445 lowers Promise.all over a Set of promises (the corpus row
+  // tests/corpus/promise-all-set.ts is Node-compared), so this form compiles
+  // and joins the set instead of being refused.
   expect(
-    await refusalOf(`
+    (
+      await compileSource(`
       const pending = new Set<Promise<number>>();
       const values = await Promise.all(pending);
       console.log(values.length);
-    `),
-  ).toMatch(/^SC2020: 'Promise\.all over this argument shape'/);
+    `)
+    ).ok,
+  ).toBe(true);
   expect(
     await refusalOf(`
       const settled = await Promise.allSettled([]);

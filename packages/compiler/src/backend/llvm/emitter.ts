@@ -2054,6 +2054,11 @@ export class LlEmitter {
    * Promise.withResolvers): main runs the event loop, whose end reports an
    * unhandled rejection as Node does, even without async functions. */
   usesPromises = false;
+  /** A lib call schedules work on the event loop from the synchronous main
+   * body (fs.Utf8Stream's open completion and its events): main must run
+   * the loop even in a program with no timers, promises or async functions,
+   * or that work never runs. */
+  needsLoop = false;
   /** The program calls mock.timers members (moduleUsesMockTimers): timer
    * calls emit scr_test.c's mock-aware entry points. */
   readonly mockTimers: boolean;
@@ -6575,7 +6580,10 @@ export class LlEmitter {
         layout = this.nullableUnions.fieldBase(arm.shapeId) === 2 ? "record:tagged;" : "record:";
         for (let i = 0; i <= index; i++) {
           const type = shape.fields[i]!.type;
-          layout += `${llFieldType(type, this.inlineUnions.record(type))};`;
+          // An optional field's slot carries its presence, so two shapes
+          // whose fields differ only in optionality do not share offsets:
+          // a shared read block would read one shape's slot in the other.
+          layout += `${llFieldType(type, this.inlineUnions.record(type))}${shape.fields[i]!.optional ? "opt" : ""};`;
         }
       }
       const group = groups.get(layout);

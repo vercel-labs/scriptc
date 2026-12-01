@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { SANITIZER_FLAG } from "./sanitizer-checks.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
@@ -4597,9 +4598,14 @@ process.exit(result.status ?? 1);
         const runtimeCompiles = invocations.filter((args) =>
           args.some((arg) => arg.endsWith("/scr_cycle.c")),
         );
-        expect(runtimeCompiles).toHaveLength(1);
+        // The trusted instrumented wrapper keeps wrapper-driven builds on the
+        // uncached metadata path (tool-identity.ts
+        // compilerDriverSupportsPersistentCache), so a sanitized build compiles
+        // its runtime units again on every invocation; the posture (O1 + the
+        // sanitizer flag) is the subject here, not the wrapper's object reuse.
+        expect(runtimeCompiles).toHaveLength(cached ? 2 : 1);
         expect(runtimeCompiles[0]!.filter((arg) => /^-O\d$/.test(arg)).at(-1)).toBe("-O1");
-        expect(runtimeCompiles[0]).toContain("-fsanitize=address");
+        expect(runtimeCompiles[0]).toContain(SANITIZER_FLAG);
         expect(runtimeCompiles[0]).toContain("-DSCR_RC_AUDIT");
       } finally {
         for (const [key, value] of previous) {

@@ -16,8 +16,23 @@ console.log(process.nextTick.name, process.nextTick.length);
 
 const tick = process.nextTick;
 tick((a: string, b: number) => console.log("tick", a, b), "one", 2);
-setGlobal((x: string) => console.log("immediate", x), "arg");
-timers.setTimeout(() => console.log("timeout ran"), 1);
+// An immediate and a timeout from the main module have no fixed mutual
+// order: Node 24.22.1 flips them between runs (31 timeout-first / 19
+// immediate-first in 50 runs), and scriptc's binary is always
+// immediate-first. Print the two results in a fixed order once both have
+// run, so the row checks both callbacks without betting on the race.
+const ran: string[] = [];
+const both = (): void => {
+  if (ran.length === 2) console.log(ran.sort().join(","));
+};
+setGlobal((x: string) => {
+  ran.push("immediate " + x);
+  both();
+}, "arg");
+timers.setTimeout(() => {
+  ran.push("timeout ran");
+  both();
+}, 1);
 
 const clear = timers.clearImmediate;
 const cleared = timers.setImmediate(() => console.log("never"));

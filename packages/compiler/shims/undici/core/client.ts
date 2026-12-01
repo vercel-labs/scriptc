@@ -2,6 +2,7 @@
 // one TCP/TLS connection at a time, with keep-alive reuse, a request queue,
 // headers/body/idle timeouts and the same request lifecycle callbacks.
 import type { Socket } from "node:net";
+import type { Readable } from "node:stream";
 import { buildConnector } from "./connector.ts";
 import { channels } from "./diagnostics.ts";
 import { DispatcherBase } from "./dispatcher.ts";
@@ -77,7 +78,7 @@ export class Client extends DispatcherBase {
   /** The streamed uploads in flight. A socket teardown aborts them and
    * frees the connection slot: a source that never yields another chunk
    * must not keep the client busy (and the pool's only slot) forever. */
-  __uploads: { stream: AsyncIterable<Uint8Array | string> }[];
+  __uploads: { stream: Readable }[];
   __sockCounter: number;
   /** Resolvers waiting for the socket's next 'drain' (streamed request
    * bodies). The 'drain' listener in __onConnected flushes them. */

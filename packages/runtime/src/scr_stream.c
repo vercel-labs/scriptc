@@ -1846,6 +1846,19 @@ static void scr_stream_settle_next_waiter(ScrStream *s) {
       scr_st_tick(s, SCR_ST_NEXT_EOF, NULL, NULL);
       return;
     }
+    if (!st->r.ended) {
+      /* Node's iterator reports a readable destroyed before its end as the
+       * eos premature close; destroy(err) reached the errored branch above. */
+      ScrPromise *w = st->r.next_waiter;
+      st->r.next_waiter = NULL;
+      ScrError *err = scr_stream_mkerr("ERR_STREAM_PREMATURE_CLOSE", "Premature close");
+      scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
+                    scr_error_trace_arg());
+      scr_error_release(err);
+      scr_promise_reject_pending(w);
+      scr_promise_release(w);
+      return;
+    }
     ScrPromise *w = st->r.next_waiter;
     st->r.next_waiter = NULL;
     scr_stream_next_fulfill(st, w, NULL, SCR_ENTRY_BYTES);

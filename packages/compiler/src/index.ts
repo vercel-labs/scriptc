@@ -894,6 +894,7 @@ async function compileExecutableNative(
     // The IncomingMessage body bridge (SCR_HTTP_BODY_ITER): the same fact
     // executableLinkFeatures selects the pack's variant with.
     ...(features.httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(features.assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),

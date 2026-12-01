@@ -61,7 +61,10 @@ test("the audited crypto key-type and WebCrypto algorithm boundary is refused wi
       encoding: "utf8",
       env: { ...process.env, SCRIPTC_DEFERRED_REPORT: "0" },
       maxBuffer: 16 * 1024 * 1024,
-      timeout: 20_000,
+      // DH key generation searches for a random prime each run: 0.2 s to
+      // 22 s per run on an idle Linux x64 host, so under a loaded CI runner
+      // the 20 s this test first allowed times out now and then.
+      timeout: 90_000,
     });
     expect(run.stderr).toBe("");
     expect(run.stdout).toBe(

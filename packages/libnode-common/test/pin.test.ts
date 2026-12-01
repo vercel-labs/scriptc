@@ -58,13 +58,23 @@ describe("the libnode pin", () => {
       "--partly-static",
     ]);
     expect(pin.linuxCompileFlags).toContain("-fno-semantic-interposition");
-    expect(compileFlagsFor("linux-x64-gnu", pin)).toEqual(["-fno-semantic-interposition"]);
+    expect(compileFlagsFor("linux-x64-gnu", pin)).toEqual([
+      "-fno-semantic-interposition",
+      "-fvisibility=hidden",
+      "-fvisibility-inlines-hidden",
+    ]);
     expect(pin.linuxLinkFlags).toContain("-Wl,-Bsymbolic-functions");
-    expect(linkFlagsFor("linux-x64-gnu", pin)).toEqual(["-Wl,-Bsymbolic-functions"]);
+    expect(linkFlagsFor("linux-x64-gnu", pin)).toEqual([
+      "-Wl,-Bsymbolic-functions",
+      "-Wl,--gc-sections",
+    ]);
     // macOS has no libstdc++ to carry.
     expect(configureFlagsFor("darwin-arm64", pin)).toEqual(pin.configureFlags);
-    expect(compileFlagsFor("darwin-arm64", pin)).toEqual([]);
-    expect(linkFlagsFor("darwin-arm64", pin)).toEqual([]);
+    expect(compileFlagsFor("darwin-arm64", pin)).toEqual([
+      "-fvisibility=hidden",
+      "-fvisibility-inlines-hidden",
+    ]);
+    expect(linkFlagsFor("darwin-arm64", pin)).toEqual(["-Wl,-dead_strip"]);
   });
 });
 

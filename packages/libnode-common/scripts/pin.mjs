@@ -32,6 +32,8 @@ const BUILD_RECIPE = 2;
  *   linuxConfigureFlags?: string[],
  *   linuxCompileFlags?: string[],
  *   linuxLinkFlags?: string[],
+ *   darwinCompileFlags?: string[],
+ *   darwinLinkFlags?: string[],
  *   icu: "full" | "small",
  * }} LibnodePin
  */
@@ -60,17 +62,23 @@ export function configureFlagsFor(platform, pin = readPin()) {
   return [...pin.configureFlags, ...extra];
 }
 
-/** Additional compilation flags for libnode itself. Linux uses these because
- * a shared library otherwise pays for ELF semantic interposition that the
- * embedded runtime never uses. */
+/** Additional compilation flags for libnode itself. ELF builds use these to
+ * avoid semantic interposition and hide implementation symbols; Mach-O builds
+ * use them to hide the same implementation surface. */
 export function compileFlagsFor(platform, pin = readPin()) {
-  return platformInfo(platform).os === "linux" ? (pin.linuxCompileFlags ?? []) : [];
+  const os = platformInfo(platform).os;
+  if (os === "linux") return pin.linuxCompileFlags ?? [];
+  if (os === "darwin") return pin.darwinCompileFlags ?? [];
+  return [];
 }
 
-/** Additional linker flags for libnode itself. Linux uses this because Node's
- * configure script has no general pass-through for shared-library link flags. */
+/** Additional linker flags for libnode itself. Node's configure script has no
+ * general pass-through for shared-library link flags. */
 export function linkFlagsFor(platform, pin = readPin()) {
-  return platformInfo(platform).os === "linux" ? (pin.linuxLinkFlags ?? []) : [];
+  const os = platformInfo(platform).os;
+  if (os === "linux") return pin.linuxLinkFlags ?? [];
+  if (os === "darwin") return pin.darwinLinkFlags ?? [];
+  return [];
 }
 
 /** Pack platforms: the npm package suffix, the Node `os`/`arch`, and the

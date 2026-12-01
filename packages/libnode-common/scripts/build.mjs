@@ -134,12 +134,31 @@ function compileEnvironment(platform, pin) {
   return { ...process.env, CFLAGS: append("CFLAGS"), CXXFLAGS: append("CXXFLAGS") };
 }
 
+/** node.h exposes the embedder snapshot API but does not mark the class for
+ * shared-library export; the bridge uses that API across the libnode boundary. */
+function patchEmbedderSnapshotDataVisibility(tree) {
+  const header = join(tree, "src", "node.h");
+  const text = readFileSync(header, "utf8");
+  if (text.includes("class NODE_EXTERN_PRIVATE EmbedderSnapshotData")) return;
+  if (!text.includes("class EmbedderSnapshotData {")) {
+    throw new Error(`EmbedderSnapshotData declaration not found in ${header}`);
+  }
+  writeFileSync(
+    header,
+    text.replace(
+      "class EmbedderSnapshotData {",
+      "class NODE_EXTERN_PRIVATE EmbedderSnapshotData {",
+    ),
+  );
+}
+
 /** Configures and builds libnode in `tree`, then stages it into `stage`. */
 function buildLibnode(tree, stage, platform, pin) {
   const { os } = platformInfo(platform);
   if (sourceVersion(tree) !== pin.nodeVersion) {
     throw new Error(`${tree} is Node ${sourceVersion(tree)}, the pin is ${pin.nodeVersion}`);
   }
+  patchEmbedderSnapshotDataVisibility(tree);
   const flags = configureFlagsFor(platform, pin);
   const python = process.env.PYTHON ?? "python3";
   // An earlier tree configured with exactly these flags is reused as is, so

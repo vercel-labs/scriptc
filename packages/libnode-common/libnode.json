@@ -4,7 +4,13 @@
   "moduleVersion": 137,
   "configureFlags": ["--shared", "--ninja"],
   "linuxConfigureFlags": ["--partly-static"],
-  "linuxCompileFlags": ["-fno-semantic-interposition"],
-  "linuxLinkFlags": ["-Wl,-Bsymbolic-functions"],
+  "linuxCompileFlags": [
+    "-fno-semantic-interposition",
+    "-fvisibility=hidden",
+    "-fvisibility-inlines-hidden"
+  ],
+  "linuxLinkFlags": ["-Wl,-Bsymbolic-functions", "-Wl,--gc-sections"],
+  "darwinCompileFlags": ["-fvisibility=hidden", "-fvisibility-inlines-hidden"],
+  "darwinLinkFlags": ["-Wl,-dead_strip"],
   "icu": "full"
 }

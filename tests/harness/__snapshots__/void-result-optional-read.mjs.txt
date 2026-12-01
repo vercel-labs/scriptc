@@ -1,0 +1,6 @@
+void-result-optional-read.mjs:6:21 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  5 | const cb = (req) => req.path === "/admin";
+  6 | console.log(Boolean(cb?.({ path: "/admin" })));
+    |                     ^~~~~~~~~~~~~~~~~~~~~~~~
+  7 | 

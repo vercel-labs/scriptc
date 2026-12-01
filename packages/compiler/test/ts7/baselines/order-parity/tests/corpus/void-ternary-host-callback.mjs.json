@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/void-ternary-host-callback.mjs"
+ ],
+ "diags": []
+}

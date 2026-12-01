@@ -34,6 +34,8 @@ import {
 import { isJsSourceFile, isNodeTypesPath, locOf } from "../../program.js";
 import { lowerPartialAssertion, partialAssertionSite } from "../partial-assertions.js";
 import { hasRuntimeStatics } from "../class-runtime-statics.js";
+import { dynUndefinedExpr } from "../../../ir/build.js";
+import { voidTypedResult, voidValueDropped } from "../../tsc-codes.js";
 import { jsBindingHasOpenWrites } from "../lower-stmts.js";
 import { conditionRunsNothing, constantCondition } from "../constant-conditions.js";
 import { documentedParameter, prototypeAssignedFunction } from "../call-signatures.js";
@@ -241,6 +243,39 @@ export function lowerTernary(
     const constant = constantCondition(lowerer, expr.condition);
     if (constant !== null && conditionRunsNothing(lowerer, expr.condition, cond)) {
       return lowerer.lowerExprExpecting(constant ? expr.whenTrue : expr.whenFalse, expected);
+    }
+    // A void-typed conditional has no value: evaluate the taken arm for its
+    // effect and answer checked-dynamic undefined, because IR forbids a
+    // void-typed ternary (`(err) => err ? reject(err) : resolve()` in a void
+    // host slot).
+    const ownTs = lowerer.typeOf(expr);
+    if (ownTs !== undefined && voidTypedResult(lowerer.checker, ownTs)) {
+      // The condition's arms may answer values the checker erases; when the
+      // conditional's own result is CONSUMED (a test, a binding), join the
+      // arms' real answers checked-dynamically. Only a proven-discarded
+      // conditional runs effect-only.
+      if (!voidValueDropped(lowerer.checker, expr)) {
+        const joinThen = lowerer.lowerExprExpecting(expr.whenTrue, DYN);
+        const joinElse = lowerer.lowerExprExpecting(expr.whenFalse, DYN);
+        return { kind: "ternary", cond, then: joinThen, else_: joinElse, type: DYN, loc };
+      }
+      const thenArm = lowerer.lowerExprExpecting(expr.whenTrue, DYN);
+      const elseArm = lowerer.lowerExprExpecting(expr.whenFalse, DYN);
+      return {
+        kind: "seqExpr",
+        stmts: [
+          {
+            kind: "if",
+            cond,
+            then: [{ kind: "exprStmt", expr: thenArm, loc }],
+            else_: [{ kind: "exprStmt", expr: elseArm, loc }],
+            loc,
+          },
+        ],
+        result: dynUndefinedExpr(loc),
+        type: DYN,
+        loc,
+      };
     }
     // A pattern-position ternary whose leaves spread a variable-length
     // array is the array those leaves build: its length is a run-time

@@ -80,8 +80,14 @@ import {
   jsStoresWrittenValue,
   jsWritableBindingDeclaration,
   operatorOperandNodes,
+  voidCallResultRead,
+  voidCalleeDropsItsAnswer,
+  voidCalleeForm,
+  voidCallProvablyUndefined,
   voidTruthinessHeldCall,
   voidTruthinessNeedsRuntimeValue,
+  voidTypedResult,
+  voidValueDropped,
 } from "../tsc-codes.js";
 import {
   builtinClassKind,
@@ -4040,6 +4046,20 @@ export class Lowerer {
    * performs this call through the checked-dynamic invocation even though
    * the operand itself is the binding. */
   readonly voidTruthinessValueCalls = new Set<ts.CallExpression>();
+  /** The calls whose void-typed result the program reads as a value
+   * (analyzeVoidValueReads): lowering carries the callee's answer through
+   * the checked-dynamic invocation instead of erasing it. */
+  readonly voidValueReadCalls = new Set<ts.CallExpression>();
+  /** The functions whose declared void result forwards a call's value to a
+   * reader (analyzeVoidValueReads): their own return is checked-dynamic
+   * (function-returns.ts), so a caller outside the forwarding body keeps the
+   * answer. */
+  readonly voidForwardingReturnDecls = new Set<ts.SignatureDeclaration>();
+  /** Whether some source reads the value a void-typed call answers
+   * (analyzeVoidValueReads). A program that never does keeps every void
+   * signature's zero-cost shape: no adapter keeps a return its slot drops,
+   * and no view boxes as the function it forwards to. */
+  programHasVoidValueReads = false;
   /** Per file, the `const` names that may denote a built-in object, for
    * the syntactic test in front of the write detection
    * (builtin-member-writes.ts): a function of the file alone. */
@@ -7013,6 +7033,12 @@ export class Lowerer {
     "jsWidenedAccessors",
     "jsWidenedReturnDecls",
     "voidTruthinessValueCalls",
+    // The void-value-read prepass (analyzeVoidValueReads): a pure function of
+    // the program's syntax and symbols, computed again before any unit
+    // lowers.
+    "programHasVoidValueReads",
+    "voidValueReadCalls",
+    "voidForwardingReturnDecls",
     // Preflight's admitted opinions are a program fact computed before any
     // unit lowers.
     "admittedOpinions",
@@ -11531,6 +11557,256 @@ export class Lowerer {
     }
   }
 
+  /** Keeps a void producer's answer when a reference to it reaches another
+   * call that may observe the answer (a dynamic parameter, a wrapper, a
+   * function-prototype call, a reflective apply, a record/array store, a
+   * call through a void-typed callee). Runs after collectProgram, before any
+   * body lowers: querying types before collection would cache class shapes
+   * too early. */
+  analyzeVoidCallThroughs(parts: FileParts[]): void {
+    let dynamicReads = false;
+    for (const { sf } of parts) {
+      if (sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        // A reference to a void-returning function VALUE can be invoked later
+        // by code that observes the answer: a dynamic parameter slot, a
+        // function-prototype call, a record/array store, or a dynamic call.
+        // (An inline lambda keeps its own return already; only references to
+        // an erased void-typed value need the producer kept.)
+        // The checker's call signatures answer this without mapping the
+        // type, which before collectProgram would cache a shape too early.
+        const checker = this.checker;
+        const voidFuncType = (t: ts.Type): boolean => {
+          const sigs = checker.getSignaturesOfType(t, ts.SignatureKind.Call);
+          return (
+            sigs.length > 0 &&
+            sigs.every(
+              (sig) => (checker.getReturnTypeOfSignature(sig).flags & ts.TypeFlags.Void) !== 0,
+            )
+          );
+        };
+        // A class value is not a callable reference for this purpose: asking
+        // for its call signatures early perturbs checked-JavaScript
+        // constructor inference. Only a reference whose declaration is a
+        // function-like or a variable/property is considered.
+        const bareRef = (n: ts.Expression): ts.Expression => {
+          let e: ts.Expression = n;
+          while (
+            ts.isParenthesizedExpression(e) ||
+            ts.isAsExpression(e) ||
+            ts.isTypeAssertion(e) ||
+            ts.isNonNullExpression(e) ||
+            ts.isSatisfiesExpression(e)
+          )
+            e = e.expression;
+          return e;
+        };
+        const callableRef = (n: ts.Expression): boolean => {
+          if (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return false;
+          const site: ts.Node = bareRef(n);
+          let target: ts.Node = site;
+          if (ts.isPropertyAccessExpression(site)) target = site.name;
+          else if (ts.isElementAccessExpression(site)) {
+            if (!ts.isStringLiteralLike(site.argumentExpression)) return false;
+            target = site.argumentExpression;
+          }
+          const symbol = this.checker.getSymbolAtLocation(target);
+          const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+          if (decl === undefined) return false;
+          return (
+            !ts.isClassDeclaration(decl) &&
+            !ts.isClassExpression(decl) &&
+            !ts.isInterfaceDeclaration(decl) &&
+            !ts.isTypeAliasDeclaration(decl)
+          );
+        };
+        const voidRef = (n: ts.Expression): boolean =>
+          callableRef(n) && voidFuncType(this.typeOf(bareRef(n)));
+        if (ts.isCallExpression(node)) {
+          if (!voidValueDropped(this.checker, node)) {
+            let callee: ts.Node = node.expression;
+            while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+            // A call through a void-typed function value (a getter's answer,
+            // a member, an identifier) may carry a value.
+            if (voidFuncType(this.typeOf(bareRef(callee as ts.Expression)))) dynamicReads = true;
+            // `value.call(...)` / `value.apply(...)`: the receiver is the
+            // void-typed function whose answer the call observes.
+            if (
+              (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
+              voidRef(callee.expression)
+            )
+              dynamicReads = true;
+          }
+          // Any reference to a void-typed function value handed to another
+          // call may be invoked there with its answer observed, however the
+          // receiving call's own result is used.
+          if (node.arguments.nodes.some(voidRef)) dynamicReads = true;
+        }
+        if (ts.isPropertyAssignment(node) && voidRef(node.initializer)) dynamicReads = true;
+        if (ts.isSpreadAssignment(node) && voidRef(node.expression)) dynamicReads = true;
+        if (ts.isSpreadElement(node) && voidRef(node.expression)) dynamicReads = true;
+        if (ts.isArrayLiteralExpression(node) && node.elements.nodes.some(voidRef))
+          dynamicReads = true;
+        return undefined;
+      });
+    }
+    if (dynamicReads) this.programHasVoidValueReads = true;
+  }
+
+  /** Notes the void-typed calls whose result a source reads as a value
+   * (tsc-codes.ts voidCallResultRead), and the functions whose declared
+   * void result forwards a void call to such a reader. Runs before
+   * collectProgram: binding storage and every function's return ABI depend
+   * on it. */
+  analyzeVoidValueReads(parts: FileParts[]): void {
+    for (const { sf } of parts) {
+      if (sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (ts.isCallExpression(node) && voidCallResultRead(node, this.program)) {
+          // The carrier proves only a named function or a method with a
+          // declared void result; every other callee form is refused by the
+          // preflight, and a checked-dynamic method keeps its own dispatch.
+          const form = voidCalleeForm(node, this.program);
+          if (
+            (form === "named" || form === "method") &&
+            (voidCalleeDropsItsAnswer(node, this.program, false) ||
+              !voidCallProvablyUndefined(node, this.program))
+          )
+            this.voidValueReadCalls.add(node);
+          const decl = this.voidForwardingDecl(node);
+          if (decl !== null) {
+            this.voidForwardingReturnDecls.add(decl);
+            // The call's own answer is read too: serve it through the
+            // checked-dynamic invocation, which also gives a binding it
+            // initializes storage for the value.
+            this.voidValueReadCalls.add(node);
+            // The call the function returns is read through it: serve that
+            // call's answer too, so the promoted return carries it.
+            this.noteForwardedVoidCalls(decl);
+          }
+        }
+        return undefined;
+      });
+    }
+    // A forwarded call may itself forward (a chain of wrappers): iterate
+    // until every hop through a void-returning callee is noted, so the whole
+    // chain keeps what the innermost call answers.
+    const seen = new Set<ts.CallExpression>();
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const call of [...this.voidValueReadCalls]) {
+        if (seen.has(call)) continue;
+        seen.add(call);
+        const decl = this.voidForwardingDecl(call);
+        if (decl === null || this.voidForwardingReturnDecls.has(decl)) continue;
+        this.voidForwardingReturnDecls.add(decl);
+        this.noteForwardedVoidCalls(decl);
+        changed = true;
+      }
+    }
+    this.programHasVoidValueReads =
+      this.voidValueReadCalls.size > 0 || this.voidForwardingReturnDecls.size > 0;
+  }
+
+  /** The function declaration a read void call goes through, when its own
+   * declared result is void (or a void promise) and its body returns a void
+   * call: the value it forwards must survive to the reader, so its return
+   * is checked-dynamic (function-returns.ts). Null for every other callee. */
+  private voidForwardingDecl(call: ts.CallExpression): ts.SignatureDeclaration | null {
+    let callee: ts.Node = call.expression;
+    while (
+      ts.isParenthesizedExpression(callee) ||
+      ts.isAsExpression(callee) ||
+      ts.isTypeAssertion(callee) ||
+      ts.isNonNullExpression(callee) ||
+      ts.isSatisfiesExpression(callee)
+    )
+      callee = callee.expression;
+    let site: ts.Node | undefined = callee;
+    if (ts.isPropertyAccessExpression(callee)) site = callee.name;
+    else if (ts.isElementAccessExpression(callee))
+      site = ts.isStringLiteralLike(callee.argumentExpression)
+        ? callee.argumentExpression
+        : undefined;
+    else if (!ts.isIdentifier(callee)) site = undefined;
+    if (site === undefined) return null;
+    let symbol = this.checker.getSymbolAtLocation(site);
+    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+      symbol = this.checker.getAliasedSymbol(symbol);
+    let decl: ts.Node | undefined = symbol?.valueDeclaration;
+    // A binding holds its function too: `const inner = () => answer()` names
+    // the same body a declaration would.
+    while (decl !== undefined && ts.isVariableDeclaration(decl)) {
+      let init: ts.Node | undefined = decl.initializer;
+      while (
+        init !== undefined &&
+        (ts.isParenthesizedExpression(init) ||
+          ts.isAsExpression(init) ||
+          ts.isTypeAssertion(init) ||
+          ts.isNonNullExpression(init) ||
+          ts.isSatisfiesExpression(init))
+      )
+        init = init.expression;
+      decl = init;
+    }
+    if (
+      decl === undefined ||
+      !(ts.isFunctionDeclaration(decl) || ts.isFunctionExpression(decl) || ts.isArrowFunction(decl))
+    )
+      return null;
+    return this.voidForwardsDecl(decl) ? decl : null;
+  }
+
+  /** Whether the function's own declared result is void (or a void promise)
+   * and its body returns a void call, directly or through `Promise.resolve`:
+   * the answer it forwards must survive, so its return is checked-dynamic. */
+  private voidForwardsDecl(decl: ts.SignatureDeclaration): boolean {
+    const signature = this.checker.getSignatureFromDeclaration(decl);
+    if (signature === undefined) return false;
+    const declared = this.checker.getReturnTypeOfSignature(signature);
+    const awaited = this.checker.getAwaitedType(declared);
+    const declaresVoid =
+      voidTypedResult(this.checker, declared) ||
+      (awaited !== undefined && voidTypedResult(this.checker, awaited));
+    if (!declaresVoid || !ts.isFunctionLikeDeclaration(decl)) return false;
+    // A body that returns a void call (directly, or through Promise.resolve)
+    // forwards the answer a reader asks for.
+    return returnsVoidCall(decl, this.checker);
+  }
+
+  /** Marks the void-typed calls a forwarding function returns as read
+   * through it: the promoted result carries their answers
+   * (function-returns.ts), so lowering must carry them too. */
+  private noteForwardedVoidCalls(decl: ts.SignatureDeclaration): void {
+    const consider = (expr: ts.Node): void => {
+      const walk = (n: ts.Node): void => {
+        if (
+          ts.isCallExpression(n) &&
+          voidTypedResult(this.checker, this.checker.getTypeAtLocation(n))
+        )
+          this.voidValueReadCalls.add(n);
+        if (n !== expr && ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(expr);
+    };
+    const body = (decl as ts.FunctionLikeDeclaration).body;
+    if (body === undefined) return;
+    if (!ts.isBlock(body)) {
+      consider(body);
+      return;
+    }
+    const visit = (n: ts.Node): void => {
+      if (n !== body && ts.isFunctionLike(n)) return;
+      if (ts.isReturnStatement(n) && n.expression !== undefined) {
+        consider(n.expression);
+        return;
+      }
+      ts.forEachChild(n, visit);
+    };
+    ts.forEachChild(body, visit);
+  }
+
   /** A JavaScript `let`/`var` binding assigned a value its declared type
    * does not admit (`let t = parseInt(s); if (isNaN(t)) t = undefined`):
    * TypeScript types the binding from its initializer and reports the
@@ -15569,6 +15845,7 @@ export class Lowerer {
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
       this.analyzeJsForInKeyBindings(parts);
+      this.analyzeVoidValueReads(parts);
     });
     this.collectProgram(parts);
     this.speculativeTypeQueries(() => {
@@ -15587,6 +15864,7 @@ export class Lowerer {
       this.analyzeJsonStringifyBindings(parts);
       this.analyzeGuardedRecordReadGlobals(parts);
       this.analyzeJsWidenedBindings(parts);
+      this.analyzeVoidCallThroughs(parts);
       this.widenRetypedOperatorBindings(parts);
       this.analyzeOpenEnumerations(parts);
     });
@@ -16418,6 +16696,7 @@ export class Lowerer {
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
         this.analyzeJsForInKeyBindings(parts);
+        this.analyzeVoidValueReads(parts);
       });
       const collectStarted = performance.now();
       this.collectProgram(parts);
@@ -16439,6 +16718,7 @@ export class Lowerer {
         this.analyzeJsonStringifyBindings(parts);
         this.analyzeGuardedRecordReadGlobals(parts);
         this.analyzeJsWidenedBindings(parts);
+        this.analyzeVoidCallThroughs(parts);
         this.widenRetypedOperatorBindings(parts);
         this.analyzeOpenEnumerations(parts);
       });
@@ -27724,4 +28004,44 @@ function dynSlotsWiden(from: IrType, to: IrType): boolean {
     return widens(from.key, to.key) && widens(from.value, to.value);
   if (from.kind === "set" && to.kind === "set") return widens(from.elem, to.elem);
   return false;
+}
+
+/** Whether the function `decl` returns the result of a void-typed call,
+ * directly or as `Promise.resolve(<void call>)`, outside its nested
+ * functions. The value such a function forwards must survive to a caller
+ * that reads it (analyzeVoidValueReads). */
+function returnsVoidCall(decl: ts.FunctionLikeDeclaration, checker: ts.TypeChecker): boolean {
+  const carriesVoidCall = (expr: ts.Node): boolean => {
+    let hit = false;
+    const walk = (node: ts.Node): void => {
+      if (hit) return;
+      if (ts.isCallExpression(node) && voidTypedResult(checker, checker.getTypeAtLocation(node))) {
+        hit = true;
+        return;
+      }
+      if (node !== expr && ts.isFunctionLike(node)) return;
+      ts.forEachChild(node, walk);
+    };
+    walk(expr);
+    return hit;
+  };
+  const body = decl.body;
+  if (body === undefined) return false;
+  if (!ts.isBlock(body)) return carriesVoidCall(body);
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (node !== body && ts.isFunctionLike(node)) return;
+    if (
+      ts.isReturnStatement(node) &&
+      node.expression !== undefined &&
+      carriesVoidCall(node.expression)
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(body, visit);
+  return found;
 }

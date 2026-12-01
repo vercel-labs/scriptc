@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/void-result-bound-function.js"
+ ],
+ "diags": []
+}

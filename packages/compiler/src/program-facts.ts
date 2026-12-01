@@ -125,6 +125,36 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["thenablesMayBeDefined"],
   },
   {
+    name: "void-value-reads",
+    file: `${SRC}/frontend/lowering/lowerer.ts`,
+    symbol: "programHasVoidValueReads",
+    source: "syntax",
+    scope: "program",
+    setBy:
+      "a call the checker types void whose result reaches a position that keeps it: a source read of the answer a void slot drops",
+    gates:
+      "whether every void signature keeps its zero-cost shape: what a value-dropping adapter keeps of its function's return, what a void lambda compiles, and whether a view boxes as the function it forwards to",
+    narrower:
+      "the site, its callee's slot and the reader: a program that reads one void result keeps the shape only where a value can reach it, and every other void call keeps the erased ABI",
+    tracked: null,
+    lowererFields: ["programHasVoidValueReads", "voidValueReadCalls", "voidForwardingReturnDecls"],
+  },
+  {
+    name: "binding-writes",
+    file: `${SRC}/frontend/tsc-codes.ts`,
+    symbol: "bindingWritten",
+    source: "syntax",
+    scope: "program",
+    setBy:
+      "an identifier a program source assigns to (directly or through a destructuring pattern), increments or decrements, or writes through a for-in/of head",
+    gates:
+      "whether a function a variable holds is a proven callee: a binding no write replaces is as known as a named function, and a written one is refused by name",
+    narrower:
+      "the binding's own symbol and its function's declaration: a write anywhere in the program refuses that binding only, and nothing else about the program changes",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
     name: "creates-wrappers",
     file: `${SRC}/frontend/lowering/primitive-wrappers.ts`,
     symbol: "programCreatesWrappers",
@@ -776,6 +806,7 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
   scan(site, count, "fact", "", fact);
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
+  decides("frontend/tsc-codes.ts#bindingWritten", 1, "binding-writes"),
   scan(
     "frontend/lowering/held-constructors.ts#programHoldsConstructorValue",
     1,

@@ -1,0 +1,6 @@
+void-read-boolean-tag.mjs:5:26 - error SC1090: reading the result of a void-typed call whose tag result is typed void (the native result type erases the value the call answers) is not supported yet
+
+  4 | const tag = () => answer();
+  5 | console.log("b", Boolean(tag`x`));
+    |                          ^~~
+  6 | 

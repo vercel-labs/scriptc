@@ -1,0 +1,6 @@
+void-read-logical-bound-left-operand.mjs:3:27 - error SC1090: reading the result of a void-typed call read through a logical operand (the operand decides control flow and its answer must be materialised) (the native result type erases the value the call answers) is not supported yet
+
+  2 | const deny = () => true;
+  3 | function guard() { return deny() && console.log("denied"); }
+    |                           ^~~~~~
+  4 | guard();

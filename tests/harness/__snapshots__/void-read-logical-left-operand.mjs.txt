@@ -1,0 +1,8 @@
+void-read-logical-left-operand.mjs:5:10 - error SC1090: a truthiness test of a void-typed expression that can hold a value is not supported yet
+
+  4 | function wrapper(cb) {
+  5 |   return cb() && console.log("ran");
+    |          ^~~~
+  6 | }
+
+  hint: the checker types the operand 'void', but a callback typed that way can return a value at run time; the test needs a runtime value that the lowering does not model (TypeScript reports TS1345 here.)

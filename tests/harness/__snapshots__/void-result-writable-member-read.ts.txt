@@ -1,0 +1,20 @@
+void-result-writable-member-read.ts:6:21 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  5 | satisfied.cb = () => true;
+  6 | console.log(Boolean(satisfied.cb()));
+    |                     ^~~~~~~~~~~~~~
+  7 | 
+
+void-result-writable-member-read.ts:10:21 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+   9 | asserted.cb = () => true;
+  10 | console.log(Boolean(asserted.cb()));
+     |                     ^~~~~~~~~~~~~
+  11 | 
+
+void-result-writable-member-read.ts:15:21 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  14 | computed[key] = () => true;
+  15 | console.log(Boolean(computed.cb()));
+     |                     ^~~~~~~~~~~~~
+  16 | 

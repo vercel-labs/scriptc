@@ -374,6 +374,12 @@ export interface BoxedView {
   closure: string;
   params: readonly IrType[];
   ret: IrType;
+  /** The view carries a rest parameter, in the same ABI its signature
+   * type names (`rest`/`restAbi`): a boxing of a rest-parameter signature
+   * must not stand for a view of a fixed one, though their expanded
+   * parameter lists match. */
+  rest?: true;
+  restAbi?: "typed";
   /** The type of the function in the view's first capture. */
   source: IrType & { kind: "func" };
 }
@@ -7707,15 +7713,14 @@ export class LlDyn {
     // A view of this signature that stands for a function an untyped
     // caller must reach (IrFunction.boxesSource) boxes as that function:
     // captures[0] of a view is the box of what it forwards to (viewSource).
-    const views =
-      t.rest === true
-        ? []
-        : (host.boxedViews?.() ?? []).filter(
-            (view) =>
-              view.params.length === t.params.length &&
-              view.params.every((p, i) => typeKey(p) === typeKey(t.params[i]!)) &&
-              typeKey(view.ret) === typeKey(t.ret),
-          );
+    const views = (host.boxedViews?.() ?? []).filter(
+      (view) =>
+        (view.rest === true) === (t.rest === true) &&
+        view.restAbi === t.restAbi &&
+        view.params.length === t.params.length &&
+        view.params.every((p, i) => typeKey(p) === typeKey(t.params[i]!)) &&
+        typeKey(view.ret) === typeKey(t.ret),
+    );
     const through: string[] = [];
     if (views.length > 0) {
       through.push(

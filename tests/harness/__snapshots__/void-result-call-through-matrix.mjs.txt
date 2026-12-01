@@ -1,0 +1,13 @@
+void-result-call-through-matrix.mjs:34:19 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  33 |   verdict("apply", producer.apply(null));
+  34 |   verdict("bind", producer.bind(null)());
+     |                   ^~~~~~~~~~~~~~~~~~~~~
+  35 | }
+
+void-result-call-through-matrix.mjs:80:23 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  79 |   const producer = () => 42;
+  80 |   verdict("optional", producer?.());
+     |                       ^~~~~~~~~~~~
+  81 | }

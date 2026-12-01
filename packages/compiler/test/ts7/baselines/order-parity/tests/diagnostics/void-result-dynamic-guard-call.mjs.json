@@ -1,0 +1,27 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/void-result-dynamic-guard-call.mjs"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-dynamic-guard-call.mjs",
+    "start": 329,
+    "end": 338
+   },
+   "milestone": "later"
+  },
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-result-dynamic-guard-call.mjs",
+    "start": 300,
+    "end": 307
+   },
+   "milestone": "later"
+  }
+ ]
+}

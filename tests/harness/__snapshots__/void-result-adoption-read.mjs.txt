@@ -1,0 +1,83 @@
+void-result-adoption-read.mjs:11:23 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  10 | function all(h) {
+  11 |   return Promise.all([h()]);
+     |                       ^~~
+  12 | }
+
+void-result-adoption-read.mjs:11:23 - error SC1090: reading the result of a void-typed call as an array element (the native result type erases the value the call answers) is not supported yet
+
+  10 | function all(h) {
+  11 |   return Promise.all([h()]);
+     |                       ^~~
+  12 | }
+
+void-result-adoption-read.mjs:18:24 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  17 | function race(h) {
+  18 |   return Promise.race([h()]);
+     |                        ^~~
+  19 | }
+
+void-result-adoption-read.mjs:18:24 - error SC1090: reading the result of a void-typed call as an array element (the native result type erases the value the call answers) is not supported yet
+
+  17 | function race(h) {
+  18 |   return Promise.race([h()]);
+     |                        ^~~
+  19 | }
+
+void-result-adoption-read.mjs:39:27 - error SC1090: reading the result of a void-typed call returned from a collected callback (the native result type erases the value the call answers) is not supported yet
+
+  38 | function collected(h) {
+  39 |   return [1, 2].map(() => h());
+     |                           ^~~
+  40 | }
+
+void-result-adoption-read.mjs:47:11 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  46 |   const { promise, resolve } = Promise.withResolvers();
+  47 |   resolve(h());
+     |           ^~~
+  48 |   return promise;
+
+void-result-adoption-read.mjs:47:11 - error SC1090: reading the result of a void-typed call passed to a promise resolver (the native result type erases the value the call answers) is not supported yet
+
+  46 |   const { promise, resolve } = Promise.withResolvers();
+  47 |   resolve(h());
+     |           ^~~
+  48 |   return promise;
+
+void-result-adoption-read.mjs:55:19 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  54 | function literal(h) {
+  55 |   const values = [h()];
+     |                   ^~~
+  56 |   return values;
+
+void-result-adoption-read.mjs:55:19 - error SC1090: reading the result of a void-typed call as an array element (the native result type erases the value the call answers) is not supported yet
+
+  54 | function literal(h) {
+  55 |   const values = [h()];
+     |                   ^~~
+  56 |   return values;
+
+void-result-adoption-read.mjs:61:22 - error SC1090: reading the result of a void-typed call passed to a host call (the native result type erases the value the call answers) is not supported yet
+
+  60 | const producer = () => 42;
+  61 | console.log(parseInt(producer()));
+     |                      ^~~~~~~~~~
+  62 | Math.max(producer(), 1);
+
+void-result-adoption-read.mjs:62:10 - error SC1090: reading the result of a void-typed call passed to a host call (the native result type erases the value the call answers) is not supported yet
+
+  61 | console.log(parseInt(producer()));
+  62 | Math.max(producer(), 1);
+     |          ^~~~~~~~~~
+  63 | BigInt(producer());
+
+void-result-adoption-read.mjs:63:8 - error SC1090: reading the result of a void-typed call passed to a host call (the native result type erases the value the call answers) is not supported yet
+
+  62 | Math.max(producer(), 1);
+  63 | BigInt(producer());
+     |        ^~~~~~~~~~
+  64 | 

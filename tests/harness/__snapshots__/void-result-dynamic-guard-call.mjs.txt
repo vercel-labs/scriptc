@@ -1,0 +1,13 @@
+void-result-dynamic-guard-call.mjs:8:21 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  7 | const bound = value.bind(null);
+  8 | console.log("bind", bound());
+    |                     ^~~~~~~
+  9 | console.log("opt", value?.());
+
+void-result-dynamic-guard-call.mjs:9:20 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+   8 | console.log("bind", bound());
+   9 | console.log("opt", value?.());
+     |                    ^~~~~~~~~
+  10 | 

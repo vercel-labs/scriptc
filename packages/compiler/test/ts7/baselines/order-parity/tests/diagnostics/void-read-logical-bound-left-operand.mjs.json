@@ -1,0 +1,17 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/void-read-logical-bound-left-operand.mjs"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "reading the result of a void-typed call read through a logical operand (the operand decides control flow and its answer must be materialised) (the native result type erases the value the call answers) is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/void-read-logical-bound-left-operand.mjs",
+    "start": 77,
+    "end": 83
+   },
+   "milestone": "later"
+  }
+ ]
+}

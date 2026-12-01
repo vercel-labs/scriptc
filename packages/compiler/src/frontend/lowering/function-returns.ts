@@ -331,6 +331,17 @@ function declaredReturnTypeInner(
       true;
     return isAsync ? { kind: "promise", inner: DYN } : DYN;
   }
+  // A function whose declared void result forwards a call's value to a
+  // reader (analyzeVoidValueReads): the answer must survive, so the result
+  // is checked-dynamic — a promise of one when the function itself answers a
+  // promise (an async function, or one whose body returns `Promise.resolve`).
+  if (lowerer.voidForwardingReturnDecls.has(decl)) {
+    const sig = lowerer.checker.getSignatureFromDeclaration(decl);
+    const declared = sig === undefined ? undefined : lowerer.checker.getReturnTypeOfSignature(sig);
+    const awaited = declared === undefined ? undefined : lowerer.checker.getAwaitedType(declared);
+    const answersPromise = declared !== undefined && awaited !== undefined && awaited !== declared;
+    return answersPromise ? { kind: "promise", inner: DYN } : DYN;
+  }
   // A JavaScript body that returns a call of a function declaration the
   // program reassigns answers whatever that binding held, so the checker's
   // inference from the declaration's own signature cannot settle the result.
@@ -494,7 +505,15 @@ function declaredReturnTypeInner(
       mappedReturn.kind === "promise"
         ? { kind: "promise", inner: lowerer.runtimeOptionalType(mappedReturn.inner) }
         : lowerer.runtimeOptionalType(mappedReturn);
-  if (isJsSourceFile(ts.getSourceFileOfNode(decl)) && mappedReturn?.kind === "void") {
+  // A function declared to return void whose body returns an expression
+  // answers that value in Node. In JavaScript that is the declared type's
+  // everyday case; in TypeScript the checker rejects most spellings, but a
+  // value erased through `any`/`never` still reaches a reader, so a program
+  // that reads void call results keeps it there too.
+  if (
+    (isJsSourceFile(ts.getSourceFileOfNode(decl)) || lowerer.programHasVoidValueReads) &&
+    mappedReturn?.kind === "void"
+  ) {
     let returnsValue = false;
     const scan = (node: ts.Node): void => {
       if (node !== decl && ts.isFunctionLike(node)) return;
@@ -502,7 +521,33 @@ function declaredReturnTypeInner(
       ts.forEachChild(node, scan);
     };
     scan(decl);
+    // A concise arrow body is a return too: `() => answer()` answers what
+    // answer returns, and the void signature would drop it.
+    if (!returnsValue && ts.isArrowFunction(decl) && !ts.isBlock(decl.body))
+      returnsValue = !ts.isVoidExpression(decl.body);
     if (returnsValue) return DYN;
+  }
+  // An async JavaScript function declared to resolve void that returns an
+  // expression resolves that value in Node; a program that reads void call
+  // results keeps it, as the sync case above does.
+  if (
+    lowerer.programHasVoidValueReads &&
+    mappedReturn?.kind === "promise" &&
+    mappedReturn.inner.kind === "void"
+  ) {
+    let returnsValue = false;
+    const scan = (node: ts.Node): void => {
+      if (node !== decl && ts.isFunctionLike(node)) return;
+      if (
+        ts.isReturnStatement(node) &&
+        node.expression !== undefined &&
+        !ts.isVoidExpression(node.expression)
+      )
+        returnsValue = true;
+      ts.forEachChild(node, scan);
+    };
+    scan(decl);
+    if (returnsValue) return { kind: "promise", inner: DYN };
   }
   if (isJsSourceFile(ts.getSourceFileOfNode(decl)) && mappedReturn?.kind === "array") return DYN;
   if (

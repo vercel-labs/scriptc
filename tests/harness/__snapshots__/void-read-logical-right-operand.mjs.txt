@@ -1,0 +1,6 @@
+void-read-logical-right-operand.mjs:3:16 - error SC1090: reading the result of a void-typed call read through a logical operand (the operand decides control flow and its answer must be materialised) (the native result type erases the value the call answers) is not supported yet
+
+  2 | const value = () => 42;
+  3 | const x = 0 || value();
+    |                ^~~~~~~
+  4 | console.log("x", x);

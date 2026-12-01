@@ -1,0 +1,34 @@
+void-result-callee-flow-read.mjs:9:13 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+   8 | const pick = true;
+   9 | console.log((pick ? value : other)());
+     |             ^~~~~~~~~~~~~~~~~~~~~~~~
+  10 | console.log((value || other)());
+
+void-result-callee-flow-read.mjs:10:13 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+   9 | console.log((pick ? value : other)());
+  10 | console.log((value || other)());
+     |             ^~~~~~~~~~~~~~~~~~
+  11 | console.log((0, value)());
+
+void-result-callee-flow-read.mjs:11:13 - error SC1090: reading the result of a void-typed call through a callee that is not a named function or method with a declared void return (the native result type erases the value the call answers) is not supported yet
+
+  10 | console.log((value || other)());
+  11 | console.log((0, value)());
+     |             ^~~~~~~~~~~~
+  12 | /** @type {(s: TemplateStringsArray) => void} */ const tag = (s) => s[0].length;
+
+void-result-callee-flow-read.mjs:13:13 - error SC1090: reading the result of a void-typed call whose tag result is typed void (the native result type erases the value the call answers) is not supported yet
+
+  12 | /** @type {(s: TemplateStringsArray) => void} */ const tag = (s) => s[0].length;
+  13 | console.log(tag`ab`);
+     |             ^~~
+  14 | const box = { get v() { return value(); } };
+
+void-result-callee-flow-read.mjs:14:32 - error SC1090: reading the result of a void-typed call returned from a getter (the native result type erases the value the call answers) is not supported yet
+
+  13 | console.log(tag`ab`);
+  14 | const box = { get v() { return value(); } };
+     |                                ^~~~~~~
+  15 | console.log(box.v);

@@ -11,6 +11,7 @@ import { type IrFunction, type IrModule, type IrType, isRefCounted, typeKey } fr
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { jsImmediates } from "./jsval.js";
+import { textOfPart } from "../../text-parts.js";
 import { BlockBuilder } from "./blocks.js";
 import { emitCoroFrameAlloc, emitCoroFrameFree } from "./alloc.js";
 import { findPrivateSplitLocals } from "./split-loops.js";
@@ -126,6 +127,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.frames = [];
   emitter.scopes = [];
   emitter.unwindCleanups.clear();
+  emitter.unwindChainBlocks.length = 0;
+  emitter.unwindScopeChains.clear();
+  emitter.unwindTerminators.clear();
   emitter.unwindReleases.length = 0;
   emitter.unwindReleaseLabels.clear();
   emitter.jumpTargets = [];
@@ -815,6 +819,20 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.releaseScope(cleanup.entries);
     B.terminate(cleanup.terminator);
   }
+  // The many-binding cleanup chain ends each block in the block it
+  // continues to; LLVM would otherwise sink the blocks' release calls into
+  // shared successors and choose each operand with a phi.
+  B.unmergedCalls = true;
+  for (const block of emitter.unwindChainBlocks) {
+    B.startBlock(block.label);
+    emitter.releaseScope(block.entries);
+    B.br(block.next);
+  }
+  B.unmergedCalls = false;
+  for (const [terminator, label] of emitter.unwindTerminators) {
+    B.startBlock(label);
+    B.terminate(terminator);
+  }
 
   if (emitter.usesLandingPads && emitter.currentUnwindAbi)
     B.entryAllocas.push(`${UNWIND_SLOT} = alloca { ptr, i32 }`);
@@ -1184,7 +1202,19 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
         ``,
       );
     }
-    const spawn = stackless ? "scr_async_spawn_stackless" : "scr_async_spawn";
+    // A module evaluation body that stays a fiber (its promise cache, a
+    // node:test program, a debug build, Windows, a library build) gets the
+    // process stack budget for its synchronous import graph:
+    // scr_async_spawn_module. WASI runs module bodies as coroutines on the
+    // caller's stack already.
+    const moduleBody = fn.asyncCacheGlobal !== undefined || fn.asyncCycleCacheGlobal !== undefined;
+    const spawn = stackless
+      ? "scr_async_spawn_stackless"
+      : emitter.wasi
+        ? "scr_async_spawn"
+        : moduleBody
+          ? "scr_async_spawn_module"
+          : "scr_async_spawn";
     emitter.declare(`declare ptr @scr_fiber_promise(ptr)`);
     emitter.declare(`declare ptr @${spawn}(ptr, ptr)`);
     emitter.needOom();
@@ -1567,22 +1597,25 @@ export function emitArgPackAndTrampolinePrologue(
 
 /** The module functions whose bodies may park their execution context:
  * their emitted text mentions a suspension entry point (SUSPENDS), or
- * they mention such a function (transitively). Null where async bodies
- * must keep fibers regardless: wasm32 (its coroutine lowering owns async
- * bodies), worker programs, and programs that use node:test subtests,
- * whose `t.test()` awaits on the CURRENT fiber even from synchronous
- * code. */
+ * they mention such a function (transitively). Null where the analysis has
+ * no meaning: wasm32 (its coroutine lowering owns async bodies) and
+ * programs that use node:test subtests, whose `t.test()` awaits on the
+ * CURRENT fiber even from synchronous code. Worker programs get the set:
+ * their stackless bodies take the coroutine form, while their fiberless
+ * ones stay fibers (fiberlessAsyncFunctions). */
 export function parkingFunctions(emitter: LlEmitter): Set<string> | null {
-  if (emitter.wasi || emitter.mod.workers === true) return null;
+  if (emitter.wasi) return null;
   const testSub = (text: string): boolean =>
     text.includes("@scr_test_sub") && /@scr_test_sub\b/.test(text);
   for (const decl of emitter.decls) if (testSub(decl)) return null;
-  for (const text of emitter.fnDefText.values()) if (testSub(text)) return null;
-  // Reverse mention edges, then propagate "may park" to every mentioner.
+  // Reverse mention edges, then propagate "may park" to every mentioner. Each
+  // function's text is decoded once, here, for both scans.
   const mentionedBy = new Map<string, Set<string>>();
   const parks = new Set<string>();
   const work: string[] = [];
-  for (const [name, text] of emitter.fnDefText) {
+  for (const [name, part] of emitter.fnDefText) {
+    const text = textOfPart(part);
+    if (testSub(text)) return null;
     if (mentionsSuspension(text)) {
       parks.add(name);
       work.push(name);
@@ -1624,6 +1657,10 @@ export function parkingFunctions(emitter: LlEmitter): Set<string> | null {
  * cannot reorder execution undetected: the runtime traps when a context parks while a
  * fiberless body is on its stack. */
 export function fiberlessAsyncFunctions(emitter: LlEmitter): Set<string> {
+  // Worker programs' async bodies keep fibers unless they take the
+  // coroutine form: their fiber epilogue owns context termination, which
+  // the fiberless wrapper does not reproduce.
+  if (emitter.mod.workers === true) return new Set<string>();
   const parks = emitter.parkingFunctions();
   const eligible = parks === null ? new Set<string>() : emitter.neverParkingAsync(parks);
   for (const name of emitter.inlineAwaitCallees)

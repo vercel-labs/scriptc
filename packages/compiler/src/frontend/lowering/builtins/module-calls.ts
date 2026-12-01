@@ -45,6 +45,7 @@ import { type Lowerer } from "../lowerer.js";
 import { type BuiltinModuleFn } from "../surfaces.js";
 import { type ParamShape } from "../call-signatures.js";
 import {
+  BOOL,
   BYTES_U8,
   DYN,
   F64,
@@ -62,6 +63,7 @@ import { withIgnoredArguments } from "./call-arguments.js";
 import {
   lowerFsWatchCall,
   lowerFsReaddirTypesCall,
+  lowerFspStatOptionsCall,
   lowerFsStatFdOptionsCall,
   lowerFsStatOptionsCall,
 } from "./filesystem.js";
@@ -241,6 +243,15 @@ export function lowerBuiltinModuleCall(
   if (bi.module === "fs" && bi.member === "fstatSync" && expr.arguments.nodes.length === 2) {
     return lowerFsStatFdOptionsCall(lowerer, expr, loc);
   }
+  // fs.promises.stat/lstat(path, options): bigint and throwIfNoEntry, read
+  // at run time like the synchronous ladder.
+  if (
+    bi.module === "fs/promises" &&
+    (bi.member === "stat" || bi.member === "lstat") &&
+    expr.arguments.nodes.length === 2
+  ) {
+    return lowerFspStatOptionsCall(lowerer, expr, loc, bi.member === "lstat");
+  }
   if (bi.module === "os" && bi.member === "userInfo") {
     return lowerOsUserInfoCall(lowerer, expr, loc);
   }
@@ -383,6 +394,54 @@ export function lowerBuiltinModuleCall(
   }
   if (bi.module === "fs/promises" && bi.member === "mkdir" && expr.arguments.nodes.length === 2) {
     return lowerFsPromisesMkdirCall(lowerer, expr, loc);
+  }
+  // fs.promises.realpath(path, options): the synchronous form's option
+  // ladder and resolution, settled into a promise. A getter's throw is the
+  // promise's rejection, which is how Node's async entry point reports it.
+  if (
+    bi.module === "fs/promises" &&
+    bi.member === "realpath" &&
+    expr.arguments.nodes.length === 2 &&
+    !expr.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    return {
+      kind: "libCall",
+      fn: "fsp.realpathDyn",
+      args: [
+        lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, DYN),
+        lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, DYN),
+      ],
+      type: { kind: "promise", inner: DYN },
+      loc,
+    };
+  }
+  // realpathSync(path[, options]) and its .native: the options carry the
+  // encoding, so the result is a string or a Buffer (DYN). The value form
+  // (fs.realpathSync stored as a function) lowers to the same runtime call.
+  if (
+    bi.module === "fs" &&
+    (bi.member === "realpathSync" || bi.member === "realpathSync.native") &&
+    expr.arguments.nodes.length === 2 &&
+    !expr.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    const call: IrExpr = {
+      kind: "libCall",
+      fn: "fs.realpathValue",
+      args: [
+        lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, DYN),
+        lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, DYN),
+        { kind: "boolLit", value: bi.member === "realpathSync.native", type: BOOL, loc },
+      ],
+      type: DYN,
+      loc,
+    };
+    /* The call's static type decides how its value is read: a plain or
+     * utf8 call is a string, `{ encoding: "buffer" }` a Buffer (the dyn
+     * result casts to it), and an untyped call stays dynamic. */
+    const staticType = lowerer.mapTypeOf(lowerer.typeOf(expr));
+    if (staticType?.kind === "string") return lowerer.coerceToExpected(call, STRING);
+    if (staticType?.kind === "bytes") return lowerer.coerceToExpected(call, BYTES_U8);
+    return call;
   }
   if (bi.module === "fs" && bi.member === "rmSync" && expr.arguments.nodes.length === 2) {
     return lowerFsRemoveCall(lowerer, expr, loc, false);

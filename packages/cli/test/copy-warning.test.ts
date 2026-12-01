@@ -37,8 +37,11 @@ test("a build reports the conversions that copy, and --no-copy-warning leaves th
     await mkdir(join(dir, "cache"), { mode: 0o700 });
     const warned = await cli(["build", fixture, "-o", join(dir, "program")], join(dir, "cache"));
     expect(warned.code).toBe(0);
-    expect(warned.stderr.match(/warning SC6001/g)?.length).toBe(3);
-    expect(warned.stderr).toContain("3 warnings: the program compiled");
+    // Two sites still copy: the parameter that adds an optional property and
+    // the array element. An assignment to a binding declared with a narrower
+    // type keeps the object (a view), so it reports nothing.
+    expect(warned.stderr.match(/warning SC6001/g)?.length).toBe(2);
+    expect(warned.stderr).toContain("2 warnings: the program compiled");
 
     await mkdir(join(dir, "quiet"), { mode: 0o700 });
     const quiet = await cli(

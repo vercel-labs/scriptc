@@ -514,6 +514,13 @@ async function build() {
               flavorSpec.optimization,
               ...debugFlags,
               ...variant.defines.map((define) => `-D${define}`),
+              // Debug flavors keep the process stack budget for their fibers.
+              // Their bodies are unoptimized, their frames larger, and every
+              // async body stays a fiber (a stackless body needs the
+              // optimized form), so a top-level-await module's synchronous
+              // import graph still evaluates on a fiber and needs the depth
+              // Node's main stack gives it.
+              ...(flavorSpec.optimization === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
               ...tlsFlags,
               ...includeFlags,
               // Zero-initialized small locals and, on Linux, stack-clash probes.
@@ -864,7 +871,7 @@ async function build() {
       package: packageManifest.name,
       version: packageManifest.version,
       target: matrix.target,
-      runtime_abi: { version: 53, marker: "scr_runtime_abi_v53" },
+      runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
       compiler: {
         command: compiler,
         identity: compilerVersion,

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/typeof-effectful-operand-fold.ts"
+ ],
+ "diags": []
+}

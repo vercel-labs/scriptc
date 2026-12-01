@@ -984,17 +984,84 @@ export function lowerPromiseStaticCall(
       }
       return resultArms.some((a) => typeEquals(a, inner));
     };
-    const entries = elements.map((el, i) => {
+    // Every entry expression is evaluated before any entry is constructed:
+    // Node evaluates the array left to right, then resolves the entries in
+    // that order, and a dynamic entry's resolution reads its `then` getter.
+    // Building the entries in the same walk would run that read before the
+    // later elements' expressions.
+    const evalStmts: IrStmt[] = [];
+    const evalRefs = elements.map((el, i) => {
       const made = lowered?.[i] ?? lowerer.lowerExpr(el);
+      const local = lowerer.declareHiddenLocal("%raceArg", made.type);
+      evalStmts.push({ kind: "varDecl", localId: local.id, init: made, loc: locOf(el) });
+      return varRef(local.id, made.type, locOf(el));
+    });
+    const entries = elements.map((el, i) => {
+      const made = evalRefs[i]!;
       // An entry whose static type has a thenable part joins as the promise
       // PromiseResolve makes of it.
-      const entry = promiseResolveThenable(lowerer, el, made, locOf(el)) ?? made;
-      if (entry.type.kind !== "promise") {
-        lowerer.noLowering(
-          "Promise.race over non-promise entries",
-          el,
-          "JS would resolve plain values — wrap them: new Promise((r) => r(v))",
-        );
+      const resolvedEntry = promiseResolveThenable(lowerer, el, made, locOf(el)) ?? made;
+      let entry: IrExpr & { type: IrType & { kind: "promise" } };
+      if (resolvedEntry.type.kind === "promise") {
+        entry = resolvedEntry as IrExpr & { type: IrType & { kind: "promise" } };
+      } else if (resolvedEntry.type.kind === "dyn") {
+        // A checked-dynamic entry may hold a promise at run time: PromiseResolve
+        // answers that promise as it is, and the race must join the promise,
+        // not fulfill with the promise object. The same construction
+        // Promise.resolve uses for a dynamic value. Both arms answer a
+        // Promise<dyn> — the dynamic promise or the box the runtime makes —
+        // and an explicitly typed result converts it below through the
+        // checked-dynamic promise edge, which validates each fulfillment
+        // instead of handing the box to a native T load.
+        const promiseType: IrType & { kind: "promise" } = {
+          kind: "promise",
+          inner: DYN,
+        };
+        const local = lowerer.declareHiddenLocal("%raceEntry", DYN);
+        const ref = varRef(local.id, DYN, locOf(el));
+        entry = {
+          kind: "seqExpr",
+          stmts: [{ kind: "varDecl", localId: local.id, init: resolvedEntry, loc: locOf(el) }],
+          result: {
+            kind: "ternary",
+            cond: { kind: "dynTest", test: "promise", value: ref, type: BOOL, loc: locOf(el) },
+            then: { kind: "dynCheck", value: ref, type: promiseType, loc: locOf(el) },
+            else_: {
+              kind: "libCall",
+              fn: "promise.raceDynEntry",
+              args: [ref],
+              type: promiseType,
+              loc: locOf(el),
+            },
+            type: promiseType,
+            loc: locOf(el),
+          },
+          type: promiseType,
+          loc: locOf(el),
+        };
+      } else {
+        // JS resolves a plain value: PromiseResolve fulfills a fresh promise
+        // with it at once, and the race joins that promise like any other
+        // entry (an already-settled entry wins over pending ones, and among
+        // settled entries the argument order decides, as in Node).
+        if (isUnitType(resolvedEntry.type)) {
+          lowerer.noLowering(
+            "Promise.race over a bare undefined or null entry",
+            el,
+            "a unit payload has no fulfill adapter — wrap it: new Promise((r) => r(undefined))",
+          );
+        }
+        const promiseType: IrType & { kind: "promise" } = {
+          kind: "promise",
+          inner: resolvedEntry.type,
+        };
+        entry = {
+          kind: "intrinsic",
+          name: "promise.resolve",
+          args: [resolvedEntry],
+          type: promiseType,
+          loc: locOf(el),
+        };
       }
       if (!compatible(entry.type.inner) && !(entry.type.inner.kind === "void" && neverEntry(el))) {
         // A payload that widens into the result's (into 'unknown', or a
@@ -1011,7 +1078,16 @@ export function lowerPromiseStaticCall(
       }
       return entry;
     });
-    return { kind: "intrinsic", name: "promise.race", args: entries, type: resultT, loc };
+    const raced: IrExpr = {
+      kind: "intrinsic",
+      name: "promise.race",
+      args: entries,
+      type: resultT,
+      loc,
+    };
+    return evalStmts.length === 0
+      ? raced
+      : { kind: "seqExpr", stmts: evalStmts, result: raced, type: resultT, loc };
   }
   // `Promise.all(ps)` over ONE promise type: the argument is any
   // expression of type Promise<T>[] (promise-element arrays are real —
@@ -1312,6 +1388,21 @@ export function lowerPromiseStaticCall(
     if (member === "allSettled") {
       const settled = lowerTupleAllSettled(lowerer, call, entriesArgument(argNode));
       if (settled) return settled;
+    }
+    // A TypeScript source whose argument lowers to a checked-dynamic value
+    // (an `.map` over a dynamic collection, an untyped array): Node builds
+    // the input at run time, so the checked combinator serves it, exactly
+    // like the JavaScript lane's. The argument lowers ONCE; a typed promise
+    // array keeps the typed combinator with that same value.
+    const probe = entriesArgument(argNode);
+    // An array literal keeps typedPromiseEntries' element-wise lowering: the
+    // checker types a uniform literal by the combinator's tuple overload, so
+    // lowering it as one expression yields a tuple record and refuses. Only
+    // a non-literal argument is probed for the checked-dynamic path.
+    if (probe !== null && !ts.isArrayLiteralExpression(probe)) {
+      const lowered = lowerer.lowerExpr(probe);
+      if (lowered.type.kind === "dyn") return checkedPromiseAll(lowerer, lowered, loc, member);
+      return lowerTypedSettledCombinator(lowerer, call, probe, member, lowered);
     }
     return lowerTypedSettledCombinator(lowerer, call, argNode, member);
   }

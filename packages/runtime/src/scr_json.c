@@ -22596,6 +22596,15 @@ ScrDyn *scr_dyn_bag_get(ScrDyn *bag, ScrStr *key, ScrDyn *receiver) {
 }
 
 void scr_dyn_bag_set(ScrDyn *bag, ScrStr *key, ScrDyn *value, ScrDyn *receiver) {
+  /* A class that keeps no property-bag object hands the instance itself back
+   * as its bag (an Array subclass does, whose named properties live in the
+   * array's own table). The write is then the ordinary assignment on the
+   * value, not a store into a bag object: treating the instance as an object
+   * table writes class fields over its layout. */
+  if (bag->kind != SCR_DYN_OBJ) {
+    scr_dyn_key_set(receiver != NULL ? receiver : bag, key, value);
+    return;
+  }
   scr_dyn_object_key_set(bag, key, value, receiver);
 }
 

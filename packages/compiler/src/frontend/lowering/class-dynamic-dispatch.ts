@@ -9367,35 +9367,49 @@ export class ClassDynamicDispatch {
           );
           const body: IrStmt[] = [];
           const symbol = symbolMemberKey(lowerer, info, name, loc);
-          // An Array subclass instance keeps no property bag and no prototype
-          // data behind one: its method is the class's.
-          if (
-            info.extendsArray === undefined &&
-            (symbol || (isClassOwnEnumerableFieldName(name) && !name.startsWith("sym:")))
-          ) {
-            const prototypeMethod = observedPrototypeMethod(lowerer, info, name, loc, receiver);
+          // An Array subclass instance keeps its named properties in the
+          // array's own table, which the instance answers as its bag: an own
+          // property written under a method's name shadows the method. It
+          // keeps no other prototype data behind the array, so when no own
+          // property answers, the method is the class's. Other classes read
+          // their bag through the prototype chain, where an inherited member
+          // may answer too.
+          const ownName = isClassOwnEnumerableFieldName(name) && !name.startsWith("sym:");
+          if (info.extendsArray !== undefined ? ownName : symbol || ownName) {
+            const prototypeMethod =
+              info.extendsArray === undefined &&
+              observedPrototypeMethod(lowerer, info, name, loc, receiver);
             // Selecting the method must not give the object own storage.
             const bag = this.branchPropertyBag(lowerer, info, receiver, false, loc);
             const key: IrExpr = symbol ?? { kind: "strLit", value: name, type: STRING, loc };
             body.push({
               kind: "if",
-              cond: this.readBagHas(
-                lowerer,
-                symbol ? "dyn.hasOwnComputed" : "dyn.hasKey",
-                bag,
-                key,
-                loc,
-              ),
+              cond:
+                info.extendsArray !== undefined
+                  ? this.readBagHasOwn(lowerer, bag, key, loc)
+                  : this.readBagHas(
+                      lowerer,
+                      symbol ? "dyn.hasOwnComputed" : "dyn.hasKey",
+                      bag,
+                      key,
+                      loc,
+                    ),
               then: [
                 {
                   kind: "return",
-                  value: {
-                    kind: "libCall",
-                    fn: symbol ? "dyn.reflectGet" : "dyn.bagGet",
-                    args: [bag, key, lowerer.coerceToExpected(receiver, DYN)],
-                    type: DYN,
-                    loc,
-                  },
+                  value:
+                    info.extendsArray !== undefined
+                      ? // The array's own table answers this name: read it as
+                        // a dynamic key does, which resolves the instance's
+                        // view when the value is a checked class reference.
+                        { kind: "dynKeyGet", value: bag, key, type: DYN, loc }
+                      : {
+                          kind: "libCall",
+                          fn: symbol ? "dyn.reflectGet" : "dyn.bagGet",
+                          args: [bag, key, lowerer.coerceToExpected(receiver, DYN)],
+                          type: DYN,
+                          loc,
+                        },
                   loc,
                 },
               ],

@@ -102,8 +102,11 @@ const IMPLEMENTATION_SHIMS: ReadonlyMap<string, ImplementationShim> = new Map<
       defaultExport: true,
       mainFile: "source/index.js",
       typesFile: "source/index.d.ts",
-      versions: new Map([[5, "chalk/v5.ts"]]),
-      sourceVersions: new Set([4, 6]),
+      versions: new Map([
+        [5, "chalk/v5.ts"],
+        [6, "chalk/v6.ts"],
+      ]),
+      sourceVersions: new Set([4]),
     },
   ],
   [

@@ -1463,12 +1463,14 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
             (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) &&
             p.name.text === "transfer",
         );
-        if (
-          tr &&
+        /* A `transfer` the build can see is the empty literal is the one
+         * shape that detaches nothing; any other value (a variable, a call,
+         * a non-empty or spread list) may carry buffers. */
+        const emptyList =
+          tr !== undefined &&
           ts.isArrayLiteralExpression(tr.initializer) &&
-          tr.initializer.elements.nodes.length > 0
-        )
-          lowerer.buffersMutable = true;
+          tr.initializer.elements.nodes.length === 0;
+        if (tr !== undefined && !emptyList) lowerer.buffersMutable = true;
       } else if (expr.arguments.nodes[1] !== undefined) {
         /* Options the build cannot read (a variable, a call): the list may
          * carry a transfer, so the registry is armed for it too. */

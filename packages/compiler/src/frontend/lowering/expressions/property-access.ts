@@ -6,6 +6,7 @@ import { widensReducedRecords } from "../function-returns.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
 import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
+import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
@@ -602,6 +603,10 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // A name the JavaScript module does not export, read through its
+  // namespace object: undefined (only a named import is a link error).
+  const missingNamespaceMember = missingNamespaceMemberValue(lowerer, expr);
+  if (missingNamespaceMember !== null) return missingNamespaceMember;
   // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
   // read takes the export dispatch a computed read takes (the receiver
   // evaluates first). Bound namespaces keep their identifier paths.

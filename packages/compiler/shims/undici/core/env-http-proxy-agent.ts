@@ -1,9 +1,16 @@
-// undici 7.x's EnvHttpProxyAgent (lib/dispatcher/env-http-proxy-agent.js):
-// a dispatcher that picks, per request, between one Agent that goes
-// straight at the origin and a ProxyAgent per scheme, from the proxy
-// settings the constructor gives or the environment holds. NO_PROXY lists
-// the hosts that bypass the proxy; each entry is a hostname, an optional
-// `:port`, and `*` alone means never proxy.
+// undici's EnvHttpProxyAgent (lib/dispatcher/env-http-proxy-agent.js): a
+// dispatcher that picks, per request, between one Agent that goes straight
+// at the origin and a ProxyAgent per scheme, from the proxy settings the
+// constructor gives or the environment holds. NO_PROXY lists the hosts that
+// bypass the proxy; entries split on commas and whitespace.
+//
+// The matching rules changed in undici 8, and each profile keeps its own:
+// 7.x folds every entry to a bare hostname, so `example.com`, `.example.com`
+// and `*.example.com` all exempt the apex and its subdomains, and `*` counts
+// only as the whole value. 8.x keeps a leading `*` as a wildcard flag, so
+// `*.example.com` exempts the subdomains but not the apex, a bare `*` entry
+// exempts everything wherever it sits in the list (a port restricts it), and
+// a trailing dot and bracketed IPv6 entries parse as they do there.
 //
 // The agent the request takes is decided from the request origin's host
 // and port exactly as undici decides it, including the IPv6 brackets and
@@ -28,6 +35,8 @@ export interface EnvHttpProxyAgentOptions extends Omit<ProxyAgentOptions, "uri">
 interface NoProxyEntry {
   hostname: string;
   port: number;
+  /** 8.x: the entry began with `*`, so it never exempts its apex. */
+  wildcard: boolean;
 }
 
 const DEFAULT_PORTS: ReadonlyMap<string, number> = new Map([
@@ -38,6 +47,43 @@ const DEFAULT_PORTS: ReadonlyMap<string, number> = new Map([
 function envValue(name: string): string | null {
   const value = process.env[name];
   return value === undefined ? null : value;
+}
+
+/** 7.x's entry: an optional `:port` then a hostname a leading `.` or `*.`
+ * is stripped from. */
+function parseEntry7(raw: string): NoProxyEntry {
+  const parsed = /^(.+):(\d+)$/.exec(raw);
+  const host = parsed === null ? raw : parsed[1]!;
+  const port = parsed === null ? 0 : Number.parseInt(parsed[2]!, 10);
+  return { hostname: host.replace(/^\*?\./, "").toLowerCase(), port, wildcard: false };
+}
+
+/** 8.x's entry: wildcard flagged before stripping, brackets and a lone
+ * bracketed IPv6 taken apart before `host:port`, and a trailing dot
+ * dropped. */
+function parseEntry8(raw: string): NoProxyEntry {
+  const wildcard = raw.charCodeAt(0) === 42;
+  let hostname = raw;
+  let port = 0;
+  const ipv6WithPort = /^\[(.+)\]:(\d+)$/.exec(raw);
+  if (ipv6WithPort !== null) {
+    hostname = ipv6WithPort[1]!;
+    port = Number.parseInt(ipv6WithPort[2]!, 10);
+  } else {
+    const unbracketed = raw.replace(/^\[(.+)\]$/, "$1");
+    const colonCount = (unbracketed.match(/:/g) ?? []).length;
+    const parsed = colonCount === 1 ? /^(.+):(\d+)$/.exec(unbracketed) : null;
+    hostname = parsed !== null ? parsed[1]! : unbracketed;
+    port = parsed !== null ? Number.parseInt(parsed[2]!, 10) : 0;
+  }
+  return {
+    hostname: hostname
+      .replace(/^\*?\./, "")
+      .replace(/^(.+)\.$/, "$1")
+      .toLowerCase(),
+    port,
+    wildcard,
+  };
 }
 
 export class EnvHttpProxyAgent extends DispatcherBase {
@@ -105,7 +151,17 @@ export class EnvHttpProxyAgent extends DispatcherBase {
   }
 
   __agentForURL(url: URL): Dispatcher {
-    let hostname = url.host.replace(/:\d*$/, "").toLowerCase();
+    let hostname = url.host.replace(/:\d*$/, "");
+    if (this.__profile.major >= 8) {
+      /* 8.x normalises the host the way it parses the entries: IPv6
+       * brackets off and a trailing root-label dot dropped, so the
+       * unbracketed entry form matches. */
+      hostname = hostname.replace(/^\[(.+)\]$/, "$1");
+      if (hostname.length > 1 && hostname.charCodeAt(hostname.length - 1) === 46) {
+        hostname = hostname.slice(0, -1);
+      }
+    }
+    hostname = hostname.toLowerCase();
     const port = Number.parseInt(url.port, 10) || DEFAULT_PORTS.get(url.protocol) || 0;
     if (!this.__shouldProxy(hostname, port)) return this.__noProxyAgent;
     if (url.protocol === "https:") return this.__httpsProxyAgent;
@@ -117,10 +173,22 @@ export class EnvHttpProxyAgent extends DispatcherBase {
       this.__parseNoProxy();
     }
     if (this.__noProxyEntries.length === 0) return true;
-    if (this.__noProxyValue === "*") return false;
+    if (this.__profile.major < 8) {
+      if (this.__noProxyValue === "*") return false;
+      for (const entry of this.__noProxyEntries) {
+        if (entry.port !== 0 && entry.port !== port) continue;
+        if (hostname === entry.hostname) return false;
+        if (hostname.endsWith(`.${entry.hostname}`)) return false;
+      }
+      return true;
+    }
     for (const entry of this.__noProxyEntries) {
+      if (entry.hostname === "*") {
+        if (entry.port !== 0 && entry.port !== port) continue;
+        return false;
+      }
       if (entry.port !== 0 && entry.port !== port) continue;
-      if (hostname === entry.hostname) return false;
+      if (!entry.wildcard && hostname === entry.hostname) return false;
       if (hostname.endsWith(`.${entry.hostname}`)) return false;
     }
     return true;
@@ -133,13 +201,11 @@ export class EnvHttpProxyAgent extends DispatcherBase {
 
   __parseNoProxy(): void {
     const value = this.__fixedNoProxy !== undefined ? this.__fixedNoProxy : this.__currentNoProxy();
+    const parse = this.__profile.major >= 8 ? parseEntry8 : parseEntry7;
     const entries: NoProxyEntry[] = [];
     for (const raw of value.split(/[,\s]/)) {
       if (raw === "") continue;
-      const parsed = /^(.+):(\d+)$/.exec(raw);
-      const host = parsed === null ? raw : parsed[1]!;
-      const port = parsed === null ? 0 : Number.parseInt(parsed[2]!, 10);
-      entries.push({ hostname: host.replace(/^\*?\./, "").toLowerCase(), port });
+      entries.push(parse(raw));
     }
     this.__noProxyValue = value;
     this.__noProxyEntries = entries;

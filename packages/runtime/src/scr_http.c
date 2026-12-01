@@ -413,63 +413,94 @@ ScrDyn *scr_http_req_signal(ScrHttpReq *r) {
 }
 
 static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
+/* The request is a collector node: an object the program attaches to it —
+ * the headers object an assignment stores, or a bag that holds the request
+ * itself — can point back, and the cycle has to be walkable for either to
+ * be reclaimed. The trace visits the cycle-capable children; everything
+ * else (parsed strings, the socket, the h2 stream, listener closures) keeps
+ * its conservative edge and is released by whichever teardown runs. */
+static void scr_http_req_trace_native(void *obj, ScrTraceVisit visit, void *ctx) {
+  ScrHttpReq *r = obj;
+  visit(r->headers_override, ctx);
+  visit(r->headers_view, ctx);
+  visit(r->abort_controller, ctx);
+}
+
+/* Everything the request owns. `traced` releases the children the trace
+ * visits (the program's teardown); it is false from the collector's gather
+ * step, which already released them. */
+static void scr_http_req_teardown(ScrHttpReq *r, bool traced) {
+  scr_als_ctx_release(r->als);
+  scr_str_release(r->method);
+  scr_str_release(r->url);
+  scr_str_release(r->method_override);
+  scr_str_release(r->url_override);
+  if (traced) {
+    if (r->headers_override != NULL) scr_dyn_release(r->headers_override);
+    if (r->headers_view != NULL) scr_dyn_release(r->headers_view);
+    if (r->abort_controller != NULL) scr_dyn_release(r->abort_controller);
+  }
+  for (size_t i = 0; i < r->nheaders; i++) {
+    scr_str_release(r->hnames[i]);
+    scr_str_release(r->hnames_raw[i]);
+    scr_str_release(r->hvalues[i]);
+  }
+  free(r->hnames);
+  free(r->hnames_raw);
+  free(r->hvalues);
+  for (size_t i = 0; i < r->ntrailers; i++) {
+    scr_str_release(r->tnames[i]);
+    scr_str_release(r->tnames_raw[i]);
+    scr_str_release(r->tvalues[i]);
+  }
+  free(r->tnames);
+  free(r->tnames_raw);
+  free(r->tvalues);
+  scr_str_release(r->status_msg);
+  scr_net_ls_drop(&r->data_ls);
+  scr_net_ls_drop(&r->end_ls);
+  scr_net_ls_drop(&r->err_ls);
+  scr_net_ls_drop(&r->close_ls);
+  scr_net_ls_drop(&r->timeout_ls);
+  scr_net_ls_drop(&r->aborted_ls);
+  if (r->close_client != NULL) {
+    /* An abandoned parked response (its body completed while held, and no
+     * drain ever fired 'end'): nothing can deliver its deferred closes, so
+     * settle the client here through the queue instead of leaving the handle
+     * registered for the rest of the process. */
+    scr_http_client_queue_close(r->close_client);
+    scr_http_client_release(r->close_client);
+  }
+  if (r->destroy_error != NULL) scr_error_release(r->destroy_error);
+  scr_http_res_release(r->pipe_res);
+  scr_http_client_release(r->pipe_client);
+  scr_net_sock_release(r->pipe_sock);
+  free(r->pend);
+  if (r->sock) {
+    if (r->sock_held) scr_net_sock_hold(r->sock, false);
+    scr_net_sock_release(r->sock);
+  }
+  if (r->h2_stream) scr_http_h2_ops->release(r->h2_stream);
+#ifdef SCR_RC_AUDIT
+  scr_http_live--;
+#endif
+  scr_cyc_free(r);
+}
+
+static void scr_http_req_free(void *obj) { scr_http_req_teardown((ScrHttpReq *)obj, true); }
+static void scr_http_req_gcfree(void *obj) { scr_http_req_teardown((ScrHttpReq *)obj, false); }
+
+static ScrCycType scr_http_req_cyc_type = {
+  &scr_http_req_trace_native, &scr_http_req_gcfree, SCR_CYC_KIND_NONE, 0,
+};
 
 void scr_http_req_release(ScrHttpReq *r) {
   if (!r || r->rc == SIZE_MAX) return;
   if (--r->rc == 0) {
-    scr_als_ctx_release(r->als);
-    scr_str_release(r->method);
-    scr_str_release(r->url);
-    scr_str_release(r->method_override);
-    scr_str_release(r->url_override);
-    if (r->headers_override != NULL) scr_dyn_release(r->headers_override);
-    for (size_t i = 0; i < r->nheaders; i++) {
-      scr_str_release(r->hnames[i]);
-      scr_str_release(r->hnames_raw[i]);
-      scr_str_release(r->hvalues[i]);
-    }
-    free(r->hnames);
-    free(r->hnames_raw);
-    free(r->hvalues);
-    for (size_t i = 0; i < r->ntrailers; i++) {
-      scr_str_release(r->tnames[i]);
-      scr_str_release(r->tnames_raw[i]);
-      scr_str_release(r->tvalues[i]);
-    }
-    free(r->tnames);
-    free(r->tnames_raw);
-    free(r->tvalues);
-    scr_str_release(r->status_msg);
-    if (r->headers_view != NULL) scr_dyn_release(r->headers_view);
-    if (r->abort_controller != NULL) scr_dyn_release(r->abort_controller);
-    scr_net_ls_drop(&r->data_ls);
-    scr_net_ls_drop(&r->end_ls);
-    scr_net_ls_drop(&r->err_ls);
-    scr_net_ls_drop(&r->close_ls);
-    scr_net_ls_drop(&r->timeout_ls);
-    scr_net_ls_drop(&r->aborted_ls);
-    if (r->close_client != NULL) {
-      /* An abandoned parked response (its body completed while held, and no
-       * drain ever fired 'end'): nothing can deliver its deferred closes,
-       * so settle the client here through the queue instead of leaving the
-       * handle registered for the rest of the process. */
-      scr_http_client_queue_close(r->close_client);
-      scr_http_client_release(r->close_client);
-    }
-    if (r->destroy_error != NULL) scr_error_release(r->destroy_error);
-    scr_http_res_release(r->pipe_res);
-    scr_http_client_release(r->pipe_client);
-    scr_net_sock_release(r->pipe_sock);
-    free(r->pend);
-    if (r->sock) {
-      if (r->sock_held) scr_net_sock_hold(r->sock, false);
-      scr_net_sock_release(r->sock);
-    }
-    if (r->h2_stream) scr_http_h2_ops->release(r->h2_stream);
-#ifdef SCR_RC_AUDIT
-    scr_http_live--;
-#endif
-    free(r);
+    scr_cyc_dead(r);
+    scr_rc_destroy(r, scr_http_req_free);
+  } else {
+    scr_cyc_released(r);
   }
 }
 
@@ -1789,11 +1820,25 @@ ScrHttpRes *scr_http_res_retain(ScrHttpRes *r) {
 
 static void scr_http_res_flush_unlink(ScrHttpRes *res);
 
-void scr_http_res_release(ScrHttpRes *r) {
-  if (!r || r->rc == SIZE_MAX) return;
-  if (--r->rc == 0) {
-    scr_als_ctx_release(r->als);
+/* As the request: the response is a collector node because a program can
+ * hang a value off it that points back. The trace visits the counted
+ * dynamic children only; the socket waiters, listener closures and the
+ * paired request keep their conservative edges (a cycle through them stays
+ * a leak, never a premature free). */
+static void scr_http_res_trace_native(void *obj, ScrTraceVisit visit, void *ctx) {
+  ScrHttpRes *r = obj;
+  visit(r->end_als, ctx);
+  visit(r->max_requests_per_socket, ctx);
+  visit(r->req_ref, ctx);
+}
+
+static void scr_http_res_teardown(ScrHttpRes *r, bool traced) {
+  scr_als_ctx_release(r->als);
+  if (traced) {
     scr_als_ctx_release(r->end_als);
+    if (r->max_requests_per_socket) scr_dyn_release(r->max_requests_per_socket);
+    if (r->req_ref) scr_http_req_release(r->req_ref);
+  }
     for (size_t i = 0; i < r->nheaders; i++) {
       scr_str_release(r->hnames[i]);
       scr_str_release(r->hvalues[i]);
@@ -1821,14 +1866,28 @@ void scr_http_res_release(ScrHttpRes *r) {
       scr_closure_release(r->close_watch);
       r->close_watch = NULL;
     }
-    if (r->max_requests_per_socket) scr_dyn_release(r->max_requests_per_socket);
-    if (r->req_ref) scr_http_req_release(r->req_ref);
     if (r->sock) scr_net_sock_release(r->sock);
     if (r->h2_stream) scr_http_h2_ops->release(r->h2_stream);
 #ifdef SCR_RC_AUDIT
     scr_http_live--;
 #endif
-    free(r);
+    scr_cyc_free(r);
+}
+
+static void scr_http_res_free(void *obj) { scr_http_res_teardown((ScrHttpRes *)obj, true); }
+static void scr_http_res_gcfree(void *obj) { scr_http_res_teardown((ScrHttpRes *)obj, false); }
+
+static ScrCycType scr_http_res_cyc_type = {
+  &scr_http_res_trace_native, &scr_http_res_gcfree, SCR_CYC_KIND_NONE, 0,
+};
+
+void scr_http_res_release(ScrHttpRes *r) {
+  if (!r || r->rc == SIZE_MAX) return;
+  if (--r->rc == 0) {
+    scr_cyc_dead(r);
+    scr_rc_destroy(r, scr_http_res_free);
+  } else {
+    scr_cyc_released(r);
   }
 }
 
@@ -6116,7 +6175,7 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
   if (verlen != 8 || memcmp(ver, "HTTP/", 5) != 0) return false;
   bool http10 = !(ver[5] == '1' && ver[7] == '1');
 
-  ScrHttpReq *req = calloc(1, sizeof *req);
+  ScrHttpReq *req = scr_cyc_alloc(sizeof *req, &scr_http_req_cyc_type);
   if (!req) scr_http_oom();
   req->rc = 1;
   req->als = scr_als_capture();
@@ -6316,7 +6375,7 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
   bool reqs_reached = reqs_limited && reqs_max <= (double)conn->requests_count;
   bool reqs_dropped = reqs_limited && reqs_max < (double)conn->requests_count;
 
-  ScrHttpRes *res = calloc(1, sizeof *res);
+  ScrHttpRes *res = scr_cyc_alloc(sizeof *res, &scr_http_res_cyc_type);
   if (!res) scr_http_oom();
   res->rc = 1;
   res->als = scr_als_capture();
@@ -7343,7 +7402,7 @@ ScrArr *scr_http_server_listeners(ScrNetServer *s, double kind) {
 ScrHttpReq *scr_http_h2_req_new(ScrNetSocket *sock /*borrowed, nullable*/,
                                  void *stream /*borrowed, nullable*/) {
   scr_http_install();
-  ScrHttpReq *req = calloc(1, sizeof *req);
+  ScrHttpReq *req = scr_cyc_alloc(sizeof *req, &scr_http_req_cyc_type);
   if (!req) scr_http_oom();
   req->rc = 1;
   req->als = scr_als_capture();
@@ -7484,7 +7543,7 @@ void scr_http_h2_req_trailers(ScrHttpReq *r, ScrArr *pairs /*borrowed*/) {
 ScrHttpRes *scr_http_h2_res_new(ScrNetSocket *sock /*borrowed, nullable*/,
                                  void *stream /*borrowed*/) {
   scr_http_install();
-  ScrHttpRes *res = calloc(1, sizeof *res);
+  ScrHttpRes *res = scr_cyc_alloc(sizeof *res, &scr_http_res_cyc_type);
   if (!res) scr_http_oom();
   res->rc = 1;
   res->als = scr_als_capture();
@@ -9436,7 +9495,7 @@ static bool scr_http_client_parse_head(ScrHttpConn *conn, size_t head_len, ScrHt
   }
   if (digits != 3) return false;
 
-  ScrHttpReq *res = calloc(1, sizeof *res);
+  ScrHttpReq *res = scr_cyc_alloc(sizeof *res, &scr_http_req_cyc_type);
   if (!res) scr_http_oom();
   res->rc = 1;
   res->als = scr_als_capture();

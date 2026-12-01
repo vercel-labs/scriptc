@@ -2267,6 +2267,21 @@ export function helperDefs(emitter: LlEmitter): string[] {
       ``,
     );
   };
+  for (const kind of emitter.traceStubs) {
+    // A message type is a collector node whose trace only hands the
+    // referent to the visit callback; the collector walks it through the
+    // descriptor the runtime registered for the type. Local linkage, so no
+    // runtime export is involved.
+    const name = kind === "httpReq" ? "__sc_trace_http_req" : "__sc_trace_http_res";
+    defs.push(
+      `define internal void @${name}(ptr %o, ptr %visit, ptr %ctx) ${FN_ATTRS} {`,
+      `entry:`,
+      `  call void %visit(ptr %o, ptr %ctx)`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+  }
   if (emitter.needsOom) msgHelper("sc_oom", "sc_oom_msg", "scriptc: out of memory\n");
   if (emitter.needsBadTag) {
     msgHelper("sc_bad_tag", "sc_bad_tag_msg", "scriptc: internal error: invalid union tag\n");

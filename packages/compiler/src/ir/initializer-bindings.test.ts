@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { removeUnreachableInitializerResets } from "../backend/may-throw.js";
 import {
   conditionalLoopWrites,
   findInitializerBindings,
@@ -92,6 +93,35 @@ function retryRegion(mod: IrModule): Extract<IrStmt, { kind: "tryCatch" }> {
   if (region.kind !== "tryCatch") throw new Error("fixture");
   return region;
 }
+
+test.each(["returns", "throws", "recurses"] as const)(
+  "the CommonJS retry handler follows a callee that %s",
+  (outcome) => {
+    const mod = retryFixture();
+    const init = mod.functions[0]!;
+    mod.entry = init.name = "%init.0";
+    init.locals[0]!.name = "%moduleError";
+    const region = retryRegion(mod);
+    const call = (callee: string): IrStmt => ({
+      kind: "exprStmt",
+      expr: { kind: "call", callee, args: [], type: VOID, loc },
+      loc,
+    });
+    const body: IrStmt[] = outcome === "recurses" ? [call(init.name)] : [];
+    if (outcome === "throws")
+      body.push({ kind: "throw", value: { kind: "numLit", value: 1, type: F64, loc }, loc });
+    mod.functions.push({ name: "callee", params: [], returnType: VOID, locals: [], body, loc });
+    region.tryBody.push(call("callee"));
+    removeUnreachableInitializerResets(mod);
+    const rewritten = mod.functions[0]!;
+    if (outcome === "returns") {
+      expect(rewritten.body).toEqual([...init.body.slice(0, 2), ...region.tryBody]);
+      expect(rewritten.locals).toEqual([]);
+    } else {
+      expect(rewritten).toBe(init);
+    }
+  },
+);
 
 test("retrying initializer bindings retain numeric facts and overwritten local slots", () => {
   for (const metadata of [false, true]) {

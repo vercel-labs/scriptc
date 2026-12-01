@@ -49,6 +49,21 @@ function retryingInitializer(fn: IrFunction): Extract<IrStmt, { kind: "tryCatch"
     : null;
 }
 
+/** The initializer as it runs before its generated failure cleanup. Graph
+ * lifecycle handlers and user-written catches cannot be unfolded this way. */
+export function withoutInitializerReset(fn: IrFunction): IrFunction {
+  if (!fn.name.startsWith("%init.") || fn.async || fn.generator) return fn;
+  const region = retryingInitializer(fn);
+  if (region?.catchBody?.length !== 2) return fn;
+  const caught = fn.locals.find((local) => local.id === region.catchLocalId);
+  if (caught?.name !== "%moduleError" || caught.type.kind !== "caught") return fn;
+  return {
+    ...fn,
+    body: [...fn.body.slice(0, 2), ...region.tryBody],
+    locals: fn.locals.filter((local) => local !== caught),
+  };
+}
+
 /** An executable's only call of its CommonJS entry cannot retry it. Keep the
  * run-once guard and let the original exception escape this call directly. */
 export function removeSingleUseEntryReset(
@@ -69,11 +84,9 @@ export function removeSingleUseEntryReset(
   )
     return;
   const init = mod.functions.find((fn) => fn.name === initName);
-  if (!init || init.async) return;
-  const region = retryingInitializer(init);
-  if (region?.catchBody?.length !== 2) return;
-  const caught = init.locals.find((local) => local.id === region.catchLocalId);
-  if (caught?.name !== "%moduleError" || caught.type.kind !== "caught") return;
+  if (!init) return;
+  const unwrapped = withoutInitializerReset(init);
+  if (unwrapped === init) return;
   // Virtual dispatch also derives function names from class and member names.
   const classes = new Set(mod.classes?.map((cls) => cls.name));
   if (isClassMemberName(initName, classes) || isClassMemberName(mod.entry, classes)) return;
@@ -86,8 +99,8 @@ export function removeSingleUseEntryReset(
   )
     return;
   if (mod.functions.some((fn) => fn !== main && refersToEntry(fn))) return;
-  init.body = [...init.body.slice(0, 2), ...region.tryBody];
-  init.locals = init.locals.filter((local) => local !== caught);
+  init.body = unwrapped.body;
+  init.locals = unwrapped.locals;
 }
 
 /** Globals private to a guarded, synchronous initializer have local numeric

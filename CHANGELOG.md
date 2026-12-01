@@ -4,7 +4,7 @@ All notable changes to scriptc will be documented in this file.
 
 ## Unreleased
 
-- A failed CommonJS module is evaluated again on the next require, including programs that do not read module-graph metadata. For a plain `.ts` file in a CommonJS package, repeated `import()` calls keep the original rejection even after `require()` retries the file. The compiler can omit the retry handler when it proves a standalone CommonJS entry runs only once. Private numeric bindings that are overwritten before every read retain their local storage optimization across retries. Reflection reads a class’s static fields as soon as its declaration finishes, including when CommonJS retries a failed module.
+- A failed CommonJS module is evaluated again on the next require, including programs that do not read module-graph metadata. For a plain `.ts` file in a CommonJS package, repeated `import()` calls keep the original rejection even after `require()` retries the file. The compiler omits the retry handler for an executable initializer it proves cannot throw or for a standalone CommonJS entry it proves runs only once. Private numeric bindings that are overwritten before every read retain their local storage optimization across retries. Reflection reads a class’s static fields as soon as its declaration finishes, including when CommonJS retries a failed module.
 
 <!-- release:start -->
 

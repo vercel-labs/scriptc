@@ -6644,6 +6644,21 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return { kind: "object", className: "%Error" };
   }
+  // Intl.ResolvedNumberFormatOptions and the `{ type, value }` part records
+  // of formatToParts — the runtime builds them (scr_intl.c) as checked-dynamic
+  // records, so the TYPE maps to dyn: properties read through the
+  // checked-dynamic path instead of fencing as an unmapped stdlib interface.
+  if (
+    psym !== undefined &&
+    (psymName === "ResolvedNumberFormatOptions" ||
+      psymName === "NumberFormatPart" ||
+      psymName === "DateTimeFormatPart") &&
+    psym.declarations.some(
+      (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+    )
+  ) {
+    return { kind: "dyn" };
+  }
   // http.Agent / https.Agent — the Agent VALUE is a checked-dynamic
   // handle (new http.Agent lowers to the dyn handle whose members
   // dispatch through the handle ops), so the TYPE maps to dyn: a typed

@@ -35,6 +35,7 @@ import { isJsSourceFile, isNodeTypesPath, locOf } from "../../program.js";
 import { lowerPartialAssertion, partialAssertionSite } from "../partial-assertions.js";
 import { hasRuntimeStatics } from "../class-runtime-statics.js";
 import { dynUndefinedExpr } from "../../../ir/build.js";
+import { voidTypedResult } from "../../tsc-codes.js";
 import { jsBindingHasOpenWrites } from "../lower-stmts.js";
 import { conditionRunsNothing, constantCondition } from "../constant-conditions.js";
 import { documentedParameter, prototypeAssignedFunction } from "../call-signatures.js";
@@ -247,8 +248,8 @@ export function lowerTernary(
     // effect and answer checked-dynamic undefined, because IR forbids a
     // void-typed ternary (`(err) => err ? reject(err) : resolve()` in a void
     // host slot).
-    const ownType = lowerer.mapTypeOf(lowerer.typeOf(expr));
-    if (ownType?.kind === "void") {
+    const ownTs = lowerer.typeOf(expr);
+    if (ownTs !== undefined && voidTypedResult(lowerer.checker, ownTs)) {
       const thenArm = lowerer.lowerExprExpecting(expr.whenTrue, DYN);
       const elseArm = lowerer.lowerExprExpecting(expr.whenFalse, DYN);
       return {

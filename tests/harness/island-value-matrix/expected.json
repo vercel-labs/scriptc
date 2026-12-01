@@ -389,30 +389,9 @@
   "clo-i2n/U.forin": "unsupported",
   "clo-i2n/I.taker": "proxy=wrong"
  },
- "arraybuffer.control.-": {
-  "T.clone": "throws",
-  "U.forin": "unsupported",
-  "U.clone": "throws"
- },
- "arraybuffer.p": {
-  "i2n/T.clone": "throws",
-  "i2n/U.forin": "unsupported",
-  "i2n/U.clone": "throws",
-  "n2i2n/U.forin": "unsupported",
-  "n2i2n/U.clone": "throws",
-  "clo-i2n/U.forin": "unsupported",
-  "clo-i2n/U.clone": "throws"
- },
- "arraybuffer.u": {
-  "i2n/T.clone": "throws",
-  "i2n/U.forin": "unsupported",
-  "i2n/U.clone": "throws",
-  "n2i2n/U.forin": "unsupported",
-  "n2i2n/U.clone": "throws",
-  "clo-n2i/N.callback": "clone=throws,forin=unsupported",
-  "clo-i2n/U.forin": "unsupported",
-  "clo-i2n/U.clone": "throws"
- },
+ "arraybuffer.control.-": {},
+ "arraybuffer.p": {},
+ "arraybuffer.u": {},
  "async-generator.control.-": {
   "T.json": "refused:SC1090",
   "T.clone": "unsupported",
@@ -461,17 +440,11 @@
   "clo-i2n/I.taker": "clone=wrong,ctor=unsupported,n1=unsupported,proto=wrong,rest=throws,str=unsupported,tag=wrong"
  },
  "async-iterable.p": {
-  "i2n/N.read.sum": "throws",
   "i2n/U.forin": "unsupported",
-  "i2n/N.param": "sum=throws",
-  "i2n2i/N.read@mixed.sum": "throws",
-  "clo-n2i/N.callback": "sum=throws",
-  "clo-i2n/N.read.sum": "throws",
   "clo-i2n/U.forin": "unsupported"
  },
  "async-iterable.u": {
   "i2n/U.forin": "unsupported",
-  "i2n/N.cast.read.sum": "throws",
   "clo-n2i/N.callback": "forin=unsupported",
   "clo-i2n/U.forin": "unsupported"
  },
@@ -657,24 +630,10 @@
   "clo-n2i/N.callback": "forin=unsupported",
   "clo-i2n/U.forin": "unsupported"
  },
- "dataview.control.-": {
-  "U.clone": "wrong"
- },
- "dataview.p": {
-  "i2n/U.clone": "wrong",
-  "n2i2n/U.clone": "wrong",
-  "clo-i2n/U.clone": "wrong"
- },
- "dataview.u": {
-  "i2n/U.clone": "wrong",
-  "n2i2n/U.clone": "wrong",
-  "clo-n2i/N.callback": "clone=wrong",
-  "clo-i2n/U.clone": "wrong"
- },
- "date.control.-": {
-  "U.forin#valid": "unsupported",
-  "U.forin#invalid": "unsupported"
- },
+ "dataview.control.-": {},
+ "dataview.p": {},
+ "dataview.u": {},
+ "date.control.-": {},
  "date.p": {
   "n2i/I.inspect#valid": "throws",
   "n2i/I.read#valid": "throws",
@@ -896,44 +855,35 @@
  "error.control.-": {
   "N.read.keys": "refused:SC2020",
   "N.read.json": "refused:SC1090",
-  "N.read.ctor": "refused:SC2020",
   "T.json": "refused:SC1090",
   "N.mapkey": "refused:SC2020",
   "W.result.read.str": "refused:SC1090",
   "W.result.mapkey": "refused:SC2020",
   "N.cast.read.keys": "refused:SC2020",
   "N.cast.read.json": "refused:SC1090",
-  "N.cast.read.ctor": "refused:SC2020",
   "N.read@nat.keys": "refused:SC2020",
-  "N.read@nat.json": "refused:SC1090",
-  "N.read@nat.ctor": "refused:SC2020"
+  "N.read@nat.json": "refused:SC1090"
  },
  "error.p": {
   "n2i/N.read@isl.keys": "refused:SC2020",
   "n2i/N.read@isl.json": "refused:SC1090",
-  "n2i/N.read@isl.ctor": "refused:SC2020",
   "i2n/S.make": "exit",
   "n2i2n/N.mapkey": "refused:SC2020",
   "n2i2n/N.read.keys": "refused:SC2020",
   "n2i2n/N.read.json": "refused:SC1090",
-  "n2i2n/N.read.ctor": "refused:SC2020",
   "n2i2n/P.read@back.keys": "refused:SC2020",
   "n2i2n/P.read@back.json": "refused:SC1090",
-  "n2i2n/P.read@back.ctor": "refused:SC2020",
   "n2i2n/N.read@isl.keys": "refused:SC2020",
   "n2i2n/N.read@isl.json": "refused:SC1090",
-  "n2i2n/N.read@isl.ctor": "refused:SC2020",
   "i2n2i/S.make": "exit",
   "i2n2i/S.make2": "exit",
   "clo-n2i/cb.keys": "refused:SC2020",
   "clo-n2i/cb.json": "refused:SC1090",
-  "clo-n2i/cb.ctor": "refused:SC2020",
   "clo-i2n/S.call": "exit"
  },
  "error.u": {
   "n2i/P.read@isl.keys": "refused:SC2020",
   "n2i/P.read@isl.json": "refused:SC1090",
-  "n2i/P.read@isl.ctor": "refused:SC2020",
   "i2n/U.forin": "unsupported",
   "i2n/N.cast": "exit",
   "clo-i2n/U.forin": "unsupported"
@@ -941,7 +891,6 @@
  "error.w": {
   "n2i/P.read@isl.keys": "refused:SC2020",
   "n2i/P.read@isl.json": "refused:SC1090",
-  "n2i/P.read@isl.ctor": "refused:SC2020",
   "i2n/S.make": "exit",
   "n2i2n/N.mapkey": "refused:SC2020",
   "n2i2n/N.read.str": "refused:SC1090",
@@ -1562,8 +1511,7 @@
   "clo-i2n/U.forin": "unsupported"
  },
  "map-obj.control.-": {
-  "T.json": "refused:SC1090",
-  "U.forin": "unsupported"
+  "T.json": "refused:SC1090"
  },
  "map-obj.p": {
   "i2n/N.read.getByKey": "wrong",
@@ -1597,7 +1545,6 @@
   "n2i2n/N.is": "refused:SC8010",
   "n2i2n/N.mapkey": "refused:SC8010",
   "n2i2n/N.indexOf": "refused:SC8010",
-  "n2i2n/N.read.size": "throws",
   "n2i2n/N.read.getByKey": "throws",
   "n2i2n/U.typeof": "refused:SC8010",
   "n2i2n/U.isArray": "refused:SC8010",
@@ -1608,7 +1555,6 @@
   "n2i2n/U.forin": "refused:SC8010",
   "n2i2n/U.inst": "refused:SC8010",
   "n2i2n/U.clone": "refused:SC8010",
-  "n2i2n/N.read@isl.size": "throws",
   "n2i2n/N.read@isl.getByKey": "throws",
   "clo-n2i/N.callback": "throws",
   "clo-i2n/N.read.getByKey": "wrong",
@@ -1626,14 +1572,12 @@
  "map-obj.u": {
   "i2n/U.forin": "unsupported",
   "i2n/N.cast": "exit",
-  "n2i2n/U.forin": "unsupported",
   "clo-n2i/N.callback": "forin=unsupported",
   "clo-i2n/U.forin": "unsupported"
  },
  "map.control.-": {
   "N.read.json": "refused:SC1090",
   "T.json": "refused:SC1090",
-  "U.forin": "unsupported",
   "S.widen": "refused:SC1090",
   "S.result": "refused:SC1090",
   "N.cast.read.json": "refused:SC1090",
@@ -1674,7 +1618,6 @@
   "n2i2n/N.is": "refused:SC8010",
   "n2i2n/N.mapkey": "refused:SC8010",
   "n2i2n/N.indexOf": "refused:SC8010",
-  "n2i2n/N.read.size": "throws",
   "n2i2n/N.read.isMap": "refused:SC8010",
   "n2i2n/N.read.json": "refused:SC8010",
   "n2i2n/U.typeof": "refused:SC8010",
@@ -1687,7 +1630,6 @@
   "n2i2n/U.inst": "refused:SC8010",
   "n2i2n/U.clone": "refused:SC8010",
   "n2i2n/P.read@back.json": "refused:SC1090",
-  "n2i2n/N.read@isl.size": "throws",
   "n2i2n/N.read@isl.isMap": "refused:SC8010",
   "n2i2n/N.read@isl.json": "refused:SC8010",
   "clo-n2i/cb.json": "refused:SC1090",
@@ -1708,7 +1650,6 @@
   "n2i/P.read@isl.json": "refused:SC1090",
   "i2n/U.forin": "unsupported",
   "i2n/N.cast": "exit",
-  "n2i2n/U.forin": "unsupported",
   "clo-n2i/N.callback": "forin=unsupported",
   "clo-i2n/U.forin": "unsupported"
  },
@@ -1936,7 +1877,14 @@
   "clo-i2n/U.forin": "unsupported",
   "clo-i2n/I.taker": "clone=message"
  },
- "rec-extra.control.-": {},
+ "rec-extra.control.-": {
+  "N.read.keys": "wrong",
+  "N.read.json": "crash",
+  "N.read.n": "wrong",
+  "N.read.inExtra": "wrong",
+  "N.read.entries": "crash",
+  "T.json": "crash"
+ },
  "rec-extra.i": {
   "i2n/U.forin": "unsupported",
   "clo-i2n/U.forin": "unsupported"
@@ -2003,113 +1951,25 @@
   "clo-i2n/U.forin": "unsupported",
   "clo-i2n/I.taker": "desc=wrong,ext=wrong,frozen=wrong"
  },
- "rec-idx.control.-": {
-  "N.cast.read.nope#xy": "throws",
-  "N.cast.read.x#order": "throws",
-  "N.cast.read.y#order": "throws",
-  "N.cast.read.nope#order": "throws",
-  "N.cast.read.x#empty": "throws",
-  "N.cast.read.y#empty": "throws",
-  "N.cast.read.nope#empty": "throws"
- },
+ "rec-idx.control.-": {},
  "rec-idx.p": {
-  "n2i/N.read@isl.y#xy": "throws",
-  "n2i/N.read@isl.nope#xy": "throws",
-  "n2i/N.read@isl.x#order": "throws",
-  "n2i/N.read@isl.y#order": "throws",
-  "n2i/N.read@isl.nope#order": "throws",
-  "n2i/N.read@isl.x#empty": "throws",
-  "n2i/N.read@isl.y#empty": "throws",
-  "n2i/N.read@isl.nope#empty": "throws",
-  "i2n/N.read.nope#xy": "throws",
   "i2n/U.forin#xy": "unsupported",
-  "i2n/N.param#xy": "nope=throws",
-  "i2n/N.read@isl.y#xy": "throws",
-  "i2n/N.read@isl.nope#xy": "throws",
-  "i2n/N.read.x#order": "throws",
-  "i2n/N.read.y#order": "throws",
-  "i2n/N.read.nope#order": "throws",
   "i2n/U.forin#order": "unsupported",
-  "i2n/N.param#order": "nope=throws,x=throws,y=throws",
-  "i2n/N.read@isl.x#order": "throws",
-  "i2n/N.read@isl.y#order": "throws",
-  "i2n/N.read@isl.nope#order": "throws",
-  "i2n/N.read.x#empty": "throws",
-  "i2n/N.read.y#empty": "throws",
-  "i2n/N.read.nope#empty": "throws",
   "i2n/U.forin#empty": "unsupported",
-  "i2n/N.param#empty": "nope=throws,x=throws,y=throws",
-  "i2n/N.read@isl.x#empty": "throws",
-  "i2n/N.read@isl.y#empty": "throws",
-  "i2n/N.read@isl.nope#empty": "throws",
-  "i2n/N.read.nope#nullproto": "throws",
   "i2n/U.forin#nullproto": "unsupported",
   "i2n/U.inst#nullproto": "wrong",
-  "i2n/N.param#nullproto": "nope=throws",
-  "i2n/N.read@isl.y#nullproto": "throws",
-  "i2n/N.read@isl.nope#nullproto": "throws",
-  "n2i2n/N.read.nope#xy": "throws",
-  "n2i2n/P.read@back.nope#xy": "throws",
-  "n2i2n/N.read@isl.y#xy": "throws",
-  "n2i2n/N.read@isl.nope#xy": "throws",
-  "n2i2n/N.read.x#order": "throws",
-  "n2i2n/N.read.y#order": "throws",
-  "n2i2n/N.read.nope#order": "throws",
-  "n2i2n/P.read@back.y#order": "throws",
-  "n2i2n/P.read@back.nope#order": "throws",
-  "n2i2n/N.read@isl.y#order": "throws",
-  "n2i2n/N.read@isl.nope#order": "throws",
-  "n2i2n/N.read.x#empty": "throws",
-  "n2i2n/N.read.y#empty": "throws",
-  "n2i2n/N.read.nope#empty": "throws",
-  "n2i2n/P.read@back.y#empty": "throws",
-  "n2i2n/P.read@back.nope#empty": "throws",
-  "n2i2n/N.read@isl.y#empty": "throws",
-  "n2i2n/N.read@isl.nope#empty": "throws",
-  "i2n2i/N.read@mixed.x#order": "throws",
-  "i2n2i/N.read@mixed.x#empty": "throws",
-  "clo-n2i/N.callback#xy": "nope=throws",
-  "clo-n2i/N.callback#order": "nope=throws,x=throws,y=throws",
-  "clo-n2i/N.callback#empty": "nope=throws,x=throws,y=throws",
-  "clo-n2i/N.callback#nullproto": "nope=throws",
-  "clo-i2n/N.read.nope#xy": "throws",
   "clo-i2n/U.forin#xy": "unsupported",
-  "clo-i2n/N.read.x#order": "throws",
-  "clo-i2n/N.read.y#order": "throws",
-  "clo-i2n/N.read.nope#order": "throws",
   "clo-i2n/U.forin#order": "unsupported",
-  "clo-i2n/N.read.x#empty": "throws",
-  "clo-i2n/N.read.y#empty": "throws",
-  "clo-i2n/N.read.nope#empty": "throws",
   "clo-i2n/U.forin#empty": "unsupported",
-  "clo-i2n/N.read.nope#nullproto": "throws",
   "clo-i2n/U.forin#nullproto": "unsupported",
   "clo-i2n/U.inst#nullproto": "wrong"
  },
  "rec-idx.u": {
   "i2n/U.forin#xy": "unsupported",
-  "i2n/N.cast.read.nope#xy": "throws",
-  "i2n/N.cast.read@isl.y#xy": "throws",
-  "i2n/N.cast.read@isl.nope#xy": "throws",
   "i2n/U.forin#order": "unsupported",
-  "i2n/N.cast.read.x#order": "throws",
-  "i2n/N.cast.read.y#order": "throws",
-  "i2n/N.cast.read.nope#order": "throws",
-  "i2n/N.cast.read@isl.x#order": "throws",
-  "i2n/N.cast.read@isl.y#order": "throws",
-  "i2n/N.cast.read@isl.nope#order": "throws",
   "i2n/U.forin#empty": "unsupported",
-  "i2n/N.cast.read.x#empty": "throws",
-  "i2n/N.cast.read.y#empty": "throws",
-  "i2n/N.cast.read.nope#empty": "throws",
-  "i2n/N.cast.read@isl.x#empty": "throws",
-  "i2n/N.cast.read@isl.y#empty": "throws",
-  "i2n/N.cast.read@isl.nope#empty": "throws",
   "i2n/U.forin#nullproto": "unsupported",
   "i2n/U.inst#nullproto": "wrong",
-  "i2n/N.cast.read.nope#nullproto": "throws",
-  "i2n/N.cast.read@isl.y#nullproto": "throws",
-  "i2n/N.cast.read@isl.nope#nullproto": "throws",
   "clo-n2i/N.callback#xy": "forin=unsupported",
   "clo-n2i/N.callback#order": "forin=unsupported",
   "clo-n2i/N.callback#empty": "forin=unsupported",
@@ -2161,9 +2021,7 @@
   "clo-i2n/U.forin#nullproto": "unsupported",
   "clo-i2n/U.inst#nullproto": "wrong"
  },
- "rec-nested.control.-": {
-  "W.result.mapkey": "wrong"
- },
+ "rec-nested.control.-": {},
  "rec-nested.i": {
   "i2n/U.forin": "unsupported",
   "clo-i2n/U.forin": "unsupported"
@@ -2225,9 +2083,7 @@
   "clo-i2n/U.forin#undef": "unsupported",
   "clo-i2n/U.forin#full": "unsupported"
  },
- "rec.control.-": {
-  "W.result.mapkey": "wrong"
- },
+ "rec.control.-": {},
  "rec.i": {
   "i2n/U.forin": "unsupported",
   "clo-i2n/U.forin": "unsupported"
@@ -2248,7 +2104,6 @@
  "regexp.control.-": {
   "T.json": "refused:SC1090",
   "U.json": "unsupported",
-  "U.forin": "unsupported",
   "U.clone": "unsupported"
  },
  "regexp.p": {
@@ -2319,7 +2174,6 @@
  },
  "sab.control.-": {
   "T.clone": "throws",
-  "U.forin": "unsupported",
   "U.clone": "throws"
  },
  "sab.p": {
@@ -2367,7 +2221,6 @@
  "set.control.-": {
   "N.read.json": "refused:SC1090",
   "T.json": "refused:SC1090",
-  "U.forin": "unsupported",
   "S.widen": "refused:SC1090",
   "S.result": "refused:SC1090",
   "N.cast.read.json": "refused:SC1090",
@@ -2406,7 +2259,6 @@
   "n2i2n/N.is": "refused:SC8010",
   "n2i2n/N.mapkey": "refused:SC8010",
   "n2i2n/N.indexOf": "refused:SC8010",
-  "n2i2n/N.read.size": "throws",
   "n2i2n/N.read.isSet": "refused:SC8010",
   "n2i2n/N.read.json": "refused:SC8010",
   "n2i2n/U.typeof": "refused:SC8010",
@@ -2419,7 +2271,6 @@
   "n2i2n/U.inst": "refused:SC8010",
   "n2i2n/U.clone": "refused:SC8010",
   "n2i2n/P.read@back.json": "refused:SC1090",
-  "n2i2n/N.read@isl.size": "throws",
   "n2i2n/N.read@isl.isSet": "refused:SC8010",
   "n2i2n/N.read@isl.json": "refused:SC8010",
   "clo-n2i/cb.json": "refused:SC1090",
@@ -2440,7 +2291,6 @@
   "n2i/P.read@isl.json": "refused:SC1090",
   "i2n/U.forin": "unsupported",
   "i2n/N.cast": "exit",
-  "n2i2n/U.forin": "unsupported",
   "clo-n2i/N.callback": "forin=unsupported",
   "clo-i2n/U.forin": "unsupported"
  },
@@ -2755,23 +2605,19 @@
  "u8.p": {},
  "u8.u": {},
  "u8.w": {},
- "undef.control.-": {
-  "T.json": "refused:SC1090"
- },
+ "undef.control.-": {},
  "undef.p": {
-  "i2n/T.json": "refused:SC1090",
   "n2i2n/N.indexOf": "refused:SC2003"
  },
  "undef.u": {},
  "undef.w": {
-  "i2n/T.json": "refused:SC1090",
   "n2i2n/N.indexOf": "refused:SC2003"
  },
  "url.control.-": {
   "T.typeof": "refused:SC1090",
   "T.clone": "message",
   "U.tag": "wrong",
-  "U.forin": "unsupported",
+  "U.forin": "wrong",
   "U.clone": "message"
  },
  "url.p": {
@@ -2856,7 +2702,6 @@
   "T.clone": "message",
   "U.str": "wrong",
   "U.json": "unsupported",
-  "U.forin": "unsupported",
   "U.clone": "message"
  },
  "weakmap.p": {
@@ -2889,4 +2734,3 @@
   "clo-i2n/I.taker": "throws"
  }
 }
-

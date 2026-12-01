@@ -292,7 +292,8 @@ char *Start(const ScrNodeBridgeHost *host, const char *bootstrap, const char *ar
     for (const std::string &error : result->errors()) message += ": " + error;
     return Copy(message, nullptr);
   }
-  g_platform = node::MultiIsolatePlatform::Create(1);
+  // node::Start defaults v8_thread_pool_size to 4.
+  g_platform = node::MultiIsolatePlatform::Create(4);
   v8::V8::InitializePlatform(g_platform.get());
   v8::V8::Initialize();
   g_snapshot = node::EmbedderSnapshotData::BuiltinSnapshotData();

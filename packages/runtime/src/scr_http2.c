@@ -4466,11 +4466,10 @@ bool scr_http2_req_complete(ScrHttpReq *r) {
   /* The compatibility request answers through the request itself: the
    * stream's abort and close callbacks mark it over, and a message the
    * program destroyed stays incomplete until one of them runs. A session
-   * torn down under the message counts as over, which is when Node
-   * re-reports it complete. */
-  bool sess_over = st->sess != NULL && (st->sess->closed || st->sess->destroyed);
+   * close() is not the message finishing: a body still arriving keeps
+   * complete false until its own end or close arrives. */
   scr_http2_stream_release(st);
-  return sess_over || scr_http_req_complete(r);
+  return scr_http_req_complete(r);
 }
 
 /* ── headers dispatch (both roles) ───────────────────────────────────── */

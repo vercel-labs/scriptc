@@ -2748,6 +2748,42 @@ export function lowerInGlobalObject(
  * idiom over multiple shapes), index-signature keys, class instances,
  * and dyn/unknown stay fenced. Keys are literal strings — a computed key
  * over a shape would need the runtime key table. */
+/** The statement that runs what Node evaluates for a FOLDED `in` key: the
+ * receiver of a key written as a property access and an element key's
+ * argument may run code (a call that can throw, an authorization check), and
+ * the member read itself is alias plumbing. Null when every part is a plain
+ * name, a literal or `this`. */
+function foldKeyEvaluation(lowerer: Lowerer, key: ts.Expression, loc: SrcLoc): IrStmt | null {
+  let e = key;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  const parts: ts.Expression[] = [];
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) parts.push(e.expression);
+  else if (ts.isElementAccessExpression(e)) parts.push(e.expression, e.argumentExpression);
+  else parts.push(e);
+  const effectful = parts.filter((part) => !provablyEffectFree(part));
+  if (effectful.length === 0) return null;
+  const stmts: IrStmt[] = effectful.map((part) => ({
+    kind: "exprStmt" as const,
+    expr: lowerer.lowerExpr(part),
+    loc,
+  }));
+  return stmts.length === 1 ? stmts[0]! : { kind: "block", body: stmts, loc };
+}
+
+/** `expr` cannot run code: a name, a literal, `this`, or a property read off
+ * one of those. */
+function provablyEffectFree(expr: ts.Expression): boolean {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isIdentifier(e) || ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return true;
+  if (e.kind === ts.SyntaxKind.ThisKeyword || e.kind === ts.SyntaxKind.SuperKeyword) return true;
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken)
+    return provablyEffectFree(e.expression);
+  if (ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression))
+    return provablyEffectFree(e.expression);
+  return false;
+}
+
 export function lowerInExpression(
   lowerer: Lowerer,
   expr: ts.BinaryExpression,
@@ -2828,9 +2864,17 @@ export function lowerInExpression(
             "a symbol-keyed 'in' check on an instance with a replaced class prototype (for a prototype member the answer is a run-time fact)",
           );
         }
+        // Node evaluates the key before the receiver. The symbol and the
+        // member answer the fold, but the key expression's own effects (the
+        // receiver of a key written as a property access, an element key's
+        // argument) still run, and a call that throws there throws first.
+        const keyEffect = foldKeyEvaluation(lowerer, expr.left, loc);
         return {
           kind: "seqExpr",
-          stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(expr.right), loc }],
+          stmts: [
+            ...(keyEffect === null ? [] : [keyEffect]),
+            { kind: "exprStmt", expr: lowerer.lowerExpr(expr.right), loc },
+          ],
           result: { kind: "boolLit", value: true, type: BOOL, loc },
           type: BOOL,
           loc,

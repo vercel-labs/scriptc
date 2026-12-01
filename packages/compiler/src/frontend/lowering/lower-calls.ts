@@ -1469,6 +1469,10 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           tr.initializer.elements.nodes.length > 0
         )
           lowerer.buffersMutable = true;
+      } else if (expr.arguments.nodes[1] !== undefined) {
+        /* Options the build cannot read (a variable, a call): the list may
+         * carry a transfer, so the registry is armed for it too. */
+        lowerer.buffersMutable = true;
       }
     }
     const optsArg = toDynArg(expr.arguments.nodes[1]);

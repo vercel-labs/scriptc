@@ -50,3 +50,9 @@ const dvOffBuf = new ArrayBuffer(8);
 const dvOff = new DataView(dvOffBuf, 2);
 const c5: any = structuredClone({ dvOff }, { transfer: [dvOffBuf] });
 console.log("dataview offset clone", c5.dvOff.byteOffset, c5.dvOff.byteLength);
+
+// Options the build cannot read (through a variable) still arm the registry.
+const viaOptions = new ArrayBuffer(2);
+const opts: any = { transfer: [viaOptions] };
+const c6: any = structuredClone(viaOptions, opts);
+console.log("variable options", c6.byteLength, (viaOptions as any).detached);

@@ -2522,12 +2522,14 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
   // workspace installers copy members into node_modules), so detection
   // reads the workspace ROOT's "workspaces" globs instead. The member is
   // UNTYPED: its implicit-any module error (the import-site 7016) must
-  // never gate. Package-specific diagnostics retain the workspace attribution.
+  // never gate. The auto policy islands the member, so coverage reports it
+  // in npmStatic (refused, with the workspace attribution) instead of the
+  // fatal SC2013 diagnostic.
   test("a copied workspace member classifies identically to a symlinked one", () => {
     const { coverage } = analyze(join(fixturesRoot, "npm/cases/workspace-copied/main.ts"));
     expect(coverage.preflightFailed).toBe(false);
     const all = JSON.stringify(coverage.diagnostics);
-    expect(all).toContain("wscopied");
+    expect(JSON.stringify(coverage.npmStatic)).toContain("wscopied");
     expect(all).not.toContain("nothing installed resolves");
     expect(all).not.toContain("implicitly has an 'any' type");
   }, 120_000);

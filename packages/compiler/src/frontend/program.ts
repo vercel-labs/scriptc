@@ -4817,6 +4817,23 @@ function voidAdoptedValueDiags7(
       // A call through a variable-held function (`const deny = () => true`)
       // answers a value the checker erases: read through a logical it has no
       // materialised value, so the refusal covers it too.
+      const importedCallee = (call: ts.CallExpression): boolean => {
+        let callee: ts.Node = call.expression;
+        while (
+          ts.isParenthesizedExpression(callee) ||
+          ts.isAsExpression(callee) ||
+          ts.isNonNullExpression(callee) ||
+          ts.isSatisfiesExpression(callee)
+        )
+          callee = callee.expression;
+        if (!ts.isIdentifier(callee)) return false;
+        let symbol = checker.getSymbolAtLocation(callee);
+        if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+          symbol = checker.getAliasedSymbol(symbol);
+        const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+        if (decl === undefined) return false;
+        return ts.getSourceFileOfNode(decl) !== ts.getSourceFileOfNode(call);
+      };
       const boundCallee = (call: ts.CallExpression): boolean => {
         let callee: ts.Node = call.expression;
         while (
@@ -4852,7 +4869,7 @@ function voidAdoptedValueDiags7(
             logical.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) &&
           (logical.right === logicalSite
             ? !voidValueDropped(checker, logical)
-            : boundCallee(node)) &&
+            : boundCallee(node) || importedCallee(node)) &&
           (voidCalleeForm(node, program) === "named" ||
             voidCalleeForm(node, program) === "method") &&
           !voidCallAnswerProvablyUndefined(node, program)

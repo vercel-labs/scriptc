@@ -35,7 +35,7 @@ import { isJsSourceFile, isNodeTypesPath, locOf } from "../../program.js";
 import { lowerPartialAssertion, partialAssertionSite } from "../partial-assertions.js";
 import { hasRuntimeStatics } from "../class-runtime-statics.js";
 import { dynUndefinedExpr } from "../../../ir/build.js";
-import { voidTypedResult } from "../../tsc-codes.js";
+import { voidTypedResult, voidValueDropped } from "../../tsc-codes.js";
 import { jsBindingHasOpenWrites } from "../lower-stmts.js";
 import { conditionRunsNothing, constantCondition } from "../constant-conditions.js";
 import { documentedParameter, prototypeAssignedFunction } from "../call-signatures.js";
@@ -250,6 +250,15 @@ export function lowerTernary(
     // host slot).
     const ownTs = lowerer.typeOf(expr);
     if (ownTs !== undefined && voidTypedResult(lowerer.checker, ownTs)) {
+      // The condition's arms may answer values the checker erases; when the
+      // conditional's own result is CONSUMED (a test, a binding), join the
+      // arms' real answers checked-dynamically. Only a proven-discarded
+      // conditional runs effect-only.
+      if (!voidValueDropped(lowerer.checker, expr)) {
+        const joinThen = lowerer.lowerExprExpecting(expr.whenTrue, DYN);
+        const joinElse = lowerer.lowerExprExpecting(expr.whenFalse, DYN);
+        return { kind: "ternary", cond, then: joinThen, else_: joinElse, type: DYN, loc };
+      }
       const thenArm = lowerer.lowerExprExpecting(expr.whenTrue, DYN);
       const elseArm = lowerer.lowerExprExpecting(expr.whenFalse, DYN);
       return {

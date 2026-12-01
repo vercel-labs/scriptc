@@ -1,0 +1,6 @@
+void-read-imported-logical-wrapper/main.js:6:1 - error SC1090: reading the result of a void-typed call read through a logical operand (the operand decides control flow and its answer must be materialised) (the native result type erases the value the call answers) is not supported yet
+
+  5 | const req = () => true;
+  6 | deny(req) || grant();
+    | ^~~~~~~~~
+  7 | console.log("done");

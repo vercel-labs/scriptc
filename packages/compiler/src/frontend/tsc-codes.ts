@@ -1841,11 +1841,29 @@ function methodReturnsOwnValue(checker: ts.TypeChecker, decl: ts.MethodDeclarati
  * row, because the lowering has no runtime value for it. */
 const voidTruthinessKnown = (node: ts.Node, _d: ts.Diagnostic, program: ts.Program): boolean =>
   discardedVoidNegation(node) ||
+  voidConditionalCallJoin(node, program) ||
   discardedLogicalOperand(node, program) ||
   undefinedAtRunTime(node, program) ||
   voidTruthinessNeedsRuntimeValue(node, program) ||
   voidTruthinessHeldCall(node, program) !== null ||
   voidTruthinessAwaitedCall(node, program);
+
+/** A conditional whose type is void because both arms are void-typed calls an
+ * admitted callee answers: the arms' real answers join checked-dynamically
+ * (narrowing.ts), so a test of the conditional reads what Node reads. */
+const voidConditionalCallJoin = (node: ts.Node, program: ts.Program): boolean => {
+  if (!ts.isConditionalExpression(node)) return false;
+  const checker = program.getTypeChecker();
+  const arm = (expression: ts.Expression): boolean => {
+    let x: ts.Expression = expression;
+    while (ts.isParenthesizedExpression(x)) x = x.expression;
+    if (!ts.isCallExpression(x) || !voidTypedResult(checker, checker.getTypeAtLocation(x)))
+      return false;
+    const form = voidCalleeForm(x, program);
+    return form === "named" || form === "method";
+  };
+  return arm(node.whenTrue) && arm(node.whenFalse);
+};
 
 /** A void-typed operand of `&&`, `||` or `??` whose whole logical expression
  * is dropped (`a || voidCall();` as a statement): the answer is evaluated and

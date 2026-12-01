@@ -56,3 +56,36 @@ const viaOptions = new ArrayBuffer(2);
 const opts: any = { transfer: [viaOptions] };
 const c6: any = structuredClone(viaOptions, opts);
 console.log("variable options", c6.byteLength, (viaOptions as any).detached);
+
+// The options are a WebIDL dictionary: `transfer` is one ordinary [[Get]],
+// so a getter runs once with the options as this, an inherited property is
+// found on the chain, and a Proxy's get trap runs; the list is a
+// sequence<object>, so a Set or a generator iterates.
+let proxyGets = 0;
+const viaProxyBuffer = new ArrayBuffer(2);
+const proxyOptions: any = new Proxy(
+  { transfer: [viaProxyBuffer] },
+  {
+    get(target: any, key: string, receiver: any) {
+      if (key === "transfer") proxyGets++;
+      return Reflect.get(target, key, receiver);
+    },
+  },
+);
+const proxyResult: any = structuredClone(viaProxyBuffer, proxyOptions);
+console.log("proxy options", proxyGets, proxyResult.byteLength, (viaProxyBuffer as any).detached);
+
+const viaInheritedBuffer = new ArrayBuffer(2);
+const inheritedOptions: any = Object.create({ transfer: [viaInheritedBuffer] });
+const inheritedResult: any = structuredClone(viaInheritedBuffer, inheritedOptions);
+console.log("inherited options", inheritedResult.byteLength, (viaInheritedBuffer as any).detached);
+
+const viaSetBuffer = new ArrayBuffer(2);
+const setResult: any = structuredClone(viaSetBuffer, { transfer: new Set([viaSetBuffer]) as any });
+console.log("set list", setResult.byteLength, (viaSetBuffer as any).detached);
+
+try {
+  structuredClone(1, { transfer: 5 as any });
+} catch (e: any) {
+  console.log("sequence", e.constructor.name, JSON.stringify(e.message));
+}

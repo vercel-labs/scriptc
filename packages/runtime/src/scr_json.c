@@ -21196,27 +21196,15 @@ void scr_sc_validate_options(const ScrDyn *options) {
   }
 
 
-  if (options->kind != SCR_DYN_OBJ) {
+  /* WebIDL's dictionary conversion: any Object converts (an array, a
+   * function, a Proxy); its `transfer` member is read once, by the clone
+   * (scr_sc_transfer_list), through an ordinary [[Get]]. */
+  if (!scr_dyn_is_object(options)) {
     static const char msg[] =
         "Failed to execute 'structuredClone': Options cannot be converted to a dictionary";
     scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_INVALID_ARG_TYPE");
     return;
   }
-  ScrDyn *tr = scr_dyn_obj_get(options, "transfer", 8); /* borrowed */
-  if (tr == NULL || tr->kind == SCR_DYN_UNDEF) return;
-  ScrDyn *transferView = tr->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(tr) : NULL;
-  if (scr_exc_pending()) { scr_dyn_release(transferView); return; }
-  if (transferView) tr = transferView;
-  if (tr->kind != SCR_DYN_ARR) {
-    static const char msg[] =
-        "Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.";
-    scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_INVALID_ARG_TYPE");
-    scr_dyn_release(transferView);
-    return;
-  }
-  /* The list's members are processed by the clone itself
-   * (scr_sc_transfer_list), which has the call's transfer table. */
-  scr_dyn_release(transferView);
 }
 
 /* ── markAsUncloneable ─────────────────────────────────────────────── */
@@ -21804,27 +21792,66 @@ static void scr_sc_transfer_record(const ScrBytes *source, ScrBytes *storage) {
  * each member must be an ArrayBuffer that appears once and can be
  * detached. The transfer detaches it; the clone then takes its bytes.
  * Node's errors are raised at the same points and with its messages. */
+/* Whether the options value is a class instance, whose accessors the
+ * runtime's option read cannot reach: the read is refused by name rather
+ * than answered with a wrong "no transfer". */
+static bool scr_sc_options_is_class(const ScrDyn *options) {
+  if (options == NULL) return false;
+  if (options->kind == SCR_DYN_TYPED_REF)
+    return options->v.typed_ref.type_key_len > 7 &&
+           memcmp(options->v.typed_ref.type_key, "object:", 7) == 0;
+  return options->kind == SCR_DYN_OBJ && options->v.obj.class_name != NULL;
+}
+
+/* The options value's own read missed and the value is a class instance:
+ * its getters are not reachable here. */
+static void scr_sc_options_class_failure(void) {
+  static const char msg[] =
+      "structuredClone options from a class instance are not supported yet [SC2020]";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
+}
+
 static bool scr_sc_transfer_list(const ScrDyn *transfer) {
-  if (transfer == NULL || transfer->kind != SCR_DYN_ARR || transfer->v.arr.len == 0) return true;
+  /* A missing or undefined `transfer` is no list; null is a value, and the
+   * sequence conversion below refuses it as Node does. */
+  if (transfer == NULL || transfer->kind == SCR_DYN_UNDEF) return true;
+  /* WebIDL's sequence<object>: an array, or any other iterable (a Set, a
+   * generator), iterated once. Anything else is Node's sequence TypeError. */
+  ScrDyn *list = NULL;
+  if (transfer->kind == SCR_DYN_ARR) {
+    list = scr_dyn_retain((ScrDyn *)transfer);
+  } else if (!scr_dyn_sequence_values(transfer, &list)) {
+    if (scr_exc_pending()) return false;
+    static const char msg[] =
+        "Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_INVALID_ARG_TYPE");
+    return false;
+  }
+  if (list->v.arr.len == 0) {
+    scr_dyn_release(list);
+    return true;
+  }
 #ifndef SCR_JS_OBJECT_MODEL
   /* Without the JavaScript object model nothing can detach a buffer, and
    * Node's answer for a list it cannot process is this DataCloneError. */
+  scr_dyn_release(list);
   scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
   return false;
 #else
   if (scr_js_buffer_ops == NULL) {
     /* The program did not arm the buffer views registry, so nothing here can
      * detach a buffer. */
+    scr_dyn_release(list);
     scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
     return false;
   }
-  size_t count = transfer->v.arr.len;
+  size_t count = list->v.arr.len;
   ScrBytes **sources = calloc(count ? count : 1, sizeof *sources);
   if (sources == NULL) scr_trap("scriptc: out of memory\n");
   /* Validate the whole list first, as Node does: nothing is detached when a
    * later member is invalid, so a refused clone leaves every buffer usable. */
   for (size_t i = 0; i < count; i++) {
-    const ScrDyn *member = transfer->v.arr.items[i];
+    const ScrDyn *member = list->v.arr.items[i];
     if (member == NULL) continue;
     if (!scr_dyn_is_object(member)) {
       char message[128];
@@ -21832,11 +21859,13 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
                             "Failed to execute 'structuredClone': transfer in Options[%zu] is not an object.",
                             i);
       free(sources);
+      scr_dyn_release(list);
       scr_throw_error_msg_code(SCR_ERR_TYPE, message, (size_t)length, "ERR_INVALID_ARG_TYPE");
       return false;
     }
     if (member->kind != SCR_DYN_HANDLE || member->v.handle.tag != SCR_DYNH_ARRAY_BUFFER) {
       free(sources);
+      scr_dyn_release(list);
       scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
       return false;
     }
@@ -21844,6 +21873,7 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
     for (size_t j = 0; j < i; j++) {
       if (sources[j] != source) continue;
       free(sources);
+      scr_dyn_release(list);
       scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
       return false;
     }
@@ -21853,6 +21883,7 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
     if (source->external || source->untransferable ||
         scr_js_buffer_ops->owner_detached(source)) {
       free(sources);
+      scr_dyn_release(list);
       scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
       return false;
     }
@@ -21864,6 +21895,7 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
     ScrDyn *moved = scr_js_buffer_ops->transfer(sources[i], false, 0, false);
     if (moved == NULL) { /* the transfer raised its own error */
       free(sources);
+      scr_dyn_release(list);
       return false;
     }
     if (moved->kind == SCR_DYN_HANDLE && moved->v.handle.ptr != NULL)
@@ -21871,6 +21903,7 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
     scr_dyn_release(moved);
   }
   free(sources);
+  scr_dyn_release(list);
   return true;
 #endif
 }
@@ -22132,12 +22165,33 @@ ScrDyn *scr_structured_clone(const ScrDyn *value, const ScrDyn *options) {
     ScrDyn *options_view = options->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(options) : NULL;
     const ScrDyn *bag = options_view != NULL ? options_view : options;
     if (!scr_exc_pending()) {
-      ScrDyn *tr = scr_dyn_obj_get(bag, "transfer", 8); /* borrowed */
-      if (tr != NULL && tr->kind != SCR_DYN_UNDEF) {
-        ScrDyn *tr_view = tr->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(tr) : NULL;
-        const ScrDyn *list = tr_view != NULL ? tr_view : tr;
-        transfer_ok = scr_sc_transfer_list(list);
-        scr_dyn_release(tr_view);
+      /* The dictionary conversion reads `transfer` exactly once, through an
+       * ordinary [[Get]]: a getter runs once with the options as this, an
+       * inherited property is found on the chain, and a Proxy's get trap
+       * runs. */
+      /* One ordinary [[Get]] on the options value itself: a class
+       * instance's own getter (the typed capsule) and a Proxy's get trap
+       * answer it; the typed snapshot is the fallback. */
+      ScrDyn *tr = NULL;
+      if (options->kind == SCR_DYN_TYPED_REF) {
+        ScrStr *key = scr_str_new("transfer", 8);
+        tr = scr_dyn_typed_ref_own_get(options, key);
+        scr_str_release(key);
+      } else {
+        tr = scr_dyn_obj_read(options, "transfer", 8);
+      }
+      if (tr == NULL && !scr_exc_pending() && bag != options)
+        tr = scr_dyn_obj_read(bag, "transfer", 8);
+      if (tr == NULL && !scr_exc_pending() && scr_sc_options_is_class(options)) {
+        scr_sc_options_class_failure();
+        transfer_ok = false;
+        tr = NULL;
+      }
+      if (tr == NULL) {
+        transfer_ok = false;
+      } else {
+        transfer_ok = scr_sc_transfer_list(tr);
+        scr_dyn_release(tr);
       }
     } else {
       transfer_ok = false;
@@ -25218,12 +25272,27 @@ static bool scr_sc_transfer_options(const ScrDyn *options) {
   ScrDyn *view = options->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(options) : NULL;
   const ScrDyn *bag = view != NULL ? view : options;
   bool ok = true;
-  if (!scr_exc_pending() && bag->kind == SCR_DYN_OBJ) {
-    ScrDyn *tr = scr_dyn_obj_get(bag, "transfer", 8); /* borrowed */
-    if (tr != NULL && tr->kind != SCR_DYN_UNDEF && tr->kind != SCR_DYN_NULL) {
-      ScrDyn *tr_view = tr->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(tr) : NULL;
-      ok = scr_sc_transfer_list(tr_view != NULL ? tr_view : tr);
-      scr_dyn_release(tr_view);
+  if (!scr_exc_pending() && scr_dyn_is_object(bag)) {
+    ScrDyn *tr = NULL;
+    if (options->kind == SCR_DYN_TYPED_REF) {
+      ScrStr *key = scr_str_new("transfer", 8);
+      tr = scr_dyn_typed_ref_own_get(options, key);
+      scr_str_release(key);
+    } else {
+      tr = scr_dyn_obj_read(options, "transfer", 8); /* one [[Get]] */
+    }
+    if (tr == NULL && !scr_exc_pending() && bag != options)
+      tr = scr_dyn_obj_read(bag, "transfer", 8);
+    if (tr == NULL && !scr_exc_pending() && scr_sc_options_is_class(options)) {
+      scr_sc_options_class_failure();
+      ok = false;
+      tr = NULL;
+    }
+    if (tr == NULL) {
+      ok = false;
+    } else {
+      ok = scr_sc_transfer_list(tr);
+      scr_dyn_release(tr);
     }
   } else if (scr_exc_pending()) {
     ok = false;

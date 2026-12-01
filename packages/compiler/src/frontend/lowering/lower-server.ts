@@ -9271,8 +9271,7 @@ function lowerHttp2ModuleCall(
   }
   if (bi.member === "performServerHandshake") {
     // http2.performServerHandshake(socket[, options]): a server session
-    // over an existing connected socket. The tuning options are accepted
-    // as an object literal and inert in this unit.
+    // over an existing connected socket.
     if (args.length < 1 || args.length > 2) {
       lowerer.noLowering(
         `http2.performServerHandshake with ${args.length} arguments`,
@@ -9296,9 +9295,11 @@ function lowerHttp2ModuleCall(
       );
     }
     if (args.length === 2) {
-      // The options are inert here, but the literal is still EVALUATED: calls
-      // and spreads inside it run (an authorization helper must not be
-      // erased), then the value is handed to the runtime and ignored.
+      // The runtime applies the options' maxSessionMemory budget and its
+      // settings.maxConcurrentStreams limit, so the literal is EVALUATED
+      // rather than erased: calls and spreads inside it run (an
+      // authorization helper must not be dropped), then the record reaches
+      // the runtime as a dynamic value.
       const optsV = lowerer.lowerExpr(args[1]!);
       const dynOpts: IrExpr =
         optsV.type.kind === "dyn" ? optsV : { kind: "dynFrom", value: optsV, type: DYN, loc };

@@ -421,6 +421,10 @@ static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
  * its conservative edge and is released by whichever teardown runs. */
 static void scr_http_req_trace_native(void *obj, ScrTraceVisit visit, void *ctx) {
   ScrHttpReq *r = obj;
+  /* Both slots are strong references of their own: a promoted view sits in
+   * both and is two references, so it is visited twice — the release paths
+   * unlink first, which is what keeps the counts consistent while an edge
+   * goes away. */
   visit(r->headers_override, ctx);
   visit(r->headers_view, ctx);
   visit(r->abort_controller, ctx);
@@ -557,20 +561,24 @@ void scr_http_req_set_url(ScrHttpReq *r, ScrStr *url /*borrowed*/) {
  * answered before is dropped, so writes made to it do not survive. */
 void scr_http_req_set_headers(ScrHttpReq *r, ScrDyn *value /*borrowed*/) {
   if (value == NULL || value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF) {
-    if (r->headers_override != NULL) {
-      scr_dyn_release(r->headers_override);
-      r->headers_override = NULL;
-    }
-    /* The parsed view is rebuilt from the message's lines on the next read;
-     * per-name writes it carried are gone with it. */
-    if (r->headers_view != NULL) {
-      scr_dyn_release(r->headers_view);
-      r->headers_view = NULL;
-    }
+    /* Unlink both slots BEFORE releasing: a release can run a collection,
+     * and with a slot still pointing at the object the request's trace would
+     * count an edge that is being dropped. A promoted view sits in both
+     * slots, so the object is released once. */
+    ScrDyn *override = r->headers_override;
+    ScrDyn *view = r->headers_view;
+    r->headers_override = NULL;
+    r->headers_view = NULL;
+    if (override != NULL) scr_dyn_release(override);
+    if (view != NULL && view != override) scr_dyn_release(view);
     return;
   }
-  if (r->headers_override != NULL) scr_dyn_release(r->headers_override);
+  /* Link the replacement first and release the unlinked old value: a
+   * release can run a collection, and an aliased old value (the promoted
+   * view in both slots) must not be traced while its reference is going. */
+  ScrDyn *old = r->headers_override;
   r->headers_override = scr_dyn_retain(value);
+  if (old != NULL) scr_dyn_release(old);
 }
 
 static ScrDyn *scr_http_req_headers_view_build(ScrHttpReq *r);

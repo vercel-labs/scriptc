@@ -174,23 +174,21 @@ export function lowerAtomicsCall(
 
 /** The Atomics members with untyped forms, as function values: each
  * argument converts with ToNumber, and a missing notify count or wait
- * timeout is Infinity, as in the call form. Null for isLockFree, waitAsync
- * and pause, which have no lowering. */
+ * timeout is Infinity, as in the call form. Null for waitAsync and pause,
+ * which have no lowering. */
 export function atomicsMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc): IrExpr | null {
   if (member === "isLockFree") {
     const name = "%builtin.Atomics.isLockFree";
     if (lowerer.liftedFnNamed(name) === undefined) {
-      const size: IrExpr = {
-        kind: "libCall",
-        fn: "dyn.toNumberCoerce",
-        args: [{ kind: "varRef", localId: "p.0", type: DYN, loc }],
-        type: F64,
-        loc,
-      };
+      /* ToNumber runs once: the argument's valueOf is observable, and the
+       * comparisons below test the converted value, not a fresh conversion
+       * of the argument each time. */
+      const sizeLocal = { id: "size.0", name: "size", type: F64, mutable: false };
+      const size = (): IrExpr => ({ kind: "varRef", localId: sizeLocal.id, type: F64, loc });
       const eq = (value: number): IrExpr => ({
         kind: "bin",
         op: "===",
-        left: size,
+        left: size(),
         right: { kind: "numLit", value, type: F64, loc },
         type: BOOL,
         loc,
@@ -202,8 +200,22 @@ export function atomicsMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
         name,
         params: [{ localId: "p.0", name: "p0", type: DYN }],
         returnType: BOOL,
-        locals: [{ id: "p.0", name: "p0", type: DYN, mutable: false }],
-        body: [{ kind: "return", value: answer, loc }],
+        locals: [{ id: "p.0", name: "p0", type: DYN, mutable: false }, sizeLocal],
+        body: [
+          {
+            kind: "varDecl",
+            localId: sizeLocal.id,
+            init: {
+              kind: "libCall",
+              fn: "dyn.toNumberCoerce",
+              args: [{ kind: "varRef", localId: "p.0", type: DYN, loc }],
+              type: F64,
+              loc,
+            },
+            loc,
+          },
+          { kind: "return", value: answer, loc },
+        ],
         loc,
       });
     }

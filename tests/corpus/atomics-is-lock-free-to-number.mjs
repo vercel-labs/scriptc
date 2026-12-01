@@ -42,3 +42,24 @@ const side2 = () => {
   return 8;
 };
 answer("order", `${Atomics.isLockFree(side1(), side2())}:${order.join(",")}`);
+
+// Read as a function value, the argument's ToNumber still runs once: the
+// valueOf method (or its getter) is not observed once per comparison.
+const member = /** @type {any} */ (Atomics.isLockFree);
+let memberCount = 0;
+const memberValue = {
+  valueOf: () => {
+    memberCount += 1;
+    return 8;
+  },
+};
+answer("member-once", `${member(memberValue)}:${memberCount}`);
+let getterCount = 0;
+const getterArg = {};
+Object.defineProperty(getterArg, "valueOf", {
+  get: () => {
+    getterCount += 1;
+    return () => 2;
+  },
+});
+answer("member-getter", `${member(getterArg)}:${getterCount}`);

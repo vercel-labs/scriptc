@@ -6214,12 +6214,23 @@ function exportedMemberCallIsExact7(
       const sym = checker.getSymbolAtLocation(node);
       const d = sym?.valueDeclaration ?? sym?.declarations?.[0];
       if (d !== undefined && ts.getSourceFileOfNode(d) === target) {
-        if (ts.isClassDeclaration(d)) found = true;
+        // Only a MODULE-SCOPE lexical binding can be in its temporal dead
+        // zone when the early call runs: a function-local `const` or `let`
+        // is initialized by the statement that declares it, before any later
+        // statement of the same function reads it, and a local that shadows
+        // a module binding resolves to the local symbol, so it is not this
+        // one.
+        if (ts.isClassDeclaration(d) && ts.isSourceFile(d.parent)) found = true;
         else if (ts.isVariableDeclaration(d)) {
           const list = d.parent;
+          const statement =
+            list !== undefined && ts.isVariableDeclarationList(list) ? list.parent : undefined;
           if (
             list !== undefined &&
             ts.isVariableDeclarationList(list) &&
+            statement !== undefined &&
+            ts.isVariableStatement(statement) &&
+            ts.isSourceFile(statement.parent) &&
             (list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0
           )
             found = true;

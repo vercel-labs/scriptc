@@ -384,6 +384,44 @@ const dep = require('./dep.cjs');
   expect(diagnostics).toEqual([]);
 });
 
+test("an early call whose function reads a module-scope const keeps SC1016", () => {
+  // Node throws the const's TDZ ReferenceError from the call itself: the
+  // answer depends on the cycle's evaluation order, so the cycle stays
+  // refused by name.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return LIMIT;
+}
+const LIMIT = 7;
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
+test("an early call whose function uses function-local const and let is admitted", () => {
+  // A function-local binding is initialized by its own statement before any
+  // later statement of the same function reads it, and a local that shadows
+  // a module binding resolves to the local: Node answers the call normally.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  const base = 20;
+  let extra = 1;
+  extra = extra + 1;
+  return base + extra;
+}
+`,
+    'const main = require("./main.cjs");\nconsole.log(main.read());\n',
+  );
+  expect(diagnostics).toEqual([]);
+});
+
 test("function publication does not admit CommonJS cycles", () => {
   const diagnostics = requireOrderDiagnostics(
     `

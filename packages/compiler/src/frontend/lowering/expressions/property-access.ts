@@ -2,6 +2,7 @@ import { callableMemberFieldTarget } from "../callable-properties.js";
 import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { reprototypedGuard } from "../reprototyped-reads.js";
 import { lowerIteratorMemberValue } from "../iterator-prototype.js";
+import { lowerCollectionIteratorFirstValue } from "../collection-ingestion.js";
 import { widensReducedRecords } from "../function-returns.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
@@ -602,6 +603,12 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // `map.keys().next().value` on a fresh iterator: the first key (or value),
+  // read through the native iteration primitives (no boxed iterator).
+  {
+    const first = lowerCollectionIteratorFirstValue(lowerer, expr, loc);
+    if (first !== null) return first;
+  }
   // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
   // read takes the export dispatch a computed read takes (the receiver
   // evaluates first). Bound namespaces keep their identifier paths.

@@ -1254,6 +1254,17 @@ function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression):
       const base = withoutParenthesesTypeWrappers(v.expression);
       if (ts.isIdentifier(base) && lowerer.isStdlibGlobal(base, base.text)) return true;
     }
+    // `Object.create(null)` / `Object.create({…})` answers a fresh object,
+    // never the module view.
+    if (
+      ts.isCallExpression(v) &&
+      ts.isPropertyAccessExpression(v.expression) &&
+      ts.isIdentifier(v.expression.expression) &&
+      lowerer.isStdlibGlobal(v.expression.expression, "Object") &&
+      ts.isIdentifier(v.expression.name) &&
+      v.expression.name.text === "create"
+    )
+      return true;
     if (
       ts.isObjectLiteralExpression(v) ||
       ts.isArrayLiteralExpression(v) ||
@@ -1288,7 +1299,17 @@ function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression):
       if (fn === undefined || fn.parameters === undefined) return false;
       const index = fn.parameters.nodes.indexOf(decl);
       if (index < 0) return false;
-      const name = ts.isFunctionDeclaration(fn) ? fn.name : undefined;
+      // A function declaration names itself; a function or arrow expression
+      // that a variable binding holds is reached through that binding, so its
+      // calls are just as enumerable.
+      const boundName = (): ts.Identifier | undefined => {
+        if (ts.isFunctionDeclaration(fn)) return fn.name;
+        const holder = fn.parent;
+        if (holder === undefined || !ts.isVariableDeclaration(holder)) return undefined;
+        if (holder.initializer !== fn) return undefined;
+        return ts.isIdentifier(holder.name) ? holder.name : undefined;
+      };
+      const name = boundName();
       if (name === undefined) return false;
       const fnSymbol = lowerer.checker.getSymbolAtLocation(name);
       if (fnSymbol === undefined) return false;
@@ -1327,6 +1348,41 @@ function keyMayBeRequire(lowerer: Lowerer, key: ts.Expression): boolean {
   const arms = type.isUnionType() ? ts.constituentTypes(type) : [type];
   if (arms.every((arm) => (arm.flags & ts.TypeFlags.StringLiteral) !== 0))
     return arms.some((arm) => (arm as ts.StringLiteralType).value === "require");
+  // A symbol- or number-keyed property is never the string `require`: a
+  // computed key typed as a symbol names a class field or a table symbol, and
+  // a numeric key stringifies to digits. Neither installs a loader.
+  if (
+    arms.every(
+      (arm) => (arm.flags & (ts.TypeFlags.ESSymbolLike | ts.TypeFlags.NumberLike)) !== 0,
+    )
+  )
+    return false;
+  if (ts.isBinaryExpression(k)) {
+    const op = k.operatorToken.kind;
+    // Every operator but `+` answers a number string.
+    if (
+      op === ts.SyntaxKind.MinusToken ||
+      op === ts.SyntaxKind.AsteriskToken ||
+      op === ts.SyntaxKind.AsteriskAsteriskToken ||
+      op === ts.SyntaxKind.SlashToken ||
+      op === ts.SyntaxKind.PercentToken ||
+      op === ts.SyntaxKind.LessThanLessThanToken ||
+      op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
+      op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken ||
+      op === ts.SyntaxKind.AmpersandToken ||
+      op === ts.SyntaxKind.BarToken ||
+      op === ts.SyntaxKind.CaretToken
+    )
+      return false;
+    // `value + 4` ends with the digits of that literal, so it never spells
+    // `require`; neither does `4 + value`.
+    if (
+      op === ts.SyntaxKind.PlusToken &&
+      (ts.isNumericLiteral(withoutParenthesesTypeWrappers(k.left)) ||
+        ts.isNumericLiteral(withoutParenthesesTypeWrappers(k.right)))
+    )
+      return false;
+  }
   return true;
 }
 

@@ -709,6 +709,32 @@ export function lowerNodeModuleProperty(
   expr: ts.PropertyAccessExpression,
 ): IrExpr | null {
   const direct = isCjsModuleGlobal(lowerer, expr.expression);
+  // An optional read answers undefined for a nullish receiver without
+  // reading the member: the generic optional-chain lowering owns it. The
+  // CommonJS `module` global is never nullish, so `module?.load` is the
+  // plain member read.
+  if (expr.questionDotToken && !direct) {
+    // A receiver that cannot return (`function bad() { throw … }`) has no
+    // represented union for the generic lowering, which would refuse and
+    // skip the call. Node evaluates the receiver first — its exception
+    // escapes — and an optional read after a throw never happens, so the
+    // evaluation with an undefined answer is the whole call.
+    const name = expr.name.text;
+    if (name === "require" || name === "load" || name === "_compile") {
+      const recvType = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+      if (recvType !== null && recvType.kind === "void") {
+        const memberLoc = locOf(expr);
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(expr.expression), loc: memberLoc }],
+          result: dynUndefinedExpr(memberLoc),
+          type: DYN,
+          loc: memberLoc,
+        };
+      }
+    }
+    return null;
+  }
   if (!direct && !nodeModuleType(lowerer, expr.expression)) {
     // Node's Module.prototype members are ordinary properties of whatever
     // the receiver evaluates to: an object the analysis cannot prove is a
@@ -738,12 +764,11 @@ export function lowerNodeModuleProperty(
           type: DYN,
           loc: memberLoc,
         };
-      if (recv.type.kind !== "void")
-        return read(lowerer.coerceToExpected(recv, DYN));
+      if (recv.type.kind !== "void") return read(lowerer.coerceToExpected(recv, DYN));
     }
     return null;
   }
-  if (expr.questionDotToken) return null;
+  if (expr.questionDotToken && !direct) return null;
   const member = expr.name.text;
   if (member === "exports" && direct) {
     // A module whose whole export a run-time write chooses: the read is the

@@ -26,3 +26,38 @@ try {
 console.log("plain", typeof ({}).load);
 const alias = module;
 console.log("alias", typeof alias._compile);
+
+// Optional reads answer undefined for a nullish receiver and the member for
+// the never-nullish module global or a module-valued expression.
+const absentModule = null;
+let unsetModule;
+console.log("optional null", absentModule?.load);
+console.log("optional undefined", unsetModule?.load);
+console.log("optional object", ({}).load);
+console.log("optional module", typeof module?.load, typeof module?._compile);
+
+function getOptionalMain() {
+  console.log("optional receiver evaluated");
+  return require.main;
+}
+console.log("optional typed", typeof getOptionalMain()?.load);
+
+// An optional read of a receiver that cannot return: the receiver runs once
+// and its exception escapes; the read never happens.
+let throwingCalls = 0;
+function throwingReceiver() {
+  throwingCalls += 1;
+  throw new Error("boom");
+}
+try {
+  throwingReceiver()?.load;
+} catch (error) {
+  console.log("optional throwing caught", error.message);
+}
+console.log("optional throwing calls", throwingCalls);
+try {
+  throwingReceiver()?._compile;
+} catch (error) {
+  console.log("optional throwing compile caught", error.message);
+}
+console.log("optional throwing compile calls", throwingCalls);

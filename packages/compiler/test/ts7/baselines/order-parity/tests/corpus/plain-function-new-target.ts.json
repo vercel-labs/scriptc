@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/plain-function-new-target.ts"
+ ],
+ "diags": []
+}

@@ -1,0 +1,20 @@
+new-target-plain-function-escapes.ts:7:10 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  6 | export function exported(): boolean {
+  7 |   return new.target === undefined;
+    |          ^~~~~~~~~~
+  8 | }
+
+new-target-plain-function-escapes.ts:12:10 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  11 | function handedOn(): boolean {
+  12 |   return new.target === undefined;
+     |          ^~~~~~~~~~
+  13 | }
+
+new-target-plain-function-escapes.ts:18:10 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  17 | function constructed(): boolean {
+  18 |   return new.target === undefined;
+     |          ^~~~~~~~~~
+  19 | }

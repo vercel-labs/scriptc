@@ -5912,6 +5912,10 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // the same numeric-handle story over the check-phase queue — its own id
   // space, so clearTimeout of an Immediate no-ops like Node.
   if (isStdlibTimerHandle("Immediate")) return F64;
+  // The standard library's `Function` interface names a value that can be
+  // called with any arguments (and carries apply/call/bind). The
+  // checked-dynamic value carries the call.
+  if (isStdlibInterface("Function")) return DYN;
   if (
     isStdlibInterface("ArrayBuffer") ||
     isStdlibInterface("SharedArrayBuffer") ||

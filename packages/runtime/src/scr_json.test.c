@@ -1949,107 +1949,11 @@ static void leak_scan_record_names_nodes(void) {
 }
 
 
-/* ── capsule own-key answers without a view ──────────────────────────── */
-static int test_view_builds;
-static void *test_capsule_retain(void *p) { return p; }
-static void test_capsule_release(void *p) { (void)p; }
-static ScrDyn *test_capsule_view(void *p) {
-  (void)p;
-  test_view_builds++;
-  ScrDyn *view = scr_dyn_new_obj();
-  scr_dyn_obj_set(view, "field", 5, scr_dyn_retain(scr_dyn_new_num(1)));
-  return view;
-}
-static ScrDyn *test_bag_field(void *instance, size_t index) {
-  (void)instance;
-  (void)index;
-  return scr_dyn_retain(scr_dyn_undefined());
-}
-static ScrDyn *test_bag_ptr;
-static ScrDyn *test_bag_of(void *instance) { (void)instance; return test_bag_ptr; }
-static ScrDyn *test_no_proto(void *instance) { (void)instance; return NULL; }
-
-static void capsule_has_own_without_a_view(void) {
-  static ScrStr *class_names[1];
-  static ScrStr *accessor_names[1];
-  class_names[0] = scr_str_new("field", 5);
-  accessor_names[0] = scr_str_new("prop", 4);
-  ScrStr *field = scr_str_new("field", 5);
-  ScrStr *accessor = scr_str_new("prop", 4);
-  ScrStr *absent = scr_str_new("missing", 7);
-  const ScrDynTypedClassOps class_ops = {
-      .exact = NULL,
-      .count = 1,
-      .names = class_names,
-      .class_name = NULL,
-      .string_tag = NULL,
-      .accessor_count = 1,
-      .accessor_names = accessor_names,
-      .accessor_get = NULL,
-  };
-  test_view_builds = 0;
-  ScrDyn *capsule = scr_dyn_new_typed_ref((void *)1, test_capsule_retain, test_capsule_release,
-                                          "class:Test", 10, test_capsule_view, NULL);
-  scr_dyn_typed_ref_bind_class(capsule, &class_ops);
-  assert(scr_dyn_has_own(capsule, field));
-  assert(scr_dyn_has_own(capsule, accessor));
-  assert(!scr_dyn_has_own(capsule, absent));
-  assert(test_view_builds == 0); /* answered from the tables, no view */
-  /* Once a view exists the checks answer from it, and a property added to
-   * that view is observed by the next check. */
-  ScrDyn *view = scr_dyn_typed_ref_materialize(capsule);
-  assert(test_view_builds == 1);
-  assert(scr_dyn_has_own(capsule, field));
-  ScrStr *extra = scr_str_new("extra", 5);
-  assert(!scr_dyn_has_own(capsule, extra));
-  scr_dyn_obj_set(view, "extra", 5, scr_dyn_retain(scr_dyn_new_bool(true)));
-  assert(scr_dyn_has_own(capsule, extra)); /* mutation after the check */
-  assert(scr_dyn_has_own(capsule, extra));
-  assert(test_view_builds == 1); /* reused, not rebuilt */
-  scr_str_release(extra);
-  scr_dyn_release(view);
-  scr_dyn_release(capsule);
-
-  /* A bag class follows its bag: a property added after a check answers. */
-  static ScrStr *bag_names[1];
-  bag_names[0] = scr_str_new("declared", 8);
-  const ScrDynTypedBagClassOps bag_ops = {
-      .bag = test_bag_of,
-      .prototype = test_no_proto,
-      .count = 1,
-      .names = bag_names,
-      .field = test_bag_field,
-  };
-  test_view_builds = 0;
-  test_bag_ptr = scr_dyn_new_obj();
-  ScrDyn *bagged = scr_dyn_new_typed_ref((void *)1, test_capsule_retain, test_capsule_release,
-                                         "class:Bag", 9, test_capsule_view, NULL);
-  scr_dyn_typed_ref_bind_bag_class(bagged, &bag_ops);
-  ScrStr *added = scr_str_new("added", 5);
-  ScrStr *declared = scr_str_new("declared", 8);
-  assert(!scr_dyn_has_own(bagged, added));
-  scr_dyn_obj_set(test_bag_ptr, "added", 5, scr_dyn_retain(scr_dyn_new_bool(true)));
-  assert(scr_dyn_has_own(bagged, added)); /* mutation after the check */
-  assert(scr_dyn_has_own(bagged, declared));
-  assert(test_view_builds == 0);
-  scr_str_release(added);
-  scr_str_release(declared);
-  scr_dyn_release(bagged);
-  scr_dyn_release(test_bag_ptr);
-  scr_str_release(class_names[0]);
-  scr_str_release(accessor_names[0]);
-  scr_str_release(bag_names[0]);
-  scr_str_release(field);
-  scr_str_release(accessor);
-  scr_str_release(absent);
-}
-
 int main(void) {
   json_string_boundaries();
   record_frozen_bit();
   json_indent_ownership();
   scr_init();
-  capsule_has_own_without_a_view();
   class_value_slots();
   leak_scan_record_names_nodes();
   checked_storage();

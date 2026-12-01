@@ -24721,38 +24721,6 @@ static bool scr_dyn_canonical_own_index(const ScrStr *key, size_t length) {
   return true;
 }
 
-/* A compiled class instance's own keys, answered without building its view:
- * the class's declared fields and its accessor members are exactly what the
- * view owns, so has_own never materialises one for these capsules. */
-static bool scr_typed_class_has_own(const ScrDyn *v, const ScrStr *key) {
-  const ScrDynTypedClassOps *ops =
-      (const ScrDynTypedClassOps *)(const void *)v->v.typed_ref.array;
-  for (size_t i = 0; i < ops->count; i++) {
-    const ScrStr *name = ops->names[i];
-    if (name->len == key->len && memcmp(name->data, key->data, key->len) == 0) return true;
-  }
-  for (size_t i = 0; i < ops->accessor_count; i++) {
-    const ScrStr *name = ops->accessor_names[i];
-    if (name->len == key->len && memcmp(name->data, key->data, key->len) == 0) return true;
-  }
-  return false;
-}
-
-/* A bag class instance's own keys without its view: the bag's own string-keyed
- * properties, plus the declared fields the view takes from native slots. */
-static bool scr_typed_bag_class_has_own(const ScrDyn *v, const ScrStr *key) {
-  const ScrDynTypedBagClassOps *ops =
-      (const ScrDynTypedBagClassOps *)(const void *)v->v.typed_ref.array;
-  const ScrDyn *bag = ops->bag(v->v.typed_ref.ptr);
-  if (bag && bag->kind == SCR_DYN_OBJ && scr_dyn_find_entry(bag, key->data, key->len))
-    return true;
-  for (size_t i = 0; i < ops->count; i++) {
-    const ScrStr *name = ops->names[i];
-    if (name->len == key->len && memcmp(name->data, key->data, key->len) == 0) return true;
-  }
-  return false;
-}
-
 bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
   if (scr_typed_ref_linked_live(v)) {
     ScrDyn *snapshot = scr_dyn_typed_ref_peek(v);
@@ -24771,24 +24739,9 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
     if (scr_dyn_typed_ref_array_ops(v) &&
         (scr_typed_ref_is_length(key) || scr_typed_ref_canonical_index(key->data, key->len, &index)))
       return scr_typed_ref_array_has_own(v, key);
-    /* Class instances answer from their field and accessor tables: the view
-     * would own exactly those keys, so there is nothing to build. */
-    /* Only while no view has ever been built: a view can hold properties
-     * added through it, and those have to keep answering. */
-    if (!v->v.typed_ref.materialized && !v->prototype && !v->symbol_properties &&
-        !v->symbol_keys) {
-      if (v->v.typed_ref.klass) return scr_typed_class_has_own(v, key);
-      if (v->v.typed_ref.bag_class) return scr_typed_bag_class_has_own(v, key);
-    }
-    /* A view this capsule already built answers as it stands: it is the same
-     * node the program sees, so every add, delete or redefine made through it
-     * (or committed back by the compiled code) has been observed. Rebuilding
-     * it per check is what the editor's profile showed as materialise plus
-     * destroy churn. */
-    {
-      ScrDyn *cached = v->v.typed_ref.materialized;
-      if (cached) return scr_dyn_has_own(cached, key);
-    }
+    /* The capsule's view is rebuilt from its native source on every check:
+     * a property added, deleted or redefined there since the last check has
+     * to answer exactly as Node's one object would. */
     ScrDyn *view = scr_dyn_typed_ref_materialize(v);
     /* A capsule with no view answers materialization with undefined and a
      * pending refusal (an untyped generator: SC1071). Asking the undefined

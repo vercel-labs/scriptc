@@ -17,13 +17,16 @@ declare module "https" {
     key?: string | Uint8Array;
     [option: string]: unknown;
   }
+  /** `tls.createSecureContext()`'s result as addContext takes it. */
+  export interface SecureContextResult {}
   /** https.Server: the http server plus Node's TLS members — addContext and
    * setSecureContext swap the context new connections serve, the ticket
    * keys re-key session resumption. */
   export interface Server extends HttpServer {
     /** serve `context` to clients whose SNI name matches `hostname`
-     * ('*' matches within one label); the newest match wins */
-    addContext(hostname: string, context: ServerContext): void;
+     * ('*' matches within one label); the newest match wins. Node takes
+     * either an options record or a `tls.createSecureContext()` result. */
+    addContext(hostname: string, context: ServerContext | SecureContextResult): void;
     /** new connections serve a context made from `options`; open ones keep
      * theirs */
     setSecureContext(options: ServerContext): void;

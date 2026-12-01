@@ -1253,9 +1253,32 @@ const ScrLayout *scr_layout_add(const ScrLayout *layout, const char *key, size_t
  * unboxed to its immediate. A read that boxes an immediate into the object
  * (scr_dyn_slot_borrow) leaves a cell behind, so a slot's cell is not
  * guaranteed to be a non-primitive; every path here accepts either. */
+/* The word a slot takes for `value` (owned, +1), with the common
+ * string/array/object store answered inline: one kind range test instead of
+ * the unboxing helper's call. */
+static inline void *scr_dyn_slot_word(ScrDyn *value) {
+#if SCR_JSVAL_WORDS
+  if (value->kind >= SCR_DYN_STR && value->kind <= SCR_DYN_OBJ) return scr_jsval_of_cell(value);
+  /* A plain number — the other common store — unboxes here rather than
+   * through the helper: one kind test and the canonical-NaN select. */
+  if (value->kind == SCR_DYN_NUM && !value->prototype && !value->symbol_properties &&
+      !value->symbol_keys) {
+    double number = value->v.num;
+    uint64_t bits;
+    memcpy(&bits, &number, sizeof bits);
+    scr_dyn_release(value);
+    return scr_jsval_of_bits(number != number ? SCR_JSVAL_CANONICAL_NAN : bits);
+  }
+#endif
+  return scr_dyn_slot_from_value(value);
+}
+
 /* `value` (owned, +1) as the word a slot holds. */
 void *scr_dyn_slot_from_value(ScrDyn *value) {
 #if SCR_JSVAL_WORDS
+  /* Most slots hold a string, array or object: one kind test answers before
+   * the unboxing work (the prototype and symbol-table loads, the switch). */
+  if (value->kind >= SCR_DYN_STR && value->kind <= SCR_DYN_OBJ) return scr_jsval_of_cell(value);
   if (!value->prototype && !value->symbol_properties && !value->symbol_keys) {
     switch (value->kind) {
     case SCR_DYN_NUM: {
@@ -1351,7 +1374,7 @@ ScrDyn *scr_dyn_slot_borrow(ScrDyn *object, size_t i) {
 /* Stores `value` (moved, +1) in the slot and returns the previous value
  * (owned +1). */
 ScrDyn *scr_dyn_slot_exchange(ScrDyn *object, size_t i, ScrDyn *value) {
-  void *next = scr_dyn_slot_from_value(value);
+  void *next = scr_dyn_slot_word(value);
   void *old = object->v.obj.slots[i];
   object->v.obj.slots[i] = next;
   return scr_dyn_slot_move(old);
@@ -1406,7 +1429,7 @@ static inline void scr_dyn_obj_layout_push(ScrDyn *obj, const ScrLayout *next, S
     obj->v.obj.slots = slots;
     obj->v.obj.cap = cap;
   }
-  obj->v.obj.slots[len] = scr_dyn_slot_from_value(value);
+  obj->v.obj.slots[len] = scr_dyn_slot_word(value);
   obj->v.obj.len = len + 1;
   obj->v.obj.layout = next;
 }
@@ -3313,7 +3336,7 @@ static void scr_dyn_obj_put(ScrDyn *obj, const char *key, size_t key_len, ScrDyn
   if (obj->v.obj.layout) {
     void **slot = scr_dyn_layout_slot(obj, key, key_len);
     if (slot) {
-      void *next = scr_dyn_slot_from_value(value);
+      void *next = scr_dyn_slot_word(value);
       void *old = *slot;
       *slot = next;
       scr_dyn_slot_release(old);
@@ -11123,7 +11146,7 @@ void scr_dyn_obj_set_field(ScrDyn *obj, const char *key, size_t key_len, ScrDyn 
     void **slot = scr_dyn_layout_slot(obj, key, key_len);
     if (slot) {
       scr_dyn_region_store(obj, value);
-      void *next = scr_dyn_slot_from_value(value);
+      void *next = scr_dyn_slot_word(value);
       void *old = *slot;
       *slot = next;
       scr_dyn_slot_release(old);
@@ -17227,7 +17250,7 @@ static void scr_dyn_object_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value, con
     void **slot = scr_dyn_layout_slot(recv, key->data, key->len);
     if (slot) {
       scr_dyn_region_store(recv, value);
-      void *next = scr_dyn_slot_from_value(scr_dyn_retain(value));
+      void *next = scr_dyn_slot_word(scr_dyn_retain(value));
       void *old = *slot;
       *slot = next;
       scr_dyn_slot_release(old);
@@ -17396,7 +17419,7 @@ static inline __attribute__((always_inline)) bool scr_dyn_plain_record_assign(
     uint32_t slot = scr_layout_find(layout, key->data, length);
     if (slot != UINT32_MAX) {
       scr_dyn_region_store(recv, value);
-      void *next = scr_dyn_slot_from_value(scr_dyn_retain(value));
+      void *next = scr_dyn_slot_word(scr_dyn_retain(value));
       void *old = recv->v.obj.slots[slot];
       recv->v.obj.slots[slot] = next;
       scr_dyn_slot_release(old);
@@ -24698,6 +24721,38 @@ static bool scr_dyn_canonical_own_index(const ScrStr *key, size_t length) {
   return true;
 }
 
+/* A compiled class instance's own keys, answered without building its view:
+ * the class's declared fields and its accessor members are exactly what the
+ * view owns, so has_own never materialises one for these capsules. */
+static bool scr_typed_class_has_own(const ScrDyn *v, const ScrStr *key) {
+  const ScrDynTypedClassOps *ops =
+      (const ScrDynTypedClassOps *)(const void *)v->v.typed_ref.array;
+  for (size_t i = 0; i < ops->count; i++) {
+    const ScrStr *name = ops->names[i];
+    if (name->len == key->len && memcmp(name->data, key->data, key->len) == 0) return true;
+  }
+  for (size_t i = 0; i < ops->accessor_count; i++) {
+    const ScrStr *name = ops->accessor_names[i];
+    if (name->len == key->len && memcmp(name->data, key->data, key->len) == 0) return true;
+  }
+  return false;
+}
+
+/* A bag class instance's own keys without its view: the bag's own string-keyed
+ * properties, plus the declared fields the view takes from native slots. */
+static bool scr_typed_bag_class_has_own(const ScrDyn *v, const ScrStr *key) {
+  const ScrDynTypedBagClassOps *ops =
+      (const ScrDynTypedBagClassOps *)(const void *)v->v.typed_ref.array;
+  const ScrDyn *bag = ops->bag(v->v.typed_ref.ptr);
+  if (bag && bag->kind == SCR_DYN_OBJ && scr_dyn_find_entry(bag, key->data, key->len))
+    return true;
+  for (size_t i = 0; i < ops->count; i++) {
+    const ScrStr *name = ops->names[i];
+    if (name->len == key->len && memcmp(name->data, key->data, key->len) == 0) return true;
+  }
+  return false;
+}
+
 bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
   if (scr_typed_ref_linked_live(v)) {
     ScrDyn *snapshot = scr_dyn_typed_ref_peek(v);
@@ -24716,6 +24771,24 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
     if (scr_dyn_typed_ref_array_ops(v) &&
         (scr_typed_ref_is_length(key) || scr_typed_ref_canonical_index(key->data, key->len, &index)))
       return scr_typed_ref_array_has_own(v, key);
+    /* Class instances answer from their field and accessor tables: the view
+     * would own exactly those keys, so there is nothing to build. */
+    /* Only while no view has ever been built: a view can hold properties
+     * added through it, and those have to keep answering. */
+    if (!v->v.typed_ref.materialized && !v->prototype && !v->symbol_properties &&
+        !v->symbol_keys) {
+      if (v->v.typed_ref.klass) return scr_typed_class_has_own(v, key);
+      if (v->v.typed_ref.bag_class) return scr_typed_bag_class_has_own(v, key);
+    }
+    /* A view this capsule already built answers as it stands: it is the same
+     * node the program sees, so every add, delete or redefine made through it
+     * (or committed back by the compiled code) has been observed. Rebuilding
+     * it per check is what the editor's profile showed as materialise plus
+     * destroy churn. */
+    {
+      ScrDyn *cached = v->v.typed_ref.materialized;
+      if (cached) return scr_dyn_has_own(cached, key);
+    }
     ScrDyn *view = scr_dyn_typed_ref_materialize(v);
     /* A capsule with no view answers materialization with undefined and a
      * pending refusal (an untyped generator: SC1071). Asking the undefined

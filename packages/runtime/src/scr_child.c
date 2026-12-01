@@ -20,6 +20,7 @@
  * - No zombies: every successfully spawned child is waitpid()ed before
  *   this function returns, unconditionally.
  */
+#include "scr_optional.h"
 #include "scr_runtime.h"
 #include <math.h>
 #include <stdio.h>
@@ -45,6 +46,33 @@
 
 static void scr_child_oom(void);
 static void scr_child_warn_shell_args(void);
+
+/* Node's `child_process` diagnostics channel: lib/internal/child_process.js
+ * publishes { process } at the end of the ChildProcess constructor, so a
+ * spawn (and exec/execFile/fork, which construct one too) reaches every
+ * subscriber before its 'spawn' event. The message crosses through the dyn
+ * lane, where the child is the SCR_DYNH_CHILD handle. The channel lives in
+ * the diagnostics-channel unit, linked only by programs that import it; the
+ * optional table is NULL otherwise and the handle resolves once. */
+static void scr_child_dc_publish(ScrChild *c) {
+  static SCR_TL int resolved = 0;
+  static SCR_TL double handle = NAN;
+  if (scr_optional_dc == NULL) return;
+  if (!resolved) {
+    resolved = 1;
+    ScrStr *text = scr_str_new("child_process", 13);
+    ScrDyn *key = scr_dyn_new_str(text);
+    scr_str_release(text);
+    handle = scr_optional_dc->channel(key);
+    scr_dyn_release(key);
+  }
+  if (handle != handle || !scr_optional_dc->chan_has_subscribers(handle)) return;
+  scr_child_dyn_install();
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "process", 7, scr_dyn_new_handle(c, SCR_DYNH_CHILD));
+  scr_optional_dc->publish(handle, message);
+  scr_dyn_release(message);
+}
 
 /* Node's shell form: the command line [file, ...args].join(' '), the string
  * a shell runs with -c. The compiled argv holds strings. +1. */
@@ -3411,6 +3439,9 @@ static ScrChild *scr_win_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
   c->next = scr_children;
   scr_children = scr_child_retain(c);
   scr_child_loop_install();
+  /* The constructor's end, after the pid and the stdio slots are in place
+   * (Node's publish position, before the deferred 'spawn'). */
+  scr_child_dc_publish(c);
   return c;
 }
 
@@ -7631,6 +7662,9 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
   while (*tail) tail = &(*tail)->next;
   *tail = scr_child_retain(c);
   scr_child_loop_install();
+  /* The constructor's end, after the pid and the stdio slots are in place
+   * (Node's publish position, before the deferred 'spawn'). */
+  scr_child_dc_publish(c);
   return c;
 }
 

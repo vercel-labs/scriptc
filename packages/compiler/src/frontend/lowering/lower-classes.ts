@@ -9662,9 +9662,21 @@ function heritageWithEffects(decl: ts.ClassLikeDeclaration): ts.Expression | und
  * hit the declaring class's storage exactly (the shadowing hazards of
  * general class values don't arise). Null for everything else. */
 export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): ClassInfo | null {
+  return exactClassOfReceiverFrom(lowerer, expr, new Set());
+}
+
+/** The walk itself, with the bindings it has already followed. A cyclic
+ * alias chain (`var A = B; var B = A`, both annotated as the class in a JS
+ * file) never reaches a class value; without the set the walk would recurse
+ * forever and overflow the compiler's stack. */
+function exactClassOfReceiverFrom(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen: Set<ts.Symbol>,
+): ClassInfo | null {
   if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) {
     const member = nsMemberIdentOf(lowerer, expr);
-    if (member) return exactClassOfReceiver(lowerer, member);
+    if (member) return exactClassOfReceiverFrom(lowerer, member, seen);
   }
   // A class-valued lexical this is introduced only for an exact static
   // receiver specialization; ordinary instance this remains an object.
@@ -9677,6 +9689,8 @@ export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): Cla
   if (!ts.isIdentifier(expr)) return null;
   const symbol = lowerer.resolveValueSymbol(expr);
   if (!symbol) return null;
+  if (seen.has(symbol)) return null;
+  seen.add(symbol);
   const direct = lowerer.classBySymbol.get(symbol);
   // A rebindable decorated name is NOT exactly its class — the binding
   // may hold a replacing decorator's result (a subclass value), where a
@@ -9714,7 +9728,7 @@ export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): Cla
       return aliased.classDecorators?.valueGlobalId !== undefined ? null : aliased;
     // `let X = C` where C is itself a never-reassigned binding of the class
     // (`var C = class C {…}`): follow the chain to the class value.
-    return exactClassOfReceiver(lowerer, init);
+    return exactClassOfReceiverFrom(lowerer, init, seen);
   }
   return null;
 }

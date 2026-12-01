@@ -20992,6 +20992,22 @@ export class Lowerer {
         n = parent;
         continue;
       }
+      // A tuple literal spread immediately into a call: `f(...[xs])` reads its
+      // elements for the call exactly like direct arguments, so a conversion
+      // there is a call-boundary read and not a store (4298: an evolving array
+      // the callee only reads must keep its dynamic element representation, so
+      // a later write of another element type still works).
+      if (ts.isArrayLiteralExpression(parent) && parent.elements.nodes.some((e) => e === n)) {
+        const spread = parent.parent;
+        if (spread === undefined || !ts.isSpreadElement(spread) || spread.expression !== parent)
+          return false;
+        const spreadArgs = ts.isCallExpression(spread.parent)
+          ? spread.parent.arguments.nodes
+          : ts.isNewExpression(spread.parent)
+            ? (spread.parent.arguments?.nodes ?? [])
+            : undefined;
+        return spreadArgs !== undefined && spreadArgs.some((arg) => arg === spread);
+      }
       if (ts.isBinaryExpression(parent)) {
         const op = parent.operatorToken.kind;
         const logical =

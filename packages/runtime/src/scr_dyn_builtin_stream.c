@@ -275,13 +275,17 @@ static ScrDyn *bcs_done_call(ScrClosure *closure, ScrDyn *const *args, size_t ar
     scr_stream_final_done(s, err);
     break;
   case BCS_DONE_FINAL_FLUSH: {
-    /* Node's callFinal for a Transform: _final(cb) runs, then _flush(cb)
-     * (when the receiver has one) flushes before 'finish'. An error from
-     * either ends the flush with it. */
+    /* Node's callFinal for a Transform: the receiver's _final(cb) runs
+     * first; a _flush then starts alongside the writable side's
+     * completion, so 'prefinish' and 'finish' do not wait for an
+     * asynchronous flush, and a stream destroyed before _final answers
+     * never reaches _flush. An error from either ends the flush with it. */
     ScrDyn *object = closure->caps[2] != NULL ? scr_box_get_ref(closure->caps[2]) : NULL;
     bool failed = false;
-    bool flush = object != NULL && !err && bcs_is_function(object, "_flush", &failed);
-    if (object == NULL || err != NULL || failed || !flush) {
+    bool destroyed = scr_stream_prop(s, "destroyed") != 0;
+    bool flush = object != NULL && err == NULL && !destroyed &&
+                 bcs_is_function(object, "_flush", &failed) && !failed;
+    if (err != NULL || destroyed || !flush) {
       if (object != NULL) scr_dyn_release(object);
       scr_stream_flush_done(s, err, NULL, NULL);
       break;
@@ -291,11 +295,17 @@ static ScrDyn *bcs_done_call(ScrClosure *closure, ScrDyn *const *args, size_t ar
     ScrDyn *result = bcs_apply(fn, object, &callback, 1, "_flush");
     scr_dyn_release(callback);
     scr_dyn_release(fn);
-    if (result) scr_dyn_release(result);
-    else if (scr_exc_pending()) {
+    if (result) {
+      scr_dyn_release(result);
+    } else if (scr_exc_pending()) {
       ScrError *raised = bcs_take_error();
+      scr_dyn_release(object);
       scr_stream_flush_done(s, raised, NULL, NULL);
+      break;
     }
+    /* The writable side completes here; _flush's own completion ends the
+     * readable side. */
+    scr_stream_final_done(s, NULL);
     scr_dyn_release(object);
     break;
   }

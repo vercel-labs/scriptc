@@ -3770,6 +3770,55 @@ static void scr_h2_fifo_wait_destroy(void *p) {
   free(w);
 }
 
+/* Install (or reuse) the path watch that records a writer connecting: it
+ * must cover the moment the read side opens, because a writer that comes and
+ * goes before the first wait is otherwise invisible — a FIFO no writer ever
+ * opened and one whose writer left look identical to poll(). A writer can
+ * only connect after this side opened, so watching first closes the race. */
+static void scr_h2_fifo_watch_path(ScrH2Stream *st, const char *path) {
+#if defined(__linux__)
+  if (st->fifo_ino_fd > 2) return;
+  int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (ino > 2) {
+    if (inotify_add_watch(ino, path, IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE) >= 0)
+      st->fifo_ino_fd = ino;
+    else
+      scr_h2_close_fd(ino);
+  }
+#else
+  (void)st;
+  (void)path;
+#endif
+}
+
+/* The watch went on before this side opened, so the queue now holds our own
+ * IN_OPEN — and a writer's, if one connected in that instant (the writer that
+ * woke on our open). Remove ours by counting: one IN_OPEN is this side, any
+ * beyond it (or any close, which a reader never produces yet) is a writer. A
+ * descriptor source was opened by the program before the watch existed, so
+ * any IN_OPEN seen there is a writer's. */
+static void scr_h2_fifo_watch_drained(ScrH2Stream *st, bool we_opened) {
+#if defined(__linux__)
+  if (st->fifo_ino_fd <= 2) return;
+  char evbuf[4096];
+  int opens = 0;
+  bool close_seen = false;
+  ssize_t got;
+  while ((got = read(st->fifo_ino_fd, evbuf, sizeof evbuf)) > 0) {
+    for (char *q = evbuf; q < evbuf + got;) {
+      struct inotify_event *ev = (struct inotify_event *)(void *)q;
+      if (ev->mask & IN_OPEN) opens++;
+      if (ev->mask & (IN_CLOSE_WRITE | IN_CLOSE_NOWRITE)) close_seen = true;
+      q += sizeof *ev + ev->len;
+    }
+  }
+  if (close_seen || (we_opened ? opens > 1 : opens > 0)) st->file_saw_writer = true;
+#else
+  (void)st;
+  (void)we_opened;
+#endif
+}
+
 static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
   if (st->fifo_wait != NULL || scr_h2_fifo_wait_inflight != 0) return false;
   ScrH2FifoWait *w = calloc(1, sizeof *w);
@@ -3886,7 +3935,10 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
             st->file_saw_writer = true; /* a writer is connected */
             ends = false;
           } else {
-            ends = st->file_saw_writer; /* no writer yet, or it closed */
+            /* A writer that already came and went leaves POLLHUP behind like
+             * a FIFO no writer ever opened; the bytes it delivered are what
+             * tell the two apart. */
+            ends = st->file_saw_writer || st->file_got_data;
           }
 #endif
         }
@@ -4096,7 +4148,19 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   int fd = c->fd;
   bool owns = c->path != NULL;
   if (owns) {
+    /* A FIFO's watch goes on before the read side opens: a writer can only
+     * connect once this side did, and the watch must be queued by then. */
+    struct stat pre;
+    if (stat(cpath, &pre) == 0 && S_ISFIFO(pre.st_mode)) {
+      if (st->fifo_path == NULL) {
+        size_t plen = strlen(cpath);
+        st->fifo_path = malloc(plen + 1);
+        if (st->fifo_path != NULL) memcpy(st->fifo_path, cpath, plen + 1);
+      }
+      if (st->fifo_path != NULL) scr_h2_fifo_watch_path(st, st->fifo_path);
+    }
     fd = scr_h2_open_read(cpath);
+    if (fd >= 0) scr_h2_fifo_watch_drained(st, true);
     if (fd < 0) {
       int err = errno;
 #ifndef _WIN32
@@ -4253,6 +4317,16 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
       size_t plen = strlen(cpath);
       st->fifo_path = malloc(plen + 1);
       if (st->fifo_path != NULL) memcpy(st->fifo_path, cpath, plen + 1);
+    }
+    if (st->file_is_fifo && st->fifo_ino_fd <= 2) {
+      /* A descriptor source names no path of its own; the fd link is the
+       * path the watch can follow. */
+      char link[48];
+      int n = snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+      if (n > 0 && (size_t)n < sizeof link) {
+        scr_h2_fifo_watch_path(st, link);
+        scr_h2_fifo_watch_drained(st, false);
+      }
     }
 #endif
     st->file_saw_writer = false;

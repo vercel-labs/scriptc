@@ -1187,6 +1187,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "closed-world",
     "the importers of one exported createRequire loader",
   ),
+  scan(
+    "frontend/program.ts#exportedMemberCallIsExact7",
+    1,
+    "closed-world",
+    "the module a require-bound member call names, whose publish timing decides the call's exact cycle answer",
+  ),
   scan("frontend/program.ts#registerWorkspaceEdges", 1, "discovery", "workspace package edges"),
   scan(
     "frontend/program.ts#preflightStructure7",

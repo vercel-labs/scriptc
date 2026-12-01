@@ -1,4 +1,5 @@
 /* Binary operators: arithmetic, comparisons and equality, logical and nullish pairs, and string conversion for concatenation. */
+import { lowerSloppyGlobalReceiver } from "../lower-global-value.js";
 import { lowerCjsExportsObjectWrite } from "../cjs-exports-object-value.js";
 import {
   fenceConsoleMutation,
@@ -1881,21 +1882,71 @@ export function strictUndeclaredWriteExpr(
   };
 }
 
+/** A strict-mode `=` on a name nothing declares: Node evaluates the
+ * right-hand side, then PutValue resolves the reference through the global
+ * object — updating the property when the program created one
+ * (`globalThis.x = 1; x = 2` stays valid in strict code) and throwing the
+ * ReferenceError only when the global object has none. The write goes
+ * through the existing checked-dynamic global-object property path
+ * (global.bindingHas + dyn.keySet on the global object), so no runtime
+ * entry point is added. */
+export function strictUndeclaredWriteValue(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  rhs: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(name)) || !isJsWriteTarget7(name)) return null;
+  if (!isStrictCode(name) || lowerer.resolveValueSymbol(name) !== null) return null;
+  const key = (): IrExpr => ({ kind: "strLit", value: name.text, type: STRING, loc });
+  const value = lowerer.lowerExprExpecting(rhs, DYN);
+  const tmp = lowerer.declareHiddenLocal("%globalWrite", DYN);
+  const has: IrExpr = { kind: "libCall", fn: "global.bindingHas", args: [key()], type: BOOL, loc };
+  const set: IrExpr = {
+    kind: "libCall",
+    fn: "dyn.keySet",
+    args: [
+      lowerSloppyGlobalReceiver(lowerer, name, loc),
+      key(),
+      { kind: "varRef", localId: tmp.id, type: DYN, loc },
+    ],
+    type: VOID,
+    loc,
+  };
+  const absent: IrExpr = {
+    kind: "libCall",
+    fn: "global.undefRead",
+    args: [key()],
+    type: VOID,
+    loc,
+  };
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: tmp.id, init: value, loc },
+      {
+        kind: "if",
+        cond: has,
+        then: [{ kind: "exprStmt", expr: set, loc }],
+        else_: [{ kind: "exprStmt", expr: absent, loc }],
+        loc,
+      },
+    ],
+    result: { kind: "varRef", localId: tmp.id, type: DYN, loc },
+    type: DYN,
+    loc,
+  };
+}
+
 function strictUndeclaredWrite(
   lowerer: Lowerer,
   name: ts.Identifier,
   rhs: ts.Expression | null,
   loc: SrcLoc,
 ): IrExpr | null {
-  const error = strictUndeclaredWriteExpr(lowerer, name, loc);
-  if (error === null || rhs === null) return error;
-  return {
-    kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(rhs), loc: locOf(rhs) }],
-    result: error,
-    type: DYN,
-    loc,
-  };
+  return rhs === null
+    ? strictUndeclaredWriteExpr(lowerer, name, loc)
+    : strictUndeclaredWriteValue(lowerer, name, rhs, loc);
 }
 
 export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr {

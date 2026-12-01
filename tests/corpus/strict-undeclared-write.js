@@ -14,3 +14,14 @@ try {
   seen.push(`${e.name}: ${e.message}`);
 }
 console.log(seen.join("|"));
+
+// A strict write to an undeclared name the program already published on the
+// global object updates that property (Node resolves the reference through
+// the global environment); only an absent name throws.
+globalThis.somePublishedName = "initial";
+try {
+  somePublishedName = "updated";
+  console.log("published", globalThis.somePublishedName);
+} catch (e) {
+  console.log("published threw", e.name, e.message);
+}

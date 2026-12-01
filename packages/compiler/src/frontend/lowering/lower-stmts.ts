@@ -8,6 +8,7 @@ import {
 } from "./cjs-exports-object-value.js";
 import { lowerStaticPrivateAssignment } from "./private-statics.js";
 import { strictUndeclaredWriteExpr } from "./expressions/binary.js";
+import { strictUndeclaredWriteValue } from "./expressions/binary.js";
 import { requireLiveBytes } from "./buffers.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import {
@@ -13265,20 +13266,8 @@ export function lowerExprStatement(
       }
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
-        const referenceError = strictUndeclaredWriteExpr(lowerer, expr.left, locOf(expr));
-        if (referenceError !== null)
-          return {
-            kind: "block",
-            body: [
-              {
-                kind: "exprStmt",
-                expr: lowerer.lowerExpr(expr.right),
-                loc: locOf(expr.right),
-              },
-              { kind: "exprStmt", expr: referenceError, loc: locOf(expr) },
-            ],
-            loc: locOf(expr),
-          };
+        const write = strictUndeclaredWriteValue(lowerer, expr.left, expr.right, locOf(expr));
+        if (write !== null) return { kind: "exprStmt", expr: write, loc: locOf(expr) };
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,

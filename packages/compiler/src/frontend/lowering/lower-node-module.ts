@@ -1352,9 +1352,7 @@ function keyMayBeRequire(lowerer: Lowerer, key: ts.Expression): boolean {
   // computed key typed as a symbol names a class field or a table symbol, and
   // a numeric key stringifies to digits. Neither installs a loader.
   if (
-    arms.every(
-      (arm) => (arm.flags & (ts.TypeFlags.ESSymbolLike | ts.TypeFlags.NumberLike)) !== 0,
-    )
+    arms.every((arm) => (arm.flags & (ts.TypeFlags.ESSymbolLike | ts.TypeFlags.NumberLike)) !== 0)
   )
     return false;
   if (ts.isBinaryExpression(k)) {

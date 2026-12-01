@@ -119,7 +119,6 @@ import { implicitMonoFile } from "./generic-functions.js";
 import {
   lowerLiveRequireMemberRead,
   lowerAwaitedVoidTruthinessCall,
-
   lowerPrimitiveUnionNumber,
   lowerTaggedTemplate,
 } from "./lower-calls.js";

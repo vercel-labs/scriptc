@@ -52,6 +52,7 @@ import {
   configureFlagsFor,
   libnodeCacheKey,
   linkFlagsFor,
+  linuxVersionScript,
   packFileNames,
   platformInfo,
   readPin,
@@ -110,7 +111,12 @@ function moduleVersionOf(headers) {
 /** Adds pin-controlled link flags to the generated libnode link. Node's
  * configure script has no general LDFLAGS pass-through for this target. */
 function applyLinkFlags(tree, platform, pin) {
-  const flags = linkFlagsFor(platform, pin);
+  const versionScript =
+    platformInfo(platform).os === "linux" ? `-Wl,--version-script=${linuxVersionScript}` : null;
+  const flags = [
+    ...linkFlagsFor(platform, pin),
+    ...(versionScript === null ? [] : [versionScript]),
+  ];
   if (flags.length === 0) return;
   const ninjaPath = join(tree, "out", "Release", "obj", "libnode.ninja");
   const text = readFileSync(ninjaPath, "utf8");

@@ -1,0 +1,13 @@
+SCRIPTC_LIBNODE_1 {
+  global:
+    _ZN2v8*;
+    _ZNK2v8*;
+    _ZN4node*;
+    _ZNK4node*;
+    _ZN5cppgc*;
+    _ZNK5cppgc*;
+    napi_*;
+    node_api_*;
+    uv_*;
+  local: *;
+};

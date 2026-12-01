@@ -15,12 +15,13 @@ export const commonRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 export const repoRoot = dirname(dirname(commonRoot));
 export const bridgeSource = join(commonRoot, "bridge", "scr_node_bridge.cc");
 export const bridgeHeader = join(repoRoot, "packages", "runtime", "src", "scr_node_bridge.h");
+export const linuxVersionScript = join(commonRoot, "scripts", "libnode-linux.version");
 
 export { LIBNODE_PACK_SCHEMA, bridgeAbi } from "../build-pack.mjs";
 
 /** Bump to invalidate every cached libnode build (a change to how the
  * library is built or staged that the pin does not capture). */
-const BUILD_RECIPE = 1;
+const BUILD_RECIPE = 2;
 
 /**
  * @typedef {{
@@ -161,6 +162,9 @@ export function libnodeCacheKey(platform, toolchain = process.env.SCRIPTC_LIBNOD
       // An empty list is the historical default, not a distinct recipe.
       ...(compileFlags.length > 0 ? { compileFlags } : {}),
       linkFlags: linkFlagsFor(platform, pin),
+      ...(platformInfo(platform).os === "linux"
+        ? { versionScript: sha256(readFileSync(linuxVersionScript, "utf8")) }
+        : {}),
       icu: pin.icu,
       platform,
       toolchain: toolchain ?? "default",

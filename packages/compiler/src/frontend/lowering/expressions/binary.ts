@@ -69,7 +69,7 @@ import { COMPOUND_ASSIGN_OPS, type CompoundOp, NARROW_FIRST } from "../surfaces.
 import { lowerElementCompoundParts } from "./element-access.js";
 import { isRuntimeOptionalHttp2StreamRead } from "./narrowing.js";
 import { InternalCompilerError } from "../../../errors.js";
-import { isJsSourceFile, locOf } from "../../program.js";
+import { isJsSourceFile, isJsWriteTarget7, isStrictCode, locOf } from "../../program.js";
 import { findStaticOn, storedClassValueType } from "../lower-classes.js";
 import { builtinClassKind } from "../builtins/builtin-class-dyn.js";
 import { hasRuntimeStatics, runtimeStaticDefines } from "../class-runtime-statics.js";
@@ -1859,6 +1859,45 @@ function unitYieldValue(lowerer: Lowerer, expr: ts.BinaryExpression, loc: SrcLoc
   return null;
 }
 
+/** A STRICT-mode write to a name nothing declares: Node evaluates the
+ * right-hand side and then throws the catchable ReferenceError at the
+ * assignment (PutValue on an unresolvable reference). `rhs` is null for a
+ * compound assignment, whose GetValue throws before its operand evaluates.
+ * A sloppy-mode write creates a global property instead, which keeps its
+ * SC1091 refusal. Null for every other target. */
+export function strictUndeclaredWriteExpr(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(name)) || !isJsWriteTarget7(name)) return null;
+  if (!isStrictCode(name) || lowerer.resolveValueSymbol(name) !== null) return null;
+  return {
+    kind: "libCall",
+    fn: "global.undefRead",
+    args: [{ kind: "strLit", value: name.text, type: STRING, loc }],
+    type: DYN,
+    loc,
+  };
+}
+
+function strictUndeclaredWrite(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  rhs: ts.Expression | null,
+  loc: SrcLoc,
+): IrExpr | null {
+  const error = strictUndeclaredWriteExpr(lowerer, name, loc);
+  if (error === null || rhs === null) return error;
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(rhs), loc: locOf(rhs) }],
+    result: error,
+    type: DYN,
+    loc,
+  };
+}
+
 export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr {
   fenceConsoleMutation(lowerer, expr);
   const loc = locOf(expr);
@@ -1917,6 +1956,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(expr.left)) {
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
+        const referenceError = strictUndeclaredWrite(lowerer, expr.left, expr.right, loc);
+        if (referenceError) return referenceError;
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
@@ -1938,6 +1979,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (indexedCompound !== undefined && ts.isIdentifier(expr.left)) {
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
+        const referenceError = strictUndeclaredWrite(lowerer, expr.left, null, loc);
+        if (referenceError) return referenceError;
         lowerer.rejectUnresolved(expr.left, "assignment to an unresolved variable");
       }
       const value = lowerCompoundValueToTarget(lowerer, expr, indexedCompound, target);

@@ -867,7 +867,20 @@ function lowerVoidValueCall(
     const spread = lowerSpreadArgsCall(lowerer, expr, callee, loc);
     if (spread === null) return null;
     if (receiver !== undefined && spread.kind === "dynCall") spread.receiver = receiver;
-    return stmts.length === 0 ? spread : { kind: "seqExpr", stmts, result: spread, type: DYN, loc };
+    const spreadValue: IrExpr =
+      expr.questionDotToken === undefined
+        ? spread
+        : {
+            kind: "ternary",
+            cond: { kind: "dynTest", test: "nullish", value: callee, type: BOOL, loc },
+            then: dynUndefinedExpr(loc),
+            else_: spread,
+            type: DYN,
+            loc,
+          };
+    return stmts.length === 0
+      ? spreadValue
+      : { kind: "seqExpr", stmts, result: spreadValue, type: DYN, loc };
   }
   const args: IrExpr[] = [];
   for (const argument of expr.arguments.nodes) {

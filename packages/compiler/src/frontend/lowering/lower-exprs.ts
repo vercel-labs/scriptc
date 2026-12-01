@@ -4202,13 +4202,47 @@ export function namedCaptureGroupsOfPattern(
   return groups;
 }
 
+/** The folded length past which a pattern is left to run time: the fold only
+ * pays for itself on the small patterns a program actually spells, and a
+ * huge folded string makes the compiler do the engine's work for nothing. */
+const MAX_FOLDED_STRING_LENGTH = 1 << 16;
+
+/** The most nodes one fold may visit. Repeated const references multiply the
+ * same subexpression, so a short source could otherwise ask for exponential
+ * work; past the budget the pattern is left to run time like any other. */
+const MAX_FOLD_VISITS = 1 << 14;
+
+/** Per-lowering memo of folded const initializers: the same binding is
+ * re-expanded at every reference, and a doubling chain would otherwise
+ * refold its whole prefix each time. Successful folds only — a null can be a
+ * budget answer from one call site, while the string itself is intrinsic. */
+const staticStringMemos = new WeakMap<Lowerer, Map<ts.Node, string>>();
+
+function staticStringMemoOf(lowerer: Lowerer): Map<ts.Node, string> {
+  let memo = staticStringMemos.get(lowerer);
+  if (memo === undefined) staticStringMemos.set(lowerer, (memo = new Map()));
+  return memo;
+}
+
+interface FoldBudget {
+  visits: number;
+}
+
 /** The string an expression evaluates to, when the compiler can fold it: a
  * string literal, a template (cooked, or raw under `String.raw`), a `+`
  * concatenation, or a const binding of one of those. Null otherwise. The
  * fold follows const initializers one hop at a time, with a depth bound so a
- * cycle of consts answers null instead of recursing. */
-export function staticStringOf(lowerer: Lowerer, e: ts.Expression, depth = 0): string | null {
+ * cycle of consts answers null instead of recursing, a memo so a shared
+ * binding unfolds once, and a length cap so a pattern too large to be worth
+ * folding falls back to the runtime RegExp. */
+export function staticStringOf(
+  lowerer: Lowerer,
+  e: ts.Expression,
+  depth = 0,
+  budget: FoldBudget = { visits: 0 },
+): string | null {
   if (depth > 12) return null;
+  if (++budget.visits > MAX_FOLD_VISITS) return null;
   let expr = e;
   for (;;) {
     if (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)) {
@@ -4217,14 +4251,19 @@ export function staticStringOf(lowerer: Lowerer, e: ts.Expression, depth = 0): s
     }
     break;
   }
-  const next = (child: ts.Expression): string | null => staticStringOf(lowerer, child, depth + 1);
-  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
+  const next = (child: ts.Expression): string | null =>
+    staticStringOf(lowerer, child, depth + 1, budget);
+  const capped = (value: string): string | null =>
+    value.length > MAX_FOLDED_STRING_LENGTH ? null : value;
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr))
+    return capped(expr.text);
   if (ts.isTemplateExpression(expr)) {
     let out = expr.head.text;
     for (const span of expr.templateSpans.nodes) {
       const value = next(span.expression);
       if (value === null) return null;
       out += value + span.literal.text;
+      if (out.length > MAX_FOLDED_STRING_LENGTH) return null;
     }
     return out;
   }
@@ -4238,13 +4277,14 @@ export function staticStringOf(lowerer: Lowerer, e: ts.Expression, depth = 0): s
       tag.name.text === "raw"
     ) {
       const template = expr.template;
-      if (ts.isNoSubstitutionTemplateLiteral(template)) return templateRawTextOf(template);
+      if (ts.isNoSubstitutionTemplateLiteral(template)) return capped(templateRawTextOf(template));
       if (ts.isTemplateExpression(template)) {
         let out = templateRawTextOf(template.head);
         for (const span of template.templateSpans.nodes) {
           const value = next(span.expression);
           if (value === null) return null;
           out += value + templateRawTextOf(span.literal);
+          if (out.length > MAX_FOLDED_STRING_LENGTH) return null;
         }
         return out;
       }
@@ -4253,12 +4293,20 @@ export function staticStringOf(lowerer: Lowerer, e: ts.Expression, depth = 0): s
   }
   if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
     const left = next(expr.left);
+    if (left === null) return null;
     const right = next(expr.right);
-    return left === null || right === null ? null : left + right;
+    if (right === null) return null;
+    return capped(left + right);
   }
   if (ts.isIdentifier(expr)) {
     const init = constInitializerOf(lowerer, expr);
-    return init === null ? null : next(init);
+    if (init === null) return null;
+    const memo = staticStringMemoOf(lowerer);
+    const cached = memo.get(init);
+    if (cached !== undefined) return cached;
+    const folded = next(init);
+    if (folded !== null) memo.set(init, folded);
+    return folded;
   }
   return null;
 }

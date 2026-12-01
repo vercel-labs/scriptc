@@ -229,4 +229,30 @@ console.log(/${"(a)".repeat(300)}/.test("a"));
     );
     expect(codes).toContain("SC2020");
   });
+
+  test("repeated const references do not make the pattern fold exponential", async () => {
+    // Every level references the previous one 1000 times, annotated `string`
+    // so the checker does no literal-type work: without a memo each
+    // reference re-expands the whole prefix, and without a length cap the
+    // fold would build a 10^9-character pattern. Past the cap the pattern is
+    // left to run time (the honest refusal), and the memo keeps the work
+    // linear.
+    const spans = (name: string): string =>
+      Array.from({ length: 1000 }, () => `\${${name}}`).join("");
+    const source = [
+      "const a: string = 'x';",
+      `const b: string = \`${spans("a")}\`;`,
+      `const c: string = \`${spans("b")}\`;`,
+      `const d: string = \`${spans("c")}\`;`,
+      "const re = new RegExp(`(?<w>${d})`);",
+      "const m = re.exec('x');",
+      "if (m !== null && m.groups !== undefined) console.log(m.groups['w'].length);",
+      "",
+    ].join("\n");
+    const started = performance.now();
+    const codes = await diagnosticCodes("repeated-const-pattern.ts", source);
+    const elapsed = performance.now() - started;
+    expect(codes).toContain("SC2020");
+    expect(elapsed).toBeLessThan(10_000);
+  });
 });

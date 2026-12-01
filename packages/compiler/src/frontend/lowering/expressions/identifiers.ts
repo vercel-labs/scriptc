@@ -43,6 +43,7 @@ import {
   typeEquals,
 } from "../../../ir/ir.js";
 import { isNodeModuleHandle, lowerNodeModuleIdentifier } from "../lower-node-module.js";
+import { missingLinkRead } from "../missing-link-read.js";
 import { builtinImportBindingByName } from "../builtins/module-bindings.js";
 import { createRequireLoaderValue } from "../builtins/module-resolution.js";
 import { lowerCjsExportsObjectValue } from "../cjs-exports-object.js";
@@ -211,6 +212,13 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     } finally {
       lowerer.requireTdzDone.set(expr, requireDone);
     }
+  }
+  // A binding Node's linker proved missing never evaluates (the link error
+  // precedes every module): the read is the checker's dead value, whatever
+  // the module system would otherwise make of the name.
+  {
+    const unbound = missingLinkRead(lowerer, expr);
+    if (unbound !== null) return unbound;
   }
   if (lowerer.isStdlibGlobal(expr, "console")) {
     return { kind: "libCall", fn: "console.native", args: [], type: DYN, loc };

@@ -4814,6 +4814,27 @@ function voidAdoptedValueDiags7(
     const stack: ts.Node[] = [sf];
     while (stack.length > 0) {
       const node = stack.pop()!;
+      // A call through a variable-held function (`const deny = () => true`)
+      // answers a value the checker erases: read through a logical it has no
+      // materialised value, so the refusal covers it too.
+      const boundCallee = (call: ts.CallExpression): boolean => {
+        let callee: ts.Node = call.expression;
+        while (
+          ts.isParenthesizedExpression(callee) ||
+          ts.isAsExpression(callee) ||
+          ts.isNonNullExpression(callee) ||
+          ts.isSatisfiesExpression(callee)
+        )
+          callee = callee.expression;
+        if (!ts.isIdentifier(callee)) return false;
+        let symbol = checker.getSymbolAtLocation(callee);
+        if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+          symbol = checker.getAliasedSymbol(symbol);
+        const decl = symbol?.valueDeclaration;
+        return (
+          decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined
+        );
+      };
       // A void call read as the RIGHT operand of `&&`/`||`/`??` whose logical
       // value the program reads: the carried answer must reach the test, which
       // the lowering does not model (it throws at run time), so the read
@@ -4826,11 +4847,12 @@ function voidAdoptedValueDiags7(
         if (
           logical !== undefined &&
           ts.isBinaryExpression(logical) &&
-          logical.right === logicalSite &&
           (logical.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
             logical.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
             logical.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) &&
-          !voidValueDropped(checker, logical) &&
+          (logical.right === logicalSite
+            ? !voidValueDropped(checker, logical)
+            : boundCallee(node)) &&
           (voidCalleeForm(node, program) === "named" ||
             voidCalleeForm(node, program) === "method") &&
           !voidCallAnswerProvablyUndefined(node, program)

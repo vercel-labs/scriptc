@@ -40,6 +40,10 @@ const MODULE_FIELDS = new Set([
   "path",
   "paths",
   "require",
+  // Node's prototype members: a standalone read still needs the module
+  // graph, or the member has no Module object to answer for.
+  "load",
+  "_compile",
 ]);
 
 function cjsGlobal(lowerer: Lowerer, node: ts.Expression, name: "module" | "require"): boolean {
@@ -705,7 +709,40 @@ export function lowerNodeModuleProperty(
   expr: ts.PropertyAccessExpression,
 ): IrExpr | null {
   const direct = isCjsModuleGlobal(lowerer, expr.expression);
-  if (!direct && !nodeModuleType(lowerer, expr.expression)) return null;
+  if (!direct && !nodeModuleType(lowerer, expr.expression)) {
+    // Node's Module.prototype members are ordinary properties of whatever
+    // the receiver evaluates to: an object the analysis cannot prove is a
+    // module answers its own member (undefined on a plain object), and a
+    // receiver that cannot return still runs — Node throws from it before
+    // the read, and a returned undefined throws the read's TypeError.
+    if (
+      expr.name.text === "require" ||
+      expr.name.text === "load" ||
+      expr.name.text === "_compile"
+    ) {
+      const memberLoc = locOf(expr);
+      const recv = lowerer.lowerExpr(expr.expression);
+      const read = (value: IrExpr): IrExpr => ({
+        kind: "dynKeyGet",
+        value,
+        key: strLit(expr.name.text, memberLoc),
+        type: DYN,
+        loc: memberLoc,
+      });
+      const recvType = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+      if (recvType !== null && (recvType.kind === "undefinedT" || recvType.kind === "void"))
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: recv, loc: memberLoc }],
+          result: read(dynUndefinedExpr(memberLoc)),
+          type: DYN,
+          loc: memberLoc,
+        };
+      if (recv.type.kind !== "void")
+        return read(lowerer.coerceToExpected(recv, DYN));
+    }
+    return null;
+  }
   if (expr.questionDotToken) return null;
   const member = expr.name.text;
   if (member === "exports" && direct) {
@@ -732,8 +769,20 @@ export function lowerNodeModuleProperty(
   // A binding that holds a module view in checked-dynamic storage reads as
   // the view itself: the checker's handle type must not narrow the read back
   // to a number before the member is chosen.
-  if (moduleRef && moduleRef.kind === "dynCheck" && moduleRef.value.type.kind === "dyn")
-    moduleRef = moduleRef.value;
+  if (moduleRef && moduleRef.kind === "dynCheck" && moduleRef.value.type.kind === "dyn") {
+    // The check IS the receiver's evaluation: it reads the expression and
+    // throws when the value is not the module view. Reading through its
+    // inner value keeps the member on the view; dropping the check would
+    // drop the receiver's side effects and exceptions.
+    const checked = moduleRef;
+    moduleRef = {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: checked, loc: checked.loc }],
+      result: checked.value,
+      type: checked.value.type,
+      loc: checked.loc,
+    };
+  }
   if (moduleRef?.type.kind === "union") {
     // `module.parent` is `ScriptcModule | null | undefined`; the module arm
     // is the only non-unit arm, and it is the one every field read wants.
@@ -757,6 +806,24 @@ export function lowerNodeModuleProperty(
     // of `module`, `require.main` or `module.children[i]`), so its members
     // read from that object.
     const memberLoc = locOf(expr);
+    if (member === "require" || member === "load" || member === "_compile") {
+      // Node's Module.prototype members: the view inherits them, and the
+      // prototype object answers the very functions the global `module` does.
+      const read: IrExpr = {
+        kind: "dynKeyGet",
+        value: { kind: "libCall", fn: "module.ctorPrototype", args: [], type: DYN, loc: memberLoc },
+        key: strLit(member, memberLoc),
+        type: DYN,
+        loc: memberLoc,
+      };
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: moduleRef, loc: memberLoc }],
+        result: read,
+        type: DYN,
+        loc: memberLoc,
+      };
+    }
     return {
       kind: "dynKeyGet",
       value: moduleRef,

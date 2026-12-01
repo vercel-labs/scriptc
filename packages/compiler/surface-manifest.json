@@ -1311,9 +1311,9 @@
     {
       "id": "node-builtin.fs.callbacks",
       "kind": "node-builtin",
-      "name": "fs error-first callbacks",
+      "name": "fs callbacks and function values",
       "status": "static",
-      "note": "native filesystem callbacks, including stored platform adapter functions"
+      "note": "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions"
     },
     {
       "id": "node-builtin.fs.chmodSync",

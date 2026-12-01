@@ -157,13 +157,13 @@
  },
  {
   "file": "scr_bytes_io.c",
-  "function": "scr_fs_cb_readdir",
+  "function": "scr_fs_readdir_list",
   "message": "fs.readdir with withFileTypes and a non-utf8 encoding has no native lowering",
   "code": "SC2020"
  },
  {
   "file": "scr_bytes_io.c",
-  "function": "scr_fs_cb_readdir",
+  "function": "scr_fs_readdir_list",
   "message": "fs.readdir with recursive and a non-utf8 encoding has no native lowering",
   "code": "SC2020"
  },
@@ -2277,6 +2277,12 @@
   "file": "scr_bytes_io.c",
   "function": "scr_fs_stream_path",
   "message": "Runtime numeric filesystem flags have no portable native lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_bytes_io.c",
+  "function": "scr_fs_sync_invoke",
+  "message": "this filesystem function has no native value lowering",
   "code": "SC2020"
  },
  {

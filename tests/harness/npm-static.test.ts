@@ -1668,7 +1668,10 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
       refused,
       { package: "escape-string-regexp", status: "static" },
     ]);
-    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001", "SC2013"]);
+    // The refused package would run in a Node island (the auto policy islands
+    // it), so coverage reports it in the island section instead of keeping the
+    // fatal SC2013 diagnostic.
+    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001"]);
     expect(alone.diagnostics[0]?.[1]).toContain("implicitly has an 'any' type");
     expect(beside.diagnostics).toEqual(alone.diagnostics);
     expect(beside.preflightFailed).toBe(alone.preflightFailed);

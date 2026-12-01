@@ -4337,6 +4337,18 @@ function isAssignmentTarget7(node: ts.Node): boolean {
  * for-in/for-of head, or an element of a destructuring pattern — through
  * parentheses and pattern containers, exactly the shapes a sloppy-mode
  * implicit global can be introduced by. */
+/** The assignment operators a write target can sit under: plain and
+ * compound assignments, plus the three logical assignments, whose SyntaxKind
+ * values do not all fall inside FirstAssignment..LastAssignment. */
+export function isAssignmentOperatorKind7(kind: ts.SyntaxKind): boolean {
+  return (
+    (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) ||
+    kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
+    kind === ts.SyntaxKind.BarBarEqualsToken ||
+    kind === ts.SyntaxKind.QuestionQuestionEqualsToken
+  );
+}
+
 export function isJsWriteTarget7(node: ts.Node): boolean {
   let cur: ts.Node = node;
   for (;;) {
@@ -4347,11 +4359,7 @@ export function isJsWriteTarget7(node: ts.Node): boolean {
       continue;
     }
     if (ts.isBinaryExpression(parent))
-      return (
-        parent.left === cur &&
-        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-      );
+      return parent.left === cur && isAssignmentOperatorKind7(parent.operatorToken.kind);
     if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
       return (
         parent.operand === cur &&
@@ -4576,6 +4584,25 @@ function voidCallResultReadDiags7(
   return diags;
 }
 
+/** The identifier is the left side of an assignment expression (through
+ * parentheses): the one strict write shape the lowering implements. */
+function isAssignmentExpressionTarget7(node: ts.Node): boolean {
+  let cur: ts.Node = node;
+  for (;;) {
+    const parent: ts.Node | undefined = cur.parent;
+    if (parent === undefined) return false;
+    if (ts.isParenthesizedExpression(parent)) {
+      cur = parent;
+      continue;
+    }
+    return (
+      ts.isBinaryExpression(parent) &&
+      parent.left === cur &&
+      isAssignmentOperatorKind7(parent.operatorToken.kind)
+    );
+  }
+}
+
 function jsUndeclaredWriteDiags(
   program: ts.Program,
   files: readonly ts.SourceFile[],
@@ -4596,18 +4623,19 @@ function jsUndeclaredWriteDiags(
         isJsWriteTarget7(node) &&
         undeclaredJsName7(checker, node)
       ) {
-        const sloppyWrite = !isStrictCode(node);
+        // A strict-mode write throws the catchable ReferenceError at the
+        // assignment, which the lowering emits for an assignment expression
+        // target (strictUndeclaredWriteExpr, expressions/binary.ts, and the
+        // statement form in lower-stmts.ts), so it reports no diagnostic.
+        // Other strict write shapes (`++`, a for-in/of initializer, a
+        // destructuring target) keep the refusal.
+        if (isStrictCode(node) && isAssignmentExpressionTarget7(node)) continue;
         const diag = unsupportedDiag(
           "SC1091",
           { file: sf.fileName, start: node.getStart(sf), end: node.end },
           `writing the undeclared name '${node.text}' in a JavaScript source`,
         );
-        // A sloppy-mode write creates the global at run time, a sloppy-only
-        // semantic the native tier does not implement: the reason lets an
-        // automatic island policy put this module in a Node island instead
-        // of refusing the build. A strict-mode write throws ReferenceError,
-        // which is an ordinary lowering gap and stays a plain refusal.
-        if (sloppyWrite) diag.reason = "implicit-global-write";
+        diag.reason = "implicit-global-write";
         diags.push(diag);
       }
       ts.forEachChild(node, (child) => {

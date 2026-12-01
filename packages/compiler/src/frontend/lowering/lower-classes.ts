@@ -3,6 +3,7 @@ import {
   iteratorPrototypeExpr,
   lowerIteratorNew,
 } from "./iterator-prototype.js";
+import { bindingNeverReassigned } from "../binding-writes.js";
 import { lowerWrapperNew } from "./primitive-wrappers.js";
 import {
   lowerAsyncLocalStorageOptions,
@@ -9687,8 +9688,16 @@ export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): Cla
     !decl ||
     !ts.isVariableDeclaration(decl) ||
     decl.initializer === undefined ||
-    !ts.isVariableDeclarationList(decl.parent) ||
-    (decl.parent.flags & ts.NodeFlags.Const) === 0
+    !ts.isVariableDeclarationList(decl.parent)
+  ) {
+    return null;
+  }
+  // A `const` holds its initializer forever; a `let`/`var` holds it too
+  // when the file never writes the binding (`var C = class C {…}` in a
+  // bundle, then `C.staticMember(...)` through the binding).
+  if (
+    (decl.parent.flags & ts.NodeFlags.Const) === 0 &&
+    !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
   ) {
     return null;
   }
@@ -9699,9 +9708,13 @@ export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): Cla
   if (ts.isIdentifier(init)) {
     const initSym = lowerer.resolveValueSymbol(init);
     const aliased = initSym ? (lowerer.classBySymbol.get(initSym) ?? null) : null;
-    // `const X = C` over a rebindable decorated name: X holds the
-    // decoration result — not exactly C (see the direct case above).
-    return aliased?.classDecorators?.valueGlobalId !== undefined ? null : aliased;
+    if (aliased !== null)
+      // `const X = C` over a rebindable decorated name: X holds the
+      // decoration result — not exactly C (see the direct case above).
+      return aliased.classDecorators?.valueGlobalId !== undefined ? null : aliased;
+    // `let X = C` where C is itself a never-reassigned binding of the class
+    // (`var C = class C {…}`): follow the chain to the class value.
+    return exactClassOfReceiver(lowerer, init);
   }
   return null;
 }
@@ -9997,7 +10010,11 @@ function staticCallOn(
     // through-a-VALUE shadowing fence as plain statics.
     const gfound = findGenericStaticOn(lowerer, info, access.name.text);
     if (!gfound) return classConstructorCall(lowerer, call, access, info);
-    if (throughValue && staticShadowBelow(info, access.name.text)) {
+    if (
+      throughValue &&
+      staticShadowBelow(info, access.name.text) &&
+      !classValueIsExactlyOwn(lowerer, access.expression, info)
+    ) {
       lowerer.unsupported(
         "SC1090",
         call,
@@ -10012,7 +10029,11 @@ function staticCallOn(
     const args = lowerer.completeArgs(call.arguments.nodes, instance.params, loc, call);
     return { kind: "call", callee: instance.name, args, type: instance.returnType, loc };
   }
-  if (throughValue && staticShadowBelow(info, access.name.text)) {
+  if (
+    throughValue &&
+    staticShadowBelow(info, access.name.text) &&
+    !classValueIsExactlyOwn(lowerer, access.expression, info)
+  ) {
     lowerer.unsupported(
       "SC1090",
       call,

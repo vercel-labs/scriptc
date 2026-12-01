@@ -406,6 +406,7 @@ import {
   assignCompactLayouts,
   buildClassGraph,
   classFieldTypes,
+  classHolderNames,
   classMembershipIntervals,
   classFieldIndex,
   compactRefBaseOf,
@@ -2054,6 +2055,11 @@ export class LlEmitter {
    * Promise.withResolvers): main runs the event loop, whose end reports an
    * unhandled rejection as Node does, even without async functions. */
   usesPromises = false;
+  /** A lib call schedules work on the event loop from the synchronous main
+   * body (fs.Utf8Stream's open completion and its events): main must run
+   * the loop even in a program with no timers, promises or async functions,
+   * or that work never runs. */
+  needsLoop = false;
   /** The program calls mock.timers members (moduleUsesMockTimers): timer
    * calls emit scr_test.c's mock-aware entry points. */
   readonly mockTimers: boolean;
@@ -6374,33 +6380,13 @@ export class LlEmitter {
       .map((meta) => meta.def.name);
   }
 
-  private readonly classHoldersByName = new Map<string, readonly string[]>();
-
-  /** The classes a value that is a `name` can be statically typed as
-   * without being typed as `name` or one of its subtypes: every class
-   * outside `name`'s membership whose own membership shares a class with
-   * it (the ancestors, and the families along them), nearest first. A
-   * capsule boxed at one of them may hold an instance of `name`
-   * (dyn.ts typedRefBranch). Classes rooted at Error are left out: their
-   * instances become dynamic values as errors, never as capsules. */
+  /** The classes a value that is a `name` can have been boxed as without
+   * being a `name` or one of its subtypes, nearest first (classHolderNames).
+   * Computed per call: the emitted test that consumes it keeps the names it
+   * needs, and retaining one list per class would be quadratic in
+   * hierarchy depth. */
   private classHolders(name: string): readonly string[] {
-    const known = this.classHoldersByName.get(name);
-    if (known !== undefined) return known;
-    const own = classMembershipIntervals(this.classMeta, this.classMetaOf(name).def.name);
-    const holders = [...this.classMeta.values()]
-      .filter(
-        (meta) =>
-          meta.root.def.name !== "%Error" &&
-          isDynTypedRefType({ kind: "object", className: meta.def.name }) &&
-          !own.some((range) => range.pre <= meta.pre && meta.pre <= range.post) &&
-          classMembershipIntervals(this.classMeta, meta.def.name).some((held) =>
-            own.some((range) => held.pre <= range.post && range.pre <= held.post),
-          ),
-      )
-      .sort((a, b) => b.pre - a.pre)
-      .map((meta) => meta.def.name);
-    this.classHoldersByName.set(name, holders);
-    return holders;
+    return classHolderNames(this.classMeta, name);
   }
 
   classMetaOf(className: string): LlClassMeta {
@@ -6575,7 +6561,10 @@ export class LlEmitter {
         layout = this.nullableUnions.fieldBase(arm.shapeId) === 2 ? "record:tagged;" : "record:";
         for (let i = 0; i <= index; i++) {
           const type = shape.fields[i]!.type;
-          layout += `${llFieldType(type, this.inlineUnions.record(type))};`;
+          // An optional field's slot carries its presence, so two shapes
+          // whose fields differ only in optionality do not share offsets:
+          // a shared read block would read one shape's slot in the other.
+          layout += `${llFieldType(type, this.inlineUnions.record(type))}${shape.fields[i]!.optional ? "opt" : ""};`;
         }
       }
       const group = groups.get(layout);

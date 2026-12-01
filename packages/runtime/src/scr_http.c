@@ -412,6 +412,8 @@ ScrDyn *scr_http_req_signal(ScrHttpReq *r) {
   return scr_abort_signal_signal(r->abort_controller);
 }
 
+static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
+
 void scr_http_req_release(ScrHttpReq *r) {
   if (!r || r->rc == SIZE_MAX) return;
   if (--r->rc == 0) {
@@ -446,7 +448,14 @@ void scr_http_req_release(ScrHttpReq *r) {
     scr_net_ls_drop(&r->close_ls);
     scr_net_ls_drop(&r->timeout_ls);
     scr_net_ls_drop(&r->aborted_ls);
-    if (r->close_client != NULL) scr_http_client_release(r->close_client);
+    if (r->close_client != NULL) {
+      /* An abandoned parked response (its body completed while held, and no
+       * drain ever fired 'end'): nothing can deliver its deferred closes,
+       * so settle the client here through the queue instead of leaving the
+       * handle registered for the rest of the process. */
+      scr_http_client_queue_close(r->close_client);
+      scr_http_client_release(r->close_client);
+    }
     if (r->destroy_error != NULL) scr_error_release(r->destroy_error);
     scr_http_res_release(r->pipe_res);
     scr_http_client_release(r->pipe_client);
@@ -7702,7 +7711,6 @@ struct ScrHttpClientReq {
   bool removed_connection;
   bool one_shot;     /* agent: false — Node's throwaway agent, which never keeps alive */
   ScrHttpTrailers trailers;
-  bool user_cl;      /* caller set content-length/transfer-encoding */
   bool frames_any_method; /* fetch(): a body is framed whatever the method */
   bool head_sent;
   bool chunked;      /* streaming framing committed */
@@ -8206,6 +8214,25 @@ void scr_http_outgoing_cannot_pipe(ScrNetLs *l, void *self, ScrDynHandleTag tag)
 
 /* ── the wire: Node's exact request head ─────────────────────────────── */
 
+/* Whether the header is actually SENT: the name is registered and it
+ * carries at least one value. An empty array registers the name but emits
+ * no line, so it must not count as the caller framing the body (a body sent
+ * unframed on a keep-alive connection is a smuggling vector). */
+static bool scr_http_client_sends_header(ScrHttpClientReq *c, const char *name) {
+  size_t len = strlen(name);
+  for (size_t i = 0; i < c->nheaders; i++) {
+    if (c->hnames[i]->len != len) continue;
+    bool eq = true;
+    for (size_t j = 0; j < len && eq; j++) {
+      if (tolower((unsigned char)c->hnames[i]->data[j]) != tolower((unsigned char)name[j])) eq = false;
+    }
+    if (!eq) continue;
+    if (c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR) return c->hraw[i]->v.arr.len > 0;
+    return true;
+  }
+  return false;
+}
+
 static bool scr_http_client_has_header(ScrHttpClientReq *c, const char *name) {
   size_t len = strlen(name);
   for (size_t i = 0; i < c->nheaders; i++) {
@@ -8357,8 +8384,6 @@ static void scr_http_client_store_header(ScrHttpClientReq *c, ScrStr *name, ScrD
   c->hraw[pos] = scr_dyn_retain(value);
   if (scr_http_header_name_is(name, "host")) c->removed_host = false;
   if (scr_http_header_name_is(name, "connection")) c->removed_connection = false;
-  c->user_cl = scr_http_client_has_header(c, "content-length") ||
-               scr_http_client_has_header(c, "transfer-encoding");
 }
 
 void scr_http_client_set_header_dyn(ScrHttpClientReq *c, ScrStr *name, ScrDyn *raw) {
@@ -8468,8 +8493,6 @@ void scr_http_client_remove_header(ScrHttpClientReq *c, ScrStr *name) {
   c->nheaders = w;
   if (scr_http_header_name_is(name, "host")) c->removed_host = true;
   if (scr_http_header_name_is(name, "connection")) c->removed_connection = true;
-  c->user_cl = scr_http_client_has_header(c, "content-length") ||
-               scr_http_client_has_header(c, "transfer-encoding");
 }
 
 struct ScrHttpAgent;
@@ -8600,7 +8623,15 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
       scr_http_buf_str(&b, "Connection: close\r\n");
     else scr_http_buf_str(&b, "Connection: keep-alive\r\n");
   }
-  if (!c->user_cl) {
+  /* Node decides the framing when it serializes the head, from the header
+   * values as they read THEN: a value pushed into an array this program got
+   * from getHeader() counts, even though the array was empty when it was
+   * set. Deciding from a flag cached at set time would send Content-Length
+   * (the line is serialized from the live array below) AND the automatic
+   * chunked framing — the smuggling pair. */
+  bool user_cl = scr_http_client_sends_header(c, "content-length") ||
+                 scr_http_client_sends_header(c, "transfer-encoding");
+  if (!user_cl) {
     if (!c->frames_any_method && !scr_http_client_chunks_by_default(c)) {
       /* Node's useChunkedEncodingByDefault is false for these methods:
        * the head carries no framing header, whether or not the body
@@ -10823,8 +10854,6 @@ static ScrHttpClientReq *scr_http_request_impl(ScrStr *host /*borrowed*/, double
       scr_str_release(value);
     }
   }
-  c->user_cl = scr_http_client_has_header(c, "content-length") ||
-               scr_http_client_has_header(c, "transfer-encoding");
   if (!scr_http_client_has_header(c, "host")) {
     /* Node queues the implicit Host header at construction, so all three
      * outgoing header readers see it before end()/flushHeaders(). */
@@ -11357,6 +11386,23 @@ static bool scr_http_client_pool(struct ScrHttpConn *conn, struct ScrHttpClientR
   f->pool_key = c->pool_key ? scr_str_retain(c->pool_key) : NULL;
   f->sock = scr_net_sock_retain(c->sock);
   f->conn = conn;
+  /* A response whose held body completed parked the exchange's closes
+   * (close_after_end/close_client) for the drain that would fire 'end', and
+   * the response keeps the client alive for it. The socket belongs to the
+   * agent now, and clearing conn->client below cuts the path that would
+   * settle the client when the socket is torn down, so the client's own
+   * reference to the response would leave the pair unreachable from any
+   * settle: a response nobody drains would leak the whole exchange.
+   *
+   * Drop that edge here. The response keeps the parked back-reference and
+   * still queues both closes in Node's order when it drains, so a response
+   * read later closes after 'end'; a response the program drops instead
+   * settles the client from its release, where no drain is left to run. */
+  if (c->res != NULL && (c->res->close_after_end || c->res->close_client != NULL)) {
+    ScrHttpReq *parked = c->res;
+    c->res = NULL;
+    scr_http_req_release(parked);
+  }
   /* the parser no longer serves this request */
   conn->client = NULL;
   conn->pool_agent = ag;
@@ -11557,6 +11603,323 @@ static ScrStr *scr_http_agent_name(const char *host, size_t host_len, const char
   if (spath_len > 0) {
     scr_jb_putc(&b, ':');
     for (size_t i = 0; i < spath_len; i++) scr_jb_putc(&b, spath[i]);
+  }
+  return scr_jb_finish(&b);
+}
+
+/* ── the public getName key (Node's lib/https.js) ────────────────────────
+ *
+ * http.Agent#getName is host:port:localAddress[:family][:socketPath] over
+ * the request options (a falsy port or localAddress contributes nothing);
+ * https.Agent appends one field per documented TLS option, in Node's order,
+ * so option sets that differ in any of them never share a pool key. Each
+ * TLS value goes through Node's tagged, length-prefixed serialization
+ * (getTlsOptionKey), and key/pfx pair their passphrase through
+ * getKeyMaterialAgentKey. The result is the key the method answers; the
+ * runtime's own pooled-socket matching keeps its narrower key. */
+static const ScrDyn *scr_http_agent_opt(const ScrDyn *opts, const char *key) {
+  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return NULL;
+  return scr_dyn_obj_get(opts, key, strlen(key));
+}
+
+/* JS truthiness of a checked-dynamic value (Node's `if (options.x)`). */
+static bool scr_http_agent_truthy(const ScrDyn *v) {
+  if (v == NULL) return false;
+  switch (v->kind) {
+    case SCR_DYN_NULL:
+    case SCR_DYN_UNDEF: return false;
+    case SCR_DYN_BOOL: return v->v.b;
+    case SCR_DYN_NUM: return v->v.num != 0 && v->v.num == v->v.num;
+    case SCR_DYN_STR: return v->v.str->len > 0;
+    default: return true;
+  }
+}
+
+/* Strict equality of two option values (`servername !== host`). */
+static bool scr_http_agent_same(const ScrDyn *a, const ScrDyn *b) {
+  if (a == NULL || b == NULL) return a == b;
+  if (a->kind != b->kind) return false;
+  if (a->kind == SCR_DYN_STR) {
+    return a->v.str->len == b->v.str->len &&
+           memcmp(a->v.str->data, b->v.str->data, a->v.str->len) == 0;
+  }
+  if (a->kind == SCR_DYN_NUM) return a->v.num == b->v.num;
+  if (a->kind == SCR_DYN_BOOL) return a->v.b == b->v.b;
+  return a == b;
+}
+
+/* A JS string's .length: UTF-16 code units, so a surrogate pair counts 2. */
+static size_t scr_http_agent_utf16_len(const char *s, size_t len) {
+  size_t units = 0;
+  for (size_t i = 0; i < len;) {
+    unsigned char c = (unsigned char)s[i];
+    uint32_t cp;
+    size_t adv;
+    if (c < 0x80) { cp = c; adv = 1; }
+    else if ((c >> 5) == 6) { cp = c & 0x1Fu; adv = 2; }
+    else if ((c >> 4) == 14) { cp = c & 0x0Fu; adv = 3; }
+    else { cp = c & 0x07u; adv = 4; }
+    for (size_t k = 1; k < adv && i + k < len; k++) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3Fu);
+    i += adv;
+    units += cp > 0xFFFF ? 2 : 1;
+  }
+  return units;
+}
+
+/* Base64 of a buffer's bytes (Node's `bytes.toString('base64')`), written
+ * without padding-free line breaks. */
+static void scr_http_agent_b64(ScrJsonBuf *b, const uint8_t *data, size_t n) {
+  static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t i = 0;
+  for (; i + 2 < n; i += 3) {
+    uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | data[i + 2];
+    scr_jb_putc(b, tbl[(v >> 18) & 63]);
+    scr_jb_putc(b, tbl[(v >> 12) & 63]);
+    scr_jb_putc(b, tbl[(v >> 6) & 63]);
+    scr_jb_putc(b, tbl[v & 63]);
+  }
+  if (i < n) {
+    uint32_t v = (uint32_t)data[i] << 16;
+    if (i + 1 < n) v |= (uint32_t)data[i + 1] << 8;
+    scr_jb_putc(b, tbl[(v >> 18) & 63]);
+    scr_jb_putc(b, tbl[(v >> 12) & 63]);
+    scr_jb_putc(b, i + 1 < n ? tbl[(v >> 6) & 63] : '=');
+    scr_jb_putc(b, '=');
+  }
+}
+
+/* Node keys object and function option values by identity (a WeakMap's
+ * registration counter). The counter lives here, bounded: past the table a
+ * pointer-derived id keeps Node's distinct-and-stable contract without
+ * growing the process. */
+typedef struct {
+  const void *key;
+  double id;
+} ScrHttpAgentObjId;
+#define SCR_HTTP_AGENT_OBJ_IDS 64
+static ScrHttpAgentObjId scr_http_agent_obj_ids[SCR_HTTP_AGENT_OBJ_IDS];
+static size_t scr_http_agent_obj_id_n;
+static double scr_http_agent_obj_id_next = 1;
+
+static double scr_http_agent_obj_id(const ScrDyn *v) {
+  const void *key = v;
+  for (size_t i = 0; i < scr_http_agent_obj_id_n; i++) {
+    if (scr_http_agent_obj_ids[i].key == key) return scr_http_agent_obj_ids[i].id;
+  }
+  if (scr_http_agent_obj_id_n < SCR_HTTP_AGENT_OBJ_IDS) {
+    double id = scr_http_agent_obj_id_next++;
+    scr_http_agent_obj_ids[scr_http_agent_obj_id_n].key = key;
+    scr_http_agent_obj_ids[scr_http_agent_obj_id_n].id = id;
+    scr_http_agent_obj_id_n++;
+    return id;
+  }
+  return 1e9 + (double)(((uintptr_t)key) % 1000000000u);
+}
+
+/* Node's getTlsOptionKey: undefined contributes nothing, null is "n", an
+ * array is a<count> with length-prefixed element keys, a buffer is
+ * v<byteLength>:<base64>, an object or function is o<id>, and a primitive is
+ * <type letter><length>:<text>. */
+static void scr_http_agent_tls_key(ScrJsonBuf *b, const ScrDyn *v);
+
+/* A serialized key plus its JS length, as an array element contributes it:
+ * ":" + <length> + ":" + <key>. */
+static void scr_http_agent_key_item(ScrJsonBuf *b, ScrJsonBuf *item) {
+  ScrStr *s = scr_jb_finish(item);
+  scr_jb_putc(b, ':');
+  scr_jb_put_number(b, (double)scr_http_agent_utf16_len(s->data, s->len));
+  scr_jb_putc(b, ':');
+  for (size_t i = 0; i < s->len; i++) scr_jb_putc(b, s->data[i]);
+  scr_str_release(s);
+}
+
+static void scr_http_agent_tls_key(ScrJsonBuf *b, const ScrDyn *v) {
+  if (v == NULL || v->kind == SCR_DYN_UNDEF) return;
+  if (v->kind == SCR_DYN_NULL) {
+    scr_jb_putc(b, 'n');
+    return;
+  }
+  if (v->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(v);
+    if (view != NULL) {
+      scr_http_agent_tls_key(b, view);
+      scr_dyn_release(view);
+      return;
+    }
+  }
+  if (v->kind == SCR_DYN_ARR) {
+    size_t n = (size_t)scr_dyn_arr_len(v);
+    scr_jb_putc(b, 'a');
+    scr_jb_put_number(b, (double)n);
+    for (size_t i = 0; i < n; i++) {
+      ScrDyn *item = scr_dyn_arr_at(v, (double)i);
+      ScrJsonBuf ik;
+      scr_jb_init(&ik);
+      scr_http_agent_tls_key(&ik, item);
+      scr_dyn_release(item);
+      scr_http_agent_key_item(b, &ik);
+    }
+    return;
+  }
+  if (v->kind == SCR_DYN_BYTES) {
+    ScrBytes *bytes = v->v.bytes;
+    size_t len = bytes->len * scr_bytes_elem_size(bytes->elem);
+    scr_jb_putc(b, 'v');
+    scr_jb_put_number(b, (double)len);
+    scr_jb_putc(b, ':');
+    scr_http_agent_b64(b, bytes->data, len);
+    return;
+  }
+  if (v->kind == SCR_DYN_NUM) {
+    ScrJsonBuf nb;
+    scr_jb_init(&nb);
+    scr_jb_put_number(&nb, v->v.num);
+    ScrStr *s = scr_jb_finish(&nb);
+    scr_jb_putc(b, 'n');
+    scr_jb_put_number(b, (double)scr_http_agent_utf16_len(s->data, s->len));
+    scr_jb_putc(b, ':');
+    for (size_t i = 0; i < s->len; i++) scr_jb_putc(b, s->data[i]);
+    scr_str_release(s);
+    return;
+  }
+  if (v->kind == SCR_DYN_BOOL) {
+    scr_jb_puts(b, v->v.b ? "b4:true" : "b5:false");
+    return;
+  }
+  if (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_FUNC || v->kind == SCR_DYN_HANDLE ||
+      v->kind == SCR_DYN_PROMISE || v->kind == SCR_DYN_PROXY) {
+    scr_jb_putc(b, 'o');
+    scr_jb_put_number(b, scr_http_agent_obj_id(v));
+    return;
+  }
+  {
+    /* a string (or the remaining primitive kinds): String(value), tagged
+     * with its typeof's first letter */
+    ScrStr *s = scr_dyn_string_coerce(v);
+    if (s == NULL) return; /* the exception is pending */
+    scr_jb_putc(b, v->kind == SCR_DYN_BIGINT ? 'b' : 's');
+    scr_jb_put_number(b, (double)scr_http_agent_utf16_len(s->data, s->len));
+    scr_jb_putc(b, ':');
+    for (size_t i = 0; i < s->len; i++) scr_jb_putc(b, s->data[i]);
+    scr_str_release(s);
+  }
+}
+
+/* Node's getKeyMaterialAgentKey: a non-array value is its key followed by
+ * the passphrase's; an array is a<count> of element keys, where an element
+ * that is an object supplies the key material from `property` and its own
+ * passphrase (truthy members for pfx, defined ones for key). */
+static void scr_http_agent_key_material(ScrJsonBuf *b, const ScrDyn *value, const ScrDyn *pass,
+                                        const char *property, bool truthy_members) {
+  if (value == NULL || value->kind != SCR_DYN_ARR) {
+    scr_http_agent_tls_key(b, value);
+    scr_jb_putc(b, ':');
+    scr_http_agent_tls_key(b, pass);
+    return;
+  }
+  size_t n = (size_t)scr_dyn_arr_len(value);
+  scr_jb_putc(b, 'a');
+  scr_jb_put_number(b, (double)n);
+  for (size_t i = 0; i < n; i++) {
+    ScrDyn *item = scr_dyn_arr_at(value, (double)i);
+    const ScrDyn *raw = item;
+    const ScrDyn *pair = pass;
+    if (item != NULL && item->kind == SCR_DYN_OBJ) {
+      const ScrDyn *member = scr_dyn_obj_get(item, property, strlen(property));
+      const ScrDyn *own = scr_dyn_obj_get(item, "passphrase", 10);
+      if (truthy_members) {
+        if (member != NULL && scr_http_agent_truthy(member)) raw = member;
+        if (own != NULL && scr_http_agent_truthy(own)) pair = own;
+      } else {
+        if (member != NULL) raw = member;
+        if (own != NULL) pair = own;
+      }
+    }
+    ScrJsonBuf ik;
+    scr_jb_init(&ik);
+    scr_http_agent_tls_key(&ik, raw);
+    scr_jb_putc(&ik, ':');
+    scr_http_agent_tls_key(&ik, pair);
+    scr_dyn_release(item);
+    scr_http_agent_key_item(b, &ik);
+  }
+}
+
+/* A TLS option appended the way Node's `name += options.x` does it. */
+static void scr_http_agent_put_text(ScrJsonBuf *b, const ScrDyn *v) {
+  ScrStr *s = scr_dyn_string_coerce(v);
+  if (s == NULL) return; /* the exception is pending */
+  for (size_t i = 0; i < s->len; i++) scr_jb_putc(b, s->data[i]);
+  scr_str_release(s);
+}
+
+static ScrStr *scr_http_agent_public_name(const ScrDyn *opts, bool secure) {
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  const ScrDyn *host = scr_http_agent_opt(opts, "host");
+  if (scr_http_agent_truthy(host)) scr_http_agent_put_text(&b, host);
+  else scr_jb_puts(&b, "localhost");
+  scr_jb_putc(&b, ':');
+  const ScrDyn *port = scr_http_agent_opt(opts, "port");
+  if (scr_http_agent_truthy(port)) scr_http_agent_put_text(&b, port);
+  scr_jb_putc(&b, ':');
+  const ScrDyn *laddr = scr_http_agent_opt(opts, "localAddress");
+  if (scr_http_agent_truthy(laddr)) scr_http_agent_put_text(&b, laddr);
+  const ScrDyn *family = scr_http_agent_opt(opts, "family");
+  if (family != NULL && family->kind == SCR_DYN_NUM &&
+      (family->v.num == 4 || family->v.num == 6)) {
+    scr_jb_putc(&b, ':');
+    scr_jb_putc(&b, family->v.num == 4 ? '4' : '6');
+  }
+  const ScrDyn *spath = scr_http_agent_opt(opts, "socketPath");
+  if (scr_http_agent_truthy(spath)) {
+    scr_jb_putc(&b, ':');
+    scr_http_agent_put_text(&b, spath);
+  }
+  if (!secure) return scr_jb_finish(&b);
+  /* https.Agent's fields, in Node's order; a truthy option appends its
+   * serialization after the field's own ':' (an absent one leaves the
+   * colon), and the definedness-tested ones append anything but undefined. */
+  {
+    static const struct {
+      const char *key;
+      int kind; /* 0 truthy-key, 1 defined-text, 2 truthy-text, 3 key (pem),
+                 * 4 pfx, 5 servername, 6 sigalgs JSON, 7 defined-key */
+    } fields[] = {
+      { "ca", 0 }, { "cert", 0 }, { "clientCertEngine", 2 }, { "ciphers", 2 },
+      { "key", 3 }, { "pfx", 4 }, { "rejectUnauthorized", 1 }, { "servername", 5 },
+      { "minVersion", 2 }, { "maxVersion", 2 }, { "secureProtocol", 2 }, { "crl", 0 },
+      { "honorCipherOrder", 1 }, { "ecdhCurve", 2 }, { "dhparam", 2 },
+      { "secureOptions", 1 }, { "sessionIdContext", 2 }, { "sigalgs", 6 },
+      { "privateKeyIdentifier", 2 }, { "privateKeyEngine", 2 }, { "secureContext", 0 },
+      { "allowPartialTrustChain", 7 }, { "ALPNProtocols", 0 },
+      { "certificateCompression", 0 }, { "minDHSize", 7 }, { "pskCallback", 0 },
+      { "requestOCSP", 7 }, { "session", 0 },
+    };
+    const ScrDyn *pass = scr_http_agent_opt(opts, "passphrase");
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+      const ScrDyn *v = scr_http_agent_opt(opts, fields[i].key);
+      scr_jb_putc(&b, ':');
+      switch (fields[i].kind) {
+        case 0: if (scr_http_agent_truthy(v)) scr_http_agent_tls_key(&b, v); break;
+        case 1:
+          if (v != NULL && v->kind != SCR_DYN_UNDEF) scr_http_agent_put_text(&b, v);
+          break;
+        case 7:
+          if (v != NULL && v->kind != SCR_DYN_UNDEF) scr_http_agent_tls_key(&b, v);
+          break;
+        case 2: if (scr_http_agent_truthy(v)) scr_http_agent_put_text(&b, v); break;
+        case 3: if (scr_http_agent_truthy(v)) scr_http_agent_key_material(&b, v, pass, "pem", false); break;
+        case 4: if (scr_http_agent_truthy(v)) scr_http_agent_key_material(&b, v, pass, "buf", true); break;
+        case 5:
+          if (scr_http_agent_truthy(v) && !scr_http_agent_same(v, host)) {
+            scr_http_agent_put_text(&b, v);
+          }
+          break;
+        case 6: if (scr_http_agent_truthy(v)) scr_jb_put_dyn(&b, v); break;
+        default: break;
+      }
+    }
   }
   return scr_jb_finish(&b);
 }
@@ -13840,26 +14203,7 @@ static ScrDyn *scr_http_dynh_agent_invoke(void *h, ScrDyn *self, const char *met
     const ScrDyn *opts = argc > 0 ? args[0] : scr_dyn_undefined();
     ScrDyn *view = opts->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(opts) : NULL;
     if (view != NULL) opts = view;
-    ScrStr *host = scr_http_dynh_opt_str(opts, "host");
-    ScrStr *port = scr_http_dynh_opt_str(opts, "port");
-    ScrStr *laddr = scr_http_dynh_opt_str(opts, "localAddress");
-    ScrStr *spath = scr_http_dynh_opt_str(opts, "socketPath");
-    int family = 0;
-    if (opts != NULL && opts->kind == SCR_DYN_OBJ) {
-      const ScrDyn *f = scr_dyn_obj_get(opts, "family", 6);
-      if (f != NULL && f->kind == SCR_DYN_NUM && (f->v.num == 4 || f->v.num == 6)) {
-        family = (int)f->v.num;
-      }
-    }
-    ScrStr *name = scr_http_agent_name(host ? host->data : NULL, host ? host->len : 0,
-                                        port ? port->data : NULL, port ? port->len : 0,
-                                        laddr ? laddr->data : NULL, laddr ? laddr->len : 0,
-                                        family, spath ? spath->data : NULL,
-                                        spath ? spath->len : 0);
-    scr_str_release(host);
-    scr_str_release(port);
-    scr_str_release(laddr);
-    scr_str_release(spath);
+    ScrStr *name = scr_http_agent_public_name(opts, a->secure);
     scr_dyn_release(view);
     ScrDyn *d = scr_dyn_new_str(name);
     scr_str_release(name);

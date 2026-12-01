@@ -7,6 +7,9 @@ import {
   lowerCjsExportsObjectWrite,
 } from "./cjs-exports-object-value.js";
 import { lowerStaticPrivateAssignment } from "./private-statics.js";
+import { strictUndeclaredWriteExpr } from "./expressions/binary.js";
+import { strictUndeclaredWriteValue } from "./expressions/binary.js";
+import { strictUndeclaredCompound } from "./expressions/binary.js";
 import { requireLiveBytes } from "./buffers.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import {
@@ -8155,7 +8158,17 @@ export function lowerVarDecl(
         const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
         return symbol !== undefined && bindingNeverReassigned(lowerer.bindingScope(), symbol, decl);
       })());
-  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) return null;
+  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) {
+    // A WebCrypto alias names a member of an initializer's receiver. When
+    // that receiver is not a plain spelling, evaluate it where it is
+    // written: a call, its arguments, getters and exceptions are Node's,
+    // and alias plumbing that emits no code would drop them.
+    const effectBase =
+      decl.initializer !== undefined ? webcryptoAliasEffectBase(lowerer, decl.initializer) : null;
+    if (effectBase !== null)
+      return { kind: "exprStmt", expr: lowerer.lowerExpr(effectBase), loc: locOf(effectBase) };
+    return null;
+  }
 
   // `const f = <T>(x: T) => x` — a generic function value binding: the
   // initializer monomorphizes per call-site-resolved signature exactly
@@ -9260,6 +9273,37 @@ export function lowerVarDecl(
  * lowering built the map from every entry, so the initializer's layout is
  * the one the value really has; there is no layout mapping between the two,
  * and converting would store a map the program did not build. */
+/** The expression a WebCrypto alias initializer must evaluate where it is
+ * written: the receiver of the member the alias names, when that receiver is
+ * not a plain spelling. Null for an identifier or a property chain over one,
+ * which evaluates nothing. */
+function webcryptoAliasEffectBase(lowerer: Lowerer, init: ts.Expression): ts.Expression | null {
+  const name = stdlibGlobalAliasNameOf(lowerer, init);
+  if (name !== "crypto" && name !== "crypto.subtle") return null;
+  let e: ts.Expression = init;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isPropertyAccessExpression(e) || e.questionDotToken) return null;
+  let base: ts.Expression = e.expression;
+  while (ts.isParenthesizedExpression(base)) base = base.expression;
+  if (
+    ts.isPropertyAccessExpression(base) &&
+    !base.questionDotToken &&
+    base.name.text === "webcrypto"
+  ) {
+    base = base.expression;
+    while (ts.isParenthesizedExpression(base)) base = base.expression;
+  }
+  let probe: ts.Expression = base;
+  for (;;) {
+    if (ts.isPropertyAccessExpression(probe) && !probe.questionDotToken) {
+      probe = probe.expression;
+      while (ts.isParenthesizedExpression(probe)) probe = probe.expression;
+      continue;
+    }
+    return ts.isIdentifier(probe) ? null : base;
+  }
+}
+
 function jsCollectionKeepsLayout(
   decl: ts.VariableDeclaration,
   actual: IrType,
@@ -13222,11 +13266,14 @@ export function lowerExprStatement(
         return { kind: "block", body, loc: locOf(expr) };
       }
       const target = lowerer.resolveWritable(expr.left);
-      if (!target)
+      if (!target) {
+        const write = strictUndeclaredWriteValue(lowerer, expr.left, expr.right, locOf(expr));
+        if (write !== null) return { kind: "exprStmt", expr: write, loc: locOf(expr) };
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
         );
+      }
       const value = lowerer.lowerExprExpecting(expr.right, target.type);
       refuseCopiedStore(lowerer, expr.left, target.type, expr.right);
       const runtimeOptionalRoot = lowerer.runtimeOptionalRootOf(target);
@@ -13276,11 +13323,28 @@ export function lowerExprStatement(
         lowerer.unsupported("SC1090", expr.left, "assignment to non-variables");
       }
       const target = lowerer.resolveWritable(expr.left);
-      if (!target)
+      if (!target) {
+        const compoundWrite = strictUndeclaredCompound(
+          lowerer,
+          expr.left,
+          expr,
+          compound,
+          locOf(expr),
+        );
+        if (compoundWrite !== null)
+          return { kind: "exprStmt", expr: compoundWrite, loc: locOf(expr) };
+        const referenceError = strictUndeclaredWriteExpr(lowerer, expr.left, locOf(expr));
+        if (referenceError !== null)
+          return {
+            kind: "block",
+            body: [{ kind: "exprStmt", expr: referenceError, loc: locOf(expr) }],
+            loc: locOf(expr),
+          };
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
         );
+      }
       return lowerCompoundToTarget(lowerer, expr, compound, target);
     }
     if (

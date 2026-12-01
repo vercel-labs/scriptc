@@ -49,6 +49,19 @@ test("unsupported operations appear as native compilation blockers", async () =>
   );
 });
 
+test("an interface extending a class with a Symbol.toStringTag getter maps as its class", () => {
+  // projects/scriptc-gaps msg_ecdb2388: `export function f(b: B): B` with
+  // `interface B extends A {}` and `get [Symbol.toStringTag]()` on A was
+  // refused SC2001 naming no member on canary (this analyzer's static tier);
+  // the class view finds the symbol-keyed member on the base's property list.
+  const program = fixture("interface-extends-class-tostringtag.ts");
+  for (const options of [{}, { tier: "static-only" as const }]) {
+    const { coverage } = analyze(program, options);
+    expect(coverage.diagnostics).toEqual([]);
+    expect(coverage.preflightFailed).toBe(false);
+  }
+});
+
 test("unreached blockers report in their own group", async () => {
   // Bodies nothing on the entry path reaches lower only for analysis:
   // their blockers render dim, under "in unreached code" — and the same

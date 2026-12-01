@@ -299,6 +299,13 @@ struct ScrHttpReq {
   struct ScrDyn *headers_view;
   bool sock_held; /* this request stopped its socket's reads */
   ScrNetLs aborted_ls; /* req.on('aborted') — the h2 compat event */
+  /* A client response whose body completed while the message was holding
+   * (paused, or never consumed): Node emits the request's 'close' and the
+   * response's 'close' after 'end' (probed), so the exchange parks both
+   * here, and the drain that fires the deferred 'end' queues them in
+   * Node's order. close_client holds +1 until then. */
+  bool close_after_end;
+  struct ScrHttpClientReq *close_client;
   /* req.destroy(err): the error the message reports to its 'error'
    * listeners (Node emits the given error, not the teardown's) (+1). */
   ScrError *destroy_error;
@@ -405,6 +412,8 @@ ScrDyn *scr_http_req_signal(ScrHttpReq *r) {
   return scr_abort_signal_signal(r->abort_controller);
 }
 
+static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
+
 void scr_http_req_release(ScrHttpReq *r) {
   if (!r || r->rc == SIZE_MAX) return;
   if (--r->rc == 0) {
@@ -439,6 +448,14 @@ void scr_http_req_release(ScrHttpReq *r) {
     scr_net_ls_drop(&r->close_ls);
     scr_net_ls_drop(&r->timeout_ls);
     scr_net_ls_drop(&r->aborted_ls);
+    if (r->close_client != NULL) {
+      /* An abandoned parked response (its body completed while held, and no
+       * drain ever fired 'end'): nothing can deliver its deferred closes,
+       * so settle the client here through the queue instead of leaving the
+       * handle registered for the rest of the process. */
+      scr_http_client_queue_close(r->close_client);
+      scr_http_client_release(r->close_client);
+    }
     if (r->destroy_error != NULL) scr_error_release(r->destroy_error);
     scr_http_res_release(r->pipe_res);
     scr_http_client_release(r->pipe_client);
@@ -1306,12 +1323,28 @@ static void scr_http_req_mark_destroyed(ScrHttpReq *r) {
   }
 }
 
+static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
+
 /* The transport half: the h2 stream or the socket, whichever backs the
  * message. */
 static void scr_http_req_teardown_transport(ScrHttpReq *r) {
   if (r->h2_stream != NULL) {
     scr_http_h2_ops->destroy(r->h2_stream);
     return;
+  }
+  /* A response whose held body completed parked the exchange's closes
+   * (close_after_end/close_client) for the drain that would fire 'end'.
+   * Destroying the message releases them now, through the response's own
+   * back-reference: once the socket is back in the agent's pool it no
+   * longer names the client, so the socket-teardown path cannot. */
+  if (r->close_after_end || r->close_client != NULL) {
+    r->close_after_end = false;
+    ScrHttpClientReq *held = r->close_client;
+    r->close_client = NULL;
+    if (held != NULL) {
+      scr_http_client_queue_close(held);
+      scr_http_client_release(held);
+    }
   }
   /* Node's order for a destroyed request: 'aborted', then the request's
    * 'close', and the response's close after it — the request's close is
@@ -1464,16 +1497,20 @@ static bool scr_http_token_span(const char *p, size_t n) {
   return all != 0;
 }
 
+/* Whether `name` is a non-empty RFC 9110 token: Node's validateHeaderName
+ * rule. The h2 field checks share it (they build their own lowercased
+ * message, as Node does). */
+bool scr_http_header_name_is_token(const ScrStr *name /*borrowed*/) {
+  return name->len > 0 && scr_http_token_span(name->data, name->len);
+}
+
 static void scr_http_throw_invalid_header_name(ScrStr *name /*borrowed*/, ScrStr *label /*borrowed*/);
 
 /* node:http's public validators use the same token and field-vchar rules
  * as OutgoingMessage. Strings are UTF-8 here, so the Latin-1 obs-text
  * range accepted by Node's JS regex is C2/C3 plus one continuation byte. */
 void scr_http_validate_header_name(ScrStr *name /*borrowed*/, ScrStr *label /*borrowed*/) {
-  bool valid = name->len > 0;
-  for (size_t i = 0; i < name->len && valid; i++)
-    valid = scr_http_token_char((unsigned char)name->data[i]);
-  if (valid) return;
+  if (scr_http_header_name_is_token(name)) return;
   scr_http_throw_invalid_header_name(name, label);
 }
 
@@ -4060,6 +4097,7 @@ static SCR_TL size_t scr_http_emits_head = 0, scr_http_emits_len = 0, scr_http_e
 
 static void scr_http_client_release_internal(struct ScrHttpClientReq *c);
 static void scr_http_client_settle(struct ScrHttpClientReq *c);
+static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
 static void scr_http_client_fire_error_cb(ScrClosure *listener, const char *code,
                                           const char *message);
 static void scr_http_client_emit_socket(struct ScrHttpClientReq *c);
@@ -4669,6 +4707,16 @@ static void scr_http_proto_sweep(void) {
         if (!scr_exc_pending() && !req->paused && req->end_pending) {
           req->end_pending = false;
           scr_http_req_finish(req, true);
+          if (req->close_after_end) {
+            req->close_after_end = false;
+            /* Node's order: the request's 'close' precedes the response's. */
+            if (req->close_client != NULL) {
+              scr_http_client_queue_close(req->close_client);
+              scr_http_client_release(req->close_client);
+              req->close_client = NULL;
+            }
+            scr_http_queue_req_close(req);
+          }
         }
       }
       break;
@@ -9619,10 +9667,21 @@ static void scr_http_client_response_done(ScrHttpConn *conn) {
     scr_http_req_retain(res);
     scr_http_req_finish(res, true); /* fires 'end' */
   }
-  /* Node's order: the REQUEST's 'close' precedes the response's */
-  scr_http_client_queue_close(c);
+  /* Node's order: the REQUEST's 'close' precedes the response's. A held
+   * body defers 'end' — and both closes follow it, so the drain that fires
+   * 'end' queues them. */
+  /* A message destroyed or already closed never parks: there is no drain
+   * left to fire its 'end', and the parked client reference would outlive
+   * the exchange (a paused response destroyed on a keep-alive agent). */
+  if (res != NULL && res->end_pending && !res->destroyed && !res->local_destroy &&
+      !res->close_emitted) {
+    res->close_after_end = true;
+    res->close_client = scr_http_client_retain(c);
+  } else {
+    scr_http_client_queue_close(c);
+  }
   if (res) {
-    scr_http_queue_req_close(res);
+    if (!res->close_after_end) scr_http_queue_req_close(res);
     scr_http_req_release(res);
     /* drop the conn's ref NOW: the response outlives the exchange only
      * through user refs / c->res — a retained conn->req would cycle
@@ -9713,6 +9772,19 @@ static void scr_http_client_closed(ScrHttpConn *conn) {
   ScrHttpClientReq *c = conn->client;
   if (!c) return;
   scr_http_client_agent_detach(c);
+  /* The socket is gone: a response whose body completed with bytes still
+   * held closes now, Node's socket-teardown close (the drain that would
+   * have queued it after 'end' is moot). Node's order: the request's
+   * 'close' precedes the response's. */
+  if (c->response_done && c->res != NULL && !c->res->close_emitted && !c->res->destroyed) {
+    c->res->close_after_end = false;
+    if (c->res->close_client != NULL) {
+      scr_http_client_release(c->res->close_client);
+      c->res->close_client = NULL;
+    }
+    scr_http_client_queue_close(c);
+    scr_http_queue_req_close(c->res);
+  }
   scr_http_client_premature(conn);
   /* the connection is gone: break the ctx→client edge (the client stays
    * alive through user refs / the queue until its 'close' settles) */
@@ -9894,7 +9966,9 @@ static bool scr_http_request_path_valid(const ScrStr *path /*borrowed*/) {
  * name may contain — is Node's array-valued request header (the lowering's
  * convention, needed even for a one-element array: the wire is one line, but
  * getHeader(s) must answer the array). Answers the name without the marker
- * (+1), or NULL when unmarked. */
+ * (+1), or NULL when unmarked. A name that is exactly one NUL is not a
+ * marked name: scr_http_request_checks reads it as the lowering's sentinel
+ * for a literal name Node rejects, before this runs. */
 static ScrStr *scr_http_pairs_array_name(const ScrStr *raw) {
   if (raw->len == 0 || raw->data[0] != '\0') return NULL;
   return scr_str_new(raw->data + 1, raw->len - 1);
@@ -9935,6 +10009,17 @@ static bool scr_http_request_checks(const ScrStr *host /*borrowed, nullable*/,
   for (size_t i = 0; i + 1 < npairs; i += 2) {
     ScrStr *name = (ScrStr *)scr_arr_get_ref(header_pairs, (double)i);
     ScrStr *value = (ScrStr *)scr_arr_get_ref(header_pairs, (double)(i + 1));
+    /* A lone NUL name is the lowering's sentinel for a literal header name
+     * Node rejects: it cannot travel as a pair name, because a leading NUL
+     * is this array's marker. The value is that name, quoted in Node's
+     * error. Checking at this entry's turn keeps earlier entries' own errors
+     * first, as Node's setHeader loop does; nothing is stored or sent. */
+    if (name->len == 1 && name->data[0] == '\0') {
+      scr_http_throw_invalid_header_name(value, NULL);
+      scr_str_release(name);
+      scr_str_release(value);
+      return false;
+    }
     ScrStr *array_name = scr_http_pairs_array_name(name);
     bool empty_array = array_name != NULL && scr_http_pairs_empty_array(value);
     if (array_name != NULL) {
@@ -11281,6 +11366,23 @@ static bool scr_http_client_pool(struct ScrHttpConn *conn, struct ScrHttpClientR
   f->pool_key = c->pool_key ? scr_str_retain(c->pool_key) : NULL;
   f->sock = scr_net_sock_retain(c->sock);
   f->conn = conn;
+  /* A response whose held body completed parked the exchange's closes
+   * (close_after_end/close_client) for the drain that would fire 'end', and
+   * the response keeps the client alive for it. The socket belongs to the
+   * agent now, and clearing conn->client below cuts the path that would
+   * settle the client when the socket is torn down, so the client's own
+   * reference to the response would leave the pair unreachable from any
+   * settle: a response nobody drains would leak the whole exchange.
+   *
+   * Drop that edge here. The response keeps the parked back-reference and
+   * still queues both closes in Node's order when it drains, so a response
+   * read later closes after 'end'; a response the program drops instead
+   * settles the client from its release, where no drain is left to run. */
+  if (c->res != NULL && (c->res->close_after_end || c->res->close_client != NULL)) {
+    ScrHttpReq *parked = c->res;
+    c->res = NULL;
+    scr_http_req_release(parked);
+  }
   /* the parser no longer serves this request */
   conn->client = NULL;
   conn->pool_agent = ag;

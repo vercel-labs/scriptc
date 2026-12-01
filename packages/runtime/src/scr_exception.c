@@ -213,6 +213,7 @@ void scr_stack_limit_set(double limit) {
  * ignoring it. */
 static SCR_TL ScrDyn *scr_prepare_stack_trace;
 static SCR_TL ScrDyn *scr_prepare_stack_trace_default;
+static SCR_TL bool scr_prepare_stack_trace_custom_value;
 static SCR_TL bool scr_prepare_stack_trace_reset_registered;
 static ScrDyn *scr_prepare_stack_trace_thunk(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
   (void)clo;
@@ -226,6 +227,7 @@ static ScrDyn *scr_prepare_stack_trace_thunk(ScrClosure *clo, ScrDyn *const *arg
 static void scr_prepare_stack_trace_reset(void) {
   if (scr_prepare_stack_trace != NULL) scr_dyn_release(scr_prepare_stack_trace);
   scr_prepare_stack_trace = NULL;
+  scr_prepare_stack_trace_custom_value = false;
   if (scr_prepare_stack_trace_default != NULL) scr_dyn_release(scr_prepare_stack_trace_default);
   scr_prepare_stack_trace_default = NULL;
   scr_prepare_stack_trace_reset_registered = false;
@@ -253,14 +255,20 @@ void scr_error_prepare_stack_trace_set(ScrDyn *value) {
   ScrDyn *retained = value == NULL ? scr_dyn_undefined() : scr_dyn_retain(value);
   if (scr_prepare_stack_trace != NULL) scr_dyn_release(scr_prepare_stack_trace);
   scr_prepare_stack_trace = retained;
-}
-bool scr_error_prepare_stack_trace_custom(void) {
-  ScrDyn *value = scr_prepare_stack_trace;
-  if (value == NULL || value == scr_prepare_stack_trace_default) return false;
   /* Node formats with its own formatter when the member holds no callable
    * value (undefined, null, a number), so only a program's function is a
-   * formatter this build cannot run. */
-  return scr_dyn_is_callable(value);
+   * formatter this build cannot run. The dynamic object unit answers
+   * callability; asking here, in the write path that only a program touching
+   * the member reaches, keeps that unit out of programs whose typed errors
+   * only read `.stack` (scr_error_stack asks the check below for every
+   * stack). Writing the member needs the dynamic Error constructor, so a
+   * program that never arrives here has no formatter to run. */
+  scr_prepare_stack_trace_custom_value =
+      value != NULL && value != scr_prepare_stack_trace_default && scr_dyn_is_callable(value);
+}
+
+bool scr_error_prepare_stack_trace_custom(void) {
+  return scr_prepare_stack_trace_custom_value;
 }
 
 /* One frame's line: its positioned call/throw site when it holds one, and

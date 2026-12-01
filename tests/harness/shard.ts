@@ -34,12 +34,26 @@ export interface ShardSpec {
 export function parseShardSpec(
   raw: string | undefined = process.env["SCRIPTC_TEST_SHARD"],
 ): ShardSpec | undefined {
+  return parseNamedSpec(raw, "SCRIPTC_TEST_SHARD");
+}
+
+/** `SCRIPTC_CANARY_SHARD`: the canary suite's own within-file split. The
+ * canary runner starts several vitest processes inside one job and gives each
+ * this spec; separate from SCRIPTC_TEST_SHARD so a heavy file splits inside
+ * that job without changing how the main lanes shard the same file. */
+export function parseCanaryShardSpec(
+  raw: string | undefined = process.env["SCRIPTC_CANARY_SHARD"],
+): ShardSpec | undefined {
+  return parseNamedSpec(raw, "SCRIPTC_CANARY_SHARD");
+}
+
+function parseNamedSpec(raw: string | undefined, variable: string): ShardSpec | undefined {
   if (raw === undefined || raw === "") return undefined;
   const m = /^([1-9]\d*)\/([1-9]\d*)$/.exec(raw);
-  if (!m) throw new Error(`SCRIPTC_TEST_SHARD must look like "2/3", got "${raw}"`);
+  if (!m) throw new Error(`${variable} must look like "2/3", got "${raw}"`);
   const index = Number(m[1]);
   const count = Number(m[2]);
-  if (index > count) throw new Error(`SCRIPTC_TEST_SHARD index out of range: "${raw}"`);
+  if (index > count) throw new Error(`${variable} index out of range: "${raw}"`);
   return { index, count };
 }
 
@@ -203,7 +217,10 @@ const ownedTests = new WeakMap<Suite, Set<Test>>();
  * the CI side queue the balance starts from the milliseconds the planner has
  * already put on every shard (parseShardLoads), so the longest tests of
  * different suites land on different shards. A file that calls this runs on
- * every shard: list it in caseShardedSideFiles (scripts/ci-test-plan.mjs). */
+ * every shard: list it in caseShardedSideFiles (scripts/ci-test-plan.mjs).
+ * The canary suite's wrapper (skipUnownedCanaryTest) is the exception: it
+ * splits only inside the canary runner and leaves the main lanes' sharding
+ * alone, so those files do not belong in that list. */
 export function skipUnownedTest(
   context: TestContext,
   costs: Readonly<Record<string, number>>,
@@ -212,7 +229,9 @@ export function skipUnownedTest(
     ? undefined
     : parseShardLoads(spec.count),
 ): void {
-  const suite = context.task.suite;
+  // A test declared at the top level of the file has no parent suite in
+  // this Vitest version; its file is the suite that holds it.
+  const suite = context.task.suite ?? (context.task as { file?: Suite }).file;
   if (spec === undefined || spec.count === 1 || suite === undefined) return;
   let owned = ownedTests.get(suite);
   if (owned === undefined) {
@@ -240,4 +259,16 @@ export function skipUnownedTest(
     ownedTests.set(suite, owned);
   }
   if (!owned.has(context.task)) context.skip();
+}
+
+/** The canary suite's beforeEach for a file that splits its cases when the
+ * canary runner shards it. Unlike skipUnownedTest's default, it reads
+ * SCRIPTC_CANARY_SHARD: the main lanes keep running the whole file. */
+export function skipUnownedCanaryTest(
+  context: TestContext,
+  costs: Readonly<Record<string, number>>,
+): void {
+  const spec = parseCanaryShardSpec();
+  if (spec === undefined) return;
+  skipUnownedTest(context, costs, spec);
 }

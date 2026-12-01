@@ -1910,6 +1910,22 @@ function isStaticTableSyncExpr(node: IrExpr): boolean {
 /** Whether `value`, a class value boxed as `keyClass`, holds exactly the
  * class `actual`. The boxed type only bounds the class: a slot typed with a
  * base class can hold any of its subclasses. */
+/** The class object, for an identity comparison. Not a read of the class
+ * binding: the object exists before the binding is initialized, and a
+ * location that spans a later reference would make the initialization
+ * walker throw on that binding while an earlier class's statics are
+ * installed. A point location covers no reference, so the comparison
+ * loads the object and does not check the binding. An uninitialized
+ * class cannot be the class being installed. */
+function classObjectRef(className: string, loc: SrcLoc): IrExpr {
+  return {
+    kind: "classRef",
+    className,
+    type: { kind: "classval", className },
+    loc: { file: loc.file, start: loc.start, end: loc.start },
+  };
+}
+
 function classValueIdentity(value: IrExpr, keyClass: string, actual: string, loc: SrcLoc): IrExpr {
   const keyType: IrType = { kind: "classval", className: keyClass };
   return {
@@ -1926,12 +1942,7 @@ function classValueIdentity(value: IrExpr, keyClass: string, actual: string, loc
       kind: "bin",
       op: "===",
       left: { kind: "dynCheck", value, type: keyType, loc },
-      right: {
-        kind: "classRef",
-        className: actual,
-        type: { kind: "classval", className: actual },
-        loc,
-      },
+      right: classObjectRef(actual, loc),
       type: BOOL,
       loc,
     },
@@ -2087,12 +2098,7 @@ export function groupStaticFieldBranches(
               kind: "bin",
               op: "===",
               left: varRef(id, keyType, loc),
-              right: {
-                kind: "classRef",
-                className: actual,
-                type: { kind: "classval", className: actual },
-                loc,
-              },
+              right: classObjectRef(actual, loc),
               type: BOOL,
               loc,
             };
@@ -2201,7 +2207,7 @@ export class ClassDynamicDispatch {
   private dispatchIndex: DispatchIndex | null = null;
   /** The boxed/installed sizes a computed-write dispatch was last scanned
    * with: a wave that added no class has nothing new for it. */
-  private readonly computedScans = new WeakMap<object, string>();
+  private readonly computedScans = new Map<object, string>();
 
   /** The wave's shared indexes, rebuilt when the boxed or installed classes
    * grew since they were built. */
@@ -5229,10 +5235,15 @@ export class ClassDynamicDispatch {
             lowerer.liftedFns.push(helper);
             changed = true;
           }
+          // The helper's parameters are the dynamic ABI: a typed receiver
+          // or value (a narrowed use, a primitive argument) converts here,
+          // so a typed argument never reaches the dynamic helper as-is.
+          const dynArg = (arg: IrExpr): IrExpr =>
+            arg.type.kind === "dyn" ? arg : lowerer.coerceToExpected(arg, DYN);
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [read.value] : [write!.args[0]!, write!.args[2]!],
+            args: read ? [dynArg(read.value)] : [dynArg(write!.args[0]!), dynArg(write!.args[2]!)],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };

@@ -4071,6 +4071,17 @@ ScrNetSocket *scr_net_connect_checked(double port, ScrStr *host /*borrowed, null
 ScrNetSocket *scr_net_connect_path_checked(ScrStr *path, bool pipe_name_rule, ScrClosure *cb) {
   double port = pipe_name_rule ? scr_string_to_number(path) : -1;
   if (port >= 0) {
+    /* Node's Socket.prototype.connect validates the string as a port, not
+     * the number it reads as: the empty and whitespace-only strings, a
+     * fraction and an out-of-range value throw ERR_SOCKET_BAD_PORT before
+     * any socket exists, where Number() alone would dial port 0. */
+    ScrDyn *value = scr_dyn_new_str(scr_str_retain(path));
+    const bool ok = scr_net_validate_port_dyn(value, "Port", &port);
+    scr_dyn_release(value);
+    if (!ok) {
+      scr_closure_release(cb);
+      return NULL;
+    }
     ScrStr *host = scr_str_new("localhost", 9);
     ScrNetSocket *s = scr_net_connect_checked(port, host, cb);
     scr_str_release(host);

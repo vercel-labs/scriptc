@@ -95,6 +95,7 @@ __typeof__(&unumf_openForSkeletonAndLocale) scr_icu_unumf_openForSkeletonAndLoca
 __typeof__(&unumf_openResult) scr_icu_unumf_openResult;
 __typeof__(&unumf_resultAsValue) scr_icu_unumf_resultAsValue;
 __typeof__(&unumsys_close) scr_icu_unumsys_close;
+__typeof__(&unumsys_open) scr_icu_unumsys_open;
 __typeof__(&unumsys_isAlgorithmic) scr_icu_unumsys_isAlgorithmic;
 __typeof__(&unumsys_openByName) scr_icu_unumsys_openByName;
 __typeof__(&ures_close) scr_icu_ures_close;
@@ -198,6 +199,7 @@ bool scr_intl_icu_open(void) {
     { "unumf_openResult", (void **)&scr_icu_unumf_openResult },
     { "unumf_resultAsValue", (void **)&scr_icu_unumf_resultAsValue },
     { "unumsys_close", (void **)&scr_icu_unumsys_close },
+    { "unumsys_open", (void **)&scr_icu_unumsys_open },
     { "unumsys_isAlgorithmic", (void **)&scr_icu_unumsys_isAlgorithmic },
     { "unumsys_openByName", (void **)&scr_icu_unumsys_openByName },
     { "ures_close", (void **)&scr_icu_ures_close },

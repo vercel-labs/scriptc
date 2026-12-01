@@ -143,6 +143,19 @@ export function jsHoldsDynObject(lowerer: Lowerer, expr: ts.Expression): boolean
   return false;
 }
 
+/** JavaScript: whether `expr` is a binding whose storage is
+ * checked-dynamic while the checker types it more narrowly — a `var` its
+ * writes widened (`var lane = 0`, later `lane = props`) or an untyped
+ * parameter. A static element type cannot hold such a value: converting it
+ * to one throws when the stored value is not the static type (`[lane]` over
+ * a `lane` holding a function throws "expected number at $, got function"). */
+export function jsStoredDyn(lowerer: Lowerer, expr: ts.Expression): boolean {
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  if (!ts.isIdentifier(expr)) return false;
+  const stored = lowerer.peekLocal(expr)?.type ?? lowerer.globalOf(expr)?.type;
+  return stored?.kind === "dyn";
+}
+
 /** `derived` is `base` or extends it (`class Dog extends Animal`). */
 function classIsOrExtends(lowerer: Lowerer, derived: string, base: string): boolean {
   for (let info = lowerer.classes.get(derived) ?? null; info; info = info.base) {
@@ -503,6 +516,26 @@ export function lowerArrayLiteral(
         !ts.isSpreadElement(element) &&
         !ts.isOmittedExpression(element) &&
         lowerer.narrowing.restoredNothingRead(element) !== null,
+    )
+  )
+    mapped = DYN;
+  // A JavaScript element whose stored value is checked-dynamic while the
+  // literal's own element type is more specific (jsStoredDyn): the literal
+  // keeps the dynamic value rather than converting it to the static element
+  // type, which throws for a value the type cannot hold (`[lane]` where
+  // `var lane = 0` later takes an untyped write and holds a function).
+  // A declared destination (`expected`) keeps its element type and its
+  // checked conversion.
+  if (
+    !expected &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    mapped?.kind === "array" &&
+    mapped.elem.kind !== "dyn" &&
+    expr.elements.nodes.some(
+      (element) =>
+        !ts.isSpreadElement(element) &&
+        !ts.isOmittedExpression(element) &&
+        jsStoredDyn(lowerer, element),
     )
   )
     mapped = DYN;

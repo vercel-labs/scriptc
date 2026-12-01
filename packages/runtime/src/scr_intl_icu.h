@@ -104,6 +104,7 @@ extern __typeof__(&unumf_openForSkeletonAndLocale) scr_icu_unumf_openForSkeleton
 extern __typeof__(&unumf_openResult) scr_icu_unumf_openResult;
 extern __typeof__(&unumf_resultAsValue) scr_icu_unumf_resultAsValue;
 extern __typeof__(&unumsys_close) scr_icu_unumsys_close;
+extern __typeof__(&unumsys_open) scr_icu_unumsys_open;
 extern __typeof__(&unumsys_isAlgorithmic) scr_icu_unumsys_isAlgorithmic;
 extern __typeof__(&unumsys_openByName) scr_icu_unumsys_openByName;
 extern __typeof__(&ures_close) scr_icu_ures_close;
@@ -168,6 +169,7 @@ extern __typeof__(&ures_openDirect) scr_icu_ures_openDirect;
 #define unumf_openResult(...) (scr_icu_unumf_openResult(__VA_ARGS__))
 #define unumf_resultAsValue(...) (scr_icu_unumf_resultAsValue(__VA_ARGS__))
 #define unumsys_close(...) (scr_icu_unumsys_close(__VA_ARGS__))
+#define unumsys_open(...) (scr_icu_unumsys_open(__VA_ARGS__))
 #define unumsys_isAlgorithmic(...) (scr_icu_unumsys_isAlgorithmic(__VA_ARGS__))
 #define unumsys_openByName(...) (scr_icu_unumsys_openByName(__VA_ARGS__))
 #define ures_close(...) (scr_icu_ures_close(__VA_ARGS__))

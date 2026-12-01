@@ -4973,9 +4973,10 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
       "localeCompare stance: code-unit order, no collation) — what lowers: Intl.NumberFormat " +
       "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
       "toLocaleDateString() and toLocaleTimeString() forms with a locale and options (the " +
-      "default locale, or one string tag validated and negotiated as Node does), and " +
-      "Intl.Segmenter with grapheme or word granularity; sentence segmentation, " +
-      "resolvedOptions, locale lists, and the remaining Intl constructors remain unsupported";
+      "default locale, or one string tag validated and negotiated as Node does), " +
+      "Intl.NumberFormat's resolvedOptions(), and Intl.Segmenter with grapheme or word " +
+      "granularity; sentence segmentation, DateTimeFormat/ListFormat resolvedOptions, " +
+      "locale lists, and the remaining Intl constructors remain unsupported";
   } else if (container === "Object" && member === "assign") {
     hint =
       "spread instead: { ...a, ...b } builds the merged record; what lowers: the empty-target " +

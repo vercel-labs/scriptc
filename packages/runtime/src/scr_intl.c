@@ -1464,6 +1464,15 @@ ScrStr *scr_intl_locale_value(ScrDyn *value) {
 typedef struct {
   size_t rc;
   UNumberFormatter *formatter;
+  /* The settings the constructor resolved, kept for resolvedOptions():
+   * the same values serialized into the ICU skeleton above. */
+  char locale[ULOC_FULLNAME_CAPACITY];
+  char numbering[16];
+  char currency[4];
+  char unit[80];
+  unsigned char style, currencyDisplay, currencySign, unitDisplay, notation, compactDisplay;
+  unsigned char signDisplay, grouping, roundingMode, roundingPriority, trailingZero, rounding;
+  int mnid, mnfd, mxfd, mnsd, mxsd, increment;
 } ScrIntlNumberFormat;
 
 static void *scr_intl_number_format_retain(void *ptr) {
@@ -1476,6 +1485,7 @@ static void scr_intl_number_format_release(void *ptr) {
   ScrIntlNumberFormat *value = ptr;
   if (--value->rc) return;
   if (value->formatter != NULL) unumf_close(value->formatter);
+  scr_weak_dispose_inline(value); /* weak collections keyed by this formatter */
   free(value);
 }
 
@@ -1967,6 +1977,50 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->formatter = formatter;
+  result->style = (unsigned char)style;
+  result->currencyDisplay = (unsigned char)currencyDisplay;
+  result->currencySign = (unsigned char)currencySign;
+  result->unitDisplay = (unsigned char)unitDisplay;
+  result->notation = (unsigned char)notation;
+  result->compactDisplay = (unsigned char)compactDisplay;
+  result->signDisplay = (unsigned char)signDisplay;
+  result->grouping = (unsigned char)grouping;
+  result->roundingMode = (unsigned char)roundingMode;
+  result->roundingPriority = (unsigned char)roundingPriority;
+  result->trailingZero = (unsigned char)trailingZero;
+  result->rounding = (unsigned char)rounding;
+  result->mnid = (int)mnid;
+  result->mnfd = (int)mnfd;
+  result->mxfd = (int)mxfd;
+  result->mnsd = (int)mnsd;
+  result->mxsd = (int)mxsd;
+  result->increment = (int)increment;
+  memcpy(result->currency, currency, sizeof result->currency);
+  memcpy(result->unit, unit, strlen(unit) + 1);
+  if (numbering[0] != '\0') {
+    memcpy(result->numbering, numbering, strlen(numbering) + 1);
+  } else {
+    /* No explicit numberingSystem: the locale's own, which is what ICU
+     * formats with (en-US answers latn). */
+    UErrorCode nsStatus = U_ZERO_ERROR;
+    UNumberingSystem *system = unumsys_open(icuLocale, &nsStatus);
+    const char *defaultName = U_SUCCESS(nsStatus) && system != NULL ? unumsys_getName(system) : NULL;
+    if (defaultName != NULL && strlen(defaultName) < sizeof result->numbering)
+      memcpy(result->numbering, defaultName, strlen(defaultName) + 1);
+    else
+      memcpy(result->numbering, "latn", sizeof "latn");
+    if (system != NULL) unumsys_close(system);
+  }
+  {
+    UErrorCode tagStatus = U_ZERO_ERROR;
+    int32_t tagLen = uloc_toLanguageTag(icuLocale, result->locale, (int32_t)sizeof result->locale, false,
+                                        &tagStatus);
+    if (U_FAILURE(tagStatus) || tagLen <= 0) {
+      scr_intl_number_format_release(result);
+      scr_intl_refuse("Intl.NumberFormat with a resolved locale tag");
+      return NULL;
+    }
+  }
   return result;
 }
 
@@ -2013,6 +2067,82 @@ static ScrStr *scr_intl_number_format_value(const ScrIntlNumberFormat *format, c
   return scr_intl_number_format_run(format, x);
 }
 
+#define SCR_INTL_SET_TEXT(options, key, text) \
+  do { \
+    ScrStr *scr_intl_text = scr_str_new((text), strlen(text)); \
+    scr_dyn_obj_set((options), (key), sizeof(key) - 1, scr_dyn_new_str(scr_intl_text)); \
+    scr_str_release(scr_intl_text); \
+  } while (0)
+
+/** `resolvedOptions()`: the settings the formatter was built with, in the
+ * order ECMA-402 reports them. Every value is one the constructor resolved
+ * (the same value serialized into the ICU skeleton), so nothing is guessed
+ * from the formatter's output. */
+static ScrDyn *scr_intl_number_format_resolved(const ScrIntlNumberFormat *format) {
+  static const char *const STYLES[] = { "decimal", "percent", "currency", "unit" };
+  static const char *const CURRENCY_DISPLAYS[] = { "code", "symbol", "narrowSymbol", "name" };
+  static const char *const CURRENCY_SIGNS[] = { "standard", "accounting" };
+  static const char *const UNIT_DISPLAYS[] = { "short", "narrow", "long" };
+  static const char *const NOTATIONS[] = { "standard", "scientific", "engineering", "compact" };
+  static const char *const COMPACT_DISPLAYS[] = { "short", "long" };
+  static const char *const SIGN_DISPLAYS[] = { "auto", "never", "always", "exceptZero", "negative" };
+  static const char *const ROUNDING_MODES[] = { "ceil",      "floor",     "expand",    "trunc",   "halfCeil",
+                                                "halfFloor", "halfExpand", "halfTrunc", "halfEven" };
+  static const char *const ROUNDING_PRIORITIES[] = { "auto", "morePrecision", "lessPrecision" };
+  static const char *const TRAILING_ZEROS[] = { "auto", "stripIfInteger" };
+  ScrDyn *options = scr_dyn_new_obj();
+  SCR_INTL_SET_TEXT(options, "locale", format->locale);
+  SCR_INTL_SET_TEXT(options, "numberingSystem", format->numbering);
+  SCR_INTL_SET_TEXT(options, "style", STYLES[format->style]);
+  if (format->style == SCR_NF_CURRENCY) {
+    ScrStr *code = scr_str_new(format->currency, 3);
+    scr_dyn_obj_set(options, "currency", sizeof "currency" - 1, scr_dyn_new_str(code));
+    scr_str_release(code);
+    SCR_INTL_SET_TEXT(options, "currencyDisplay", CURRENCY_DISPLAYS[format->currencyDisplay]);
+    SCR_INTL_SET_TEXT(options, "currencySign", CURRENCY_SIGNS[format->currencySign]);
+  }
+  if (format->style == SCR_NF_UNIT) {
+    SCR_INTL_SET_TEXT(options, "unit", format->unit);
+    SCR_INTL_SET_TEXT(options, "unitDisplay", UNIT_DISPLAYS[format->unitDisplay]);
+  }
+  scr_dyn_obj_set(options, "minimumIntegerDigits", sizeof "minimumIntegerDigits" - 1,
+                  scr_dyn_new_num(format->mnid));
+  if (format->rounding == SCR_NF_ROUND_FRACTION || format->rounding == SCR_NF_ROUND_MORE ||
+      format->rounding == SCR_NF_ROUND_LESS) {
+    scr_dyn_obj_set(options, "minimumFractionDigits", sizeof "minimumFractionDigits" - 1,
+                    scr_dyn_new_num(format->mnfd));
+    scr_dyn_obj_set(options, "maximumFractionDigits", sizeof "maximumFractionDigits" - 1,
+                    scr_dyn_new_num(format->mxfd));
+  }
+  if (format->rounding != SCR_NF_ROUND_FRACTION) {
+    scr_dyn_obj_set(options, "minimumSignificantDigits", sizeof "minimumSignificantDigits" - 1,
+                    scr_dyn_new_num(format->mnsd));
+    scr_dyn_obj_set(options, "maximumSignificantDigits", sizeof "maximumSignificantDigits" - 1,
+                    scr_dyn_new_num(format->mxsd));
+  }
+  if (format->grouping == 3) {
+    scr_dyn_obj_set(options, "useGrouping", sizeof "useGrouping" - 1, scr_dyn_new_bool(false));
+  } else {
+    SCR_INTL_SET_TEXT(options, "useGrouping",
+                      format->grouping == 1 ? "min2" : format->grouping == 2 ? "always" : "auto");
+  }
+  SCR_INTL_SET_TEXT(options, "notation", NOTATIONS[format->notation]);
+  if (format->notation == SCR_NF_COMPACT)
+    SCR_INTL_SET_TEXT(options, "compactDisplay", COMPACT_DISPLAYS[format->compactDisplay]);
+  SCR_INTL_SET_TEXT(options, "signDisplay", SIGN_DISPLAYS[format->signDisplay]);
+  scr_dyn_obj_set(options, "roundingIncrement", sizeof "roundingIncrement" - 1,
+                  scr_dyn_new_num(format->increment));
+  SCR_INTL_SET_TEXT(options, "roundingMode", ROUNDING_MODES[format->roundingMode]);
+  /* The compact notation's default multi-rounding is morePrecision, which
+   * ECMA-402 reports even though no option named it. */
+  SCR_INTL_SET_TEXT(options, "roundingPriority",
+                    format->roundingPriority == 0 && format->rounding == SCR_NF_ROUND_MORE
+                      ? "morePrecision"
+                      : ROUNDING_PRIORITIES[format->roundingPriority]);
+  SCR_INTL_SET_TEXT(options, "trailingZeroDisplay", TRAILING_ZEROS[format->trailingZero]);
+  return options;
+}
+
 /** The members a checked-dynamic use of a formatter reaches: `format`; the
  * other methods are refused. */
 static ScrDyn *scr_intl_number_format_invoke(void *ptr, ScrDyn *self, const char *method,
@@ -2026,8 +2156,9 @@ static ScrDyn *scr_intl_number_format_invoke(void *ptr, ScrDyn *self, const char
     scr_str_release(text);
     return boxed;
   }
+  if (strcmp(method, "resolvedOptions") == 0) return scr_intl_number_format_resolved(format);
   if (strcmp(method, "formatToParts") == 0 || strcmp(method, "formatRange") == 0 ||
-      strcmp(method, "formatRangeToParts") == 0 || strcmp(method, "resolvedOptions") == 0) {
+      strcmp(method, "formatRangeToParts") == 0) {
     ScrJsonBuf name;
     scr_jb_init(&name);
     scr_jb_puts(&name, "Intl.NumberFormat.prototype.");
@@ -2132,6 +2263,7 @@ static void scr_intl_date_time_format_release(void *ptr) {
   ScrIntlDateTimeFormat *value = ptr;
   if (--value->rc) return;
   if (value->format != NULL) udat_close(value->format);
+  scr_weak_dispose_inline(value); /* weak collections keyed by this formatter */
   free(value);
 }
 

@@ -25,6 +25,7 @@ import { answerLinkedCopies, registerLinkedHelper } from "./record-links.js";
 import { recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
+import { jsStoredDyn } from "./expressions/array-literals.js";
 import { jsGlobalValueByName } from "./global-values.js";
 import { unloweredGlobalObjectMember, unloweredGlobalValue } from "./node-value-reads.js";
 import { COMMONJS_MODULE_BINDINGS } from "../builtin-modules.js";
@@ -1840,6 +1841,28 @@ function jsDeclarationExpandsObject(
   );
 }
 
+/** Whether a JavaScript binding's initializer is a fresh array literal that
+ * holds a checked-dynamic binding read (jsStoredDyn). The array keeps the
+ * dynamic value, so the binding does too instead of converting the element
+ * to the literal's inferred element type. */
+function jsArrayInitializerHoldsStoredDyn(
+  lowerer: Lowerer,
+  initializer: ts.Expression | undefined,
+): boolean {
+  if (initializer === undefined) return false;
+  let e = initializer;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  return (
+    ts.isArrayLiteralExpression(e) &&
+    e.elements.nodes.some(
+      (element) =>
+        !ts.isSpreadElement(element) &&
+        !ts.isOmittedExpression(element) &&
+        jsStoredDyn(lowerer, element),
+    )
+  );
+}
+
 /** The `var` symbol's function-scoped binding TYPE — the declared type at
  * the binding name, with the JS-source fallbacks every mutable binding
  * takes (an empty-object-literal type is checked-dynamic because tsc
@@ -1911,7 +1934,9 @@ function varBindingType(lowerer: Lowerer, nameNode: ts.Identifier): IrType | nul
     nameNode.parent.name === nameNode &&
     isJsSourceFile(ts.getSourceFileOfNode(nameNode)) &&
     (jsBindingHasOpenWrites(lowerer, nameNode.parent) ||
-      jsDeclarationExpandsObject(lowerer, nameNode.parent, type))
+      jsDeclarationExpandsObject(lowerer, nameNode.parent, type) ||
+      (!hasJsTypeAnnotation(nameNode.parent) &&
+        jsArrayInitializerHoldsStoredDyn(lowerer, nameNode.parent.initializer)))
   )
     return DYN;
   // A binding readable before its first store holds undefined until then.

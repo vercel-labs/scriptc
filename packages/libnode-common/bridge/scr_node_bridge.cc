@@ -7,8 +7,8 @@
 // One environment per process, created from Node's built-in startup
 // snapshot. Node keeps its hands off process-wide state that scriptc owns:
 // no default signal handling, no debug-signal handler or inspector, no
-// stdio reinitialization, one platform worker thread. Node's process exit
-// (process.exit, an uncaught exception) goes to the runtime's exit
+// stdio reinitialization, Node's default four platform worker threads. Node's
+// process exit (process.exit, an uncaught exception) goes to the runtime's exit
 // sequence.
 //
 // One loop (scope-B NI-3). Once the runtime calls host_loop, its queues
@@ -587,8 +587,15 @@ void SyncIo(int phase) {
       uv_poll_stop(&it.second->handle);
       it.second->active = false;
     }
-    if (state.alive) uv_ref(reinterpret_cast<uv_handle_t *>(&g_prepare));
-    else uv_unref(reinterpret_cast<uv_handle_t *>(&g_prepare));
+    if (state.alive) {
+      if (!uv_is_active(reinterpret_cast<uv_handle_t *>(&g_prepare)))
+        uv_prepare_start(&g_prepare, OnPrepare);
+      uv_ref(reinterpret_cast<uv_handle_t *>(&g_prepare));
+    } else {
+      // New runtime work reaches the loop through a wake fd, timer, or host callback.
+      uv_unref(reinterpret_cast<uv_handle_t *>(&g_prepare));
+      uv_prepare_stop(&g_prepare);
+    }
     if (state.ready) uv_idle_start(&g_idle, OnIdle);
     else uv_idle_stop(&g_idle);
     g_io_mirror.valid = true;

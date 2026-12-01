@@ -199,6 +199,12 @@ declare module "child_process" {
       listener: (code: number | null, signal: string | null) => void,
     ): this;
     removeListener(event: "error", listener: (err: Error) => void): this;
+    /* EventEmitter's removal and counting, as Node's class (which extends
+     * EventEmitter and inherits them) answers: no argument clears every
+     * event, a name clears that event, and listenerCount answers the live
+     * count for it. */
+    removeAllListeners(event?: string): this;
+    listenerCount(event: string): number;
     /* The lifecycle members, Node's exact shapes: pid is undefined exactly
      * when the spawn failed; exitCode is null while running, the code
      * after a normal exit, null for a signal death, and -errno once a
@@ -380,6 +386,9 @@ declare module "child_process" {
    * SIGTERM when absent), and `maxBuffer` bounds the capture. */
   export interface ExecAsyncOptions extends Omit<ExecSyncOptions, "encoding"> {
     encoding?: "utf8" | "utf-8";
+    /* Aborts the call: the callback receives an AbortError with empty
+     * captures, as @types/node's CommonExecOptions.signal does. */
+    signal?: AbortSignal;
   }
   export type ExecFileCallback = (error: Error | null, stdout: string, stderr: string) => void;
   /* The callback form starts an asynchronous child and captures utf8

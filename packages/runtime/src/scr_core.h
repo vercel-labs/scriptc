@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>  /* getenv in the environment predicate below */
 #include <string.h>    /* memcpy in the inline slot accessors */
 #include <sys/types.h> /* ssize_t in the transport ops table */
 
@@ -81,7 +82,7 @@ void scr_init(void);
 /* Program objects emitted by the bundled LLVM helper reference this symbol.
  * Its versioned spelling makes a mismatched manual runtime link fail before
  * the program can start. */
-void scr_runtime_abi_v52(void);
+void scr_runtime_abi_v54(void);
 void scr_runtime_workers_v8(void);
 
 /* ── the trap funnel (scr_console.c; scr_library.c under -DSCR_LIB) ──────
@@ -211,9 +212,22 @@ void scr_library_set_sink(ScrLibSinkFn fn, void *ctx); /* latest wins */
 /* The stored shape: generated call sites cast a slot's pointer to the
  * channel's typed shape before calling. */
 typedef void (*ScrLibCbFn)(void);
+/* Every channel's fn and ctx and the callback-depth counter, as one
+ * exported object. Generated host-call sites that own the slot constant
+ * address a channel through this object directly — one TLS base access,
+ * then constant-offset loads — instead of calling the accessors below.
+ * `cb_depth` is last so its offset is fixed for a given channel count; the
+ * static assertions beside its definition pin the layout that the
+ * generated module's %ScrLibHostState type mirrors. */
+typedef struct ScrLibHostState {
+  ScrLibCbFn fns[SCR_LIB_MAX_CALLBACKS];
+  void *ctxs[SCR_LIB_MAX_CALLBACKS];
+  size_t cb_depth;
+} ScrLibHostState;
+extern SCR_TL ScrLibHostState scr_library_host_state;
 void scr_library_cb_set(size_t slot, ScrLibCbFn fn, void *ctx);
-/* The call-site fetch: the registered pointer, or the funnel trap with
- * trap_msg (never returns NULL). */
+/* The call-site fetch, for the generic paths: the registered pointer, or
+ * the funnel trap with trap_msg (never returns NULL). */
 ScrLibCbFn scr_library_cb_require(size_t slot, const char *trap_msg);
 void *scr_library_cb_ctx(size_t slot);
 /* Generated typed call sites bracket only the actual host-function call.
@@ -468,5 +482,13 @@ char **scr_worker_argv(void);
 #else
 #define scr_getenv(name) getenv(name)
 #endif
+
+/** Whether NODE_NO_WARNINGS leaves out the default warning report: Node
+ * parses the variable at startup and accepts exactly the value "1" (a value
+ * that merely starts with "1", or "true", is not it). */
+static inline bool scr_env_no_warnings(void) {
+  const char *value = scr_getenv("NODE_NO_WARNINGS");
+  return value != NULL && strcmp(value, "1") == 0;
+}
 
 #endif /* SCR_CORE_H */

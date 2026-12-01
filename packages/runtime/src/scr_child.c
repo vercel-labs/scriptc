@@ -500,6 +500,57 @@ static int scr_exec_kill_signal(ScrStr *kill_signal, bool *ok);
  * does anything. */
 static void scr_child_abort_dispose(ScrChild *c);
 static void scr_child_abort_fire(ScrChild *c);
+static ScrDyn *scr_child_abort_thunk(ScrClosure *clo, ScrDyn *const *args, size_t argc);
+/* Node's options.signal subscription, the same one spawnArmed and the
+ * callback exec/execFile forms install: keeps the signal (+1) on the child
+ * and, for one that aborts later, subscribes the listener through `add`
+ * (NULL when the program holds no AbortSignal to pass). A signal already
+ * aborted at the call fires from the poll right after 'spawn'. Borrows the
+ * signal unless it installs the subscription. */
+static void scr_child_arm_signal(ScrChild *c, ScrDyn *signal, ScrAbortAddFn add);
+
+/* Starts the loop's read of a stream (defined with the stream machinery
+ * below). */
+static void scr_child_stream_capture_begin(ScrChildStream *s);
+
+/* A failed spawn's husks are ended on the NEXT tick, not inside the settle:
+ * an 'error' handler runs in the settle and may attach 'end'/'close'
+ * listeners of its own, and Node still delivers both to them. */
+typedef struct ScrFailEnd {
+  struct ScrFailEnd *next;
+  ScrChildStream *stream; /* retained */
+} ScrFailEnd;
+static SCR_TL ScrFailEnd *scr_fail_end_head = NULL, *scr_fail_end_tail = NULL;
+static void scr_child_stream_fail_end(ScrChildStream *s);
+static void scr_fail_end_drain(void);
+/* The closing list's poll (each arm defines it): a failed child's 'close'
+ * waits on these husk ends, and the loop does not poll the child unit
+ * again once nothing reffed is left, so the end polls it here. */
+static void scr_children_closing_poll(void);
+
+static void scr_fail_end_schedule(ScrChildStream *s) {
+  if (s == NULL) return;
+  ScrFailEnd *item = calloc(1, sizeof *item);
+  if (!item) scr_child_oom();
+  item->stream = scr_child_stream_retain(s);
+  if (scr_fail_end_tail) scr_fail_end_tail->next = item;
+  else scr_fail_end_head = item;
+  scr_fail_end_tail = item;
+  scr_next_tick_raw(&scr_fail_end_drain);
+}
+
+/* One husk per tick, like Node's own per-handle close queue. */
+static void scr_fail_end_drain(void) {
+  ScrFailEnd *item = scr_fail_end_head;
+  if (item == NULL) return;
+  scr_fail_end_head = item->next;
+  if (scr_fail_end_head == NULL) scr_fail_end_tail = NULL;
+  scr_child_stream_fail_end(item->stream);
+  scr_child_stream_release(item->stream);
+  free(item);
+  scr_children_closing_poll();
+  if (scr_fail_end_head != NULL) scr_next_tick_raw(&scr_fail_end_drain);
+}
 
 #ifdef _WIN32
 /* ── Windows arm: real children via CreateProcessW ────────────────────
@@ -955,6 +1006,12 @@ typedef struct {
    * slot stays whatever CreateProcess gives a detached-from-console
    * child — callers always fill all three). */
   HANDLE in_child, out_child, err_child;
+  /* Handles the child inherits beside stdio, listed as themselves: fork's
+   * two IPC ends travel as handle values in its startup marker, so a
+   * duplicate (a different value) would not be the handle the child opens.
+   * Empty for every spawn that is not a fork. */
+  HANDLE inherit_extra[2];
+  int inherit_extra_count;
   const ScrStr *cwd; /* NULL: inherit */
   ScrArr *env_pairs; /* NULL: inherit */
   bool detached;
@@ -1037,25 +1094,100 @@ static void scr_win_create_process(ScrStr *cmd, ScrArr *args, ScrWinSpawn *sp,
   free(command_w);
   scr_str_release(shell_line);
 
-  STARTUPINFOW si;
+  STARTUPINFOEXW si;
   memset(&si, 0, sizeof si);
-  si.cb = sizeof si;
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = sp->in_child;
-  si.hStdOutput = sp->out_child;
-  si.hStdError = sp->err_child;
+  si.StartupInfo.cb = sizeof si;
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = sp->in_child;
+  si.StartupInfo.hStdOutput = sp->out_child;
+  si.StartupInfo.hStdError = sp->err_child;
   DWORD flags = CREATE_UNICODE_ENVIRONMENT;
   if (sp->detached) flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+  /* The child inherits the three stdio handles and, for a fork, the two
+   * ends of its IPC channel — nothing else: a handle this process holds for
+   * a file (an openAsBlob's descriptor, say) is not offered to it. The list
+   * names this call's own inheritable duplicates of the stdio descriptors,
+   * and the fork ends as the handles themselves, because the child's
+   * startup marker names their values. The STARTUPINFO names only what the
+   * list holds. A spawn that cannot build that list fails — it never falls
+   * back to inheriting every inheritable handle the process holds. */
+  HANDLE listed[5];
+  DWORD listed_count = 0;
+  /* The stdio duplicates this call made: only they are closed here. The
+   * fork's IPC ends in `listed` belong to the caller, which closes them. */
+  HANDLE copies[3];
+  DWORD copy_count = 0;
+  LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
+  SIZE_T attribute_size = 0;
+  const HANDLE slots[3] = {sp->in_child, sp->out_child, sp->err_child};
+  HANDLE *const targets[3] = {&si.StartupInfo.hStdInput, &si.StartupInfo.hStdOutput,
+                              &si.StartupInfo.hStdError};
+  for (int i = 0; i < 3; i++) *targets[i] = NULL;
+  bool prepared = true;
+  DWORD failure = 0;
+  (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_size);
+  if (attribute_size > 0) attributes = malloc(attribute_size);
+  if (attributes == NULL) {
+    prepared = false;
+    failure = ERROR_NOT_ENOUGH_MEMORY;
+  } else if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_size)) {
+    prepared = false;
+    failure = GetLastError();
+    free(attributes);
+    attributes = NULL;
+  }
+  for (int i = 0; prepared && i < 3; i++) {
+    if (slots[i] == NULL || slots[i] == INVALID_HANDLE_VALUE) continue;
+    HANDLE copy = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), slots[i], GetCurrentProcess(), &copy, 0, TRUE,
+                         DUPLICATE_SAME_ACCESS)) {
+      prepared = false;
+      failure = GetLastError();
+      break;
+    }
+    *targets[i] = copy;
+    copies[copy_count++] = copy;
+    listed[listed_count++] = copy;
+  }
+  /* The fork IPC ends are inherited as themselves (their values are the
+   * ones its startup marker names), beside the three stdio slots and
+   * nothing else. */
+  for (int i = 0; prepared && i < sp->inherit_extra_count; i++) {
+    HANDLE extra = sp->inherit_extra[i];
+    if (extra == NULL || extra == INVALID_HANDLE_VALUE) continue;
+    listed[listed_count++] = extra;
+  }
+  /* An empty list needs no attribute list at all: the child inherits
+   * nothing (bInheritHandles stays FALSE). */
+  BOOL inherit = FALSE;
+  if (prepared && listed_count > 0) {
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, listed,
+                                   listed_count * sizeof(HANDLE), NULL, NULL)) {
+      prepared = false;
+      failure = GetLastError();
+    } else {
+      si.lpAttributeList = attributes;
+      flags |= EXTENDED_STARTUPINFO_PRESENT;
+      inherit = TRUE;
+    }
+  }
 
   PROCESS_INFORMATION pi;
-  if (!CreateProcessW(app, cmdline, NULL, NULL, TRUE, flags, env_block,
-                      sp->cwd != NULL ? cwd_w : NULL, &si, &pi)) {
+  if (!prepared) {
+    sp->errname = scr_win_errname(failure);
+  } else if (!CreateProcessW(app, cmdline, NULL, NULL, inherit, flags, env_block,
+                             sp->cwd != NULL ? cwd_w : NULL, &si.StartupInfo, &pi)) {
     sp->errname = scr_win_errname(GetLastError());
   } else {
     CloseHandle(pi.hThread);
     sp->proc = pi.hProcess;
     sp->pid = pi.dwProcessId;
   }
+  if (attributes != NULL) {
+    DeleteProcThreadAttributeList(attributes);
+    free(attributes);
+  }
+  for (DWORD i = 0; i < copy_count; i++) CloseHandle(copies[i]);
   free(cmdline);
   free(app);
   free(file_w);
@@ -2064,6 +2196,9 @@ struct ScrChild {
   ScrChildErrEntry *err_cbs;
   size_t n_err, cap_err;
   ScrClosure *exec_cb;
+  /* exec/execFile's callback ran (the exit path or an abort): Node's
+   * exithandler guard, so a killed child's close does not call it twice. */
+  bool exec_fired;
   ScrExecFileFn exec_fn;
   ScrStr *exec_display;
   ScrStr *exec_file; /* the spawned file and its arguments (+1 each), for */
@@ -2283,6 +2418,33 @@ static ScrChildStream *scr_child_stream_new(HANDLE h) {
   s->next = scr_child_streams;
   scr_child_streams = scr_child_stream_retain(s);
   return s;
+}
+
+/* A failed spawn's husk: the pipe can never deliver to a program that
+ * never had a child, so drop the registry's reference (the ended sweep
+ * would do it only for an armed stream, which a husk never becomes), close
+ * the read end, and answer EOF from here on. The child's own reference
+ * keeps the husk object for child.stdout/stderr reads. */
+static void scr_child_stream_fail_end(ScrChildStream *s) {
+  if (s == NULL || s->h == NULL) return;
+  /* Both write ends closed with the failure, so the pipe is at EOF. A husk
+   * with a consumer is left to the read path; one without a consumer has
+   * nothing to deliver and would sit in the registry forever, so it is
+   * ended here. (The Windows arm has no capture entry point.) */
+  if (s->n_end > 0 || s->n_data > 0) return;
+  ScrChildStream **link = &scr_child_streams;
+  while (*link != NULL) {
+    if (*link == s) {
+      *link = s->next;
+      s->next = NULL;
+      scr_child_stream_release(s); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+  CloseHandle(s->h);
+  s->h = NULL;
+  s->eof = true;
 }
 
 static void scr_child_stream_capture_begin(ScrChildStream *s) {
@@ -3156,10 +3318,14 @@ static void scr_child_record_spawn(ScrChild *c, ScrStr *cmd, ScrArr *args, bool 
   c->spawnargs = spawnargs;
 }
 
-ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
-                         double out_mode, double err_mode, double out_fd,
-                         double err_fd, bool detached, bool shell, bool has_env,
-                         ScrArr *env_pairs, ScrStr *cwd) {
+/* The spawn core, with the fork's two IPC ends: only scr_fork (same arm,
+ * below) passes them, so the exported scr_spawn_opts keeps its twelve
+ * parameters for the emitted calls. */
+static ScrChild *scr_win_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
+                                    double out_mode, double err_mode, double out_fd,
+                                    double err_fd, bool detached, bool shell, bool has_env,
+                                    ScrArr *env_pairs, ScrStr *cwd,
+                                    intptr_t ipc_child_in, intptr_t ipc_child_out) {
   if ((int)out_mode == 1 || (int)err_mode == 1 || (int)out_mode == 2 || (int)err_mode == 2) {
     scr_stdout_settle();
     fflush(stdout);
@@ -3196,10 +3362,16 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
     if (err_child == NULL) err_child = scr_win_nul(true);
   }
 
+  int ipc_extra_count = 0;
+  HANDLE ipc_extra[2] = {NULL, NULL};
+  if (ipc_child_in != 0) ipc_extra[ipc_extra_count++] = (HANDLE)ipc_child_in;
+  if (ipc_child_out != 0) ipc_extra[ipc_extra_count++] = (HANDLE)ipc_child_out;
   ScrWinSpawn sp = {
       .in_child = in_child,
       .out_child = out_child,
       .err_child = err_child,
+      .inherit_extra = {ipc_extra[0], ipc_extra[1]},
+      .inherit_extra_count = ipc_extra_count,
       .cwd = cwd != NULL && cwd->len > 0 ? cwd : NULL,
       .env_pairs = has_env ? env_pairs : NULL,
       .detached = detached,
@@ -3247,6 +3419,14 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
   return c;
 }
 
+ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
+                         double out_mode, double err_mode, double out_fd,
+                         double err_fd, bool detached, bool shell, bool has_env,
+                         ScrArr *env_pairs, ScrStr *cwd) {
+  return scr_win_spawn_opts(cmd, args, in_mode, out_mode, err_mode, out_fd, err_fd,
+                            detached, shell, has_env, env_pairs, cwd, 0, 0);
+}
+
 ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
                    double out_mode, double err_mode, bool has_env,
                    ScrArr *env_pairs, ScrStr *cwd) {
@@ -3263,9 +3443,10 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
   ScrArr *spawn_args = scr_fork_argv(
       target, (uintptr_t)child_read, (uintptr_t)child_write, args);
   ScrStr *command = scr_process_exec_path();
-  ScrChild *child = scr_spawn_opts(
+  ScrChild *child = scr_win_spawn_opts(
       command, spawn_args, in_mode, out_mode, err_mode, 0, 0, false,
-      false, has_env, env_pairs, cwd);
+      false, has_env, env_pairs, cwd, (intptr_t)child_read,
+      (intptr_t)child_write);
   scr_str_release(command);
   scr_arr_release(spawn_args);
   CloseHandle(child_read);
@@ -3323,7 +3504,8 @@ static ScrError *scr_exec_file_error(ScrChild *c, ScrStr *stderr_value) {
 }
 
 static void scr_exec_file_fire(ScrChild *c) {
-  if (c->exec_cb == NULL || c->exec_fn == NULL) return;
+  if (c->exec_fired || c->exec_cb == NULL || c->exec_fn == NULL) return;
+  c->exec_fired = true;
   ScrStr *out = scr_child_stream_capture_value(c->out_stream);
   ScrStr *err = scr_child_stream_capture_value(c->err_stream);
   ScrError *error = scr_exec_file_error(c, err);
@@ -3658,6 +3840,29 @@ void scr_child_bridge_stream_closed(ScrChild *c) {
 
 static void scr_child_fire_close_in(ScrChild *c);
 
+/* The exit/close lists an emission delivers to, retained one reference each:
+ * a listener that removes listeners (removeAllListeners included) from its
+ * callback empties the live registry but cannot end the array under the
+ * loop, and every listener the emission began with still runs — Node's
+ * snapshot semantics. */
+static ScrChildExitEntry *scr_child_exit_snapshot(ScrChildExitEntry *entries, size_t n,
+                                                  size_t *held) {
+  *held = n;
+  if (n == 0) return NULL;
+  ScrChildExitEntry *snapshot = malloc(n * sizeof *snapshot);
+  if (snapshot == NULL) scr_child_oom();
+  for (size_t i = 0; i < n; i++) {
+    snapshot[i].cb = scr_closure_retain(entries[i].cb);
+    snapshot[i].fn = entries[i].fn;
+  }
+  return snapshot;
+}
+
+static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t n) {
+  for (size_t i = 0; i < n; i++) scr_closure_release(snapshot[i].cb);
+  free(snapshot);
+}
+
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
   ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
@@ -3674,11 +3879,14 @@ static void scr_child_fire_close_in(ScrChild *c) {
   /* Node counts the channel toward 'close' only through its EOF read; a
    * channel disconnected from this side never reports one, so 'close'
    * never fires. */
-  size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : c->n_close;
+  size_t held = 0;
+  ScrChildExitEntry *snapshot = scr_child_exit_snapshot(c->close_cbs, c->n_close, &held);
+  size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : held;
   for (size_t i = 0; i < n; i++) {
-    c->close_cbs[i].fn(c->close_cbs[i].cb, has_code, code, c->exit_signal);
+    snapshot[i].fn(snapshot[i].cb, has_code, code, c->exit_signal);
     if (scr_exc_pending()) break;
   }
+  scr_child_exit_snapshot_release(snapshot, held);
   scr_child_drop_close_listeners(c);
   scr_child_release(c); /* the closing/settle registry's reference */
 }
@@ -3754,6 +3962,10 @@ static void scr_child_settle_in(ScrChild *c) {
     if (!scr_exc_pending()) scr_child_stream_drain_now(c->out_stream);
     if (!scr_exc_pending()) scr_child_stream_drain_now(c->err_stream);
     if (!scr_exc_pending()) scr_ipc_settle(c->ipc);
+    /* The IPC drain can observe the channel's EOF and emit 'disconnect';
+     * its handler may queue a nextTick (Node drains it before the exit
+     * callback this settle is about to deliver). */
+    if (!scr_exc_pending() && scr_loop_has_ready()) (void)scr_loop_drain_checkpoint();
   }
   if (!scr_exc_pending()) {
     scr_child_writer_child_settled(c->in_stream);
@@ -3779,10 +3991,22 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    size_t err_held = c->n_err;
+    ScrChildErrEntry *err_snapshot = NULL;
+    if (err_held > 0) {
+      err_snapshot = malloc(err_held * sizeof *err_snapshot);
+      if (err_snapshot == NULL) scr_child_oom();
+      for (size_t i = 0; i < err_held; i++) {
+        err_snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
+        err_snapshot[i].fn = c->err_cbs[i].fn;
+      }
+    }
+    for (size_t i = 0; i < err_held; i++) {
+      err_snapshot[i].fn(err_snapshot[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
+    for (size_t i = 0; i < err_held; i++) scr_closure_release(err_snapshot[i].cb);
+    free(err_snapshot);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);
@@ -3790,10 +4014,13 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_err_code = NULL;
     if (!scr_exc_pending()) scr_exec_file_fire(c);
   } else {
-    for (size_t i = 0; i < c->n_exit; i++) {
-      c->exit_cbs[i].fn(c->exit_cbs[i].cb, c->has_code, c->code, c->exit_signal);
+    size_t exit_held = 0;
+    ScrChildExitEntry *exit_snapshot = scr_child_exit_snapshot(c->exit_cbs, c->n_exit, &exit_held);
+    for (size_t i = 0; i < exit_held; i++) {
+      exit_snapshot[i].fn(exit_snapshot[i].cb, c->has_code, c->code, c->exit_signal);
       if (scr_exc_pending()) break;
     }
+    scr_child_exit_snapshot_release(exit_snapshot, exit_held);
 #ifdef SCR_CHILD_STREAM_FLOW
     if (!scr_exc_pending() && c->exec_cb != NULL) {
       scr_child_flow_exec_flush(c->out_stream);
@@ -3890,6 +4117,11 @@ void scr_children_poll(void) {
   ScrChild **link = &scr_children;
   while (*link) {
     ScrChild *c = *link;
+    /* Node drains the checkpoint after every callback: a tick a callback
+     * in this pass queued (an IPC 'disconnect' handler's late send) runs
+     * before this pass delivers a terminal event. Defer the sweep; the
+     * loop drains the queue and polls again. */
+    if (scr_loop_has_ready()) return;
     bool settle = false;
     if (c->state == SCR_CHILD_SPAWN_FAILED) {
       scr_children_unwatched--;
@@ -4070,7 +4302,8 @@ ScrChild *scr_exec_file_cwd(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/,
  * callback has been moved in, so a throw path releases it first. */
 ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/,
                              ScrExecFileFn fn, bool shell, ScrStr *cwd, bool has_env,
-                             ScrArr *env_pairs, double timeout_ms, ScrStr *kill_signal) {
+                             ScrArr *env_pairs, double timeout_ms, ScrStr *kill_signal,
+                             const ScrDyn *signal, bool has_signal, ScrAbortAddFn add) {
   /* Consume the armed maxBuffer before the first throw path: a rejected
    * option must not leave its limit for the next unrelated capture. */
   double max_buffer = scr_child_max_take();
@@ -4091,8 +4324,21 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
     free(msg);
     return NULL;
   }
+  /* Node's spawn validates options.signal after the execFile options: an
+   * AbortSignal instance, or the property TypeError. An undefined value is
+   * absent, as validateAbortSignal treats it. */
+  bool has_abort = has_signal && signal != NULL && signal->kind != SCR_DYN_UNDEF;
+  if (has_abort && (signal->kind != SCR_DYN_HANDLE ||
+                    signal->v.handle.tag != SCR_DYNH_ABORT_SIGNAL)) {
+    scr_closure_release(cb);
+    scr_dyn_prop_type_fail("options.signal", "an instance of AbortSignal", signal);
+    return NULL;
+  }
   ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, has_env,
                                env_pairs, cwd);
+  /* The signal an abort sends: killSignal, resolved above (Node kills with
+   * the same one on timeout and abort). */
+  c->kill_signo = signo;
   c->exec_cb = cb;
   c->exec_fn = fn;
   c->exec_file = scr_str_retain(cmd);
@@ -4109,6 +4355,10 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
     c->deadline_ms = scr_now_ms() + delay;
     c->deadline_signo = signo;
   }
+  /* Node's spawn subscribes to options.signal: an already-aborted signal
+   * fires on the next tick (after 'spawn'), another fires its abort
+   * listener; exec's callback receives the AbortError in place of exit. */
+  if (has_abort) scr_child_arm_signal(c, (ScrDyn *)signal, add);
   return c;
 }
 #endif /* SCR_CHILD_CP_OPTIONS */
@@ -5516,6 +5766,9 @@ struct ScrChild {
   ScrChildErrEntry *err_cbs;
   size_t n_err, cap_err;
   ScrClosure *exec_cb;
+  /* exec/execFile's callback ran (the exit path or an abort): Node's
+   * exithandler guard, so a killed child's close does not call it twice. */
+  bool exec_fired;
   ScrExecFileFn exec_fn;
   ScrStr *exec_display;
   ScrStr *exec_file; /* the spawned file and its arguments (+1 each), for */
@@ -5955,6 +6208,40 @@ static ScrChildStream *scr_child_stream_new(int fd) {
   s->next = scr_child_streams;
   scr_child_streams = scr_child_stream_retain(s);
   return s;
+}
+
+/* A failed spawn's husk: the pipe can never deliver to a program that
+ * never had a child, so drop the registry's reference (the ended sweep
+ * would do it only for an armed stream, which a husk never becomes), close
+ * the read end, and answer EOF from here on. The child's own reference
+ * keeps the husk object for child.stdout/stderr reads. */
+static void scr_child_stream_fail_end(ScrChildStream *s) {
+  if (s == NULL || s->fd < 0) return;
+  /* Both write ends closed with the failure, so the pipe is at EOF. A husk
+   * with a consumer is armed and the loop's read path delivers Node's
+   * 'end' and closes it; one without a consumer has nothing to deliver and
+   * would sit in the registry forever, so it is ended right here. */
+  if (s->n_end > 0 || s->n_data > 0) {
+    /* A consumer subscribes: start the capture the loop reads through, so
+     * the pipe's EOF is actually read, 'end' fires and the stream ends
+     * (arming alone registers readiness but never reads a husk nobody
+     * pulled from, which left 'end'-only consumers leaking). */
+    scr_child_stream_capture_begin(s);
+    return;
+  }
+  ScrChildStream **link = &scr_child_streams;
+  while (*link != NULL) {
+    if (*link == s) {
+      *link = s->next;
+      s->next = NULL;
+      scr_child_stream_release(s); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+  close(s->fd);
+  s->fd = -1;
+  s->eof = true;
 }
 
 static void scr_child_stream_capture_begin(ScrChildStream *s) {
@@ -7432,7 +7719,8 @@ static ScrError *scr_exec_file_error(ScrChild *c, ScrStr *stderr_value) {
 }
 
 static void scr_exec_file_fire(ScrChild *c) {
-  if (c->exec_cb == NULL || c->exec_fn == NULL) return;
+  if (c->exec_fired || c->exec_cb == NULL || c->exec_fn == NULL) return;
+  c->exec_fired = true;
   ScrStr *out = scr_child_stream_capture_value(c->out_stream);
   ScrStr *err = scr_child_stream_capture_value(c->err_stream);
   ScrError *error = scr_exec_file_error(c, err);
@@ -7859,6 +8147,29 @@ void scr_child_bridge_stream_closed(ScrChild *c) {
 
 static void scr_child_fire_close_in(ScrChild *c);
 
+/* The exit/close lists an emission delivers to, retained one reference each:
+ * a listener that removes listeners (removeAllListeners included) from its
+ * callback empties the live registry but cannot end the array under the
+ * loop, and every listener the emission began with still runs — Node's
+ * snapshot semantics. */
+static ScrChildExitEntry *scr_child_exit_snapshot(ScrChildExitEntry *entries, size_t n,
+                                                  size_t *held) {
+  *held = n;
+  if (n == 0) return NULL;
+  ScrChildExitEntry *snapshot = malloc(n * sizeof *snapshot);
+  if (snapshot == NULL) scr_child_oom();
+  for (size_t i = 0; i < n; i++) {
+    snapshot[i].cb = scr_closure_retain(entries[i].cb);
+    snapshot[i].fn = entries[i].fn;
+  }
+  return snapshot;
+}
+
+static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t n) {
+  for (size_t i = 0; i < n; i++) scr_closure_release(snapshot[i].cb);
+  free(snapshot);
+}
+
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
   ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
@@ -7875,11 +8186,14 @@ static void scr_child_fire_close_in(ScrChild *c) {
   /* Node counts the channel toward 'close' only through its EOF read; a
    * channel disconnected from this side never reports one, so 'close'
    * never fires. */
-  size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : c->n_close;
+  size_t held = 0;
+  ScrChildExitEntry *snapshot = scr_child_exit_snapshot(c->close_cbs, c->n_close, &held);
+  size_t n = scr_ipc_close_dropped(c->ipc) ? 0 : held;
   for (size_t i = 0; i < n; i++) {
-    c->close_cbs[i].fn(c->close_cbs[i].cb, has_code, code, c->exit_signal);
+    snapshot[i].fn(snapshot[i].cb, has_code, code, c->exit_signal);
     if (scr_exc_pending()) break;
   }
+  scr_child_exit_snapshot_release(snapshot, held);
   scr_child_drop_close_listeners(c);
   scr_child_release(c); /* the closing/settle registry's reference */
 }
@@ -7940,6 +8254,10 @@ static void scr_child_settle_in(ScrChild *c) {
     if (!scr_exc_pending()) scr_child_stream_drain_now(c->out_stream);
     if (!scr_exc_pending()) scr_child_stream_drain_now(c->err_stream);
     if (!scr_exc_pending()) scr_ipc_settle(c->ipc);
+    /* The IPC drain can observe the channel's EOF and emit 'disconnect';
+     * its handler may queue a nextTick (Node drains it before the exit
+     * callback this settle is about to deliver). */
+    if (!scr_exc_pending() && scr_loop_has_ready()) (void)scr_loop_drain_checkpoint();
   }
   if (!scr_exc_pending()) {
     scr_child_writer_child_settled(c->in_stream);
@@ -7954,6 +8272,8 @@ static void scr_child_settle_in(ScrChild *c) {
     return;
   }
   if (c->state == SCR_CHILD_SPAWN_FAILED) {
+    scr_fail_end_schedule(c->out_stream);
+    scr_fail_end_schedule(c->err_stream);
     if (c->n_err == 0 && c->exec_cb == NULL) {
       /* Node: an 'error' event with no listener is an uncaught throw.
        * _Exit skips atexit handlers (the RC audit above all) on purpose —
@@ -7973,10 +8293,22 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    for (size_t i = 0; i < c->n_err; i++) {
-      c->err_cbs[i].fn(c->err_cbs[i].cb, c->err_msg);
+    size_t err_held = c->n_err;
+    ScrChildErrEntry *err_snapshot = NULL;
+    if (err_held > 0) {
+      err_snapshot = malloc(err_held * sizeof *err_snapshot);
+      if (err_snapshot == NULL) scr_child_oom();
+      for (size_t i = 0; i < err_held; i++) {
+        err_snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
+        err_snapshot[i].fn = c->err_cbs[i].fn;
+      }
+    }
+    for (size_t i = 0; i < err_held; i++) {
+      err_snapshot[i].fn(err_snapshot[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
+    for (size_t i = 0; i < err_held; i++) scr_closure_release(err_snapshot[i].cb);
+    free(err_snapshot);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);
@@ -7984,10 +8316,13 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_err_code = NULL;
     if (!scr_exc_pending()) scr_exec_file_fire(c);
   } else {
-    for (size_t i = 0; i < c->n_exit; i++) {
-      c->exit_cbs[i].fn(c->exit_cbs[i].cb, c->has_code, c->code, c->exit_signal);
+    size_t exit_held = 0;
+    ScrChildExitEntry *exit_snapshot = scr_child_exit_snapshot(c->exit_cbs, c->n_exit, &exit_held);
+    for (size_t i = 0; i < exit_held; i++) {
+      exit_snapshot[i].fn(exit_snapshot[i].cb, c->has_code, c->code, c->exit_signal);
       if (scr_exc_pending()) break;
     }
+    scr_child_exit_snapshot_release(exit_snapshot, exit_held);
 #ifdef SCR_CHILD_STREAM_FLOW
     if (!scr_exc_pending() && c->exec_cb != NULL) {
       scr_child_flow_exec_flush(c->out_stream);
@@ -8126,6 +8461,11 @@ void scr_children_poll(void) {
   ScrChild **link = &scr_children;
   while (*link) {
     ScrChild *c = *link;
+    /* Node drains the checkpoint after every callback: a tick a callback
+     * in this pass queued (an IPC 'disconnect' handler's late send) runs
+     * before this pass delivers a terminal event. Defer the sweep; the
+     * loop drains the queue and polls again. */
+    if (scr_loop_has_ready()) return;
     bool settle = false;
     if (c->state == SCR_CHILD_SPAWN_FAILED) {
       settle = true;
@@ -8477,7 +8817,8 @@ ScrChild *scr_exec_file_cwd(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/,
  * callback has been moved in, so a throw path releases it first. */
 ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/,
                              ScrExecFileFn fn, bool shell, ScrStr *cwd, bool has_env,
-                             ScrArr *env_pairs, double timeout_ms, ScrStr *kill_signal) {
+                             ScrArr *env_pairs, double timeout_ms, ScrStr *kill_signal,
+                             const ScrDyn *signal, bool has_signal, ScrAbortAddFn add) {
   /* Consume the armed maxBuffer before the first throw path: a rejected
    * option must not leave its limit for the next unrelated capture. */
   double max_buffer = scr_child_max_take();
@@ -8498,8 +8839,21 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
     free(msg);
     return NULL;
   }
+  /* Node's spawn validates options.signal after the execFile options: an
+   * AbortSignal instance, or the property TypeError. An undefined value is
+   * absent, as validateAbortSignal treats it. */
+  bool has_abort = has_signal && signal != NULL && signal->kind != SCR_DYN_UNDEF;
+  if (has_abort && (signal->kind != SCR_DYN_HANDLE ||
+                    signal->v.handle.tag != SCR_DYNH_ABORT_SIGNAL)) {
+    scr_closure_release(cb);
+    scr_dyn_prop_type_fail("options.signal", "an instance of AbortSignal", signal);
+    return NULL;
+  }
   ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, has_env,
                                env_pairs, cwd);
+  /* The signal an abort sends: killSignal, resolved above (Node kills with
+   * the same one on timeout and abort). */
+  c->kill_signo = signo;
   c->exec_cb = cb;
   c->exec_fn = fn;
   c->exec_file = scr_str_retain(cmd);
@@ -8516,6 +8870,10 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
     c->deadline_ms = scr_now_ms() + delay;
     c->deadline_signo = signo;
   }
+  /* Node's spawn subscribes to options.signal: an already-aborted signal
+   * fires on the next tick (after 'spawn'), another fires its abort
+   * listener; exec's callback receives the AbortError in place of exit. */
+  if (has_abort) scr_child_arm_signal(c, (ScrDyn *)signal, add);
   return c;
 }
 #endif /* SCR_CHILD_CP_OPTIONS */
@@ -8632,20 +8990,26 @@ static bool scr_spawn_kill_signal(const ScrDyn *value, int *signo) {
  * gets its call, and a listener added now belongs to the next emit. Each
  * entry is retained for the snapshot, so removing it from the live
  * registry cannot end its lifetime before the call returns. */
-static void scr_child_emit_error_obj(ScrChild *c, ScrError *err) {
-  if (scr_exc_pending()) return;
-  size_t held = c->n_err;
-  if (held == 0) {
-    scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
-                  scr_error_trace_arg());
-    return;
-  }
-  ScrChildErrEntry *snapshot = malloc(held * sizeof *snapshot);
+/* The child's 'error' listeners, snapshotted with one reference each. The
+ * snapshot is what an emission delivers to: a listener that removes another
+ * (or the last) 'error' listener from its callback does not change who the
+ * already-decided emission reaches, exactly as Node's errorhandler and
+ * EventEmitter snapshot do. `*held` is the snapshot's length; NULL when the
+ * child has none. */
+static ScrChildErrEntry *scr_child_error_snapshot(ScrChild *c, size_t *held) {
+  *held = c->n_err;
+  if (*held == 0) return NULL;
+  ScrChildErrEntry *snapshot = malloc(*held * sizeof *snapshot);
   if (snapshot == NULL) scr_child_oom();
-  for (size_t i = 0; i < held; i++) {
+  for (size_t i = 0; i < *held; i++) {
     snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
     snapshot[i].fn = c->err_cbs[i].fn;
   }
+  return snapshot;
+}
+
+/* Delivers `err` to a snapshot from scr_child_error_snapshot and releases it. */
+static void scr_child_emit_error_snapshot(ScrChildErrEntry *snapshot, size_t held, ScrError *err) {
   ScrError *outer = scr_event_error_payload;
   scr_event_error_payload = err;
   for (size_t i = 0; i < held; i++) {
@@ -8657,9 +9021,57 @@ static void scr_child_emit_error_obj(ScrChild *c, ScrError *err) {
   free(snapshot);
 }
 
+static void scr_child_emit_error_obj(ScrChild *c, ScrError *err) {
+  if (scr_exc_pending()) return;
+  size_t held = 0;
+  ScrChildErrEntry *snapshot = scr_child_error_snapshot(c, &held);
+  if (held == 0) {
+    scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
+                  scr_error_trace_arg());
+    return;
+  }
+  scr_child_emit_error_snapshot(snapshot, held, err);
+}
+
 /* abortChildProcess: child.kill(killSignal), then 'error' with Node's
  * AbortError whose cause is signal.reason — only when the kill reached a
  * live child (kill() answers false once the process is gone). */
+/* The bytes a capture holds so far, built the way the exit path builds them
+ * (each arm's scr_child_stream_capture_value does the same). */
+static ScrStr *scr_exec_capture_text(ScrChildStream *s) {
+  return s == NULL || s->capture_len == 0
+      ? scr_str_new("", 0)
+      : scr_str_new((const char *)s->capture_data, s->capture_len);
+}
+
+/* An aborted exec/execFile call: Node's errorhandler hands the callback the
+ * AbortError — with cmd set — along with the stdout and stderr collected so
+ * far, and the child's own 'error' listeners then receive that same error
+ * object (Node emits once, and exec's internal listener is the callback).
+ * The exit path never calls the callback again; the callback (the maxBuffer
+ * wrapper included) is invoked once. */
+static void scr_exec_abort_deliver(ScrChild *c, ScrDyn *reason) {
+  if (c->exec_fired || c->exec_cb == NULL || c->exec_fn == NULL) return;
+  c->exec_fired = true;
+  ScrError *error = scr_error_abort(reason);
+  scr_child_error_cmd(error, c->exec_display->data);
+  /* The listeners that exist at the abort are the ones that hear the error,
+   * even when the callback removes them: Node captures its 'error' listeners
+   * before the callback runs. This reference keeps the error alive across the
+   * callback's move; no listener means no emission (exec's callback is the
+   * one that ran). */
+  size_t heard_count = 0;
+  ScrChildErrEntry *heard_listeners = scr_child_error_snapshot(c, &heard_count);
+  ScrError *heard = heard_count > 0 ? scr_error_retain(error) : NULL;
+  ScrStr *out = scr_exec_capture_text(c->out_stream);
+  ScrStr *err = scr_exec_capture_text(c->err_stream);
+  c->exec_fn(c->exec_cb, error, out, err); /* error/out/err move */
+  if (heard != NULL) {
+    scr_child_emit_error_snapshot(heard_listeners, heard_count, heard);
+    scr_error_release(heard);
+  }
+}
+
 static void scr_child_abort_fire(ScrChild *c) {
   if (c->abort_fired || c->settled) return;
   c->abort_fired = true;
@@ -8670,6 +9082,14 @@ static void scr_child_abort_fire(ScrChild *c) {
     ScrStr *key = scr_str_new("reason", 6);
     reason = scr_dyn_handle_key_get(c->abort_signal, key);
     scr_str_release(key);
+  }
+  if (c->exec_fn != NULL) {
+    /* exec/execFile: the callback carries the AbortError (Node's
+     * errorhandler), and the child's 'error' listeners hear the same
+     * error after it. */
+    scr_exec_abort_deliver(c, reason);
+    scr_dyn_release(reason);
+    return;
   }
   ScrError *error = scr_error_abort(reason);
   scr_dyn_release(reason);
@@ -8705,6 +9125,31 @@ static ScrDyn *scr_child_abort_thunk(ScrClosure *clo, ScrDyn *const *args, size_
   return scr_dyn_retain(scr_dyn_undefined());
 }
 
+/* Node's subscription to options.signal, shared by spawnArmed and the
+ * callback exec/execFile forms (both platforms). */
+static void scr_child_arm_signal(ScrChild *c, ScrDyn *signal, ScrAbortAddFn add) {
+  c->abort_signal = scr_dyn_retain(signal);
+  ScrStr *key = scr_str_new("aborted", 7);
+  ScrDyn *aborted = scr_dyn_handle_key_get(signal, key);
+  scr_str_release(key);
+  bool pre = aborted != NULL && scr_dyn_truthy(aborted);
+  scr_dyn_release(aborted);
+  if (pre) {
+    /* Node: process.nextTick(onAbortListener), after 'spawn': the poll
+     * fires it right after scr_child_fire_spawn. */
+    c->abort_pre = true;
+    return;
+  }
+  if (add == NULL) return;
+  ScrClosure *clo = scr_closure_new((void *)&scr_child_abort_thunk, 1);
+  clo->caps[0] = scr_box_new_obj(&scr_child_retain_v, &scr_child_release_v, NULL);
+  scr_box_set_ref(clo->caps[0], scr_child_retain(c));
+  ScrDyn *listener =
+      scr_dyn_new_func(clo, &scr_child_abort_thunk, 0, "()", "onAbortListener");
+  c->abort_dispose = add(signal, listener);
+  scr_dyn_release(listener);
+}
+
 /* cp.spawn with `timeout`, `killSignal` and `signal` (the
  * SCR_CHILD_CP_OPTIONS build): scr_spawn_opts plus Node's launch checks,
  * its timeout timer (kill at the deadline; the captures stay, unlike
@@ -8736,27 +9181,7 @@ ScrChild *scr_spawn_armed(ScrStr *cmd, ScrArr *args, double in_mode, double out_
     c->deadline_ms = scr_now_ms() + delay;
     c->deadline_signo = signo;
   }
-  if (has_signal) {
-    c->abort_signal = scr_dyn_retain(signal);
-    ScrStr *key = scr_str_new("aborted", 7);
-    ScrDyn *aborted = scr_dyn_handle_key_get(signal, key);
-    scr_str_release(key);
-    bool pre = aborted != NULL && scr_dyn_truthy(aborted);
-    scr_dyn_release(aborted);
-    if (pre) {
-      /* Node: process.nextTick(onAbortListener), after 'spawn': the poll
-       * fires it right after scr_child_fire_spawn. */
-      c->abort_pre = true;
-    } else if (add != NULL) {
-      ScrClosure *clo = scr_closure_new((void *)&scr_child_abort_thunk, 1);
-      clo->caps[0] = scr_box_new_obj(&scr_child_retain_v, &scr_child_release_v, NULL);
-      scr_box_set_ref(clo->caps[0], scr_child_retain(c));
-      ScrDyn *listener =
-          scr_dyn_new_func(clo, &scr_child_abort_thunk, 0, "()", "onAbortListener");
-      c->abort_dispose = add(signal, listener);
-      scr_dyn_release(listener);
-    }
-  }
+  if (has_signal) scr_child_arm_signal(c, signal, add);
   return c;
 }
 #endif /* SCR_CHILD_CP_OPTIONS */
@@ -9389,6 +9814,7 @@ typedef struct {
   ScrClosure *cb;
   ScrIpcMessageFn fn;
   bool once;
+  uint64_t id; /* identifies the registration when a once entry leaves */
 } ScrIpcMessageEntry;
 
 typedef struct {
@@ -9422,6 +9848,11 @@ struct ScrIpc {
   size_t n_pending, cap_pending;
   ScrIpcMessageEntry *message_ls;
   size_t n_message, cap_message;
+  uint64_t next_message_id;
+  /* An explicit process.channel.ref()/unref() pins the ref state: listener
+   * additions and removals no longer move it, as in Node. */
+  bool explicit_ref;
+  bool explicit_state;
   ScrIpcDisconnectEntry *disconnect_ls;
   size_t n_disconnect, cap_disconnect;
   ScrIpcSendEntry *send_cbs;
@@ -9639,16 +10070,98 @@ static void scr_ipc_add_send(ScrIpc *ipc, ScrClosure *cb, ScrIpcSendFn fn) {
   ipc->send_cbs[ipc->n_send++] = (ScrIpcSendEntry){cb, fn, scr_als_capture()};
 }
 
+/* A send on a channel that is already closed. Node's send checks
+ * `connected` before touching the channel and, when it is false, answers
+ * false and calls the callback on the NEXT TICK with
+ * ERR_IPC_CHANNEL_CLOSED — the write queue never sees it. Queuing the
+ * completion behind a channel-service pass instead (the open channel's
+ * path) delays it past the disconnect handler's checkpoint, so a child's
+ * 'exit' can overtake it (cluster-primary-worker-messages.cjs). */
+typedef struct {
+  ScrClosure *cb;
+  ScrIpcSendFn fn;
+  ScrError *error; /* +1, the callback takes it */
+  ScrAlsCtx *ctx;
+} ScrIpcClosedSend;
+
+static SCR_TL ScrIpcClosedSend *scr_ipc_closed_sends = NULL;
+static SCR_TL size_t scr_ipc_closed_n = 0;
+
+/* One tick delivers one send's completion: Node's send queues a
+ * process.nextTick per callback, so a user nextTick scheduled between two
+ * sends runs between those callbacks. Draining the whole queue in the
+ * first send's tick would put both callbacks ahead of that user tick. */
+static void scr_ipc_closed_send_tick(void) {
+  if (scr_ipc_closed_n == 0) return;
+  ScrIpcClosedSend entry = scr_ipc_closed_sends[0];
+  memmove(scr_ipc_closed_sends, scr_ipc_closed_sends + 1,
+          (scr_ipc_closed_n - 1) * sizeof *scr_ipc_closed_sends);
+  scr_ipc_closed_n--;
+  if (!scr_exc_pending()) {
+    ScrAlsCtx *prev = scr_als_dispatch_enter(entry.ctx);
+    entry.fn(entry.cb, entry.error); /* takes the error */
+    scr_als_dispatch_leave(prev);
+  } else {
+    scr_error_release(entry.error);
+  }
+  scr_closure_release(entry.cb);
+  scr_als_ctx_release(entry.ctx);
+  if (scr_ipc_closed_n == 0) {
+    free(scr_ipc_closed_sends);
+    scr_ipc_closed_sends = NULL;
+  }
+}
+
+static void scr_ipc_closed_sends_teardown(void);
+
+static void scr_ipc_queue_closed_send(ScrStr *send_error, ScrClosure *cb,
+                                      ScrIpcSendFn fn) {
+  ScrIpcClosedSend *items =
+      realloc(scr_ipc_closed_sends, (scr_ipc_closed_n + 1) * sizeof *items);
+  if (!items) scr_trap("out of memory");
+  scr_ipc_closed_sends = items;
+  ScrStr *message = send_error != NULL
+                        ? scr_str_retain(send_error)
+                        : scr_str_new("Channel closed", sizeof("Channel closed") - 1);
+  ScrError *error = scr_error_new(0, message);
+  scr_str_release(message);
+  scr_error_set_code(error, "ERR_IPC_CHANNEL_CLOSED");
+  items[scr_ipc_closed_n++] = (ScrIpcClosedSend){cb, fn, error, scr_als_capture()};
+  /* The teardown hook registers on first use rather than from a unit
+   * constructor: a constructor is a link root, and it would keep this
+   * unit's closed-send queue reachable in every program that links the
+   * runtime pack (the tree-shaking contract). */
+  if (scr_raw_tick_teardown_hook == NULL) {
+    scr_raw_tick_teardown_hook = scr_ipc_closed_sends_teardown;
+  }
+  /* One tick per send, FIFO among the ticks the program queues itself. */
+  scr_next_tick_raw(&scr_ipc_closed_send_tick);
+}
+
+/* A thread that stops before its queued closed-send ticks run (a worker
+ * that exits from a disconnect handler) drops the markers; the queue the
+ * marker would have drained owns a callback, an error and an async context
+ * per entry, so release them here. */
+static void scr_ipc_closed_sends_teardown(void) {
+  for (size_t i = 0; i < scr_ipc_closed_n; i++) {
+    scr_closure_release(scr_ipc_closed_sends[i].cb);
+    scr_error_release(scr_ipc_closed_sends[i].error);
+    scr_als_ctx_release(scr_ipc_closed_sends[i].ctx);
+  }
+  scr_ipc_closed_n = 0;
+  free(scr_ipc_closed_sends);
+  scr_ipc_closed_sends = NULL;
+  if (scr_raw_tick_teardown_hook == scr_ipc_closed_sends_teardown) {
+    scr_raw_tick_teardown_hook = NULL;
+  }
+}
+
 static bool scr_ipc_send(ScrIpc *ipc, ScrStr *json, ScrClosure *cb,
                          ScrIpcSendFn fn) {
   if (!ipc || !ipc->connected) {
     if (cb) {
       if (ipc) {
-        scr_ipc_add_send(ipc, cb, fn);
-        if (ipc->send_error == NULL) {
-          ipc->send_error = scr_str_new("Channel closed", sizeof("Channel closed") - 1);
-        }
-        scr_ipc_register(ipc);
+        scr_ipc_queue_closed_send(ipc->send_error, cb, fn);
       } else {
         ScrStr *message = scr_str_new("Channel closed", sizeof("Channel closed") - 1);
         ScrError *error = scr_error_new(0, message);
@@ -9680,6 +10193,8 @@ static void scr_ipc_disconnect(ScrIpc *ipc) {
   scr_child_writer_end(ipc->writer);
 }
 
+static void scr_ipc_listener_balance(ScrIpc *ipc);
+
 static void scr_ipc_add_message(ScrIpc *ipc, ScrClosure *cb,
                                 ScrIpcMessageFn fn, bool once) {
   if (!ipc || ipc->disconnect_emitted) {
@@ -9691,8 +10206,9 @@ static void scr_ipc_add_message(ScrIpc *ipc, ScrClosure *cb,
     ipc->message_ls = realloc(ipc->message_ls, ipc->cap_message * sizeof(*ipc->message_ls));
     if (!ipc->message_ls) scr_trap("out of memory");
   }
-  ipc->message_ls[ipc->n_message++] = (ScrIpcMessageEntry){cb, fn, once};
+  ipc->message_ls[ipc->n_message++] = (ScrIpcMessageEntry){cb, fn, once, ++ipc->next_message_id};
   scr_ipc_arm(ipc);
+  scr_ipc_listener_balance(ipc);
 }
 
 static void scr_ipc_add_disconnect(ScrIpc *ipc, ScrClosure *cb, bool once) {
@@ -9708,15 +10224,62 @@ static void scr_ipc_add_disconnect(ScrIpc *ipc, ScrClosure *cb, bool once) {
   }
   ipc->disconnect_ls[ipc->n_disconnect++] = (ScrIpcDisconnectEntry){cb, once};
   scr_ipc_arm(ipc);
+  scr_ipc_listener_balance(ipc);
 }
 
-static void scr_ipc_remove_message_once(ScrIpc *ipc, ScrClosure *cb) {
+/* The process-level channel follows Node's listener ref counting: the
+ * channel is ref'd while any message or disconnect listener exists, and
+ * unref'd once the last one leaves, so a child whose listeners are all
+ * removed exits instead of waiting on the channel. */
+static void scr_ipc_listener_balance(ScrIpc *ipc) {
+  if (ipc != scr_process_ipc || !ipc->connected || ipc->reader == NULL) return;
+  if (ipc->explicit_ref) {
+    scr_child_stream_chan_state(ipc->reader, ipc->explicit_state);
+    return;
+  }
+  scr_child_stream_chan_state(ipc->reader, ipc->n_message + ipc->n_disconnect > 0);
+}
+
+/* A once registration leaves the list when its message is dispatched. The
+ * ID names that exact registration: a listener the program re-registers
+ * during the dispatch appends a new entry, which this removal must not
+ * take (Node removes the once wrapper it is running, not a later one). */
+static void scr_ipc_remove_message_once(ScrIpc *ipc, uint64_t id) {
   for (size_t i = 0; i < ipc->n_message; i++) {
-    if (ipc->message_ls[i].cb != cb || !ipc->message_ls[i].once) continue;
+    if (ipc->message_ls[i].id != id) continue;
     scr_closure_release(ipc->message_ls[i].cb);
     memmove(ipc->message_ls + i, ipc->message_ls + i + 1,
             (ipc->n_message - i - 1) * sizeof(*ipc->message_ls));
     ipc->n_message--;
+    scr_ipc_listener_balance(ipc);
+    return;
+  }
+}
+
+/* process.off / removeListener on the channel's message listeners. Node
+ * removes the most recently added listener that is the same function, so the
+ * scan runs from the end. The argument closure is borrowed: the caller keeps
+ * its reference, and only a matching registered entry is released. */
+static void scr_ipc_remove_message(ScrIpc *ipc, ScrClosure *cb) {
+  for (size_t i = ipc->n_message; i-- > 0;) {
+    if (!scr_closure_identity_equal(ipc->message_ls[i].cb, cb)) continue;
+    scr_closure_release(ipc->message_ls[i].cb);
+    memmove(ipc->message_ls + i, ipc->message_ls + i + 1,
+            (ipc->n_message - i - 1) * sizeof(*ipc->message_ls));
+    ipc->n_message--;
+    scr_ipc_listener_balance(ipc);
+    return;
+  }
+}
+
+static void scr_ipc_remove_disconnect(ScrIpc *ipc, ScrClosure *cb) {
+  for (size_t i = ipc->n_disconnect; i-- > 0;) {
+    if (!scr_closure_identity_equal(ipc->disconnect_ls[i].cb, cb)) continue;
+    scr_closure_release(ipc->disconnect_ls[i].cb);
+    memmove(ipc->disconnect_ls + i, ipc->disconnect_ls + i + 1,
+            (ipc->n_disconnect - i - 1) * sizeof(*ipc->disconnect_ls));
+    ipc->n_disconnect--;
+    scr_ipc_listener_balance(ipc);
     return;
   }
 }
@@ -9772,7 +10335,7 @@ static void scr_ipc_fire_messages_in(ScrIpc *ipc) {
       scr_closure_retain(snapshot[i].cb);
     }
     for (size_t i = 0; i < count; i++) {
-      if (snapshot[i].once) scr_ipc_remove_message_once(ipc, snapshot[i].cb);
+      if (snapshot[i].once) scr_ipc_remove_message_once(ipc, snapshot[i].id);
       if (!scr_exc_pending()) snapshot[i].fn(snapshot[i].cb, message);
       scr_closure_release(snapshot[i].cb);
     }
@@ -9870,20 +10433,32 @@ static void scr_ipc_service_one(ScrIpc *ipc) {
   if (!scr_exc_pending()) scr_ipc_fire_disconnect(ipc);
 }
 
+/* Unlink a channel by identity. A callback serviced in this pass can fork
+ * a replacement worker, whose channel is pushed at the head of scr_ipcs;
+ * writing the slot the iteration read would drop that new channel — its
+ * 'online', messages and close would never be serviced, and the
+ * registry's reference would leak. */
+static void scr_ipc_unregister(ScrIpc *ipc) {
+  for (ScrIpc **link = &scr_ipcs; *link != NULL; link = &(*link)->next) {
+    if (*link != ipc) continue;
+    *link = ipc->next;
+    ipc->next = NULL;
+    ipc->registered = false;
+    scr_ipc_release(ipc); /* service-registry reference */
+    return;
+  }
+}
+
 static void scr_ipc_service(void) {
-  ScrIpc **link = &scr_ipcs;
-  while (*link) {
-    ScrIpc *ipc = *link;
+  /* The callback may append at the head, so hold the next channel rather
+   * than a list slot across it. */
+  ScrIpc *ipc = scr_ipcs;
+  while (ipc != NULL) {
+    ScrIpc *next = ipc->next;
     scr_ipc_service_one(ipc);
-    if (ipc->disconnect_emitted && ipc->n_send == 0) {
-      *link = ipc->next;
-      ipc->next = NULL;
-      ipc->registered = false;
-      scr_ipc_release(ipc); /* service-registry reference */
-    } else {
-      link = &ipc->next;
-    }
+    if (ipc->disconnect_emitted && ipc->n_send == 0) scr_ipc_unregister(ipc);
     if (scr_exc_pending()) return;
+    ipc = next;
   }
 }
 
@@ -10109,6 +10684,19 @@ void scr_process_ipc_on_disconnect(ScrClosure *cb, bool once) {
   scr_ipc_add_disconnect(scr_process_ipc, cb, once);
 }
 
+/* process.off(event, listener) / removeListener: the listener is borrowed,
+ * and a process without a channel has no registry to remove from (Node
+ * answers the same: nothing was registered, so nothing is removed). */
+void scr_process_ipc_off_message(ScrClosure *cb) {
+  if (scr_process_ipc == NULL) return;
+  scr_ipc_remove_message(scr_process_ipc, cb);
+}
+
+void scr_process_ipc_off_disconnect(ScrClosure *cb) {
+  if (scr_process_ipc == NULL) return;
+  scr_ipc_remove_disconnect(scr_process_ipc, cb);
+}
+
 /* process.channel — Node's Control in a forked child: the cached object
  * with ref()/unref() while the channel is open, undefined in a process
  * that never had one, and null once it is gone (local or remote
@@ -10130,8 +10718,11 @@ static ScrDyn *scr_channel_ref_thunk(ScrClosure *clo, ScrDyn *const *args, size_
   /* A disconnected channel is closed: ref/unref on a captured object are
    * no-ops (uv_ref on a closed handle), and process.channel itself reads
    * null. */
-  if (scr_process_ipc != NULL && scr_process_ipc->connected)
+  if (scr_process_ipc != NULL && scr_process_ipc->connected) {
+    scr_process_ipc->explicit_ref = true;
+    scr_process_ipc->explicit_state = true;
     scr_child_stream_chan_state(scr_process_ipc->reader, true);
+  }
   return scr_dyn_undefined();
 }
 
@@ -10139,8 +10730,11 @@ static ScrDyn *scr_channel_unref_thunk(ScrClosure *clo, ScrDyn *const *args, siz
   (void)clo;
   (void)args;
   (void)argc;
-  if (scr_process_ipc != NULL && scr_process_ipc->connected)
+  if (scr_process_ipc != NULL && scr_process_ipc->connected) {
+    scr_process_ipc->explicit_ref = true;
+    scr_process_ipc->explicit_state = false;
     scr_child_stream_chan_state(scr_process_ipc->reader, false);
+  }
   return scr_dyn_undefined();
 }
 
@@ -10204,18 +10798,33 @@ static ScrDyn *scr_child_bridge_readable(ScrChildStream *reader, ScrDyn **cached
   }
   if (!*cached) {
     ScrStream *stream = scr_child_stream_ops->readable("Socket");
-    scr_child_stream_on_data(reader, scr_child_bridge_callback(stream, (void *)scr_child_bridge_data),
-        scr_child_bridge_data, false);
-    scr_child_stream_on_end(reader, scr_child_bridge_callback(stream, (void *)scr_child_bridge_end), false);
-    /* the child's 'close' waits for this stream to close */
-    reader->bridge = scr_child_stream_ops->retain(stream);
-    if (reader->child) {
-      /* Node's maybeClose runs the child's 'close' inside the stdio
-       * stream's 'close'; this listener comes before the program's. */
-      ScrClosure *closed = scr_closure_new((void *)scr_child_bridge_closed_inv, 1);
-      closed->caps[0] = scr_box_new_obj(&scr_child_retain_v, &scr_child_release_v, NULL);
-      scr_box_set_ref(closed->caps[0], scr_child_retain(reader->child));
-      scr_child_stream_ops->on_close(stream, closed);
+    if (reader->eof) {
+      /* The reader already reached EOF, so the data/end subscriptions below
+       * would be discarded. A bridge created now must not become the child's
+       * outstanding stdio stream: the child's 'close' would wait for a stream
+       * whose read side is gone, and the close listener below would hold the
+       * child in a cycle the collector cannot trace. The stream still reports
+       * Node's end for a child that is running (its close not yet fired); a
+       * child that already closed leaves the late stream inert, as Node's
+       * stdio does. */
+      if (reader->child != NULL && !reader->child->close_done)
+        scr_child_stream_ops->end(stream);
+    } else {
+      scr_child_stream_on_data(reader,
+          scr_child_bridge_callback(stream, (void *)scr_child_bridge_data),
+          scr_child_bridge_data, false);
+      scr_child_stream_on_end(reader,
+          scr_child_bridge_callback(stream, (void *)scr_child_bridge_end), false);
+      /* the child's 'close' waits for this stream to close */
+      reader->bridge = scr_child_stream_ops->retain(stream);
+      if (reader->child) {
+        /* Node's maybeClose runs the child's 'close' inside the stdio
+         * stream's 'close'; this listener comes before the program's. */
+        ScrClosure *closed = scr_closure_new((void *)scr_child_bridge_closed_inv, 1);
+        closed->caps[0] = scr_box_new_obj(&scr_child_retain_v, &scr_child_release_v, NULL);
+        scr_box_set_ref(closed->caps[0], scr_child_retain(reader->child));
+        scr_child_stream_ops->on_close(stream, closed);
+      }
     }
     *cached = scr_child_readable_box(stream);
     scr_child_stream_ops->release(stream);
@@ -10491,6 +11100,43 @@ static bool scr_child_dyn_matches(ScrClosure *cb, void *fire, const ScrDyn *fn) 
   return matches;
 }
 
+/* Drops one lifecycle list's listeners (removeAllListeners' named form and
+ * its all-events form): spawn entries are bare closures, the others carry
+ * their typed invoke alongside. */
+/* Node's listener-filtered count: a checked-dynamic registration matches
+ * its original function; a typed registration matches by the closure
+ * identity the lifecycle unit removes by (an adapter keeps its original's
+ * identity). */
+static bool scr_child_entry_matches_fn(ScrClosure *cb, void *fire, const ScrDyn *fn) {
+  if (scr_child_dyn_matches(cb, fire, fn)) return true;
+  return cb->fn != fire && fn->kind == SCR_DYN_FUNC &&
+         scr_closure_identity_equal(cb, fn->v.fn.clo);
+}
+
+static void scr_child_dyn_clear(ScrChild *c, int kind) {
+  if (kind == 1) {
+    for (size_t i = 0; i < c->n_spawn; i++) scr_closure_release(c->spawn_cbs[i]);
+    free(c->spawn_cbs);
+    c->spawn_cbs = NULL;
+    c->n_spawn = c->cap_spawn = 0;
+  } else if (kind == 4) {
+    for (size_t i = 0; i < c->n_err; i++) scr_closure_release(c->err_cbs[i].cb);
+    free(c->err_cbs);
+    c->err_cbs = NULL;
+    c->n_err = c->cap_err = 0;
+  } else if (kind == 3) {
+    for (size_t i = 0; i < c->n_close; i++) scr_closure_release(c->close_cbs[i].cb);
+    free(c->close_cbs);
+    c->close_cbs = NULL;
+    c->n_close = c->cap_close = 0;
+  } else {
+    for (size_t i = 0; i < c->n_exit; i++) scr_closure_release(c->exit_cbs[i].cb);
+    free(c->exit_cbs);
+    c->exit_cbs = NULL;
+    c->n_exit = c->cap_exit = 0;
+  }
+}
+
 static ScrDyn *scr_child_dyn_invoke(
     void *h, ScrDyn *self, const char *method,
     ScrDyn *const *args, size_t argc, const char *what) {
@@ -10559,6 +11205,62 @@ static ScrDyn *scr_child_dyn_invoke(
       }
       return scr_dyn_retain(self);
     }
+  }
+  /* Node's removal and count over the four lifecycle lists (the whole
+   * vocabulary the checked-dynamic dispatcher stores). removeAllListeners
+   * with NO argument clears every event; a string names one (an unknown
+   * name, undefined, null or any other type is Node's no-op); the call
+   * answers the child. listenerCount answers the event's listeners, and 0
+   * for an unknown name or a type that is not a string (Node's answer for
+   * a number, null, undefined or no argument). Every other method keeps the
+   * refusal below. */
+  if (!strcmp(method, "removeAllListeners")) {
+    const ScrDyn *event = argc ? args[0] : scr_dyn_undefined();
+    if (argc == 0) {
+      scr_child_dyn_clear(child, 1);
+      scr_child_dyn_clear(child, 2);
+      scr_child_dyn_clear(child, 3);
+      scr_child_dyn_clear(child, 4);
+    } else if (event->kind == SCR_DYN_STR) {
+      const ScrStr *name = event->v.str;
+      if (name->len == 5 && !memcmp(name->data, "spawn", 5)) scr_child_dyn_clear(child, 1);
+      else if (name->len == 4 && !memcmp(name->data, "exit", 4)) scr_child_dyn_clear(child, 2);
+      else if (name->len == 5 && !memcmp(name->data, "close", 5)) scr_child_dyn_clear(child, 3);
+      else if (name->len == 5 && !memcmp(name->data, "error", 5)) scr_child_dyn_clear(child, 4);
+    }
+    return scr_dyn_retain(self);
+  }
+  if (!strcmp(method, "listenerCount")) {
+    const ScrDyn *event = argc ? args[0] : scr_dyn_undefined();
+    if (event->kind != SCR_DYN_STR) return scr_dyn_new_num(0);
+    const ScrStr *name = event->v.str;
+    const ScrDyn *fn = argc > 1 ? args[1] : scr_dyn_undefined();
+    size_t n = 0;
+    void *fire = NULL;
+    if (name->len == 5 && !memcmp(name->data, "spawn", 5)) { n = child->n_spawn; fire = (void *)scr_child_dyn_spawn; }
+    else if (name->len == 4 && !memcmp(name->data, "exit", 4)) { n = child->n_exit; fire = (void *)scr_child_dyn_exit; }
+    else if (name->len == 5 && !memcmp(name->data, "close", 5)) { n = child->n_close; fire = (void *)scr_child_dyn_exit; }
+    else if (name->len == 5 && !memcmp(name->data, "error", 5)) { n = child->n_err; fire = (void *)scr_child_dyn_error; }
+    if (fn->kind != SCR_DYN_UNDEF) {
+      /* Node's listener-filtered form: only a function entry matches; a
+       * non-function matches none. */
+      if (fn->kind != SCR_DYN_FUNC) return scr_dyn_new_num(0);
+      n = 0;
+      if (fire == (void *)scr_child_dyn_spawn) {
+        for (size_t i = 0; i < child->n_spawn; i++)
+          if (scr_child_entry_matches_fn(child->spawn_cbs[i], fire, fn)) n++;
+      } else if (fire == (void *)scr_child_dyn_error) {
+        for (size_t i = 0; i < child->n_err; i++)
+          if (scr_child_entry_matches_fn(child->err_cbs[i].cb, fire, fn)) n++;
+      } else if (fire == (void *)scr_child_dyn_exit) {
+        bool close = name->len == 5 && !memcmp(name->data, "close", 5);
+        ScrChildExitEntry *entries = close ? child->close_cbs : child->exit_cbs;
+        size_t total = close ? child->n_close : child->n_exit;
+        for (size_t i = 0; i < total; i++)
+          if (scr_child_entry_matches_fn(entries[i].cb, fire, fn)) n++;
+      }
+    }
+    return scr_dyn_new_num((double)n);
   }
   static const char msg[] = "This ChildProcess method or event has no native lowering";
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");

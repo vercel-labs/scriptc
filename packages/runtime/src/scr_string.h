@@ -197,6 +197,22 @@ bool scr_bytes_encoding_is_utf8(const ScrStr *enc);
 ScrStr *scr_str_alloc_raw(size_t len, size_t cap);
 ScrStr *scr_str_regrow(ScrStr *s, size_t newcap);
 
+/* Node 24's maximum string length in UTF-16 code units: V8's
+ * String::kMaxLength and buffer.constants.MAX_STRING_LENGTH (2^29 - 24).
+ * A result past it throws Node's catchable RangeError "Invalid string
+ * length" instead of trapping the process. SCR_STR_MAX_CAP (2^31 - 1
+ * bytes) sits above the longest UTF-8 encoding of a string at this limit
+ * (three bytes per BMP unit, four per astral pair: under 1.7 GiB). The
+ * macro is overridable so runtime tests can force the limit with a small
+ * value. */
+#ifndef SCR_STR_MAX_UNITS
+#define SCR_STR_MAX_UNITS ((size_t)UINT32_C(0x1fffffe8))
+#endif
+
+/* Whether a string holding `units` UTF-16 code units fits the maximum
+ * length. */
+static inline bool scr_str_units_fit(size_t units) { return units <= SCR_STR_MAX_UNITS; }
+
 static inline ScrStr *scr_str_retain(ScrStr *s) {
   if (s->rc != SIZE_MAX) s->rc++;
   return s;
@@ -232,12 +248,15 @@ ScrStr *scr_str_symbol_key(ScrSym *sym); /* +1; borrows sym */
  * in eventNames(). The pointer lives here, in the always-linked string
  * unit, so neither the emitter nor a symbol-using program references the
  * other unit's data: a program without symbols links scr_symbol.o and a
- * program without emitters links no emitter object. */
+ * program without emitters links no emitter object. `registry` is
+ * Symbol.for, for a unit that interns a registered key without referencing
+ * the symbol unit itself (node:sqlite's DatabaseSync brand). */
 typedef struct ScrSymEventOps {
   ScrSym *(*retain)(ScrSym *sym);
   void (*release)(ScrSym *sym);
   ScrDyn *(*box)(ScrSym *sym);       /* +1 checked-dynamic symbol value */
   ScrStr *(*to_string)(ScrSym *sym); /* +1 "Symbol(desc)" */
+  ScrSym *(*registry)(ScrStr *key);  /* Symbol.for: the interned symbol, +1 */
 } ScrSymEventOps;
 extern const ScrSymEventOps *scr_sym_event_ops;
 static inline bool scr_str_is_symbol_key(const ScrStr *s) { return s->len == SIZE_MAX; }

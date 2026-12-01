@@ -2057,8 +2057,8 @@ static __attribute__((noinline)) size_t scr_u16_to_byte_walk(const ScrStr *s, Sc
     return u16 < s->len ? u16 : s->len;
   }
   scr_sidx_materialize_identity_prefix(s, e);
-  ScrSidxPoint near = scr_sidx_near_u16(s, e, u16);
-  return scr_sidx_walk_from(s, e, near.cu, near.cb, u16, mid, true);
+  ScrSidxPoint anchor = scr_sidx_near_u16(s, e, u16);
+  return scr_sidx_walk_from(s, e, anchor.cu, anchor.cb, u16, mid, true);
 }
 
 static size_t scr_byte_to_u16_walk(const ScrStr *s, ScrSidx *e, size_t byte_off);
@@ -2094,8 +2094,8 @@ static __attribute__((noinline)) size_t scr_byte_to_u16_walk(const ScrStr *s, Sc
    * do not rebuild points that scr_sidx_finish() deliberately discarded. */
   if (s->ascii || e->u16len == s->len) return byte_off;
   scr_sidx_materialize_identity_prefix(s, e);
-  ScrSidxPoint near = scr_sidx_near_byte(s, e, byte_off);
-  size_t cu = near.cu, cb = near.cb;
+  ScrSidxPoint anchor = scr_sidx_near_byte(s, e, byte_off);
+  size_t cu = anchor.cu, cb = anchor.cb;
   /* Unlike unit-to-byte conversion, both endpoints are already exact byte
    * boundaries. Count the whole span with the shared word-wise classifier. */
   if (cb > byte_off)
@@ -2849,6 +2849,15 @@ static ScrStr *scr_str_slice_units(ScrStr *s, ScrSidx *e,
   return r;
 }
 
+/* Node's maximum string length (SCR_STR_MAX_UNITS): every operation in
+ * this unit that can exceed it throws this catchable RangeError instead of
+ * trapping, and returns the empty string generated code never observes (it
+ * polls the pending exception after the call). */
+SCR_COLD static void scr_str_throw_too_long(void) {
+  static const char message[] = "Invalid string length";
+  scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+}
+
 ScrStr *scr_str_repeat(ScrStr *s, double count) {
   double n = scr_to_integer_or_infinity(count);
   if (n < 0 || (isinf(n) && n > 0)) {
@@ -2863,8 +2872,20 @@ ScrStr *scr_str_repeat(ScrStr *s, double count) {
     return scr_str_empty();
   }
   if (n == 0 || s->len == 0) return scr_str_empty();
-  /* n is a finite non-negative integer here. Reject sizes malloc could not
-   * satisfy anyway before the double→size_t conversion can overflow. */
+  /* n is a finite non-negative integer here. Node's maximum length counts
+   * UTF-16 units, and the result holds n times the source's unit length:
+   * compare against the limit divided by that length (integer division,
+   * exact below 2^29), so no count whose byte product would wrap a 64-bit
+   * size can pass. The byte-size guard below compares a double-rounded
+   * SIZE_MAX bound, which admitted "ab".repeat(2^63): its product wrapped
+   * to zero and the source was copied into a zero-capacity buffer. */
+  const size_t units = scr_str_len16(s);
+  if (units != 0 && n > (double)(SCR_STR_MAX_UNITS / units)) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
+  /* Unreachable after the unit check: at most SCR_STR_MAX_UNITS units, and a
+   * legal string carries at most three bytes per unit. */
   if (n > (double)((SIZE_MAX - sizeof(ScrStr) - 1) / s->len)) scr_oom();
   size_t total = (size_t)n * s->len;
   ScrStr *r = scr_str_alloc(total, total);
@@ -3532,9 +3553,15 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
   double target = scr_to_integer_or_infinity(maxLength);
   size_t len16 = scr_str_len16(s);
   if (!(target > (double)len16) || fill->len == 0) return scr_str_retain(s);
-  /* Reject pad sizes malloc could not satisfy before the double→size_t
-   * conversion can overflow (each unit is at most 3 bytes here: BMP chars
-   * and lone surrogates; astral chars are 4 bytes for 2 units). */
+  /* The target length IS the result's UTF-16 length: past Node's maximum it
+   * throws its catchable RangeError. A large width must not reach the OOM
+   * abort below, which ends the process instead of raising. */
+  if (target > (double)SCR_STR_MAX_UNITS) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
+  /* Unreachable after the length check (each unit is at most 3 bytes here:
+   * BMP chars and lone surrogates; astral chars are 4 bytes for 2 units). */
   if (target > (double)((SIZE_MAX - sizeof(ScrStr) - 1) / 4)) scr_oom();
   size_t pad16 = (size_t)target - len16;
   size_t fill16 = scr_str_len16(fill);
@@ -3688,6 +3715,18 @@ static double scr_digits_to_double(const char *p, size_t n, int radix) {
     acc = acc * (uint64_t)radix + (uint64_t)scr_digit_value(p[i]);
   }
   if (i == n) return (double)acc;
+  /* A digit run longer than a double can hold is Infinity, and V8's
+   * StringToDouble stops there: the value saturates once the digits left
+   * cannot keep it finite. The bound is the largest count whose leading
+   * digit can still fit (radix^(max_digits-1) <= DBL_MAX), so a long size
+   * string costs one scan instead of a bignum multiply-add per digit. */
+  double pow = 1.0;
+  size_t max_digits = 1;
+  while (pow <= 1.7976931348623157e308 / (double)radix) {
+    pow *= (double)radix;
+    max_digits++;
+  }
+  if (n > max_digits) return INFINITY;
   /* Bignum path: base-2^32 limbs, little-endian, multiply-add per digit. */
   size_t cap = 4 + (n * 6) / 32; /* log2(36) < 6 bits per digit */
   uint32_t *limbs = malloc(cap * sizeof(uint32_t));

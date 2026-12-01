@@ -69,6 +69,7 @@ import {
   KEY_ORDER_FIELD,
   STRING,
   shapeHasAccessorSlots,
+  shapeKeyOrders,
   typeEquals,
   UNDEFINED_T,
   VOID,
@@ -676,6 +677,10 @@ interface WriteSite {
   loop: string;
   pos: number;
   loc: SrcLoc;
+  /** For a clone override: the binding the clone copies, and the shape that
+   * binding has (when it is a record). */
+  source?: string | null;
+  sourceShapeId?: string;
 }
 
 interface BindingInit {
@@ -684,6 +689,46 @@ interface BindingInit {
   loop: string;
   pos: number;
   fresh: boolean;
+  /** The first value the binding is initialized with. */
+  value: IrExpr | null;
+}
+
+/** The operand a field or element read reads, or a member write writes. */
+function memberReceiver(e: IrExpr): IrExpr | undefined {
+  switch (e.kind) {
+    case "recordGet":
+    case "recordKeyGet":
+    case "recordHas":
+    case "fieldGet":
+    case "fieldIncDec":
+      return e.obj;
+    case "arrayGet":
+    case "arrayHas":
+    case "arrayState":
+      return e.arr;
+    default:
+      return undefined;
+  }
+}
+
+/** The operand a member or element write writes through. */
+function memberWriteReceiver(s: IrStmt): IrExpr | undefined {
+  switch (s.kind) {
+    case "recordSet":
+    case "recordKeySet":
+    case "recordKeyDelete":
+      return s.obj;
+    case "fieldSet":
+      return s.obj;
+    case "arraySet":
+    case "bytesSet":
+    case "arraySetLength":
+    case "arraySetUndefined":
+    case "arrayDelete":
+      return s.arr;
+    default:
+      return undefined;
+  }
 }
 
 interface ShapeFacts {
@@ -829,6 +874,13 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     }
     return f;
   };
+  /** Partial record assertions: the literal a partial view keeps, and the
+   * asserted shape whose key-order table the literal's own order indexes. */
+  const viewPairs: { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[] = [];
+  /** Record literals built at each shape, whether or not the pass notes an
+   * order for them: a shape a partial view adds a hidden slot to must be
+   * built by nothing but those partial literals. */
+  const literalCounts = new Map<string, number>();
   const observedRoots: IrType[] = [];
   /** The receivers of the program's own-key presence tests. */
   const presenceRoots: IrType[] = [];
@@ -992,7 +1044,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
       init.kind === "recordLit" ||
       init.kind === "recordClone" ||
       (init.kind === "seqExpr" && init.result.kind === "recordLit");
-    inits.set(id, { count: 1, fn: fnName, loop: loopKey(), pos, fresh });
+    inits.set(id, { count: 1, fn: fnName, loop: loopKey(), pos, fresh, value: init });
   };
   const visitExpr = (e: IrExpr): void => {
     const probe = notes.sourceProbeOf(e);
@@ -1005,6 +1057,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     switch (e.kind) {
       case "recordLit": {
         if (e.type.kind !== "record") return;
+        literalCounts.set(e.type.shapeId, (literalCounts.get(e.type.shapeId) ?? 0) + 1);
         const f = factsOf(e.type.shapeId);
         f.site ??= e.loc;
         const presentKeys = new Set<string>();
@@ -1035,6 +1088,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
         const f = factsOf(e.type.shapeId);
         f.site ??= e.loc;
         f.clones = true;
+        const source = bindingOf(e.source);
+        const sourceShapeId = e.source.type.kind === "record" ? e.source.type.shapeId : undefined;
         for (const o of e.overrides)
           f.writes.push({
             field: o.name,
@@ -1044,6 +1099,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
             loop: "",
             pos,
             loc: e.loc,
+            source,
+            ...(sourceShapeId === undefined ? {} : { sourceShapeId }),
           });
         return;
       }
@@ -1123,7 +1180,33 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
         if (result.kind === "record") opaqueShapes.add(result.shapeId);
         return;
       }
-      case "dynCheck":
+      case "dynCheck": {
+        const checked = e.value;
+        // A partial record assertion keeps the literal's own object: the
+        // asserted type enumerates it through a view, in the order the
+        // literal built its keys.
+        if (e.partialView === true && e.type.kind === "record" && checked.kind === "dynFrom") {
+          const literal = checked.value;
+          if (literal.kind === "recordLit" && literal.type.kind === "record") {
+            const targetId = e.type.shapeId;
+            const sourceId = literal.type.shapeId;
+            const sourceShape = shapes.get(sourceId);
+            if (sourceShape !== undefined) {
+              // The view keeps the literal's OWN key order: count it as a
+              // construction of the asserted type in that order, so a table
+              // holds every partial literal's order, not just the source
+              // shape's first one.
+              factsOf(targetId).literals.push(
+                literal.fields
+                  .filter((field) => field.name !== KEY_ORDER_FIELD)
+                  .map((field) => ({ kind: "key" as const, name: field.name, definite: true })),
+              );
+              factsOf(targetId).site ??= literal.loc;
+              viewPairs.push({ literal, target: targetId, loc: e.loc });
+            }
+            return;
+          }
+        }
         conversionShapes(lowerer, e.type, convertedShapes, convertedSeen);
         if (e.adopt === true) shapesIn(e.type, declaredShapes, declaredSeen);
         // Conversions that build no record: a boxed primitive, and a
@@ -1133,6 +1216,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
         else if (!orderPreservingClone(e) && !primitiveSource(e) && !unchangedMethodResult(e))
           producedBy(e.type, false);
         return;
+      }
       case "dynDestrCheck":
       case "caughtCheck":
       case "caughtNarrow":
@@ -1406,6 +1490,128 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     if (f === undefined) return true;
     return f.absent.has(key) || f.runtime || f.opaque || f.deleted.has(key);
   };
+  // ── keys of a clone's source ────────────────────────────────────────
+  const fnByName = new Map<string, IrFunction>();
+  for (const fn of fns) if (!fnByName.has(fn.name)) fnByName.set(fn.name, fn);
+  /** The binding an alias chain starts from. */
+  const canonicalBinding = (binding: string): string | null => {
+    let id = binding;
+    const seen = new Set<string>();
+    for (;;) {
+      if (seen.has(id)) return null;
+      seen.add(id);
+      const alias = aliases.get(id);
+      const init = inits.get(id);
+      if (alias === undefined || init === undefined || init.count !== 1) return id;
+      id = alias.target;
+    }
+  };
+  /** Whether a binding is only ever the receiver of member reads and
+   * writes: it cannot gain a key from another object or escape to code
+   * this pass cannot see. */
+  const containedBinding = (fn: IrFunction, id: string): boolean => {
+    const refs = new Set<IrExpr>();
+    const allowed = new Set<IrExpr>();
+    let contained = true;
+    const expr = (e: IrExpr): boolean => {
+      if (!contained) return false;
+      if (e.kind === "varRef" && e.localId === id) refs.add(e);
+      if (e.kind === "closure" && (e.captures ?? []).includes(id)) {
+        contained = false;
+        return false;
+      }
+      const receiver = memberReceiver(e);
+      if (receiver !== undefined && receiver.kind === "varRef" && receiver.localId === id)
+        allowed.add(receiver);
+      // A clone reads its source's keys; it never writes the source.
+      if (e.kind === "recordClone" && e.source.kind === "varRef" && e.source.localId === id)
+        allowed.add(e.source);
+      // Reading the value for output or JSON does not change its keys.
+      if (e.kind === "jsonStringify" && e.value.kind === "varRef" && e.value.localId === id)
+        allowed.add(e.value);
+      if (e.kind === "libCall" && e.fn.startsWith("insp."))
+        for (const arg of e.args) if (arg.kind === "varRef" && arg.localId === id) allowed.add(arg);
+      everyExprChild(e, expr, stmt);
+      return contained;
+    };
+    const stmt = (s: IrStmt): boolean => {
+      if (!contained) return false;
+      // The binding's one initialization is not a second write to it.
+      if (s.kind === "assign" && s.localId === id && inits.get(id)?.value !== s.value) {
+        contained = false;
+        return false;
+      }
+      const receiver = memberWriteReceiver(s);
+      if (receiver !== undefined && receiver.kind === "varRef" && receiver.localId === id)
+        allowed.add(receiver);
+      everyStmtChild(s, expr, stmt);
+      return contained;
+    };
+    for (const s of fn.body) stmt(s);
+    if (!contained) return false;
+    for (const ref of refs) if (!allowed.has(ref)) return false;
+    return true;
+  };
+  /** The keys a value built from `value` can have, when the construction is
+   * a literal (and spreads of literals) this pass can read whole. Null
+   * otherwise. */
+  const literalKeysOf = (value: IrExpr, seen: Set<string>): Set<string> | null => {
+    if (value.kind === "seqExpr") return literalKeysOf(value.result, seen);
+    if (value.kind === "upcast" || value.kind === "unionNarrow")
+      return literalKeysOf(value.value, seen);
+    if (value.kind === "recordClone") {
+      if (value.source.kind !== "varRef") return null;
+      const base = bindingKeys(value.source.localId, seen);
+      if (base === null) return null;
+      for (const o of value.overrides) base.add(o.name);
+      return base;
+    }
+    if (value.kind !== "recordLit") return null;
+    const segments = notes.literalOf(value);
+    if (segments === undefined) return null;
+    const out = new Set<string>();
+    for (const segment of segments) {
+      if (segment.kind === "opaque") return null;
+      if (segment.kind !== "spread") {
+        if (!segment.definite) return null;
+        out.add(segment.name);
+        continue;
+      }
+      if (segment.value === undefined) return null;
+      const keys = bindingKeys(segment.value.localId, seen);
+      if (keys === null) return null;
+      for (const k of keys) out.add(k);
+    }
+    return out;
+  };
+  /** The keys a binding's value can have, when it is initialized once from
+   * a literal and never escapes or aliases. Null otherwise. */
+  const bindingKeys = (binding: string, seen: Set<string>): Set<string> | null => {
+    const id = canonicalBinding(binding);
+    if (id === null || seen.has(id)) return null;
+    seen.add(id);
+    const init = inits.get(id);
+    if (init === undefined || init.count !== 1 || init.value === null) return null;
+    // A module global is visible to every function: it must be contained in
+    // all of them. A local id is unique within its function.
+    const fn = fnByName.get(init.fn);
+    const contained = id.startsWith("%g.")
+      ? fns.every((each) => containedBinding(each, id))
+      : fn !== undefined && containedBinding(fn, id);
+    if (!contained) return null;
+    return literalKeysOf(init.value, seen);
+  };
+  /** The keys a same-shape clone's source value has, or null when the
+   * source is not a literal-constructed binding this pass can read. Any
+   * write or delete through the binding, including a delete that removes a
+   * key the literal wrote, makes the keys at the clone depend on the path,
+   * so the clone gets no static order. */
+  const cloneSourceKeys = (id: string, w: WriteSite): Set<string> | null => {
+    if (w.kind !== "clone" || w.source === null || w.source === undefined) return null;
+    if (w.sourceShapeId !== id) return null;
+    for (const other of facts.get(id)?.writes ?? []) if (other.binding === w.source) return null;
+    return bindingKeys(w.source, new Set());
+  };
   /** Edges every value of the shape satisfies whatever its sources'
    * orders are, or "unknown" when late writes make the order depend on
    * the value. */
@@ -1419,15 +1625,54 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     const created = keys.filter((k) => maybeAbsent(id, k) && createdKeys(k));
     const lateOnly = new Set(keys.filter((k) => maybeAbsent(id, k) && !createdKeys(k)));
     // The constraint depends on the written key only, not on the site.
-    const moving = new Set<string>();
-    for (const w of f.writes)
-      if (w.kind !== "delete" && keySet.has(w.field) && maybeAbsent(id, w.field))
-        moving.add(w.field);
-    for (const field of moving) {
-      const before = lateOnly.has(field) ? [...required, ...created] : keys;
-      for (const k of before) if (k !== field) edges.push([k, field]);
+    // A clone override (`{ ...value, k: v }`) places `k` after the keys the
+    // source value has when the source lacks `k`, and leaves it where the
+    // source has it otherwise. When the source's keys are known, the
+    // override's order is known too: it follows the source's keys, not
+    // every key of the type.
+    const moving = new Map<string, Set<string> | null>();
+    /** The keys one clone appends, in the order its overrides run. */
+    const cloneSequences = new Map<string, string[]>();
+    for (const w of f.writes) {
+      if (w.kind === "delete" || !keySet.has(w.field) || !maybeAbsent(id, w.field)) continue;
+      if (w.kind !== "clone") {
+        moving.set(w.field, null);
+        continue;
+      }
+      const source = cloneSourceKeys(id, w);
+      if (source === null) {
+        moving.set(w.field, null);
+        continue;
+      }
+      // The source has the key: the override keeps the position the source
+      // gave it, which the literal and copy witnesses already describe.
+      if (source.has(w.field)) continue;
+      const key = `${w.fn}\0${w.pos}\0${w.source ?? ""}`;
+      const sequence = cloneSequences.get(key) ?? [];
+      if (!sequence.includes(w.field)) sequence.push(w.field);
+      cloneSequences.set(key, sequence);
+      const before = lateOnly.has(w.field)
+        ? new Set([...required, ...created])
+        : new Set([...source].filter((k) => keySet.has(k)));
+      const previous = moving.get(w.field);
+      if (previous === undefined) moving.set(w.field, before);
+      else if (previous !== null) for (const k of before) previous.add(k);
     }
-    const lateSites = f.writes.filter((w) => lateOnly.has(w.field));
+    // Override keys the source lacks are appended in the order the clone is
+    // written, whatever order the type declares them in.
+    for (const sequence of cloneSequences.values())
+      for (let i = 0; i + 1 < sequence.length; i++) edges.push([sequence[i]!, sequence[i + 1]!]);
+    for (const [field, before] of moving) {
+      const list =
+        before === null ? (lateOnly.has(field) ? [...required, ...created] : keys) : [...before];
+      for (const k of list) if (k !== field) edges.push([k, field]);
+    }
+    const lateSites = f.writes.filter(
+      (w) =>
+        w.kind !== "delete" &&
+        lateOnly.has(w.field) &&
+        !(w.kind === "clone" && cloneSourceKeys(id, w) !== null),
+    );
     const lateWritten = new Set(lateSites.filter((w) => w.kind !== "delete").map((w) => w.field));
     if (lateWritten.size < 2) return edges;
     // Two or more late-only keys: each value gains them in the order its
@@ -1651,12 +1896,18 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     for (const c of f.copies) deps.add(c.source);
     return [...deps];
   };
-  /** `{ ...value, ...rest }` that starts with a spread of a value of the
-   * literal's own shape holding every key: it creates its keys in the
-   * value's order, and the later segments only overwrite them. With no
-   * checked conversion building the shape, every value enumerates in the
-   * one table this pass chooses, so the copy agrees with any choice and
-   * adds no edge. */
+  /** A literal that starts with a spread of a value of its own shape: it
+   * creates its keys in the value's order, so the copy takes whatever
+   * order the shape has and adds none of its own.
+   *
+   * `{ ...value }` alone has exactly the value's own keys, in the value's
+   * order, whether or not the shape's optional keys are present: nothing
+   * follows the spread to add a key the value lacks, so optional keys need
+   * no special care. With later segments the copy is free of an edge too
+   * when every key is present, because the later segments only overwrite
+   * keys the spread already placed. With no checked conversion building
+   * the shape, every value enumerates in the one table this pass chooses,
+   * so the copy agrees with any choice. */
   const copiesItself = (
     id: string,
     f: ShapeFacts,
@@ -1664,15 +1915,10 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     segments: readonly KeyOrderSegment[],
   ): boolean => {
     const first = segments[0];
-    return (
-      first !== undefined &&
-      first.kind === "spread" &&
-      first.shapeId === id &&
-      !first.maybeAbsent &&
-      (!f.runtime || orderedSpreads.has(segments)) &&
-      segments.every((s) => s.kind !== "opaque") &&
-      table.every((k) => !maybeAbsent(id, k))
-    );
+    if (first === undefined || first.kind !== "spread" || first.shapeId !== id) return false;
+    if (first.maybeAbsent || (f.runtime && !orderedSpreads.has(segments))) return false;
+    if (segments.length === 1) return true;
+    return segments.every((s) => s.kind !== "opaque") && table.every((k) => !maybeAbsent(id, k));
   };
   /** One shape's order given its sources' current orders. */
   const resolveOne = (
@@ -1976,7 +2222,10 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   const literalOrder = (segments: readonly KeyOrderSegment[]): string[] | null => {
     const out: string[] = [];
     for (const segment of segments) {
-      if (segment.kind !== "key" || !segment.definite) return null;
+      // A conditional spread's key keeps the position it is created at when
+      // the branch runs (an absent key is skipped by every surface), so the
+      // literal's order is known either way.
+      if (segment.kind !== "key") return null;
       if (!isArrayIndex(segment.name)) out.push(segment.name);
     }
     return out;
@@ -2085,16 +2334,30 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     f: ShapeFacts,
   ): { shape: IrRecordShape; moving: string[] } | null => {
     const shape = shapes.get(id);
-    if (!wanted.has(id) || !unresolved(id) || !inScope(shape)) return null;
+    if (!wanted.has(id) || !inScope(shape)) return null;
     const moving = movingKeys(id, f, tableOf(shape));
-    return moving === null ? null : { shape, moving };
+    if (moving === null) return null;
+    // A resolved one-table order still needs per-instance orders when a
+    // declared optional key can move: a delete and re-add, or a late write
+    // of an absent key, puts that key last in the value's own order.
+    if (!unresolved(id) && moving.length === 0) return null;
+    return { shape, moving };
   };
   const variants = new Map<string, string[][]>();
   for (const [id, f] of facts) {
     const candidate = orderable(id, f);
     // A runtime producer builds the shape's values in its fixed layout,
     // which has no KEY_ORDER_FIELD.
-    if (candidate === null || f.literals.length === 0 || f.opaque) continue;
+    if (candidate === null || f.opaque) continue;
+    // A shape no literal builds has no construction order of its own to
+    // witness; its values copy their orders from other shapes, which the
+    // copy already follows. It needs per-instance orders only when a write
+    // can move a declared optional key (a delete and re-add, a late write
+    // of a key the value may lack): #4549. Without one, processing it can
+    // only widen a shape whose values all follow one order into per-instance
+    // orders, and an enumeration over it then refuses (9211's declared
+    // union element).
+    if (f.literals.length === 0 && candidate.moving.length === 0) continue;
     const table = tableOf(candidate.shape);
     const orders: string[][] = [table];
     let ok = true;
@@ -2631,6 +2894,104 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
       tables.push(table);
     }
     shape.orderVariants = tables;
+  }
+  // ── Partial record assertions: the literal's own key order ──────────
+  // A partial view keeps the literal's object, and Node enumerates it in
+  // the order the literal wrote its keys. The asserted type's table holds
+  // that order (the view's keys are its declared fields), and a read of the
+  // hidden order slot through the asserted type answers from the viewed
+  // record: give the literal's shape the slot and record the index of the
+  // literal's order. An order the table does not hold yet joins it — the
+  // table's snapshot helpers are built after this pass.
+  //
+  // One shape id is interned for every assertion with that key set, so the
+  // slot can be added only when every assertion keeping the shape can answer
+  // it (each one's asserted type tracks key orders and gets a view). An
+  // assertion whose type can have no view — a shared or published type, a
+  // traced one — leaves the shape alone, and every assertion keeping it
+  // keeps the compile-time refusal.
+  const pairsBySource = new Map<
+    string,
+    { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[]
+  >();
+  const sourceEligible = new Map<string, boolean>();
+  for (const pair of viewPairs) {
+    const sourceId = (pair.literal.type as IrType & { kind: "record" }).shapeId;
+    const list = pairsBySource.get(sourceId);
+    if (list === undefined) pairsBySource.set(sourceId, [pair]);
+    else list.push(pair);
+    const target = shapes.get(pair.target);
+    const eligible =
+      !dropped.has(pair.target) &&
+      target !== undefined &&
+      target.fields.some((field) => field.name === KEY_ORDER_FIELD);
+    if (!eligible) sourceEligible.set(sourceId, false);
+    else if (!sourceEligible.has(sourceId)) sourceEligible.set(sourceId, true);
+  }
+  for (const [sourceId, pairs] of pairsBySource) {
+    if (sourceEligible.get(sourceId) !== true) continue;
+    const literalShape = shapes.get(sourceId);
+    if (literalShape === undefined) continue;
+    if (literalShape.fields.some((field) => field.name === KEY_ORDER_FIELD)) continue;
+    // Every construction of this interned shape must be one of these partial
+    // literals: an ordinary literal sharing it would carry the added slot
+    // without a value, and the shape cannot take the slot for some of its
+    // literals only.
+    if ((literalCounts.get(sourceId) ?? 0) !== pairs.length) continue;
+    const planned: { pair: (typeof pairs)[number]; index: number }[] = [];
+    let blocked = false;
+    for (const pair of pairs) {
+      const target = shapes.get(pair.target)!;
+      const present = pair.literal.fields
+        .map((field) => field.name)
+        .filter((name) => name !== KEY_ORDER_FIELD);
+      // The materialized view records the SOURCE SHAPE's declared order, so
+      // a literal writing its keys in another order would enumerate in the
+      // shape's order afterwards: a silent wrong answer. Refuse that pair
+      // (the planner declines and the site keeps its named refusal).
+      const shapeOrder = (
+        literalShape.declaredOrder ?? literalShape.fields.map((f) => f.name)
+      ).filter((name) => name !== KEY_ORDER_FIELD);
+      if (shapeOrder.join("\u0000") !== present.join("\u0000")) {
+        blocked = true;
+        break;
+      }
+      const presentKeys = new Set(present);
+      const tables: string[][] = (target.orderVariants ?? [shapeKeyOrders(target)[0]!]).map(
+        (row) => [...row],
+      );
+      let index = tables.findIndex(
+        (row) =>
+          row.filter((key: string) => presentKeys.has(key)).join("\u0000") ===
+          present.join("\u0000"),
+      );
+      if (index < 0) {
+        // A table's integer-like keys stay first; a literal that writes them
+        // in another order cannot join it.
+        const first = tables[0]!;
+        const indexKeys = first.filter(isArrayIndex);
+        if (indexKeys.some((key: string) => presentKeys.has(key))) {
+          blocked = true;
+          break;
+        }
+        tables.push([
+          ...indexKeys,
+          ...present,
+          ...first.filter((key: string) => !presentKeys.has(key) && !indexKeys.includes(key)),
+        ]);
+        target.orderVariants = tables;
+        index = tables.length - 1;
+      }
+      planned.push({ pair, index });
+    }
+    if (blocked) continue;
+    shapes.addKeyOrderField(sourceId);
+    for (const { pair, index } of planned) {
+      pair.literal.fields.push({
+        name: KEY_ORDER_FIELD,
+        value: { kind: "numLit", value: index, type: F64, loc: pair.loc },
+      });
+    }
   }
 }
 

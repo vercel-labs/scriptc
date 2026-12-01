@@ -23,6 +23,9 @@ export const webstreamSignatures = defineLibFnSignatures({
   /** Writable.toWeb (scr_stream_writable_to_web.c): the writable and the
    * option flags; a web WritableStream. */
   "webstream.writableToWeb": { argTypes: [null, F64], result: DYN },
+  /** Writable.toWeb over a checked-dynamic value (scr_stream_writable_to_web.c):
+   * any object with write() and on(), as Node's adapter accepts. */
+  "webstream.writableToWebDyn": { argTypes: [DYN, F64], result: DYN },
   /** Duplex.fromWeb (scr_stream_duplex_from_web.c): the { readable,
    * writable } pair and the option flags; a Duplex. */
   "webstream.duplexFromWeb": { argTypes: [DYN, F64], result: VOID },
@@ -38,6 +41,14 @@ export const webstreamSignatures = defineLibFnSignatures({
   "webstream.toWebDuplexDyn": { argTypes: [DYN, F64], result: DYN },
   "webstream.class": { argTypes: [F64], result: DYN },
   "webstream.from": { argTypes: [DYN], result: DYN },
+  /** ReadableStreamTee(stream, cloneForBranch2) (scr_webstreams.c): the
+   * two branches as an array (dyn), the second reading a structuredClone
+   * of each chunk when cloneForBranch2 is truthy (undefined for absent). */
+  "webstream.tee": { argTypes: [DYN, DYN], result: DYN },
   "webstream.instanceOf": { argTypes: [DYN, F64], result: BOOL },
   "webstream.install": { argTypes: [], result: VOID },
+  /** The compression streams' class and brand test
+   * (scr_webstream_compress.c; kinds 15 and 16 of WEB_STREAM_CLASSES). */
+  "webstream.compressClass": { argTypes: [F64], result: DYN },
+  "webstream.compressInstanceOf": { argTypes: [DYN, F64], result: BOOL },
 });

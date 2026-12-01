@@ -27,7 +27,8 @@ import { extendsElementOf } from "../heritage-elements.js";
 import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
 import { PoisonError, newFnCtx, type Lowerer } from "./lowerer.js";
-import { genericOverrideBelow } from "./lower-classes.js";
+import { exactClassCrossing } from "./exact-class.js";
+import { findMethodOn, genericOverrideBelow } from "./lower-classes.js";
 import { isOptionalChainTail } from "./expressions/optional-chains.js";
 import {
   BOOL,
@@ -771,7 +772,7 @@ function islandImportSite(
     // `const { name } = require("pkg")`: a member of module.exports, read
     // at each use (shortcut: not copied once at the declaration).
     const property = requiredPropertyOf(decl);
-    if (property !== null && loadsAtStatement(property.declaration)) {
+    if (property !== null && islandMemberBindingSite(property.declaration)) {
       const spec = requireInitSpecOf(checker, property.declaration);
       if (spec === null) return null;
       const file = ts.getSourceFileOfNode(decl).fileName;
@@ -1923,6 +1924,47 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
   if (kind !== null) lowerer.refuseIslandWorkerValue(node, kind);
 }
 
+/** An argument of a call whose callee is a checked-dynamic (island) value: a class-typed argument
+ * crosses with the class it has at run time, and that class's method table is registered beside
+ * it. Everything else crosses as it always did, through the checked-dynamic destination: a fresh
+ * data literal builds as the plain object the callee receives there (`lowerExprExpecting`'s dyn
+ * rules), not as a record layout a JavaScript callee that reshapes the object — a `delete`, say —
+ * cannot hold. (This runs before the island analysis a full crossing needs, so it uses the class
+ * tables directly rather than toIsland.) */
+export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  // A fresh literal crosses as the plain object (or array) the island may
+  // reshape: deleting a property, adding one, reading the keys back. Build
+  // it for the untyped destination, as every other untyped argument does,
+  // so its properties stay configurable instead of the record's own layout.
+  const inner = withoutParenthesesTypeWrappers(node);
+  if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
+    return lowerer.lowerExprExpecting(node, DYN);
+  // The crossing is decided before lowering: a class-typed value needs its own layout, and its
+  // lowering asks for no destination. Every other argument keeps the destination-directed build
+  // the checked-dynamic slot gives it.
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(node));
+  if (mapped?.kind === "object") {
+    const lowered = lowerer.lowerExpr(node);
+    if (lowered.type.kind === "object") {
+      const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+        withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
+      );
+      if (exact !== null) return exact;
+      // A class below no other has one class to cross at, its own: the tests have nothing to
+      // tell apart, but its method table still has to be registered beside it (an app class's
+      // table exists nowhere else), or the island's call reads undefined.
+      return withClassMethods(
+        lowerer,
+        lowerer.coerceInto(node, lowered, DYN),
+        lowered.type.className,
+        node,
+      );
+    }
+    return lowerer.coerceInto(node, lowered, DYN);
+  }
+  return lowerer.lowerExprExpecting(node, DYN);
+}
+
 function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
   const islands = lowerer.nodeIslands!;
   const inner = withoutParenthesesTypeWrappers(node);
@@ -1950,6 +1992,14 @@ function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
   // that is the named refusal, where the unboxed value reached the IR
   // validator as an internal error.
   const boxed = (lowered: IrExpr): IrExpr => {
+    // A class-typed value crosses at the class it has at run time, and each branch registers that
+    // class's method table beside the value (an app class's table exists nowhere else).
+    if (lowered.type.kind === "object") {
+      const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+        withClassMethods(lowerer, lowerer.coerceToExpected(v, DYN), className, node),
+      );
+      if (exact !== null) return exact;
+    }
     const value = lowerer.coerceToExpected(lowered, DYN);
     if (value.type.kind !== "dyn")
       boundaryFail(
@@ -2097,18 +2147,64 @@ function classMethodsBuilderOf(
     for (const m of [...(c.def.methods ?? []), ...(c.genericMethods?.keys() ?? [])])
       if (!names.includes(m) && (islandMethodName(m) || islandAccessorName(m))) names.push(m);
   }
+  // A BASE-typed slot builds this table for the STATIC class, while the
+  // value crossing the boundary can be any subclass at run time and the
+  // island dispatches accessors on the instance's own class. A decorated
+  // member declared by a descendant would therefore be bypassed; refuse the
+  // crossing instead of compiling it with the wrapper skipped.
+  for (const candidate of lowerer.classes.values()) {
+    if (candidate === info) continue;
+    if (candidate.legacyMemberDecorations === undefined) continue;
+    if (!lowerer.isSubclassOf(candidate.def.name, info.def.name)) continue;
+    const first = candidate.legacyMemberDecorations[0]!;
+    lowerer.unsupported(
+      "SC1090",
+      first.decorators[0] ?? first.parameters[0]!.decorators[0]!,
+      `an instance crossing into a Node island through a '${className}' slot whose class '${candidate.def.jsName ?? candidate.def.name}' declares legacy member decorations (the island accessor table is built from the static class, so the descendant's decorated member would be bypassed — pass the instance's own class type, or remove the decorations)`,
+    );
+  }
   if (names.length === 0) return null;
+  // A decorated accessor's replacement lives on the reflected prototype,
+  // while this island table can only hold the declared accessor halves: an
+  // island read or write would bypass the decorator's wrapper. Refuse the
+  // crossing instead of compiling it with the guard silently skipped.
+  const decoratedAccessorOn = (owner: typeof info, property: string): boolean => {
+    for (
+      let c = owner as typeof info | undefined;
+      c !== undefined;
+      c = c.def.base ? lowerer.classes.get(c.def.base) : undefined
+    ) {
+      const entry = c.legacyMemberDecorations?.find(
+        (m) => m.kind === "accessor" && m.name === property,
+      );
+      if (entry !== undefined) return true;
+    }
+    return false;
+  };
   const builder = `%island.methods:${className}`;
   if (!lowerer.classMethodValueHelpers.has(builder)) {
     lowerer.classMethodValueHelpers.add(builder);
     const fields: { key: IrExpr; value: IrExpr }[] = [];
     for (const m of names) {
+      const accessorHalf = /^(?:get|set):(.+)$/.exec(m);
+      if (accessorHalf !== null && decoratedAccessorOn(info, accessorHalf[1]!))
+        lowerer.unsupported(
+          "SC1090",
+          blame,
+          `accessor decorators on '${className}' with Node islands (an instance crossing into an island reads the island accessor table, which holds the declared accessor, so a decorator-installed replacement would be bypassed)`,
+        );
       // A generic method a subclass overrides has no value this table can
       // hold — the island dispatches by static class, so the overriding
       // class decides — and the lowering refuses the value: the table leaves
       // the member out instead of failing the build that shares the class.
       if (genericOverrideBelow(info, m)) continue;
-      const method = classMethodValue(lowerer, blame, info, m, loc);
+      // An abstract member has no body to answer with. A class with instances overrides it, and
+      // the class that declares it has none, so the table leaves it out rather than refusing the
+      // build (a value typed as the abstract class still crosses, with its concrete methods).
+      if (findMethodOn(lowerer, info, m)?.sig.abstract === true) continue;
+      // A method an island calls returns its class-typed result with the class it has at run
+      // time, so a canvas obtained as HTMLElement answers getContext and its fields.
+      const method = classMethodValue(lowerer, blame, info, m, loc, { exactReturn: true });
       if (method === null) continue;
       fields.push({
         key: { kind: "strLit", value: m, type: STRING, loc },
@@ -2780,6 +2876,14 @@ export function lowerIslandExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr |
     if (!isForeignExpr(lowerer, callee)) return null;
     lowerer.usesNodeIsland = true;
     const fn = lowerer.lowerExpr(callee);
+    // A callee the program compiles (a function of a package that is BOTH
+    // statically compiled and named by an island's declarations, such as
+    // the `ai` package's gateway() in ai-cli) lowers to a native function
+    // value. The island bridge would hand Node a native closure it cannot
+    // call, and the IR validator refuses the call outright ("arg 0:
+    // expected dyn, got func"); it is a native call, so decline here and
+    // let the generic call lowering take it.
+    if ((fn.type.kind as string) === "func") return null;
     return fromIsland(
       lowerer,
       {
@@ -3242,15 +3346,46 @@ function memberName(m: ts.ClassElement): string | null {
   return null;
 }
 
+/** Whether a static field initializer reads `this` or `super`, which the
+ * class object's own creation has not made available to the native term that
+ * evaluates it. */
+function staticInitializerUsesClassBinding(initializer: ts.Expression | undefined): boolean {
+  if (initializer === undefined) return false;
+  let found = false;
+  const walk = (node: ts.Node): void => {
+    if (found) return;
+    if (node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(initializer);
+  return found;
+}
+
 /** What NI-5b does not build yet, or null. */
 function islandSubclassRefusal(decl: ts.ClassDeclaration): { node: ts.Node; what: string } | null {
   for (const m of decl.members.nodes) {
     if (ts.isSemicolonClassElement(m)) continue;
     const mods = m.modifiers?.nodes ?? [];
-    if (mods.some((x) => x.kind === ts.SyntaxKind.StaticKeyword))
-      return { node: m, what: "static members" };
     if (mods.some((x) => x.kind === ts.SyntaxKind.Decorator))
       return { node: m, what: "decorators" };
+    if (ts.isClassStaticBlockDeclaration(m)) return { node: m, what: "static blocks" };
+    if (mods.some((x) => x.kind === ts.SyntaxKind.StaticKeyword)) {
+      // A static field is a property the JavaScript class object holds, which
+      // `nodeIsland.defineField` gives it (clipanion's `static paths`). The
+      // other static forms need the class's own definition to carry them.
+      if (ts.isPropertyDeclaration(m)) {
+        if (memberName(m) === null || mods.some((x) => x.kind === ts.SyntaxKind.AccessorKeyword))
+          return { node: m, what: "static private, computed or accessor members" };
+        if (staticInitializerUsesClassBinding(m.initializer))
+          return { node: m, what: "a static field initializer that reads 'this' or 'super'" };
+        continue;
+      }
+      if (ts.isClassStaticBlockDeclaration(m)) return { node: m, what: "static blocks" };
+      return { node: m, what: "static methods or accessors" };
+    }
     if (ts.isConstructorDeclaration(m)) {
       if (m.parameters.nodes.some((p) => (p.modifiers?.nodes.length ?? 0) > 0))
         return { node: m, what: "constructor parameter properties" };
@@ -3388,6 +3523,7 @@ export function lowerIslandSubclass(lowerer: Lowerer, decl: ts.ClassDeclaration)
   const getters: { key: IrExpr; value: IrExpr }[] = [];
   const setters: { key: IrExpr; value: IrExpr }[] = [];
   const fields: ts.PropertyDeclaration[] = [];
+  const staticFields: ts.PropertyDeclaration[] = [];
   let ctor: IrExpr = dynUndefinedExpr(loc);
   const key = (name: string): IrExpr => ({ kind: "strLit", value: name, type: STRING, loc });
   for (const m of decl.members.nodes) {
@@ -3412,7 +3548,8 @@ export function lowerIslandSubclass(lowerer: Lowerer, decl: ts.ClassDeclaration)
     } else if (ts.isPropertyDeclaration(m)) {
       const mods = m.modifiers?.nodes ?? [];
       if (mods.some((x) => x.kind === ts.SyntaxKind.DeclareKeyword)) continue;
-      fields.push(m);
+      if (mods.some((x) => x.kind === ts.SyntaxKind.StaticKeyword)) staticFields.push(m);
+      else fields.push(m);
     }
   }
   const fieldsFn: IrExpr =
@@ -3446,7 +3583,7 @@ export function lowerIslandSubclass(lowerer: Lowerer, decl: ts.ClassDeclaration)
     type: DYN,
     loc,
   });
-  return {
+  const create: IrStmt = {
     kind: "assign",
     localId: global.id,
     value: {
@@ -3458,6 +3595,27 @@ export function lowerIslandSubclass(lowerer: Lowerer, decl: ts.ClassDeclaration)
     },
     loc,
   };
+  if (staticFields.length === 0) return create;
+  // Static fields are properties of the class object itself, which the
+  // JavaScript constructor is once `nodeIsland.subclass` returns it. Each
+  // initializer evaluates here, in declaration order, as Node evaluates a
+  // class's static fields when the class definition runs.
+  const defines: IrStmt[] = staticFields.map((f) => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "nodeIsland.defineField",
+      args: [
+        varRef(global.id, DYN, locOf(f)),
+        key(memberName(f)!),
+        f.initializer !== undefined ? toIsland(lowerer, f.initializer) : dynUndefinedExpr(locOf(f)),
+      ],
+      type: VOID,
+      loc: locOf(f),
+    },
+    loc: locOf(f),
+  }));
+  return { kind: "block", body: [create, ...defines], loc };
 }
 
 /** The function whose `this` an expression inside a class member sees,
@@ -3554,6 +3712,17 @@ function requireSpecOf(checker: ts.TypeChecker, decl: ts.VariableDeclaration): s
   return requireInitSpecOf(checker, decl);
 }
 
+/** The specifier a `const { a, b: c } = require("spec")` declaration takes
+ * when every element is a plain member (islandPatternBindable): the names
+ * read the required module's members at each use. */
+function patternRequireSpecOf(
+  checker: ts.TypeChecker,
+  decl: ts.VariableDeclaration,
+): string | null {
+  if (!ts.isObjectBindingPattern(decl.name) || !islandPatternBindable(decl.name)) return null;
+  return requireInitSpecOf(checker, decl);
+}
+
 /** Whether the names `decl` binds hold the required module for good, so
  * each is the module (or its member) at every use: a `const`, or a `let` or
  * `var` that nothing in its file writes again (binding-writes.ts: an
@@ -3639,6 +3808,22 @@ function loadsAtStatement(decl: ts.VariableDeclaration): boolean {
   return ts.isObjectBindingPattern(decl.name) && islandPatternBindable(decl.name);
 }
 
+/** Whether a top-level `const { name } = require("<island>")` binds a
+ * member read at each use: a JavaScript module loads the island module at
+ * the statement (loadsAtStatement), any other module loads it in its %init
+ * prelude (collectIslandRequires), so the names read the module global
+ * either way. A declaration inside a function is the function's own
+ * binding and keeps the ordinary lowering. */
+function islandMemberBindingSite(decl: ts.VariableDeclaration): boolean {
+  if (loadsAtStatement(decl)) return true;
+  const list = decl.parent;
+  if (list === undefined || !ts.isVariableDeclarationList(list)) return false;
+  const statement = list.parent;
+  if (statement === undefined || !ts.isVariableStatement(statement)) return false;
+  if (!ts.isSourceFile(statement.parent)) return false;
+  return ts.isObjectBindingPattern(decl.name) && islandPatternBindable(decl.name);
+}
+
 /** The top-level statement `const x = require("<island>")` or `const { a,
  * b: c } = require("<island>")` of a JavaScript module: assigns the island
  * module (deferred like any top-level require) to its module global at the
@@ -3689,12 +3874,13 @@ function requireInitSpecOf(checker: ts.TypeChecker, decl: ts.VariableDeclaration
   return ts.isStringLiteralLike(arg) ? arg.text : null;
 }
 
-/** Top-level `const x = require("pkg")` statements of island packages in a
- * compiled module (a native package requiring an island package): load the
- * island module in the module's %init prelude (shortcut: before the body,
- * not at the statement; JavaScript `const` declarations load at the
- * statement instead, loadsAtStatement), deferred exactly like a static import (scope-B
- * NI-7d: the build decides from the probe, stubs stand in until first use). */
+/** Top-level `const x = require("pkg")` and `const { name } = require("pkg")`
+ * statements of island packages in a compiled module (a native package
+ * requiring an island package): load the island module in the module's
+ * %init prelude (shortcut: before the body, not at the statement; JavaScript
+ * `const` declarations load at the statement instead, loadsAtStatement),
+ * deferred exactly like a static import (scope-B NI-7d: the build decides
+ * from the probe, stubs stand in until first use). */
 export function collectIslandRequires(lowerer: Lowerer, sf: ts.SourceFile): void {
   const islands = lowerer.nodeIslands;
   if (islands === null) return;
@@ -3714,7 +3900,8 @@ export function collectIslandRequires(lowerer: Lowerer, sf: ts.SourceFile): void
         }
         continue;
       }
-      const spec = requireSpecOf(lowerer.checker, decl);
+      const spec =
+        requireSpecOf(lowerer.checker, decl) ?? patternRequireSpecOf(lowerer.checker, decl);
       if (spec === null) continue;
       const path = islandModuleFile(islands, sf.fileName, spec, "require");
       if (path === null || !keepsRequiredModule(islands, lowerer.checker, decl)) continue;

@@ -1031,6 +1031,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // fibers as abandoned, so the RC audit downgrades exactly like the
   // async loop-exhaustion story.
   const runsLoop =
+    emitter.needsLoop ||
     emitter.usesTimers ||
     emitter.usesPromises ||
     usesWebSocket ||

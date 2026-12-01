@@ -8,7 +8,7 @@ export const recordNeverThrow: readonly IrLibFn[] = [
   // scr_record_reflects_static probes the kept-source table and the live
   // capsule table for the record's address: it reads no property.
   "record.reflectsStatic",
-  // A view over a record's stored fields: the handle is built from the
-  // record's address with no accessor or program code.
+  // scr_record_source_view looks the record's address up in the kept-source
+  // table and answers the stored view (or NULL): no accessor runs.
   "record.sourceView",
 ];

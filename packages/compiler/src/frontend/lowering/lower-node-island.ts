@@ -1930,6 +1930,13 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
  * cannot hold. (This runs before the island analysis a full crossing needs, so it uses the class
  * tables directly rather than toIsland.) */
 export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  // A fresh literal crosses as the plain object (or array) the island may
+  // reshape: deleting a property, adding one, reading the keys back. Build
+  // it for the untyped destination, as every other untyped argument does,
+  // so its properties stay configurable instead of the record's own layout.
+  const inner = withoutParenthesesTypeWrappers(node);
+  if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
+    return lowerer.lowerExprExpecting(node, DYN);
   // The crossing is decided before lowering: a class-typed value needs its own layout, and its
   // lowering asks for no destination. Every other argument keeps the destination-directed build
   // the checked-dynamic slot gives it.

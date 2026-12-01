@@ -348,10 +348,12 @@ export function validatorCases(): ValidatorCase[] {
       );
     }
   }
-  // A child handle is a supported identity element (Set element and Map
-  // key); the regular-expression kind has no key representation.
+  // A spawned child is one handle for its whole life and compares by
+  // identity, so it is a supported Set element and Map key since #4447;
+  // the regular-expression kind has no key representation.
+  const supportedElement: IrType = { kind: "child" };
   const unsupportedElement: IrType = { kind: "regex" };
-  for (const value of [F64, mapOf(STRING, F64), unsupportedElement]) {
+  for (const value of [F64, mapOf(STRING, F64), supportedElement, unsupportedElement]) {
     add(
       `map valueSet ${value.kind}`,
       (m) => {
@@ -367,9 +369,7 @@ export function validatorCases(): ValidatorCase[] {
           }),
         ];
       },
-      value.kind === "f64" || value.kind === "map"
-        ? undefined
-        : `mapIntrinsic valueSet element kind ${value.kind}`,
+      undefined,
     );
   }
   add(

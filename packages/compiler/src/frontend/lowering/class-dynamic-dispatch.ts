@@ -2201,7 +2201,7 @@ export class ClassDynamicDispatch {
   private dispatchIndex: DispatchIndex | null = null;
   /** The boxed/installed sizes a computed-write dispatch was last scanned
    * with: a wave that added no class has nothing new for it. */
-  private readonly computedScans = new WeakMap<object, string>();
+  private readonly computedScans = new Map<object, string>();
 
   /** The wave's shared indexes, rebuilt when the boxed or installed classes
    * grew since they were built. */

@@ -2349,6 +2349,15 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     // A runtime producer builds the shape's values in its fixed layout,
     // which has no KEY_ORDER_FIELD.
     if (candidate === null || f.opaque) continue;
+    // A shape no literal builds has no construction order of its own to
+    // witness; its values copy their orders from other shapes, which the
+    // copy already follows. It needs per-instance orders only when a write
+    // can move a declared optional key (a delete and re-add, a late write
+    // of a key the value may lack): #4549. Without one, processing it can
+    // only widen a shape whose values all follow one order into per-instance
+    // orders, and an enumeration over it then refuses (9211's declared
+    // union element).
+    if (f.literals.length === 0 && candidate.moving.length === 0) continue;
     const table = tableOf(candidate.shape);
     const orders: string[][] = [table];
     let ok = true;

@@ -45,3 +45,23 @@ console.log(JSON.stringify(absentRow), "value" in absentRow, Object.keys(absentR
 console.log(absentRow.value === undefined);
 const presentRow = keep({ kind: "present", value: { n: 1 } });
 console.log(JSON.stringify(presentRow), "value" in presentRow);
+
+// A one-field record literal that receives the absent value: the value read
+// through the union is undefined (present), so the literal's object has the
+// property, and the dynamic literal store never sees the absent marker.
+interface MaybeV {
+  kind: "a";
+  v?: unknown;
+}
+interface WithV {
+  kind: "b";
+  v: unknown;
+}
+function only(row: MaybeV | WithV): { v?: unknown } {
+  const { v } = row;
+  return { v };
+}
+const onlyAbsent = only({ kind: "a" });
+console.log("v" in onlyAbsent, Object.keys(onlyAbsent).join(","), onlyAbsent.v === undefined);
+const onlyPresent = only({ kind: "b", v: 1 });
+console.log(JSON.stringify(onlyPresent), "v" in onlyPresent);

@@ -4553,7 +4553,7 @@ function registerRequireDeclBindings(
   // a done flag; lowerRequireDeclaration sets it once the require returns.
   if (
     ts.isIdentifier(decl.name) &&
-    (list.flags & ts.NodeFlags.Const) !== 0 &&
+    (list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0 &&
     isJsSourceFile(sf) &&
     decl.initializer !== undefined &&
     requireSpecOf(decl.initializer) !== null

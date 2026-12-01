@@ -38,6 +38,10 @@ export function executableLinkFeatures(
   // answers no message's Symbol.asyncIterator, so a dynamic for-await or a
   // dynamic member read links no bridge.
   const httpBodyIter = features.httpBodyIter;
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through a pointer
+  // the unit installs in this build only; without a call the dyn renderer
+  // and the whole dyn tier drop out of a program that only logs records.
+  const assertIfErrorDyn = features.assertIfErrorDyn;
   const abortSignal =
     features.abortSignal ||
     (features.httpSignal && features.http) ||
@@ -77,6 +81,7 @@ export function executableLinkFeatures(
     ...(features.consoleOptions ? { consoleOptions: true } : {}),
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
     ...(httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.assertInspect ? { assertInspect: true } : {}),

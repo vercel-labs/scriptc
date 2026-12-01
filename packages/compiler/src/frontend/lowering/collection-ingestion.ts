@@ -759,7 +759,16 @@ export function lowerCollectionIteratorFirstValue(
       ? intrinsic("iterKey", collection.key, [ixRef()])
       : intrinsic("iterValue", collection.value, [ixRef()]);
   const stmts: IrStmt[] = [
-    { kind: "varDecl", localId: source.id, init: lowerer.lowerExpr(input.source), loc },
+    {
+      kind: "varDecl",
+      localId: source.id,
+      /* The checker proved the receiver is a map (a guard narrowed it, or it
+       * is one statically), but an array element or a union-typed storage
+       * still lowers to the union value: narrow it to the map arm the
+       * checker's type names, the same read the member lowerings make. */
+      init: lowerer.coerceInto(input.source, lowerer.lowerExpr(input.source), collection),
+      loc,
+    },
     {
       kind: "varDecl",
       localId: first.id,

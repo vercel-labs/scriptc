@@ -111,6 +111,7 @@ typedef struct ScrUtf8Stream {
   size_t release_units; /* the accounting units that flush carried */
   ScrU8FlushCb *flush_cbs;
   ScrU8Listener *listeners;
+  struct ScrUtf8Stream *next_live; /* the exit hook's live-stream list */
 } ScrUtf8Stream;
 
 static void scr_u8_oom(void) { scr_trap("scriptc: out of memory\n"); }
@@ -122,6 +123,61 @@ static void scr_u8_listener_drop(ScrU8Listener *l) {
     free(l);
     l = next;
   }
+}
+
+static ScrUtf8Stream *scr_u8_retain(ScrUtf8Stream *s);
+static void scr_u8_release(ScrUtf8Stream *s);
+
+/* ── live-stream teardown at exit ─────────────────────────────────────
+ * A listener often closes over the stream itself (stream -> listener
+ * closure -> checked-dynamic handle -> stream). The cycle collector does
+ * not follow a handle into its native object, so a stream that never
+ * reaches its close completion (an open failure the program leaves
+ * unhandled, a destroy queued as the process ends) would keep its
+ * listeners — and through them itself — alive to the exit audit. Node
+ * relies on its GC here. Breaking the listener edges at exit is
+ * observationally free: no JavaScript runs after the exit hooks. */
+static SCR_TL ScrUtf8Stream *scr_u8_live_head = NULL;
+static SCR_TL bool scr_u8_live_cleanup = false;
+
+static void scr_u8_live_shutdown(void) {
+  /* A listener's release can drop another live stream's last reference (one
+   * stream's listener closing over another), so every entry is held for the
+   * whole walk. */
+  for (ScrUtf8Stream *s = scr_u8_live_head; s != NULL; s = s->next_live)
+    scr_u8_retain(s);
+  ScrUtf8Stream *s = scr_u8_live_head;
+  while (s != NULL) {
+    ScrUtf8Stream *next = s->next_live;
+    scr_u8_listener_drop(s->listeners);
+    s->listeners = NULL;
+    while (s->flush_cbs != NULL) {
+      ScrU8FlushCb *cb = s->flush_cbs;
+      s->flush_cbs = cb->next;
+      scr_dyn_release(cb->cb);
+      free(cb);
+    }
+    scr_dyn_release(s->open_error);
+    s->open_error = NULL;
+    scr_u8_release(s);
+    s = next;
+  }
+}
+
+static void scr_u8_live_add(ScrUtf8Stream *s) {
+  if (!scr_u8_live_cleanup) {
+    scr_atexit(scr_u8_live_shutdown);
+    scr_u8_live_cleanup = true;
+  }
+  s->next_live = scr_u8_live_head;
+  scr_u8_live_head = s;
+}
+
+static void scr_u8_live_remove(ScrUtf8Stream *s) {
+  ScrUtf8Stream **link = &scr_u8_live_head;
+  while (*link != NULL && *link != s) link = &(*link)->next_live;
+  if (*link == s) *link = s->next_live;
+  s->next_live = NULL;
 }
 
 static ScrUtf8Stream *scr_u8_retain(ScrUtf8Stream *s) {
@@ -151,6 +207,7 @@ static void scr_u8_release(ScrUtf8Stream *s) {
     s->flush_cbs = next;
   }
   free(s->buf);
+  scr_u8_live_remove(s);
   free(s);
 }
 
@@ -302,7 +359,12 @@ static void scr_u8_tick(ScrUtf8Stream *s, int event) {
  * attached. An 'error' nobody listens for then throws, as Node's EventEmitter
  * does. */
 static ScrDyn *scr_u8_defer_open_error(ScrUtf8Stream *s) {
-  s->open_error = scr_caught_to_dyn(scr_exc_take());
+  /* scr_caught_to_dyn borrows the caught value: the pending exception's
+   * wrapper has to go, or every failed open leaks its error (the caught
+   * record plus the strings it holds). */
+  ScrCaught *caught = scr_exc_take();
+  s->open_error = scr_caught_to_dyn(caught);
+  scr_caught_release(caught);
   s->fd = -1;
   ScrDyn *box = scr_dyn_new_handle(s, SCR_DYNH_UTF8_STREAM);
   scr_u8_defer(s, scr_u8_step_open_error);
@@ -970,6 +1032,7 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
   ScrUtf8Stream *s = calloc(1, sizeof *s);
   if (s == NULL) scr_u8_oom();
   s->rc = 1;
+  scr_u8_live_add(s);
   s->fd = -1;
   s->retired_fd = -1;
   s->worker_fd = -1;

@@ -267,6 +267,16 @@ declare module "crypto" {
     type: "ml-kem-512" | "ml-kem-768" | "ml-kem-1024",
     options?: {},
   ): KeyPairKeyObjectResult;
+  export interface DhKeyPairKeyObjectOptions {
+    group?: string | undefined;
+    prime?: Buffer | undefined;
+    primeLength?: number | undefined;
+    generator?: number | undefined;
+  }
+  export function generateKeyPairSync(
+    type: "dh",
+    options: DhKeyPairKeyObjectOptions,
+  ): KeyPairKeyObjectResult;
   export function generateKeyPair(
     type: "x25519",
     options: {} | undefined,
@@ -285,6 +295,11 @@ declare module "crypto" {
   export function generateKeyPair(
     type: "ml-kem-512" | "ml-kem-768" | "ml-kem-1024",
     options: {} | undefined,
+    callback: (err: Error | null, publicKey: KeyObject, privateKey: KeyObject) => void,
+  ): void;
+  export function generateKeyPair(
+    type: "dh",
+    options: DhKeyPairKeyObjectOptions,
     callback: (err: Error | null, publicKey: KeyObject, privateKey: KeyObject) => void,
   ): void;
   /* crypto.encapsulate/decapsulate: the KEM wrappers over ML-KEM, raw RSA
@@ -1122,6 +1137,9 @@ declare module "crypto" {
     checkEmail(email: string, options?: X509CheckOptions): string | undefined;
     checkIP(ip: string): string | undefined;
     toLegacyObject(): import("tls").PeerCertificate;
+    /* The certificate's PEM encoding; toJSON answers the same string. */
+    toString(): string;
+    toJSON(): string;
   }
   export interface X509CheckOptions {
     subject?: "always" | "default" | "never";

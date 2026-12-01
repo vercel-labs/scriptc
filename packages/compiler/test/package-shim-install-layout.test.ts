@@ -16,7 +16,7 @@
  * program emits against a neutral copy of the same declarations: the
  * install's absolute path must not reach the output.
  */
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, expect, test } from "vitest";
@@ -38,6 +38,8 @@ function copyDeclarations(destination: string): string {
     "scriptc-overrides.d.ts",
     "scriptc-node-fallback.d.ts",
     "scriptc-dom-exception.d.ts",
+    "scriptc-web-streams.d.ts",
+    "scriptc-web-socket.d.ts",
   ])
     cpSync(join(repoRoot, "packages/compiler/ambient", name), join(destination, name));
   cpSync(
@@ -84,6 +86,20 @@ async function ir(project: string, declarations: string): Promise<string> {
 test("shipped declarations compile the package shims from a node_modules install", async () => {
   for (const { installedProject, neutralProject } of fixtures)
     expect(await ir(installedProject, installed)).toBe(await ir(neutralProject, neutral));
+});
+
+test("the shipped declarations compile a program that uses the WebSocket global", async () => {
+  const project = join(scratch, "web-socket-program");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(
+    join(project, "main.ts"),
+    'const ws = new WebSocket("wss://example.com")\nconsole.log(ws.readyState)\n',
+  );
+  // The global WebSocket client is a declaration of its own
+  // (scriptc-web-socket.d.ts); a native CLI layout that does not stage it
+  // fails here with a missing file.
+  const text = await ir(project, neutral);
+  expect(text.length).toBeGreaterThan(0);
 });
 
 test("the install layout does not make scriptc's own files an installed package", () => {

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-extends-alias-order/main.ts"
+ ],
+ "diags": []
+}

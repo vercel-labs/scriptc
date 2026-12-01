@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>  /* getenv in the environment predicate below */
 #include <string.h>    /* memcpy in the inline slot accessors */
 #include <sys/types.h> /* ssize_t in the transport ops table */
 
@@ -81,7 +82,7 @@ void scr_init(void);
 /* Program objects emitted by the bundled LLVM helper reference this symbol.
  * Its versioned spelling makes a mismatched manual runtime link fail before
  * the program can start. */
-void scr_runtime_abi_v52(void);
+void scr_runtime_abi_v54(void);
 void scr_runtime_workers_v8(void);
 
 /* ── the trap funnel (scr_console.c; scr_library.c under -DSCR_LIB) ──────
@@ -481,5 +482,13 @@ char **scr_worker_argv(void);
 #else
 #define scr_getenv(name) getenv(name)
 #endif
+
+/** Whether NODE_NO_WARNINGS leaves out the default warning report: Node
+ * parses the variable at startup and accepts exactly the value "1" (a value
+ * that merely starts with "1", or "true", is not it). */
+static inline bool scr_env_no_warnings(void) {
+  const char *value = scr_getenv("NODE_NO_WARNINGS");
+  return value != NULL && strcmp(value, "1") == 0;
+}
 
 #endif /* SCR_CORE_H */

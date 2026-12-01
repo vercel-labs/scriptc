@@ -21848,40 +21848,62 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
   size_t count = list->v.arr.len;
   ScrBytes **sources = calloc(count ? count : 1, sizeof *sources);
   if (sources == NULL) scr_trap("scriptc: out of memory\n");
+  /* The identities already seen, for the duplicate check: one hash probe per
+   * member, so a list of n buffers costs O(n). A scan over the list so far
+   * costs O(n^2), which a large list turns into a denial of service. */
+  size_t seen_capacity = 16;
+  while (seen_capacity < count * 2) seen_capacity *= 2;
+  ScrBytes **seen = calloc(seen_capacity, sizeof *seen);
+  if (seen == NULL) scr_trap("scriptc: out of memory\n");
   /* Validate the whole list first, as Node does: nothing is detached when a
-   * later member is invalid, so a refused clone leaves every buffer usable. */
+   * later member is invalid, so a refused clone leaves every buffer usable.
+   * The WebIDL sequence conversion rejects a non-object anywhere in the list
+   * before the array buffers are looked at ([a, a, 5] names index 2), while
+   * the array-buffer, duplicate and ownership checks run per entry in order
+   * ([a, a, detached] is the duplicate). */
+  for (size_t i = 0; i < count; i++) {
+    const ScrDyn *member = list->v.arr.items[i];
+    /* typeof null is "object", but the WebIDL conversion refuses it. */
+    if (member == NULL || (member->kind != SCR_DYN_NULL && scr_dyn_is_object(member))) continue;
+    char message[128];
+    int length = snprintf(message, sizeof message,
+                          "Failed to execute 'structuredClone': transfer in Options[%zu] is not an object.",
+                          i);
+    free(seen);
+    free(sources);
+    scr_dyn_release(list);
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, (size_t)length, "ERR_INVALID_ARG_TYPE");
+    return false;
+  }
   for (size_t i = 0; i < count; i++) {
     const ScrDyn *member = list->v.arr.items[i];
     if (member == NULL) continue;
-    if (!scr_dyn_is_object(member)) {
-      char message[128];
-      int length = snprintf(message, sizeof message,
-                            "Failed to execute 'structuredClone': transfer in Options[%zu] is not an object.",
-                            i);
-      free(sources);
-      scr_dyn_release(list);
-      scr_throw_error_msg_code(SCR_ERR_TYPE, message, (size_t)length, "ERR_INVALID_ARG_TYPE");
-      return false;
-    }
     if (member->kind != SCR_DYN_HANDLE || member->v.handle.tag != SCR_DYNH_ARRAY_BUFFER) {
+      free(seen);
       free(sources);
       scr_dyn_release(list);
       scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
       return false;
     }
     ScrBytes *source = member->v.handle.ptr;
-    for (size_t j = 0; j < i; j++) {
-      if (sources[j] != source) continue;
-      free(sources);
-      scr_dyn_release(list);
-      scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
-      return false;
+    size_t slot = (((uintptr_t)source >> 3) * (size_t)0x9e3779b97f4a7c15u) & (seen_capacity - 1);
+    while (seen[slot] != NULL) {
+      if (seen[slot] == source) {
+        free(seen);
+        free(sources);
+        scr_dyn_release(list);
+        scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
+        return false;
+      }
+      slot = (slot + 1) & (seen_capacity - 1);
     }
+    seen[slot] = source;
     /* Only a store the runtime allocated may move: an externally backed
      * buffer (WebAssembly's memory, an FFI buffer) is not the runtime's to
      * free, and Node refuses it the same way. */
     if (source->external || source->untransferable ||
         scr_js_buffer_ops->owner_detached(source)) {
+      free(seen);
       free(sources);
       scr_dyn_release(list);
       scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
@@ -21894,6 +21916,7 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
     if (sources[i] == NULL) continue;
     ScrDyn *moved = scr_js_buffer_ops->transfer(sources[i], false, 0, false);
     if (moved == NULL) { /* the transfer raised its own error */
+      free(seen);
       free(sources);
       scr_dyn_release(list);
       return false;
@@ -21902,6 +21925,7 @@ static bool scr_sc_transfer_list(const ScrDyn *transfer) {
       scr_sc_transfer_record(sources[i], (ScrBytes *)moved->v.handle.ptr);
     scr_dyn_release(moved);
   }
+  free(seen);
   free(sources);
   scr_dyn_release(list);
   return true;

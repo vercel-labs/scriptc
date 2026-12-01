@@ -89,3 +89,19 @@ try {
 } catch (e: any) {
   console.log("sequence", e.constructor.name, JSON.stringify(e.message));
 }
+
+// Node's error order: the WebIDL sequence conversion rejects a non-object
+// anywhere in the list before any entry is looked at, then each entry's
+// array-buffer, duplicate and ownership checks run in list order.
+const orderA = new ArrayBuffer(2);
+try { structuredClone({ a: 1 }, { transfer: [orderA, orderA, 5 as any] }); } catch (e: any) { console.log("order non-object last", e.constructor.name, JSON.stringify(e.message), orderA.byteLength, (orderA as any).detached); }
+const orderB = new ArrayBuffer(2);
+try { structuredClone({ a: 1 }, { transfer: [orderB, 5 as any, orderB] }); } catch (e: any) { console.log("order non-object middle", e.constructor.name, JSON.stringify(e.message), orderB.byteLength, (orderB as any).detached); }
+const orderC = new ArrayBuffer(2);
+const orderD = new ArrayBuffer(2);
+(orderD as any).transfer();
+try { structuredClone({ a: 1 }, { transfer: [orderC, orderC, orderD] }); } catch (e: any) { console.log("order duplicate first", e.constructor.name, JSON.stringify(e.message), orderC.byteLength, (orderC as any).detached); }
+const orderE = new ArrayBuffer(2);
+try { structuredClone({ a: 1 }, { transfer: [orderE, orderE, null as any] }); } catch (e: any) { console.log("order null last", e.constructor.name, JSON.stringify(e.message), orderE.byteLength, (orderE as any).detached); }
+const orderF = new ArrayBuffer(2);
+try { structuredClone({ a: 1 }, { transfer: [orderF, null as any] }); } catch (e: any) { console.log("order null second", e.constructor.name, JSON.stringify(e.message), orderF.byteLength, (orderF as any).detached); }

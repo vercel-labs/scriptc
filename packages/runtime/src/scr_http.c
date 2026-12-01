@@ -294,6 +294,11 @@ struct ScrHttpReq {
    * with ERR_STREAM_PREMATURE_CLOSE — a peer teardown rejects with
    * "aborted" (ECONNRESET) instead */
   bool local_destroy;
+  /* The h2 stream reported an abort or close under the message: Node's
+   * compatibility request is complete once that happened, whatever the
+   * program did to it (a locally destroyed message stays incomplete until
+   * then). */
+  bool h2_over;
   /* req.headers as untyped code reads it: built on the first read and
    * kept (+1), so writes to it persist as on Node's cached object */
   struct ScrDyn *headers_view;
@@ -1313,7 +1318,11 @@ static void scr_http_req_mark_destroyed(ScrHttpReq *r) {
    * its signal aborted before destroy() returns, in that order — the
    * 'aborted' listeners run with the signal still unaborted, then the
    * signal's abort listeners run. */
-  if (!r->received || !r->ended) {
+  /* An h2 compatibility request's local destroy is Node's stream destroy:
+   * it reports no 'aborted' (that event belongs to a connection or stream
+   * that died under the message), so only the HTTP/1 path marks and fires
+   * it here. */
+  if (r->h2_stream == NULL && (!r->received || !r->ended)) {
     if (!r->aborted) {
       r->aborted = true;
       scr_net_fire0_this(&r->aborted_ls, r, SCR_DYNH_HTTP_REQ);
@@ -1329,7 +1338,11 @@ static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
  * message. */
 static void scr_http_req_teardown_transport(ScrHttpReq *r) {
   if (r->h2_stream != NULL) {
+    /* Node's compat request reports 'close' for the destroyed message after
+     * the stream reset (and 'error' before it when destroy carried one; that
+     * emit is queued by the caller). */
     scr_http_h2_ops->destroy(r->h2_stream);
+    scr_http_queue_req_close(r);
     return;
   }
   /* A response whose held body completed parked the exchange's closes
@@ -7421,7 +7434,7 @@ bool scr_http_req_aborted_flag(ScrHttpReq *r) { return r->aborted; }
 /* An HTTP/1 message is complete once all of it arrived, aborted or not, as
  * Node's IncomingMessage.complete is. */
 bool scr_http_req_complete(ScrHttpReq *r) {
-  if (r->h2_stream != NULL) return (r->ended || r->received) && !r->aborted;
+  if (r->h2_stream != NULL) return r->h2_over || ((r->ended || r->received) && !r->aborted);
   return r->received;
 }
 
@@ -7459,14 +7472,23 @@ void scr_http_h2_req_aborted(ScrHttpReq *r) {
    * premature close (Node's eos on a destroyed stream); a peer reset or
    * session loss completes the readable, as Node's stream reset does. */
   if (r->local_destroy) {
+    /* A request the program destroyed reports 'close', never 'aborted'
+     * (that event belongs to a stream or connection that died under the
+     * message); the body iterator still fails, as Node's does. */
     scr_http_body_iter_fail(r);
-  } else {
-    scr_http_h2_req_body_end(r);
+    return;
   }
+  r->h2_over = true;
+  scr_http_h2_req_body_end(r);
   scr_http_req_fire_aborted(r);
 }
 
-void scr_http_h2_req_close(ScrHttpReq *r) { scr_http_queue_req_close(r); }
+void scr_http_h2_req_close(ScrHttpReq *r) {
+  /* The close a program's own destroy caused is not the message arriving;
+   * a close the stream reports on its own is. */
+  if (!r->local_destroy) r->h2_over = true;
+  scr_http_queue_req_close(r);
+}
 
 void scr_http_h2_req_trailers(ScrHttpReq *r, ScrArr *pairs /*borrowed*/) {
   size_t n = (size_t)scr_arr_len(pairs);

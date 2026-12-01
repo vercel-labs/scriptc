@@ -4193,6 +4193,11 @@ static ScrDyn *scr_fs_read_value_from_fd(int fd, bool close_fd, const ScrFsReadO
     ScrStr *text;
     if (close_fd) {
       text = scr_fs_read_fd((double)fd);
+      /* The string read does not close the descriptor it was handed; the
+       * path form owns the one it opened. */
+      int saved = errno;
+      scr_fs_raw_close(fd);
+      errno = saved;
     } else {
       ScrBytes *bytes = scr_fs_read_fd_bytes((double)fd);
       ScrStr *utf8 = scr_str_new("utf8", 4);

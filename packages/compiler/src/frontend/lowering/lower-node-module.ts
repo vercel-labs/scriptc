@@ -8,7 +8,11 @@ import * as win32 from "node:path/win32";
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
 import type { FileParts } from "./lower-modules.js";
-import { lowerCjsExportsObjectValue } from "./cjs-exports-object.js";
+import {
+  isCjsExportsIdentifier,
+  isCjsModuleExports,
+  lowerCjsExportsObjectValue,
+} from "./cjs-exports-object.js";
 import { canonicalBuiltinModule, isCjsJsFile, isNodeEsmFile, locOf } from "../program.js";
 import { isSourceValueBinding } from "../require-callee.js";
 import { runtimePathForTarget } from "../runtime-resolve.js";
@@ -1177,6 +1181,15 @@ function denotesModuleObject(
  * every later bare require ask the EFFECTIVE member, or a custom loader
  * installed on the view would be bypassed. */
 function requireWriteMayTargetModule(lowerer: Lowerer, receiver: ts.Expression): boolean {
+  // A member installed on the module's EXPORTS object is not module.require:
+  // Node's require delegates to the module object's own/inherited `require`,
+  // never to a property of what the module exports (`Object.defineProperty(
+  // exports, key, …)` in a seal pass is the common shape).
+  {
+    const target = withoutParenthesesTypeWrappers(receiver);
+    if (isCjsExportsIdentifier(lowerer, target) || isCjsModuleExports(lowerer, target))
+      return false;
+  }
   if (denotesModuleObject(lowerer, receiver)) return true;
   // A value the checker types as something that is neither the Module class
   // nor untyped cannot be the module object: the `require` function itself,

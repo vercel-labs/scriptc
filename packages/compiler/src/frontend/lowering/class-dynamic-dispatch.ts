@@ -4570,6 +4570,45 @@ export class ClassDynamicDispatch {
                   else_: null,
                   loc,
                 },
+                {
+                  kind: "if",
+                  cond: { kind: "dynTest", test: "classCapsule", value: target, type: BOOL, loc },
+                  then: [
+                    {
+                      kind: "if",
+                      cond: { kind: "dynTest", test: "error", value: target, type: BOOL, loc },
+                      then: [
+                        {
+                          kind: "return",
+                          value: { ...expr, args: [target, key, descriptor] },
+                          loc,
+                        },
+                      ],
+                      else_: null,
+                      loc,
+                    },
+                    {
+                      kind: "return",
+                      value: {
+                        ...expr,
+                        args: [
+                          {
+                            kind: "call",
+                            callee: this.propertyBag!.name,
+                            args: [target],
+                            type: DYN,
+                            loc,
+                          },
+                          key,
+                          descriptor,
+                        ],
+                      },
+                      loc,
+                    },
+                  ],
+                  else_: null,
+                  loc,
+                },
                 { kind: "return", value: { ...expr, args: [target, key, descriptor] }, loc },
               ],
               loc,

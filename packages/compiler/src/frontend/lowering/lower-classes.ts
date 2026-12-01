@@ -2349,6 +2349,87 @@ function inferredEmptyCollectionFieldType(
   return element !== null ? { kind: "set", elem: element } : null;
 }
 
+/** Field names a JS program redefines with an accessor descriptor through
+ * Object.defineProperty/Reflect.defineProperty (or defineProperties). Such
+ * a key becomes a checked-dynamic property instead of a fixed class field,
+ * so the accessor replaces the own data property as it does in Node while
+ * every other field keeps its layout. */
+const jsAccessorAllFieldsCache = new WeakMap<Lowerer, boolean>();
+const jsDemotedClassCache = new WeakMap<Lowerer, Set<string>>();
+function jsAccessorAllFields(lowerer: Lowerer): boolean {
+  const cached = jsAccessorAllFieldsCache.get(lowerer);
+  if (cached !== undefined) return cached;
+  let all = false;
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "defineProperty" &&
+      node.arguments.nodes.length >= 3
+    ) {
+      const key = node.arguments.nodes[1]!;
+      const desc = node.arguments.nodes[2]!;
+      const accessor =
+        ts.isObjectLiteralExpression(desc) &&
+        desc.properties.nodes.some(
+          (p) =>
+            ts.isPropertyAssignment(p) &&
+            ts.isIdentifier(p.name) &&
+            (p.name.text === "get" || p.name.text === "set"),
+        );
+      if (accessor && !ts.isStringLiteral(key)) all = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const sf of lowerer.programSourceFiles) if (isJsSourceFile(sf)) visit(sf);
+  jsAccessorAllFieldsCache.set(lowerer, all);
+  return all;
+}
+function jsDemotedClasses(lowerer: Lowerer): Set<string> {
+  let set = jsDemotedClassCache.get(lowerer);
+  if (!set) jsDemotedClassCache.set(lowerer, (set = new Set()));
+  return set;
+}
+
+const jsAccessorFieldNamesCache = new WeakMap<Lowerer, ReadonlySet<string>>();
+function jsAccessorFieldNames(lowerer: Lowerer): ReadonlySet<string> {
+  const cached = jsAccessorFieldNamesCache.get(lowerer);
+  if (cached) return cached;
+  const names = new Set<string>();
+  const accessorDescriptor = (node: ts.Expression | undefined): boolean => {
+    if (!node || !ts.isObjectLiteralExpression(node)) return false;
+    return node.properties.nodes.some(
+      (p) =>
+        ts.isPropertyAssignment(p) &&
+        ts.isIdentifier(p.name) &&
+        (p.name.text === "get" || p.name.text === "set"),
+    );
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const method = node.expression.name.text;
+      const args = node.arguments.nodes;
+      if (
+        (method === "defineProperty" && args.length >= 3 && accessorDescriptor(args[2])) ||
+        method === "defineProperties"
+      ) {
+        if (ts.isStringLiteral(args[1]!)) names.add(args[1]!.text);
+        else if (method === "defineProperties" && ts.isObjectLiteralExpression(args[1]!)) {
+          for (const p of args[1]!.properties.nodes) {
+            if (!ts.isPropertyAssignment(p)) continue;
+            const key = ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : null;
+            if (key !== null && accessorDescriptor(p.initializer)) names.add(key);
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const sf of lowerer.programSourceFiles) if (isJsSourceFile(sf)) visit(sf);
+  jsAccessorFieldNamesCache.set(lowerer, names);
+  return names;
+}
+
 /** In an untyped JavaScript class the checker's inferred field type names
  * the values it saw at the sites it weighed (usually a LATER write), while
  * the program may store `undefined` at ANY assignment site — the lazy-init
@@ -5867,6 +5948,15 @@ export function collectClassShapeInner(
                 }
               }
             }
+            if (
+              isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+              ((jsAccessorAllFields(lowerer) &&
+                !ts.getSourceFileOfNode(decl).fileName.includes("/node_modules/")) ||
+                jsAccessorFieldNames(lowerer).has(name))
+            ) {
+              jsDemotedClasses(lowerer).add(lowerer.classNamer(decl));
+              continue;
+            }
             type = inheritedJsFieldType(lowerer, decl, name, type);
             // A JSDoc-typed field the program writes values outside the
             // annotation to holds them (analyzeJsWidenedFields). The scan
@@ -6037,6 +6127,14 @@ export function collectClassShapeInner(
         // TypeScript classes keep the compile-time fence too: an annotated
         // program can spell `T | undefined` itself.
         if (isJsSourceFile(ts.getSourceFileOfNode(decl))) {
+          if (
+            (jsAccessorAllFields(lowerer) &&
+              !ts.getSourceFileOfNode(decl).fileName.includes("/node_modules/")) ||
+            jsAccessorFieldNames(lowerer).has(ts.symbolName(p))
+          ) {
+            jsDemotedClasses(lowerer).add(lowerer.classNamer(decl));
+            continue;
+          }
           const original = undefArmedFieldType(lowerer, p);
           const armed =
             original === null
@@ -6228,6 +6326,9 @@ export function collectClassShapeInner(
             }
           : {}),
         loc: locOf(decl),
+        ...(jsDemotedClasses(lowerer).has(lowerer.classNamer(decl))
+          ? { tracksOwnFields: true as const }
+          : {}),
       },
       fields,
       fieldOrder,

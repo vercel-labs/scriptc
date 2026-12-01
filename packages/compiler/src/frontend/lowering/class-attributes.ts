@@ -23,7 +23,7 @@ import {
 } from "../../ir/ir.js";
 import { numLit, strLit, varRef } from "../../ir/build.js";
 import { transformStmtList } from "../../ir/traverse.js";
-import { locOf } from "../program.js";
+import { isJsSourceFile, locOf } from "../program.js";
 import { type Lowerer, PoisonError } from "./lowerer.js";
 import type { ClassInfo } from "./lower-classes.js";
 import type { FunctionCensus } from "./function-census.js";
@@ -155,7 +155,7 @@ export function lowerClassIntegrity(
 }
 
 /** An object literal with a get or set property. */
-function literalAccessorDescriptor(node: ts.Expression): boolean {
+export function literalAccessorDescriptor(node: ts.Expression): boolean {
   while (ts.isParenthesizedExpression(node)) node = node.expression;
   return (
     ts.isObjectLiteralExpression(node) &&
@@ -238,13 +238,19 @@ export function classFieldDefine(
   const declared = declaredField(lowerer, target, field);
   if (!declared) return null;
   const { info, fieldType } = declared;
+  /* An accessor descriptor replaces a JS class field's own data property in
+   * the instance's checked view (the generic dynamic path). A typed class's
+   * declared field keeps its compile-time layout and its named refusal. */
   if (literalAccessorDescriptor(descriptorNode)) {
-    lowerer.pushDiag({
-      code: "SC2020",
-      message: `Object.defineProperty with an accessor descriptor for the declared field '${field}' is not supported yet`,
-      loc,
-    });
-    throw new PoisonError();
+    if (info.decl !== null && !isJsSourceFile(ts.getSourceFileOfNode(info.decl))) {
+      lowerer.pushDiag({
+        code: "SC2020",
+        message: `Object.defineProperty with an accessor descriptor for the declared field '${field}' is not supported yet`,
+        loc,
+      });
+      throw new PoisonError();
+    }
+    return null;
   }
   if (!fieldValueDefinable(lowerer, fieldType)) return null;
   const attributesField = classFieldAttributesName(field);

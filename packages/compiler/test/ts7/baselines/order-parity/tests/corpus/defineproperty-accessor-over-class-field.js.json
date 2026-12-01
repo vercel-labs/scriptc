@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/defineproperty-accessor-over-class-field.js"
+ ],
+ "diags": []
+}

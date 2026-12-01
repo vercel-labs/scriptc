@@ -125897,6 +125897,7 @@
           "tests/corpus/5991-worker-async-dispose.mjs",
           "tests/corpus/broadcast-channel-messageerror.ts",
           "tests/corpus/broadcast-channel-receive-message.mjs",
+          "tests/corpus/message-transfer-arraybuffer.mjs",
           "tests/corpus/native-worker-clone-errors.ts",
           "tests/corpus/native-worker-commonjs.cjs",
           "tests/corpus/native-worker-delayed-messages.ts",
@@ -126341,7 +126342,8 @@
           "tests/corpus/port-post-message-void-result.ts",
           "tests/corpus/port-post-message-void-value.mjs",
           "tests/corpus/port-post-closed-queue-bound.mjs",
-          "tests/corpus/port-post-closed-cross-thread-bound.mjs"
+          "tests/corpus/port-post-closed-cross-thread-bound.mjs",
+          "tests/corpus/message-transfer-arraybuffer.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126724,7 +126726,8 @@
           "tests/corpus/port-post-message-void-result.ts",
           "tests/corpus/port-post-message-void-value.mjs",
           "tests/corpus/port-post-closed-queue-bound.mjs",
-          "tests/corpus/port-post-closed-cross-thread-bound.mjs"
+          "tests/corpus/port-post-closed-cross-thread-bound.mjs",
+          "tests/corpus/message-transfer-arraybuffer.mjs"
         ]
       },
       "anchorSource": "exact"

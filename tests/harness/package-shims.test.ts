@@ -463,6 +463,14 @@ describe("package shims", () => {
     expect(expected).toBe(out);
   }, 180_000);
 
+  test("undici7: a body whose async iterator throws rejects the request", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-throwing-iterator-body.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("rejected Error:iterator getter boom\nsurvived\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
   test("undici7: an abort destroys a stalled upload's body with its AbortError", async () => {
     const { dir, binary } = await buildInCase("undici7", "undici-stalled-body-abort.ts");
     const expected = await run(process.execPath, [join(dir, "main.ts")], dir);

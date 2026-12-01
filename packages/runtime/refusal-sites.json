@@ -2400,6 +2400,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_intl.c",
+  "function": "scr_intl_no_library",
+  "message": "scriptc: this macOS cannot provide the ICU the Intl runtime needs: ",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_json.c",
   "function": "scr_array_ctor_call",
   "message": "Checked array construction exceeds the native allocation limit",

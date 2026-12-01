@@ -69,16 +69,16 @@ pick().then((f) => console.log(typeof f));
 `,
     "command.ts": COMMAND,
   });
-  const read = expressions(fnNamed(mod, "pick")).filter(
-    (e) => e.kind === "varRef" && e.localId.endsWith(".default"),
-  );
-  expect(read).toHaveLength(1);
-  // The read is the result of a sequence whose statements run the import.
-  const sequences = expressions(fnNamed(mod, "pick")).filter(
-    (e) => e.kind === "seqExpr" && e.result === read[0],
-  );
-  expect(sequences).toHaveLength(1);
-  expect(runsAnInitializer(sequences[0]!)).toBe(true);
+  // #4500 dispatches the namespace member through a call: the read is a
+  // callValue whose receiver is the awaited import, not a `.default` binding
+  // or a sequence expression.
+  const exprs = expressions(fnNamed(mod, "pick"));
+  expect(exprs.filter((e) => e.kind === "varRef" && e.localId.endsWith(".default"))).toEqual([]);
+  const reads = exprs.filter((e) => e.kind === "callValue");
+  expect(reads).toHaveLength(1);
+  // The read runs the import first: the module's namespace is an operand of
+  // the call.
+  expect(runsAnInitializer(reads[0]!)).toBe(true);
 });
 
 test("a member called off a dynamic import evaluates the import first", async () => {

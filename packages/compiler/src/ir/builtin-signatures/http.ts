@@ -314,6 +314,12 @@ export const httpSignatures = defineLibFnSignatures({
   "http.reqResume": { argTypes: [HTTPREQ_T], result: VOID },
   "http.reqPause": { argTypes: [HTTPREQ_T], result: VOID },
   "http.reqDestroy": { argTypes: [HTTPREQ_T], result: VOID },
+  /** req.destroy(err): the teardown runs now; the given error reaches the
+   * message's 'error' listeners on a later sweep, before 'close'. */
+  "http.reqDestroyError": {
+    argTypes: [HTTPREQ_T, { kind: "object", className: "%Error" }],
+    result: VOID,
+  },
   "http.reqOnError": { argTypes: [HTTPREQ_T, null, BOOL], result: VOID },
   "http.reqOnClose": {
     argTypes: [HTTPREQ_T, { kind: "func", params: [], ret: VOID }, BOOL],
@@ -332,6 +338,12 @@ export const httpSignatures = defineLibFnSignatures({
   "http.resDestroyed": { argTypes: [HTTPRES_T], result: BOOL },
   "http.reqComplete": { argTypes: [HTTPREQ_T], result: BOOL },
   "http.resDestroy": { argTypes: [HTTPRES_T], result: VOID },
+  /** res.destroy(err): the same teardown; Node reports the error nowhere on
+   * the response. */
+  "http.resDestroyError": {
+    argTypes: [HTTPRES_T, { kind: "object", className: "%Error" }],
+    result: VOID,
+  },
   "http.resOnClose": {
     argTypes: [HTTPRES_T, { kind: "func", params: [], ret: VOID }, BOOL],
     result: VOID,
@@ -482,6 +494,12 @@ export const httpSignatures = defineLibFnSignatures({
   /** setHeader / appendHeader with a string, number, null or array value;
    * the stored value keeps its type for getHeader/getHeaders. MAY THROW. */
   "http.clientSetHeaderDyn": { argTypes: [HTTPCLIENTREQ_T, STRING, DYN], result: VOID },
+  /** setHeader with a string array: elements that are holes or present
+   * undefined values read as the text "undefined", as Node writes them. */
+  "http.clientSetHeaderArray": {
+    argTypes: [HTTPCLIENTREQ_T, STRING, arrayOf(STRING)],
+    result: VOID,
+  },
   "http.clientAppendHeaderDyn": { argTypes: [HTTPCLIENTREQ_T, STRING, DYN], result: VOID },
   "http.clientGetHeader": { argTypes: [HTTPCLIENTREQ_T, STRING], result: VOID },
   /** getHeader as Node answers it: the number, string or string[] that was
@@ -491,7 +509,11 @@ export const httpSignatures = defineLibFnSignatures({
   "http.clientRemoveHeader": { argTypes: [HTTPCLIENTREQ_T, STRING], result: VOID },
   "http.clientGetHeaderNames": { argTypes: [HTTPCLIENTREQ_T], result: arrayOf(STRING) },
   "http.clientGetRawHeaderNames": { argTypes: [HTTPCLIENTREQ_T], result: arrayOf(STRING) },
+  "http.clientSetHeaders": { argTypes: [HTTPCLIENTREQ_T, DYN], result: VOID },
   "http.clientGetHeaders": { argTypes: [HTTPCLIENTREQ_T], result: DYN },
+  /** One element of an array-valued request header: a hole reads as the
+   * text "undefined", as Node writes it. */
+  "http.headerArrayElement": { argTypes: [arrayOf(STRING), F64], result: STRING },
   "http.clientWriteBytes": { argTypes: [HTTPCLIENTREQ_T, BYTES_U8], result: BOOL },
   "http.clientEnd": { argTypes: [HTTPCLIENTREQ_T], result: VOID },
   "http.clientEndStr": { argTypes: [HTTPCLIENTREQ_T, STRING], result: VOID },

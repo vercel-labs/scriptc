@@ -124,7 +124,10 @@ function applyLinkFlags(tree, platform, pin) {
   if (match === null) throw new Error(`no ldflags line in ${ninjaPath}`);
   const missing = flags.filter((flag) => !match[0].split(/\s+/).includes(flag));
   if (missing.length === 0) return;
-  writeFileSync(ninjaPath, text.replace(match[0], `${match[0]} ${missing.join(" ")}`));
+  writeFileSync(
+    ninjaPath,
+    text.replace(match[0], match[0].replace(/^ldflags =/, `ldflags = ${missing.join(" ")} `)),
+  );
 }
 
 function compileEnvironment(platform, pin) {

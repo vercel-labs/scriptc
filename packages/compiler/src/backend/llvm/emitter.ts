@@ -27,6 +27,7 @@ import {
 import { youngNurseryRequested } from "../young-nursery.js";
 import { llvmBytes as llBytes, wtf8Bytes } from "../literals.js";
 import { InternalCompilerError } from "../../errors.js";
+import { JS_IC_WORDS } from "./js-ic.js";
 import { serializeModuleParts } from "../../ir/serialize.js";
 import { createHash } from "node:crypto";
 import {
@@ -2145,6 +2146,15 @@ export class LlEmitter {
   /** Inline-cache sites of dynamic-tier functions (js-ic.ts): one
    * zero-initialized ScrJsIc per site (scr_js.h). */
   jsIcSiteCount = 0;
+  /** Bytes of one ScrJsIc record. */
+  static readonly JS_IC_RECORD_BYTES = JS_IC_WORDS * 8;
+  /** IC sites of each emitted source file, in emission order: the size of
+   * that file's per-thread inline-cache table (js-ic table mode). */
+  readonly icFileSiteCounts = new Map<string, number>();
+  /** The byte offset of each site in its file's table, by site number. */
+  readonly icSiteOffsets: number[] = [];
+  /** The file whose table a site belongs to, by site symbol. */
+  private readonly icSiteGroups = new Map<string, string>();
   private jsIcSitesMemo: JsIcSites | undefined;
   /** Guard-group records of dynamic-tier functions (js-groups.ts): one
    * zero-initialized ScrJsGroup per group, and the key arrays the probes
@@ -2283,6 +2293,8 @@ export class LlEmitter {
   readonly cloneReferences: CloneReferences | undefined;
   /** The IR function being emitted. */
   currentFunctionName = "";
+  /** The source file of the IR function being emitted (its IC file). */
+  currentFunctionFile = "";
 
   integerParamRange(fnName: string, localId: string): IntegerRange | null {
     return this.int32Slots.facts(fnName).params?.get(localId) ?? null;
@@ -7955,7 +7967,7 @@ export class LlEmitter {
     const chunk = new LlEmitter(
       this.mod,
       { ...this.targetOptions, functionChunks: 1 },
-      new EmitJournal(),
+      new EmitJournal(() => this.currentFunctionFile),
       null,
       this.nodeIndex,
     );
@@ -10259,9 +10271,65 @@ export class LlEmitter {
   }
 
   jsIcSite(): string {
-    const name = `@sc_js_ic_${this.jsIcSiteCount++}`;
+    const n = this.jsIcSiteCount++;
+    const name = `@sc_js_ic_${n}`;
     this.journal?.site(name, "jsIcSite");
+    if (this.jsIcTableMode) {
+      // The site's offset in its source file's table. Kept per file so an
+      // edit renumbers only that file's sites: the site's own symbol keeps
+      // a function partition byte-identical (nameSitesByOwner).
+      const group = this.emittedSourceFile(this.currentFunctionFile);
+      this.icSiteGroups.set(name, group);
+      const at = this.icFileSiteCounts.get(group) ?? 0;
+      this.icFileSiteCounts.set(group, at + 1);
+      this.icSiteOffsets[n] = at * LlEmitter.JS_IC_RECORD_BYTES;
+    }
     return name;
+  }
+
+  /** A site's address: the site symbol itself, or in table mode its record
+   * in the per-thread table of the site's source file. */
+  jsIcPointer(site: string): string {
+    if (!this.jsIcTableMode) return site;
+    const group = this.icSiteGroups.get(site);
+    if (group === undefined)
+      throw new InternalCompilerError(`llvm emitter bug: no IC table file for site ${site}`);
+    const B = this.B;
+    const base = B.tmp();
+    B.line(`${base} = load ptr, ptr @${this.icFileSlot(group)}`);
+    const offset = B.tmp();
+    B.line(`${offset} = load i64, ptr ${site}`);
+    const record = B.tmp();
+    B.line(`${record} = getelementptr inbounds i8, ptr ${base}, i64 ${offset}`);
+    return record;
+  }
+
+  /** Whether IC records live in per-thread heap tables. A worker executable
+   * emits its IC globals thread_local, and one record per site would reserve
+   * the whole cache as static TLS, which the loader places at the top of
+   * every thread's stack (a large program then cannot start at the default
+   * stack limit). */
+  get jsIcTableMode(): boolean {
+    return this.mod.workers === true && this.mod.lib === undefined;
+  }
+
+  /** The thread-local pointer to one source file's IC table. Cached by
+   * group: contentSymbol hashes its text alone, so a second request for the
+   * same text would answer a collision-retry name. */
+  icFileSlot(group: string): string {
+    let symbol = this.icFileSlotSymbols.get(group);
+    if (symbol === undefined) {
+      symbol = this.contentSymbol("sc_ic_tbl_", `inline-cache-table\0${group}`);
+      this.icFileSlotSymbols.set(group, symbol);
+    }
+    return symbol;
+  }
+  private readonly icFileSlotSymbols = new Map<string, string>();
+
+  /** The target is a Windows ABI (no pthread thread-exit destructors). */
+  get targetWindows(): boolean {
+    const triple = (this.targetTriple ?? "").toLowerCase();
+    return triple === "" ? process.platform === "win32" : triple.includes("windows");
   }
 
   /** A fresh guard-group record (js-groups.ts). */

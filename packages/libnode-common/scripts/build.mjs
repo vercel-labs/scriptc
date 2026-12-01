@@ -48,6 +48,7 @@ import { cxxRuntimeDependencies, elfRequirements } from "./elf.mjs";
 import {
   bridgeAbi,
   bridgeHash,
+  compileFlagsFor,
   configureFlagsFor,
   libnodeCacheKey,
   linkFlagsFor,
@@ -120,6 +121,13 @@ function applyLinkFlags(tree, platform, pin) {
   writeFileSync(ninjaPath, text.replace(match[0], `${match[0]} ${missing.join(" ")}`));
 }
 
+function compileEnvironment(platform, pin) {
+  const flags = compileFlagsFor(platform, pin);
+  if (flags.length === 0) return process.env;
+  const append = (name) => [process.env[name], ...flags].filter(Boolean).join(" ");
+  return { ...process.env, CFLAGS: append("CFLAGS"), CXXFLAGS: append("CXXFLAGS") };
+}
+
 /** Configures and builds libnode in `tree`, then stages it into `stage`. */
 function buildLibnode(tree, stage, platform, pin) {
   const { os } = platformInfo(platform);
@@ -131,14 +139,22 @@ function buildLibnode(tree, stage, platform, pin) {
   // An earlier tree configured with exactly these flags is reused as is, so
   // a seeded build tree is a ninja no-op instead of a reconfigure.
   const status = join(tree, "config.status");
+  const compileStamp = join(tree, ".scriptc-compile-flags");
+  const compileFlags = compileFlagsFor(platform, pin);
+  const compileStampText = `${JSON.stringify(compileFlags)}\n`;
   const configured =
     existsSync(status) &&
     existsSync(join(tree, "out", "Release", "build.ninja")) &&
     readFileSync(status, "utf8")
       .trimEnd()
-      .endsWith(`configure ${flags.join(" ")}`);
+      .endsWith(`configure ${flags.join(" ")}`) &&
+    (compileFlags.length === 0 ||
+      (existsSync(compileStamp) && readFileSync(compileStamp, "utf8") === compileStampText));
   const started = Date.now();
-  if (!configured) run("./configure", flags, { cwd: tree });
+  if (!configured) {
+    run("./configure", flags, { cwd: tree, env: compileEnvironment(platform, pin) });
+    writeFileSync(compileStamp, compileStampText);
+  }
   applyLinkFlags(tree, platform, pin);
   const gypi = readFileSync(join(tree, "config.gypi"), "utf8");
   for (const [setting, expected] of [
@@ -231,6 +247,7 @@ function buildLibnode(tree, stage, platform, pin) {
         nodeVersion: pin.nodeVersion,
         moduleVersion,
         configureFlags: flags,
+        compileFlags: compileFlagsFor(platform, pin),
         linkFlags: linkFlagsFor(platform, pin),
         icu: pin.icu,
         toolchain: process.env.SCRIPTC_LIBNODE_TOOLCHAIN ?? "default",

@@ -4,6 +4,7 @@
   "moduleVersion": 137,
   "configureFlags": ["--shared", "--ninja"],
   "linuxConfigureFlags": ["--partly-static"],
+  "linuxCompileFlags": ["-fno-semantic-interposition"],
   "linuxLinkFlags": ["-Wl,-Bsymbolic-functions"],
   "icu": "full"
 }

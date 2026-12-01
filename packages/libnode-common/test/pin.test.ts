@@ -6,6 +6,7 @@ import {
   LIBNODE_PACK_SCHEMA,
   bridgeAbi,
   bridgeHash,
+  compileFlagsFor,
   configureFlagsFor,
   isReleasePackManifest,
   libnodeCacheKey,
@@ -56,10 +57,13 @@ describe("the libnode pin", () => {
       ...pin.configureFlags,
       "--partly-static",
     ]);
+    expect(pin.linuxCompileFlags).toContain("-fno-semantic-interposition");
+    expect(compileFlagsFor("linux-x64-gnu", pin)).toEqual(["-fno-semantic-interposition"]);
     expect(pin.linuxLinkFlags).toContain("-Wl,-Bsymbolic-functions");
     expect(linkFlagsFor("linux-x64-gnu", pin)).toEqual(["-Wl,-Bsymbolic-functions"]);
     // macOS has no libstdc++ to carry.
     expect(configureFlagsFor("darwin-arm64", pin)).toEqual(pin.configureFlags);
+    expect(compileFlagsFor("darwin-arm64", pin)).toEqual([]);
     expect(linkFlagsFor("darwin-arm64", pin)).toEqual([]);
   });
 });

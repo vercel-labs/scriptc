@@ -29,6 +29,7 @@ const BUILD_RECIPE = 1;
  *   moduleVersion: number,
  *   configureFlags: string[],
  *   linuxConfigureFlags?: string[],
+ *   linuxCompileFlags?: string[],
  *   linuxLinkFlags?: string[],
  *   icu: "full" | "small",
  * }} LibnodePin
@@ -56,6 +57,13 @@ export function readPin() {
 export function configureFlagsFor(platform, pin = readPin()) {
   const extra = platformInfo(platform).os === "linux" ? (pin.linuxConfigureFlags ?? []) : [];
   return [...pin.configureFlags, ...extra];
+}
+
+/** Additional compilation flags for libnode itself. Linux uses these because
+ * a shared library otherwise pays for ELF semantic interposition that the
+ * embedded runtime never uses. */
+export function compileFlagsFor(platform, pin = readPin()) {
+  return platformInfo(platform).os === "linux" ? (pin.linuxCompileFlags ?? []) : [];
 }
 
 /** Additional linker flags for libnode itself. Linux uses this because Node's
@@ -143,12 +151,15 @@ function sha256(text) {
 export function libnodeCacheKey(platform, toolchain = process.env.SCRIPTC_LIBNODE_TOOLCHAIN) {
   const pin = readPin();
   platformInfo(platform);
+  const compileFlags = compileFlagsFor(platform, pin);
   return sha256(
     JSON.stringify({
       recipe: BUILD_RECIPE,
       nodeVersion: pin.nodeVersion,
       tarballSha256: pin.tarballSha256,
       configureFlags: configureFlagsFor(platform, pin),
+      // An empty list is the historical default, not a distinct recipe.
+      ...(compileFlags.length > 0 ? { compileFlags } : {}),
       linkFlags: linkFlagsFor(platform, pin),
       icu: pin.icu,
       platform,

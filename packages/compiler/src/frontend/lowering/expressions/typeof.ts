@@ -25,7 +25,13 @@ import {
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { builtinModuleMemberCensus } from "../builtin-module-members.js";
 import { reflectOverNamespaceExpr } from "../builtin-namespace-probe.js";
-import { STRING_INDEX_METHODS, builtinModuleConstOf, stdlibGlobalNameOf } from "../surfaces.js";
+import {
+  STRING_INDEX_METHODS,
+  builtinModuleConstOf,
+  identifierReadSymbol,
+  isStdlibSymbol,
+  stdlibGlobalNameOf,
+} from "../surfaces.js";
 import {
   constructorGlobalTypeof,
   deferredSlotOr,
@@ -87,6 +93,24 @@ function builtinNamespaceMemberTypeof(
   if (builtinMemberKind(owner, member) !== "f") return null;
   if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
   if (builtinMemberMayBeWritten(lowerer, owner, member)) return null;
+  if (
+    ts.isIdentifier(operand.expression) &&
+    !isStdlibSymbol(lowerer, identifierReadSymbol(lowerer, operand.expression))
+  ) {
+    // A const/import alias (`const ns = JSON`): the read of the BINDING is
+    // part of Node's evaluation and throws while it is in its temporal dead
+    // zone (a closure the program calls before the declaration runs). Keep
+    // the folded answer, but evaluate that read first so the ReferenceError
+    // is not skipped.
+    const receiver = lowerer.lowerExpr(operand.expression);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+      result: { kind: "strLit", value: "function", type: STRING, loc },
+      type: STRING,
+      loc,
+    };
+  }
   return { kind: "strLit", value: "function", type: STRING, loc };
 }
 

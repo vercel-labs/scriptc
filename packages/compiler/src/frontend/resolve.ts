@@ -1083,7 +1083,8 @@ export function resolveBareModule(
     return npmStatic ? passOnce("js", from) : (passOnce("types", from) ?? passOnce("js", from));
   };
   const answer = resolveFrom(fromFile);
-  if (answer !== null) return answer;
+  if (answer !== null)
+    return mode === "js-only" || runtimeImport || byPath ? answer : withSiblingTypes(answer);
   // --provenance-sources: a mapped source lives inside its attested source
   // tree, which has no installed node_modules. The published packages it
   // imports are the APP's installs — the realm the declaration mapping
@@ -1095,6 +1096,23 @@ export function resolveBareModule(
   if (!provenancePublishedSpecifier(specifier)) return null;
   if (!isProvenanceSourceFile(fromFile)) return null;
   return resolveFrom(realm);
+}
+
+/** A package whose "exports" map has no "types" condition answers a
+ * types-first query with its runtime file (index.mjs); the declarations it
+ * ships live beside it (index.d.ts at the same stem), which is where
+ * TypeScript's own declaration lookup looks for a resolved JS file. Only a
+ * same-stem sibling is taken, so a package without declarations keeps its
+ * refusal. */
+function withSiblingTypes(r: BareResolution): BareResolution {
+  if (/\.d\.(ts|mts|cts)$/.test(r.typesFile)) return r;
+  const stem = r.typesFile.replace(/\.(mjs|cjs|js|tsx?|mts|cts)$/, "");
+  if (stem === r.typesFile) return r;
+  for (const ext of [".d.ts", ".d.mts", ".d.cts"]) {
+    const candidate = stem + ext;
+    if (isFile(candidate)) return { ...r, typesFile: normalizeResolvedPath(candidate) };
+  }
+  return r;
 }
 
 /** A name under one of a project's `typeRoots`. tsc resolves the name under

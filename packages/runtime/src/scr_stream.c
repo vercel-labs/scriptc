@@ -5561,7 +5561,11 @@ static void scr_compose_read_inv(ScrClosure *cb, ScrStream *s, double size) {
 /* tail.on('data'): d.push(chunk), pausing the tail when d is full. The
  * chunk is the tail's Buffer, its string when the tail is encoded, or an
  * object-mode value. */
-static void scr_compose_data_l(ScrClosure *cb, ScrBytes *bytes, ScrStr *str, ScrDyn *value) {
+/* The fixed3 thunk calls this through (ScrClosure *, void *, void *, void *). */
+static void scr_compose_data_l(ScrClosure *cb, void *bytes_arg, void *str_arg, void *value_arg) {
+  ScrBytes *bytes = bytes_arg;
+  ScrStr *str = str_arg;
+  ScrDyn *value = value_arg;
   ScrCompose *c = scr_box_get_ref(cb->caps[0]);
   ScrStream *d = c->d;
   if (d) {
@@ -7884,7 +7888,15 @@ static void scr_stream_listener_error(ScrClosure *adapter, ScrError *error) {
   scr_dyn_release(fn);
 }
 
-static void scr_stream_listener_data(ScrClosure *adapter, ScrBytes *bytes, ScrStr *string, ScrDyn *value) {
+/* The fixed3 thunk invokes a dynamic listener's fire function through
+ * (ScrClosure *, void *, void *, void *), the spelling the other data
+ * listeners declare (scr_sc_data, bcs_listener_data); a typed parameter
+ * list is a function-type mismatch there (-fsanitize=function). */
+static void scr_stream_listener_data(ScrClosure *adapter, void *bytes_arg, void *text_arg,
+                                    void *value_arg) {
+  ScrBytes *bytes = bytes_arg;
+  ScrStr *string = text_arg;
+  ScrDyn *value = value_arg;
   ScrDyn *fn = scr_dyn_listener_fn(adapter);
   ScrDyn *arg = value ? scr_dyn_retain(value) : string ? scr_dyn_new_str(string) : scr_dyn_new_bytes(bytes);
   ScrDyn *answer = scr_dyn_call(fn, &arg, 1, "listener");

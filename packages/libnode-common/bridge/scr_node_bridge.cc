@@ -473,9 +473,11 @@ struct PollEntry {
 };
 
 uv_prepare_t g_prepare;
+uv_prepare_t g_phase_prepare;
 uv_check_t g_check;
 uv_idle_t g_idle;
 uv_timer_t g_cap;
+bool g_in_poll_window = false;
 bool g_hosted = false;
 bool g_trace = false; // SCRIPTC_NODE_ISLANDS_TRACE=loop: the I/O state on stderr
 bool g_dispatched = false; // the runtime's stations ran this iteration
@@ -499,6 +501,8 @@ void Dispatch() {
 }
 
 void SyncIo(int phase);
+
+void OnPhasePrepare(uv_prepare_t *) { g_in_poll_window = true; }
 
 void OnPoll(uv_poll_t *, int, int) {
   Dispatch();
@@ -528,6 +532,7 @@ void OnPrepare(uv_prepare_t *handle) {
 // The end of an iteration: the next one may dispatch again (from its idle
 // or prepare phase, else from its poll phase).
 void OnCheck(uv_check_t *) {
+  g_in_poll_window = false;
   g_dispatched = false;
   SyncIo(SCR_NODE_IO_CHECK);
 }
@@ -622,7 +627,8 @@ void OnMicrotasksDone(Isolate *, void *) {
   if (!g_hosted) return;
   FlushReleasedExports();
   g_host->microtasks_done();
-  SyncIo(SCR_NODE_IO_JOBS);
+  // Poll callbacks are followed by this iteration's check-phase sync before the loop can sleep.
+  if (!g_in_poll_window) SyncIo(SCR_NODE_IO_JOBS);
 }
 
 void HostLoop() {
@@ -630,6 +636,9 @@ void HostLoop() {
   uv_loop_t *loop = g_setup->event_loop();
   uv_prepare_init(loop, &g_prepare);
   uv_prepare_start(&g_prepare, OnPrepare);
+  uv_prepare_init(loop, &g_phase_prepare);
+  uv_prepare_start(&g_phase_prepare, OnPhasePrepare);
+  uv_unref(reinterpret_cast<uv_handle_t *>(&g_phase_prepare));
   uv_check_init(loop, &g_check);
   uv_check_start(&g_check, OnCheck);
   uv_unref(reinterpret_cast<uv_handle_t *>(&g_check));
@@ -655,6 +664,7 @@ void UnhostLoop() {
   }
   g_polls.clear();
   uv_close(reinterpret_cast<uv_handle_t *>(&g_prepare), nullptr);
+  uv_close(reinterpret_cast<uv_handle_t *>(&g_phase_prepare), nullptr);
   uv_close(reinterpret_cast<uv_handle_t *>(&g_check), nullptr);
   uv_close(reinterpret_cast<uv_handle_t *>(&g_idle), nullptr);
   uv_close(reinterpret_cast<uv_handle_t *>(&g_cap), nullptr);

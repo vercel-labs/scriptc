@@ -2385,13 +2385,27 @@ function jsAccessorAllFields(lowerer: Lowerer): boolean {
   jsAccessorAllFieldsCache.set(lowerer, all);
   return all;
 }
-/** A demoted field makes its whole class hierarchy track own fields: a base
+/** A class the runtime provides (the Error hierarchy, EventEmitter, the
+ * stream classes, EventTarget/Event): its instances keep their own state in
+ * the runtime's layout, so it cannot take a native dyn property bag. */
+function runtimeProvidedClass(info: ClassInfo): boolean {
+  return (
+    info.builtinError === true ||
+    info.builtinEmitter === true ||
+    info.builtinStream !== undefined ||
+    info.builtinEventTarget !== undefined
+  );
+}
+
+/** A demoted field makes its class hierarchy track own fields: a base
  * constructor's own fields must stay in the same bag the subclass view and
- * reflection read. */
+ * reflection read. The walk stops at a runtime-provided base: those classes
+ * have no native property bag (IR validation rejects tracksOwnFields on
+ * them), and their own state is the runtime's, not a constructor's fields. */
 function trackOwnFieldsHierarchy(info: ClassInfo | null): void {
-  if (!info) return;
+  if (!info || runtimeProvidedClass(info)) return;
   let root = info;
-  while (root.base) root = root.base;
+  while (root.base && !runtimeProvidedClass(root.base)) root = root.base;
   const walk = (current: ClassInfo): void => {
     current.def.tracksOwnFields = true;
     current.subclasses.forEach(walk);

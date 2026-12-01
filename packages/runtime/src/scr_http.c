@@ -7711,7 +7711,6 @@ struct ScrHttpClientReq {
   bool removed_connection;
   bool one_shot;     /* agent: false — Node's throwaway agent, which never keeps alive */
   ScrHttpTrailers trailers;
-  bool user_cl;      /* caller set content-length/transfer-encoding */
   bool frames_any_method; /* fetch(): a body is framed whatever the method */
   bool head_sent;
   bool chunked;      /* streaming framing committed */
@@ -8215,6 +8214,25 @@ void scr_http_outgoing_cannot_pipe(ScrNetLs *l, void *self, ScrDynHandleTag tag)
 
 /* ── the wire: Node's exact request head ─────────────────────────────── */
 
+/* Whether the header is actually SENT: the name is registered and it
+ * carries at least one value. An empty array registers the name but emits
+ * no line, so it must not count as the caller framing the body (a body sent
+ * unframed on a keep-alive connection is a smuggling vector). */
+static bool scr_http_client_sends_header(ScrHttpClientReq *c, const char *name) {
+  size_t len = strlen(name);
+  for (size_t i = 0; i < c->nheaders; i++) {
+    if (c->hnames[i]->len != len) continue;
+    bool eq = true;
+    for (size_t j = 0; j < len && eq; j++) {
+      if (tolower((unsigned char)c->hnames[i]->data[j]) != tolower((unsigned char)name[j])) eq = false;
+    }
+    if (!eq) continue;
+    if (c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR) return c->hraw[i]->v.arr.len > 0;
+    return true;
+  }
+  return false;
+}
+
 static bool scr_http_client_has_header(ScrHttpClientReq *c, const char *name) {
   size_t len = strlen(name);
   for (size_t i = 0; i < c->nheaders; i++) {
@@ -8366,8 +8384,6 @@ static void scr_http_client_store_header(ScrHttpClientReq *c, ScrStr *name, ScrD
   c->hraw[pos] = scr_dyn_retain(value);
   if (scr_http_header_name_is(name, "host")) c->removed_host = false;
   if (scr_http_header_name_is(name, "connection")) c->removed_connection = false;
-  c->user_cl = scr_http_client_has_header(c, "content-length") ||
-               scr_http_client_has_header(c, "transfer-encoding");
 }
 
 void scr_http_client_set_header_dyn(ScrHttpClientReq *c, ScrStr *name, ScrDyn *raw) {
@@ -8477,8 +8493,6 @@ void scr_http_client_remove_header(ScrHttpClientReq *c, ScrStr *name) {
   c->nheaders = w;
   if (scr_http_header_name_is(name, "host")) c->removed_host = true;
   if (scr_http_header_name_is(name, "connection")) c->removed_connection = true;
-  c->user_cl = scr_http_client_has_header(c, "content-length") ||
-               scr_http_client_has_header(c, "transfer-encoding");
 }
 
 struct ScrHttpAgent;
@@ -8609,7 +8623,15 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
       scr_http_buf_str(&b, "Connection: close\r\n");
     else scr_http_buf_str(&b, "Connection: keep-alive\r\n");
   }
-  if (!c->user_cl) {
+  /* Node decides the framing when it serializes the head, from the header
+   * values as they read THEN: a value pushed into an array this program got
+   * from getHeader() counts, even though the array was empty when it was
+   * set. Deciding from a flag cached at set time would send Content-Length
+   * (the line is serialized from the live array below) AND the automatic
+   * chunked framing — the smuggling pair. */
+  bool user_cl = scr_http_client_sends_header(c, "content-length") ||
+                 scr_http_client_sends_header(c, "transfer-encoding");
+  if (!user_cl) {
     if (!c->frames_any_method && !scr_http_client_chunks_by_default(c)) {
       /* Node's useChunkedEncodingByDefault is false for these methods:
        * the head carries no framing header, whether or not the body
@@ -10832,8 +10854,6 @@ static ScrHttpClientReq *scr_http_request_impl(ScrStr *host /*borrowed*/, double
       scr_str_release(value);
     }
   }
-  c->user_cl = scr_http_client_has_header(c, "content-length") ||
-               scr_http_client_has_header(c, "transfer-encoding");
   if (!scr_http_client_has_header(c, "host")) {
     /* Node queues the implicit Host header at construction, so all three
      * outgoing header readers see it before end()/flushHeaders(). */

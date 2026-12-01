@@ -2162,7 +2162,17 @@ static void scr_warning_string_tick(ScrClosure *self) {
 }
 
 /* Queues one process.emitWarning(message, { type }); `message` moves in. */
+/* Set by the warning-replacement unit (scr_async_dyn.c) when the program
+ * replaced process.emitWarning: a runtime warning then calls the program's
+ * own function synchronously, as Node's internals do, so a throw reaches the
+ * caller; the default emission stays on the next tick. */
+bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message) = NULL;
+
 void scr_warning_emit_string_next_tick(const char *type, ScrStr *message) {
+  if (scr_warning_emit_sync_hook != NULL && scr_warning_emit_sync_hook(type, message)) {
+    scr_str_release(message);
+    return;
+  }
   ScrClosure *tick = scr_closure_new((void *)&scr_warning_string_tick, 2);
   tick->caps[0] = scr_box_new(SCR_BOX_STR);
   scr_box_set_ref(tick->caps[0], scr_str_new(type, strlen(type)));

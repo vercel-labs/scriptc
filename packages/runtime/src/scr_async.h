@@ -615,6 +615,11 @@ ScrDyn *scr_warning_new(ScrStr *message, const char *type, const ScrStr *code);
  * in. The 'warning' listeners run when the process-warning unit is linked,
  * otherwise the default report prints it. */
 void scr_warning_emit_string_next_tick(const char *type, ScrStr *message);
+/* Non-NULL while a process.emitWarning replacement is installed: given a
+ * runtime warning's type and message (+1), it calls the program's function
+ * synchronously and answers true (the message is consumed), or answers false
+ * to leave the default next-tick emission. */
+extern bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message);
 /* The promise-or-absent await's unit arm: one microtask hop, like JS's
  * await of any non-thenable (and like awaiting a settled promise). */
 void scr_await_hop(void);

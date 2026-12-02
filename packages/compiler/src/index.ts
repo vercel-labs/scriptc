@@ -893,6 +893,7 @@ async function compileExecutableNative(
     // The IncomingMessage body bridge (SCR_HTTP_BODY_ITER): the same fact
     // executableLinkFeatures selects the pack's variant with.
     ...(features.httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(features.assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -2778,26 +2779,7 @@ async function compileLibraryNative(
     optimization: profile.optimization,
     ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
     ...(profile.instancePerThread ? { threadInstances: true } : {}),
-    regex: features.regex,
-    assert: features.assert,
-    inspect: features.inspect,
-    symbol: features.symbol,
-    bigint: features.bigint,
-    searchParams: features.searchParams,
-    emitter: features.emitter,
-    zlib: features.zlib,
-    x509: features.x509,
-    copying: features.copying,
-    textDecoderLegacy: features.textDecoderLegacy,
-    bigintBytes: features.bigintBytes,
-    dynInvoke: features.dynInvoke,
-    ...(features.recordSourceGet === true ? { recordSourceGet: true } : {}),
-    ...(features.arrJoinStr === true ? { arrJoinStr: true } : {}),
-    ...(features.dynBuffer === true ? { dynBuffer: true } : {}),
-    ...(features.dynTier === true ? { dynTier: true } : {}),
-    ...(features.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
-    ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
-    ...(features.fnMemberProps === true ? { fnMemberProps: true } : {}),
+    ...features,
   };
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);

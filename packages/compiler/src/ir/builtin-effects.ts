@@ -1405,6 +1405,12 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "process.loadEnvFile",
   "fs.realpathSync",
   "fs.realpathNativeSync",
+  // The dynamic realpath form, and stat/lstat over checked options, run the
+  // same argument ladders and raise the fs error (a bad path, EACCES,
+  // ENOENT) into their promise.
+  "fsp.realpathDyn",
+  "fsp.statOpts",
+  "fsp.lstatOpts",
   "fs.existsSyncValue",
   "fs.readFileSync",
   "fs.writeFileSync",
@@ -1618,6 +1624,9 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   // fchown(2) over the handle raises for a closed descriptor and for an id
   // outside Node's range.
   "fileHandle.chown",
+  // fstat(2) over the handle raises for a closed descriptor and for a bad
+  // option set, delivered through the promise.
+  "fileHandle.statOpts",
   "zlib.inflateSync",
   "zlib.inflateRawSync",
   "zlib.gunzipSync",

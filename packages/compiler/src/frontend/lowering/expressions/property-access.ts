@@ -29,8 +29,13 @@ import {
 } from "../builtins/array-classes.js";
 import { indexedUnionArms, lowerIndexedUnionMember } from "../indexed-unions.js";
 import { keyedHelperName } from "../stable-names.js";
-import { builtinNamespaceValue, wellKnownSymbolValue } from "../builtin-namespaces.js";
+import {
+  builtinNamespaceMemberValue,
+  builtinNamespaceValue,
+  wellKnownSymbolValue,
+} from "../builtin-namespaces.js";
 import { staticallySelected } from "../static-typeof.js";
+import { builtinMemberMayBeWritten, builtinObjectOf } from "../builtin-member-writes.js";
 import { lowerWebStreamClassRead } from "../builtins/web-streams-dyn.js";
 import * as ts from "../../ts7/adapter.js";
 import {
@@ -84,7 +89,7 @@ import {
   stdlibGlobalNameOf,
 } from "../surfaces.js";
 import { lowerIdentifierExpr } from "./identifiers.js";
-import { globalObjectWrites } from "../global-object-writes.js";
+import { globalObjectWrites, programMayWriteGlobalName } from "../global-object-writes.js";
 import {
   isGenericCallableMemberType,
   isLegacyUrlSymbol,
@@ -562,6 +567,36 @@ function namesStdlibGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   return sym !== undefined && lowerer.isStdlibSymbol(sym);
 }
 
+/** A JavaScript source's read of one member of a standard namespace object
+ * (`Intl.ListFormat`): the member's own value, WITHOUT materializing the
+ * whole namespace object — which would make every other member a fenced
+ * function value and report a fence for each. The typed path resolves the
+ * same single member. Left to the generic read when the program may replace
+ * the namespace or the member, when the access is a call/new callee (those
+ * lowerings claim it), and for a name the namespace does not have. */
+function lowerBuiltinNamespaceMemberRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.questionDotToken !== undefined) return null;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
+  if (ts.isPrivateIdentifier(expr.name)) return null;
+  // Only the operand of `typeof` takes this path: that is the typed path's
+  // static answer (a feature probe), and it observes neither the member's
+  // `length` nor its name. Every other read keeps the namespace object,
+  // whose members carry Node's arity and attributes.
+  let outer: ts.Node = expr;
+  while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
+    outer = outer.parent;
+  if (outer.parent === undefined || !ts.isTypeOfExpression(outer.parent)) return null;
+  const owner = builtinObjectOf(lowerer, expr.expression);
+  if (owner === null || owner.includes(".")) return null;
+  if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
+  if (builtinMemberMayBeWritten(lowerer, owner, expr.name.text)) return null;
+  return builtinNamespaceMemberValue(lowerer, owner, expr.name.text, loc);
+}
+
 export function lowerPropertyAccessExpr(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
@@ -577,6 +612,11 @@ export function lowerPropertyAccessExpr(
   // module's own object, so `exports` is the module's exports object.
   const moduleViewMember = lowerModuleViewMember(lowerer, expr);
   if (moduleViewMember) return moduleViewMember;
+  // A JavaScript source reads one member of a standard namespace object
+  // (`Intl.ListFormat`): resolve that member alone instead of building the
+  // whole namespace object.
+  const namespaceMember = lowerBuiltinNamespaceMemberRead(lowerer, expr, loc);
+  if (namespaceMember !== null) return namespaceMember;
   // worker.performance: the Worker's event-loop utilization object. It is a
   // runtime call rather than a plain handle read so a program that reads it
   // links the loop metrics and marks the loop's start, which is what the

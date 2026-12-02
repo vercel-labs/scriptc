@@ -323,11 +323,15 @@ narrow.a = 5;
 console.log(wide.a);
 export {};
 `);
-  // A subset has no common storage with the source: the copy stays, and
-  // the divergence is reported where divergences are (not refused here).
+  // #4449 keeps one object across an observable width conversion: the
+  // declaration is a checked view of `wide` (a liveRef dynFrom behind a
+  // dynCheck), so the write through it reaches `wide` as in Node and no
+  // divergence is reported. The corpus row
+  // tests/corpus/record-width-view-identity.ts is Node-compared.
   expect(messages.filter((m) => m.includes("SC2021"))).toEqual([]);
   expect(ok).toBe(true);
-  expect(ir).toContain("%rec.width");
+  expect(ir).not.toContain("%rec.width");
+  expect(ir).toContain('"liveRef":true');
 });
 
 test("a bracket write through a binding that kept another layout compiles", async () => {

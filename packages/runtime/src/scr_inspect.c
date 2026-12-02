@@ -5007,13 +5007,19 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
   return ib_take(&indented);
 }
 
-/* assert.ifError reaches util.inspect's defaults through scr_optional.h
- * (a program links this unit only when one of its features needs it). */
+/* assert.ifError reaches util.inspect's defaults through scr_optional.h.
+ * The constructor that installs the entry keeps scr_insp_dyn and its dyn
+ * renderer reachable across --gc-sections, so only the build a program
+ * using assert.ifError selects has it: every other program (a console.log
+ * of records, the regex class, which links this unit too) keeps the
+ * default object with no constructor, and the dyn tier with it drops. */
+#ifdef SCR_ASSERT_INSPECT_OPS
 static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
 
 __attribute__((constructor)) static void scr_inspect_install(void) {
   scr_optional_inspect = &scr_inspect_ops;
 }
+#endif
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);

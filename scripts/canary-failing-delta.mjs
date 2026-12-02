@@ -179,7 +179,15 @@ export async function choosePreviousArtifact(artifacts, currentRunId, loadRun, l
 /** The summary section. `previous` is null when no earlier completed result
  * exists; `diff` is null then too. Lines beyond `limit` are counted, not
  * printed. */
-export function renderDelta({ previousRun, current, previous, diff, corpusResult, limit = 100 }) {
+export function renderDelta({
+  previousRun,
+  current,
+  previous,
+  diff,
+  corpusResult,
+  currentKnown = true,
+  limit = 100,
+}) {
   const lines = ["## Failing-set delta", ""];
   if (corpusResult !== "success" && corpusResult !== "failure") {
     lines.push(
@@ -189,6 +197,17 @@ export function renderDelta({ previousRun, current, previous, diff, corpusResult
     return `${lines.join("\n")}\n`;
   }
   const currentCount = current.entries.length + current.other.length;
+  if (!currentKnown) {
+    // A failure whose shards left no reports is UNKNOWN, not empty: every
+    // previous failure would look fixed and an empty baseline would publish.
+    lines.push(
+      "This run's corpus jobs failed before writing failure reports, so its failing set is unknown.",
+      "",
+      "No new or fixed entries are reported, and the previous baseline is kept for the next run.",
+      "",
+    );
+    return `${lines.join("\n")}\n`;
+  }
   if (previousRun === null || previous === null) {
     lines.push(
       "No earlier completed post-merge run with results was found; this is the first result in the window.",
@@ -298,6 +317,11 @@ function delta(values, env) {
   const currentRun = { runId: env.GITHUB_RUN_ID ?? "", headSha: env.GITHUB_SHA ?? "" };
   const current = readFailingSet(values.current);
   const corpusResult = values["corpus-result"] ?? "";
+  const currentCount = current.entries.length + current.other.length;
+  // A success with no failures is a known-empty set; a failure with no reports
+  // is a run whose shards died before writing them (a build failure), not a
+  // run that fixed everything.
+  const currentKnown = corpusResult === "success" || currentCount > 0;
   let previous = null;
   let diff = null;
   try {
@@ -317,12 +341,20 @@ function delta(values, env) {
           headSha: values["previous-sha"] ?? "",
           conclusion: values["previous-conclusion"] ?? "",
         };
-  const text = renderDelta({ previousRun, current, previous, diff, corpusResult });
+  const text = renderDelta({
+    previousRun,
+    current,
+    previous,
+    diff: currentKnown ? diff : null,
+    corpusResult,
+    currentKnown,
+  });
   if (env.GITHUB_STEP_SUMMARY !== undefined && env.GITHUB_STEP_SUMMARY !== "")
     appendFileSync(env.GITHUB_STEP_SUMMARY, text);
   else process.stdout.write(text);
   if (
     values["write-current"] !== undefined &&
+    currentKnown &&
     (corpusResult === "success" || corpusResult === "failure")
   )
     writeFileSync(

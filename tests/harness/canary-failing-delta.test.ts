@@ -1,7 +1,7 @@
 /* The failing-set delta's pure parts: the reports the summary job downloads,
  * the artifact the previous run left, and the summary section a burst of
  * merges must not be able to bury. */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
@@ -10,6 +10,7 @@ import {
   diffFailingSets,
   findFailingSetFile,
   findPrevious,
+  main,
   readFailingSet,
   readFailingSetFile,
   renderDelta,
@@ -283,4 +284,74 @@ describe("the artifact the next run reads", () => {
     });
     expect(() => readFailingSetFile(join(scratch, "nope.json"))).toThrow();
   });
+});
+
+test("a failure whose shards wrote no reports is unknown, not all-fixed", async () => {
+  const current = join(scratch, "unknown-current");
+  mkdirSync(current, { recursive: true });
+  const previous = join(scratch, "unknown-previous");
+  mkdirSync(previous, { recursive: true });
+  writeFileSync(
+    join(previous, "canary-failing-set.json"),
+    JSON.stringify(
+      snapshot({
+        runId: "1",
+        headSha: "abc",
+        conclusion: "failure",
+        failingSet: { entries: [{ key: "k", display: "d" }], other: [] },
+      }),
+    ),
+  );
+  const writeCurrent = join(scratch, "unknown-current-set.json");
+  const summary = join(scratch, "unknown-summary.md");
+  writeFileSync(summary, "");
+  await main(
+    [
+      "--delta",
+      "--current",
+      current,
+      "--previous",
+      previous,
+      "--previous-run-id",
+      "1",
+      "--previous-sha",
+      "abc",
+      "--previous-conclusion",
+      "failure",
+      "--corpus-result",
+      "failure",
+      "--write-current",
+      writeCurrent,
+    ],
+    { GITHUB_STEP_SUMMARY: summary },
+  );
+  const text = readFileSync(summary, "utf8");
+  expect(text).toContain("failing set is unknown");
+  expect(text).toContain("previous baseline is kept");
+  expect(text).not.toContain("### Newly fixed (1)");
+  expect(existsSync(writeCurrent)).toBe(false);
+});
+
+test("a green run with no reports is a known-empty set and replaces the baseline", async () => {
+  const current = join(scratch, "green-current");
+  mkdirSync(current, { recursive: true });
+  const writeCurrent = join(scratch, "green-current-set.json");
+  const summary = join(scratch, "green-summary.md");
+  writeFileSync(summary, "");
+  await main(
+    [
+      "--delta",
+      "--current",
+      current,
+      "--corpus-result",
+      "success",
+      "--write-current",
+      writeCurrent,
+    ],
+    { GITHUB_STEP_SUMMARY: summary },
+  );
+  expect(existsSync(writeCurrent)).toBe(true);
+  const written = JSON.parse(readFileSync(writeCurrent, "utf8"));
+  expect(written.entries).toEqual([]);
+  expect(written.conclusion).toBe("success");
 });

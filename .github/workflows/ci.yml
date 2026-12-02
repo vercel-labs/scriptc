@@ -1206,21 +1206,63 @@ jobs:
             effect) pnpm test tests/harness/effect.test.ts tests/harness/effect4.test.ts ;;
           esac
 
-  # Build each instrumented seed once. Downstream contracts retain the same
-  # compiler and source artifacts without repeating seed construction.
-  bootstrap_seed:
+  # Build each instrumented seed once, as its own job so a flavor's bootstrap
+  # starts when its own seed is uploaded instead of waiting for the other
+  # flavor's. Downstream contracts retain the same compiler and source
+  # artifacts without repeating seed construction.
+  bootstrap_seed_plain:
     needs: [validation_scope, lanes, code_quality]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.bootstrap == 'true' && needs.lanes.outputs.queue != 'true' }}
-    name: build (Linux, ${{ matrix.flavor }}, bootstrap seed)
+    name: build (Linux, plain, bootstrap seed)
     runs-on: ubuntu-24.04
     # Longest green seed 2026-11-07..21: plain 41 minutes, sanitized 37.
     timeout-minutes: 80
-    strategy:
-      fail-fast: false
-      matrix:
-        flavor: [plain, san]
     env:
-      SCRIPTC_SAN: ${{ matrix.flavor == 'san' && '1' || '' }}
+      SCRIPTC_SAN: ""
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: ./.github/actions/llvm-linux
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/zig
+      - uses: ./.github/actions/native-packages
+        with:
+          target: linux-x64-gnu
+      - uses: ./.github/actions/native-packages
+        with:
+          target: wasm32-wasi
+          helper: "false"
+      - run: pnpm build
+      - name: Prepare bootstrap seed
+        run: node scripts/bootstrap-seed.mjs
+        env:
+          SCRIPTC_BOOTSTRAP_SEED_DIRECTORY: ${{ runner.temp }}/native-bootstrap
+      - name: Archive seed and compiler artifacts
+        run: tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/bootstrap-seed.tar" native-bootstrap
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bootstrap-seed-plain-${{ github.sha }}
+          path: ${{ runner.temp }}/bootstrap-seed.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  bootstrap_seed_san:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.bootstrap == 'true' && needs.lanes.outputs.queue != 'true' }}
+    name: build (Linux, san, bootstrap seed)
+    runs-on: ubuntu-24.04
+    # Longest green seed 2026-11-07..21: plain 41 minutes, sanitized 37.
+    timeout-minutes: 80
+    env:
+      SCRIPTC_SAN: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1248,7 +1290,6 @@ jobs:
       # process that emitted the module still holds about 6 GB. Together they
       # exceed the runner's 16 GB of memory, so back them with swap.
       - name: Enlarge swap for the sanitized seed
-        if: matrix.flavor == 'san'
         run: |
           sudo swapoff -a
           sudo rm -f /mnt/swapfile
@@ -1265,38 +1306,36 @@ jobs:
         run: tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/bootstrap-seed.tar" native-bootstrap
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bootstrap-seed-${{ matrix.flavor }}-${{ github.sha }}
+          name: bootstrap-seed-san-${{ github.sha }}
           path: ${{ runner.temp }}/bootstrap-seed.tar
           retention-days: 1
           if-no-files-found: error
 
-  bootstrap:
-    needs: [validation_scope, lanes, bootstrap_seed]
+  # Each flavor's contracts start when its own seed is uploaded. The
+  # self-rebuild is split at the IR boundary in both lanes: one job lowers the
+  # compiler and compares its IR with the seed's; the other emits, links and
+  # probes the next generation from the seed's IR. The plain emitter half also
+  # keeps the plain lane's third-generation fixed point.
+  bootstrap_plain:
+    needs: [validation_scope, lanes, bootstrap_seed_plain]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.bootstrap == 'true' && needs.lanes.outputs.queue != 'true' }}
-    name: test (Linux, ${{ matrix.flavor }}, native bootstrap, ${{ matrix.phase }})
+    name: test (Linux, plain, native bootstrap, ${{ matrix.phase }})
     # These contracts are portable. Standard Linux runners have enough memory
     # for LLVM optimization alongside the compiler that produces its input.
     runs-on: ubuntu-24.04
     # Longest green phase 2026-11-07..21: plain commands 12 minutes, rebuild
-    # 34; sanitized commands 22, rebuild-frontend 46, rebuild-emit 67. The
-    # plain rebuild gets 90 so its self-build keeps the growth room its step
-    # limit (the seed build's 60 minutes) assumes, plus the ~15-minute tail.
+    # 34. The halves run beside each other; each gets the old rebuild's room.
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        # The sanitized self-rebuild is split at the IR boundary: one job
-        # lowers the compiler and compares its IR with the seed's; the other
-        # emits, links and probes the next generation from the seed's IR.
         include:
-          - { flavor: plain, phase: commands, timeout: 30 }
-          - { flavor: plain, phase: rebuild, timeout: 90 }
-          - { flavor: san, phase: commands, timeout: 45 }
-          - { flavor: san, phase: rebuild-frontend, timeout: 90 }
-          - { flavor: san, phase: rebuild-emit, timeout: 130 }
+          - { phase: commands, timeout: 30 }
+          - { phase: rebuild-frontend, timeout: 60 }
+          - { phase: rebuild-emit, timeout: 90 }
     env:
       SCRIPTC_TEST_WORKERS: "1"
-      SCRIPTC_SAN: ${{ matrix.flavor == 'san' && '1' || '' }}
+      SCRIPTC_SAN: ""
       SCRIPTC_BOOTSTRAP_PHASE: ${{ matrix.phase }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1330,7 +1369,68 @@ jobs:
         if: matrix.phase == 'commands'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: bootstrap-seed-${{ matrix.flavor }}-${{ github.sha }}
+          name: bootstrap-seed-plain-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - name: Restore bootstrap seed
+        run: tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/bootstrap-seed.tar"
+      - name: Native bootstrap and package installation checks
+        run: node scripts/ci-native-bootstrap.mjs
+        env:
+          SCRIPTC_BOOTSTRAP_SEED_DIRECTORY: ${{ runner.temp }}/native-bootstrap
+          SCRIPTC_BOOTSTRAP_PACKAGE_DIR: ${{ runner.temp }}/native-cli-package
+
+  bootstrap_san:
+    needs: [validation_scope, lanes, bootstrap_seed_san]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.bootstrap == 'true' && needs.lanes.outputs.queue != 'true' }}
+    name: test (Linux, san, native bootstrap, ${{ matrix.phase }})
+    runs-on: ubuntu-24.04
+    # Longest green phase 2026-11-07..21: sanitized commands 22 minutes,
+    # rebuild-frontend 46, rebuild-emit 67.
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { phase: commands, timeout: 45 }
+          - { phase: rebuild-frontend, timeout: 90 }
+          - { phase: rebuild-emit, timeout: 130 }
+    env:
+      SCRIPTC_TEST_WORKERS: "1"
+      SCRIPTC_SAN: "1"
+      SCRIPTC_BOOTSTRAP_PHASE: ${{ matrix.phase }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: ./.github/actions/llvm-linux
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/zig
+      # Rebuilds use the relocated seed's packaged helper and runtimes.
+      - uses: ./.github/actions/native-packages
+        if: matrix.phase == 'commands'
+        with:
+          target: linux-x64-gnu
+      - uses: ./.github/actions/native-packages
+        if: matrix.phase == 'commands'
+        with:
+          target: wasm32-wasi
+          helper: "false"
+      - run: pnpm build
+      # The command phase builds Node island programs with the native compiler
+      # and runs them against Node; they load Node from a libnode pack, and
+      # fail rather than skip in this lane when none is configured.
+      - uses: ./.github/actions/libnode
+        if: matrix.phase == 'commands'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bootstrap-seed-san-${{ github.sha }}
           path: ${{ runner.temp }}
       - name: Restore bootstrap seed
         run: tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/bootstrap-seed.tar"
@@ -2067,8 +2167,10 @@ jobs:
         three_nodes_san,
         coverage,
         native_frontend_san,
-        bootstrap_seed,
-        bootstrap,
+        bootstrap_seed_plain,
+        bootstrap_seed_san,
+        bootstrap_plain,
+        bootstrap_san,
         linux_host_clang,
         ts7_parity,
         checker_identity,
@@ -2130,8 +2232,10 @@ jobs:
                   require three_nodes_san "${{ needs.three_nodes_san.result }}"
                   require coverage "${{ needs.coverage.result }}"
                   require native_frontend_san "${{ needs.native_frontend_san.result }}"
-                  require bootstrap_seed "${{ needs.bootstrap_seed.result }}"
-                  require bootstrap "${{ needs.bootstrap.result }}"
+                  require bootstrap_seed_plain "${{ needs.bootstrap_seed_plain.result }}"
+                  require bootstrap_seed_san "${{ needs.bootstrap_seed_san.result }}"
+                  require bootstrap_plain "${{ needs.bootstrap_plain.result }}"
+                  require bootstrap_san "${{ needs.bootstrap_san.result }}"
                   require linux_host_clang "${{ needs.linux_host_clang.result }}"
                   require ts7_parity "${{ needs.ts7_parity.result }}"
                   require checker_identity "${{ needs.checker_identity.result }}"
@@ -2157,9 +2261,11 @@ jobs:
                   lane three_nodes_san "${{ needs.three_nodes_san.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane coverage "${{ needs.coverage.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane native_frontend_san "${{ needs.native_frontend_san.result }}" "${{ needs.lanes.outputs.linux }}"
-                  lane bootstrap_seed "${{ needs.bootstrap_seed.result }}" "${{ needs.lanes.outputs.bootstrap }}"
+                  lane bootstrap_seed_plain "${{ needs.bootstrap_seed_plain.result }}" "${{ needs.lanes.outputs.bootstrap }}"
+                  lane bootstrap_seed_san "${{ needs.bootstrap_seed_san.result }}" "${{ needs.lanes.outputs.bootstrap }}"
                   lane profile "${{ needs.native_compiler.result }}" "${{ needs.lanes.outputs.profile }}"
-                  lane bootstrap "${{ needs.bootstrap.result }}" "${{ needs.lanes.outputs.bootstrap }}"
+                  lane bootstrap_plain "${{ needs.bootstrap_plain.result }}" "${{ needs.lanes.outputs.bootstrap }}"
+                  lane bootstrap_san "${{ needs.bootstrap_san.result }}" "${{ needs.lanes.outputs.bootstrap }}"
                   lane linux_host_clang "${{ needs.linux_host_clang.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane ts7_parity "${{ needs.ts7_parity.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane checker_identity "${{ needs.checker_identity.result }}" "${{ needs.lanes.outputs.linux }}"

@@ -6598,6 +6598,10 @@ export class Lowerer {
       checkedTable("sharedModuleWarnings", () => this.sharedModuleWarnings.length),
       checkedTable("islandWorkerWarnings", () => this.islandWorkerWarnings.length),
       checkedTable("deferredRefusalWarnings", () => this.deferredRefusalWarnings.length),
+      // A statement whose fence stays a build error (refuseFenceDeferral):
+      // read after lowering to decide the fence reports, so a unit that adds
+      // one lowers again rather than replaying a record.
+      checkedTable("hardFenceStmts", () => this.hardFenceStmts.size),
       checkedTable("castThroughUnknownWarnings", () => this.castThroughUnknownWarnings.length),
       // Node island call sites hold literals of the unit's IR that lowering's
       // end rewrites to module tree paths (nodeIslandRecord): a unit that adds

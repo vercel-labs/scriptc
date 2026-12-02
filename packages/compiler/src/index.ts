@@ -197,7 +197,7 @@ import {
 import { type IrModule, type SrcLoc } from "./ir/ir.js";
 import { jsObjectModelFact, moduleRuntimeFeatures } from "./ir/runtime-features.js";
 import { serializeModuleParts } from "./ir/serialize.js";
-import { readTextParts, type TextPart, writeTextParts } from "./text-parts.js";
+import { isFileTextPart, readTextParts, type TextPart, writeTextParts } from "./text-parts.js";
 import { validateModule } from "./ir/validate.js";
 import { compilerOwnedFileRoots } from "./frontend/dts-paths.js";
 import { loadProgramWithServices } from "./frontend/program-node.js";
@@ -601,7 +601,7 @@ export async function compile(
     const result = await frontendInputs.run(() =>
       compileTracked(entryPath, opts, frontendInputs, warnings, frontendProcess),
     );
-    return withCompileWarnings(result, warnings);
+    return withCompileWarnings(result, warnings, opts.strict === true);
   } finally {
     setLibDiagnosticsStore(null);
     frontendProcess?.release();
@@ -667,14 +667,21 @@ function partitionsField(object: NativeProgramObject | null): { partitions?: num
 function withCompileWarnings<T extends CompileRequestResult>(
   result: T,
   sink: CompileWarningSink,
+  strict: boolean,
 ): T {
   if (!result.ok) return result;
   const islands = sink.islands === undefined ? {} : { islands: sink.islands };
   const stats = sink.stats === undefined ? {} : { stats: sink.stats };
-  if (sink.warnings.length === 0) return { ...result, ...islands, ...stats };
+  // SC6107 is strict mode's finding. The build stores it with its warnings,
+  // so a --strict build answered from an ordinary build's cache entry still
+  // sees it; the ordinary result a caller reads leaves it out.
+  const warnings = strict
+    ? sink.warnings
+    : sink.warnings.filter((warning) => warning.code !== "SC6107");
+  if (warnings.length === 0) return { ...result, ...islands, ...stats };
   return {
     ...result,
-    warnings: sink.warnings,
+    warnings,
     sourceTexts: sink.sourceTexts ?? new Map(),
     ...islands,
     ...stats,
@@ -883,6 +890,10 @@ async function compileExecutableNative(
     ...(features.ttyColors ? { ttyColors: true } : {}),
     ...(features.consoleOptions ? { consoleOptions: true } : {}),
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
+    // The IncomingMessage body bridge (SCR_HTTP_BODY_ITER): the same fact
+    // executableLinkFeatures selects the pack's variant with.
+    ...(features.httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(features.assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -2768,26 +2779,7 @@ async function compileLibraryNative(
     optimization: profile.optimization,
     ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
     ...(profile.instancePerThread ? { threadInstances: true } : {}),
-    regex: features.regex,
-    assert: features.assert,
-    inspect: features.inspect,
-    symbol: features.symbol,
-    bigint: features.bigint,
-    searchParams: features.searchParams,
-    emitter: features.emitter,
-    zlib: features.zlib,
-    x509: features.x509,
-    copying: features.copying,
-    textDecoderLegacy: features.textDecoderLegacy,
-    bigintBytes: features.bigintBytes,
-    dynInvoke: features.dynInvoke,
-    ...(features.recordSourceGet === true ? { recordSourceGet: true } : {}),
-    ...(features.arrJoinStr === true ? { arrJoinStr: true } : {}),
-    ...(features.dynBuffer === true ? { dynBuffer: true } : {}),
-    ...(features.dynTier === true ? { dynTier: true } : {}),
-    ...(features.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
-    ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
-    ...(features.fnMemberProps === true ? { fnMemberProps: true } : {}),
+    ...features,
   };
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);
@@ -3125,7 +3117,11 @@ async function compileLibraryTracked(
       output_bytes:
         typeof ll === "string"
           ? Buffer.byteLength(ll)
-          : ll.reduce((bytes, part) => bytes + Buffer.byteLength(part), 0),
+          : ll.reduce(
+              (bytes, part) =>
+                bytes + (isFileTextPart(part) ? part.length : Buffer.byteLength(part)),
+              0,
+            ),
     });
     await writeTextParts(llvmPath, ll);
     timing("llvm-write");

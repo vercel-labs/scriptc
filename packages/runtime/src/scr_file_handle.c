@@ -31,6 +31,18 @@
 #ifndef O_SYNC
 #define O_SYNC 0
 #endif
+/* The descriptor a Blob keeps must not survive an exec: a child spawned
+ * between the open and a later fcntl would inherit it. O_CLOEXEC (POSIX) and
+ * the Windows CRT's _O_NOINHERIT are part of the open itself, so no window
+ * exists; a platform with neither keeps the caller's fcntl-based close-on-
+ * exec. */
+#if defined(_WIN32) && defined(_O_NOINHERIT)
+#define SCR_FILE_HANDLE_NOINHERIT _O_NOINHERIT
+#elif defined(O_CLOEXEC)
+#define SCR_FILE_HANDLE_NOINHERIT O_CLOEXEC
+#else
+#define SCR_FILE_HANDLE_NOINHERIT 0
+#endif
 
 /* One shared mutable descriptor slot gives aliases Node's close/fd behavior.
  * The last native reference closes a still-open descriptor; explicit close
@@ -255,16 +267,16 @@ ScrFileHandle *scr_file_handle_open(ScrStr *path, ScrStr *flags, double mode) {
   return h;
 }
 
-/* A read-only open that cannot park the event loop on a FIFO's writer. The
- * caller only stats the descriptor (fs.openAsBlob's creation stat) and
- * closes it, so the non-blocking flag needs no clearing: opening a FIFO
- * without a writer answers at once instead of waiting, as Node's open does
- * off the event loop. A regular file, a directory and a device open the
+/* A read-only open that cannot park the event loop on a FIFO's writer and
+ * that a child can never inherit. fs.openAsBlob keeps this descriptor for
+ * the Blob's life, so the non-blocking flag needs no clearing: opening a
+ * FIFO without a writer answers at once instead of waiting, as Node's open
+ * does off the event loop. A regular file, a directory and a device open the
  * same way. */
 ScrFileHandle *scr_file_handle_open_read_only_nonblocking(ScrStr *path) {
   scr_file_handle_dyn_install();
   if (!scr_file_handle_path_valid(path)) return NULL;
-  int fd = open(path->data, O_RDONLY | O_NONBLOCK | O_BINARY);
+  int fd = open(path->data, O_RDONLY | O_NONBLOCK | O_BINARY | SCR_FILE_HANDLE_NOINHERIT);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return NULL;

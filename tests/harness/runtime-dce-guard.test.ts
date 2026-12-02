@@ -20,6 +20,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { compile } from "@scriptc/compiler";
+import { nativeCodegenTarget } from "../../packages/compiler/src/backend/targets.js";
 
 const repoRoot = join(import.meta.dirname, "../..");
 const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests/runtime-dce-guard");
@@ -112,6 +113,33 @@ const FIXTURES: readonly Fixture[] = [
     required: [/^scr_abort\.o$/, /^scr_event_target\.o$/, /^scr_symbol\.o$/, /^scr_http\.o$/],
   },
   {
+    id: "http-plain",
+    entry: "tests/corpus/2672-http-request-response-callback.ts",
+    // An http program whose handlers read the body through data listeners:
+    // it never reaches an IncomingMessage's Symbol.asyncIterator, so it
+    // links the default scr_http.o and none of the stream unit the body
+    // bridge needs (the #4448 follow-up). It does link TLS, so it carries
+    // the x509/TLS-verifier units the connection links for
+    // checkServerIdentity (scr_x509.o, scr_tls_x509.o): that is what the
+    // recorded ceiling includes.
+    forbidden: [
+      /^scr_stream\.o$/,
+      /^scr_events_emitter\.o$/,
+      /^scr_stream_pair\.o$/,
+      /^scr_stream_wrap\.o$/,
+    ],
+    required: [/^scr_http\.o$/, /^scr_net\.o$/],
+  },
+  {
+    id: "http-iterate",
+    entry: "tests/corpus/http-incoming-message-async-iteration.ts",
+    // `for await (const chunk of req)` reaches the message's
+    // Symbol.asyncIterator: the body bridge is linked with the stream unit
+    // it pushes through.
+    forbidden: [],
+    required: [/^scr_http\.o$/, /^scr_stream\.o$/, /^scr_events_emitter\.o$/],
+  },
+  {
     id: "abort-controller",
     entry: "tests/corpus/runtime-dce-abort-controller.mjs",
     forbidden: [],
@@ -171,6 +199,23 @@ describeDce("the runtime pays for what a program uses", () => {
         expect(selected(pattern).length, `${fixture.id} must select ${pattern}`).toBeGreaterThan(0);
     });
   }
+
+  test("the recorded ceilings are measured on the pack's zig/lld link route", () => {
+    // Every ceiling in scripts/runtime-size-budget.json was measured on the
+    // precompiled-pack route, whose driver is the pack's zig/lld. Without a
+    // native codegen target the compiler links through the clang driver and
+    // GNU ld, which keeps the merged .rodata string sections --gc-sections
+    // cannot split (hello measures 81,360 B there against 49,888 B): a
+    // sandbox or runner that fell back that way must fail here, not read as
+    // a size regression in the ceilings below.
+    expect(
+      nativeCodegenTarget(),
+      "no native codegen target for this host: the compiler would link through the clang driver (GNU ld), so the recorded ceilings would be compared against a different binary shape",
+    ).not.toBeNull();
+    // The guard follows the compiler's own selection: a host no target
+    // covers answers null, which is what the assertion above refuses.
+    expect(nativeCodegenTarget({}, "aix")).toBeNull();
+  });
 
   test("the stripped executables stay within their recorded ceiling", async () => {
     for (const fixture of FIXTURES) {

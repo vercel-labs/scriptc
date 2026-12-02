@@ -8,6 +8,7 @@ import {
   CAUGHT,
   DYN,
   F64,
+  UNDEFINED_T,
   VOID,
   typeEquals,
   type IrExpr,
@@ -702,4 +703,141 @@ function cursorConsumption(
       loc,
     },
   ];
+}
+
+/** `map.keys().next().value` / `map.values().next().value` on a FRESH
+ * iterator: the first key (or value) in insertion order, or undefined for an
+ * empty map. The iterator itself is never materialized — a checked iterator
+ * needs the map boxed as a dynamic value (SC1101 when the map's value type has
+ * no dynamic representation, an opaque native handle), while the native
+ * iteration primitives walk it typed. Only the exact chain folds: a stored
+ * iterator, `.next()` anywhere else, or `entries()` keeps its own refusal.
+ * Null for any other read. */
+export function lowerCollectionIteratorFirstValue(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.questionDotToken || expr.name.text !== "value") return null;
+  const step = expr.expression;
+  if (
+    !ts.isCallExpression(step) ||
+    step.questionDotToken ||
+    step.arguments.nodes.length !== 0 ||
+    !ts.isPropertyAccessExpression(step.expression) ||
+    step.expression.questionDotToken ||
+    step.expression.name.text !== "next"
+  )
+    return null;
+  const input = collectionInput(lowerer, step.expression.expression);
+  if (
+    input === null ||
+    input.collection === null ||
+    input.collection.kind !== "map" ||
+    (input.selection !== "keys" && input.selection !== "values")
+  )
+    return null;
+  const collection = input.collection;
+  const result = lowerer.mapTypeOf(lowerer.typeOf(expr));
+  if (result === null || result.kind !== "union") return null;
+  const undefinedTag = lowerer.armTag(result.unionId, UNDEFINED_T);
+  if (undefinedTag < 0) return null;
+  const source = lowerer.declareHiddenLocal("%mapIterSrc", collection);
+  const index = lowerer.declareHiddenLocal("%mapIterIx", F64);
+  index.mutable = true;
+  const first = lowerer.declareHiddenLocal("%mapIterFirst", result);
+  first.mutable = true;
+  const mapRef = (): IrExpr => varRef(source.id, collection, loc);
+  const ixRef = (): IrExpr => varRef(index.id, F64, loc);
+  const intrinsic = (
+    method: "iterCount" | "iterStart" | "iterLive" | "iterKey" | "iterValue",
+    type: IrType,
+    args: IrExpr[],
+  ): IrExpr => ({ kind: "mapIntrinsic", method, receiver: mapRef(), args, type, loc });
+  const read: IrExpr =
+    input.selection === "keys"
+      ? intrinsic("iterKey", collection.key, [ixRef()])
+      : intrinsic("iterValue", collection.value, [ixRef()]);
+  const stmts: IrStmt[] = [
+    {
+      kind: "varDecl",
+      localId: source.id,
+      /* The checker proved the receiver is a map (a guard narrowed it, or it
+       * is one statically), but an array element or a union-typed storage
+       * still lowers to the union value: narrow it to the map arm the
+       * checker's type names, the same read the member lowerings make. */
+      init: lowerer.coerceInto(input.source, lowerer.lowerExpr(input.source), collection),
+      loc,
+    },
+    {
+      kind: "varDecl",
+      localId: first.id,
+      init: {
+        kind: "unionWrap",
+        unionId: result.unionId,
+        tag: undefinedTag,
+        value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+        type: result,
+        loc,
+      },
+      loc,
+    },
+    /* Start at the runtime's first live entry, not at index 0: the runtime
+     * keeps the deleted prefix's end in the map header (scr_map_iter_start,
+     * scr_map_iter_skip), so a map drained from the front — a FIFO queue or
+     * an LRU cache reading its first key after every delete — walks each
+     * tombstone once instead of rescanning the whole prefix per read. */
+    { kind: "varDecl", localId: index.id, init: intrinsic("iterStart", F64, []), loc },
+    {
+      kind: "while",
+      cond: {
+        kind: "bin",
+        op: "<",
+        left: ixRef(),
+        right: intrinsic("iterCount", F64, []),
+        type: BOOL,
+        loc,
+      },
+      body: [
+        {
+          kind: "if",
+          cond: intrinsic("iterLive", BOOL, [ixRef()]),
+          then: [
+            {
+              kind: "assign",
+              localId: first.id,
+              value: lowerer.coerceInto(expr, read, result),
+              loc,
+            },
+            /* the first live entry ends the scan: move the cursor past the
+             * bound instead of breaking out of the expression. */
+            {
+              kind: "assign",
+              localId: index.id,
+              value: intrinsic("iterCount", F64, []),
+              loc,
+            },
+          ],
+          else_: [
+            {
+              kind: "assign",
+              localId: index.id,
+              value: {
+                kind: "bin",
+                op: "+",
+                left: ixRef(),
+                right: numLit(1, loc),
+                type: F64,
+                loc,
+              },
+              loc,
+            },
+          ],
+          loc,
+        },
+      ],
+      loc,
+    },
+  ];
+  return { kind: "seqExpr", stmts, result: varRef(first.id, result, loc), type: result, loc };
 }

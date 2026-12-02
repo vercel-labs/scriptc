@@ -5451,6 +5451,12 @@ export class Lowerer {
   /** Export names ES-module importers bind from each CommonJS module; null
    * entries bind every name (lower-exprs.ts esmBoundNamesOf). */
   cjsEsmBoundNames: Map<ts.SourceFile, Set<string> | null> | null = null;
+  /** The builtin members the program's sources write ("Owner member"),
+   * collected once by builtinMemberMayBeWritten: a static answer (a typeof
+   * fold, a namespace member read) must not stand in for a member the
+   * program replaced. Owned by the lowerer, not a weak collection keyed by
+   * it: the self-compiled compiler must not hand the class over as a key. */
+  builtinWrittenMemberKeys: ReadonlySet<string> | null = null;
   /** The module whose ES-module link first copied each changing data export. */
   readonly cjsLinkedDataModules = new Map<ts.Symbol, ts.SourceFile>();
   /** Interned `%iter.drain.<n>` helpers (classIteratorDrainCall): one per
@@ -6964,6 +6970,10 @@ export class Lowerer {
     "importsNodeApi",
     "importsDiagnosticsChannel",
     "inspectTablesTouched",
+    // The builtin members the program's sources write (builtinMemberMayBeWritten):
+    // a pure function of the modules, computed once and read again when a unit
+    // replays.
+    "builtinWrittenMemberKeys",
     // The census of the program's writes on the global object, a pure
     // function of its modules, read again when a unit replays.
     "globalObjectWrites",

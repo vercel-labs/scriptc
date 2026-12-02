@@ -1079,20 +1079,18 @@ export function isBuiltinPolyfillEarlyExit(
   return false;
 }
 
-/** The builtin members the program's sources write (assign, define, delete),
- * collected once per lowerer: a static answer (a `typeof` fold, a namespace
- * member read) must not stand in for a member the program replaced. */
-const writtenMemberKeys = new WeakMap<Lowerer, ReadonlySet<string>>();
-
 /** Whether the program may have replaced `owner.member` anywhere in its
- * sources. Cached: the first query walks every source once. */
+ * sources. Cached on the lowerer (`builtinWrittenMemberKeys`): the first
+ * query walks every source once. The cache belongs to the lowering pass it
+ * describes; the self-compiled compiler keeps it out of weak collections so
+ * the Lowerer is never handed over as a key. */
 export function builtinMemberMayBeWritten(
   lowerer: Lowerer,
   owner: string,
   member: string,
 ): boolean {
-  let keys = writtenMemberKeys.get(lowerer);
-  if (keys === undefined) {
+  let keys = lowerer.builtinWrittenMemberKeys;
+  if (keys === null) {
     const found = new Set<string>();
     const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
     for (const file of files)
@@ -1102,7 +1100,7 @@ export function builtinMemberMayBeWritten(
         return undefined;
       });
     keys = found;
-    writtenMemberKeys.set(lowerer, keys);
+    lowerer.builtinWrittenMemberKeys = keys;
   }
   return keys.has(`${owner} ${member}`);
 }

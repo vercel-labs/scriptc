@@ -2614,6 +2614,20 @@ static void scr_stream_do_write_inner(ScrStream *s, ScrBytes *chunk /*moves*/, S
   st->w.inflight_len = scr_stream_wchunk_len(st, chunk);
   st->w.inflight_cb = cb;
   if (st->is_transform || st->passthrough) st->xf_length = st->r.length;
+  /* A replaced public write (`stream.write = fn`): the Transform and
+   * PassThrough machinery has no _write hook of its own, so the write
+   * slot holds the replacement, and every write goes to it instead of
+   * the transform — Node's own property shadows the prototype method.
+   * The stream runs in value mode beside the replacement, so the chunk
+   * is the string or Buffer the write carried. The replacement completes
+   * the write synchronously, as a write Node never queues does. */
+  if ((st->is_transform || st->passthrough) && st->w.write_cb != NULL) {
+    if (st->w.write_inv) st->w.write_inv(st->w.write_cb, s, chunk);
+    scr_stream_wchunk_release(st, chunk, desc);
+    st->w.wsync = false;
+    if (!scr_exc_pending()) scr_stream_write_done(s, NULL);
+    return;
+  }
   if (st->passthrough && st->transform_cb == NULL) {
     /* identity: push through, complete synchronously */
     if (desc) scr_stream_push_typed(s, chunk, desc);

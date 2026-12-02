@@ -4,12 +4,12 @@ import { strictUndeclaredGlobalTarget } from "../strict-undeclared-writes.js";
 import { lowerSloppyGlobalReceiver } from "../lower-global-value.js";
 import { lowerCjsExportsObjectWrite } from "../cjs-exports-object-value.js";
 import {
-  fenceConsoleMutation,
   isConsoleExpression,
   isConsoleObjectRead,
   refuseConsoleRecordComparison,
   soleRecordArm,
 } from "../coercions/console-records.js";
+import { consoleMemberWriteExpr, isConsoleMemberTarget } from "../console-overrides.js";
 import { lowerStaticPrivateAssignment } from "../private-statics.js";
 import { keyedHelperName } from "../stable-names.js";
 import * as ts from "../../ts7/adapter.js";
@@ -2021,7 +2021,6 @@ function strictUndeclaredWrite(
 }
 
 export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr {
-  fenceConsoleMutation(lowerer, expr);
   const loc = locOf(expr);
   const op = expr.operatorToken.kind;
 
@@ -2040,6 +2039,13 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     const urlWrite = lowerUrlAssignment(lowerer, expr);
     if (urlWrite) return urlWrite;
     if (op === ts.SyntaxKind.EqualsToken) {
+      // `console.log = replacement` in value position: the override map
+      // write, yielding the right-hand side (console-overrides.ts).
+      if (
+        (ts.isPropertyAccessExpression(expr.left) || ts.isElementAccessExpression(expr.left)) &&
+        isConsoleMemberTarget(lowerer, expr.left)
+      )
+        return consoleMemberWriteExpr(lowerer, expr.left, expr.right, loc);
       const prototypeWrite = lowerClassPrototypeComputedAssignment(lowerer, expr);
       if (prototypeWrite) return prototypeWrite;
       const staticPrivateWrite = lowerStaticPrivateAssignment(lowerer, expr);

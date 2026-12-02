@@ -272,11 +272,8 @@ import {
   stdlibGlobalNameOf,
 } from "./surfaces.js";
 import { isNativeBuiltinValueInitializer, reflectMemberValueRead } from "./lower-builtin-values.js";
-import {
-  fenceConsoleMemberValue,
-  fenceConsoleMutation,
-  isConsoleObjectRead,
-} from "./coercions/console-records.js";
+import { fenceConsoleMemberValue, isConsoleObjectRead } from "./coercions/console-records.js";
+import { consoleMemberWriteExpr, isConsoleMemberTarget } from "./console-overrides.js";
 import { isProvenanceSourceFile } from "../provenance-registry.js";
 import {
   ambientUndefVarRootOf,
@@ -354,6 +351,7 @@ import {
 } from "./lower-classes.js";
 import {
   lowerStreamUnderscoreAssign,
+  lowerStreamWriteAssign,
   streamAsyncDisposeExpr,
   streamClassAliasDecl,
   streamSidesOf,
@@ -11902,7 +11900,6 @@ export function lowerExprStatement(
   // at the end of lowering (builtin-member-writes.ts) and lowers as usual.
   if (isDeadBuiltinPolyfill(lowerer, expr)) return { kind: "block", body: [], loc: locOf(expr) };
   noteBuiltinMemberWrite(lowerer, expr);
-  fenceConsoleMutation(lowerer, expr);
   // Node islands (scope-B NI-4): writes and calls on island values.
   if (lowerer.nodeIslands !== null) {
     const island = lowerIslandExpr(lowerer, expr);
@@ -12259,6 +12256,19 @@ export function lowerExprStatement(
       if (urlWrite) return { kind: "exprStmt", expr: urlWrite, loc: locOf(expr) };
     }
     if (opKind === ts.SyntaxKind.EqualsToken) {
+      // `console.log = replacement` / `console[key] = replacement`: the
+      // override map direct console calls and named member reads consult
+      // (console-overrides.ts). Element targets reach the same hook in
+      // lowerElementWrite.
+      if (
+        (ts.isPropertyAccessExpression(expr.left) || ts.isElementAccessExpression(expr.left)) &&
+        isConsoleMemberTarget(lowerer, expr.left)
+      )
+        return {
+          kind: "exprStmt",
+          expr: consoleMemberWriteExpr(lowerer, expr.left, expr.right, locOf(expr)),
+          loc: locOf(expr),
+        };
       // A write through `Date.prototype` or one of its members keeps its
       // fence: the prototype value is a read surface (property-access.ts).
       if (ts.isPropertyAccessExpression(expr.left) || ts.isElementAccessExpression(expr.left))
@@ -12796,6 +12806,13 @@ export function lowerExprStatement(
         // fields with these names, so no field target can split-brain).
         {
           const viaStream = lowerStreamUnderscoreAssign(lowerer, expr);
+          if (viaStream) return viaStream;
+        }
+        // `stream.write = fn` on a Transform or PassThrough: the stream's
+        // write slot, which every later write and a bound Console reach
+        // (lower-stream.ts).
+        {
+          const viaStream = lowerStreamWriteAssign(lowerer, expr);
           if (viaStream) return viaStream;
         }
         if (

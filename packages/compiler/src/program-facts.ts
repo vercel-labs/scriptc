@@ -307,6 +307,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["readsExitCode"],
   },
   {
+    name: "patches-console",
+    file: `${SRC}/frontend/lowering/console-overrides.ts`,
+    symbol: "programPatchesConsole",
+    source: "symbols",
+    scope: "program",
+    setBy: "an assignment to a member of the global console",
+    gates:
+      "every direct console call and named console member read checks the override map, and the write stores the replacement there",
+    narrower:
+      "the console object, at run time: the map answers only while a member differs from the native method the handle hands out",
+    tracked: null,
+    lowererFields: ["consolePatched"],
+  },
+  {
     name: "child-additions",
     file: `${SRC}/frontend/lowering/handle-properties.ts`,
     symbol: "childAdditions",
@@ -833,6 +847,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),
+  decides("frontend/lowering/console-overrides.ts#programPatchesConsole", 1, "patches-console"),
   scan(
     "frontend/lowering/builtins/process.ts#programMentionsVersions",
     2,

@@ -2186,6 +2186,149 @@ export function lowerStreamUnderscoreAssign(
   };
 }
 
+/* ── replacing a stream's public write ───────────────────────────────── */
+
+/** The adapter a replaced write installs in the stream's write slot: a
+ * closure with the slot's write-callback shape whose body calls `fn` with
+ * the chunk (the string or Buffer the write carried — the stream is put
+ * in value mode beside it so a string stays a string, as Node's public
+ * write hands it over). Interned once per program. */
+function streamWriteAdapter(lowerer: Lowerer, fn: IrExpr, loc: SrcLoc): IrExpr {
+  const key = "stream-write-adapter";
+  let name = lowerer.valueHelpers.get(key);
+  if (name === undefined) {
+    name = keyedHelperName(lowerer, "%stream.writeAdapter", key);
+    lowerer.valueHelpers.set(key, name);
+    const impl = `${name}.impl`;
+    const adapterT = funcOf([DYN, DYN, DYN], VOID);
+    lowerer.liftedFns.push({
+      name: impl,
+      params: [
+        { localId: "chunk.0", name: "chunk", type: DYN },
+        { localId: "encoding.0", name: "encoding", type: DYN },
+        { localId: "done.0", name: "done", type: DYN },
+      ],
+      returnType: VOID,
+      captures: [{ localId: "fn.0", name: "fn", type: DYN }],
+      locals: [
+        { id: "fn.0", name: "fn", type: DYN, mutable: false, boxed: true },
+        { id: "chunk.0", name: "chunk", type: DYN, mutable: false },
+        { id: "encoding.0", name: "encoding", type: DYN, mutable: false },
+        { id: "done.0", name: "done", type: DYN, mutable: false },
+      ],
+      body: [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "dynCall",
+            callee: varRef("fn.0", DYN, loc),
+            calleeName: "stream.write",
+            args: [varRef("chunk.0", DYN, loc)],
+            type: DYN,
+            loc,
+          },
+          loc,
+        },
+        { kind: "return", value: null, loc },
+      ],
+      loc,
+    });
+    lowerer.liftedFns.push({
+      name,
+      params: [{ localId: "fn.0", name: "fn", type: DYN }],
+      returnType: adapterT,
+      locals: [{ id: "fn.0", name: "fn", type: DYN, mutable: false, boxed: true }],
+      body: [
+        {
+          kind: "return",
+          value: {
+            kind: "closure",
+            fnName: impl,
+            captures: ["fn.0"],
+            type: adapterT,
+            loc,
+          },
+          loc,
+        },
+      ],
+      loc,
+    });
+  }
+  return { kind: "call", callee: name, args: [fn], type: funcOf([DYN, DYN, DYN], VOID), loc };
+}
+
+/** `stream.write = fn` on a runtime-stream-rooted receiver: Node's own
+ * property shadows the prototype method, so every write — a direct call,
+ * a pipe, a Console bound to the stream — goes to `fn` instead of the
+ * stream's machinery. The transform classes have no `_write` hook of
+ * their own (the compiler refuses `_write` on them), so their write slot
+ * is free for the replacement: the stream switches to value mode (a
+ * string write stays the string Node's replaced write would receive) and
+ * the slot's closure calls `fn`. A Writable or Duplex keeps `_write` in
+ * that slot and refuses the replacement by name. Null when the LHS is not
+ * such a write; the caller's routes continue. */
+export function lowerStreamWriteAssign(lowerer: Lowerer, expr: ts.BinaryExpression): IrStmt | null {
+  const target = expr.left;
+  let access: ts.PropertyAccessExpression | ts.ElementAccessExpression | null = null;
+  if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) {
+    if (target.name.text === "write") access = target;
+  } else if (ts.isElementAccessExpression(target) && !target.questionDotToken) {
+    if (lowerer.foldedStringKeyOf(target.argumentExpression) === "write") access = target;
+  }
+  if (access === null || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
+  const recv = tryLowerExpression(lowerer, access.expression);
+  if (!recv || recv.type.kind !== "object") return null;
+  const info = lowerer.classes.get(recv.type.className);
+  let base: ClassInfo | null = null;
+  for (let c: ClassInfo | null = info ?? null; c; c = c.base) {
+    if (RUNTIME_STREAM_CLASSES.has(c.def.name)) {
+      base = c;
+      break;
+    }
+  }
+  if (!base) return null;
+  if (streamCtorShape(base.def.name).accepted.includes("write")) {
+    lowerer.noLowering(
+      "assigning 'write' on this stream",
+      access,
+      `replacing write is supported on a Transform or PassThrough, whose machinery has no _write hook; a ${base.def.name.slice(1)} keeps _write in that slot`,
+    );
+  }
+  const loc = locOf(expr);
+  const held = lowerer.declareHiddenLocal("%streamWriteTarget", recv.type);
+  const recvRef = (): IrExpr => varRef(held.id, recv.type, loc);
+  const value = lowerer.lowerExprExpecting(expr.right, DYN);
+  return {
+    kind: "block",
+    body: [
+      { kind: "varDecl", localId: held.id, init: recv, loc },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "stream.decodeStrings",
+          args: [recvRef(), boolLit(false, loc)],
+          type: recv.type,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "stream.setWrite",
+          args: [recvRef(), streamWriteAdapter(lowerer, value, loc)],
+          type: VOID,
+          loc,
+        },
+        loc,
+      },
+    ],
+    loc,
+  };
+}
+
 /* ── the static surface (Readable.from) ───────────────────────────────── */
 
 /** `thrown`, preceded by the evaluation of the call's arguments in Node's

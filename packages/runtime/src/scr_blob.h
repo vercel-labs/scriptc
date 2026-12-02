@@ -128,6 +128,8 @@ typedef struct ScrConsoleState {
  * completion handler that swallows the write's own error, synchronous
  * throws discarded); the global console handle writes the process streams
  * like console.log/error. */
+#define SCR_CONSOLE_INST_MEMBERS 19
+
 typedef struct ScrConsoleInst {
   size_t rc;
   double fd[2];                /* 1/2 process stdio targets; 0 when stream[i] is bound */
@@ -150,7 +152,10 @@ typedef struct ScrConsoleInst {
    * pair, and scr_console_bound_cleanup covers what is still held at exit. */
   struct ScrConsoleInst *bound_next;
   bool bound_linked;           /* on the thread's cleanup list */
-  struct ScrDyn *bound[5];     /* log, info, debug, error, warn */
+  /* One slot per bound member (scr_console_native.c's member table): the
+   * output methods format and write, the rest answer the named boundary
+   * when called through the value. */
+  struct ScrDyn *bound[SCR_CONSOLE_INST_MEMBERS];
 } ScrConsoleInst;
 ScrDyn *scr_console_new(double out_fd, double err_fd, bool ignore_errors,
                         ScrDyn *group_indentation, ScrDyn *inspect_options, ScrDyn *color_mode);

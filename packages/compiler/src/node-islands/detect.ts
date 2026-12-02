@@ -133,8 +133,11 @@ const MODULE_SCOPE_NAMES = new Set([
 ]);
 
 /** Writes to builtin members that the native subset models (process
- * state, tuning knobs). */
+ * state, tuning knobs, console replacement — console-overrides.ts answers a
+ * written console member from a checked-dynamic map and restored methods
+ * from the console handle). */
 const ALLOWED_BUILTIN_WRITES = new Set([
+  "console",
   "process.exitCode",
   "process.title",
   "process.env",

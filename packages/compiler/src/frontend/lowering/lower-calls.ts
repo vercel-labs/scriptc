@@ -357,6 +357,7 @@ import {
   lowerConsoleMethodCall,
   lowerConsoleOutput,
 } from "./lower-console.js";
+import { consoleMemberCall, programPatchesConsole } from "./console-overrides.js";
 import {
   STREAM_API_MEMBERS,
   STREAM_OPERATORS,
@@ -1374,7 +1375,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       created?.spec !== "console"
         ? lowerer.lowerExpr(access.expression)
         : null;
-    const result =
+    let result =
       consoleMember !== null
         ? lowerConsoleOutput(
             lowerer,
@@ -1386,6 +1387,17 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
             lowerer.usesDiagnosticsChannel() ? consoleMember : undefined,
           )
         : lowerConsoleMethodCall(lowerer, expr, consoleMethod!, loc);
+    // A program that replaces console members reaches the replacement while
+    // it is installed and this native lowering after it is restored
+    // (console-overrides.ts).
+    if (programPatchesConsole(lowerer))
+      result = consoleMemberCall(
+        lowerer,
+        (consoleMember ?? consoleMethod)!,
+        expr,
+        () => result,
+        loc,
+      );
     return receiver === null
       ? result
       : {

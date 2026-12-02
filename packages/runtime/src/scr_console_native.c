@@ -240,7 +240,7 @@ static void scr_console_bound_unlink(ScrConsoleInst *inst);
  * functions, the inspectOptions record, and the targets it owns. */
 static void scr_console_inst_cycle_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
   ScrConsoleInst *inst = ptr;
-  for (int i = 0; i < 5; i++) visit(inst->bound[i], ctx);
+  for (int i = 0; i < SCR_CONSOLE_INST_MEMBERS; i++) visit(inst->bound[i], ctx);
   visit(inst->inspect_options, ctx);
   /* The targets and their completion handlers are edges of the same graph:
    * a detached method attached as a listener on the console's own stream
@@ -271,7 +271,7 @@ static void scr_console_inst_destroy(void *ptr) {
    * the defensive path, and a re-entrant capture release from a box being
    * torn down here must not decrement the count again. */
   inst->rc = SIZE_MAX;
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < SCR_CONSOLE_INST_MEMBERS; i++) {
     ScrDyn *bound = inst->bound[i];
     inst->bound[i] = NULL;
     scr_dyn_release(bound);
@@ -373,10 +373,18 @@ static void scr_console_inst_print(ScrConsoleInst *inst, int which, ScrStr *text
   scr_str_release(indented);
 }
 
-/* The five output members, in the order the bound-function slots hold them
- * (Node's constructor binding order, which the shared member index answers). */
-static const char *const scr_console_inst_member_names[] = {"log", "info", "debug", "warn",
-                                                            "error"};
+/* The members a Console instance binds, in the order the bound-function
+ * slots hold them: Node's constructor binds these to the instance, so
+ * `const { log } = c` and a save-and-restore of the members both see a
+ * function. The first five format and write; the rest answer the named
+ * boundary when called through the value. */
+static const char *const scr_console_inst_member_names[] = {
+    "log",   "info",  "debug", "warn",     "error",    "dir",     "dirxml",
+    "table", "trace", "assert", "clear",   "count",    "countReset", "time",
+    "timeEnd", "timeLog", "group", "groupCollapsed", "groupEnd"};
+_Static_assert(sizeof scr_console_inst_member_names / sizeof scr_console_inst_member_names[0] ==
+                   SCR_CONSOLE_INST_MEMBERS,
+               "the instance member table and its bound slots must agree");
 
 /* ── bound instance methods ────────────────────────────────────────────
  * Node's Console constructor binds each method to the instance, so
@@ -423,7 +431,7 @@ static void scr_console_bound_cleanup(void) {
     ScrConsoleInst *next = inst->bound_next;
     inst->bound_next = NULL;
     inst->bound_linked = false;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < SCR_CONSOLE_INST_MEMBERS; i++) {
       ScrDyn *function = inst->bound[i];
       inst->bound[i] = NULL;
       scr_dyn_release(function);
@@ -479,8 +487,17 @@ static ScrDyn *scr_console_inst_bound_call(ScrClosure *closure, ScrDyn *const *a
   return out;
 }
 
+/* The bound-slot index of `key`, or -1. */
+static int scr_console_inst_member_index(const char *key, size_t len) {
+  for (int i = 0; i < SCR_CONSOLE_INST_MEMBERS; i++) {
+    const char *name = scr_console_inst_member_names[i];
+    if (strlen(name) == len && memcmp(name, key, len) == 0) return i;
+  }
+  return -1;
+}
+
 static ScrDyn *scr_console_inst_get(void *ptr, const char *key, size_t len) {
-  int which = scr_console_member_index(key, len);
+  int which = scr_console_inst_member_index(key, len);
   if (which >= 0) return scr_console_inst_bound(ptr, which);
   /* Node's Console instances carry no createTask: the global console
    * alone does, so a read here is undefined, not a boundary. */
@@ -515,7 +532,19 @@ static ScrDyn *scr_console_inst_invoke(void *ptr, ScrDyn *self, const char *key,
                                        ScrDyn *const *args, size_t argc, const char *what) {
   (void)what;
   int which = scr_console_member_target(key, strlen(key));
-  if (which < 0) return scr_console_inst_get(ptr, key, strlen(key));
+  if (which < 0) {
+    /* A stored non-output method. Its value exists (a save-and-restore
+     * reads it), but only a direct call has a lowering. */
+    if (scr_console_inst_member_index(key, strlen(key)) >= 0) {
+      char message[96];
+      int len = snprintf(message, sizeof message,
+                         "Calling console.%s through a stored value has no lowering; call it directly",
+                         key);
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message, (size_t)len, "SC2020");
+      return NULL;
+    }
+    return scr_console_inst_get(ptr, key, strlen(key));
+  }
   if (self == NULL) {
     /* the stored method: the instance's own formatting, as a direct call */
     ScrConsoleInst *inst = ptr;

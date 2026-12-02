@@ -20,6 +20,7 @@ import {
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
 import { fenceConsoleMemberValue } from "../coercions/console-records.js";
+import { consoleMemberRead, programPatchesConsole } from "../console-overrides.js";
 import { globalFunctionValue } from "../global-function-values.js";
 import {
   arrayClassDeclaresMember,
@@ -1136,6 +1137,15 @@ export function lowerPropertyAccessExpr(
   }
   const consoleMember = lowerer.stdlibGlobalMember(expr, "console");
   if (consoleMember !== null) {
+    // A program that replaces console members answers the replacement while
+    // it is installed and the native method afterwards (console-overrides.ts);
+    // the non-value members are then legitimate saved values.
+    if (programPatchesConsole(lowerer))
+      return consoleMemberRead(
+        lowerer,
+        lowerer.coerceToExpected({ kind: "strLit", value: expr.name.text, type: STRING, loc }, DYN),
+        loc,
+      );
     fenceConsoleMemberValue(lowerer, consoleMember, expr);
     return {
       kind: "dynKeyGet",

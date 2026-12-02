@@ -37,6 +37,12 @@ import {
   unionContainerArmsOk,
 } from "../../../ir/ir.js";
 import { importMetaField, importMetaValue, isImportMeta } from "../import-meta.js";
+import {
+  consoleMemberRead,
+  consoleMemberWriteExpr,
+  isConsoleMemberTarget,
+  programPatchesConsole,
+} from "../console-overrides.js";
 import { boxedHandleReceiver, lowerHandlePropertyWrite } from "../handle-properties.js";
 import { heldEnvValueType } from "../builtins/environment.js";
 import { hasOptionalChainGuard, isOptionalChainTail } from "./optional-chains.js";
@@ -205,6 +211,20 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     const key = lowerer.foldedStringKeyOf(expr.argumentExpression);
     if (key !== null && MUTABLE_BUFFER_MEMBERS.has(key)) lowerer.buffersMutable = true;
   }
+  // `console["log"]` / `console[method]` in a program that replaces console
+  // members: the installed replacement, or the handle's native member
+  // (console-overrides.ts).
+  if (
+    expr.questionDotToken === undefined &&
+    lowerer.isStdlibGlobal(expr.expression, "console") &&
+    programPatchesConsole(lowerer)
+  )
+    return consoleMemberRead(
+      lowerer,
+      lowerer.lowerExprExpecting(expr.argumentExpression, DYN),
+      locOf(expr),
+    );
+
   if (isImportMeta(expr.expression)) {
     const name = lowerer.foldedStringKeyOf(expr.argumentExpression);
     if (name !== null) return importMetaField(lowerer, expr, name);
@@ -2964,6 +2984,16 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
   const prototype = lowerClassPrototypeComputedAssignment(lowerer, expr);
   if (prototype) return { kind: "exprStmt", expr: prototype, loc: locOf(expr) };
   const target = expr.left as ts.ElementAccessExpression;
+  // `console[key] = replacement`: the override map write (console-overrides.ts).
+  if (
+    expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    isConsoleMemberTarget(lowerer, target)
+  )
+    return {
+      kind: "exprStmt",
+      expr: consoleMemberWriteExpr(lowerer, target, expr.right, locOf(expr)),
+      loc: locOf(expr),
+    };
   fenceNodeModuleMutation(lowerer, target, "assignment");
   fenceAssertedOnlyKeyedWrite(lowerer, target);
   // A keyed write through an assertion that converts the record addresses

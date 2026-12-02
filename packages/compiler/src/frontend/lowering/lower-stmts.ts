@@ -1706,6 +1706,41 @@ function jsBindingKeepsCheckedObject(
   );
 }
 
+/** Whether a binding name belongs to a JavaScript declaration with no type
+ * annotation (a JSDoc annotation included): its checker type is inference,
+ * not a promise about the values the program stores. */
+function unannotatedJsBinding(nameNode: ts.Identifier): boolean {
+  const host = hostVariableDeclarationOf(nameNode);
+  return (
+    host !== null &&
+    !host.type &&
+    !hasJsTypeAnnotation(host) &&
+    isJsSourceFile(ts.getSourceFileOfNode(nameNode))
+  );
+}
+
+/** Whether an inferred slot type describes a primitive (or a union of units
+ * and primitives): the slots a JavaScript binding keeps a checked-dynamic
+ * value in. An object, record, array, collection, class or callable slot
+ * keeps its conversion instead — that conversion materializes the value the
+ * static code reads (a stream, a class instance, an array), which a raw
+ * checked-dynamic snapshot does not provide. */
+function jsInferredSlotKeepsDynamic(lowerer: Lowerer, type: IrType): boolean {
+  const arms = type.kind === "union" ? (lowerer.unions.get(type.unionId)?.arms ?? []) : [type];
+  return (
+    arms.length > 0 &&
+    arms.every(
+      (arm) =>
+        isUnitType(arm) ||
+        arm.kind === "f64" ||
+        arm.kind === "string" ||
+        arm.kind === "bool" ||
+        arm.kind === "bigint" ||
+        arm.kind === "symbol",
+    )
+  );
+}
+
 /** Whether `node` mentions the binding `symbol` anywhere, nested functions
  * included. */
 function mentionsSymbol(lowerer: Lowerer, node: ts.Node, symbol: ts.Symbol): boolean {
@@ -1743,16 +1778,18 @@ function existingValueForm(node: ts.Expression, armOfConditional = false): boole
   );
 }
 
-/** JavaScript `var x = e` whose binding could hold an existing
- * checked-dynamic object (jsBindingKeepsCheckedObject): lowers `e` BEFORE
- * minting the hoisted slot, as a block-scoped declaration does, so a
- * checked-dynamic value gets a checked-dynamic slot instead of a converted
- * copy. Other values coerce into the planned slot exactly as
- * lowerExprExpecting would. Null when the declaration does not qualify:
- * the slot already exists, the initializer is fresh construction whose
- * layout the slot type directs (existingValueForm; a literal holding an
- * existing checked-dynamic object qualifies), or it refers to the binding
- * itself (hoist-before-init resolves that reference). */
+/** JavaScript `var x = e` whose initializer is an existing value: lowers `e`
+ * BEFORE minting the hoisted slot, as a block-scoped declaration does. An
+ * unannotated JavaScript binding whose initializer answers a
+ * checked-dynamic value takes a checked-dynamic slot (the checker's
+ * inferred type is not a promise about the value, and a static slot would
+ * check a value Node stores), and an existing checked-dynamic object keeps
+ * its identity instead of a converted copy. Other values coerce into the
+ * planned slot exactly as lowerExprExpecting would. Null when the
+ * declaration does not qualify: the slot already exists, the initializer is
+ * fresh construction whose layout the slot type directs (existingValueForm;
+ * a literal holding an existing checked-dynamic object qualifies), or it
+ * refers to the binding itself (hoist-before-init resolves that reference). */
 function lowerJsVarFromExisting(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -1773,7 +1810,14 @@ function lowerJsVarFromExisting(
     jsHoldsDynObject(lowerer, node);
   if (!holdsChecked && !existingValueForm(node)) return null;
   const planned = varBindingType(lowerer, decl.name);
-  if (!planned || !jsBindingKeepsCheckedObject(lowerer, decl.name, planned)) return null;
+  if (
+    !planned ||
+    !(
+      jsBindingKeepsCheckedObject(lowerer, decl.name, planned) ||
+      (unannotatedJsBinding(decl.name) && jsInferredSlotKeepsDynamic(lowerer, planned))
+    )
+  )
+    return null;
   if (mentionsSymbol(lowerer, node, symbol)) return null;
   const value = lowerer.lowerExpr(node);
   const local = hoistVarBinding(
@@ -2226,14 +2270,23 @@ function hoistVarBinding(
     return bound;
   }
   let type = varBindingType(lowerer, nameNode);
-  // The first value stored is an existing checked-dynamic object: keep it
-  // (jsBindingKeepsCheckedObject). A checked-dynamic slot holds undefined
-  // natively, so no runtime-optional widening applies.
+  // The first value stored is checked-dynamic: an unannotated JavaScript
+  // primitive slot keeps it (the checker's inferred type is not a promise
+  // about the value), and an existing checked-dynamic object keeps its
+  // identity (jsBindingKeepsCheckedObject). A checked-dynamic slot holds
+  // undefined natively, so no runtime-optional widening applies.
   const keepsChecked =
     valueType?.kind === "dyn" &&
     type !== null &&
-    jsBindingKeepsCheckedObject(lowerer, nameNode, type);
-  if (keepsChecked) type = DYN;
+    ((unannotatedJsBinding(nameNode) && jsInferredSlotKeepsDynamic(lowerer, type)) ||
+      jsBindingKeepsCheckedObject(lowerer, nameNode, type));
+  if (keepsChecked) {
+    type = DYN;
+    // Reads answer the stored value instead of narrowing it to the
+    // checker's inferred type (isJsWidenedBinding in identifiers.ts).
+    lowerer.jsWidenedBindings.add(symbol);
+    lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+  }
   if (!type) lowerer.badType(nameNode, lowerer.typeOf(nameNode));
   const root = lowerer.activeStmtLists.find((e) => e.ctx === lowerer.ctx);
   if (!root)
@@ -9288,6 +9341,34 @@ export function lowerVarDecl(
       (moduleView || isNodeModuleHandle(lowerer, decl.name))
     )
       settledType = DYN;
+  }
+  // A checked conversion of a checked-dynamic value into a JavaScript
+  // primitive slot: an unannotated JavaScript binding's type is inference,
+  // not a promise about the value (`const dispatcher = SharedInternals.A` —
+  // `null` to the checker, a fiber at run time), so the binding keeps the
+  // value the initializer answered, as Node does, instead of the check. An
+  // object, record, array or class slot keeps its conversion, which
+  // materializes the value the static code reads (a stream, a class
+  // instance); a raw checked-dynamic snapshot does not provide its members.
+  if (
+    settledType.kind !== "dyn" &&
+    jsInferredSlotKeepsDynamic(lowerer, settledType) &&
+    !decl.type &&
+    !hasJsTypeAnnotation(decl) &&
+    isJsSourceFile(ts.getSourceFileOfNode(decl))
+  ) {
+    let value = init;
+    while (value.kind === "seqExpr") value = value.result;
+    if (value.kind === "dynCheck" && value.value.type.kind === "dyn") {
+      settledType = DYN;
+      init = value.value;
+      if (declSymbol !== undefined) {
+        // Reads answer the stored value instead of narrowing it to the
+        // checker's inferred type (isJsWidenedBinding in identifiers.ts).
+        lowerer.jsWidenedBindings.add(declSymbol);
+        lowerer.runtimeOptionalBindingTypes.set(declSymbol, DYN);
+      }
+    }
   }
   // Slot coercion: `const r: A | B = bValue;` wraps implicitly; width
   // subtyping (`const p: {a: number} = wider;`) is rejected, not coerced.

@@ -10,64 +10,92 @@
  *
  * The buffer holds the return address, the stack pointer it resumes with, and
  * every register the Win64 ABI makes nonvolatile: RBX, RBP, RDI, RSI,
- * R12-R15 and XMM6-XMM15. RDI and RSI are callee-saved on Windows and are
- * saved here too. */
+ * R12-R15 and XMM6-XMM15. Each XMM slot is 16-byte aligned and sixteen bytes
+ * long; RDI and RSI follow all ten of them, so restoring a GPR never touches
+ * an XMM slot's upper half. */
 #ifndef SCR_WASM_JUMP_WIN_H
 #define SCR_WASM_JUMP_WIN_H
 
 #if defined(_WIN32)
-typedef void *ScrWasmJmp[30]; /* 8 GPR slots + 10 XMM slots + RDI + RSI, padded */
+#define SCR_WASM_JMP_RET 0
+#define SCR_WASM_JMP_RSP 8
+#define SCR_WASM_JMP_RBP 16
+#define SCR_WASM_JMP_RBX 24
+#define SCR_WASM_JMP_R12 32
+#define SCR_WASM_JMP_R13 40
+#define SCR_WASM_JMP_R14 48
+#define SCR_WASM_JMP_R15 56
+#define SCR_WASM_JMP_XMM6 64
+#define SCR_WASM_JMP_XMM_SLOT(i) (SCR_WASM_JMP_XMM6 + (i) * 16)
+#define SCR_WASM_JMP_XMM15 SCR_WASM_JMP_XMM_SLOT(9)
+#define SCR_WASM_JMP_RDI (SCR_WASM_JMP_XMM15 + 16)
+#define SCR_WASM_JMP_RSI (SCR_WASM_JMP_RDI + 8)
+#define SCR_WASM_JMP_BYTES (SCR_WASM_JMP_RSI + 8)
+
+typedef void *ScrWasmJmp[SCR_WASM_JMP_BYTES / sizeof(void *)];
+
+_Static_assert(SCR_WASM_JMP_XMM6 % 16 == 0, "XMM6 slot is 16-byte aligned");
+_Static_assert(SCR_WASM_JMP_XMM15 % 16 == 0, "XMM15 slot is 16-byte aligned");
+_Static_assert(SCR_WASM_JMP_RDI >= SCR_WASM_JMP_XMM15 + 16, "RDI clears XMM15");
+_Static_assert(SCR_WASM_JMP_RDI % 8 == 0, "RDI slot is 8-byte aligned");
+_Static_assert(SCR_WASM_JMP_RSI == SCR_WASM_JMP_RDI + 8, "RSI follows RDI");
+_Static_assert(SCR_WASM_JMP_BYTES % sizeof(void *) == 0, "the buffer is whole words");
+_Static_assert(sizeof(ScrWasmJmp) == SCR_WASM_JMP_BYTES, "the buffer is every slot");
+
+#define SCR_WASM_JMP_STR_(x) #x
+#define SCR_WASM_JMP_STR(x) SCR_WASM_JMP_STR_(x)
+#define SCR_WASM_JMP_MEM(offset) SCR_WASM_JMP_STR(offset) "(%rcx)"
 
 __attribute__((naked)) static int scr_wasm_setjmp_win(void **buf) {
   __asm__ volatile(
       "movq (%rsp), %rax\n\t"
-      "movq %rax, 0(%rcx)\n\t"
+      "movq %rax, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RET) "\n\t"
       "leaq 8(%rsp), %rax\n\t"
-      "movq %rax, 8(%rcx)\n\t"
-      "movq %rbp, 16(%rcx)\n\t"
-      "movq %rbx, 24(%rcx)\n\t"
-      "movq %r12, 32(%rcx)\n\t"
-      "movq %r13, 40(%rcx)\n\t"
-      "movq %r14, 48(%rcx)\n\t"
-      "movq %r15, 56(%rcx)\n\t"
-      "movups %xmm6, 64(%rcx)\n\t"
-      "movups %xmm7, 80(%rcx)\n\t"
-      "movups %xmm8, 96(%rcx)\n\t"
-      "movups %xmm9, 112(%rcx)\n\t"
-      "movups %xmm10, 128(%rcx)\n\t"
-      "movups %xmm11, 144(%rcx)\n\t"
-      "movups %xmm12, 160(%rcx)\n\t"
-      "movups %xmm13, 176(%rcx)\n\t"
-      "movups %xmm14, 192(%rcx)\n\t"
-      "movups %xmm15, 208(%rcx)\n\t"
-      "movq %rdi, 216(%rcx)\n\t"
-      "movq %rsi, 224(%rcx)\n\t"
+      "movq %rax, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RSP) "\n\t"
+      "movq %rbp, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RBP) "\n\t"
+      "movq %rbx, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RBX) "\n\t"
+      "movq %r12, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_R12) "\n\t"
+      "movq %r13, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_R13) "\n\t"
+      "movq %r14, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_R14) "\n\t"
+      "movq %r15, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_R15) "\n\t"
+      "movups %xmm6, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(0)) "\n\t"
+      "movups %xmm7, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(1)) "\n\t"
+      "movups %xmm8, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(2)) "\n\t"
+      "movups %xmm9, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(3)) "\n\t"
+      "movups %xmm10, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(4)) "\n\t"
+      "movups %xmm11, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(5)) "\n\t"
+      "movups %xmm12, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(6)) "\n\t"
+      "movups %xmm13, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(7)) "\n\t"
+      "movups %xmm14, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(8)) "\n\t"
+      "movups %xmm15, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM15) "\n\t"
+      "movq %rdi, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RDI) "\n\t"
+      "movq %rsi, " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RSI) "\n\t"
       "xorl %eax, %eax\n\t"
       "ret\n\t");
 }
 
 __attribute__((naked, noreturn)) static void scr_wasm_longjmp_win(void **buf) {
   __asm__ volatile(
-      "movups 64(%rcx), %xmm6\n\t"
-      "movups 80(%rcx), %xmm7\n\t"
-      "movups 96(%rcx), %xmm8\n\t"
-      "movups 112(%rcx), %xmm9\n\t"
-      "movups 128(%rcx), %xmm10\n\t"
-      "movups 144(%rcx), %xmm11\n\t"
-      "movups 160(%rcx), %xmm12\n\t"
-      "movups 176(%rcx), %xmm13\n\t"
-      "movups 192(%rcx), %xmm14\n\t"
-      "movups 208(%rcx), %xmm15\n\t"
-      "movq 16(%rcx), %rbp\n\t"
-      "movq 24(%rcx), %rbx\n\t"
-      "movq 216(%rcx), %rdi\n\t"
-      "movq 224(%rcx), %rsi\n\t"
-      "movq 32(%rcx), %r12\n\t"
-      "movq 40(%rcx), %r13\n\t"
-      "movq 48(%rcx), %r14\n\t"
-      "movq 56(%rcx), %r15\n\t"
-      "movq 0(%rcx), %rax\n\t"
-      "movq 8(%rcx), %rdx\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(0)) ", %xmm6\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(1)) ", %xmm7\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(2)) ", %xmm8\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(3)) ", %xmm9\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(4)) ", %xmm10\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(5)) ", %xmm11\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(6)) ", %xmm12\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(7)) ", %xmm13\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM_SLOT(8)) ", %xmm14\n\t"
+      "movups " SCR_WASM_JMP_MEM(SCR_WASM_JMP_XMM15) ", %xmm15\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RBP) ", %rbp\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RBX) ", %rbx\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RDI) ", %rdi\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RSI) ", %rsi\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_R12) ", %r12\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_R13) ", %r13\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_R14) ", %r14\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_R15) ", %r15\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RET) ", %rax\n\t"
+      "movq " SCR_WASM_JMP_MEM(SCR_WASM_JMP_RSP) ", %rdx\n\t"
       "movq %rdx, %rsp\n\t"
       "pushq %rax\n\t"
       "ret\n\t");

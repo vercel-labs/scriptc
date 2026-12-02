@@ -49,6 +49,16 @@ test("unsupported operations appear as native compilation blockers", async () =>
   );
 });
 
+test("a contract a build rejects blocks coverage", () => {
+  // The frontend compiles the program, but a build's contract check refuses
+  // it: a possibly-missing element widens a NoThrow function's parameter,
+  // whose read can throw. Coverage runs the same check, so the gate that
+  // reported the program fully static now fails it.
+  const { coverage } = analyze(fixture("contract-nothrow.ts"));
+  expect(coverage.diagnostics.map((d) => d.code)).toContain("SC7001");
+  expect(coveragePasses(coverage, "dynamic")).toBe(false);
+});
+
 test("an interface extending a class with a Symbol.toStringTag getter maps as its class", () => {
   // projects/scriptc-gaps msg_ecdb2388: `export function f(b: B): B` with
   // `interface B extends A {}` and `get [Symbol.toStringTag]()` on A was

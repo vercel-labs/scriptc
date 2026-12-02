@@ -4732,8 +4732,15 @@ function collectNestedVarGlobals(
       for (const nameNode of boundIdentifiersOf(decl.name)) {
         const diagsBefore = lowerer.diags.length;
         try {
-          if (isJsSourceFile(sf) && !lowerer.mapTypeOf(lowerer.typeOf(nameNode))) continue;
-          let type = lowerer.irTypeOf(nameNode);
+          // An untyped JavaScript binding with no initializer (`var emitter`
+          // beside a conditional assignment) has no checker type to map; it
+          // holds whatever the program stores there, so it takes the
+          // checked-dynamic module storage its reads through nested
+          // functions need. An initializer whose type maps to nothing keeps
+          // the skip (alias plumbing or a type the use site fences).
+          const unmappedJsType = isJsSourceFile(sf) && !lowerer.mapTypeOf(lowerer.typeOf(nameNode));
+          if (unmappedJsType && decl.initializer !== undefined) continue;
+          let type = unmappedJsType ? DYN : lowerer.irTypeOf(nameNode);
           // Nested-var unit-only bindings take the unit-only union too
           // (the top-level registration's rule).
           if (type.kind === "void" && isUnitOnlyTsType(lowerer.typeOf(nameNode))) {

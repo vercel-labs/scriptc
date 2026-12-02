@@ -84,9 +84,9 @@ describe("R2 object-model markers", () => {
     expect(markers("function F() {} F.prototype.m = function () {};")).toEqual([]);
     expect(markers("function F() {} F.prototype = { m() {} };")).toEqual([]);
     expect(markers("const util = require('util'); util.inherits(A, B);")).toEqual([]);
-    // `this` in a plain function keeps the conservative sloppy-this marker
-    // (decision S2): the file cannot see a call site in another module.
-    expect(markers("function Child() { Parent.call(this, 1); }")).toEqual(["R2.4 sloppy-this"]);
+    // `this` in a plain function is native: the lowering binds a plain
+    // sloppy call's receiver to the global object, so it marks nothing.
+    expect(markers("function Child() { Parent.call(this, 1); }")).toEqual([]);
     expect(markers("class C {} const c = new C();")).toEqual([]);
     // Constructing a bound function is the one constructor shape left: the
     // runtime constructs the function it was handed, not the target Node
@@ -96,7 +96,7 @@ describe("R2 object-model markers", () => {
     ]);
     expect(
       markers("function wrap(fn) { return function () { return fn.apply(this, arguments); }; }"),
-    ).toEqual(["R2.4 sloppy-this"]);
+    ).toEqual([]);
   });
 
   test("R2.2 prototype mutation", () => {
@@ -192,42 +192,22 @@ describe("R2 object-model markers", () => {
     expect(markers("export function g() { if (x) { function f() {} } }", "mjs")).toEqual([]);
   });
 
-  test("R2.4 'this' in a plain sloppy call (decision S2)", () => {
-    // A plain call's `this` is the global object in sloppy mode and
-    // undefined in strict mode: the file cannot see its call sites, so any
-    // plain function's `this` marks the module.
-    expect(markers("function f() { return this; }")).toEqual(["R2.4 sloppy-this"]);
-    expect(markers("const f = function () { return this; };")).toEqual(["R2.4 sloppy-this"]);
-    expect(markers("function f() { const g = () => this; return g(); }")).toEqual([
-      "R2.4 sloppy-this",
-    ]);
+  test("R2.4 'this' in a plain sloppy call stays native", () => {
+    // A plain call's `this` is the global object in sloppy mode: the
+    // lowering binds it exactly (lowerSloppyGlobalReceiver), so no shape
+    // of a plain function's `this` is an island reason.
+    expect(markers("function f() { return this; }")).toEqual([]);
+    expect(markers("const f = function () { return this; };")).toEqual([]);
+    expect(markers("function f() { const g = () => this; return g(); }")).toEqual([]);
     expect(markers("function f() { return { m() { return this; } }; }")).toEqual([]);
-    // A receiver-carrying call, a class body, a class member initializer,
-    // top-level `this` (the exports object) and strict code carry no marker.
     expect(markers("const o = { m() { return this; } }; o.m();")).toEqual([]);
-    // A property-assigned function expression is indistinguishable from a
-    // bare-call site in another module: conservative marking (S2).
-    expect(markers("const o = { m: function () { return this; } };")).toEqual(["R2.4 sloppy-this"]);
+    expect(markers("const o = { m: function () { return this; } };")).toEqual([]);
     expect(markers("class C { m() { return this; } static s = this; }")).toEqual([]);
     expect(markers("this.x = 1;")).toEqual([]);
     expect(markers("'use strict'; function f() { return this; }")).toEqual([]);
     expect(markers("export function f() { return this; }", "mjs")).toEqual([]);
-  });
-
-  test("R2.4 receiver-proven functions stay native (decision S5)", () => {
-    const sloppy = (source: string) => markers(source).filter((m) => m.startsWith("R2.4"));
-    // Native passes the receiver for both shapes: `new X()` and a
-    // `X.prototype.name` method. Marking them would move native passes.
-    expect(sloppy("function Ctor() { this.x = 1; } new Ctor();")).toEqual([]);
-    expect(sloppy("const Ctor = function () { this.x = 1; }; new Ctor();")).toEqual([]);
-    expect(sloppy("function M() {} M.prototype.m = function () { return this; };")).toEqual([]);
-    // The name is also called plainly, so the receiver is not proven.
-    expect(sloppy("function Ctor() { return this; } new Ctor(); Ctor();")).toEqual([
-      "R2.4 sloppy-this",
-    ]);
-    // A callback's receiver belongs to its callee, which the file cannot
-    // see: conservative marking (S2).
-    expect(sloppy("function f() { return this; } [1].map(f);")).toEqual(["R2.4 sloppy-this"]);
+    expect(markers("function Ctor() { return this; } new Ctor(); Ctor();")).toEqual([]);
+    expect(markers("function f() { return this; } [1].map(f);")).toEqual([]);
   });
 
   test("R2.5 builtin and global patching", () => {

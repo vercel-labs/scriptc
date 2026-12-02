@@ -1,5 +1,6 @@
 import { isWebStreamMemberInJavaScript } from "./builtins/web-streams-dyn.js";
 import { isLoweredConsoleMember } from "./builtins/console.js";
+import { isRebindableRequireDecl } from "./rebindable-requires.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
@@ -5146,6 +5147,13 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     )
       return "globalThis";
     if (!symbol) return null;
+    // A require binding the file reassigns owns checked-dynamic storage:
+    // the checker models `var EE = require("events")` as an alias of the
+    // module's export, but the binding holds whatever the file stored there.
+    {
+      const decl = symbol.declarations.find(ts.isVariableDeclaration);
+      if (decl !== undefined && isRebindableRequireDecl(lowerer, decl)) return null;
+    }
     const alias = lowerer.stdlibGlobalAliases.get(symbol);
     if (alias !== undefined) return alias;
     const classAlias = lowerer.builtinClassAliasOf(symbol);

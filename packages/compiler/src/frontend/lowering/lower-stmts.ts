@@ -26,7 +26,12 @@ import { recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
 import { jsGlobalValueByName } from "./global-values.js";
-import { unloweredGlobalObjectMember, unloweredGlobalValue } from "./node-value-reads.js";
+import {
+  processExpandoWrite,
+  unloweredGlobalObjectMember,
+  unloweredGlobalValue,
+} from "./node-value-reads.js";
+import { processOverrideWrite } from "./process-overrides.js";
 import { COMMONJS_MODULE_BINDINGS } from "../builtin-modules.js";
 import { lowerTupleAliasDecl } from "./typed-arguments.js";
 import {
@@ -65,6 +70,8 @@ import { assertionViewCopy, bindingIdentityUse, bindingWrite } from "./divergenc
 import { requestGeneralStreamSurface } from "./general-streams.js";
 import { lowerForAwaitDynStream, nodeStreamInterfaceSide } from "./dyn-streams.js";
 import { lowerForAwaitValueStream } from "./builtins/hash-stream.js";
+import { builtinClassValue } from "./builtins/builtin-class-dyn.js";
+import { positionTag } from "./structural-positions.js";
 import {
   TYPED_HANDLE_KINDS,
   boxedHandleReceiver,
@@ -3121,10 +3128,26 @@ function lowerRequireDeclaration(
   // stores it in the function-scoped hoisted slot.
   if (ts.isIdentifier(decl.name) && isRebindableRequireDecl(lowerer, decl)) {
     const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
-    const global = symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol);
-    // A declaration in a block at the module's top level owns no global and
-    // no function slot; it keeps the alias plumbing, and the assignment
-    // keeps its own named refusal.
+    let global = symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol);
+    // A `var` in a block at the module's top level is module-scoped (it
+    // hoists past the block), but collectGlobals registers only direct
+    // top-level statements. Give it the module global it owns, so the
+    // declaration stores the module's value there and the assignment
+    // replaces it (signal-exit's `else { var EE = require("events") }`).
+    if (global === undefined && symbol !== undefined && !nestedRequireRebindPosition(decl)) {
+      const sf = ts.getSourceFileOfNode(decl);
+      const rawTag = lowerer.fileTag.get(sf) ?? "";
+      const tag = rawTag === "" ? "e." : rawTag.replace(/^%/, "");
+      const g: IrGlobal = {
+        id: `%g.${tag}%requireRebind.${decl.name.text}.${positionTag(lowerer, decl)}`,
+        name: decl.name.text,
+        type: DYN,
+        mutable: true,
+      };
+      lowerer.globalsBySymbol.set(symbol, g);
+      lowerer.globalsList.push(g);
+      global = g;
+    }
     const nested = global === undefined && nestedRequireRebindPosition(decl);
     if (global !== undefined || nested) {
       const stored =
@@ -3137,12 +3160,22 @@ function lowerRequireDeclaration(
         );
       }
       if (global !== undefined) {
-        out.push({
-          kind: "assign",
-          localId: global.id,
-          value: stored!,
-          loc: locOf(decl),
-        });
+        // A block-level `var` the nested walk already registered keeps its
+        // own mapped type (a `string[]`, a module value): store the
+        // module's whole export at that layout rather than the
+        // checked-dynamic box. When the export's shape differs from the
+        // registered type, widen the slot to the checked-dynamic storage
+        // the rebindable machinery uses everywhere else.
+        let value = stored!;
+        if (global.type.kind !== "dyn") {
+          const dep =
+            lowerer.facts.importedModule(ts.getSourceFileOfNode(decl), spec, "require") ??
+            lowerer.facts.npmStaticModule(ts.getSourceFileOfNode(decl), spec, "require");
+          const whole = dep === null ? null : wholeExportValue(lowerer, dep, decl);
+          if (whole !== null && typeEquals(whole.type, global.type)) value = whole;
+          else global.type = DYN;
+        }
+        out.push({ kind: "assign", localId: global.id, value, loc: locOf(decl) });
         return out;
       }
       lowerer.runtimeOptionalBindingTypes.set(symbol!, DYN);
@@ -3396,6 +3429,16 @@ function lowerVarDeclarator(
       if (island !== null) return [island];
       return lowerRequireDeclaration(lowerer, decl, spec, isLet);
     }
+    // A `var` in a block at the module's top level hoists to module
+    // scope: a require binding the file reassigns owns module storage
+    // there, so the declaration stores the module's value like a
+    // top-level one does.
+    if (
+      isRebindableRequireDecl(lowerer, decl) &&
+      !nestedRequireRebindPosition(decl) &&
+      ts.isIdentifier(decl.name)
+    )
+      return lowerRequireDeclaration(lowerer, decl, spec, isLet);
     // A nested BUILTIN require (`get inFreeBSDJail() { const { execSync }
     // = require('child_process'); ... }` — test/common's lazy-getter
     // idiom): builtins load nothing, so the statement is PURE alias
@@ -12807,6 +12850,19 @@ export function lowerExprStatement(
         if (builtinConstantsModuleOf(lowerer, expr.left.expression) !== null) {
           lowerer.unsupported("SC1090", expr.left, "assignment to non-variables");
         }
+        // `process.emit = fn` / `process.reallyExit = fn`: the EventEmitter
+        // emission the program replaces (process-overrides.ts).
+        {
+          const override = processOverrideWrite(lowerer, expr.left, expr.right, locOf(expr));
+          if (override !== null) return override;
+        }
+        // `process.<member> = v` for a member Node's process object does
+        // not model: an own property on the process object's extensible
+        // table (signal-exit's `process.__signal_exit_emitter__`).
+        {
+          const expando = processExpandoWrite(lowerer, expr.left, expr.right, locOf(expr));
+          if (expando) return { kind: "exprStmt", expr: expando, loc: locOf(expr) };
+        }
         const target = lowerer.fieldTarget(expr.left);
         if (target) {
           checkRefusedAccessorWrite(lowerer, target, expr.left.name);
@@ -18545,6 +18601,16 @@ function requireReboundValue(
       // module-owned exports slot exists.
       if (fields.length > 0) return null;
     }
+  }
+  // A builtin module whose export IS a runtime class (`events`, `stream`):
+  // the binding holds the same untyped constructor a direct read of the
+  // module answers, so a reassignment replaces it like any other value.
+  // (The binding itself is a rebindable require, which
+  // builtinNamespaceModuleOf deliberately answers null for.)
+  {
+    const module = canonicalBuiltinModule(spec);
+    const kind = module === "events" ? 0 : module === "stream" ? 1 : null;
+    if (kind !== null) return builtinClassValue(kind, locOf(decl));
   }
   return null;
 }

@@ -15991,7 +15991,6 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
   if (ts.isPropertyAccessExpression(access) && ts.isPrivateIdentifier(access.name)) return null;
   const loc = locOf(expr);
   const receiver = lowerer.declareHiddenLocal("%reboundReceiver", DYN);
-  const callee = lowerer.declareHiddenLocal("%reboundCallee", DYN);
   const stmts: IrStmt[] = [
     {
       kind: "varDecl",
@@ -16000,30 +15999,44 @@ function lowerReboundRequireCall(lowerer: Lowerer, expr: ts.CallExpression): IrE
       loc,
     },
   ];
-  const key = ts.isPropertyAccessExpression(access)
-    ? lowerer.coerceInto(
-        access,
-        { kind: "strLit", value: access.name.text, type: STRING, loc },
-        DYN,
-      )
-    : lowerer.lowerExprExpecting(access.argumentExpression, DYN);
+  const args: IrExpr[] = [];
+  for (const argument of expr.arguments.nodes) {
+    if (ts.isSpreadElement(argument)) return null;
+    args.push(lowerer.lowerExprExpecting(argument, DYN));
+  }
+  // A dotted method call dispatches by NAME (dynInvoke): a prototype
+  // method of the stored value answers even though the value's own
+  // property table holds no entry for it (an array's forEach, a string's
+  // includes). An element-access call keeps the keyed read.
+  if (ts.isPropertyAccessExpression(access))
+    return {
+      kind: "seqExpr",
+      stmts,
+      result: {
+        kind: "dynInvoke",
+        recv: varRef(receiver.id, DYN, loc),
+        method: access.name.text,
+        calleeName: ts.getTextOfNode(access),
+        args,
+        type: DYN,
+        loc,
+      },
+      type: DYN,
+      loc,
+    };
+  const callee = lowerer.declareHiddenLocal("%reboundCallee", DYN);
   stmts.push({
     kind: "varDecl",
     localId: callee.id,
     init: {
       kind: "dynKeyGet",
       value: varRef(receiver.id, DYN, loc),
-      key,
+      key: lowerer.lowerExprExpecting(access.argumentExpression, DYN),
       type: DYN,
       loc,
     },
     loc,
   });
-  const args: IrExpr[] = [];
-  for (const argument of expr.arguments.nodes) {
-    if (ts.isSpreadElement(argument)) return null;
-    args.push(lowerer.lowerExprExpecting(argument, DYN));
-  }
   return {
     kind: "seqExpr",
     stmts,

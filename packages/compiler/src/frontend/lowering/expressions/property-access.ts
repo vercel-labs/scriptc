@@ -128,6 +128,7 @@ import {
 } from "../../../ir/ir.js";
 import { isWorkerThreadsClass, workerStdioSequence } from "../builtins/workers.js";
 import { MAP_STORE_FIELD, mapRootOf } from "../builtins/map-classes.js";
+import { PROCESS_EMIT, PROCESS_REALLY_EXIT, processOverrideRead } from "../process-overrides.js";
 import { lowerNavigatorMember, navigatorValue } from "../builtins/navigator.js";
 import { lowerX509IssuerCertificate, lowerX509PublicKey } from "../builtins/x509.js";
 import { fenceMimeStaticRead } from "../builtins/mime.js";
@@ -603,6 +604,20 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // Replaceable process functions read as values (process-overrides.ts):
+  // answered before any lowering that would lower the receiver as a value
+  // and fence its member.
+  if (
+    !expr.questionDotToken &&
+    (expr.name.text === "emit" || expr.name.text === "reallyExit") &&
+    nodeGlobalObjectOf(lowerer, expr.expression) === "process"
+  ) {
+    return processOverrideRead(
+      lowerer,
+      expr.name.text === "emit" ? PROCESS_EMIT : PROCESS_REALLY_EXIT,
+      locOf(expr),
+    );
+  }
   // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
   // read takes the export dispatch a computed read takes (the receiver
   // evaluates first). Bound namespaces keep their identifier paths.
@@ -1814,7 +1829,12 @@ export function lowerPropertyAccessExpr(
   // itself lowers to as a value, and the object has none.
   if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
-    if (object !== null) {
+    // process.emit / process.reallyExit are replaceable function members
+    // with a value of their own (process-overrides.ts): let the later hook
+    // answer them instead of the node-object member census.
+    const replaceable =
+      object === "process" && (expr.name.text === "emit" || expr.name.text === "reallyExit");
+    if (object !== null && !replaceable) {
       const value = unloweredGlobalObjectMember(
         lowerer,
         object,
@@ -2350,6 +2370,21 @@ export function lowerPropertyAccessExpr(
         }
       }
     }
+  }
+  // `process.emit` / `process.reallyExit` as values: the program's
+  // replacement when it stored one, the native value before that
+  // (process-overrides.ts). A capture of the native value forwards to the
+  // runtime's own emission.
+  if (
+    !expr.questionDotToken &&
+    (expr.name.text === "emit" || expr.name.text === "reallyExit") &&
+    nodeGlobalObjectOf(lowerer, expr.expression) === "process"
+  ) {
+    return processOverrideRead(
+      lowerer,
+      expr.name.text === "emit" ? PROCESS_EMIT : PROCESS_REALLY_EXIT,
+      locOf(expr),
+    );
   }
   // The lib fence's PROPERTY chokepoint: a stdlib-declared member that
   // no lowering above claimed ([1,2].entries, Math.SQRT2, Promise.all,

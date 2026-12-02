@@ -3633,9 +3633,6 @@ export class Lowerer {
   /** Whether any implementation source spells `versions`
    * (programMentionsVersions in builtins/process.ts). */
   mentionsProcessVersions: boolean | undefined = undefined;
-  /** Builtin members the program's sources write (builtin-member-writes.ts):
-   * collected once per lowerer; null until the first query. */
-  builtinMemberWriteKeys: ReadonlySet<string> | null = null;
   /** Whether the program constructs a Console with inspectOptions or
    * colorMode anywhere (lower-console.ts's program-wide scan): its methods
    * format through the runtime's option-aware entries. Cached; undefined

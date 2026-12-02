@@ -68,10 +68,19 @@ export function fileWritesBinding(
   const symText = ts.symbolName(sym);
   const namesSym = (e: ts.Node): boolean =>
     ts.isIdentifier(e) && e.text === symText && resolve(e) === sym;
+  // A qualified write reaches the binding through its member symbol:
+  // `ns.Cls = X` writes the namespace-exported (or module-namespace) `Cls`,
+  // and `obj.Cls = X` on a holder whose property the checker resolves to the
+  // same binding. The member name alone resolves like a bare reference.
+  const namesQualifiedSym = (e: ts.Node): boolean =>
+    ts.isPropertyAccessExpression(e) &&
+    !e.questionDotToken &&
+    ts.isIdentifier(e.name) &&
+    resolve(e.name) === sym;
   const scanTarget = (t: ts.Expression): void => {
     let e: ts.Expression = t;
     while (ts.isParenthesizedExpression(e)) e = e.expression;
-    if (namesSym(e)) {
+    if (namesSym(e) || namesQualifiedSym(e)) {
       written = true;
       return;
     }
@@ -79,7 +88,7 @@ export function fileWritesBinding(
     // pattern could be the binding — over-approximate by scanning.
     if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e)) {
       const walk = (n: ts.Node): void => {
-        if (namesSym(n)) written = true;
+        if (namesSym(n) || namesQualifiedSym(n)) written = true;
         else ts.forEachChild(n, walk);
       };
       walk(e);

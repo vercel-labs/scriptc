@@ -78,3 +78,10 @@ class-values.ts:123:56 - error SC1090: receiver-dependent static methods through
   123 | function self(value: typeof UsesThis): string { return value.self(); }
       |                                                        ^~~~~~~~~~
   124 | console.log(self(OtherThis));
+
+class-values.ts:133:13 - error SC1090: static member access through a computed class-value expression (bind the class value to a variable first) is not supported yet
+
+  132 | QualifiedWrite.Chosen = Shadowing;
+  133 | console.log(QualifiedWrite.Chosen.tag);
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~
+  134 | 

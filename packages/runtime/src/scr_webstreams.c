@@ -1798,7 +1798,7 @@ static ScrDyn *ws_byob_read(WsReader *r, ScrDyn *view_arg, ScrDyn *options) {
   if (s->state == WS_STATE_CLOSED) {
     ScrBytes *empty = scr_bytes_subarray(dest, 0, 0);
     if (empty == NULL) {
-      scr_bytes_release(dest);
+      if (taken != NULL) scr_bytes_release(dest);
       return ws_rejected_pending_box();
     }
     if (dest->is_data_view) {
@@ -1813,7 +1813,9 @@ static ScrDyn *ws_byob_read(WsReader *r, ScrDyn *view_arg, ScrDyn *options) {
     scr_dyn_release(value);
     ScrPromise *p0 = ws_promise_resolved(result);
     scr_dyn_release(result);
-    scr_bytes_release(dest);
+    /* Without a transferred destination `dest` is the caller's borrowed
+     * view; the stream never took a reference to it. */
+    if (taken != NULL) scr_bytes_release(dest);
     return ws_promise_box(p0);
   }
   ScrPromise *p = scr_promise_new();

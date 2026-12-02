@@ -11665,7 +11665,11 @@ export class Lowerer {
               }
             }
           }
-          return undefined;
+          // Fall through: the rules below own the rest of the assignment
+          // analysis (a void-typed member call the reassignment answers at
+          // run time, and the general JavaScript storage widening). The
+          // match above covers every assignment in unchecked JavaScript,
+          // so returning here would skip them.
         }
         // A `for (x of u.list)` head without a declaration writes each
         // element of an untyped iterable into the binding (`x`): same rule.

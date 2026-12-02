@@ -8775,16 +8775,18 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return false;
   }
-  /* A bound function's [[HasInstance]] is its target's (the bound function
-   * has no prototype property of its own). */
+  /* OrdinaryHasInstance asks the right-hand value's @@hasInstance method
+   * first, and a bound function can carry its own predicate; only without
+   * one does a bound function's [[HasInstance]] follow its target (the bound
+   * function has no prototype property of its own). */
+  int hooked = scr_dyn_has_instance_hook(value, callee);
+  if (hooked >= 0) return hooked == 1;
   if (callee->v.fn.sig && strcmp(callee->v.fn.sig, "%bound") == 0) {
     ScrDyn *target = scr_box_get_ref(callee->v.fn.clo->caps[0]);
     bool found = scr_bytes_instanceof_at(value, target, refusal);
     scr_dyn_release(target);
     return found;
   }
-  int hooked = scr_dyn_has_instance_hook(value, callee);
-  if (hooked >= 0) return hooked == 1;
   if (callee->v.fn.sig && callee->v.fn.name) {
     if (strcmp(callee->v.fn.sig, "native:constructor") == 0 && strcmp(callee->v.fn.name, "Object") == 0)
       return scr_dyn_instanceof_object(value);

@@ -9357,11 +9357,19 @@ export function lowerVarDecl(
     !hasJsTypeAnnotation(decl) &&
     isJsSourceFile(ts.getSourceFileOfNode(decl))
   ) {
-    let value = init;
-    while (value.kind === "seqExpr") value = value.result;
+    // The initializer's sequence statements run in order (a comma can hold
+    // an effect before the value); only the FINAL checked conversion is
+    // dropped. Unwrap the last value in place and keep every statement.
+    const finalValue = (expr: IrExpr): IrExpr =>
+      expr.kind === "seqExpr" ? finalValue(expr.result) : expr;
+    const unwrapFinal = (expr: IrExpr, replacement: IrExpr): IrExpr =>
+      expr.kind === "seqExpr"
+        ? { ...expr, result: unwrapFinal(expr.result, replacement), type: replacement.type }
+        : replacement;
+    const value = finalValue(init);
     if (value.kind === "dynCheck" && value.value.type.kind === "dyn") {
       settledType = DYN;
-      init = value.value;
+      init = unwrapFinal(init, value.value);
       if (declSymbol !== undefined) {
         // Reads answer the stored value instead of narrowing it to the
         // checker's inferred type (isJsWidenedBinding in identifiers.ts).

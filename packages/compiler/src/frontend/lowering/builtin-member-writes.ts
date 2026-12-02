@@ -1080,13 +1080,16 @@ export function isBuiltinPolyfillEarlyExit(
 }
 
 /** Whether the program may have replaced `owner.member` anywhere in its
- * sources. Cached on the lowerer: the first query walks every source once. */
+ * sources. Cached on the lowerer (`builtinWrittenMemberKeys`): the first
+ * query walks every source once. The cache belongs to the lowering pass it
+ * describes; the self-compiled compiler keeps it out of weak collections so
+ * the Lowerer is never handed over as a key. */
 export function builtinMemberMayBeWritten(
   lowerer: Lowerer,
   owner: string,
   member: string,
 ): boolean {
-  let keys = lowerer.builtinMemberWriteKeys;
+  let keys = lowerer.builtinWrittenMemberKeys;
   if (keys === null) {
     const found = new Set<string>();
     const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
@@ -1097,7 +1100,7 @@ export function builtinMemberMayBeWritten(
         return undefined;
       });
     keys = found;
-    lowerer.builtinMemberWriteKeys = keys;
+    lowerer.builtinWrittenMemberKeys = keys;
   }
   return keys.has(`${owner} ${member}`);
 }

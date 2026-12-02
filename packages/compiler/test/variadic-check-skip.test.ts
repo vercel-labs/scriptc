@@ -108,11 +108,16 @@ for (const [name, source] of Object.entries(VARIADIC))
     expect(checked).toEqual(plain);
   });
 
-test("the variadic fixtures include programs the check refuses", async () => {
+test("the variadic fixtures no longer include programs the check refuses", async () => {
+  // #4212 compiles variadic function values passed where other arities are
+  // expected, including the last refused fixture here (`stored-and-mapped`:
+  // a stored rest-only function mapped over an array). Every fixture now
+  // lowers identically with the check skipped and checked, which the loop
+  // above asserts; no fixture is refused by name.
   const refused: string[] = [];
   for (const [name, source] of Object.entries(VARIADIC)) {
     const { plain } = await bothWays(source);
     if (plain.diagnostics.some((line) => line.startsWith("SC1090"))) refused.push(name);
   }
-  expect(refused).toContain("stored-and-mapped");
+  expect(refused).toEqual([]);
 });

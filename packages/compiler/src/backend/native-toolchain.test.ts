@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { SANITIZER_FLAG } from "./sanitizer-checks.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
@@ -4597,10 +4598,20 @@ process.exit(result.status ?? 1);
         const runtimeCompiles = invocations.filter((args) =>
           args.some((arg) => arg.endsWith("/scr_cycle.c")),
         );
-        expect(runtimeCompiles).toHaveLength(1);
-        expect(runtimeCompiles[0]!.filter((arg) => /^-O\d$/.test(arg)).at(-1)).toBe("-O1");
-        expect(runtimeCompiles[0]).toContain("-fsanitize=address");
-        expect(runtimeCompiles[0]).toContain("-DSCR_RC_AUDIT");
+        // The runtime object's cache identity is the runtime source, its flags
+        // (-O1, SANITIZER_FLAG, -DSCR_RC_AUDIT) and the compiler identity, so
+        // the program's -O0 compiles cannot collide with it. An identical
+        // second build reuses that object when the environment carries no
+        // mutable toolchain input (one runtime compile) and must compile it
+        // again when one is set, such as LD_LIBRARY_PATH (two). Both are
+        // correct; the posture is the subject here.
+        expect(runtimeCompiles.length).toBeGreaterThanOrEqual(1);
+        expect(runtimeCompiles.length).toBeLessThanOrEqual(cached ? 2 : 1);
+        for (const args of runtimeCompiles) {
+          expect(args.filter((arg) => /^-O\d$/.test(arg)).at(-1)).toBe("-O1");
+          expect(args).toContain(SANITIZER_FLAG);
+          expect(args).toContain("-DSCR_RC_AUDIT");
+        }
       } finally {
         for (const [key, value] of previous) {
           if (value === undefined) delete process.env[key];

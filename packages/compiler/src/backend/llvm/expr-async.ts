@@ -34,11 +34,14 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
         return { name: "", type: e.type };
       }
       if (e.name === "module.await") {
-        // Internal ESM dependency wait: pending promises park the module
-        // fiber, while settled ones continue synchronously.
+        // Internal ESM dependency wait: pending promises suspend the module
+        // body, while settled ones continue synchronously with no hop. A
+        // fiber body parks its stack (scr_module_await); a coroutine body
+        // suspends itself (scr_coro_module_await_prepare) and observes the
+        // settled dependency without a hop.
         const p = host.emitExpr(e.args[0]!);
+        const coro = host.currentCoro;
         if (host.wasi) {
-          const coro = host.currentCoro;
           if (coro === null)
             throw new InternalCompilerError(
               "llvm emitter bug: module await outside wasm coroutine",
@@ -57,6 +60,21 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
           B.startBlock(ready);
           host.declare(`declare void @scr_module_await(ptr)`);
           B.line(`call void @scr_module_await(ptr ${p.name})`);
+        } else if (coro !== null) {
+          host.declare(`declare zeroext i1 @scr_coro_module_await_prepare(ptr, ptr)`);
+          const needsSuspend = B.tmp();
+          const suspend = B.newLabel("ma.suspend");
+          const ready = B.newLabel("ma.ready");
+          B.line(
+            `${needsSuspend} = call zeroext i1 @scr_coro_module_await_prepare(ptr ${coro.self}, ptr ${p.name})`,
+          );
+          B.condBr(needsSuspend, suspend, ready);
+          B.startBlock(suspend);
+          host.emitCoroSuspendPrepared();
+          B.br(ready);
+          B.startBlock(ready);
+          host.declare(`declare void @scr_module_await_settled(ptr)`);
+          B.line(`call void @scr_module_await_settled(ptr ${p.name})`);
         } else {
           host.declare(`declare void @scr_module_await(ptr)`);
           B.line(`call void @scr_module_await(ptr ${p.name})`);
@@ -337,22 +355,22 @@ export function emitSerializationExpr(
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_jb_finish(ptr ${buf})`);
         compact = host.own({ name: t, type: e.type });
-        // A cycle-capable root can throw the circular-structure
-        // TypeError mid-walk, and a record serialized through its kept
-        // checked source can throw from the dyn walker: finish still runs
-        // (frees the buffer, the partial string joins the frame and
-        // releases on unwind), then the pending check unwinds — the
-        // runtime ABI’s contract exactly. Under %j the runtime first turns
-        // a circular-structure TypeError into the text "[Circular]".
-        if (host.walkers.jsonWriteMayThrow(e.value.type)) {
-          if (e.circular) {
-            host.declare(`declare ptr @scr_util_format_j_text(ptr)`);
-            const shown = B.tmp();
-            B.line(`${shown} = call ptr @scr_util_format_j_text(ptr ${t})`);
-            compact = host.own({ name: shown, type: e.type });
-          }
-          host.emitPendingCheck();
+        // A result past Node's maximum string length throws its catchable
+        // RangeError from scr_jb_finish, and a cycle-capable root can
+        // throw the circular-structure TypeError mid-walk (a record
+        // serialized through its kept checked source can throw from the
+        // dyn walker): finish still runs (frees the buffer, the partial
+        // string joins the frame and releases on unwind), then the
+        // pending check unwinds — the runtime ABI’s contract exactly.
+        // Under %j the runtime first turns a circular-structure TypeError
+        // into the text "[Circular]".
+        if (e.circular && host.walkers.jsonWriteMayThrow(e.value.type)) {
+          host.declare(`declare ptr @scr_util_format_j_text(ptr)`);
+          const shown = B.tmp();
+          B.line(`${shown} = call ptr @scr_util_format_j_text(ptr ${t})`);
+          compact = host.own({ name: shown, type: e.type });
         }
+        host.emitPendingCheck();
       }
       // A pretty-print form (`stringify(v, null, 2)`): the frontend
       // resolved the space to a compile-time indent string (Node's
@@ -366,7 +384,12 @@ export function emitSerializationExpr(
       B.line(
         `${t2} = call ptr @${rewriter}(ptr ${compact.name}, ptr ${host.cstr(indent)}, ${host.sizeType} ${Buffer.byteLength(indent, "utf8")})`,
       );
-      return host.own({ name: t2, type: e.type });
+      // The re-indenter builds the document through the same builder: a
+      // result past the maximum string length throws there, so the poll runs
+      // once the frame owns the result.
+      const pretty = host.own({ name: t2, type: e.type });
+      host.emitPendingCheck();
+      return pretty;
     }
     case "dynCheck": {
       // The dynamic boundary: validate the checked-dynamic tree against the target type
@@ -431,7 +454,12 @@ export function emitSerializationExpr(
       // plain object or array. The helper itself for every other conversion.
       const adopting =
         e.shared === true
-          ? host.dyn.dynCheckAdoptingHelper(e.type, e.preserveRefs === true, sourceBorrowed)
+          ? host.dyn.dynCheckAdoptingHelper(
+              e.type,
+              e.preserveRefs === true,
+              sourceBorrowed,
+              e.keyIdentity === true,
+            )
           : helper;
       // A check of an analysis-proven fact (shape inference's overlay)
       // names its site, so a failure reports a compiler bug.
@@ -461,6 +489,28 @@ export function emitSerializationExpr(
         B.line(`store ptr null, ptr ${key}`);
         B.line(`${index} = getelementptr inbounds %ScrDynPath, ptr ${slot}, i64 0, i32 2`);
         B.line(`store ${host.sizeType} ${e.pathIndex}, ptr ${index}`);
+        path = slot;
+      } else if (
+        e.pathKey !== undefined ||
+        (e.value.kind === "dynKeyGet" && e.value.key.kind === "strLit")
+      ) {
+        // A check of a member read names that member: a value of the wrong
+        // type reports `$.<name>` instead of the bare `$`, which says
+        // nothing about the property the program read.
+        const keyText =
+          e.pathKey ??
+          (e.value.kind === "dynKeyGet" && e.value.key.kind === "strLit" ? e.value.key.value : "");
+        const slot = B.slot();
+        B.entryAllocas.push(`${slot} = alloca %ScrDynPath`);
+        const parent = B.tmp();
+        const key = B.tmp();
+        const index = B.tmp();
+        B.line(`${parent} = getelementptr inbounds %ScrDynPath, ptr ${slot}, i64 0, i32 0`);
+        B.line(`store ptr null, ptr ${parent}`);
+        B.line(`${key} = getelementptr inbounds %ScrDynPath, ptr ${slot}, i64 0, i32 1`);
+        B.line(`store ptr ${host.cstr(keyText)}, ptr ${key}`);
+        B.line(`${index} = getelementptr inbounds %ScrDynPath, ptr ${slot}, i64 0, i32 2`);
+        B.line(`store ${host.sizeType} 0, ptr ${index}`);
         path = slot;
       }
       const ty = host.llType(e.type);

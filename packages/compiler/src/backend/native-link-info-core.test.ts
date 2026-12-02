@@ -34,12 +34,28 @@ describe("the features a link feature requires", () => {
   test("http2 links the http and net units it calls into", () => {
     const features = withRequiredLinkFeatures({ ...noLinkFeatures(), http2: true });
     expect(Object.entries(features).filter(([, on]) => on)).toEqual([
+      // http2 reports DEP0194 through the dyn-async unit, which rides the
+      // performance-loop unit (#4261).
+      ["dynAsync", true],
       ["net", true],
       ["http", true],
       ["http2", true],
+      ["perfLoop", true],
     ]);
     // The keys and their order are the ones cache keys carry.
     expect(Object.keys(features)).toEqual([...REQUIRED_LINK_FEATURES]);
+  });
+
+  test("only a program that iterates a message links the stream unit with http", () => {
+    // An http program that never reaches an IncomingMessage's
+    // Symbol.asyncIterator keeps the stream unit off its link line; the body
+    // bridge is what needs it, and only the httpBodyIter build has one.
+    const plain = withRequiredLinkFeatures({ ...noLinkFeatures(), http: true });
+    expect(plain.stream).toBe(false);
+    expect(plain.emitter).toBe(false);
+    const iterating = withRequiredLinkFeatures({ ...noLinkFeatures(), httpBodyIter: true });
+    expect(iterating.stream).toBe(true);
+    expect(iterating.emitter).toBe(true);
   });
 
   test("a program without a requiring feature keeps its value", () => {

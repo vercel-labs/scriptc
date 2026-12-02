@@ -1,4 +1,5 @@
 import { Ts7Wire, type Ts7WireIo } from "./rpc-wire.js";
+import { processHasExited } from "./process-exit.js";
 import { TS7_FILE_SYSTEM_CALLBACKS } from "./rpc-filesystem.js";
 import { CHECKER_SERVER_IDLE_EXIT, CHECKER_SERVER_MEMORY } from "./checker-server.js";
 import { useNativeJsonValueEnd } from "./semantic-json.js";
@@ -64,6 +65,11 @@ function nativeError(operation: string): Error {
 export class NativeTs7Process implements Ts7WireIo {
   private handle: number;
   readonly pid: number;
+
+  /** Whether the server has exited: the compiled process never reaps the
+   * server while the transport is open, so the probe reads its state rather
+   * than signalling it (process-exit.ts). */
+  readonly serverExited = (): boolean => processHasExited(this.pid);
 
   /** With `handle`, a connection to a shared checker server (attachNativeTs7Process). With
    * `librariesFromDisk`, the server reads its default library files from the disk

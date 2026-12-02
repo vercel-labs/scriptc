@@ -378,6 +378,10 @@ export function effectiveRuntimeFeatures(
   const httpEffective = features.http || nativeFetch;
   const tlsEffective = features.tls || nativeFetch;
   const tlsCaEffective = features.tlsCa || tlsEffective;
+  // scr_tls.c builds its peer-certificate object for tls.connect's
+  // checkServerIdentity through scr_tls_x509.c (and scr_x509.c), so every
+  // effective TLS link carries the x509 feature.
+  const x509Effective = features.x509 || tlsEffective;
   // The JavaScript object model build (t262-da §J): the features reached only
   // from JavaScript sources OR into one define and one runtime feature, so
   // their migrations share one build of each unit they touch instead of one
@@ -391,6 +395,7 @@ export function effectiveRuntimeFeatures(
     (features.nodeIsland === true && features.eventTarget === true);
   return {
     ...features,
+    x509: x509Effective,
     workers: features.workers === true,
     staticLink: features.staticLink === true,
     youngNursery: features.youngNursery === true,
@@ -648,17 +653,18 @@ export function selectRuntimePackArtifacts(
       `runtime pack has no ${key} flavor; reinstall the matching runtime package`,
       "invalid",
     );
-  // Intl needs the ICU objects only the host-flavored packs carry (ICU is
-  // C++, so a pack builds it with Zig's C++ driver for its own glibc target);
-  // say so instead of linking a program whose scr_intl.c references would go
-  // undefined.
+  // Intl wants a pack that can answer it: one that links the ICU objects it
+  // builds (linux-x64-gnu), or one whose host carries ICU and the pack's data
+  // (macos-arm64). Say so instead of linking a program whose scr_intl.c
+  // references would go undefined.
   if (
     features.intl === true &&
     !selectedFlavor.runtime_units.some((unit) => unit.source === "scr_intl.c")
   )
     throw new RuntimePackError(
-      `the ${manifest.target.name} runtime pack has no ICU objects, which Intl needs; reinstall a runtime package that supports Intl`,
+      `the ${manifest.target.name} runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu and macos-arm64 packs (@scriptc/runtime-linux-x64-gnu, @scriptc/runtime-darwin-arm64) provide Intl`,
       "unsupported",
+      `Intl needs an ICU the pack can reach: linux-x64-gnu builds it into the pack, macos-arm64 uses the one macOS ships with the pack's own data file. Windows' system ICU is an older release than Node's, so Intl there stays a refusal. Intl is reached here through the import graph (possibly a dependency's), not necessarily at this site: build for x86_64-linux-gnu or arm64-macos with the matching runtime package, or remove the Intl use from the program's graph. scriptc coverage lists the Intl members a program reaches.`,
     );
   return {
     features,

@@ -5,6 +5,7 @@ import { emitWasmModules } from "./wasm-modules.js";
 import { weakTraceTable } from "./alloc.js";
 import { DYN_ABSENT, type LlEmitter, ffiCallbackDummyLl, llStrBytes } from "./emitter.js";
 import { type ChunkResult, EmitJournal } from "./emit-journal.js";
+import { libHostStateType } from "./lib-host-state.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -57,6 +58,8 @@ import {
   STRING_MAP_ENTRY_DECL,
 } from "./map-number-lookup.js";
 import { RUNTIME_ABI_MARKER } from "../runtime-abi.js";
+import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
+import { FunctionTexts } from "./function-texts.js";
 import { threadSlotsBlockDefinitions } from "./thread-slots.js";
 import {
   ABSENT_FIELD_PAYLOAD,
@@ -410,10 +413,10 @@ function sectionedSymbols(text: string): string[] {
  * places STARTUP_SECTION first, its definitions move into that section, and the
  * symbols come back in that order: the link plan hands them to the linker. */
 function writeDefinitions(
-  out: string[],
+  out: TextPart[],
   layout: FunctionLayout | undefined,
   helperTexts: readonly (readonly string[])[],
-  fnDefs: readonly string[],
+  fnDefs: readonly TextPart[],
   groups: readonly string[],
   entries: readonly boolean[],
   roots: readonly string[] = [],
@@ -462,8 +465,13 @@ function writeDefinitions(
     }
   }
   const unlisted: number[] = [];
-  fnDefs.forEach((text, i) => {
-    const tier = layout === undefined || layout.size === 0 ? undefined : layoutTierOf(layout, text);
+  fnDefs.forEach((part, i) => {
+    if (layout === undefined || layout.size === 0) {
+      unlisted.push(i);
+      return;
+    }
+    const text = textOfPart(part);
+    const tier = layoutTierOf(layout, text);
     if (tier === undefined) unlisted.push(i);
     else {
       const body = definitionText(tier, text);
@@ -504,22 +512,184 @@ function writeDefinitions(
   return startupSymbols;
 }
 
-export function emitModuleParts(emitter: LlEmitter): string[] {
+/** The per-site globals the emitter numbers from module-wide counters as it
+ * emits (inline caches, dyn read caches, guard groups), as `@<prefix><n>`. */
+const SITE_PREFIXES = ["@sc_js_ic_", "@sc_dyn_read_ic_", "@sc_js_group_"] as const;
+
+/** One use of a numbered site in a function's text. */
+interface SiteUse {
+  start: number;
+  end: number;
+  name: string;
+  prefix: string;
+}
+
+function isNameChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 46 ||
+    code === 36 ||
+    code === 45
+  );
+}
+
+/** The uses of numbered sites in `def`, in text order. A use's name is the
+ * constant prefix plus the site's digits, never a slice of `def`: a V8 string
+ * slice of 13 characters or more is a view that keeps the whole function text
+ * alive, and `nameSitesByOwner` collects the names of every function before it
+ * rewrites any of them, so a sliced name would hold the module's decoded text
+ * on the heap again. A module's counter passes 99 sites early, which makes the
+ * name 13 characters (9 of prefix, 3 of digits) at the first hundred. */
+function siteUses(def: string): SiteUse[] {
+  const uses: SiteUse[] = [];
+  for (const prefix of SITE_PREFIXES) {
+    for (let at = def.indexOf(prefix); at >= 0; at = def.indexOf(prefix, at + 1)) {
+      let end = at + prefix.length;
+      while (end < def.length && def.charCodeAt(end) >= 48 && def.charCodeAt(end) <= 57) end++;
+      if (end === at + prefix.length || (end < def.length && isNameChar(def.charCodeAt(end))))
+        continue;
+      // The digits are a slice of `def` too, but a short one: a counter has at
+      // most ten digits, and V8 copies a slice below 13 characters rather than
+      // viewing its parent.
+      const digits = def.slice(at + prefix.length, end);
+      uses.push({ start: at, end, name: prefix.slice(1) + digits, prefix: prefix.slice(1, -1) });
+    }
+  }
+  return uses.sort((left, right) => left.start - right.start);
+}
+
+/** Renames each numbered site global that exactly one function's body uses
+ * to a name of that function and the site's place in it
+ * (`sc_js_ic.<function>.<k>`), in `fnDefs` and `fnDefText`, and answers the
+ * renames. A counter numbers a site by every site any function emitted
+ * before it, so one more function earlier in the module renumbered every
+ * site after it: an edit, or another app's own code, changed the text of
+ * every function that holds an inline cache, and with it every compiled
+ * partition the LLVM helper could reuse (native-codegen.ts). Named by its
+ * function, a site keeps its name wherever its function lands. A site
+ * another function or a helper also names keeps its number. */
+function nameSitesByOwner(
+  emitter: LlEmitter,
+  fnDefs: TextPart[],
+  spill?: (text: string) => TextPart,
+): Map<string, string> {
+  const owner = new Map<string, number>();
+  const usesOf: (SiteUse[] | undefined)[] = [];
+  fnDefs.forEach((part, index) => {
+    const uses = siteUses(textOfPart(part));
+    if (uses.length === 0) return;
+    usesOf[index] = uses;
+    for (const { name } of uses) {
+      const known = owner.get(name);
+      if (known === undefined) owner.set(name, index);
+      else if (known !== index) owner.set(name, -1);
+    }
+  });
+  const renames = new Map<string, string>();
+  // Only a function whose own site names it keeps needs its text decoded
+  // again: every other function keeps its part as it is.
+  const rewrittenAt = usesOf.map(
+    (uses, index) => uses !== undefined && uses.some(({ name }) => owner.get(name) === index),
+  );
+  usesOf.forEach((uses, index) => {
+    const fn = emitter.mod.functions[index];
+    if (uses === undefined || fn === undefined || rewrittenAt[index] !== true) return;
+    const symbol = mangleFunction(fn.name);
+    const counts = new Map<string, number>();
+    const parts: string[] = [];
+    const original = fnDefs[index]!;
+    const def = textOfPart(original);
+    let from = 0;
+    for (const { start, end, name, prefix } of uses) {
+      if (owner.get(name) !== index) continue;
+      let to = renames.get(name);
+      if (to === undefined) {
+        const k = counts.get(prefix) ?? 0;
+        counts.set(prefix, k + 1);
+        renames.set(name, (to = `${prefix}.${symbol}.${k}`));
+      }
+      parts.push(def.slice(from, start + 1), to);
+      from = end;
+    }
+    if (parts.length === 0) return;
+    parts.push(def.slice(from));
+    const text = parts.join("");
+    // A spilled module keeps the rewritten text on disk too: only its range
+    // stays in memory.
+    const rewritten: TextPart =
+      spill !== undefined ? spill(text) : typeof original === "string" ? text : bytesOfText(text);
+    fnDefs[index] = rewritten;
+    if (emitter.fnDefText.get(fn.name) === original) emitter.fnDefText.set(fn.name, rewritten);
+  });
+  return renames;
+}
+
+/** The emitted function texts past this many characters leave the V8 heap: on
+ * a large program they are most of the heap the build holds while it emits
+ * (see `emitModuleParts`). They are written to a temporary file, and only
+ * their byte ranges stay in memory. A program whose text stays under the
+ * threshold keeps its strings and touches no file. */
+const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
+
+export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
   const chunks = emitter.targetOptions.functionChunks ?? 1;
-  const fnDefs =
+  let texts: FunctionTexts | null = null;
+  const fnDefs: TextPart[] =
     (chunks > 1 ? emitFunctionsInChunks(emitter, chunks) : null) ??
     emitFunctionsOnWorkers(emitter, emitter.targetOptions.functionWorkers ?? 1) ??
     [];
-  if (fnDefs.length === 0)
+  if (fnDefs.length === 0) {
+    // A function's whole text is built once and then held until the file is
+    // written; on a very large program that holding is the heap's peak. Past
+    // the threshold every text emitted so far and every later one is written
+    // to a temporary file, and the passes that read a text read it back one at
+    // a time (FunctionTexts). A build with a pass that reads the module's
+    // whole text after the emission (the unwinding bridge, the CPU-copy
+    // passes) keeps the texts on the heap instead, as it always has: those
+    // passes need the text as it was emitted, before its entry alignment.
+    const spill = !emitter.keepsWholeText();
+    const offHeapChars = emitter.targetOptions.offHeapTextChars ?? OFF_HEAP_TEXT_CHARS;
+    let chars = 0;
+    let offHeap = false;
     for (const fn of emitter.mod.functions) {
       const def = emitter.emitFunction(fn);
-      fnDefs.push(def);
-      emitter.fnDefText.set(fn.name, def);
+      chars += def.length;
+      if (spill && texts === null && chars >= offHeapChars) {
+        texts = new FunctionTexts();
+        for (let i = 0; i < fnDefs.length; i++) {
+          const spilled = texts.add(textOfPart(fnDefs[i]!));
+          fnDefs[i] = spilled;
+          emitter.fnDefText.set(emitter.mod.functions[i]!.name, spilled);
+        }
+      }
+      // Without a spill, a very large text is kept as UTF-8 bytes past the
+      // threshold, which V8 does not count in its heap.
+      if (!spill && !offHeap && chars >= offHeapChars) {
+        offHeap = true;
+        for (const [name, part] of emitter.fnDefText) {
+          if (typeof part === "string") emitter.fnDefText.set(name, bytesOfText(part));
+        }
+        for (let i = 0; i < fnDefs.length; i++) {
+          const converted = emitter.fnDefText.get(emitter.mod.functions[i]!.name);
+          if (converted !== undefined) fnDefs[i] = converted;
+        }
+      }
+      const part: TextPart = texts !== null ? texts.add(def) : offHeap ? bytesOfText(def) : def;
+      fnDefs.push(part);
+      emitter.fnDefText.set(fn.name, part);
       relieveHeapPressure();
     }
-  emitter.selectStacklessAsync(fnDefs);
+  }
+  const store = texts;
+  const spillText = store === null ? undefined : (text: string): TextPart => store.add(text);
+  emitter.selectStacklessAsync(fnDefs, spillText);
+  const siteNames = nameSitesByOwner(emitter, fnDefs, spillText);
+  if (store !== null) store.finish();
   const errorViews: string[] = [];
   for (const property of ERROR_READER_PROPERTIES) {
     const reader = errorReaderName(property);
@@ -656,6 +826,9 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   // programs additionally stamp the httpReq/httpRes ops — the C main's
   // install lines, gated on the same predicates native/executable.ts links by.
   const usesNet = runtimeFeatures.net;
+  /** The global WebSocket client dials through the net unit: its loop hooks
+   * and its socket machinery are installed like node:net's. */
+  const usesWebSocket = runtimeFeatures.webSocket === true;
   const usesNetLookup = runtimeFeatures.netLookup;
   const usesDgram = runtimeFeatures.dgram;
   // The stub resolver (dns.Resolver, resolve*, reverse, setServers): its
@@ -688,6 +861,32 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   // Programs that read Symbol.toPrimitive install ToNumber's
   // Symbol.toPrimitive step; the others do not link it.
   const usesToPrimitiveNumber = runtimeFeatures.toPrimitiveNumber;
+  // A program that links the dynamic-invoke unit installs the handle
+  // `.constructor` hooks from main(). They used to ride an .init_array
+  // constructor, which kept Date, Map, Set and Weak* linked in every
+  // dynamic program; each constructor family is installed separately, and
+  // only when the program can reach it. The predicate matches the pack's
+  // selection of scr_dyn_invoke.c: any("dynInvoke", "nativeFetch",
+  // "nodeIsland") at runtime-pack-matrix.mjs:114, where the link feature
+  // dynInvoke is the fact OR fsWebStream OR fsOpenAsBlob
+  // (executable-features.ts). An island can hand any of these values across
+  // the bridge, so it enables every family.
+  const dynConstructorAny =
+    runtimeFeatures.dynConstructorAny === true || runtimeFeatures.nodeIsland === true;
+  const usesDynConstructors =
+    runtimeFeatures.dynInvoke === true ||
+    runtimeFeatures.fsWebStream === true ||
+    runtimeFeatures.fsOpenAsBlob === true ||
+    runtimeFeatures.fetch === true ||
+    runtimeFeatures.nodeIsland === true;
+  const usesDynCtorDate =
+    usesDynConstructors && (runtimeFeatures.date === true || dynConstructorAny);
+  const usesDynCtorCollections =
+    usesDynConstructors &&
+    (runtimeFeatures.mapSet === true ||
+      runtimeFeatures.dynCollections === true ||
+      runtimeFeatures.weakCollections === true ||
+      dynConstructorAny);
   const snapshotsTlsCa = runtimeFeatures.tls || runtimeFeatures.tlsCa;
   // The process verdict has the same precedence as the C reference
   // emitter: node:test owns the final status when present; otherwise an
@@ -698,6 +897,11 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   const testEntryPtr = usesNodeTest ? emitter.cstr(emitter.mod.sourceFile) : "";
   // Declared NOW — the extern block flushes before main assembles.
   if (usesEvents) emitter.declare(`declare void @scr_events_install()`);
+  // Arrays the program gives a prototype are born with the collector header
+  // (scr_array.h): their element kinds are stamped before %main.
+  const prototypeArrayKinds = emitter.mod.prototypeOverrideArrayKinds ?? [];
+  if (prototypeArrayKinds.length > 0)
+    emitter.declare(`declare void @scr_arr_force_cyclic_kind(double)`);
   if (usesChildProcess) emitter.declare(`declare void @scr_child_dyn_install()`);
   if (usesChildErrorEvent) emitter.declare(`declare void @scr_child_error_event_install()`);
   const childStreamBoxes =
@@ -751,10 +955,8 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   if (emitter.ffiHasForeignCallback) emitter.declare(`declare void @scr_ffi_install()`);
   if (usesStream) emitter.declare(`declare void @scr_stream_install()`);
   if (usesNetLookup) emitter.declare(`declare void @scr_net_lookup_install()`);
-  if (usesNet) {
-    emitter.declare(`declare void @scr_net_install()`);
-    emitter.declare(`declare void @scr_net_dyn_install()`);
-  }
+  if (usesNet || usesWebSocket) emitter.declare(`declare void @scr_net_install()`);
+  if (usesNet) emitter.declare(`declare void @scr_net_dyn_install()`);
   if (usesDgram) emitter.declare(`declare void @scr_dgram_install()`);
   if (usesDnsResolve) emitter.declare(`declare void @scr_dns_resolve_install()`);
   if (usesHttp2) emitter.declare(`declare void @scr_http2_dyn_install()`);
@@ -765,6 +967,9 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   if (usesDynBufferMembers) emitter.declare(`declare void @scr_bytes_buffer_members_install()`);
   if (usesSymbolFor) emitter.declare(`declare void @scr_sym_for_install()`);
   if (usesToPrimitiveNumber) emitter.declare(`declare void @scr_dyn_to_primitive_number_install()`);
+  if (usesDynConstructors) emitter.declare(`declare void @scr_dyn_global_constructor_install()`);
+  if (usesDynCtorDate) emitter.declare(`declare void @scr_dyn_ctor_date_install()`);
+  if (usesDynCtorCollections) emitter.declare(`declare void @scr_dyn_ctor_collections_install()`);
 
   if (usesNodeTest) {
     emitter.declare(`declare i32 @scr_test_exit_code()`);
@@ -774,15 +979,22 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     emitter.declare(`declare void @scr_tls_ca_install()`);
   }
   // Inline exit listeners run when something they must beat exists:
-  // the refcounted-global releases, or the retained-FFI atexit ledger
+  // the refcounted-global releases, the retained-FFI atexit ledger
   // sweep (a listener may legitimately release or pump a registration,
   // and only the inline call orders ahead of every atexit handler —
-  // the runtime ABI’s runExitListeners stance). Plain event programs
-  // with neither keep the atexit path, so their listener timing is
-  // unchanged.
+  // the runtime ABI’s runExitListeners stance), or fs.Utf8Stream, whose
+  // unit registers its listener-edge teardown when the first stream is
+  // created — later than scr_events_install, so that atexit runs before
+  // the exit listeners and takes the listeners a synchronous write from
+  // one of them still needs. Plain event programs with none keep the
+  // atexit path, so their listener timing is unchanged.
   const hasRefGlobals = globals.some((g) => isRefCounted(g.type)) || fnValueProps.length > 0;
   const inlineExitListeners =
-    usesEvents && (emitter.mod.workers || hasRefGlobals || emitter.ffiHasRetainedCallback);
+    usesEvents &&
+    (emitter.mod.workers ||
+      hasRefGlobals ||
+      emitter.ffiHasRetainedCallback ||
+      runtimeFeatures.fsUtf8Stream);
   emitter.declare(`declare i32 @scr_exit_code_hint_get()`);
   if (inlineExitListeners) {
     emitter.declare(`declare void @scr_run_exit_listeners(double)`);
@@ -824,8 +1036,10 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   // fibers as abandoned, so the RC audit downgrades exactly like the
   // async loop-exhaustion story.
   const runsLoop =
+    emitter.needsLoop ||
     emitter.usesTimers ||
     emitter.usesPromises ||
+    usesWebSocket ||
     emitter.ffiHasForeignCallback ||
     emitter.mod.functions.some((f) => f.async === true || f.generator !== undefined);
   const uncaughtReleases = entryMayThrow && !asyncEntry ? exitReleaseLines("gu") : [];
@@ -980,7 +1194,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     for (const decl of code.decls) emitter.declare(decl);
   }
 
-  const out: string[] = [
+  const out: TextPart[] = [
     `; Generated by scriptc (LLVM backend) from ${emitter.mod.sourceFile}. Do not edit.`,
     ``,
     // Type shapes shared with the runtime's C ABI. ScrStr is the header
@@ -995,7 +1209,12 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     `%ScrUnion = type { ${emitter.sizeType}, i32, ptr, ptr, ptr, i64 }`,
     `%ScrClosure = type { ${emitter.sizeType}, ptr, ${emitter.sizeType}, ptr, i32, i32, ptr, ptr }`,
     `%ScrFfiTable = type { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr, i8, ptr, ptr, ${emitter.sizeType}, ${emitter.sizeType}, ${emitter.sizeType}, ptr, ptr }`,
-    `%ScrRegex = type { ${emitter.sizeType}, ptr, ptr, ptr, double, ptr, ptr, ptr }`,
+    `%ScrRegex = type { ${emitter.sizeType}, ptr, ptr, ptr, double, ptr, ptr, ptr, ptr }`,
+    // The library host-callback state (scr_core.h's ScrLibHostState, built
+    // by lib-host-state.ts): native call sites GEP a channel's fn, ctx and
+    // the callback-depth counter through it instead of calling the
+    // accessors. Only a native library module can name it.
+    ...(emitter.mod.lib !== undefined && !emitter.wasi ? [libHostStateType(emitter.sizeType)] : []),
     // ScrArr mirrors scr_runtime.h field-for-field: { rc, len (i32), cap
     // (i32), elem, cyc, spare, filled, data } (field numbers in
     // SCR_ARR_FIELD), where the dense states follow the cap value slots at
@@ -1014,10 +1233,11 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     // The complete ScrMap and its entries, read by the inline number-key
     // lookup (sc_map_entry_f64), the inline iteration steps
     // (sc_map_iter_entry, sc_map_iter_entry_num) and Map.size
-    // (sc_map_size): field 8 is the i32 entry count, field 9 the i32 live
-    // count, field 10 the i64 absent-key filter, entries is field 11,
-    // nbuckets and buckets fields 13 and 14, the direct index and its i32
-    // length fields 15 and 16.
+    // (sc_map_size): field 5 is the i32 entry count, field 6 the i32 live
+    // count, field 7 the i32 bucket count, entries and buckets fields 8 and
+    // 9, field 10 the i64 absent-key filter, the direct index and its i32
+    // length fields 11 and 12, field 13 the entry capacity, and the ops
+    // tables, iteration depth and deleted-prefix head fields 14 to 17.
     ...(emitter.decls.has(NUMBER_MAP_ENTRY_DECL) ||
     emitter.decls.has(STRING_MAP_ENTRY_DECL) ||
     emitter.decls.has(STRING_MAP_ENTRY_C_DECL) ||
@@ -1025,7 +1245,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     emitter.decls.has(MAP_ITER_NUM_DECL) ||
     emitter.decls.has(MAP_SIZE_DECL)
       ? [
-          `%ScrMapIx = type { ${emitter.sizeType}, i8, i8, i8, i8, i32, ptr, ptr, i32, i32, i64, ptr, i32, i32, ptr, ptr, i32, i32 }`,
+          `%ScrMapIx = type { ${emitter.sizeType}, i8, i8, i8, i8, i32, i32, i32, ptr, ptr, i64, ptr, i32, i32, ptr, ptr, i32, i32 }`,
         ]
       : []),
     // The { key, val, hash } entry of every map but a number-key one, whose
@@ -1157,15 +1377,18 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
         ? "thread_local "
         : "";
     out.push(...threadSlotsBlockDefinitions(emitter.threadSlotsBlocks, tl !== ""));
-    for (let site = 0; site < emitter.dynReadIcSites; site++)
+    const site = (name: string): string => siteNames.get(name) ?? name;
+    for (let n = 0; n < emitter.dynReadIcSites; n++)
       out.push(
-        `@sc_dyn_read_ic_${site} = internal ${tl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
+        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${tl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
       );
-    for (let site = 0; site < emitter.jsIcSiteCount; site++)
-      out.push(`@sc_js_ic_${site} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`);
-    for (let group = 0; group < emitter.jsGroupCount; group++)
+    for (let n = 0; n < emitter.jsIcSiteCount; n++)
       out.push(
-        `@sc_js_group_${group} = internal ${tl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
+        `@${site(`sc_js_ic_${n}`)} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
+      );
+    for (let n = 0; n < emitter.jsGroupCount; n++)
+      out.push(
+        `@${site(`sc_js_group_${n}`)} = internal ${tl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
       );
     for (const [name, keys] of emitter.jsGroupKeysTable)
       out.push(
@@ -1308,7 +1531,7 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     // global, not constant. The last slot is the build-time matcher.
     const matcher = regexMatchers.has(key) ? `@${re.sym}_match` : "null";
     out.push(
-      `@${re.sym} = internal ${tl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher} } ; ${key.replace(/\n/g, "\\n")}`,
+      `@${re.sym} = internal ${tl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${key.replace(/\n/g, "\\n")}`,
     );
   }
   if (emitter.regexInstances.size > 0) out.push(``);
@@ -1402,9 +1625,11 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     partitionEntries(emitter.mod.functions, emitter.mod.sourceFile),
     // The entry and the initialisers start the start-up walk, whether or not
     // the layout lists them.
-    emitter.mod.functions.flatMap((fn, i) =>
-      fn.name === "%main" || fn.name.startsWith("%init.") ? [fnDefs[i] ?? ""] : [],
-    ),
+    emitter.mod.functions.flatMap((fn, i) => {
+      if (fn.name !== "%main" && !fn.name.startsWith("%init.")) return [];
+      const part = fnDefs[i];
+      return [part === undefined ? "" : textOfPart(part)];
+    }),
     emitter.targetOptions.startupSection === true,
   );
   if (startupSymbols.length > 0)
@@ -1412,7 +1637,12 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
   if (fnDefs.length === 0) out.push("");
   out.push(PARTITION_GROUP_END, "");
   // WebAssembly modules translated into this program, and the registry.
-  for (const line of emitWasmModules(emitter.mod, flushedDecls, emitter.wasmBoundsChecks))
+  for (const line of emitWasmModules(
+    emitter.mod,
+    flushedDecls,
+    emitter.wasmBoundsChecks,
+    targetCpuAttribute(emitter.targetCpu),
+  ))
     out.push(line);
   // The traces the weak analysis reads; overrides the runtime's weak, empty
   // default (scr_json.c).
@@ -1486,6 +1716,12 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
       ``,
     );
   }
+  // Every array of a prototype-bearing element kind carries the collector
+  // header, so the stamps that set the flags are shared by the executable
+  // entry and the library initializer: both run them before compiled code can
+  // allocate an array.
+  for (const kind of prototypeArrayKinds)
+    stamps.push(`  call void @scr_arr_force_cyclic_kind(double ${kind}.0)`);
   if (emitter.mod.lib !== undefined) {
     // LIBRARY mode: no @main — the profile-declared external
     // symbols specified by the library IR instead.
@@ -1563,7 +1799,11 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     ...(usesDynBufferMembers ? [`  call void @scr_bytes_buffer_members_install()`] : []),
     ...(usesSymbolFor ? [`  call void @scr_sym_for_install()`] : []),
     ...(usesToPrimitiveNumber ? [`  call void @scr_dyn_to_primitive_number_install()`] : []),
+    ...(usesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
+    ...(usesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
+    ...(usesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
     ...(usesNet ? [`  call void @scr_net_install()`, `  call void @scr_net_dyn_install()`] : []),
+    ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
     ...(usesHttp ? [`  call void @scr_http_dyn_install()`] : []),
     ...(usesDgram ? [`  call void @scr_dgram_install()`] : []),
@@ -1727,11 +1967,12 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
     layout !== undefined
   )
     for (let i = entryStart; i < out.length; i++) {
-      const text = out[i]!;
+      const part = out[i]!;
+      const text = textOfPart(part);
       if (!text.includes("define ")) continue;
       const sectioned = startupSectioned(text, layout);
       if (sectioned === text) continue;
-      out[i] = sectioned;
+      out[i] = typeof part === "string" ? sectioned : bytesOfText(sectioned);
       for (const symbol of sectionedSymbols(sectioned)) lateStartup.push(symbol);
     }
   if (lateStartup.length > 0) out.push("", `${STARTUP_ORDER_MARKER} ${lateStartup.join(" ")}`);
@@ -1756,7 +1997,7 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
   return [
     `define internal ptr @sc_map_entry_f64${flavor}(ptr %m, double %k) ${attrs} {`,
     `entry:`,
-    `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 16`,
+    `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 12`,
     ...(sz === "i64"
       ? [`  %nd32 = load i32, ptr %ndp`, `  %nd = zext i32 %nd32 to i64`]
       : [`  %nd = load i32, ptr %ndp`]),
@@ -1767,7 +2008,7 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     sz === "i64"
       ? `  %i = add i64 ${mapIndex.wide}, 0`
       : `  %i = trunc i64 ${mapIndex.wide} to ${sz}`,
-    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 15`,
+    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
     `  %dense = load ptr, ptr %dp`,
     `  %sp = getelementptr inbounds i32, ptr %dense, ${sz} %i`,
     `  %s = load i32, ptr %sp`,
@@ -1776,7 +2017,7 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     `hit:`,
     `  %e32 = sub i32 %s, 1`,
     sz === "i32" ? `  %e = add i32 %e32, 0` : `  %e = zext i32 %e32 to ${sz}`,
-    `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+    `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
     `  %entries = load ptr, ptr %ep`,
     `  %found = getelementptr inbounds %ScrMapNumEntry, ptr %entries, ${sz} %e`,
     `  ret ptr %found`,
@@ -1793,14 +2034,14 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     // negative key is not below the index's size as an unsigned value.
     `define internal ptr @sc_map_entry_f64_int${flavor}(ptr %m, i64 %ki, double %k) ${attrs} {`,
     `entry:`,
-    `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 16`,
+    `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 12`,
     `  %nd32 = load i32, ptr %ndp`,
     `  %nd = zext i32 %nd32 to i64`,
     `  %inside = icmp ult i64 %ki, %nd`,
     `  br i1 %inside, label %slot, label %slow`,
     `slot:`,
     sz === "i64" ? `  %i = add i64 %ki, 0` : `  %i = trunc i64 %ki to ${sz}`,
-    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 15`,
+    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
     `  %dense = load ptr, ptr %dp`,
     `  %sp = getelementptr inbounds i32, ptr %dense, ${sz} %i`,
     `  %s = load i32, ptr %sp`,
@@ -1809,7 +2050,7 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     `hit:`,
     `  %e32 = sub i32 %s, 1`,
     sz === "i32" ? `  %e = add i32 %e32, 0` : `  %e = zext i32 %e32 to ${sz}`,
-    `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+    `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
     `  %entries = load ptr, ptr %ep`,
     `  %found = getelementptr inbounds %ScrMapNumEntry, ptr %entries, ${sz} %e`,
     `  ret ptr %found`,
@@ -1889,18 +2130,18 @@ function hashedNumberProbe(
     `  %x3 = xor i64 %x2, %x3s`,
     `  %hz = icmp eq i64 %x3, 0`,
     `  %h = select i1 %hz, i64 1, i64 %x3`,
-    `  %nbp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 13`,
+    `  %nbp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 7`,
     ...(sz === "i64"
       ? [`  %nb32 = load i32, ptr %nbp`, `  %nb = zext i32 %nb32 to i64`]
       : [`  %nb = load i32, ptr %nbp`]),
-    `  %eps = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+    `  %eps = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
     `  %ents = load ptr, ptr %eps`,
     `  %linear = icmp eq ${sz} %nb, 0`,
     `  br i1 %linear, label %unbucketed, label %buckets`,
     // A map without a bucket table either indexes its keys directly, and
     // then holds none outside the index, or scans its entries.
     `unbucketed:`,
-    `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 16`,
+    `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 12`,
     `  %nd = load i32, ptr %ndp`,
     `  %indexed = icmp ne i32 %nd, 0`,
     `  br i1 %indexed, label %miss, label %filter`,
@@ -1919,7 +2160,7 @@ function hashedNumberProbe(
     `  br i1 %fin, label %scan, label %miss`,
     // A number-key entry has no cached hash; a dead entry's key matches no key.
     `scan:`,
-    `  %nep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
+    `  %nep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 5`,
     ...(sz === "i64"
       ? [`  %ne32 = load i32, ptr %nep`, `  %ne = zext i32 %ne32 to i64`]
       : [`  %ne = load i32, ptr %nep`]),
@@ -1942,7 +2183,7 @@ function hashedNumberProbe(
     `  %wide = icmp ugt ${sz} %nb, 16777216`,
     `  br i1 %wide, label %runtime, label %probe`,
     `probe:`,
-    `  %bp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 14`,
+    `  %bp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 9`,
     `  %bk = load ptr, ptr %bp`,
     `  %mask = sub ${sz} %nb, 1`,
     `  %ht = lshr i64 %h, 32`,
@@ -2098,7 +2339,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
       defs.push(
         `define internal ptr @sc_map_iter_entry(ptr %m, double %i) ${FN_ATTRS} {`,
         `entry:`,
-        `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
+        `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 5`,
         `  %n = load i32, ptr %np`,
         `  %nf = uitofp i32 %n to double`,
         `  %lo = fcmp oge double %i, 0.0`,
@@ -2107,7 +2348,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
         `  br i1 %in, label %load, label %none`,
         `load:`,
         `  %ix = fptoui double %i to ${sz}`,
-        `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+        `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
         `  %entries = load ptr, ptr %ep`,
         `  %e = getelementptr inbounds %ScrMapEntry, ptr %entries, ${sz} %ix`,
         `  %hp = getelementptr inbounds %ScrMapEntry, ptr %e, i32 0, i32 2`,
@@ -2125,7 +2366,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
       defs.push(
         `define internal ptr @sc_map_iter_entry_num(ptr %m, double %i) ${FN_ATTRS} {`,
         `entry:`,
-        `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
+        `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 5`,
         `  %n = load i32, ptr %np`,
         `  %nf = uitofp i32 %n to double`,
         `  %lo = fcmp oge double %i, 0.0`,
@@ -2134,7 +2375,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
         `  br i1 %in, label %load, label %none`,
         `load:`,
         `  %ix = fptoui double %i to ${sz}`,
-        `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+        `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
         `  %entries = load ptr, ptr %ep`,
         `  %e = getelementptr inbounds %ScrMapNumEntry, ptr %entries, ${sz} %ix`,
         `  %key = load i64, ptr %e`,
@@ -2150,7 +2391,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
     defs.push(
       `define internal double @sc_map_iter_count(ptr %m) ${FN_ATTRS} {`,
       `entry:`,
-      `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
+      `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 5`,
       `  %n = load i32, ptr %np`,
       `  %nf = uitofp i32 %n to double`,
       `  ret double %nf`,
@@ -2163,7 +2404,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
     defs.push(
       `define internal double @sc_map_size(ptr %m) ${FN_ATTRS} {`,
       `entry:`,
-      `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 9`,
+      `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 6`,
       `  %n = load i32, ptr %np`,
       `  %nf = uitofp i32 %n to double`,
       `  ret double %nf`,
@@ -2176,12 +2417,13 @@ export function helperDefs(emitter: LlEmitter): string[] {
   // without a call. On 64-bit targets the key's cached hash h is the high
   // half of its capacity word, the runtime's widened hash is (h << 32) | h,
   // and the filter reads its bits 44..55, which are the capacity word's
-  // own. A key without a cached hash, and every possible hit, take the
-  // runtime lookup.
+  // own. A possible hit then passes h to the runtime's hash-carrying probe,
+  // which skips the second hash load and the second filter test. A key
+  // without a cached hash takes the complete lookup.
   // A compact-value map's lookup (sc_map_entry_str_c) tests the same filter
-  // and calls scr_map_entry_str_c; its iteration step (sc_map_iter_entry_c)
+  // and calls scr_map_entry_str_c_h; its iteration step (sc_map_iter_entry_c)
   // reads 16-byte entries and their 32-bit hash.
-  const stringMapEntry = (helper: string, runtime: string): string[] => [
+  const stringMapEntry = (helper: string, runtime: string, runtimeH: string): string[] => [
     `define internal ptr @${helper}(ptr %m, ptr %k) ${FN_ATTRS} {`,
     `entry:`,
     ...(emitter.sizeType === "i64"
@@ -2202,7 +2444,12 @@ export function helperDefs(emitter: LlEmitter): string[] {
           `  %bits = or i64 %b1, %b2`,
           `  %have = and i64 %filter, %bits`,
           `  %maybe = icmp eq i64 %have, %bits`,
-          `  br i1 %maybe, label %slow, label %absent`,
+          `  br i1 %maybe, label %lookup, label %absent`,
+          `lookup:`,
+          `  %h64 = lshr i64 %cap, 32`,
+          `  %h = trunc i64 %h64 to i32`,
+          `  %hit = call ptr @${runtimeH}(ptr %m, ptr %k, i32 %h)`,
+          `  ret ptr %hit`,
           `absent:`,
           `  ret ptr null`,
         ]
@@ -2213,15 +2460,24 @@ export function helperDefs(emitter: LlEmitter): string[] {
     `}`,
     ``,
   ];
+  // The hash-carrying runtime probes are referenced by the helpers below, and
+  // the helpers are emitted for keyed reads and for iteration steps alike, so
+  // their declarations belong here rather than with the keyed-read decl.
   if (emitter.decls.has(STRING_MAP_ENTRY_DECL))
-    defs.push(...stringMapEntry("sc_map_entry_str", "scr_map_entry_str"));
+    defs.push(
+      `declare ptr @scr_map_entry_str_h(ptr, ptr, i32)`,
+      ``,
+      ...stringMapEntry("sc_map_entry_str", "scr_map_entry_str", "scr_map_entry_str_h"),
+    );
   if (emitter.decls.has(STRING_MAP_ENTRY_C_DECL)) {
     const sz = emitter.sizeType;
     defs.push(
-      ...stringMapEntry("sc_map_entry_str_c", "scr_map_entry_str_c"),
+      `declare ptr @scr_map_entry_str_c_h(ptr, ptr, i32)`,
+      ``,
+      ...stringMapEntry("sc_map_entry_str_c", "scr_map_entry_str_c", "scr_map_entry_str_c_h"),
       `define internal ptr @sc_map_iter_entry_c(ptr %m, double %i) ${FN_ATTRS} {`,
       `entry:`,
-      `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
+      `  %np = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 5`,
       `  %n = load i32, ptr %np`,
       `  %nf = uitofp i32 %n to double`,
       `  %lo = fcmp oge double %i, 0.0`,
@@ -2230,7 +2486,7 @@ export function helperDefs(emitter: LlEmitter): string[] {
       `  br i1 %in, label %load, label %none`,
       `load:`,
       `  %ix = fptoui double %i to ${sz}`,
-      `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+      `  %ep = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`,
       `  %entries = load ptr, ptr %ep`,
       `  %e = getelementptr inbounds %ScrMapCEntry, ptr %entries, ${sz} %ix`,
       `  %hp = getelementptr inbounds %ScrMapCEntry, ptr %e, i32 0, i32 1`,
@@ -2477,6 +2733,31 @@ export function emitLibDefs(
   stamps: string[],
 ): string[] {
   const lib = emitter.mod.lib!;
+  // The executable entry installs the dynamic constructor hooks before the
+  // program runs (the call block in the @main emission); a library has no
+  // @main, so the library initializer carries the same calls. A library
+  // entry that constructs through a stored global constructor
+  // (dyn.globalConstructor) needs them, or the NULL hooks answer the
+  // unsupported-constructor TypeError.
+  const libFeatures = emitter.runtimeFeatures;
+  const libDynConstructorAny =
+    libFeatures.dynConstructorAny === true || libFeatures.nodeIsland === true;
+  // The same reachability the executable entry uses: scr_dyn_invoke.c is in
+  // the link exactly when one of these facts selects it.
+  const libUsesDynConstructors =
+    libFeatures.dynInvoke === true ||
+    libFeatures.fsWebStream === true ||
+    libFeatures.fsOpenAsBlob === true ||
+    libFeatures.fetch === true ||
+    libFeatures.nodeIsland === true;
+  const libUsesDynCtorDate =
+    libUsesDynConstructors && (libFeatures.date === true || libDynConstructorAny);
+  const libUsesDynCtorCollections =
+    libUsesDynConstructors &&
+    (libFeatures.mapSet === true ||
+      libFeatures.dynCollections === true ||
+      libFeatures.weakCollections === true ||
+      libDynConstructorAny);
   const autoReset = lib.resultResetSymbol === null;
   const out: string[] = [``, `; ── library-mode entries (profile: ${lib.profileName}) ──`, ``];
   // Every entry's prologue records its external symbol in the funnel's
@@ -2561,6 +2842,9 @@ export function emitLibDefs(
     ...zeroStores,
     `  call void @scr_library_reset()`,
     ...stamps,
+    ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
+    ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
+    ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
     `  call void @${mangleFunction(emitter.mod.entry)}()`,
     `  call void @scr_library_check_exc()`,
     `  ret void`,
@@ -3184,8 +3468,8 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
   return { globals, defs };
 }
 
-export function emitParts(emitter: LlEmitter): string[] {
-  const parts = [
+export function emitParts(emitter: LlEmitter): TextPart[] {
+  const parts: TextPart[] = [
     ...limitInlineReleases(emitter.emitModuleParts(), emitter.shapeHost.rcMode),
     ...emitter.disposeObserverGates(),
   ];
@@ -3198,8 +3482,8 @@ export function emitParts(emitter: LlEmitter): string[] {
   // plus an add), and even initial-exec (relaxed to `mov $offset` plus an
   // indexed access), become one %fs-relative operand LLVM can fold into
   // loads and compares. Darwin's thread-local variables have one model.
-  return parts.map((part) =>
-    part
+  const localexec = (text: string): string =>
+    text
       .replace(
         /^(@[-$._A-Za-z0-9]+ = internal )thread_local global /gm,
         "$1thread_local(localexec) global ",
@@ -3207,6 +3491,8 @@ export function emitParts(emitter: LlEmitter): string[] {
       .replace(
         /^(@[-$._A-Za-z0-9]+ = external )thread_local global /gm,
         "$1thread_local(localexec) global ",
-      ),
+      );
+  return parts.map((part) =>
+    typeof part === "string" ? localexec(part) : bytesOfText(localexec(textOfPart(part))),
   );
 }

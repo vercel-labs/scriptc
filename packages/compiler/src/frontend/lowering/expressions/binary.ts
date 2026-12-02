@@ -1,4 +1,7 @@
+import { strictUndeclaredGlobalTarget } from "../strict-undeclared-writes.js";
+
 /* Binary operators: arithmetic, comparisons and equality, logical and nullish pairs, and string conversion for concatenation. */
+import { lowerSloppyGlobalReceiver } from "../lower-global-value.js";
 import { lowerCjsExportsObjectWrite } from "../cjs-exports-object-value.js";
 import {
   fenceConsoleMutation,
@@ -11,6 +14,7 @@ import { lowerStaticPrivateAssignment } from "../private-statics.js";
 import { keyedHelperName } from "../stable-names.js";
 import * as ts from "../../ts7/adapter.js";
 import { withoutParentheses } from "../../outer-expressions.js";
+import { stdlibGlobalNameOf } from "../surfaces.js";
 import {
   lowerOptionalIndex,
   splitUndefinedIndex,
@@ -44,7 +48,7 @@ import {
   typeKey,
   unionContainerArmsOk,
 } from "../../../ir/ir.js";
-import { isSafeToDiscard, isSafeToRepeat } from "./evaluation-safety.js";
+import { isReadOnlyEvaluation, isSafeToDiscard, isSafeToRepeat } from "./evaluation-safety.js";
 import {
   bigintCompoundValue,
   compoundUnsupported,
@@ -68,7 +72,7 @@ import { COMPOUND_ASSIGN_OPS, type CompoundOp, NARROW_FIRST } from "../surfaces.
 import { lowerElementCompoundParts } from "./element-access.js";
 import { isRuntimeOptionalHttp2StreamRead } from "./narrowing.js";
 import { InternalCompilerError } from "../../../errors.js";
-import { isJsSourceFile, locOf } from "../../program.js";
+import { isJsSourceFile, isJsWriteTarget7, isStrictCode, locOf } from "../../program.js";
 import { findStaticOn, storedClassValueType } from "../lower-classes.js";
 import { builtinClassKind } from "../builtins/builtin-class-dyn.js";
 import { hasRuntimeStatics, runtimeStaticDefines } from "../class-runtime-statics.js";
@@ -134,6 +138,7 @@ import { lowerWebAssemblyTypeof } from "../builtins/webassembly.js";
 import { lowerEnvironmentIdentity } from "../builtins/environment.js";
 import { builtinConstructorText } from "../held-constructors.js";
 import { lowerArgumentsObjectInstanceOf } from "../arguments-object.js";
+import { plainObjectPrototypeComparison } from "../builtins/reflection.js";
 
 /** `v === undefined` / `v !== null` — the narrowing tests for unit-armed
  * unions. A union operand compared with a unit literal lowers to a
@@ -1857,6 +1862,130 @@ function unitYieldValue(lowerer: Lowerer, expr: ts.BinaryExpression, loc: SrcLoc
   return null;
 }
 
+/** A STRICT-mode write to a name nothing declares: Node evaluates the
+ * right-hand side and then throws the catchable ReferenceError at the
+ * assignment (PutValue on an unresolvable reference). `rhs` is null for a
+ * compound assignment, whose GetValue throws before its operand evaluates.
+ * A sloppy-mode write creates a global property instead, which keeps its
+ * SC1091 refusal. Null for every other target. */
+export function strictUndeclaredWriteExpr(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(name)) || !isJsWriteTarget7(name)) return null;
+  if (!isStrictCode(name) || lowerer.resolveValueSymbol(name) !== null) return null;
+  return {
+    kind: "libCall",
+    fn: "global.undefRead",
+    args: [{ kind: "strLit", value: name.text, type: STRING, loc }],
+    type: DYN,
+    loc,
+  };
+}
+
+/** A strict compound assignment (`x += v`) to a name nothing declares: the
+ * published global's old value reads first (an absent name throws Node's
+ * ReferenceError there, before the right side evaluates), then the operator
+ * runs on the checked-dynamic values and the property is written. */
+export function strictUndeclaredCompound(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  expr: ts.BinaryExpression,
+  compound: CompoundOp,
+  loc: SrcLoc,
+): IrExpr | null {
+  const target = strictUndeclaredGlobalTarget(lowerer, name, loc);
+  if (target === null) return null;
+  const old = lowerer.declareHiddenLocal("%globalOld", DYN);
+  const next = lowerer.declareHiddenLocal("%globalNew", DYN);
+  const rhs = lowerer.lowerExprExpecting(expr.right, DYN);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      target.guard,
+      { kind: "varDecl", localId: old.id, init: target.read, loc },
+      {
+        kind: "varDecl",
+        localId: next.id,
+        init: dynCompoundValue(compound, varRef(old.id, DYN, loc), rhs, loc),
+        loc,
+      },
+      target.write(varRef(next.id, DYN, loc)),
+    ],
+    result: varRef(next.id, DYN, loc),
+    type: DYN,
+    loc,
+  };
+}
+
+/** A strict-mode `=` on a name nothing declares: Node evaluates the
+ * right-hand side, then PutValue resolves the reference through the global
+ * object — updating the property when the program created one
+ * (`globalThis.x = 1; x = 2` stays valid in strict code) and throwing the
+ * ReferenceError only when the global object has none. The write goes
+ * through the existing checked-dynamic global-object property path
+ * (global.bindingHas + dyn.keySet on the global object), so no runtime
+ * entry point is added. */
+export function strictUndeclaredWriteValue(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  rhs: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(name)) || !isJsWriteTarget7(name)) return null;
+  if (!isStrictCode(name) || lowerer.resolveValueSymbol(name) !== null) return null;
+  const key = (): IrExpr => ({ kind: "strLit", value: name.text, type: STRING, loc });
+  const value = lowerer.lowerExprExpecting(rhs, DYN);
+  const tmp = lowerer.declareHiddenLocal("%globalWrite", DYN);
+  const has: IrExpr = { kind: "libCall", fn: "global.bindingHas", args: [key()], type: BOOL, loc };
+  const set: IrExpr = {
+    kind: "libCall",
+    fn: "dyn.keySet",
+    args: [
+      lowerSloppyGlobalReceiver(lowerer, name, loc),
+      key(),
+      { kind: "varRef", localId: tmp.id, type: DYN, loc },
+    ],
+    type: VOID,
+    loc,
+  };
+  const absent: IrExpr = {
+    kind: "libCall",
+    fn: "global.undefRead",
+    args: [key()],
+    type: VOID,
+    loc,
+  };
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: tmp.id, init: value, loc },
+      {
+        kind: "if",
+        cond: has,
+        then: [{ kind: "exprStmt", expr: set, loc }],
+        else_: [{ kind: "exprStmt", expr: absent, loc }],
+        loc,
+      },
+    ],
+    result: { kind: "varRef", localId: tmp.id, type: DYN, loc },
+    type: DYN,
+    loc,
+  };
+}
+
+function strictUndeclaredWrite(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  rhs: ts.Expression | null,
+  loc: SrcLoc,
+): IrExpr | null {
+  return rhs === null
+    ? strictUndeclaredWriteExpr(lowerer, name, loc)
+    : strictUndeclaredWriteValue(lowerer, name, rhs, loc);
+}
+
 export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr {
   fenceConsoleMutation(lowerer, expr);
   const loc = locOf(expr);
@@ -1915,6 +2044,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(expr.left)) {
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
+        const referenceError = strictUndeclaredWrite(lowerer, expr.left, expr.right, loc);
+        if (referenceError) return referenceError;
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
@@ -1936,6 +2067,16 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (indexedCompound !== undefined && ts.isIdentifier(expr.left)) {
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
+        const compoundWrite = strictUndeclaredCompound(
+          lowerer,
+          expr.left,
+          expr,
+          indexedCompound,
+          loc,
+        );
+        if (compoundWrite) return compoundWrite;
+        const referenceError = strictUndeclaredWrite(lowerer, expr.left, null, loc);
+        if (referenceError) return referenceError;
         lowerer.rejectUnresolved(expr.left, "assignment to an unresolved variable");
       }
       const value = lowerCompoundValueToTarget(lowerer, expr, indexedCompound, target);
@@ -2451,6 +2592,48 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     // whose arms all answer alike): a binding an import cycle can reach
     // before its declaration ran keeps its checked read.
     if (test) return withTypeofTestCycleRead(lowerer, expr, test, loc);
+  }
+  // `Object.getPrototypeOf(value) === Object.prototype`: the plain-object
+  // test, answered from the value's kind (a primitive, a Date, an array or a
+  // class instance is not one), intercepted BEFORE the call lowers.
+  // `x.constructor === Event` for an instance of a DOM class the program
+  // never extends: its static class is the instance's own, and both sides
+  // name compile-time class values, so the answer folds. (The runtime's
+  // interned constructor the instance answers with is the same value the
+  // global name reads.)
+  if (
+    op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+    op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+  ) {
+    const plain = plainObjectPrototypeComparison(lowerer, expr, loc);
+    if (plain !== null) return plain;
+    const negated = op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+    for (const [side, other] of [
+      [expr.left, expr.right],
+      [expr.right, expr.left],
+    ] as const) {
+      const instance = domInstanceConstructorClass(lowerer, side);
+      const globalClass = domGlobalClassName(lowerer, other);
+      if (instance !== null && globalClass !== null) {
+        // Both operands are evaluated before the comparison. The class value
+        // has no effects; the instance side may (a factory that validates
+        // and throws), so it lowers for them and the comparison folds.
+        const evaluated = tryLowerExpression(lowerer, instance.receiver);
+        if (evaluated === null) continue;
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: evaluated, loc }],
+          result: {
+            kind: "boolLit",
+            value: (instance.className === globalClass) !== negated,
+            type: BOOL,
+            loc,
+          },
+          type: BOOL,
+          loc,
+        };
+      }
+    }
   }
   // `x.constructor === Readable` for an instance of EventEmitter or a
   // stream class: the instance's own class, compared without a class value.
@@ -3008,13 +3191,21 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     // operand values. This matters for `take()[0] + 1` and for two reads
     // with observable getters/calls.
     const prefix: IrStmt[] = [];
-    const stable = (operand: IrExpr): IrExpr => {
-      if (isSafeToRepeat(operand) || isSafeToDiscard(operand)) return operand;
+    const snapshot = (operand: IrExpr): IrExpr => {
       const tmp = lowerer.declareHiddenLocal("%plus", operand.type);
       prefix.push({ kind: "varDecl", localId: tmp.id, init: operand, loc });
       return varRef(tmp.id, operand.type, loc);
     };
-    const stableLeft = stable(left);
+    const stable = (operand: IrExpr): IrExpr => {
+      if (isSafeToRepeat(operand) || isSafeToDiscard(operand)) return operand;
+      return snapshot(operand);
+    };
+    // A left operand that is itself a read stays in place when the right
+    // operand only reads. When the right operand may write what the left
+    // one reads (`local + (local = "second")`), the left value is
+    // snapshotted first so the concatenation sees Node's order.
+    const stableLeft =
+      isSafeToRepeat(left) && !isReadOnlyEvaluation(right) ? snapshot(left) : stable(left);
     const stableRight = stable(right);
     const leftString = lowerer.ensureString(stableLeft, expr.left);
     const rightString = lowerer.ensureString(stableRight, expr.right);
@@ -4574,14 +4765,24 @@ function lowerUnionTypeofTest(
     if (!def || !answers || !answers.every((s): s is string => s !== null)) continue;
     const tags = answers.flatMap((s, i) => (s === b.text ? [i] : []));
     if (tags.length === 0 || tags.length === def.arms.length) {
-      if (!isSafeToRepeat(value)) {
-        lowerer.unsupported(
-          "SC1090",
-          expr,
-          "statically-decided 'typeof' tests over effectful operands (bind the value to a const first)",
-        );
-      }
-      return { kind: "boolLit", value: (tags.length !== 0) !== negated, type: BOOL, loc };
+      const folded: IrExpr = {
+        kind: "boolLit",
+        value: (tags.length !== 0) !== negated,
+        type: BOOL,
+        loc,
+      };
+      if (isSafeToRepeat(value)) return folded;
+      // The answer needs no part of the operand, but JavaScript still
+      // evaluates it: a getter runs, a call runs, a throwing read throws
+      // before the comparison answers. Read it once for that effect, then
+      // answer the constant — the same order Node runs.
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: value, loc }],
+        result: folded,
+        type: BOOL,
+        loc,
+      };
     }
     const isTag = (tag: number): IrExpr => ({
       kind: "unionIsTag",
@@ -4615,4 +4816,51 @@ function lowerUnionTypeofTest(
     return acc;
   }
   return null;
+}
+
+/** The DOM classes whose instances answer `.constructor` with the runtime's
+ * interned constructor value: the value the global name reads, so identity
+ * against the class is exact. */
+const DOM_CONSTRUCTOR_CLASSES: ReadonlySet<string> = new Set([
+  "Event",
+  "CustomEvent",
+  "EventTarget",
+  "AbortController",
+  "DOMException",
+  "MessageChannel",
+]);
+
+/** The class name of `x.constructor` where `x` is typed by a DOM class the
+ * program never extends (so the static class is the instance's own class)
+ * and the receiver is not an array or a program class. Null otherwise. */
+function domInstanceConstructorClass(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): { className: string; receiver: ts.Expression } | null {
+  const access = withoutParentheses(node);
+  if (!ts.isPropertyAccessExpression(access) || access.questionDotToken) return null;
+  if (access.name.text !== "constructor") return null;
+  const receiverType = lowerer.typeOf(access.expression);
+  const symbol = receiverType.getSymbol();
+  // Only the STANDARD LIBRARY's own class: an application class that happens
+  // to be named Event (or CustomEvent, ...) has a different symbol, and its
+  // `.constructor` read is a real comparison whose receiver may validate and
+  // throw (security review 741).
+  if (symbol === undefined || !lowerer.isStdlibSymbol(symbol)) return null;
+  const mapped = lowerer.mapTypeOf(receiverType);
+  if (mapped?.kind !== "object" || !DOM_CONSTRUCTOR_CLASSES.has(mapped.className)) return null;
+  const info = lowerer.classes.get(mapped.className);
+  if (info !== undefined && (info.subclasses?.length ?? 0) > 0) return null;
+  return { className: mapped.className, receiver: access.expression };
+}
+
+/** The DOM class name `node` reads as the standard library's global class
+ * value. */
+function domGlobalClassName(lowerer: Lowerer, node: ts.Expression): string | null {
+  const value = withoutParentheses(node);
+  const canonical = stdlibGlobalNameOf(lowerer, value);
+  if (canonical === null || !DOM_CONSTRUCTOR_CLASSES.has(canonical)) return null;
+  const symbol = lowerer.typeOf(value).getSymbol();
+  if (symbol === undefined || !lowerer.isStdlibSymbol(symbol)) return null;
+  return canonical;
 }

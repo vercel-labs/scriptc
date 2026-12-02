@@ -5,6 +5,7 @@ import { lowerIteratorMemberValue } from "../iterator-prototype.js";
 import { widensReducedRecords } from "../function-returns.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
+import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
@@ -28,8 +29,13 @@ import {
 } from "../builtins/array-classes.js";
 import { indexedUnionArms, lowerIndexedUnionMember } from "../indexed-unions.js";
 import { keyedHelperName } from "../stable-names.js";
-import { builtinNamespaceValue, wellKnownSymbolValue } from "../builtin-namespaces.js";
+import {
+  builtinNamespaceMemberValue,
+  builtinNamespaceValue,
+  wellKnownSymbolValue,
+} from "../builtin-namespaces.js";
 import { staticallySelected } from "../static-typeof.js";
+import { builtinMemberMayBeWritten, builtinObjectOf } from "../builtin-member-writes.js";
 import { lowerWebStreamClassRead } from "../builtins/web-streams-dyn.js";
 import * as ts from "../../ts7/adapter.js";
 import {
@@ -83,7 +89,7 @@ import {
   stdlibGlobalNameOf,
 } from "../surfaces.js";
 import { lowerIdentifierExpr } from "./identifiers.js";
-import { globalObjectWrites } from "../global-object-writes.js";
+import { globalObjectWrites, programMayWriteGlobalName } from "../global-object-writes.js";
 import {
   isGenericCallableMemberType,
   isLegacyUrlSymbol,
@@ -191,7 +197,11 @@ import {
 } from "./optional-chains.js";
 import {
   isCjsModuleGlobal,
+  lowerModuleClassStatic,
+  lowerModuleViewMember,
   lowerNodeModuleProperty,
+  lowerRequireCacheValue,
+  lowerRequireExtensionsProperty,
   lowerRequireMainProperty,
 } from "../lower-node-module.js";
 import { dynUndefinedExpr, nodeThrowExpr, numLit, strLit, varRef } from "../../../ir/build.js";
@@ -247,6 +257,7 @@ import { lowerProtocolPropertyRead } from "../class-protocol-dispatch.js";
 import { lowerReadlineProperty } from "../builtins/readline.js";
 import { lowerAsyncLocalStorageProperty } from "../builtins/async-context.js";
 import { lowerDOMExceptionStaticProperty, lowerEventStaticProperty } from "../builtins/numbers.js";
+import { lowerWebSocketStaticProperty } from "../builtins/websocket.js";
 import { lowerStreamProperty, lowerStreamStateProperty, streamSidesOf } from "../lower-stream.js";
 import { lowerValueStreamProperty } from "../builtins/hash-stream.js";
 import { lowerEventObjectProperty } from "../lower-event-target.js";
@@ -385,19 +396,38 @@ function isParseArgsDynProperty(lowerer: Lowerer, expr: ts.PropertyAccessExpress
   });
 }
 
-/** A member of module.enableCompileCache()'s result (or of its options
- * object), which stays the checked-dynamic object the runtime built. */
-function isCompileCacheDynProperty(lowerer: Lowerer, expr: ts.PropertyAccessExpression): boolean {
-  if (!["status", "message", "directory", "portable"].includes(expr.name.text)) return false;
+/** The node:module results and option bags that stay the checked-dynamic
+ * objects the runtime built: enableCompileCache's result and options, the
+ * source-map support record and its options, and a SourceMap (which a
+ * compiled program never hands out, since it registers no source map, but
+ * whose declared shape must still read). */
+const MODULE_DYN_MEMBERS: Readonly<Record<string, readonly string[]>> = {
+  EnableCompileCacheResult: ["status", "message", "directory"],
+  EnableCompileCacheOptions: ["directory", "portable"],
+  SourceMapsSupport: ["enabled", "nodeModules", "generatedCode"],
+  SetSourceMapsSupportOptions: ["nodeModules", "generatedCode"],
+  SourceMap: ["payload", "findEntry", "findOrigin"],
+};
+
+function isModuleDynProperty(lowerer: Lowerer, expr: ts.PropertyAccessExpression): boolean {
+  const name = expr.name.text;
   const symbol = lowerer.checker.getSymbolAtLocation(expr.name);
   return (
     !!symbol &&
     symbol.declarations.some((declaration) => {
       if (!lowerer.isStdlibFile(ts.getSourceFileOfNode(declaration))) return false;
-      const parent = declaration.parent;
-      if (!ts.isInterfaceDeclaration(parent)) return false;
-      if (!["EnableCompileCacheResult", "EnableCompileCacheOptions"].includes(parent.name.text))
-        return false;
+      // @types/node declares SourceMap as a class; the record and its option
+      // bags are interfaces.
+      const parent: ts.Node | undefined = declaration.parent;
+      if (parent === undefined) return false;
+      const parentName = ts.isInterfaceDeclaration(parent)
+        ? parent.name.text
+        : ts.isClassDeclaration(parent) && parent.name !== undefined
+          ? parent.name.text
+          : undefined;
+      if (parentName === undefined) return false;
+      const members = MODULE_DYN_MEMBERS[parentName];
+      if (members === undefined || !members.includes(name)) return false;
       for (let node: ts.Node | undefined = parent.parent; node; node = node.parent) {
         if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name))
           return node.name.text === "module" || node.name.text === "node:module";
@@ -537,11 +567,56 @@ function namesStdlibGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   return sym !== undefined && lowerer.isStdlibSymbol(sym);
 }
 
+/** A JavaScript source's read of one member of a standard namespace object
+ * (`Intl.ListFormat`): the member's own value, WITHOUT materializing the
+ * whole namespace object — which would make every other member a fenced
+ * function value and report a fence for each. The typed path resolves the
+ * same single member. Left to the generic read when the program may replace
+ * the namespace or the member, when the access is a call/new callee (those
+ * lowerings claim it), and for a name the namespace does not have. */
+function lowerBuiltinNamespaceMemberRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.questionDotToken !== undefined) return null;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
+  if (ts.isPrivateIdentifier(expr.name)) return null;
+  // Only the operand of `typeof` takes this path: that is the typed path's
+  // static answer (a feature probe), and it observes neither the member's
+  // `length` nor its name. Every other read keeps the namespace object,
+  // whose members carry Node's arity and attributes.
+  let outer: ts.Node = expr;
+  while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
+    outer = outer.parent;
+  if (outer.parent === undefined || !ts.isTypeOfExpression(outer.parent)) return null;
+  const owner = builtinObjectOf(lowerer, expr.expression);
+  if (owner === null || owner.includes(".")) return null;
+  if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
+  if (builtinMemberMayBeWritten(lowerer, owner, expr.name.text)) return null;
+  return builtinNamespaceMemberValue(lowerer, owner, expr.name.text, loc);
+}
+
 export function lowerPropertyAccessExpr(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
+  // read takes the export dispatch a computed read takes (the receiver
+  // evaluates first). Bound namespaces keep their identifier paths.
+  const namespaceValueRead = lowerModuleNamespaceProperty(lowerer, expr);
+  if (namespaceValueRead !== null) return namespaceValueRead;
+  // `require.cache[file].member` (and the same read through a binding): the
+  // Module view's live member, from the registry — Node's view is the
+  // module's own object, so `exports` is the module's exports object.
+  const moduleViewMember = lowerModuleViewMember(lowerer, expr);
+  if (moduleViewMember) return moduleViewMember;
+  // A JavaScript source reads one member of a standard namespace object
+  // (`Intl.ListFormat`): resolve that member alone instead of building the
+  // whole namespace object.
+  const namespaceMember = lowerBuiltinNamespaceMemberRead(lowerer, expr, loc);
+  if (namespaceMember !== null) return namespaceMember;
   // worker.performance: the Worker's event-loop utilization object. It is a
   // runtime call rather than a plain handle read so a program that reads it
   // links the loop metrics and marks the loop's start, which is what the
@@ -870,6 +945,14 @@ export function lowerPropertyAccessExpr(
     const ref = builtinClassRefOf(lowerer, expr.expression);
     if (ref !== null) return { kind: "strLit", value: ref.name, type: STRING, loc };
   }
+  // `Event.name`, `EventTarget.name`: a stdlib global class with an interned
+  // constructor value (GLOBAL_CONSTRUCTOR_VALUES) answers the name the
+  // runtime's own value carries, which is the global's name in Node.
+  if (expr.name.text === "name" && !expr.questionDotToken) {
+    const canonical = stdlibGlobalNameOf(lowerer, expr.expression);
+    if (canonical !== null && GLOBAL_CONSTRUCTOR_VALUES.has(canonical))
+      return { kind: "strLit", value: canonical, type: STRING, loc };
+  }
   // `x.constructor.name` and `x.constructor` on an instance of
   // EventEmitter or a stream class (builtins/runtime-constructor.ts).
   if (expr.name.text === "name" && !expr.questionDotToken) {
@@ -879,6 +962,33 @@ export function lowerPropertyAccessExpr(
   {
     const ctor = runtimeConstructorReceiver(lowerer, expr);
     if (ctor) return lowerRuntimeConstructor(lowerer, expr, ctor.info);
+  }
+  // `x.constructor` on an instance of a builtin class (Date, Map, Set,
+  // RegExp, Error, a URL, a Response, a typed array's element view, an
+  // HTTP handle, ...): the class object the runtime answers a `.constructor`
+  // read with, read through the checked-dynamic value. That answer is
+  // Node's own — a program subclass of the class reports itself — and it is
+  // the interned constructor `Date === Date` compares equal to, so identity
+  // and `.name` both work. Program classes and the runtime constructor
+  // classes above are claimed before this point.
+  if (expr.name.text === "constructor" && !expr.questionDotToken) {
+    const mapped = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+    const info = mapped?.kind === "object" ? lowerer.classes.get(mapped.className) : undefined;
+    const value = mapped?.kind === "object" ? lowerer.lowerExpr(expr.expression) : null;
+    if (
+      value !== null &&
+      (info === undefined || info.decl === null) &&
+      value.type.kind !== "dyn" &&
+      lowerer.dynConvertible(value.type)
+    ) {
+      return {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(value, DYN),
+        key: { kind: "strLit", value: "constructor", type: STRING, loc },
+        type: DYN,
+        loc,
+      };
+    }
   }
   // `C.name` through a runtime-provided class VALUE (a `typeof Readable`
   // parameter): the class object's stored name.
@@ -946,8 +1056,16 @@ export function lowerPropertyAccessExpr(
   }
   const requireMain = lowerRequireMainProperty(lowerer, expr);
   if (requireMain) return requireMain;
+  // `require.cache` as a value: the live cache object (Module._cache is the
+  // same object in Node).
+  const requireCacheValue = lowerRequireCacheValue(lowerer, expr);
+  if (requireCacheValue) return requireCacheValue;
+  const requireExtensions = lowerRequireExtensionsProperty(lowerer, expr);
+  if (requireExtensions) return requireExtensions;
   const moduleProperty = lowerNodeModuleProperty(lowerer, expr);
   if (moduleProperty) return moduleProperty;
+  const moduleStatic = lowerModuleClassStatic(lowerer, expr);
+  if (moduleStatic) return moduleStatic;
   if (
     stdlibGlobalNameOf(lowerer, expr.expression) === "Symbol" &&
     [
@@ -1476,6 +1594,11 @@ export function lowerPropertyAccessExpr(
           loc: value.loc,
         };
       }
+      // A DYNAMIC namespace receiver (`(await import("./m.mjs")).default`):
+      // the module's export dispatch answers the member by name (the same
+      // path a computed read takes), after the receiver evaluates.
+      const namespaceRead = lowerModuleNamespaceProperty(lowerer, expr);
+      if (namespaceRead !== null) return namespaceRead;
     }
     // Expando function members (`foo.bar` after `foo.bar = 12`) read
     // through the closure's own-property table (the callable-member path
@@ -1571,6 +1694,7 @@ export function lowerPropertyAccessExpr(
     lowerer.lowerNumberStaticProperty(expr) ??
     lowerEventStaticProperty(lowerer, expr) ??
     lowerDOMExceptionStaticProperty(lowerer, expr) ??
+    lowerWebSocketStaticProperty(lowerer, expr) ??
     lowerer.lowerMathProperty(expr) ??
     lowerer.lowerIntrinsicProperty(expr) ??
     // The _readableState/_writableState scalar READS (the suite's
@@ -2087,8 +2211,10 @@ export function lowerPropertyAccessExpr(
   if (
     isParseArgsDynProperty(lowerer, expr) ||
     isStatFsDynProperty(lowerer, expr) ||
-    isCompileCacheDynProperty(lowerer, expr) ||
     isImportMetaDynProperty(lowerer, expr) ||
+    // Covers the compile cache result and options, the source-map support
+    // record and its options, and a SourceMap's members.
+    isModuleDynProperty(lowerer, expr) ||
     segmentDataProperty ||
     osConstants ||
     moduleConstants ||
@@ -4891,7 +5017,26 @@ export function lowerFieldRead(lowerer: Lowerer, expr: ts.PropertyAccessExpressi
   }
   const target = lowerer.fieldTarget(expr);
   if (target) return lowerer.fieldGetExpr(target, locOf(expr), expr);
-  if (expr.questionDotToken) return null;
+  if (expr.questionDotToken) {
+    // `tuple?.length` on the chain's narrowed receiver: the same arity
+    // constant the plain read folds. The checker's element list is the
+    // arity, and the chain's guard answers undefined for a nullish receiver.
+    if (expr.name.text === "length") {
+      const type = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(expr.expression));
+      if (lowerer.checker.isTupleType(type)) {
+        const arity = lowerer.checker.getTypeArguments(type as ts.TypeReference).length;
+        const receiver = lowerer.lowerExpr(expr.expression);
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: receiver, loc: locOf(expr.expression) }],
+          result: { kind: "numLit", value: arity, type: F64, loc: locOf(expr) },
+          type: F64,
+          loc: locOf(expr),
+        };
+      }
+    }
+    return null;
+  }
   let receiverIr = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
   // The readonly-tuple Array.isArray narrow has no directly mappable
   // checker type (`Result & any[]`), but maybeNarrow extracted the tuple
@@ -5841,6 +5986,10 @@ export function lowerUnionKeyedRead(
     push(t);
     return true;
   };
+  // A record arm that answers the key with the checked-dynamic type: the
+  // IR stores no field table for that value (a `dyn` field), so the read
+  // hands the caller the stored box itself.
+  let dynAnswer = false;
   for (const arm of def.arms) {
     if (isUnitType(arm)) {
       push(UNDEFINED_T);
@@ -5862,6 +6011,10 @@ export function lowerUnionKeyedRead(
     const declared =
       literalField !== null ? shape.fields.find((f) => f.name === literalField)?.type : undefined;
     if (declared) {
+      if (declared.kind === "dyn") {
+        dynAnswer = true;
+        continue;
+      }
       if (!pushAnswer(declared)) return null;
       continue;
     }
@@ -5884,10 +6037,22 @@ export function lowerUnionKeyedRead(
     }
     if (!pushAnswer(shape.indexValue)) return null;
   }
-  if (joinArms.length === 0) return null;
+  if (joinArms.length === 0 && !dynAnswer) return null;
+  // A checked-dynamic answer absorbs the unit answers: `dyn` represents
+  // undefined and null directly, so the read keeps the field's own box
+  // (no conversion, no copy) and a missing key or a unit arm answers the
+  // dyn unit value. Any OTHER static answer would have to convert a
+  // record into a fresh dynamic tree, which would split the object from
+  // the one Node returns, so it keeps the fence.
+  const unitsOnly = (t: IrType): boolean =>
+    isUnitType(t) ||
+    (t.kind === "union" && (lowerer.unions.get(t.unionId)?.arms ?? []).every(isUnitType));
+  const dynJoin = dynAnswer && joinArms.every(unitsOnly);
+  if (dynAnswer && !dynJoin) return null;
   // The join must satisfy native union invariants. The caller owns the
   // diagnostic when a container or opaque arm prevents that join.
   if (
+    !dynJoin &&
     joinArms.length > 1 &&
     (!unionContainerArmsOk(joinArms) ||
       joinArms.some((a) => a.kind === "dyn" || a.kind === "generator" || a.kind === "caught"))
@@ -5895,8 +6060,9 @@ export function lowerUnionKeyedRead(
     return null;
   }
   sortArms(joinArms);
-  const type: IrType =
-    joinArms.length === 1
+  const type: IrType = dynJoin
+    ? DYN
+    : joinArms.length === 1
       ? joinArms[0]!
       : { kind: "union", unionId: lowerer.unions.intern(joinArms) };
   // Pass 2: every arm's answer must SURFACE as the join, and index arms
@@ -5908,7 +6074,8 @@ export function lowerUnionKeyedRead(
     exactUnionWidening(lowerer, t, type);
   for (const arm of def.arms) {
     if (isUnitType(arm)) {
-      if (!(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0)) return null;
+      if (!dynJoin && !(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+        return null;
       continue;
     }
     if (key.type.kind === "f64") {
@@ -5918,8 +6085,10 @@ export function lowerUnionKeyedRead(
     if (arm.kind !== "record") {
       if (primitiveArmAnswers(arm)) {
         // The primitive's answer above must surface as the join's
-        // undefined arm (the backend's missing-key path stores it).
-        if (!(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0)) return null;
+        // undefined arm (the backend's missing-key path stores it), or as
+        // the dyn unit value of a dyn join.
+        if (!dynJoin && !(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+          return null;
         continue;
       }
       return null;
@@ -5929,13 +6098,19 @@ export function lowerUnionKeyedRead(
     const declared =
       literalField !== null ? shape.fields.find((f) => f.name === literalField)?.type : undefined;
     if (declared) {
+      // A dyn join keeps the dyn answer itself and converts a units-only
+      // answer into the dyn unit value (both are the value the field
+      // holds, in the checked-dynamic representation).
+      if (dynJoin && (declared.kind === "dyn" || unitsOnly(declared))) continue;
       if (!surfaces(declared)) return null;
       continue;
     }
     if (literalField !== null && !shape.indexValue && missingFieldAsUndefined) {
       // The missing-field answer above must surface as the join's
-      // undefined arm (the backend's keyed-read miss path stores it).
-      if (!(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0)) return null;
+      // undefined arm (the backend's keyed-read miss path stores it), or
+      // as the dyn unit value of a dyn join.
+      if (!dynJoin && !(type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+        return null;
       continue;
     }
     const ovfShape: IrRecordShape =
@@ -7097,6 +7272,16 @@ const GLOBAL_CONSTRUCTOR_VALUES: ReadonlySet<string> = new Set([
   "BigUint64Array",
   "Proxy",
   ...ERROR_CONSTRUCTOR_VALUES,
+  // The DOM classes the runtime interns a constructor value for (the event
+  // and abort units register them): a program reads `Event` as a value for
+  // identity (`x.constructor === Event`), `.name`, or storage, and the
+  // interned value is what the runtime's own `constructor` reads answer.
+  "Event",
+  "CustomEvent",
+  "EventTarget",
+  "AbortController",
+  "DOMException",
+  "MessageChannel",
 ]);
 
 /** The builtin global functions JavaScript sources read as interned
@@ -7105,6 +7290,24 @@ const GLOBAL_CONSTRUCTOR_VALUES: ReadonlySet<string> = new Set([
  * harness collects): typeof answers "function", identity holds across
  * spellings, and calls run what the direct calls run. */
 const GLOBAL_FUNCTION_VALUES: ReadonlySet<string> = new Set([
+  "atob",
+  "btoa",
+  "structuredClone",
+  "setTimeout",
+  "setInterval",
+  "setImmediate",
+  "clearTimeout",
+  "clearInterval",
+  "clearImmediate",
+  "queueMicrotask",
+]);
+
+/** The builtin global function values a TypeScript source reads too: the
+ * timer functions and the base64 helpers are one interned runtime function
+ * per name, the same function the module member reads, so identity holds
+ * across the spellings in TypeScript (`timers.setImmediate ===
+ * globalThis.setImmediate`). */
+const TS_GLOBAL_FUNCTION_VALUES: ReadonlySet<string> = new Set([
   "atob",
   "btoa",
   "structuredClone",
@@ -7133,7 +7336,8 @@ export function builtinFunctionValue(name: string, loc: SrcLoc): IrExpr {
  * null when no lowering has a value for it (JavaScript reads answer by
  * node-value-reads.ts; TypeScript reads are fenced). */
 export function builtinGlobalValue(canonical: string, loc: SrcLoc, js = false): IrExpr | null {
-  if (js && GLOBAL_FUNCTION_VALUES.has(canonical)) return builtinFunctionValue(canonical, loc);
+  if (GLOBAL_FUNCTION_VALUES.has(canonical) && (js || TS_GLOBAL_FUNCTION_VALUES.has(canonical)))
+    return builtinFunctionValue(canonical, loc);
   if (js && canonical === "Buffer")
     return { kind: "libCall", fn: "buffer.constructor", args: [], type: DYN, loc };
   if (GLOBAL_CONSTRUCTOR_VALUES.has(canonical)) {
@@ -7165,6 +7369,9 @@ const BUILTIN_VALUE_REFLECTION: ReadonlySet<string> = new Set([
   "isExtensible",
   "isFrozen",
   "isSealed",
+  // The runtime answers a function value's prototype edge (Function.prototype),
+  // which is what reflect-metadata's target checks need.
+  "getPrototypeOf",
 ]);
 
 /** The value `builtinGlobalValue` gives the stdlib global `expr` read at its

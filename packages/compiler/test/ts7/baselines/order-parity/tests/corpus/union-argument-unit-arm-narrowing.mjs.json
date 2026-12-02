@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/union-argument-unit-arm-narrowing.mjs"
+ ],
+ "diags": []
+}

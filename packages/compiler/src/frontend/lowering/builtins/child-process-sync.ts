@@ -1,6 +1,6 @@
 import { keyedHelperName } from "../stable-names.js";
 import { knownBufEncoding } from "../containers/bytes.js";
-import { recordToEnvPairs } from "./environment.js";
+import { recordToEnvPairs, recordToEnvPairsValue } from "./environment.js";
 import {
   armedMaxBuffer,
   type ChildEvalStep,
@@ -111,7 +111,6 @@ export function lowerExecSyncCall(
   let shellDeriveStep: ChildEvalStep | null = null;
   let shellBool: IrExpr | null = null;
   let shellPathRef: IrExpr | null = null;
-  let memberBeforeShell = false;
 
   const emptyStr: IrExpr = { kind: "strLit", value: "", type: STRING, loc };
   const emptyPairs: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
@@ -300,7 +299,6 @@ export function lowerExecSyncCall(
         );
       }
       const member = m.name;
-      if (member !== "shell") memberBeforeShell = true;
       switch (member) {
         case "encoding": {
           // Node's normalizeExecArgs: null/undefined and "buffer" select
@@ -427,8 +425,49 @@ export function lowerExecSyncCall(
           break;
         }
         case "env": {
-          hasEnv = boolLit(true, loc);
-          envPairs = recordToEnvPairs(lowerer, m.value);
+          // Node reads `options.env || process.env`: any FALSY value
+          // inherits the parent environment, and only a truthy value
+          // replaces it. A checked-dynamic value (the destructured
+          // `{shell, env}` shape) decides at run time.
+          const t = lowerer.typeOf(m.value);
+          if ((t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) === 0) {
+            const raw = lowerer.lowerExpr(m.value);
+            if (raw.type.kind === "dyn") {
+              const held = lowerer.declareHiddenLocal("%cpEnvValue", DYN);
+              optionSteps.push({
+                effect: {
+                  kind: "seqExpr",
+                  stmts: [{ kind: "varDecl", localId: held.id, init: raw, loc }],
+                  result: numLit(0, loc),
+                  type: F64,
+                  loc,
+                },
+              });
+              const reference = varRef(held.id, DYN, loc);
+              const truthy: IrExpr = {
+                kind: "libCall",
+                fn: "dyn.truthy",
+                args: [reference],
+                type: BOOL,
+                loc,
+              };
+              hasEnv = truthy;
+              envPairs = {
+                kind: "ternary",
+                cond: truthy,
+                then: recordToEnvPairsValue(lowerer, reference, m.value),
+                else_: emptyPairs,
+                type: arrayOf(STRING),
+                loc,
+              };
+            } else if (isUnitType(raw.type)) {
+              // A falsy unit (null/undefined) inherits; effects still run.
+              if (!isSafeToDiscard(raw)) optionSteps.push({ effect: raw });
+            } else {
+              hasEnv = boolLit(true, loc);
+              envPairs = recordToEnvPairsValue(lowerer, raw, m.value);
+            }
+          }
           optionSteps.push(6, 7);
           // A later inline env member overrides an earlier conditional
           // spread (JS object-literal order); an earlier member stays
@@ -484,12 +523,6 @@ export function lowerExecSyncCall(
               // ordered with the other launch arguments.
               evaluated(lowerer.lowerExpr(m.value));
               if (literal === "true") shellEnabled = true; // false is the default
-            } else if (memberBeforeShell) {
-              lowerer.noLowering(
-                "execFileSync with a runtime shell option after another option",
-                m.value,
-                "write shell first in the options object so the launch arguments keep Node's order",
-              );
             } else {
               // The value evaluates at its member position, as Node
               // evaluates the options object; its meaning and validation

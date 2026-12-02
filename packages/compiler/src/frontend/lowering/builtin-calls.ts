@@ -1,4 +1,5 @@
 import { lowerReadlineCursorCall } from "./builtins/readline.js";
+import { lowerTtyWriteStreamCall } from "./builtins/tty.js";
 import {
   lowerFsPromisesWatchCall,
   lowerFsWatchFileCall,
@@ -169,6 +170,9 @@ export function lowerBuiltinCall(
   loc: SrcLoc,
   namespaceMember?: ts.MemberName,
 ): IrExpr {
+  if (bi.module === "tty" && bi.member === "WriteStream") {
+    return lowerTtyWriteStreamCall(lowerer, expr, loc);
+  }
   if (bi.module === "child_process" && (bi.member === "execFile" || bi.member === "exec")) {
     return lowerer.lowerExecFileCall(expr, loc, bi.member === "exec");
   }

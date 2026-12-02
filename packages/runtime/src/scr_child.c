@@ -10707,15 +10707,19 @@ static void scr_ipc_settle(ScrIpc *ipc) {
      * all the same, and Node's channel reads null from 'exit' on. Closing
      * the channel here too keeps a one-way (send-only) channel from
      * staying in the service registry with both parent ends open for the
-     * life of the process: close both ends here and drop the service
-     * registry's reference. The channel object stays: the child holds its
-     * own reference until it is released. */
+     * life of the process. Close both ends before 'exit' is delivered:
+     * Node closes the channel with the child, so a listener that counts
+     * descriptors inside the exit handler sees none of them. The channel
+     * object stays: the child holds its own reference until it is
+     * released. */
     ipc->connected = false;
     ipc->eof = true;
     if (ipc->registered) {
-      if (ipc->writer != NULL) scr_child_writer_drop_listeners(ipc->writer);
+      if (ipc->writer != NULL) {
+        scr_child_writer_drop_listeners(ipc->writer);
+        scr_child_writer_destroy(ipc->writer);
+      }
       scr_child_stream_fail_end(ipc->reader);
-      scr_child_writer_abandon(ipc->writer);
       scr_ipc_unregister(ipc); /* the service-registry reference */
     }
     return;

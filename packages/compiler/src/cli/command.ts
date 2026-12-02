@@ -606,6 +606,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (command === "coverage") {
     const { coverage, sourceTexts } = await host.analyze(input, {
       ...(npmStatic !== undefined ? { npmStatic } : {}),
+      ...(strict ? { strict: true } : {}),
       ...(define !== undefined ? { define } : {}),
       ...(ffiProfilePath !== undefined ? { ffiProfilePath } : {}),
       ...(Object.keys(externalTypes).length > 0 ? { externalTypes } : {}),
@@ -728,6 +729,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       outputKind: output.outputKind,
       emitIr: output.emitIr,
       sanitize: values.sanitize,
+      ...(strict ? { strict: true } : {}),
       ...(backend !== undefined ? { backend } : {}),
       ...(optimization !== undefined ? { optimization } : {}),
       ...(values.strip ? { strip: true } : {}),

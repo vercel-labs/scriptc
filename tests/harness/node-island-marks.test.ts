@@ -13,9 +13,15 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { afterAll, describe, expect, test } from "vitest";
+import { afterAll, beforeEach, describe, expect, test } from "vitest";
 import { compile } from "@scriptc/compiler";
 import { libnodePack } from "./libnode.js";
+import { skipUnownedCanaryTest, suiteCosts } from "./shard.js";
+
+// This file splits its cases only when the canary runner shards it;
+// every other lane runs it whole (tests/harness/shard.ts).
+const testCosts = suiteCosts(import.meta.filename);
+beforeEach((context) => skipUnownedCanaryTest(context, testCosts));
 
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
 const scratch: string[] = [];

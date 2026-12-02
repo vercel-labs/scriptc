@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-accessor-export-consumer-redefine/policy.js",
+  "<repo>/tests/corpus/cjs-accessor-export-consumer-redefine/main.js"
+ ],
+ "diags": []
+}

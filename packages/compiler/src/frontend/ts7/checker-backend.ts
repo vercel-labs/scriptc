@@ -44,15 +44,40 @@ export function tscTsPlatformPackage(
 
 let hostMusl: boolean | undefined;
 
-/** Whether this process runs on musl, the libc of tsc-ts's `-musl` Linux packages: Node reports no glibc
- * runtime version there. The libc cannot change within a process, and a report is costly to generate. */
+/** The musl dynamic loader of a host architecture, installed on musl Linux
+ * and nowhere else. scriptc has no lowering for `process.report`, the API
+ * Node answers this question with, and the compiler compiles itself; the
+ * loader musl's own runtime uses is the same signal without it. */
+function muslLoader(arch: string): string | undefined {
+  switch (arch) {
+    case "x64":
+      return "/lib/ld-musl-x86_64.so.1";
+    case "arm64":
+      return "/lib/ld-musl-aarch64.so.1";
+    case "arm":
+      return "/lib/ld-musl-armhf.so.1";
+    case "ia32":
+      return "/lib/ld-musl-i386.so.1";
+    case "ppc64":
+      return "/lib/ld-musl-ppc64le.so.1";
+    case "s390x":
+      return "/lib/ld-musl-s390x.so.1";
+    case "riscv64":
+      return "/lib/ld-musl-riscv64.so.1";
+    case "loong64":
+      return "/lib/ld-musl-loongarch64.so.1";
+    default:
+      return undefined;
+  }
+}
+
+/** Whether this process runs on musl, the libc of tsc-ts's `-musl` Linux packages.
+ * The libc cannot change within a process, so the answer is cached. */
 export function hostIsMusl(): boolean {
   if (process.platform !== "linux") return false;
   if (hostMusl === undefined) {
-    const report = process.report?.getReport() as
-      | { header?: { glibcVersionRuntime?: unknown } }
-      | undefined;
-    hostMusl = typeof report?.header?.glibcVersionRuntime !== "string";
+    const loader = muslLoader(process.arch);
+    hostMusl = loader !== undefined && existsSync(loader);
   }
   return hostMusl;
 }
@@ -189,7 +214,7 @@ function replaceFile(file: string, bytes: Uint8Array, mode: number): void {
   }
 }
 
-function installedPackage(start: string, name: string): string | undefined {
+export function installedPackage(start: string, name: string): string | undefined {
   let directory = resolve(start);
   for (;;) {
     const candidate = join(directory, "node_modules", name);

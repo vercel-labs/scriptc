@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/child-spawn-failed-fds/main.ts"
+ ],
+ "diags": []
+}

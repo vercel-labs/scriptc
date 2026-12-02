@@ -31,6 +31,17 @@ export function executableLinkFeatures(
   // A message's `signal` is the only dynamic handle member whose dispatch
   // reaches the abort unit, and only node:http has one: the dynamic-read
   // facts select it only in a program that uses http.
+  // The request body's Readable bridge (the SCR_HTTP_BODY_ITER build of
+  // scr_http.c) is only linked when the program reaches an IncomingMessage's
+  // Symbol.asyncIterator through a typed for-await over the message
+  // (http.reqBodyStream). Nothing else reaches it: the checked-dynamic tier
+  // answers no message's Symbol.asyncIterator, so a dynamic for-await or a
+  // dynamic member read links no bridge.
+  const httpBodyIter = features.httpBodyIter;
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through a pointer
+  // the unit installs in this build only; without a call the dyn renderer
+  // and the whole dyn tier drop out of a program that only logs records.
+  const assertIfErrorDyn = features.assertIfErrorDyn;
   const abortSignal =
     features.abortSignal ||
     (features.httpSignal && features.http) ||
@@ -69,6 +80,8 @@ export function executableLinkFeatures(
     ...(features.ttyColors ? { ttyColors: true } : {}),
     ...(features.consoleOptions ? { consoleOptions: true } : {}),
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
+    ...(httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -188,7 +201,9 @@ export function executableLinkFeatures(
     mlkem: features.mlkem,
     pki: features.pki,
     ed25519: features.ed25519,
-    x509: features.x509,
+    // A TLS socket builds its peer-certificate object for tls.connect's
+    // checkServerIdentity, so the x509 units ride the TLS feature.
+    x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
     ...(features.webSocket ? { webSocket: true } : {}),

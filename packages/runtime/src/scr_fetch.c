@@ -98,6 +98,8 @@ struct SfCollector {
    * none). The type is read from it when the read settles, as the body
    * readers do: a Content-Type set after the call applies. */
   SfHeaders *blob_headers;
+  /* The body already held every byte it will have when the read began. */
+  bool buffered;
 };
 
 static SfHeaders *sf_headers_retain(SfHeaders *h);
@@ -144,6 +146,11 @@ struct SfStream {
   /* A zero high-water mark (a TransformStream's readable side): pull only
    * while a read is pending. */
   bool hwm_zero;
+  /* Built from bytes the constructor already held (a string, Blob,
+   * ArrayBuffer or JSON body) rather than produced over time by a source:
+   * Node's buffered read path settles such a body a job after the chunks
+   * are handed over. */
+  bool buffered_body;
   ScrDyn *error;
   SfReader *reader;       /* owned while locked */
   SfCollector *collector; /* owned while a body reader is active */
@@ -1884,14 +1891,22 @@ static void sf_collector_settle_drop(void *ctx) {
 static const ScrPromiseReaction sf_collector_settle = {
     sf_collector_settle_react, sf_collector_settle_drop};
 
-/* A body reader awaits the body's stream before it builds its value, so a
- * read settles one microtask after the body's last chunk, and a blob()
- * reads the Content-Type at that settle. The completion job runs there;
- * the queue is FIFO, so reads keep the order their bodies completed in. */
+/* A buffered body (one the constructor already held the bytes of) keeps
+ * Node's buffered ordering: its read settles a job after the chunks are
+ * handed over. A body produced over time settles where its last chunk is
+ * processed, as Node's reader does — an extra job there would put
+ * `new Response(stream).text()` behind the writer's own close
+ * continuation, which Node settles it ahead of. The queue is FIFO either
+ * way, so reads keep the order their bodies completed in. */
 static void sf_collector_finish(SfStream *s) {
   SfCollector *c = s->collector;
   if (!c) return;
   s->collector = NULL;
+  if (!c->buffered) {
+    sf_collector_settle_react(c, NULL);
+    sf_collector_free(c);
+    return;
+  }
   ScrPromise *hop = scr_promise_new();
   scr_promise_fulfill_void(hop);
   scr_promise_react(hop, &sf_collector_settle, c);
@@ -2938,6 +2953,12 @@ static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_head
   c->held_stream = sf_stream_retain(s);
   c->mode = mode;
   c->blob_headers = blob_headers ? sf_headers_retain(blob_headers) : NULL;
+  /* Node's buffered path answers a read whose body already holds its
+   * bytes: one the constructor kept (a string, Blob, ArrayBuffer or JSON
+   * body), or one whose first chunk is already queued or which has already
+   * ended. A body still being produced settles where its last chunk is
+   * processed instead. */
+  c->buffered = s->buffered_body || s->queued > 0 || s->closed;
   s->collector = c;
   sf_stream_drain(s);
   /* The collector reads to the end: a queue it emptied asks the source
@@ -5634,16 +5655,27 @@ static ScrStr *sf_proxy_authorization(const ScrStr *userinfo) {
   return result;
 }
 
+/* undici 7's EnvHttpProxyAgent NO_PROXY matching (Node's bundled undici
+ * under NODE_USE_ENV_PROXY): entries split on commas and any whitespace, a
+ * leading `.` or `*.` is stripped, and `*` exempts every host only when it
+ * is the whole value — an entry `*` beside other entries names a host that
+ * matches nothing. A bare hostname exempts its apex and its subdomains
+ * alike. */
+static bool sf_no_proxy_space(char c) {
+  return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+         c == '\f' || c == '\v';
+}
+
 static bool sf_no_proxy_match(const char *list, const ScrStr *host,
                               int port) {
+  if (strcmp(list, "*") == 0) return true;
   const char *p = list;
   while (*p) {
-    while (*p == ',' || *p == ' ' || *p == '\t') p++;
+    while (*p != '\0' && sf_no_proxy_space(*p)) p++;
     const char *start = p;
-    while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+    while (*p != '\0' && !sf_no_proxy_space(*p)) p++;
     size_t len = (size_t)(p - start);
     if (len == 0) continue;
-    if (len == 1 && start[0] == '*') return true;
     size_t host_len = len;
     long entry_port = -1;
     if (start[0] == '[') {
@@ -6104,6 +6136,18 @@ static void sf_headers_pair_length_error(size_t len) {
   sf_type_error(message);
 }
 
+/* One record member as its header text (+1): ToString, the ByteString
+ * conversion and the Latin-1→UTF-8 expansion; NULL with the exception
+ * pending. */
+static ScrStr *sf_record_member_text(const ScrDyn *member) {
+  ScrStr *raw = scr_dyn_string_coerce_js(member);
+  ScrStr *bytes = raw ? sf_header_value_bytestring(raw) : NULL;
+  ScrStr *text = bytes ? sf_latin1_to_utf8(bytes) : NULL;
+  scr_str_release(bytes);
+  scr_str_release(raw);
+  return text;
+}
+
 /* The WebIDL HeadersInit conversion phase. It performs the observable
  * sequence/record walk and every ByteString coercion, but deliberately
  * leaves header-name/value syntax validation for initialization. Response
@@ -6240,6 +6284,19 @@ static bool sf_headers_pair_members(ScrDyn *pair, ScrDyn *drained, size_t index,
   return true;
 }
 
+/* One live read of `key` off the HeadersInit record object, with the object
+ * itself as the getter's this. A byte view keeps its named properties (and
+ * their accessors) in a table of its own, so the read starts there; a
+ * handle's read resolves an expando accessor on the handle. */
+static ScrDyn *sf_record_member_value(const ScrDyn *headers, const ScrStr *key) {
+  if (headers->kind == SCR_DYN_BYTES) {
+    const ScrDyn *table = headers->v.bytes->properties;
+    if (table == NULL) return scr_dyn_retain(scr_dyn_undefined());
+    return scr_dyn_obj_read_with_receiver(table, key->data, key->len, headers);
+  }
+  return scr_dyn_obj_read_with_receiver(headers, key->data, key->len, headers);
+}
+
 static ScrArr *sf_headers_convert_sequence(ScrDyn *list /*borrowed*/) {
   ScrArr *converted = scr_arr_new(SCR_ELEM_STR, 8);
   /* An array init is live: its iterator is index-based, so an element's
@@ -6309,33 +6366,58 @@ static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_ou
     return converted;
   }
   if (scr_exc_pending()) return NULL;
-  if (headers->kind == SCR_DYN_OBJ) {
+  /* An object without an iterator is a record in Node: its own string keys
+   * are snapshotted (a non-enumerable own property is a pair too, as Node
+   * and the plain-object path have it), then each value is read and
+   * converted in turn. A Date, a Promise, a DataView or an
+   * ArrayBuffer with none is the empty set. The read passes the object
+   * itself as a getter's this: a byte view keeps its named properties in a
+   * table of its own, and a handle's accessor must run on the object the
+   * program passed, not on that table. */
+  if (headers->kind == SCR_DYN_OBJ || headers->kind == SCR_DYN_HANDLE ||
+      headers->kind == SCR_DYN_PROMISE || headers->kind == SCR_DYN_BYTES) {
     ScrArr *converted = scr_arr_new(SCR_ELEM_STR, 8);
-    for (size_t i = 0; i < scr_dyn_obj_count(headers); i++) {
-      ScrDynProp e = scr_dyn_obj_prop_at(headers, i);
-      ScrStr *raw_name = scr_str_new(e.key, e.key_len);
-      ScrStr *name_bytes = sf_header_value_bytestring(raw_name);
-      ScrStr *name = name_bytes ? sf_latin1_to_utf8(name_bytes) : NULL;
-      scr_str_release(name_bytes);
-      scr_str_release(raw_name);
-      ScrDyn *source = scr_dyn_retain(e.value);
-      ScrStr *raw_value = name ? scr_dyn_string_coerce_js(source) : NULL;
-      scr_dyn_release(source);
-      ScrStr *value_bytes = raw_value
-          ? sf_header_value_bytestring(raw_value)
-          : NULL;
-      ScrStr *value = value_bytes ? sf_latin1_to_utf8(value_bytes) : NULL;
-      scr_str_release(value_bytes);
-      scr_str_release(raw_value);
+    /* The key list only: an accessor's getter runs once, at its own read.
+     * Every own string key counts, enumerable or not, as Node converts
+     * them; a promise has none. */
+    ScrDyn *keys;
+    if (headers->kind == SCR_DYN_BYTES)
+      keys = headers->v.bytes->properties != NULL
+                 ? scr_dyn_obj_own_keys(headers->v.bytes->properties)
+                 : scr_dyn_new_arr();
+    else if (headers->kind == SCR_DYN_OBJ)
+      keys = scr_dyn_obj_own_keys(headers);
+    else if (headers->kind == SCR_DYN_HANDLE)
+      keys = scr_dyn_get_own_property_names(headers);
+    else
+      keys = scr_dyn_new_arr();
+    if (keys == NULL) {
+      scr_arr_release(converted);
+      return NULL;
+    }
+    for (size_t i = 0; i < keys->v.arr.len; i++) {
+      ScrDyn *key = keys->v.arr.items[i];
+      if (key->kind != SCR_DYN_STR) continue;
+      ScrDyn *member = sf_record_member_value(headers, key->v.str);
+      if (member == NULL) {
+        scr_dyn_release(keys);
+        scr_arr_release(converted);
+        return NULL;
+      }
+      ScrStr *name = sf_record_member_text(key);
+      ScrStr *value = name ? sf_record_member_text(member) : NULL;
+      scr_dyn_release(member);
       if (!name || !value) {
         scr_str_release(name);
         scr_str_release(value);
+        scr_dyn_release(keys);
         scr_arr_release(converted);
         return NULL;
       }
       scr_arr_push_ref(converted, name);
       scr_arr_push_ref(converted, value);
     }
+    scr_dyn_release(keys);
     return converted;
   }
   /* Functions are WebIDL objects and an ordinary function has no
@@ -7692,6 +7774,14 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
       ScrBytes *raw = scr_bytes_raw_view(body->v.bytes);
       body_bytes = scr_bytes_copy(raw);
       scr_bytes_release(raw);
+    } else if (scr_array_buffer_is(body)) {
+      /* extractBody: an ArrayBuffer body is its bytes. A
+       * SharedArrayBuffer is not a BodyInit, so Node stringifies that one
+       * and it keeps the string arm below. */
+      ScrBytes *view = scr_bytes_buffer_source(body);
+      if (!view) goto fail;
+      body_bytes = scr_bytes_copy(view);
+      scr_bytes_release(view);
     } else {
       ScrStr *text =
           body->kind == SCR_DYN_STR
@@ -7774,6 +7864,7 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
     scr_str_release(encoding);
     scr_dyn_release(serialized);
     stream = sf_stream_new_native();
+    stream->buffered_body = true;
     light_length_bytes = body_bytes->len;
     sf_stream_enqueue_bytes(stream, body_bytes);
     sf_stream_close(stream);
@@ -7781,6 +7872,7 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
     body_bytes = NULL;
   } else if (null_body) {
     stream = sf_stream_new_native();
+    stream->buffered_body = true;
     sf_stream_close(stream);
   } else if (body->kind == SCR_DYN_HANDLE &&
              body->v.handle.tag == SCR_DYNH_WEB_STREAM) {
@@ -7805,6 +7897,7 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
 #endif
   } else {
     stream = sf_stream_new_native();
+    stream->buffered_body = true;
     light_length_bytes = body_bytes->len;
     sf_stream_enqueue_bytes(stream, body_bytes);
     sf_stream_close(stream);
@@ -8668,6 +8761,21 @@ ScrPromise *scr_fetch_static(ScrStr *url, ScrDyn *init) {
     }
     body = coerced_body;
     form_body = true;
+  }
+  if (body_present && !form_body && !body_stream && body->kind != SCR_DYN_STR &&
+      body->kind != SCR_DYN_BYTES && scr_array_buffer_is(body)) {
+    /* A sent ArrayBuffer body is its bytes; a SharedArrayBuffer is
+     * stringified like any other non-BodyInit value. */
+    ScrBytes *view = scr_bytes_buffer_source(body);
+    if (!view) return sf_reject_now(promise, "fetch failed");
+    /* fetch() copies the body when it is called, as Node does: a mutation
+     * of the caller's ArrayBuffer afterwards must not reach the send, nor
+     * the body a 307/308 redirect replays. */
+    ScrBytes *copy = scr_bytes_copy(view);
+    scr_bytes_release(view);
+    coerced_body = scr_dyn_new_bytes(copy);
+    scr_bytes_release(copy);
+    body = coerced_body;
   }
   if (body_present && !form_body && body->kind != SCR_DYN_STR &&
       body->kind != SCR_DYN_BYTES && !body_stream) {

@@ -482,18 +482,40 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
       refusing("fromAsync", 1);
       refusing("of", 0);
     }
+    // Every constructor function answers `name` and `length`, and Array answers
+    // its own prototype object; the replacement object carries them too, so a
+    // computed key reads the value the property spelling does.
+    field("name", { kind: "strLit", value: globalName, type: STRING, loc });
+    field("length", { kind: "numLit", value: globalName === "Array" ? 1 : 0, type: F64, loc });
+    if (globalName === "Array")
+      field("prototype", { kind: "libCall", fn: "dyn.arrayPrototype", args: [], type: DYN, loc });
+    // Array's @@species getter answers the constructor itself; a SYMBOL key is a
+    // legal computed key, and the holder stores it as one (a symbol key typed
+    // IR would fail validation, so the key is the checked-dynamic form).
+    if (globalName === "Array")
+      fields.push({
+        key: lowerer.coerceToExpected(
+          {
+            kind: "libCall",
+            fn: "sym.wellKnown",
+            args: [{ kind: "strLit", value: "species", type: STRING, loc }],
+            type: { kind: "symbol" },
+            loc,
+          },
+          DYN,
+        ),
+        value: lowerer.coerceToExpected(
+          { kind: "libCall", fn: "dyn.arrayConstructor", args: [], type: DYN, loc },
+          DYN,
+        ),
+      });
     const holder: IrExpr = { kind: "dynObjLit", fields, type: DYN, loc };
     const key = lowerer.lowerExpr(expr.argumentExpression);
+    // A string key keeps the interned string read; every other key (a symbol,
+    // a number, a checked-dynamic value) takes the computed-key form, which is
+    // the ToPropertyKey Node applies.
     const keyExpr: IrExpr =
-      key.type.kind === "string" || key.type.kind === "symbol"
-        ? key
-        : {
-            kind: "libCall",
-            fn: "dyn.toStringCoerce",
-            args: [lowerer.coerceInto(expr.argumentExpression, key, DYN)],
-            type: STRING,
-            loc,
-          };
+      key.type.kind === "string" ? key : lowerer.coerceInto(expr.argumentExpression, key, DYN);
     return { kind: "dynKeyGet", value: holder, key: keyExpr, type: DYN, loc };
   }
   // `req.headers["x-name"]` — the computed twin of `req.headers.host`

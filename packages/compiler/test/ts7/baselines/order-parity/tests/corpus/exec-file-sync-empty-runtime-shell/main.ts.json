@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/exec-file-sync-empty-runtime-shell/main.ts"
+ ],
+ "diags": []
+}

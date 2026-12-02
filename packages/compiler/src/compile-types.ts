@@ -138,6 +138,12 @@ export interface CompileBaseOptions {
    * request a refusal (design invariant I2). Until demotion lands both modes
    * compile exactly as before. */
   tier?: TierMode;
+  /** `--strict`: Node islands are refused and untyped values fail, so under
+   * --provenance-sources a mapped source's published dependencies compile
+   * from their shipped JavaScript (typed by the app's declarations) instead
+   * of becoming islands or refusals. Outside strict the default build is
+   * unchanged. */
+  strict?: boolean;
 }
 
 /** Executable compile options. This remains the compatibility type for the
@@ -292,6 +298,11 @@ export interface AnalyzeOptions {
   /** The Node island policy's command-line half (report-only: coverage
    * reports which packages and modules would run in a Node island). */
   nodeIslands?: NodeIslandOptions;
+  /** `--strict` (see CompileBaseOptions.strict): with --provenance-sources,
+   * a mapped source's published dependencies compile from their shipped
+   * JavaScript so the analysis reports what they cost, instead of the
+   * island the default build would give them. */
+  strict?: boolean;
 }
 
 export interface AnalyzeResult {

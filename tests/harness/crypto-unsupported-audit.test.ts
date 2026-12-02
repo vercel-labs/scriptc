@@ -66,7 +66,13 @@ test("the audited crypto key-type and WebCrypto algorithm boundary is refused wi
     expect(run.stdout).toBe(
       [
         `dsa keygen SC2020 | 'generateKeyPairSync for this key type' ${KEY_TYPE}`,
-        `dh keygen SC2020 | 'generateKeyPairSync for this key type' ${KEY_TYPE}`,
+        // DH keygen is implemented since #4186 (generate DH KeyObjects and
+        // export them): the sync, generateKeyPair('dh') callback and
+        // createDiffieHellman forms agree with Node in the differential
+        // corpus (crypto-dh-keyobjects.mjs, crypto-dh-keygen-async.mjs,
+        // 6709-dh-generate.ts), so the boundary line is the implemented
+        // answer rather than a refusal.
+        "dh keygen ok value",
         `ed448 keygen SC2020 | 'generateKeyPairSync for this key type' ${KEY_TYPE}`,
         `setFips SC2020 | 'crypto.setFips' ${KEY_TYPE}`,
         "subtle ed448 SC2020 | crypto.subtle.generateKey with the Ed448 algorithm is not supported yet",

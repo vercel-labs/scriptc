@@ -396,6 +396,15 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.mime === true, "scr_mime.c"),
   unit((u) => u.opts.largePages === true, "scr_text_pages.c"),
   unit((u) => u.opts.webStreams === true, "scr_webstreams.c"),
+  // The CompressionStream class unit the pack matrix gates with the same
+  // web-streams, zlib and brotli columns (runtime-pack-matrix.mjs): a
+  // source build compiles its units itself and must name it too, or a
+  // sanitized program that constructs CompressionStream links without the
+  // class and fails on scr_webstream_compress_class.
+  unit(
+    (u) => u.opts.webStreams === true && u.opts.zlib === true && u.opts.brotli === true,
+    "scr_webstream_compress.c",
+  ),
   // filehandle.readableWebStream's byte stream over the handle's reads,
   // its own gate (it links the FileHandle and web stream units with it).
   unit((u) => u.opts.fsWebStream === true, "scr_fs_web_stream.c"),
@@ -557,14 +566,17 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.webcrypto, "scr_webcrypto.c"),
   unit((u) => u.opts.webcrypto === true && u.opts.pki === true, "scr_webcrypto_pki.c"),
   unit((u) => u.opts.pki === true && u.opts.ed25519 === true, "scr_ed25519.c"),
-  unit((u) => u.opts.x509 === true, "scr_x509.c"),
+  // The X.509 unit builds the peer-certificate object the TLS unit reads
+  // for tls.connect's checkServerIdentity, so it rides the effective TLS
+  // gate too: a fetch program links TLS without naming crypto.x509.
+  unit((u) => u.opts.x509 === true || u.tls, "scr_x509.c"),
   // Argon2 (crypto.argon2 and crypto.argon2Sync) is self-contained.
   unit((u) => u.opts.argon2 === true, "scr_argon2.c"),
   // ML-KEM (node:crypto's encapsulate/decapsulate and WebCrypto): the
   // wrapper unit over the vendored mlkem-native archive.
   unit((u) => u.opts.mlkem === true, "scr_mlkem.c"),
   // The TLS socket certificate accessors read scr_tls.c and build with scr_x509.c.
-  unit((u) => u.tls && u.opts.x509 === true, "scr_tls_x509.c"),
+  unit((u) => u.tls, "scr_tls_x509.c"),
   // The crypto global's object extends scr_async_dyn.c's.
   unit((u) => u.opts.webcrypto && u.opts.dynAsync, "scr_webcrypto_object.c"),
   // The CA-store unit rides its own gate OR the tls one: scr_tls.c
@@ -694,6 +706,13 @@ const RUNTIME_DEFINES: readonly {
   { define: "SCR_PROCESS_EXTRAS", when: (opts) => opts.processExtras },
   { define: "SCR_NET_SERVER_OFF", when: (opts) => opts.processExtras },
   { define: "SCR_HTTP_SERVER_META", when: (opts) => opts.processExtras },
+  // scr_http.c's IncomingMessage body bridge: the unit's only code that
+  // reaches the stream unit. The source build must name the build
+  // runtime-pack-matrix.mjs selects for the same fact.
+  { define: "SCR_HTTP_BODY_ITER", when: (opts) => opts.httpBodyIter },
+  // scr_inspect.c's constructor installs scr_insp_dyn for assert.ifError:
+  // only that feature keeps the dyn renderer (and the dyn tier) alive.
+  { define: "SCR_ASSERT_INSPECT_OPS", when: (opts) => opts.assertIfErrorDyn },
   { define: "SCR_FS_FLAGS", when: (opts) => opts.fsFlags },
   // scr_map.c's checked-dynamic key of a boxed promise: the identity cell
   // its adapters share, in the programs that link the unit that makes them.

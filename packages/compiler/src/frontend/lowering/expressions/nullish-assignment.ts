@@ -1,4 +1,5 @@
 import * as ts from "../../ts7/adapter.js";
+import { strictUndeclaredGlobalTarget } from "../strict-undeclared-writes.js";
 import {
   BOOL,
   DYN,
@@ -74,11 +75,25 @@ export function lowerShortCircuitAssignment(lowerer: Lowerer, expr: ts.BinaryExp
   let staticField: { id: string; type: IrType } | null = null;
   if (ts.isIdentifier(target)) {
     const binding = lowerer.resolveWritable(target);
-    if (!binding)
-      lowerer.rejectUnresolved(target, "short-circuit assignment to a non-writable binding");
-    storage = binding.type;
-    read = varRef(binding.id, binding.type, locOf(target));
-    write = (value) => ({ kind: "assign", localId: binding.id, value, loc });
+    const undeclared =
+      binding === null ? strictUndeclaredGlobalTarget(lowerer, target, locOf(target)) : null;
+    if (undeclared !== null) {
+      // A strict short-circuit write to a name nothing declares: a published
+      // global answers its value here (the guard throws Node's ReferenceError
+      // for an absent one, before the right side evaluates), the read feeds
+      // the operator's own short-circuit, and the write goes back through the
+      // global object.
+      prefix.push(undeclared.guard);
+      storage = DYN;
+      read = undeclared.read;
+      write = undeclared.write;
+    } else {
+      if (!binding)
+        lowerer.rejectUnresolved(target, "short-circuit assignment to a non-writable binding");
+      storage = binding.type;
+      read = varRef(binding.id, binding.type, locOf(target));
+      write = (value) => ({ kind: "assign", localId: binding.id, value, loc });
+    }
   } else if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
     fenceNodeModuleMutation(lowerer, target, "assignment");
     if (ts.isElementAccessExpression(target)) fenceCopiedKeyedWrite(lowerer, target);

@@ -222,6 +222,12 @@ export function lowerSearchParamsNew(
  * already the entry). */
 type ValueOf = { value: IrExpr; coerce: (raw: IrExpr) => IrExpr; coerces: boolean };
 
+/** A key stored as an array index (`"0"`, `"12"`): Node enumerates these
+ * ascending ahead of every other key. */
+function isIndexKey(key: string): boolean {
+  return /^(?:0|[1-9][0-9]*)$/.test(key) && Number(key) < 4294967295;
+}
+
 function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc): IrExpr {
   let inner = arg;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
@@ -239,13 +245,12 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
     return { kind: "libCall", fn: "sp.new", args: [], type: SEARCH_PARAMS_T, loc };
   }
   // The object-literal init: fold `{ a: "1", b: "2" }` into nested
-  // sp.with calls over the empty list. The order is Node's
-  // Reflect.ownKeys order for the literal rather than its source order:
-  // its integer index keys ascending first, then the other string keys in
-  // source order (`{ length: 2, 0: "a", 1: "b" }` answers
-  // `0=a&1=b&length=2`). Only plain property assignments (tsc's
-  // index-signature contextual type already rejects spreads' surprises,
-  // but keep the fence tight).
+  // sp.with calls over the empty list, and a spread of a closed record into
+  // the entries it copies. The order is Node's Reflect.ownKeys order for
+  // the merged literal rather than its source order: its integer index
+  // keys ascending first, then the other string keys in creation order
+  // (`{ length: 2, 0: "a", 1: "b" }` answers `0=a&1=b&length=2`). Only
+  // plain property assignments and spreads of closed records lower here.
   if (ts.isObjectLiteralExpression(arg)) {
     let acc: IrExpr = { kind: "libCall", fn: "sp.new", args: [], type: SEARCH_PARAMS_T, loc };
     // Each value is a USVString. A typed value lowers into the string
@@ -274,18 +279,109 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
         coerces: true,
       };
     };
-    const pairs: { key: string; keyLoc: SrcLoc; value: ValueOf }[] = [];
-    for (const prop of arg.properties.nodes) {
+    /** One property the literal writes: its key, the location for its
+     * diagnostic, and its value. */
+    type LiteralPair = { key: string; keyLoc: SrcLoc; value: ValueOf };
+    /** A spread of a CLOSED record: the source expression, evaluated once
+     * at the spread's position, and the declared fields that bound what the
+     * fold accepts. The copy itself is the runtime's own-property copy. */
+    type SpreadGroup = {
+      source: { id: string; type: IrType };
+      decl: IrStmt;
+    };
+    type Part = { pair: LiteralPair } | { group: SpreadGroup };
+    const pairs: LiteralPair[] = [];
+    // The literal's parts in SOURCE order: Node evaluates them in this
+    // order (a spread copies its source's fields where it stands), and only
+    // then does the constructor append entries in the merged record's key
+    // order.
+    const parts: Part[] = [];
+    let hasSpread = false;
+    // One property of the init literal, in source order. A property of an
+    // object literal the init spreads enters here in place: Node evaluates
+    // that literal, and copies its properties, where the spread stands.
+    const addProperty = (prop: ts.ObjectLiteralElementLike): void => {
       // `{ model }` appends the binding's value under its own name, like
       // the `{ model: model }` spelling.
       if (ts.isShorthandPropertyAssignment(prop)) {
         const key = (prop.name as ts.Identifier | ts.StringLiteral).text;
-        pairs.push({
+        const pair: LiteralPair = {
           key,
           keyLoc: locOf(prop.name),
           value: valueOf(prop.name, () => lowerer.lowerShorthandValue(prop)),
-        });
-        continue;
+        };
+        pairs.push(pair);
+        parts.push({ pair });
+        return;
+      }
+      if (ts.isSpreadAssignment(prop)) {
+        let inner = prop.expression;
+        while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+        if (ts.isObjectLiteralExpression(inner)) {
+          // An inline literal source is evaluated here, as JavaScript
+          // evaluates it, and its own properties are copied into the merge:
+          // computed keys, nested spreads and accessors all come through the
+          // checked-dynamic object the literal builds, so a later entry
+          // replaces its keys in place like any other spread's.
+          const lowered = lowerDynObjectLiteral(lowerer, inner);
+          const local = lowerer.declareHiddenLocal("%spSpread", DYN);
+          hasSpread = true;
+          parts.push({
+            group: {
+              source: { id: local.id, type: DYN },
+              decl: { kind: "varDecl", localId: local.id, init: lowered, loc: locOf(prop) },
+            },
+          });
+          return;
+        }
+        // A spread of a CLOSED record whose keys no other entry names: the
+        // source evaluates once at the spread's position, its present
+        // fields are copied there, and the merged object appends them in
+        // the order the source enumerates its keys. Anything else — an
+        // index signature (keys only known at run time), a tuple, an
+        // accessor record — stays outside the fold.
+        //
+        // The spread copies the value's own enumerable fields, so the
+        // shape is the one the lowered value has.
+        const src = lowerer.lowerExpr(prop.expression);
+        const shape = src.type.kind === "record" ? lowerer.shapes.get(src.type.shapeId) : undefined;
+        if (
+          src.type.kind !== "record" ||
+          !shape ||
+          shape.tuple ||
+          shape.indexValue !== undefined ||
+          shape.accessorOrder !== undefined ||
+          shape.fields.some((field) => field.name.startsWith("%"))
+        ) {
+          lowerer.unsupported(
+            "SC1090",
+            prop,
+            "URLSearchParams record inits with spreads of anything but a closed record of strings",
+          );
+        }
+        // A spread copies the source's own enumerable fields, so this
+        // surface reads the record's key order.
+        const type: IrType & { kind: "record" } = src.type;
+        lowerer.keyOrder.observe(type);
+        const fields = shape.fields
+          .filter((field) => !field.name.startsWith("%"))
+          .map((field) => ({ name: field.name, type: field.type }));
+        for (const field of fields) {
+          if (field.type.kind !== "string" && !lowerer.dynConvertible(field.type))
+            lowerer.unsupported(
+              "SC1090",
+              prop,
+              "URLSearchParams record inits whose spread source holds a non-string field",
+            );
+        }
+        const local = lowerer.declareHiddenLocal("%spSpread", type);
+        const group: SpreadGroup = {
+          source: { id: local.id, type },
+          decl: { kind: "varDecl", localId: local.id, init: src, loc: locOf(prop) },
+        };
+        hasSpread = true;
+        parts.push({ group });
+        return;
       }
       if (!ts.isPropertyAssignment(prop) || prop.name === undefined) {
         lowerer.unsupported(
@@ -308,17 +404,102 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
           "non-literal keys in a URLSearchParams record init",
         );
       }
-      pairs.push({
+      const pair: LiteralPair = {
         key,
         keyLoc: locOf(prop.name),
         value: valueOf(prop.initializer, () => lowerer.lowerExpr(prop.initializer)),
-      });
-    }
+      };
+      pairs.push(pair);
+      parts.push({ pair });
+    };
+    for (const prop of arg.properties.nodes) addProperty(prop);
     // Reflect.ownKeys order: the integer index keys ascending, then the
     // other string keys in source order. (tsc rejects a literal that names
     // one property twice, so every key here is distinct.)
-    const isIndexKey = (key: string): boolean =>
-      /^(?:0|[1-9][0-9]*)$/.test(key) && Number(key) < 4294967295;
+    if (hasSpread) {
+      // Node builds the literal's object in SOURCE order: a property stores
+      // its value where it stands, and a spread copies the source's own
+      // enumerable properties there. The constructor then appends in the
+      // merged object's own-key order (integer index keys ascending, then
+      // creation order), and a later part that names an existing key
+      // overwrites it in place. Building that object in the checked-dynamic
+      // tree answers all of it through the runtime's record enumeration,
+      // including keys a spread source holds beyond its declared type (a
+      // value converted from dynamic data keeps them).
+      const stmts: IrStmt[] = [];
+      const merged = lowerer.declareHiddenLocal("%spMerge", DYN);
+      stmts.push({
+        kind: "varDecl",
+        localId: merged.id,
+        init: { kind: "dynObjLit", fields: [], type: DYN, loc },
+        loc,
+      });
+      for (const part of parts) {
+        if ("pair" in part) {
+          const pair = part.pair;
+          const value = pair.value.value;
+          stmts.push({
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "dyn.keySet",
+              args: [
+                varRef(merged.id, DYN, loc),
+                { kind: "strLit", value: pair.key, type: STRING, loc: pair.keyLoc },
+                value.type.kind === "dyn"
+                  ? value
+                  : { kind: "dynFrom", value, type: DYN, loc: value.loc },
+              ],
+              type: VOID,
+              loc: pair.keyLoc,
+            },
+            loc,
+          });
+          continue;
+        }
+        const group = part.group;
+        stmts.push(group.decl);
+        // The spread's copy reads the live view of the source at this
+        // position: an omitted optional field contributes no entry, a field
+        // written after the conversion keeps its current value, and a write
+        // a later initializer makes cannot reach the copy.
+        stmts.push({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.copyDataProperties",
+            args: [
+              varRef(merged.id, DYN, loc),
+              group.source.type.kind === "dyn"
+                ? varRef(group.source.id, group.source.type, group.decl.loc)
+                : {
+                    kind: "dynFrom",
+                    value: varRef(group.source.id, group.source.type, group.decl.loc),
+                    liveRef: true,
+                    type: DYN,
+                    loc: group.decl.loc,
+                  },
+            ],
+            type: DYN,
+            loc: group.decl.loc,
+          },
+          loc,
+        });
+      }
+      return {
+        kind: "seqExpr",
+        stmts,
+        result: {
+          kind: "libCall",
+          fn: "sp.newChecked",
+          args: [varRef(merged.id, DYN, loc)],
+          type: SEARCH_PARAMS_T,
+          loc,
+        },
+        type: SEARCH_PARAMS_T,
+        loc,
+      };
+    }
     const indexed = pairs.map((pair, source) => ({ pair, source }));
     const ordered = [
       ...indexed

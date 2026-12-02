@@ -644,6 +644,8 @@ enum {
   SCR_H2_F_GOAWAY = 0x7,
   SCR_H2_F_WINDOW_UPDATE = 0x8,
   SCR_H2_F_CONTINUATION = 0x9,
+  SCR_H2_F_ALTSVC = 0xa,
+  SCR_H2_F_ORIGIN = 0xc,
 };
 
 enum {
@@ -737,6 +739,9 @@ struct ScrH2Stream {
    * request) hands it to the program, so an unread body stalls at the
    * flow-control window instead of buffering without bound. */
   uint32_t recv_unacked;
+  /* the session-memory accounting for this stream (its own state and the
+   * request block it keeps), given back when the stream settles */
+  size_t mem;
   /* respondWithFile/respondWithFD: the descriptor source, streamed as the
    * peer's windows open (never buffered whole). */
   int file_fd;             /* -1 when there is no source */
@@ -859,6 +864,10 @@ struct ScrH2Session {
   bool preface_done;    /* server: magic received; client: always true */
   bool goaway_sent, goaway_recv;
   bool goaway_final_sent; /* the graceful close's second GOAWAY went out */
+  /* Node's maxSessionMemory (MB, 10 by default): what the streams this
+   * session carries hold, refused once the limit is passed. */
+  size_t mem_used;
+  size_t max_session_memory;
   uint32_t goaway_code;
   /* The first GOAWAY's last-stream id: RFC 9113 6.8 forbids increasing it
    * in a later GOAWAY, so the shutdown notice repeats it (nghttp2). */
@@ -908,7 +917,7 @@ struct ScrH2Session {
   bool connected;    /* client: the transport is established */
   bool error_emitted;
   ScrNetLs stream_ls, close_ls, err_ls, connect_ls, goaway_ls,
-      remote_settings_ls, local_settings_ls, ping_ls, timeout_ls;
+      remote_settings_ls, local_settings_ls, ping_ls, altsvc_ls, origin_ls, timeout_ls;
   /* The stream the last lookup by id found (borrowed from `streams`):
    * the frames of one stream arrive together, and a frame's context
    * lookup and its handling ask for the same stream. */
@@ -1081,6 +1090,8 @@ static void scr_h2_session_drop_lists(ScrH2Session *s) {
   scr_net_ls_drop(&s->remote_settings_ls);
   scr_net_ls_drop(&s->local_settings_ls);
   scr_net_ls_drop(&s->ping_ls);
+  scr_net_ls_drop(&s->altsvc_ls);
+  scr_net_ls_drop(&s->origin_ls);
   scr_net_ls_drop(&s->timeout_ls);
 }
 
@@ -1410,6 +1421,10 @@ static void scr_h2_stream_settle(ScrH2Stream *st) {
   /* The stream's own window goes with the stream; the connection credit of
    * its unread body already returned as the frames arrived. */
   st->recv_unacked = 0;
+  if (st->mem != 0) {
+    sess->mem_used -= st->mem;
+    st->mem = 0;
+  }
   scr_h2_session_forget_stream(sess, st);
   scr_h2_session_maybe_finish_close(sess);
 }
@@ -1790,7 +1805,13 @@ static void scr_h2_iter_error(ScrH2Stream *st, ScrStr *msg) {
   ScrError *err = scr_h2_stream_error(msg);
   it->done = true;
   if (it->nwaiting > 0) {
-    scr_h2_iter_drain_reject(it, err);
+    /* A settled read can run its continuation before the next waiter is
+     * rejected; that continuation can leave the loop and release the last
+     * reference to this state. Hold it across the drain, as the end
+     * notification does, and settle the rest through that reference. */
+    ScrH2Iter *held = scr_h2_iter_retain_v(it);
+    scr_h2_iter_drain_reject(held, err);
+    scr_h2_iter_release_v(held);
   } else if (it->error == NULL) {
     it->error = scr_error_retain(err);
   }
@@ -1812,7 +1833,9 @@ static void scr_h2_iter_close(ScrH2Stream *st) {
     ScrError *err = scr_h2_premature_close();
     it->done = true;
     if (it->nwaiting > 0) {
-      scr_h2_iter_drain_reject(it, err);
+      ScrH2Iter *held = scr_h2_iter_retain_v(it);
+      scr_h2_iter_drain_reject(held, err);
+      scr_h2_iter_release_v(held);
     } else if (it->error == NULL) {
       it->error = scr_error_retain(err);
     }
@@ -1821,7 +1844,11 @@ static void scr_h2_iter_close(ScrH2Stream *st) {
   }
   if (it->error != NULL) return;
   it->done = true;
-  scr_h2_iter_drain_done(it);
+  {
+    ScrH2Iter *held = scr_h2_iter_retain_v(it);
+    scr_h2_iter_drain_done(held);
+    scr_h2_iter_release_v(held);
+  }
 }
 
 static ScrDyn *scr_h2_iter_next(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
@@ -2260,17 +2287,18 @@ static void scr_h2_session_abort_streams(ScrH2Session *s, uint32_t code) {
   }
 }
 
-static void scr_h2_session_fail(ScrH2Session *s, const char *text, bool protocol_error) {
+static void scr_h2_session_fail_code(ScrH2Session *s, const char *text, const char *code) {
   if (s->error_emitted) return;
   s->error_emitted = true;
   ScrStr *msg = scr_str_new(text, strlen(text));
   /* A protocol failure is Node's ERR_HTTP2_ERROR carrying the text; a
    * transport failure keeps the code its message names (ECONNREFUSED and
-   * friends). The listeners on both lists see that same error. */
+   * friends); a coded failure (the session memory limit) names its own.
+   * The listeners on both lists see that same error. */
   ScrError *payload = NULL;
-  if (protocol_error) {
+  if (code != NULL) {
     payload = scr_error_new(SCR_ERR_ERROR, msg);
-    scr_error_set_code(payload, "ERR_HTTP2_ERROR");
+    scr_error_set_code(payload, code);
   }
   ScrError *saved = scr_event_error_payload;
   if (payload != NULL) scr_event_error_payload = payload;
@@ -2295,6 +2323,10 @@ static void scr_h2_session_fail(ScrH2Session *s, const char *text, bool protocol
   scr_event_error_payload = saved;
   if (payload != NULL) scr_error_release(payload);
   scr_str_release(msg);
+}
+
+static void scr_h2_session_fail(ScrH2Session *s, const char *text, bool protocol_error) {
+  scr_h2_session_fail_code(s, text, protocol_error ? "ERR_HTTP2_ERROR" : NULL);
 }
 
 void scr_http2_session_destroy(ScrH2Session *s) {
@@ -2356,6 +2388,21 @@ static void scr_h2_fire_settings(ScrNetLs *ls, ScrH2Session *s, const ScrH2Setti
   scr_dyn_this_pop();
   free(snap);
 }
+
+/* Response bytes queued behind the peer's flow-control window count toward
+ * the session's memory: a blocked response keeps them allocated though
+ * nothing is in flight. */
+static void scr_h2_stream_wbuf_put(ScrH2Stream *st, const void *data, size_t n) {
+  size_t before = st->wbuf.len;
+  scr_h2_buf_put(&st->wbuf, data, n);
+  size_t added = st->wbuf.len - before;
+  if (added != 0 && st->sess != NULL) {
+    st->mem += added;
+    st->sess->mem_used += added;
+  }
+}
+static void scr_h2_fire_altsvc(ScrH2Session *s, ScrStr *alt, ScrStr *origin, double stream_id);
+static void scr_h2_fire_origin(ScrH2Session *s, ScrArr *origins);
 
 /* One complete frame. Returns false when the session tore down. */
 static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int32_t stream_id,
@@ -2668,7 +2715,12 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
       if (scr_exc_pending()) return false;
     }
     if (code != 0) {
-      /* an error GOAWAY tears the session down NOW */
+      /* an error GOAWAY tears the session down NOW, and Node reports it as
+       * the session error ("Session closed with error code <code>") */
+      char text[48];
+      int len = snprintf(text, sizeof text, "Session closed with error code %u", (unsigned)code);
+      scr_h2_session_fail_code(s, text, "ERR_HTTP2_SESSION_ERROR");
+      if (scr_exc_pending()) return false;
       scr_http2_session_destroy(s);
       return false;
     }
@@ -2703,8 +2755,52 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
     scr_h2_send_rst(s, promised, 7 /* NGHTTP2_REFUSED_STREAM */);
     break;
   }
+  case SCR_H2_F_ALTSVC: {
+    /* origin length (2), origin, then the alternative service. A frame too
+     * short for its own origin length is malformed, and Node terminates the
+     * session rather than ignoring it. */
+    if (n < 2) goto proto_err;
+    size_t olen = ((size_t)p[0] << 8) | p[1];
+    if (2 + olen > n) goto proto_err;
+    ScrStr *origin = scr_str_new((const char *)p + 2, olen);
+    ScrStr *alt = scr_str_new((const char *)p + 2 + olen, n - 2 - olen);
+    scr_h2_fire_altsvc(s, alt, origin, (double)stream_id);
+    scr_str_release(alt);
+    scr_str_release(origin);
+    if (scr_exc_pending()) return false;
+    break;
+  }
+  case SCR_H2_F_ORIGIN: {
+    /* Node accepts ORIGIN only on TLS sessions: a cleartext peer's frame is
+     * read and discarded, with no 'origin' event. With no listener the
+     * entries are not materialized at all; the frame-size limit above
+     * bounds the rest. A frame that names a stream, or whose last entry
+     * runs past the payload, is discarded WHOLE (Node emits nothing for it,
+     * not the entries it could read). */
+    if (!scr_http2_session_encrypted(s) || s->origin_ls.n == 0 || stream_id != 0) break;
+    ScrArr *origins = scr_arr_new(SCR_ELEM_STR, 4);
+    size_t off = 0;
+    bool complete = true;
+    while (off < n) {
+      if (off + 2 > n) {
+        complete = false;
+        break;
+      }
+      size_t len = ((size_t)p[off] << 8) | p[off + 1];
+      if (off + 2 + len > n) {
+        complete = false;
+        break;
+      }
+      scr_arr_push_ref(origins, scr_str_new((const char *)p + off + 2, len));
+      off += 2 + len;
+    }
+    if (complete) scr_h2_fire_origin(s, origins);
+    scr_arr_release(origins);
+    if (scr_exc_pending()) return false;
+    break;
+  }
   default:
-    break; /* PRIORITY, ALTSVC, ORIGIN, unknown: ignored */
+    break; /* PRIORITY, unknown: ignored */
   }
   return true;
 proto_err:
@@ -2755,6 +2851,26 @@ static void scr_h2_on_data_in(void *ctx, const char *buf, size_t n) {
   while (!s->destroyed && s->rlen - off >= 9) {
     const uint8_t *h = (const uint8_t *)s->rbuf + off;
     size_t len = ((size_t)h[0] << 16) | ((size_t)h[1] << 8) | h[2];
+    /* A frame past the SETTINGS_MAX_FRAME_SIZE this side advertised is a
+     * connection error of type FRAME_SIZE_ERROR, decided on the eight-byte
+     * header: the payload is never buffered. */
+    /* A reduction of SETTINGS_MAX_FRAME_SIZE only applies once the peer
+     * acknowledges it (RFC 9113 6.5.3): until then the peer may keep
+     * sending frames the previous, larger limit allowed. The enforced
+     * limit is therefore the largest acknowledged-or-pending value this
+     * side has advertised. */
+    uint32_t recv_max = s->local_settings.max_frame_size;
+    for (size_t i = 0; i < s->npending; i++) {
+      if (s->pending[i].after.max_frame_size > recv_max)
+        recv_max = s->pending[i].after.max_frame_size;
+    }
+    if (recv_max == 0) recv_max = SCR_H2_DEFAULT_MAX_FRAME;
+    if (len > (size_t)recv_max) {
+      scr_h2_send_goaway(s, 6 /* NGHTTP2_FRAME_SIZE_ERROR */);
+      scr_h2_session_fail(s, "Protocol error", true);
+      scr_http2_session_destroy(s);
+      goto done;
+    }
     if (s->rlen - off < 9 + len) break;
     uint8_t type = h[3];
     uint8_t flags = h[4];
@@ -2838,6 +2954,20 @@ static bool scr_h2_on_err_in(void *ctx, ScrStr *msg) {
 
 static void scr_h2_session_ctx_free(void *ctx) { scr_http2_session_release(ctx); }
 
+/* maxSessionMemory is counted in megabytes of 1,000,000 bytes (Node's option
+ * unit), 10 by default. */
+#define SCR_H2_SESSION_MEMORY_MB 1000000u
+#define SCR_H2_DEFAULT_SESSION_MEMORY (10u * SCR_H2_SESSION_MEMORY_MB)
+
+/* Node stores the option as a uint32 holding Math.max(1, value), then
+ * multiplies by the unit: a fractional value truncates, and the slot's
+ * ToUint32 maps NaN and Infinity to 0 (every stream then over budget). */
+static size_t scr_h2_memory_budget(double mb) {
+  if (mb != mb || mb == INFINITY) return 0;
+  if (mb < 1.0) mb = 1.0;
+  return (size_t)(uint32_t)fmod(mb, 4294967296.0) * SCR_H2_SESSION_MEMORY_MB;
+}
+
 static ScrH2Session *scr_h2_session_new(bool client) {
   scr_http2_install();
   ScrH2Session *s = calloc(1, sizeof *s);
@@ -2850,6 +2980,7 @@ static ScrH2Session *scr_h2_session_new(bool client) {
   s->send_window = SCR_H2_DEFAULT_WINDOW;
   s->peer_max_frame = SCR_H2_DEFAULT_MAX_FRAME;
   s->peer_init_window = SCR_H2_DEFAULT_WINDOW;
+  s->max_session_memory = SCR_H2_DEFAULT_SESSION_MEMORY;
   scr_h2_settings_defaults(&s->local_settings);
   scr_h2_settings_defaults(&s->remote_settings);
   /* a session that sent or received no MAX_HEADER_LIST_SIZE has none:
@@ -2968,6 +3099,10 @@ static void scr_h2_stream_flush(ScrH2Stream *st) {
   if (off > 0) {
     memmove(st->wbuf.data, st->wbuf.data + off, st->wbuf.len - off);
     st->wbuf.len -= off;
+    if (off != 0 && st->sess != NULL && st->mem >= off) {
+      st->mem -= off;
+      st->sess->mem_used -= off;
+    }
     /* Bytes left the buffer: the transfer is progressing, so the stream is
      * not idle. A window update calls back into this flush with no matching
      * write() call, and that send is the only activity an upload-free
@@ -2997,7 +3132,7 @@ static void scr_h2_stream_flush(ScrH2Stream *st) {
 static void scr_h2_stream_send(ScrH2Stream *st, const char *data, size_t n) {
   scr_h2_stream_touch_timeout(st);
   if (st->destroyed || scr_h2_stream_local_closed(st)) return;
-  scr_h2_buf_put(&st->wbuf, data, n);
+  scr_h2_stream_wbuf_put(st, data, n);
   scr_h2_stream_flush(st);
 }
 
@@ -3095,7 +3230,8 @@ static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
     /* Node lowercases every key before any check, so the messages below
      * carry the lowercased field name. A pseudo-header is validated first
      * (processHeader's ':' branch): only the fields the specification
-     * defines may appear. */
+     * defines may appear. An empty name is dropped at encoding, as Node
+     * drops it; any other name must be an HTTP token. */
     if (name->len > 0 && name->data[0] == ':' && !scr_h2_pseudo_allowed(name)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
@@ -3110,7 +3246,7 @@ static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
                                "ERR_HTTP2_INVALID_PSEUDOHEADER");
       scr_str_release(msg);
       valid = false;
-    } else if (memchr(name->data, ' ', name->len) != NULL) {
+    } else if (name->len > 0 && name->data[0] != ':' && !scr_http_header_name_is_token(name)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
       scr_jb_puts(&b, "Header name must be a valid HTTP token [\"");
@@ -3407,7 +3543,7 @@ void scr_http2_stream_end_str(ScrH2Stream *st, ScrStr *data /*borrowed*/) {
   if (st->destroyed || st->want_end || scr_h2_stream_local_closed(st)) return;
   char *owned;
   const char *bytes = scr_str_utf8(data, &owned);
-  scr_h2_buf_put(&st->wbuf, bytes, data->len);
+  scr_h2_stream_wbuf_put(st, bytes, data->len);
   scr_str_utf8_end(owned);
   st->want_end = true;
   scr_h2_stream_flush(st);
@@ -3416,7 +3552,7 @@ void scr_http2_stream_end_str(ScrH2Stream *st, ScrStr *data /*borrowed*/) {
 void scr_http2_stream_end_bytes(ScrH2Stream *st, ScrBytes *data /*borrowed*/) {
   SCR_BYTES_SNAPSHOT(data);
   if (st->destroyed || st->want_end || scr_h2_stream_local_closed(st)) return;
-  scr_h2_buf_put(&st->wbuf, (const char *)data->data, (size_t)(data->len * scr_bytes_elem_size(data->elem)));
+  scr_h2_stream_wbuf_put(st, data->data, (size_t)(data->len * scr_bytes_elem_size(data->elem)));
   st->want_end = true;
   scr_h2_stream_flush(st);
 }
@@ -4341,9 +4477,13 @@ ScrH2Session *scr_http2_stream_session(ScrH2Stream *st) {
 bool scr_http2_req_complete(ScrHttpReq *r) {
   ScrH2Stream *st = scr_http_req_h2_stream(r);
   if (st == NULL) return scr_http_req_complete(r);
-  bool over = st->aborted || st->close_emitted || st->api_destroyed;
+  /* The compatibility request answers through the request itself: the
+   * stream's abort and close callbacks mark it over, and a message the
+   * program destroyed stays incomplete until one of them runs. A session
+   * close() is not the message finishing: a body still arriving keeps
+   * complete false until its own end or close arrives. */
   scr_http2_stream_release(st);
-  return over || scr_http_req_complete(r);
+  return scr_http_req_complete(r);
 }
 
 /* ── headers dispatch (both roles) ───────────────────────────────────── */
@@ -4799,7 +4939,31 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
         return;
       }
     }
-    st = scr_h2_stream_new(s, stream_id);
+    {
+      size_t block_bytes = 0;
+      for (size_t i = 0; i < h->n; i++)
+        block_bytes += h->names[i]->len + h->values[i]->len + 32;
+      /* A received header list past 65535 octets (name + value + 32 per
+       * field) is refused on its own with REFUSED_STREAM: the fixed receive
+       * bound Node 24 applies whatever the session's settings advertise,
+       * answered by nghttp2 before any stream exists. */
+      if (block_bytes > 65535) {
+        scr_h2_send_rst(s, stream_id, 7 /* NGHTTP2_REFUSED_STREAM */);
+        return;
+      }
+      /* The maxSessionMemory budget (megabytes, 10 by default): charging
+       * this stream — its share plus its header block — has to leave the
+       * session within the budget. Past it the stream is reset with
+       * ENHANCE_YOUR_CALM: retrying cannot help, and the session plus its
+       * live streams keep running. */
+      if (s->mem_used + sizeof(ScrH2Stream) + block_bytes > s->max_session_memory) {
+        scr_h2_send_rst(s, stream_id, 11 /* NGHTTP2_ENHANCE_YOUR_CALM */);
+        return;
+      }
+      st = scr_h2_stream_new(s, stream_id);
+      st->mem = sizeof(ScrH2Stream) + block_bytes;
+      s->mem_used += st->mem;
+    }
     s->max_created_stream_id = stream_id;
     /* goaway()'s default lastStreamID is the last PEER stream processed
      * (nghttp2's last_proc_stream_id): the peer's own ids — a client's
@@ -5068,7 +5232,7 @@ static void scr_h2_compat_write(void *p, const char *data, size_t n) {
 static void scr_h2_compat_end(void *p, const char *data, size_t n) {
   ScrH2Stream *st = (ScrH2Stream *)p;
   if (st->destroyed || st->want_end || scr_h2_stream_local_closed(st)) return;
-  if (n > 0) scr_h2_buf_put(&st->wbuf, data, n);
+  if (n > 0) scr_h2_stream_wbuf_put(st, data, n);
   st->want_end = true;
   scr_h2_stream_flush(st);
 }
@@ -5650,7 +5814,8 @@ static void scr_h2_on_established(void *ctx) {
  * server session. The session has no owning server, so only the session's
  * own 'stream' listeners see its streams. */
 static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
-                                              uint32_t max_concurrent_streams) {
+                                              uint32_t max_concurrent_streams,
+                                              size_t max_session_memory) {
   /* Node binds a socket to one session: a second handshake over it (or over
    * a socket a server or client session already owns) is SOCKET_BOUND rather
    * than two sessions reading one socket. A bound socket reports the binding
@@ -5667,6 +5832,9 @@ static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
   }
   scr_http2_install();
   ScrH2Session *sess = scr_h2_session_new(false);
+  /* the options' budget takes over the default 10 MB before any stream can
+   * be admitted */
+  sess->max_session_memory = max_session_memory;
   sess->sock = scr_net_sock_retain(sock);
   /* the socket may still own the parser's connection from an upgrade or
    * CONNECT handover: take it over and release that context */
@@ -5704,24 +5872,24 @@ static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
 }
 
 ScrH2Session *scr_http2_perform_server_handshake(ScrNetSocket *sock /*borrowed*/) {
-  return scr_h2_handshake_with(sock, 0xffffffffu);
+  return scr_h2_handshake_with(sock, 0xffffffffu, SCR_H2_DEFAULT_SESSION_MEMORY);
 }
 
 /* performServerHandshake(socket, options): the options' settings are the
  * session's, so settings.maxConcurrentStreams is advertised in the first
- * SETTINGS frame and enforced when the peer opens streams. maxSessionMemory
- * has no memory cap here yet, so a non-default value is refused rather than
- * silently dropped (the default states nothing). */
+ * SETTINGS frame and enforced when the peer opens streams, and
+ * maxSessionMemory (megabytes, Node's default 10) is the budget the
+ * stream-admission checks count against, floored at one megabyte. */
 ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borrowed*/,
                                                        const ScrDyn *opts /*borrowed*/) {
   uint32_t max_concurrent_streams = 0xffffffffu;
+  size_t max_session_memory = SCR_H2_DEFAULT_SESSION_MEMORY;
   if (opts != NULL && opts->kind == SCR_DYN_OBJ) {
     const ScrDyn *memory = scr_dyn_obj_get(opts, "maxSessionMemory", 16);
-    /* The option is in megabytes; 10 is Node's default, which states nothing. */
-    if (memory != NULL && memory->kind == SCR_DYN_NUM && memory->v.num != 10.0) {
-      static const char text[] = "http2 maxSessionMemory is not supported yet";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "SC2020");
-      return NULL;
+    /* Node reads only a number here; any other value states nothing and the
+     * default stands. */
+    if (memory != NULL && memory->kind == SCR_DYN_NUM) {
+      max_session_memory = scr_h2_memory_budget(memory->v.num);
     }
     const ScrDyn *settings = scr_dyn_obj_get(opts, "settings", 8);
     if (settings != NULL && settings->kind == SCR_DYN_OBJ) {
@@ -5732,7 +5900,7 @@ ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borro
       }
     }
   }
-  return scr_h2_handshake_with(sock, max_concurrent_streams);
+  return scr_h2_handshake_with(sock, max_concurrent_streams, max_session_memory);
 }
 
 /* http2.connect(authority[, listener]): an http authority dials h2c
@@ -6802,6 +6970,40 @@ static void scr_h2_dyn_fire_settings_cb(ScrClosure *cb, ScrDyn *settings /*+1*/)
   scr_dyn_release(settings);
 }
 
+static void scr_h2_dyn_fire_altsvc(ScrClosure *cb, ScrStr *alt, ScrStr *origin,
+                                    double stream_id) {
+  ScrDyn *fn = scr_dyn_listener_fn(cb);
+  ScrDyn *dalt = scr_dyn_new_str(alt); /* boxing retains; the callback's ref drops below */
+  ScrDyn *dorigin = scr_dyn_new_str(origin);
+  ScrDyn *did = scr_dyn_new_num(stream_id);
+  ScrDyn *args[3] = { dalt, dorigin, did };
+  ScrDyn *r = scr_dyn_call(fn, args, 3, "listener");
+  scr_dyn_release(r);
+  scr_dyn_release(did);
+  scr_dyn_release(dorigin);
+  scr_dyn_release(dalt);
+  scr_dyn_release(fn);
+  scr_str_release(alt);
+  scr_str_release(origin);
+}
+
+static void scr_h2_dyn_fire_origin(ScrClosure *cb, ScrArr *origins) {
+  ScrDyn *fn = scr_dyn_listener_fn(cb);
+  ScrDyn *list = scr_dyn_new_arr();
+  size_t n = (size_t)scr_arr_len(origins);
+  for (size_t i = 0; i < n; i++) {
+    ScrStr *origin = scr_arr_get_ref(origins, (double)i); /* +1 */
+    scr_dyn_arr_push(list, scr_dyn_new_str(origin));      /* boxing retains it */
+    scr_str_release(origin);
+  }
+  ScrDyn *args[1] = { list };
+  ScrDyn *r = scr_dyn_call(fn, args, 1, "listener");
+  scr_dyn_release(r);
+  scr_dyn_release(list);
+  scr_dyn_release(fn);
+  scr_arr_release(origins);
+}
+
 static void scr_h2_dyn_fire_goaway(ScrClosure *cb, double code, double last, ScrBytes *opaque) {
   ScrDyn *fn = scr_dyn_listener_fn(cb);
   ScrDyn *a0 = scr_dyn_new_num(code);
@@ -7048,6 +7250,11 @@ static ScrDyn *scr_h2_dynh_stream_symbol_get(void *h, const ScrDyn *key) {
 
 /* ── session ops ─────────────────────────────────────────────────────── */
 
+/* altsvc()/origin() validate and send their frames (ALTSVC and ORIGIN
+ * below); the handle dispatcher takes the dynamic entry points. */
+static ScrDyn *scr_h2_session_altsvc_dyn(ScrH2Session *s, ScrDyn *const *args, size_t argc);
+static ScrDyn *scr_h2_session_origin_dyn(ScrH2Session *s, ScrDyn *const *args, size_t argc);
+
 static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *method,
                                            ScrDyn *const *args, size_t argc, const char *what) {
   ScrH2Session *s = (ScrH2Session *)h;
@@ -7089,6 +7296,10 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
       scr_http2_session_on_goaway(s, scr_dyn_listener_closure_fn(args[1], (void *)&scr_h2_dyn_fire_goaway), (ScrH2GoawayFn)&scr_h2_dyn_fire_goaway, once);
     } else if (strcmp(ev, "localSettings") == 0 || strcmp(ev, "remoteSettings") == 0) {
       scr_http2_session_on_settings(s, scr_dyn_listener_closure_fn(args[1], (void *)&scr_h2_dyn_fire_settings), (ScrH2SettingsFn)&scr_h2_dyn_fire_settings, once, ev[0] == 'l');
+    } else if (strcmp(ev, "altsvc") == 0) {
+      scr_http2_session_on_altsvc(s, scr_dyn_listener_closure_fn(args[1], (void *)&scr_h2_dyn_fire_altsvc), (ScrH2AltsvcFn)&scr_h2_dyn_fire_altsvc, once);
+    } else if (strcmp(ev, "origin") == 0) {
+      scr_http2_session_on_origin(s, scr_dyn_listener_closure_fn(args[1], (void *)&scr_h2_dyn_fire_origin), (ScrH2OriginFn)&scr_h2_dyn_fire_origin, once);
     } else if (strcmp(ev, "ping") == 0) {
       scr_http2_session_on_ping(s, scr_dyn_listener_closure_data(args[1]), (ScrNetDataFn)&scr_dyn_listener_fire_data, once);
     } else if (strcmp(ev, "timeout") == 0) {
@@ -7128,6 +7339,8 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
     if (answer == SCR_H2_PING_NOT_OPEN) return scr_dyn_undefined();
     return scr_dyn_new_bool(answer == SCR_H2_PING_SENT);
   }
+  if (strcmp(method, "altsvc") == 0) return scr_h2_session_altsvc_dyn(s, args, argc);
+  if (strcmp(method, "origin") == 0) return scr_h2_session_origin_dyn(s, args, argc);
   if (strcmp(method, "setTimeout") == 0) {
     /* Node's Http2Session.setTimeout from a checked-dynamic session: the
      * same two shapes as the typed lowering (msecs alone, or a callback that
@@ -7141,8 +7354,7 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
     return scr_dyn_retain(self);
   }
   if (strcmp(method, "unref") == 0 || strcmp(method, "goaway") == 0 ||
-      strcmp(method, "setLocalWindowSize") == 0 ||
-      strcmp(method, "altsvc") == 0 || strcmp(method, "origin") == 0) {
+      strcmp(method, "setLocalWindowSize") == 0) {
     scr_h2_dyn_refuse_call(method, "Http2Session");
     return NULL;
   }
@@ -7197,6 +7409,375 @@ static const ScrDynHandleOps scr_h2_dynh_session_ops = {
   &scr_h2_dynh_session_invoke, &scr_h2_dynh_session_get, &scr_h2_dynh_session_set, NULL,
 };
 
+/* ── ALTSVC and ORIGIN (RFC 7838, RFC 8336) ─────────────────────────── */
+
+/* Node's ALTSVC and ORIGIN frames cap at kMaxALTSVC = 2^14 - 2 bytes. */
+#define SCR_H2_MAX_ALTSVC (16382.0)
+
+/* Node's getURLOrigin: `new URL(value).origin`. Path, query, userinfo, a
+ * mixed-case host and default ports all canonicalize away; an unparsable
+ * string throws ERR_INVALID_URL and an opaque origin answers "null". +1,
+ * NULL with the exception pending. */
+static ScrStr *scr_h2_origin_canonical(ScrStr *origin /*borrowed*/) {
+  ScrDyn *parsed = scr_url_parse(origin); /* +1; the null kind for an invalid URL */
+  if (parsed->kind == SCR_DYN_NULL) {
+    scr_dyn_release(parsed);
+    static const char text[] = "Invalid URL";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
+    return NULL;
+  }
+  ScrStr *canonical = scr_url_origin((ScrUrl *)parsed->v.handle.ptr);
+  scr_dyn_release(parsed);
+  return canonical;
+}
+
+static bool scr_h2_origin_is_null(const ScrStr *origin) {
+  return origin->len == 4 && memcmp(origin->data, "null", 4) == 0;
+}
+
+/* The "origin" member of an object argument (a URL answers its origin
+ * getter); NULL when the value is not an object. +1; *temp carries the
+ * materialized value for a typed reference (+1, nullable). */
+static ScrDyn *scr_h2_origin_member(const ScrDyn *value, ScrDyn **temp) {
+  *temp = NULL;
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    *temp = scr_dyn_typed_ref_materialize(value);
+    if (*temp == NULL) return NULL;
+    value = *temp;
+  }
+  switch (value->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_ARR:
+  case SCR_DYN_HANDLE:
+  case SCR_DYN_PROXY:
+    return scr_dyn_obj_read(value, "origin", 6);
+  default:
+    return NULL;
+  }
+}
+
+/* The validated origin a session.origin() argument names: a string goes
+ * through the URL parser, an object (URL included) contributes its "origin"
+ * member verbatim. +1, NULL with the exception pending. */
+static ScrStr *scr_h2_origin_value(const ScrDyn *value /*borrowed*/) {
+  if (value->kind == SCR_DYN_STR) return scr_h2_origin_canonical(value->v.str);
+  if (value->kind == SCR_DYN_NULL) {
+    scr_dyn_arg_type_fail("origin", "of type string", value);
+    return NULL;
+  }
+  ScrDyn *temp = NULL;
+  ScrDyn *member = scr_h2_origin_member(value, &temp);
+  if (member == NULL) {
+    if (temp != NULL) scr_dyn_release(temp);
+    scr_dyn_arg_type_fail("origin", "of type string", value);
+    return NULL;
+  }
+  ScrStr *origin = NULL;
+  if (member->kind == SCR_DYN_STR) {
+    origin = scr_str_retain(member->v.str);
+  } else {
+    scr_dyn_arg_type_fail("origin", "of type string", member);
+  }
+  scr_dyn_release(member);
+  if (temp != NULL) scr_dyn_release(temp);
+  return origin;
+}
+
+static void scr_h2_throw_invalid_session(void) {
+  static const char text[] = "The session has been destroyed";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_INVALID_SESSION");
+}
+
+static void scr_h2_throw_altsvc_invalid_origin(void) {
+  static const char text[] = "HTTP/2 ALTSVC frames require a valid origin";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1,
+                           "ERR_HTTP2_ALTSVC_INVALID_ORIGIN");
+}
+
+static void scr_h2_throw_origin_invalid(void) {
+  static const char text[] = "HTTP/2 ORIGIN frames require a valid origin";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_HTTP2_INVALID_ORIGIN");
+}
+
+/* altsvc()'s originOrStream once validated: an origin string (+1) or a
+ * stream id. */
+typedef struct ScrH2AltSvcArg {
+  ScrStr *origin;
+  double stream_id;
+} ScrH2AltSvcArg;
+
+/* Node's altsvc() originOrStream rules: a string canonicalizes and needs a
+ * non-opaque origin, a number is a stream id in (0, 2^32), undefined sends
+ * no origin, and an object (URL included) contributes its "origin" member
+ * verbatim. false with the exception pending. */
+static bool scr_h2_altsvc_origin_arg(const ScrDyn *value /*borrowed*/, ScrH2AltSvcArg *out) {
+  out->origin = NULL;
+  out->stream_id = 0;
+  switch (value->kind) {
+  case SCR_DYN_STR: {
+    ScrStr *canonical = scr_h2_origin_canonical(value->v.str);
+    if (canonical == NULL) return false;
+    if (scr_h2_origin_is_null(canonical)) {
+      scr_str_release(canonical);
+      scr_h2_throw_altsvc_invalid_origin();
+      return false;
+    }
+    out->origin = canonical;
+    return true;
+  }
+  case SCR_DYN_NUM: {
+    double stream_id = value->v.num;
+    if (!(stream_id == stream_id && stream_id > 0 && stream_id < 4294967296.0 &&
+          stream_id == (double)(uint32_t)stream_id)) {
+      ScrStr *received = scr_num_to_string_radix_f64(stream_id, 10);
+      char msg[192];
+      int n = snprintf(msg, sizeof msg,
+                       "The value of \"originOrStream\" is out of range. It must be > 0 && < "
+                       "4294967296. Received %s",
+                       received->data);
+      scr_str_release(received);
+      scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)n, "ERR_OUT_OF_RANGE");
+      return false;
+    }
+    out->stream_id = stream_id;
+    return true;
+  }
+  case SCR_DYN_UNDEF:
+    return true;
+  default: {
+    ScrDyn *temp = NULL;
+    ScrDyn *member = scr_h2_origin_member(value, &temp);
+    if (member == NULL || member->kind != SCR_DYN_STR) {
+      if (member != NULL) scr_dyn_release(member);
+      if (temp != NULL) scr_dyn_release(temp);
+      scr_dyn_arg_type_fail("originOrStream", "of type string, number, URL, or object", value);
+      return false;
+    }
+    if (scr_h2_origin_is_null(member->v.str) || member->v.str->len == 0) {
+      scr_dyn_release(member);
+      if (temp != NULL) scr_dyn_release(temp);
+      scr_h2_throw_altsvc_invalid_origin();
+      return false;
+    }
+    out->origin = scr_str_retain(member->v.str);
+    scr_dyn_release(member);
+    if (temp != NULL) scr_dyn_release(temp);
+    return true;
+  }
+  }
+}
+
+/* The ALTSVC payload once both arguments validate: the alt string is a
+ * quoted-string body and both fit the frame cap. `origin` moves. */
+static void scr_h2_altsvc_send(ScrH2Session *s, ScrStr *alt /*borrowed*/, double stream_id,
+                                ScrStr *origin /*+1, moved*/) {
+  for (size_t i = 0; i < alt->len; i++) {
+    unsigned char c = (unsigned char)alt->data[i];
+    if (c == 0x09 || (c >= 0x20 && c <= 0x5b) || (c >= 0x5d && c <= 0x7e) || c >= 0x80) continue;
+    if (origin != NULL) scr_str_release(origin);
+    static const char text[] = "Invalid character in alt";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_CHAR");
+    return;
+  }
+  size_t olen = origin != NULL ? origin->len : 0;
+  if ((double)(alt->len + olen) > SCR_H2_MAX_ALTSVC) {
+    if (origin != NULL) scr_str_release(origin);
+    static const char text[] = "HTTP/2 ALTSVC frames are limited to 16382 bytes";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_HTTP2_ALTSVC_LENGTH");
+    return;
+  }
+  ScrH2Buf payload = {0};
+  uint8_t head[2] = { (uint8_t)(olen >> 8), (uint8_t)olen };
+  scr_h2_buf_put(&payload, head, 2);
+  if (olen > 0) scr_h2_buf_put(&payload, origin->data, olen);
+  scr_h2_buf_put(&payload, alt->data, alt->len);
+  int32_t id = stream_id > 0 && stream_id <= 0x7fffffffu ? (int32_t)(uint32_t)stream_id : 0;
+  scr_h2_send_frame(s, SCR_H2_F_ALTSVC, 0, id, payload.data, payload.len);
+  free(payload.data);
+  if (origin != NULL) scr_str_release(origin);
+}
+
+void scr_http2_session_altsvc(ScrH2Session *s, ScrStr *alt /*borrowed*/,
+                               const ScrDyn *origin_or_stream /*borrowed*/) {
+  if (s->destroyed) {
+    scr_h2_throw_invalid_session();
+    return;
+  }
+  if (scr_exc_pending()) return;
+  ScrH2AltSvcArg arg;
+  const ScrDyn *value = origin_or_stream != NULL ? origin_or_stream : scr_dyn_undefined();
+  if (!scr_h2_altsvc_origin_arg(value, &arg)) return;
+  scr_h2_altsvc_send(s, alt, arg.stream_id, arg.origin);
+}
+
+/* Node's origin() validates every argument, then sends one ORIGIN frame. */
+static void scr_h2_session_origin_args(ScrH2Session *s, ScrDyn *const *args, size_t argc) {
+  if (s->destroyed) {
+    scr_h2_throw_invalid_session();
+    return;
+  }
+  if (scr_exc_pending() || argc == 0) return;
+  ScrStr **list = (ScrStr **)calloc(argc, sizeof *list);
+  size_t total = 0;
+  bool ok = true;
+  for (size_t i = 0; i < argc; i++) {
+    ScrStr *origin = scr_h2_origin_value(args[i]); /* +1, NULL keeps the error pending */
+    if (origin == NULL) {
+      ok = false;
+      break;
+    }
+    if (scr_h2_origin_is_null(origin)) {
+      scr_str_release(origin);
+      scr_h2_throw_origin_invalid();
+      ok = false;
+      break;
+    }
+    total += origin->len;
+    list[i] = origin;
+  }
+  if (ok && (double)total > SCR_H2_MAX_ALTSVC) {
+    static const char text[] = "HTTP/2 ORIGIN frames are limited to 16382 bytes";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_HTTP2_ORIGIN_LENGTH");
+    ok = false;
+  }
+  if (ok) {
+    ScrH2Buf payload = {0};
+    for (size_t i = 0; i < argc; i++) {
+      ScrStr *origin = list[i];
+      uint8_t head[2] = { (uint8_t)(origin->len >> 8), (uint8_t)origin->len };
+      scr_h2_buf_put(&payload, head, 2);
+      scr_h2_buf_put(&payload, origin->data, origin->len);
+    }
+    if (payload.len > 0) scr_h2_send_frame(s, SCR_H2_F_ORIGIN, 0, 0, payload.data, payload.len);
+    free(payload.data);
+  }
+  for (size_t i = 0; i < argc; i++) {
+    if (list[i] != NULL) scr_str_release(list[i]);
+  }
+  free(list);
+}
+
+/* The dynamic handle entries: the argument kinds and order are Node's. */
+static ScrDyn *scr_h2_session_altsvc_dyn(ScrH2Session *s, ScrDyn *const *args, size_t argc) {
+  if (s->destroyed) {
+    scr_h2_throw_invalid_session();
+    return NULL;
+  }
+  if (scr_exc_pending()) return NULL;
+  const ScrDyn *alt = argc > 0 ? args[0] : scr_dyn_undefined();
+  const ScrDyn *origin = argc > 1 ? args[1] : scr_dyn_undefined();
+  ScrH2AltSvcArg arg;
+  if (!scr_h2_altsvc_origin_arg(origin, &arg)) return NULL;
+  if (alt->kind != SCR_DYN_STR) {
+    if (arg.origin != NULL) scr_str_release(arg.origin);
+    scr_dyn_arg_type_fail("alt", "of type string", alt);
+    return NULL;
+  }
+  scr_h2_altsvc_send(s, alt->v.str, arg.stream_id, arg.origin);
+  return scr_exc_pending() ? NULL : scr_dyn_undefined();
+}
+
+static ScrDyn *scr_h2_session_origin_dyn(ScrH2Session *s, ScrDyn *const *args, size_t argc) {
+  scr_h2_session_origin_args(s, args, argc);
+  return scr_exc_pending() ? NULL : scr_dyn_undefined();
+}
+
+void scr_http2_session_origin(ScrH2Session *s, ScrArr *origins /*borrowed*/) {
+  size_t n = origins != NULL ? (size_t)scr_arr_len(origins) : 0;
+  ScrDyn **args = n > 0 ? (ScrDyn **)calloc(n, sizeof *args) : NULL;
+  for (size_t i = 0; i < n; i++) {
+    ScrStr *origin = scr_arr_get_ref(origins, (double)i); /* +1 */
+    args[i] = scr_dyn_new_str(origin);                    /* boxing retains it */
+    scr_str_release(origin);
+  }
+  scr_h2_session_origin_args(s, args, n);
+  for (size_t i = 0; i < n; i++) scr_dyn_release(args[i]);
+  free(args);
+}
+
+/* Fire the ALTSVC list: (alt +1, origin +1, streamId). */
+static void scr_h2_fire_altsvc(ScrH2Session *s, ScrStr *alt, ScrStr *origin, double stream_id) {
+  if (s->altsvc_ls.n == 0) return;
+  ScrNetL *snap;
+  size_t n = scr_net_ls_snapshot(&s->altsvc_ls, &snap);
+  scr_dyn_this_push(s, SCR_DYNH_H2_SESSION);
+  for (size_t i = 0; i < n; i++) {
+    if (!scr_exc_pending()) {
+      ((ScrH2AltsvcFn)snap[i].fn)(snap[i].cb, scr_str_retain(alt), scr_str_retain(origin),
+                                   stream_id);
+    }
+    scr_closure_release(snap[i].cb);
+  }
+  scr_dyn_this_pop();
+  free(snap);
+}
+
+static void scr_h2_fire_origin(ScrH2Session *s, ScrArr *origins) {
+  if (s->origin_ls.n == 0) return;
+  ScrNetL *snap;
+  size_t n = scr_net_ls_snapshot(&s->origin_ls, &snap);
+  scr_dyn_this_push(s, SCR_DYNH_H2_SESSION);
+  for (size_t i = 0; i < n; i++) {
+    if (!scr_exc_pending()) {
+      ((ScrH2OriginFn)snap[i].fn)(snap[i].cb, scr_arr_retain(origins));
+    }
+    scr_closure_release(snap[i].cb);
+  }
+  scr_dyn_this_pop();
+  free(snap);
+}
+
+void scr_http2_session_on_altsvc(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH2AltsvcFn fn,
+                                  bool once) {
+  if (s->close_emitted) {
+    scr_closure_release(cb);
+    return;
+  }
+  scr_net_ls_add(&s->altsvc_ls, cb, (void *)fn, once);
+}
+
+void scr_http2_session_on_origin(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH2OriginFn fn,
+                                  bool once) {
+  if (s->close_emitted) {
+    scr_closure_release(cb);
+    return;
+  }
+  scr_net_ls_add(&s->origin_ls, cb, (void *)fn, once);
+}
+
+/* The typed-listener thunks: Node passes (alt, origin, streamId) and an
+ * origins string[]; a shorter listener releases the values it does not
+ * take, a zero-argument one releases all of them. */
+void scr_http2_altsvc_thunk3(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id) {
+  ((void (*)(ScrClosure *, ScrStr *, ScrStr *, double))cb->fn)(cb, alt, origin, stream_id);
+}
+
+void scr_http2_altsvc_thunk2(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id) {
+  (void)stream_id;
+  ((void (*)(ScrClosure *, ScrStr *, ScrStr *))cb->fn)(cb, alt, origin);
+}
+
+void scr_http2_altsvc_thunk1(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id) {
+  (void)stream_id;
+  scr_str_release(origin);
+  ((void (*)(ScrClosure *, ScrStr *))cb->fn)(cb, alt);
+}
+
+void scr_http2_altsvc_thunk0(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id) {
+  (void)stream_id;
+  scr_str_release(alt);
+  scr_str_release(origin);
+  ((void (*)(ScrClosure *))cb->fn)(cb);
+}
+
+void scr_http2_origin_thunk(ScrClosure *cb, ScrArr *origins) {
+  ((void (*)(ScrClosure *, ScrArr *))cb->fn)(cb, origins);
+}
+
+void scr_http2_origin_thunk0(ScrClosure *cb, ScrArr *origins) {
+  scr_arr_release(origins);
+  ((void (*)(ScrClosure *))cb->fn)(cb);
+}
 /* Http2ServerResponse.statusMessage is always "" and a read or write emits
  * Node's one-time UnsupportedWarning (RFC 7540 has no reason phrase). The
  * report runs on the next tick, as process.emitWarning's listeners do. */

@@ -1474,7 +1474,7 @@ function dataModuleEdgesOf7(sf: ts.SourceFile): DataModuleEdge7[] {
   const edges: DataModuleEdge7[] = [];
   const attributeType = (attributes: ts.ImportAttributes | undefined): string | undefined => {
     if (attributes === undefined) return undefined;
-    for (const element of attributes.elements?.nodes ?? []) {
+    for (const element of attributes.attributes?.nodes ?? []) {
       if (
         ts.isIdentifier(element.name) &&
         element.name.text === "type" &&
@@ -1515,7 +1515,7 @@ function dataModuleEdgesOf7(sf: ts.SourceFile): DataModuleEdge7[] {
     ) {
       edges.push({
         url: node.moduleSpecifier.text,
-        typeAttribute: ts.isImportDeclaration(node) ? attributeType(node.attributes) : undefined,
+        typeAttribute: attributeType(node.attributes),
       });
       return undefined;
     }
@@ -1547,15 +1547,24 @@ function dataModuleRoots7(
 ): { roots: string[]; paths: Record<string, string[]> } {
   const roots: string[] = [];
   const paths: Record<string, string[]> = {};
+  /* A data: URL is one module however many sources import it: Node keys the
+   * module cache by the URL, so its state and side effects are shared. The
+   * first importer's directory names the virtual file every later importer
+   * resolves to. */
+  const byUrl = new Map<string, string>();
   const known = new Set(program.getSourceFileNames().map((name) => tsgoPath(resolve(name))));
   for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     for (const edge of dataModuleEdgesOf7(sf)) {
-      const decoded = decodeDataModuleUrl(edge.url, edge.typeAttribute);
-      if (!("kind" in decoded)) continue;
-      const path = tsgoPath(dataModuleVirtualPath(dirname(sf.fileName), decoded));
-      host.addVirtualFile(path, decoded.text);
-      if (!known.has(path)) roots.push(path);
+      let path = byUrl.get(edge.url);
+      if (path === undefined) {
+        const decoded = decodeDataModuleUrl(edge.url, edge.typeAttribute);
+        if (!("kind" in decoded)) continue;
+        path = tsgoPath(dataModuleVirtualPath(dirname(sf.fileName), decoded));
+        byUrl.set(edge.url, path);
+        host.addVirtualFile(path, decoded.text);
+        if (!known.has(path)) roots.push(path);
+      }
       // The checker resolves the URL through the same project mapping, so
       // the module it sees is the one the lowering links (a specifier with a
       // scheme is never a file a resolver finds on disk).
@@ -8056,6 +8065,14 @@ function resolveImport7(
   // virtual path the scanner registered (data-module.ts), beside the
   // importing file.
   if (specifier.startsWith("data:")) {
+    // One module per URL (Node's cache key): find the virtual file wherever
+    // the first importer registered it, not beside this importer.
+    for (const name of program.getSourceFileNames()) {
+      if (dataModuleUrlOfVirtualPath(name) === specifier) {
+        const virtual = program.getSourceFile(name);
+        if (virtual !== undefined) return virtual;
+      }
+    }
     for (const path of dataModuleVirtualPaths(dirname(from.fileName), specifier)) {
       const virtual = program.getSourceFile(path);
       if (virtual !== undefined) return virtual;

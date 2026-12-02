@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/data-url-json-static/reexport.mjs",
+  "<repo>/tests/corpus/data-url-json-static/main.mjs"
+ ],
+ "diags": []
+}

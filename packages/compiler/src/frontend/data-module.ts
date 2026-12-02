@@ -33,12 +33,35 @@ function invalidUrl(): DataModuleError {
   return { name: "TypeError", code: "ERR_INVALID_URL", message: "Invalid URL" };
 }
 
-function decodeBody(body: string): string | null {
-  try {
-    return decodeURIComponent(body);
-  } catch {
-    return null;
+const HEX = /^[0-9A-Fa-f]$/;
+
+/** Percent-decode a URL's body the way the URL parser does: a percent sign
+ * followed by two hex digits is a byte, and every other percent sign is a
+ * literal one. The bytes are then decoded as UTF-8, where an invalid sequence
+ * becomes U+FFFD instead of rejecting the URL (Node loads such sources). */
+function decodeBody(body: string): string {
+  const parts: Buffer[] = [];
+  let literal = "";
+  const flush = (): void => {
+    if (literal.length > 0) {
+      parts.push(Buffer.from(literal, "utf8"));
+      literal = "";
+    }
+  };
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    if (ch === "%" && i + 2 < body.length && HEX.test(body[i + 1]!) && HEX.test(body[i + 2]!)) {
+      flush();
+      parts.push(Buffer.of(parseInt(body.slice(i + 1, i + 3), 16)));
+      i += 2;
+      continue;
+    }
+    const code = body.codePointAt(i)!;
+    literal += String.fromCodePoint(code);
+    if (code > 0xffff) i++;
   }
+  flush();
+  return Buffer.concat(parts).toString("utf8");
 }
 
 /** Node's answer for one `data:` specifier: the module it carries, or the
@@ -49,32 +72,27 @@ export function decodeDataModuleUrl(
   typeAttribute?: string,
 ): DataModule | DataModuleError {
   if (!url.startsWith("data:")) return invalidUrl();
-  const comma = url.indexOf(",");
+  // The URL parser ends the data at the first fragment marker; the fragment is
+  // not part of the module source.
+  const hash = url.indexOf("#");
+  const spec = hash < 0 ? url : url.slice(0, hash);
+  const comma = spec.indexOf(",");
   if (comma < 0) return invalidUrl();
-  const media = url.slice("data:".length, comma);
-  const body = url.slice(comma + 1);
+  const media = spec.slice("data:".length, comma);
+  const body = spec.slice(comma + 1);
   const params = media.split(";").map((part) => part.trim());
   const base64 = params.length > 1 && params[params.length - 1]!.toLowerCase() === "base64";
   const mime = params[0] === undefined ? "" : params[0].toLowerCase();
-  let text: string | null;
+  let text: string;
   if (base64) {
-    const encoded = params.slice(1, -1).length === 0 ? body : body;
+    // The payload is percent-decoded first (so %3D supplies base64 padding),
+    // then base64-decoded; whitespace is ignored and a missing final padding
+    // is accepted, as in Node. Any other character makes the URL invalid.
+    const encoded = decodeBody(body);
     if (!/^[A-Za-z0-9+/=\s]*$/.test(encoded)) return invalidUrl();
-    try {
-      text = Buffer.from(encoded, "base64").toString("utf8");
-    } catch {
-      return invalidUrl();
-    }
-    // Node treats a string it cannot decode as an invalid URL, not as a
-    // silently truncated body.
-    if (
-      Buffer.from(text, "utf8").toString("base64").replace(/=+$/, "") !==
-      Buffer.from(encoded.replace(/\s/g, ""), "base64").toString("base64").replace(/=+$/, "")
-    )
-      return invalidUrl();
+    text = Buffer.from(encoded, "base64").toString("utf8");
   } else {
     text = decodeBody(body);
-    if (text === null) return invalidUrl();
   }
   if (ESM_TYPES.has(mime)) {
     if (typeAttribute !== undefined && typeAttribute !== "javascript")

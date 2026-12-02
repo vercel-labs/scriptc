@@ -70,6 +70,9 @@ export function probeNodeImportRefusal(
   host: NpmGraphHost = realNpmGraphHost,
 ): NodeImportRefusal | null {
   if (specifier.startsWith("#") || specifier.startsWith("node:")) return null;
+  // A data: URL is a URL Node loads, not a package name: the compiler serves
+  // it as a virtual module (data-module.ts), so it is never a missing package.
+  if (specifier.startsWith("data:")) return null;
   const name = packageNameOf(specifier);
   // A package the project marks never loaded resolves like a missing one.
   if (isUnloadedPackage(specifier)) {

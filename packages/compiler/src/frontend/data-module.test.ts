@@ -45,6 +45,29 @@ describe("decodeDataModuleUrl", () => {
     expect(await nodeAnswer(url)).toEqual({ ok: true, text: "43" });
   });
 
+  test("a literal percent sign and percent-escaped padding decode as Node reads them", async () => {
+    const literal = "data:text/javascript,export default '100%';";
+    expect((decodeDataModuleUrl(literal) as DataModule).text).toBe("export default '100%';");
+    expect(await nodeAnswer(literal)).toEqual({ ok: true, text: '"100%"' });
+    const padding = "data:text/javascript;base64,ZXhwb3J0IGRlZmF1bHQgNzs%3D";
+    expect((decodeDataModuleUrl(padding) as DataModule).text).toBe("export default 7;");
+    expect(await nodeAnswer(padding)).toEqual({ ok: true, text: "7" });
+  });
+
+  test("invalid UTF-8 in the body becomes U+FFFD instead of rejecting the URL", async () => {
+    const url = "data:text/javascript,// %FF%FE%0Aexport default 'q';";
+    const module = decodeDataModuleUrl(url) as DataModule;
+    expect(module.text).toBe("// \uFFFD\uFFFD\nexport default 'q';");
+    expect(await nodeAnswer(url)).toEqual({ ok: true, text: '"q"' });
+  });
+
+  test("the fragment is not part of the module source", async () => {
+    const url = "data:text/javascript,export default 'frag';#fragment";
+    const module = decodeDataModuleUrl(url) as DataModule;
+    expect(module.text).toBe("export default 'frag';");
+    expect(await nodeAnswer(url)).toEqual({ ok: true, text: '"frag"' });
+  });
+
   test("JSON needs Node's import attribute", async () => {
     const url = "data:application/json,%7B%22a%22%3A1%7D";
     const module = decodeDataModuleUrl(url);

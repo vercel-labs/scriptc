@@ -1,0 +1,9 @@
+{
+ "order": [
+  "<repo>/tests/corpus/data-url-shared-module/a/.scriptc-data/646174613a746578742f6a6176617363726970742c636f6e736f6c652e6c6f6728277369646527293b6578706f7274206c6574206e3d303b6578706f72742066756e6374696f6e20696e6328297b72657475726e202b2b6e7d.mjs",
+  "<repo>/tests/corpus/data-url-shared-module/a/one.mjs",
+  "<repo>/tests/corpus/data-url-shared-module/b/two.mjs",
+  "<repo>/tests/corpus/data-url-shared-module/main.mjs"
+ ],
+ "diags": []
+}

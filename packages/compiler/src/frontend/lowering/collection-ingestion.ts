@@ -750,7 +750,7 @@ export function lowerCollectionIteratorFirstValue(
   const mapRef = (): IrExpr => varRef(source.id, collection, loc);
   const ixRef = (): IrExpr => varRef(index.id, F64, loc);
   const intrinsic = (
-    method: "iterCount" | "iterLive" | "iterKey" | "iterValue",
+    method: "iterCount" | "iterStart" | "iterLive" | "iterKey" | "iterValue",
     type: IrType,
     args: IrExpr[],
   ): IrExpr => ({ kind: "mapIntrinsic", method, receiver: mapRef(), args, type, loc });
@@ -782,7 +782,12 @@ export function lowerCollectionIteratorFirstValue(
       },
       loc,
     },
-    { kind: "varDecl", localId: index.id, init: numLit(0, loc), loc },
+    /* Start at the runtime's first live entry, not at index 0: the runtime
+     * keeps the deleted prefix's end in the map header (scr_map_iter_start,
+     * scr_map_iter_skip), so a map drained from the front — a FIFO queue or
+     * an LRU cache reading its first key after every delete — walks each
+     * tombstone once instead of rescanning the whole prefix per read. */
+    { kind: "varDecl", localId: index.id, init: intrinsic("iterStart", F64, []), loc },
     {
       kind: "while",
       cond: {

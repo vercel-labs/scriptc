@@ -675,6 +675,10 @@ static ScrBytes *scr_stdin_take(size_t n) {
       }
     }
   }
+  /* Node's stdin yields Buffers: read() and a for-await iteration get the
+   * same Buffer brand a 'data' chunk carries, which string conversion uses
+   * to decode UTF-8 instead of joining the elements. */
+  out->is_buffer = true;
   memmove(scr_stdin_held, scr_stdin_held + used, (scr_stdin_nheld - used) * sizeof *scr_stdin_held);
   scr_stdin_nheld -= used;
   scr_stdin_buffered -= n;
@@ -1135,6 +1139,8 @@ static void scr_stdin_deliver(ScrBytes *chunk) {
 }
 
 static void scr_stdin_deliver_parts(ScrBytes *chunk, ScrStr *text) {
+  /* Every chunk handed to a stdin consumer is a Buffer, as in Node. */
+  if (chunk != NULL) chunk->is_buffer = true;
   if (scr_stdin_ndata > 0) {
     size_t nd = scr_stdin_ndata;
     ScrStdinDataL *snap = malloc(nd * sizeof *snap);
@@ -1174,8 +1180,6 @@ static void scr_stdin_deliver_parts(ScrBytes *chunk, ScrStr *text) {
   } else if (scr_stdin_waiter && chunk != NULL) {
     ScrPromise *p = scr_stdin_waiter;
     scr_stdin_waiter = NULL;
-    /* Node's stdin yields Buffers. */
-    chunk->is_buffer = true;
     scr_promise_fulfill_ref(p, scr_bytes_retain(chunk), scr_bytes_retain_v,
                              scr_bytes_release_v, NULL);
     scr_promise_release(p);

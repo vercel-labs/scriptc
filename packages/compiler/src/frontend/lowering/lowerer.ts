@@ -18406,7 +18406,10 @@ export class Lowerer {
   /** All diagnostics land here; while a generic instance body is lowering,
    * the instantiation context is appended so the user knows which concrete
    * types made the (source-anchored) construct fail. */
-  pushDiag(diag: ScrDiagnostic): void {
+  /** Stores `diag` (cloned with the instantiation context appended when one
+   * is active) and answers the diagnostic as stored: its identity is what a
+   * later fence reads, so a site that marks a diagnostic marks this one. */
+  pushDiag(diag: ScrDiagnostic): ScrDiagnostic {
     const d = this.instantiationContext
       ? { ...diag, message: `${diag.message} (${this.instantiationContext})` }
       : diag;
@@ -18428,11 +18431,11 @@ export class Lowerer {
     if (this.diagSink) {
       if (pending && d !== diag) this.pendingFlushes.set(d, pending);
       this.diagSink.push(d);
-      return;
+      return d;
     }
     // A probe's copy of a declaration's flushed diagnostics, committed
     // after a flush retry registered the declaration: nothing to report.
-    if (pending && this.retriedSymbols.has(pending.symbol)) return;
+    if (pending && this.retriedSymbols.has(pending.symbol)) return d;
     if (pending) {
       this.commitFlush(pending.symbol, pending.source);
       const group = this.rejectedGroups.get(pending.symbol);
@@ -18451,9 +18454,10 @@ export class Lowerer {
           p.message === d.message,
       )
     ) {
-      return;
+      return d;
     }
     this.diags.push(d);
+    return d;
   }
 
   /** The module's Node island record: the collected module tree, with each
@@ -18577,8 +18581,7 @@ export class Lowerer {
     hintOverride?: string,
   ): never {
     const diag = unsupportedDiag(code, locOf(node), featureOverride, hintOverride);
-    this.pushDiag(diag);
-    this.typeErrorFenceDiags.add(diag);
+    this.typeErrorFenceDiags.add(this.pushDiag(diag));
     throw new PoisonError();
   }
 
@@ -20360,8 +20363,7 @@ export class Lowerer {
         locOf(node),
         this.unionWidthAmbiguity(actual, expected) ?? undefined,
       );
-      this.pushDiag(unionDiag);
-      this.typeErrorFenceDiags.add(unionDiag);
+      this.typeErrorFenceDiags.add(this.pushDiag(unionDiag));
       throw new PoisonError();
     }
     if (containsRecord(actual) || containsRecord(expected)) {
@@ -20378,8 +20380,7 @@ export class Lowerer {
         locOf(node),
         detail,
       );
-      this.pushDiag(recordDiag);
-      this.typeErrorFenceDiags.add(recordDiag);
+      this.typeErrorFenceDiags.add(this.pushDiag(recordDiag));
       throw new PoisonError();
     }
     // Instances of two unrelated classes: class identity is nominal here,

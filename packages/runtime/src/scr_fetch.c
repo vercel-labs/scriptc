@@ -100,6 +100,12 @@ struct SfCollector {
   SfHeaders *blob_headers;
   /* The body already held every byte it will have when the read began. */
   bool buffered;
+  /* The body was empty and still open when the read began: Node's reader
+   * settles such a read a job after the close, not inside the close call,
+   * so a Content-Type set by a microtask queued before the close applies. */
+  bool empty_open;
+  /* A chunk reached the collector while the read was active. */
+  bool saw_chunk;
 };
 
 static SfHeaders *sf_headers_retain(SfHeaders *h);
@@ -1286,6 +1292,7 @@ static void sf_reader_reject_all(SfReader *r, ScrDyn *reason) {
 }
 
 static void sf_collector_append(SfCollector *c, const ScrBytes *bytes) {
+  c->saw_chunk = true;
   if (bytes->len == 0) return;
   if (c->len > SIZE_MAX - bytes->len) sf_oom();
   size_t need = c->len + bytes->len;
@@ -1902,7 +1909,13 @@ static void sf_collector_finish(SfStream *s) {
   SfCollector *c = s->collector;
   if (!c) return;
   s->collector = NULL;
-  if (!c->buffered) {
+  /* An empty body that was still open when the read began settles on a
+   * job, like a buffered one: closing its controller must not settle the
+   * read inside the close call, where a queued microtask's header write
+   * would be missed. A body that delivered a chunk keeps settling where
+   * that chunk is processed. */
+  bool synchronous = !c->buffered && (c->saw_chunk || !c->empty_open);
+  if (synchronous) {
     sf_collector_settle_react(c, NULL);
     sf_collector_free(c);
     return;
@@ -2959,6 +2972,8 @@ static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_head
    * ended. A body still being produced settles where its last chunk is
    * processed instead. */
   c->buffered = s->buffered_body || s->queued > 0 || s->closed;
+  c->empty_open = !s->buffered_body && s->queued == 0 && !s->closed;
+  c->saw_chunk = false;
   s->collector = c;
   sf_stream_drain(s);
   /* The collector reads to the end: a queue it emptied asks the source

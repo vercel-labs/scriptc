@@ -12,3 +12,5 @@ Object.defineProperty(value, "x", {
   },
 });
 console.log(value.x);
+
+export {};

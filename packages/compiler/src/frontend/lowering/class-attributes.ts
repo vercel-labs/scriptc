@@ -161,9 +161,12 @@ export function literalAccessorDescriptor(node: ts.Expression): boolean {
     ts.isObjectLiteralExpression(node) &&
     node.properties.nodes.some(
       (property) =>
-        property.name !== undefined &&
-        (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) &&
-        (property.name.text === "get" || property.name.text === "set"),
+        (property.name !== undefined &&
+          (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) &&
+          (property.name.text === "get" || property.name.text === "set")) ||
+        (ts.isShorthandPropertyAssignment(property) &&
+          ts.isIdentifier(property.name) &&
+          (property.name.text === "get" || property.name.text === "set")),
     )
   );
 }

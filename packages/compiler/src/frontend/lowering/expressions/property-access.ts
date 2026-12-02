@@ -6230,6 +6230,18 @@ export function classFieldTarget(
       };
     }
   }
+  if (fieldType && info.bagFields?.has(fieldName)) {
+    // The field lives in the instance's checked-dynamic bag (an untyped
+    // accessor define can replace it): read and write it through the class
+    // capsule so the accessor and the initialized value are the one entry
+    // reflection sees too.
+    return {
+      container: "dynamic",
+      obj: lowerer.coerceToExpected(lowerObjectReceiver(), DYN),
+      field: fieldName,
+      fieldType,
+    };
+  }
   if (fieldType) {
     const obj = lowerObjectReceiver();
     if (

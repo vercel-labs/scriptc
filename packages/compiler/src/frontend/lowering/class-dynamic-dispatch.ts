@@ -4534,6 +4534,100 @@ export class ClassDynamicDispatch {
             const target = varRef("target", DYN, loc);
             const key = varRef("key", DYN, loc);
             const descriptor = varRef("descriptor", DYN, loc);
+            // Whether `key` names a field that still has a native slot in
+            // `target`'s class: those definitions go through the class
+            // view/commit path; a demoted (bag) field, an undeclared key or a
+            // prototype accessor stays in the property bag. The test is a
+            // lifted helper (flat per-class branches) so a large program's
+            // class table does not build one deep expression tree.
+            const nativeFieldHelperName = "%dyn.class.nativeField";
+            let nativeFieldHelper = lowerer.liftedFnNamed(nativeFieldHelperName);
+            if (nativeFieldHelper === undefined) {
+              const hTarget: IrExpr = { kind: "varRef", localId: "target", type: DYN, loc };
+              const hKey: IrExpr = { kind: "varRef", localId: "key", type: DYN, loc };
+              const hBody: IrStmt[] = [];
+              for (const info of lowerer.classes.values()) {
+                const fields = info.def.fields.filter(
+                  (field) =>
+                    isClassOwnEnumerableFieldName(field.name) &&
+                    info.bagFields?.has(field.name) !== true,
+                );
+                if (fields.length === 0) continue;
+                const checks: IrStmt[] = fields.map((field) => ({
+                  kind: "if",
+                  cond: {
+                    kind: "dynScalarEq",
+                    left: hKey,
+                    right: lowerer.coerceToExpected(
+                      { kind: "strLit", value: field.name, type: STRING, loc },
+                      DYN,
+                    ),
+                    type: BOOL,
+                    loc,
+                  },
+                  then: [
+                    {
+                      kind: "return",
+                      value: { kind: "boolLit", value: true, type: BOOL, loc },
+                      loc,
+                    },
+                  ],
+                  else_: null,
+                  loc,
+                }));
+                hBody.push({
+                  kind: "if",
+                  cond: {
+                    kind: "libCall",
+                    fn: "dyn.typedRefIs",
+                    args: [
+                      hTarget,
+                      { kind: "strLit", value: `object:${info.def.name}`, type: STRING, loc },
+                    ],
+                    type: BOOL,
+                    loc,
+                  },
+                  then: [
+                    ...checks,
+                    {
+                      kind: "return",
+                      value: { kind: "boolLit", value: false, type: BOOL, loc },
+                      loc,
+                    },
+                  ],
+                  else_: null,
+                  loc,
+                });
+              }
+              hBody.push({
+                kind: "return",
+                value: { kind: "boolLit", value: false, type: BOOL, loc },
+                loc,
+              });
+              nativeFieldHelper = {
+                name: nativeFieldHelperName,
+                params: [
+                  { localId: "target", name: "target", type: DYN },
+                  { localId: "key", name: "key", type: DYN },
+                ],
+                returnType: BOOL,
+                locals: [
+                  { id: "target", name: "target", type: DYN, mutable: false },
+                  { id: "key", name: "key", type: DYN, mutable: false },
+                ],
+                body: hBody,
+                loc,
+              };
+              lowerer.liftedFns.push(nativeFieldHelper);
+              this.generated.add(nativeFieldHelper);
+            }
+            const nativeField: IrExpr = {
+              kind: "call",
+              callee: nativeFieldHelper.name,
+              args: [target, key],
+              type: BOOL,
+              loc,
+            };
             this.descriptorHelper = {
               name: "%dyn.class.defineProperty",
               params,
@@ -4594,33 +4688,59 @@ export class ClassDynamicDispatch {
                       loc,
                     },
                     {
-                      kind: "return",
-                      value: {
-                        kind: "seqExpr",
-                        stmts: [
-                          {
-                            kind: "exprStmt",
-                            expr: {
-                              ...expr,
-                              args: [
-                                {
-                                  kind: "call",
-                                  callee: this.propertyBag!.name,
-                                  args: [target],
-                                  type: DYN,
-                                  loc,
-                                },
-                                key,
-                                descriptor,
-                              ],
-                            },
+                      kind: "if",
+                      cond: nativeField,
+                      then: [
+                        {
+                          kind: "return",
+                          value: {
+                            kind: "seqExpr",
+                            stmts: [
+                              {
+                                kind: "exprStmt",
+                                expr: { ...expr, args: [target, key, descriptor] },
+                                loc,
+                              },
+                            ],
+                            result: target,
+                            type: DYN,
                             loc,
                           },
-                        ],
-                        result: target,
-                        type: DYN,
-                        loc,
-                      },
+                          loc,
+                        },
+                      ],
+                      else_: [
+                        {
+                          kind: "return",
+                          value: {
+                            kind: "seqExpr",
+                            stmts: [
+                              {
+                                kind: "exprStmt",
+                                expr: {
+                                  ...expr,
+                                  args: [
+                                    {
+                                      kind: "call",
+                                      callee: this.propertyBag!.name,
+                                      args: [target],
+                                      type: DYN,
+                                      loc,
+                                    },
+                                    key,
+                                    descriptor,
+                                  ],
+                                },
+                                loc,
+                              },
+                            ],
+                            result: target,
+                            type: DYN,
+                            loc,
+                          },
+                          loc,
+                        },
+                      ],
                       loc,
                     },
                   ],
@@ -9626,31 +9746,62 @@ export class ClassDynamicDispatch {
         const bag = this.branchPropertyBag(lowerer, info, receiver, true, loc);
         const symbol = symbolMemberKey(lowerer, info, name, loc);
         const key: IrExpr = symbol ?? { kind: "strLit", value: name, type: STRING, loc };
+        const own: IrExpr = {
+          kind: "libCall",
+          fn: symbol ? "dyn.hasOwnComputed" : "dyn.hasOwn",
+          args: [bag, key],
+          type: BOOL,
+          loc,
+        };
+        const bagValue: IrExpr = {
+          kind: "libCall",
+          fn: symbol ? "dyn.reflectGet" : "dyn.bagGet",
+          args: [bag, key, instance],
+          type: DYN,
+          loc,
+        };
+        // A bag entry for a declared field normally mirrors the slot, but an
+        // untyped defineProperty can replace it with an accessor: only an
+        // accessor entry wins over the slot (a materialized view's data
+        // placeholder keeps the slot's value).
+        const descriptor = (): IrExpr => ({
+          kind: "libCall",
+          fn: "dyn.getOwnPropertyDescriptor",
+          args: [bag, symbol ?? lowerer.coerceToExpected(key, DYN)],
+          type: DYN,
+          loc,
+        });
+        const hasKey = (which: string): IrExpr => ({
+          kind: "libCall",
+          fn: "dyn.hasOwn",
+          args: [descriptor(), { kind: "strLit", value: which, type: STRING, loc }],
+          type: BOOL,
+          loc,
+        });
         return [
           {
-            kind: "return",
-            value: {
-              kind: "ternary",
-              cond: {
-                kind: "libCall",
-                fn: symbol ? "dyn.hasOwnComputed" : "dyn.hasOwn",
-                args: [bag, key],
-                type: BOOL,
+            kind: "if",
+            cond: own,
+            then: [
+              {
+                kind: "if",
+                cond: {
+                  kind: "logical",
+                  op: "||",
+                  left: hasKey("get"),
+                  right: hasKey("set"),
+                  type: BOOL,
+                  loc,
+                },
+                then: [{ kind: "return", value: bagValue, loc }],
+                else_: null,
                 loc,
               },
-              then: boxed,
-              else_: {
-                kind: "libCall",
-                fn: symbol ? "dyn.reflectGet" : "dyn.bagGet",
-                args: [bag, key, instance],
-                type: DYN,
-                loc,
-              },
-              type: DYN,
-              loc,
-            },
+            ],
+            else_: null,
             loc,
           },
+          { kind: "return", value: boxed, loc },
         ];
       }
       return [{ kind: "return", value: boxed, loc }];

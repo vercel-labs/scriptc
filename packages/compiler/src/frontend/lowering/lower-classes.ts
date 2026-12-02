@@ -925,6 +925,11 @@ export interface ClassInfo {
    * subclass answers for an inherited erased name through the base chain,
    * the same way `fields` already carries inherited entries. */
   erasedFields?: ReadonlySet<string>;
+  /** Fields an untyped accessor define can replace: they have no native
+   * slot; their values live in the instance's checked-dynamic property bag
+   * (initialized by the constructor), so reflection and typed access see
+   * the accessor the define installs. */
+  bagFields?: ReadonlySet<string>;
   /** OWN fields only (declaration order) with their initializers: the
    * class's constructor runs exactly these — inherited fields initialize in
    * the base constructor, before/via super(). */
@@ -935,6 +940,9 @@ export interface ClassInfo {
     /** A bare JS dyn field defines undefined at its declaration position,
      * even if an earlier initializer or base constructor wrote the slot. */
     undefinedInitializer?: SrcLoc;
+    /** The field lives in the checked-dynamic property bag, not a native
+     * slot: the constructor sets the bag property at this position. */
+    bag?: true;
     /** Redeclared field: initialize the existing slot at this position;
      * no new slot (def.fields excludes it). */
     redeclared?: true;
@@ -2355,6 +2363,52 @@ function inferredEmptyCollectionFieldType(
  * a key becomes a checked-dynamic property instead of a fixed class field,
  * so the accessor replaces the own data property as it does in Node while
  * every other field keeps its layout. */
+/** Whether an Object.defineProperty/defineProperties target can be a class
+ * instance. An object/array literal, a function, or a binding initialized
+ * with one is not: an accessor descriptor on it cannot replace a class
+ * field, so it must not demote unrelated classes that share a field name. */
+function accessorTargetMayBeClass(lowerer: Lowerer, node: ts.Expression | undefined): boolean {
+  const maybe = (expr: ts.Expression | undefined): boolean => {
+    if (expr === undefined) return true;
+    let e = expr;
+    for (;;) {
+      if (
+        ts.isParenthesizedExpression(e) ||
+        ts.isAsExpression(e) ||
+        ts.isSatisfiesExpression(e) ||
+        ts.isNonNullExpression(e)
+      )
+        e = e.expression;
+      else break;
+    }
+    if (
+      ts.isObjectLiteralExpression(e) ||
+      ts.isArrayLiteralExpression(e) ||
+      ts.isFunctionExpression(e) ||
+      ts.isArrowFunction(e) ||
+      ts.isStringLiteralLike(e) ||
+      ts.isNumericLiteral(e) ||
+      e.kind === ts.SyntaxKind.TrueKeyword ||
+      e.kind === ts.SyntaxKind.FalseKeyword ||
+      e.kind === ts.SyntaxKind.NullKeyword
+    )
+      return false;
+    if (ts.isIdentifier(e)) {
+      const symbol = lowerer.checker.getSymbolAtLocation(e);
+      const declarations = symbol?.declarations ?? [];
+      if (declarations.length === 0) return true;
+      return declarations.some((declaration) => {
+        if (ts.isVariableDeclaration(declaration)) return maybe(declaration.initializer);
+        if (ts.isFunctionDeclaration(declaration) || ts.isFunctionExpression(declaration))
+          return false;
+        return true;
+      });
+    }
+    return true;
+  };
+  return maybe(node);
+}
+
 const jsAccessorAllFieldsCache = new WeakMap<Lowerer, boolean>();
 const jsDemotedClassCache = new WeakMap<Lowerer, Set<string>>();
 function jsAccessorAllFields(lowerer: Lowerer): boolean {
@@ -2368,21 +2422,25 @@ function jsAccessorAllFields(lowerer: Lowerer): boolean {
       node.expression.name.text === "defineProperty" &&
       node.arguments.nodes.length >= 3
     ) {
+      if (!accessorTargetMayBeClass(lowerer, node.arguments.nodes[0])) return;
       const key = node.arguments.nodes[1]!;
       const desc = node.arguments.nodes[2]!;
       const accessor =
         ts.isObjectLiteralExpression(desc) &&
         desc.properties.nodes.some(
           (p) =>
-            (ts.isPropertyAssignment(p) || p.kind === ts.SyntaxKind.MethodDeclaration) &&
-            ts.isIdentifier(p.name) &&
-            (p.name.text === "get" || p.name.text === "set"),
+            ((ts.isPropertyAssignment(p) || p.kind === ts.SyntaxKind.MethodDeclaration) &&
+              ts.isIdentifier(p.name) &&
+              (p.name.text === "get" || p.name.text === "set")) ||
+            (ts.isShorthandPropertyAssignment(p) &&
+              ts.isIdentifier(p.name) &&
+              (p.name.text === "get" || p.name.text === "set")),
         );
       if (accessor && !ts.isStringLiteral(key)) all = true;
     }
     ts.forEachChild(node, visit);
   };
-  for (const sf of lowerer.programSourceFiles) if (isJsSourceFile(sf)) visit(sf);
+  for (const sf of lowerer.programSourceFiles) if (!sf.isDeclarationFile) visit(sf);
   jsAccessorAllFieldsCache.set(lowerer, all);
   return all;
 }
@@ -2429,9 +2487,12 @@ function jsAccessorFieldNames(lowerer: Lowerer): ReadonlySet<string> {
     if (!node || !ts.isObjectLiteralExpression(node)) return false;
     return node.properties.nodes.some(
       (p) =>
-        (ts.isPropertyAssignment(p) || p.kind === ts.SyntaxKind.MethodDeclaration) &&
-        ts.isIdentifier(p.name) &&
-        (p.name.text === "get" || p.name.text === "set"),
+        ((ts.isPropertyAssignment(p) || p.kind === ts.SyntaxKind.MethodDeclaration) &&
+          ts.isIdentifier(p.name) &&
+          (p.name.text === "get" || p.name.text === "set")) ||
+        (ts.isShorthandPropertyAssignment(p) &&
+          ts.isIdentifier(p.name) &&
+          (p.name.text === "get" || p.name.text === "set")),
     );
   };
   const visit = (node: ts.Node): void => {
@@ -2442,6 +2503,10 @@ function jsAccessorFieldNames(lowerer: Lowerer): ReadonlySet<string> {
         (method === "defineProperty" && args.length >= 3 && accessorDescriptor(args[2])) ||
         method === "defineProperties"
       ) {
+        if (!accessorTargetMayBeClass(lowerer, args[0])) {
+          ts.forEachChild(node, visit);
+          return;
+        }
         if (ts.isStringLiteral(args[1]!)) names.add(args[1]!.text);
         else if (method === "defineProperties" && ts.isObjectLiteralExpression(args[1]!)) {
           for (const p of args[1]!.properties.nodes) {
@@ -2454,7 +2519,7 @@ function jsAccessorFieldNames(lowerer: Lowerer): ReadonlySet<string> {
     }
     ts.forEachChild(node, visit);
   };
-  for (const sf of lowerer.programSourceFiles) if (isJsSourceFile(sf)) visit(sf);
+  for (const sf of lowerer.programSourceFiles) if (!sf.isDeclarationFile) visit(sf);
   jsAccessorFieldNamesCache.set(lowerer, names);
   return names;
 }
@@ -3515,6 +3580,7 @@ export function collectClassShapeInner(
       }
     }
     const fields = new Map<string, IrType>(base ? base.fields : []);
+    const bagFields = new Set<string>(base?.bagFields ?? []);
     const errorRooted = (() => {
       for (let c = base; c; c = c.base) if (c.builtinError) return true;
       return false;
@@ -4490,8 +4556,27 @@ export function collectClassShapeInner(
             `${dynFieldTypeSpelling(lowerer, member.name)}-typed class fields`,
           );
         }
+        const demoteField =
+          !isJsSourceFile(ts.getSourceFileOfNode(member)) &&
+          (jsAccessorFieldNames(lowerer).has(member.name.text) ||
+            (jsAccessorAllFields(lowerer) &&
+              !ts.getSourceFileOfNode(member).fileName.includes("/node_modules/")));
         const undefinedInitializer =
           type.kind === "dyn" && !member.initializer ? locOf(member) : undefined;
+        if (demoteField) {
+          jsDemotedClasses(lowerer).add(lowerer.classNamer(decl));
+          trackOwnFieldsHierarchy(base);
+          if (lowerer.dynConvertible(type)) {
+            bagFields.add(member.name.text);
+            fieldOrder.push({
+              name: member.name.text,
+              type,
+              initializer: member.initializer,
+              bag: true,
+            });
+            continue;
+          }
+        }
         if (fields.has(member.name.text)) {
           // REDECLARING an inherited field: Node [[Define]]s the OWN
           // property again when THIS class's field initializers run
@@ -5987,6 +6072,15 @@ export function collectClassShapeInner(
               trackOwnFieldsHierarchy(base);
               continue;
             }
+            if (
+              !isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+              (jsAccessorFieldNames(lowerer).has(name) ||
+                (jsAccessorAllFields(lowerer) &&
+                  !ts.getSourceFileOfNode(decl).fileName.includes("/node_modules/")))
+            ) {
+              jsDemotedClasses(lowerer).add(lowerer.classNamer(decl));
+              trackOwnFieldsHierarchy(base);
+            }
             type = inheritedJsFieldType(lowerer, decl, name, type);
             // A JSDoc-typed field the program writes values outside the
             // annotation to holds them (analyzeJsWidenedFields). The scan
@@ -6332,7 +6426,7 @@ export function collectClassShapeInner(
           ...(extendsDate ? [{ name: DATE_TIME_FIELD, type: DATE_T }] : []),
           ...(base?.def.fields ?? []),
           ...fieldOrder
-            .filter((f) => f.redeclared !== true)
+            .filter((f) => f.redeclared !== true && f.bag !== true)
             .map((f) => ({ name: f.name, type: f.type })),
         ],
         ...(methods.size > 0 ? { methods: [...methods.keys()] } : {}),
@@ -6364,6 +6458,7 @@ export function collectClassShapeInner(
       },
       fields,
       fieldOrder,
+      ...(bagFields.size > 0 ? { bagFields } : {}),
       ...(runtimeOptionalFields.size > 0 ? { runtimeOptionalFields } : {}),
       ...(erasedFields.size > 0 ? { erasedFields } : {}),
       methods,
@@ -12881,6 +12976,62 @@ export function fieldInitStmts(lowerer: Lowerer, info: ClassInfo, thisLocal: IrL
   const out: IrStmt[] = [];
   const thisType: IrType = { kind: "object", className: info.def.name };
   for (const [index, f] of info.fieldOrder.entries()) {
+    if (f.bag === true) {
+      // A bag field has no native slot: create the instance's checked-
+      // dynamic property bag at this declaration position and set the field
+      // there (undefined when the declaration has no initializer), exactly
+      // the own data property Node defines.
+      const loc = f.initializer
+        ? locOf(f.initializer)
+        : (f.undefinedInitializer ?? locOf(info.decl!));
+      const thisRef = (): IrExpr => ({
+        kind: "varRef",
+        localId: thisLocal.id,
+        type: thisType,
+        loc,
+      });
+      const bag = (): IrExpr => ({
+        kind: "fieldGet",
+        obj: thisRef(),
+        className: info.def.name,
+        field: "%dynProperties",
+        type: DYN,
+        loc,
+      });
+      out.push({
+        kind: "if",
+        cond: { kind: "dynTest", test: "undefined", value: bag(), type: BOOL, loc },
+        then: [
+          {
+            kind: "fieldSet",
+            obj: thisRef(),
+            className: info.def.name,
+            field: "%dynProperties",
+            value: { kind: "dynObjLit", fields: [], type: DYN, loc },
+            loc,
+          },
+        ],
+        else_: null,
+        loc,
+      });
+      let value: IrExpr;
+      if (f.initializer) {
+        lowerer.countStatement(f.initializer, loc.file);
+        value = lowerer.lowerExprExpecting(f.initializer, DYN);
+      } else value = dynUndefinedExpr(loc);
+      out.push({
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "dyn.keySet",
+          args: [bag(), { kind: "strLit", value: f.name, type: STRING, loc }, value],
+          type: VOID,
+          loc,
+        },
+        loc,
+      });
+      continue;
+    }
     if (f.errorCause) {
       const loc = f.initializer ? locOf(f.initializer) : f.undefinedInitializer!;
       const value = f.initializer

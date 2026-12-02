@@ -2338,6 +2338,9 @@ ScrDyn *scr_dyn_object_prototype(void);
  * reads answer. +1, one function per thread. */
 ScrDyn *scr_dyn_function_prototype(void);
 ScrDyn *scr_dyn_error_prototype(void);
+/* The prototype object of the standard error class `kind` (SCR_ERR_*), or
+ * Error.prototype for kinds without a modelled standard class. +1. */
+ScrDyn *scr_dyn_error_prototype_for_kind(int kind);
 bool scr_dyn_inherits_error_prototype(const ScrDyn *value);
 ScrDyn *scr_dyn_error_capture_stack_trace_function(void);
 ScrDyn *scr_dyn_function_apply(void);

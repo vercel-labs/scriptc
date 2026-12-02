@@ -16,6 +16,8 @@ import {
   isDatePrototypeMethod,
   lowerDateSuperMethodCall,
 } from "./builtins/date-classes.js";
+import { MAP_STORE_FIELD, mapRootOf } from "./builtins/map-classes.js";
+import { resultIsDiscarded } from "./call-position.js";
 import { predeclareForwardClass } from "./lower-stmts.js";
 import { classInitFlagStore } from "./cycle-initialization.js";
 import {
@@ -195,6 +197,7 @@ import {
   lowerMapSeedNew,
   lowerSetSeedNew,
   mapFromSeedValue,
+  mapSuperCall,
 } from "./containers/collection-methods.js";
 import { lowerObjectConstructor } from "./containers/indexed-objects.js";
 import { knownBufEncoding, lowerBufferConstruct } from "./containers/bytes.js";
@@ -1031,6 +1034,11 @@ export interface ClassInfo {
    * constructor's rules, and the Date methods it does not declare lower
    * over that value. Subclasses inherit the field. */
   extendsDate?: true;
+  /** A class declared `extends Map` (builtins/map-classes.ts): its first
+   * field is the hidden `%map` storage, super() builds it from the
+   * constructor seeds, and the Map methods the class does not declare
+   * lower over that storage. */
+  extendsMap?: { key: IrType; value: IrType };
   /** A class declared `extends Array` (builtins/array-classes.ts): its
    * instances are arrays of `elem` whose own fields follow the array
    * header, and its TypeScript type maps to `elem[]`. */
@@ -2942,6 +2950,7 @@ export function collectClassShapeInner(
     let genericBase: ts.ExpressionWithTypeArguments | undefined;
     let callableBase: ClassInfo["callableBase"];
     let extendsDate = false;
+    let extendsMap: { key: IrType; value: IrType } | undefined;
     let extendsArray: { elem: IrType } | undefined;
     let factoryBaseExpression: ts.Expression | undefined;
     const adoptCallableBase = (expression: ts.Expression): boolean => {
@@ -2979,7 +2988,34 @@ export function collectClassShapeInner(
       return true;
     };
     const ownGenericBase = inst?.family.genericBase;
-    if (inst && ownGenericBase) {
+    // A GENERIC class whose base is the builtin Map: the instantiation's
+    // type arguments bind the hidden map's key and value layouts
+    // (`class Cache<K, V> extends Map<K, V>` instantiated at
+    // <string, number> stores map<string, number>).
+    if (inst && ownGenericBase && inst.family.extendsMap) {
+      const args = ownGenericBase.typeArguments?.nodes;
+      let key: IrType = DYN;
+      let value: IrType = DYN;
+      const mappedArg = (node: ts.Node): IrType | null => {
+        if (ts.isIdentifier(node)) {
+          const symbol = lowerer.checker.getSymbolAtLocation(node);
+          const bound = symbol === undefined ? undefined : inst.tsBindings.get(symbol);
+          if (bound !== undefined) return lowerer.mapTypeOf(bound);
+        }
+        return lowerer.mapTypeOf(lowerer.checker.getTypeFromTypeNode(node as ts.TypeNode));
+      };
+      const k = args?.[0] === undefined ? null : mappedArg(args[0]);
+      const v = args?.[1] === undefined ? null : mappedArg(args[1]);
+      if (k !== null && v !== null && k.kind !== "void" && v.kind !== "void") {
+        key = k;
+        value = v;
+      }
+      extendsMap = { key, value };
+      // The family is type-world for the builtin base: the instance's
+      // layout carries the only `%map` slot (the family declares none), so
+      // the family stays the physical storage root.
+      base = inst.family;
+    } else if (inst && ownGenericBase) {
       const mapped = lowerer.mapTypeOf(lowerer.checker.getTypeAtLocation(ownGenericBase));
       base = mapped?.kind === "object" ? (lowerer.classes.get(mapped.className) ?? null) : null;
       if (!base || base.generic)
@@ -3238,6 +3274,38 @@ export function collectClassShapeInner(
       if (!familyMode && !inst && !mixin && lowerer.isStdlibGlobal(t.expression, "Date")) {
         if (t.typeArguments?.nodes) lowerer.unsupported("SC1090", t, "extending generic classes");
         extendsDate = true;
+        continue;
+      }
+      if (!inst && !mixin && lowerer.isStdlibGlobal(t.expression, "Map")) {
+        // A GENERIC class family (`class Cache<K, V> extends Map<K, V>`):
+        // the family layout holds checked-dynamic slots; each
+        // instantiation re-resolves them from its type arguments (above).
+        if (familyMode) {
+          extendsMap = { key: DYN, value: DYN };
+          genericBase = t;
+          continue;
+        }
+        // `extends Map<K, V>`: the instantiation's own key and value
+        // layouts type the hidden storage. Bare `Map` reads as
+        // `Map<any, any>`, the checked-dynamic slots.
+        let key: IrType = DYN;
+        let value: IrType = DYN;
+        const args = t.typeArguments?.nodes;
+        if (args !== undefined) {
+          if (args.length !== 2)
+            lowerer.unsupported("SC1090", t, "extending Map with a malformed type argument list");
+          const k = lowerer.mapTypeOf(lowerer.checker.getTypeFromTypeNode(args[0]!));
+          const v = lowerer.mapTypeOf(lowerer.checker.getTypeFromTypeNode(args[1]!));
+          if (k === null || v === null || k.kind === "void" || v.kind === "void")
+            lowerer.unsupported(
+              "SC1090",
+              t,
+              "extending Map with a key or value type that has no native Map storage (use a primitive or program-record key/value, or leave Map untyped)",
+            );
+          key = k;
+          value = v;
+        }
+        extendsMap = { key, value };
         continue;
       }
       const symbol = lowerer.resolveValueSymbol(t.expression);
@@ -6133,7 +6201,9 @@ export function collectClassShapeInner(
       abiCtor && !mixinForwarding
         ? lowerer.paramShapes(abiCtor.parameters.nodes)
         : (base?.ctorParams ??
-          (callableBase || extendsDate || extendsArray ? [{ type: DYN, mode: "dynRest" }] : []));
+          (callableBase || extendsDate || extendsMap || extendsArray
+            ? [{ type: DYN, mode: "dynRest" }]
+            : []));
     // A constructor that reads its actual argument list receives it: every
     // untyped constructor (JS arity) without a rest parameter, which already
     // owns that contract, and a typed one whose callers can pass a different
@@ -6201,6 +6271,12 @@ export function collectClassShapeInner(
         // initializers assign the prefix slot).
         fields: [
           ...(extendsDate ? [{ name: DATE_TIME_FIELD, type: DATE_T }] : []),
+          // A generic family declares no `%map` slot: each instantiation's
+          // concrete key/value layout owns it, and the family stays the
+          // shared (empty-prefix) storage root.
+          ...(extendsMap && !familyMode
+            ? [{ name: MAP_STORE_FIELD, type: { kind: "map" as const, ...extendsMap } }]
+            : []),
           ...(base?.def.fields ?? []),
           ...fieldOrder
             .filter((f) => f.redeclared !== true)
@@ -6247,6 +6323,7 @@ export function collectClassShapeInner(
       ...(genericBase ? { genericBase } : {}),
       ...(callableBase ? { callableBase } : {}),
       ...(extendsDate ? { extendsDate: true as const } : {}),
+      ...(extendsMap ? { extendsMap } : {}),
       ...(extendsArray ? { extendsArray } : {}),
       ...(factoryBaseExpression ? { factoryBaseExpression } : {}),
       subclasses: [],
@@ -11790,7 +11867,13 @@ function lowerClassCtorInner(lowerer: Lowerer, info: ClassInfo): IrFunction {
         lowerer.ctx.argumentsLocal = local;
       }
       body.push(...declared.prologue);
-      if (!ctorBase && !info.callableBase && !info.extendsDate && !info.extendsArray) {
+      if (
+        !ctorBase &&
+        !info.callableBase &&
+        !info.extendsDate &&
+        !info.extendsMap &&
+        !info.extendsArray
+      ) {
         // Node's base-class order: field initializers run at the start
         // of construction, the parameter-property assignments open the
         // constructor body (probed — a field initializer reading a
@@ -11801,7 +11884,13 @@ function lowerClassCtorInner(lowerer: Lowerer, info: ClassInfo): IrFunction {
         body.push(...lowerer.lowerDerivedCtorBody(info, thisLocal));
       }
     } else {
-      if (ctorBase || info.callableBase || info.extendsDate || info.extendsArray) {
+      if (
+        ctorBase ||
+        info.callableBase ||
+        info.extendsDate ||
+        info.extendsMap ||
+        info.extendsArray
+      ) {
         // Synthetic forwarding params (the inherited ABI signature).
         // Nothing references them by symbol — only the super call below,
         // which forwards the already-completed values UNCHANGED (defaults
@@ -12967,6 +13056,16 @@ export function lowerDerivedCtorBody(
     ];
     if (info.extendsArray) {
       statements.push(...lowerArraySuperCall(lowerer, info, thisLocal, superCall));
+    } else if (info.extendsMap) {
+      const thisRef: IrExpr = {
+        kind: "varRef",
+        localId: thisLocal.id,
+        type: { kind: "object", className: info.def.name },
+        loc,
+      };
+      statements.push(
+        ...mapSuperCall(lowerer, info, thisRef, superCall.arguments.nodes, superCall, loc),
+      );
     } else if (info.callableBase || info.extendsDate) {
       if (superCall.arguments.nodes.some(ts.isSpreadElement))
         lowerer.unsupported(
@@ -13157,6 +13256,13 @@ export function superCallStmt(
     loc,
   };
   if (info.extendsDate) return dateSuperCall(thisRef, info, args[0]!, loc);
+  if (info.extendsMap) {
+    // Only a class without a declared constructor reaches here: the
+    // synthesized default constructor forwards its arguments, but a
+    // seeded construction is refused at its site, so the map starts empty.
+    const stmts = mapSuperCall(lowerer, info, thisRef, [], info.decl ?? info.ctor!, loc);
+    return stmts.length === 1 ? stmts[0]! : { kind: "block", body: stmts, loc };
+  }
   if (info.extendsArray) return arraySuperCall(info, thisRef, args[0]!, loc);
   // super() into %Iterator%: NewTarget is the subclass, so the abstract
   // constructor only creates the receiver the derived constructor made.
@@ -13317,6 +13423,87 @@ export function lowerSuperMethodCall(
     if (!thisL) lowerer.unsupported("SC1080", access);
     const arraySuper = lowerer.lowerArraySuperMethodCall(call, access, thisL);
     if (arraySuper !== null) return arraySuper;
+  }
+  // `super.get(...)` and friends in a class declared `extends Map`: the
+  // Map.prototype method over the instance's hidden map. `super.set`
+  // answers the instance itself (a discarded result needs nothing, and an
+  // observed one is the same `this`).
+  if (cls?.extendsMap && mapRootOf(cls) === cls) {
+    const root = mapRootOf(cls)!;
+    const thisL = lowerer.resolveThis();
+    if (!thisL) lowerer.unsupported("SC1080", access);
+    const thisRef: IrExpr = {
+      kind: "varRef",
+      localId: thisL.id,
+      type: thisL.type,
+      loc: locOf(call),
+    };
+    const mapT: IrType & { kind: "map" } = {
+      kind: "map",
+      key: root.extendsMap!.key,
+      value: root.extendsMap!.value,
+    };
+    const store: IrExpr = {
+      kind: "fieldGet",
+      obj: lowerer.upcastTo(thisRef, root.def.name),
+      className: root.def.name,
+      field: MAP_STORE_FIELD,
+      type: mapT,
+      loc: locOf(call),
+    };
+    const loc = locOf(call);
+    if (memberName === "get" && call.arguments.nodes.length === 1) {
+      const k = lowerer.lowerCollectionKey(call.arguments.nodes[0]!, mapT.key);
+      return {
+        kind: "mapIntrinsic",
+        method: "get",
+        receiver: store,
+        args: [k],
+        type: lowerer.irTypeOf(call),
+        loc,
+      };
+    }
+    if (memberName === "set" && call.arguments.nodes.length === 2) {
+      const k = lowerer.lowerCollectionKey(call.arguments.nodes[0]!, mapT.key);
+      const v =
+        mapT.value.kind === "dyn"
+          ? lowerer.lowerCollectionKey(call.arguments.nodes[1]!, mapT.value)
+          : lowerer.lowerExprExpecting(call.arguments.nodes[1]!, mapT.value);
+      const write: IrExpr = {
+        kind: "mapIntrinsic",
+        method: "set",
+        receiver: store,
+        args: [k, v],
+        type: VOID,
+        loc,
+      };
+      if (resultIsDiscarded(call)) return write;
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: write, loc }],
+        result: thisRef,
+        type: thisRef.type,
+        loc,
+      };
+    }
+    if ((memberName === "has" || memberName === "delete") && call.arguments.nodes.length === 1) {
+      const k = lowerer.lowerCollectionKey(call.arguments.nodes[0]!, mapT.key);
+      return {
+        kind: "mapIntrinsic",
+        method: memberName,
+        receiver: store,
+        args: [k],
+        type: BOOL,
+        loc,
+      };
+    }
+    if (memberName === "clear" && call.arguments.nodes.length === 0)
+      return { kind: "mapIntrinsic", method: "clear", receiver: store, args: [], type: VOID, loc };
+    lowerer.unsupported(
+      "SC1090",
+      access,
+      `'super.${memberName}' through a class that extends Map (supported: get, set, has, delete, clear)`,
+    );
   }
   if (!cls?.base) {
     // tsc rejects super outside derived-class bodies first; defensive.
@@ -13997,6 +14184,16 @@ function lowerProgramClassNew(
     );
   lowerer.noteEdge(`%${info.def.name}.constructor`);
   refuseInheritedBuiltinCtorArgs(lowerer, info, expr);
+  if (
+    info.extendsMap !== undefined &&
+    info.ctor === null &&
+    (expr.arguments?.nodes.length ?? 0) > 0
+  )
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      "constructing a class that extends Map without a declared constructor while passing arguments (declare a constructor that passes its seed to super())",
+    );
   // A ctor-less chain into a builtin error base inherits both arguments;
   // each synthesized constructor forwards the same pair to its base.
   const args = lowerer.inheritsBuiltinErrorCtor(info)

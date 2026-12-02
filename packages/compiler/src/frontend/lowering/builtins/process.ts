@@ -1,4 +1,9 @@
 import { voidThunkValue } from "../void-thunk.js";
+import {
+  processListenerAdd,
+  processListenerRemove,
+  processListenersValue,
+} from "../process-reflection.js";
 import { keyedHelperName } from "../stable-names.js";
 import { stdinKeypressListener } from "./readline.js";
 import { envSnapshotHelper, lowerProcessLoadEnvFile } from "./environment.js";
@@ -2799,7 +2804,7 @@ export function lowerProcessMethodCall(
           ? name
           : { kind: "dynCheck" as const, value: name, type: STRING, loc };
       const cb = lowerDiagnosticsSubscriber(lowerer, call.arguments.nodes[1]!);
-      return {
+      const native: IrExpr = {
         kind: "libCall",
         fn: isOff ? "process.offSignal" : isPrepend ? "process.prependSignal" : "process.onSignal",
         args: isOff
@@ -2810,6 +2815,13 @@ export function lowerProcessMethodCall(
         type: VOID,
         loc,
       };
+      // The reflection shadow process.listeners reads (process-reflection.ts):
+      // updated at the same registration site, before the native call (no
+      // user code runs between them).
+      const shadow = isOff
+        ? processListenerRemove(lowerer, signal, cb, loc)
+        : processListenerAdd(lowerer, signal, cb, loc);
+      return { kind: "seqExpr", stmts: [shadow], result: native, type: VOID, loc };
     }
     if (event !== "exit" && event !== "beforeExit") {
       lowerer.noLowering(`process.${member}("${event}", ...)`, call.arguments.nodes[0]!);
@@ -2910,6 +2922,34 @@ export function lowerProcessMethodCall(
   // throw ERR_INVALID_ARG_TYPE). A single SPREAD of a checked-dynamic
   // array passes that array directly (the suite's forEach-spread
   // shape: `.forEach((args) => process.emitWarning(...args))`).
+  // process.listeners(event): the signal listeners this program registered,
+  // as a fresh array (process-reflection.ts). Other families' listeners
+  // live in runtime registries the compiler cannot read back.
+  if (member === "listeners") {
+    const eventArg = call.arguments.nodes[0];
+    if (eventArg === undefined || ts.isSpreadElement(eventArg)) {
+      lowerer.noLowering("process.listeners without one event name", call);
+    }
+    const evT = lowerer.typeOf(eventArg);
+    const literal = evT.isStringLiteralType() ? evT.value : null;
+    if (literal !== null && !literal.startsWith("SIG")) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        `process.listeners('${literal}') (the reflection shadow covers the signal family; other families' listeners live in the runtime's own registries)`,
+      );
+    }
+    const eventValue = lowerer.coerceToExpected(lowerer.lowerExpr(eventArg), STRING);
+    if (eventValue.type.kind !== "string" && eventValue.type.kind !== "dyn")
+      lowerer.noLowering("process.listeners event name that is not a string", eventArg);
+    return processListenersValue(
+      lowerer,
+      eventValue.type.kind === "string"
+        ? eventValue
+        : { kind: "dynCheck", value: eventValue, type: STRING, loc },
+      loc,
+    );
+  }
   if (member === "emitWarning") {
     let argsArr: IrExpr | null = null;
     if (call.arguments.nodes.length === 1 && ts.isSpreadElement(call.arguments.nodes[0]!)) {

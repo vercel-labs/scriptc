@@ -1187,6 +1187,9 @@ static void scr_stdin_deliver_parts(ScrBytes *chunk, ScrStr *text) {
  * saved write method can be invoked with .call after write is replaced. */
 typedef struct {
   int fd;
+  /* process.stdin/stdout/stderr answer `.fd` (Node defines the property on
+   * those objects); a WriteStream over another descriptor does not. */
+  bool report_fd;
   ScrDyn *write;
   ScrDyn **errors;
   bool *error_once;
@@ -1206,7 +1209,35 @@ typedef struct {
   bool destroyed;
 } ScrStdio;
 
-static SCR_TL ScrStdio scr_stdio_streams[3] = {{.fd = 0}, {.fd = 1}, {.fd = 2}};
+static SCR_TL ScrStdio scr_stdio_streams[3] = {{.fd = 0, .report_fd = true}, {.fd = 1, .report_fd = true}, {.fd = 2, .report_fd = true}};
+/* tty.WriteStream(fd) hands a stream over ANY descriptor (terminal-size
+ * opens /dev/tty, usually fd 3+): one ScrStdio per fd, created on first
+ * use. The table itself lives until process exit; its listeners are
+ * released with the static streams'. */
+typedef struct {
+  int fd;
+  ScrStdio stream;
+} ScrStdioExtra;
+static SCR_TL ScrStdioExtra *scr_stdio_extras;
+static SCR_TL size_t scr_stdio_extra_count;
+
+static ScrStdio *scr_stdio_stream_for(double fd) {
+  int descriptor = (int)fd;
+  if (descriptor == 0) return &scr_stdio_streams[0];
+  if (descriptor == 1) return &scr_stdio_streams[1];
+  if (descriptor == 2) return &scr_stdio_streams[2];
+  for (size_t i = 0; i < scr_stdio_extra_count; i++)
+    if (scr_stdio_extras[i].fd == descriptor) return &scr_stdio_extras[i].stream;
+  size_t grown = scr_stdio_extra_count + 1;
+  ScrStdioExtra *next = realloc(scr_stdio_extras, grown * sizeof *next);
+  if (!next) scr_trap("scriptc: out of memory\n");
+  scr_stdio_extras = next;
+  ScrStdioExtra *entry = &scr_stdio_extras[scr_stdio_extra_count++];
+  memset(entry, 0, sizeof *entry);
+  entry->fd = descriptor;
+  entry->stream.fd = descriptor;
+  return &entry->stream;
+}
 enum { STDIO_WRITE, STDIO_ON, STDIO_ONCE, STDIO_OFF, STDIO_PAUSE, STDIO_RESUME,
        STDIO_IS_PAUSED, STDIO_READ, STDIO_RAW, STDIO_DESTROY, STDIO_WINDOW_SIZE,
        STDIO_SET_ENCODING, STDIO_REF, STDIO_UNREF, STDIO_METHOD_COUNT };
@@ -1821,7 +1852,8 @@ done:
 
 static ScrDyn *scr_stdio_get(void *ptr, const char *key, size_t length) {
   ScrStdio *stream = ptr;
-  if (length == 2 && memcmp(key, "fd", 2) == 0) return scr_dyn_new_num(stream->fd);
+  if (length == 2 && memcmp(key, "fd", 2) == 0)
+    return stream->report_fd ? scr_dyn_new_num(stream->fd) : scr_dyn_retain(scr_dyn_undefined());
   if (length == 5 && memcmp(key, "isTTY", 5) == 0)
     return scr_process_is_tty(stream->fd) ? scr_dyn_new_bool(true) : scr_dyn_retain(scr_dyn_undefined());
   if ((length == 7 && memcmp(key, "columns", 7) == 0) || (length == 4 && memcmp(key, "rows", 4) == 0)) {
@@ -1937,8 +1969,8 @@ static void scr_stdio_cleanup(void) {
 #ifdef SCR_TTY_COLORS
   scr_tty_colors_cleanup();
 #endif
-  for (int i = 0; i < 3; i++) {
-    ScrStdio *stream = &scr_stdio_streams[i];
+  for (int i = 0; i < 3 + (int)scr_stdio_extra_count; i++) {
+    ScrStdio *stream = i < 3 ? &scr_stdio_streams[i] : &scr_stdio_extras[i - 3].stream;
     scr_weak_dispose_inline(stream);
     scr_dyn_release(stream->write);
     stream->write = NULL;
@@ -1991,7 +2023,7 @@ ScrDyn *scr_process_stdio(double fd) {
     scr_stdio_console_handler = scr_dyn_new_func(scr_closure_new(NULL, 0), scr_stdio_console_error_handler, 1, "", "");
     scr_stdio_write_hook = scr_stdio_intercept;
   }
-  return scr_dyn_new_handle(&scr_stdio_streams[fd == 0 ? 0 : fd == 2 ? 2 : 1], SCR_DYNH_STDIO);
+  return scr_dyn_new_handle(scr_stdio_stream_for(fd), SCR_DYNH_STDIO);
 }
 
 bool scr_dyn_process_stdio_is(const ScrDyn *value) {

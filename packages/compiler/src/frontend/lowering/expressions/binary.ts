@@ -13,6 +13,12 @@ import {
 import { lowerStaticPrivateAssignment } from "../private-statics.js";
 import { keyedHelperName } from "../stable-names.js";
 import * as ts from "../../ts7/adapter.js";
+import { nodeGlobalObjectOf } from "../node-value-reads.js";
+import {
+  PROCESS_EMIT,
+  PROCESS_REALLY_EXIT,
+  processOverrideWriteValue,
+} from "../process-overrides.js";
 import { withoutParentheses } from "../../outer-expressions.js";
 import { stdlibGlobalNameOf } from "../surfaces.js";
 import {
@@ -1185,6 +1191,34 @@ export function lowerNativeFunctionAssignment(
     target.questionDotToken
   )
     return null;
+  // `process.emit = fn` / `process.reallyExit = fn`: the replaceable process
+  // function slots (process-overrides.ts). The assignment's value is the
+  // right-hand side, and the write stores it in the replacement slot.
+  if (
+    ts.isPropertyAccessExpression(target) &&
+    (target.name.text === PROCESS_EMIT || target.name.text === PROCESS_REALLY_EXIT) &&
+    nodeGlobalObjectOf(lowerer, target.expression) === "process"
+  ) {
+    const loc = locOf(expr);
+    const value = lowerer.lowerExprExpecting(expr.right, DYN);
+    const local = lowerer.declareHiddenLocal("%processOverrideValue", value.type);
+    const reference = varRef(local.id, value.type, loc);
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: local.id, init: value, loc },
+        processOverrideWriteValue(
+          lowerer,
+          target.name.text as typeof PROCESS_EMIT | typeof PROCESS_REALLY_EXIT,
+          reference,
+          loc,
+        ),
+      ],
+      result: reference,
+      type: value.type,
+      loc,
+    };
+  }
   // Checked constructors share the callable's live property descriptors.
   const classType = storedClassValueType(lowerer, target.expression);
   const staticClass =

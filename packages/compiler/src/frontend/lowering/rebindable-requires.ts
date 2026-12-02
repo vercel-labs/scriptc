@@ -40,11 +40,12 @@ export function collectRebindableRequireDecls(
     if (!ts.isVariableStatement(node)) return undefined;
     const flags = node.declarationList.flags;
     if ((flags & ts.NodeFlags.Const) !== 0) return undefined;
-    if (
-      !ts.isSourceFile(node.parent) &&
-      (!insideFunctionBody(node) || (flags & ts.NodeFlags.Let) !== 0)
-    )
-      return undefined;
+    // A `var` hoists to its enclosing function or, outside every function,
+    // to the module wrapper: a `var` in a top-level block (signal-exit's
+    // `else { var EE = require("events") … }`) is the same module binding a
+    // top-level `var` is. A `let` in a block stays block-scoped and keeps
+    // the assignment's named refusal.
+    if ((flags & ts.NodeFlags.BlockScoped) !== 0 && !ts.isSourceFile(node.parent)) return undefined;
     for (const decl of node.declarationList.declarations.nodes) {
       if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue;
       if (requireSpecOf(decl.initializer) === null) continue;
@@ -68,15 +69,6 @@ export function collectRebindableRequireDecls(
   });
   for (const decl of found) lowerer.rebindableRequireDecls.add(decl);
   return found;
-}
-
-/** Whether `node` sits inside a function body (an IIFE included). */
-function insideFunctionBody(node: ts.Node): boolean {
-  for (let current: ts.Node | undefined = node; current !== undefined; current = current.parent) {
-    if (ts.isSourceFile(current)) return false;
-    if (ts.isFunctionLike(current)) return true;
-  }
-  return false;
 }
 
 /** Whether `decl` is a require binding the program assigns. */

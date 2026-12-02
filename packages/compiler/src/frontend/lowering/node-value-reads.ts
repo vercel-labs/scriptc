@@ -13,7 +13,7 @@
  *     (`process.debugPort`, `performance.timeOrigin`), else the named
  *     refusal of the read. */
 import * as ts from "../ts7/adapter.js";
-import { BOOL, DYN, type IrExpr, type IrStmt, type SrcLoc } from "../../ir/ir.js";
+import { BOOL, DYN, STRING, VOID, type IrExpr, type IrStmt, type SrcLoc } from "../../ir/ir.js";
 import { boolLit, dynUndefinedExpr, numLit, strLit, varRef } from "../../ir/build.js";
 import { nodeObjectMemberWriteDiag, nodeValueDiag } from "../../diagnostics/diagnostic.js";
 import { isJsSourceFile, isNodeEsmFile, locOf } from "../program.js";
@@ -293,7 +293,14 @@ function defineNodeObject(lowerer: Lowerer, name: string, helper: string, node: 
       "enumerable",
       dyn(boolLit(module?.keys.includes(member) === true, loc)),
     );
-    const configurable = field("configurable", dyn(boolLit(true, loc)));
+    // The process object stays EXTENSIBLE: Node's process object is an
+    // ordinary object that packages hang their own state on
+    // (`process.__signal_exit_emitter__`). Its modelled members are
+    // non-configurable and non-writable instead, so a redefinition or
+    // replacement through a held reference still throws exactly as the
+    // frozen object made it throw.
+    const processObject = name === "process";
+    const configurable = field("configurable", dyn(boolLit(!processObject, loc)));
     let descriptor: { key: IrExpr; value: IrExpr }[];
     const exact =
       kind.kind === "value" ? exactObjectMember(lowerer, name, member, node, loc) : null;
@@ -305,7 +312,7 @@ function defineNodeObject(lowerer: Lowerer, name: string, helper: string, node: 
         name === "process" ? processFunctionMemberValue(lowerer, member, loc, true) : null;
       descriptor = [
         field("value", dyn(real ?? memberFunctionFence(lowerer, display, member, kind, node, loc))),
-        field("writable", dyn(boolLit(true, loc))),
+        field("writable", dyn(boolLit(!processObject, loc))),
         enumerable,
         configurable,
       ];
@@ -352,16 +359,20 @@ function defineNodeObject(lowerer: Lowerer, name: string, helper: string, node: 
       loc,
     });
   }
-  // The object is frozen once it is built. The spelled members
-  // (`process.pid`, `process.nextTick(f)`) are lowered where they are
-  // written and never consult this object, so a member the program could
-  // redefine or replace through a held reference would make the object and
-  // the spelled read disagree, silently. Frozen, a redefinition, a
-  // replaced function member and a new key each throw a TypeError where
-  // they are made; a write to a data member is still refused by name by
-  // the setter above.
-  body.push(
-    {
+  // `performance` is frozen once it is built. The spelled members
+  // (`performance.now()`) are lowered where they are written and never
+  // consult this object, so a member the program could redefine or replace
+  // through a held reference would make the object and the spelled read
+  // disagree, silently. Frozen, a redefinition, a replaced function member
+  // and a new key each throw a TypeError where they are made.
+  //
+  // `process` is NOT frozen: Node's process object is extensible, and
+  // packages keep their own state on it. Its modelled members are
+  // non-configurable and non-writable instead (above), which preserves the
+  // refusal a redefinition got from the freeze while leaving new keys
+  // available to the program.
+  if (name !== "process")
+    body.push({
       kind: "exprStmt",
       expr: {
         kind: "libCall",
@@ -371,7 +382,8 @@ function defineNodeObject(lowerer: Lowerer, name: string, helper: string, node: 
         loc,
       },
       loc,
-    },
+    });
+  body.push(
     { kind: "assign", localId: ready, value: boolLit(true, loc), loc },
     { kind: "return", value: varRef(storage, DYN, loc), loc },
   );
@@ -569,6 +581,19 @@ export function unloweredGlobalObjectMember(
   if (object === "process") {
     const exact = exactProcessMember(lowerer, member, node, loc);
     if (exact !== null) return exact;
+    // A name Node's process object does not model: the program's own
+    // property there (signal-exit keeps its emitter in
+    // `process.__signal_exit_emitter__`), read from the process object's
+    // extensible property table. Absent → undefined, as in Node.
+    if (kind === null) {
+      return {
+        kind: "dynKeyGet",
+        value: nodeObjectValue(lowerer, "process", node, loc),
+        key: { kind: "strLit", value: member, type: STRING, loc },
+        type: DYN,
+        loc,
+      };
+    }
   }
   if (object === "performance" && member === "timeOrigin")
     return performanceTimeOrigin(lowerer, loc);
@@ -578,6 +603,31 @@ export function unloweredGlobalObjectMember(
     return memberFunctionFence(lowerer, display, member, kind, node, loc);
   }
   lowerer.nodeValueFence(display, node);
+}
+
+/** A write to a member Node's process object does not model
+ * (`process.__signal_exit_emitter__ = …`): an own property on the process
+ * object's extensible table. Null when the target is not the process
+ * object, or names a modelled member (those keep their own lowering). */
+export function processExpandoWrite(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+  value: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (nodeGlobalObjectOf(lowerer, access.expression) !== "process") return null;
+  if (nodeGlobalObjectMemberKind("process", access.name.text) !== null) return null;
+  return {
+    kind: "libCall",
+    fn: "dyn.keySet",
+    args: [
+      nodeObjectValue(lowerer, "process", access, loc),
+      { kind: "strLit", value: access.name.text, type: STRING, loc },
+      lowerer.lowerExprExpecting(value, DYN),
+    ],
+    type: VOID,
+    loc,
+  };
 }
 
 /** Whether `node` is the receiver of a member access other than `name` and

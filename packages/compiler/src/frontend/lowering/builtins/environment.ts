@@ -34,7 +34,16 @@ import {
  * drops undefined env entries). Reuses the interned overflow-keys/read
  * machinery. */
 export function recordToEnvPairs(lowerer: Lowerer, node: ts.Expression): IrExpr {
-  let v = lowerer.lowerExpr(node);
+  return recordToEnvPairsValue(lowerer, lowerer.lowerExpr(node), node);
+}
+
+/** recordToEnvPairs over an already-lowered value. */
+export function recordToEnvPairsValue(
+  lowerer: Lowerer,
+  value: IrExpr,
+  node: ts.Expression,
+): IrExpr {
+  let v = value;
   // A checked-dynamic value (the result of a function the program does not
   // compile, a value typed `any`): the `env` slot is declared as the
   // environment record, a string-keyed object of `string | undefined`, so

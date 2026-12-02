@@ -7367,6 +7367,12 @@ export class Lowerer {
     "refusedProbeFrame",
     "refusedProbeFrames",
     "closureNamesIssued",
+    // An identity index over the diagnostics a parameter fence marked: the
+    // mark is read only while the fence built from that same diagnostic is
+    // emitted, which writes the class into the IR. A unit replayed from a
+    // record does not lower, and a deferred diagnostic may be fenced while a
+    // later unit lowers, so the set cannot be truncated at a unit boundary.
+    "typeErrorFenceDiags",
     // Set and restored around one call's dispatch (lowerCall), so a unit
     // begins and ends with none.
     "dispatchedReceiver",

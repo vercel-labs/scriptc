@@ -17,7 +17,16 @@ beforeAll(async () => {
     // AddressSanitizer proves the boundary cases write nothing past the
     // buffer: the pre-fix code terminated a value of exactly the buffer's
     // capacity at index capacity.
-    flags: ["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address", "-I", join(testDir, "../src")],
+    flags: [
+      "-std=c11",
+      "-O1",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-fsanitize=address",
+      "-I",
+      join(testDir, "../src"),
+    ],
   });
 });
 

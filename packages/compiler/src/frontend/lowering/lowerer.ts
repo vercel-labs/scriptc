@@ -11561,6 +11561,11 @@ export class Lowerer {
           if (symbol === null || symbol === undefined) continue;
           this.runtimeOptionalBindingTypes.set(symbol, DYN);
           this.jsWidenedBindings.add(symbol);
+          // A local the function initializes from the parameter carries the
+          // caller's value too (`const b = value.b`): its inferred slot must
+          // not convert a missing property back to the documented type.
+          if (parameter.parent !== undefined)
+            this.widenLocalsReadingParameter(parameter.parent, symbol);
           // The function's result follows the values its callers pass too:
           // a return that reads the widened parameter answers what the
           // caller supplied, so the checker's inferred (or documented)
@@ -11578,6 +11583,50 @@ export class Lowerer {
     }
   }
 
+  /** Local bindings `fn` initializes from a read of the widened parameter
+   * `symbol` (directly or through another such local): each carries the
+   * caller's value, so its storage follows the value too. */
+  private widenLocalsReadingParameter(fn: ts.Node, symbol: ts.Symbol): void {
+    if (!ts.isSourceFile(fn) && (fn as { body?: ts.Node }).body === undefined) return;
+    const body = (fn as { body?: ts.Node }).body;
+    if (body === undefined) return;
+    const carried = new Set<ts.Symbol>([symbol]);
+    const reads = (expression: ts.Node): boolean => {
+      let hit = false;
+      const walk = (node: ts.Node): void => {
+        if (hit) return;
+        if (ts.isIdentifier(node)) {
+          const found = this.checker.getSymbolAtLocation(node);
+          if (found !== undefined && carried.has(found)) {
+            hit = true;
+            return;
+          }
+        }
+        if (ts.isFunctionLike(node)) return;
+        ts.forEachChild(node, walk);
+      };
+      walk(expression);
+      return hit;
+    };
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node) && node !== fn) return;
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer !== undefined
+      ) {
+        const local = this.checker.getSymbolAtLocation(node.name);
+        if (local !== undefined && !carried.has(local) && reads(node.initializer)) {
+          carried.add(local);
+          this.runtimeOptionalBindingTypes.set(local, DYN);
+          this.jsWidenedBindings.add(local);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(body);
+  }
+
   /** Whether `fn` returns a value that reads the parameter `symbol`: a
    * missing property of the caller's value is undefined, which the typed
    * return slot would convert and throw on instead of answering it.
@@ -11591,13 +11640,41 @@ export class Lowerer {
     )
       return false;
     if (fn.asteriskToken !== undefined || fn.body === undefined) return false;
+    const carried = new Set<ts.Symbol>([symbol]);
+    const ownedByFn = (node: ts.Node): boolean => {
+      let owner: ts.Node | undefined = node.parent;
+      while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+      return owner === fn;
+    };
     const reads = (expression: ts.Node): boolean => {
       let hit = false;
       const walk = (node: ts.Node): void => {
         if (hit) return;
-        if (ts.isIdentifier(node) && this.checker.getSymbolAtLocation(node) === symbol) {
-          hit = true;
-          return;
+        if (ts.isIdentifier(node)) {
+          const found = this.checker.getSymbolAtLocation(node);
+          if (found !== undefined) {
+            if (carried.has(found)) {
+              hit = true;
+              return;
+            }
+            // A local constant initialized from a read of the parameter (or
+            // of another such binding) carries the value it read: `const b =
+            // value.b; return b;` answers the caller's missing property too.
+            const declaration = found.valueDeclaration;
+            if (
+              declaration !== undefined &&
+              ts.isVariableDeclaration(declaration) &&
+              ts.isIdentifier(declaration.name) &&
+              declaration.initializer !== undefined &&
+              ownedByFn(declaration)
+            ) {
+              carried.add(found);
+              if (reads(declaration.initializer)) {
+                hit = true;
+                return;
+              }
+            }
+          }
         }
         if (ts.isFunctionLike(node)) return;
         ts.forEachChild(node, walk);

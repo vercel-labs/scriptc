@@ -912,7 +912,16 @@ jobs:
           name: ci-native-linux-x64-gnu
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz"
-      - run: pnpm test tests/harness/effect.test.ts tests/harness/effect4.test.ts
+      # Effect 4 compiles with dev in both flavors, so the plain half is the
+      # sanitized build without instrumentation: the sanitized run covers it.
+      # Effect 3 keeps both: plain is the release build, sanitized is dev.
+      - name: Effect fixtures
+        run: |
+          if [ "${{ matrix.flavor }}" = plain ]; then
+            pnpm test tests/harness/effect.test.ts
+          else
+            pnpm test tests/harness/effect.test.ts tests/harness/effect4.test.ts
+          fi
       - name: Keep the failure report
         if: failure()
         uses: ./.github/actions/failure-report

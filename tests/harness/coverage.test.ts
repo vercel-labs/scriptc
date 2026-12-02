@@ -236,6 +236,17 @@ test("coverage --explain-dynamic names likely-hot functions and their constructs
   expect(explained).toContain("countRegions (typed-hot.ts:11): a `for` loop over `unknown`");
 });
 
+test("TextDecoder and TextEncoder construction stays in the static tier", () => {
+  const { coverage } = analyze(fixture("dynamic-tier/text-codec.ts"), { explainDynamic: true });
+  expect(coverage.diagnostics).toEqual([]);
+  expect(coverage.performance).toBeUndefined();
+  const dynamic = (coverage.tiers?.dynamicFunctions ?? []).map((fn) => fn.name);
+  expect(dynamic).not.toContain("makeDefault");
+  expect(dynamic).not.toContain("makeDecoder");
+  expect(dynamic).not.toContain("makeConfigured");
+  expect(dynamic).not.toContain("makeEncoder");
+});
+
 test("untyped setup code that runs once reports no performance warning", () => {
   const { coverage } = analyze(fixture("dynamic-tier/quiet.ts"));
   expect(coverage.diagnostics).toEqual([]);

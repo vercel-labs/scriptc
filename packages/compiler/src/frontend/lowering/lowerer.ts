@@ -6960,6 +6960,10 @@ export class Lowerer {
     "importsNodeApi",
     "importsDiagnosticsChannel",
     "inspectTablesTouched",
+    // The builtin members the program's sources write (builtinMemberMayBeWritten):
+    // a pure function of the modules, computed once and read again when a unit
+    // replays.
+    "builtinWrittenMemberKeys",
     // The census of the program's writes on the global object, a pure
     // function of its modules, read again when a unit replays.
     "globalObjectWrites",

@@ -74,6 +74,8 @@ scriptc compiles a package automatically when it:
 - ships its own type declarations, or is typed by its DefinitelyTyped `@types/` package, or is a dependency of another package that has no declarations at all, and
 - ships JavaScript that isn't a webpack bundle. Minified JavaScript compiles like unminified JavaScript.
 
+A package's declarations are found through its `exports` map's `types` condition, through the `types` field, or, when the `exports` map names no types condition (where TypeScript's own resolution reports the package as untyped), in the declaration file beside the runtime file it selects (`index.d.ts` beside `index.mjs`).
+
 The declarations check your program; the package's JavaScript compiles with the types scriptc infers from it. A program that doesn't typecheck against the inferred types, for example because an `@types/` package describes another release, fails the build at that use.
 
 A package that doesn't meet these requirements, or that uses something scriptc can't compile, gets a package-specific diagnostic that explains why. The usual fixes are to switch to a version or alternative package that compiles, or to replace the call with code you write yourself.

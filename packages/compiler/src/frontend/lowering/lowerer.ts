@@ -174,7 +174,12 @@ import {
 import { discoverWasmModules, type WasmModuleReport } from "../../wasm/discover.js";
 import { encodeBase64 } from "../../wasm/base64.js";
 import { resolveRequireRuntime } from "../runtime-resolve.js";
-import { isInstalledPackagePath, projectDtsRuntimeSibling } from "../resolve.js";
+import {
+  isInstalledPackagePath,
+  projectDeclarationSiblingOf,
+  projectDtsRuntimeSibling,
+} from "../resolve.js";
+import { jsRuntimeExportOf } from "../js-runtime-exports.js";
 import { lowerKeyObjectCall, lowerKeyObjectFromCall } from "./builtins/key-object.js";
 import { lowerX509Call, refuseX509DynValues } from "./builtins/x509.js";
 import { lowerCertificateCall } from "./builtins/certificate.js";
@@ -9316,7 +9321,13 @@ export class Lowerer {
     const namespaceImport = this.checker
       .getSymbolAtLocation(receiver)
       ?.declarations.find(ts.isNamespaceImport);
-    if (namespaceImport === undefined) return null;
+    if (namespaceImport === undefined) {
+      // A binding holding a dynamic import's namespace (`const m = await
+      // import("./d13.js")`): the binding's mapped type names the module.
+      const type = this.mapTypeOf(this.typeOf(receiver));
+      const source = type?.kind === "moduleNs" ? this.sourceFileOfModuleNamespace(type) : null;
+      return source === null ? null : this.moduleExportSymbolOf(source, ident.text, symbol);
+    }
     const stmt = namespaceImport.parent?.parent;
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) return null;
     const dep = this.facts.importedModule(
@@ -9376,6 +9387,44 @@ export class Lowerer {
     name: string,
     symbol: ts.Symbol,
   ): ts.Symbol | null {
+    // A project JavaScript module beside a declaration is ONE module to the
+    // checker, whose exports are the declaration's — value re-exports
+    // included. Node runs the JavaScript: the export the name reaches there
+    // is the module's own statement, following the runtime import graph
+    // (js-runtime-exports.ts). Only the checker's answer for a module with
+    // no sibling declaration (or a CommonJS module's export table) is left.
+    if (
+      !module.isDeclarationFile &&
+      !isCjsJsFile(module, this.program) &&
+      projectDeclarationSiblingOf(tsgoPath(module.fileName)) !== null
+    ) {
+      const runtime = jsRuntimeExportOf(
+        {
+          checker: this.checker,
+          resolveImport: (from, specifier) => this.facts.importedModule(from, specifier),
+          isCjsModule: (source) => isCjsJsFile(source, this.program),
+        },
+        module,
+        name,
+      );
+      // The JavaScript provides no such export (or its star exports
+      // disagree, which the module's own link rejects): the declaration
+      // beside it cannot substitute for the implementation Node loads.
+      if (runtime === null || runtime.conflict === true) return null;
+      // An export list's local name is an ALIAS symbol: the storage and
+      // body belong to the declaration it names.
+      let exported = runtime.symbol;
+      for (let hop = 0; hop < 16 && exported !== null; hop++) {
+        if ((exported.flags & ts.SymbolFlags.Alias) === 0) break;
+        const next = this.checker.getAliasedSymbol(exported);
+        if (next === undefined || next === exported) break;
+        exported = next;
+      }
+      // Provided, but the syntax names no single declaration (an anonymous
+      // default): the checker's table below is the only other answer, and
+      // its callers reject a declaration-only symbol.
+      if (exported !== null) return exported !== symbol ? exported : null;
+    }
     const moduleSymbol = this.checker.getSymbolAtLocation(module);
     if (moduleSymbol === undefined) return null;
     // The RESOLVED export table: a star re-export (`export * from
@@ -20936,15 +20985,31 @@ export class Lowerer {
 
   /** coerceIntoTyped, with the one exception to a typed slot keeping one
    * object with the dynamic value it takes (sharedDynConversion): a value
-   * the program types itself and the compiler holds dynamically, such as an
-   * evolving empty array that takes another element type later, keeps the
-   * copy. Adoption would hold the source to the slot's type, a claim the
-   * program makes only for a value it left untyped. */
+   * the program types itself, at a slot naming ANOTHER type, keeps the copy
+   * — a width narrowing or widening, such as an evolving empty array that
+   * takes another element type later. Adoption would hold the source to the
+   * slot's type, a claim the program makes only for a value it left untyped.
+   * A slot naming the value's OWN record type is the dynamic representation of
+   * one object, not a width copy, so it keeps one identity (a JavaScript
+   * function's object read through its declared type is still that object). */
   coerceInto(node: ts.Node, expr: IrExpr, expected: IrType, payloadSite?: IrType): IrExpr {
     const out = this.coerceIntoTyped(node, expr, expected, payloadSite);
     if (out.kind !== "dynCheck" || out.shared !== true) return out;
     const untyped = (ts.TypeFlags.Any | ts.TypeFlags.Unknown) as number;
     if ((this.typeOf(node).flags & untyped) !== 0) return out;
+    // A conversion that names the same RECORD type is the dynamic
+    // representation of one object, not a width copy: the program's
+    // declaration types the value exactly as the slot does, so the record the
+    // check builds keeps one identity with the source (a JavaScript
+    // function's object read through its declared type is still that object).
+    // The copy stays for a slot that names another type (a width narrowing or
+    // widening), where the program's own type stands, and for a union slot:
+    // a value union (a stream's chunk, a header's value) is read through the
+    // slot, not held as the slot's object, and adopting its array arm where
+    // another holder still reads it in dynamic form changes what the other
+    // name sees.
+    const own = panicSafe(() => this.mapTypeOf(this.typeOf(node)), null);
+    if (own !== null && own.kind === "record" && typeEquals(own, expected)) return out;
     const copied = { ...out };
     delete copied.shared;
     return copied;

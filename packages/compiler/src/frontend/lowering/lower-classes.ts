@@ -265,6 +265,7 @@ import {
   nsUndefRead,
   isNodeUndefinedGlobalRoot,
 } from "./lower-namespaces.js";
+import { missingLinkRead } from "./missing-link-read.js";
 import { refusingFunctionNameOf } from "./builtin-function-fences.js";
 import { isGlobalMember } from "./global-values.js";
 import { isConstructibleGlobalClass } from "./node-value-reads.js";
@@ -14830,6 +14831,14 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
       const t = ambientUndefReadType(lowerer, expr) ?? DYN;
       return nsUndefRead(lowerer, expr.expression.text, expr, t);
     }
+  }
+  // A constructor Node's linker proved missing never runs: the program
+  // throws the link error before any module evaluates, so the construction
+  // is a dead value (lowering it as a refusal would fail a program Node
+  // rejects at start-up with a different message).
+  if (ts.isIdentifier(expr.expression)) {
+    const unbound = missingLinkRead(lowerer, expr.expression);
+    if (unbound !== null) return unbound;
   }
   // A package declaration without a compiled constructor cannot provide
   // a runtime value. Report the package at the construction site.

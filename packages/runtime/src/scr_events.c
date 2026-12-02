@@ -1212,31 +1212,35 @@ typedef struct {
 static SCR_TL ScrStdio scr_stdio_streams[3] = {{.fd = 0, .report_fd = true}, {.fd = 1, .report_fd = true}, {.fd = 2, .report_fd = true}};
 /* tty.WriteStream(fd) hands a stream over ANY descriptor (terminal-size
  * opens /dev/tty, usually fd 3+): one ScrStdio per fd, created on first
- * use. The table itself lives until process exit; its listeners are
- * released with the static streams'. */
-typedef struct {
-  int fd;
-  ScrStdio stream;
-} ScrStdioExtra;
-static SCR_TL ScrStdioExtra *scr_stdio_extras;
+ * use. Each stream is allocated on its own and the table holds pointers to
+ * it, so growing the table never moves a stream a handle, listener or a
+ * queued callback still points at. The streams live until process exit;
+ * their listeners are released with the static streams'. */
+static SCR_TL ScrStdio **scr_stdio_extras;
 static SCR_TL size_t scr_stdio_extra_count;
 
-static ScrStdio *scr_stdio_stream_for(double fd) {
+/** The existing stream for `descriptor`, or NULL. Never allocates. */
+static ScrStdio *scr_stdio_stream_find(double fd) {
   int descriptor = (int)fd;
   if (descriptor == 0) return &scr_stdio_streams[0];
   if (descriptor == 1) return &scr_stdio_streams[1];
   if (descriptor == 2) return &scr_stdio_streams[2];
   for (size_t i = 0; i < scr_stdio_extra_count; i++)
-    if (scr_stdio_extras[i].fd == descriptor) return &scr_stdio_extras[i].stream;
-  size_t grown = scr_stdio_extra_count + 1;
-  ScrStdioExtra *next = realloc(scr_stdio_extras, grown * sizeof *next);
+    if (scr_stdio_extras[i]->fd == descriptor) return scr_stdio_extras[i];
+  return NULL;
+}
+
+static ScrStdio *scr_stdio_stream_for(double fd) {
+  ScrStdio *known = scr_stdio_stream_find(fd);
+  if (known) return known;
+  ScrStdio **next = realloc(scr_stdio_extras, (scr_stdio_extra_count + 1) * sizeof *next);
   if (!next) scr_trap("scriptc: out of memory\n");
   scr_stdio_extras = next;
-  ScrStdioExtra *entry = &scr_stdio_extras[scr_stdio_extra_count++];
-  memset(entry, 0, sizeof *entry);
-  entry->fd = descriptor;
-  entry->stream.fd = descriptor;
-  return &entry->stream;
+  ScrStdio *stream = calloc(1, sizeof *stream);
+  if (!stream) scr_trap("scriptc: out of memory\n");
+  stream->fd = (int)fd;
+  scr_stdio_extras[scr_stdio_extra_count++] = stream;
+  return stream;
 }
 enum { STDIO_WRITE, STDIO_ON, STDIO_ONCE, STDIO_OFF, STDIO_PAUSE, STDIO_RESUME,
        STDIO_IS_PAUSED, STDIO_READ, STDIO_RAW, STDIO_DESTROY, STDIO_WINDOW_SIZE,
@@ -1970,7 +1974,7 @@ static void scr_stdio_cleanup(void) {
   scr_tty_colors_cleanup();
 #endif
   for (int i = 0; i < 3 + (int)scr_stdio_extra_count; i++) {
-    ScrStdio *stream = i < 3 ? &scr_stdio_streams[i] : &scr_stdio_extras[i - 3].stream;
+    ScrStdio *stream = i < 3 ? &scr_stdio_streams[i] : scr_stdio_extras[i - 3];
     scr_weak_dispose_inline(stream);
     scr_dyn_release(stream->write);
     stream->write = NULL;
@@ -1987,6 +1991,10 @@ static void scr_stdio_cleanup(void) {
     stream->closes = NULL; stream->close_once = NULL; stream->ncloses = 0;
     stream->destroyed = false;
   }
+  for (size_t i = 0; i < scr_stdio_extra_count; i++) free(scr_stdio_extras[i]);
+  free(scr_stdio_extras);
+  scr_stdio_extras = NULL;
+  scr_stdio_extra_count = 0;
   scr_dyn_release(scr_stdio_winch);
   scr_stdio_winch = NULL;
   for (int i = 0; i < STDIO_METHOD_COUNT; i++) {

@@ -8861,18 +8861,16 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     // arity ABI selected by lambdaSignature. Treating an inferred any[]
     // declaration as a typed packed-array closure would bypass its boxed
     // spread/error semantics and change coverage classification. A
-    // JavaScript rest parameter with no static element type maps instead
-    // as the variadic dyn form, the same ABI its declaration gets
-    // (call-signatures.ts): the callee receives its surplus arguments as
-    // one dyn array, which is what the JavaScript implementation does.
-    if (rest && decl !== undefined && isJsSourceFile(ts.getSourceFileOfNode(decl))) {
-      const restType = checker.getTypeOfSymbol(p);
-      if (!mapType(restType, ctx) || isAnyArrayType(restType, checker)) {
-        dynRest = true;
-        continue;
-      }
-      return null;
-    }
+    // JavaScript source rest parameter keeps the checked-dynamic function
+    // VALUE it has always had: its lifted body takes one hidden dyn array
+    // (call-signatures.ts), and giving the value a typed function type turns
+    // every store of it into a conversion with no lowering (a Set of
+    // `(...args: any[]) => T` refuses the store at compile time, where the
+    // checked-dynamic value was accepted). Calls still reach the
+    // implementation's variadic ABI through the declaration-file arm below
+    // and the call-signature shapes; only the packed-array value type stays
+    // unmapped.
+    if (rest && decl !== undefined && isJsSourceFile(ts.getSourceFileOfNode(decl))) return null;
     // A fixed-tuple rest (`...args: [A, B]`, `...args: Parameters<F>` over
     // a bound F) flattens to its positional parameters. Pattern rests keep
     // their packed-record ABI and stay unmapped as values.

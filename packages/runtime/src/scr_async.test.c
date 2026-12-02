@@ -88,6 +88,15 @@ static void deep_gen(ScrFiber *f, void *unused) {
   scr_gen_out_f64(scr_gen_of_fiber(f), 92);
 }
 
+/* A module evaluation body's fiber carries the process stack budget: its
+ * synchronous import graph is as deep as the process's main stack allows
+ * (scr_async.h SCR_MODULE_STACK). */
+static void module_stack_probe(ScrFiber *f, void *gate) {
+  assert(f->stack_size == SCR_MODULE_STACK);
+  scr_await_void(gate);
+  scr_promise_fulfill_void(scr_fiber_promise(f));
+}
+
 /* The order of one loop turn whose timers are all due when it starts. Every
  * deadline below has passed before the loop runs, so the heap decides the
  * order and no clock does. */
@@ -926,6 +935,18 @@ int main(int argc, char **argv) {
    * the exhaustion bookkeeping now that every generator has completed. */
   assert(!scr_loop_run(NULL));
   assert(scr_fibers_live == 0);
+
+  /* A module evaluation body spawned with scr_async_spawn_module runs on
+   * SCR_MODULE_STACK, not the ordinary fiber stack. */
+  gate = scr_promise_new();
+  ScrPromise *module_job = scr_async_spawn_module(module_stack_probe, gate);
+  scr_promise_fulfill_void(gate);
+  assert(!scr_loop_run(NULL));
+  assert(!scr_exc_pending());
+  scr_promise_release(gate);
+  scr_promise_release(module_job);
+  assert(scr_fibers_live == 0);
+
   puts("fiber stacks stay lazy and preserve large suspended frames");
   return 0;
 }

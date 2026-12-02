@@ -36,9 +36,18 @@ interface NodeReadablePlan {
   destroyOnReturn: boolean;
   /** The member the loop opens: the stream value itself (Symbol.asyncIterator),
    * an explicit `s[Symbol.asyncIterator]()`, or `s.iterator(options)` — a
-   * method of its own that a Symbol.asyncIterator override does not change. */
-  shape: "value" | "symbol" | "iterator";
+   * method of its own that a Symbol.asyncIterator override does not change.
+   * A bridged request body opens no member of the source at all. */
+  shape: "value" | "symbol" | "iterator" | "request";
+  /** An http.IncomingMessage (a server request or a client response): the
+   * loop consumes the Readable the runtime bridges from the message's body
+   * events (http.reqBodyStream), not a stream value the source holds. */
+  requestBody?: boolean;
 }
+
+/** The Readable the bridge call answers: the built-in readable class, whose
+ * stream spoke owns nextChunk/iteratorClose. */
+const BRIDGE_READABLE_T: IrType & { kind: "object" } = { kind: "object", className: "%Readable" };
 
 interface WebReadablePlan {
   source: ts.Expression;
@@ -134,6 +143,17 @@ function nodeReadablePlan(lowerer: Lowerer, expression: ts.Expression): NodeRead
     lowerer.receiverTypeOverrides.get(expression) ??
     lowerer.stageSourceType(expression) ??
     lowerer.mapTypeOf(lowerer.typeOf(expression));
+  if (direct?.kind === "httpReq") {
+    // `for await (const chunk of req)`: the message body as a Readable,
+    // bridged from its data/end events by the runtime.
+    return {
+      source: expression,
+      type: BRIDGE_READABLE_T,
+      destroyOnReturn: true,
+      shape: "request",
+      requestBody: true,
+    };
+  }
   if (direct?.kind === "object") {
     const sides = streamSidesOf(lowerer, lowerer.classes.get(direct.className));
     if (sides === "r" || sides === "rw") {
@@ -378,6 +398,15 @@ function streamSource(
   plan: NodeReadablePlan,
   loc: ReturnType<typeof locOf>,
 ): IrExpr {
+  if (plan.requestBody === true) {
+    return {
+      kind: "libCall",
+      fn: "http.reqBodyStream",
+      args: [lowerer.lowerExpr(plan.source)],
+      type: plan.type,
+      loc,
+    };
+  }
   const v = lowerer.lowerExpr(plan.source);
   if (v.type.kind === "union") return lowerer.coerceToExpected(v, plan.type);
   if (v.type.kind !== "dyn") return v;
@@ -1402,7 +1431,12 @@ export function lowerForAwaitBuiltin(lowerer: Lowerer, stmt: ts.ForOfStatement):
     // may hand the loop a JS wrapper: the compiled value's checked protocol
     // sees it, the stream's own chunk loop cannot. `s.iterator(options)` is
     // a different member, untouched by such a write.
-    if (node.shape !== "iterator" && lowerer.replacedSymbolMethods.has("sym:asyncIterator")) {
+    // A bridged request body keeps the runtime bridge: the source holds no
+    // iterator of its own to open.
+    if (
+      (node.shape === "value" || node.shape === "symbol") &&
+      lowerer.replacedSymbolMethods.has("sym:asyncIterator")
+    ) {
       const loc = locOf(stmt);
       if (node.shape === "symbol") {
         // The source is the member call itself: the loop opens what the call

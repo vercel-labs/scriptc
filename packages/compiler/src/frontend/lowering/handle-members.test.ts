@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { libFnSignatures } from "../../ir/builtin-signatures.js";
+import { libFnSignature } from "../../ir/builtin-signatures.js";
 import { DYN_HANDLE_KINDS } from "../../ir/ir.js";
 import {
   DGRAM_SOCKET_MEMBERS,
@@ -111,7 +111,7 @@ describe.each(HANDLE_CLASSES)("$file $name", ({ file, name, kind, table, dedicat
     expect(DYN_HANDLE_KINDS.has(kind)).toBe(true);
     for (const member of Object.keys(table)) {
       const row = table[member]!;
-      expect(libFnSignatures()[row.fn].argTypes[0], member).toEqual({ kind });
+      expect(libFnSignature(row.fn)!.argTypes[0], member).toEqual({ kind });
       const overloads = declared.get(member)!;
       expect(overloads.length, `${member} is declared once`).toBe(1);
       const expected = expectedDeclaration(table, member);
@@ -127,7 +127,7 @@ describe.each(HANDLE_CLASSES)("$file $name", ({ file, name, kind, table, dedicat
   test("a member with omittable parameters ends its builtin with the given flag", () => {
     for (const [member, row] of Object.entries(table)) {
       if (row.optional === undefined) continue;
-      const args = libFnSignatures()[row.fn].argTypes;
+      const args = libFnSignature(row.fn)!.argTypes;
       expect(args[args.length - 1], member).toEqual({ kind: "bool" });
       expect(row.optional, member).toBe(1);
     }

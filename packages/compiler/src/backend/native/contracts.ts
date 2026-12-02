@@ -328,6 +328,13 @@ export interface CcOptions {
   /** The program pipes or unpipes a stream: compiles
    * scr_stream_pipe_events.c (Node's pipe lifecycle). */
   streamPipeEvents?: boolean;
+  /** SCR_HTTP_BODY_ITER: scr_http.c's IncomingMessage body bridge, the
+   * unit's only code that reaches the stream unit (a program that can reach
+   * a message's Symbol.asyncIterator). */
+  httpBodyIter?: boolean;
+  /** SCR_ASSERT_INSPECT_OPS: scr_inspect.c installs scr_insp_dyn for
+   * assert.ifError (the unit's constructor keeps the dyn renderer alive). */
+  assertIfErrorDyn?: boolean;
   /** SCR_FS_STREAM_SIGNAL: fs.ReadStream and fs.WriteStream apply their
    * options' `signal` (a program whose stream options can hold one). */
   fsStreamSignal?: boolean;
@@ -586,6 +593,9 @@ export interface LibArchiveOptions {
   dynBuffer?: boolean;
   /** See CompileOptions.dynTier: the scr_js_* units. */
   dynTier?: boolean;
+  /** See CcOptions.hostAbsentGlobals: scr_global_host_absent.c and the
+   * SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit. */
+  hostAbsentGlobals?: boolean;
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;

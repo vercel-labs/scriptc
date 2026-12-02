@@ -139,6 +139,8 @@ jobs:
       contents: read
       actions: read
     steps:
+      # The delta script lives in the repository; without a checkout its `node scripts/...` runs fail.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         # A passing run uploads no failure report. The step's failure in that case is not the run's result.
         continue-on-error: true
@@ -148,8 +150,9 @@ jobs:
       # The delta goes first in this job's summary, so a burst of merges cannot bury a new failure among the
       # standing ones. It compares this run's failure reports with the canonical failing set the previous completed
       # run with results uploaded (`canary-failing-set`): a cancelled or skipped run leaves no artifact, so the
-      # comparison always reaches the last result-bearing run. One API call lists the artifacts; the download step
-      # then fetches that run's artifact. Both steps are continue-on-error: a summary never fails the job.
+      # comparison always reaches the last result-bearing run. The artifacts list names the candidates, and the
+      # script reads each candidate's run for the event and conclusion the list omits; the download step then
+      # fetches the chosen run's artifact. Both steps are continue-on-error: a summary never fails the job.
       - name: Find the previous completed result
         id: previous
         continue-on-error: true

@@ -1,7 +1,7 @@
 /* The failing-set delta's pure parts: the reports the summary job downloads,
  * the artifact the previous run left, and the summary section a burst of
  * merges must not be able to bury. */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, test } from "vitest";
@@ -9,6 +9,7 @@ import {
   choosePreviousArtifact,
   diffFailingSets,
   findFailingSetFile,
+  findPrevious,
   readFailingSet,
   readFailingSetFile,
   renderDelta,
@@ -143,36 +144,121 @@ describe("comparing this run with the previous completed result", () => {
 });
 
 describe("the previous completed result the artifact list names", () => {
+  // The artifacts list's `workflow_run` carries only the id, branch and head:
+  // no `event` and no `conclusion`. The run object answers those.
   const artifact = (run: Record<string, unknown>, overrides: Record<string, unknown> = {}) => ({
     name: "canary-failing-set",
     expired: false,
     created_at: String(run.created_at ?? ""),
-    workflow_run: { event: "push", head_branch: "canary", conclusion: "failure", ...run },
+    workflow_run: {
+      id: run.id,
+      head_branch: run.head_branch,
+      head_sha: run.head_sha,
+    },
+    ...overrides,
+  });
+  const run = (id: number, overrides: Record<string, unknown> = {}) => ({
+    id,
+    event: "push",
+    head_branch: "canary",
+    conclusion: "failure",
+    head_sha: `sha${id}`,
     ...overrides,
   });
 
-  test("skips this run, expired artifacts, other branches and runs without a result", () => {
-    const chosen = choosePreviousArtifact(
-      [
-        artifact({ id: 9, created_at: "2026-11-30T05:00:00Z" }, { expired: true }),
-        artifact({ id: 8, created_at: "2026-11-30T04:00:00Z", conclusion: "cancelled" }),
-        artifact({ id: 7, created_at: "2026-11-30T03:00:00Z", head_branch: "main" }),
-        artifact({
-          id: 6,
-          created_at: "2026-11-30T02:00:00Z",
-          head_sha: "aaaa",
-          conclusion: "success",
-        }),
-        artifact({ id: 5, created_at: "2026-11-30T01:00:00Z", head_sha: "bbbb" }),
-      ],
+  test("resolves each candidate's run, because the list omits event and conclusion", async () => {
+    const chosen = await choosePreviousArtifact(
+      [artifact({ id: 6, created_at: "2026-11-30T02:00:00Z", head_sha: "aaaa" })],
       "5",
+      async (runId) => run(Number(runId), { conclusion: "success", head_sha: "aaaa" }),
     );
     expect(chosen).toMatchObject({ runId: "6", conclusion: "success", headSha: "aaaa" });
   });
 
-  test("no earlier completed result gives null", () => {
-    expect(choosePreviousArtifact([artifact({ id: 5 })], "5")).toBeNull();
-    expect(choosePreviousArtifact(undefined, "5")).toBeNull();
+  test("skips this run, expired artifacts, and runs that are not a completed canary push", async () => {
+    const artifacts = [
+      artifact({ id: 9, created_at: "2026-11-30T05:00:00Z" }, { expired: true }),
+      artifact({ id: 8, created_at: "2026-11-30T04:00:00Z" }),
+      artifact({ id: 7, created_at: "2026-11-30T03:00:00Z" }),
+      artifact({ id: 6, created_at: "2026-11-30T02:00:00Z" }),
+      artifact({ id: 5, created_at: "2026-11-30T01:00:00Z" }),
+    ];
+    const runs: Record<string, unknown> = {
+      "8": run(8, { conclusion: "cancelled" }),
+      "7": run(7, { head_branch: "main" }),
+      "6": run(6, { conclusion: "success", head_sha: "aaaa" }),
+    };
+    const chosen = await choosePreviousArtifact(artifacts, "5", async (runId) => runs[runId]);
+    expect(chosen).toMatchObject({ runId: "6", conclusion: "success", headSha: "aaaa" });
+    const requested: string[] = [];
+    await choosePreviousArtifact(artifacts, "5", async (runId) => {
+      requested.push(runId);
+      return runs[runId];
+    });
+    expect(requested).toEqual(["8", "7", "6"]);
+  });
+
+  test("a run whose lookup fails is skipped, not fatal", async () => {
+    const chosen = await choosePreviousArtifact(
+      [
+        artifact({ id: 8, created_at: "2026-11-30T04:00:00Z" }),
+        artifact({ id: 7, created_at: "2026-11-30T03:00:00Z" }),
+      ],
+      "5",
+      async (runId) => (runId === "8" ? null : run(7)),
+    );
+    expect(chosen).toMatchObject({ runId: "7" });
+  });
+
+  test("no earlier completed result gives null", async () => {
+    expect(await choosePreviousArtifact([artifact({ id: 5 })], "5", async () => run(5))).toBeNull();
+    expect(await choosePreviousArtifact(undefined, "5", async () => run(5))).toBeNull();
+  });
+
+  test("--find-previous writes the run's own event and conclusion to the output", async () => {
+    const outputFile = join(scratch, "previous-output");
+    const requested: string[] = [];
+    const request = async (url: string) => {
+      requested.push(url);
+      if (url.includes("/actions/artifacts")) {
+        return {
+          ok: true,
+          json: async () => ({
+            artifacts: [
+              artifact(
+                {
+                  id: 12,
+                  created_at: "2026-11-30T04:00:00Z",
+                  head_branch: "canary",
+                  head_sha: "cccc",
+                },
+                { name: "canary-failing-set" },
+              ),
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => run(12, { conclusion: "failure", head_sha: "cccc" }),
+      };
+    };
+    await findPrevious(
+      {
+        GITHUB_TOKEN: "t",
+        GITHUB_REPOSITORY: "vercel-labs/scriptc",
+        GITHUB_RUN_ID: "99",
+        GITHUB_OUTPUT: outputFile,
+      },
+      request as unknown as typeof fetch,
+    );
+    expect(requested).toEqual([
+      "https://api.github.com/repos/vercel-labs/scriptc/actions/artifacts?name=canary-failing-set&per_page=30",
+      "https://api.github.com/repos/vercel-labs/scriptc/actions/runs/12",
+    ]);
+    expect(readFileSync(outputFile, "utf8")).toBe(
+      "previous_run_id=12\nprevious_sha=cccc\nprevious_conclusion=failure\n",
+    );
   });
 });
 

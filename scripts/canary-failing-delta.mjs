@@ -16,9 +16,11 @@
  * the last one that has results.
  *
  *   node scripts/canary-failing-delta.mjs --find-previous
- *     One REST call (the artifacts list, `?name=canary-failing-set`) picks the
- *     newest earlier push run on canary with a result. Writes its id, head sha
- *     and conclusion to GITHUB_OUTPUT for the download step that follows.
+ *     The artifacts list (`?name=canary-failing-set`) names the candidates; the
+ *     list does not describe a run's event or conclusion, so each candidate's
+ *     run is read until the newest earlier push run on canary with a result is
+ *     found. Writes its id, head sha and conclusion to GITHUB_OUTPUT for the
+ *     download step that follows.
  *
  *   node scripts/canary-failing-delta.mjs --delta --current <dir> \
  *     [--previous <dir>] [--corpus-result <result>] [--write-current <file>]
@@ -131,30 +133,47 @@ export function diffFailingSets(current, previous) {
   };
 }
 
-/** The newest artifact an earlier completed run with results uploaded: not
- * this run, not expired, a canary push, and a run that reached a result. */
-export function choosePreviousArtifact(artifacts, currentRunId) {
-  const candidates = (artifacts ?? [])
+/** The artifacts that could be the previous result, newest first: not expired,
+ * the delta's artifact, and not this run. The artifacts list describes its run
+ * with only the id, branch and head (`workflow_run` has no `event` or
+ * `conclusion`), so a candidate's run is resolved before it can be chosen. */
+export function candidateArtifacts(artifacts, currentRunId) {
+  return (artifacts ?? [])
     .filter((artifact) => artifact?.expired !== true)
     .filter((artifact) => artifact?.name === ARTIFACT_NAME)
-    .filter((artifact) => {
-      const run = artifact.workflow_run ?? {};
-      return (
-        String(run.id) !== String(currentRunId) &&
-        run.event === "push" &&
-        run.head_branch === "canary" &&
-        (run.conclusion === "success" || run.conclusion === "failure")
-      );
-    })
-    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
-  const chosen = candidates[0];
-  if (chosen === undefined) return null;
-  return {
-    runId: String(chosen.workflow_run.id),
-    headSha: chosen.workflow_run.head_sha ?? "",
-    conclusion: chosen.workflow_run.conclusion ?? "",
-    createdAt: chosen.created_at ?? "",
-  };
+    .filter((artifact) => String(artifact?.workflow_run?.id ?? "") !== String(currentRunId))
+    .sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
+}
+
+/** Whether a workflow run is a completed canary push that reached a result.
+ * The artifacts list omits these fields, so the run object answers them. */
+export function isCompletedCanaryPush(run) {
+  return (
+    run !== undefined &&
+    run !== null &&
+    run.event === "push" &&
+    run.head_branch === "canary" &&
+    (run.conclusion === "success" || run.conclusion === "failure")
+  );
+}
+
+/** The newest artifact whose run is a completed canary push with results.
+ * `loadRun(runId)` answers that run (null when it cannot be read); at most
+ * `limit` candidates are resolved, newest first. */
+export async function choosePreviousArtifact(artifacts, currentRunId, loadRun, limit = 10) {
+  for (const artifact of candidateArtifacts(artifacts, currentRunId).slice(0, limit)) {
+    const runId = String(artifact.workflow_run?.id ?? "");
+    if (runId === "") continue;
+    const run = await loadRun(runId);
+    if (!isCompletedCanaryPush(run)) continue;
+    return {
+      runId,
+      headSha: run.head_sha ?? artifact.workflow_run?.head_sha ?? "",
+      conclusion: run.conclusion,
+      createdAt: artifact.created_at ?? "",
+    };
+  }
+  return null;
 }
 
 /** The summary section. `previous` is null when no earlier completed result
@@ -220,8 +239,11 @@ export function snapshot({ runId, headSha, conclusion, failingSet }) {
 
 const ARTIFACTS_URL = (repo) =>
   `https://api.github.com/repos/${repo}/actions/artifacts?name=${ARTIFACT_NAME}&per_page=30`;
+const RUN_URL = (repo, runId) => `https://api.github.com/repos/${repo}/actions/runs/${runId}`;
 
-async function findPrevious(env) {
+/** Finds the previous completed result and writes its id, head and conclusion
+ * to GITHUB_OUTPUT. `request` is `fetch`, injectable for tests. */
+export async function findPrevious(env, request = fetch) {
   const token = env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "";
   const repo = env.GITHUB_REPOSITORY ?? "";
   const currentRunId = env.GITHUB_RUN_ID ?? "";
@@ -229,15 +251,27 @@ async function findPrevious(env) {
   const result = { previous_run_id: "", previous_sha: "", previous_conclusion: "" };
   try {
     if (!token || !repo) throw new Error("GITHUB_TOKEN and GITHUB_REPOSITORY are required");
-    const response = await fetch(ARTIFACTS_URL(repo), {
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/vnd.github+json",
-        "x-github-api-version": "2022-11-28",
-      },
+    const headers = {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+    };
+    const getJson = async (url) => {
+      const response = await request(url, { headers });
+      if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+      return response.json();
+    };
+    const artifacts = (await getJson(ARTIFACTS_URL(repo))).artifacts;
+    const chosen = await choosePreviousArtifact(artifacts, currentRunId, async (runId) => {
+      try {
+        return await getJson(RUN_URL(repo, runId));
+      } catch (error) {
+        console.error(
+          `failing-set delta: run ${runId} unreadable (${error instanceof Error ? error.message : error})`,
+        );
+        return null;
+      }
     });
-    if (!response.ok) throw new Error(`artifacts list answered ${response.status}`);
-    const chosen = choosePreviousArtifact((await response.json()).artifacts, currentRunId);
     if (chosen !== null) {
       result.previous_run_id = chosen.runId;
       result.previous_sha = chosen.headSha;

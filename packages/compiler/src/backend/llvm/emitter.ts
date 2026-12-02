@@ -3,7 +3,7 @@ import { loopEntryInlines } from "./loop-entry-versions.js";
 import { alignFunctionEntries } from "./function-alignment.js";
 import type { FunctionLayout } from "./function-layout.js";
 import type { CompilationTiming } from "../../timing.js";
-import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
+import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../text-parts.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
@@ -406,6 +406,7 @@ import {
   assignCompactLayouts,
   buildClassGraph,
   classFieldTypes,
+  classHolderNames,
   classMembershipIntervals,
   classFieldIndex,
   compactRefBaseOf,
@@ -440,6 +441,7 @@ import {
   absentTrapLines,
   PARTIAL_DECLINE_TEXT,
   planRecordViews,
+  type RecordViews,
   recordViewFieldPtr,
   recordViewTest,
 } from "./record-views.js";
@@ -463,8 +465,13 @@ import { classUnionHeaders, emitClassUnionHelpers } from "./class-unions.js";
 export const DYN_ABSENT = "@sc_dyn_absent";
 import { emitNullablePresent, emitUnionPeek, emitUnionTag } from "./union-repr.js";
 import {
+  emitConcatAddCheck,
+  emitConcatCheck,
   emitConcatInputs,
-  emitMixedConcat,
+  emitMixedConcatCall,
+  emitMixedConcatCheck,
+  emitMixedConcatInputs,
+  type MixedConcatSlots,
   numberPart,
   stringParts,
 } from "./string-construction.js";
@@ -1157,15 +1164,21 @@ function verifyRetriedEmission(
 }
 
 export function emitLlvmModule(input: IrModule, options: LlvmTargetOptions = {}): string {
-  return emitModuleText(input, options).map(textOfPart).join("\n");
+  const parts = emitModuleText(input, options);
+  const text = parts.map(textOfPart).join("\n");
+  releaseTextParts(parts);
+  return text;
 }
 
 /** emitLlvmModule's text as parts that concatenate to it, without the copy
  * that joining them makes: a large program's text is 150 MB. */
 export function emitLlvmModuleParts(input: IrModule, options: LlvmTargetOptions = {}): string[] {
-  return emitModuleText(input, options).flatMap((part, index) =>
+  const parts = emitModuleText(input, options);
+  const out = parts.flatMap((part, index) =>
     index === 0 ? [textOfPart(part)] : ["\n", textOfPart(part)],
   );
+  releaseTextParts(parts);
+  return out;
 }
 
 /** Keep large translation units below the host's single-string limit. */
@@ -1240,10 +1253,12 @@ const SUSPEND_PREFIXES = [
 export function mentionsSuspension(text: string): boolean {
   return SUSPEND_PREFIXES.some((prefix) => text.includes(prefix)) && SUSPENDS.test(text);
 }
-/** The suspensions of a fiber body's own awaits, which its stackless
- * coroutine form suspends itself at instead. */
+/** The suspensions of a fiber body's own awaits and module-dependency waits,
+ * which its stackless coroutine form suspends itself at instead: an await
+ * takes its one turn, and an internal module wait continues in place when
+ * the dependency has completed. */
 const AWAIT_SUSPENSIONS =
-  /@(?:scr_await_(?:void|f64|bool|str|ref|hop|dyn_value)\b|sc_a[wd]_[A-Za-z0-9_]+)/g;
+  /@(?:scr_(?:await_(?:void|f64|bool|str|ref|hop|dyn_value)\b|module_await\b)|sc_a[wd]_[A-Za-z0-9_]+)/g;
 /** The suspensions of a fiber generator body's own yields, which its
  * coroutine form also suspends itself at. */
 const YIELD_SUSPENSIONS = /@scr_(?:gen_yield_(?:f64|bool|ref))\b/g;
@@ -2040,6 +2055,11 @@ export class LlEmitter {
    * Promise.withResolvers): main runs the event loop, whose end reports an
    * unhandled rejection as Node does, even without async functions. */
   usesPromises = false;
+  /** A lib call schedules work on the event loop from the synchronous main
+   * body (fs.Utf8Stream's open completion and its events): main must run
+   * the loop even in a program with no timers, promises or async functions,
+   * or that work never runs. */
+  needsLoop = false;
   /** The program calls mock.timers members (moduleUsesMockTimers): timer
    * calls emit scr_test.c's mock-aware entry points. */
   readonly mockTimers: boolean;
@@ -2180,11 +2200,29 @@ export class LlEmitter {
   /** Scope slots dominate every throw site. Share their exceptional cleanup
    * for identical live bindings and handlers; statement temporaries stay at
    * their own throw sites because their SSA values are path-dependent,
-   * unless a site holds many of them (unwindReleases). */
+   * unless a site holds many of them (unwindReleases). A live list longer
+   * than UNWIND_CHAIN_MIN_VALUES bindings releases from a shared chain
+   * instead (unwindChainBlocks): a throw site adds only a block for the bindings
+   * declared since the previous site rather than one full release sequence
+   * per site. */
   readonly unwindCleanups = new Map<
     string,
     { label: string; entries: LlScopeEntry[]; terminator: string }
   >();
+  /** The blocks of the many-binding cleanup chain (emitUnwind), in creation
+   * order: each releases its bindings in order and branches to `next`. */
+  readonly unwindChainBlocks: { label: string; entries: LlScopeEntry[]; next: string }[] = [];
+  /** A scope's chain blocks by the block they continue to: each entry
+   * releases the scope's first `count` bindings and then continues. A throw
+   * site whose scope has grown since releases only the new bindings and
+   * continues into the previous chain. */
+  readonly unwindScopeChains = new Map<
+    LlScopeEntry[],
+    Map<string, { count: number; label: string }[]>
+  >();
+  /** The block ending a chain (the handler branch or the dummy return), by
+   * its terminator text. */
+  readonly unwindTerminators = new Map<string, string>();
   /** The shared release blocks of throw sites that hold more than
    * UNWIND_CHAIN_MIN_VALUES statement values (emitUnwind), in creation
    * order: each releases one value and branches to `next`. */
@@ -2228,6 +2266,8 @@ export class LlEmitter {
   readonly liveViewsReadOnly: boolean;
   /** IrModule.sloppyDynWrites: untyped writes in sloppy-mode code. */
   readonly sloppyDynWrites: ReadonlySet<string>;
+  /** IrModule.sloppyArrayWrites: array element writes in sloppy-mode code. */
+  readonly sloppyArrayWrites: ReadonlySet<string>;
   /** IrModule.foreignElementKeys: element keys whose arrays can hold
    * SCR_ARR_FOREIGN elements. */
   readonly foreignElementKeys: ReadonlySet<string>;
@@ -2653,6 +2693,7 @@ export class LlEmitter {
     this.staticArrayTables = findStaticArrayTables(mod);
     this.untypedIntegrity = mod.untypedIntegrity === true;
     this.sloppyDynWrites = new Set(mod.sloppyDynWrites ?? []);
+    this.sloppyArrayWrites = new Set(mod.sloppyArrayWrites ?? []);
     this.liveViewsReadOnly =
       mod.lib === undefined &&
       !this.untypedIntegrity &&
@@ -2667,6 +2708,10 @@ export class LlEmitter {
     this.ffiExtendNarrowIntegers =
       options.wasi === true || ffiExtendsNarrowIntegers(options.targetTriple);
     this.wasi = options.wasi === true;
+    /* Native synchronous generators run as stackless coroutines on
+     * single-threaded executables only. Worker executables' async bodies
+     * take the same form (stacklessAsyncAllowed): their coroutine frame
+     * allocator uses the thread-local arena's out-of-line path. */
     this.stacklessGenerators = !this.wasi && mod.workers !== true && this.debug === null;
     this.stackObjects = this.debug === null;
     // An empty triple targets the host, as for executableTls below: the
@@ -2787,7 +2832,8 @@ export class LlEmitter {
     // A stackless call's eager prefix borrows its caller's stack; the
     // runtime moves deep prefix nests to a fresh stack using the guard,
     // which Windows lacks.
-    this.stacklessAsyncAllowed = this.stacklessGenerators && mod.lib === undefined && !windows;
+    this.stacklessAsyncAllowed =
+      !this.wasi && this.debug === null && mod.lib === undefined && !windows;
     // With positioned frames a recursive function that can create no Error
     // gives its frame up too. The one error it can raise is the stack
     // guard's, and a frame is 16 bytes of every call: an unoptimized build
@@ -2855,6 +2901,33 @@ export class LlEmitter {
       options.debugSources === undefined && inlineArraysApply(mod, options)
         ? planInlineArrays(mod, programLifetimeClassOf(mod))
         : NO_INLINE_ARRAYS;
+    this.prototypeOverrideShapes = prototypeShapeIds(mod);
+    this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
+    const traced = computeTraced(
+      mod,
+      dynamicStores,
+      cycleMutability,
+      this.prototypeOverrideShapes,
+      this.forcedCyclicArrayKinds,
+    );
+    // A record view aliases its source: a write through either name replaces
+    // a field the other reads. Every analysis from the walk borrows on asks
+    // which fields keep their values (immutableFields), so the alias marks
+    // come first. The views are planned here from the traced shapes known so
+    // far; the final plan below can only drop pairs from this one (more
+    // traced shapes exclude more targets), so these marks cover it.
+    if (this.immutableFields !== null)
+      this.immutableFields.markViewAliases(
+        recordViewAliases(
+          planRecordViews(mod, {
+            traced: (id) => traced.shapes.has(`record:${id}`),
+            excluded: (id) =>
+              this.nullableUnions.shapeNumber(id) !== 0 ||
+              this.publishedTypes?.recordGuarded(id) === true,
+            workers: mod.workers === true,
+          }),
+        ),
+      );
     const walkParameters = new Map<string, Set<number>>();
     if (this.debug === null) {
       const host = {
@@ -2934,15 +3007,6 @@ export class LlEmitter {
     // to reference anything and every class or union that holds it inherits
     // that answer. A checked-dynamic receiver can be any record, so every
     // shape then carries the slot.
-    this.prototypeOverrideShapes = prototypeShapeIds(mod);
-    this.forcedCyclicArrayKinds = expandedForcedArrayKinds(mod.prototypeOverrideArrayKinds);
-    const traced = computeTraced(
-      mod,
-      dynamicStores,
-      cycleMutability,
-      this.prototypeOverrideShapes,
-      this.forcedCyclicArrayKinds,
-    );
     // The shapes the collector must nominate and walk when weak-collection
     // keys give more of them the header (ShapeHost.weakOnly). A library
     // keeps every traced type the collector's: scr_weak_traces is the
@@ -3176,16 +3240,8 @@ export class LlEmitter {
       // while the object lives. Without this a read of the wider name is
       // lent to a call whose other argument (or the callee) writes the field
       // through the narrower name and frees the string while it is borrowed.
-      if (this.immutableFields !== null) {
-        const aliases = new Set<string>();
-        for (const target of views.targets) {
-          aliases.add(target);
-          for (const source of views.sources(target)) aliases.add(source);
-        }
-        for (const target of views.partialTargets) aliases.add(target);
-        for (const source of views.partialSources) aliases.add(source);
-        this.immutableFields.markViewAliases(aliases);
-      }
+      if (this.immutableFields !== null)
+        this.immutableFields.markViewAliases(recordViewAliases(views));
       // A partial record assertion without a view would compile into a
       // checked conversion that throws every time it runs: name it instead.
       const refused = views.declinedPartials.map(
@@ -3544,14 +3600,18 @@ export class LlEmitter {
   }
 
   emit(): string {
-    return this.emitParts().map(textOfPart).join("\n");
+    const parts = this.emitParts();
+    const text = parts.map(textOfPart).join("\n");
+    releaseTextParts(parts);
+    return text;
   }
   emitParts(): TextPart[] {
     const parts = emitParts(this);
     const bridged = this.unwindAbi.size > 0 ? bridgePlainUnwindCalls(parts) : parts;
     // The CPU-copy passes read whole functions across a part, so a build that
-    // copies code (`--cpu-dispatch`) decodes its text as it always did;
-    // other builds keep the function texts as bytes when they are large.
+    // copies code (`--cpu-dispatch`) decodes its text as it always did. A
+    // large module keeps its function texts in a temporary file only when no
+    // such pass runs (keepsWholeText).
     const out =
       this.cpuCopies === null
         ? this.keepCopyBodiesOutOfLine
@@ -3688,6 +3748,21 @@ export class LlEmitter {
         : []),
       ``,
     ];
+  }
+  /** Whether a pass after the emission reads the module's whole text: the
+   * unwinding bridge and the CPU-copy passes rewrite every function they see,
+   * and they need each text as it was emitted. A build with one keeps the
+   * texts on the heap; otherwise a large module's texts are written to a
+   * temporary file as they are emitted (FunctionTexts). */
+  keepsWholeText(): boolean {
+    // An ELF worker executable rewrites every thread-local access in the
+    // module's text, so it reads each function whole, as the passes above do.
+    return (
+      this.unwindAbi.size > 0 ||
+      this.cpuCopies !== null ||
+      this.keepCopyBodiesOutOfLine ||
+      this.executableTls
+    );
   }
   emitModuleParts(): TextPart[] {
     return emitModuleParts(this);
@@ -3862,18 +3937,26 @@ export class LlEmitter {
    * coroutine form replaces, and may call no function that parks. The
    * coroutine form is then emitted and must pass the same test with no
    * exceptions (its frame bookkeeping excepted); otherwise the fiber form
-   * stays. Bodies that never suspend stay fiberless, and module evaluation
-   * bodies keep fibers as they do there. A `dyn` result settles the promise
+   * stays. Bodies that never suspend stay fiberless. A module evaluation
+   * body that awaits a dependency (an internal `module.await`, which the
+   * coroutine form suspends itself at with no hop when the dependency has
+   * already completed) is a candidate like any other: its synchronous import
+   * graph then runs on the stack that spawned the evaluation instead of on
+   * a fiber, which is the main thread's stack for the program's own
+   * initialization. A `dyn` result settles the promise
    * through the resolution procedure, which never parks the body: a promise
    * it holds is adopted by a reaction on it (scr_promise_resolve_dyn). The
    * runtime traps if a stackless body ever parks. */
-  selectStacklessAsync(fnDefs: TextPart[]): void {
+  selectStacklessAsync(fnDefs: TextPart[], keepText?: (text: string) => TextPart): void {
     if (!this.stacklessAsyncAllowed) return;
     const parks = this.parkingFunctions();
     if (parks === null) return;
     // Coroutine bodies emitted below are the only inline-await callers, and
-    // replacing their text changes no other function's parking.
-    this.inlineAwaitable = this.neverParkingAsync(parks);
+    // replacing their text changes no other function's parking. Worker
+    // programs keep fiberless bodies on fibers (fiberlessAsyncFunctions),
+    // so no callee has an inline await entry there.
+    this.inlineAwaitable =
+      this.mod.workers === true ? new Set<string>() : this.neverParkingAsync(parks);
     const qualifies = (fn: IrFunction, text: string, suspends: RegExp): boolean => {
       if (suspends.test(text)) return false;
       for (const callee of this.mentionedFunctions(text))
@@ -3882,7 +3965,9 @@ export class LlEmitter {
     };
     this.mod.functions.forEach((fn, index) => {
       if (fn.async !== true) return;
-      if (fn.asyncCacheGlobal !== undefined || fn.asyncCycleCacheGlobal !== undefined) return;
+      // Worker executables keep their generators' fibers; their async
+      // bodies take the coroutine form.
+      if (fn.generator !== undefined && !this.stacklessGenerators) return;
       if (!parks.has(fn.name)) return;
       // An async generator's body also suspends at its own yields.
       let fiberText = textOfPart(fnDefs[index]!).replace(AWAIT_SUSPENSIONS, "");
@@ -3894,7 +3979,8 @@ export class LlEmitter {
         this.stacklessAsync.delete(fn.name);
         return;
       }
-      const part = bytesOfText(coroText);
+      // A spilled module keeps the coroutine body on disk with the rest.
+      const part = keepText === undefined ? bytesOfText(coroText) : keepText(coroText);
       fnDefs[index] = part;
       this.fnDefText.set(fn.name, part);
     });
@@ -5278,15 +5364,16 @@ export class LlEmitter {
                   ? "ret i1 false"
                   : "ret ptr null";
     }
-    // Copy the entries now: later declarations extend these lexical scopes.
-    // Release order and the handler are part of the shared block's identity.
+    // Copy the scopes now: later declarations extend these lexical scopes.
+    // Their bindings release in releaseScope's order: each scope's bindings
+    // in declaration order, its arena list after them.
+    const liveScopes: LlScopeEntry[][] = [];
     const entries: LlScopeEntry[] = [];
-    let key = terminator;
     for (let i = this.scopes.length - 1; i >= scopeDepth; i--) {
-      for (const entry of this.scopes[i]!) {
-        entries.push(entry);
-        key += `\0${entry.slot}\0${entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
-      }
+      const scope = this.scopes[i]!;
+      liveScopes.push(scope);
+      for (const entry of scope) if (entry.arena !== true) entries.push(entry);
+      for (const entry of scope) if (entry.arena === true) entries.push(entry);
     }
     if (entries.length === 0 && !chained) {
       if (
@@ -5302,14 +5389,88 @@ export class LlEmitter {
       this.B.terminate(terminator);
       return;
     }
-    let cleanup = this.unwindCleanups.get(key);
-    if (!cleanup) {
-      cleanup = { label: this.B.newLabel("exc.cleanup"), entries, terminator };
-      this.unwindCleanups.set(key, cleanup);
+    let cleanup: string;
+    const chainedScopes =
+      entries.length > UNWIND_CHAIN_MIN_VALUES && !entries.some((entry) => entry.arena === true);
+    if (!chainedScopes) {
+      // Few live bindings: one block releases them all and ends in the
+      // handler (or the dummy return). Release order and the handler are
+      // part of the block's identity.
+      let key = terminator;
+      for (const entry of entries)
+        key += `\0${entry.slot}\0${entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
+      let shared = this.unwindCleanups.get(key);
+      if (!shared) {
+        shared = { label: this.B.newLabel("exc.cleanup"), entries, terminator };
+        this.unwindCleanups.set(key, shared);
+      }
+      cleanup = shared.label;
+    } else {
+      // Many live bindings: release from the shared chain, so a site adds
+      // only the bindings declared since the previous site rather than one
+      // full release sequence per site.
+      cleanup = this.unwindScopeChain(liveScopes, 0, terminator);
     }
-    // The shared blocks end in the cleanup, which is then the scope's
-    // releases (none for a function without bindings) and the terminator.
-    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanup.label) : cleanup.label);
+    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanup) : cleanup);
+  }
+
+  /** The head of the shared blocks that release the live scopes from
+   * `depth` outward, innermost first, and then end with `terminator`.
+   *
+   * A scope's bindings live in its scope array, which only ever gains
+   * entries at the end, so the release of an earlier throw site is a prefix
+   * of a later site's. Each block releases the bindings a site added since
+   * the last block at that scope and continues into the previous chain; a
+   * function that declares a binding between every two throw sites emits
+   * one block per site instead of one full release sequence per site.
+   * Scopes with arena lists keep the single-block cleanup (emitUnwind):
+   * their lists drop after all the scope's bindings, which a prefix chain
+   * cannot order across sites. */
+  private unwindScopeChain(
+    scopes: readonly LlScopeEntry[][],
+    depth: number,
+    terminator: string,
+  ): string {
+    const next =
+      depth + 1 < scopes.length
+        ? this.unwindScopeChain(scopes, depth + 1, terminator)
+        : this.unwindTerminator(terminator);
+    const scope = scopes[depth]!;
+    if (scope.length === 0) return next;
+    let byNext = this.unwindScopeChains.get(scope);
+    if (byNext === undefined) {
+      byNext = new Map();
+      this.unwindScopeChains.set(scope, byNext);
+    }
+    let chains = byNext.get(next);
+    if (chains === undefined) {
+      chains = [];
+      byNext.set(next, chains);
+    }
+    let previous: { count: number; label: string } | undefined;
+    for (const chain of chains)
+      if (chain.count <= scope.length && (previous === undefined || chain.count > previous.count))
+        previous = chain;
+    if (previous !== undefined && previous.count === scope.length) return previous.label;
+    const label = this.B.newLabel("exc.release");
+    this.unwindChainBlocks.push({
+      label,
+      entries: scope.slice(previous?.count ?? 0),
+      next: previous?.label ?? next,
+    });
+    chains.push({ count: scope.length, label });
+    return label;
+  }
+
+  /** The label of the block that only ends the chain: the handler branch or
+   * the dummy return, shared by every chain with the same terminator. */
+  private unwindTerminator(terminator: string): string {
+    let label = this.unwindTerminators.get(terminator);
+    if (label === undefined) {
+      label = this.B.newLabel("exc.cleanup");
+      this.unwindTerminators.set(terminator, label);
+    }
+    return label;
   }
 
   /** The label of the shared blocks that release the statement frames from
@@ -6219,33 +6380,13 @@ export class LlEmitter {
       .map((meta) => meta.def.name);
   }
 
-  private readonly classHoldersByName = new Map<string, readonly string[]>();
-
-  /** The classes a value that is a `name` can be statically typed as
-   * without being typed as `name` or one of its subtypes: every class
-   * outside `name`'s membership whose own membership shares a class with
-   * it (the ancestors, and the families along them), nearest first. A
-   * capsule boxed at one of them may hold an instance of `name`
-   * (dyn.ts typedRefBranch). Classes rooted at Error are left out: their
-   * instances become dynamic values as errors, never as capsules. */
+  /** The classes a value that is a `name` can have been boxed as without
+   * being a `name` or one of its subtypes, nearest first (classHolderNames).
+   * Computed per call: the emitted test that consumes it keeps the names it
+   * needs, and retaining one list per class would be quadratic in
+   * hierarchy depth. */
   private classHolders(name: string): readonly string[] {
-    const known = this.classHoldersByName.get(name);
-    if (known !== undefined) return known;
-    const own = classMembershipIntervals(this.classMeta, this.classMetaOf(name).def.name);
-    const holders = [...this.classMeta.values()]
-      .filter(
-        (meta) =>
-          meta.root.def.name !== "%Error" &&
-          isDynTypedRefType({ kind: "object", className: meta.def.name }) &&
-          !own.some((range) => range.pre <= meta.pre && meta.pre <= range.post) &&
-          classMembershipIntervals(this.classMeta, meta.def.name).some((held) =>
-            own.some((range) => held.pre <= range.post && range.pre <= held.post),
-          ),
-      )
-      .sort((a, b) => b.pre - a.pre)
-      .map((meta) => meta.def.name);
-    this.classHoldersByName.set(name, holders);
-    return holders;
+    return classHolderNames(this.classMeta, name);
   }
 
   classMetaOf(className: string): LlClassMeta {
@@ -6420,7 +6561,10 @@ export class LlEmitter {
         layout = this.nullableUnions.fieldBase(arm.shapeId) === 2 ? "record:tagged;" : "record:";
         for (let i = 0; i <= index; i++) {
           const type = shape.fields[i]!.type;
-          layout += `${llFieldType(type, this.inlineUnions.record(type))};`;
+          // An optional field's slot carries its presence, so two shapes
+          // whose fields differ only in optionality do not share offsets:
+          // a shared read block would read one shape's slot in the other.
+          layout += `${llFieldType(type, this.inlineUnions.record(type))}${shape.fields[i]!.optional ? "opt" : ""};`;
         }
       }
       const group = groups.get(layout);
@@ -8781,33 +8925,49 @@ export class LlEmitter {
     const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
     const inputs = mixed ? emitConcatInputs(this, parts) : [];
     const right = mixed ? null : this.emitExpr(suffix);
-    if (s.kind === "fieldSet") this.emitStoreGuard(obj.name, s);
-    else if (this.publishedTypes?.recordGuarded(s.shapeId) === true)
-      this.emitPublishedFieldGuard(obj.name, null, s.field);
     const { ptr } =
       s.kind === "fieldSet"
         ? this.classFieldPtr(obj.name, s.className, s.field)
         : this.recordFieldPtr(obj.name, s.shapeId, s.field);
-    // Unlink, then release: nothing between here and the store below can
-    // run user code or observe the field (the concat only traps on OOM).
-    // Only an owned snapshot may survive the field's release.
+    // Node evaluates the right-hand side before the assignment's write check,
+    // so the length check runs before the field's write guard: a result past
+    // the maximum string length throws its RangeError, not the write's
+    // TypeError. The unlink below is what lets the concat write in place, so
+    // it follows both. Nothing between the unlink and the store can throw.
     const owned = this.ownsSnapshot(snapshot.name);
+    let slots: MixedConcatSlots | null = null;
+    if (right === null) {
+      slots = emitMixedConcatInputs(this, inputs);
+      emitMixedConcatCheck(this, snapshot.name, slots);
+    } else {
+      emitConcatCheck(this, snapshot.name, right.name);
+    }
+    if (s.kind === "fieldSet") this.emitStoreGuard(obj.name, s);
+    else if (this.publishedTypes?.recordGuarded(s.shapeId) === true)
+      this.emitPublishedFieldGuard(obj.name, null, s.field);
+    // Unlink, then release: nothing between here and the store below can
+    // run user code or observe the field. Only an owned snapshot may
+    // survive the field's release.
     if (owned) {
       const old = this.loadField(ptr, fieldType, false);
       this.storeField(ptr, fieldType, "null", false);
       this.releaseHeap(old, fieldType);
     }
     let raw: string;
-    if (right === null) {
-      raw = emitMixedConcat(this, snapshot.name, inputs);
+    if (slots !== null) {
+      raw = emitMixedConcatCall(this, snapshot.name, slots);
     } else {
       this.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right!.name})`);
     }
     // The +1 result moves straight into the (now empty) field.
     if (owned) this.storeField(ptr, fieldType, raw, false);
     else this.replaceField(ptr, fieldType, false, this.own({ name: raw, type: fieldType }));
+    // The mixed concat is the only form that can leave an exception pending:
+    // poll once the field owns the result, so an unwind releases a reference
+    // the runtime has not already taken.
+    if (slots !== null) this.emitPendingCheck();
     return true;
   }
 
@@ -8849,6 +9009,18 @@ export class LlEmitter {
     const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
     const inputs = mixed ? emitConcatInputs(this, parts) : [];
     const right = mixed ? null : this.emitExpr(value.right);
+    // Node evaluates the right-hand side before the assignment's write check,
+    // so the length check runs before the frozen or published array guard: a
+    // result past the maximum string length throws its RangeError, not the
+    // write's TypeError. The unlink below is what lets the concat write in
+    // place, so it follows both.
+    let slots: MixedConcatSlots | null = null;
+    if (right === null) {
+      slots = emitMixedConcatInputs(this, inputs);
+      emitMixedConcatCheck(this, snapshot.name, slots);
+    } else {
+      emitConcatCheck(this, snapshot.name, right.name);
+    }
     this.emitPublishedArrayGuard(arr.name, s.arr.type, 0, idx.name);
     if (this.ownsSnapshot(snapshot.name))
       emitDenseSlotUnlink(
@@ -8861,14 +9033,16 @@ export class LlEmitter {
         elem,
       );
     let raw: string;
-    if (right === null) {
-      raw = emitMixedConcat(this, snapshot.name, inputs);
+    if (slots !== null) {
+      raw = emitMixedConcatCall(this, snapshot.name, slots);
     } else {
       this.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right!.name})`);
     }
     emitDenseArraySet(this, arr.name, idx, s.index, "ref", elem, raw);
+    // As in the field self-append: poll after the slot owns the result.
+    if (slots !== null) this.emitPendingCheck();
     return true;
   }
 
@@ -8906,6 +9080,18 @@ export class LlEmitter {
     const B = this.B;
     const head = B.tmp();
     B.line(`${head} = load ptr, ptr ${b.slot}`);
+    // The length check runs before the reference moves into the concat: a
+    // result past Node's maximum string length throws its RangeError with
+    // the binding unchanged.
+    let slots: MixedConcatSlots | null = null;
+    if (charCode !== null) {
+      emitConcatAddCheck(this, head);
+    } else if (right === null) {
+      slots = emitMixedConcatInputs(this, inputs);
+      emitMixedConcatCheck(this, head, slots);
+    } else {
+      emitConcatCheck(this, head, right.name);
+    }
     let raw: string;
     if (charCode !== null) {
       this.declare(`declare ptr @scr_str_concat_move_char_code(ptr, double)`);
@@ -8913,14 +9099,17 @@ export class LlEmitter {
       B.line(
         `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${head}, double ${charCode.name})`,
       );
-    } else if (right === null) {
-      raw = emitMixedConcat(this, head, inputs, true);
+    } else if (slots !== null) {
+      raw = emitMixedConcatCall(this, head, slots, true);
     } else {
       this.declare(`declare ptr @scr_str_concat_move(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right!.name})`);
     }
     B.line(`store ptr ${raw}, ptr ${b.slot}`);
+    // The moved mixed concat may leave an exception pending; the binding owns
+    // the result before the poll runs.
+    if (slots !== null) this.emitPendingCheck();
     return { name: raw, type: left.type }; // moved into the binding
   }
 
@@ -9424,6 +9613,7 @@ export class LlEmitter {
     index = f64Lit(0),
     count = f64Lit(0),
     third: string | null = null,
+    sloppy = false,
   ): string | null {
     const published = this.publishedTypes;
     if (published?.containerGuarded(arrType) !== true) return null;
@@ -9431,7 +9621,10 @@ export class LlEmitter {
     // The cold block below holds the answer; the join must see it through a
     // slot that the entry block dominates. Only the ops whose walk can end
     // with no write at all need it.
-    const answered = op === 7 || op === 8 || op === 9 || op === 11;
+    // A sloppy element write can be an ignored no-op too (an element of a
+    // frozen array), so the caller must skip the store when it is.
+    const answered =
+      op === 7 || op === 8 || op === 9 || op === 11 || (sloppy && (op === 0 || op === 3));
     const noOpSlot = answered ? B.slot() : null;
     if (noOpSlot !== null) {
       B.entryAllocas.push(`${noOpSlot} = alloca i1`);
@@ -9442,10 +9635,13 @@ export class LlEmitter {
       ? this.emitFrozenArrayTest(arr, guards.published)
       : this.emitPublishedTest(arr);
     const code = B.tmp();
+    // Sloppy-mode element writes and deletes answer like Node's [[Set]]:
+    // an ignored write, not a TypeError (the sloppy guard decides).
+    const direct = sloppy ? "scr_throw_published_array_sloppy" : "scr_throw_published_array";
     if (third === null) {
-      this.declare(`declare i32 @scr_throw_published_array(i32, ptr, double, double)`);
+      this.declare(`declare i32 @${direct}(i32, ptr, double, double)`);
       B.line(
-        `${code} = call i32 @scr_throw_published_array(i32 ${op}, ptr ${arr}, double ${index}, double ${count})`,
+        `${code} = call i32 @${direct}(i32 ${op}, ptr ${arr}, double ${index}, double ${count})`,
       );
     } else {
       this.declare(
@@ -10622,3 +10818,15 @@ for (const op of [
   registerContentReplay(op, (emitter, args) => emitter.walkers.replayHelper(op, args));
 for (const op of ["publish.walker", "publish.refusal"])
   registerContentReplay(op, (emitter, args) => emitter.publishWalkers.replayHelper(op, args));
+
+/** The record types a view plan aliases: every view target and source. */
+function recordViewAliases(views: RecordViews): Set<string> {
+  const aliases = new Set<string>();
+  for (const target of views.targets) {
+    aliases.add(target);
+    for (const source of views.sources(target)) aliases.add(source);
+  }
+  for (const target of views.partialTargets) aliases.add(target);
+  for (const source of views.partialSources) aliases.add(source);
+  return aliases;
+}

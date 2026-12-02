@@ -5,13 +5,14 @@ import { programCreatesWrappers, routeWrapperConsumers } from "./primitive-wrapp
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import { markInferredFactChecks, shapeOverlayFileNames } from "../shape-inference/index.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
-import { globalMemberValue } from "./global-values.js";
+import { globalMemberValue, jsGlobalValueByName } from "./global-values.js";
 import { unionNarrowFailureMessage } from "./union-narrow.js";
 import {
   arrayClassFieldsFn,
   arrayClassSpeciesFn,
   arrayOfClassInstance,
   arrayRootOf,
+  lowerWithArrayOverrideDispatch,
   lowerWithArraySpecies,
 } from "./builtins/array-classes.js";
 import { canonShadowHook, mapCanonical, type CanonMapNotes } from "../canon-map.js";
@@ -316,7 +317,7 @@ import {
 import { settleClassIdentityHelpers } from "./class-instance-constructor.js";
 import { addUntypedIntegrityWords, guardClassAttributeWrites } from "./class-attributes.js";
 import { inferredCollectionType } from "./js-collection-types.js";
-import { sloppyDynamicWrites } from "./frozen-records.js";
+import { sloppyArrayWrites, sloppyDynamicWrites } from "./frozen-records.js";
 import { guardFrozenWrites, markSloppyRecordWrites } from "./frozen-records.js";
 import { FunctionCensus } from "./function-census.js";
 import { applyHandleProperties, handlePropertyScanRoots } from "./handle-properties.js";
@@ -332,7 +333,7 @@ import { enumObjectRefusal, type EnumObject } from "./enum-objects.js";
 import { enumNumberReadMayMiss } from "./lower-enums.js";
 import { recordTextCodecClass, sortArms } from "../../ir/ir.js";
 import { assignLegacyTiers, type DynamicFunction } from "../../ir/tiers.js";
-import { dynamicSlotOperationCounts, dynamicTierWarning } from "./dynamic-tier.js";
+import { dynamicSlotOperationCounts, dynamicTierWarnings } from "./dynamic-tier.js";
 import { promoteJsvals } from "../../ir/jsval.js";
 import { returnDispatchReceivers } from "./receiver-returns.js";
 import {
@@ -462,6 +463,7 @@ import {
   VOID,
 } from "../../ir/ir.js";
 import { provenanceActive } from "../provenance-registry.js";
+import { cjsGetterTableOf, type CjsGetterTable } from "../cjs-getter-table.js";
 import {
   canonicalBuiltinModule,
   type StartupCrash,
@@ -1304,6 +1306,10 @@ export interface LowerResult {
   /** Functions lowering placed in the dynamic tier (ir/tiers.ts), present
    * when there are any. */
   dynamicFunctions?: DynamicFunction[];
+  /** Strict mode's dynamic-tier finding (SC6107): every function the program
+   * compiles to the dynamic tier. An ordinary build filters it out; a strict
+   * build promotes it. Present only when there are dynamic functions. */
+  strictDynamic?: ScrDiagnostic;
   /** LowerOptions.tierReport: the report-only tier assignment. */
   tiers?: TierReport;
   /** The first place the program reaches into Node: the module that does and
@@ -1339,6 +1345,9 @@ export interface LowerOptions {
    * sets `experimentalDecorators`, which take the legacy decorator order,
    * calling convention and descriptor rules. */
   legacyDecoratorFiles?: ReadonlySet<string> | undefined;
+  /** LoadResult.typeWorld.decoratorMetadataFiles: the files whose tsconfig
+   * also sets `emitDecoratorMetadata`. */
+  decoratorMetadataFiles?: ReadonlySet<string> | undefined;
   /** Coverage: additionally lower the unreached remainder (bodies nothing
    * on the entry path reaches) in a throwaway pass and report its
    * diagnostics and stats under `unreached` — the whole-program analysis
@@ -1520,6 +1529,8 @@ export interface LowererMode {
   /** Program-validated ambient declaration symbols for each FFI name.
    * Undefined in discovery's legacy call-local validation path. */
   ffiBindingSymbols?: ReadonlyMap<string, ReadonlySet<ts.Symbol>>;
+  /** Symbols whose FFI declaration produced an error diagnostic. */
+  ffiErrorSymbols?: ReadonlySet<ts.Symbol>;
   /** The build's outbound native FFI declarations. */
   ffiImports?: readonly IrFfiImport[];
   /** Statically resolved child_process.fork program roots, in stable target-id order. */
@@ -1550,6 +1561,8 @@ export interface LowererMode {
   parameterPropertiesFirst?: ReadonlySet<string> | undefined;
   /** LoadResult.typeWorld.legacyDecoratorFiles. */
   legacyDecoratorFiles?: ReadonlySet<string> | undefined;
+  /** LoadResult.typeWorld.decoratorMetadataFiles. */
+  decoratorMetadataFiles?: ReadonlySet<string> | undefined;
   /** Names of bodies a prior reachability pass reached; null lowers everything. */
   reachable?: ReadonlySet<string> | null;
   /** Coverage remainder: lower ONLY bodies outside `reachable`, skip the
@@ -2021,6 +2034,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       legacyDecoratorFiles: options.legacyDecoratorFiles,
+      decoratorMetadataFiles: options.decoratorMetadataFiles,
       targetPlatform,
       define: options.define,
       startupCrash,
@@ -2059,6 +2073,7 @@ function lowerToIrWithIslands(
             dependencyJs: options.dependencyJs,
             parameterPropertiesFirst: options.parameterPropertiesFirst,
             legacyDecoratorFiles: options.legacyDecoratorFiles,
+            decoratorMetadataFiles: options.decoratorMetadataFiles,
             targetPlatform,
             define: options.define,
             startupCrash,
@@ -2078,6 +2093,7 @@ function lowerToIrWithIslands(
             coverageReached,
             typeClaims,
             ffiBindingSymbols: ffiValidation.symbolsByName,
+            ffiErrorSymbols: ffiValidation.errorSymbols,
             abortOnStreamFlags: abortReplacedPasses,
           });
   }
@@ -2193,6 +2209,7 @@ function lowerToIrWithIslands(
         dependencyJs: options.dependencyJs,
         parameterPropertiesFirst: options.parameterPropertiesFirst,
         legacyDecoratorFiles: options.legacyDecoratorFiles,
+        decoratorMetadataFiles: options.decoratorMetadataFiles,
         ...(general
           ? {
               generalNodeStreams: true,
@@ -2218,6 +2235,7 @@ function lowerToIrWithIslands(
         coverageReached,
         typeClaims,
         ffiBindingSymbols: ffiValidation.symbolsByName,
+        ffiErrorSymbols: ffiValidation.errorSymbols,
         ...(whole ? { wholeSlotDegradation: true } : {}),
         ...(untyped || resultLowerer.untypedConstructors ? { untypedConstructors: true } : {}),
         ...(dynamicClassValues.size > 0 ? { dynamicClassValues } : {}),
@@ -2290,6 +2308,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       legacyDecoratorFiles: options.legacyDecoratorFiles,
+      decoratorMetadataFiles: options.decoratorMetadataFiles,
       targetPlatform,
       define: options.define,
       startupCrash,
@@ -2309,6 +2328,7 @@ function lowerToIrWithIslands(
       coverageReached,
       typeClaims,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       generalNodeStreams: true,
       // The general pass of a program that asks for checked-dynamic slots
       // is replaced by the pass that has them.
@@ -2385,6 +2405,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       legacyDecoratorFiles: options.legacyDecoratorFiles,
+      decoratorMetadataFiles: options.decoratorMetadataFiles,
       ...(generalNodeStreams ? { generalNodeStreams: true } : {}),
       ...(dynNodeStreams ? { dynNodeStreams: true } : {}),
       reachable,
@@ -2401,6 +2422,7 @@ function lowerToIrWithIslands(
       workerOnlyModules,
       workerModules,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
@@ -2486,6 +2508,7 @@ function lowerToIrWithIslands(
             found.loc.start === warning.loc.start,
         ),
     ),
+    ...ffiValidation.warnings,
     ...resultLowerer.sharedModuleWarnings,
     ...resultLowerer.islandWorkerWarnings,
     ...resultLowerer.deferredRefusalWarnings,
@@ -2512,12 +2535,17 @@ function lowerToIrWithIslands(
   ];
   timing("divergence-scan", { found: divergences.length });
   if (divergences.length > 0) result = { ...result, divergences };
-  // The performance warning (SC6101): likely-hot functions of the program
-  // that compile to the dynamic tier because the source leaves them untyped.
+  // The performance warnings of the dynamic tier, from one scan: SC6101 names
+  // the likely-hot functions the source leaves untyped, and SC6107 (strict
+  // mode's finding, which an ordinary build filters out in
+  // diagnostics/build-warnings.ts and --strict promotes) names every function
+  // the program compiles to the dynamic tier, cold ones and untyped npm
+  // package code included.
   if (result.module !== null && resultLowerer.dynamicFunctions.length > 0) {
-    const hotDynamic = dynamicTierWarning(resultLowerer, result.module, dirname(entry.fileName));
-    timing("dynamic-tier-scan", { found: hotDynamic === null ? 0 : 1 });
-    if (hotDynamic !== null) result = { ...result, performance: [hotDynamic] };
+    const dynamic = dynamicTierWarnings(resultLowerer, result.module, dirname(entry.fileName));
+    timing("dynamic-tier-scan", { found: dynamic.hot === null ? 0 : 1 });
+    if (dynamic.hot !== null) result = { ...result, performance: [dynamic.hot] };
+    if (dynamic.strict !== null) result = { ...result, strictDynamic: dynamic.strict };
   }
   // Localized failure (SC6104): one performance warning per dynamic slot.
   if (resultLowerer.dynamicSlots.length > 0) {
@@ -2641,6 +2669,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       legacyDecoratorFiles: options.legacyDecoratorFiles,
+      decoratorMetadataFiles: options.decoratorMetadataFiles,
       ...(general ? { generalNodeStreams: true } : {}),
       ...(general && dyn ? { dynNodeStreams: true } : {}),
       reachable,
@@ -2662,6 +2691,7 @@ function lowerToIrWithIslands(
       workerOnlyModules,
       workerModules,
       ffiBindingSymbols: ffiValidation.symbolsByName,
+      ffiErrorSymbols: ffiValidation.errorSymbols,
       externalTypes,
       externalTypeSpecifiersByFile,
       tierMode,
@@ -5340,6 +5370,11 @@ export class Lowerer {
    * reads `this` or `super`: each checks its receiver on every call, even
    * when no read of the receiver is left in the method's lowered body. */
   readonly receiverReadingMethodValues = new Set<string>();
+  /** The method value adapters built for an island's method table with the
+   * exact-return variant (`%method.value:…exact`). Their name carries a
+   * `.exact` suffix, which a method the source names `exact` also produces
+   * without being a variant: the name alone does not say which it is. */
+  readonly exactReturnMethodValues = new Set<string>();
   /** Reflected class methods whose lambda is lowering right now (null
    * until lowerLambda named it), with the closure it will produce: a
    * method that reads itself as a value inside its own body
@@ -5486,6 +5521,11 @@ export class Lowerer {
   /** One arm's narrowed value for a spread source while a distributed
    * union spread lowers that arm (lowerDistributedUnionSpread). */
   readonly spreadArmOverrides = new Map<ts.Node, IrExpr>();
+  /** A property initializer the distributed conditional spread evaluates
+   * ONCE into a hidden local before the condition, because both arm builds
+   * re-lower the literal (an effectful initializer lowered per arm would
+   * run twice). Registered only while that literal lowers. */
+  readonly spreadOnceBindings = new Map<ts.Expression, IrExpr>();
   /** for-of-over-matchAll bindings whose `.index` reads the companion-index
    * array: binding SYMBOL → the hidden number[] of match start indices plus
    * the hidden cursor holding THIS iteration's position (registered while
@@ -5833,7 +5873,7 @@ export class Lowerer {
    * `start:end:file`: refused when the lowered program gives a function its
    * own `call` or `apply` (refuseForwardsToOwnCall). */
   readonly receiverForwardSites = new Set<string>();
-  readonly sharedInitFlags = new Map<ts.Statement, string[]>();
+  readonly sharedInitFlags = new Map<ts.VariableDeclaration, string[]>();
   /** Per-directory answers of experimental-import.ts's declaration-file test. */
   readonly experimentalFiles = new Map<string, boolean>();
   /** Interned LifetimeRegion.run helpers, by callback type key. */
@@ -5946,6 +5986,13 @@ export class Lowerer {
     ts.Symbol,
     { object: IrGlobal; dep: ts.SourceFile }
   >();
+  /** Early reads of a top-level require binding (identifiers in functions
+   * defined before the declaration) and the BOOL global that is false
+   * while its require is evaluating: the read tests it with
+   * module.tdzCheck, Node's ReferenceError for a const in its TDZ. */
+  readonly requireTdzDone = new Map<ts.Identifier, IrGlobal>();
+  /** The same done flags by binding symbol, for the declaration's store. */
+  readonly requireTdzDoneBySymbol = new Map<ts.Symbol, IrGlobal>();
   /** Files whose module evaluation is asynchronous: direct top-level
    * await/for-await modules plus their static ESM importers. Their %init
    * bodies run on fibers and every async dependency edge awaits the
@@ -6493,6 +6540,7 @@ export class Lowerer {
       mapTable("inspectHelpers", this.inspectHelpers),
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
       setTable("receiverReadingMethodValues", this.receiverReadingMethodValues),
+      setTable("exactReturnMethodValues", this.exactReturnMethodValues),
       setTable("freshClosureAdapters", this.freshClosureAdapters),
       setTable("islandResultLambdas", this.islandResultLambdas),
       setTable("notedVariadicStores", this.notedVariadicStores),
@@ -6866,8 +6914,10 @@ export class Lowerer {
     "dependencyJs",
     "parameterPropertiesFirst",
     "legacyDecoratorFiles",
+    "decoratorMetadataFiles",
     "libraryCallbacks",
     "ffiBindingSymbols",
+    "ffiErrorSymbols",
     "priorRetriedSymbols",
     "wholeSlotDegradation",
     "untypedConstructors",
@@ -6978,6 +7028,12 @@ export class Lowerer {
     "assertedClaims",
     "boundaryClaims",
     "cjsSplitRequireBindings",
+    // The early reads of a top-level require binding and the done flag each
+    // tests (lower-modules.ts registerRequireDeclBindings): reference nodes
+    // and binding symbols, answered by the registration pass before any
+    // unit lowers, like the registries above.
+    "requireTdzDone",
+    "requireTdzDoneBySymbol",
     "cjsConditionalAliases",
     "cjsConditionalAliasGlobals",
     "cjsConditionalAliasSelectGlobals",
@@ -6996,6 +7052,10 @@ export class Lowerer {
     "cjsInFileExportMemberGlobals",
     "cjsWholeExportSymbols",
     "cjsLiveMemberExports",
+    // Each module's esbuild getter-table export is a pure function of the
+    // module's source text: recognized on first use and read again when a
+    // unit replays.
+    "cjsGetterTables",
     "cjsNamespaceTargets",
     "cjsReceiverProofs",
     "cjsExportsShapes",
@@ -7152,6 +7212,7 @@ export class Lowerer {
     "keptOperands",
     "operandFrames",
     "spreadArmOverrides",
+    "spreadOnceBindings",
     "splitIdentifierUses",
     "emptyArrayPlaces.decided",
     "emptyArrayPlaces.active",
@@ -7405,6 +7466,9 @@ export class Lowerer {
   /** The files whose tsconfig sets `experimentalDecorators`
    * (LoadResult.typeWorld.legacyDecoratorFiles). */
   readonly legacyDecoratorFiles: ReadonlySet<string> | null;
+  /** The files whose tsconfig sets `emitDecoratorMetadata`
+   * (LoadResult.typeWorld.decoratorMetadataFiles). */
+  readonly decoratorMetadataFiles: ReadonlySet<string> | null;
   private readonly checkedJsFiles = new Map<ts.SourceFile, boolean>();
   /** Outbound native bindings by their source-level ambient name. */
   readonly ffiImports: readonly IrFfiImport[];
@@ -7412,6 +7476,8 @@ export class Lowerer {
   readonly ffiImportsByName: ReadonlyMap<string, IrFfiImport>;
   /** Non-null after whole-program FFI declaration validation. */
   readonly ffiBindingSymbols: ReadonlyMap<string, ReadonlySet<ts.Symbol>> | null;
+  /** Symbols whose FFI declaration produced an error diagnostic. */
+  readonly ffiErrorSymbols: ReadonlySet<ts.Symbol> | null;
   /** Exact specifier mappings and their reverse declaration-file lookup. */
   readonly externalTypes: ReadonlyMap<string, string>;
   readonly externalTypeSpecifiersByFile: ReadonlyMap<string, readonly string[]>;
@@ -8061,6 +8127,7 @@ export class Lowerer {
     this.abortOnStreamFlags = mode.abortOnStreamFlags === true;
     this.externalTypes = mode.externalTypes ?? new Map();
     this.ffiBindingSymbols = mode.ffiBindingSymbols ?? null;
+    this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
     this.ffiImports = mode.ffiImports ?? [];
     this.forkTargets = mode.forkTargets ?? [];
     this.frontendServices = mode.frontendServices;
@@ -8072,6 +8139,7 @@ export class Lowerer {
     this.dependencyJs = mode.dependencyJs ?? null;
     this.parameterPropertiesFirst = mode.parameterPropertiesFirst ?? null;
     this.legacyDecoratorFiles = mode.legacyDecoratorFiles ?? null;
+    this.decoratorMetadataFiles = mode.decoratorMetadataFiles ?? null;
     this.reachable = mode.reachable ?? null;
     this.remainder = mode.remainder ?? false;
     this.coverageReached = mode.coverageReached ?? false;
@@ -8674,6 +8742,25 @@ export class Lowerer {
   /** The runtime export names of each module (runtimeExportNames): a pure
    * function of the module graph, shared by every namespace key census. */
   private readonly runtimeExports = new Map<ts.SourceFile, Set<string>>();
+
+  /** Each module's esbuild getter-table whole export (cjs-getter-table.ts),
+   * recognized once. Null entries are files without the shape. */
+  private readonly cjsGetterTables = new Map<ts.SourceFile, CjsGetterTable | null>();
+
+  /** The esbuild getter-table whole export of a module
+   * (`var T = {}; __export(T, { name: () => value }); module.exports =
+   * T` / `= __toCommonJS(T)`), or null. Node's `require()` answers its
+   * entries like plain member exports, which the checker does not model
+   * (`module.exports` names an identifier), so the require-binding paths
+   * resolve members through this shape from the syntax. */
+  getterTableOf(sf: ts.SourceFile): CjsGetterTable | null {
+    let table = this.cjsGetterTables.get(sf);
+    if (table === undefined) {
+      table = cjsGetterTableOf(sf);
+      this.cjsGetterTables.set(sf, table);
+    }
+    return table;
+  }
 
   cjsNamespaceOf(dep: ts.SourceFile): {
     names: ReadonlySet<string>;
@@ -9690,9 +9777,22 @@ export class Lowerer {
     // any-typed namespace can recover the same property symbols an
     // ordinary direct require receives from checker inference.
     const root = exports?.get("export=" as ts.__String);
-    return root
-      ? this.checker.getPropertyOfType(this.checker.getTypeOfSymbol(root), name)
-      : undefined;
+    if (root) {
+      const member = this.checker.getPropertyOfType(this.checker.getTypeOfSymbol(root), name);
+      if (member !== undefined) return member;
+    }
+    // esbuild's getter table: `module.exports` names an identifier the
+    // checker types as an empty object, so the export map has no member.
+    // The getter's returned expression is the exported value, and an
+    // identifier there names the module-level binding Node's getter reads
+    // — the same symbol a plain `exports.name = name` export answers with.
+    const value = this.getterTableOf(sf)?.entries.get(name);
+    if (value !== undefined && ts.isIdentifier(value)) {
+      const symbol = this.checker.getSymbolAtLocation(value);
+      if (symbol !== undefined)
+        return symbol.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(symbol) : symbol;
+    }
+    return undefined;
   }
 
   /** The local VALUE symbol behind a CJS export-table property symbol —
@@ -15917,6 +16017,10 @@ export class Lowerer {
     refuseUnseenBuiltinMemberWrites(this);
     markInferredFactChecks(functions, this.program);
     const sloppyDynWrites = sloppyDynamicWrites(this, functions, census);
+    // Only a program that may freeze an array emits the array guard, so
+    // nothing else pays for the walk.
+    const sloppyArrayWriteKeys =
+      this.freezableArrays.size > 0 ? sloppyArrayWrites(this, functions) : [];
     const module: IrModule | null =
       this.diags.length > 0
         ? null
@@ -15958,6 +16062,7 @@ export class Lowerer {
             ...(this.untypedIntegrity ? { untypedIntegrity: true as const } : {}),
             ...(buffersMutable ? { bytesHeadersMutable: true as const } : {}),
             ...(sloppyDynWrites.length > 0 ? { sloppyDynWrites } : {}),
+            ...(sloppyArrayWriteKeys.length > 0 ? { sloppyArrayWrites: sloppyArrayWriteKeys } : {}),
             ...(isNodeEsmFile(this.entry, this.program) ? {} : { commonJsEntry: true }),
             ...(this.ffiImports.length > 0 ? { ffiImports: [...this.ffiImports] } : {}),
           };
@@ -19330,13 +19435,18 @@ export class Lowerer {
 
   /** Whether `type`, or an array element type inside it, is a union with
    * both a function arm and an array arm. */
-  private mixesFunctionsWithArrays(type: IrType): boolean {
-    if (type.kind === "array") return this.mixesFunctionsWithArrays(type.elem);
+  private mixesFunctionsWithArrays(type: IrType, seen = new Set<string>()): boolean {
+    if (type.kind === "array") return this.mixesFunctionsWithArrays(type.elem, seen);
     if (type.kind !== "union") return false;
+    // A recursive union (an arm whose array element reaches the union again,
+    // e.g. zod's JSON-ish schemas) would loop forever: each union is asked
+    // once per walk.
+    if (seen.has(type.unionId)) return false;
+    seen.add(type.unionId);
     const arms = this.unions.get(type.unionId)?.arms ?? [];
     return (
       (arms.some((arm) => arm.kind === "func") && arms.some((arm) => arm.kind === "array")) ||
-      arms.some((arm) => arm.kind === "array" && this.mixesFunctionsWithArrays(arm))
+      arms.some((arm) => arm.kind === "array" && this.mixesFunctionsWithArrays(arm, seen))
     );
   }
 
@@ -20824,15 +20934,31 @@ export class Lowerer {
 
   /** coerceIntoTyped, with the one exception to a typed slot keeping one
    * object with the dynamic value it takes (sharedDynConversion): a value
-   * the program types itself and the compiler holds dynamically, such as an
-   * evolving empty array that takes another element type later, keeps the
-   * copy. Adoption would hold the source to the slot's type, a claim the
-   * program makes only for a value it left untyped. */
+   * the program types itself, at a slot naming ANOTHER type, keeps the copy
+   * — a width narrowing or widening, such as an evolving empty array that
+   * takes another element type later. Adoption would hold the source to the
+   * slot's type, a claim the program makes only for a value it left untyped.
+   * A slot naming the value's OWN record type is the dynamic representation of
+   * one object, not a width copy, so it keeps one identity (a JavaScript
+   * function's object read through its declared type is still that object). */
   coerceInto(node: ts.Node, expr: IrExpr, expected: IrType, payloadSite?: IrType): IrExpr {
     const out = this.coerceIntoTyped(node, expr, expected, payloadSite);
     if (out.kind !== "dynCheck" || out.shared !== true) return out;
     const untyped = (ts.TypeFlags.Any | ts.TypeFlags.Unknown) as number;
     if ((this.typeOf(node).flags & untyped) !== 0) return out;
+    // A conversion that names the same RECORD type is the dynamic
+    // representation of one object, not a width copy: the program's
+    // declaration types the value exactly as the slot does, so the record the
+    // check builds keeps one identity with the source (a JavaScript
+    // function's object read through its declared type is still that object).
+    // The copy stays for a slot that names another type (a width narrowing or
+    // widening), where the program's own type stands, and for a union slot:
+    // a value union (a stream's chunk, a header's value) is read through the
+    // slot, not held as the slot's object, and adopting its array arm where
+    // another holder still reads it in dynamic form changes what the other
+    // name sees.
+    const own = panicSafe(() => this.mapTypeOf(this.typeOf(node)), null);
+    if (own !== null && own.kind === "record" && typeEquals(own, expected)) return out;
     const copied = { ...out };
     delete copied.shared;
     return copied;
@@ -22498,6 +22624,16 @@ export class Lowerer {
    * miss (process.env reads). "undefined" sorts last among all arm typeKeys,
    * so the sorted pair is always [t, undefined]. */
   withUndefinedArm(t: IrType): IrType {
+    // Already admits undefined (its own arm or a union that carries one):
+    // adding it again would intern a union with two undefined arms, which no
+    // checked conversion accepts.
+    if (t.kind === "undefinedT") return t;
+    if (
+      t.kind === "union" &&
+      (this.unions.get(t.unionId)?.arms ?? []).some((a) => a.kind === "undefinedT")
+    ) {
+      return t;
+    }
     const arms = sortArms([t, UNDEFINED_T]);
     return { kind: "union", unionId: this.unions.intern(arms) };
   }
@@ -24475,6 +24611,8 @@ export class Lowerer {
   /* ── expressions ──────────────────────────────────────────────────── */
 
   lowerExpr(expr: ts.Expression): IrExpr {
+    const spreadOnce = this.spreadOnceBindings.get(expr);
+    if (spreadOnce !== undefined) return spreadOnce;
     if (this.speculatedClosures.size > 0) {
       const speculated = this.speculatedClosure(expr);
       if (speculated !== null) {
@@ -25224,8 +25362,28 @@ export class Lowerer {
     call: ts.CallExpression,
     access: ts.PropertyAccessExpression,
   ): IrExpr | null {
-    return lowerWithArraySpecies(this, call, access, () =>
-      lowerArrayMethodCall(this, call, access),
+    return lowerWithArrayOverrideDispatch(this, call, access, () =>
+      lowerWithArraySpecies(this, call, access, () => lowerArrayMethodCall(this, call, access)),
+    );
+  }
+
+  /** `super.m(...)` inside a class declared `extends Array`: the
+   * Array.prototype method over the instance as an array. The class's own
+   * overrides never answer, since `super` dispatches above the class, and
+   * the method's result still goes through ArraySpeciesCreate over the
+   * instance. */
+  lowerArraySuperMethodCall(
+    call: ts.CallExpression,
+    access: ts.PropertyAccessExpression,
+    thisLocal: IrLocal,
+  ): IrExpr | null {
+    const info = this.currentClass;
+    if (info === null || !info.extendsArray) return null;
+    const loc = locOf(call);
+    const self: IrExpr = { kind: "varRef", localId: thisLocal.id, type: thisLocal.type, loc };
+    const array = arrayOfClassInstance(info, self, loc);
+    return this.withExpressionOverride(access.expression, array, () =>
+      lowerWithArraySpecies(this, call, access, () => lowerArrayMethodCall(this, call, access)),
     );
   }
 
@@ -26112,8 +26270,15 @@ export class Lowerer {
     }
     // Members that are global objects (`require("stream/web").ReadableStream
     // === globalThis.ReadableStream`) read in JavaScript sources as their
-    // global spelling does.
-    if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+    // global spelling does. The timer and base64 members answer the same
+    // interned function values in TypeScript: the module member and the
+    // global are one function in Node, so identity across the spellings has
+    // to hold there too.
+    if (
+      isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+      bi.module === "timers" ||
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+    ) {
       const global = globalMemberValue(this, bi, expr, loc);
       if (global) return global;
     }
@@ -26185,6 +26350,17 @@ export class Lowerer {
   lowerBuiltinCallableValue(bi: { module: string; member: string }, loc: SrcLoc): IrExpr | null {
     const assertion = assertFunctionValue(bi, loc);
     if (assertion) return assertion;
+    // A module member that is the same function as a global (the timer
+    // functions and the base64 helpers) answers the global's interned
+    // value in TypeScript too: the named import, the module member and the
+    // global spelling are one function in Node.
+    if (
+      bi.module === "timers" ||
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+    ) {
+      const global = jsGlobalValueByName(this, bi.member, loc);
+      if (global) return global;
+    }
     if (bi.module === "util" && bi.member === "types") return utilTypesModuleValue(this, loc);
     // util.inspect: the function custom inspect methods receive, one
     // identity per thread.

@@ -14,6 +14,7 @@ import { lowerStaticPrivateAssignment } from "../private-statics.js";
 import { keyedHelperName } from "../stable-names.js";
 import * as ts from "../../ts7/adapter.js";
 import { withoutParentheses } from "../../outer-expressions.js";
+import { bindingNeverReassigned } from "../../binding-writes.js";
 import { stdlibGlobalNameOf } from "../surfaces.js";
 import {
   lowerOptionalIndex,
@@ -4082,6 +4083,13 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
   const leftFalsy = falsyValuesOnly(leftTsType);
   if (
     leftTruthy !== leftFalsy &&
+    // A literal-only type can be the checker's flow narrowing of a mutable
+    // binding (`let ok = false`), and a closure the checker did not follow
+    // can have written the binding since that narrowing: the flow type is
+    // not the value's type there, and folding on it would drop the operand
+    // the binding actually selects. Only a binding nothing in its file
+    // writes (or a `const`) carries its literal type for its whole life.
+    !narrowedWritableBinding(lowerer, expr.left) &&
     // A union-typed left keeps the union lowering below, whose retag and
     // lift paths already carry a decided left; the fold covers the plain
     // operands that had no representation there.
@@ -4749,6 +4757,41 @@ function canBeNonUnitFalsy(type: ts.Type): boolean {
   if (flags & ts.TypeFlags.BigIntLiteral) return (type as ts.BigIntLiteralType).value === BigInt(0);
   if (flags & ts.TypeFlags.Object) return false;
   return true;
+}
+
+/** Whether `node` is a binding whose literal-only checker type is only a
+ * flow narrowing: a `let`, `var` or parameter that something in its file
+ * writes. A closure can run between the narrowing and this use (the checker
+ * keeps the narrowed type across calls), so the binding may hold another
+ * value and the pair must evaluate it. A `const` is never written, and a
+ * binding nothing writes keeps its initializer's type. */
+function narrowedWritableBinding(lowerer: Lowerer, node: ts.Expression): boolean {
+  let expr = node;
+  for (;;) {
+    while (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr))
+      expr = expr.expression;
+    if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
+      expr = expr.operand;
+      continue;
+    }
+    break;
+  }
+  if (!ts.isIdentifier(expr)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(expr);
+  const declaration = symbol?.valueDeclaration;
+  if (symbol === undefined || declaration === undefined) return false;
+  if (ts.isVariableDeclaration(declaration)) {
+    const list = declaration.parent;
+    if (ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0) return false;
+  }
+  // A binding nothing writes keeps its initializer's type.
+  if (bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration)) return false;
+  // Every value the DECLARED type holds may still agree (`let x: null |
+  // undefined`): then whichever value a closure wrote selects the same
+  // operand, and the flow's literal needs no trusting. A declared type with
+  // both truthy and falsy values (`boolean`, `number`) does not decide.
+  const declared = lowerer.checker.getTypeOfSymbol(symbol);
+  return !truthyValuesOnly(declared) && !falsyValuesOnly(declared);
 }
 
 /** Whether EVERY value the checker gives `type` is truthy: `true`, a

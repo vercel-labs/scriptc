@@ -1,3 +1,4 @@
+// @requires-icu
 // An optional locale expression evaluates once: the undefined test and the
 // conversion both read the held value, so a side effect runs one time.
 let evaluations = 0;

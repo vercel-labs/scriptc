@@ -13084,6 +13084,15 @@ export function lowerDerivedCtorBody(
       statements.push(lowerer.superCallStmt(info, thisLocal, [pack], loc));
     } else {
       const base = superBaseOf(info)!;
+      // A base that extends Map without declaring a constructor cannot take
+      // a seed through its synthesized constructor (the seed would vanish
+      // instead of reaching the hidden map); refuse where the arguments are.
+      if (base.ctor === null && mapRootOf(base) !== null && superCall.arguments.nodes.length > 0)
+        lowerer.unsupported(
+          "SC1090",
+          superCall,
+          "super(arguments) into a class that extends Map without a declared constructor (its synthesized constructor drops the seed; declare that constructor and pass the seed through)",
+        );
       if (base.builtinEmitter && superCall.arguments.nodes.length > 0)
         lowerer.unsupported(
           "SC1090",
@@ -14168,6 +14177,20 @@ function fenceDecorationThrows(lowerer: Lowerer, info: ClassInfo, blame: ts.Node
   );
 }
 
+/** Whether a construction of `info` forwards its arguments through
+ * synthesized constructors all the way to a class declared `extends Map`
+ * that declares none: nothing in the chain can pass the seed to the hidden
+ * map. */
+function mapSeedReachesCtorlessRoot(info: ClassInfo): boolean {
+  const root = mapRootOf(info);
+  if (root === null) return false;
+  for (let c: ClassInfo | null = info; c; c = c.base) {
+    if (c.ctor !== null) return false;
+    if (c === root) return true;
+  }
+  return false;
+}
+
 function lowerProgramClassNew(
   lowerer: Lowerer,
   expr: ts.NewExpression,
@@ -14184,11 +14207,12 @@ function lowerProgramClassNew(
     );
   lowerer.noteEdge(`%${info.def.name}.constructor`);
   refuseInheritedBuiltinCtorArgs(lowerer, info, expr);
-  if (
-    info.extendsMap !== undefined &&
-    info.ctor === null &&
-    (expr.arguments?.nodes.length ?? 0) > 0
-  )
+  // A ctor-less chain into a class declared `extends Map` forwards its
+  // arguments through every synthesized constructor, and the Map-root
+  // class's synthesized super() cannot hand a seed to the hidden map: the
+  // seed would be dropped. Refuse the whole chain, not just the directly
+  // constructed class.
+  if (mapSeedReachesCtorlessRoot(info) && (expr.arguments?.nodes.length ?? 0) > 0)
     lowerer.unsupported(
       "SC1090",
       expr,

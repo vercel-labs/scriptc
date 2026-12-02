@@ -82,6 +82,12 @@ import {
   setProjectRealm,
 } from "./resolve.js";
 import { probeNodeImportRefusal, probeNodeRequireRefusal } from "./npm.js";
+import {
+  dataModuleUrlOfVirtualPath,
+  dataModuleVirtualPath,
+  dataModuleVirtualPaths,
+  decodeDataModuleUrl,
+} from "./data-module.js";
 import { boundSpecifier, specifierBoundContextOf } from "./specifier-bounds.js";
 import type { SpecifierBoundContext } from "./specifier-bounds.js";
 import {
@@ -1454,6 +1460,111 @@ export function moduleEdgesOfSyntax(sf: ts.SourceFile): ModuleEdge[] {
   return edges;
 }
 
+/** A `data:` module edge: the URL a source names and, for the JSON kind, the
+ * import attribute that says so. */
+interface DataModuleEdge7 {
+  url: string;
+  typeAttribute?: string | undefined;
+}
+
+/** The `data:` module edges of a source: import and export declarations and
+ * literal dynamic `import()` calls, with the import attribute's type where a
+ * declaration carries one. */
+function dataModuleEdgesOf7(sf: ts.SourceFile): DataModuleEdge7[] {
+  const edges: DataModuleEdge7[] = [];
+  const attributeType = (attributes: ts.ImportAttributes | undefined): string | undefined => {
+    if (attributes === undefined) return undefined;
+    for (const element of attributes.elements?.nodes ?? []) {
+      if (
+        ts.isIdentifier(element.name) &&
+        element.name.text === "type" &&
+        ts.isStringLiteralLike(element.value)
+      )
+        return element.value.text;
+    }
+    return undefined;
+  };
+  const dynamicAttributeType = (options: ts.Node | undefined): string | undefined => {
+    if (options === undefined || !ts.isObjectLiteralExpression(options)) return undefined;
+    for (const property of options.properties.nodes) {
+      if (
+        !ts.isPropertyAssignment(property) ||
+        !ts.isIdentifier(property.name) ||
+        property.name.text !== "with" ||
+        !ts.isObjectLiteralExpression(property.initializer)
+      )
+        continue;
+      for (const inner of property.initializer.properties.nodes) {
+        if (
+          ts.isPropertyAssignment(inner) &&
+          ts.isIdentifier(inner.name) &&
+          inner.name.text === "type" &&
+          ts.isStringLiteralLike(inner.initializer)
+        )
+          return inner.initializer.text;
+      }
+    }
+    return undefined;
+  };
+  ts.walkPreorder(sf, (node) => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier !== undefined &&
+      ts.isStringLiteral(node.moduleSpecifier) &&
+      node.moduleSpecifier.text.startsWith("data:")
+    ) {
+      edges.push({
+        url: node.moduleSpecifier.text,
+        typeAttribute: ts.isImportDeclaration(node) ? attributeType(node.attributes) : undefined,
+      });
+      return undefined;
+    }
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.nodes.length >= 1
+    ) {
+      const argument = node.arguments.nodes[0]!;
+      if (ts.isStringLiteralLike(argument) && argument.text.startsWith("data:"))
+        edges.push({
+          url: argument.text,
+          typeAttribute: dynamicAttributeType(node.arguments.nodes[1]),
+        });
+    }
+    return undefined;
+  });
+  return edges;
+}
+
+/** The `data:` modules the program's sources import, each decoded and
+ * registered as a virtual file (data-module.ts) and returned as a program
+ * root so the lowering links it like any other module. A virtual module's
+ * own sources are scanned in the next pass, so a data module importing
+ * another data module joins the fixpoint too. */
+function dataModuleRoots7(
+  program: ts.Program,
+  host: ts.Ts7Host,
+): { roots: string[]; paths: Record<string, string[]> } {
+  const roots: string[] = [];
+  const paths: Record<string, string[]> = {};
+  const known = new Set(program.getSourceFileNames().map((name) => tsgoPath(resolve(name))));
+  for (const sf of program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    for (const edge of dataModuleEdgesOf7(sf)) {
+      const decoded = decodeDataModuleUrl(edge.url, edge.typeAttribute);
+      if (!("kind" in decoded)) continue;
+      const path = tsgoPath(dataModuleVirtualPath(dirname(sf.fileName), decoded));
+      host.addVirtualFile(path, decoded.text);
+      if (!known.has(path)) roots.push(path);
+      // The checker resolves the URL through the same project mapping, so
+      // the module it sees is the one the lowering links (a specifier with a
+      // scheme is never a file a resolver finds on disk).
+      paths[edge.url] = [path];
+    }
+  }
+  return { roots, paths };
+}
+
 /** How a load roots opted-in packages' JavaScript. */
 export interface PackageRoots {
   /** The module edges of a package file no program holds yet, read from
@@ -2127,6 +2238,7 @@ function loadProgram7(
         previous.dispose();
         continue;
       }
+      const dataModules = dataModuleRoots7(program, host);
       const candidates = [
         ...(nodeTypes === null
           ? fallbackModuleRoots7(program, host)
@@ -2134,6 +2246,7 @@ function loadProgram7(
         ...declarationTwinRoots7(program),
         ...entryPackageProgramRoots7(program, entryPath, packageRoots, options),
         ...createRequireProgramRoots7(program),
+        ...dataModules.roots,
         ...boundedDynamicImportRoots7(program),
         ...forkTargetPaths(program, program.getImplementationSourceFiles()),
         ...workerTargetPaths(program, program.getImplementationSourceFiles()),
@@ -2150,11 +2263,16 @@ function loadProgram7(
         config.typeResolution === undefined || config.configFile === null
           ? null
           : typesAsProject7(program, config.configFile, config.typeResolution, options.paths);
-      if (extraRoots.length === 0 && asProject === null) break;
+      const dataPaths = Object.keys(dataModules.paths).filter(
+        (specifier) => options.paths?.[specifier]?.[0] !== dataModules.paths[specifier]?.[0],
+      );
+      if (extraRoots.length === 0 && asProject === null && dataPaths.length === 0) break;
       for (const root of extraRoots) programRoots.push(root);
-      if (asProject !== null) {
+      if (asProject !== null || dataPaths.length > 0) {
         const paths: Record<string, string[]> = { ...options.paths };
-        for (const [specifier, file] of asProject) paths[specifier] = [file];
+        if (asProject !== null)
+          for (const [specifier, file] of asProject) paths[specifier] = [file];
+        for (const specifier of dataPaths) paths[specifier] = dataModules.paths[specifier]!;
         options = { ...options, paths };
       }
       // Create before disposing: the session retains the unchanged files
@@ -2789,8 +2907,19 @@ export function loadProgram(
     const source = trackedReadSource(path);
     return source === null ? undefined : (scriptcConditionManifestAt(path, source) ?? undefined);
   };
+  // A decoded `data:` module is served as a virtual file: its path encodes the
+  // URL, so the shadow answers it without a pre-scan of the import graph
+  // (data-module.ts). The extension carries the module kind, so a JSON module
+  // is decoded with Node's import attribute.
+  const dataModuleSource = (path: string): string | undefined => {
+    const url = dataModuleUrlOfVirtualPath(path);
+    if (url === null) return undefined;
+    const decoded = decodeDataModuleUrl(url, path.endsWith(".json") ? "json" : "javascript");
+    return "kind" in decoded ? decoded.text : undefined;
+  };
   const fsShadow = {
     readFile: (path: string) =>
+      dataModuleSource(path) ??
       voidCasts(
         path,
         npmShadow?.readFile(path) ??
@@ -7923,6 +8052,16 @@ function resolveImport7(
    * classify it. The walks that model real loads pass the default. */
   reportMiss = true,
 ): ts.SourceFile | null {
+  // A `data:` URL is not a path: the module it carries is served at the
+  // virtual path the scanner registered (data-module.ts), beside the
+  // importing file.
+  if (specifier.startsWith("data:")) {
+    for (const path of dataModuleVirtualPaths(dirname(from.fileName), specifier)) {
+      const virtual = program.getSourceFile(path);
+      if (virtual !== undefined) return virtual;
+    }
+    return null;
+  }
   const resolved = resolveProjectModule(from.fileName, specifier);
   if (resolved !== null) return program.getSourceFile(resolved) ?? null;
   // A JSON document is data, not a package's module surface: Node reads it in

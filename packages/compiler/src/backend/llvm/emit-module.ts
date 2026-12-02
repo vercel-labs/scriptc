@@ -1143,8 +1143,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0) {
     emitter.needOom();
     emitter.declare(`declare ptr @calloc(i64, i64)`);
+    // Windows frees its thread's IC list in sc_worker_entry; the other
+    // platforms free a table through the pthread key destructor.
+    emitter.declare(`declare void @free(ptr)`);
     if (!emitter.targetWindows) {
-      emitter.declare(`declare void @free(ptr)`);
       emitter.declare(`declare i32 @pthread_key_create(ptr, ptr)`);
       emitter.declare(`declare ptr @pthread_getspecific(${emitter.sizeType})`);
       emitter.declare(`declare i32 @pthread_setspecific(${emitter.sizeType}, ptr)`);

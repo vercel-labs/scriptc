@@ -1,6 +1,10 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import { compile, deserializeModule } from "../src/index.js";
 import { emitLlvmModule } from "../src/backend/llvm/emitter.js";
@@ -17,7 +21,7 @@ const c = new MessageChannel();
 console.log("ok", typeof collect, typeof c);
 `;
 
-async function emitWindows(): Promise<string> {
+async function emitWindows(functionChunks = 1): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-windows-ic-"));
   try {
     const entry = join(dir, "main.ts");
@@ -27,6 +31,7 @@ async function emitWindows(): Promise<string> {
     expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
     return emitLlvmModule(deserializeModule(await readFile(output, "utf8")), {
       targetTriple: "x86_64-pc-windows-msvc",
+      functionChunks,
     });
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -44,3 +49,106 @@ test("a Windows worker frees its per-file inline-cache tables when the thread ex
   // Windows keeps no pthread registration; the release above replaces it.
   expect(llvm).not.toMatch(/@pthread_key_create/);
 });
+
+const execFileAsync = promisify(execFile);
+
+/** The host's LLVM helper, the one the native lanes install; the Windows
+ * module is verified by the same parser the link uses. */
+function hostHelper(): string | null {
+  const require = createRequire(import.meta.url);
+  const names =
+    process.platform === "linux"
+      ? [`@scriptc/llvm-linux-${process.arch}-gnu`, `@scriptc/llvm-linux-${process.arch}`]
+      : process.platform === "darwin"
+        ? [`@scriptc/llvm-darwin-${process.arch}`]
+        : [`@scriptc/llvm-win32-${process.arch}-msvc`];
+  for (const name of names) {
+    try {
+      const packageJson = require.resolve(`${name}/package.json`);
+      const binary = join(
+        dirname(packageJson),
+        "bin",
+        process.platform === "win32" ? "scriptc-llvm-codegen.exe" : "scriptc-llvm-codegen",
+      );
+      if (existsSync(binary)) return binary;
+    } catch {
+      // try the next spelling
+    }
+  }
+  return null;
+}
+
+const helper = hostHelper();
+
+test.skipIf(helper === null)("the Windows worker module passes the LLVM verifier", async () => {
+  // A grep cannot catch an undeclared callee: hand the emitted module to
+  // the same LLVM build the linker uses and require it to parse.
+  const llvm = await emitWindows();
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-windows-ic-verify-"));
+  try {
+    const input = join(dir, "main.ll");
+    const output = join(dir, "main.obj");
+    await writeFile(input, llvm);
+    await execFileAsync(helper!, [
+      "emit",
+      "--input",
+      input,
+      "--output",
+      output,
+      "--filetype",
+      "obj",
+      "--target",
+      "x86_64-pc-windows-msvc",
+      "--opt-level",
+      "2",
+      "--relocation-model",
+      "pic",
+      "--diagnostic-format",
+      "json",
+      "--source-path",
+      "/src/main.ts",
+    ]);
+    expect((await readFile(output)).byteLength).toBeGreaterThan(0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(helper === null)(
+  "a chunked Windows worker module passes the LLVM verifier",
+  async () => {
+    // With several chunk emitters, each chunk's journal must name its own
+    // source file: the per-file inline-cache table globals are declared by
+    // the chunk that references them, and a parent-file entry refers to a
+    // global no chunk defines.
+    const llvm = await emitWindows(3);
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-windows-ic-chunks-"));
+    try {
+      const input = join(dir, "main.ll");
+      const output = join(dir, "main.obj");
+      await writeFile(input, llvm);
+      await execFileAsync(helper!, [
+        "emit",
+        "--input",
+        input,
+        "--output",
+        output,
+        "--filetype",
+        "obj",
+        "--target",
+        "x86_64-pc-windows-msvc",
+        "--opt-level",
+        "2",
+        "--relocation-model",
+        "pic",
+        "--diagnostic-format",
+        "json",
+        "--source-path",
+        "/src/main.ts",
+      ]);
+      expect((await readFile(output)).byteLength).toBeGreaterThan(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);

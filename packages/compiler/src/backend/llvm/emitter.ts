@@ -7964,10 +7964,14 @@ export class LlEmitter {
   /** An emitter for a range of this module's functions: the same facts,
    * empty module-level tables, and a journal of what the range adds. */
   chunkEmitter(): LlEmitter {
-    const chunk = new LlEmitter(
+    let chunk: LlEmitter | null = null;
+    chunk = new LlEmitter(
       this.mod,
       { ...this.targetOptions, functionChunks: 1 },
-      new EmitJournal(() => this.currentFunctionFile),
+      // The journal records the chunk's own source file for each entry: its
+      // inline-cache table globals belong to the chunk that references them,
+      // not to whatever the parent emitter happened to be lowering.
+      new EmitJournal(() => chunk?.currentFunctionFile ?? ""),
       null,
       this.nodeIndex,
     );

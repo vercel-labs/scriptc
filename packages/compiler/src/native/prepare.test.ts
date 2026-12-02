@@ -85,7 +85,17 @@ function fixture() {
   };
   const prepare = (extra: { emitIr?: boolean; optimization?: "release" | "dev" } = {}) =>
     prepareNativeExecutable(entry, { ...options, ...extra }, null, toolchain, frontend, cache);
-  return { root, entry, dependency, cache, options, prepare, frontend, toolchain, loads: () => loads };
+  return {
+    root,
+    entry,
+    dependency,
+    cache,
+    options,
+    prepare,
+    frontend,
+    toolchain,
+    loads: () => loads,
+  };
 }
 
 test("warm frontend reuse survives output creation and invalidates imported source edits", () => {
@@ -1188,9 +1198,9 @@ test("an observation whose cache root failed admission reports without storing",
     );
     expect(prepared.ok, JSON.stringify(prepared)).toBe(true);
     expect(readdirSync(shared)).toEqual([]);
-    expect(
-      stderr.mock.calls.some(([chunk]) => String(chunk).startsWith("scriptc units ")),
-    ).toBe(true);
+    expect(stderr.mock.calls.some(([chunk]) => String(chunk).startsWith("scriptc units "))).toBe(
+      true,
+    );
   } finally {
     stderr.mockRestore();
   }

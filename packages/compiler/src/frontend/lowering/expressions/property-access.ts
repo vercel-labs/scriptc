@@ -1776,8 +1776,17 @@ export function lowerPropertyAccessExpr(
     if (object !== null) {
       // The Crypto object's subtle member is the module's SubtleCrypto
       // instance, read through the object the direct path initializes.
-      if (object === "crypto" && expr.name.text === "subtle")
-        return lowerer.webcryptoSubtleValue(loc);
+      if (object === "crypto" && expr.name.text === "subtle") {
+        const value = lowerer.webcryptoSubtleValue(loc);
+        const receiver = lowerer.lowerExpr(expr.expression);
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+          result: value,
+          type: DYN,
+          loc,
+        };
+      }
       const value = unloweredGlobalObjectMember(
         lowerer,
         object,

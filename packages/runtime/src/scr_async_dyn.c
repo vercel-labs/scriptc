@@ -1408,9 +1408,11 @@ static ScrStr *scr_rejection_reason_text(const ScrDyn *reason, const ScrDyn *vie
   case SCR_DYN_OBJ: {
     if (scr_rejection_custom_to_string(reason) || scr_rejection_custom_to_string(view))
       return scr_str_new("[object Object]", 15);
-    /* An object with no prototype has no constructor to name: Node prints
-     * the Object.prototype.toString form. */
-    if (reason->kind == SCR_DYN_OBJ && reason->prototype == NULL)
+    /* An object created with a NULL prototype has no constructor to name:
+     * Node prints the Object.prototype.toString form. An ordinary object's
+     * implicit prototype is also a NULL pointer here, which still names
+     * Object, so the explicit flag is the answer. */
+    if (reason->kind == SCR_DYN_OBJ && reason->null_proto)
       return scr_str_new("[object Object]", 15);
     const char *name = reason->kind == SCR_DYN_OBJ ? scr_dyn_class_name(reason) : NULL;
     const ScrStr *typed = reason->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_class_name(reason) : NULL;

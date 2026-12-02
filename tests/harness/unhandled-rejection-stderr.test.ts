@@ -30,9 +30,14 @@ const CASES: readonly (readonly [name: string, source: string])[] = [
   ["bigint", "Promise.reject(10n);"],
   ["symbol", 'Promise.reject(Symbol("s"));'],
   ["object", "Promise.reject({ a: 1 });"],
+  ["checked-dynamic object", `Promise.reject(JSON.parse('{"a":1}'));`],
+  ["null-prototype object", "Promise.reject(Object.create(null));"],
   ["array", "Promise.reject([1, 2]);"],
   ["error", 'Promise.reject(new Error("boom"));'],
   ["error cause", 'Promise.reject(new TypeError("outer", { cause: new Error("inner") }));'],
+  ["error cause number", 'Promise.reject(new TypeError("outer", { cause: 42 }));'],
+  ["error cause boolean", 'Promise.reject(new TypeError("outer", { cause: true }));'],
+  ["error cause null", 'Promise.reject(new TypeError("outer", { cause: null }));'],
 ];
 
 /** The report's named lines, from either runtime. */

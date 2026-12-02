@@ -8424,9 +8424,11 @@ static ScrStr *scr_rejection_reason_text(const ScrDyn *reason, const ScrDyn *vie
   case SCR_DYN_OBJ: {
     if (scr_rejection_custom_to_string(reason) || scr_rejection_custom_to_string(view))
       return scr_str_new("[object Object]", 15);
-    /* An object with no prototype has no constructor to name: Node prints
-     * the Object.prototype.toString form. */
-    if (reason->kind == SCR_DYN_OBJ && reason->prototype == NULL)
+    /* An object created with a NULL prototype has no constructor to name:
+     * Node prints the Object.prototype.toString form. An ordinary object's
+     * implicit prototype is also a NULL pointer here, which still names
+     * Object, so the explicit flag is the answer. */
+    if (reason->kind == SCR_DYN_OBJ && reason->null_proto)
       return scr_str_new("[object Object]", 15);
     const char *name = reason->kind == SCR_DYN_OBJ ? scr_dyn_class_name(reason) : NULL;
     const ScrStr *typed = reason->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_class_name(reason) : NULL;
@@ -8452,6 +8454,20 @@ static ScrStr *scr_urj_reason_text(const ScrDyn *reason) {
   return text;
 }
 
+#endif
+
+#ifndef SCR_PROMISE_REJECT_DYN
+/* A scalar cause as Node's inspect renders it, for the default build (the
+ * checked-dynamic build renders every kind through scr_urj_reason_text).
+ * +1, or NULL for a kind this does not render. */
+static ScrStr *scr_urj_scalar_cause_text(const ScrDyn *cause) {
+  switch (cause->kind) {
+  case SCR_DYN_NULL: return scr_str_new("null", 4);
+  case SCR_DYN_BOOL: return scr_str_new(cause->v.b ? "true" : "false", cause->v.b ? 4 : 5);
+  case SCR_DYN_NUM: return scr_f64_to_scrstr(cause->v.num);
+  default: return NULL;
+  }
+}
 #endif
 
 /* The cause Node prints under an Error rejection, when the Error carries
@@ -8483,7 +8499,15 @@ static void scr_urj_put_cause(ScrError *error, const char *indent) {
         fputs("#<Object>", stderr);
       }
 #else
-      fputs("#<Object>", stderr);
+      /* The default build has no dyn promise unit, but an Error can still
+       * carry a scalar cause: render it as Node's inspect does. */
+      ScrStr *text = scr_urj_scalar_cause_text(cause);
+      if (text != NULL) {
+        fwrite(text->data, 1, text->len, stderr);
+        scr_str_release(text);
+      } else {
+        fputs("#<Object>", stderr);
+      }
 #endif
     }
   }

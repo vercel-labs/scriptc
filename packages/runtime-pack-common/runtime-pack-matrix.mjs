@@ -191,7 +191,11 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // word segmentation, over the packed ICU archive and its data file.
   // Every engine-free Intl form (the en-US fast paths, default grapheme
   // clusters) keeps its own unit and links none of this.
+  // scr_intl_icu_system.c is the same feature's other half on a host whose
+  // ICU is not in the pack: on macOS it opens the system libicucore and
+  // installs the packed data (it compiles to nothing elsewhere).
   ["scr_intl.c", "intl"],
+  ["scr_intl_icu_system.c", "intl"],
   ["scr_events.c", "events"],
   // getColorDepth and hasColors of the process stream object: a program
   // that holds a process stream as a value and names one of them. It is

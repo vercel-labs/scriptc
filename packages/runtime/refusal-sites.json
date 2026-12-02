@@ -865,12 +865,6 @@
  },
  {
   "file": "scr_http2.c",
-  "function": "scr_http2_perform_server_handshake_opts",
-  "message": "http2 maxSessionMemory is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http2.c",
   "function": "scr_h2_settings_validate",
   "message": "HTTP/2 customSettings are not supported yet",
   "code": "SC2020"
@@ -1963,6 +1957,12 @@
  },
  {
   "file": "scr_tls.c",
+  "function": "scr_https_request_dyn",
+  "message": "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_tls.c",
   "function": "scr_tls_pem_from_dyn",
   "message": " has no static lowering — pass PEM material (a string or a Buffer)",
   "code": "SC2020"
@@ -2007,12 +2007,6 @@
   "file": "scr_tls.c",
   "function": "scr_tls_wrap_socket",
   "message": "new tls.TLSSocket over a socket that is not connected, or is already wrapped, is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_tls.c",
-  "function": "scr_tls_connect_plain",
-  "message": "custom identity verification has no lowering — the runtime verifies against the servername/host",
   "code": "SC2020"
  },
  {
@@ -2403,6 +2397,12 @@
   "file": "scr_inspect.c",
   "function": "insp_fmt_fence",
   "message": "",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_intl.c",
+  "function": "scr_intl_no_library",
+  "message": "scriptc: this macOS cannot provide the ICU the Intl runtime needs: ",
   "code": "SC2020"
  },
  {

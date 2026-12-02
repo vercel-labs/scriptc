@@ -6226,7 +6226,16 @@ static void scr_h2_doomed_tick(ScrClosure *cb) {
   ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
   scr_error_set_code(e, code);
   scr_h2_err_override = e;
-  scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+  /* An async iterator is Node's internal error listener while the loop
+   * reads, so a stream read with for await rejects its pending next()
+   * instead of taking the unhandled 'error' path. This deferred error is
+   * the one a request made on an already closed session carries, so it must
+   * follow the same rule the stream's own error path does. */
+  scr_h2_iter_error(st, m);
+  if (st->err_ls.n > 0 ||
+      (st->compat_req == NULL && st->compat_res == NULL && st->iter == NULL)) {
+    scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+  }
   scr_h2_err_override = NULL;
   scr_error_release(e);
   scr_str_release(m);

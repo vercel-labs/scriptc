@@ -1568,6 +1568,17 @@ enum { SCR_NF_DECIMAL, SCR_NF_PERCENT, SCR_NF_CURRENCY, SCR_NF_UNIT };
 enum { SCR_NF_STANDARD, SCR_NF_SCIENTIFIC, SCR_NF_ENGINEERING, SCR_NF_COMPACT };
 enum { SCR_NF_ROUND_SIGNIFICANT, SCR_NF_ROUND_FRACTION, SCR_NF_ROUND_MORE, SCR_NF_ROUND_LESS };
 
+/** Whether ICU has the named numbering system and it is not algorithmic:
+ * the values V8 honours from the numberingSystem option and from a tag's
+ * `-u-nu-`. */
+static bool scr_intl_numbering_known(const char *name) {
+  UErrorCode status = U_ZERO_ERROR;
+  UNumberingSystem *system = unumsys_openByName(name, &status);
+  bool known = U_SUCCESS(status) && system != NULL && !unumsys_isAlgorithmic(system);
+  if (system != NULL) unumsys_close(system);
+  return known;
+}
+
 /** The formatter of `new Intl.NumberFormat(locale, options)`, read from the
  * options in ECMA-402's order. `method` names the caller in error
  * messages: "Intl.NumberFormat", or "Number.prototype.toLocaleString",
@@ -1585,10 +1596,12 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
   /* A numbering system ICU does not have, or an algorithmic one, is
    * ignored, as in V8; a malformed one is the RangeError. */
   char numbering[16] = "";
+  bool numberingOptionPresent = false;
   {
     ScrStr *text;
     int got = scr_intl_string_option(&options, "numberingSystem", NULL, 0, &text);
     if (got < 0) return NULL;
+    numberingOptionPresent = got > 0;
     if (got > 0) {
       if (!scr_intl_is_unicode_type(text)) {
         ScrJsonBuf message;
@@ -1617,6 +1630,29 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
         if (system != NULL) unumsys_close(system);
       }
       if (!named) numbering[0] = '\0';
+    }
+  }
+  /* The tag's own numbering system, and the one the formatter actually
+   * uses. A numberingSystem option replaces it (the skeleton carries the
+   * value when ICU knows it); a tag value ICU does not know falls back to
+   * the base locale's digits. Either way the locale loses the keyword, so
+   * ICU formats, and resolvedOptions() reports, what Node does. */
+  char tagNumbering[16] = "";
+  {
+    UErrorCode keywordStatus = U_ZERO_ERROR;
+    int32_t keywordLength = uloc_getKeywordValue(icuLocale, "numbers", tagNumbering,
+                                                  (int32_t)sizeof tagNumbering, &keywordStatus);
+    if (U_FAILURE(keywordStatus) || keywordLength < 0) tagNumbering[0] = '\0';
+    else tagNumbering[keywordLength] = '\0';
+  }
+  bool tagNumberingKnown = tagNumbering[0] != '\0' && scr_intl_numbering_known(tagNumbering);
+  if (numberingOptionPresent || (tagNumbering[0] != '\0' && !tagNumberingKnown)) {
+    UErrorCode stripStatus = U_ZERO_ERROR;
+    int32_t stripped = uloc_setKeywordValue("numbers", "", icuLocale, (int32_t)sizeof icuLocale,
+                                            &stripStatus);
+    if (U_FAILURE(stripStatus) || stripped < 0 || stripped >= (int32_t)sizeof icuLocale) {
+      scr_intl_refuse("Intl.NumberFormat with this locale");
+      return NULL;
     }
   }
 
@@ -2012,13 +2048,42 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
     if (system != NULL) unumsys_close(system);
   }
   {
+    /* The resolved locale: the canonical tag without the extensions the
+     * formatter ignores, and with `-u-nu-` only while the tag's own value
+     * survived (no option replaced it) and ICU knows it. A
+     * numberingSystem option therefore never appears here, as in Node. */
+    char fullTag[ULOC_FULLNAME_CAPACITY];
     UErrorCode tagStatus = U_ZERO_ERROR;
-    int32_t tagLen = uloc_toLanguageTag(icuLocale, result->locale, (int32_t)sizeof result->locale, false,
-                                        &tagStatus);
-    if (U_FAILURE(tagStatus) || tagLen <= 0) {
+    int32_t tagLen =
+      uloc_toLanguageTag(icuLocale, fullTag, (int32_t)sizeof fullTag, false, &tagStatus);
+    if (U_FAILURE(tagStatus) || tagLen <= 0 || tagLen >= (int32_t)sizeof fullTag) {
       scr_intl_number_format_release(result);
       scr_intl_refuse("Intl.NumberFormat with a resolved locale tag");
       return NULL;
+    }
+    fullTag[tagLen] = '\0';
+    size_t base = (size_t)tagLen;
+    const char *unicodeExtension = strstr(fullTag, "-u-");
+    const char *privateExtension = strstr(fullTag, "-x-");
+    if (unicodeExtension != NULL && (size_t)(unicodeExtension - fullTag) < base)
+      base = (size_t)(unicodeExtension - fullTag);
+    if (privateExtension != NULL && (size_t)(privateExtension - fullTag) < base)
+      base = (size_t)(privateExtension - fullTag);
+    bool includeNumbering =
+      tagNumberingKnown && tagNumbering[0] != '\0' &&
+      (!numberingOptionPresent || (numbering[0] != '\0' && strcmp(numbering, tagNumbering) == 0));
+    const char *extension = includeNumbering ? "-u-nu-" : "";
+    size_t need = base + strlen(extension) + (includeNumbering ? strlen(tagNumbering) : 0) + 1;
+    if (need > sizeof result->locale) {
+      scr_intl_number_format_release(result);
+      scr_intl_refuse("Intl.NumberFormat with a resolved locale tag");
+      return NULL;
+    }
+    memcpy(result->locale, fullTag, base);
+    result->locale[base] = '\0';
+    if (includeNumbering) {
+      strcat(result->locale, extension);
+      strcat(result->locale, tagNumbering);
     }
   }
   return result;

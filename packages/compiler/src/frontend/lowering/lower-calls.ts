@@ -2691,6 +2691,12 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       const unionSearch = lowerUnionSearchMethodCall(lowerer, expr, expr.expression);
       if (unionSearch) return unionSearch;
     }
+    // A mutating array method on a union of an array and a unit before the
+    // lib fence, which has no union form of the member.
+    {
+      const unionMutation = lowerUnionArrayMutationCall(lowerer, expr, expr.expression);
+      if (unionMutation) return unionMutation;
+    }
     // The lib fence's METHOD-CALL chokepoint: a stdlib-declared member
     // that every lowering above declined — an unlowered member
     // (m.keys(), p.then(f), Object.keys(o)) or an unlowered call FORM of
@@ -5305,6 +5311,159 @@ function isFreshCallResult(node: ts.Expression): boolean {
  *   evaluate, as JavaScript reads the member first.
  *
  * Null for anything else, leaving the method-call fence in place. */
+/** A mutating array method on a union of an array (or checked-dynamic
+ * array) and a unit: `xs.at(-1).push(v)` is `T[] | undefined` in
+ * JavaScript. Node reads the member before the argument list evaluates: the
+ * unit arm throws its member-read TypeError and the call's arguments never
+ * run, while the array arm mutates. Each arm keeps its own lowering (the array
+ * arm re-lowers under the tag that proved it, a checked-dynamic arm rides
+ * the dynamic call). */
+function lowerUnionArrayMutationCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (access.questionDotToken || call.questionDotToken) return null;
+  if (call.arguments.nodes.some(ts.isSpreadElement)) return null;
+  if (!UNION_MUTATING_METHODS.has(access.name.text)) return null;
+  const value = tryLowerExpression(lowerer, access.expression);
+  if (value?.type.kind !== "union") return null;
+  const union = lowerer.unions.get(value.type.unionId);
+  if (!union || !lowerer.dynConvertible(value.type)) return null;
+  const loc = locOf(call);
+  const dynCall = (receiver: IrExpr): IrExpr => {
+    const member: IrExpr = {
+      kind: "dynKeyGet",
+      value: receiver,
+      key: { kind: "strLit", value: access.name.text, type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+    return {
+      kind: "dynCall",
+      callee: member,
+      receiver,
+      calleeName: v8CalleeText(access),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
+      type: DYN,
+      loc,
+    };
+  };
+  const unitArms = union.arms.filter(isUnitType);
+  if (unitArms.length > 0) {
+    const presentArms = union.arms.filter((arm) => !isUnitType(arm));
+    if (
+      presentArms.length > 0 &&
+      presentArms.every(
+        (arm) =>
+          arm.kind === "array" ||
+          arm.kind === "dyn" ||
+          arm.kind === "object" ||
+          arm.kind === "record",
+      ) &&
+      UNION_MUTATING_METHODS.has(access.name.text)
+    ) {
+      const resultType = lowerer.irTypeOf(call);
+      const unionType = value.type;
+      const source = lowerer.declareHiddenLocal("%unionReceiver", unionType);
+      const sourceRef = (): IrExpr => ({
+        kind: "varRef",
+        localId: source.id,
+        type: unionType,
+        loc,
+      });
+      // The checker's arm each IR arm came from, for the static lowering
+      // the array arm re-enters under its tag.
+      const receiverTs = lowerer.typeOf(access.expression);
+      const parts = receiverTs.isUnionType() ? ts.constituentTypes(receiverTs) : [receiverTs];
+      const declaredArm = (arm: IrType): ts.Type | null => {
+        const key = typeKey(arm);
+        for (const part of parts) {
+          const mapped = lowerer.mapTypeOf(part);
+          if (mapped !== null && typeKey(mapped) === key) return part;
+        }
+        return null;
+      };
+      const armValue = (arm: IrType, tag: number): IrExpr => {
+        const narrowed: IrExpr = {
+          kind: "unionNarrow",
+          unionId: unionType.unionId,
+          tag,
+          value: sourceRef(),
+          type: arm,
+          loc,
+        };
+        if (arm.kind === "array") {
+          const declared = declaredArm(arm);
+          const previous =
+            declared === null ? undefined : lowerer.chainNarrowedType.get(access.expression);
+          if (declared !== null) lowerer.chainNarrowedType.set(access.expression, declared);
+          try {
+            const lowered = lowerer.withExpressionOverride(access.expression, narrowed, () =>
+              lowerer.lowerExpr(call),
+            );
+            return resultType.kind === "dyn"
+              ? lowered
+              : lowerer.coerceToExpected(lowered, resultType);
+          } finally {
+            if (declared !== null) {
+              if (previous === undefined) lowerer.chainNarrowedType.delete(access.expression);
+              else lowerer.chainNarrowedType.set(access.expression, previous);
+            }
+          }
+        }
+        // A checked-dynamic, object or record arm: the dynamic call keeps
+        // the member lookup and the call checked, and answers its result
+        // through the checked conversion.
+        const called = dynCall(lowerer.coerceToExpected(narrowed, DYN));
+        return resultType.kind === "dyn" ? called : lowerer.coerceToExpected(called, resultType);
+      };
+      let result: IrExpr | null = null;
+      for (let tag = union.arms.length - 1; tag >= 0; tag--) {
+        const arm = union.arms[tag]!;
+        // GetValue of the member reference runs before the argument list,
+        // so a unit arm throws the member-read TypeError and the call's
+        // arguments never evaluate, exactly Node's order.
+        const branch: IrExpr = isUnitType(arm)
+          ? nullishReadTypeError(
+              arm.kind === "nullT" ? "null" : "undefined",
+              access.name.text,
+              resultType,
+              loc,
+            )
+          : armValue(arm, tag);
+        result =
+          result === null
+            ? branch
+            : {
+                kind: "ternary",
+                cond: {
+                  kind: "unionIsTag",
+                  unionId: unionType.unionId,
+                  tag,
+                  negated: false,
+                  value: sourceRef(),
+                  type: BOOL,
+                  loc,
+                },
+                then: branch,
+                else_: result,
+                type: resultType,
+                loc,
+              };
+      }
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: source.id, init: value, loc }],
+        result: result!,
+        type: resultType,
+        loc,
+      };
+    }
+  }
+  return null;
+}
+
 function lowerUnionReceiverMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -5569,6 +5728,21 @@ function lowerPresentArmReceiverMethodCall(
     loc: locOf(call),
   };
 }
+
+/** Array methods that change their receiver. A union of an array and a
+ * unit (`T[] | undefined`) may call them under JavaScript's own rule: the
+ * unit arm throws the member-read TypeError, the array arm mutates. */
+const UNION_MUTATING_METHODS = new Set([
+  "push",
+  "unshift",
+  "pop",
+  "shift",
+  "splice",
+  "sort",
+  "reverse",
+  "fill",
+  "copyWithin",
+]);
 
 /** Primitive arms a union receiver may carry next to its object/record
  * arms (commander's `string | Command`): the dynamic value holds each one

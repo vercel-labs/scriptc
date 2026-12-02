@@ -718,6 +718,7 @@ int scr_promise_payload_kind(const ScrPromise *p);   /* ScrExcKind */
 bool scr_promise_is_rejected(const ScrPromise *p);
 bool scr_promise_is_pending(const ScrPromise *p);
 bool scr_promise_payload_is_dyn(const ScrPromise *p);
+
 double scr_promise_payload_num(const ScrPromise *p);
 bool scr_promise_payload_flag(const ScrPromise *p);
 bool scr_promise_await_settled(ScrPromise *p); /* park/hop; false = rethrown */

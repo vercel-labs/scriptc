@@ -743,15 +743,18 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       return ref;
     return lowerer.maybeNarrow(ref, expr);
   }
-  // `undefined` — tsc's intrinsic global (a local shadowing the name
-  // resolved above): a unit literal, exactly like the `null` keyword.
+  // `undefined` — tsc's intrinsic global (a local, import or module-level
+  // function shadowing the name resolves above or falls through to the
+  // closure read below): a unit literal, exactly like the `null` keyword.
+  // The checker types the intrinsic global without a declaration, and a
+  // program binding of the same name is a declaration in this program, so
+  // the symbol's declarations tell the intrinsic apart from a shadow. Its
+  // checker type is not reliable in every position this read can take (an
+  // optional chain receiver, an argument coercion), so the symbol decides.
   if (expr.text === "undefined") {
-    // The intrinsic global: a local (or import) shadowing the name resolved
-    // above, so reaching here means tsc's own `undefined`. Its checker type
-    // is not reliable in every position this read can take (an optional
-    // chain receiver, an argument coercion), so the name alone answers the
-    // unit literal, exactly like the `null` keyword.
-    return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
+    const symbol = lowerer.resolveValueSymbol(expr);
+    if (symbol === null || symbol.declarations.length === 0 || lowerer.isStdlibSymbol(symbol))
+      return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
   }
   // `__dirname` / `__filename` — the CommonJS module globals: per-
   // MODULE compile-time constants, the containing file's location

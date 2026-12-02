@@ -12,11 +12,16 @@
  * every register the Win64 ABI makes nonvolatile: RBX, RBP, RDI, RSI,
  * R12-R15 and XMM6-XMM15. Each XMM slot is 16-byte aligned and sixteen bytes
  * long; RDI and RSI follow all ten of them, so restoring a GPR never touches
- * an XMM slot's upper half. */
+ * an XMM slot's upper half.
+ *
+ * A sanitized Windows build keeps the compiler's builtin pair instead (its
+ * scr_wasm.c selects that first), and that build must not see this header's
+ * ScrWasmJmp: the builtin pair's buffer is five pointers, and the two
+ * definitions would collide in one translation unit. */
 #ifndef SCR_WASM_JUMP_WIN_H
 #define SCR_WASM_JUMP_WIN_H
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(SCR_WASM_ASAN)
 #define SCR_WASM_JMP_RET 0
 #define SCR_WASM_JMP_RSP 8
 #define SCR_WASM_JMP_RBP 16

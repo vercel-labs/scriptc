@@ -31,3 +31,26 @@ test.skipIf(process.platform !== "win32")("the jump pair restores RSI and RDI", 
   expect(stdout).toMatch(/^\d+ checks, 0 failures\r?\n$/);
   expect(stderr).toBe("");
 });
+
+// Windows only: a sanitized build selects the compiler's builtin jump pair,
+// so the wasm unit must compile without also taking the runtime's Win64 jump
+// header, whose ScrWasmJmp buffer is a different type. Compile the unit as a
+// sanitized Windows build does.
+test.skipIf(process.platform !== "win32")(
+  "the wasm unit compiles for a sanitized build",
+  async () => {
+    const srcDir = join(import.meta.dirname, "..", "src");
+    const configuredCompiler = process.env["SCRIPTC_CC"];
+    const compiler = configuredCompiler === "zigcc" ? "zig" : (configuredCompiler ?? "clang");
+    const compilerArgs = configuredCompiler === "zigcc" ? ["cc"] : [];
+    await execFileAsync(compiler, [
+      ...compilerArgs,
+      "-std=c11",
+      "-fsyntax-only",
+      "-DSCR_WASM_ASAN",
+      "-I",
+      srcDir,
+      join(srcDir, "scr_wasm.c"),
+    ]);
+  },
+);

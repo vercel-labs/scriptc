@@ -53,6 +53,19 @@
 #endif
 #include "scr_runtime.h"
 #include "scr_wasm_abi.h"
+
+/* Detected before scr_wasm_jump_win.h: a sanitized Windows build selects the
+ * compiler's builtin jump pair, not the runtime's Win64 one, so the header
+ * must stay out of that build (it defines the same buffer type). */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SCR_WASM_ASAN 1
+#endif
+#endif
+#if !defined(SCR_WASM_ASAN) && defined(__SANITIZE_ADDRESS__)
+#define SCR_WASM_ASAN 1
+#endif
+
 #include "scr_wasm_jump_win.h"
 
 #include <math.h>
@@ -82,15 +95,6 @@
 #else
 #include <ucontext.h>
 #endif
-#endif
-
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define SCR_WASM_ASAN 1
-#endif
-#endif
-#if !defined(SCR_WASM_ASAN) && defined(__SANITIZE_ADDRESS__)
-#define SCR_WASM_ASAN 1
 #endif
 
 /* Entry points of translated code. */

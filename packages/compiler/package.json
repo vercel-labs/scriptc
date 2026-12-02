@@ -36,7 +36,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json"
+    "build": "node ../../scripts/materialize-node-types.mjs && node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json"
   },
   "dependencies": {
     "@scriptc/runtime": "workspace:*",

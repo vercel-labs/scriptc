@@ -74,6 +74,11 @@ import { staticsEvaluationStatementOf } from "../class-statics-position.js";
 import { inertReadOf } from "./inert-reads.js";
 import { withoutParentheses } from "../outer-expressions.js";
 import { lowerZlibStreamNew, zlibClassName, zlibStreamModeOf } from "./builtins/compression.js";
+import {
+  classMetadata,
+  declarationMetadata,
+  wantsDecoratorMetadata,
+} from "./decorator-metadata.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import {
   type BuiltinClassRef,
@@ -239,6 +244,7 @@ import {
   classSymbolKeyOf,
   classSymbolKeyOfSymbol,
   symbolFieldDisplayName,
+  type ClassSymbolIdentity,
 } from "./symbol-fields.js";
 import {
   lowerHttpAgentNew,
@@ -260,6 +266,7 @@ import {
   nsUndefRead,
   isNodeUndefinedGlobalRoot,
 } from "./lower-namespaces.js";
+import { missingLinkRead } from "./missing-link-read.js";
 import { refusingFunctionNameOf } from "./builtin-function-fences.js";
 import { isGlobalMember } from "./global-values.js";
 import { isConstructibleGlobalClass } from "./node-value-reads.js";
@@ -1160,9 +1167,9 @@ export interface ClassInfo {
    * goes key identity → reserved layout field name; inspect recovers the
    * Symbol(limit) spelling. Inherited entries are seeded from the base.
    * Absent on builtin classes and classes with no symbol-keyed fields. */
-  symbolFields?: Map<ts.Symbol, string>;
+  symbolFields?: Map<ClassSymbolIdentity, string>;
   /** Stable symbol keys for computed instance methods. */
-  symbolMethods?: Map<ts.Symbol, string>;
+  symbolMethods?: Map<ClassSymbolIdentity, string>;
   /** GENERIC class FAMILY (`class Box<T>` itself): the synthetic,
    * never-constructed ancestor every instantiation extends. It owns what
    * JS's one runtime `Box` owns — the statics (one storage location for
@@ -1352,7 +1359,7 @@ function lateBoundKeySymOf(lowerer: Lowerer, p: ts.Symbol): ts.Symbol | null {
 function symbolSlotReturnType(
   lowerer: Lowerer,
   fnLike: ts.MethodDeclaration,
-  symbolFields: ReadonlyMap<ts.Symbol, string>,
+  symbolFields: ReadonlyMap<ClassSymbolIdentity, string>,
   fields: ReadonlyMap<string, IrType>,
 ): IrType | null {
   if (symbolFields.size === 0) return null;
@@ -3404,10 +3411,10 @@ export function collectClassShapeInner(
       for (let c = base; c; c = c.base) if (c.builtinError) return true;
       return false;
     })();
-    const symbolFields = new Map<ts.Symbol, string>();
+    const symbolFields = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolFields)
       for (const [symbol, name] of base.symbolFields) symbolFields.set(symbol, name);
-    const symbolMethods = new Map<ts.Symbol, string>();
+    const symbolMethods = new Map<ClassSymbolIdentity, string>();
     if (base?.symbolMethods)
       for (const [symbol, name] of base.symbolMethods) symbolMethods.set(symbol, name);
     const fieldOrder: ClassInfo["fieldOrder"] = [];
@@ -4493,8 +4500,11 @@ export function collectClassShapeInner(
           );
           if (!isParamProp) {
             // Non-keyword modifiers (parameter decorators) are rejected
-            // by tsc under standard decorators; defensive.
-            if (p.modifiers?.nodes.length) lowerer.unsupported("SC1090", p, "this parameter form");
+            // by tsc under standard decorators; under
+            // `experimentalDecorators` they are legal and belong to the
+            // decoration event (legacyCtorParameters), not to the fields.
+            if (p.modifiers?.nodes.some((m) => m.kind !== ts.SyntaxKind.Decorator) === true)
+              lowerer.unsupported("SC1090", p, "this parameter form");
             continue;
           }
           // tsc rejects binding patterns (TS1187) and rest params
@@ -5918,7 +5928,9 @@ export function collectClassShapeInner(
               );
             }
             const propSym = key
-              ? lateBoundByKey.get(key.sym)
+              ? key.sym === undefined
+                ? undefined
+                : lateBoundByKey.get(key.sym)
               : instType
                 ? lowerer.checker.getPropertyOfType(instType, fieldName)
                 : undefined;
@@ -7046,6 +7058,11 @@ function lowerLegacyParameterApplications(
   targetValue: IrExpr,
   keyValue: IrExpr | null,
   at: SrcLoc,
+  /** `emitDecoratorMetadata` values: tsc's `__metadata` entries follow the
+   * `__param` entries in the array, so they EVALUATE after the parameter
+   * decorator expressions and APPLY before them. A class's design:paramtypes
+   * entry is a class decorator: it receives the class value alone. */
+  metadata: readonly IrExpr[] = [],
 ): IrStmt[] {
   const stmts: IrStmt[] = [];
   const targetLocal = lowerer.declareHiddenLocal("legacyparamtarget", DYN);
@@ -7079,6 +7096,37 @@ function lowerLegacyParameterApplications(
       });
       callees.push({ localId: callee.id, index: entry.index });
     }
+  // The metadata entries evaluate after every parameter decorator expression
+  // (they follow the __param entries in tsc's array).
+  const metadataCallees: string[] = [];
+  for (const value of metadata) {
+    const callee = lowerer.declareHiddenLocal("legacymeta", DYN);
+    stmts.push({ kind: "varDecl", localId: callee.id, init: value, loc: at });
+    metadataCallees.push(callee.id);
+  }
+  // ...and apply before them, in reverse array order. Each application is
+  // skipped when its decorator is falsy, as tsc's helper skips a falsy
+  // array entry (Reflect.metadata is undefined without the polyfill).
+  for (let i = metadataCallees.length - 1; i >= 0; i--)
+    stmts.push({
+      kind: "exprStmt",
+      expr: {
+        kind: "logical",
+        op: "&&",
+        left: { kind: "varRef", localId: metadataCallees[i]!, type: DYN, loc: at },
+        right: {
+          kind: "dynCall",
+          callee: { kind: "varRef", localId: metadataCallees[i]!, type: DYN, loc: at },
+          calleeName: "decorator",
+          args: [{ kind: "varRef", localId: targetId, type: DYN, loc: at }],
+          type: DYN,
+          loc: at,
+        },
+        type: DYN,
+        loc: at,
+      },
+      loc: at,
+    });
   for (let i = callees.length - 1; i >= 0; i--) {
     const p = callees[i]!;
     stmts.push({
@@ -7118,6 +7166,7 @@ function lowerLegacyConstructorDecorations(lowerer: Lowerer, info: ClassInfo): I
       classValueRef(lowerer, info, info.decl),
       null,
       loc,
+      wantsDecoratorMetadata(lowerer, info.decl) ? classMetadata(lowerer, info.decl) : [],
     );
   } catch (e) {
     if (!(e instanceof PoisonError)) throw e;
@@ -7301,7 +7350,17 @@ function lowerLegacyMemberDecorations(lowerer: Lowerer, info: ClassInfo): IrStmt
           });
           paramCallees.push({ localId: callee.id, index: parameter.index });
         }
-      if (entry.kind === "method" && entry.decorators.length === 0) {
+      // `emitDecoratorMetadata` design-type entries follow the __param
+      // entries in tsc's array: evaluated after every decorator expression
+      // and applied before them, in reverse array order.
+      const metaCallees: string[] = [];
+      if (wantsDecoratorMetadata(lowerer, entry.member))
+        for (const value of declarationMetadata(lowerer, entry.member, info.decl)) {
+          const callee = lowerer.declareHiddenLocal("legacymeta", DYN);
+          stmts.push({ kind: "varDecl", localId: callee.id, init: value, loc: at });
+          metaCallees.push(callee.id);
+        }
+      if (entry.kind === "method" && entry.decorators.length === 0 && metaCallees.length === 0) {
         // Only parameter decorators: they receive the prototype, the key
         // and the index; the member's own descriptor is unchanged, so no
         // descriptor object or definition is needed.
@@ -7353,6 +7412,50 @@ function lowerLegacyMemberDecorations(lowerer: Lowerer, info: ClassInfo): IrStmt
           },
           loc: at,
         });
+        // The design-type decorators apply before the parameter decorators
+        // (tsc's array order is [member decorators, __param entries,
+        // __metadata entries], applied in reverse), each skipped when
+        // falsy, as the helper skips a falsy array entry.
+        for (let i = metaCallees.length - 1; i >= 0; i--) {
+          const calleeRef = varRef(metaCallees[i]!, DYN, at);
+          const previous = varRef(descriptorId, DYN, at);
+          const result = lowerer.declareHiddenLocal("legacyres", DYN);
+          stmts.push({
+            kind: "varDecl",
+            localId: result.id,
+            init: {
+              kind: "logical",
+              op: "||",
+              left: {
+                kind: "logical",
+                op: "&&",
+                left: calleeRef,
+                right: {
+                  kind: "logical",
+                  op: "||",
+                  left: {
+                    kind: "dynCall",
+                    callee: calleeRef,
+                    calleeName: "decorator",
+                    args: [target(at), key(at), previous],
+                    type: DYN,
+                    loc: at,
+                  },
+                  right: previous,
+                  type: DYN,
+                  loc: at,
+                },
+                type: DYN,
+                loc: at,
+              },
+              right: previous,
+              type: DYN,
+              loc: at,
+            },
+            loc: at,
+          });
+          descriptorId = result.id;
+        }
         // Parameter decorators apply first (reverse parameter order, and
         // within one parameter reverse source order); __param ignores the
         // descriptor and its undefined result leaves `r` alone.
@@ -7474,17 +7577,26 @@ function lowerLegacyMemberDecorations(lowerer: Lowerer, info: ClassInfo): IrStmt
         }
         // tsc passes the accumulated result (initially undefined) as the
         // decorator's third argument and keeps a truthy return; after the
-        // reverse applications a truthy result is defined on the target.
+        // reverse applications a truthy result is defined on the target. The
+        // design-type entries follow the member decorators in the array, so
+        // they apply first.
+        const propertyChain = [
+          ...callees.map((c) => ({ localId: c.localId, loc: locOf(c.decorator) })),
+          ...metaCallees.map((localId) => ({ localId, loc: at })),
+        ];
         let resultId: string | null = null;
-        for (let i = callees.length - 1; i >= 0; i--) {
-          const d = callees[i]!.decorator;
-          const dLoc = locOf(d);
-          const callee = callees[i]!.localId;
-          const calleeRef: IrExpr = { kind: "varRef", localId: callee, type: DYN, loc: dLoc };
+        for (let i = propertyChain.length - 1; i >= 0; i--) {
+          const dLoc = propertyChain[i]!.loc;
           const previous: IrExpr =
             resultId === null
               ? dynUndefinedExpr(dLoc)
               : { kind: "varRef", localId: resultId, type: DYN, loc: dLoc };
+          const calleeRef: IrExpr = {
+            kind: "varRef",
+            localId: propertyChain[i]!.localId,
+            type: DYN,
+            loc: dLoc,
+          };
           const result = lowerer.declareHiddenLocal("legacyres", DYN);
           stmts.push({
             kind: "varDecl",
@@ -7853,17 +7965,25 @@ function lowerClassDecoration(lowerer: Lowerer, info: ClassInfo): IrStmt[] {
     }
     // 1b. LEGACY constructor parameter decorators evaluate after the class
     // decorator expressions and apply before them (tsc's `__param` entries
-    // follow the class decorators in the array).
-    if (cd.legacy === true && info.legacyConstructorDecorations !== undefined)
-      stmts.push(
-        ...lowerLegacyParameterApplications(
-          lowerer,
-          info.legacyConstructorDecorations,
-          classValueRef(lowerer, info, info.decl),
-          null,
-          loc,
-        ),
-      );
+    // follow the class decorators in the array). `emitDecoratorMetadata`
+    // appends a `design:paramtypes` entry after them.
+    if (cd.legacy === true) {
+      const parameters = info.legacyConstructorDecorations ?? [];
+      const metadata = wantsDecoratorMetadata(lowerer, info.decl)
+        ? classMetadata(lowerer, info.decl)
+        : [];
+      if (parameters.length > 0 || metadata.length > 0)
+        stmts.push(
+          ...lowerLegacyParameterApplications(
+            lowerer,
+            parameters,
+            classValueRef(lowerer, info, info.decl),
+            null,
+            loc,
+            metadata,
+          ),
+        );
+    }
     // 1c. STANDARD semantics: the heritage is read after every decorator
     // factory evaluated and before the class exists, so a cycle class read
     // there throws its ReferenceError at this point, exactly where Node
@@ -11809,6 +11929,30 @@ export function classMemberNameOf(lowerer: Lowerer, name: ts.PropertyName): stri
       return `sym:${member}`;
     }
   }
+  // A key spelled directly as `Symbol.for(<constant>)` names a registry
+  // entry: its slot takes the same reserved name a module-scope symbol
+  // binding of that name interns, so a method keyed this way is a method
+  // of the class like any other. A key held in a binding keeps the
+  // classSymbolKeyOf path below.
+  {
+    let e2 = name.expression;
+    while (ts.isParenthesizedExpression(e2)) e2 = e2.expression;
+    if (ts.isCallExpression(e2) && !e2.questionDotToken) {
+      const callee = e2.expression;
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        !callee.questionDotToken &&
+        ts.isIdentifier(callee.expression) &&
+        lowerer.isStdlibGlobal(callee.expression, "Symbol") &&
+        ts.isIdentifier(callee.name) &&
+        callee.name.text === "for"
+      ) {
+        const arg = e2.arguments.nodes[0];
+        const description = arg !== undefined && ts.isStringLiteralLike(arg) ? arg.text : null;
+        if (description !== null && description !== "") return `%symbol:Symbol(${description})`;
+      }
+    }
+  }
   return (
     classSymbolKeyOf(lowerer, name.expression)?.fieldName ??
     lowerer.foldedStringKeyOf(name.expression)
@@ -14582,6 +14726,14 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
       const t = ambientUndefReadType(lowerer, expr) ?? DYN;
       return nsUndefRead(lowerer, expr.expression.text, expr, t);
     }
+  }
+  // A constructor Node's linker proved missing never runs: the program
+  // throws the link error before any module evaluates, so the construction
+  // is a dead value (lowering it as a refusal would fail a program Node
+  // rejects at start-up with a different message).
+  if (ts.isIdentifier(expr.expression)) {
+    const unbound = missingLinkRead(lowerer, expr.expression);
+    if (unbound !== null) return unbound;
   }
   // A package declaration without a compiled constructor cannot provide
   // a runtime value. Report the package at the construction site.

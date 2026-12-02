@@ -143,6 +143,7 @@ bool scr_http_req_complete(ScrHttpReq *r);
  * SCR_DYNH_HTTP_RES) — emitted main() calls this exactly when the http
  * unit is linked (the scr_net_dyn_install story). */
 void scr_http_dyn_install(void);
+bool scr_http_header_name_is_token(const ScrStr *name /*borrowed*/);
 void scr_http_validate_header_name(ScrStr *name /*borrowed*/, ScrStr *label /*borrowed*/);
 void scr_http_validate_header_value(ScrStr *name /*borrowed*/, const ScrDyn *value /*borrowed*/);
 ScrDyn *scr_http_status_codes(void); /* +1, shared mutable Node v24 table */

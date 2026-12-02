@@ -105,6 +105,8 @@ import {
   type NativeArtifactDependency,
 } from "./backend/native-toolchain.js";
 import { buildCacheRoot, prepareBuildCacheRoot, pruneBuildCache } from "./backend/build-cache.js";
+import { finishObservedUnits } from "./units/finalize.js";
+import { unitsModeRefusal, unitsModeValue } from "./units/mode.js";
 import {
   CcCompileError,
   compileExternalC,
@@ -574,6 +576,26 @@ function clearCompileSessionCaches(): void {
   clearFenceEvalCaches();
 }
 
+/** Whether this build sets SCRIPTC_UNITS at all (a refused value still takes
+ * the full path, so its refusal is the one diagnostic). */
+function unitsObserving(): boolean {
+  const raw = unitsModeValue();
+  return raw !== undefined && raw !== "";
+}
+
+/** SCRIPTC_UNITS' gate: separate compilation is a development-build feature,
+ * and only M0's observe mode exists. A refused build reports one diagnostic
+ * before any load, so it costs nothing. */
+function unitsOptionRefusal(entryPath: string, opts: CompileRequestOptions): CompileFailure | null {
+  const refusal = unitsModeRefusal(opts.optimization);
+  if (refusal === null) return null;
+  return {
+    ok: false,
+    diagnostics: [nativeCodegenDiag("SC3002", refusal.message, entryPath, refusal.hint)],
+    sourceTexts: new Map(),
+  };
+}
+
 export function compile(
   entryPath: string,
   opts: CompileSourceOptions,
@@ -587,6 +609,8 @@ export async function compile(
   entryPath: string,
   opts: CompileRequestOptions,
 ): Promise<CompileRequestResult> {
+  const unitsRefusal = unitsOptionRefusal(entryPath, opts);
+  if (unitsRefusal !== null) return unitsRefusal;
   clearCompileSessionCaches();
   // `shapeOverlay` reaches the frontend (and its child process) through
   // the environment the overlay reads.
@@ -601,7 +625,7 @@ export async function compile(
     const result = await frontendInputs.run(() =>
       compileTracked(entryPath, opts, frontendInputs, warnings, frontendProcess),
     );
-    return withCompileWarnings(result, warnings);
+    return withCompileWarnings(result, warnings, opts.strict === true);
   } finally {
     setLibDiagnosticsStore(null);
     frontendProcess?.release();
@@ -667,14 +691,21 @@ function partitionsField(object: NativeProgramObject | null): { partitions?: num
 function withCompileWarnings<T extends CompileRequestResult>(
   result: T,
   sink: CompileWarningSink,
+  strict: boolean,
 ): T {
   if (!result.ok) return result;
   const islands = sink.islands === undefined ? {} : { islands: sink.islands };
   const stats = sink.stats === undefined ? {} : { stats: sink.stats };
-  if (sink.warnings.length === 0) return { ...result, ...islands, ...stats };
+  // SC6107 is strict mode's finding. The build stores it with its warnings,
+  // so a --strict build answered from an ordinary build's cache entry still
+  // sees it; the ordinary result a caller reads leaves it out.
+  const warnings = strict
+    ? sink.warnings
+    : sink.warnings.filter((warning) => warning.code !== "SC6107");
+  if (warnings.length === 0) return { ...result, ...islands, ...stats };
   return {
     ...result,
-    warnings: sink.warnings,
+    warnings,
     sourceTexts: sink.sourceTexts ?? new Map(),
     ...islands,
     ...stats,
@@ -886,6 +917,7 @@ async function compileExecutableNative(
     // The IncomingMessage body bridge (SCR_HTTP_BODY_ITER): the same fact
     // executableLinkFeatures selects the pack's variant with.
     ...(features.httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(features.assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -1322,6 +1354,8 @@ async function prepareExecutableInput(
     frontend,
   );
   if (!prepared.ok) return prepared;
+  if (prepared.unitObservation !== undefined)
+    await finishObservedUnits(prepared.unitObservation, opts, ffi, buildPlatform);
   const { mod, sourceTexts } = prepared;
   // The island steps (executable/islands.ts): the libnode record, the
   // deferral probe and the module tree.
@@ -2296,8 +2330,13 @@ async function compileTracked(
   }
   // A cache hit emits no module, so it would write no representation report,
   // and it runs no frontend, so it would write or read no lowered program.
+  // SCRIPTC_UNITS=observe reports from a lowering a hit would skip, so it
+  // never reads the cache (it still writes its own unit store entries).
   const cachedHit =
-    earlyCacheOptions === null || representationReportPath() !== null || usesLoweredProgram(opts)
+    earlyCacheOptions === null ||
+    representationReportPath() !== null ||
+    usesLoweredProgram(opts) ||
+    unitsObserving()
       ? null
       : await readEarlyExecutableCache(cacheRoot, earlyCacheOptions);
   // A --libnode=beside build that calls into Node places its island modules
@@ -2771,26 +2810,7 @@ async function compileLibraryNative(
     optimization: profile.optimization,
     ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
     ...(profile.instancePerThread ? { threadInstances: true } : {}),
-    regex: features.regex,
-    assert: features.assert,
-    inspect: features.inspect,
-    symbol: features.symbol,
-    bigint: features.bigint,
-    searchParams: features.searchParams,
-    emitter: features.emitter,
-    zlib: features.zlib,
-    x509: features.x509,
-    copying: features.copying,
-    textDecoderLegacy: features.textDecoderLegacy,
-    bigintBytes: features.bigintBytes,
-    dynInvoke: features.dynInvoke,
-    ...(features.recordSourceGet === true ? { recordSourceGet: true } : {}),
-    ...(features.arrJoinStr === true ? { arrJoinStr: true } : {}),
-    ...(features.dynBuffer === true ? { dynBuffer: true } : {}),
-    ...(features.dynTier === true ? { dynTier: true } : {}),
-    ...(features.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
-    ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
-    ...(features.fnMemberProps === true ? { fnMemberProps: true } : {}),
+    ...features,
   };
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);

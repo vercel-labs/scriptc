@@ -1,3 +1,4 @@
+import { voidThunkValue } from "../void-thunk.js";
 import { keyedHelperName } from "../stable-names.js";
 import { stdinKeypressListener } from "./readline.js";
 import { envSnapshotHelper, lowerProcessLoadEnvFile } from "./environment.js";
@@ -1336,21 +1337,21 @@ export function processDataMemberValue(
  * what `process.<member>` read as a value answers, and what the same member
  * of a stored process object answers (node-value-reads.ts), so the two are
  * one function. Null for the members that are call-only or have no
- * lowering. `js` is whether the read is in a JavaScript source; `held` is
- * whether the member is built for a stored process object, not spelled. */
+ * lowering. `held` is whether the member is built for a stored process
+ * object, not spelled. */
 export function processFunctionMemberValue(
   lowerer: Lowerer,
   member: string,
   loc: SrcLoc,
-  js: boolean,
   held = false,
 ): IrExpr | null {
   if (member === "hrtime") {
     return { kind: "libCall", fn: "process.hrtimeValue", args: [], type: DYN, loc };
   }
-  // A stored process.nextTick in JavaScript (`cond ? setImmediate :
-  // process.nextTick`): the interned builtin function value.
-  if (member === "nextTick" && js) return builtinFunctionValue("process.nextTick", loc);
+  // A stored process.nextTick (`cond ? setImmediate : process.nextTick`):
+  // the interned builtin function value, the same function the direct call
+  // runs.
+  if (member === "nextTick") return builtinFunctionValue("process.nextTick", loc);
   if (member === "getBuiltinModule") {
     // Keep the native loader's argument validation when the function is
     // stored. The declaration's string signature must not insert a checked
@@ -1703,12 +1704,7 @@ export function lowerProcessProperty(
     return strLit(`v${NODE_COMPAT_VERSION}`, loc);
   }
   {
-    const value = processFunctionMemberValue(
-      lowerer,
-      member,
-      loc,
-      isJsSourceFile(ts.getSourceFileOfNode(expr)),
-    );
+    const value = processFunctionMemberValue(lowerer, member, loc);
     if (value !== null) return value;
   }
   if (member === "argv") {
@@ -2273,11 +2269,21 @@ export function lowerProcessMethodCall(
       return { kind: "libCall", fn: "stdin.onKeypress", args: [listener, onceKp], type: VOID, loc };
     }
     const cb = lowerer.lowerExpr(call.arguments.nodes[1]!);
-    if (cb.type.kind !== "func" || cb.type.ret.kind !== "void" || cb.type.params.length > 1) {
+    if (cb.type.kind !== "func" || cb.type.params.length > 1) {
       lowerer.unsupported(
         "SC1090",
         call.arguments.nodes[1]!,
-        "stdin listeners with more than one parameter or a return value",
+        "stdin listeners with more than one parameter",
+      );
+    }
+    // Node ignores a listener's return value: an async listener registers
+    // through a void thunk that drops the promise it answers.
+    const listener = voidThunkValue(lowerer, cb, loc);
+    if (listener === null) {
+      lowerer.unsupported(
+        "SC1090",
+        call.arguments.nodes[1]!,
+        "stdin listeners that are not function values",
       );
     }
     const param = cb.type.params[0];
@@ -2297,7 +2303,7 @@ export function lowerProcessMethodCall(
           `data listeners whose parameter is not 'Uint8Array' or 'string' (got '${lowerer.fmt(param)}')`,
         );
       }
-      return { kind: "libCall", fn: "stdin.onData", args: [cb, onceArg], type: VOID, loc };
+      return { kind: "libCall", fn: "stdin.onData", args: [listener, onceArg], type: VOID, loc };
     }
     if (event === "end" || event === "readable") {
       if (param !== undefined) {
@@ -2310,7 +2316,7 @@ export function lowerProcessMethodCall(
       return {
         kind: "libCall",
         fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
-        args: [cb, onceArg],
+        args: [listener, onceArg],
         type: VOID,
         loc,
       };
@@ -2322,7 +2328,7 @@ export function lowerProcessMethodCall(
         `error listeners whose parameter is not 'Error' (got '${lowerer.fmt(param)}')`,
       );
     }
-    return { kind: "libCall", fn: "stdin.onError", args: [cb, onceArg], type: VOID, loc };
+    return { kind: "libCall", fn: "stdin.onError", args: [listener, onceArg], type: VOID, loc };
   }
   if (access.name.text === "write" && ts.isPropertyAccessExpression(access.expression)) {
     const stream = lowerer.stdlibGlobalMember(access.expression, "process");

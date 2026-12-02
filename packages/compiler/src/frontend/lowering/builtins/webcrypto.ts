@@ -1,7 +1,7 @@
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
-import { BOOL, DYN, type IrExpr, type IrLibFn } from "../../../ir/ir.js";
+import { BOOL, DYN, type IrExpr, type IrLibFn, type IrStmt } from "../../../ir/ir.js";
 import { lowerDynObjectLiteral } from "../expressions/object-literals.js";
 import {
   cryptoModuleMemberOfBinding,
@@ -116,6 +116,26 @@ function isSubtleReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
   return subtleReceiverOf(lowerer, node) !== null;
 }
 
+/** The expression a `.subtle` receiver must evaluate before the native
+ * dispatch when it is not a plain spelling (an identifier or a property
+ * chain over one): a call, an await, a conditional or a comma expression
+ * may have effects or throw, and Node evaluates it exactly once. */
+function webcryptoReceiverEffectBase(expr: ts.Expression): ts.Expression | null {
+  let e: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isIdentifier(e)) return null;
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) {
+    let base: ts.Expression = e.expression;
+    while (ts.isParenthesizedExpression(base)) base = base.expression;
+    while (ts.isPropertyAccessExpression(base) && !base.questionDotToken) {
+      base = base.expression;
+      while (ts.isParenthesizedExpression(base)) base = base.expression;
+    }
+    return ts.isIdentifier(base) ? null : e;
+  }
+  return e;
+}
+
 /** `crypto.subtle.<method>(...args)`: the lowered methods become their
  * libCall over the argument vector; every other method is refused. */
 export function lowerWebCryptoCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
@@ -145,12 +165,20 @@ export function lowerWebCryptoCall(lowerer: Lowerer, call: ts.CallExpression): I
     type: { kind: "promise", inner: member === "verify" ? BOOL : DYN },
     loc,
   };
-  if (receiver.guard === null) return result;
-  // Read the binding first: a use before its initializer throws Node's
-  // ReferenceError here instead of being skipped.
+  // The receiver runs exactly once before the native dispatch, as Node
+  // evaluates it. A never-reassigned let binding is read first: a use before
+  // its initializer throws Node's ReferenceError here instead of being
+  // skipped. A receiver that is not a plain spelling (a call, an await, a
+  // conditional or a comma expression) is evaluated once for its effects.
+  const statements: IrStmt[] = [];
+  if (receiver.guard !== null)
+    statements.push({ kind: "exprStmt", expr: lowerer.lowerExpr(receiver.guard), loc });
+  const effect = webcryptoReceiverEffectBase(callee.expression);
+  if (effect !== null) statements.push({ kind: "exprStmt", expr: lowerer.lowerExpr(effect), loc });
+  if (statements.length === 0) return result;
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(receiver.guard), loc }],
+    stmts: statements,
     result,
     type: result.type,
     loc,

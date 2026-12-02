@@ -25,11 +25,15 @@ export interface FileTextPart {
  * build keeps off the V8 heap), or a range of a file (`FileTextPart`). */
 export type TextPart = string | Uint8Array | FileTextPart;
 
-/** Whether a part is a range of a file. */
+/** Whether a part is a range of a file. The check must not read a record
+ * member off the union: `(part as FileTextPart).file` is a checked conversion,
+ * and probing a byte part that way traps ("not representable in the target
+ * union") instead of answering false — the self-built compiler tripped over
+ * exactly this when it emitted a large module, and so does a cast to a record
+ * with an optional field. A byte part is the only object arm that is a typed
+ * array, so exclude it by that test instead. */
 export function isFileTextPart(part: TextPart): part is FileTextPart {
-  return (
-    typeof part === "object" && part !== null && typeof (part as FileTextPart).file === "string"
-  );
+  return typeof part === "object" && part !== null && !(part instanceof Uint8Array);
 }
 
 /** A file part's bytes. */

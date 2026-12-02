@@ -2954,6 +2954,20 @@ static bool scr_h2_on_err_in(void *ctx, ScrStr *msg) {
 
 static void scr_h2_session_ctx_free(void *ctx) { scr_http2_session_release(ctx); }
 
+/* maxSessionMemory is counted in megabytes of 1,000,000 bytes (Node's option
+ * unit), 10 by default. */
+#define SCR_H2_SESSION_MEMORY_MB 1000000u
+#define SCR_H2_DEFAULT_SESSION_MEMORY (10u * SCR_H2_SESSION_MEMORY_MB)
+
+/* Node stores the option as a uint32 holding Math.max(1, value), then
+ * multiplies by the unit: a fractional value truncates, and the slot's
+ * ToUint32 maps NaN and Infinity to 0 (every stream then over budget). */
+static size_t scr_h2_memory_budget(double mb) {
+  if (mb != mb || mb == INFINITY) return 0;
+  if (mb < 1.0) mb = 1.0;
+  return (size_t)(uint32_t)fmod(mb, 4294967296.0) * SCR_H2_SESSION_MEMORY_MB;
+}
+
 static ScrH2Session *scr_h2_session_new(bool client) {
   scr_http2_install();
   ScrH2Session *s = calloc(1, sizeof *s);
@@ -2966,7 +2980,7 @@ static ScrH2Session *scr_h2_session_new(bool client) {
   s->send_window = SCR_H2_DEFAULT_WINDOW;
   s->peer_max_frame = SCR_H2_DEFAULT_MAX_FRAME;
   s->peer_init_window = SCR_H2_DEFAULT_WINDOW;
-  s->max_session_memory = 10u * 1024u * 1024u; /* Node's default: 10 MB */
+  s->max_session_memory = SCR_H2_DEFAULT_SESSION_MEMORY;
   scr_h2_settings_defaults(&s->local_settings);
   scr_h2_settings_defaults(&s->remote_settings);
   /* a session that sent or received no MAX_HEADER_LIST_SIZE has none:
@@ -3216,7 +3230,8 @@ static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
     /* Node lowercases every key before any check, so the messages below
      * carry the lowercased field name. A pseudo-header is validated first
      * (processHeader's ':' branch): only the fields the specification
-     * defines may appear. */
+     * defines may appear. An empty name is dropped at encoding, as Node
+     * drops it; any other name must be an HTTP token. */
     if (name->len > 0 && name->data[0] == ':' && !scr_h2_pseudo_allowed(name)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
@@ -3231,7 +3246,7 @@ static bool scr_h2_regular_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
                                "ERR_HTTP2_INVALID_PSEUDOHEADER");
       scr_str_release(msg);
       valid = false;
-    } else if (memchr(name->data, ' ', name->len) != NULL) {
+    } else if (name->len > 0 && name->data[0] != ':' && !scr_http_header_name_is_token(name)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
       scr_jb_puts(&b, "Header name must be a valid HTTP token [\"");
@@ -4462,9 +4477,13 @@ ScrH2Session *scr_http2_stream_session(ScrH2Stream *st) {
 bool scr_http2_req_complete(ScrHttpReq *r) {
   ScrH2Stream *st = scr_http_req_h2_stream(r);
   if (st == NULL) return scr_http_req_complete(r);
-  bool over = st->aborted || st->close_emitted || st->api_destroyed;
+  /* The compatibility request answers through the request itself: the
+   * stream's abort and close callbacks mark it over, and a message the
+   * program destroyed stays incomplete until one of them runs. A session
+   * close() is not the message finishing: a body still arriving keeps
+   * complete false until its own end or close arrives. */
   scr_http2_stream_release(st);
-  return over || scr_http_req_complete(r);
+  return scr_http_req_complete(r);
 }
 
 /* ── headers dispatch (both roles) ───────────────────────────────────── */
@@ -4924,22 +4943,21 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
       size_t block_bytes = 0;
       for (size_t i = 0; i < h->n; i++)
         block_bytes += h->names[i]->len + h->values[i]->len + 32;
-      if (s->mem_used > s->max_session_memory) {
-        /* Node 24 admits the next request when only application-queued
-         * response bytes have passed its budget (it does not count those),
-         * and closes the session when the budget it does count is exceeded.
-         * This accounting counts a response's flow-control-blocked bytes
-         * toward maxSessionMemory, so a session already over the budget
-         * answers the stream with ENHANCE_YOUR_CALM: retrying cannot help,
-         * and the live streams keep running. */
-        scr_h2_send_rst(s, stream_id, 11 /* NGHTTP2_ENHANCE_YOUR_CALM */);
+      /* A received header list past 65535 octets (name + value + 32 per
+       * field) is refused on its own with REFUSED_STREAM: the fixed receive
+       * bound Node 24 applies whatever the session's settings advertise,
+       * answered by nghttp2 before any stream exists. */
+      if (block_bytes > 65535) {
+        scr_h2_send_rst(s, stream_id, 7 /* NGHTTP2_REFUSED_STREAM */);
         return;
       }
-      if (s->mem_used + block_bytes + sizeof(ScrH2Stream) > s->max_session_memory) {
-        /* This one stream would pass the limit on its own: Node refuses just
-         * it with REFUSED_STREAM and leaves the session and every stream it
-         * already carries untouched. */
-        scr_h2_send_rst(s, stream_id, 7 /* NGHTTP2_REFUSED_STREAM */);
+      /* The maxSessionMemory budget (megabytes, 10 by default): charging
+       * this stream — its share plus its header block — has to leave the
+       * session within the budget. Past it the stream is reset with
+       * ENHANCE_YOUR_CALM: retrying cannot help, and the session plus its
+       * live streams keep running. */
+      if (s->mem_used + sizeof(ScrH2Stream) + block_bytes > s->max_session_memory) {
+        scr_h2_send_rst(s, stream_id, 11 /* NGHTTP2_ENHANCE_YOUR_CALM */);
         return;
       }
       st = scr_h2_stream_new(s, stream_id);
@@ -5796,7 +5814,8 @@ static void scr_h2_on_established(void *ctx) {
  * server session. The session has no owning server, so only the session's
  * own 'stream' listeners see its streams. */
 static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
-                                              uint32_t max_concurrent_streams) {
+                                              uint32_t max_concurrent_streams,
+                                              size_t max_session_memory) {
   /* Node binds a socket to one session: a second handshake over it (or over
    * a socket a server or client session already owns) is SOCKET_BOUND rather
    * than two sessions reading one socket. A bound socket reports the binding
@@ -5813,6 +5832,9 @@ static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
   }
   scr_http2_install();
   ScrH2Session *sess = scr_h2_session_new(false);
+  /* the options' budget takes over the default 10 MB before any stream can
+   * be admitted */
+  sess->max_session_memory = max_session_memory;
   sess->sock = scr_net_sock_retain(sock);
   /* the socket may still own the parser's connection from an upgrade or
    * CONNECT handover: take it over and release that context */
@@ -5850,24 +5872,24 @@ static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
 }
 
 ScrH2Session *scr_http2_perform_server_handshake(ScrNetSocket *sock /*borrowed*/) {
-  return scr_h2_handshake_with(sock, 0xffffffffu);
+  return scr_h2_handshake_with(sock, 0xffffffffu, SCR_H2_DEFAULT_SESSION_MEMORY);
 }
 
 /* performServerHandshake(socket, options): the options' settings are the
  * session's, so settings.maxConcurrentStreams is advertised in the first
- * SETTINGS frame and enforced when the peer opens streams. maxSessionMemory
- * has no memory cap here yet, so a non-default value is refused rather than
- * silently dropped (the default states nothing). */
+ * SETTINGS frame and enforced when the peer opens streams, and
+ * maxSessionMemory (megabytes, Node's default 10) is the budget the
+ * stream-admission checks count against, floored at one megabyte. */
 ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borrowed*/,
                                                        const ScrDyn *opts /*borrowed*/) {
   uint32_t max_concurrent_streams = 0xffffffffu;
+  size_t max_session_memory = SCR_H2_DEFAULT_SESSION_MEMORY;
   if (opts != NULL && opts->kind == SCR_DYN_OBJ) {
     const ScrDyn *memory = scr_dyn_obj_get(opts, "maxSessionMemory", 16);
-    /* The option is in megabytes; 10 is Node's default, which states nothing. */
-    if (memory != NULL && memory->kind == SCR_DYN_NUM && memory->v.num != 10.0) {
-      static const char text[] = "http2 maxSessionMemory is not supported yet";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "SC2020");
-      return NULL;
+    /* Node reads only a number here; any other value states nothing and the
+     * default stands. */
+    if (memory != NULL && memory->kind == SCR_DYN_NUM) {
+      max_session_memory = scr_h2_memory_budget(memory->v.num);
     }
     const ScrDyn *settings = scr_dyn_obj_get(opts, "settings", 8);
     if (settings != NULL && settings->kind == SCR_DYN_OBJ) {
@@ -5878,7 +5900,7 @@ ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borro
       }
     }
   }
-  return scr_h2_handshake_with(sock, max_concurrent_streams);
+  return scr_h2_handshake_with(sock, max_concurrent_streams, max_session_memory);
 }
 
 /* http2.connect(authority[, listener]): an http authority dials h2c

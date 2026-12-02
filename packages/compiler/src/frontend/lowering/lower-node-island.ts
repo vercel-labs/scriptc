@@ -1341,10 +1341,27 @@ function programClassInstance(type: ts.Type): boolean {
   );
 }
 
-/** An array whose elements are copied values or such arrays. */
+/** An array whose elements are copied values or such arrays. A tuple is a
+ * plain JS array at run time (`[1, "a"]`), so its positional fields answer
+ * the same test, and a field with no static representation (a function typed
+ * through a callable interface, `Dispatch<SetStateAction<S>>`) crosses as
+ * the island's handle, the value a dyn slot already holds. */
 function copiedArrayType(lowerer: Lowerer, t: IrType): boolean {
-  if (t.kind !== "array") return false;
-  return copiedType(lowerer, t.elem) || copiedArrayType(lowerer, t.elem);
+  if (t.kind === "array") return copiedType(lowerer, t.elem) || copiedArrayType(lowerer, t.elem);
+  if (t.kind === "record") {
+    const shape = lowerer.shapes.get(t.shapeId);
+    return (
+      shape?.tuple === true &&
+      shape.fields.every(
+        (f) =>
+          copiedType(lowerer, f.type) ||
+          copiedArrayType(lowerer, f.type) ||
+          f.type.kind === "func" ||
+          f.type.kind === "dyn",
+      )
+    );
+  }
+  return false;
 }
 
 /** An array of copied values, or a union of one with null and/or
@@ -1927,6 +1944,13 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
  * it. Everything else crosses as it always did. (This runs before the island analysis a full
  * crossing needs, so it uses the class tables directly rather than toIsland.) */
 export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  // A fresh literal crosses as the plain object (or array) the island may
+  // reshape: deleting a property, adding one, reading the keys back. Build
+  // it for the untyped destination, as every other untyped argument does,
+  // so its properties stay configurable instead of the record's own layout.
+  const inner = withoutParenthesesTypeWrappers(node);
+  if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
+    return lowerer.lowerExprExpecting(node, DYN);
   const lowered = lowerer.lowerExpr(node);
   if (lowered.type.kind === "object") {
     const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>

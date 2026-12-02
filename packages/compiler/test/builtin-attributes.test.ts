@@ -167,12 +167,6 @@ const table = (what: string): UntypedList => ({
   members: "names",
   why: `${what}: an object table read by a builtin's name; a closed key type would change its layout in the natively compiled compiler`,
 });
-/** An object literal indexed where `e.fn` is already narrowed to the keys:
- * TypeScript requires a key for every name the narrowing leaves. */
-const narrowed = (what: string): UntypedList => ({
-  members: "names",
-  why: `${what}: indexed by a narrowed e.fn, so a missing key fails the build`,
-});
 const prefixes = (what: string): UntypedList => ({
   members: "prefixes",
   why: `${what}: name prefixes matched with startsWith`,
@@ -192,9 +186,6 @@ const UNTYPED_LISTS: Readonly<Record<string, UntypedList>> = {
     members: "names",
     why: "an array tested with includes(e.fn) and three tables indexed by a narrowed e.fn",
   },
-  "backend/llvm/lib-process.ts#emitAsyncContextLibCall": narrowed(
-    "runtime symbols of the timer builtins",
-  ),
   "backend/llvm/lib-shared.ts#LIB_FN_SYMS": table("the runtime symbol of each builtin"),
   "backend/llvm/lib-shared.ts#MOCK_TIMER_SYMS": table("mock-aware symbols of the timer builtins"),
   "backend/llvm/lib-stream.ts#kindOf": table("the hook each stream setter installs"),

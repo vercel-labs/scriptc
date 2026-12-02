@@ -105,6 +105,19 @@ export interface NativeLinkFeatures {
   /** The program pipes or unpipes a stream: links scr_stream_pipe_events.c,
    * which installs Node's pipe lifecycle into the stream unit. */
   streamPipeEvents?: boolean;
+  /** The program can reach an IncomingMessage's Symbol.asyncIterator (a
+   * typed for-await over the message, a dynamic for-await, or a dynamic
+   * member read that can name the symbol): links the SCR_HTTP_BODY_ITER
+   * build of scr_http.c, whose body bridge is what needs the stream unit.
+   * Absent for every other program, so a program that never iterates a
+   * message keeps the default scr_http.o and does not link the stream. */
+  httpBodyIter?: boolean;
+  /** assert.ifError needs the inspect unit's scr_insp_dyn entry: links the
+   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose constructor
+   * installs it. Absent for every other program, so a program that only
+   * logs records keeps the default inspect object, whose constructor-free
+   * build drops the dyn renderer and the dyn tier with it. */
+  assertIfErrorDyn?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
    * event-target unit its abort listener comes from. */
@@ -480,6 +493,15 @@ interface LinkFeatureRequirement {
  * scr_symbol.c, and its object keeps those functions when Windows links
  * it. */
 export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
+  // The SCR_HTTP_BODY_ITER build of scr_http.c bridges an IncomingMessage
+  // body to a Readable for `for await` and pushes each body chunk through the
+  // stream unit. Only a program that can reach the message's
+  // Symbol.asyncIterator links that build, so an http program that never
+  // iterates a message keeps the stream unit off its link line.
+  { feature: "httpBodyIter", requires: ["stream"] },
+  // scr_stream.c dispatches every stream event through the emitter unit, so
+  // the stream feature links it whatever selected the stream.
+  { feature: "stream", requires: ["emitter"] },
   // scr_http2.c reports DEP0194 (stream.priority) through scr_emit_warning
   // (scr_async_dyn.c, Node's process warning report and listeners).
   { feature: "http2", requires: ["http", "net", "dynAsync"] },
@@ -487,6 +509,10 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // matcher (createSocket's checks and the send/connect filters), so the
   // block-list unit comes with the dgram unit.
   { feature: "dgram", requires: ["net"] },
+  // scr_tls.c builds its peer-certificate object for tls.connect's
+  // checkServerIdentity through scr_tls_x509.c, which builds the legacy
+  // object with scr_x509.c: the certificate units come with the TLS unit.
+  { feature: "tls", requires: ["x509"] },
   // scr_dns_resolve.c encodes query names with scr_idna.c's ToASCII (the
   // unit that rides the regex engine), and its queries ride the dgram
   // unit's poller.
@@ -501,7 +527,9 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // it.
   { feature: "eventTarget", requires: ["emitter", "symbol"] },
   { feature: "abortSignal", requires: ["emitter", "symbol"] },
-  { feature: "fetch", requires: ["emitter", "symbol"] },
+  // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
+  // bridge as http's, so fetch links http (and, through it, stream).
+  { feature: "fetch", requires: ["emitter", "symbol", "http"] },
   // scr_websocket.c dials through scr_net.c and sc_http.c's client, wraps
   // wss connections with scr_tls.c, and dispatches its events through
   // scr_event_target.c (with the emitter and symbol units that unit needs).

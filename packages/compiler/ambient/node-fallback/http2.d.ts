@@ -40,9 +40,15 @@ declare module "http2" {
     readonly httpVersionMinor: number;
     readonly aborted: boolean;
     readonly complete: boolean;
+    /* request.destroy([error]): ends the request; the optional error is
+     * reported to the request's 'error' listeners before 'close'. */
+    readonly destroyed: boolean;
     resume(): void;
-    destroy(): void;
+    destroy(error?: Error): void;
     setEncoding(encoding: string): void;
+    /* The body as an async iterable: for-await yields the request's chunks
+     * (strings after setEncoding, Buffers otherwise), as Node's Readable. */
+    [Symbol.asyncIterator](): AsyncIterableIterator<any>;
     pipe(destination: Socket | import("http").ClientRequest): void;
     on(event: "data", listener: (chunk: Buffer) => void): void;
     on(event: "end" | "close" | "aborted", listener: () => void): void;
@@ -111,7 +117,7 @@ declare module "http2" {
     once(event: "close", listener: () => void): void;
   }
   export interface Http2SecureServer {
-    listen(port: number, callback?: () => void): void;
+    listen(port?: number, callback?: () => void): void;
     listen(port: number, host: string, callback?: () => void): void;
     close(callback?: () => void): void;
     /* Node's promisify(server.close): resolves when the server closed. */
@@ -530,6 +536,8 @@ declare module "http2" {
     on(event: "localSettings" | "remoteSettings", listener: (settings: any) => void): void;
     on(event: "frameError", listener: (type: number, code: number, id: number) => void): void;
     on(event: "ping", listener: (payload: Uint8Array) => void): void;
+    on(event: "altsvc", listener: (alt: string, origin: string, streamId: number) => void): void;
+    on(event: "origin", listener: (origins: string[]) => void): void;
     once(event: "close" | "timeout", listener: () => void): void;
     once(event: "error", listener: (err: Error) => void): void;
     once(
@@ -547,6 +555,8 @@ declare module "http2" {
     once(event: "localSettings" | "remoteSettings", listener: (settings: any) => void): void;
     once(event: "frameError", listener: (type: number, code: number, id: number) => void): void;
     once(event: "ping", listener: (payload: Uint8Array) => void): void;
+    once(event: "altsvc", listener: (alt: string, origin: string, streamId: number) => void): void;
+    once(event: "origin", listener: (origins: string[]) => void): void;
     addListener(event: "close" | "timeout", listener: () => void): void;
     addListener(event: "error", listener: (err: Error) => void): void;
     addListener(
@@ -567,6 +577,11 @@ declare module "http2" {
       listener: (type: number, code: number, id: number) => void,
     ): void;
     addListener(event: "ping", listener: (payload: Uint8Array) => void): void;
+    addListener(
+      event: "altsvc",
+      listener: (alt: string, origin: string, streamId: number) => void,
+    ): void;
+    addListener(event: "origin", listener: (origins: string[]) => void): void;
   }
 
   export interface ClientHttp2Session extends Http2Session {
@@ -617,9 +632,14 @@ declare module "http2" {
     setTimeout(msecs: number, callback?: () => void): void;
     priority(options: Record<string, number | boolean>): void;
     sendTrailers(headers: OutgoingHttpHeaders): void;
+    /* Node's Duplex: `for await` yields the body's chunks — Buffers, or
+     * strings after setEncoding — and ends with the stream. */
+    [Symbol.asyncIterator](): AsyncIterableIterator<any>;
   }
 
   export interface ServerHttp2Stream extends Http2StreamCore {
+    readonly session: ServerHttp2Session;
+    readonly id: number;
     on(event: "data", listener: (chunk: any) => void): void;
     on(
       event:
@@ -719,6 +739,7 @@ declare module "http2" {
   }
 
   export interface ClientHttp2Stream extends Http2StreamCore {
+    readonly session: ClientHttp2Session;
     on(event: "continue", listener: () => void): void;
     once(event: "continue", listener: () => void): void;
     addListener(event: "continue", listener: () => void): void;

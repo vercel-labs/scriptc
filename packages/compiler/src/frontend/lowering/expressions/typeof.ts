@@ -25,7 +25,13 @@ import {
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { builtinModuleMemberCensus } from "../builtin-module-members.js";
 import { reflectOverNamespaceExpr } from "../builtin-namespace-probe.js";
-import { STRING_INDEX_METHODS, builtinModuleConstOf, stdlibGlobalNameOf } from "../surfaces.js";
+import {
+  STRING_INDEX_METHODS,
+  builtinModuleConstOf,
+  identifierReadSymbol,
+  isStdlibSymbol,
+  stdlibGlobalNameOf,
+} from "../surfaces.js";
 import {
   constructorGlobalTypeof,
   deferredSlotOr,
@@ -43,9 +49,8 @@ import { varRef } from "../../../ir/build.js";
 import { isExecExceptionType, refuseExecExceptionCode } from "../builtins/errors.js";
 import { InternalCompilerError } from "../../../errors.js";
 import {
+  ambientErasedValueSymbolOf,
   ambientTypesOnlyGlobalSymbolOf,
-  ambientUndefinedFnSymbolOf,
-  ambientUndefinedVarSymbolOf,
   isNodeUndefinedGlobalRoot,
   nodeUndefinedGlobalProperty,
 } from "../lower-namespaces.js";
@@ -59,6 +64,55 @@ import { erasedGlobalBindingOf, programMayWriteGlobalName } from "../global-obje
 import { staticTypeofAnswer } from "../static-typeof.js";
 import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { builtinNamespaceBoxServes } from "../module-namespace-elements.js";
+import {
+  builtinMemberKind,
+  builtinMemberMayBeWritten,
+  builtinObjectOf,
+} from "../builtin-member-writes.js";
+
+/** `typeof <builtin namespace>.<member>` where the member is a FUNCTION on
+ * the namespace object: Node answers "function" for the own data property,
+ * and no value lowering is needed, exactly as the typed path's static answer
+ * (a `.ts` `typeof Intl.ListFormat` compiles statically). Asked before the
+ * generic namespace-object build, which for a JavaScript source would
+ * materialize every member of the namespace as a function value and report
+ * one refusal per member. The general answer stays when the program may
+ * replace the namespace object or the member. */
+function builtinNamespaceMemberTypeof(
+  lowerer: Lowerer,
+  expr: ts.TypeOfExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  let operand = expr.expression;
+  while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+  if (!ts.isPropertyAccessExpression(operand) || operand.questionDotToken) return null;
+  if (ts.isPrivateIdentifier(operand.name)) return null;
+  const owner = builtinObjectOf(lowerer, operand.expression);
+  if (owner === null || owner.includes(".")) return null;
+  const member = operand.name.text;
+  if (builtinMemberKind(owner, member) !== "f") return null;
+  if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
+  if (builtinMemberMayBeWritten(lowerer, owner, member)) return null;
+  if (
+    ts.isIdentifier(operand.expression) &&
+    !isStdlibSymbol(lowerer, identifierReadSymbol(lowerer, operand.expression))
+  ) {
+    // A const/import alias (`const ns = JSON`): the read of the BINDING is
+    // part of Node's evaluation and throws while it is in its temporal dead
+    // zone (a closure the program calls before the declaration runs). Keep
+    // the folded answer, but evaluate that read first so the ReferenceError
+    // is not skipped.
+    const receiver = lowerer.lowerExpr(operand.expression);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+      result: { kind: "strLit", value: "function", type: STRING, loc },
+      type: STRING,
+      loc,
+    };
+  }
+  return { kind: "strLit", value: "function", type: STRING, loc };
+}
 
 export function lowerTypeofExpr(lowerer: Lowerer, expr: ts.TypeOfExpression, loc: SrcLoc): IrExpr {
   return withCycleBindingRead(lowerer, expr.expression, lowerTypeofAnswer(lowerer, expr, loc), loc);
@@ -129,6 +183,10 @@ function lowerTypeofAnswer(
   // answer "undefined".
   if (hostGlobalNameOfTypeofOperand(lowerer, expr.expression) !== null)
     return { kind: "strLit", value: "function", type: STRING, loc };
+  {
+    const builtinMember = builtinNamespaceMemberTypeof(lowerer, expr, loc);
+    if (builtinMember) return builtinMember;
+  }
   const webAssembly = lowerWebAssemblyTypeof(lowerer, expr.expression);
   if (webAssembly) return webAssembly;
   if (lowerer.isStdlibGlobal(expr.expression, "process"))
@@ -448,17 +506,63 @@ function lowerTypeofAnswer(
     if (isNodeUndefinedGlobalRoot(lowerer, tested, sym)) {
       return { kind: "strLit", value: "undefined", type: STRING, loc };
     }
-    // A name the program declares ambiently but nothing defines
-    // (`declare const Bun`, `declare function f(): void`): Node erases the
-    // declaration, so typeof answers "undefined" without reading it, where
-    // a read throws ReferenceError.
+    // A name the program only DECLARES — an initializer-less ambient
+    // variable or body-less function, a `declare class`, `declare
+    // namespace` (a `declare global` augmentation included), a `declare
+    // enum`, or a global only a types-only package declares — has no
+    // runtime binding: typeof an unresolvable reference answers
+    // "undefined" and never throws, so no value read (and certainly no
+    // ReferenceError) may be emitted. A program that may have installed
+    // the name on the global object answers that property at run time
+    // instead, because an unbound identifier read consults the global
+    // object.
     if (
-      ambientUndefinedVarSymbolOf(lowerer, tested) ||
-      ambientUndefinedFnSymbolOf(lowerer, tested) ||
-      (ambientTypesOnlyGlobalSymbolOf(lowerer, tested) &&
-        !programMayWriteGlobalName(lowerer, tested.text, tested))
+      ambientErasedValueSymbolOf(lowerer, tested) ||
+      ambientTypesOnlyGlobalSymbolOf(lowerer, tested)
     ) {
-      return { kind: "strLit", value: "undefined", type: STRING, loc };
+      // The erased declaration leaves the identifier to the global object
+      // at run time. A name Node's global object defines answers that
+      // value's kind (`declare class Buffer {}` still names Node's global
+      // Buffer); only a name the global object lacks is unresolvable.
+      const kind = nodeGlobalKind(tested.text);
+      const answer = kind === null ? null : kind.kind === "function" ? "function" : kind.type;
+      // An accessor that throws or a platform-dependent value has no static
+      // typeof answer; the runtime read below answers it.
+      const staticAnswer =
+        answer === null || answer === "throws" || answer === "platform" ? null : answer;
+      if (!programMayWriteGlobalName(lowerer, tested.text, tested)) {
+        if (staticAnswer !== null)
+          return { kind: "strLit", value: staticAnswer, type: STRING, loc };
+        if (kind === null) return { kind: "strLit", value: "undefined", type: STRING, loc };
+      }
+      const name: IrExpr = { kind: "strLit", value: tested.text, type: STRING, loc };
+      const installed: IrExpr = {
+        kind: "libCall",
+        fn: "dyn.typeof",
+        args: [{ kind: "libCall", fn: "global.bindingValue", args: [name], type: DYN, loc }],
+        type: STRING,
+        loc,
+      };
+      // The program may install the name on the global object — an unrelated
+      // computed write can name any property, so the census cannot rule it
+      // out — and a property it installed answers that value. A property it
+      // did not install leaves the identifier to Node's global object, which
+      // answers its kind rather than "undefined".
+      if (staticAnswer === null) return installed;
+      return {
+        kind: "ternary",
+        cond: {
+          kind: "libCall",
+          fn: "global.bindingHas",
+          args: [name],
+          type: BOOL,
+          loc,
+        },
+        then: installed,
+        else_: { kind: "strLit", value: staticAnswer, type: STRING, loc },
+        type: STRING,
+        loc,
+      };
     }
     // `const { inspect } = require("util")` / `import { inspect } from
     // "node:util"`: a binding of a builtin module's exported function,

@@ -1359,20 +1359,26 @@ export function patchAndBump(): number {
       expect(result.islands?.modules.map((file) => basename(file))).toEqual(["legacy.cjs"]);
       const out = await run(join(dir, "main"), [], { ...process.env, XDG_CACHE_HOME: islandCache });
       expect(out).toEqual({ stdout: "42\n43\n", stderr: "", code: 0 });
-      // The same write under a "use strict" prologue throws instead: the
-      // native refusal stands, and no island is chosen.
+      // The same write under a "use strict" prologue throws Node's
+      // ReferenceError at the assignment (strict writes to a name nothing
+      // declares lower to that throw): the module stays native, no island is
+      // chosen, and the run fails exactly as Node's does.
       const strict = await compile(join(dir, "strict-main.js"), {
         outPath: join(dir, "strict-main"),
         outDir: dir,
         sanitize,
         libnode: pack!,
       });
-      expect(strict.ok).toBe(false);
-      if (strict.ok) return;
-      expect(
-        strict.diagnostics.some((d) => d.code === "SC1091" && d.loc.file.endsWith("strict.cjs")),
-      ).toBe(true);
-      expect(strict.islands?.modules).toBeUndefined();
+      expect(strict.ok).toBe(true);
+      if (!strict.ok) return;
+      expect(strict.islands?.modules ?? []).toEqual([]);
+      const strictEnv = { ...process.env, XDG_CACHE_HOME: islandCache };
+      const nativeStrict = await run(join(dir, "strict-main"), [], strictEnv);
+      const nodeStrict = await run("node", [join(dir, "strict-main.js")], strictEnv);
+      expect(nativeStrict.stdout).toBe(nodeStrict.stdout);
+      expect(nativeStrict.code).toBe(nodeStrict.code);
+      expect(nativeStrict.stderr).toContain("ReferenceError: strictCounter is not defined");
+      expect(nodeStrict.stderr).toContain("ReferenceError: strictCounter is not defined");
     } finally {
       if (previous === undefined) delete process.env["SCRIPTC_CACHE_DIR"];
       else process.env["SCRIPTC_CACHE_DIR"] = previous;

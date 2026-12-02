@@ -14,27 +14,46 @@ inputs:
       entry has no pull request head of its own).
     required: false
     default: ""
+  base:
+    description: >-
+      The branch to merge into the checked-out pull request head. Empty means the caller checked out the base
+      branch's tip and the pull request's head is merged into it.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
     # The caller checks out the repository first, so this action can be read. The checkout is the canary tip for
-    # a pull request sweep and the merge queue's tree for a queue entry.
-    - name: Merge the head into origin/canary
+    # a pull request sweep, the pull request's head for its own guard, and the merge queue's tree for a queue
+    # entry.
+    - name: Merge the head and canary
       id: merge
       if: inputs.pr != ''
       shell: bash
       env:
         PR: ${{ inputs.pr }}
+        BASE: ${{ inputs.base }}
       run: |
         set -euo pipefail
-        canary=$(git rev-parse HEAD)
+        if [ -n "$BASE" ]; then
+          # The pull request's own guard checks out its head, so the action it adds is here to run; the base
+          # branch's current tip is merged into that tree. It is the tree merging the head into the base gives.
+          git fetch --no-tags origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+          canary=$(git rev-parse "refs/remotes/origin/${BASE}")
+          merge_ref="refs/remotes/origin/${BASE}"
+          merge_message="Merge origin/${BASE} into pull request #${PR}"
+        else
+          canary=$(git rev-parse HEAD)
+          # The pull request head is a ref of the base repository, so a fork's head is reachable here too. The
+          # checkout's credential fetches it; nothing is written back.
+          git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/origin/pr-${PR}"
+          merge_ref="refs/remotes/origin/pr-${PR}"
+          merge_message="Merge pull request #${PR} into canary"
+        fi
         echo "canary=$canary" >> "$GITHUB_OUTPUT"
         echo "Canary: $canary" >> "$GITHUB_STEP_SUMMARY"
-        # The pull request head is a ref of the base repository, so a fork's head is reachable here too. The
-        # checkout's credential fetches it; nothing is written back.
-        git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/origin/pr-${PR}"
         if git -c user.name="merge guard" -c user.email="merge-guard@users.noreply.github.com" \
-          merge --no-ff --no-commit -m "Merge pull request #${PR} into canary" "refs/remotes/origin/pr-${PR}" \
+          merge --no-ff --no-commit -m "$merge_message" "$merge_ref" \
           > "$RUNNER_TEMP/merge.log" 2>&1; then
           echo "Merged pull request #${PR} into canary $canary" >> "$GITHUB_STEP_SUMMARY"
         else

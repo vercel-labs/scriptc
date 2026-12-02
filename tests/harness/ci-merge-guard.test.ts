@@ -11,6 +11,7 @@ import { expect, test } from "vitest";
 import {
   GUARD_CHECK,
   MERGE_GUARD_SUITES,
+  guardsCanary,
   PROJECT_CONFIG_FILE,
   PROJECT_CONFIG_SNAPSHOTS,
   SWEEP_LIMIT,
@@ -63,17 +64,29 @@ const stepNamed = (steps: Step[], name: string): Step => {
   return step!;
 };
 
+const REPO = "vercel-labs/scriptc";
+const REPO_REF = { full_name: REPO };
+
 const pull = (
   number: number,
-  overrides: Partial<{ draft: boolean; mergeable_state: string; updated_at: string }> = {},
-) => ({
-  number,
-  head: { sha: `head-${number}` },
-  draft: false,
-  mergeable_state: "clean",
-  updated_at: new Date(Date.UTC(2026, 10, 27, 0, 0, number)).toISOString(),
-  ...overrides,
-});
+  overrides: Partial<{
+    draft: boolean;
+    mergeable_state: string;
+    updated_at: string;
+    headRepo: { full_name: string } | null;
+  }> = {},
+) => {
+  const { headRepo = REPO_REF, ...rest } = overrides;
+  return {
+    number,
+    head: { sha: `head-${number}`, repo: headRepo },
+    base: { repo: REPO_REF },
+    draft: false,
+    mergeable_state: "clean",
+    updated_at: new Date(Date.UTC(2026, 10, 27, 0, 0, number)).toISOString(),
+    ...rest,
+  };
+};
 
 test("the merge guard's suites exist and are test files", () => {
   expect(MERGE_GUARD_SUITES.length).toBeGreaterThan(0);
@@ -148,6 +161,31 @@ test("a sweep stops at its limit and says which pull requests it left", () => {
     expect(entry.reason).toBe(`over the ${SWEEP_LIMIT}-pull-request sweep limit`);
 });
 
+test("a sweep leaves pull requests from forks to their own read-only guard", () => {
+  const { chosen, skipped } = selectSweep({
+    pulls: [pull(1, { headRepo: { full_name: "someone/scriptc" } }), pull(2)],
+  });
+  expect(chosen).toEqual([{ number: 2, head: "head-2" }]);
+  expect(skipped).toContainEqual({ number: 1, reason: "from a fork" });
+});
+
+test("a guard report counts only for the canary tip it names", () => {
+  const tip = "0123456789abcdef0123456789abcdef01234567";
+  const report = (state: string, canary: string) => ({
+    context: GUARD_CHECK,
+    state,
+    description: `the merge guard ${state} for origin/canary at ${canary.slice(0, 12)}`,
+  });
+  expect(guardsCanary(report("success", tip), tip)).toBe(true);
+  expect(guardsCanary(report("failure", tip), tip)).toBe(true);
+  // A report for the previous tip stays with that tip, even when it landed after the new tip's commit date.
+  expect(guardsCanary(report("success", "fedcba9876543210fedcba9876543210fedcba98"), tip)).toBe(
+    false,
+  );
+  expect(guardsCanary({ ...report("success", tip), state: "pending" }, tip)).toBe(false);
+  expect(guardsCanary({ ...report("success", tip), context: "something else" }, tip)).toBe(false);
+});
+
 test("the pull request guard merges the head into the current canary", () => {
   expect(workflow.on["pull_request"].branches).toEqual(["canary"]);
   expect(workflow.on["merge_group"]).toBeDefined();
@@ -158,10 +196,15 @@ test("the pull request guard merges the head into the current canary", () => {
   const job = workflow.jobs["guard_pr"]!;
   expect(job.if).toContain("pull_request");
   const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout"));
-  expect(checkout?.with).toMatchObject({ ref: "canary", "fetch-depth": 0 });
+  // The pull request's head, so the action the pull request adds is there to run.
+  expect(checkout?.with).toMatchObject({
+    ref: "${{ github.event.pull_request.head.sha }}",
+    "fetch-depth": 0,
+  });
   const guard = job.steps.find((step) => step.uses === "./.github/actions/merge-guard");
   expect(guard?.with?.["pr"]).toContain("pull_request.number");
   expect(guard?.with?.["head"]).toContain("pull_request.head.sha");
+  expect(guard?.with?.["base"]).toBe("canary");
   // The result lands on the pull request's head as one context branch protection can require.
   expect(job.permissions).toMatchObject({ statuses: "write" });
 
@@ -181,6 +224,7 @@ test("the sweep re-checks ready pull requests when canary moves", () => {
 
   const plan = sweepWorkflow.jobs["plan"]!;
   expect(plan.outputs?.["pulls"]).toContain("steps.plan.outputs.pulls");
+  expect(plan.outputs?.["has_pulls"]).toContain("steps.plan.outputs.has_pulls");
   expect(plan.permissions).toMatchObject({ "pull-requests": "read", statuses: "read" });
   expect(plan.steps.map((step) => step.run)).toContain(
     "node scripts/ci/merge-guard.mjs --plan --github-output",
@@ -188,7 +232,8 @@ test("the sweep re-checks ready pull requests when canary moves", () => {
 
   const sweep = sweepWorkflow.jobs["sweep"]!;
   expect(sweep.needs).toBe("plan");
-  expect(sweep.if).toContain("matrix.pull.number");
+  // A job-level condition cannot read `matrix`, so the plan's own decision gates the job.
+  expect(sweep.if).toBe("needs.plan.outputs.has_pulls == 'true'");
   expect(sweep.permissions).toMatchObject({ statuses: "write" });
   const guard = sweep.steps.find((step) => step.uses === "./.github/actions/merge-guard");
   expect(guard?.with?.["pr"]).toContain("matrix.pull.number");
@@ -196,10 +241,15 @@ test("the sweep re-checks ready pull requests when canary moves", () => {
 });
 
 test("the action fails a conflict by name and reports one context on the head", () => {
-  const merge = stepNamed(action.runs.steps, "Merge the head into origin/canary");
+  const merge = stepNamed(action.runs.steps, "Merge the head and canary");
   expect(merge.if).toContain("inputs.pr");
   expect(merge.run).toContain("refs/pull/${PR}/head:refs/remotes/origin/pr-${PR}");
   expect(merge.run).toContain("merge --no-ff --no-commit");
+  // The pull request's own guard checks out its head and merges the base's current tip into it.
+  expect(merge.run).toContain('if [ -n "$BASE" ]');
+  expect(merge.run).toContain(
+    'git fetch --no-tags origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"',
+  );
   expect(merge.run).toContain("::error title=Merge conflict::");
   expect(merge.run).toContain("Conflicted files:");
   expect(merge.run).toContain("canary=$canary");

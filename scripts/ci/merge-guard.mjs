@@ -42,6 +42,19 @@ export const PROJECT_CONFIG_SNAPSHOTS = [
 // it, so a pass from either satisfies the same (later required) check.
 export const GUARD_CHECK = "merge with canary";
 
+/**
+ * Whether a status records a guard run against exactly `canarySha`. The status description names the canary the
+ * run merged with, so a report for an earlier tip never counts for a newer one, however the commit dates compare.
+ */
+export function guardsCanary(status, canarySha) {
+  if (status.context !== GUARD_CHECK) return false;
+  if (status.state !== "success" && status.state !== "failure") return false;
+  return (
+    typeof status.description === "string" &&
+    status.description.endsWith(`at ${canarySha.slice(0, 12)}`)
+  );
+}
+
 // A single canary-move sweep re-checks at most this many pull requests; the plan logs the rest. A sweep is a
 // backstop for pull requests that became ready after canary last moved, not a second full CI.
 export const SWEEP_LIMIT = 12;
@@ -93,6 +106,20 @@ export function selectSweep({ pulls, guarded = new Set(), limit = SWEEP_LIMIT })
     if (pull.draft) {
       skipped.push({ number: pull.number, reason: "draft" });
       continue;
+    }
+    // The sweep merges the head into canary and runs the result with a token that may write statuses and save
+    // caches under canary's scope. A pull request from another repository is unreviewed code from outside the
+    // organization, so it waits for its own guard run, whose fork token is read-only.
+    if (
+      pull.head?.repo !== undefined &&
+      pull.head.repo !== null &&
+      pull.head.repo.full_name !== undefined
+    ) {
+      const sameRepository = pull.head.repo.full_name === pull.base?.repo?.full_name;
+      if (!sameRepository) {
+        skipped.push({ number: pull.number, reason: "from a fork" });
+        continue;
+      }
     }
     if (guarded.has(pull.head.sha)) {
       skipped.push({ number: pull.number, reason: "already guarded against this canary" });
@@ -222,8 +249,8 @@ function repository() {
 
 /**
  * The sweep: every ready pull request into canary, each once per canary tip. A guard report counts for this tip
- * when it landed — pass or fail, so a red guard stays red without being re-run on every canary push — after the
- * tip's commit date. The pull request's own run and an earlier sweep both report the status on the head sha.
+ * when it names the tip's sha — pass or fail, so a red guard stays red without being re-run on every canary push.
+ * The pull request's own run and an earlier sweep both report the status on the head sha.
  */
 function plan(githubOutput) {
   // Only a canary move re-checks the pull requests; the pull request's own guard and a queue entry run from
@@ -239,12 +266,7 @@ function plan(githubOutput) {
     if (pull.draft) continue;
     const statuses = ghJson([`repos/${repo}/commits/${pull.head.sha}/statuses?per_page=100`]);
     if (
-      (Array.isArray(statuses) ? statuses : []).some(
-        (status) =>
-          status.context === GUARD_CHECK &&
-          (status.state === "success" || status.state === "failure") &&
-          Date.parse(status.created_at) >= Date.parse(canary.at),
-      )
+      (Array.isArray(statuses) ? statuses : []).some((status) => guardsCanary(status, canary.sha))
     )
       guarded.add(pull.head.sha);
   }
@@ -266,7 +288,12 @@ function plan(githubOutput) {
 /** The sweep's matrix: each pull request's number and the head the guard reports on. */
 function writePlan(chosen, githubOutput) {
   const pulls = chosen.length === 0 ? [{ number: 0, head: "" }] : chosen;
-  const outputs = [`pulls=${JSON.stringify(pulls)}`];
+  // The zero entry keeps the sweep job's matrix non-empty. A job-level `if` cannot read `matrix`, so the plan
+  // also says whether there is anything to guard and the sweep skips on that.
+  const outputs = [
+    `pulls=${JSON.stringify(pulls)}`,
+    `has_pulls=${chosen.length > 0 ? "true" : "false"}`,
+  ];
   if (githubOutput && process.env.GITHUB_OUTPUT)
     appendFileSync(process.env.GITHUB_OUTPUT, outputs.map((line) => `${line}\n`).join(""));
   for (const line of outputs) console.log(line);

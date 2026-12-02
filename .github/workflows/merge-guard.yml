@@ -49,14 +49,17 @@ jobs:
       # The guard reports `merge with canary` on the head; nothing else is written.
       statuses: write
     steps:
+      # The pull request's own head, so this action (which the pull request may be adding) is here to run. The
+      # action merges the base branch into it: the tree the queue would build.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: canary
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - uses: ./.github/actions/merge-guard
         with:
           pr: ${{ github.event.pull_request.number }}
           head: ${{ github.event.pull_request.head.sha }}
+          base: canary
 
   queue_entry:
     name: guard the merge queue entry

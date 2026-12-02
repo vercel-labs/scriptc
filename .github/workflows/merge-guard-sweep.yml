@@ -42,6 +42,7 @@ jobs:
       statuses: read
     outputs:
       pulls: ${{ steps.plan.outputs.pulls }}
+      has_pulls: ${{ steps.plan.outputs.has_pulls }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -56,7 +57,8 @@ jobs:
   sweep:
     name: guard (pull request ${{ matrix.pull.number }})
     needs: plan
-    if: matrix.pull.number != 0
+    # A job-level condition cannot read `matrix`; the plan says whether it chose any pull request.
+    if: needs.plan.outputs.has_pulls == 'true'
     strategy:
       fail-fast: false
       # Bounded so a sweep stays a backstop: a burst of ready pull requests

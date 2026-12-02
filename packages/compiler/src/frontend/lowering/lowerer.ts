@@ -3631,6 +3631,9 @@ export class Lowerer {
   /** Whether any implementation source spells `versions`
    * (programMentionsVersions in builtins/process.ts). */
   mentionsProcessVersions: boolean | undefined = undefined;
+  /** Builtin members the program's sources write (builtin-member-writes.ts):
+   * collected once per lowerer; null until the first query. */
+  builtinMemberWriteKeys: ReadonlySet<string> | null = null;
   /** Whether the program constructs a Console with inspectOptions or
    * colorMode anywhere (lower-console.ts's program-wide scan): its methods
    * format through the runtime's option-aware entries. Cached; undefined
@@ -21018,7 +21021,13 @@ export class Lowerer {
     // another holder still reads it in dynamic form changes what the other
     // name sees.
     const own = panicSafe(() => this.mapTypeOf(this.typeOf(node)), null);
-    if (own !== null && own.kind === "record" && typeEquals(own, expected)) return out;
+    // A value the program names directly (a module binding, a stored field)
+    // may be structurally mutated through another of its names, so only a
+    // value a call just answered keeps the slot's identity: the caller holds
+    // what the function returned, and the function's own stored reference is
+    // the one adoption makes the same object.
+    if (own !== null && own.kind === "record" && typeEquals(own, expected) && expr.kind === "call")
+      return out;
     const copied = { ...out };
     delete copied.shared;
     return copied;

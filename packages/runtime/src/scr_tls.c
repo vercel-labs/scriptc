@@ -3227,23 +3227,26 @@ static ScrTlsCli *scr_tls_cli_for(ScrStr *host, bool reject_unauthorized, const 
  * the socket only for a request with the same verification settings and
  * servername, as Node's https getName keys them (a servername that is
  * empty or equal to the host keys like none). +1. */
-/* The ca arrives at the frozen signatures as a pointer and a length; the
- * length's top bit says the option was a STRING, which Node's agent key
- * serializes differently from a Buffer with the same bytes. */
-static size_t scr_tls_ca_length(size_t tagged_len, bool *is_string) {
+/* The ca arrives at the frozen signatures as a pointer and a length whose
+ * top bit marks a STRING ca. Node 24.22.1's agent key appends the option's
+ * text, so a Buffer and a string with the same bytes pool together; the
+ * distinction is only a wire encoding. */
+static size_t scr_tls_ca_length(size_t tagged_len) {
   const size_t tag = (size_t)1 << (sizeof(size_t) * 8 - 1);
-  *is_string = (tagged_len & tag) != 0;
   return tagged_len & ~tag;
 }
 
 static ScrStr *scr_tls_pool_key(ScrStr *host, bool reject_unauthorized, const char *ca,
-                                size_t ca_len, ScrStr *servername, bool ca_is_string) {
+                                size_t ca_len, ScrStr *servername) {
   uint64_t h = 1469598103934665603ull;
   for (size_t i = 0; i < ca_len; i++) h = (h ^ (unsigned char)ca[i]) * 1099511628211ull;
+  /* Node appends the option only when it is truthy, and an empty ca's text
+   * is empty: an absent ca, "", an empty Buffer and an empty array all key
+   * the same. */
+  const bool has_ca = ca != NULL && ca_len > 0;
   char buf[64];
-  int n = snprintf(buf, sizeof buf, "%d:%s%c%zu:%016llx:", reject_unauthorized ? 1 : 0,
-                   ca != NULL ? "" : "-", ca_is_string ? 's' : 'v', ca_len,
-                   (unsigned long long)h);
+  int n = snprintf(buf, sizeof buf, "%d:%s%zu:%016llx:", reject_unauthorized ? 1 : 0,
+                   has_ca ? "" : "-", ca_len, (unsigned long long)h);
   ScrJsonBuf b;
   scr_jb_init(&b);
   scr_jb_write(&b, buf, (size_t)n);
@@ -3254,55 +3257,32 @@ static ScrStr *scr_tls_pool_key(ScrStr *host, bool reject_unauthorized, const ch
   return scr_jb_finish(&b);
 }
 
-/* A connection-shape option value in the pool key: strings carry their text,
- * buffers a hash of their bytes, and arrays each element the same way, so
- * two requests that differ in one option never share a pooled socket (Node's
- * getName serializes the same fields). */
-static void scr_tls_key_value(ScrJsonBuf *b, const ScrDyn *v) {
-  if (v == NULL || v->kind == SCR_DYN_UNDEF) return;
-  if (v->kind == SCR_DYN_ARR) {
-    scr_jb_putc(b, 'a');
-    scr_jb_put_number(b, (double)v->v.arr.len);
-    for (size_t i = 0; i < v->v.arr.len; i++) {
-      ScrDyn *item = scr_dyn_arr_at(v, (double)i);
-      scr_jb_putc(b, ':');
-      scr_tls_key_value(b, item);
-      scr_dyn_release(item);
-    }
-    return;
-  }
-  if (v->kind == SCR_DYN_BYTES) {
-    const ScrBytes *bytes = v->v.bytes;
-    uint64_t h = 1469598103934665603ull;
-    const uint8_t *data = bytes->data != NULL ? bytes->data : (const uint8_t *)"";
-    for (size_t i = 0; i < bytes->len; i++) h = (h ^ data[i]) * 1099511628211ull;
-    char buf[32];
-    int n = snprintf(buf, sizeof buf, "v%zu:%016llx", bytes->len, (unsigned long long)h);
-    scr_jb_write(b, buf, (size_t)n);
-    return;
-  }
-  ScrStr *text = scr_dyn_string_coerce(v);
-  if (text == NULL) return; /* the exception is pending */
-  scr_jb_putc(b, 's');
-  scr_jb_put_number(b, (double)text->len);
-  scr_jb_putc(b, ':');
-  for (size_t i = 0; i < text->len; i++) scr_jb_putc(b, text->data[i]);
-  scr_str_release(text);
-}
-
-/* The https request connection-shape options that join the pool key. */
+/* The https request options Node 24.22.1's getName appends that the runtime
+ * reads from a dynamic options record: minVersion, maxVersion and crl. Each
+ * is truthy-tested and contributes its string form (an array joins with
+ * commas, as `name += options.crl` does). ALPNProtocols is not in that key:
+ * requests that differ only in it pool together. */
 static ScrStr *scr_tls_key_conn(ScrStr *key, const ScrDyn *rec) {
   if (rec == NULL || rec->kind != SCR_DYN_OBJ) return key;
   ScrJsonBuf b;
   scr_jb_init(&b);
-  static const char *const names[] = {"minVersion", "maxVersion", "ALPNProtocols", "crl", NULL};
-  static const char tags[] = {'m', 'x', 'a', 'c'};
+  static const char *const names[] = {"minVersion", "maxVersion", "crl", NULL};
+  static const char tags[] = {'m', 'x', 'c'};
   for (size_t i = 0; names[i] != NULL; i++) {
     const ScrDyn *v = scr_dyn_obj_get(rec, names[i], strlen(names[i]));
-    if (v == NULL || v->kind == SCR_DYN_UNDEF) continue;
+    if (v == NULL || !scr_tls_dyn_truthy(v)) continue;
+    ScrStr *text = scr_dyn_string_coerce(v);
+    if (text == NULL) { /* the exception is pending */
+      ScrStr *suffix = scr_jb_finish(&b);
+      scr_str_release(suffix);
+      return key;
+    }
     scr_jb_putc(&b, ':');
     scr_jb_putc(&b, tags[i]);
-    scr_tls_key_value(&b, v);
+    scr_jb_put_number(&b, (double)text->len);
+    scr_jb_putc(&b, ':');
+    for (size_t k = 0; k < text->len; k++) scr_jb_putc(&b, text->data[k]);
+    scr_str_release(text);
   }
   ScrStr *suffix = scr_jb_finish(&b);
   if (suffix->len == 0) {
@@ -3592,11 +3572,10 @@ ScrHttpClientReq *scr_https_request(ScrStr *host /*borrowed*/, double port,
                                      const char *ca /*borrowed, NULL = none*/,
                                      size_t ca_len_tagged,
                                      ScrClosure *cb /*moves, nullable*/, ScrHttpRespFn fn) {
-  bool ca_is_string = false;
-  size_t ca_len = scr_tls_ca_length(ca_len_tagged, &ca_is_string);
+  size_t ca_len = scr_tls_ca_length(ca_len_tagged);
   ScrStr *servername = scr_https_take_servername();
   ScrTlsCli *cli = scr_tls_cli_for(host, reject_unauthorized, ca, ca_len, servername);
-  ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername, ca_is_string);
+  ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername);
   scr_str_release(servername);
   ScrHttpClientReq *c = scr_http_request_agent_ex(host, port, path, method, timeout_ms, header_pairs,
                                                   auto_end, NULL, cb, fn, 443, &scr_tls_cli_wrap,
@@ -3639,11 +3618,10 @@ ScrHttpClientReq *scr_https_request_agent(ScrStr *host /*borrowed*/, double port
                                            size_t ca_len_tagged,
                                            const ScrDyn *agent /*borrowed*/,
                                            ScrClosure *cb /*moves, nullable*/, ScrHttpRespFn fn) {
-  bool ca_is_string = false;
-  size_t ca_len = scr_tls_ca_length(ca_len_tagged, &ca_is_string);
+  size_t ca_len = scr_tls_ca_length(ca_len_tagged);
   ScrStr *servername = scr_https_take_servername();
   ScrTlsCli *cli = scr_tls_cli_for(host, reject_unauthorized, ca, ca_len, servername);
-  ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername, ca_is_string);
+  ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername);
   scr_str_release(servername);
   ScrHttpClientReq *c = scr_http_request_agent_ex(host, port, path, method, timeout_ms, header_pairs,
                                                   auto_end, agent, cb, fn, 443, &scr_tls_cli_wrap,
@@ -3910,7 +3888,11 @@ static ScrStr *scr_tls_key_inert(ScrStr *key, const ScrDyn *rec) {
                              : scr_tls_dyn_truthy(v);
     if (!present) continue;
     ScrStr *text = scr_dyn_string_coerce(v);
-    if (text == NULL) return key; /* the exception is pending */
+    if (text == NULL) { /* the exception is pending */
+      ScrStr *suffix = scr_jb_finish(&b);
+      scr_str_release(suffix);
+      return key;
+    }
     scr_jb_putc(&b, ':');
     scr_jb_put_number(&b, (double)text->len);
     scr_jb_putc(&b, ':');
@@ -3993,13 +3975,6 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   }
   const char *ca_data = scr_tls_ca_data(ca);
   size_t ca_len = ca ? ca->len : 0;
-  /* Node's key serializes a string ca differently from a Buffer of the
-   * same bytes; the record says which one the option was. */
-  bool ca_is_string = false;
-  if (rec != NULL && rec->kind == SCR_DYN_OBJ) {
-    const ScrDyn *ca_opt = scr_dyn_obj_get(rec, "ca", 2);
-    ca_is_string = ca_opt != NULL && ca_opt->kind == SCR_DYN_STR;
-  }
   /* Node's client applies ALPNProtocols, minVersion/maxVersion and crl to
    * the request's connection; the helpers tls.connect uses read and
    * validate them with the same errors. */
@@ -4081,7 +4056,7 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
     return NULL;
   }
   ScrStr *key = scr_tls_key_conn(
-      scr_tls_key_inert(scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername, ca_is_string),
+      scr_tls_key_inert(scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername),
                         rec),
       rec);
   if (own_cert != NULL) {

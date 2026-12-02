@@ -467,7 +467,10 @@ function read() { return dep.value; }
 `,
     "const main = require('./main.cjs'); exports.value = main.read();\n",
   );
-  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+  // The published function is callable while main initializes, and its read
+  // of `dep` throws Node's TDZ ReferenceError; the exact require-done flag
+  // reproduces that at run time, so the cycle is admitted.
+  expect(diagnostics).toEqual([]);
 });
 
 test.for([

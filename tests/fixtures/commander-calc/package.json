@@ -8,9 +8,10 @@
   "scriptc": {
     "typePatches": {
       "commander@^15.0.0": {
-        "note": "off a TTY, _getOutputContext() returns helpWidth undefined although the @typedef says number",
+        "note": "off a TTY, _getOutputContext() returns helpWidth and hasColors undefined although the @typedef says number and boolean",
         "declarations": {
-          "HelpContext.helpWidth": "| undefined"
+          "HelpContext.helpWidth": "| undefined",
+          "HelpContext.hasColors": "| undefined"
         }
       }
     }

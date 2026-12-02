@@ -6,6 +6,7 @@ const cases: [string, Intl.NumberFormatOptions][] = [
   ["en-US", {}],
   ["en-US", { style: "currency", currency: "USD" }],
   ["en-US", { style: "percent" }],
+  ["en-US", { style: "unit", unit: "percent" }],
   ["en-US", { notation: "compact" }],
   ["de-DE", {}],
   ["de-DE", { style: "currency", currency: "EUR" }],

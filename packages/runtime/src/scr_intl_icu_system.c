@@ -57,6 +57,7 @@ __typeof__(&ucfpos_getCategory) scr_icu_ucfpos_getCategory;
 __typeof__(&ucfpos_getField) scr_icu_ucfpos_getField;
 __typeof__(&ucfpos_getIndexes) scr_icu_ucfpos_getIndexes;
 __typeof__(&ucfpos_open) scr_icu_ucfpos_open;
+__typeof__(&ucal_setMillis) scr_icu_ucal_setMillis;
 __typeof__(&ucol_close) scr_icu_ucol_close;
 __typeof__(&ucol_open) scr_icu_ucol_open;
 __typeof__(&ucol_setAttribute) scr_icu_ucol_setAttribute;
@@ -125,6 +126,33 @@ __typeof__(&ures_close) scr_icu_ures_close;
 __typeof__(&ures_getByKey) scr_icu_ures_getByKey;
 __typeof__(&ures_getUTF8String) scr_icu_ures_getUTF8String;
 __typeof__(&ures_openDirect) scr_icu_ures_openDirect;
+__typeof__(&ucfpos_close) scr_icu_ucfpos_close;
+__typeof__(&ucfpos_constrainCategory) scr_icu_ucfpos_constrainCategory;
+__typeof__(&ucfpos_getCategory) scr_icu_ucfpos_getCategory;
+__typeof__(&ucfpos_getField) scr_icu_ucfpos_getField;
+__typeof__(&ucfpos_getIndexes) scr_icu_ucfpos_getIndexes;
+__typeof__(&ucfpos_open) scr_icu_ucfpos_open;
+__typeof__(&udat_formatForFields) scr_icu_udat_formatForFields;
+__typeof__(&udtitvfmt_close) scr_icu_udtitvfmt_close;
+__typeof__(&udtitvfmt_closeResult) scr_icu_udtitvfmt_closeResult;
+__typeof__(&udtitvfmt_formatCalendarToResult) scr_icu_udtitvfmt_formatCalendarToResult;
+__typeof__(&udtitvfmt_formatToResult) scr_icu_udtitvfmt_formatToResult;
+__typeof__(&udtitvfmt_open) scr_icu_udtitvfmt_open;
+__typeof__(&udtitvfmt_openResult) scr_icu_udtitvfmt_openResult;
+__typeof__(&udtitvfmt_resultAsValue) scr_icu_udtitvfmt_resultAsValue;
+__typeof__(&ufieldpositer_close) scr_icu_ufieldpositer_close;
+__typeof__(&ufieldpositer_next) scr_icu_ufieldpositer_next;
+__typeof__(&ufieldpositer_open) scr_icu_ufieldpositer_open;
+__typeof__(&ufmtval_nextPosition) scr_icu_ufmtval_nextPosition;
+__typeof__(&unumf_resultGetAllFieldPositions) scr_icu_unumf_resultGetAllFieldPositions;
+__typeof__(&unumrf_close) scr_icu_unumrf_close;
+__typeof__(&unumrf_closeResult) scr_icu_unumrf_closeResult;
+__typeof__(&unumrf_formatDoubleRange) scr_icu_unumrf_formatDoubleRange;
+__typeof__(&unumrf_openForSkeletonWithCollapseAndIdentityFallback) scr_icu_unumrf_openForSkeletonWithCollapseAndIdentityFallback;
+__typeof__(&unumrf_openResult) scr_icu_unumrf_openResult;
+__typeof__(&unumrf_resultAsValue) scr_icu_unumrf_resultAsValue;
+__typeof__(&unumsys_getName) scr_icu_unumsys_getName;
+__typeof__(&unumsys_open) scr_icu_unumsys_open;
 
 const char *scr_intl_icu_detail(void) { return scr_intl_icu_why; }
 
@@ -184,6 +212,7 @@ bool scr_intl_icu_open(void) {
     { "ucfpos_getField", (void **)&scr_icu_ucfpos_getField },
     { "ucfpos_getIndexes", (void **)&scr_icu_ucfpos_getIndexes },
     { "ucfpos_open", (void **)&scr_icu_ucfpos_open },
+    { "ucal_setMillis", (void **)&scr_icu_ucal_setMillis },
     { "ucol_close", (void **)&scr_icu_ucol_close },
   { "ucol_open", (void **)&scr_icu_ucol_open },
   { "ucol_setAttribute", (void **)&scr_icu_ucol_setAttribute },
@@ -252,6 +281,33 @@ bool scr_intl_icu_open(void) {
     { "ures_getByKey", (void **)&scr_icu_ures_getByKey },
     { "ures_getUTF8String", (void **)&scr_icu_ures_getUTF8String },
     { "ures_openDirect", (void **)&scr_icu_ures_openDirect },
+    { "ucfpos_close", (void **)&scr_icu_ucfpos_close },
+    { "ucfpos_constrainCategory", (void **)&scr_icu_ucfpos_constrainCategory },
+    { "ucfpos_getCategory", (void **)&scr_icu_ucfpos_getCategory },
+    { "ucfpos_getField", (void **)&scr_icu_ucfpos_getField },
+    { "ucfpos_getIndexes", (void **)&scr_icu_ucfpos_getIndexes },
+    { "ucfpos_open", (void **)&scr_icu_ucfpos_open },
+    { "udat_formatForFields", (void **)&scr_icu_udat_formatForFields },
+    { "udtitvfmt_close", (void **)&scr_icu_udtitvfmt_close },
+    { "udtitvfmt_closeResult", (void **)&scr_icu_udtitvfmt_closeResult },
+    { "udtitvfmt_formatCalendarToResult", (void **)&scr_icu_udtitvfmt_formatCalendarToResult },
+    { "udtitvfmt_formatToResult", (void **)&scr_icu_udtitvfmt_formatToResult },
+    { "udtitvfmt_open", (void **)&scr_icu_udtitvfmt_open },
+    { "udtitvfmt_openResult", (void **)&scr_icu_udtitvfmt_openResult },
+    { "udtitvfmt_resultAsValue", (void **)&scr_icu_udtitvfmt_resultAsValue },
+    { "ufieldpositer_close", (void **)&scr_icu_ufieldpositer_close },
+    { "ufieldpositer_next", (void **)&scr_icu_ufieldpositer_next },
+    { "ufieldpositer_open", (void **)&scr_icu_ufieldpositer_open },
+    { "ufmtval_nextPosition", (void **)&scr_icu_ufmtval_nextPosition },
+    { "unumf_resultGetAllFieldPositions", (void **)&scr_icu_unumf_resultGetAllFieldPositions },
+    { "unumrf_close", (void **)&scr_icu_unumrf_close },
+    { "unumrf_closeResult", (void **)&scr_icu_unumrf_closeResult },
+    { "unumrf_formatDoubleRange", (void **)&scr_icu_unumrf_formatDoubleRange },
+    { "unumrf_openForSkeletonWithCollapseAndIdentityFallback", (void **)&scr_icu_unumrf_openForSkeletonWithCollapseAndIdentityFallback },
+    { "unumrf_openResult", (void **)&scr_icu_unumrf_openResult },
+    { "unumrf_resultAsValue", (void **)&scr_icu_unumrf_resultAsValue },
+    { "unumsys_getName", (void **)&scr_icu_unumsys_getName },
+    { "unumsys_open", (void **)&scr_icu_unumsys_open },
   };
   for (size_t i = 0; i < sizeof entries / sizeof *entries; i++)
     if (!scr_intl_icu_resolve(library, entries[i].name, entries[i].slot)) return false;

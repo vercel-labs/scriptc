@@ -4763,6 +4763,10 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   }
   const ScrDyn *opts = NULL;
   ScrDyn *made = NULL; /* a checked value's materialized bag (+1) */
+  /* the owned result of the blockList Get: released on every exit, and
+   * initialized here because a materialization failure below jumps to fail */
+  ScrDyn *block_owned = NULL;
+  const ScrDyn *block_list = NULL;
   const ScrDyn *port = NULL;
   const ScrDyn *host = NULL;
   const ScrDyn *path = NULL;
@@ -4805,6 +4809,27 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     break;
   }
   if (opts_keys) {
+    /* Node reads options.blockList with Get, so a getter-provided list is
+     * honoured. Read it before any other option value is borrowed: the
+     * getter may replace those properties and free what an earlier borrow
+     * pointed at. A getter that throws stops the connect here, before a
+     * socket exists. */
+    block_owned = scr_dyn_obj_read(opts, "blockList", 9);
+    if (scr_exc_pending()) goto fail;
+    if (block_owned != NULL && block_owned->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(block_owned);
+      block_owned = NULL;
+    }
+    if (block_owned != NULL && scr_net_dyn_truthy(block_owned)) {
+      if (!scr_net_is_block_list(block_owned)) {
+        scr_dyn_prop_type_fail("options.blockList", "an net.BlockList", block_owned);
+        goto fail;
+      }
+      block_list = block_owned;
+    } else if (block_owned != NULL) {
+      scr_dyn_release(block_owned);
+      block_owned = NULL;
+    }
     port = scr_dyn_obj_get(opts, "port", 4);
     host = scr_dyn_obj_get(opts, "host", 4);
     path = scr_dyn_obj_get(opts, "path", 4);
@@ -4819,8 +4844,6 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   bool tos_given = false;
   int adopt_fd = -1;
   const ScrDyn *signal = NULL;
-  const ScrDyn *block_list = NULL;
-  ScrDyn *block_owned = NULL; /* the owned result of the blockList Get */
   if (opts_keys) {
     for (size_t i = 0; i < 3; i++) {
       const ScrDyn *v = scr_dyn_obj_get(opts, om[i], strlen(om[i]));
@@ -4878,23 +4901,6 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     } else {
       signal = NULL;
     }
-    /* Node reads options.blockList with Get, so a getter-provided list is
-     * honoured: the read runs the accessor (the result is owned here). */
-    block_owned = scr_dyn_obj_read(opts, "blockList", 9);
-    if (block_owned != NULL && block_owned->kind == SCR_DYN_UNDEF) {
-      scr_dyn_release(block_owned);
-      block_owned = NULL;
-    }
-    if (block_owned != NULL && scr_net_dyn_truthy(block_owned)) {
-      if (!scr_net_is_block_list(block_owned)) {
-        scr_dyn_prop_type_fail("options.blockList", "an net.BlockList", block_owned);
-        goto fail;
-      }
-      block_list = block_owned;
-    } else if (block_owned != NULL) {
-      scr_dyn_release(block_owned);
-      block_owned = NULL;
-    }
   }
 
   /* net.connect's own `if (options.timeout) socket.setTimeout(...)` */
@@ -4930,6 +4936,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     ScrNetSocket *ps = scr_net_connect_path_armed(path->v.str, signal, add_abort);
     if (ps == NULL) {
       /* the signal install threw: the socket was never dialed or registered */
+      scr_dyn_release(block_owned);
       scr_dyn_release(made);
       if (cb != NULL) scr_closure_release(cb);
       return NULL;
@@ -4939,6 +4946,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
      * allowHalfOpen keeps the write half open after the peer's FIN */
     ps->allow_half_open = allow_half_open;
     if (cb != NULL) scr_net_ls_add(&ps->conn_ls, cb, NULL, true);
+    scr_dyn_release(block_owned);
     scr_dyn_release(made);
     return ps;
   }

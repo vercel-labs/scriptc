@@ -2736,6 +2736,10 @@ static bool scr_tls_run_check_identity(ScrTlsSock *t) {
   return true;
 }
 
+/* Reports a resumed handshake whose offered session was captured without
+ * verification (defined with the client surface below). */
+static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict);
+
 static int scr_tls_handshake(void *tctx) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
   t->handshake_started = true;
@@ -2772,6 +2776,14 @@ static int scr_tls_handshake(void *tctx) {
    * connection that established it): a pinning callback would otherwise be
    * handed an empty certificate and reject a valid resumption. */
   bool resumed = t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed;
+  /* A resumed handshake verified nothing: the verdict the offered session
+   * recorded stands, as Node/OpenSSL reports it. A server that declined
+   * resumption ran a full handshake, and that fresh verification is the
+   * one that counts. */
+  if (r == 0 && resumed && t->cli != NULL && t->cli->reject && t->cli->resume_verify != 0) {
+    scr_tls_resume_refused(t->sock, t->cli->resume_verify);
+    return -1;
+  }
   if (r == 0 && t->cli != NULL && t->cli->check_identity != NULL && !resumed) {
     t->handshake_done = true; /* the peer certificate is readable now */
     if (!scr_tls_run_check_identity(t)) return -1;
@@ -3159,10 +3171,9 @@ ScrNetServer *scr_https_create_server_sni(const char *cert, size_t cert_len, con
 /* ── the client surface (https.request) ──────────────────────────────── */
 
 /* Node/OpenSSL refuses to carry a session captured before its peer verified
- * into a connection that now verifies: the handshake fails with the verdict
- * the session recorded (the full handshake is NOT attempted, even when the
- * new settings would trust the peer). The error is the session's own
- * verification result, with Node's openssl text and hint. */
+ * into a resumption that now verifies: a resumed handshake verifies nothing,
+ * so it fails with the verdict the session recorded. The error is the
+ * session's own verification result, with Node's openssl text and hint. */
 static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict) {
   static const char hint[] =
       "; if the root CA is installed locally, try running Node.js with --use-system-ca";
@@ -3186,15 +3197,11 @@ static void scr_tls_cli_wrap(ScrNetSocket *sock, void *ctx) {
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
-  /* The session option. A session captured before its peer verified is
-   * refused under settings that now verify, as Node/OpenSSL refuses it: the
-   * connection fails with the verdict the session recorded (it does NOT
-   * fall back to a full handshake, even when the new settings would trust
-   * the peer). */
-  if (cli->has_resume && cli->reject && cli->resume_verify != 0)
-    scr_tls_resume_refused(sock, cli->resume_verify);
-  else if (cli->has_resume)
-    (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
+  /* The session option: offered for resumption. A session captured before
+   * its peer verified carries that verdict if the server resumes it, and the
+   * handshake step reports it then; a server that declines resumption runs
+   * a fresh, verified handshake. */
+  if (cli->has_resume) (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
   t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
   /* NULL sends no SNI and skips mbedTLS's name check; the verify callback
@@ -3365,15 +3372,11 @@ static ScrTlsSock *scr_tls_cli_sock(ScrNetSocket *sock, ScrTlsCli *cli) {
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
-  /* The session option. A session captured before its peer verified is
-   * refused under settings that now verify, as Node/OpenSSL refuses it: the
-   * connection fails with the verdict the session recorded (it does NOT
-   * fall back to a full handshake, even when the new settings would trust
-   * the peer). */
-  if (cli->has_resume && cli->reject && cli->resume_verify != 0)
-    scr_tls_resume_refused(sock, cli->resume_verify);
-  else if (cli->has_resume)
-    (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
+  /* The session option: offered for resumption. A session captured before
+   * its peer verified carries that verdict if the server resumes it, and the
+   * handshake step reports it then; a server that declines resumption runs
+   * a fresh, verified handshake. */
+  if (cli->has_resume) (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
   t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
   (void)mbedtls_ssl_set_hostname(&t->ssl, cli->hostname);

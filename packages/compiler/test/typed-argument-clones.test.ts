@@ -108,29 +108,36 @@ main();
 });
 
 test("a shape a partial record assertion names is not cloned", async () => {
+  // A dynamic dictionary read answers undefined for a missing key, so a
+  // helper that only reads through the assertion specializes no call; the
+  // write below is the shape that still does, and a partial assertion must
+  // keep it out of the clone.
   const helper = `
-function peek(target: unknown, key: string): any {
+function bump(target: unknown, key: string, by: number): void {
   const record = target as Record<string, number>;
-  return record[key];
+  record[key] = record[key]! + by;
 }
 const full: Stats = { hits: 2, misses: 3 };
 `;
   const withoutPartial = await llvmFor(`
 type Stats = { hits: number; misses: number };
 ${helper}function main(): void {
-  console.log(peek(full, "hits"));
+  bump(full, "hits", 1);
+  console.log(full.hits);
 }
 main();
 `);
   expect(bodiesContaining(withoutPartial, "typedArg").length).toBeGreaterThan(0);
-  // `partial` may be missing the field the helper reads: the dynamic read
-  // answers undefined, where a clone's typed read would abort on the absent
-  // field of the partial view.
+  // `partial` may be missing the field the helper writes: the dynamic write
+  // keeps the record dynamic, where a clone's typed write would abort on the
+  // absent field of the partial view.
   const withPartial = await llvmFor(`
 type Stats = { hits: number; misses: number };
 ${helper}const partial = { hits: 1 } as Stats;
 function main(): void {
-  console.log(peek(full, "hits"), peek(partial, "misses"));
+  bump(full, "hits", 1);
+  bump(partial, "hits", 1);
+  console.log(full.hits, partial.hits);
 }
 main();
 `);

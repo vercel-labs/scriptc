@@ -1,3 +1,4 @@
+import { cjsPartialCaptureVar } from "../cjs-exports-object.js";
 import { isNavigatorGlobal } from "../builtins/navigator.js";
 import { isTerminalStreamMethodRead } from "../builtins/process.js";
 import { memberCallHolder, withMemberCallReceiver } from "../member-call-receivers.js";
@@ -229,10 +230,15 @@ function neverNullishCallee(lowerer: Lowerer, node: ts.Expression): boolean {
 function alwaysDefinedGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   let inner = node;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
-  // The bare global's own spelling (`console?.log`) keeps its existing path.
+  // The bare global's own spelling keeps its existing path, except the
+  // process global itself: Node always defines it, so `process?.env.NODE_ENV`
+  // is the plain read (an alias or `globalThis.process` was already admitted
+  // below, through stdlibGlobalAliases).
   if (ts.isIdentifier(inner)) {
     const symbol = lowerer.resolveValueSymbol(inner);
-    if (symbol === null || !lowerer.stdlibGlobalAliases.has(symbol)) return false;
+    if (symbol === null) return false;
+    const bareName = stdlibGlobalNameOf(lowerer, inner);
+    if (bareName !== "process" && !lowerer.stdlibGlobalAliases.has(symbol)) return false;
   } else if (!ts.isPropertyAccessExpression(inner)) {
     return false;
   }
@@ -444,8 +450,11 @@ export function lowerOptionalChain(
         type: STRING,
         loc: locOf(expr.name),
       };
+      // A require binding keeps the object require() answered: the optional
+      // member read goes through THAT object, not the live replacement.
+      const captured = cjsPartialCaptureVar(lowerer, recvNode, loc);
       return lowerer.maybeNarrow(
-        { kind: "dynKeyGet", key, optional: true, value: receiver, type: DYN, loc },
+        { kind: "dynKeyGet", key, optional: true, value: captured ?? receiver, type: DYN, loc },
         expr,
       );
     }

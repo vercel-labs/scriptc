@@ -114,6 +114,8 @@ import { writableSignatures } from "./builtin-signatures/writable.js";
 import { writerSignatures } from "./builtin-signatures/writer.js";
 import { zlibSignatures } from "./builtin-signatures/zlib.js";
 
+import type { LibFnSignature } from "./builtin-signatures/shared.js";
+
 export type { LibFnSignature } from "./builtin-signatures/shared.js";
 
 /** The closed native builtin call surface. Keep a call's semantics and ABI
@@ -250,8 +252,41 @@ export function libFnSignatures(): ReturnType<typeof buildLibFnSignatures> {
   return libFnSignatureTable;
 }
 
-/** A builtin name exists exactly when its runtime signature exists. */
-export type IrLibFn = keyof ReturnType<typeof buildLibFnSignatures>;
+/** The closed set of builtin names: exactly the keys of the signature table. */
+export type IrLibFnName = keyof ReturnType<typeof buildLibFnSignatures>;
+
+/** A lib call's builtin name. It is a string, not the table's key union:
+ * naming the type by the key set puts a 3,000-member literal union inside
+ * every IrExpr comparison, and one more builtin then exhausts the checker's
+ * comparison budget — unrelated files fail with "Excessive complexity
+ * comparing types" (measured at 3,077 names). Construction sites keep
+ * writing literals; the closed set is applied where the name is used:
+ * libFnSignature() answers undefined for a name the table does not hold, and
+ * the IR validator reports that. */
+export type IrLibFn = string;
+
+/** The signatures by name, filled from the table once. The table is a record
+ * with a property per builtin; casting it to an index-signature record is a
+ * COPY of every row in the native compiler, and lowering and validation
+ * consult a signature per call. The index is built on the first lookup and
+ * read with a keyed access after that, so a build pays for the table once
+ * instead of once per builtin it compiles. */
+let signatureByName: Map<string, LibFnSignature> | undefined;
+
+function signatureIndex(): Map<string, LibFnSignature> {
+  if (signatureByName === undefined) {
+    const index = new Map<string, LibFnSignature>();
+    for (const [name, signature] of Object.entries(libFnSignatures())) index.set(name, signature);
+    signatureByName = index;
+  }
+  return signatureByName;
+}
+
+/** The signature of a builtin, or undefined when the table does not hold the
+ * name (validation reports it). */
+export function libFnSignature(name: IrLibFn): LibFnSignature | undefined {
+  return signatureIndex().get(name);
+}
 
 /** The function-stage runs of a pipeline of `total` stages that a stream
  * follows (positions bit j: stage j is a function), and an async

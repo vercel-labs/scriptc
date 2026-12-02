@@ -74,8 +74,11 @@ declare module "http" {
    * simple and spreads target the same string | undefined slot). */
   export type OutgoingHttpHeaders = { [name: string]: number | string | string[] | undefined };
   export interface IncomingMessage {
-    readonly url: string;
-    readonly method: string;
+    /* url, method and headers are own data properties Node assigns in its
+     * constructor and a program may assign again (a dev server builds a
+     * request this way); every later read answers the assigned value. */
+    url: string;
+    method: string;
     readonly httpVersion: string;
     readonly complete: boolean;
     readonly aborted: boolean;
@@ -87,7 +90,7 @@ declare module "http" {
     readonly statusMessage: string | undefined;
     readonly socket: Socket;
     readonly connection: Socket;
-    readonly headers: { [name: string]: string | undefined };
+    headers: { [name: string]: string | undefined };
     readonly headersDistinct: { [name: string]: string[] | undefined };
     readonly rawHeaders: string[];
     readonly trailers: { [name: string]: string | undefined };
@@ -99,12 +102,17 @@ declare module "http" {
     readonly signal: AbortSignal;
     resume(): void;
     pause(): void;
-    destroy(): void;
+    /* destroy([error]): the error, when given, reaches the message's
+     * 'error' listeners before 'close'. */
+    destroy(error?: Error): void;
     setTimeout(msecs: number, callback?: () => void): this;
     /* setEncoding('utf8'): 'data' delivers strings (other real encodings
      * throw a "not supported yet" Error at runtime; unknown names throw
      * ERR_UNKNOWN_ENCODING). */
     setEncoding(encoding: string): void;
+    /* The body as an async iterable: for-await yields the message's chunks
+     * (strings after setEncoding, Buffers otherwise), as Node's Readable. */
+    [Symbol.asyncIterator](): AsyncIterableIterator<any>;
     /* The proxy legs: the body streams into a ServerResponse, a
      * ClientRequest, or a raw Socket; natural end ends the destination. */
     pipe(
@@ -215,7 +223,9 @@ declare module "http" {
       callback?: (() => void) | undefined,
     ): void;
     end(callback: () => void): void;
-    destroy(): void;
+    /* destroy([error]): the connection teardown; Node reports the error
+     * nowhere on the response. */
+    destroy(error?: Error): void;
     /* 'prefinish' fires inside end(), before 'finish'; 'drain' follows a
      * write() that answered false once its bytes are out. */
     on(event: "close" | "finish" | "prefinish" | "drain", listener: () => void): void;
@@ -343,6 +353,9 @@ declare module "http" {
     rawHeaders: string[];
   }
   export interface ClientRequest {
+    /* Node's OutgoingMessage.setHeaders on a request: each entry goes
+     * through setHeader (a request has no set-cookie join). */
+    setHeaders(headers: Headers | Map<string, number | string | readonly string[]>): this;
     /* The response's incoming header count cap (null = unset; 0 = no
      * limit). */
     maxHeadersCount: number | null;

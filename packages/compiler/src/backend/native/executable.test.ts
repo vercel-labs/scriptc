@@ -37,6 +37,22 @@ function context(opts: Partial<CcOptions>): RuntimeUnitContext {
 const source = (opts: Partial<CcOptions>): string[] =>
   runtimeUnitArgs(context(opts)).map((path) => path.slice("/runtime/".length));
 
+test("the CompressionStream class unit rides the web-streams, zlib and brotli gate", () => {
+  // The pack matrix gates scr_webstream_compress.c with all three columns
+  // (runtime-pack-matrix.mjs); the source build names it for the same
+  // program, so a sanitized CompressionStream program links its class.
+  const units = (opts: Parameters<typeof source>[0]): string[] =>
+    source(opts).filter((path) => path.endsWith(".c"));
+  expect(units({ webStreams: true, zlib: true, brotli: true })).toContain(
+    "scr_webstream_compress.c",
+  );
+  // Any one of the three columns missing keeps the class unit out, as the
+  // pack matrix does.
+  expect(units({ webStreams: true, zlib: true })).not.toContain("scr_webstream_compress.c");
+  expect(units({ webStreams: true, brotli: true })).not.toContain("scr_webstream_compress.c");
+  expect(units({ zlib: true, brotli: true })).not.toContain("scr_webstream_compress.c");
+});
+
 test("node:module's Module class links the handle-class unit its value installs", () => {
   // scr_module_class.c installs the Module class through
   // scr_dyn_handle_class_install and builds its prototype through

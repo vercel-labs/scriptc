@@ -163,6 +163,11 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "dyn.reflectSet",
   "dyn.reflectDefine",
   "dyn.abstractEq",
+  // ToNumber of a value that may be an object: the conversion runs the
+  // value's valueOf/toString, and a value that is not a number throws the
+  // checked TypeError.
+  "dyn.toNumberOrNaN",
+  "js.toNumberOrNaN",
   "text.decodeOptions",
   "text.decodeStream",
   "text.decodeLegacyOptions",
@@ -361,6 +366,10 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
 ];
 
 const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
+  // A per-name write to req.headers copies an assigned record's view and
+  // stores a property; a frozen or non-object target keeps the runtime's
+  // "not supported yet" Error, which the call delivers.
+  "http.reqSetHeaderName",
   // node:cluster validates its env argument and refuses setupPrimary in a
   // worker process (ERR_WORKER_INIT_FAILED).
   "cluster.fork",
@@ -647,6 +656,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // construction), and setHeader throws Node's name and value checks.
   "http.clientSetHeader",
   "http.clientSetHeaderDyn",
+  "http.clientSetHeaders",
+  "http.clientSetHeaderArray",
   "http.clientAppendHeaderDyn",
   "http.clientRemoveHeader",
   "http.clientFlushHeaders",
@@ -716,6 +727,11 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "http2.sessionPingPayload",
   "http2.getPackedSettings",
   "http2.getUnpackedSettings",
+  // altsvc()/origin() parse each string origin as a URL (ERR_INVALID_URL)
+  // and validate the argument shape, ranges and frame-length caps; a
+  // destroyed session throws.
+  "http2.sessionAltsvc",
+  "http2.sessionOrigin",
   "http2.streamRespondWait",
   "http2.streamSendTrailers",
   "http2.streamRespondWithFile",
@@ -862,6 +878,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "process.emitWarning",
   // A listener the emit reaches may throw; the exception is the call's.
   "process.emit",
+  "process.emitSignal",
   "process.emitError",
   // cpuUsage(prev)'s field validation: negative/non-finite prev fields
   // throw Node's ERR_INVALID_ARG_VALUE RangeError, catchably.
@@ -993,9 +1010,11 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "js.toNumberCoerce",
   // Error messages use the same coercion protocol before installing cause.
   "error.newOptions",
+  "error.throwCoded",
   "error.captureStackTrace",
   "error.ctorOptions",
   "error.newAggregate",
+  "error.newDom",
   "error.newSuppressed",
   "error.toString",
   "error.stack",
@@ -1020,6 +1039,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // resolve — every throw (a non-object this, a non-constructor, a throwing
   // executor or resolve) rejects the capability or propagates.
   "promise.genericStatic",
+  "promise.raceDynEntry",
   "dyn.hasKey",
   "dyn.in",
   "child.kill",
@@ -1382,6 +1402,12 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "process.loadEnvFile",
   "fs.realpathSync",
   "fs.realpathNativeSync",
+  // The dynamic realpath form, and stat/lstat over checked options, run the
+  // same argument ladders and raise the fs error (a bad path, EACCES,
+  // ENOENT) into their promise.
+  "fsp.realpathDyn",
+  "fsp.statOpts",
+  "fsp.lstatOpts",
   "fs.existsSyncValue",
   "fs.readFileSync",
   "fs.writeFileSync",
@@ -1595,6 +1621,9 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   // fchown(2) over the handle raises for a closed descriptor and for an id
   // outside Node's range.
   "fileHandle.chown",
+  // fstat(2) over the handle raises for a closed descriptor and for a bad
+  // option set, delivered through the promise.
+  "fileHandle.statOpts",
   "zlib.inflateSync",
   "zlib.inflateRawSync",
   "zlib.gunzipSync",
@@ -1992,6 +2021,14 @@ const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
   // ReadableStreamTee's argument TypeError and a locked stream's state
   // error, which Node raises from the call itself.
   "webstream.tee",
+  // String builders whose result can pass Node's maximum string length:
+  // replace, replaceAll and String.raw raise its catchable RangeError
+  // "Invalid string length" (the runtime checks the UTF-16 length), so the
+  // call site runs the pending check.
+  "str.replaceLiteral",
+  "str.replaceChars",
+  "str.growthCheck",
+  "string.raw",
 ];
 
 /** The may-throw seed: libCall members that can raise. Every fs.* member

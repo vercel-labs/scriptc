@@ -98,6 +98,11 @@ export interface EarlyExecutableNativeFeatures {
   streamPipeEvents?: boolean;
   /** fs stream options that can hold a signal: SCR_FS_STREAM_SIGNAL. */
   fsStreamSignal?: boolean;
+  /** The IncomingMessage body bridge, the http unit's only code that
+   * reaches the stream unit: SCR_HTTP_BODY_ITER. */
+  httpBodyIter?: boolean;
+  /** assert.ifError: the SCR_ASSERT_INSPECT_OPS build of scr_inspect.c. */
+  assertIfErrorDyn?: boolean;
   /** The spawnSync result's `.error` errnoException fields: SCR_CHILD_ERR_FIELDS. */
   childErrorFields?: boolean;
   /** A child output stream's flowing state: SCR_CHILD_STREAM_FLOW. */

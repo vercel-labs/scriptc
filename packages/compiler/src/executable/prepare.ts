@@ -54,6 +54,7 @@ import type { IslandModule, IslandPackage, NodeIslandSet } from "../node-islands
 import {
   classifyDiagnostic,
   classifyMarker,
+  classifyRefusal,
   isIslandReasonCode,
 } from "../node-islands/classify.js";
 import { packageDirOf, packageVersionOf } from "../node-islands/origin.js";
@@ -434,6 +435,7 @@ function prepareRound(
     first = createFrontend(entryPath, opts.npmStatic, undefined, undefined, {
       islandScan,
       ...(opts.define !== undefined ? { define: opts.define } : {}),
+      ...(opts.strict === true ? { strict: true } : {}),
     });
     timing("frontend-load");
     // A mark that names nothing the build could act on is refused instead of
@@ -491,6 +493,7 @@ function prepareRound(
       // The reload re-reads the program: the define values still decide its
       // branches and set its variables at startup.
       ...(opts.define !== undefined ? { define: opts.define } : {}),
+      ...(opts.strict === true ? { strict: true } : {}),
     });
     timing("frontend-island-reload");
   } else {
@@ -828,6 +831,14 @@ function prepareRound(
       ...(islandDecision?.notes ?? []),
       ...(fe.warnings ?? []),
       ...(lowered.divergences ?? []),
+      // Strict mode's dynamic-tier finding (SC6107) rides with the build's
+      // warnings so its cache entry keeps it; whether the build reports it
+      // is decided where the result and the command's output are assembled
+      // (a --strict build of a cached ordinary build still sees it). An
+      // ordinary compile leaves it out (index.ts, withCompileWarnings) and
+      // the command drops it while printing (diagnostics/build-warnings.ts);
+      // --strict keeps it and promotes it to an error.
+      ...(lowered.strictDynamic === undefined ? [] : [lowered.strictDynamic]),
       ...(lowered.performance ?? []),
       ...contractWarnings,
     ],
@@ -1471,12 +1482,25 @@ function refusalIslands(
     // A refusal whose directory cannot be resolved has nothing to island;
     // the fatal diagnostic keeps it visible.
     if (dir === null) continue;
+    // The class and reason the island report gives this refusal: both paths
+    // name one island the same way (a createRequire refusal is the runtime
+    // class, rule R1.2, reason dynamic-require).
+    const classified = classifyRefusal(entry.detail ?? "", {
+      package: entry.package,
+      kind: "offender",
+      diag: null,
+    });
     grown.set(entry.package, {
       name: entry.package,
       version: packageVersionOf(dir),
       dir,
-      class: "packaging",
-      reason: entry.detail ?? "its static compilation was refused",
+      class: classified?.class ?? "packaging",
+      // A classified rule names the reason id; every other refusal keeps its
+      // own detail, which names the construct.
+      reason:
+        classified !== null && classified.rule !== null
+          ? classified.reason
+          : (entry.detail ?? "its static compilation was refused"),
     });
   }
   return grown.size === known.size ? null : grown;

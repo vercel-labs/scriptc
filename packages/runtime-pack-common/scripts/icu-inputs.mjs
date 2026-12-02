@@ -38,6 +38,37 @@ export const ICU_DATA_SIZE = 33_107_232;
  * program with the pack's file and with the full one and fails when their
  * outputs differ. */
 export const ICU_DATA_DROPPED = ["*.cnv", "coll/", "lang/", "rbnf/", "translit/"];
+
+/** Darwin's resource-type cut for the system-ICU pack. Apple's libicucore
+ * serves the resource trees this list leaves out (time-zone names, break
+ * rules and collation among them), so the pack carries only what a released
+ * ICU's own data answers differently: every locale bundle plus the
+ * number/date/plural/currency resources, whose CLDR 48.2 text differs from
+ * Apple's CLDR 48.0 (ja/zh/ru/ar symbols, patterns and casing). Every locale
+ * is kept; this list NEVER drops a locale. */
+export const DARWIN_ICU_DATA_DROPPED = [
+  "*.cnv",
+  "*.spp",
+  "coll/",
+  "lang/",
+  "rbnf/",
+  "translit/",
+  "brkitr/",
+  "zone/",
+  "unit/",
+  "region/",
+  "sprep/",
+  "unames.icu",
+  "ulayout.icu",
+];
+/** The data file ensureDarwinPackIcuData produces from the pinned icudt78l.dat
+ * with DARWIN_ICU_DATA_DROPPED left out: 6.94 MiB, every locale bundle kept.
+ * The filter is checked against these pins on every build, so a darwin
+ * system-ICU pack ships exactly this file; a change to the list or to the ICU
+ * data pin moves them in the same change. */
+export const DARWIN_PACK_DATA_SHA256 =
+  "b31fab10af32fe0e70864665e7b4adc178af4a8f17bbe9baf74b1af926532570";
+export const DARWIN_PACK_DATA_SIZE = 7_279_152;
 /** icudt78l.dat without the ICU_DATA_DROPPED items (icu-data.mjs, filterIcuData). */
 export const ICU_PACK_DATA_SHA256 =
   "0a8eee0ff6089533112dc0c04756303e5ba019286e0e0c2284e4b5a1418826cc";

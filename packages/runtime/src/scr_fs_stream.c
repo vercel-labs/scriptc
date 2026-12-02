@@ -603,14 +603,18 @@ static bool scr_fss_signal_valid(const ScrDyn *o) {
   if (signal == NULL) return true;
   ScrDyn *aborted = NULL;
   if (signal->kind == SCR_DYN_OBJ) {
-    ScrDyn *v = scr_dyn_obj_get(signal, "aborted", 7);
-    aborted = v ? scr_dyn_retain(v) : NULL;
+    aborted = scr_dyn_option_read(signal, "aborted", 7);
   } else if (signal->kind == SCR_DYN_HANDLE) {
     ScrStr *k = scr_str_new("aborted", 7);
     aborted = scr_dyn_handle_key_get(signal, k);
     scr_str_release(k);
   }
-  bool valid = aborted != NULL || signal->kind == SCR_DYN_UNDEF;
+  if (scr_exc_pending()) {
+    scr_dyn_release(signal);
+    return false;
+  }
+  bool valid = (aborted != NULL && aborted->kind != SCR_DYN_UNDEF) ||
+               signal->kind == SCR_DYN_UNDEF;
   if (!valid) scr_dyn_prop_type_fail("options.signal", "an instance of AbortSignal", signal);
   if (aborted) scr_dyn_release(aborted);
   scr_dyn_release(signal);

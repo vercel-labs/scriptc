@@ -347,6 +347,27 @@ test("JavaScript drops the diagnostic of discarded negation chains of a void-typ
   ).toEqual([]);
 });
 
+const DISCARDED_VOID_AND_COMMA = `var cancelTimeout = (handle) => {
+  void handle;
+};
+const root = { timeoutHandle: -1 };
+let timeoutHandle = root.timeoutHandle;
+-1 !== timeoutHandle &&
+  ((root.timeoutHandle = -1), cancelTimeout(timeoutHandle));
+console.log(root.timeoutHandle);`;
+
+test("JavaScript drops the diagnostic of a void call in a guarded comma nobody reads", () => {
+  // The shape react-dom's prepareFreshStack writes: the `&&` right operand is
+  // the whole expression statement, so both the comma and its right operand
+  // answer nothing.
+  expect(
+    diagnostics(
+      DISCARDED_VOID_AND_COMMA,
+      'import * as library from "./library.js"; console.log(library);',
+    ),
+  ).toEqual([]);
+});
+
 test("a consumed negation chain of a void-typed callback keeps the diagnostic", () => {
   const kept = diagnostics(
     `/** @param {() => void} callback */

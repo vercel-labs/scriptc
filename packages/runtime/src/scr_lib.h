@@ -63,6 +63,8 @@ bool scr_module_cache_has(ScrStr *filename);
 ScrArr *scr_module_cache_keys(void);
 /* require.cache as a value: the one cache object, shared with Module._cache. */
 ScrDyn *scr_module_cache_object(void);
+/* The one-time stripTypeScriptTypes experimental warning. */
+void scr_module_strip_types_warning(void);
 
 int scr_lib_arg_count(void);
 const char *scr_lib_arg(int i);
@@ -963,6 +965,9 @@ ScrPromise *scr_file_handle_write_file_bytes_promise(ScrFileHandle *h, ScrBytes 
 ScrPromise *scr_file_handle_write_file_data_promise(ScrFileHandle *h, const ScrDyn *data,
                                                     ScrStr *encoding);
 ScrPromise *scr_file_handle_stat_promise(ScrFileHandle *h);
+ScrPromise *scr_file_handle_stat_opts_promise(ScrFileHandle *h, const ScrDyn *options);
+/* The pending exception as a rejected promise (never NULL). */
+ScrPromise *scr_promise_rejected_pending(void);
 
 /* Raw fd operations for worker-pool steps (scr_lib.c): no runtime state
  * and no exceptions; each answers its result or -errno. A negative

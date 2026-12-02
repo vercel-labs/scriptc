@@ -1738,7 +1738,16 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   }
   if (emitter.abortFrames) out.push(...abortFramesDefinition(FN_ATTRS));
   const entryStart = out.length;
-  out.push(
+  // A large module has one release line pair per refcounted global: spreading
+  // them (or the other epilogues' releases) into push() overflows the engine's
+  // argument limit on a big batch. Append an array element by element.
+  const pushAll = (...items: (string | readonly string[])[]): void => {
+    for (const item of items) {
+      if (typeof item === "string") out.push(item);
+      else for (const line of item) out.push(line);
+    }
+  };
+  pushAll(
     `define i32 @${emitter.mod.workers ? "sc_context_entry" : emitter.wasi ? "__main_argc_argv" : "main"}(i32 %argc, ptr %argv) ${FN_ATTRS} {`,
     `entry:`,
     ...(emitter.runtimeAbiMarker ? [`  call void @${RUNTIME_ABI_MARKER}()`] : []),
@@ -1833,7 +1842,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `fatal:`,
           `  call void @scr_exc_print_uncaught()`,
           ...exitListenerLines("xu"),
-          ...uncaughtReleases,
+          uncaughtReleases,
           `  %failure_code_0 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_0`,
           `ok:`,
@@ -1854,7 +1863,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  call void @scr_exc_print_uncaught()`,
           ...(asyncEntry ? [`  call void @scr_promise_release(ptr %top)`] : []),
           ...exitListenerLines("xl"),
-          ...loopReleasesU,
+          loopReleasesU,
           `  %failure_code_1 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_1`,
           `lok:`,
@@ -1863,7 +1872,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  call void @scr_discard_unhandled_rejections()`,
           ...(asyncEntry ? [`  call void @scr_promise_release(ptr %top)`] : []),
           ...exitListenerLines("xq"),
-          ...loopReportedReleases,
+          loopReportedReleases,
           `  %failure_code_2 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_2`,
           `lclean:`,
@@ -1881,7 +1890,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
                 `  call void @scr_promise_release(ptr %top)`,
                 `  call void @scr_exc_print_uncaught()`,
                 ...exitListenerLines("xt"),
-                ...topRejectReleases,
+                topRejectReleases,
                 `  %failure_code_3 = call i32 @scr_exit_code_hint_get()`,
                 `  ret i32 %failure_code_3`,
                 `tla_not_rejected:`,
@@ -1892,7 +1901,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  br i1 %rej, label %lrej, label %lrok`,
           `lrej:`,
           ...exitListenerLines("xr"),
-          ...loopReleasesR,
+          loopReleasesR,
           `  %failure_code_4 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_4`,
           `lrok:`,
@@ -1901,7 +1910,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
                 `  %tla_pending = icmp eq i32 %tla_status, 13`,
                 `  br i1 %tla_pending, label %tla_stuck, label %tla_ok`,
                 `tla_stuck:`,
-                ...topPendingExitLines(),
+                // A release pair per refcounted global; pass the array as one
+                // item (pushAll flattens it) rather than spreading it into
+                // this call, which overflows on a large module.
+                topPendingExitLines(),
                 `tla_ok:`,
               ]
             : []),
@@ -1915,7 +1927,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       ? [`  call void @scr_perf_loop_mark()`, `  call void @scr_perf_loop_end()`]
       : []),
     ...exitListenerLines("xn"),
-    ...globalReleases,
+    globalReleases,
     ...(usesNodeTest
       ? [`  %test_exit = call i32 @scr_test_exit_code()`, `  ret i32 %test_exit`]
       : [`  %native_exit = call i32 @scr_exit_code_hint_get()`, `  ret i32 %native_exit`]),

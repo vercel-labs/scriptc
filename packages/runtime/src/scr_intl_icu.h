@@ -111,12 +111,14 @@ extern __typeof__(&ulistfmt_openForType) scr_icu_ulistfmt_openForType;
 extern __typeof__(&uloc_addLikelySubtags) scr_icu_uloc_addLikelySubtags;
 extern __typeof__(&uloc_forLanguageTag) scr_icu_uloc_forLanguageTag;
 extern __typeof__(&uloc_getCountry) scr_icu_uloc_getCountry;
+extern __typeof__(&uloc_getKeywordValue) scr_icu_uloc_getKeywordValue;
 extern __typeof__(&uloc_getDefault) scr_icu_uloc_getDefault;
 extern __typeof__(&uloc_getISO3Country) scr_icu_uloc_getISO3Country;
 extern __typeof__(&uloc_getLanguage) scr_icu_uloc_getLanguage;
 extern __typeof__(&uloc_getScript) scr_icu_uloc_getScript;
 extern __typeof__(&uloc_getVariant) scr_icu_uloc_getVariant;
 extern __typeof__(&uloc_openAvailableByType) scr_icu_uloc_openAvailableByType;
+extern __typeof__(&uloc_setKeywordValue) scr_icu_uloc_setKeywordValue;
 extern __typeof__(&uloc_toLanguageTag) scr_icu_uloc_toLanguageTag;
 extern __typeof__(&unum_close) scr_icu_unum_close;
 extern __typeof__(&unum_open) scr_icu_unum_open;
@@ -134,39 +136,15 @@ extern __typeof__(&unumrf_openForSkeletonWithCollapseAndIdentityFallback) scr_ic
 extern __typeof__(&unumrf_openResult) scr_icu_unumrf_openResult;
 extern __typeof__(&unumrf_resultAsValue) scr_icu_unumrf_resultAsValue;
 extern __typeof__(&unumsys_close) scr_icu_unumsys_close;
+extern __typeof__(&unumsys_getName) scr_icu_unumsys_getName;
+extern __typeof__(&unumsys_open) scr_icu_unumsys_open;
 extern __typeof__(&unumsys_isAlgorithmic) scr_icu_unumsys_isAlgorithmic;
 extern __typeof__(&unumsys_openByName) scr_icu_unumsys_openByName;
 extern __typeof__(&ures_close) scr_icu_ures_close;
 extern __typeof__(&ures_getByKey) scr_icu_ures_getByKey;
 extern __typeof__(&ures_getUTF8String) scr_icu_ures_getUTF8String;
 extern __typeof__(&ures_openDirect) scr_icu_ures_openDirect;
-extern __typeof__(&ucfpos_close) scr_icu_ucfpos_close;
-extern __typeof__(&ucfpos_constrainCategory) scr_icu_ucfpos_constrainCategory;
-extern __typeof__(&ucfpos_getCategory) scr_icu_ucfpos_getCategory;
-extern __typeof__(&ucfpos_getField) scr_icu_ucfpos_getField;
-extern __typeof__(&ucfpos_getIndexes) scr_icu_ucfpos_getIndexes;
-extern __typeof__(&ucfpos_open) scr_icu_ucfpos_open;
-extern __typeof__(&udat_formatForFields) scr_icu_udat_formatForFields;
-extern __typeof__(&udtitvfmt_close) scr_icu_udtitvfmt_close;
-extern __typeof__(&udtitvfmt_closeResult) scr_icu_udtitvfmt_closeResult;
 extern __typeof__(&udtitvfmt_formatCalendarToResult) scr_icu_udtitvfmt_formatCalendarToResult;
-extern __typeof__(&udtitvfmt_formatToResult) scr_icu_udtitvfmt_formatToResult;
-extern __typeof__(&udtitvfmt_open) scr_icu_udtitvfmt_open;
-extern __typeof__(&udtitvfmt_openResult) scr_icu_udtitvfmt_openResult;
-extern __typeof__(&udtitvfmt_resultAsValue) scr_icu_udtitvfmt_resultAsValue;
-extern __typeof__(&ufieldpositer_close) scr_icu_ufieldpositer_close;
-extern __typeof__(&ufieldpositer_next) scr_icu_ufieldpositer_next;
-extern __typeof__(&ufieldpositer_open) scr_icu_ufieldpositer_open;
-extern __typeof__(&ufmtval_nextPosition) scr_icu_ufmtval_nextPosition;
-extern __typeof__(&unumf_resultGetAllFieldPositions) scr_icu_unumf_resultGetAllFieldPositions;
-extern __typeof__(&unumrf_close) scr_icu_unumrf_close;
-extern __typeof__(&unumrf_closeResult) scr_icu_unumrf_closeResult;
-extern __typeof__(&unumrf_formatDoubleRange) scr_icu_unumrf_formatDoubleRange;
-extern __typeof__(&unumrf_openForSkeletonWithCollapseAndIdentityFallback) scr_icu_unumrf_openForSkeletonWithCollapseAndIdentityFallback;
-extern __typeof__(&unumrf_openResult) scr_icu_unumrf_openResult;
-extern __typeof__(&unumrf_resultAsValue) scr_icu_unumrf_resultAsValue;
-extern __typeof__(&unumsys_getName) scr_icu_unumsys_getName;
-extern __typeof__(&unumsys_open) scr_icu_unumsys_open;
 
 #define u_charsToUChars(...) (scr_icu_u_charsToUChars(__VA_ARGS__))
 #define u_memcpy(...) (scr_icu_u_memcpy(__VA_ARGS__))
@@ -227,12 +205,14 @@ extern __typeof__(&unumsys_open) scr_icu_unumsys_open;
 #define uloc_addLikelySubtags(...) (scr_icu_uloc_addLikelySubtags(__VA_ARGS__))
 #define uloc_forLanguageTag(...) (scr_icu_uloc_forLanguageTag(__VA_ARGS__))
 #define uloc_getCountry(...) (scr_icu_uloc_getCountry(__VA_ARGS__))
+#define uloc_getKeywordValue(...) (scr_icu_uloc_getKeywordValue(__VA_ARGS__))
 #define uloc_getDefault(...) (scr_icu_uloc_getDefault(__VA_ARGS__))
 #define uloc_getISO3Country(...) (scr_icu_uloc_getISO3Country(__VA_ARGS__))
 #define uloc_getLanguage(...) (scr_icu_uloc_getLanguage(__VA_ARGS__))
 #define uloc_getScript(...) (scr_icu_uloc_getScript(__VA_ARGS__))
 #define uloc_getVariant(...) (scr_icu_uloc_getVariant(__VA_ARGS__))
 #define uloc_openAvailableByType(...) (scr_icu_uloc_openAvailableByType(__VA_ARGS__))
+#define uloc_setKeywordValue(...) (scr_icu_uloc_setKeywordValue(__VA_ARGS__))
 #define uloc_toLanguageTag(...) (scr_icu_uloc_toLanguageTag(__VA_ARGS__))
 #define unum_close(...) (scr_icu_unum_close(__VA_ARGS__))
 #define unum_open(...) (scr_icu_unum_open(__VA_ARGS__))
@@ -250,6 +230,8 @@ extern __typeof__(&unumsys_open) scr_icu_unumsys_open;
 #define unumrf_openResult(...) (scr_icu_unumrf_openResult(__VA_ARGS__))
 #define unumrf_resultAsValue(...) (scr_icu_unumrf_resultAsValue(__VA_ARGS__))
 #define unumsys_close(...) (scr_icu_unumsys_close(__VA_ARGS__))
+#define unumsys_getName(...) (scr_icu_unumsys_getName(__VA_ARGS__))
+#define unumsys_open(...) (scr_icu_unumsys_open(__VA_ARGS__))
 #define unumsys_isAlgorithmic(...) (scr_icu_unumsys_isAlgorithmic(__VA_ARGS__))
 #define unumsys_openByName(...) (scr_icu_unumsys_openByName(__VA_ARGS__))
 #define ures_close(...) (scr_icu_ures_close(__VA_ARGS__))
@@ -257,6 +239,7 @@ extern __typeof__(&unumsys_open) scr_icu_unumsys_open;
 #define ures_getUTF8String(...) (scr_icu_ures_getUTF8String(__VA_ARGS__))
 #define ures_openDirect(...) (scr_icu_ures_openDirect(__VA_ARGS__))
 
+#define udtitvfmt_formatCalendarToResult(...) (scr_icu_udtitvfmt_formatCalendarToResult(__VA_ARGS__))
 /** Opens the system ICU and resolves the entry points above. Runs once per
  * process, from scr_intl_data_load; false with the reason in
  * scr_intl_icu_detail(). */

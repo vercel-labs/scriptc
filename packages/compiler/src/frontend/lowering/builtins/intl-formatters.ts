@@ -356,17 +356,17 @@ export function lowerIntlFormatterMethodCall(
   // ListFormat keep the refusal below (their resolved settings are not
   // kept yet).
   if (name === "resolvedOptions" && which === "NumberFormat") {
-    // The formatter handle's own method table answers resolvedOptions at run
-    // time (scr_intl.c). Lower it through the existing checked-dynamic invoke
-    // so the runtime needs no new exported entry point.
     const receiver = lowerer.lowerExpr(access.expression);
     if (receiver.type.kind !== "dyn")
       lowerer.badType(access.expression, lowerer.typeOf(access.expression));
+    // The runtime's formatter handle answers resolvedOptions through its
+    // member dispatch (scr_dyn_handle_install), so the call needs no runtime
+    // export of its own: the receiver is the checked-dynamic handle.
     return {
       kind: "dynInvoke",
       recv: receiver,
       method: "resolvedOptions",
-      calleeName: "Intl.NumberFormat.prototype.resolvedOptions",
+      calleeName: ts.getTextOfNode(access),
       args: [],
       type: DYN,
       loc,

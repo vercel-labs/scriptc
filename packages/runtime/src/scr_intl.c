@@ -33,6 +33,7 @@
  * pack's data file is installed over the library's own (older) release with
  * udata_setCommonData. A darwin binary links no ICU symbol either. */
 #include "scr_runtime.h"
+#include "scr_intl_keyword.h"
 #include "scr_intl_utf16.h"
 #include "scr_number.h"
 
@@ -1485,13 +1486,31 @@ static void *scr_intl_number_format_retain(void *ptr) {
   return value;
 }
 
-static void scr_intl_number_format_release(void *ptr) {
+/** Closes the ICU formatter(s) and frees the node. The collector's free and
+ * the reference-counted path both end here; scr_cyc_free reports the free to
+ * weak collections keyed by this formatter. */
+static void scr_intl_number_format_gcfree(void *ptr) {
   ScrIntlNumberFormat *value = ptr;
-  if (--value->rc) return;
   if (value->formatter != NULL) unumf_close(value->formatter);
   if (value->range != NULL) unumrf_close(value->range);
-  scr_weak_dispose(value);
-  free(value);
+  scr_cyc_free(value);
+}
+
+/** The formatter is a collector node with no ScrDyn children: a pass never
+ * frees it, but a WeakMap entry whose value names its formatter key can only
+ * be judged and reclaimed when the key carries a header the analysis can
+ * color. */
+static ScrCycType scr_intl_number_format_cyc_type = {
+    &scr_cyc_no_children, &scr_intl_number_format_gcfree, SCR_CYC_KIND_NONE, 0};
+
+static void scr_intl_number_format_release(void *ptr) {
+  ScrIntlNumberFormat *value = ptr;
+  if (--value->rc != 0) {
+    scr_cyc_released(value);
+    return;
+  }
+  scr_cyc_dead(value);
+  scr_rc_destroy(value, scr_intl_number_format_gcfree);
 }
 
 /* The units ECMA-402 sanctions (IsSanctionedSingleUnitIdentifier), sorted. */
@@ -1573,6 +1592,17 @@ enum { SCR_NF_DECIMAL, SCR_NF_PERCENT, SCR_NF_CURRENCY, SCR_NF_UNIT };
 enum { SCR_NF_STANDARD, SCR_NF_SCIENTIFIC, SCR_NF_ENGINEERING, SCR_NF_COMPACT };
 enum { SCR_NF_ROUND_SIGNIFICANT, SCR_NF_ROUND_FRACTION, SCR_NF_ROUND_MORE, SCR_NF_ROUND_LESS };
 
+/** Whether ICU has the named numbering system and it is not algorithmic:
+ * the values V8 honours from the numberingSystem option and from a tag's
+ * `-u-nu-`. */
+static bool scr_intl_numbering_known(const char *name) {
+  UErrorCode status = U_ZERO_ERROR;
+  UNumberingSystem *system = unumsys_openByName(name, &status);
+  bool known = U_SUCCESS(status) && system != NULL && !unumsys_isAlgorithmic(system);
+  if (system != NULL) unumsys_close(system);
+  return known;
+}
+
 /** The formatter of `new Intl.NumberFormat(locale, options)`, read from the
  * options in ECMA-402's order. `method` names the caller in error
  * messages: "Intl.NumberFormat", or "Number.prototype.toLocaleString",
@@ -1590,10 +1620,12 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
   /* A numbering system ICU does not have, or an algorithmic one, is
    * ignored, as in V8; a malformed one is the RangeError. */
   char numbering[16] = "";
+  bool numberingOptionPresent = false;
   {
     ScrStr *text;
     int got = scr_intl_string_option(&options, "numberingSystem", NULL, 0, &text);
     if (got < 0) return NULL;
+    numberingOptionPresent = got > 0;
     if (got > 0) {
       if (!scr_intl_is_unicode_type(text)) {
         ScrJsonBuf message;
@@ -1622,6 +1654,40 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
         if (system != NULL) unumsys_close(system);
       }
       if (!named) numbering[0] = '\0';
+    }
+  }
+  /* The tag's own numbering system, and the one the formatter actually
+   * uses. A numberingSystem option replaces it (the skeleton carries the
+   * value when ICU knows it); a tag value ICU does not know falls back to
+   * the base locale's digits. Either way the locale loses the keyword, so
+   * ICU formats, and resolvedOptions() reports, what Node does. */
+  char tagNumbering[16] = "";
+  bool tagNumberingPresent = false;
+  {
+    UErrorCode keywordStatus = U_ZERO_ERROR;
+    int32_t keywordLength = uloc_getKeywordValue(icuLocale, "numbers", tagNumbering,
+                                                  (int32_t)sizeof tagNumbering, &keywordStatus);
+    /* The reported length is not bounded by the buffer: a value that fills
+     * it comes back unterminated, a longer one comes back with the full
+     * needed length. scr_intl_keyword_value terminates only a complete value
+     * that fits and never indexes past the buffer. */
+    int keywordState =
+      scr_intl_keyword_value(keywordLength, keywordStatus == U_ZERO_ERROR,
+                             keywordStatus == U_STRING_NOT_TERMINATED_WARNING ||
+                               keywordStatus == U_BUFFER_OVERFLOW_ERROR,
+                             tagNumbering, sizeof tagNumbering);
+    if (keywordState != 1) tagNumbering[0] = '\0';
+    tagNumberingPresent = keywordState != 0;
+  }
+  bool tagNumberingKnown =
+    tagNumberingPresent && tagNumbering[0] != '\0' && scr_intl_numbering_known(tagNumbering);
+  if (numberingOptionPresent || (tagNumberingPresent && !tagNumberingKnown)) {
+    UErrorCode stripStatus = U_ZERO_ERROR;
+    int32_t stripped = uloc_setKeywordValue("numbers", "", icuLocale, (int32_t)sizeof icuLocale,
+                                            &stripStatus);
+    if (U_FAILURE(stripStatus) || stripped < 0 || stripped >= (int32_t)sizeof icuLocale) {
+      scr_intl_refuse("Intl.NumberFormat with this locale");
+      return NULL;
     }
   }
 
@@ -1978,7 +2044,8 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
     scr_intl_refuse("Intl.NumberFormat with this combination of options");
     return NULL;
   }
-  ScrIntlNumberFormat *result = calloc(1, sizeof *result);
+  ScrIntlNumberFormat *result =
+    scr_cyc_alloc(sizeof *result, &scr_intl_number_format_cyc_type);
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->formatter = formatter;
@@ -2021,13 +2088,42 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
     if (system != NULL) unumsys_close(system);
   }
   {
+    /* The resolved locale: the canonical tag without the extensions the
+     * formatter ignores, and with `-u-nu-` only while the tag's own value
+     * survived (no option replaced it) and ICU knows it. A
+     * numberingSystem option therefore never appears here, as in Node. */
+    char fullTag[ULOC_FULLNAME_CAPACITY];
     UErrorCode tagStatus = U_ZERO_ERROR;
-    int32_t tagLen = uloc_toLanguageTag(icuLocale, result->locale, (int32_t)sizeof result->locale, false,
-                                        &tagStatus);
-    if (U_FAILURE(tagStatus) || tagLen <= 0) {
+    int32_t tagLen =
+      uloc_toLanguageTag(icuLocale, fullTag, (int32_t)sizeof fullTag, false, &tagStatus);
+    if (U_FAILURE(tagStatus) || tagLen <= 0 || tagLen >= (int32_t)sizeof fullTag) {
       scr_intl_number_format_release(result);
       scr_intl_refuse("Intl.NumberFormat with a resolved locale tag");
       return NULL;
+    }
+    fullTag[tagLen] = '\0';
+    size_t base = (size_t)tagLen;
+    const char *unicodeExtension = strstr(fullTag, "-u-");
+    const char *privateExtension = strstr(fullTag, "-x-");
+    if (unicodeExtension != NULL && (size_t)(unicodeExtension - fullTag) < base)
+      base = (size_t)(unicodeExtension - fullTag);
+    if (privateExtension != NULL && (size_t)(privateExtension - fullTag) < base)
+      base = (size_t)(privateExtension - fullTag);
+    bool includeNumbering =
+      tagNumberingKnown && tagNumbering[0] != '\0' &&
+      (!numberingOptionPresent || (numbering[0] != '\0' && strcmp(numbering, tagNumbering) == 0));
+    const char *extension = includeNumbering ? "-u-nu-" : "";
+    size_t need = base + strlen(extension) + (includeNumbering ? strlen(tagNumbering) : 0) + 1;
+    if (need > sizeof result->locale) {
+      scr_intl_number_format_release(result);
+      scr_intl_refuse("Intl.NumberFormat with a resolved locale tag");
+      return NULL;
+    }
+    memcpy(result->locale, fullTag, base);
+    result->locale[base] = '\0';
+    if (includeNumbering) {
+      strcat(result->locale, extension);
+      strcat(result->locale, tagNumbering);
     }
   }
   return result;
@@ -2730,13 +2826,31 @@ static void *scr_intl_date_time_format_retain(void *ptr) {
   return value;
 }
 
-static void scr_intl_date_time_format_release(void *ptr) {
+/** Closes the ICU formatter(s) and frees the node. The collector's free and
+ * the reference-counted path both end here; scr_cyc_free reports the free to
+ * weak collections keyed by this formatter. */
+static void scr_intl_date_time_format_gcfree(void *ptr) {
   ScrIntlDateTimeFormat *value = ptr;
-  if (--value->rc) return;
   if (value->range != NULL) udtitvfmt_close(value->range);
   if (value->format != NULL) udat_close(value->format);
-  scr_weak_dispose(value);
-  free(value);
+  scr_cyc_free(value);
+}
+
+/** The formatter is a collector node with no ScrDyn children: a pass never
+ * frees it, but a WeakMap entry whose value names its formatter key can only
+ * be judged and reclaimed when the key carries a header the analysis can
+ * color. */
+static ScrCycType scr_intl_date_time_format_cyc_type = {
+    &scr_cyc_no_children, &scr_intl_date_time_format_gcfree, SCR_CYC_KIND_NONE, 0};
+
+static void scr_intl_date_time_format_release(void *ptr) {
+  ScrIntlDateTimeFormat *value = ptr;
+  if (--value->rc != 0) {
+    scr_cyc_released(value);
+    return;
+  }
+  scr_cyc_dead(value);
+  scr_rc_destroy(value, scr_intl_date_time_format_gcfree);
 }
 
 static char scr_intl_ascii_upper(char c) {
@@ -3136,7 +3250,8 @@ static ScrIntlDateTimeFormat *scr_intl_date_time_format_resolve(const ScrStr *lo
     if (U_SUCCESS(calendarStatus)) udat_setCalendar(format, calendar);
     ucal_close(calendar);
   }
-  ScrIntlDateTimeFormat *result = calloc(1, sizeof *result);
+  ScrIntlDateTimeFormat *result =
+    scr_cyc_alloc(sizeof *result, &scr_intl_date_time_format_cyc_type);
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->format = format;
@@ -3559,12 +3674,30 @@ static void *scr_intl_list_format_retain(void *ptr) {
   return value;
 }
 
+/** Closes the ICU formatter(s) and frees the node. The collector's free and
+ * the reference-counted path both end here; scr_cyc_free reports the free to
+ * weak collections keyed by this formatter. */
+static void scr_intl_list_format_gcfree(void *ptr) {
+  ScrIntlListFormat *value = ptr;
+  if (value->formatter != NULL) ulistfmt_close(value->formatter);
+  scr_cyc_free(value);
+}
+
+/** The formatter is a collector node with no ScrDyn children: a pass never
+ * frees it, but a WeakMap entry whose value names its formatter key can only
+ * be judged and reclaimed when the key carries a header the analysis can
+ * color. */
+static ScrCycType scr_intl_list_format_cyc_type = {
+    &scr_cyc_no_children, &scr_intl_list_format_gcfree, SCR_CYC_KIND_NONE, 0};
+
 static void scr_intl_list_format_release(void *ptr) {
   ScrIntlListFormat *value = ptr;
-  if (--value->rc) return;
-  if (value->formatter != NULL) ulistfmt_close(value->formatter);
-  scr_weak_dispose(value);
-  free(value);
+  if (--value->rc != 0) {
+    scr_cyc_released(value);
+    return;
+  }
+  scr_cyc_dead(value);
+  scr_rc_destroy(value, scr_intl_list_format_gcfree);
 }
 
 static ScrIntlListFormat *scr_intl_list_format_resolve(const ScrStr *locale, ScrDyn *optionsValue,
@@ -3610,7 +3743,8 @@ static ScrIntlListFormat *scr_intl_list_format_resolve(const ScrStr *locale, Scr
     scr_intl_refuse("Intl.ListFormat with these options");
     return NULL;
   }
-  ScrIntlListFormat *result = calloc(1, sizeof *result);
+  ScrIntlListFormat *result =
+    scr_cyc_alloc(sizeof *result, &scr_intl_list_format_cyc_type);
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->formatter = formatter;

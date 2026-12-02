@@ -43,6 +43,8 @@ import {
   typeEquals,
 } from "../../../ir/ir.js";
 import { isNodeModuleHandle, lowerNodeModuleIdentifier } from "../lower-node-module.js";
+import { missingLinkRead } from "../missing-link-read.js";
+import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { builtinImportBindingByName } from "../builtins/module-bindings.js";
 import { createRequireLoaderValue } from "../builtins/module-resolution.js";
 import { lowerCjsExportsObjectValue } from "../cjs-exports-object.js";
@@ -210,6 +212,23 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       };
     } finally {
       lowerer.requireTdzDone.set(expr, requireDone);
+    }
+  }
+  // A binding Node's linker proved missing never evaluates (the link error
+  // precedes every module): the read is the checker's dead value, whatever
+  // the module system would otherwise make of the name.
+  {
+    const unbound = missingLinkRead(lowerer, expr);
+    if (unbound !== null) return unbound;
+  }
+  // A member read on a module namespace object for a name the JavaScript
+  // module does not provide: undefined (the property read path answers the
+  // expression form; call lowerings reach the member name here).
+  {
+    const parent = expr.parent;
+    if (parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === expr) {
+      const unbound = missingNamespaceMemberValue(lowerer, parent);
+      if (unbound !== null) return unbound;
     }
   }
   if (lowerer.isStdlibGlobal(expr, "console")) {
@@ -894,6 +913,10 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
         const value = lowerer.clusterMemberValue(bi.member, loc);
         if (value) return value;
       }
+      // node:crypto's subtle export as a value: the Crypto object's own
+      // SubtleCrypto, through the object the direct path initializes.
+      if (bi.module === "crypto" && bi.member === "subtle")
+        return lowerer.webcryptoSubtleValue(loc);
       const c = builtinModuleConstOf(lowerer, bi.module, bi.member);
       if (c !== undefined) return builtinConstLit(c, loc);
       // `import { posix, win32 } from "node:path"` as VALUES: the platform
@@ -1290,7 +1313,8 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       sym !== undefined &&
       !lowerer.isStdlibSymbol(sym) &&
       expr.text !== "globalThis" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr))
+      (isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+        stdlibGlobalNameOf(lowerer, expr) === "crypto.subtle")
         ? stdlibGlobalNameOf(lowerer, expr)
         : null;
     if (lowerer.isStdlibSymbol(sym) || expr.text === "globalThis" || aliasedGlobal !== null) {

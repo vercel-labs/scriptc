@@ -517,9 +517,35 @@ function lowerPerfMeasureBind(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
       loc,
     });
   }
-  // The bound arguments evaluate now, in source order, and the closure keeps
-  // their values.
+  // The this argument evaluates first, once, in source order: Node reads the
+  // expression (a namespace-member read can run a getter, or throw) before
+  // the bound arguments. The lowered helper runs the runtime's measure,
+  // which does not read this, so the value is discarded — the read itself
+  // still has to happen.
   const stmts: IrStmt[] = [];
+  const thisArg = args[0]!;
+  if (ts.isPropertyAccessExpression(thisArg) && !thisArg.questionDotToken) {
+    // A member read: perform the [[Get]] on the receiver as written, so an
+    // accessor on the module object runs and an exception propagates.
+    const receiver = lowerer.coerceToExpected(lowerer.lowerExpr(thisArg.expression), DYN);
+    stmts.push({
+      kind: "exprStmt",
+      expr: {
+        kind: "dynKeyGet",
+        value: receiver,
+        key: { kind: "strLit", value: thisArg.name.text, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      loc,
+    });
+  }
+  // A bare identifier is a binding read — the standard-library global or an
+  // import binding — with no user accessor to run, and the compiled
+  // global's own value has no separate lowering; the predicate admits no
+  // other shape, so nothing else needs evaluating here.
+  // The bound arguments evaluate next, in source order, and the closure
+  // keeps their values.
   const captures: string[] = [];
   for (const arg of args.slice(1)) {
     const value = lowerer.lowerExprExpecting(arg, DYN);

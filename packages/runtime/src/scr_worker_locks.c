@@ -73,6 +73,7 @@ struct ScrLockReq {
   ScrLockEntry *entry; /* borrowed while granted (a holder keeps it alive) */
   ScrDyn *signal;      /* +1 when the request carries one */
   ScrDyn *dispose;     /* +1, the abort listener's remover */
+  ScrAlsCtx *als;      /* +1, the requester's async context at request() */
   bool shared;
   bool granted; /* in the entry's holder list right now */
   bool started; /* the callback has begun: an abort from here does nothing */
@@ -153,6 +154,7 @@ static void scr_locks_req_release(ScrLockReq *req) {
   scr_dyn_release(req->callback);
   scr_dyn_release(req->signal);
   scr_dyn_release(req->dispose);
+  scr_als_ctx_release(req->als);
   free(req);
 }
 
@@ -417,8 +419,11 @@ static void scr_locks_start_job(ScrClosure *clo) {
   ScrDyn *lock = scr_locks_object(entry->name, entry->name_len, scr_locks_mode_name(req->shared));
   ScrDyn *lock_args[] = {lock};
   /* Node resolves the request with the CALLBACK's own result, not with the
-   * lock (the lock is the callback's argument). */
+   * lock (the lock is the callback's argument), and runs the callback in the
+   * context captured at request() time. */
+  ScrAlsCtx *prev_als = scr_als_dispatch_enter(req->als);
   ScrDyn *result = scr_dyn_call(req->callback, lock_args, 1, "locks.request callback");
+  scr_als_dispatch_leave(prev_als);
   scr_dyn_release(lock);
   scr_dyn_release(req->callback);
   req->callback = NULL;
@@ -573,7 +578,9 @@ static const char *scr_locks_mode_of(const ScrDyn *options, bool *shared) {
 static void scr_locks_if_available_miss(ScrLockReq *req) {
   ScrDyn *null_lock = scr_dyn_new_null();
   ScrDyn *args[] = {null_lock};
+  ScrAlsCtx *prev_als = scr_als_dispatch_enter(req->als);
   ScrDyn *result = scr_dyn_call(req->callback, args, 1, "locks.request callback");
+  scr_als_dispatch_leave(prev_als);
   scr_dyn_release(null_lock);
   scr_dyn_release(req->callback);
   req->callback = NULL;
@@ -696,6 +703,11 @@ ScrPromise *scr_worker_locks_request(ScrStr *name, const ScrDyn *options, const 
   req->rc = 1;
   req->promise = scr_promise_retain(promise);
   req->callback = scr_dyn_retain((ScrDyn *)callback);
+  /* Node's wrapped callback runs in the requester's AsyncLocalStorage
+   * context: capture it at request() time, before any turn can change the
+   * active store, and dispatch back into it when the grant runs the
+   * callback. */
+  req->als = scr_als_capture();
   req->entry = entry;
   req->shared = shared;
   /* The option's signal (the read above answered a reference) belongs to

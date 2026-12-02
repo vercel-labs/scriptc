@@ -718,7 +718,16 @@ static void scr_dgram_ensure_fd(ScrDgramSocket *s) {
   scr_dgram_nonblock(fd);
   if (s->reuse_addr) {
     int one = 1;
+    /* libuv's uv__sock_reuseaddr: on the BSDs (macOS included) SO_REUSEPORT
+     * implies SO_REUSEADDR and is what lets a second datagram socket share
+     * the port; on Linux and the platforms whose SO_REUSEPORT load-balances,
+     * SO_REUSEADDR is the Node answer. */
+#if defined(SO_REUSEPORT) && !defined(__linux__) && !defined(__GNU__) && \
+    !defined(__illumos__) && !defined(__DragonFly__) && !defined(_AIX73)
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const void *)&one, sizeof one);
+#else
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const void *)&one, sizeof one);
+#endif
   }
 #ifdef SO_REUSEPORT
   if (s->reuse_port) {

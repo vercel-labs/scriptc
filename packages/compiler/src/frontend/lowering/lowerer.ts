@@ -558,6 +558,7 @@ import {
   isStdlibGlobal,
   stdlibGlobalNameOf,
   stdlibGlobalMember,
+  isWebcryptoObject,
   nodeTypesOnlySymbol,
 } from "./surfaces.js";
 import {
@@ -27045,8 +27046,14 @@ export class Lowerer {
       const callable = this.lowerBuiltinCallableValue(bi, loc);
       if (callable) return callable;
     }
-    // node:crypto's webcrypto is the WebCrypto global's object.
-    if (bi.module === "crypto" && bi.member === "webcrypto") {
+    // node:crypto's webcrypto is the WebCrypto global's object, read only
+    // through a receiver that provably names the module: a call result's
+    // static type alone could name a wrapper object.
+    if (
+      bi.module === "crypto" &&
+      bi.member === "webcrypto" &&
+      isWebcryptoObject(this, expr, new Set(), expr)
+    ) {
       return { kind: "libCall", fn: "webcrypto.object", args: [], type: DYN, loc };
     }
     // crypto.fips is getFips() behind a once-per-process DEP0093 report:

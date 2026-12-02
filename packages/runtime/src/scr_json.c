@@ -10724,6 +10724,11 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_CIPHER || tag == SCR_DYNH_DECIPHER || tag == SCR_DYNH_SIGN ||
       tag == SCR_DYNH_VERIFY || tag == SCR_DYNH_FETCH_REQUEST ||
       tag == SCR_DYNH_FETCH_RESPONSE || tag == SCR_DYNH_FETCH_HEADERS ||
+      /* WeakMap/WeakSet keys: a formatter key's entry can name the key
+       * itself, which only the weak-key analysis can reclaim when the key
+       * carries a collector header. */
+      tag == SCR_DYNH_INTL_NUMBER_FORMAT || tag == SCR_DYNH_INTL_DATE_TIME_FORMAT ||
+      tag == SCR_DYNH_INTL_LIST_FORMAT ||
       ((tag == SCR_DYNH_SET || tag == SCR_DYNH_MAP) &&
        ((ScrMap *)h)->traced != 0);
   return d;

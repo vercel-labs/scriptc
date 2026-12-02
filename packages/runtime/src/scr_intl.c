@@ -1482,12 +1482,30 @@ static void *scr_intl_number_format_retain(void *ptr) {
   return value;
 }
 
+/** Closes the ICU formatter(s) and frees the node. The collector's free and
+ * the reference-counted path both end here; scr_cyc_free reports the free to
+ * weak collections keyed by this formatter. */
+static void scr_intl_number_format_gcfree(void *ptr) {
+  ScrIntlNumberFormat *value = ptr;
+  if (value->formatter != NULL) unumf_close(value->formatter);
+  scr_cyc_free(value);
+}
+
+/** The formatter is a collector node with no ScrDyn children: a pass never
+ * frees it, but a WeakMap entry whose value names its formatter key can only
+ * be judged and reclaimed when the key carries a header the analysis can
+ * color. */
+static ScrCycType scr_intl_number_format_cyc_type = {
+    &scr_cyc_no_children, &scr_intl_number_format_gcfree, SCR_CYC_KIND_NONE, 0};
+
 static void scr_intl_number_format_release(void *ptr) {
   ScrIntlNumberFormat *value = ptr;
-  if (--value->rc) return;
-  if (value->formatter != NULL) unumf_close(value->formatter);
-  scr_weak_dispose_inline(value); /* weak collections keyed by this formatter */
-  free(value);
+  if (--value->rc != 0) {
+    scr_cyc_released(value);
+    return;
+  }
+  scr_cyc_dead(value);
+  scr_rc_destroy(value, scr_intl_number_format_gcfree);
 }
 
 /* The units ECMA-402 sanctions (IsSanctionedSingleUnitIdentifier), sorted. */
@@ -2021,7 +2039,8 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
     scr_intl_refuse("Intl.NumberFormat with this combination of options");
     return NULL;
   }
-  ScrIntlNumberFormat *result = calloc(1, sizeof *result);
+  ScrIntlNumberFormat *result =
+    scr_cyc_alloc(sizeof *result, &scr_intl_number_format_cyc_type);
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->formatter = formatter;
@@ -2336,12 +2355,25 @@ static void *scr_intl_date_time_format_retain(void *ptr) {
   return value;
 }
 
+/** Closes the ICU formatter and frees the node; see the number formatter's
+ * gcfree for why the formatter is a collector node. */
+static void scr_intl_date_time_format_gcfree(void *ptr) {
+  ScrIntlDateTimeFormat *value = ptr;
+  if (value->format != NULL) udat_close(value->format);
+  scr_cyc_free(value);
+}
+
+static ScrCycType scr_intl_date_time_format_cyc_type = {
+    &scr_cyc_no_children, &scr_intl_date_time_format_gcfree, SCR_CYC_KIND_NONE, 0};
+
 static void scr_intl_date_time_format_release(void *ptr) {
   ScrIntlDateTimeFormat *value = ptr;
-  if (--value->rc) return;
-  if (value->format != NULL) udat_close(value->format);
-  scr_weak_dispose_inline(value); /* weak collections keyed by this formatter */
-  free(value);
+  if (--value->rc != 0) {
+    scr_cyc_released(value);
+    return;
+  }
+  scr_cyc_dead(value);
+  scr_rc_destroy(value, scr_intl_date_time_format_gcfree);
 }
 
 static char scr_intl_ascii_upper(char c) {
@@ -2741,7 +2773,8 @@ static ScrIntlDateTimeFormat *scr_intl_date_time_format_resolve(const ScrStr *lo
     if (U_SUCCESS(calendarStatus)) udat_setCalendar(format, calendar);
     ucal_close(calendar);
   }
-  ScrIntlDateTimeFormat *result = calloc(1, sizeof *result);
+  ScrIntlDateTimeFormat *result =
+    scr_cyc_alloc(sizeof *result, &scr_intl_date_time_format_cyc_type);
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->format = format;
@@ -2906,11 +2939,25 @@ static void *scr_intl_list_format_retain(void *ptr) {
   return value;
 }
 
+/** Closes the ICU formatter and frees the node; see the number formatter's
+ * gcfree for why the formatter is a collector node. */
+static void scr_intl_list_format_gcfree(void *ptr) {
+  ScrIntlListFormat *value = ptr;
+  if (value->formatter != NULL) ulistfmt_close(value->formatter);
+  scr_cyc_free(value);
+}
+
+static ScrCycType scr_intl_list_format_cyc_type = {
+    &scr_cyc_no_children, &scr_intl_list_format_gcfree, SCR_CYC_KIND_NONE, 0};
+
 static void scr_intl_list_format_release(void *ptr) {
   ScrIntlListFormat *value = ptr;
-  if (--value->rc) return;
-  if (value->formatter != NULL) ulistfmt_close(value->formatter);
-  free(value);
+  if (--value->rc != 0) {
+    scr_cyc_released(value);
+    return;
+  }
+  scr_cyc_dead(value);
+  scr_rc_destroy(value, scr_intl_list_format_gcfree);
 }
 
 static ScrIntlListFormat *scr_intl_list_format_resolve(const ScrStr *locale, ScrDyn *optionsValue,
@@ -2956,7 +3003,8 @@ static ScrIntlListFormat *scr_intl_list_format_resolve(const ScrStr *locale, Scr
     scr_intl_refuse("Intl.ListFormat with these options");
     return NULL;
   }
-  ScrIntlListFormat *result = calloc(1, sizeof *result);
+  ScrIntlListFormat *result =
+    scr_cyc_alloc(sizeof *result, &scr_intl_list_format_cyc_type);
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->formatter = formatter;

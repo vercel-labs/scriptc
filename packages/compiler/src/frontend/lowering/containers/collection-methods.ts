@@ -133,6 +133,24 @@ function unitArmedCollectionArm(
  * function over the iteration primitives (lowerMapForEachCall). Null when
  * this isn't an ambient Map method call. tsc has already checked arity
  * and argument types against ambient/scriptc.d.ts. */
+/** Whether any class in the program that descends from `info` declares
+ * `name`. The program's class map is the census (a ClassInfo's own
+ * subclasses fill in as classes collect, so the map is what a call site
+ * asked before every class collected can rely on). */
+function descendantDeclares(lowerer: Lowerer, info: ClassInfo, name: string): boolean {
+  const declares = (cls: ClassInfo): boolean =>
+    cls.methods.has(name) || cls.genericMethods?.has(name) === true || cls.fields.has(name);
+  for (const other of lowerer.classes.values()) {
+    if (other === info) continue;
+    for (let c: ClassInfo | null = other; c; c = c.base) {
+      if (c !== info) continue;
+      if (declares(other)) return true;
+      break;
+    }
+  }
+  return false;
+}
+
 export function lowerMapMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -154,6 +172,18 @@ export function lowerMapMethodCall(
       const info = lowerer.classes.get(recvMapped.className);
       const root = info ? mapRootOf(info) : null;
       if (info && root !== null && mapInheritedMember(info, name)) {
+        // A subclass in the program may declare the member: the runtime
+        // class then decides which method runs, and the hidden map this
+        // lowering reads is not the answer. Refuse by name rather than
+        // answer from the storage (call it on a value typed as the class
+        // that declares it).
+        if (descendantDeclares(lowerer, info, name)) {
+          lowerer.unsupported(
+            "SC1090",
+            access,
+            `an inherited Map.${name} call through '${info.def.jsName || info.def.name}' while a subclass declares '${name}' (the runtime class decides which method runs, so the receiver's class must decide here; call it on a value typed as the class that declares '${name}')`,
+          );
+        }
         inheritedRoot = root;
         receiverIr = {
           kind: "map",

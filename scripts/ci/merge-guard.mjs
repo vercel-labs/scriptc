@@ -109,17 +109,14 @@ export function selectSweep({ pulls, guarded = new Set(), limit = SWEEP_LIMIT })
     }
     // The sweep merges the head into canary and runs the result with a token that may write statuses and save
     // caches under canary's scope. A pull request from another repository is unreviewed code from outside the
-    // organization, so it waits for its own guard run, whose fork token is read-only.
-    if (
-      pull.head?.repo !== undefined &&
-      pull.head.repo !== null &&
-      pull.head.repo.full_name !== undefined
-    ) {
-      const sameRepository = pull.head.repo.full_name === pull.base?.repo?.full_name;
-      if (!sameRepository) {
-        skipped.push({ number: pull.number, reason: "from a fork" });
-        continue;
-      }
+    // organization, so it waits for its own guard run, whose fork token is read-only. A deleted fork's pull
+    // request has head.repo null, so this fails closed: only a known head that is this repository's runs here.
+    const headRepository = pull.head?.repo?.full_name;
+    const sameRepository =
+      typeof headRepository === "string" && headRepository === pull.base?.repo?.full_name;
+    if (!sameRepository) {
+      skipped.push({ number: pull.number, reason: "from a fork" });
+      continue;
     }
     if (guarded.has(pull.head.sha)) {
       skipped.push({ number: pull.number, reason: "already guarded against this canary" });

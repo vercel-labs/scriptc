@@ -58,7 +58,6 @@ jobs:
       - uses: ./.github/actions/merge-guard
         with:
           pr: ${{ github.event.pull_request.number }}
-          head: ${{ github.event.pull_request.head.sha }}
           base: canary
 
   queue_entry:

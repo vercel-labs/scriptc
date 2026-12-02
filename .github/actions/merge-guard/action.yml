@@ -8,12 +8,6 @@ inputs:
     description: The pull request number to merge; empty checks the checked-out tree as it is (a merge queue entry).
     required: false
     default: ""
-  head:
-    description: >-
-      The commit the guard reports on, as the `merge with canary` status; empty reports nothing (a merge queue
-      entry has no pull request head of its own).
-    required: false
-    default: ""
   base:
     description: >-
       The branch to merge into the checked-out pull request head. Empty means the caller checked out the base
@@ -42,6 +36,7 @@ runs:
           canary=$(git rev-parse "refs/remotes/origin/${BASE}")
           merge_ref="refs/remotes/origin/${BASE}"
           merge_message="Merge origin/${BASE} into pull request #${PR}"
+          tested_head=$(git rev-parse HEAD)
         else
           canary=$(git rev-parse HEAD)
           # The pull request head is a ref of the base repository, so a fork's head is reachable here too. The
@@ -49,8 +44,12 @@ runs:
           git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/origin/pr-${PR}"
           merge_ref="refs/remotes/origin/pr-${PR}"
           merge_message="Merge pull request #${PR} into canary"
+          # The fetch follows the pull request, so a push after the sweep planned it moves this ref. The result
+          # belongs on the commit that was actually merged and tested, not the one the plan named.
+          tested_head=$(git rev-parse "$merge_ref")
         fi
         echo "canary=$canary" >> "$GITHUB_OUTPUT"
+        echo "tested_head=$tested_head" >> "$GITHUB_OUTPUT"
         echo "Canary: $canary" >> "$GITHUB_STEP_SUMMARY"
         if git -c user.name="merge guard" -c user.email="merge-guard@users.noreply.github.com" \
           merge --no-ff --no-commit -m "$merge_message" "$merge_ref" \
@@ -108,16 +107,17 @@ runs:
     - name: Merge guard checks
       shell: bash
       run: node scripts/ci/merge-guard.mjs
-    # One status names the result on the head, whichever run produced it: the pull request's own guard, or a
-    # canary sweep that found the head ready again. Branch protection can require that one context. A fork pull
-    # request's token is read-only, so reporting there is best-effort; its job still reports as a check.
+    # One status names the result on the head that was merged and tested, whichever run produced it: the pull
+    # request's own guard, or a canary sweep that found the head ready again. Branch protection can require that
+    # one context. A fork pull request's token is read-only, so reporting there is best-effort; its job still
+    # reports as a check.
     - name: Report the guard on the head
-      if: always() && inputs.head != ''
+      if: always() && steps.merge.outputs.tested_head != ''
       continue-on-error: true
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        HEAD: ${{ inputs.head }}
+        HEAD: ${{ steps.merge.outputs.tested_head }}
         CANARY: ${{ steps.merge.outputs.canary }}
         STATUS: ${{ job.status }}
       run: |

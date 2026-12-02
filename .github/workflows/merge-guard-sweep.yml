@@ -84,4 +84,3 @@ jobs:
       - uses: ./.github/actions/merge-guard
         with:
           pr: ${{ matrix.pull.number }}
-          head: ${{ matrix.pull.head }}

@@ -169,6 +169,21 @@ test("a sweep leaves pull requests from forks to their own read-only guard", () 
   expect(skipped).toContainEqual({ number: 1, reason: "from a fork" });
 });
 
+test("a sweep fails closed when a pull request's head or base repository is unknown", () => {
+  // A deleted fork's pull request carries head.repo: null, and an unreadable base has no
+  // full_name. Neither may reach the write-capable sweep: only a head proven to be this
+  // repository's runs there.
+  const deletedFork = { ...pull(1), head: { sha: "head-1", repo: null } };
+  const missingHeadRepo = { ...pull(3), head: { sha: "head-3" } };
+  const missingBaseRepo = { ...pull(4), base: {} };
+  const { chosen, skipped } = selectSweep({
+    pulls: [deletedFork, missingHeadRepo, missingBaseRepo, pull(2)],
+  });
+  expect(chosen).toEqual([{ number: 2, head: "head-2" }]);
+  expect(skipped.map((entry) => entry.number).sort()).toEqual([1, 3, 4]);
+  for (const number of [1, 3, 4]) expect(skipped).toContainEqual({ number, reason: "from a fork" });
+});
+
 test("a guard report counts only for the canary tip it names", () => {
   const tip = "0123456789abcdef0123456789abcdef01234567";
   const report = (state: string, canary: string) => ({
@@ -203,8 +218,10 @@ test("the pull request guard merges the head into the current canary", () => {
   });
   const guard = job.steps.find((step) => step.uses === "./.github/actions/merge-guard");
   expect(guard?.with?.["pr"]).toContain("pull_request.number");
-  expect(guard?.with?.["head"]).toContain("pull_request.head.sha");
   expect(guard?.with?.["base"]).toBe("canary");
+  // The action reports on the head its merge step tested, so a caller-supplied sha would be a
+  // stale target: there is no such input.
+  expect(guard?.with?.["head"]).toBeUndefined();
   // The result lands on the pull request's head as one context branch protection can require.
   expect(job.permissions).toMatchObject({ statuses: "write" });
 
@@ -237,7 +254,9 @@ test("the sweep re-checks ready pull requests when canary moves", () => {
   expect(sweep.permissions).toMatchObject({ statuses: "write" });
   const guard = sweep.steps.find((step) => step.uses === "./.github/actions/merge-guard");
   expect(guard?.with?.["pr"]).toContain("matrix.pull.number");
-  expect(guard?.with?.["head"]).toContain("matrix.pull.head");
+  // The planned head is not handed to the action: a push after planning must not make the run
+  // report on the commit it did not test.
+  expect(guard?.with?.["head"]).toBeUndefined();
 });
 
 test("the action fails a conflict by name and reports one context on the head", () => {
@@ -256,7 +275,7 @@ test("the action fails a conflict by name and reports one context on the head", 
   expect(merge.run).toContain('echo "canary=$canary" >> "$GITHUB_OUTPUT"');
 
   const report = stepNamed(action.runs.steps, "Report the guard on the head");
-  expect(report.if).toContain("inputs.head");
+  expect(report.if).toContain("steps.merge.outputs.tested_head");
   expect(report.run).toContain(GUARD_CHECK);
   expect(report.run).toContain("repos/${GITHUB_REPOSITORY}/statuses/${HEAD}");
   expect(report.run).toContain('state="$state"');
@@ -267,6 +286,25 @@ test("the action fails a conflict by name and reports one context on the head", 
   expect(report.env?.CANARY).toContain("steps.merge.outputs.canary");
   // A fork's read-only token cannot post the status; its job still reports as a check.
   expect(report["continue-on-error"]).toBe(true);
+});
+
+test("a guard reports on the head it tested, not the head a sweep planned", () => {
+  const merge = stepNamed(action.runs.steps, "Merge the head and canary");
+  // The sweep fetches the live pull request ref, whose sha is what the checks run on. A push
+  // after planning therefore moves the tested tree; the status must follow that tree.
+  expect(merge.run).toContain(
+    'git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/origin/pr-${PR}"',
+  );
+  expect(merge.run).toContain('tested_head=$(git rev-parse "$merge_ref")');
+  expect(merge.run).toContain('echo "tested_head=$tested_head" >> "$GITHUB_OUTPUT"');
+  // The pull request's own guard tests the head it checked out.
+  expect(merge.run).toContain("tested_head=$(git rev-parse HEAD)");
+
+  const report = stepNamed(action.runs.steps, "Report the guard on the head");
+  expect(report.if).toBe("always() && steps.merge.outputs.tested_head != ''");
+  expect(report.env?.HEAD).toBe("${{ steps.merge.outputs.tested_head }}");
+  // No caller can point the report at a sha the checks did not run on.
+  expect(action.inputs?.["head"]).toBeUndefined();
 });
 
 test("the guard restores the helper native-packages built, without the runtime pack", () => {

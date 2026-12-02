@@ -22,6 +22,7 @@ import {
   WATCHEVENTS_T,
 } from "../../ir/ir.js";
 import { locOf } from "../program.js";
+import { checkedIterableSpread } from "./checked-iterable-spread.js";
 import { extractIteratorValue, type GenType } from "./lower-generators.js";
 import {
   streamSidesOf,
@@ -1471,12 +1472,34 @@ export function lowerForAwaitBuiltin(lowerer: Lowerer, stmt: ts.ForOfStatement):
         };
         const key = lowerer.coerceToExpected(symbol, DYN);
         const callee: IrExpr = { kind: "dynKeyGet", value: receiverRef, key, type: DYN, loc };
+        // The explicit call's arguments evaluate after the member read and
+        // before the call, in source order (Node's MemberExpression then
+        // ArgumentList): they ride the dynamic call so their effects and
+        // values are not lost. A value loop has no call of its own.
+        const spreads: { arg: number; what: string }[] = [];
+        const args =
+          node.shape === "symbol" && ts.isCallExpression(stmt.expression)
+            ? stmt.expression.arguments.nodes.map((argument, index) => {
+                if (!ts.isSpreadElement(argument)) {
+                  return lowerer.lowerExprExpecting(argument, DYN);
+                }
+                const spelling = ts.getTextOfNode(argument.expression);
+                spreads.push({ arg: index, what: spelling });
+                return checkedIterableSpread(
+                  lowerer,
+                  lowerer.lowerExpr(argument.expression),
+                  spelling,
+                  loc,
+                );
+              })
+            : [];
         const iterator: IrExpr = {
           kind: "dynCall",
           callee,
           receiver: receiverRef,
           calleeName: "value[Symbol.asyncIterator]",
-          args: [],
+          args,
+          ...(spreads.length > 0 ? { spreads } : {}),
           type: DYN,
           loc,
         };

@@ -6202,14 +6202,41 @@ function lowerMatchResultObjectPattern(
             ? matchResultNamedGroupsOf(lowerer, parent.initializer)
             : null;
       }
-      if (groups === null || groups.length === 0 || el.initializer) {
+      if (el.initializer) {
         lowerer.unsupported(
           "SC1031",
           el,
-          "destructuring 'groups' from this regex match result (it lowers when the regex is statically known and has named groups, without a default)",
+          "binding a default on the 'groups' of a regex match result",
         );
       }
-      value = lowerGroupsProjection(lowerer, srcRef(), groups, loc);
+      if (groups === null || groups.length === 0) {
+        // An untraced regex (a pattern built at run time, a helper's
+        // return): the match result the runtime produced carries its
+        // named-groups object (undefined for a pattern without names).
+        value = lowerer.maybeNarrow(
+          {
+            kind: "libCall",
+            fn: "regex.resultProp",
+            args: [srcRef(), { kind: "strLit", value: "groups", type: STRING, loc }],
+            type: DYN,
+            loc,
+          },
+          el.name,
+        );
+        // The lib declares every named group `string`, but a group that
+        // did not participate holds undefined at run time (Node's own
+        // answer), and a group-less pattern answers undefined for the
+        // object. Keep the binding checked-dynamic: a copy into the
+        // declared record would reject those undefined values.
+        const symbol = lowerer.checker.getSymbolAtLocation(el.name);
+        if (symbol !== undefined) {
+          const g = lowerer.globalsBySymbol.get(symbol);
+          if (g !== undefined) g.type = DYN;
+          else lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+        }
+      } else {
+        value = lowerGroupsProjection(lowerer, srcRef(), groups, loc);
+      }
     } else {
       lowerer.unsupported(
         "SC1031",

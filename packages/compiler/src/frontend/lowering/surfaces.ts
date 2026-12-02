@@ -4884,10 +4884,9 @@ export function stdlibMemberFence(lowerer: Lowerer, access: ts.PropertyAccessExp
     (container === "RegExpExecArray" || container === "RegExpMatchArray")
   ) {
     hint =
-      "'.groups' lowers when the match's regex is STATICALLY known — a regex literal, or a " +
-      "const initialized with one (the group-name table is built at compile time) — and the " +
-      "match comes from exec, match, a for-of over matchAll, or the element parameter of an " +
-      "array-method callback over matchAll rows";
+      "'.groups' reads the match result's own named-groups object: a statically known regex " +
+      "projects it at compile time, and a pattern built at run time reads the object the " +
+      "runtime's match produced (undefined for a pattern without names)";
   } else if (recvIr?.kind === "array" && member === "flat") {
     hint =
       "flat has no lowering (flatMap does) — flatten into an accumulator instead: " +

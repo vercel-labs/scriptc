@@ -4723,29 +4723,50 @@ function lowerMatchGroupsRead(lowerer: Lowerer, expr: ts.PropertyAccessExpressio
   const recvT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
   if (!recvT || !isMatchSliceType(lowerer, recvT) || !lowerer.isStdlibMember(expr)) return null;
   const groups = matchResultNamedGroupsOf(lowerer, expr.expression);
-  // An untraced regex: TypeScript reaches the member fence; JavaScript
-  // would otherwise read the slice's absent expando as undefined.
-  if (groups === null && isJsSourceFile(ts.getSourceFileOfNode(expr)))
-    lowerer.stdlibMemberFence(expr);
-  if (groups === null) return null;
+  // An untraced regex (a pattern built at run time, a helper's return):
+  // the runtime's match result already carries the named-groups object
+  // its pattern declares (undefined for a pattern without names), so the
+  // read is the match metadata property, exactly as `index`/`input` are.
+  if (groups === null) return lowerMatchMetaRead(lowerer, expr, "groups");
   if (groups.length === 0) {
     // Node: a match result of a group-less regex answers undefined —
     // the unit literal, exactly the `undefined` identifier's lowering.
     // Identifier receivers only (evaluation-free): a CALL receiver's
     // exec/match must still run and null-trap, which a folded unit
-    // cannot carry — those keep the fence.
+    // cannot carry — the dynamic metadata read evaluates it once.
     let r: ts.Expression = expr.expression;
     while (ts.isParenthesizedExpression(r) || ts.isNonNullExpression(r)) r = r.expression;
     if (ts.isIdentifier(r) && typeEquals(recvT, strArr)) {
       return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
     }
-    return null;
+    return lowerMatchMetaRead(lowerer, expr, "groups");
   }
   const recv = lowerer.lowerExpr(expr.expression);
   // A JavaScript callback parameter holds the row as a dynamic array.
   const dynRow = recv.type.kind === "dyn" && isJsSourceFile(ts.getSourceFileOfNode(expr));
   if (!dynRow && !isMatchSliceType(lowerer, recv.type)) return null;
   return lowerGroupsProjection(lowerer, recv, groups, loc);
+}
+
+/** The match-metadata read (`groups`, `index`, `input`) of a match result
+ * whose producing regex is not statically known: the runtime's
+ * scr_regex_result_prop answers the property of the match the pattern
+ * produced (the named-groups object, the offset, the subject), and a
+ * nullable receiver keeps Node's null trap. The receiver is lowered once
+ * (tryLowerExpression), so a call receiver's exec/match runs exactly once. */
+function lowerMatchMetaRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  name: string,
+): IrExpr | null {
+  const represented = tryLowerExpression(lowerer, expr.expression);
+  if (!represented || !isMatchSliceType(lowerer, represented.type)) return null;
+  const loc = locOf(expr);
+  const key: IrExpr = { kind: "strLit", value: name, type: STRING, loc };
+  const read: IrExpr = typeEquals(represented.type, arrayOf(STRING))
+    ? { kind: "libCall", fn: "regex.resultProp", args: [represented, key], type: DYN, loc }
+    : { kind: "dynKeyGet", value: lowerer.coerceToExpected(represented, DYN), key, type: DYN, loc };
+  return lowerer.maybeNarrow(read, expr);
 }
 
 /** True when the IR type is a string-or-units union — the Dict<string>

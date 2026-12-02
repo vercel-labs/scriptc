@@ -79,12 +79,14 @@ __typeof__(&ulistfmt_openForType) scr_icu_ulistfmt_openForType;
 __typeof__(&uloc_addLikelySubtags) scr_icu_uloc_addLikelySubtags;
 __typeof__(&uloc_forLanguageTag) scr_icu_uloc_forLanguageTag;
 __typeof__(&uloc_getCountry) scr_icu_uloc_getCountry;
+__typeof__(&uloc_getKeywordValue) scr_icu_uloc_getKeywordValue;
 __typeof__(&uloc_getDefault) scr_icu_uloc_getDefault;
 __typeof__(&uloc_getISO3Country) scr_icu_uloc_getISO3Country;
 __typeof__(&uloc_getLanguage) scr_icu_uloc_getLanguage;
 __typeof__(&uloc_getScript) scr_icu_uloc_getScript;
 __typeof__(&uloc_getVariant) scr_icu_uloc_getVariant;
 __typeof__(&uloc_openAvailableByType) scr_icu_uloc_openAvailableByType;
+__typeof__(&uloc_setKeywordValue) scr_icu_uloc_setKeywordValue;
 __typeof__(&uloc_toLanguageTag) scr_icu_uloc_toLanguageTag;
 __typeof__(&unum_close) scr_icu_unum_close;
 __typeof__(&unum_open) scr_icu_unum_open;
@@ -95,6 +97,8 @@ __typeof__(&unumf_openForSkeletonAndLocale) scr_icu_unumf_openForSkeletonAndLoca
 __typeof__(&unumf_openResult) scr_icu_unumf_openResult;
 __typeof__(&unumf_resultAsValue) scr_icu_unumf_resultAsValue;
 __typeof__(&unumsys_close) scr_icu_unumsys_close;
+__typeof__(&unumsys_getName) scr_icu_unumsys_getName;
+__typeof__(&unumsys_open) scr_icu_unumsys_open;
 __typeof__(&unumsys_isAlgorithmic) scr_icu_unumsys_isAlgorithmic;
 __typeof__(&unumsys_openByName) scr_icu_unumsys_openByName;
 __typeof__(&ures_close) scr_icu_ures_close;
@@ -182,12 +186,14 @@ bool scr_intl_icu_open(void) {
     { "uloc_addLikelySubtags", (void **)&scr_icu_uloc_addLikelySubtags },
     { "uloc_forLanguageTag", (void **)&scr_icu_uloc_forLanguageTag },
     { "uloc_getCountry", (void **)&scr_icu_uloc_getCountry },
+    { "uloc_getKeywordValue", (void **)&scr_icu_uloc_getKeywordValue },
     { "uloc_getDefault", (void **)&scr_icu_uloc_getDefault },
     { "uloc_getISO3Country", (void **)&scr_icu_uloc_getISO3Country },
     { "uloc_getLanguage", (void **)&scr_icu_uloc_getLanguage },
     { "uloc_getScript", (void **)&scr_icu_uloc_getScript },
     { "uloc_getVariant", (void **)&scr_icu_uloc_getVariant },
     { "uloc_openAvailableByType", (void **)&scr_icu_uloc_openAvailableByType },
+    { "uloc_setKeywordValue", (void **)&scr_icu_uloc_setKeywordValue },
     { "uloc_toLanguageTag", (void **)&scr_icu_uloc_toLanguageTag },
     { "unum_close", (void **)&scr_icu_unum_close },
     { "unum_open", (void **)&scr_icu_unum_open },
@@ -198,6 +204,8 @@ bool scr_intl_icu_open(void) {
     { "unumf_openResult", (void **)&scr_icu_unumf_openResult },
     { "unumf_resultAsValue", (void **)&scr_icu_unumf_resultAsValue },
     { "unumsys_close", (void **)&scr_icu_unumsys_close },
+    { "unumsys_getName", (void **)&scr_icu_unumsys_getName },
+    { "unumsys_open", (void **)&scr_icu_unumsys_open },
     { "unumsys_isAlgorithmic", (void **)&scr_icu_unumsys_isAlgorithmic },
     { "unumsys_openByName", (void **)&scr_icu_unumsys_openByName },
     { "ures_close", (void **)&scr_icu_ures_close },

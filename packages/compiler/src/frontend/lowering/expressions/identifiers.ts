@@ -913,6 +913,10 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
         const value = lowerer.clusterMemberValue(bi.member, loc);
         if (value) return value;
       }
+      // node:crypto's subtle export as a value: the Crypto object's own
+      // SubtleCrypto, through the object the direct path initializes.
+      if (bi.module === "crypto" && bi.member === "subtle")
+        return lowerer.webcryptoSubtleValue(loc);
       const c = builtinModuleConstOf(lowerer, bi.module, bi.member);
       if (c !== undefined) return builtinConstLit(c, loc);
       // `import { posix, win32 } from "node:path"` as VALUES: the platform
@@ -1309,7 +1313,8 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       sym !== undefined &&
       !lowerer.isStdlibSymbol(sym) &&
       expr.text !== "globalThis" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr))
+      (isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+        stdlibGlobalNameOf(lowerer, expr) === "crypto.subtle")
         ? stdlibGlobalNameOf(lowerer, expr)
         : null;
     if (lowerer.isStdlibSymbol(sym) || expr.text === "globalThis" || aliasedGlobal !== null) {
@@ -1341,7 +1346,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
           "Proxy constructor values have no native lowering; use a direct new Proxy with checked-native plain objects",
         Reflect:
           "reflective property access has no static lowering — read and call members directly",
-        Intl: "native Intl supports Intl.NumberFormat and Intl.DateTimeFormat objects with format() (the default locale or a string locale tag, negotiated as Node does), the toLocaleString() forms that construct them, and Intl.Segmenter with grapheme or word granularity; locale lists and the other Intl constructors remain unsupported",
+        Intl: "native Intl supports Intl.NumberFormat and Intl.DateTimeFormat objects with format(), Intl.NumberFormat's resolvedOptions() (the default locale or a string locale tag, negotiated as Node does), the toLocaleString() forms that construct them, and Intl.Segmenter with grapheme or word granularity; locale lists, DateTimeFormat/ListFormat resolvedOptions, and the other Intl constructors remain unsupported",
         SharedArrayBuffer: "use direct new SharedArrayBuffer(length) for fixed shared storage",
         ArrayBuffer:
           "ArrayBuffer constructor values have no native lowering; use new ArrayBuffer(length) for fixed-length shared storage",

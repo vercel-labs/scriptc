@@ -3730,6 +3730,83 @@ ScrDyn *scr_dyn_error_prototype(void) {
   return scr_dyn_retain(scr_builtin_error_prototype);
 }
 
+/* The standard error subclasses' prototype objects, indexed by the SCR_ERR_*
+ * vtable kind. Error keeps its own modelled object above; each subclass is an
+ * ordinary object parented by Error.prototype with own constructor, name and
+ * message in Node's order. Core (always linked) so the checked-dynamic
+ * prototype edge answers a subclass instance's class without the caller
+ * having read that prototype object first. */
+static SCR_TL ScrDyn *scr_error_prototypes[SCR_ERR_COUNT];
+static SCR_TL bool scr_error_prototypes_registered;
+
+static void scr_error_prototypes_cleanup(void) {
+  for (int i = 0; i < SCR_ERR_COUNT; i++) {
+    ScrDyn *prototype = scr_error_prototypes[i];
+    if (!prototype) continue;
+    /* Break the prototype <-> constructor cycle (the constructor's seeded
+     * `prototype` property and the prototype's `constructor`), so the
+     * reference count can free both once the interned constructors are
+     * released. */
+    scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_undefined());
+    scr_dyn_release(prototype);
+    scr_error_prototypes[i] = NULL;
+  }
+  scr_error_prototypes_registered = false;
+}
+
+static const char *scr_error_prototype_class_name(int kind) {
+  switch (kind) {
+  case SCR_ERR_TYPE: return "TypeError";
+  case SCR_ERR_RANGE: return "RangeError";
+  case SCR_ERR_SYNTAX: return "SyntaxError";
+  case SCR_ERR_REFERENCE: return "ReferenceError";
+  case SCR_ERR_EVAL: return "EvalError";
+  case SCR_ERR_URI: return "URIError";
+  default: return NULL;
+  }
+}
+
+/* The prototype object of the standard error class `kind`: Error's modelled
+ * object for SCR_ERR_ERROR, the subclass's object otherwise, or Error's when
+ * the kind has no modelled standard class. +1. */
+ScrDyn *scr_dyn_error_prototype_for_kind(int kind) {
+  if (kind <= SCR_ERR_ERROR || kind >= SCR_ERR_COUNT) return scr_dyn_error_prototype();
+  const char *class_name = scr_error_prototype_class_name(kind);
+  if (class_name == NULL) return scr_dyn_error_prototype();
+  if (!scr_error_prototypes[kind]) {
+    ScrDyn *parent = scr_dyn_error_prototype(); /* +1 */
+    ScrDyn *prototype = scr_dyn_obj_create(parent);
+    scr_dyn_release(parent);
+    ScrDyn *ctor = scr_dyn_error_constructor(class_name); /* +1, moved below */
+    if (ctor) {
+      scr_dyn_obj_set(prototype, "constructor", 11, ctor);
+      scr_error_prototype_hide(prototype, "constructor", 11);
+      scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    }
+    ScrStr *name = scr_str_new(class_name, strlen(class_name));
+    scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(name));
+    scr_str_release(name);
+    scr_error_prototype_hide(prototype, "name", 4);
+    ScrStr *empty = scr_str_new("", 0);
+    scr_dyn_obj_set(prototype, "message", 7, scr_dyn_new_str(empty));
+    scr_str_release(empty);
+    scr_error_prototype_hide(prototype, "message", 7);
+    scr_error_prototypes[kind] = prototype;
+    if (!scr_error_prototypes_registered) {
+      scr_error_prototypes_registered = true;
+      scr_atexit(scr_error_prototypes_cleanup);
+    }
+  }
+  return scr_dyn_retain(scr_error_prototypes[kind]);
+}
+
+/* The SCR_ERR_* kind of the vtable behind a dyn error view, or -1. */
+static int scr_error_kind_of_vt(const ScrVt *vt) {
+  for (int i = 0; i < SCR_ERR_COUNT; i++)
+    if (vt == &scr_error_vts[i]) return i;
+  return -1;
+}
+
 /* ── Node module class values (http.IncomingMessage, …) ────────────────
  * A module's class member read as a value is an ordinary function carrying
  * the prototype object Node's class has: one value per (module, name) per
@@ -4255,6 +4332,7 @@ bool scr_dyn_perf_handle_is(const ScrDyn *value, double which) {
 }
 
 static bool scr_dyn_error_view_on_error_prototype(const ScrDyn *object);
+static bool scr_errdyn_view_prototype_unchanged(const ScrDyn *object);
 static const ScrDynTypedRecordOps *scr_typed_ref_plain_record(const ScrDyn *d);
 static bool scr_typed_ref_plain_array(const ScrDyn *d);
 static const ScrDynTypedRecordOps *scr_typed_ref_record_ops(const ScrDyn *d);
@@ -4379,6 +4457,21 @@ ScrDyn *scr_dyn_primitive_prototype(double kind) {
 
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object == scr_builtin_object_prototype) return scr_dyn_new_null();
+  if (object->kind == SCR_DYN_OBJ && scr_errdyn_view_prototype_unchanged(object)) {
+    /* The view's own prototype is the one the class answers: the shared
+     * standard-class object, or the DOMException/other kind's object that
+     * carries its code accessor and name/message. Only a view built without
+     * one falls back to the kind's standard object. A [[Prototype]]
+     * Object.setPrototypeOf replaced is not this answer: it falls through
+     * to the object arm below. */
+    if (object->prototype) return scr_dyn_retain(object->prototype);
+    ScrError *view_error = scr_errdyn_err_of(object);
+    if (view_error) {
+      ScrDyn *prototype = scr_dyn_error_prototype_for_kind(scr_error_kind_of_vt(view_error->vt));
+      scr_error_release(view_error);
+      return prototype;
+    }
+  }
   if (object->kind == SCR_DYN_OBJ && scr_dyn_error_view_on_error_prototype(object)) return scr_dyn_error_prototype();
   if (object->kind == SCR_DYN_PROXY) {
     /* A trap-less Proxy forwards [[GetPrototypeOf]] to its target; a
@@ -8775,8 +8868,18 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return false;
   }
+  /* OrdinaryHasInstance asks the right-hand value's @@hasInstance method
+   * first, and a bound function can carry its own predicate; only without
+   * one does a bound function's [[HasInstance]] follow its target (the bound
+   * function has no prototype property of its own). */
   int hooked = scr_dyn_has_instance_hook(value, callee);
   if (hooked >= 0) return hooked == 1;
+  if (callee->v.fn.sig && strcmp(callee->v.fn.sig, "%bound") == 0) {
+    ScrDyn *target = scr_box_get_ref(callee->v.fn.clo->caps[0]);
+    bool found = scr_bytes_instanceof_at(value, target, refusal);
+    scr_dyn_release(target);
+    return found;
+  }
   if (callee->v.fn.sig && callee->v.fn.name) {
     if (strcmp(callee->v.fn.sig, "native:constructor") == 0 && strcmp(callee->v.fn.name, "Object") == 0)
       return scr_dyn_instanceof_object(value);
@@ -10621,6 +10724,12 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_CIPHER || tag == SCR_DYNH_DECIPHER || tag == SCR_DYNH_SIGN ||
       tag == SCR_DYNH_VERIFY || tag == SCR_DYNH_FETCH_REQUEST ||
       tag == SCR_DYNH_FETCH_RESPONSE || tag == SCR_DYNH_FETCH_HEADERS ||
+      /* WeakMap/WeakSet keys: a formatter key's entry can name the key
+       * itself, which only the weak-key analysis can reclaim when the key
+       * carries a collector header. */
+      tag == SCR_DYNH_INTL_NUMBER_FORMAT || tag == SCR_DYNH_INTL_DATE_TIME_FORMAT ||
+      tag == SCR_DYNH_INTL_LIST_FORMAT ||
+      tag == SCR_DYNH_X509_CERT ||
       ((tag == SCR_DYNH_SET || tag == SCR_DYNH_MAP) &&
        ((ScrMap *)h)->traced != 0);
   return d;
@@ -11677,6 +11786,22 @@ ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr
   if (callee->kind == SCR_DYN_FUNC && callee->v.fn.thunk == scr_function_constructor_call) {
     (void)scr_function_constructor_refuse(args->v.arr.items, args->v.arr.len);
     return NULL;
+  }
+  /* A bound function constructs its target with the bound arguments first;
+   * the bound this is ignored (ECMA-402 Function.prototype.bind, [[Construct]]). */
+  if (callee->kind == SCR_DYN_FUNC && callee->v.fn.sig && strcmp(callee->v.fn.sig, "%bound") == 0) {
+    ScrDyn *boundArgs = scr_box_get_ref(callee->v.fn.clo->caps[2]);
+    ScrDyn *all = scr_dyn_new_arr();
+    for (size_t i = 0; i < boundArgs->v.arr.len; i++)
+      scr_dyn_arr_push(all, scr_dyn_retain(boundArgs->v.arr.items[i]));
+    for (size_t i = 0; i < args->v.arr.len; i++)
+      scr_dyn_arr_push(all, scr_dyn_retain(args->v.arr.items[i]));
+    ScrDyn *target = scr_box_get_ref(callee->v.fn.clo->caps[0]);
+    ScrDyn *result = scr_dyn_construct(target, all, what);
+    scr_dyn_release(target);
+    scr_dyn_release(boundArgs);
+    scr_dyn_release(all);
+    return result;
   }
   if (callee->kind != SCR_DYN_FUNC || callee->v.fn.class_obj ||
       (scr_closure_identity(callee->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_MASK) != SCR_CLOSURE_KIND_OWN_PROTOTYPE)
@@ -14696,6 +14821,19 @@ static bool scr_dyn_json_write(ScrJsonBuf *b, const ScrDyn *d) {
     return present;
   }
   case SCR_DYN_HANDLE:
+    if (scr_dyn_handle_ops_of(d)->json_value) {
+      /* The class's JSON form is a value of another kind (the
+       * X509Certificate's PEM string). */
+      ScrDyn *value = scr_dyn_handle_ops_of(d)->json_value(d->v.handle.ptr);
+      if (!value) {
+        if (scr_exc_pending()) return true;
+        scr_jb_puts(b, "{}");
+        return true;
+      }
+      bool present = scr_dyn_json_write(b, value);
+      scr_dyn_release(value);
+      return present;
+    }
     if (scr_dyn_handle_ops_of(d)->own_view) {
       /* The class's own enumerable properties, read on this call. */
       ScrDyn *view = scr_dyn_handle_own_view(d);
@@ -15110,6 +15248,18 @@ static void scr_error_dyn_add_stack(ScrDyn *d) {
   entry->enumerable = false;
 }
 
+/* Whether `object` is a cached error fields-view whose [[Prototype]] is
+ * still the one the view was built with. Object.setPrototypeOf replaces it
+ * in the node itself, and the replacement — not the class prototype — is
+ * then the answer. */
+static bool scr_errdyn_view_prototype_unchanged(const ScrDyn *object) {
+  if (object->null_proto) return false;
+  size_t hit = scr_errdyn_find(object, false);
+  if (hit == SIZE_MAX) return false;
+  const ScrErrDynEnt *ent = &scr_errdyn_cache[hit];
+  return ent->fields_view && object->prototype == ent->view_prototype;
+}
+
 /* Whether `object` is the view scr_error_dyn_fields built for an error
  * created as an Error (not a subclass or another error kind) and its
  * prototype is still the one the view started with. Such an error's
@@ -15177,7 +15327,18 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   /* Node lists `stack` first among an error's own properties. */
   scr_error_dyn_add_stack(d);
   bool domex = e->vt == &scr_error_vts[SCR_ERR_DOMEX];
-  if (!e->name_present || !e->message_present || domex) {
+  int kind = scr_error_kind_of_vt(e->vt);
+  bool standard = !domex && (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+  if (standard) {
+    /* A standard error class's prototype is the shared object the class
+     * answers: the view chains to it, so a write the program makes to
+     * TypeError.prototype reaches the instance, and getPrototypeOf agrees
+     * with the lookup chain. The shared object already carries name and
+     * message, so no per-instance copy is needed. */
+    ScrDyn *prototype = scr_dyn_error_prototype_for_kind(kind);
+    scr_dyn_release(scr_dyn_set_prototype(d, prototype));
+    scr_dyn_release(prototype);
+  } else if (domex || !e->name_present || !e->message_present) {
     ScrDyn *prototype = scr_dyn_new_obj();
     if (!e->name_present) {
       scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(e->name));
@@ -15834,7 +15995,7 @@ ScrStr *scr_dyn_to_string(const ScrDyn *d, const ScrStr *enc) {
      * ToString(params) answers `a=1&b=2` as it does in Node. */
     if (d->v.handle.tag == SCR_DYNH_REGEXP || d->v.handle.tag == SCR_DYNH_URL || d->v.handle.tag == SCR_DYNH_DATE ||
         d->v.handle.tag == SCR_DYNH_MIME_TYPE || d->v.handle.tag == SCR_DYNH_MIME_PARAMS ||
-        d->v.handle.tag == SCR_DYNH_SEARCH_PARAMS) {
+        d->v.handle.tag == SCR_DYNH_SEARCH_PARAMS || d->v.handle.tag == SCR_DYNH_X509_CERT) {
       ScrDyn *text = scr_dyn_handle_ops_of(d)->invoke(d->v.handle.ptr, (ScrDyn *)d, "toString", NULL, 0, "RegExp.toString");
       if (!text) return NULL;
       /* ToPrimitive takes the member's answer as the primitive and ToString
@@ -26185,6 +26346,7 @@ static int scr_weak_key(const ScrDyn *key, void **ptr, unsigned *kind) {
         key->v.handle.tag != SCR_DYNH_FETCH_REQUEST && key->v.handle.tag != SCR_DYNH_FETCH_RESPONSE &&
         key->v.handle.tag != SCR_DYNH_WEB_STREAM &&
         key->v.handle.tag != SCR_DYNH_MAP && key->v.handle.tag != SCR_DYNH_SET &&
+        key->v.handle.tag != SCR_DYNH_INTL_NUMBER_FORMAT && key->v.handle.tag != SCR_DYNH_INTL_DATE_TIME_FORMAT &&
         key->v.handle.tag != SCR_DYNH_NET_SOCKET && key->v.handle.tag != SCR_DYNH_NET_SERVER) return -1;
     *ptr = key->v.handle.ptr; *kind = 4 + key->v.handle.tag; return 1;
   case SCR_DYN_TYPED_REF:

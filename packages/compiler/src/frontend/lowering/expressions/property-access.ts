@@ -127,6 +127,7 @@ import {
   DYN_HANDLE_KINDS,
 } from "../../../ir/ir.js";
 import { isWorkerThreadsClass, workerStdioSequence } from "../builtins/workers.js";
+import { MAP_STORE_FIELD, mapRootOf } from "../builtins/map-classes.js";
 import { lowerNavigatorMember, navigatorValue } from "../builtins/navigator.js";
 import { lowerX509IssuerCertificate, lowerX509PublicKey } from "../builtins/x509.js";
 import { fenceMimeStaticRead } from "../builtins/mime.js";
@@ -2308,6 +2309,48 @@ export function lowerPropertyAccessExpr(
       return lowerer.maybeNarrow(errorPropertyRead(lowerer, error, expr.name.text), expr);
     }
   }
+  // The inherited `size` of a class declared `extends Map` is
+  // Map.prototype's getter over the hidden map, claimed before the lib
+  // fence sees the stdlib declaration it inherits.
+  {
+    const recvMapped = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+    if (recvMapped?.kind === "object" && expr.name.text === "size") {
+      const info = lowerer.classes.get(recvMapped.className);
+      const root = info ? mapRootOf(info) : null;
+      if (
+        info &&
+        root !== null &&
+        lowerer.findMethodOn(info, "size") === null &&
+        lowerer.findMethodOn(info, "get:size") === null &&
+        lowerer.findMethodOn(info, "set:size") === null &&
+        !info.fields.has("size")
+      ) {
+        const value = lowerer.lowerExpr(expr.expression);
+        if (value.type.kind === "object") {
+          const loc = locOf(expr);
+          return {
+            kind: "mapIntrinsic",
+            method: "size",
+            receiver: {
+              kind: "fieldGet",
+              obj: lowerer.upcastTo(value, root.def.name),
+              className: root.def.name,
+              field: MAP_STORE_FIELD,
+              type: {
+                kind: "map",
+                key: root.extendsMap!.key,
+                value: root.extendsMap!.value,
+              },
+              loc,
+            },
+            args: [],
+            type: F64,
+            loc,
+          };
+        }
+      }
+    }
+  }
   // The lib fence's PROPERTY chokepoint: a stdlib-declared member that
   // no lowering above claimed ([1,2].entries, Math.SQRT2, Promise.all,
   // re.exec as a value, ...) reports SC2020 here.
@@ -4125,6 +4168,49 @@ export function lowerIntrinsicProperty(
       );
     }
     return null; // fill, reverse, ... → the SC2020 member fence
+  }
+  // An inherited `size` of a class declared `extends Map`: Map.prototype's
+  // getter over the instance's hidden map. A class that declares its own
+  // `size` member answers with its declaration instead.
+  {
+    const recvMapped = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+    if (recvMapped?.kind === "object") {
+      const info = lowerer.classes.get(recvMapped.className);
+      const root = info ? mapRootOf(info) : null;
+      if (
+        info &&
+        root !== null &&
+        name === "size" &&
+        lowerer.findMethodOn(info, "size") === null &&
+        lowerer.findMethodOn(info, "get:size") === null &&
+        lowerer.findMethodOn(info, "set:size") === null &&
+        !info.fields.has("size")
+      ) {
+        const value = lowerer.lowerExpr(expr.expression);
+        if (value.type.kind === "object") {
+          const mapT: IrType = {
+            kind: "map",
+            key: root.extendsMap!.key,
+            value: root.extendsMap!.value,
+          };
+          return {
+            kind: "mapIntrinsic",
+            method: "size",
+            receiver: {
+              kind: "fieldGet",
+              obj: lowerer.upcastTo(value, root.def.name),
+              className: root.def.name,
+              field: MAP_STORE_FIELD,
+              type: mapT,
+              loc: locOf(expr),
+            },
+            args: [],
+            type: F64,
+            loc: locOf(expr),
+          };
+        }
+      }
+    }
   }
   if (kind === "map") {
     if (name === "size") {

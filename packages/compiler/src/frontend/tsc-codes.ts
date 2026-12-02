@@ -923,6 +923,53 @@ function jsFamilyMethod(decl: ts.Node): decl is ts.MethodDeclaration {
  * generator) leaves the family on the class lowering's ordinary dispatch and
  * a call that supplies extra arguments is not Node's. An override of a
  * TypeScript, built-in or accessor member keeps the refusal. */
+/** TS2416 on a JavaScript method of a class declared `extends Map`: the
+ * method overrides a Map.prototype member from the standard library, whose
+ * TS signature (a fixed parameter list, a MapIterator result) the untyped
+ * JavaScript body need not match. Node dispatches on the instance's own
+ * class, and the class lowering gives the JavaScript member its own body
+ * and signature; Map.prototype itself calls no overridable member except
+ * `set` from the constructor's seed, which the Map-subclass lowering
+ * refuses for a class that declares one. */
+const jsMemberOfBuiltinMapSubclass = (
+  node: ts.Node,
+  _d: ts.Diagnostic,
+  program: ts.Program,
+): boolean => {
+  const member = node.parent;
+  if (member === undefined || !ts.isMethodDeclaration(member)) return false;
+  // The diagnostic names the member: an identifier, or the expression of a
+  // computed key (`[Symbol.iterator]`).
+  if (
+    member.name !== node &&
+    !(ts.isComputedPropertyName(member.name) && member.name.expression === node)
+  )
+    return false;
+  if (!ts.isIdentifier(member.name) && !ts.isComputedPropertyName(member.name)) return false;
+  const owner = member.parent;
+  if (owner === undefined || !ts.isClassLikeDeclaration(owner)) return false;
+  if (!isJsSourceFileName(ts.getSourceFileOfNode(member).fileName)) return false;
+  const checker = program.getTypeChecker();
+  const symbol = owner.name === undefined ? undefined : checker.getSymbolAtLocation(owner.name);
+  if (symbol === undefined) return false;
+  const seen = new Set<ts.Type>();
+  const reachesBuiltinMap = (type: ts.Type): boolean => {
+    const target = type.isTypeReference() ? type.getTarget() : type;
+    if (target === undefined || !target.isClassOrInterface() || seen.has(target)) return false;
+    seen.add(target);
+    const baseSymbol = target.getSymbol();
+    const name = baseSymbol === undefined ? undefined : String(baseSymbol.escapedName);
+    const declarations = baseSymbol?.declarations ?? [];
+    if (
+      (name === "Map" || name === "ReadonlyMap") &&
+      declarations.some((d) => program.isSourceFileDefaultLibrary(ts.getSourceFileOfNode(d)))
+    )
+      return true;
+    return checker.getBaseTypes(target).some(reachesBuiltinMap);
+  };
+  return checker.getBaseTypes(checker.getDeclaredTypeOfSymbol(symbol)).some(reachesBuiltinMap);
+};
+
 const jsMethodOverridesJsFamily = (
   node: ts.Node,
   _d: ts.Diagnostic,
@@ -1976,11 +2023,16 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   [
     2416,
     at(
-      jsMethodOverridesJsFamily,
+      (node, diagnostic, program) =>
+        jsMethodOverridesJsFamily(node, diagnostic, program) ||
+        jsMemberOfBuiltinMapSubclass(node, diagnostic, program),
       inCheckedJs(
         WIDEN(
-          "a JavaScript override family dispatches through one slot of the largest declared arity, with checked-dynamic parameters and results, so every call binds the arguments it supplies as Node does",
-          ["tests/corpus/js-override-family-signatures/main.ts"],
+          "a JavaScript override family dispatches through one slot of the largest declared arity, with checked-dynamic parameters and results, so every call binds the arguments it supplies as Node does; a JavaScript method of a class declared `extends Map` keeps its own body and signature, as Node dispatches on the instance's class",
+          [
+            "tests/corpus/js-override-family-signatures/main.ts",
+            "tests/corpus/js-map-subclass-method-signatures/main.js",
+          ],
         ),
       ),
     ),

@@ -8,6 +8,7 @@ import { programCreatesWrappers, WRAPPER_KIND_NUMBER } from "../primitive-wrappe
 import { boxedHandleReceiver } from "../handle-properties.js";
 import { lowerArrayClassInstanceOf } from "../builtins/array-classes.js";
 import { dateRootOf } from "../builtins/date-classes.js";
+import { mapRootOf } from "../builtins/map-classes.js";
 import { keyedHelperName } from "../stable-names.js";
 import { lowerWebStreamInstanceof } from "../builtins/web-streams-dyn.js";
 import { COMPRESSION_STREAM_CLASSES, WEB_STREAM_CLASSES } from "../../../ir/webstream-classes.js";
@@ -562,6 +563,19 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       };
     if (value.type.kind === collection)
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: value, loc }],
+        result: { kind: "boolLit", value: true, type: BOOL, loc },
+        type: BOOL,
+        loc,
+      };
+    // An instance of a class declared `extends Map` IS a Map.
+    if (
+      collection === "map" &&
+      value.type.kind === "object" &&
+      mapRootOf(lowerer.classes.get(value.type.className)) !== null
+    )
       return {
         kind: "seqExpr",
         stmts: [{ kind: "exprStmt", expr: value, loc }],

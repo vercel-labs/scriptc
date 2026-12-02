@@ -157,6 +157,29 @@ export function classSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSym
   }
   const wellKnown = wellKnownSymbolKeyOf(lowerer, key);
   if (wellKnown !== undefined) return wellKnown;
+  // `Symbol.for('nodejs.util.inspect.custom')` spelled directly in the
+  // computed key: the same registered symbol util.inspect.custom denotes,
+  // so the member takes its reserved inspect slot.
+  {
+    let call = key;
+    while (ts.isParenthesizedExpression(call)) call = call.expression;
+    if (
+      ts.isCallExpression(call) &&
+      !call.questionDotToken &&
+      call.arguments.nodes.length === 1 &&
+      ts.isPropertyAccessExpression(call.expression) &&
+      !call.expression.questionDotToken &&
+      call.expression.name.text === "for" &&
+      ts.isIdentifier(call.expression.expression) &&
+      lowerer.isStdlibGlobal(call.expression.expression, "Symbol")
+    ) {
+      const description = call.arguments.nodes[0]!;
+      if (ts.isStringLiteralLike(description) && description.text === INSPECT_CUSTOM_DESCRIPTION) {
+        const sym = lowerer.checker.getSymbolAtLocation(call.expression.expression);
+        if (sym) return symbolKeyOf(lowerer, sym, true, INSPECT_CUSTOM_DESCRIPTION);
+      }
+    }
+  }
   if (
     !ts.isIdentifier(key) &&
     (!ts.isPropertyAccessExpression(key) || key.questionDotToken || !ts.isIdentifier(key.name))

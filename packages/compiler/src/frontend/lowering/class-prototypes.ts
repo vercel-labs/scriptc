@@ -1,6 +1,7 @@
 import { dynUndefinedExpr, varRef } from "../../ir/build.js";
 import { builtinClassKind, builtinClassValue } from "./builtins/builtin-class-dyn.js";
 import * as ts from "../ts7/adapter.js";
+import { symbolIdentityValue, type ClassSymbolIdentity } from "./symbol-fields.js";
 import {
   BOOL,
   DYN,
@@ -1364,18 +1365,21 @@ function prototypeProtectedKeys(
           loc,
         });
       } else if (name.startsWith("%symbol:")) {
-        const entries: [ts.Symbol, string][] = owner.symbolMethods ? [...owner.symbolMethods] : [];
+        const entries: [ClassSymbolIdentity, string][] = owner.symbolMethods
+          ? [...owner.symbolMethods]
+          : [];
         const entry = entries.find(([, field]) => field === name);
-        const declaration = entry ? entry[0].valueDeclaration : undefined;
-        // A CommonJS key-table property holds its key in the table's global.
-        const tableKey =
-          declaration && ts.isPropertyAssignment(declaration)
-            ? lowerer.globalsBySymbol.get(entry![0])
-            : undefined;
-        if (tableKey) {
-          keys.push({ kind: "varRef", localId: tableKey.id, type: tableKey.type, loc });
+        // The runtime symbol: the binding's global, or the registry entry the
+        // identity names (every spelling of a registry key is one property).
+        const keyValue = entry === undefined ? null : symbolIdentityValue(lowerer, entry[0], loc);
+        if (keyValue !== null) {
+          keys.push(keyValue);
           continue;
         }
+        const declaration =
+          entry === undefined || typeof entry[0] === "string"
+            ? undefined
+            : entry[0].valueDeclaration;
         if (
           !declaration ||
           !ts.isVariableDeclaration(declaration) ||

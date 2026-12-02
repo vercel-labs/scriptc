@@ -94,6 +94,8 @@ import {
 } from "../lower-classes.js";
 import { usesStaticReceiver } from "../static-this.js";
 import { classSymbolKeyOf, symbolFieldDisplayName } from "../symbol-fields.js";
+import { literalRegistrySlot } from "../symbol-methods.js";
+import { lowerMethodValueSelector } from "../class-method-values.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import {
   assertedMemberRead,
@@ -463,6 +465,31 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   if (lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression))?.kind === "symbol") {
     const target = symbolFieldTarget(lowerer, expr);
     if (target) return lowerer.maybeNarrow(lowerer.fieldGetExpr(target, locOf(expr), expr), expr);
+    // Reading a symbol-keyed METHOD as a value (`const f = obj[Symbol.for(x)]`)
+    // answers the same method value the string spelling does.
+    {
+      const receiverType = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+      if (receiverType?.kind === "object") {
+        const methodInfo = lowerer.classes.get(receiverType.className);
+        const key = classSymbolKeyOf(lowerer, expr.argumentExpression);
+        const slot = key?.fieldName ?? literalRegistrySlot(lowerer, expr.argumentExpression);
+        if (methodInfo && slot !== null && lowerer.findMethodOn(methodInfo, slot) !== null) {
+          // The selector dispatches on the instance's class, so an override
+          // answers (a classMethodValue of the static class would not).
+          const methodValue = lowerMethodValueSelector(
+            lowerer,
+            expr.argumentExpression,
+            expr.expression,
+            methodInfo,
+            slot,
+            locOf(expr),
+          );
+          // The selector evaluates the receiver once; a side-effecting
+          // receiver (a call or a getter) must not run twice.
+          if (methodValue !== null) return lowerer.maybeNarrow(methodValue, expr);
+        }
+      }
+    }
     let receiver = lowerer.lowerExpr(expr.expression);
     // TextEncoder and TextDecoder define Symbol.toStringTag on their
     // prototypes as the class name.

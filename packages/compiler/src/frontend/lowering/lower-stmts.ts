@@ -1171,7 +1171,7 @@ export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): Ir
         // the statement never runs (Node parity: the construct never
         // executed) or it reports exactly what the compile fence would
         // have said.
-        if (deferFences && lowerer.diagSink === null) {
+        if (deferFences && lowerer.diagSink === null && !lowerer.hardFenceStmts.has(stmt)) {
           const fence = lowerer.deferToRuntimeFence(diagsBefore, stmt, {
             kind: "statement",
             fallback: {

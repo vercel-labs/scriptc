@@ -16,6 +16,7 @@ import { undefinedArmTag } from "../../ir/analysis.js";
 import { MAY_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
 import { arrayOf, NETSOCKET_T, STRING } from "../../ir/ir.js";
 import { mangleRecordNew, mangleRecordStruct } from "../mangle.js";
+import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 
@@ -456,29 +457,31 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     e.fn === "http.clientOnContinue"
   ) {
     // Adapter-free registrations: (recv, cb /moves/, once).
-    const entry = {
-      "net.serverOnClose": "scr_net_server_on_close",
-      "net.serverOnListening": "scr_net_server_on_listening",
-      "net.sockOnEnd": "scr_net_sock_on_end",
-      "net.sockOnClose": "scr_net_sock_on_close",
-      "net.sockOnConnect": "scr_net_sock_on_connect",
-      "net.sockOnTimeout": "scr_net_sock_on_timeout",
-      "net.sockOnDrain": "scr_net_sock_on_drain",
-      "net.sockOnReadable": "scr_net_sock_on_readable",
-      "net.sockOnReady": "scr_net_sock_on_ready",
-      "http.reqOnEnd": "scr_http_req_on_end",
-      "http.reqOnClose": "scr_http_req_on_close",
-      "http.reqOnAborted": "scr_http_req_on_aborted",
-      "http.resOnClose": "scr_http_res_on_close",
-      "http.resOnPrefinish": "scr_http_res_on_prefinish",
-      "http.resOnDrain": "scr_http_res_on_drain",
-      "http.clientOnDrain": "scr_http_client_on_drain",
-      "http.clientOnTimeout": "scr_http_client_on_timeout",
-      "http.clientOnClose": "scr_http_client_on_close",
-      "http.clientOnFinish": "scr_http_client_on_finish",
-      "http.clientOnAbort": "scr_http_client_on_abort",
-      "http.clientOnContinue": "scr_http_client_on_continue",
-    }[e.fn]!;
+    const entry = (
+      {
+        "net.serverOnClose": "scr_net_server_on_close",
+        "net.serverOnListening": "scr_net_server_on_listening",
+        "net.sockOnEnd": "scr_net_sock_on_end",
+        "net.sockOnClose": "scr_net_sock_on_close",
+        "net.sockOnConnect": "scr_net_sock_on_connect",
+        "net.sockOnTimeout": "scr_net_sock_on_timeout",
+        "net.sockOnDrain": "scr_net_sock_on_drain",
+        "net.sockOnReadable": "scr_net_sock_on_readable",
+        "net.sockOnReady": "scr_net_sock_on_ready",
+        "http.reqOnEnd": "scr_http_req_on_end",
+        "http.reqOnClose": "scr_http_req_on_close",
+        "http.reqOnAborted": "scr_http_req_on_aborted",
+        "http.resOnClose": "scr_http_res_on_close",
+        "http.resOnPrefinish": "scr_http_res_on_prefinish",
+        "http.resOnDrain": "scr_http_res_on_drain",
+        "http.clientOnDrain": "scr_http_client_on_drain",
+        "http.clientOnTimeout": "scr_http_client_on_timeout",
+        "http.clientOnClose": "scr_http_client_on_close",
+        "http.clientOnFinish": "scr_http_client_on_finish",
+        "http.clientOnAbort": "scr_http_client_on_abort",
+        "http.clientOnContinue": "scr_http_client_on_continue",
+      } as Record<IrLibFn, string>
+    )[e.fn]!;
     const args = e.args.map((a) => host.emitExpr(a));
     host.toHeap(args[1]!);
     host.declare(`declare void @${entry}(ptr, ptr, i1 zeroext)`);
@@ -719,15 +722,17 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     const undefTag = undefinedArmTag(e.type, host.unionsById);
     if (strTag < 0 || undefTag < 0)
       throw new InternalCompilerError(`llvm emitter bug: ${e.fn} union lacks its arms`);
-    const entry = {
-      "net.sockRemoteAddress": "scr_net_sock_remote_address",
-      "http.reqHeader": "scr_http_req_header",
-      "http.reqTrailer": "scr_http_req_trailer",
-      "http.resGetHeader": "scr_http_res_get_header",
-      "http.clientGetHeader": "scr_http_client_get_header",
-      "http.reqStatusMessage": "scr_http_req_status_message",
-      "http.resStatusMsgGet": "scr_http_res_status_msg_get",
-    }[e.fn]!;
+    const entry = (
+      {
+        "net.sockRemoteAddress": "scr_net_sock_remote_address",
+        "http.reqHeader": "scr_http_req_header",
+        "http.reqTrailer": "scr_http_req_trailer",
+        "http.resGetHeader": "scr_http_res_get_header",
+        "http.clientGetHeader": "scr_http_client_get_header",
+        "http.reqStatusMessage": "scr_http_req_status_message",
+        "http.resStatusMsgGet": "scr_http_res_status_msg_get",
+      } as Record<IrLibFn, string>
+    )[e.fn]!;
     const args = e.args.map((a) => host.emitExpr(a));
     const argList = args.map((a) => `${host.llType(a.type)} ${a.name}`).join(", ");
     host.declare(`declare ptr @${entry}(${args.map((a) => host.llType(a.type)).join(", ")})`);
@@ -956,12 +961,14 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
           : cbT.params.length === 0
             ? "scr_child_err_thunk0"
             : "scr_child_err_thunk_error";
-    const entry = {
-      "http.clientOnResponse": "scr_http_client_on_response",
-      "http.clientOnInformation": "scr_http_client_on_information",
-      "http.clientOnError": "scr_http_client_on_error",
-      "http.reqOnError": "scr_http_req_on_error",
-    }[e.fn]!;
+    const entry = (
+      {
+        "http.clientOnResponse": "scr_http_client_on_response",
+        "http.clientOnInformation": "scr_http_client_on_information",
+        "http.clientOnError": "scr_http_client_on_error",
+        "http.reqOnError": "scr_http_req_on_error",
+      } as Record<IrLibFn, string>
+    )[e.fn]!;
     host.declare(`declare void @${adapter}(ptr, ptr)`);
     host.declare(`declare void @${entry}(ptr, ptr, ptr, i1 zeroext)`);
     B.line(

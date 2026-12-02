@@ -57,6 +57,59 @@ describe("TypeScript MessagePack wire framing", () => {
     expect(io.closes()).toBe(1);
   });
 
+  test("names the server process when the transport reports its exit", () => {
+    const io = memory();
+    const wire = new Ts7Wire({ ...io.io, pid: 4242, serverExited: () => true });
+    expect(() => wire.read()).toThrow(
+      "unexpected end of stream: the TypeScript server process (pid 4242) has exited",
+    );
+  });
+
+  test("keeps the plain message when the server was alive or the probe failed", () => {
+    const probes = [
+      () => false,
+      () => {
+        throw new Error("no process table");
+      },
+    ];
+    for (const serverExited of probes) {
+      const io = memory();
+      const wire = new Ts7Wire({ ...io.io, pid: 4242, serverExited });
+      expect(() => wire.read()).toThrow(/unexpected end of stream$/);
+    }
+  });
+
+  test("waits briefly for a closed channel's server exit to become observable", () => {
+    const io = memory();
+    let probes = 0;
+    const wire = new Ts7Wire({
+      ...io.io,
+      pid: 4242,
+      // The pipe closed a moment before the process was reaped.
+      serverExited: () => ++probes > 2,
+    });
+    const start = performance.now();
+    expect(() => wire.read()).toThrow(
+      "unexpected end of stream: the TypeScript server process (pid 4242) has exited",
+    );
+    expect(probes).toBeGreaterThan(2);
+    expect(performance.now() - start).toBeGreaterThanOrEqual(15);
+  });
+
+  test("a server that never exits keeps the plain message, and the wait is bounded", () => {
+    const io = memory();
+    const wire = new Ts7Wire({ ...io.io, pid: 4242, serverExited: () => false });
+    const start = performance.now();
+    expect(() => wire.read()).toThrow(/unexpected end of stream$/);
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
+  test("does not name a process the transport cannot identify", () => {
+    const io = memory();
+    const wire = new Ts7Wire({ ...io.io, serverExited: () => true });
+    expect(() => wire.read()).toThrow(/unexpected end of stream$/);
+  });
+
   test("coalesces small frames and keeps large payloads on the direct path", () => {
     const channel = memory();
     const transfer = channel.io.write;

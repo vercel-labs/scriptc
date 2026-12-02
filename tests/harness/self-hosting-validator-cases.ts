@@ -348,8 +348,10 @@ export function validatorCases(): ValidatorCase[] {
       );
     }
   }
-  const unsupportedElement: IrType = { kind: "child" };
-  for (const value of [F64, mapOf(STRING, F64), unsupportedElement]) {
+  // A spawned child is one handle for its whole life and compares by
+  // identity, so it is a supported Set element and Map key since #4447.
+  const supportedElement: IrType = { kind: "child" };
+  for (const value of [F64, mapOf(STRING, F64), supportedElement]) {
     add(
       `map valueSet ${value.kind}`,
       (m) => {
@@ -365,9 +367,7 @@ export function validatorCases(): ValidatorCase[] {
           }),
         ];
       },
-      value.kind === "f64" || value.kind === "map"
-        ? undefined
-        : `mapIntrinsic valueSet element kind ${value.kind}`,
+      undefined,
     );
   }
   add(

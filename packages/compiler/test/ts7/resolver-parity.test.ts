@@ -105,6 +105,17 @@ function specifiersOf(file: string): string[] {
   return [...out];
 }
 
+/** scriptc answers the declaration beside a package's runtime file when the
+ * package's exports map names no types condition (resolve.ts's
+ * withSiblingTypes); 5.9.3 answers that runtime file. Parity holds over the
+ * sibling-declaration answer: the runtime file is what compiles either way,
+ * and the declaration is what types it. */
+function siblingDeclarationOf(runtime: string | null, ours: string | null): boolean {
+  if (runtime === null || ours === null || !/\.(mjs|cjs|js)$/.test(runtime)) return false;
+  const stem = runtime.replace(/\.(mjs|cjs|js)$/, "");
+  return ours === `${stem}.d.ts` || ours === `${stem}.d.mts` || ours === `${stem}.d.cts`;
+}
+
 test("relative and bare specifiers across the whole test tree resolve identically", () => {
   clearResolveCaches();
   const files = sweepFiles();
@@ -160,11 +171,11 @@ test("relative and bare specifiers across the whole test tree resolve identicall
       const theirs = reference && reference.isExternalLibraryImport ? reference : null;
       const oursFile = ours?.typesFile ?? null;
       const theirsFile = theirs?.resolvedFileName ?? null;
-      if (oursFile !== theirsFile) {
+      if (oursFile !== theirsFile && !siblingDeclarationOf(theirsFile, oursFile)) {
         failures.push(`${file} '${spec}': ours=${oursFile} ts5=${theirsFile}`);
         continue;
       }
-      if (theirs !== null && ours !== null) {
+      if (theirs !== null && ours !== null && oursFile === theirsFile) {
         const theirName = theirs.packageId?.name;
         if (theirName !== undefined && ours.packageName !== theirName) {
           failures.push(`${file} '${spec}': packageName ours=${ours.packageName} ts5=${theirName}`);

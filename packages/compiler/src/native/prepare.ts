@@ -243,7 +243,16 @@ function equivalentFrontendInput(
   if (match.changed.length === 0) return { reason: null };
   // A warning's location is offsets into its file, and its text can name a
   // file with them. Every path a warning holds is spelled in its JSON.
-  const warnings = JSON.stringify(stale.input.warnings ?? []);
+  // SC6107 is strict mode's finding, reported only when the build asks for
+  // it (index.ts withCompileWarnings, and the command's own filter); an
+  // ordinary build's warning ledger carries it so a --strict build answered
+  // from the cache entry still sees it (executable/prepare.ts), but it must
+  // not make an ordinary build rebuild on an edit of a file it names.
+  const warnings = JSON.stringify(
+    (stale.input.warnings ?? []).filter(
+      (warning) => options.strict === true || warning.code !== "SC6107",
+    ),
+  );
   const warned = match.changed.find(({ path }) =>
     warnings.includes(JSON.stringify(path).slice(1, -1)),
   );

@@ -494,7 +494,10 @@ function writeTargetOf(lowerer: Lowerer, expr: ts.Expression): WriteTarget | nul
 /** A built-in member the runtime models as program state: assigning it is
  * what the member is for, and compiled code reads the assigned value. */
 function isAssignableState(target: { owner: string; member: string }): boolean {
-  return target.owner === "Error" && target.member === "stackTraceLimit";
+  return (
+    target.owner === "Error" &&
+    (target.member === "stackTraceLimit" || target.member === "prepareStackTrace")
+  );
 }
 
 /** Whether a read of the member always answers a value that is neither
@@ -1074,4 +1077,32 @@ export function isBuiltinPolyfillEarlyExit(
       return true;
     }
   return false;
+}
+
+/** The builtin members the program's sources write (assign, define, delete),
+ * collected once per lowerer: a static answer (a `typeof` fold, a namespace
+ * member read) must not stand in for a member the program replaced. */
+const writtenMemberKeys = new WeakMap<Lowerer, ReadonlySet<string>>();
+
+/** Whether the program may have replaced `owner.member` anywhere in its
+ * sources. Cached: the first query walks every source once. */
+export function builtinMemberMayBeWritten(
+  lowerer: Lowerer,
+  owner: string,
+  member: string,
+): boolean {
+  let keys = writtenMemberKeys.get(lowerer);
+  if (keys === undefined) {
+    const found = new Set<string>();
+    const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
+    for (const file of files)
+      ts.walkPreorder(file, (node) => {
+        const write = builtinMemberWriteOf(lowerer, node);
+        if (write !== null) found.add(`${write.owner} ${write.member}`);
+        return undefined;
+      });
+    keys = found;
+    writtenMemberKeys.set(lowerer, keys);
+  }
+  return keys.has(`${owner} ${member}`);
 }

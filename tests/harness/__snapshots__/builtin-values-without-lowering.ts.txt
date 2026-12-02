@@ -21,32 +21,32 @@ builtin-values-without-lowering.ts:8:30 - error SC2020: 'escape' is part of the 
   7 | const inferred = { json: JSON };
   8 | const loose: any = { escape: escape };
     |                              ^~~~~~
-  9 | const timers: Record<string, unknown> = { setTimeout };
+  9 | const escaped: Record<string, unknown> = { unescape };
 
   hint: the type checker sees the full standard library, but only the supported surface compiles (https://scriptc.dev/limitations)
 
-builtin-values-without-lowering.ts:9:43 - error SC2020: 'setTimeout' is part of the standard library types but has no scriptc lowering yet
+builtin-values-without-lowering.ts:9:44 - error SC2020: 'unescape' is part of the standard library types but has no scriptc lowering yet
 
    8 | const loose: any = { escape: escape };
-   9 | const timers: Record<string, unknown> = { setTimeout };
-     |                                           ^~~~~~~~~~
+   9 | const escaped: Record<string, unknown> = { unescape };
+     |                                            ^~~~~~~~
   10 | const list: any[] = [Array, parseInt];
 
   hint: the type checker sees the full standard library, but only the supported surface compiles (https://scriptc.dev/limitations)
 
 builtin-values-without-lowering.ts:10:22 - error SC2020: 'Array' is part of the standard library types but has no scriptc lowering yet
 
-   9 | const timers: Record<string, unknown> = { setTimeout };
+   9 | const escaped: Record<string, unknown> = { unescape };
   10 | const list: any[] = [Array, parseInt];
      |                      ^~~~~
-  11 | console.log(inferred, loose, timers, list, take(process));
+  11 | console.log(inferred, loose, escaped, list, take(process));
 
   hint: the type checker sees the full standard library, but only the supported surface compiles (https://scriptc.dev/limitations)
 
 builtin-values-without-lowering.ts:11:13 - error SC2004: uses of 'inferred' inherit the blocker on its declaration
 
   10 | const list: any[] = [Array, parseInt];
-  11 | console.log(inferred, loose, timers, list, take(process));
+  11 | console.log(inferred, loose, escaped, list, take(process));
      |             ^~~~~~~~
   12 | 
 

@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/namespace-cross-file-class-write/state.cjs",
+  "<repo>/tests/corpus/namespace-cross-file-class-write/main.cjs"
+ ],
+ "diags": []
+}

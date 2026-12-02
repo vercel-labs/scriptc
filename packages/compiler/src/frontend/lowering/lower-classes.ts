@@ -3,7 +3,7 @@ import {
   iteratorPrototypeExpr,
   lowerIteratorNew,
 } from "./iterator-prototype.js";
-import { bindingNeverReassigned } from "../binding-writes.js";
+import { bindingNeverReassigned, writtenOutsideFile } from "../binding-writes.js";
 import { lowerWrapperNew } from "./primitive-wrappers.js";
 import {
   lowerAsyncLocalStorageOptions,
@@ -9864,9 +9864,43 @@ export function lowerStaticMethodCall(
     const member = nsMemberIdentOf(lowerer, access.expression);
     const symbol = member ? lowerer.resolveValueSymbol(member) : null;
     const info = symbol ? lowerer.classBySymbol.get(symbol) : undefined;
-    if (info && info.classDecorators?.valueGlobalId === undefined) {
-      if (symbol) fenceEarlyNsMemberRef(lowerer, access.expression, symbol);
-      return staticCallOn(lowerer, call, access, info, false);
+    if (info && symbol && info.classDecorators?.valueGlobalId === undefined) {
+      const homeDecl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+      const home = homeDecl ? ts.getSourceFileOfNode(homeDecl) : ts.getSourceFileOfNode(access);
+      if (!writtenOutsideFile(lowerer.bindingScope(), symbol, home, access.expression.name.text)) {
+        fenceEarlyNsMemberRef(lowerer, access.expression, symbol);
+        return staticCallOn(lowerer, call, access, info, false);
+      }
+      // Another module may have replaced the export. Read the namespace
+      // object's property at run time and call through that value, as
+      // JavaScript does; the compile-time class is only the initializer.
+      const nsValue = lowerer.lowerExpr(access.expression.expression);
+      if (nsValue.type.kind === "dyn" || lowerer.dynConvertible(nsValue.type)) {
+        const recv = nsValue.type.kind === "dyn" ? nsValue : lowerer.coerceToExpected(nsValue, DYN);
+        const member: IrExpr = {
+          kind: "dynKeyGet",
+          value: recv,
+          key: {
+            kind: "strLit",
+            value: access.expression.name.text,
+            type: STRING,
+            loc: locOf(access),
+          },
+          type: DYN,
+          loc: locOf(access),
+        };
+        const invoked: IrExpr = {
+          kind: "dynInvoke",
+          recv: member,
+          method: access.name.text,
+          calleeName: ts.getTextOfNode(access),
+          args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+          type: DYN,
+          loc: locOf(call),
+        };
+        const resultType = lowerer.irTypeOf(call);
+        return resultType.kind === "void" ? invoked : lowerer.coerceInto(call, invoked, resultType);
+      }
     }
   }
   // `module.exports.describe()` in a module whose whole export IS a

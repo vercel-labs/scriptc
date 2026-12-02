@@ -16,6 +16,10 @@ import * as ts from "./ts7/adapter.js";
 export interface BindingScope {
   readonly neverReassignedCache: Map<ts.Symbol, boolean>;
   resolveValueSymbol(ident: ts.Identifier): ts.Symbol | null | undefined;
+  /** The program's source files, for writes another module makes through an
+   * exported namespace object (`ns.Cls = X`). Absent scans the declaring
+   * file only. */
+  readonly sourceFiles?: () => readonly ts.SourceFile[];
 }
 
 /** True when nothing in `sym`'s DECLARING FILE ever writes it after the
@@ -34,9 +38,40 @@ export function bindingNeverReassigned(
 ): boolean {
   const cached = scope.neverReassignedCache.get(sym);
   if (cached !== undefined) return cached;
-  const written = fileWritesBinding(sym, ts.getSourceFileOfNode(decl), resolve);
+  const own = ts.getSourceFileOfNode(decl);
+  let written = fileWritesBinding(sym, own, resolve);
+  if (!written && scope.sourceFiles !== undefined) {
+    // A qualified member write names the binding from another module; only
+    // files that spell the name can contain one.
+    const name = ts.symbolName(sym);
+    for (const file of scope.sourceFiles()) {
+      if (file === own || !file.text.includes(name)) continue;
+      if (fileWritesBinding(sym, file, resolve)) {
+        written = true;
+        break;
+      }
+    }
+  }
   scope.neverReassignedCache.set(sym, !written);
   return !written;
+}
+
+/** Whether a file other than `home` writes `sym` through a namespace or
+ * module object (`ns.I = X`), where the member is spelled differently from
+ * the binding's own name. Files that do not spell `spelled` cannot carry
+ * one. */
+export function writtenOutsideFile(
+  scope: BindingScope,
+  sym: ts.Symbol,
+  home: ts.SourceFile,
+  spelled: string,
+): boolean {
+  if (scope.sourceFiles === undefined) return false;
+  for (const file of scope.sourceFiles()) {
+    if (file === home || !file.text.includes(spelled)) continue;
+    if (fileWritesBinding(sym, file, (ident) => scope.resolveValueSymbol(ident))) return true;
+  }
+  return false;
 }
 
 /** True when something in `file` writes `sym` (the writes

@@ -4309,6 +4309,7 @@ bool scr_dyn_perf_handle_is(const ScrDyn *value, double which) {
 }
 
 static bool scr_dyn_error_view_on_error_prototype(const ScrDyn *object);
+static bool scr_errdyn_view_prototype_unchanged(const ScrDyn *object);
 static const ScrDynTypedRecordOps *scr_typed_ref_plain_record(const ScrDyn *d);
 static bool scr_typed_ref_plain_array(const ScrDyn *d);
 static const ScrDynTypedRecordOps *scr_typed_ref_record_ops(const ScrDyn *d);
@@ -4433,9 +4434,11 @@ ScrDyn *scr_dyn_primitive_prototype(double kind) {
 
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object == scr_builtin_object_prototype) return scr_dyn_new_null();
-  if (object->kind == SCR_DYN_OBJ) {
+  if (object->kind == SCR_DYN_OBJ && scr_errdyn_view_prototype_unchanged(object)) {
     /* scr_errdyn_err_of answers +1: release it before returning the
-     * prototype it selected. */
+     * prototype it selected. A view whose [[Prototype]] Object.setPrototypeOf
+     * replaced is not this answer: the replacement falls through to the
+     * object arm below. */
     ScrError *view_error = scr_errdyn_err_of(object);
     if (view_error) {
       ScrDyn *prototype = scr_dyn_error_prototype_for_kind(scr_error_kind_of_vt(view_error->vt));
@@ -15174,6 +15177,18 @@ static void scr_error_dyn_add_stack(ScrDyn *d) {
   entry->enumerable = false;
 }
 
+/* Whether `object` is a cached error fields-view whose [[Prototype]] is
+ * still the one the view was built with. Object.setPrototypeOf replaces it
+ * in the node itself, and the replacement — not the class prototype — is
+ * then the answer. */
+static bool scr_errdyn_view_prototype_unchanged(const ScrDyn *object) {
+  if (object->null_proto) return false;
+  size_t hit = scr_errdyn_find(object, false);
+  if (hit == SIZE_MAX) return false;
+  const ScrErrDynEnt *ent = &scr_errdyn_cache[hit];
+  return ent->fields_view && object->prototype == ent->view_prototype;
+}
+
 /* Whether `object` is the view scr_error_dyn_fields built for an error
  * created as an Error (not a subclass or another error kind) and its
  * prototype is still the one the view started with. Such an error's
@@ -15241,7 +15256,18 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   /* Node lists `stack` first among an error's own properties. */
   scr_error_dyn_add_stack(d);
   bool domex = e->vt == &scr_error_vts[SCR_ERR_DOMEX];
-  if (!e->name_present || !e->message_present || domex) {
+  int kind = scr_error_kind_of_vt(e->vt);
+  bool standard = !domex && (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+  if (standard) {
+    /* A standard error class's prototype is the shared object the class
+     * answers: the view chains to it, so a write the program makes to
+     * TypeError.prototype reaches the instance, and getPrototypeOf agrees
+     * with the lookup chain. The shared object already carries name and
+     * message, so no per-instance copy is needed. */
+    ScrDyn *prototype = scr_dyn_error_prototype_for_kind(kind);
+    scr_dyn_release(scr_dyn_set_prototype(d, prototype));
+    scr_dyn_release(prototype);
+  } else if (domex || !e->name_present || !e->message_present) {
     ScrDyn *prototype = scr_dyn_new_obj();
     if (!e->name_present) {
       scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(e->name));

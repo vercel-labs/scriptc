@@ -18285,6 +18285,11 @@ export class Lowerer {
    * the same capture-free trap-function construction, while statement
    * targets return the fence inline. Null means the conversion was not
    * eligible (probe mode, no diagnostic/fallback, or an ICE). */
+  /** Diagnostics that fence a parameter boundary, not a compiler gap: the
+   * deferred fence they become throws a TypeError (Node's class for a value
+   * outside a declared parameter type) instead of the generic Error. */
+  readonly typeErrorFenceDiags = new Set<ScrDiagnostic>();
+
   deferToRuntimeFence(
     diagsBefore: number,
     node: ts.Node,
@@ -18372,6 +18377,9 @@ export class Lowerer {
       message: bareMessage
         ? baseMessage
         : `${baseMessage} [${code} at ${messageLoc.file}:${pos.line + 1}]`,
+      ...(first !== undefined && this.typeErrorFenceDiags.has(first)
+        ? { errorClass: "type" as const }
+        : {}),
       loc,
     };
   }
@@ -18556,6 +18564,21 @@ export class Lowerer {
     const diag = unsupportedDiag(code, locOf(node), featureOverride, hintOverride);
     if (reason !== undefined) diag.reason = reason;
     this.pushDiag(diag);
+    throw new PoisonError();
+  }
+
+  /** An unsupported parameter boundary (a value outside a declared
+   * parameter type): the deferred fence throws a TypeError, Node's class
+   * for the same mistake, instead of the generic Error. */
+  unsupportedTypeError(
+    code: keyof typeof UNSUPPORTED & DiagnosticCode,
+    node: ts.Node,
+    featureOverride?: string,
+    hintOverride?: string,
+  ): never {
+    const diag = unsupportedDiag(code, locOf(node), featureOverride, hintOverride);
+    this.pushDiag(diag);
+    this.typeErrorFenceDiags.add(diag);
     throw new PoisonError();
   }
 
@@ -20331,14 +20354,14 @@ export class Lowerer {
     // diagnostic, not the record one. Arm-into-union coercions were already
     // wrapped by coerceToExpected before this check runs.
     if (containsUnion(actual) || containsUnion(expected)) {
-      this.pushDiag(
-        unionMismatchDiag(
-          this.fmt(expected),
-          this.fmt(actual),
-          locOf(node),
-          this.unionWidthAmbiguity(actual, expected) ?? undefined,
-        ),
+      const unionDiag = unionMismatchDiag(
+        this.fmt(expected),
+        this.fmt(actual),
+        locOf(node),
+        this.unionWidthAmbiguity(actual, expected) ?? undefined,
       );
+      this.pushDiag(unionDiag);
+      this.typeErrorFenceDiags.add(unionDiag);
       throw new PoisonError();
     }
     if (containsRecord(actual) || containsRecord(expected)) {
@@ -20349,9 +20372,14 @@ export class Lowerer {
         actual.kind === "record" && expected.kind === "record"
           ? (this.describeRecordWidthBlocker(actual.shapeId, expected.shapeId) ?? undefined)
           : this.promiseIntoThenableRecord(actual, expected);
-      this.pushDiag(
-        recordShapeMismatchDiag(this.fmt(expected), this.fmt(actual), locOf(node), detail),
+      const recordDiag = recordShapeMismatchDiag(
+        this.fmt(expected),
+        this.fmt(actual),
+        locOf(node),
+        detail,
       );
+      this.pushDiag(recordDiag);
+      this.typeErrorFenceDiags.add(recordDiag);
       throw new PoisonError();
     }
     // Instances of two unrelated classes: class identity is nominal here,
@@ -20393,7 +20421,7 @@ export class Lowerer {
     // Promise reject called with a non-Error reason, clean under the lib's
     // `reason?: any`). The honest fence; silence would hand the emitter a
     // reinterpret and the validator an ICE.
-    this.unsupported(
+    this.unsupportedTypeError(
       "SC1090",
       node,
       `'${this.fmt(actual)}' values where '${this.fmt(expected)}' is expected`,

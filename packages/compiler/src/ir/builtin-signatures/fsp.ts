@@ -155,6 +155,10 @@ export const fspSignatures = defineLibFnSignatures({
   },
   "fsp.stat": { argTypes: [STRING], result: { kind: "promise", inner: STATS_T } },
   "fsp.realpath": { argTypes: [STRING], result: { kind: "promise", inner: STRING } },
+  /** `fs.promises.realpath(path, options)`: the synchronous option ladder
+   * behind a settled promise. A getter's throw becomes the promise's
+   * rejection, as Node's async entry point rejects rather than throws. */
+  "fsp.realpathDyn": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },
   "fsp.lstat": { argTypes: [STRING], result: { kind: "promise", inner: STATS_T } },
   /** fs.promises.stat/lstat(path, options): bigint and throwIfNoEntry are
    * read at run time by the ladder the synchronous forms use; the call's

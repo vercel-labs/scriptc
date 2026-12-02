@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/6599-child-remove-all-listeners-typed.ts"
+ ],
+ "diags": []
+}

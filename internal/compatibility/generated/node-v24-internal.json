@@ -30662,6 +30662,7 @@
           "tests/corpus/diagnostics-channel-console.cjs",
           "tests/corpus/diagnostics-channel-store-mutation.cjs",
           "tests/corpus/diagnostics-channel-store-order.cjs",
+          "tests/corpus/http-server-diagnostics-channels.ts",
           "tests/corpus/http2-server-file-error-channel.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
           "tests/corpus/http2-stream-diagnostics-channels.ts",
@@ -31379,8 +31380,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.request.start'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31402,8 +31406,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.response.created'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31425,8 +31432,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http.server.response.finish'",
+        "tests": [
+          "tests/corpus/http-server-diagnostics-channels.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -47638,10 +47648,8 @@
           "tests/corpus/5450-fs-glob-validation.js",
           "tests/corpus/5451-fs-promises-glob.ts",
           "tests/corpus/5452-fs-glob-callback.ts",
-          "tests/corpus/5540-fs-callback-forms.cjs",
           "tests/corpus/5541-fs-stats-fields.cjs",
           "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts",
           "tests/corpus/5544-fs-opendir.cjs",
           "tests/corpus/5545-fs-options-encoding.cjs",
           "tests/corpus/5546-fs-read-stream.cjs",
@@ -47683,7 +47691,6 @@
           "tests/corpus/fs-lchmod.cjs",
           "tests/corpus/fs-links-times.cjs",
           "tests/corpus/fs-mkdtemp-disposable.ts",
-          "tests/corpus/fs-native-realpath.ts",
           "tests/corpus/fs-open-as-blob.ts",
           "tests/corpus/fs-opendir-buffer-size-uncaught.cjs",
           "tests/corpus/fs-opendir-callbacks.ts",
@@ -47693,9 +47700,11 @@
           "tests/corpus/fs-promises-watch.ts",
           "tests/corpus/fs-read-file-sync-option-errors.cjs",
           "tests/corpus/fs-read-file-sync-options-typed.ts",
+          "tests/corpus/fs-read-write-overloads.cjs",
           "tests/corpus/fs-readdir-callback-options.ts",
           "tests/corpus/fs-readdir-encodings.ts",
           "tests/corpus/fs-readdir-recursive-types.ts",
+          "tests/corpus/fs-realpath-forms.ts",
           "tests/corpus/fs-realpath-native-callback.cjs",
           "tests/corpus/fs-stat-callback-ladder.cjs",
           "tests/corpus/fs-stat-callback-options.cjs",
@@ -47715,12 +47724,14 @@
           "tests/corpus/fs-write-callback-options.cjs",
           "tests/corpus/fs-write-options.ts",
           "tests/corpus/fs-write-stored-options.ts",
+          "tests/corpus/fsp-content-ops.cjs",
+          "tests/corpus/fsp-dir-statfs-ops.cjs",
+          "tests/corpus/fsp-options-forms.cjs",
+          "tests/corpus/fsp-path-ops.cjs",
           "tests/corpus/node24-fs-callback-numeric-flags.cjs",
           "tests/corpus/node24-fs-links-callbacks.cjs",
           "tests/corpus/node24-fs-links-errors.cjs",
           "tests/corpus/node24-fs-links-options.cjs",
-          "tests/corpus/node24-fs-links-promise-errors.cjs",
-          "tests/corpus/node24-fs-links-promises.ts",
           "tests/corpus/node24-fs-mkdir-sync.ts",
           "tests/corpus/node24-fs-modes-sync.ts",
           "tests/corpus/node24-fs-open-sync.ts",
@@ -48661,11 +48672,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.access",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.access",
         "tests": [
-          "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -48688,11 +48698,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.appendFile",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.appendFile",
         "tests": [
-          "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts"
+          "tests/corpus/fsp-content-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -48715,21 +48724,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.chmod",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.chmod",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -48752,11 +48750,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.chown",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.chown",
         "tests": [
-          "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -48779,12 +48776,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.copyFile",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.copyFile",
         "tests": [
-          "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts",
-          "tests/corpus/8427-fs-copyfile-writefile-flags.ts"
+          "tests/corpus/fsp-content-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -48895,11 +48890,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.lchown",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.lchown",
         "tests": [
-          "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -48922,11 +48916,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.lutimes",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.lutimes",
         "tests": [
-          "tests/corpus/node24-fs-timestamps-promises.ts",
-          "tests/corpus/node24-fs-timestamps-symlinks.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -48949,12 +48942,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.link",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.link",
         "tests": [
-          "tests/corpus/node24-fs-links-promises.ts",
-          "tests/corpus/node24-fs-links-promise-errors.cjs",
-          "tests/fixtures/node-types/fs-links.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -48977,10 +48968,11 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fsPromises.lstat",
         "tests": [
-          "tests/corpus/2941-fsp-lstat-identity.ts"
+          "tests/corpus/2941-fsp-lstat-identity.ts",
+          "tests/corpus/fsp-options-forms.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49003,21 +48995,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.mkdir",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.mkdir",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fsp-options-forms.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49040,11 +49021,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.mkdtemp",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.mkdtemp",
         "tests": [
-          "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts"
+          "tests/corpus/fsp-options-forms.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49093,21 +49073,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.open",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.open",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fsp-options-forms.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49130,10 +49099,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.opendir",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.opendir",
         "tests": [
-          "tests/corpus/5544-fs-opendir.cjs"
+          "tests/corpus/fsp-dir-statfs-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49156,12 +49125,13 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fsPromises.readdir",
         "tests": [
           "tests/corpus/2942-fsp-readdir-dirent.ts",
           "tests/corpus/fs-readdir-encodings.ts",
-          "tests/corpus/fs-readdir-recursive-types.ts"
+          "tests/corpus/fs-readdir-recursive-types.ts",
+          "tests/corpus/fsp-options-forms.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49184,21 +49154,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.readFile",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.readFile",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fsp-content-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49221,13 +49180,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.readlink",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.readlink",
         "tests": [
-          "tests/corpus/node24-fs-links-promises.ts",
-          "tests/corpus/node24-fs-links-options.cjs",
-          "tests/corpus/node24-fs-links-promise-errors.cjs",
-          "tests/fixtures/node-types/fs-links.ts"
+          "tests/corpus/fsp-options-forms.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49276,21 +49232,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.rename",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.rename",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49313,11 +49258,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.rmdir",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.rmdir",
         "tests": [
-          "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49340,21 +49284,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.rm",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.rm",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fsp-options-forms.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49377,21 +49310,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.stat",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.stat",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fsp-options-forms.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49414,13 +49336,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.statfs",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.statfs",
         "tests": [
-          "tests/corpus/node24-fs-statfs.ts",
-          "tests/corpus/node24-fs-statfs-options.cjs",
-          "tests/corpus/node24-fs-statfs-errors.cjs",
-          "tests/fixtures/node-types/fs-statfs.ts"
+          "tests/corpus/fsp-dir-statfs-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49443,13 +49362,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.symlink",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.symlink",
         "tests": [
-          "tests/corpus/node24-fs-links-promises.ts",
-          "tests/corpus/node24-fs-links-options.cjs",
-          "tests/corpus/node24-fs-links-promise-errors.cjs",
-          "tests/fixtures/node-types/fs-links.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49472,11 +49388,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.truncate",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.truncate",
         "tests": [
-          "tests/corpus/5542-fs-promises-parity.cjs",
-          "tests/corpus/5543-fs-promises-typed.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49499,21 +49414,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.unlink",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.unlink",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49536,10 +49440,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.utimes",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.utimes",
         "tests": [
-          "tests/corpus/node24-fs-timestamps-promises.ts"
+          "tests/corpus/fsp-path-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -49589,14 +49493,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.promises.writeFile",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fsPromises.writeFile",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/8427-fs-copyfile-writefile-flags.ts"
+          "tests/corpus/fsp-content-ops.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -50481,12 +50381,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fs.read",
         "tests": [
-          "tests/corpus/5548-fs-callback-arguments.cjs",
-          "tests/corpus/5549-fs-callback-option-checks.cjs",
-          "tests/corpus/fs-readdir-callback-options.ts"
+          "tests/corpus/fs-read-write-overloads.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -50509,12 +50407,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fs.read",
         "tests": [
-          "tests/corpus/5548-fs-callback-arguments.cjs",
-          "tests/corpus/5549-fs-callback-option-checks.cjs",
-          "tests/corpus/fs-readdir-callback-options.ts"
+          "tests/corpus/fs-read-write-overloads.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -50537,12 +50433,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fs.read",
         "tests": [
-          "tests/corpus/5548-fs-callback-arguments.cjs",
-          "tests/corpus/5549-fs-callback-option-checks.cjs",
-          "tests/corpus/fs-readdir-callback-options.ts"
+          "tests/corpus/fs-read-write-overloads.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -50723,12 +50617,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fs.realpath",
         "tests": [
-          "tests/corpus/5548-fs-callback-arguments.cjs",
-          "tests/corpus/5549-fs-callback-option-checks.cjs",
-          "tests/corpus/fs-readdir-callback-options.ts"
+          "tests/corpus/fs-realpath-forms.ts"
         ]
       },
       "anchorSource": "exact"
@@ -50751,10 +50643,11 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fs.realpath.native",
         "tests": [
-          "tests/corpus/fs-realpath-native-callback.cjs"
+          "tests/corpus/fs-realpath-native-callback.cjs",
+          "tests/corpus/fs-realpath-forms.ts"
         ]
       },
       "anchorSource": "exact"
@@ -51232,12 +51125,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fs.write",
         "tests": [
-          "tests/corpus/5548-fs-callback-arguments.cjs",
-          "tests/corpus/5549-fs-callback-option-checks.cjs",
-          "tests/corpus/fs-readdir-callback-options.ts"
+          "tests/corpus/fs-read-write-overloads.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -51260,12 +51151,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fs.write",
         "tests": [
-          "tests/corpus/5548-fs-callback-arguments.cjs",
-          "tests/corpus/5549-fs-callback-option-checks.cjs",
-          "tests/corpus/fs-readdir-callback-options.ts"
+          "tests/corpus/fs-read-write-overloads.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -51288,10 +51177,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.fs.write",
         "tests": [
-          "tests/corpus/5540-fs-callback-forms.cjs"
+          "tests/corpus/fs-read-write-overloads.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -52363,21 +52252,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.realpathSync",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fs.realpathSync",
         "tests": [
-          "tests/corpus/1403-buffer-fs.ts",
-          "tests/corpus/2595-fs-arg-ladders.cjs",
-          "tests/corpus/2919-fs-function-values.ts",
-          "tests/corpus/2920-fs-promises-function-values.ts",
-          "tests/corpus/fs-exists-optional-path.ts",
-          "tests/corpus/fs-write-options.ts",
-          "tests/corpus/node24-fs-callback-numeric-flags.cjs",
-          "tests/corpus/node24-fs-mkdir-sync.ts",
-          "tests/corpus/node24-fs-modes-sync.ts",
-          "tests/corpus/node24-fs-open-sync.ts",
-          "tests/corpus/node24-fs-write-modes-sync.ts",
-          "tests/corpus/node24-fs-write-options-flags.ts"
+          "tests/corpus/fs-realpath-forms.ts"
         ]
       },
       "anchorSource": "exact"
@@ -52400,10 +52278,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "surface-manifest:node-builtin.fs.realpathSync.native",
+        "status": "supported",
+        "evidence": "compiler-feature:fs.fs.realpathSync.native",
         "tests": [
-          "tests/corpus/fs-native-realpath.ts"
+          "tests/corpus/fs-realpath-forms.ts"
         ]
       },
       "anchorSource": "exact"
@@ -53871,12 +53749,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.'close'",
         "tests": [
-          "tests/corpus/5546-fs-read-stream.cjs",
-          "tests/corpus/5547-fs-write-stream.cjs",
-          "tests/corpus/5554-fs-streams-typed.ts"
+          "tests/corpus/5546-fs-read-stream.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -53899,12 +53775,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.'open'",
         "tests": [
-          "tests/corpus/5546-fs-read-stream.cjs",
-          "tests/corpus/5547-fs-write-stream.cjs",
-          "tests/corpus/5554-fs-streams-typed.ts"
+          "tests/corpus/5546-fs-read-stream.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -53927,12 +53801,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.'ready'",
         "tests": [
-          "tests/corpus/5546-fs-read-stream.cjs",
-          "tests/corpus/5547-fs-write-stream.cjs",
-          "tests/corpus/5554-fs-streams-typed.ts"
+          "tests/corpus/5546-fs-read-stream.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -55958,12 +55830,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.'close'",
         "tests": [
-          "tests/corpus/5546-fs-read-stream.cjs",
-          "tests/corpus/5547-fs-write-stream.cjs",
-          "tests/corpus/5554-fs-streams-typed.ts"
+          "tests/corpus/5547-fs-write-stream.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -55986,12 +55856,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.'open'",
         "tests": [
-          "tests/corpus/5546-fs-read-stream.cjs",
-          "tests/corpus/5547-fs-write-stream.cjs",
-          "tests/corpus/5554-fs-streams-typed.ts"
+          "tests/corpus/5547-fs-write-stream.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -56014,12 +55882,10 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:fs.'ready'",
         "tests": [
-          "tests/corpus/5546-fs-read-stream.cjs",
-          "tests/corpus/5547-fs-write-stream.cjs",
-          "tests/corpus/5554-fs-streams-typed.ts"
+          "tests/corpus/5547-fs-write-stream.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -64251,6 +64117,8 @@
           "tests/corpus/http2-check-continue.ts",
           "tests/corpus/http2-compat-request-state.ts",
           "tests/corpus/http2-compat-trailers.ts",
+          "tests/corpus/http2-handshake-max-concurrent-streams.ts",
+          "tests/corpus/http2-handshake-max-session-memory.ts",
           "tests/corpus/http2-informational.ts",
           "tests/corpus/http2-perform-handshake-connect.ts",
           "tests/corpus/http2-perform-handshake-options-throw.ts",
@@ -64258,6 +64126,7 @@
           "tests/corpus/http2-perform-handshake-upgrade-repeat.ts",
           "tests/corpus/http2-perform-handshake-upgrade.ts",
           "tests/corpus/http2-perform-handshake.ts",
+          "tests/corpus/http2-request-destroy.ts",
           "tests/corpus/http2-respond-with-file/main.ts",
           "tests/corpus/http2-send-trailers-shapes.ts",
           "tests/corpus/http2-server-close-late-stream.ts",
@@ -67549,6 +67418,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.http2.performServerHandshake",
         "tests": [
+          "tests/corpus/http2-handshake-max-concurrent-streams.ts",
+          "tests/corpus/http2-handshake-max-session-memory.ts",
           "tests/corpus/http2-perform-handshake-connect.ts",
           "tests/corpus/http2-perform-handshake-options-throw.ts",
           "tests/corpus/http2-perform-handshake-paused.ts",
@@ -67784,8 +67655,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:http2.request.destroy"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.request.destroy",
+        "tests": [
+          "tests/corpus/http2-request-destroy.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -126102,6 +125976,7 @@
           "tests/corpus/5990-worker-uncloneable.mjs",
           "tests/corpus/5991-worker-async-dispose.mjs",
           "tests/corpus/broadcast-channel-messageerror.ts",
+          "tests/corpus/broadcast-channel-receive-message.mjs",
           "tests/corpus/native-worker-clone-errors.ts",
           "tests/corpus/native-worker-commonjs.cjs",
           "tests/corpus/native-worker-delayed-messages.ts",
@@ -126120,6 +125995,7 @@
           "tests/corpus/native-worker-terminate-wait.ts",
           "tests/corpus/port-add-listener-order.mjs",
           "tests/corpus/port-clone-error-text.mjs",
+          "tests/corpus/port-close-argument.mjs",
           "tests/corpus/port-event-name-coercion.mjs",
           "tests/corpus/port-handler-attribute.mjs",
           "tests/corpus/port-listener-bookkeeping.mjs",
@@ -126446,7 +126322,8 @@
           "tests/corpus/5797-worker-message-port-transfer.ts",
           "tests/corpus/5805-worker-receive-message-parent-port.ts",
           "tests/corpus/port-receive-closed.mjs",
-          "tests/corpus/worker-receive-closed-parent-port.mjs"
+          "tests/corpus/worker-receive-closed-parent-port.mjs",
+          "tests/corpus/broadcast-channel-receive-message.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126506,7 +126383,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.close",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126615,7 +126493,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.hasRef",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126641,7 +126520,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.ref",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126667,7 +126547,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.start",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126693,7 +126574,8 @@
         "status": "partial",
         "evidence": "compiler-feature:worker_threads.port.unref",
         "tests": [
-          "tests/corpus/native-worker-port-lifetime.ts"
+          "tests/corpus/native-worker-port-lifetime.ts",
+          "tests/corpus/port-close-argument.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -127638,7 +127520,8 @@
           "tests/corpus/5797-worker-message-port-transfer.ts",
           "tests/corpus/5805-worker-receive-message-parent-port.ts",
           "tests/corpus/port-receive-closed.mjs",
-          "tests/corpus/worker-receive-closed-parent-port.mjs"
+          "tests/corpus/worker-receive-closed-parent-port.mjs",
+          "tests/corpus/broadcast-channel-receive-message.mjs"
         ]
       },
       "anchorSource": "exact"

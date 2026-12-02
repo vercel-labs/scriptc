@@ -1,0 +1,25 @@
+{
+ "order": [
+  "<repo>/tests/corpus/sibling-types-exports/main.ts"
+ ],
+ "diags": [
+  {
+   "code": "SC0001",
+   "message": "Could not find a declaration file for module 'sibling-types-pkg'. '<repo>/tests/corpus/sibling-types-exports/node_modules/sibling-types-pkg/index.mjs' implicitly has an 'any' type.\n  There are types at '<repo>/tests/corpus/sibling-types-exports/node_modules/sibling-types-pkg/index.d.ts', but this result could not be resolved when respecting package.json \"exports\". The 'sibling-types-pkg' library may need to update its package.json or typings.",
+   "loc": {
+    "file": "<repo>/tests/corpus/sibling-types-exports/main.ts",
+    "start": 298,
+    "end": 317
+   }
+  },
+  {
+   "code": "SC0001",
+   "message": "Could not find a declaration file for module 'sibling-types-pkg'. '<repo>/tests/corpus/sibling-types-exports/node_modules/sibling-types-pkg/index.mjs' implicitly has an 'any' type.\n  There are types at '<repo>/tests/corpus/sibling-types-exports/node_modules/sibling-types-pkg/index.d.ts', but this result could not be resolved when respecting package.json \"exports\". The 'sibling-types-pkg' library may need to update its package.json or typings.",
+   "loc": {
+    "file": "<repo>/tests/corpus/sibling-types-exports/main.ts",
+    "start": 348,
+    "end": 367
+   }
+  }
+ ]
+}

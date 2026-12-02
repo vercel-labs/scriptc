@@ -912,6 +912,7 @@ import {
   isParseArgsDynCheckerType,
   lowerVarDeclList,
   lowerVarDecl,
+  rawCallAnswer,
   lowerSwitch,
   lowerTry,
   lowerExprStatement,
@@ -11591,6 +11592,115 @@ export class Lowerer {
         ) {
           const setterParam = this.resolveValueSymbol(node.name);
           if (setterParam) this.jsWidenedBindings.add(setterParam);
+          return undefined;
+        }
+        // A binding initialized by a call whose callee answers a raw JS
+        // value (`var out = process(u)`, where `process` returns an array
+        // literal holding a reused binding) takes checked-dynamic storage:
+        // the checker inferred its union from the callee's spelling, but
+        // the call lowers at that raw result, and a typed slot converts on
+        // extraction (`out[0]` throws where Node reads the element). Covers
+        // `var`, `let` and `const` locals and module bindings alike.
+        if (
+          !checked &&
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.initializer !== undefined &&
+          !node.type &&
+          !hasJsTypeAnnotation(node)
+        ) {
+          const symbol = this.resolveValueSymbol(node.name);
+          if (
+            symbol &&
+            !this.runtimeOptionalBindingTypes.has(symbol) &&
+            rawCallAnswer(this, node.initializer)
+          )
+            widenBinding(symbol);
+        }
+        // A later ASSIGNMENT of a value read through an UNTYPED receiver
+        // (`var lane = u.lane & -1; …; lane = pendingQueue.callback`) stores
+        // whatever that read answered: the checker's type for the binding
+        // describes only its initializer, so the binding takes
+        // checked-dynamic storage. The prepass owns this decision (a carried
+        // void answer reaches the same binding; widening here covers it, so
+        // the lowering's initializer rule keeps only what this does not).
+        // Compound assignments (`+=`, `|=`) and destructuring targets keep
+        // their declared lowering: their result is derived arithmetically or
+        // destructured structurally, not stored as a new value.
+        if (
+          !checked &&
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(node.left)
+        ) {
+          const target = this.resolveValueSymbol(node.left);
+          const decl = target?.valueDeclaration;
+          if (
+            target &&
+            decl !== undefined &&
+            (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) &&
+            isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName) &&
+            !this.checkedJsFile(ts.getSourceFileOfNode(decl))
+          ) {
+            const declared = this.checker.getTypeOfSymbol(target);
+            if (
+              jsTypeIsTyped(declared) &&
+              (declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
+            ) {
+              let rhs: ts.Expression = node.right;
+              while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
+              const receiver =
+                ts.isPropertyAccessExpression(rhs) || ts.isElementAccessExpression(rhs)
+                  ? rhs.expression
+                  : ts.isCallExpression(rhs)
+                    ? rhs.expression
+                    : undefined;
+              if (receiver !== undefined) {
+                const receiverType = this.checker.getTypeAtLocation(receiver);
+                if (
+                  (receiverType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
+                  !this.runtimeOptionalBindingTypes.has(target)
+                )
+                  widenBinding(target);
+              }
+            }
+          }
+          return undefined;
+        }
+        // A `for (x of u.list)` head without a declaration writes each
+        // element of an untyped iterable into the binding (`x`): same rule.
+        if (
+          !checked &&
+          ts.isForOfStatement(node) &&
+          !ts.isVariableDeclarationList(node.initializer)
+        ) {
+          let target: ts.Node = node.initializer;
+          while (ts.isParenthesizedExpression(target)) target = target.expression;
+          if (ts.isIdentifier(target)) {
+            const symbol = this.resolveValueSymbol(target);
+            const decl = symbol?.valueDeclaration;
+            if (
+              symbol &&
+              decl !== undefined &&
+              (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) &&
+              isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName) &&
+              !this.checkedJsFile(ts.getSourceFileOfNode(decl))
+            ) {
+              const declared = this.checker.getTypeOfSymbol(symbol);
+              const source = this.checker.getTypeAtLocation(
+                ts.isParenthesizedExpression(node.expression)
+                  ? node.expression.expression
+                  : node.expression,
+              );
+              if (
+                jsTypeIsTyped(declared) &&
+                (declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 &&
+                (source.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
+                !this.runtimeOptionalBindingTypes.has(symbol)
+              )
+                widenBinding(symbol);
+            }
+          }
           return undefined;
         }
         // A `for (k in obj)` head writes the key string into its binding,

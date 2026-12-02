@@ -2,7 +2,9 @@ import { isErrorPrototypeValue } from "./class-prototypes.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesAssertionsNonNull } from "../outer-expressions.js";
 import { literalValues } from "../literal-values.js";
-import { isJsSourceFile } from "../program.js";
+import { isJsSourceFile, locOf } from "../program.js";
+import { npmPackageNameOf } from "../workspace-registry.js";
+import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { mockMethodTarget } from "./mock-callsites.js";
 import type { Lowerer } from "./lowerer.js";
 
@@ -24,6 +26,27 @@ const FUNCTION_MEMBER_NAMES = new Set([
   "toLocaleString",
   "toString",
   "valueOf",
+]);
+
+/** Every assignment operator: a slot written by one of these takes the
+ * operator's result, not a fresh allocation. */
+const ASSIGNMENT_OPERATORS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.PlusEqualsToken,
+  ts.SyntaxKind.MinusEqualsToken,
+  ts.SyntaxKind.AsteriskEqualsToken,
+  ts.SyntaxKind.AsteriskAsteriskEqualsToken,
+  ts.SyntaxKind.SlashEqualsToken,
+  ts.SyntaxKind.PercentEqualsToken,
+  ts.SyntaxKind.LessThanLessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanGreaterThanEqualsToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
+  ts.SyntaxKind.AmpersandEqualsToken,
+  ts.SyntaxKind.BarEqualsToken,
+  ts.SyntaxKind.CaretEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
 ]);
 
 /** Whether a setPrototypeOf call the census found may give an instance of
@@ -79,12 +102,14 @@ export function collectClassMethodMutations(
   const prototypeTargets: (ts.Expression | null)[] = [];
   const symbolMethods = new Set<string>();
   let unknownKey: ts.Node | undefined;
-  /** Every write with an unknown key: each may install a replacement of any
-   * method name, and the key-order witness asks what each one installs. */
-  const unknownKeySites: ts.Node[] = [];
-  const markUnknownKey = (site: ts.Node): void => {
+  /** Every write with an unknown key: each may install a replacement of a
+   * method name the receiver's type admits, and the key-order witness asks
+   * what each one installs. Without a receiver the write may reach any
+   * class. */
+  const unknownKeySites: { site: ts.Node; receiver: ts.Expression | undefined }[] = [];
+  const markUnknownKey = (site: ts.Node, receiver?: ts.Expression): void => {
     unknownKey = site;
-    unknownKeySites.push(site);
+    unknownKeySites.push({ site, receiver });
   };
   let numericKey: ts.Node | undefined;
   let unknownOwnField = false;
@@ -183,6 +208,150 @@ export function collectClassMethodMutations(
       ts.isPropertyAccessExpression(value.expression) &&
       lowerer.stdlibGlobalMember(value.expression, "Object") === "create"
     );
+  };
+  // An untyped package's slot (`this.tokens.links`) is `any`, yet the program
+  // writes it once, from `Object.create(null)`: every value the slot holds is
+  // a fresh dictionary, so no class instance can flow to a write through it.
+  // The census records per written property path whether every write it saw
+  // stores a fresh allocation.
+  const slotFreshness = new Map<string, boolean>();
+  const slotPath = (value: ts.Expression): string | null => {
+    if (!ts.isPropertyAccessExpression(value)) return null;
+    const file = ts.getSourceFileOfNode(value);
+    if (!file) return null;
+    const loc = locOf(value);
+    return file.text.slice(loc.start, loc.end);
+  };
+  const noteSlotWrite = (target: ts.Expression, fresh: boolean): void => {
+    const path = slotPath(withoutParenthesesAssertionsNonNull(target));
+    if (path === null) return;
+    const seen = slotFreshness.get(path);
+    slotFreshness.set(path, (seen ?? true) && fresh);
+  };
+  const freshSlotReceiver = (value: ts.Expression): boolean => {
+    const path = slotPath(withoutParenthesesAssertionsNonNull(value));
+    return path !== null && slotFreshness.get(path) === true;
+  };
+  // A class whose instance the program hands to an any/unknown-typed position
+  // (a call parameter, a return, a binding or property) can reach a
+  // package's untyped code, whose any-typed writes can replace its methods:
+  // such a class keeps its marks. The types come from the checker, not the
+  // lowerer's typeOf: the lowerer's table records the inference made at
+  // census time, which changes a checked JavaScript program's later lowering
+  // (a class-value slot stops completing through its base signature).
+  const escapeTypes: ts.Type[] = [];
+  let escapeUnjudged = false;
+  /** A checker query the escape analysis needs. An upstream checker panic
+   * (the empty-tuple generic call SC0004 names) leaves the site unjudgeable,
+   * and an unjudgeable escape keeps every class a candidate for package
+   * writes — the conservative answer, never a missing mark. */
+  const escapeQuery = <T>(query: () => T): T | undefined => {
+    try {
+      return query();
+    } catch (error) {
+      if (!isCheckerPanic(error)) throw error;
+      escapeUnjudged = true;
+      return undefined;
+    }
+  };
+  const isAnyOrUnknown = (type: ts.Type | undefined): boolean =>
+    type !== undefined &&
+    (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0;
+  const couldHoldInstance = (type: ts.Type): boolean =>
+    (type.flags &
+      (ts.TypeFlags.Object |
+        ts.TypeFlags.Any |
+        ts.TypeFlags.Unknown |
+        ts.TypeFlags.TypeParameter |
+        ts.TypeFlags.Union |
+        ts.TypeFlags.Intersection)) !==
+    0;
+  const noteEscape = (value: ts.Expression | undefined): void => {
+    if (value === undefined || ts.isSpreadElement(value)) return;
+    const type = escapeQuery(() => lowerer.checker.getTypeAtLocation(value));
+    if (type === undefined || isAnyOrUnknown(type)) escapeUnjudged = true;
+    else escapeTypes.push(type);
+  };
+  const noteEscapeArgument = (call: ts.CallExpression | ts.NewExpression): void => {
+    const args = call.arguments?.nodes ?? [];
+    const values = args.filter(
+      (arg): arg is ts.Expression => !ts.isSpreadElement(arg) && !ts.isOmittedExpression(arg),
+    );
+    if (
+      !values.some((arg) => {
+        const type = escapeQuery(() => lowerer.checker.getTypeAtLocation(arg));
+        return type !== undefined && couldHoldInstance(type);
+      })
+    )
+      return;
+    // A value handed to a package's own function or constructor can reach
+    // that package's untyped code, whatever the declaration says.
+    const calleeSymbol = lowerer.checker.getSymbolAtLocation(call.expression);
+    const calleeDeclaration = calleeSymbol?.declarations[0];
+    const calleeFile =
+      calleeDeclaration === undefined ? undefined : ts.getSourceFileOfNode(calleeDeclaration);
+    if (calleeFile !== undefined && npmPackageNameOf(calleeFile.fileName) !== null) {
+      for (const arg of values) noteEscape(arg);
+      return;
+    }
+    const calleeType = escapeQuery(() => lowerer.checker.getTypeAtLocation(call.expression));
+    if (calleeType === undefined || isAnyOrUnknown(calleeType)) {
+      for (const arg of values) noteEscape(arg);
+      return;
+    }
+    // A constructor's declaration names its parameters under the construct
+    // signatures; a call's under the call signatures.
+    const signatureKind = ts.isNewExpression(call)
+      ? ts.SignatureKind.Construct
+      : ts.SignatureKind.Call;
+    const signature = escapeQuery(
+      () =>
+        lowerer.checker.getSignaturesOfType(calleeType, signatureKind)[0] ??
+        lowerer.checker.getResolvedSignature(call),
+    );
+    if (signature === undefined) {
+      for (const arg of values) noteEscape(arg);
+      return;
+    }
+    const parameters = signature.getParameters();
+    if (parameters.length === 0) {
+      for (const arg of values) noteEscape(arg);
+      return;
+    }
+    for (let index = 0; index < values.length; index++) {
+      const arg = values[index]!;
+      const rest = signature.hasRestParameter && index >= parameters.length - 1;
+      const parameter = parameters[Math.min(index, parameters.length - 1)]!;
+      const parameterType = escapeQuery(() =>
+        lowerer.checker.getTypeOfSymbolAtLocation(parameter, call),
+      );
+      if (rest || parameterType === undefined || isAnyOrUnknown(parameterType)) noteEscape(arg);
+    }
+  };
+  const enclosingReturnType = (node: ts.Node): ts.Type | undefined => {
+    let current: ts.Node | undefined = node.parent;
+    while (current !== undefined) {
+      if (
+        ts.isFunctionDeclaration(current) ||
+        ts.isFunctionExpression(current) ||
+        ts.isArrowFunction(current) ||
+        ts.isMethodDeclaration(current) ||
+        ts.isConstructorDeclaration(current) ||
+        ts.isGetAccessorDeclaration(current) ||
+        ts.isSetAccessorDeclaration(current)
+      ) {
+        const enclosing = current;
+        return escapeQuery(() => {
+          const type = lowerer.checker.getTypeAtLocation(enclosing);
+          const signature = lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Call)[0];
+          return signature === undefined
+            ? undefined
+            : lowerer.checker.getReturnTypeOfSignature(signature);
+        });
+      }
+      current = current.parent;
+    }
+    return undefined;
   };
   // Whether no function value can inhabit `type`. Primitives qualify, and so
   // do non-callable object types a function is not assignable to: one that
@@ -401,6 +570,37 @@ export function collectClassMethodMutations(
   for (const file of files)
     ts.walkPreorder(file, (node) => {
       if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) allClasses.push(node);
+      if (ts.isBinaryExpression(node) && ASSIGNMENT_OPERATORS.has(node.operatorToken.kind))
+        noteSlotWrite(
+          node.left,
+          node.operatorToken.kind === ts.SyntaxKind.EqualsToken && freshReceiver(node.right),
+        );
+      // Only the program's own code hands values to untyped code; a package's
+      // internal any-typed values are the package's own and never a reason to
+      // mark an application class.
+      const applicationFile = npmPackageNameOf(file.fileName) === null;
+      if (applicationFile && (ts.isCallExpression(node) || ts.isNewExpression(node)))
+        noteEscapeArgument(node);
+      else if (applicationFile && ts.isReturnStatement(node) && node.expression !== undefined) {
+        if (isAnyOrUnknown(enclosingReturnType(node))) noteEscape(node.expression);
+      } else if (
+        applicationFile &&
+        (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) &&
+        node.initializer !== undefined &&
+        node.type !== undefined &&
+        isAnyOrUnknown(lowerer.checker.getTypeAtLocation(node.type))
+      )
+        noteEscape(node.initializer);
+      else if (
+        applicationFile &&
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        (ts.isIdentifier(node.left) ||
+          ts.isPropertyAccessExpression(node.left) ||
+          ts.isElementAccessExpression(node.left)) &&
+        isAnyOrUnknown(lowerer.checker.getTypeAtLocation(node.left))
+      )
+        noteEscape(node.right);
       if (
         (ts.isPropertyDeclaration(node) ||
           ts.isPropertyAssignment(node) ||
@@ -799,13 +999,17 @@ export function collectClassMethodMutations(
     // A string index whose values cannot be functions excludes callable
     // method slots. Unlike structural interfaces, it cannot be a live
     // class-method view.
-    if (receiver && (freshReceiver(receiver) || functionFreeDictionary(receiver))) continue;
+    if (
+      receiver &&
+      (freshReceiver(receiver) || freshSlotReceiver(receiver) || functionFreeDictionary(receiver))
+    )
+      continue;
     const flags = type?.flags ?? ts.TypeFlags.Unknown;
     if (flags & ts.TypeFlags.NumberLike) {
       // Numeric writes can replace numeric names but not ordinary names.
       numericKey = site;
     } else if (!(flags & ts.TypeFlags.ESSymbolLike)) {
-      markUnknownKey(site);
+      markUnknownKey(site, receiver);
     }
   }
   lowerer.checker.prefetchClassCollection(
@@ -831,17 +1035,131 @@ export function collectClassMethodMutations(
     if (lowerer.prototypeMethodAccesses.has(name)) lowerer.noteMethodSite(name, site);
     else lowerer.noteMethodAccess(name, site);
   }
+  // A wildcard write installs keys it cannot name, but it can only replace a
+  // method of a class whose instance can inhabit the receiver's type. Judge
+  // that the way the named writes are judged, once per receiver type and
+  // write package. A receiver outside a package that the compiler cannot
+  // judge may hold any class instance; a generic class outside a package may
+  // fit where its declaration does not — both keep the conservative answer.
+  // The classes whose instances can flow into untyped code: besides the
+  // package's own classes, the candidates a package's any-typed write can
+  // reach. Null when an escape position holds a value the compiler cannot
+  // type, which keeps every class a candidate.
+  let escapingNodes: Set<ts.Node> | null | undefined;
+  const escapingClassNodes = (): Set<ts.Node> | null => {
+    if (escapingNodes !== undefined) return escapingNodes;
+    if (escapeUnjudged) {
+      escapingNodes = null;
+      return null;
+    }
+    const nodes = new Set<ts.Node>();
+    for (const cls of allClasses) {
+      const instance = escapeQuery(() => lowerer.checker.getTypeAtLocation(cls));
+      if (instance === undefined) {
+        nodes.add(cls);
+        continue;
+      }
+      if (escapeTypes.some((type) => lowerer.checker.isTypeAssignableTo(instance, type)))
+        nodes.add(cls);
+    }
+    escapingNodes = nodes;
+    return nodes;
+  };
+  const unknownKeyTargetsByPackage = new Map<
+    string | null,
+    Map<ts.Type | null, { names: Set<string>; symbols: Set<string> } | null>
+  >();
+  const unknownKeyTargets = (
+    receiver: ts.Expression | undefined,
+    site: ts.Node,
+  ): { names: Set<string>; symbols: Set<string> } | null => {
+    if (receiver === undefined) return null;
+    const type = receiverType(receiver);
+    const writeFile = ts.getSourceFileOfNode(site);
+    const writePackage = writeFile === undefined ? null : npmPackageNameOf(writeFile.fileName);
+    // A receiver outside a package that the compiler cannot judge may hold
+    // any class instance.
+    if (type === null && writePackage === null) return null;
+    // A string-keyed dictionary may be a live view of a class instance (a
+    // cast of the instance to the dictionary type), which the dictionary type
+    // cannot name: outside a package the class census cannot bound it.
+    if (
+      type !== null &&
+      writePackage === null &&
+      lowerer.checker
+        .getIndexInfosOfType(type)
+        .some((index) => (index.keyType.flags & ts.TypeFlags.StringLike) !== 0)
+    )
+      return null;
+    let scoped = unknownKeyTargetsByPackage.get(writePackage);
+    if (scoped === undefined) {
+      scoped = new Map();
+      unknownKeyTargetsByPackage.set(writePackage, scoped);
+    }
+    const cached = scoped.get(type);
+    if (cached !== undefined) return cached;
+    const names = new Set<string>();
+    const symbols = new Set<string>();
+    let targets: { names: Set<string>; symbols: Set<string> } | null = { names, symbols };
+    for (const cls of allClasses) {
+      // A write inside an npm package's own code reaches the values that
+      // package holds: its own classes. The package cannot name the
+      // application's classes, and an untyped package's `any` receiver
+      // admits every class by type, so the package boundary is what keeps
+      // the application's classes out of this write.
+      if (writePackage !== null) {
+        const clsFile = ts.getSourceFileOfNode(cls);
+        const inPackage =
+          clsFile !== undefined && npmPackageNameOf(clsFile.fileName) === writePackage;
+        // A class from outside the package still counts when the program
+        // hands its instances to untyped code: the package's any-typed write
+        // can replace that class's methods.
+        const escaping = inPackage ? undefined : escapingClassNodes();
+        if (escaping !== undefined && escaping !== null && !escaping.has(cls)) continue;
+      }
+      if (
+        writePackage === null &&
+        cls.typeParameters !== undefined &&
+        cls.typeParameters.nodes.length > 0
+      ) {
+        // Outside a package, an instantiation of a generic class may fit
+        // where the declaration does not.
+        targets = null;
+        break;
+      }
+      // A class expression's name may not resolve to a symbol (an untyped
+      // package's `class u`); its own type is still the instance type.
+      const instance = lowerer.checker.getTypeAtLocation(cls);
+      if (type !== null && !lowerer.checker.isTypeAssignableTo(instance, type)) continue;
+      for (const property of lowerer.checker.getPropertiesOfType(instance)) {
+        if (!property.declarations.some(ts.isMethodDeclaration)) continue;
+        const name = ts.symbolName(property);
+        if (methods.has(name)) {
+          names.add(name);
+        } else if (name.startsWith("__@")) {
+          // A well-known symbol method (its checker name is `__@iterator`):
+          // only the names the class census registered are replacements.
+          const symbolName = `sym:${name.slice(3)}`;
+          if (symbolMethods.has(symbolName)) symbols.add(symbolName);
+        }
+      }
+    }
+    scoped.set(type, targets);
+    return targets;
+  };
   if (numericKey) {
     for (const name of [...methods, ...arrowFields]) {
       if (String(Number(name)) === name) markName(name, numericKey);
     }
   }
-  if (unknownKey) {
-    for (const method of methods) {
-      lowerer.prototypeMethodAccesses.set(method, unknownKey);
-      for (const site of unknownKeySites) lowerer.noteMethodSite(method, site);
+  for (const { site, receiver } of unknownKeySites) {
+    const targets = unknownKeyTargets(receiver, site);
+    for (const method of targets === null ? methods : targets.names) {
+      lowerer.prototypeMethodAccesses.set(method, site);
+      lowerer.noteMethodSite(method, site);
     }
-    for (const method of symbolMethods) lowerer.replacedSymbolMethods.add(method);
+    for (const method of targets === null ? symbolMethods : targets.symbols)
+      lowerer.replacedSymbolMethods.add(method);
   }
   if (!unknownKey && !unknownOwnField)
     for (const field of arrowFields) {

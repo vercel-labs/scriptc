@@ -1555,3 +1555,21 @@ test("island packages: package data types and callable handles cross the boundar
     ).toContain(pkg);
   }
 });
+
+test("Object.assign with a non-literal source leaves an unrelated class static", () => {
+  // The source is not an object literal, so the write installs keys it
+  // cannot name; the target's type admits no class instance, so no method
+  // of the program's classes can be replaced and none becomes dynamic.
+  const { coverage } = analyze(fixture("wildcard-assign/main.ts"), { explainDynamic: true });
+  const names = coverage.tiers!.dynamicFunctions.map((fn) => fn.name);
+  expect(names.filter((name) => name.includes("Counter"))).toEqual([]);
+  expect(coverage.stats.statementsFailed).toBe(0);
+});
+
+test("an npm package's wildcard writes do not mark the application's classes", () => {
+  // A package's own computed-key writes reach the values the package holds;
+  // they name the package's classes, never the application's.
+  const { coverage } = analyze(fixture("wildcard-package/main.ts"), { explainDynamic: true });
+  const names = coverage.tiers!.dynamicFunctions.map((fn) => fn.name);
+  expect(names.filter((name) => name.includes("Queue"))).toEqual([]);
+});

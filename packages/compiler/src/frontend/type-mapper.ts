@@ -6648,6 +6648,19 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return { kind: "object", className: "%Error" };
   }
+  // Intl.ResolvedNumberFormatOptions — `resolvedOptions()` lowers to a
+  // checked-dynamic record the runtime builds (scr_intl.c), so the TYPE
+  // maps to dyn: its properties read through the checked-dynamic path
+  // instead of fencing as an unmapped stdlib interface.
+  if (
+    psym !== undefined &&
+    psymName === "ResolvedNumberFormatOptions" &&
+    psym.declarations.some(
+      (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+    )
+  ) {
+    return { kind: "dyn" };
+  }
   // http.Agent / https.Agent — the Agent VALUE is a checked-dynamic
   // handle (new http.Agent lowers to the dyn handle whose members
   // dispatch through the handle ops), so the TYPE maps to dyn: a typed

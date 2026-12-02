@@ -19213,8 +19213,9 @@ export class Lowerer {
         "values of this Intl type have no representation — what compiles: Intl.NumberFormat " +
         "and Intl.DateTimeFormat objects with format(), the toLocaleString(), " +
         "toLocaleDateString() and toLocaleTimeString() forms with a locale and options, and " +
-        "Intl.Segmenter with grapheme or word granularity; locale negotiation, " +
-        "resolvedOptions and the other Intl constructors remain unsupported";
+        "Intl.Segmenter with grapheme or word granularity, and Intl.NumberFormat's " +
+        "resolvedOptions(); locale negotiation, DateTimeFormat/ListFormat resolvedOptions " +
+        "and the other Intl constructors remain unsupported";
       const typeHints: Record<string, string | undefined> = {
         ArrayBuffer:
           "fixed ArrayBuffer storage and typed-array views are supported; resizable and detached storage are not modeled",

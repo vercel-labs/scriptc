@@ -1886,6 +1886,20 @@ function jsDeclarationExpandsObject(
   );
 }
 
+/** Whether a JavaScript binding's initializer is a fresh array literal that
+ * holds a raw value (jsArrayHoldsRawValue: a jsval or checked-dynamic
+ * binding). The array keeps the dynamic value, so the binding does too
+ * instead of converting the element to the literal's inferred element type. */
+function jsArrayInitializerHoldsStoredDyn(
+  lowerer: Lowerer,
+  initializer: ts.Expression | undefined,
+): boolean {
+  if (initializer === undefined) return false;
+  let e = initializer;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  return ts.isArrayLiteralExpression(e) && jsArrayHoldsRawValue(lowerer, e);
+}
+
 /** The `var` symbol's function-scoped binding TYPE — the declared type at
  * the binding name, with the JS-source fallbacks every mutable binding
  * takes (an empty-object-literal type is checked-dynamic because tsc
@@ -1957,7 +1971,9 @@ function varBindingType(lowerer: Lowerer, nameNode: ts.Identifier): IrType | nul
     nameNode.parent.name === nameNode &&
     isJsSourceFile(ts.getSourceFileOfNode(nameNode)) &&
     (jsBindingHasOpenWrites(lowerer, nameNode.parent) ||
-      jsDeclarationExpandsObject(lowerer, nameNode.parent, type))
+      jsDeclarationExpandsObject(lowerer, nameNode.parent, type) ||
+      (!hasJsTypeAnnotation(nameNode.parent) &&
+        jsArrayInitializerHoldsStoredDyn(lowerer, nameNode.parent.initializer)))
   )
     return DYN;
   // A binding readable before its first store holds undefined until then.

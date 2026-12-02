@@ -843,26 +843,27 @@ function runtimeSiblingOfDeclaration(fileName: string): string | null {
   return null;
 }
 
-/** The function-shaped statement a runtime module implements by `name`: a
- * function declaration, a `const`/`var` arrow or function expression, a
- * class constructor, or a class method or function-valued field.
- * `member` names the class member a declaration-file method signature
- * describes, and is null for a plain function or constructor. */
-function runtimeImplementationDeclaration(
-  sf: ts.SourceFile,
-  name: string,
-  member: string | null,
-): ts.SignatureDeclaration | null {
-  const functionValue = (initializer: ts.Expression | undefined) =>
-    initializer !== undefined &&
-    (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) &&
-    initializer.body !== undefined
-      ? initializer
-      : null;
-  const memberNameOf = (node: ts.Node): string | null =>
-    node.name !== undefined && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
-      ? node.name.text
-      : null;
+/** Whether the declaration carries the `static` modifier. */
+function hasStaticModifier(node: ts.Node): boolean {
+  return (
+    node.modifiers !== undefined &&
+    node.modifiers.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
+  );
+}
+
+/** The function a value node implements when it is a function declaration,
+ * an arrow or function expression, or a class expression. */
+function functionImplementationOf(node: ts.Node | undefined): ts.SignatureDeclaration | null {
+  if (node === undefined) return null;
+  if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.body !== undefined)
+    return node;
+  if (ts.isFunctionDeclaration(node) && node.body !== undefined) return node;
+  return null;
+}
+
+/** A runtime module's top-level implementation by local name: a function
+ * declaration, a variable's initializer, or a class declaration. */
+function localDeclaration(sf: ts.SourceFile, name: string): ts.Node | undefined {
   for (const statement of sf.statements.nodes) {
     if (
       ts.isFunctionDeclaration(statement) &&
@@ -870,22 +871,115 @@ function runtimeImplementationDeclaration(
       statement.body !== undefined
     )
       return statement;
+    if (ts.isClassDeclaration(statement) && statement.name?.text === name) return statement;
     if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations.nodes)
-        if (ts.isIdentifier(declaration.name) && declaration.name.text === name) {
-          const implementation = functionValue(declaration.initializer);
-          if (implementation !== null) return implementation;
-        }
+        if (
+          ts.isIdentifier(declaration.name) &&
+          declaration.name.text === name &&
+          declaration.initializer !== undefined
+        )
+          return declaration.initializer;
     }
-    if (!ts.isClassDeclaration(statement) || statement.name?.text !== name) continue;
+  }
+  return undefined;
+}
+
+/** The export name a CommonJS assignment target writes: `module.exports`
+ * answers the default export, and `exports.name` or `module.exports.name`
+ * answers `name`. Null for any other target. */
+function commonJsExportName(left: ts.Expression): string | null {
+  const isExports = (expression: ts.Expression): boolean =>
+    ts.isIdentifier(expression) && expression.text === "exports";
+  const isModuleExports = (expression: ts.Expression): boolean =>
+    ts.isPropertyAccessExpression(expression) &&
+    ts.isIdentifier(expression.name) &&
+    expression.name.text === "exports" &&
+    ts.isIdentifier(expression.expression) &&
+    expression.expression.text === "module";
+  if (isModuleExports(left)) return "default";
+  if (
+    ts.isPropertyAccessExpression(left) &&
+    ts.isIdentifier(left.name) &&
+    (isExports(left.expression) || isModuleExports(left.expression))
+  )
+    return left.name.text;
+  return null;
+}
+
+/** What a runtime module exports, by exported name: a top-level declaration,
+ * an export list entry (renamed exports and `as default` included), a default
+ * export, or a CommonJS assignment. A re-export from another module names no
+ * implementation here and is left for the module that holds it. */
+function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
+  const exported = new Map<string, ts.Node>();
+  const add = (name: string, value: ts.Node | undefined): void => {
+    if (value !== undefined) exported.set(name, value);
+  };
+  const hasDefaultModifier = (node: ts.Node): boolean =>
+    node.modifiers !== undefined &&
+    node.modifiers.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword);
+  for (const statement of sf.statements.nodes) {
+    if (ts.isFunctionDeclaration(statement)) {
+      if (statement.name !== undefined) add(statement.name.text, statement);
+      if (hasDefaultModifier(statement)) add("default", statement);
+    } else if (ts.isClassDeclaration(statement)) {
+      if (statement.name !== undefined) add(statement.name.text, statement);
+      if (hasDefaultModifier(statement)) add("default", statement);
+    } else if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations.nodes)
+        if (ts.isIdentifier(declaration.name) && declaration.initializer !== undefined)
+          add(declaration.name.text, declaration.initializer);
+    } else if (ts.isExportDeclaration(statement)) {
+      if (
+        statement.exportClause === undefined ||
+        !ts.isNamedExports(statement.exportClause) ||
+        statement.moduleSpecifier !== undefined
+      )
+        continue;
+      for (const specifier of statement.exportClause.elements.nodes)
+        add(
+          specifier.name.text,
+          localDeclaration(sf, specifier.propertyName?.text ?? specifier.name.text),
+        );
+    } else if (ts.isExportAssignment(statement)) {
+      const value = statement.expression;
+      add("default", ts.isIdentifier(value) ? localDeclaration(sf, value.text) : value);
+    } else if (
+      ts.isExpressionStatement(statement) &&
+      ts.isBinaryExpression(statement.expression) &&
+      statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const name = commonJsExportName(statement.expression.left);
+      if (name !== null) add(name, statement.expression.right);
+    }
+  }
+  return exported;
+}
+
+/** The function a runtime value implements for a declaration's target: a
+ * class constructor, a class member with the same static-ness, or a plain
+ * function value. */
+function implementationForExport(
+  value: ts.Node | undefined,
+  member: string | null,
+  memberStatic: boolean,
+): ts.SignatureDeclaration | null {
+  if (value === undefined) return null;
+  if (ts.isClassDeclaration(value) || ts.isClassExpression(value)) {
     if (member === null) {
-      for (const classMember of statement.members.nodes)
+      for (const classMember of value.members.nodes)
         if (ts.isConstructorDeclaration(classMember) && classMember.body !== undefined)
           return classMember;
-      continue;
+      return null;
     }
-    for (const classMember of statement.members.nodes) {
-      if (memberNameOf(classMember) !== member) continue;
+    for (const classMember of value.members.nodes) {
+      const name =
+        classMember.name !== undefined &&
+        (ts.isIdentifier(classMember.name) || ts.isStringLiteral(classMember.name))
+          ? classMember.name.text
+          : null;
+      if (name !== member || hasStaticModifier(classMember) !== memberStatic) continue;
       if (
         (ts.isMethodDeclaration(classMember) ||
           ts.isGetAccessorDeclaration(classMember) ||
@@ -893,33 +987,83 @@ function runtimeImplementationDeclaration(
         classMember.body !== undefined
       )
         return classMember;
-      if (ts.isPropertyDeclaration(classMember)) {
-        const implementation = functionValue(classMember.initializer);
-        if (implementation !== null) return implementation;
-      }
+      if (ts.isPropertyDeclaration(classMember))
+        return functionImplementationOf(classMember.initializer as ts.Expression | undefined);
     }
+    return null;
   }
-  return null;
+  return member === null ? functionImplementationOf(value) : null;
+}
+
+/** The exported names a runtime module may implement a declaration under, in
+ * lookup order: `default` when the declaration is default-exported, its local
+ * name, and every alias an export list renames it to. */
+function declarationExportNames(exporting: ts.Node, localName: string): readonly string[] {
+  const names: string[] = [];
+  const add = (name: string): void => {
+    if (!names.includes(name)) names.push(name);
+  };
+  if (
+    exporting.modifiers !== undefined &&
+    exporting.modifiers.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword)
+  )
+    add("default");
+  add(localName);
+  const sf = ts.getSourceFileOfNode(exporting);
+  for (const statement of sf.statements.nodes) {
+    if (
+      ts.isExportAssignment(statement) &&
+      ts.isIdentifier(statement.expression) &&
+      statement.expression.text === localName
+    )
+      add("default");
+    if (
+      ts.isExportDeclaration(statement) &&
+      statement.exportClause !== undefined &&
+      ts.isNamedExports(statement.exportClause)
+    )
+      for (const specifier of statement.exportClause.elements.nodes)
+        if ((specifier.propertyName?.text ?? specifier.name.text) === localName)
+          add(specifier.name.text);
+  }
+  return names;
+}
+
+/** The runtime module's implementation a declaration-file signature
+ * describes: the exported names it may answer to, the class member a
+ * signature names, and whether that member is static. */
+interface RuntimeImplementationTarget {
+  readonly exports: readonly string[];
+  readonly member: string | null;
+  readonly memberStatic: boolean;
 }
 
 /** The class or binding a declaration-file signature describes in its
- * runtime module: a function's name, a constructor's class name, or a
- * method signature's class and member names. */
+ * runtime module: a function's exported names, a constructor's class, or a
+ * method signature's class and member (with its static-ness). */
 function runtimeImplementationTarget(
   declaration: ts.SignatureDeclaration,
-): { name: string; member: string | null } | null {
+): RuntimeImplementationTarget | null {
   const identifierName = (node: ts.Node): string | null =>
     node.name !== undefined && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
       ? node.name.text
       : null;
-  if (ts.isConstructorDeclaration(declaration)) {
-    const owner = declaration.parent;
-    return owner !== undefined &&
-      ts.isClassLikeDeclaration(owner) &&
-      owner.name !== undefined &&
-      ts.isIdentifier(owner.name)
-      ? { name: owner.name.text, member: null }
+  const ownerOfClassLike = (node: ts.Node | undefined): { owner: ts.Node; name: string } | null =>
+    node !== undefined &&
+    (ts.isClassLikeDeclaration(node) || ts.isInterfaceDeclaration(node)) &&
+    node.name !== undefined &&
+    ts.isIdentifier(node.name)
+      ? { owner: node, name: node.name.text }
       : null;
+  if (ts.isConstructorDeclaration(declaration)) {
+    const owner = ownerOfClassLike(declaration.parent);
+    return owner === null
+      ? null
+      : {
+          exports: declarationExportNames(owner.owner, owner.name),
+          member: null,
+          memberStatic: false,
+        };
   }
   // A function type is the declaration of a `declare const f: (…) => …`
   // whose runtime module implements `f` as a function value, or of a
@@ -927,25 +1071,30 @@ function runtimeImplementationTarget(
   if (ts.isFunctionTypeNode(declaration) || ts.isConstructorTypeNode(declaration)) {
     const owner = declaration.parent;
     if (
-      owner !== undefined &&
-      (ts.isVariableDeclaration(owner) ||
+      owner === undefined ||
+      !(
+        ts.isVariableDeclaration(owner) ||
         ts.isPropertyDeclaration(owner) ||
-        ts.isPropertySignatureDeclaration(owner)) &&
-      owner.name !== undefined &&
-      ts.isIdentifier(owner.name)
-    ) {
-      const holder = owner.parent;
-      if (
-        (ts.isPropertyDeclaration(owner) || ts.isPropertySignatureDeclaration(owner)) &&
-        holder !== undefined &&
-        ts.isClassLikeDeclaration(holder) &&
-        holder.name !== undefined &&
-        ts.isIdentifier(holder.name)
-      )
-        return { name: holder.name.text, member: owner.name.text };
-      return { name: owner.name.text, member: null };
+        ts.isPropertySignatureDeclaration(owner)
+      ) ||
+      owner.name === undefined ||
+      !ts.isIdentifier(owner.name)
+    )
+      return null;
+    if (ts.isPropertyDeclaration(owner) || ts.isPropertySignatureDeclaration(owner)) {
+      const holder = ownerOfClassLike(owner.parent);
+      if (holder !== null)
+        return {
+          exports: declarationExportNames(holder.owner, holder.name),
+          member: owner.name.text,
+          memberStatic: hasStaticModifier(owner),
+        };
     }
-    return null;
+    return {
+      exports: declarationExportNames(owner, owner.name.text),
+      member: null,
+      memberStatic: false,
+    };
   }
   if (
     ts.isMethodDeclaration(declaration) ||
@@ -956,17 +1105,19 @@ function runtimeImplementationTarget(
     ts.isPropertySignatureDeclaration(declaration)
   ) {
     const member = identifierName(declaration);
-    const owner = declaration.parent;
-    return member !== null &&
-      owner !== undefined &&
-      ts.isClassLikeDeclaration(owner) &&
-      owner.name !== undefined &&
-      ts.isIdentifier(owner.name)
-      ? { name: owner.name.text, member }
-      : null;
+    const holder = ownerOfClassLike(declaration.parent);
+    return member === null || holder === null
+      ? null
+      : {
+          exports: declarationExportNames(holder.owner, holder.name),
+          member,
+          memberStatic: hasStaticModifier(declaration),
+        };
   }
   const name = identifierName(declaration);
-  return name === null ? null : { name, member: null };
+  return name === null
+    ? null
+    : { exports: declarationExportNames(declaration, name), member: null, memberStatic: false };
 }
 
 /** The JavaScript implementation a resolved signature declaration names:
@@ -990,7 +1141,16 @@ function jsImplementationOf(
   const runtime =
     program.getSourceFile(siblingPath) ?? files?.find((file) => file.fileName === siblingPath);
   if (runtime === undefined || runtime.isDeclarationFile) return undefined;
-  return runtimeImplementationDeclaration(runtime, target.name, target.member) ?? undefined;
+  const exported = runtimeExportTable(runtime);
+  for (const name of target.exports) {
+    const implementation = implementationForExport(
+      exported.get(name),
+      target.member,
+      target.memberStatic,
+    );
+    if (implementation !== null) return implementation;
+  }
+  return undefined;
 }
 
 /** Where a call or `new` argument lands: the resolved signature

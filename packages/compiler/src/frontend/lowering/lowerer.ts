@@ -11324,7 +11324,10 @@ export class Lowerer {
         return undefined;
       });
     }
-    if (widened.size === 0) return;
+    // The propagation below also carries a return the call-argument scan
+    // widened (analyzeJsCallArgumentParameters) into the functions that
+    // forward it, so it runs whenever either set has an entry.
+    if (widened.size === 0 && this.jsWidenedReturnDecls.size === 0) return;
     // The value a widened binding holds flows into the bindings that store
     // it (`var out = key`) and into the functions that return it (`return
     // key`). Both slots are fixed when the declaration or signature is
@@ -11558,10 +11561,63 @@ export class Lowerer {
           if (symbol === null || symbol === undefined) continue;
           this.runtimeOptionalBindingTypes.set(symbol, DYN);
           this.jsWidenedBindings.add(symbol);
+          // The function's result follows the values its callers pass too:
+          // a return that reads the widened parameter answers what the
+          // caller supplied, so the checker's inferred (or documented)
+          // return slot cannot convert it back (declaredReturnTypeInner).
+          const owner = parameter.parent;
+          if (
+            owner !== undefined &&
+            ts.isSignatureDeclaration(owner) &&
+            this.returnsValueReadingParameter(owner, symbol)
+          )
+            this.jsWidenedReturnDecls.add(owner);
         }
         return undefined;
       });
     }
+  }
+
+  /** Whether `fn` returns a value that reads the parameter `symbol`: a
+   * missing property of the caller's value is undefined, which the typed
+   * return slot would convert and throw on instead of answering it.
+   * Returns inside nested functions are not this function's. */
+  private returnsValueReadingParameter(fn: ts.SignatureDeclaration, symbol: ts.Symbol): boolean {
+    if (
+      !ts.isFunctionDeclaration(fn) &&
+      !ts.isMethodDeclaration(fn) &&
+      !ts.isArrowFunction(fn) &&
+      !ts.isFunctionExpression(fn)
+    )
+      return false;
+    if (fn.asteriskToken !== undefined || fn.body === undefined) return false;
+    const reads = (expression: ts.Node): boolean => {
+      let hit = false;
+      const walk = (node: ts.Node): void => {
+        if (hit) return;
+        if (ts.isIdentifier(node) && this.checker.getSymbolAtLocation(node) === symbol) {
+          hit = true;
+          return;
+        }
+        if (ts.isFunctionLike(node)) return;
+        ts.forEachChild(node, walk);
+      };
+      walk(expression);
+      return hit;
+    };
+    if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) return reads(fn.body);
+    let found = false;
+    const visit = (node: ts.Node): void => {
+      if (found) return;
+      if (ts.isFunctionLike(node) && node !== fn) return;
+      if (ts.isReturnStatement(node)) {
+        if (node.expression !== undefined && reads(node.expression)) found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(fn.body);
+    return found;
   }
 
   /** A JavaScript `let`/`var` binding assigned a value its declared type
@@ -15601,8 +15657,8 @@ export class Lowerer {
     // collected, since their storage is fixed there.
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
-      this.analyzeJsForInKeyBindings(parts);
       this.analyzeJsCallArgumentParameters(parts);
+      this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
     this.speculativeTypeQueries(() => {
@@ -16451,8 +16507,8 @@ export class Lowerer {
       // collected, since their storage is fixed there.
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
-        this.analyzeJsForInKeyBindings(parts);
         this.analyzeJsCallArgumentParameters(parts);
+        this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();
       this.collectProgram(parts);

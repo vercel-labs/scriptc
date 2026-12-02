@@ -440,8 +440,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.parseArgs && u.opts.symbol, "scr_util_compare.c"),
   // The inspect unit reads inspect.colors from the style unit's table, so
   // any program that renders a colored value links it; styleText itself
-  // sets the inspect fact too.
-  unit((u) => u.opts.inspect, "scr_util_style.c"),
+  // sets the inspect fact too. assert.ifError's assert-ops build of the
+  // inspect unit carries the same reference.
+  unit((u) => u.opts.inspect || u.opts.assertIfErrorDyn === true, "scr_util_style.c"),
   unit(
     (u) => u.opts.parseArgs && u.opts.inspect && u.opts.dynAsync && u.opts.dynInvoke && u.regex,
     "scr_util_callable.c",

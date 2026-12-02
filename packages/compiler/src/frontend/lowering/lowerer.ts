@@ -76,6 +76,7 @@ import {
   type AdmittedOpinion,
   isJsSourceFileName,
   jsArrayFieldAppendOwner,
+  jsCallArgumentImplementationParameter,
   jsFieldDeclaringClass,
   jsStoresWrittenValue,
   jsWritableBindingDeclaration,
@@ -11391,7 +11392,10 @@ export class Lowerer {
         return undefined;
       });
     }
-    if (widened.size === 0) return;
+    // The propagation below also carries a return the call-argument scan
+    // widened (analyzeJsCallArgumentParameters) into the functions that
+    // forward it, so it runs whenever either set has an entry.
+    if (widened.size === 0 && this.jsWidenedReturnDecls.size === 0) return;
     // The value a widened binding holds flows into the bindings that store
     // it (`var out = key`) and into the functions that return it (`return
     // key`). Both slots are fixed when the declaration or signature is
@@ -11597,6 +11601,168 @@ export class Lowerer {
         changed = true;
       }
     }
+  }
+
+  /** The JavaScript parameters an admitted TS2739 call argument reaches
+   * (jsCallArgumentImplementationParameter): a value missing properties its
+   * parameter's declared type requires is legal JavaScript, and Node passes
+   * it as it is, so the parameter's storage follows the value and every
+   * read of a missing property answers undefined (checked-dynamic
+   * storage). This runs with the other pre-collection scans because
+   * paramShape fixes each parameter's storage while collectProgram builds
+   * its signature. A callee declared only in a declaration file widens the
+   * runtime sibling's parameter; a callee with no JavaScript implementation
+   * never reached this pass because preflight did not admit its site. */
+  analyzeJsCallArgumentParameters(parts: FileParts[]): void {
+    if (!this.admittedOpinions.some((site) => site.code === 2739)) return;
+    const files = parts.map((part) => part.sf);
+    for (const { sf } of parts) {
+      if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
+      if (this.checkedJsFile(sf)) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+        for (const argument of node.arguments?.nodes ?? []) {
+          if (!this.opinionAtNode(argument, 2739)) continue;
+          const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
+          if (parameter === null) continue;
+          const symbol = this.checker.getSymbolAtLocation(parameter.name);
+          if (symbol === null || symbol === undefined) continue;
+          this.runtimeOptionalBindingTypes.set(symbol, DYN);
+          this.jsWidenedBindings.add(symbol);
+          // A local the function initializes from the parameter carries the
+          // caller's value too (`const b = value.b`): its inferred slot must
+          // not convert a missing property back to the documented type.
+          if (parameter.parent !== undefined)
+            this.widenLocalsReadingParameter(parameter.parent, symbol);
+          // The function's result follows the values its callers pass too:
+          // a return that reads the widened parameter answers what the
+          // caller supplied, so the checker's inferred (or documented)
+          // return slot cannot convert it back (declaredReturnTypeInner).
+          const owner = parameter.parent;
+          if (
+            owner !== undefined &&
+            ts.isSignatureDeclaration(owner) &&
+            this.returnsValueReadingParameter(owner, symbol)
+          )
+            this.jsWidenedReturnDecls.add(owner);
+        }
+        return undefined;
+      });
+    }
+  }
+
+  /** Local bindings `fn` initializes from a read of the widened parameter
+   * `symbol` (directly or through another such local): each carries the
+   * caller's value, so its storage follows the value too. */
+  private widenLocalsReadingParameter(fn: ts.Node, symbol: ts.Symbol): void {
+    if (!ts.isSourceFile(fn) && (fn as { body?: ts.Node }).body === undefined) return;
+    const body = (fn as { body?: ts.Node }).body;
+    if (body === undefined) return;
+    const carried = new Set<ts.Symbol>([symbol]);
+    const reads = (expression: ts.Node): boolean => {
+      let hit = false;
+      const walk = (node: ts.Node): void => {
+        if (hit) return;
+        if (ts.isIdentifier(node)) {
+          const found = this.checker.getSymbolAtLocation(node);
+          if (found !== undefined && carried.has(found)) {
+            hit = true;
+            return;
+          }
+        }
+        if (ts.isFunctionLike(node)) return;
+        ts.forEachChild(node, walk);
+      };
+      walk(expression);
+      return hit;
+    };
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node) && node !== fn) return;
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer !== undefined
+      ) {
+        const local = this.checker.getSymbolAtLocation(node.name);
+        if (local !== undefined && !carried.has(local) && reads(node.initializer)) {
+          carried.add(local);
+          this.runtimeOptionalBindingTypes.set(local, DYN);
+          this.jsWidenedBindings.add(local);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(body);
+  }
+
+  /** Whether `fn` returns a value that reads the parameter `symbol`: a
+   * missing property of the caller's value is undefined, which the typed
+   * return slot would convert and throw on instead of answering it.
+   * Returns inside nested functions are not this function's. */
+  private returnsValueReadingParameter(fn: ts.SignatureDeclaration, symbol: ts.Symbol): boolean {
+    if (
+      !ts.isFunctionDeclaration(fn) &&
+      !ts.isMethodDeclaration(fn) &&
+      !ts.isArrowFunction(fn) &&
+      !ts.isFunctionExpression(fn)
+    )
+      return false;
+    if (fn.asteriskToken !== undefined || fn.body === undefined) return false;
+    const carried = new Set<ts.Symbol>([symbol]);
+    const ownedByFn = (node: ts.Node): boolean => {
+      let owner: ts.Node | undefined = node.parent;
+      while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+      return owner === fn;
+    };
+    const reads = (expression: ts.Node): boolean => {
+      let hit = false;
+      const walk = (node: ts.Node): void => {
+        if (hit) return;
+        if (ts.isIdentifier(node)) {
+          const found = this.checker.getSymbolAtLocation(node);
+          if (found !== undefined) {
+            if (carried.has(found)) {
+              hit = true;
+              return;
+            }
+            // A local constant initialized from a read of the parameter (or
+            // of another such binding) carries the value it read: `const b =
+            // value.b; return b;` answers the caller's missing property too.
+            const declaration = found.valueDeclaration;
+            if (
+              declaration !== undefined &&
+              ts.isVariableDeclaration(declaration) &&
+              ts.isIdentifier(declaration.name) &&
+              declaration.initializer !== undefined &&
+              ownedByFn(declaration)
+            ) {
+              carried.add(found);
+              if (reads(declaration.initializer)) {
+                hit = true;
+                return;
+              }
+            }
+          }
+        }
+        if (ts.isFunctionLike(node)) return;
+        ts.forEachChild(node, walk);
+      };
+      walk(expression);
+      return hit;
+    };
+    if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) return reads(fn.body);
+    let found = false;
+    const visit = (node: ts.Node): void => {
+      if (found) return;
+      if (ts.isFunctionLike(node) && node !== fn) return;
+      if (ts.isReturnStatement(node)) {
+        if (node.expression !== undefined && reads(node.expression)) found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(fn.body);
+    return found;
   }
 
   /** A JavaScript `let`/`var` binding assigned a value its declared type
@@ -15749,6 +15915,7 @@ export class Lowerer {
     // collected, since their storage is fixed there.
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
+      this.analyzeJsCallArgumentParameters(parts);
       this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
@@ -16598,6 +16765,7 @@ export class Lowerer {
       // collected, since their storage is fixed there.
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
+        this.analyzeJsCallArgumentParameters(parts);
         this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();

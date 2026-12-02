@@ -10225,10 +10225,13 @@ typedef struct {
   ScrError *error; /* +1, the callback takes it */
   ScrAlsCtx *ctx;
   /* Set when fn is NULL: the completion is Node's asynchronous 'error'
-   * event, delivered to the listeners the child had when the send ran
-   * (the child drops its terminal listeners once 'exit' has fired). */
+   * event. The listeners are resolved at EMIT time; the child drops its
+   * terminal listeners once 'exit' has fired, so for a child that settled
+   * before the tick this holds the snapshot taken at the settle (the last
+   * point a listener could be resolved), and `settled_snapshot` says so. */
   ScrChildErrEntry *errs;
   size_t n_errs;
+  bool settled_snapshot;
   /* Retained: the 'error' listeners are resolved at EMIT time, as Node's
    * EventEmitter does, so a listener added after the send still sees it. */
   ScrChild *child;
@@ -10250,6 +10253,7 @@ static void scr_ipc_closed_refresh_snapshots(ScrChild *c) {
     for (size_t j = 0; j < e->n_errs; j++) scr_closure_release(e->errs[j].cb);
     free(e->errs);
     e->errs = scr_child_error_snapshot(c, &e->n_errs);
+    e->settled_snapshot = true;
   }
 }
 
@@ -10268,24 +10272,28 @@ static void scr_ipc_closed_send_tick(void) {
     if (entry.fn != NULL) {
       entry.fn(entry.cb, entry.error); /* takes the error */
     } else {
+      /* Node resolves the 'error' listeners at EMIT time: one removed
+       * after the send does not hear the queued error, and with none left
+       * the event is uncaught. A child that settled before this tick has
+       * already dropped its terminal listeners, so its refreshed snapshot
+       * stands for the set at emit time. */
       size_t live = 0;
       ScrChildErrEntry *liveErrs =
           entry.child != NULL ? scr_child_error_snapshot(entry.child, &live) : NULL;
       if (live != 0) {
         scr_child_emit_error_snapshot(liveErrs, live, entry.error);
-        for (size_t j = 0; j < entry.n_errs; j++)
-          scr_closure_release(entry.errs[j].cb);
-        free(entry.errs);
-        scr_error_release(entry.error);
-      } else if (entry.n_errs != 0) {
+      } else if (entry.settled_snapshot && entry.n_errs != 0) {
         scr_child_emit_error_snapshot(entry.errs, entry.n_errs, entry.error);
-        scr_error_release(entry.error);
+        entry.errs = NULL;
+        entry.n_errs = 0;
       } else {
         /* No 'error' listener: Node's uncaught 'error' event. */
         scr_throw_obj(scr_error_retain(entry.error), &scr_error_retain_v,
                       &scr_error_release_v, scr_error_trace_arg());
-        scr_error_release(entry.error);
       }
+      for (size_t j = 0; j < entry.n_errs; j++) scr_closure_release(entry.errs[j].cb);
+      free(entry.errs);
+      scr_error_release(entry.error);
     }
     scr_als_dispatch_leave(prev);
   }
@@ -10316,7 +10324,7 @@ static void scr_ipc_queue_closed_send(ScrStr *send_error, ScrClosure *cb,
   size_t n_errs = 0;
   if (fn == NULL && child != NULL) errs = scr_child_error_snapshot(child, &n_errs);
   items[scr_ipc_closed_n++] = (ScrIpcClosedSend){
-      cb, fn, error, scr_als_capture(), errs, n_errs,
+      cb, fn, error, scr_als_capture(), errs, n_errs, false,
       child != NULL ? scr_child_retain(child) : NULL};
   /* The teardown hook registers on first use rather than from a unit
    * constructor: a constructor is a link root, and it would keep this
@@ -10699,9 +10707,9 @@ static void scr_ipc_settle(ScrIpc *ipc) {
      * all the same, and Node's channel reads null from 'exit' on. Closing
      * the channel here too keeps a one-way (send-only) channel from
      * staying in the service registry with both parent ends open for the
-     * life of the process: close both ends and drop the registry's
-     * reference. The channel object stays: the child holds its own
-     * reference until it is released. */
+     * life of the process: close both ends here and drop the service
+     * registry's reference. The channel object stays: the child holds its
+     * own reference until it is released. */
     ipc->connected = false;
     ipc->eof = true;
     if (ipc->registered) {

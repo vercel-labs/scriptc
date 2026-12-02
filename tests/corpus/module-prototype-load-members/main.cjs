@@ -61,3 +61,7 @@ try {
   console.log("optional throwing compile caught", error.message);
 }
 console.log("optional throwing compile calls", throwingCalls);
+
+// A literal nullish receiver answers undefined for every loading member.
+console.log("optional literal null", null?.load, null?._compile, null?.require);
+console.log("optional literal undefined", undefined?.load, undefined?._compile, undefined?.require);

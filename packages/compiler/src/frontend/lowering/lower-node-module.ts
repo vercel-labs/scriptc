@@ -721,12 +721,28 @@ export function lowerNodeModuleProperty(
     // evaluation with an undefined answer is the whole call.
     const name = expr.name.text;
     if (name === "require" || name === "load" || name === "_compile") {
-      const recvType = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+      const memberLoc = locOf(expr);
+      const recv = expr.expression;
+      // A literal nullish receiver (`null?.load`, `undefined?.load`) is
+      // statically nullish: the chain answers undefined and there is nothing
+      // to evaluate. The generic optional lowering does not answer these — a
+      // null literal loses the chain, and the `undefined` identifier is a
+      // binding form with no lowering — so answer here.
+      const undefinedLiteral =
+        ts.isIdentifier(recv) &&
+        recv.text === "undefined" &&
+        (() => {
+          const symbol = lowerer.resolveValueSymbol(recv);
+          return symbol === null || (symbol.declarations ?? []).every((decl) => decl.getSourceFile().isDeclarationFile);
+        })();
+      const literalNullish = recv.kind === ts.SyntaxKind.NullKeyword || undefinedLiteral;
+      if (literalNullish)
+        return { kind: "seqExpr", stmts: [], result: dynUndefinedExpr(memberLoc), type: DYN, loc: memberLoc };
+      const recvType = lowerer.mapTypeOf(lowerer.typeOf(recv));
       if (recvType !== null && recvType.kind === "void") {
-        const memberLoc = locOf(expr);
         return {
           kind: "seqExpr",
-          stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(expr.expression), loc: memberLoc }],
+          stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(recv), loc: memberLoc }],
           result: dynUndefinedExpr(memberLoc),
           type: DYN,
           loc: memberLoc,

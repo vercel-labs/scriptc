@@ -1819,6 +1819,19 @@ export function lowerPropertyAccessExpr(
   if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     if (object !== null) {
+      // The Crypto object's subtle member is the module's SubtleCrypto
+      // instance, read through the object the direct path initializes.
+      if (object === "crypto" && expr.name.text === "subtle") {
+        const value = lowerer.webcryptoSubtleValue(loc);
+        const receiver = lowerer.lowerExpr(expr.expression);
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+          result: value,
+          type: DYN,
+          loc,
+        };
+      }
       const value = unloweredGlobalObjectMember(
         lowerer,
         object,
@@ -7441,6 +7454,9 @@ export function builtinGlobalValueAt(
   loc: SrcLoc,
   js: boolean,
 ): IrExpr | null {
+  // node:crypto's subtle export bound to a name: the Crypto object's own
+  // SubtleCrypto, through the object the direct path initializes.
+  if (canonical === "crypto.subtle") return lowerer.webcryptoSubtleValue(loc);
   // A namespace object models its own properties, so member reads and
   // reflection read it like any object.
   const namespace = js ? builtinNamespaceValue(lowerer, canonical, loc) : null;

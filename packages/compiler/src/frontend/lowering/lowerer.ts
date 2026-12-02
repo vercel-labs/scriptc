@@ -27019,6 +27019,7 @@ export class Lowerer {
     if (callable !== null) return callable;
     if (module === "crypto" && member === "webcrypto")
       return { kind: "libCall", fn: "webcrypto.object", args: [], type: DYN, loc };
+    if (module === "crypto" && member === "subtle") return this.webcryptoSubtleValue(loc);
     if ((module === "fs" || module === "fs/promises") && member === "constants")
       return fsConstantsObject(loc);
     if (module === "zlib" && member === "constants") return zlibConstantsValue(this, loc);
@@ -27026,6 +27027,20 @@ export class Lowerer {
     if (module === "perf_hooks" && member === "constants")
       return perfHooksConstantsValue(this, loc);
     return null;
+  }
+
+  /** node:crypto's `subtle` member as a value: the WebCrypto object's own
+   * SubtleCrypto instance, read through the same object the direct path
+   * initializes. */
+  webcryptoSubtleValue(loc: SrcLoc): IrExpr {
+    const object: IrExpr = { kind: "libCall", fn: "webcrypto.object", args: [], type: DYN, loc };
+    return {
+      kind: "dynKeyGet",
+      value: object,
+      key: { kind: "strLit", value: "subtle", type: STRING, loc },
+      type: DYN,
+      loc,
+    };
   }
 
   /** An error-first filesystem function as a value: the checked-dynamic

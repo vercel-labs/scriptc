@@ -4435,10 +4435,13 @@ ScrDyn *scr_dyn_primitive_prototype(double kind) {
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object == scr_builtin_object_prototype) return scr_dyn_new_null();
   if (object->kind == SCR_DYN_OBJ && scr_errdyn_view_prototype_unchanged(object)) {
-    /* scr_errdyn_err_of answers +1: release it before returning the
-     * prototype it selected. A view whose [[Prototype]] Object.setPrototypeOf
-     * replaced is not this answer: the replacement falls through to the
-     * object arm below. */
+    /* The view's own prototype is the one the class answers: the shared
+     * standard-class object, or the DOMException/other kind's object that
+     * carries its code accessor and name/message. Only a view built without
+     * one falls back to the kind's standard object. A [[Prototype]]
+     * Object.setPrototypeOf replaced is not this answer: it falls through
+     * to the object arm below. */
+    if (object->prototype) return scr_dyn_retain(object->prototype);
     ScrError *view_error = scr_errdyn_err_of(object);
     if (view_error) {
       ScrDyn *prototype = scr_dyn_error_prototype_for_kind(scr_error_kind_of_vt(view_error->vt));

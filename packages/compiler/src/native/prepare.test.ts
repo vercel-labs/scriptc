@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
@@ -84,7 +85,7 @@ function fixture() {
   };
   const prepare = (extra: { emitIr?: boolean; optimization?: "release" | "dev" } = {}) =>
     prepareNativeExecutable(entry, { ...options, ...extra }, null, toolchain, frontend, cache);
-  return { root, entry, dependency, cache, options, prepare, loads: () => loads };
+  return { root, entry, dependency, cache, options, prepare, frontend, toolchain, loads: () => loads };
 }
 
 test("warm frontend reuse survives output creation and invalidates imported source edits", () => {
@@ -1165,4 +1166,32 @@ test("a comment that names an exported enum in a file that did not runs the fron
     frontendRuns: 1,
     changed: false,
   });
+});
+
+test("an observation whose cache root failed admission reports without storing", () => {
+  const f = fixture();
+  const shared = join(f.root, "shared-cache");
+  mkdirSync(shared, { recursive: true, mode: 0o777 });
+  // A root another local user can write must never hold unit-store entries.
+  chmodSync(shared, 0o777);
+  vi.stubEnv("SCRIPTC_CACHE_DIR", shared);
+  vi.stubEnv("SCRIPTC_UNITS", "observe");
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    const prepared = prepareNativeExecutable(
+      f.entry,
+      { ...f.options, optimization: "dev" },
+      null,
+      f.toolchain,
+      f.frontend,
+      null, // the native cache admission rejected the shared root
+    );
+    expect(prepared.ok, JSON.stringify(prepared)).toBe(true);
+    expect(readdirSync(shared)).toEqual([]);
+    expect(
+      stderr.mock.calls.some(([chunk]) => String(chunk).startsWith("scriptc units ")),
+    ).toBe(true);
+  } finally {
+    stderr.mockRestore();
+  }
 });

@@ -43,7 +43,7 @@ import { frontendEnvironment } from "../frontend/environment.js";
 import { unitsModeRefusal, unitsObserveEnabled } from "../units/mode.js";
 import { ffiProfileDigest } from "../units/key.js";
 import { observeUnits } from "../units/observe.js";
-import { unitsStoreRoot } from "../units/store.js";
+import { unitStoreRootOf } from "../units/store.js";
 import { provenanceSources } from "../frontend/provenance-registry.js";
 import { processFork } from "../frontend/process-fork.js";
 import { unitReuseEnabled, type UnitStore } from "../frontend/lowering/unit-reuse.js";
@@ -644,7 +644,12 @@ export function prepareNativeExecutable(
         lowering: loweringOptions(options),
         ffiDigest: ffi === null ? null : ffiProfileDigest(ffi),
         environment: frontendEnvironment().map(([name, value]) => [name, value ?? ""] as const),
-        storeRoot: unitsStoreRoot(),
+        // Only the root the native cache admission accepted: `cache` is null
+        // when caching is off or a shared/world-writable SCRIPTC_CACHE_DIR
+        // failed the privacy check. The observation still reports, but it
+        // neither reads nor writes persistent entries below a root another
+        // local user can write.
+        storeRoot: unitStoreRootOf(cache === null ? null : dirname(cache.root)),
       });
     } catch {
       /* the observation is a report, not a build step */

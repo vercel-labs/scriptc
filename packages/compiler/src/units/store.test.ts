@@ -1,8 +1,9 @@
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { readUnitEntry, unitEntryPaths, writeUnitEntry } from "./store.js";
+import { readUnitEntry, unitEntryPaths, unitStoreRootOf, writeUnitEntry } from "./store.js";
 import type { UnitStoreMeta } from "./types.js";
 
 const directories: string[] = [];
@@ -70,3 +71,43 @@ test("writes install through a private sibling name", () => {
   expect(entries.filter((name) => name.startsWith(".scriptc-"))).toEqual([]);
   expect(entries.sort()).toEqual(["meta.json", "summary.json"]);
 });
+
+test("a store root exists only below an admitted build cache root", () => {
+  expect(unitStoreRootOf(null)).toBeNull();
+  expect(unitStoreRootOf("/home/user/.cache/scriptc/build")).toBe(
+    join("/home/user/.cache/scriptc/build", "units-v2"),
+  );
+});
+
+test.skipIf(process.platform === "win32")(
+  "a special file planted at an entry's name is a miss, not an open that blocks",
+  () => {
+    const root = tempRoot();
+    const key = "2".repeat(64);
+    writeUnitEntry(root, key, "{}", meta(key, "9".repeat(64)));
+    const [summaryPath, metaPath] = unitEntryPaths(root, key);
+    // A writer beside the FIFO keeps a read from blocking forever if the
+    // store were to open it; the store must reject the entry before it does.
+    const plant = (path: string): ReturnType<typeof spawn> => {
+      rmSync(path);
+      execFileSync("mkfifo", [path]);
+      return spawn("sh", ["-c", 'printf x > "$1"', "sh", path], { stdio: "ignore" });
+    };
+    const summaryWriter = plant(summaryPath!);
+    try {
+      expect(readUnitEntry(root, key)).toBeNull();
+    } finally {
+      summaryWriter.kill("SIGKILL");
+    }
+    rmSync(summaryPath!);
+    writeFileSync(summaryPath!, "{}");
+    const metaWriter = plant(metaPath!);
+    try {
+      const entry = readUnitEntry(root, key);
+      expect(entry?.summary).toBe("{}");
+      expect(entry?.meta).toBeNull();
+    } finally {
+      metaWriter.kill("SIGKILL");
+    }
+  },
+);

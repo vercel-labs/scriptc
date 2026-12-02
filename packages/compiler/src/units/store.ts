@@ -6,24 +6,29 @@
  * through a private sibling name and a rename (backend/build-cache.ts), so a
  * reader sees a whole file or nothing; every read failure is a miss.
  *
+ * The store only ever names a root the host admitted (a build cache root the
+ * privacy check accepted), never the raw configured path: a shared or
+ * world-writable SCRIPTC_CACHE_DIR is one another local user can plant
+ * entries in, including a FIFO that would block an unbounded read.
+ *
  * The shared cache's LRU sweep (pruneCache) walks the whole root, so this
  * family is covered with the others; a build that stages an entry adds its
  * paths to the protected set it hands the sweeper (protectCachedArtifact).
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { privateSiblingPath, protectCachedArtifact } from "../backend/build-cache.js";
-import { resolveBuildCacheRoot } from "../backend/cache-root.js";
 import type { UnitStoreMeta } from "./types.js";
 
 export const UNITS_CACHE_FAMILY = "units-v2";
 
-/** The unit store's root for this process, or null when the build has no
- * shared cache (`SCRIPTC_NO_CACHE`, an empty SCRIPTC_CACHE_DIR). */
-export function unitsStoreRoot(): string | null {
-  const root = resolveBuildCacheRoot();
-  return root === null ? null : join(root, UNITS_CACHE_FAMILY);
+/** The unit store's root below an ADMITTED build cache root, or null when
+ * the build has no shared cache or its cache root failed privacy admission.
+ * Callers pass the root the host admitted (or null), never a re-resolution of
+ * the configured path. */
+export function unitStoreRootOf(buildRoot: string | null): string | null {
+  return buildRoot === null ? null : join(buildRoot, UNITS_CACHE_FAMILY);
 }
 
 /** One key's directory. */
@@ -49,18 +54,36 @@ export function readUnitEntry(
 ): { summary: string; meta: UnitStoreMeta | null } | null {
   const directory = unitEntryDirectory(root, key);
   try {
-    const summary = readFileSync(join(directory, "summary.json"), "utf8");
+    const summary = readStoredText(join(directory, "summary.json"));
+    if (summary === null) return null;
     let meta: UnitStoreMeta | null = null;
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(join(directory, "meta.json"), "utf8"));
-      meta =
-        parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-          ? (parsed as UnitStoreMeta)
-          : null;
-    } catch {
-      meta = null;
+    const metaText = readStoredText(join(directory, "meta.json"));
+    if (metaText !== null) {
+      try {
+        const parsed: unknown = JSON.parse(metaText);
+        meta =
+          parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as UnitStoreMeta)
+            : null;
+      } catch {
+        meta = null;
+      }
     }
     return { summary, meta };
+  } catch {
+    return null;
+  }
+}
+
+/** A stored file's text, or null when it is not a regular file. `lstat`
+ * comes first so a FIFO (or another special file) planted at an entry's name
+ * is a miss instead of an unbounded open that can block the build; the
+ * admitted root is private, so this only defends against an entry that was
+ * swapped for a non-regular file. */
+function readStoredText(path: string): string | null {
+  try {
+    if (!lstatSync(path).isFile()) return null;
+    return readFileSync(path, "utf8");
   } catch {
     return null;
   }

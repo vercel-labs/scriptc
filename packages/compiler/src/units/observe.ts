@@ -11,7 +11,7 @@ import { performance } from "node:perf_hooks";
 import { buildUnitGraph, unitIdByFile } from "./graph.js";
 import { digestOfText, loweringKeyValue, unitKey, unitKeyParts, type UnitKeyInput } from "./key.js";
 import { buildUnitSummary, summaryText } from "./summary.js";
-import { protectUnitEntry, readUnitEntry, unitsStoreRoot, writeUnitEntry } from "./store.js";
+import { protectUnitEntry, readUnitEntry, writeUnitEntry } from "./store.js";
 import type {
   UnitGraph,
   UnitNode,
@@ -33,8 +33,8 @@ export interface UnitsHostContext {
   /** The FFI profile's bytes digest, or null. */
   ffiDigest: string | null;
   environment: readonly (readonly [string, string])[];
-  /** The unit store root the host prepared, when it differs from the
-   * process default (the build cache root, `units-v2`). */
+  /** The unit store root the host prepared from an admitted build cache
+   * root, or null. Absent means the observation keeps no persistent entry. */
   storeRoot?: string | null;
 }
 
@@ -157,7 +157,10 @@ export function observeUnits(
   }
   const keyMs = performance.now() - keyStarted;
 
-  const storeRoot = context.storeRoot === undefined ? unitsStoreRoot() : context.storeRoot;
+  // No host-supplied admitted root means no persistent entries: the
+  // observation still reports, but it does not re-resolve the configured
+  // cache path on its own.
+  const storeRoot = context.storeRoot ?? null;
   const entries: UnitReportEntry[] = [];
   let summaryBytes = 0;
   for (const node of graph.units) {

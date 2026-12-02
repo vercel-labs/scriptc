@@ -128,7 +128,7 @@ export function emitDynamicExpr(
         // compile time.
         const t = B.tmp();
         const name =
-          e.fnName !== undefined && e.fnName !== ""
+          e.fnName !== undefined
             ? e.fnName
             : e.value.kind === "closure" && e.value.adapts !== true
               ? host.closureNameOf(e.value.fnName)

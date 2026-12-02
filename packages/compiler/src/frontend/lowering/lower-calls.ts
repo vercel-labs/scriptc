@@ -280,6 +280,7 @@ import {
   registerLinkedHelper,
 } from "./record-links.js";
 import { lowerPrototypeReflectionCall, lowerReflectCall } from "./builtins/reflection.js";
+import { builtinNamespaceValue } from "./builtin-namespaces.js";
 import {
   lowerAbsenceProbe,
   nullishBranches,
@@ -848,6 +849,25 @@ function lowerVoidTruthinessCall(
   return stmts.length === 0 ? call : { kind: "seqExpr", stmts, result: call, type: DYN, loc };
 }
 
+/** The ES2015 `Reflect` statics. Any other member a package adds to the
+ * global object (reflect-metadata's metadata API) reaches the program at run
+ * time through the namespace value's checked-dynamic property. */
+const REFLECT_BUILTIN_MEMBERS: ReadonlySet<string> = new Set([
+  "apply",
+  "construct",
+  "defineProperty",
+  "deleteProperty",
+  "get",
+  "getOwnPropertyDescriptor",
+  "getPrototypeOf",
+  "has",
+  "isExtensible",
+  "ownKeys",
+  "preventExtensions",
+  "set",
+  "setPrototypeOf",
+]);
+
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   refuseOwnCallPrototype(lowerer, expr);
   // node:cluster's own event registration (`cluster.on('exit', ...)`) is a
@@ -873,6 +893,48 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     if (text) return text;
   }
   const loc = locOf(expr);
+  // A member an installed package adds to the global Reflect (reflect-metadata
+  // adds the metadata API): the ES2015 members keep their lowerings, and every
+  // other member is a runtime property of the global object the compiled
+  // module graph mutates. Calling it through the shared Reflect namespace
+  // value keeps the package's own implementation in play.
+  if (
+    process.env["SCRIPTC_DEBUG_REFLECT"] === "1" &&
+    ts.getTextOfNode(expr.expression).startsWith("Reflect.")
+  )
+    console.error(
+      "REFLECT-DBG",
+      ts.getTextOfNode(expr.expression),
+      stdlibGlobalNameOf(lowerer, (expr.expression as ts.PropertyAccessExpression).expression),
+      lowerer.stdlibGlobalMember(expr.expression as ts.PropertyAccessExpression, "Reflect"),
+    );
+  if (
+    expr.questionDotToken === undefined &&
+    ts.isPropertyAccessExpression(expr.expression) &&
+    expr.expression.questionDotToken === undefined &&
+    !expr.arguments.nodes.some(ts.isSpreadElement) &&
+    stdlibGlobalNameOf(lowerer, expr.expression.expression) === "Reflect" &&
+    !REFLECT_BUILTIN_MEMBERS.has(expr.expression.name.text)
+  ) {
+    const namespace = builtinNamespaceValue(lowerer, "Reflect", loc);
+    if (namespace !== null) {
+      const callee: IrExpr = {
+        kind: "dynKeyGet",
+        value: namespace,
+        key: { kind: "strLit", value: expr.expression.name.text, type: STRING, loc },
+        type: DYN,
+        loc,
+      };
+      return {
+        kind: "dynCall",
+        callee,
+        calleeName: `Reflect.${expr.expression.name.text}`,
+        args: expr.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+        type: DYN,
+        loc,
+      };
+    }
+  }
   // A JavaScript source calling a member that resizes, grows or detaches a
   // buffer is the mutableBuffers fact (buffers.ts, t262-dc §2.4). The
   // receiver may be a checked-dynamic value, so the callee's name decides;
@@ -5210,22 +5272,29 @@ function isFreshCallResult(node: ts.Expression): boolean {
   return ts.isCallExpression(e);
 }
 
-/** A METHOD call on a union receiver whose arms declare the member with
- * DIFFERENT signatures (`OAuthAuth | ApiKeyAuth` both declare `login`, one
- * with an options parameter): no single static signature picks an arm, and
- * JavaScript does not pick one either — it reads the property off the value
- * and calls it. Box the receiver into the checked-dynamic value and lower
- * the read and the call dynamically, so the member lookup and the call stay
- * checked (a missing member throws V8's own TypeError) and the result
- * crosses back through the expected type's checked conversion.
+/** A METHOD call on a union receiver, JavaScript-exact. Two shapes:
  *
- * A non-object arm joins the union when it does not declare the member at
- * all (commander's `string | Command` from `name()`, whose JSDoc returns
- * both): calling the member there is the same "is not a function" TypeError
- * the dynamic call throws, so the result is Node-exact. An arm that DOES
- * declare it (a string's toUpperCase) stays fenced: the dynamic tier cannot
- * run a primitive's own methods, and calling through would throw where Node
- * succeeds. Null for anything else, leaving the method-call fence in place. */
+ * - Every arm declares the member (`OAuthAuth | ApiKeyAuth` both `login`):
+ *   no single static signature picks an arm, and JavaScript does not pick one
+ *   either — it reads the property off the value and calls it. Box the
+ *   receiver into the checked-dynamic value and lower the read and the call
+ *   dynamically, so the member lookup and the call stay checked (a missing
+ *   member throws V8's own TypeError) and the result crosses back through the
+ *   expected type's checked conversion.
+ *
+ * - A PRIMITIVE arm declares the member (a string's `split` in `string |
+ *   number`, the checker's type of a destructured JS array literal like
+ *   `for (const [day, regions] of [[0, "AG AS"], [5, "MV"]])`): the dynamic
+ *   tier cannot run a primitive's own prototype methods, so the call is
+ *   dispatched on that arm's runtime tag to the same static lowering a bare
+ *   primitive receiver gets (the string and regex method tables, the number
+ *   and boolean methods). Every other arm falls through to the dynamic call:
+ *   an object/record arm keeps its checked member read, and an arm that does
+ *   not declare the member answers the dynamic missing-member TypeError —
+ *   exactly Node's `regions.split is not a function` — before arguments
+ *   evaluate, as JavaScript reads the member first.
+ *
+ * Null for anything else, leaving the method-call fence in place. */
 function lowerUnionReceiverMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -5236,23 +5305,35 @@ function lowerUnionReceiverMethodCall(
   const value = tryLowerExpression(lowerer, access.expression);
   if (value?.type.kind !== "union") return null;
   const union = lowerer.unions.get(value.type.unionId);
-  if (!union || !unionArmsDispatchMember(lowerer, union.arms, access)) return null;
-  if (!lowerer.dynConvertible(value.type)) return null;
+  if (!union || !lowerer.dynConvertible(value.type)) return null;
+  // The primitive arms whose own prototype declares this member. Those need
+  // the static lowering under a runtime tag test; everything else can ride
+  // the dynamic call.
+  const primitiveOf = (arm: IrType): ts.Type | null =>
+    arm.kind === "string"
+      ? lowerer.checker.getStringType()
+      : arm.kind === "f64"
+        ? lowerer.checker.getNumberType()
+        : arm.kind === "bool"
+          ? lowerer.checker.getBooleanType()
+          : null;
+  const primitiveArms = union.arms.filter((arm) => {
+    const primitive = primitiveOf(arm);
+    return (
+      primitive !== null &&
+      lowerer.checker.getPropertyOfType(primitive, access.name.text) !== undefined
+    );
+  });
   const loc = locOf(call);
-  const boxed = lowerer.coerceToExpected(value, DYN);
-  const local = lowerer.declareHiddenLocal("%unionReceiver", DYN);
-  const receiver: IrExpr = { kind: "varRef", localId: local.id, type: DYN, loc };
-  const member: IrExpr = {
-    kind: "dynKeyGet",
-    value: receiver,
-    key: { kind: "strLit", value: access.name.text, type: STRING, loc },
-    type: DYN,
-    loc,
-  };
-  return {
-    kind: "seqExpr",
-    stmts: [{ kind: "varDecl", localId: local.id, init: boxed, loc }],
-    result: {
+  const dynCall = (receiver: IrExpr): IrExpr => {
+    const member: IrExpr = {
+      kind: "dynKeyGet",
+      value: receiver,
+      key: { kind: "strLit", value: access.name.text, type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+    return {
       kind: "dynCall",
       callee: member,
       receiver,
@@ -5260,7 +5341,110 @@ function lowerUnionReceiverMethodCall(
       args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
       type: DYN,
       loc,
-    },
+    };
+  };
+  if (primitiveArms.length === 0) {
+    if (!unionArmsDispatchMember(lowerer, union.arms, access)) return null;
+    const local = lowerer.declareHiddenLocal("%unionReceiver", DYN);
+    const receiver: IrExpr = { kind: "varRef", localId: local.id, type: DYN, loc };
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: local.id, init: lowerer.coerceToExpected(value, DYN), loc },
+      ],
+      result: dynCall(receiver),
+      type: DYN,
+      loc,
+    };
+  }
+  if (
+    !union.arms.every(
+      (arm) =>
+        arm.kind === "object" ||
+        arm.kind === "record" ||
+        UNION_RECEIVER_PRIMITIVE_ARMS.has(arm.kind),
+    )
+  )
+    return null;
+  const unionId = value.type.unionId;
+  const source = lowerer.declareHiddenLocal("%unionReceiver", value.type);
+  const sourceRef = (): IrExpr => ({ kind: "varRef", localId: source.id, type: value.type, loc });
+  const boxed = lowerer.declareHiddenLocal("%unionReceiverDyn", DYN);
+  const boxedRef: IrExpr = { kind: "varRef", localId: boxed.id, type: DYN, loc };
+  let result: IrExpr = {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: boxed.id, init: lowerer.coerceToExpected(sourceRef(), DYN), loc },
+    ],
+    result: dynCall(boxedRef),
+    type: DYN,
+    loc,
+  };
+  for (let tag = union.arms.length - 1; tag >= 0; tag--) {
+    const arm = union.arms[tag]!;
+    if (!primitiveArms.includes(arm)) continue;
+    const narrowed: IrExpr = {
+      kind: "unionNarrow",
+      unionId,
+      tag,
+      value: sourceRef(),
+      type: arm,
+      loc,
+    };
+    // The static lowering reads the receiver's TYPE from the checker, which
+    // still says `string | number`; tell it the arm the tag proved, the way
+    // the present-arm dispatch below does, so the string/number method table
+    // applies.
+    const armType = primitiveOf(arm);
+    const declared = lowerer.typeOf(access.expression);
+    const typed = (declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0;
+    const previous = typed ? lowerer.chainNarrowedType.get(access.expression) : undefined;
+    if (typed && armType !== null) lowerer.chainNarrowedType.set(access.expression, armType);
+    let branch: IrExpr | null = null;
+    try {
+      // The string intrinsics' entry gate reads the CHECKER's symbol for the
+      // member, which a `string | number` access does not resolve to a stdlib
+      // member, so hand it the tagged receiver the way a validated dyn
+      // receiver is handed over: under this tag the value IS a primitive
+      // string, so the string method table applies exactly.
+      if (arm.kind === "string") {
+        const intrinsic = lowerStringMethodCall(lowerer, call, access, () => narrowed);
+        if (intrinsic !== null) branch = lowerer.coerceToExpected(intrinsic, DYN);
+      }
+      if (branch === null)
+        branch = lowerer.coerceToExpected(
+          lowerer.withExpressionOverride(access.expression, narrowed, () =>
+            lowerer.lowerExpr(call),
+          ),
+          DYN,
+        );
+    } finally {
+      if (typed && armType !== null) {
+        if (previous === undefined) lowerer.chainNarrowedType.delete(access.expression);
+        else lowerer.chainNarrowedType.set(access.expression, previous);
+      }
+    }
+    result = {
+      kind: "ternary",
+      cond: {
+        kind: "unionIsTag",
+        unionId,
+        tag,
+        negated: false,
+        value: sourceRef(),
+        type: BOOL,
+        loc,
+      },
+      then: branch,
+      else_: result,
+      type: DYN,
+      loc,
+    };
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: source.id, init: value, loc }],
+    result,
     type: DYN,
     loc,
   };
@@ -11379,6 +11563,21 @@ function lowerObjectStaticCall(
         locOf(call),
       );
     }
+    if (value.type.kind === "record" && member.startsWith("is")) {
+      // A record's integrity state is its frozen bit: a frozen record is
+      // neither extensible nor sealable further.
+      const loc = locOf(call);
+      const frozen: IrExpr = {
+        kind: "libCall",
+        fn: "record.isFrozen",
+        args: [value],
+        type: BOOL,
+        loc,
+      };
+      return member === "isExtensible"
+        ? { kind: "unary", op: "!", operand: frozen, type: BOOL, loc }
+        : frozen;
+    }
     if (member === "preventExtensions" || member === "seal") {
       const integrity = lowerClassIntegrity(lowerer, call, member, value);
       if (integrity) return integrity;
@@ -11392,12 +11591,16 @@ function lowerObjectStaticCall(
         loc: locOf(call),
       };
     }
-    if (value.type.kind === "dyn") {
+    if (
+      value.type.kind === "dyn" ||
+      (value.type.kind === "union" && lowerer.dynConvertible(value.type))
+    ) {
       // The kind is only known at runtime: the queries refuse a native
       // handle or a promise, whose integrity state scriptc does not track
       // (Object.preventExtensions and Object.seal do not change it, so any
       // answer would be invented). The static arms above keep the plain
       // queries for the kinds whose state is modeled.
+      const boxed = value.type.kind === "dyn" ? value : lowerer.coerceToExpected(value, DYN);
       const operation = {
         preventExtensions: "dyn.preventExtensions",
         isExtensible: "dyn.isExtensibleQuery",
@@ -11409,7 +11612,7 @@ function lowerObjectStaticCall(
       return {
         kind: "libCall",
         fn,
-        args: [value],
+        args: [boxed],
         type: member.startsWith("is") ? BOOL : DYN,
         loc: locOf(call),
       };

@@ -602,7 +602,7 @@ export async function compile(
     const result = await frontendInputs.run(() =>
       compileTracked(entryPath, opts, frontendInputs, warnings, frontendProcess),
     );
-    return withCompileWarnings(result, warnings);
+    return withCompileWarnings(result, warnings, opts.strict === true);
   } finally {
     setLibDiagnosticsStore(null);
     frontendProcess?.release();
@@ -668,14 +668,21 @@ function partitionsField(object: NativeProgramObject | null): { partitions?: num
 function withCompileWarnings<T extends CompileRequestResult>(
   result: T,
   sink: CompileWarningSink,
+  strict: boolean,
 ): T {
   if (!result.ok) return result;
   const islands = sink.islands === undefined ? {} : { islands: sink.islands };
   const stats = sink.stats === undefined ? {} : { stats: sink.stats };
-  if (sink.warnings.length === 0) return { ...result, ...islands, ...stats };
+  // SC6107 is strict mode's finding. The build stores it with its warnings,
+  // so a --strict build answered from an ordinary build's cache entry still
+  // sees it; the ordinary result a caller reads leaves it out.
+  const warnings = strict
+    ? sink.warnings
+    : sink.warnings.filter((warning) => warning.code !== "SC6107");
+  if (warnings.length === 0) return { ...result, ...islands, ...stats };
   return {
     ...result,
-    warnings: sink.warnings,
+    warnings,
     sourceTexts: sink.sourceTexts ?? new Map(),
     ...islands,
     ...stats,
@@ -887,6 +894,7 @@ async function compileExecutableNative(
     // The IncomingMessage body bridge (SCR_HTTP_BODY_ITER): the same fact
     // executableLinkFeatures selects the pack's variant with.
     ...(features.httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(features.assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -2777,29 +2785,8 @@ async function compileLibraryNative(
     optimization: profile.optimization,
     ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
     ...(profile.instancePerThread ? { threadInstances: true } : {}),
+    ...features,
   };
-  // The record's link features are turned on here; their names live in the
-  // interface (and in noLinkFeatures()), not as a list in this literal.
-  archiveOptions.regex = features.regex;
-  archiveOptions.assert = features.assert;
-  archiveOptions.inspect = features.inspect;
-  archiveOptions.symbol = features.symbol;
-  archiveOptions.bigint = features.bigint;
-  archiveOptions.searchParams = features.searchParams;
-  archiveOptions.emitter = features.emitter;
-  archiveOptions.zlib = features.zlib;
-  archiveOptions.x509 = features.x509;
-  archiveOptions.copying = features.copying;
-  archiveOptions.textDecoderLegacy = features.textDecoderLegacy;
-  archiveOptions.bigintBytes = features.bigintBytes;
-  archiveOptions.dynInvoke = features.dynInvoke;
-  if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
-  if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;
-  if (features.dynBuffer === true) archiveOptions.dynBuffer = true;
-  if (features.dynTier === true) archiveOptions.dynTier = true;
-  if (features.hostAbsentGlobals === true) archiveOptions.hostAbsentGlobals = true;
-  if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
-  if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);
 }

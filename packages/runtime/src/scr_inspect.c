@@ -2240,12 +2240,12 @@ static ScrStr *insp_improve_stack(const ScrStr *text, const char *name, size_t n
   if (display == NULL || name_len == 0 || name_len < 5 ||
       memcmp(name + name_len - 5, "Error", 5) != 0 ||
       text->len < name_len || memcmp(text->data, name, name_len) != 0)
-    return scr_str_retain(text);
+    return scr_str_retain((ScrStr *)text);
   bool boundary = text->len == name_len ||
                   text->data[name_len] == ':' || text->data[name_len] == '\n';
-  if (!boundary) return scr_str_retain(text);
+  if (!boundary) return scr_str_retain((ScrStr *)text);
   if (display_len == name_len && memcmp(display, name, display_len) == 0)
-    return scr_str_retain(text);
+    return scr_str_retain((ScrStr *)text);
   InspBuf out = {0};
   ib_bytes(&out, display, display_len);
   if (scr_str_find_bytes(display, display_len, name, name_len) == NULL) {
@@ -4656,7 +4656,7 @@ ScrStr *scr_insp_custom_result(ScrDyn *result, double recurse, double depth) {
 /* A custom function's string result: each newline followed by the
  * current indentation. +1. */
 ScrStr *scr_insp_custom_text(ScrStr *text) {
-  if (!memchr(text->data, '\n', text->len)) return scr_str_retain(text);
+  if (!memchr(text->data, '\n', text->len)) return scr_str_retain((ScrStr *)text);
   InspBuf out = {0};
   for (size_t i = 0; i < text->len; i++) {
     ib_char(&out, text->data[i]);
@@ -5012,12 +5012,16 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
  * initializer) only for a program that can call assert.ifError with a
  * non-Error value. Deliberately not a constructor: .init_array is a linker
  * GC root, so a constructor here kept this table, and through it the whole
- * renderer, in every program that links this unit for its own printing. */
+ * renderer, in every program that links this unit for its own printing. The
+ * build carrying the table is the one the fact selects, so every other
+ * program keeps the default object without it. */
+#ifdef SCR_ASSERT_INSPECT_OPS
 static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
 
 void scr_inspect_install(void) {
   scr_optional_inspect = &scr_inspect_ops;
 }
+#endif
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);

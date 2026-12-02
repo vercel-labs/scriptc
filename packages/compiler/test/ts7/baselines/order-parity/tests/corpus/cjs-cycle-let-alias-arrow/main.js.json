@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-cycle-let-alias-arrow/b.js",
+  "<repo>/tests/corpus/cjs-cycle-let-alias-arrow/a.js",
+  "<repo>/tests/corpus/cjs-cycle-let-alias-arrow/main.js"
+ ],
+ "diags": []
+}

@@ -5,7 +5,7 @@ import { programCreatesWrappers, routeWrapperConsumers } from "./primitive-wrapp
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import { markInferredFactChecks, shapeOverlayFileNames } from "../shape-inference/index.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
-import { globalMemberValue } from "./global-values.js";
+import { globalMemberValue, jsGlobalValueByName } from "./global-values.js";
 import { unionNarrowFailureMessage } from "./union-narrow.js";
 import {
   arrayClassFieldsFn,
@@ -1345,6 +1345,9 @@ export interface LowerOptions {
    * sets `experimentalDecorators`, which take the legacy decorator order,
    * calling convention and descriptor rules. */
   legacyDecoratorFiles?: ReadonlySet<string> | undefined;
+  /** LoadResult.typeWorld.decoratorMetadataFiles: the files whose tsconfig
+   * also sets `emitDecoratorMetadata`. */
+  decoratorMetadataFiles?: ReadonlySet<string> | undefined;
   /** Coverage: additionally lower the unreached remainder (bodies nothing
    * on the entry path reaches) in a throwaway pass and report its
    * diagnostics and stats under `unreached` — the whole-program analysis
@@ -1558,6 +1561,8 @@ export interface LowererMode {
   parameterPropertiesFirst?: ReadonlySet<string> | undefined;
   /** LoadResult.typeWorld.legacyDecoratorFiles. */
   legacyDecoratorFiles?: ReadonlySet<string> | undefined;
+  /** LoadResult.typeWorld.decoratorMetadataFiles. */
+  decoratorMetadataFiles?: ReadonlySet<string> | undefined;
   /** Names of bodies a prior reachability pass reached; null lowers everything. */
   reachable?: ReadonlySet<string> | null;
   /** Coverage remainder: lower ONLY bodies outside `reachable`, skip the
@@ -2029,6 +2034,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       legacyDecoratorFiles: options.legacyDecoratorFiles,
+      decoratorMetadataFiles: options.decoratorMetadataFiles,
       targetPlatform,
       define: options.define,
       startupCrash,
@@ -2067,6 +2073,7 @@ function lowerToIrWithIslands(
             dependencyJs: options.dependencyJs,
             parameterPropertiesFirst: options.parameterPropertiesFirst,
             legacyDecoratorFiles: options.legacyDecoratorFiles,
+            decoratorMetadataFiles: options.decoratorMetadataFiles,
             targetPlatform,
             define: options.define,
             startupCrash,
@@ -2202,6 +2209,7 @@ function lowerToIrWithIslands(
         dependencyJs: options.dependencyJs,
         parameterPropertiesFirst: options.parameterPropertiesFirst,
         legacyDecoratorFiles: options.legacyDecoratorFiles,
+        decoratorMetadataFiles: options.decoratorMetadataFiles,
         ...(general
           ? {
               generalNodeStreams: true,
@@ -2300,6 +2308,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       legacyDecoratorFiles: options.legacyDecoratorFiles,
+      decoratorMetadataFiles: options.decoratorMetadataFiles,
       targetPlatform,
       define: options.define,
       startupCrash,
@@ -2396,6 +2405,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       legacyDecoratorFiles: options.legacyDecoratorFiles,
+      decoratorMetadataFiles: options.decoratorMetadataFiles,
       ...(generalNodeStreams ? { generalNodeStreams: true } : {}),
       ...(dynNodeStreams ? { dynNodeStreams: true } : {}),
       reachable,
@@ -2659,6 +2669,7 @@ function lowerToIrWithIslands(
       dependencyJs: options.dependencyJs,
       parameterPropertiesFirst: options.parameterPropertiesFirst,
       legacyDecoratorFiles: options.legacyDecoratorFiles,
+      decoratorMetadataFiles: options.decoratorMetadataFiles,
       ...(general ? { generalNodeStreams: true } : {}),
       ...(general && dyn ? { dynNodeStreams: true } : {}),
       reachable,
@@ -5862,7 +5873,7 @@ export class Lowerer {
    * `start:end:file`: refused when the lowered program gives a function its
    * own `call` or `apply` (refuseForwardsToOwnCall). */
   readonly receiverForwardSites = new Set<string>();
-  readonly sharedInitFlags = new Map<ts.Statement, string[]>();
+  readonly sharedInitFlags = new Map<ts.VariableDeclaration, string[]>();
   /** Per-directory answers of experimental-import.ts's declaration-file test. */
   readonly experimentalFiles = new Map<string, boolean>();
   /** Interned LifetimeRegion.run helpers, by callback type key. */
@@ -6903,6 +6914,7 @@ export class Lowerer {
     "dependencyJs",
     "parameterPropertiesFirst",
     "legacyDecoratorFiles",
+    "decoratorMetadataFiles",
     "libraryCallbacks",
     "ffiBindingSymbols",
     "ffiErrorSymbols",
@@ -7454,6 +7466,9 @@ export class Lowerer {
   /** The files whose tsconfig sets `experimentalDecorators`
    * (LoadResult.typeWorld.legacyDecoratorFiles). */
   readonly legacyDecoratorFiles: ReadonlySet<string> | null;
+  /** The files whose tsconfig sets `emitDecoratorMetadata`
+   * (LoadResult.typeWorld.decoratorMetadataFiles). */
+  readonly decoratorMetadataFiles: ReadonlySet<string> | null;
   private readonly checkedJsFiles = new Map<ts.SourceFile, boolean>();
   /** Outbound native bindings by their source-level ambient name. */
   readonly ffiImports: readonly IrFfiImport[];
@@ -8124,6 +8139,7 @@ export class Lowerer {
     this.dependencyJs = mode.dependencyJs ?? null;
     this.parameterPropertiesFirst = mode.parameterPropertiesFirst ?? null;
     this.legacyDecoratorFiles = mode.legacyDecoratorFiles ?? null;
+    this.decoratorMetadataFiles = mode.decoratorMetadataFiles ?? null;
     this.reachable = mode.reachable ?? null;
     this.remainder = mode.remainder ?? false;
     this.coverageReached = mode.coverageReached ?? false;
@@ -20920,15 +20936,31 @@ export class Lowerer {
 
   /** coerceIntoTyped, with the one exception to a typed slot keeping one
    * object with the dynamic value it takes (sharedDynConversion): a value
-   * the program types itself and the compiler holds dynamically, such as an
-   * evolving empty array that takes another element type later, keeps the
-   * copy. Adoption would hold the source to the slot's type, a claim the
-   * program makes only for a value it left untyped. */
+   * the program types itself, at a slot naming ANOTHER type, keeps the copy
+   * — a width narrowing or widening, such as an evolving empty array that
+   * takes another element type later. Adoption would hold the source to the
+   * slot's type, a claim the program makes only for a value it left untyped.
+   * A slot naming the value's OWN record type is the dynamic representation of
+   * one object, not a width copy, so it keeps one identity (a JavaScript
+   * function's object read through its declared type is still that object). */
   coerceInto(node: ts.Node, expr: IrExpr, expected: IrType, payloadSite?: IrType): IrExpr {
     const out = this.coerceIntoTyped(node, expr, expected, payloadSite);
     if (out.kind !== "dynCheck" || out.shared !== true) return out;
     const untyped = (ts.TypeFlags.Any | ts.TypeFlags.Unknown) as number;
     if ((this.typeOf(node).flags & untyped) !== 0) return out;
+    // A conversion that names the same RECORD type is the dynamic
+    // representation of one object, not a width copy: the program's
+    // declaration types the value exactly as the slot does, so the record the
+    // check builds keeps one identity with the source (a JavaScript
+    // function's object read through its declared type is still that object).
+    // The copy stays for a slot that names another type (a width narrowing or
+    // widening), where the program's own type stands, and for a union slot:
+    // a value union (a stream's chunk, a header's value) is read through the
+    // slot, not held as the slot's object, and adopting its array arm where
+    // another holder still reads it in dynamic form changes what the other
+    // name sees.
+    const own = panicSafe(() => this.mapTypeOf(this.typeOf(node)), null);
+    if (own !== null && own.kind === "record" && typeEquals(own, expected)) return out;
     const copied = { ...out };
     delete copied.shared;
     return copied;
@@ -22594,6 +22626,16 @@ export class Lowerer {
    * miss (process.env reads). "undefined" sorts last among all arm typeKeys,
    * so the sorted pair is always [t, undefined]. */
   withUndefinedArm(t: IrType): IrType {
+    // Already admits undefined (its own arm or a union that carries one):
+    // adding it again would intern a union with two undefined arms, which no
+    // checked conversion accepts.
+    if (t.kind === "undefinedT") return t;
+    if (
+      t.kind === "union" &&
+      (this.unions.get(t.unionId)?.arms ?? []).some((a) => a.kind === "undefinedT")
+    ) {
+      return t;
+    }
     const arms = sortArms([t, UNDEFINED_T]);
     return { kind: "union", unionId: this.unions.intern(arms) };
   }
@@ -26230,8 +26272,15 @@ export class Lowerer {
     }
     // Members that are global objects (`require("stream/web").ReadableStream
     // === globalThis.ReadableStream`) read in JavaScript sources as their
-    // global spelling does.
-    if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+    // global spelling does. The timer and base64 members answer the same
+    // interned function values in TypeScript: the module member and the
+    // global are one function in Node, so identity across the spellings has
+    // to hold there too.
+    if (
+      isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+      bi.module === "timers" ||
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+    ) {
       const global = globalMemberValue(this, bi, expr, loc);
       if (global) return global;
     }
@@ -26303,6 +26352,17 @@ export class Lowerer {
   lowerBuiltinCallableValue(bi: { module: string; member: string }, loc: SrcLoc): IrExpr | null {
     const assertion = assertFunctionValue(bi, loc);
     if (assertion) return assertion;
+    // A module member that is the same function as a global (the timer
+    // functions and the base64 helpers) answers the global's interned
+    // value in TypeScript too: the named import, the module member and the
+    // global spelling are one function in Node.
+    if (
+      bi.module === "timers" ||
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+    ) {
+      const global = jsGlobalValueByName(this, bi.member, loc);
+      if (global) return global;
+    }
     if (bi.module === "util" && bi.member === "types") return utilTypesModuleValue(this, loc);
     // util.inspect: the function custom inspect methods receive, one
     // identity per thread.

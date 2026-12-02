@@ -112,6 +112,12 @@ export interface NativeLinkFeatures {
    * Absent for every other program, so a program that never iterates a
    * message keeps the default scr_http.o and does not link the stream. */
   httpBodyIter?: boolean;
+  /** assert.ifError needs the inspect unit's scr_insp_dyn entry: links the
+   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose constructor
+   * installs it. Absent for every other program, so a program that only
+   * logs records keeps the default inspect object, whose constructor-free
+   * build drops the dyn renderer and the dyn tier with it. */
+  assertIfErrorDyn?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
    * event-target unit its abort listener comes from. */

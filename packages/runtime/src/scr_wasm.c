@@ -503,9 +503,10 @@ _Thread_local uint64_t scr_wasm_stack_limit;
 /* Windows knows the running stack's extent too (GetCurrentThreadStackLimits,
  * in scr_context.c), so the check is armed there as well: without it a
  * module that recurses past the stack faults on the guard page instead of
- * trapping. The trap must fire while there is still room to build the
- * RangeError and unwind to the export's frame, so the limit sits this much
- * above the runtime's guard reserve. */
+ * trapping. The guard follows the running stack, so the limit is the one for
+ * the thread or fiber this export call runs on. The trap must fire while
+ * there is still room to build the RangeError and unwind to the export's
+ * frame, so the limit sits this much above the runtime's guard reserve. */
 #if defined(_WIN32)
 #define SCR_WASM_STACK_MARGIN ((uint64_t)1 << 20)
 #endif

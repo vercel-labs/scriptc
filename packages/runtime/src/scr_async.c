@@ -2804,6 +2804,9 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
    * fiber object — `from` has nothing to record. */
   (void)from;
   SwitchToFiber(*to);
+  /* Back on the stack that switched away: the guard follows the running
+   * stack the way the other platforms' save/restore below does. */
+  scr_stack_guard_follow_current_stack();
 #elif defined(__wasi__)
   (void)from;
   (void)to;
@@ -3498,6 +3501,11 @@ static void scr_trampoline(void) {
   __sanitizer_finish_switch_fiber(scr_current->fake_stack, &ob, &os);
 #endif
   ScrFiber *self = scr_current;
+#ifdef _WIN32
+  /* A fresh fiber runs on its own stack; the guard follows it before any
+   * compiled code checks it. */
+  scr_stack_guard_follow_current_stack();
+#endif
   self->entry(self, self->argpack);
   scr_fiber_finish(self);
   scr_als_prefix_end(self);

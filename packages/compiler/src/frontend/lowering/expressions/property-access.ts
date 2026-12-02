@@ -1022,6 +1022,30 @@ export function lowerPropertyAccessExpr(
         loc,
       };
   }
+  // `F.prototype` on a constructor FUNCTION that is not a class: the live
+  // prototype object the function owns, held checked-dynamically. A
+  // defineProperty, defineProperties or setPrototypeOf on it mutates the
+  // object every `new F()` instance inherits, exactly as in Node. Classes
+  // keep the static prototype lowering above, and a builtin constructor's
+  // prototype keeps its fence. A JavaScript source already reaches the
+  // function's own property through the untyped value; this is the typed
+  // read TypeScript's checker gives the instance type.
+  if (
+    expr.name.text === "prototype" &&
+    !expr.questionDotToken &&
+    !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    builtinConstructorNames(lowerer, expr.expression) === null &&
+    lowerer.mapTypeOf(lowerer.typeOf(expr.expression))?.kind === "func"
+  ) {
+    const receiver = lowerer.lowerExpr(expr.expression);
+    return {
+      kind: "dynKeyGet",
+      value: lowerer.coerceToExpected(receiver, DYN),
+      key: { kind: "strLit", value: "prototype", type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+  }
   // `super.x`: the base chain's GETTER, called directly (super
   // dispatch is static in JS — never through the dynamic class).
   // super.method() calls are routed at the call site; a bare super

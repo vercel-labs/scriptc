@@ -150,6 +150,7 @@ import {
   cjsRuntimeWholeExportValueWritesOf,
   cjsTableExportNamesInOrder,
   cjsTableMethodEntry,
+  conditionalWholeExportWriteOf,
   inlineProgramRequireOf,
   requireNestedPatternsOf,
   requireRestElementsOf,
@@ -11283,6 +11284,15 @@ function lowerCjsExportStatement(
       if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
       root = lowerer.globalsByDeclNode.get(whole.expr);
     }
+    // A module whose whole export a run-time write chooses (a UMD wrapper, or
+    // a bundler's `cond && (module.exports = value)`): `module.exports.md = v`
+    // mutates the value that write stored, which the module's checked-dynamic
+    // export slot holds. The observable object write and the export global's
+    // snapshot both come from that slot value.
+    if (root === undefined) {
+      const slot = lowerer.cjsRuntimeWholeExportValueSlotOf(sf);
+      if (slot !== null) root = slot;
+    }
     // A CHAIN `exports.a = exports.b = value`: Node evaluates the value
     // once, assigns the innermost member first, and every member holds
     // the same value. Each member is its own export global
@@ -11677,6 +11687,93 @@ function lowerCjsRuntimeWholeExportValueStatement(
     localId: slot.id,
     value: lowerer.lowerExprExpecting(expr.right, DYN),
     loc: locOf(expr),
+  };
+}
+
+/** `module.exports.name = value` as the export statement it would be on its
+ * own, for the comma-list elements a conditional whole export runs beside the
+ * write: the export global's snapshot and the observable write on the export
+ * value both come from the same value, as at the module's top level. Null for
+ * every other expression (an `exports.name =` write lands on the wrapper's
+ * original exports object, which the generic expression lowering already
+ * does). */
+function moduleExportsMemberWriteOf(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+): NonNullable<ReturnType<typeof cjsExportAssignmentOf>> | null {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
+  const left = e.left;
+  if (!ts.isPropertyAccessExpression(left) || left.questionDotToken) return null;
+  const receiver = left.expression;
+  if (!ts.isPropertyAccessExpression(receiver) || !isCjsModuleExports(lowerer, receiver))
+    return null;
+  return { kind: "member", name: left.name, value: e.right, expr: e };
+}
+
+/** The statement form of a conditional whole-export write
+ * (`cond && (module.exports = value)`, or `cond || (...)`): evaluate the
+ * condition once, then store the value in the module's checked-dynamic export
+ * slot when Node's short-circuit evaluation reaches the right operand. A
+ * bundler emits this shape for an environment-dependent export (React 19's
+ * development bundles). Null when the module has no export slot or the
+ * classifier did not accept the write. */
+function lowerCjsConditionalWholeExportValueStatement(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  loc: SrcLoc,
+): IrStmt | null {
+  const conditional = conditionalWholeExportWriteOf(expr);
+  if (conditional === null) return null;
+  const sf = ts.getSourceFileOfNode(expr);
+  const slot = lowerer.cjsRuntimeWholeExportValueSlotOf(sf);
+  if (slot === null) return null;
+  const writes = cjsRuntimeWholeExportValueWritesOf(lowerer, sf);
+  if (writes === null || !writes.includes(conditional.write)) return null;
+  const condition = lowerer.declareHiddenLocal("%cjsExportCondition", DYN);
+  const store: IrStmt = {
+    kind: "assign",
+    localId: slot.id,
+    value: lowerer.lowerExprExpecting(conditional.write.right, DYN),
+    loc,
+  };
+  // Every other element of the comma list runs where Node evaluates it, in
+  // source order; the write's position is the slot store. A member attached
+  // through `module.exports` is an export statement of its own: it publishes
+  // the export global and writes the property on the export value.
+  const branch: IrStmt[] = conditional.elements.map((element, index) => {
+    if (index === conditional.writeIndex) return store;
+    const exportMember = moduleExportsMemberWriteOf(lowerer, element);
+    return exportMember !== null
+      ? lowerCjsExportStatement(lowerer, exportMember)
+      : lowerExprStatement(lowerer, element);
+  });
+  const test: IrExpr = {
+    kind: "libCall",
+    fn: "dyn.truthy",
+    args: [varRef(condition.id, DYN, loc)],
+    type: BOOL,
+    loc,
+  };
+  return {
+    kind: "block",
+    body: [
+      {
+        kind: "varDecl",
+        localId: condition.id,
+        init: lowerer.lowerExprExpecting(conditional.condition, DYN),
+        loc,
+      },
+      {
+        kind: "if",
+        cond: test,
+        then: conditional.op === "&&" ? branch : [],
+        else_: conditional.op === "&&" ? null : branch,
+        loc,
+      },
+    ],
+    loc,
   };
 }
 
@@ -12188,6 +12285,17 @@ export function lowerExprStatement(
     );
   }
   if (topLevelJs && ts.isExpressionStatement(stmtNode)) {
+    // `cond && (module.exports = value)` (React 19's development bundles):
+    // the write runs when the short circuit reaches it, so the statement
+    // stores the value in the module's export slot under the same condition.
+    {
+      const conditional = lowerCjsConditionalWholeExportValueStatement(
+        lowerer,
+        stmtNode.expression,
+        locOf(stmtNode),
+      );
+      if (conditional !== null) return conditional;
+    }
     if (isFreshExportsReset(lowerer, stmtNode)) {
       const fresh = cjsPartialExportsReplaceStmt(
         lowerer,

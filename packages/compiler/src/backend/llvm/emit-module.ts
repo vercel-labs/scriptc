@@ -1425,26 +1425,40 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // Each source file's table is heap storage behind a thread_local
     // pointer, allocated when a context thread starts and freed when the
     // thread exits.
-    if (!emitter.targetWindows) {
+    if (!emitter.targetWindows) out.push(`@sc_ic_key = internal global ${emitter.sizeType} 0`);
+    if (emitter.targetWindows)
+      // Windows has no pthread thread-exit destructors: each context thread
+      // links its blocks on one thread_local head, and the thread's exit path
+      // (sc_worker_entry) frees the list.
+      out.push(`@sc_ic_head = internal thread_local global ptr null`);
+    out.push(
+      `define internal void @sc_ic_free_blocks(ptr %head) {`,
+      `entry:`,
+      `  br label %loop`,
+      `loop:`,
+      `  %block = phi ptr [ %head, %entry ], [ %next, %body ]`,
+      `  %done = icmp eq ptr %block, null`,
+      `  br i1 %done, label %end, label %body`,
+      `body:`,
+      `  %next = load ptr, ptr %block`,
+      `  call void @free(ptr %block)`,
+      `  br label %loop`,
+      `end:`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+    if (emitter.targetWindows)
       out.push(
-        `@sc_ic_key = internal global ${emitter.sizeType} 0`,
-        `define internal void @sc_ic_free_blocks(ptr %head) {`,
+        `define internal void @sc_ic_release_thread() {`,
         `entry:`,
-        `  br label %loop`,
-        `loop:`,
-        `  %block = phi ptr [ %head, %entry ], [ %next, %body ]`,
-        `  %done = icmp eq ptr %block, null`,
-        `  br i1 %done, label %end, label %body`,
-        `body:`,
-        `  %next = load ptr, ptr %block`,
-        `  call void @free(ptr %block)`,
-        `  br label %loop`,
-        `end:`,
+        `  %head = load ptr, ptr @sc_ic_head`,
+        `  store ptr null, ptr @sc_ic_head`,
+        `  call void @sc_ic_free_blocks(ptr %head)`,
         `  ret void`,
         `}`,
         ``,
       );
-    }
     out.push(
       `define internal ptr @sc_ic_new(i64 %bytes) {`,
       `entry:`,
@@ -1463,6 +1477,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         `  %head = call ptr @pthread_getspecific(${emitter.sizeType} %key)`,
         `  store ptr %head, ptr %raw`,
         `  call i32 @pthread_setspecific(${emitter.sizeType} %key, ptr %raw)`,
+      );
+    else
+      out.push(
+        `  %head = load ptr, ptr @sc_ic_head`,
+        `  store ptr %head, ptr %raw`,
+        `  store ptr %raw, ptr @sc_ic_head`,
       );
     out.push(`  %data = getelementptr inbounds i8, ptr %raw, i64 16`, `  ret ptr %data`, `}`, ``);
   }
@@ -2024,6 +2044,11 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       `  %argc = call i32 @scr_worker_argc()`,
       `  %argv = call ptr @scr_worker_argv()`,
       `  %result = call i32 @sc_context_entry(i32 %argc, ptr %argv)`,
+      // Windows has no pthread key destructor: the exiting worker frees the
+      // per-file inline-cache tables it allocated in sc_context_entry.
+      ...(emitter.targetWindows && emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0
+        ? [`  call void @sc_ic_release_thread()`]
+        : []),
       `  ret i32 %result`,
       `}`,
       `define i32 @main(i32 %argc, ptr %argv) ${FN_ATTRS} {`,

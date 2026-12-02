@@ -125,6 +125,12 @@ function ownExportOf(
     if (ts.isExportDeclaration(stmt)) {
       if (stmt.isTypeOnly) continue;
       const clause = stmt.exportClause;
+      // `export * as ns from "./m"` exports the module namespace object
+      // under `ns`; the namespace's own link answers its members.
+      if (clause !== undefined && ts.isNamespaceExport(clause)) {
+        if (clause.name.text === name) return { symbol: null };
+        continue;
+      }
       if (clause === undefined || !ts.isNamedExports(clause)) continue;
       for (const element of clause.elements.nodes) {
         if (element.isTypeOnly || element.name.text !== name) continue;
@@ -178,6 +184,10 @@ function findExport(
   seen: ReadonlySet<string>,
 ): RuntimeExport | null {
   if (module.isDeclarationFile) return { symbol: null };
+  // A CommonJS module's export table comes from Node's lexer, which this
+  // walk cannot read: count it as a possible provider (the star edge's
+  // rule) rather than hiding a binding Node serves.
+  if (ctx.isCjsModule(module)) return { symbol: null };
   const key = `${module.fileName}\0${name}`;
   if (seen.has(key)) return null;
   const next = new Set(seen);

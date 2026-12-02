@@ -10773,11 +10773,14 @@ function analyzeEsmNamedImportLinks(
     // more than one erased TypeScript export.
     imports.sort((a, b) => (a.local < b.local ? -1 : a.local > b.local ? 1 : 0));
     for (const request of imports) {
+      // A builtin the member census does not enumerate answers null: Node's
+      // linker still decides, so only a known absent member is a missing
+      // export here.
       const status =
         typeof request.dep === "string"
-          ? builtinModuleHasMember(request.dep, "esm", request.exportName)
-            ? ("present" as const)
-            : ("missing" as const)
+          ? builtinModuleHasMember(request.dep, "esm", request.exportName) === false
+            ? ("missing" as const)
+            : ("present" as const)
           : runtimeExportStatus(request.dep, request.exportName);
       if (status !== "present") {
         return {

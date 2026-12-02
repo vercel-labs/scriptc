@@ -1026,14 +1026,24 @@ export function lowerPropertyAccessExpr(
   // prototype object the function owns, held checked-dynamically. A
   // defineProperty, defineProperties or setPrototypeOf on it mutates the
   // object every `new F()` instance inherits, exactly as in Node. Classes
-  // keep the static prototype lowering above, and a builtin constructor's
-  // prototype keeps its fence. A JavaScript source already reaches the
-  // function's own property through the untyped value; this is the typed
-  // read TypeScript's checker gives the instance type.
+  // keep the static prototype lowering above, and a standard library
+  // global's prototype keeps its own path (Date.prototype's read surface)
+  // or its fence, never this dynamic one. A JavaScript source already
+  // reaches the function's own property through the untyped value; this is
+  // the typed read TypeScript's checker gives the instance type.
+  // A value whose checker type is a standard library constructor (the Date
+  // constructor reached through an alias, `const D = Date`) keeps the
+  // standard library member fence; only a program's own constructor
+  // function gets the dynamic prototype read here.
+  const receiverTypeSymbol = lowerer.typeOf(expr.expression).getSymbol();
+  const stdlibConstructorValue =
+    receiverTypeSymbol !== undefined && lowerer.isStdlibSymbol(receiverTypeSymbol);
   if (
     expr.name.text === "prototype" &&
     !expr.questionDotToken &&
     !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    stdlibGlobalNameOf(lowerer, expr.expression) === null &&
+    !stdlibConstructorValue &&
     builtinConstructorNames(lowerer, expr.expression) === null &&
     lowerer.mapTypeOf(lowerer.typeOf(expr.expression))?.kind === "func"
   ) {
@@ -3078,6 +3088,23 @@ function datePrototypeDepth(lowerer: Lowerer, node: ts.Expression): number | nul
   }
 }
 
+/** Whether a typed `Date.prototype` read is used AS A VALUE (bound, passed,
+ * compared, `typeof`ed, inspected) rather than as the base of a member read
+ * (`Date.prototype.getTime`). The prototype object is not a Date, but a
+ * typed source's checker gives the read the Date type, so binding the value
+ * would convert the object to a Date and trap at run time; a value use keeps
+ * a named refusal instead. Member reads through the prototype lower as
+ * before. */
+function datePrototypeValueUse(expr: ts.Expression): boolean {
+  let cur: ts.Node = expr;
+  while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+  const parent = cur.parent;
+  return !(
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === cur
+  );
+}
+
 /** The prototype object and its members are a read surface: a write that
  * replaces a member, or a key of the prototype itself, keeps the SC1090
  * refusal it reached before the prototype had a value, because a typed Date
@@ -3436,8 +3463,16 @@ export function lowerIntrinsicProperty(
   // interface's methods), not a Date. `Date.prototype.hasOwnProperty("x")`
   // and `Date.prototype.getTime` are reads of that object; a Date method
   // CALLED on it is a TypeError, which the checked-dynamic method dispatch
-  // answers because the receiver is not a Date handle.
+  // answers because the receiver is not a Date handle. A typed source that
+  // BINDS the read has no value form for the object (its checker type is
+  // Date), so a value use keeps a named refusal instead of a run-time trap.
   if (lowerer.stdlibGlobalMember(expr, "Date") === "prototype") {
+    if (!isJsSourceFile(ts.getSourceFileOfNode(expr)) && datePrototypeValueUse(expr))
+      lowerer.noLowering(
+        "Date.prototype bound as a value",
+        expr,
+        "read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date",
+      );
     return {
       kind: "libCall",
       fn: "dyn.stdlibPrototype",

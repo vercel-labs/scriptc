@@ -768,7 +768,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // sc_release_globals tail). Only when the dispatch unit is even
   // linked (defineProps is the only writer).
   const runtimeFeatures = emitter.runtimeFeatures;
-  const usesAssertInspect = runtimeFeatures.assertInspect === true;
+  const usesAssertInspect = runtimeFeatures.assertIfErrorDyn === true;
   const fnValueProps = [...emitter.fnValues];
   if (fnValueProps.length > 0) emitter.declare(`declare void @scr_box_release(ptr)`);
   if (emitter.classObjs.size > 0)
@@ -2850,7 +2850,7 @@ export function emitLibDefs(
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
-    ...(emitter.runtimeFeatures.assertInspect === true
+    ...(emitter.runtimeFeatures.assertIfErrorDyn === true
       ? [`  call void @scr_inspect_install()`]
       : []),
     `  call void @${mangleFunction(emitter.mod.entry)}()`,

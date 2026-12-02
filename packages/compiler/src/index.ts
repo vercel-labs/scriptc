@@ -2703,6 +2703,10 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   if (features.dynBuffer) out.dynBuffer = true;
   if (features.dynTier) out.dynTier = true;
   if (features.hostAbsentGlobals) out.hostAbsentGlobals = true;
+  // assert.ifError's inspect table: the archive compiles the
+  // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and its initializer calls
+  // scr_inspect_install(), without a constructor.
+  if (features.assertIfErrorDyn) out.assertIfErrorDyn = true;
   if (mod.lib?.identity !== undefined) out.buildId = mod.lib.identity.buildId;
   return out;
 }

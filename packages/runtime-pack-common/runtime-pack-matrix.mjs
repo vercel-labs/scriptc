@@ -107,7 +107,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // The worker unit's SHARE_ENV symbol reaches the symbol unit
   // (scr_worker_events.c), which assembles symbol equality messages here.
   ["scr_assert.c", any("assert", "regex", "symbol", "workers")],
-  ["scr_inspect.c", "inspect"],
+  ["scr_inspect.c", any("inspect", "assertIfErrorDyn")],
   ["scr_console_native.c", "inspect"],
   // Island libCalls on native values typed by island declarations invoke
   // through the checked-dynamic path (scr_node_island_handle.c).
@@ -543,12 +543,12 @@ export function variantsFor(source) {
   if (source === "scr_dyn_invoke.c") {
     withBuildColumn(variants, "fn-member-props", "fnMemberProps", "SCR_FN_MEMBER_PROPS");
   }
-  // assert.ifError reaches the inspect unit's scr_insp_dyn through the
-  // pointer its constructor installs. The constructor keeps the dyn renderer
-  // alive across --gc-sections, so it lives in its own build: every other
-  // program links the default inspect object and no dyn renderer. Declared
-  // before the js-object-model twins below, so a program with both features
-  // links the build carrying both defines.
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through the table
+  // main() installs. That table keeps the dyn renderer alive across
+  // --gc-sections, so it lives in its own build: every other program links
+  // the default inspect object and no dyn renderer. Declared before the
+  // js-object-model twins below, so a program with both features links the
+  // build carrying both defines.
   if (source === "scr_inspect.c") {
     variants.push({
       id: "assert-ops",

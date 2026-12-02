@@ -2254,23 +2254,6 @@ const RUNTIME_FEATURE_RULES = {
    * record's kept source (scr_record_source_delete.c, a unit of its own so
    * scr_json.c keeps its layout). */
   recordSourceDelete: rule({ fns: ["record.sourceDelete"] }),
-  /** A program that can render a non-Error value through assert.ifError
-   * (scr_inspect.c's optional table): selects scr_inspect_install(), which
-   * the emitter calls from main() and the library initializer. The table is
-   * deliberately not a constructor: .init_array is a linker GC root, so a
-   * printing program would keep the whole renderer for a call it cannot
-   * make. */
-  assertInspect: rule({
-    fns: ["assert.ifErrorDyn"],
-    // assert.ifError used as a VALUE — stored, passed to another function,
-    // destructured, or run through Reflect.apply/call/bind — reaches the
-    // same runtime entry through the dynamic tier, where the direct-call
-    // libCall above does not exist. The value read itself names the method.
-    libCall: (node) =>
-      node.fn === "assert.methodValue" &&
-      node.args[0]?.kind === "strLit" &&
-      node.args[0].value === "ifError",
-  }),
   /** A partial record assertion to a type whose values may be frozen
    * (scr_record_view_frozen.c): a view of such a type shares the frozen bit
    * with frozen records, and the unit tells the two apart. The frontend
@@ -2522,13 +2505,21 @@ const RUNTIME_FEATURE_RULES = {
     fns: ["http.reqBodyStream"],
   }),
   /** assert.ifError renders a non-Error value with util.inspect's defaults.
-   * The inspect unit installs its scr_insp_dyn entry through a constructor
-   * only in the SCR_ASSERT_INSPECT_OPS build: that constructor keeps the
-   * whole dyn renderer alive through --gc-sections, so every other program
-   * (a console.log record, the regex class) links the inspected unit
-   * without it and none of the dyn tier. */
+   * The inspect unit installs its scr_insp_dyn entry only in the
+   * SCR_ASSERT_INSPECT_OPS build, and the emitter calls scr_inspect_install()
+   * from main() and the library initializer for this fact: the table is
+   * deliberately not a constructor, since .init_array is a linker GC root
+   * that would keep the whole dyn renderer in every program printing. */
   assertIfErrorDyn: rule({
     fns: ["assert.ifErrorDyn"],
+    // assert.ifError used as a VALUE — stored, passed to another function,
+    // destructured, or run through Reflect.apply/call/bind — reaches the
+    // same runtime entry through the dynamic tier, where the direct-call
+    // libCall above does not exist. The value read itself names the method.
+    libCall: (node) =>
+      node.fn === "assert.methodValue" &&
+      node.args[0]?.kind === "strLit" &&
+      node.args[0].value === "ifError",
   }),
   /** util.debounce and util.throttle (scr_util_timing.c). */
   utilTiming: rule({ fns: ["util.debounce", "util.throttle"] }),
@@ -3140,7 +3131,6 @@ for (const name in RUNTIME_FEATURE_RULES) RUNTIME_FEATURE_NAMES.push(name as Run
 function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
-    assertInspect: false,
     asyncContext: false,
     webSocket: false,
     asyncHooks: false,

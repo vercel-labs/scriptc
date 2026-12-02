@@ -113,10 +113,11 @@ export interface NativeLinkFeatures {
    * message keeps the default scr_http.o and does not link the stream. */
   httpBodyIter?: boolean;
   /** assert.ifError needs the inspect unit's scr_insp_dyn entry: links the
-   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose constructor
-   * installs it. Absent for every other program, so a program that only
-   * logs records keeps the default inspect object, whose constructor-free
-   * build drops the dyn renderer and the dyn tier with it. */
+   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, which main() installs by
+   * calling scr_inspect_install(). Absent for every other program, so a
+   * program that only logs records keeps the default inspect object, whose
+   * build without the table drops the dyn renderer and the dyn tier with
+   * it. */
   assertIfErrorDyn?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
@@ -125,11 +126,6 @@ export interface NativeLinkFeatures {
   /** Calls into Node.js (@scriptc/node): scr_node_island.c and the
    * SCR_NODE_ISLANDS variant of the event loop unit. */
   nodeIsland?: boolean;
-  /** A program that can render a non-Error value through assert.ifError:
-   * the compiler emits scr_inspect_install() from main() and the library
-   * initializer, so the unit's optional table is installed without a
-   * constructor (a constructor is a linker GC root). */
-  assertInspect?: boolean;
   /** Module namespace objects as checked-dynamic values link
    * scr_module_namespace.c; absent (false) otherwise. */
   moduleNamespace?: boolean;

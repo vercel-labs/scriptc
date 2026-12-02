@@ -2,14 +2,25 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { islandGraphTopLevelAwait } from "./tla-graph.js";
+import { closeSourceParser, parseSourceFile } from "../frontend/ts7/source-parser-node.js";
+import { scanModuleSyntax, sourceKindOf } from "./tla-syntax.js";
+import { islandGraphTopLevelAwait as scanGraph } from "./tla-graph.js";
 
 const directories: string[] = [];
 
 afterEach(() => {
   for (const directory of directories.splice(0))
     rmSync(directory, { recursive: true, force: true });
+  closeSourceParser();
 });
+
+const syntax = (file: string, text: string) =>
+  scanModuleSyntax(parseSourceFile(file, text, sourceKindOf(file)));
+
+const islandGraphTopLevelAwait = (
+  entry: string,
+  memo?: Map<string, string | null>,
+): string | null => scanGraph(entry, memo, syntax);
 
 /** A temporary package tree: `files` maps package-relative paths to text. */
 function tree(files: Record<string, string>): string {

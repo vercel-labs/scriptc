@@ -67,6 +67,9 @@ import { clearFenceEvalCaches } from "../library/fence-eval.js";
 import { archiveNativeLibrary, localizeNativeLibrary, linkNativeWasmLibrary } from "./library.js";
 import { compilerInstalledPackage, type NativeToolchain } from "./toolchain.js";
 import { setIslandBuildHost } from "../node-islands/host.js";
+import { scanModuleSyntax, sourceKindOf } from "../node-islands/tla-syntax.js";
+import { Ts7SourceParser } from "../frontend/ts7/source-parser.js";
+import { createNativeTs7Api } from "../frontend/ts7/native-api.js";
 import { createComptimeEvaluator } from "../frontend/comptime.js";
 import { contentDigest, fileDigest, partsDigest, type NativeCache } from "./cache.js";
 import {
@@ -206,10 +209,19 @@ export class NativeCompiler {
     );
     // Island builds (executable/islands.ts) find the libnode pack installed
     // with this compiler and build their probe host from its runtime sources.
+    // The island top-level-await scan parses package sources with the same
+    // syntax service the frontend uses, so it answers in this compiler too.
+    let syntaxParser: Ts7SourceParser | undefined;
     setIslandBuildHost({
       compilerPackage: (name) => compilerInstalledPackage(toolchain, name),
       runtimeSources: () =>
         toolchain.runtimeSourceRoot === undefined ? null : join(toolchain.runtimeSourceRoot, "src"),
+      moduleSyntax: (path, text) => {
+        syntaxParser ??= new Ts7SourceParser((options) =>
+          createNativeTs7Api({ ...options, executable: toolchain.ts7Executable }),
+        );
+        return scanModuleSyntax(syntaxParser.parse(path, text, sourceKindOf(path)));
+      },
     });
     const evaluator = toolchain.comptimeExecutable;
     const evaluateComptime =

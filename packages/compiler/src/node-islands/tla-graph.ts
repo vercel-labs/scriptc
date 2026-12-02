@@ -32,97 +32,69 @@
  *   the graph's asynchronous member, and its name is what a build refusal
  *   would report.
  *
+ * The parse comes from the host (node-islands/host.ts, tla-syntax.ts): the
+ * syntax service the compiler already ships, so the self-hosted compiler
+ * scans with the same parser as the Node-hosted one. A host without a
+ * parser answers no graph facts, and the scan then treats an ES module
+ * island as possibly asynchronous — the load still resolves, only a
+ * synchronous graph pays one job's wait instead of crashing at run time.
+ *
  * An edge this scan cannot resolve is left alone: Node would fail to link
  * the graph there, and the island load reports that failure itself. */
 import { isBuiltin } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
-import type ts from "typescript5";
-import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { nearestPackageType, packageImportTarget, resolveBareModule } from "../frontend/resolve.js";
 import { trackedReadFile, trackedRealpath } from "../frontend/input-tracker.js";
+import { islandBuildHost } from "./host.js";
+import type { IslandModuleSyntax } from "./tla-syntax.js";
 
-const require5 = createRequire(import.meta.url);
+/** A syntax scan of one module file, or null when the host has no parser. */
+export type IslandSyntaxScan = (file: string, text: string) => IslandModuleSyntax | null;
 
 /** The first module of `entry`'s static ES-module graph that awaits at its
  * top level, or null when Node's `require(esm)` loads the graph
  * synchronously. `memo` keeps a build's repeated questions about the same
  * graph cheap (one entry per module file, the answer being the graph's TLA
- * member or null). */
+ * member or null). `syntax` overrides the host's parser (tests). */
 export function islandGraphTopLevelAwait(
   entry: string,
   memo?: Map<string, string | null>,
+  syntax?: IslandSyntaxScan,
 ): string | null {
-  const parser = require5("typescript5") as typeof ts;
-  const visited = new Set<string>();
-  const queue: string[] = [];
   const start = trackedRealpath(entry) ?? entry;
-  queue.push(start);
-  let result: string | null = null;
-  const remember = (value: string | null): void => {
-    if (memo !== undefined) memo.set(start, value);
-    result = value;
-  };
   if (memo?.has(start)) return memo.get(start) ?? null;
+  const scan = syntax ?? islandBuildHost().moduleSyntax;
+  const remember = (value: string | null): string | null => {
+    memo?.set(start, value);
+    return value;
+  };
+  // No parser: an ES module island may await, so it loads asynchronously.
+  // A CommonJS file cannot, so Node's synchronous load (and error) stays.
+  if (scan === undefined) return remember(moduleFormat(start) === "commonjs" ? null : start);
+  const visited = new Set<string>();
+  const queue: string[] = [start];
   while (queue.length > 0) {
     const file = queue.shift()!;
     if (visited.has(file)) continue;
     visited.add(file);
+    // A file Node would not parse as a module (JSON, a native addon) has no
+    // JavaScript graph to follow.
+    if (/\.(?:json|node)$/.test(file)) continue;
+    if (moduleFormat(file) === "commonjs") continue;
     const text = trackedReadFile(file);
     // A file the build cannot read is Node's own failure at the load.
     if (text === null) continue;
-    const parsed = parseModule(parser, file, text);
-    if (parsed === null) continue;
-    const { sf, format } = parsed;
-    if (format === "commonjs") continue;
-    if (hasTopLevelAwait(parser, sf)) {
-      remember(file);
-      return result;
-    }
-    for (const specifier of staticSpecifiers(parser, sf)) {
+    const facts = scan(file, text);
+    // A parse the host refuses is Node's own syntax error at the load.
+    if (facts === null) continue;
+    if (facts.topLevelAwait) return remember(file);
+    for (const specifier of facts.specifiers) {
       const next = resolveImport(file, specifier);
       if (next !== null && !visited.has(next)) queue.push(next);
     }
   }
-  remember(null);
-  return result;
-}
-
-interface ParsedModule {
-  sf: ts.SourceFile;
-  /** Node's format for the file: an explicit `type` or a module extension
-   * decides; an ambiguous file is already an ES module when this scan
-   * reached it through an import edge (Node resolves it as ESM or refuses
-   * the link). */
-  format: "module" | "commonjs";
-}
-
-/** The parsed module, or null for a file Node would not parse as a module
- * (JSON, a native addon, a data file). */
-function parseModule(parser: typeof ts, file: string, text: string): ParsedModule | null {
-  if (/\.(?:json|node)$/.test(file)) return null;
-  const explicit = moduleFormat(file);
-  if (explicit === "commonjs") {
-    // Read only to follow nothing: a CommonJS file is a leaf for this scan.
-    return { sf: parseText(parser, file, text), format: "commonjs" };
-  }
-  return { sf: parseText(parser, file, text), format: "module" };
-}
-
-function parseText(parser: typeof ts, file: string, text: string): ts.SourceFile {
-  const scriptKind = file.endsWith(".tsx")
-    ? parser.ScriptKind.TSX
-    : file.endsWith(".jsx")
-      ? parser.ScriptKind.JSX
-      : /\.(?:[cm]?ts)$/.test(file)
-        ? parser.ScriptKind.TS
-        : parser.ScriptKind.JS;
-  return parser.createSourceFile(
-    file,
-    text,
-    parser.ScriptTarget.Latest,
-    /* setParentNodes */ true,
-    scriptKind,
-  );
+  return remember(null);
 }
 
 /** Node's explicit format for the file: an extension, else the nearest
@@ -132,42 +104,6 @@ export function moduleFormat(file: string): "module" | "commonjs" | null {
   if (file.endsWith(".mjs") || file.endsWith(".mts")) return "module";
   if (file.endsWith(".cjs") || file.endsWith(".cts")) return "commonjs";
   return nearestPackageType(file);
-}
-
-/** Whether the module awaits outside every function body: `await` or
- * `for await` at its top level. */
-function hasTopLevelAwait(parser: typeof ts, sf: ts.SourceFile): boolean {
-  let found = false;
-  const visit = (node: ts.Node): void => {
-    if (found) return;
-    if (node !== sf && parser.isFunctionLike(node)) return;
-    if (
-      node.kind === parser.SyntaxKind.AwaitExpression ||
-      (node.kind === parser.SyntaxKind.ForOfStatement &&
-        (node as ts.ForOfStatement).awaitModifier !== undefined)
-    ) {
-      found = true;
-      return;
-    }
-    parser.forEachChild(node, visit);
-  };
-  parser.forEachChild(sf, visit);
-  return found;
-}
-
-/** The specifiers of the module's static `import`/`export ... from`
- * declarations, in source order. A non-literal specifier can only be
- * `import` of a string at run time; nothing else is a static edge. */
-function staticSpecifiers(parser: typeof ts, sf: ts.SourceFile): string[] {
-  const out: string[] = [];
-  for (const stmt of sf.statements) {
-    if (parser.isImportDeclaration(stmt) || parser.isExportDeclaration(stmt)) {
-      const specifier = stmt.moduleSpecifier;
-      if (specifier !== undefined && parser.isStringLiteralLike(specifier))
-        out.push(specifier.text);
-    }
-  }
-  return out;
 }
 
 /** The file Node's ES module loader resolves `specifier` to from `file`, or
@@ -186,7 +122,7 @@ function resolveImport(file: string, specifier: string): string | null {
       : resolveBareImport(file, mapped);
   } else if (specifier.startsWith("file:")) {
     try {
-      target = require5("node:url").fileURLToPath(specifier) as string;
+      target = fileURLToPath(specifier);
     } catch {
       return null;
     }

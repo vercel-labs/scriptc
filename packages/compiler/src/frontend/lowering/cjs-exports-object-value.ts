@@ -45,6 +45,7 @@ import {
   type InlineRequire,
 } from "./cjs-inline-require.js";
 import { isCjsExportsIdentifier, isCjsModuleExports } from "./cjs-exports-object.js";
+import { isRebindableRequireDecl } from "./rebindable-requires.js";
 import { usesCjsTopLevelThis } from "./lower-node-module.js";
 import { v8CalleeText } from "./expressions/narrowing.js";
 import { cjsAccessorValue } from "./lower-exprs.js";
@@ -190,12 +191,20 @@ export function cjsExportsObjectModules(lowerer: Lowerer): Set<ts.SourceFile> {
       if (ts.isCallExpression(node)) {
         const req = inlineNamespaceRequireOf(lowerer, node);
         if (req === null) return undefined;
-        // The initializer of a module binding is the binding, not a value.
+        // The initializer of a module binding is the binding, not a value —
+        // except a binding the file reassigns: that one stores the module's
+        // value in checked-dynamic storage, so every read through it is a
+        // read of the module's exports object (rebindable-requires.ts).
         let outer: ts.Node = node;
         while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
           outer = outer.parent;
-        if (ts.isVariableDeclaration(outer.parent!) && outer.parent.initializer === outer)
+        if (ts.isVariableDeclaration(outer.parent!) && outer.parent.initializer === outer) {
+          if (isRebindableRequireDecl(lowerer, outer.parent)) {
+            const bound = cjsNamespaceTargetOf(lowerer, req.dep);
+            if (bound !== null) addValueUse(node, bound);
+          }
           return undefined;
+        }
         if (ts.isExpressionStatement(outer.parent!)) return undefined;
         // `module.exports = require("./m")` forwards the module's table and
         // `l = require("./m")` binds a split or conditional alias: both read

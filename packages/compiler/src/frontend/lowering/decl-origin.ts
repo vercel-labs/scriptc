@@ -30,13 +30,15 @@
 import type { IrExpr, IrModule } from "../../ir/ir.js";
 import { everyModuleNode } from "../../ir/traverse.js";
 import { trackedReadFile } from "../input-tracker.js";
-import { isInstalledPackagePath } from "../resolve.js";
+import { npmStaticPackageOfPath } from "../npm-static.js";
+import { isInstalledPackagePath, nearestPkgJsonPath } from "../resolve.js";
+import { workspacePackageDirOfPath } from "../workspace-registry.js";
 import type { FunctionCensus } from "./function-census.js";
 import * as ts from "../ts7/adapter.js";
 
 export const ORIGIN_SEPARATOR = "\x1f";
 
-interface PackageFile {
+export interface PackageFile {
   pkg: string;
   version: string;
   /** The file relative to the package root. */
@@ -52,12 +54,43 @@ export function resetDeclOriginVersions(): void {
   versions.clear();
 }
 
-function packageFileOf(fileName: string): PackageFile | null {
+/** The package a file belongs to, with the version its package.json
+ * declares and the path relative to the package root. A workspace package
+ * registered as an npm-static package answers from the registry's real
+ * directory, so a nested package.json that only marks a build format does
+ * not become the package root. */
+export function packageFileOf(fileName: string): PackageFile | null {
+  const path = fileName.split("\\").join("/");
   // A shipped declaration or package shim is compiler-owned code, not an
   // installed package's: an install under node_modules must not attribute
-  // its declarations to @scriptc/cli-<platform>.
-  if (!isInstalledPackagePath(fileName)) return null;
-  const path = fileName.split("\\").join("/");
+  // its declarations to @scriptc/cli-<platform>. A workspace source package
+  // registered as an npm-static package is its own package root instead.
+  if (!isInstalledPackagePath(fileName)) {
+    const registered = npmStaticPackageOfPath(fileName);
+    if (registered === null) return null;
+    // The registry's real directory is the package root. A nested
+    // package.json that only marks a build format (a dist/esm/package.json
+    // holding `{"type": "module"}`) must not become the root, or the
+    // origin loses the package's version and the package-relative path.
+    const registeredRoot = workspacePackageDirOfPath(fileName);
+    const pkgJson =
+      registeredRoot === null ? nearestPkgJsonPath(fileName) : `${registeredRoot}/package.json`;
+    if (pkgJson === null) return null;
+    const root = registeredRoot ?? pkgJson.slice(0, pkgJson.lastIndexOf("/"));
+    if (!path.startsWith(`${root}/`)) return null;
+    let version = versions.get(root);
+    if (version === undefined) {
+      version = "";
+      try {
+        const parsed = JSON.parse(trackedReadFile(pkgJson) ?? "{}") as { version?: unknown };
+        if (typeof parsed.version === "string") version = parsed.version;
+      } catch {
+        version = "";
+      }
+      versions.set(root, version);
+    }
+    return { pkg: registered, version, rel: path.slice(root.length + 1) };
+  }
   const marker = "/node_modules/";
   const at = path.lastIndexOf(marker);
   if (at < 0) return null;

@@ -24,7 +24,13 @@ import { profileMatchSummary } from "./profile-match.mjs";
 import { zlibInputs } from "./zlib-inputs.mjs";
 import { zstdInputs } from "./zstd-inputs.mjs";
 import { sqliteInputs } from "./sqlite-inputs.mjs";
-import { ICU_DATA_FILE, ensurePackIcuData, ensureIcuSources, icuSourceList } from "./icu-data.mjs";
+import {
+  ICU_DATA_FILE,
+  ensurePackIcuData,
+  ensureDarwinPackIcuData,
+  ensureIcuSources,
+  icuSourceList,
+} from "./icu-data.mjs";
 import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
 
@@ -52,16 +58,22 @@ const vendorRoot = join(runtimeRoot, "vendor");
 const outputRoot = join(packageRoot, "artifacts");
 const manifestPath = join(packageRoot, "runtime-pack.json");
 // ICU (and so every ICU-answered Intl form) ships only in the packs that opt
-// in with `icu: true` — linux-x64-gnu in this slice, the one pack whose build
-// runs Zig's C++ driver for a glibc target. Every other pack omits the unit
-// and the archive, and the compiler refuses Intl there (SC3002).
+// in with `icu`. Two shapes:
+//   - `icu: true` builds the pinned ICU into the pack (libscriptc-icu.a via
+//     Zig's C++ driver for a glibc target): linux-x64-gnu.
+//   - `icu: "system"` links no ICU at all and calls the host's library
+//     through scr_intl_icu_system.c (macOS: /usr/lib/libicucore.A.dylib is
+//     the same ICU 78 C API with symbol renaming off), shipping only the
+//     data file so the formats match the Linux pack's.
+// Every other pack omits the unit, the archive and the data, and the
+// compiler refuses Intl there (SC3002).
+const icuBuiltIn = config.icu === true;
+const icuFromSystem = config.icu === "system";
+const hasIcu = icuBuiltIn || icuFromSystem;
 const matrix = createRuntimePackMatrix({
   ...config,
-  omitOptionalSources: [
-    ...(config.omitOptionalSources ?? []),
-    ...(config.icu === true ? [] : ["scr_intl.c"]),
-  ],
-  omitArchives: [...(config.omitArchives ?? []), ...(config.icu === true ? [] : ["icu"])],
+  omitOptionalSources: [...(config.omitOptionalSources ?? []), ...(hasIcu ? [] : ["scr_intl.c"])],
+  omitArchives: [...(config.omitArchives ?? []), ...(icuBuiltIn ? [] : ["icu"])],
 });
 
 async function build() {
@@ -431,6 +443,11 @@ async function build() {
           "--optimization=speed builds of this pack will link the release runtime units\n",
       );
     }
+    // A system-ICU pack (darwin) takes Darwin's resource-type cut; the S
+    // opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships no data at all and
+    // compiles the runtime's system-data branch instead.
+    const darwinSystemPack = config.icu === "system";
+    const systemOnlyData = darwinSystemPack && process.env.SCRIPTC_DARWIN_ICU_DATA === "system";
     const flavorPlan = [
       ...Object.entries(matrix.flavors),
       ...("release" in matrix.flavors && unitHelper !== null
@@ -460,7 +477,11 @@ async function build() {
           for (const baseVariant of unit.variants) {
             const variant = {
               ...baseVariant,
-              defines: [...(flavorSpec.defines ?? []), ...baseVariant.defines],
+              defines: [
+                ...(flavorSpec.defines ?? []),
+                ...(systemOnlyData ? ["SCR_INTL_SYSTEM_DATA"] : []),
+                ...baseVariant.defines,
+              ],
             };
             const output = join(
               stagedOutputRoot,
@@ -766,13 +787,18 @@ async function build() {
     // icudt78l.dat from beside itself (or ICU_DATA). `data` tells the
     // compiler where the pack keeps it, so every Intl build installs it
     // beside the binary it links. The pack's copy leaves out the categories
-    // no Intl form reads (ICU_DATA_DROPPED in icu-inputs.mjs).
+    // no Intl form reads (ICU_DATA_DROPPED in icu-inputs.mjs). A pack that
+    // takes ICU from the system ships it even though it links no ICU object:
+    // the library's own data is a different release.
     const data = [];
-    if (requestedArchives.has("icu")) {
+    // S mode ships no data: the manifest carries no data entry at all.
+    if (hasIcu && !systemOnlyData) {
       process.stdout.write(`building ${packageManifest.name} icu data\n`);
-      const source = await ensurePackIcuData(
-        join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
-      );
+      const source = darwinSystemPack
+        ? await ensureDarwinPackIcuData(
+            join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
+          )
+        : await ensurePackIcuData(join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"));
       const destination = join(stagedOutputRoot, "icu", ICU_DATA_FILE);
       await mkdir(dirname(destination), { recursive: true });
       await copyFile(source, destination);
@@ -788,7 +814,7 @@ async function build() {
     // the ICU headers scr_intl.c includes, as the compiler's dependency scan
     // lists them, under one include root beside the archive.
     const headers = [];
-    if (requestedArchives.has("icu")) {
+    if (hasIcu) {
       const icu = join(await icuSourceRoot(), "source");
       const icuHeaderDirs = [join(icu, "common", "unicode"), join(icu, "i18n", "unicode")];
       const scan = await run(compiler, [
@@ -850,7 +876,7 @@ async function build() {
       [join(sqlite, "NOTICE"), "artifacts/licenses/sqlite.txt", "Public-Domain"],
       // ICU's terms cover both the sources and the data file it ships; only a
       // pack that ships them carries its license.
-      ...(requestedArchives.has("icu")
+      ...(hasIcu
         ? [[join(await icuSourceRoot(), "LICENSE"), "artifacts/licenses/icu.txt", "Unicode-3.0"]]
         : []),
     ];

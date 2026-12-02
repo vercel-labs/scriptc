@@ -228,6 +228,28 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
     }
   }
 
+  // A member read through a CommonJS require binding names an esbuild
+  // getter-table entry whose body is not one module-level identifier
+  // (`metaTag: () => meta.tag`): the checker gives the member no symbol, so
+  // the read is the getter's returned expression evaluated here — Node runs
+  // the getter on every read. Identifier entries resolve through
+  // resolveValueSymbol like plain member exports.
+  {
+    const parent = expr.parent;
+    if (
+      parent !== undefined &&
+      ts.isPropertyAccessExpression(parent) &&
+      parent.name === expr &&
+      !parent.questionDotToken
+    ) {
+      const dep = ts.isIdentifier(parent.expression)
+        ? lowerer.cjsModuleBindingDepOf(parent.expression)
+        : lowerer.cjsModuleRefDepOf(parent.expression);
+      const value = dep === null ? undefined : lowerer.getterTableOf(dep)?.entries.get(expr.text);
+      if (value !== undefined && !ts.isIdentifier(value)) return lowerer.lowerExpr(value);
+    }
+  }
+
   // A module binding of a partial require() cycle used as a VALUE (an
   // initializer, an argument, an assignment source): it holds the exports
   // object its require answered, which a later module.exports replacement
@@ -364,13 +386,14 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       );
     }
     if (projection?.kind === "builtin-function") {
-      if (!isJsSourceFile(ts.getSourceFileOfNode(expr))) {
-        const callable = lowerer.lowerBuiltinCallableValue(
-          { module: projection.module, member: projection.member },
-          loc,
-        );
-        if (callable) return callable;
-      }
+      const callable = lowerer.lowerBuiltinCallableValue(
+        { module: projection.module, member: projection.member },
+        loc,
+      );
+      if (callable)
+        return isJsSourceFile(ts.getSourceFileOfNode(expr))
+          ? lowerer.checkedBuiltinValue(callable)
+          : callable;
       lowerer.unsupported(
         "SC1090",
         expr,

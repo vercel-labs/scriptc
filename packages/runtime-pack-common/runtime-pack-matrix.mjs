@@ -191,7 +191,11 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // word segmentation, over the packed ICU archive and its data file.
   // Every engine-free Intl form (the en-US fast paths, default grapheme
   // clusters) keeps its own unit and links none of this.
+  // scr_intl_icu_system.c is the same feature's other half on a host whose
+  // ICU is not in the pack: on macOS it opens the system libicucore and
+  // installs the packed data (it compiles to nothing elsewhere).
   ["scr_intl.c", "intl"],
+  ["scr_intl_icu_system.c", "intl"],
   ["scr_events.c", "events"],
   // getColorDepth and hasColors of the process stream object: a program
   // that holds a process stream as a value and names one of them. It is
@@ -538,6 +542,19 @@ export function variantsFor(source) {
   // defines. Every other program keeps the default object, byte for byte.
   if (source === "scr_dyn_invoke.c") {
     withBuildColumn(variants, "fn-member-props", "fnMemberProps", "SCR_FN_MEMBER_PROPS");
+  }
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through the
+  // pointer its constructor installs. The constructor keeps the dyn renderer
+  // alive across --gc-sections, so it lives in its own build: every other
+  // program links the default inspect object and no dyn renderer. Declared
+  // before the js-object-model twins below, so a program with both features
+  // links the build carrying both defines.
+  if (source === "scr_inspect.c") {
+    variants.push({
+      id: "assert-ops",
+      when: { assertIfErrorDyn: true },
+      defines: ["SCR_ASSERT_INSPECT_OPS"],
+    });
   }
   if (source === "scr_inspect.c" || source === "scr_assert.c" || source === "scr_dyn_invoke.c") {
     withJsObjectModel(variants);

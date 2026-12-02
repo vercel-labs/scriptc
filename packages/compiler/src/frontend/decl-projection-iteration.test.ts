@@ -3,7 +3,7 @@
  * rewritten to the generated marker, and a package without declarations is
  * never projected (the zero-cost rule). */
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -352,5 +352,93 @@ test(
       throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
     const { stdout } = await execFileAsync(result.binaryPath, [], { encoding: "utf8" });
     expect(stdout).toBe("all x\n");
+  },
+);
+
+/** A workspace-shaped project: the package lives outside node_modules and is
+ * linked into it, as a pnpm workspace link is. */
+function workspaceProject(pkg: { types: string; js: string }, main: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-decl-ws-"));
+  const pkgDir = join(dir, "sdk");
+  mkdirSync(join(pkgDir, "dist"), { recursive: true });
+  writeFileSync(
+    join(pkgDir, "package.json"),
+    JSON.stringify({
+      name: "sdk-pkg",
+      version: "2.3.4",
+      main: "dist/index.js",
+      types: "dist/index.d.ts",
+    }),
+  );
+  writeFileSync(join(pkgDir, "dist", "index.js"), pkg.js);
+  writeFileSync(join(pkgDir, "dist", "index.d.ts"), pkg.types);
+  mkdirSync(join(dir, "project", "node_modules"), { recursive: true });
+  symlinkSync(pkgDir, join(dir, "project", "node_modules", "sdk-pkg"), "dir");
+  writeFileSync(join(dir, "project", "main.ts"), main);
+  return dir;
+}
+
+test(
+  "a workspace-linked package is projected like an installed copy",
+  { timeout: 600_000 },
+  async () => {
+    const dir = workspaceProject(
+      {
+        types:
+          'export type PollItem = { _tag: "Timeout"; newInterval: number } | { _tag: "Error"; error: Error };\n' +
+          "export declare function poll(): AsyncGenerator<PollItem, void, void>;\n",
+        js:
+          "export async function* poll() {\n" +
+          '  yield { _tag: "Timeout", newInterval: 500 };\n' +
+          '  yield { _tag: "Error", error: new Error("ws") };\n' +
+          "}\n",
+      },
+      'import { poll } from "sdk-pkg";\n' +
+        "async function main() {\n" +
+        "  for await (const event of poll()) {\n" +
+        '    if (event._tag === "Timeout") console.log(1000 / event.newInterval);\n' +
+        "    else console.log(event.error.message);\n" +
+        "  }\n" +
+        "}\n" +
+        "main();\n",
+    );
+    const out = join(dir, "project");
+    const { result, plan } = await compileCapturingPlan(join(out, "main.ts"), out, {
+      npmStatic: ["sdk-pkg"],
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    expect(plan).toContain("iterate poll() as __scriptc_decl_");
+    const { stdout } = await execFileAsync(result.binaryPath, [], { encoding: "utf8" });
+    expect(stdout).toBe("2\nws\n");
+  },
+);
+
+test(
+  "a lying workspace declaration throws the pinned element TypeError",
+  { timeout: 600_000 },
+  async () => {
+    const dir = workspaceProject(
+      {
+        types: "export declare const items: { name: string; count: number }[];\n",
+        js: 'export const items = [{ name: "a", count: JSON.parse(\'"12"\') }];\n',
+      },
+      'import { items } from "sdk-pkg";\n' +
+        "for (const item of items) {\n" +
+        "  try {\n" +
+        "    console.log(item.count / 2);\n" +
+        "  } catch (error) {\n" +
+        "    console.log((error as Error).name, (error as Error).message);\n" +
+        "  }\n" +
+        "}\n",
+    );
+    const out = join(dir, "project");
+    const { result } = await compileCapturingPlan(join(out, "main.ts"), out, {
+      npmStatic: ["sdk-pkg"],
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const { stdout } = await execFileAsync(result.binaryPath, [], { encoding: "utf8" });
+    expect(stdout).toBe("TypeError expected number at $.count, got string\n");
   },
 );

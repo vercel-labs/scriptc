@@ -3,7 +3,7 @@ import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { reprototypedGuard } from "../reprototyped-reads.js";
 import { lowerIteratorMemberValue } from "../iterator-prototype.js";
 import { widensReducedRecords } from "../function-returns.js";
-import { isPrimitiveValueType, nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
+import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
 import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
@@ -29,8 +29,13 @@ import {
 } from "../builtins/array-classes.js";
 import { indexedUnionArms, lowerIndexedUnionMember } from "../indexed-unions.js";
 import { keyedHelperName } from "../stable-names.js";
-import { builtinNamespaceValue, wellKnownSymbolValue } from "../builtin-namespaces.js";
+import {
+  builtinNamespaceMemberValue,
+  builtinNamespaceValue,
+  wellKnownSymbolValue,
+} from "../builtin-namespaces.js";
 import { staticallySelected } from "../static-typeof.js";
+import { builtinMemberMayBeWritten, builtinObjectOf } from "../builtin-member-writes.js";
 import { lowerWebStreamClassRead } from "../builtins/web-streams-dyn.js";
 import * as ts from "../../ts7/adapter.js";
 import {
@@ -84,7 +89,7 @@ import {
   stdlibGlobalNameOf,
 } from "../surfaces.js";
 import { lowerIdentifierExpr } from "./identifiers.js";
-import { globalObjectWrites } from "../global-object-writes.js";
+import { globalObjectWrites, programMayWriteGlobalName } from "../global-object-writes.js";
 import {
   isGenericCallableMemberType,
   isLegacyUrlSymbol,
@@ -137,7 +142,6 @@ import {
   inlineNamespaceRequireOf,
   lowerWithInlineRequireInit,
   wholeExportValue,
-  cjsDynamicExportStorage,
 } from "../cjs-inline-require.js";
 import {
   type FieldTarget,
@@ -563,54 +567,41 @@ function namesStdlibGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   return sym !== undefined && lowerer.isStdlibSymbol(sym);
 }
 
+/** A JavaScript source's read of one member of a standard namespace object
+ * (`Intl.ListFormat`): the member's own value, WITHOUT materializing the
+ * whole namespace object — which would make every other member a fenced
+ * function value and report a fence for each. The typed path resolves the
+ * same single member. Left to the generic read when the program may replace
+ * the namespace or the member, when the access is a call/new callee (those
+ * lowerings claim it), and for a name the namespace does not have. */
+function lowerBuiltinNamespaceMemberRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.questionDotToken !== undefined) return null;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
+  if (ts.isPrivateIdentifier(expr.name)) return null;
+  // Only the operand of `typeof` takes this path: that is the typed path's
+  // static answer (a feature probe), and it observes neither the member's
+  // `length` nor its name. Every other read keeps the namespace object,
+  // whose members carry Node's arity and attributes.
+  let outer: ts.Node = expr;
+  while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
+    outer = outer.parent;
+  if (outer.parent === undefined || !ts.isTypeOfExpression(outer.parent)) return null;
+  const owner = builtinObjectOf(lowerer, expr.expression);
+  if (owner === null || owner.includes(".")) return null;
+  if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
+  if (builtinMemberMayBeWritten(lowerer, owner, expr.name.text)) return null;
+  return builtinNamespaceMemberValue(lowerer, owner, expr.name.text, loc);
+}
+
 export function lowerPropertyAccessExpr(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
-  // A JavaScript read of a CommonJS member the exporting module holds as a
-  // checked-dynamic value (a JS object other modules write): the read IS
-  // that object's storage, so a later write lands on the same object. A
-  // require() receiver runs the module first.
-  if (
-    !expr.questionDotToken &&
-    !ts.isPrivateIdentifier(expr.name) &&
-    isJsSourceFile(ts.getSourceFileOfNode(expr))
-  ) {
-    const storage = cjsDynamicExportStorage(lowerer, expr);
-    if (storage !== null) return storage;
-  }
-  // A JavaScript read of a member on a checked-dynamic storage: the value a
-  // JS binding widened to holds whatever was stored (React's internals bag,
-  // whose fields other modules write), so the read is the object's own
-  // property, whatever static shape the checker gives it.
-  if (
-    !expr.questionDotToken &&
-    !ts.isPrivateIdentifier(expr.name) &&
-    ts.isIdentifier(expr.expression) &&
-    isJsSourceFile(ts.getSourceFileOfNode(expr))
-  ) {
-    const storage =
-      lowerer.peekLocal(expr.expression)?.type ?? lowerer.globalOf(expr.expression)?.type;
-    if (storage?.kind === "dyn") {
-      const value = lowerer.lowerExpr(expr.expression);
-      // A narrowed use gives the binding a static type (a typeof or
-      // instanceof guard, a checked assertion). A primitive value's
-      // members are its own, so the static lowering below answers the
-      // read exactly and never reaches the dynamic helper with a typed
-      // argument; anything wider keeps the own-property read, with a
-      // checked value converted into the dynamic ABI the read takes.
-      if (!isPrimitiveValueType(value.type)) {
-        return {
-          kind: "dynKeyGet",
-          value: value.type.kind === "dyn" ? value : lowerer.coerceToExpected(value, DYN),
-          key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
-          type: DYN,
-          loc,
-        };
-      }
-    }
-  }
   // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
   // read takes the export dispatch a computed read takes (the receiver
   // evaluates first). Bound namespaces keep their identifier paths.
@@ -621,6 +612,11 @@ export function lowerPropertyAccessExpr(
   // module's own object, so `exports` is the module's exports object.
   const moduleViewMember = lowerModuleViewMember(lowerer, expr);
   if (moduleViewMember) return moduleViewMember;
+  // A JavaScript source reads one member of a standard namespace object
+  // (`Intl.ListFormat`): resolve that member alone instead of building the
+  // whole namespace object.
+  const namespaceMember = lowerBuiltinNamespaceMemberRead(lowerer, expr, loc);
+  if (namespaceMember !== null) return namespaceMember;
   // worker.performance: the Worker's event-loop utilization object. It is a
   // runtime call rather than a plain handle read so a program that reads it
   // links the loop metrics and marks the loop's start, which is what the
@@ -6426,6 +6422,8 @@ export function fieldTarget(
   if (isEnumMemberRead(lowerer, access)) return null;
   // `module.exports` / `module.id`: CommonJS module surface, never a field.
   if (isCjsModuleGlobal(lowerer, access.expression)) return null;
+  if (isCjsExportsIdentifier(lowerer, access.expression)) return null;
+  if (lowerer.chainBlocked(access)) return null;
   if (
     access.name.text === "stackTraceLimit" &&
     lowerer.isStdlibGlobal(access.expression, "Error")
@@ -6452,21 +6450,6 @@ export function fieldTarget(
       fieldType: DYN,
     };
   }
-  // A write to a member of a checked-dynamic value: Node writes the own
-  // property on the object itself, whatever static shape the checker gives
-  // the receiver. The receiver is lowered once here and used only on this
-  // path, so a typed store below keeps its own evaluation. A private name
-  // is not a property key: it keeps the brand-checked write below, which
-  // throws Node's TypeError on a wrong brand instead of writing a public
-  // string-key property.
-  if (!readOnlyAccess(access) && !ts.isPrivateIdentifier(access.name)) {
-    const represented = lowerer.lowerExpr(access.expression);
-    if (represented.type.kind === "dyn") {
-      return { container: "dynamic", obj: represented, field: access.name.text, fieldType: DYN };
-    }
-  }
-  if (isCjsExportsIdentifier(lowerer, access.expression)) return null;
-  if (lowerer.chainBlocked(access)) return null;
   // `this.#x` in a function-local class's prototype method: the field of
   // the brand-checked receiver (checkedPrivateReceiver).
   if (
@@ -6541,24 +6524,20 @@ export function fieldTarget(
   }
   const stored = ts.isIdentifier(access.expression)
     ? (lowerer.peekLocal(access.expression)?.type ?? lowerer.globalOf(access.expression)?.type)
-    : ts.isPropertyAccessExpression(access.expression)
-      ? cjsDynamicExportStorage(lowerer, access.expression)?.type
-      : undefined;
+    : undefined;
   const narrowed = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
   // Structural record views retain their storage layout, while a nominal
   // subclass guard proves a more specific layout of the same object.
   const receiverIr =
-    stored?.kind === "dyn" && isJsSourceFile(ts.getSourceFileOfNode(access.expression))
+    stored?.kind === "record"
       ? stored
-      : stored?.kind === "record"
+      : stored?.kind === "object" &&
+          !(
+            narrowed?.kind === "object" &&
+            lowerer.isSubclassOf(narrowed.className, stored.className)
+          )
         ? stored
-        : stored?.kind === "object" &&
-            !(
-              narrowed?.kind === "object" &&
-              lowerer.isSubclassOf(narrowed.className, stored.className)
-            )
-          ? stored
-          : narrowed;
+        : narrowed;
   if (receiverIr?.kind === "object") {
     const target = classFieldTarget(lowerer, access.expression, receiverIr, access.name.text);
     if (target) return target;
@@ -7323,6 +7302,24 @@ const GLOBAL_FUNCTION_VALUES: ReadonlySet<string> = new Set([
   "queueMicrotask",
 ]);
 
+/** The builtin global function values a TypeScript source reads too: the
+ * timer functions and the base64 helpers are one interned runtime function
+ * per name, the same function the module member reads, so identity holds
+ * across the spellings in TypeScript (`timers.setImmediate ===
+ * globalThis.setImmediate`). */
+const TS_GLOBAL_FUNCTION_VALUES: ReadonlySet<string> = new Set([
+  "atob",
+  "btoa",
+  "structuredClone",
+  "setTimeout",
+  "setInterval",
+  "setImmediate",
+  "clearTimeout",
+  "clearInterval",
+  "clearImmediate",
+  "queueMicrotask",
+]);
+
 /** A builtin function value: one interned runtime function per name. */
 export function builtinFunctionValue(name: string, loc: SrcLoc): IrExpr {
   return {
@@ -7339,7 +7336,8 @@ export function builtinFunctionValue(name: string, loc: SrcLoc): IrExpr {
  * null when no lowering has a value for it (JavaScript reads answer by
  * node-value-reads.ts; TypeScript reads are fenced). */
 export function builtinGlobalValue(canonical: string, loc: SrcLoc, js = false): IrExpr | null {
-  if (js && GLOBAL_FUNCTION_VALUES.has(canonical)) return builtinFunctionValue(canonical, loc);
+  if (GLOBAL_FUNCTION_VALUES.has(canonical) && (js || TS_GLOBAL_FUNCTION_VALUES.has(canonical)))
+    return builtinFunctionValue(canonical, loc);
   if (js && canonical === "Buffer")
     return { kind: "libCall", fn: "buffer.constructor", args: [], type: DYN, loc };
   if (GLOBAL_CONSTRUCTOR_VALUES.has(canonical)) {
@@ -7371,6 +7369,9 @@ const BUILTIN_VALUE_REFLECTION: ReadonlySet<string> = new Set([
   "isExtensible",
   "isFrozen",
   "isSealed",
+  // The runtime answers a function value's prototype edge (Function.prototype),
+  // which is what reflect-metadata's target checks need.
+  "getPrototypeOf",
 ]);
 
 /** The value `builtinGlobalValue` gives the stdlib global `expr` read at its

@@ -456,8 +456,8 @@ jobs:
             # stay executable.
             if [ "$need_helper" = true ]; then
               rm -rf "$RUNNER_TEMP/helper"
-              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "native-helper-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/helper" &&
-                 tar -xzf "$RUNNER_TEMP/helper/native-helper-linux-x64-gnu.tar.gz" -C .; then
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-helper-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/helper" &&
+                 tar -xzf "$RUNNER_TEMP/helper/scriptc-native-helper-linux-x64-gnu.tar.gz" -C .; then
                 if [ -x packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen ]; then
                   helper_restored=true
                   echo "LLVM helper reused from the canary push of $BASE (run $run)."
@@ -466,8 +466,8 @@ jobs:
             fi
             if [ "$need_pack" = true ]; then
               rm -rf "$RUNNER_TEMP/pack"
-              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "native-pack-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/pack" &&
-                 tar -xzf "$RUNNER_TEMP/pack/native-pack-linux-x64-gnu.tar.gz" -C .; then
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-pack-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/pack" &&
+                 tar -xzf "$RUNNER_TEMP/pack/scriptc-native-pack-linux-x64-gnu.tar.gz" -C .; then
                 if [ -f packages/runtime-linux-x64-gnu/runtime-pack.json ]; then
                   pack_restored=true
                   echo "Runtime pack reused from the canary push of $BASE (run $run)."
@@ -492,24 +492,24 @@ jobs:
       - name: Package the native build for the merge queue
         if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
         run: |
-          tar -czf "$RUNNER_TEMP/native-helper-linux-x64-gnu.tar.gz" packages/llvm-linux-x64-gnu/bin
-          tar -czf "$RUNNER_TEMP/native-pack-linux-x64-gnu.tar.gz" \
+          tar -czf "$RUNNER_TEMP/scriptc-native-helper-linux-x64-gnu.tar.gz" packages/llvm-linux-x64-gnu/bin
+          tar -czf "$RUNNER_TEMP/scriptc-native-pack-linux-x64-gnu.tar.gz" \
             packages/runtime-linux-x64-gnu/artifacts \
             packages/runtime-linux-x64-gnu/runtime-pack.json
       - name: Save the LLVM helper for the merge queue
         if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: native-helper-linux-x64-gnu-${{ github.sha }}
-          path: ${{ runner.temp }}/native-helper-linux-x64-gnu.tar.gz
+          name: scriptc-native-helper-linux-x64-gnu-${{ github.sha }}
+          path: ${{ runner.temp }}/scriptc-native-helper-linux-x64-gnu.tar.gz
           retention-days: 2
           compression-level: 6
       - name: Save the runtime pack for the merge queue
         if: github.event_name == 'push' && needs.validation_scope.outputs.tier == 'canary'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: native-pack-linux-x64-gnu-${{ github.sha }}
-          path: ${{ runner.temp }}/native-pack-linux-x64-gnu.tar.gz
+          name: scriptc-native-pack-linux-x64-gnu-${{ github.sha }}
+          path: ${{ runner.temp }}/scriptc-native-pack-linux-x64-gnu.tar.gz
           retention-days: 2
           compression-level: 6
       - uses: ./.github/actions/icu-downloads
@@ -537,7 +537,10 @@ jobs:
       # scripts/ci/canary-suite.mjs, so a local check of the canary tier runs the same command this job does.
       - name: Canary source-rule and snapshot tests
         if: needs.validation_scope.outputs.tier == 'canary'
-        run: node scripts/ci/canary-suite.mjs
+        # Four processes: the case-sharded heavy suites split their tests by
+        # SCRIPTC_CANARY_SHARD, the small files are placed whole. Every test
+        # still runs exactly once (scripts/ci/canary-suite.mjs --shard-plan).
+        run: node scripts/ci/canary-suite.mjs --shards 4
 
   native_macos:
     needs: [validation_scope, lanes, code_quality]
@@ -878,6 +881,13 @@ jobs:
           echo "self-build lowering: reachable-emit=$emits relowers=$relowers"
           test "$emits" -eq 1
           test "$relowers" -eq 0
+      # A view-cast program the width-copies pass rewrites: the pass's probe
+      # of every expression is an identity lookup, and an asserted subtype
+      # there is a checked conversion that throws only in the native compiler.
+      - name: Compile the view-cast fixture with the native compiler
+        env:
+          SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
+        run: pnpm exec vitest run tests/harness/native-compiler-view-cast.test.ts
 
   effects:
     needs: [validation_scope, lanes, native_linux]

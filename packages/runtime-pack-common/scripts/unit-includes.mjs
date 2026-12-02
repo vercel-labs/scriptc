@@ -19,6 +19,7 @@ export const UNIT_VENDOR_INCLUDES = {
   "scr_zstd.c": ["zstd"],
   "scr_sqlite.c": ["sqlite"],
   "scr_intl.c": ["icu"],
+  "scr_intl_icu_system.c": ["icu"],
 };
 
 /** The vendor include keys a runtime source needs, in flag order. */

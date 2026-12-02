@@ -35,6 +35,7 @@ import { RUNTIME_ERROR_CLASSES } from "../ir/ir.js";
 import * as ts from "./ts7/adapter.js";
 import { withoutParenthesesNonNullAwait } from "./outer-expressions.js";
 import { declarationSelector, originAt } from "./lowering/decl-origin.js";
+import { npmStaticPackageOfPath } from "./npm-static.js";
 import { isInstalledPackagePath } from "./resolve.js";
 
 /** Per user file, the origin (lowering/decl-origin.ts) of each boundary
@@ -159,8 +160,11 @@ function isPackageDeclarationFile(sf: ts.SourceFile | undefined): boolean {
   if (/(^|\/)lib(\.[\w.-]+)?\.d\.ts$/.test(f) || f.startsWith("bundled:")) return false;
   // scriptc's shipped declarations are compiler-owned code wherever scriptc
   // is installed; an install under node_modules does not make them a
-  // package's declarations.
-  if (!isInstalledPackagePath(sf.fileName)) return false;
+  // package's declarations. A workspace source package registered as an
+  // npm-static package is a package too: its declarations type the same
+  // modules on disk (the declaration world resolves them already).
+  if (!isInstalledPackagePath(sf.fileName) && npmStaticPackageOfPath(sf.fileName) === null)
+    return false;
   return (
     !f.includes("/node_modules/@types/node/") &&
     !f.includes("/node_modules/typescript/") &&

@@ -1,3 +1,4 @@
+import { voidThunkValue } from "../void-thunk.js";
 import { keyedHelperName } from "../stable-names.js";
 import { stdinKeypressListener } from "./readline.js";
 import { envSnapshotHelper, lowerProcessLoadEnvFile } from "./environment.js";
@@ -1336,21 +1337,21 @@ export function processDataMemberValue(
  * what `process.<member>` read as a value answers, and what the same member
  * of a stored process object answers (node-value-reads.ts), so the two are
  * one function. Null for the members that are call-only or have no
- * lowering. `js` is whether the read is in a JavaScript source; `held` is
- * whether the member is built for a stored process object, not spelled. */
+ * lowering. `held` is whether the member is built for a stored process
+ * object, not spelled. */
 export function processFunctionMemberValue(
   lowerer: Lowerer,
   member: string,
   loc: SrcLoc,
-  js: boolean,
   held = false,
 ): IrExpr | null {
   if (member === "hrtime") {
     return { kind: "libCall", fn: "process.hrtimeValue", args: [], type: DYN, loc };
   }
-  // A stored process.nextTick in JavaScript (`cond ? setImmediate :
-  // process.nextTick`): the interned builtin function value.
-  if (member === "nextTick" && js) return builtinFunctionValue("process.nextTick", loc);
+  // A stored process.nextTick (`cond ? setImmediate : process.nextTick`):
+  // the interned builtin function value, the same function the direct call
+  // runs.
+  if (member === "nextTick") return builtinFunctionValue("process.nextTick", loc);
   if (member === "getBuiltinModule") {
     // Keep the native loader's argument validation when the function is
     // stored. The declaration's string signature must not insert a checked
@@ -1703,12 +1704,7 @@ export function lowerProcessProperty(
     return strLit(`v${NODE_COMPAT_VERSION}`, loc);
   }
   {
-    const value = processFunctionMemberValue(
-      lowerer,
-      member,
-      loc,
-      isJsSourceFile(ts.getSourceFileOfNode(expr)),
-    );
+    const value = processFunctionMemberValue(lowerer, member, loc);
     if (value !== null) return value;
   }
   if (member === "argv") {
@@ -2273,11 +2269,21 @@ export function lowerProcessMethodCall(
       return { kind: "libCall", fn: "stdin.onKeypress", args: [listener, onceKp], type: VOID, loc };
     }
     const cb = lowerer.lowerExpr(call.arguments.nodes[1]!);
-    if (cb.type.kind !== "func" || cb.type.ret.kind !== "void" || cb.type.params.length > 1) {
+    if (cb.type.kind !== "func" || cb.type.params.length > 1) {
       lowerer.unsupported(
         "SC1090",
         call.arguments.nodes[1]!,
-        "stdin listeners with more than one parameter or a return value",
+        "stdin listeners with more than one parameter",
+      );
+    }
+    // Node ignores a listener's return value: an async listener registers
+    // through a void thunk that drops the promise it answers.
+    const listener = voidThunkValue(lowerer, cb, loc);
+    if (listener === null) {
+      lowerer.unsupported(
+        "SC1090",
+        call.arguments.nodes[1]!,
+        "stdin listeners that are not function values",
       );
     }
     const param = cb.type.params[0];
@@ -2297,7 +2303,7 @@ export function lowerProcessMethodCall(
           `data listeners whose parameter is not 'Uint8Array' or 'string' (got '${lowerer.fmt(param)}')`,
         );
       }
-      return { kind: "libCall", fn: "stdin.onData", args: [cb, onceArg], type: VOID, loc };
+      return { kind: "libCall", fn: "stdin.onData", args: [listener, onceArg], type: VOID, loc };
     }
     if (event === "end" || event === "readable") {
       if (param !== undefined) {
@@ -2310,7 +2316,7 @@ export function lowerProcessMethodCall(
       return {
         kind: "libCall",
         fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
-        args: [cb, onceArg],
+        args: [listener, onceArg],
         type: VOID,
         loc,
       };
@@ -2322,7 +2328,7 @@ export function lowerProcessMethodCall(
         `error listeners whose parameter is not 'Error' (got '${lowerer.fmt(param)}')`,
       );
     }
-    return { kind: "libCall", fn: "stdin.onError", args: [cb, onceArg], type: VOID, loc };
+    return { kind: "libCall", fn: "stdin.onError", args: [listener, onceArg], type: VOID, loc };
   }
   if (access.name.text === "write" && ts.isPropertyAccessExpression(access.expression)) {
     const stream = lowerer.stdlibGlobalMember(access.expression, "process");
@@ -2935,15 +2941,6 @@ export function lowerProcessMethodCall(
   // family (Node's emit prints the default report as well), and the
   // rejection families (their listeners take a promise).
   if (member === "emit") {
-    // Island code's listeners live in Node's own `process`; the native
-    // registries are not the ones an emit would have to reach.
-    if (lowerer.nodeIslands !== null) {
-      lowerer.unsupported(
-        "SC1090",
-        call,
-        "process.emit in a program with Node islands (the listeners belong to Node's process)",
-      );
-    }
     const eventArg = call.arguments.nodes[0];
     // Node answers false for a missing event (`process.emit()`).
     if (eventArg === undefined) return boolLit(false, loc);
@@ -2956,6 +2953,17 @@ export function lowerProcessMethodCall(
       );
     }
     const name = eventArg.text;
+    // In a program with Node islands the exception families' listeners
+    // live in Node's own process object, so a native dispatch would miss
+    // them (the stance this branch kept before signals lowered). The signal
+    // family dispatches the native registry the compiler owns.
+    if (lowerer.nodeIslands !== null && !name.startsWith("SIG")) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        "process.emit in a program with Node islands (the listeners belong to Node's process)",
+      );
+    }
     if (name === "error") {
       // Node's EventEmitter throws when 'error' is emitted and no 'error'
       // listener is registered, and `process.on("error", ...)` has no
@@ -2988,7 +2996,29 @@ export function lowerProcessMethodCall(
         ? dispatch
         : { kind: "seqExpr", stmts, result: dispatch, type: BOOL, loc };
     }
-    if (UNSUPPORTED_PROCESS_EVENTS.has(name) || name.startsWith("SIG")) {
+    // process.emit('SIG…'): dispatch the signal's registered listeners
+    // synchronously, as Node's EventEmitter emit does. A signal listener
+    // takes (name, number) in this runtime and receives no emit arguments,
+    // so extra arguments are refused rather than silently dropped.
+    if (name.startsWith("SIG")) {
+      if (rest.length > 0) {
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          `process.emit('${name}', ...) (a signal listener receives no arguments)`,
+        );
+      }
+      const signal = lowerer.coerceToExpected(lowerer.lowerExpr(eventArg), STRING);
+      if (signal.type.kind !== "string" && signal.type.kind !== "dyn") {
+        lowerer.noLowering("process signal event name that is not a string", eventArg);
+      }
+      const value =
+        signal.type.kind === "string"
+          ? signal
+          : { kind: "dynCheck" as const, value: signal, type: STRING, loc };
+      return { kind: "libCall", fn: "process.emitSignal", args: [value], type: BOOL, loc };
+    }
+    if (UNSUPPORTED_PROCESS_EVENTS.has(name)) {
       lowerer.unsupported(
         "SC1090",
         call,

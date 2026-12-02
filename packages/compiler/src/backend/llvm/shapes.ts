@@ -2719,11 +2719,15 @@ export function emitRecordShapes(
       freeBody.push(
         ...segmentPrologueLines(),
         ...loads,
+        // The [Prototype] slot is read while the record still owns its block:
+        // emitObjectFree keeps a block of the calling thread's, but frees one
+        // the system or another arena owns, and segmentTeardownLines ends the
+        // function with its `ret`.
+        ...protoRelease("tdp"),
         ...emitObjectFree(host, traced, observers, "%sg.own", sizeOf),
         ...segmentTeardownLines(ownType, (prefix) =>
           refMembers.flatMap((m, i) => release(prefix, m, i)),
         ),
-        ...protoRelease("tdp"),
       );
     else
       freeBody.push(

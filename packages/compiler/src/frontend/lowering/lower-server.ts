@@ -9271,8 +9271,7 @@ function lowerHttp2ModuleCall(
   }
   if (bi.member === "performServerHandshake") {
     // http2.performServerHandshake(socket[, options]): a server session
-    // over an existing connected socket. The tuning options are accepted
-    // as an object literal and inert in this unit.
+    // over an existing connected socket.
     if (args.length < 1 || args.length > 2) {
       lowerer.noLowering(
         `http2.performServerHandshake with ${args.length} arguments`,
@@ -9296,9 +9295,11 @@ function lowerHttp2ModuleCall(
       );
     }
     if (args.length === 2) {
-      // The options are inert here, but the literal is still EVALUATED: calls
-      // and spreads inside it run (an authorization helper must not be
-      // erased), then the value is handed to the runtime and ignored.
+      // The runtime applies the options' maxSessionMemory budget and its
+      // settings.maxConcurrentStreams limit, so the literal is EVALUATED
+      // rather than erased: calls and spreads inside it run (an
+      // authorization helper must not be dropped), then the record reaches
+      // the runtime as a dynamic value.
       const optsV = lowerer.lowerExpr(args[1]!);
       const dynOpts: IrExpr =
         optsV.type.kind === "dyn" ? optsV : { kind: "dynFrom", value: optsV, type: DYN, loc };
@@ -10768,16 +10769,12 @@ function lowerClientHeadersOption(
           "each header must be a `name: value` entry whose key is a literal (or a string-literal-typed const: [PORTLESS_HEADER])",
         );
       }
-      /* A NUL in the name is Node's ERR_INVALID_HTTP_TOKEN at construction;
-       * it is also this lowering's in-band array marker, so a user-written
-       * key carrying one is refused rather than read as a marked name. */
-      if (key.includes("\u0000")) {
-        lowerer.noLowering(
-          "header names containing a NUL byte",
-          prop,
-          "header names cannot contain a NUL",
-        );
-      }
+      /* A NUL in the name is Node's ERR_INVALID_HTTP_TOKEN, raised by the
+       * call the header belongs to; the runtime checks names per entry, in
+       * property order, as Node does. The marked request-header pairs array
+       * cannot carry such a name as a pair name (a leading NUL is its array
+       * marker), so the statement path below sends it as a sentinel VALUE
+       * instead. */
       const raw = lowerer.lowerExpr(prop.initializer);
       if (
         raw.type.kind === "array" &&
@@ -10807,8 +10804,18 @@ function lowerClientHeadersOption(
       out.push({ kind: "strLit", value: pairName(key), type: STRING, loc });
       out.push({ kind: "strLit", value: "\u0000", type: STRING, loc });
     };
+    /* A request header name carrying a NUL, or an empty one, is Node's
+     * ERR_INVALID_HTTP_TOKEN at construction; it travels as a sentinel pair
+     * value, because a pair name could read as the array marker (a marked
+     * empty name is exactly the sentinel's own name). So the pairs array is
+     * built by pushes even when every value is known. */
+    const needsNameSentinel = (key: string): boolean => key === "" || key.includes("\u0000");
+    const hasNameSentinel = markArrays && entries.some((e) => needsNameSentinel(e.key));
     /* Every value known at compile time packs into the literal pairs array. */
-    if (entries.every((e) => e.value.type.kind !== "array" || e.value.kind === "arrayLit")) {
+    if (
+      !hasNameSentinel &&
+      entries.every((e) => e.value.type.kind !== "array" || e.value.kind === "arrayLit")
+    ) {
       const elems: IrExpr[] = [];
       for (const entry of entries) {
         const raw = entry.value;
@@ -10841,9 +10848,10 @@ function lowerClientHeadersOption(
       }
       return { kind: "arrayLit", elems, type: arrayOf(STRING), loc };
     }
-    /* An array-valued header whose elements are only known at run time: the
-     * pairs array is built by pushes so the elements keep their place in the
-     * header order (a property after it still lands after its lines). */
+    /* An array-valued header whose elements are only known at run time, or
+     * an invalid NUL or empty name's sentinel: the pairs array is built by pushes so
+     * the elements keep their place in the header order (a property after it
+     * still lands after its lines). */
     const pairsT = arrayOf(STRING);
     const out = lowerer.declareHiddenLocal("%httpHeaderPairs", pairsT);
     const outRef = (): IrExpr => ({ kind: "varRef", localId: out.id, type: pairsT, loc });
@@ -10869,6 +10877,19 @@ function lowerClientHeadersOption(
     ];
     for (const entry of entries) {
       const raw = entry.value;
+      if (markArrays && needsNameSentinel(entry.key)) {
+        /* The runtime raises Node's ERR_INVALID_HTTP_TOKEN when it checks
+         * the entries, in property order, before any header is stored. The
+         * rejected name rides as the sentinel pair's VALUE, never as a pair
+         * name, so it cannot be read as the array marker. The value still
+         * evaluates, as Node evaluates the whole headers object. */
+        stmts.push({ kind: "exprStmt", expr: raw, loc });
+        stmts.push(
+          push({ kind: "strLit", value: "\u0000", type: STRING, loc }),
+          push({ kind: "strLit", value: entry.key, type: STRING, loc }),
+        );
+        continue;
+      }
       if (raw.type.kind !== "array") {
         let value = raw;
         if (value.type.kind === "f64") {
@@ -11819,6 +11840,35 @@ function lowerHttpReqMethodCall(
       kind: "libCall",
       fn: "http.reqSetTimeoutCb",
       args: [receiver, ms, cb],
+      type: VOID,
+      loc,
+    };
+  }
+  if (name === "destroy" && args.length === 1) {
+    // destroy(err): the message reports err to its 'error' listeners on a
+    // later sweep, before 'close'; destroy(undefined) and destroy(null) are
+    // destroy(), as in Node.
+    requireStatementPosition(lowerer, call, "req.destroy(err)");
+    const receiver = coerceToHandle(lowerer, access.expression, HTTPREQ_T);
+    const arg = args[0]!;
+    if (
+      arg.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(arg) && arg.text === "undefined")
+    ) {
+      return { kind: "libCall", fn: "http.reqDestroy", args: [receiver], type: VOID, loc };
+    }
+    const err = lowerer.lowerExpr(arg);
+    if (err.type.kind !== "object") {
+      lowerer.noLowering(
+        `destroy with a '${lowerer.fmt(err.type)}' argument`,
+        args[0]!,
+        "pass an Error value, or call destroy() without one",
+      );
+    }
+    return {
+      kind: "libCall",
+      fn: "http.reqDestroyError",
+      args: [receiver, lowerer.coerceToExpected(err, ERROR_T)],
       type: VOID,
       loc,
     };
@@ -13161,6 +13211,35 @@ function lowerHttpResMethodCall(
       kind: "libCall",
       fn: "http.resRemoveHeader",
       args: [receiver, header],
+      type: VOID,
+      loc,
+    };
+  }
+  if (name === "destroy" && args.length === 1) {
+    // destroy(err): the teardown is the same as destroy(); Node reports the
+    // error nowhere on the response. destroy(undefined) and destroy(null)
+    // are destroy(), as in Node.
+    requireStatementPosition(lowerer, call, "res.destroy(err)");
+    const receiver = coerceToHandle(lowerer, access.expression, HTTPRES_T);
+    const arg = args[0]!;
+    if (
+      arg.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(arg) && arg.text === "undefined")
+    ) {
+      return { kind: "libCall", fn: "http.resDestroy", args: [receiver], type: VOID, loc };
+    }
+    const err = lowerer.lowerExpr(arg);
+    if (err.type.kind !== "object") {
+      lowerer.noLowering(
+        `destroy with a '${lowerer.fmt(err.type)}' argument`,
+        args[0]!,
+        "pass an Error value, or call destroy() without one",
+      );
+    }
+    return {
+      kind: "libCall",
+      fn: "http.resDestroyError",
+      args: [receiver, lowerer.coerceToExpected(err, ERROR_T)],
       type: VOID,
       loc,
     };

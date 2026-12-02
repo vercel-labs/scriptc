@@ -3,9 +3,13 @@ import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
   cjsExportStatementObjectWrites,
+  cjsExportsObjectRef,
   lowerCjsExportsObjectWrite,
 } from "./cjs-exports-object-value.js";
 import { lowerStaticPrivateAssignment } from "./private-statics.js";
+import { strictUndeclaredWriteExpr } from "./expressions/binary.js";
+import { strictUndeclaredWriteValue } from "./expressions/binary.js";
+import { strictUndeclaredCompound } from "./expressions/binary.js";
 import { requireLiveBytes } from "./buffers.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import {
@@ -149,7 +153,6 @@ import {
   inlineProgramRequireOf,
   requireNestedPatternsOf,
   requireRestElementsOf,
-  cjsDynamicExportStorage,
   splitRequireAssignmentOf,
   splitRequireBindingOf,
   splitRequireBindingOfIdent,
@@ -445,6 +448,7 @@ import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { sharedInitFlagStores } from "./lower-shared-modules.js";
 
 interface UsingRegistration {
   acquire: IrStmt[];
@@ -1784,13 +1788,9 @@ function lowerJsVarFromExisting(
   };
 }
 
-/** Whether a JavaScript declaration's object value changes shape after its
- * initializer (jsOpenObjectType, jsObjectBindingExpands) or carries
- * methods, so only the checked-dynamic representation holds it.
- * `inferred` is the declaration's mapped checker type. */
 /** Whether `access` reads a member on a binding whose storage is a
- * checked-dynamic value (React's internals bag): the read yields the stored
- * value, so a binding initialized by it holds the dynamic value. */
+ * checked-dynamic value (a JS object another module fills): the read yields
+ * the stored value, so a binding initialized by it holds the dynamic value. */
 function dynamicStorageReceiver(lowerer: Lowerer, access: ts.PropertyAccessExpression): boolean {
   const recv = access.expression;
   if (!ts.isIdentifier(recv)) return false;
@@ -1798,6 +1798,10 @@ function dynamicStorageReceiver(lowerer: Lowerer, access: ts.PropertyAccessExpre
   return storage?.kind === "dyn";
 }
 
+/** Whether a JavaScript declaration's object value changes shape after its
+ * initializer (jsOpenObjectType, jsObjectBindingExpands) or carries
+ * methods, so only the checked-dynamic representation holds it.
+ * `inferred` is the declaration's mapped checker type. */
 function jsDeclarationExpandsObject(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -1813,8 +1817,7 @@ function jsDeclarationExpandsObject(
     (isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
       decl.initializer !== undefined &&
       ts.isPropertyAccessExpression(decl.initializer) &&
-      (cjsDynamicExportStorage(lowerer, decl.initializer, true) !== null ||
-        dynamicStorageReceiver(lowerer, decl.initializer))) ||
+      dynamicStorageReceiver(lowerer, decl.initializer)) ||
     (!decl.type &&
       !hasJsTypeAnnotation(decl) &&
       inferred !== null &&
@@ -3053,7 +3056,8 @@ export function lowerVarStatement(lowerer: Lowerer, stmt: ts.VariableStatement):
     // A require binding earlier code can read is initialized from here on
     // (require-initialization.ts).
     const initialized = requireInitFlagStmt(lowerer, decl);
-    return initialized ? [...lowered, initialized] : lowered;
+    const sharedFlags = sharedInitFlagStores(lowerer, decl);
+    return [...lowered, ...(initialized ? [initialized] : []), ...sharedFlags];
   });
 }
 
@@ -3110,27 +3114,50 @@ function lowerRequireDeclaration(
       });
   }
   // A require binding the file reassigns: the module's value is stored in
-  // the checked-dynamic global collectGlobals registered, and the
-  // assignment replaces it (rebindable-requires.ts).
+  // the checked-dynamic storage the binding owns, and the assignment
+  // replaces it (rebindable-requires.ts). A top-level binding stores it in
+  // the module global collectGlobals registered; a `var` inside a function
+  // (React's development jsx-runtime reassigns its IIFE's require result)
+  // stores it in the function-scoped hoisted slot.
   if (ts.isIdentifier(decl.name) && isRebindableRequireDecl(lowerer, decl)) {
     const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
     const global = symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol);
-    const stored =
-      global === undefined ? null : requireReboundValue(lowerer, decl, decl.name, spec);
-    if (global === undefined || stored === null) {
-      lowerer.unsupported(
-        "SC1090",
-        decl,
-        `reassigning '${decl.name.text}', a require() binding whose module value has no static representation`,
-      );
+    // A declaration in a block at the module's top level owns no global and
+    // no function slot; it keeps the alias plumbing, and the assignment
+    // keeps its own named refusal.
+    const nested = global === undefined && nestedRequireRebindPosition(decl);
+    if (global !== undefined || nested) {
+      const stored =
+        symbol === undefined ? null : requireReboundValue(lowerer, decl, decl.name, spec);
+      if (stored === null) {
+        lowerer.unsupported(
+          "SC1090",
+          decl,
+          `reassigning '${decl.name.text}', a require() binding whose module value has no static representation`,
+        );
+      }
+      if (global !== undefined) {
+        out.push({
+          kind: "assign",
+          localId: global.id,
+          value: stored!,
+          loc: locOf(decl),
+        });
+        return out;
+      }
+      lowerer.runtimeOptionalBindingTypes.set(symbol!, DYN);
+      lowerer.jsWidenedBindings.add(symbol!);
+      const local = hoistVarBinding(lowerer, symbol!, decl.name, stored!.type);
+      if (local.type.kind !== "dyn") {
+        lowerer.unsupported(
+          "SC1090",
+          decl,
+          `reassigning '${decl.name.text}', a require() binding the function reads before its declaration`,
+        );
+      }
+      out.push({ kind: "assign", localId: local.id, value: stored!, loc: locOf(decl) });
+      return out;
     }
-    out.push({
-      kind: "assign",
-      localId: global!.id,
-      value: stored!,
-      loc: locOf(decl),
-    });
-    return out;
   }
   // Snapshot bindings and nested patterns evaluate in pattern order,
   // immediately after the required module has initialized.
@@ -3255,6 +3282,17 @@ function lowerRequireDeclaration(
     );
   }
   return out;
+}
+
+/** Whether a declaration sits inside a function body (its rebound require
+ * storage is a function-scoped local) rather than at the module's top
+ * level (where collectGlobals registered a module global). */
+function nestedRequireRebindPosition(decl: ts.VariableDeclaration): boolean {
+  for (let node: ts.Node | undefined = decl.parent; node !== undefined; node = node.parent) {
+    if (ts.isFunctionLike(node)) return true;
+    if (ts.isSourceFile(node)) return false;
+  }
+  return false;
 }
 
 function lowerVarDeclarator(
@@ -8120,7 +8158,17 @@ export function lowerVarDecl(
         const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
         return symbol !== undefined && bindingNeverReassigned(lowerer.bindingScope(), symbol, decl);
       })());
-  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) return null;
+  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) {
+    // A WebCrypto alias names a member of an initializer's receiver. When
+    // that receiver is not a plain spelling, evaluate it where it is
+    // written: a call, its arguments, getters and exceptions are Node's,
+    // and alias plumbing that emits no code would drop them.
+    const effectBase =
+      decl.initializer !== undefined ? webcryptoAliasEffectBase(lowerer, decl.initializer) : null;
+    if (effectBase !== null)
+      return { kind: "exprStmt", expr: lowerer.lowerExpr(effectBase), loc: locOf(effectBase) };
+    return null;
+  }
 
   // `const f = <T>(x: T) => x` — a generic function value binding: the
   // initializer monomorphizes per call-site-resolved signature exactly
@@ -9225,6 +9273,37 @@ export function lowerVarDecl(
  * lowering built the map from every entry, so the initializer's layout is
  * the one the value really has; there is no layout mapping between the two,
  * and converting would store a map the program did not build. */
+/** The expression a WebCrypto alias initializer must evaluate where it is
+ * written: the receiver of the member the alias names, when that receiver is
+ * not a plain spelling. Null for an identifier or a property chain over one,
+ * which evaluates nothing. */
+function webcryptoAliasEffectBase(lowerer: Lowerer, init: ts.Expression): ts.Expression | null {
+  const name = stdlibGlobalAliasNameOf(lowerer, init);
+  if (name !== "crypto" && name !== "crypto.subtle") return null;
+  let e: ts.Expression = init;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isPropertyAccessExpression(e) || e.questionDotToken) return null;
+  let base: ts.Expression = e.expression;
+  while (ts.isParenthesizedExpression(base)) base = base.expression;
+  if (
+    ts.isPropertyAccessExpression(base) &&
+    !base.questionDotToken &&
+    base.name.text === "webcrypto"
+  ) {
+    base = base.expression;
+    while (ts.isParenthesizedExpression(base)) base = base.expression;
+  }
+  let probe: ts.Expression = base;
+  for (;;) {
+    if (ts.isPropertyAccessExpression(probe) && !probe.questionDotToken) {
+      probe = probe.expression;
+      while (ts.isParenthesizedExpression(probe)) probe = probe.expression;
+      continue;
+    }
+    return ts.isIdentifier(probe) ? null : base;
+  }
+}
+
 function jsCollectionKeepsLayout(
   decl: ts.VariableDeclaration,
   actual: IrType,
@@ -13187,11 +13266,14 @@ export function lowerExprStatement(
         return { kind: "block", body, loc: locOf(expr) };
       }
       const target = lowerer.resolveWritable(expr.left);
-      if (!target)
+      if (!target) {
+        const write = strictUndeclaredWriteValue(lowerer, expr.left, expr.right, locOf(expr));
+        if (write !== null) return { kind: "exprStmt", expr: write, loc: locOf(expr) };
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
         );
+      }
       const value = lowerer.lowerExprExpecting(expr.right, target.type);
       refuseCopiedStore(lowerer, expr.left, target.type, expr.right);
       const runtimeOptionalRoot = lowerer.runtimeOptionalRootOf(target);
@@ -13241,11 +13323,28 @@ export function lowerExprStatement(
         lowerer.unsupported("SC1090", expr.left, "assignment to non-variables");
       }
       const target = lowerer.resolveWritable(expr.left);
-      if (!target)
+      if (!target) {
+        const compoundWrite = strictUndeclaredCompound(
+          lowerer,
+          expr.left,
+          expr,
+          compound,
+          locOf(expr),
+        );
+        if (compoundWrite !== null)
+          return { kind: "exprStmt", expr: compoundWrite, loc: locOf(expr) };
+        const referenceError = strictUndeclaredWriteExpr(lowerer, expr.left, locOf(expr));
+        if (referenceError !== null)
+          return {
+            kind: "block",
+            body: [{ kind: "exprStmt", expr: referenceError, loc: locOf(expr) }],
+            loc: locOf(expr),
+          };
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
         );
+      }
       return lowerCompoundToTarget(lowerer, expr, compound, target);
     }
     if (
@@ -18366,6 +18465,16 @@ function requireReboundValue(
     };
     const boxed = lowerer.moduleNamespaceDyn(ns);
     if (boxed !== null) return boxed;
+  }
+  // A table module's real `module.exports` object: the pre-pass gives one to
+  // every module a rebound require names (cjs-exports-object-value.ts), so
+  // the binding stores the object Node's require answers — the identity
+  // every require of the module sees, extensible and in write order. A
+  // module whose export a condition chooses between static tables (React's
+  // index.js) hands out the chosen table's object the same way.
+  if (dep !== null) {
+    const object = cjsExportsObjectRef(lowerer, dep, locOf(decl));
+    if (object !== null) return object;
   }
   // A module whose exports are one object literal (`module.exports = { … }`)
   // has no first-class exports object in the lowering, so a checked-dynamic

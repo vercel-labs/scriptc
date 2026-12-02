@@ -116,7 +116,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // (scr_dyn_array_like.c); it calls the invoke unit's dispatch.
   ["scr_dyn_array_like.c", all("arrayLikeDispatch", "dynInvoke")],
   // A builtin prototype method read as a value in JavaScript (String trim,
-  // RegExp exec/test/toString).
+  // RegExp exec/test/toString, Function call/apply/bind/toString).
   ["scr_dyn_builtin_methods.c", all("builtinMethodValue", "dynInvoke")],
   // Buffer.prototype methods called on checked-dynamic values.
   ["scr_bytes_dyn.c", all("dynBuffer", "dynInvoke")],

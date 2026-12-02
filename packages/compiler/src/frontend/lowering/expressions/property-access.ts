@@ -3329,8 +3329,8 @@ export function lowerIntrinsicProperty(
     // shared with the `''.trim` and `/a/.exec` spellings below.
     const trim = builtinPrototype === "String" ? stringTrimMethodName(expr.name.text) : null;
     if (trim) return builtinMethodValue("String", trim, locOf(expr));
-    if (builtinPrototype === "RegExp")
-      return builtinMethodValue("RegExp", expr.name.text, locOf(expr));
+    if (builtinPrototype === "RegExp" || builtinPrototype === "Function")
+      return builtinMethodValue(builtinPrototype, expr.name.text, locOf(expr));
     return {
       kind: "libCall",
       fn: "dyn.builtinMethod",

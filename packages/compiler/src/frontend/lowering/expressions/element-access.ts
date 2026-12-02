@@ -1102,7 +1102,12 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     // A generic mapped type can stay unresolved at this body use even
     // though its instantiated parameter has a concrete record ABI.
     // Dispatch from that stored shape, as the array fallback below does.
-    if (receiverIr === null && obj.type.kind === "record") {
+    // A UNION checker type does the same where the lowering stored a
+    // record: the regex named-groups projection is typed `{ [key: string]:
+    // string } | undefined` by the checker but lowers to one record (its
+    // helper throws Node's TypeError for the unit arms), so a keyed read
+    // reads that record rather than refusing.
+    if ((receiverIr === null || receiverIr.kind === "union") && obj.type.kind === "record") {
       const shape = lowerer.shapes.get(obj.type.shapeId);
       const index = tupleLiteralIndex(expr.argumentExpression);
       const field =

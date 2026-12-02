@@ -9,6 +9,9 @@
 #include <pthread.h>
 #include <signal.h>
 #endif
+#if !defined(_WIN32)
+#include <unistd.h> /* write(2): a WriteStream over a descriptor other than 1/2 */
+#endif
 #ifdef _WIN32
 #include <fcntl.h> /* _O_BINARY */
 #include <io.h>    /* _setmode, _fileno */
@@ -705,9 +708,12 @@ void scr_console_write_fd(int fd, size_t n, const ScrLogArg *args, bool ignore_e
  * Buffered runtime-internal stdout bytes go out first (for both streams) to
  * preserve stdout order and the merged-fd ordering convention. */
 int scr_stdio_write_raw(int fd, const void *data, size_t len) {
-  if (__builtin_expect(scr_stdio_capture != NULL, 0) && scr_stdio_capture(fd == 2 ? 2 : 1, data, len)) return 0;
+  if (__builtin_expect(scr_stdio_capture != NULL, 0) && scr_stdio_capture(fd, data, len)) return 0;
 #if SCR_STDIO_DIRECT
-  if (scr_stdout_buffered && fd != 2) {
+  /* Only fd 1 shares the runtime's stdout buffer and the C stream's lock;
+   * a WriteStream over another descriptor writes that descriptor (a write
+   * to fd 3 must never reach fd 1). */
+  if (scr_stdout_buffered && fd == 1) {
     /* Append to the runtime's buffer; it submits the bytes when it fills,
      * and scr_stdout_settle submits the rest at an observable boundary. The
      * stream lock keeps a worker's append from interleaving with another
@@ -717,13 +723,29 @@ int scr_stdio_write_raw(int fd, const void *data, size_t len) {
     scr_fd_stream_unlock(locked);
     return error;
   }
-  FILE *locked = scr_fd_stream_lock(fd == 2 ? 2 : 1);
-  scr_stdout_pending_flush();
   struct iovec iov = {(void *)data, len};
-  int result = len == 0 ? 0 : scr_fd_writev_all(fd == 2 ? 2 : 1, &iov, 1);
+  if (fd != 1 && fd != 2) return len == 0 ? 0 : scr_fd_writev_all(fd, &iov, 1);
+  FILE *locked = scr_fd_stream_lock(fd);
+  scr_stdout_pending_flush();
+  int result = len == 0 ? 0 : scr_fd_writev_all(fd, &iov, 1);
   scr_fd_stream_unlock(locked);
   return result;
 #else
+  if (fd != 1 && fd != 2) {
+    /* No C stream stands for this descriptor in this build: write it
+     * directly (the CRT's fd on Windows). */
+    size_t done = 0;
+    while (done < len) {
+#ifdef _WIN32
+      int n = _write(fd, (const char *)data + done, (unsigned)(len - done));
+#else
+      ssize_t n = write(fd, (const char *)data + done, len - done);
+#endif
+      if (n < 0) return errno ? errno : EIO;
+      done += (size_t)n;
+    }
+    return 0;
+  }
   FILE *out = fd == 2 ? stderr : stdout;
   if (fd == 2) fflush(stdout);
   if (len > 0 && fwrite(data, 1, len, out) != len) return errno ? errno : EIO;

@@ -1321,7 +1321,12 @@ static void scr_stdio_write_done(ScrClosure *cb) {
  * the error is thrown from that tick, uncaught. */
 static void scr_stdio_error_emit(ScrClosure *cb) {
   ScrDyn *error = scr_box_get_ref(cb->caps[0]);
-  ScrStdio *stream = &scr_stdio_streams[(int)scr_box_get_f64(cb->caps[1])];
+  /* The fd names a stream, wherever it lives (0-2, or a WriteStream's
+   * descriptor): a failed write to fd 3+ must not index the static
+   * three-entry table. A stream that is gone by the tick has no listeners
+   * left to tell. */
+  ScrStdio *stream = scr_stdio_stream_find(scr_box_get_f64(cb->caps[1]));
+  if (stream == NULL) return;
   size_t count = stream->nerrors;
   ScrDyn **listeners = count ? malloc(count * sizeof *listeners) : NULL;
   if (count && !listeners) scr_events_oom();

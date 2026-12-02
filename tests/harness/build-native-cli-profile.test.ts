@@ -99,7 +99,7 @@ test("CI checks the committed profile in a build that keeps the committed layout
   ) as {
     jobs: Record<string, { if?: string; steps: { run?: string; env?: Record<string, string> }[] }>;
   };
-  const job = workflow.jobs.native_profile!;
+  const job = workflow.jobs.native_compiler!;
   expect(job.if).toContain("needs.lanes.outputs.profile == 'true'");
   // The build runs through the self-compile budget, which runs the script
   // `pnpm build:native-compiler` runs and judges the build's own cost.

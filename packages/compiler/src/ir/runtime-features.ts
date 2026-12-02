@@ -1202,6 +1202,9 @@ export const PKI_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "crypto.x509PublicKey",
   "crypto.x509Verify",
   "crypto.x509CheckPrivateKey",
+  /* The certificate's dynamic handle answers publicKey, verify and
+   * checkPrivateKey through this unit too. */
+  "crypto.x509Dyn",
   "crypto.spkacVerify",
   "crypto.spkacChallenge",
   "crypto.spkacPublicKey",
@@ -2905,6 +2908,11 @@ const RUNTIME_FEATURE_RULES = {
           node.executor.type.params[1].params[0] !== undefined &&
           node.executor.type.params[1].params[0].kind === "dyn"
         );
+      /* Promise.reject with a checked-dynamic reason: the reason rides the
+       * promise's REF payload and the default unhandled-rejection report
+       * renders it through this build's scr_urj_reason_text. */
+      if (node.kind === "intrinsic" && node.name === "promise.reject")
+        return node.args[0] !== undefined && node.args[0].type.kind === "dyn";
       if (node.kind !== "promiseWithResolvers" || node.type.kind !== "record") return false;
       const shape = tables().records.get(node.type.shapeId);
       const promT = shape?.fields.find((f) => f.name === "promise")?.type;
@@ -2997,6 +3005,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.x509RawDer",
       "crypto.x509RawStr",
       "crypto.x509RawDyn",
+      "crypto.x509Dyn",
+      "crypto.x509IsDyn",
       "crypto.x509SerialNumber",
       "crypto.x509SignatureAlgorithm",
       "crypto.x509SignatureAlgorithmOid",

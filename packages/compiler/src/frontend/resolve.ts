@@ -329,6 +329,20 @@ export function projectDtsRuntimeSibling(path: string): string | null {
   return null;
 }
 
+/** The declaration a project runtime file answers to (`lib.js` ->
+ * `lib.d.ts`): the same-stem declaration whose runtime sibling this file
+ * is under the project realm rule. Null for a runtime file with no such
+ * declaration (or one outside the program's realm). */
+export function projectDeclarationSiblingOf(runtimePath: string): string | null {
+  for (const [declaration, runtime] of DTS_RUNTIME_SIBLINGS) {
+    if (!runtimePath.endsWith(runtime)) continue;
+    const candidate = runtimePath.slice(0, -runtime.length) + declaration;
+    if (!isFile(candidate)) return null;
+    return projectDtsRuntimeSibling(candidate) !== null ? normalizeResolvedPath(candidate) : null;
+  }
+  return null;
+}
+
 /** Active tsconfig `paths` mappings for the program being compiled. The
  * targets are absolute: program.ts resolves them against the real config's
  * baseUrl/config directory before handing the same map to tsgo's synthesized

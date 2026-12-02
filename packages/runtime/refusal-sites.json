@@ -2136,12 +2136,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_watch.c",
-  "function": "scr_watch_refuse_dir_names",
-  "message": "fs.watch of a directory with a listener that reads the filename has no lowering on macOS yet [SC2020]",
-  "code": "SC2020"
- },
- {
   "file": "scr_webcrypto.c",
   "function": "scr_wc_unsupported",
   "message": "crypto.subtle.%s with %s is not supported yet",
@@ -2553,6 +2547,12 @@
   "file": "scr_util_timing.c",
   "function": "ut_fence",
   "message": "",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_x509.c",
+  "function": "scr_x509_unlinked",
+  "message": "%s needs a dynamically carried certificate",
   "code": "SC2020"
  },
  {

@@ -33,6 +33,7 @@
  * pack's data file is installed over the library's own (older) release with
  * udata_setCommonData. A darwin binary links no ICU symbol either. */
 #include "scr_runtime.h"
+#include "scr_intl_keyword.h"
 #include "scr_intl_utf16.h"
 #include "scr_number.h"
 
@@ -1638,15 +1639,26 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
    * the base locale's digits. Either way the locale loses the keyword, so
    * ICU formats, and resolvedOptions() reports, what Node does. */
   char tagNumbering[16] = "";
+  bool tagNumberingPresent = false;
   {
     UErrorCode keywordStatus = U_ZERO_ERROR;
     int32_t keywordLength = uloc_getKeywordValue(icuLocale, "numbers", tagNumbering,
                                                   (int32_t)sizeof tagNumbering, &keywordStatus);
-    if (U_FAILURE(keywordStatus) || keywordLength < 0) tagNumbering[0] = '\0';
-    else tagNumbering[keywordLength] = '\0';
+    /* The reported length is not bounded by the buffer: a value that fills
+     * it comes back unterminated, a longer one comes back with the full
+     * needed length. scr_intl_keyword_value terminates only a complete value
+     * that fits and never indexes past the buffer. */
+    int keywordState =
+      scr_intl_keyword_value(keywordLength, keywordStatus == U_ZERO_ERROR,
+                             keywordStatus == U_STRING_NOT_TERMINATED_WARNING ||
+                               keywordStatus == U_BUFFER_OVERFLOW_ERROR,
+                             tagNumbering, sizeof tagNumbering);
+    if (keywordState != 1) tagNumbering[0] = '\0';
+    tagNumberingPresent = keywordState != 0;
   }
-  bool tagNumberingKnown = tagNumbering[0] != '\0' && scr_intl_numbering_known(tagNumbering);
-  if (numberingOptionPresent || (tagNumbering[0] != '\0' && !tagNumberingKnown)) {
+  bool tagNumberingKnown =
+    tagNumberingPresent && tagNumbering[0] != '\0' && scr_intl_numbering_known(tagNumbering);
+  if (numberingOptionPresent || (tagNumberingPresent && !tagNumberingKnown)) {
     UErrorCode stripStatus = U_ZERO_ERROR;
     int32_t stripped = uloc_setKeywordValue("numbers", "", icuLocale, (int32_t)sizeof icuLocale,
                                             &stripStatus);

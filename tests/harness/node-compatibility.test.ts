@@ -15,6 +15,16 @@ const snapshot = parseLedger(
   }>;
 };
 
+/** Evidence that attributes a row to the fs/promises lowering. The generator
+ * prefers a static-support feature row (`compiler-feature:<chapter>.<api>`,
+ * from static-support/features/fs.json) over the surface manifest; #4652
+ * added feature rows for the fsPromises forms it implemented, so an
+ * fsPromises row now carries `compiler-feature:fs.fsPromises.<member>`
+ * while the manifest-proxied rows keep the older
+ * `surface-manifest:node-builtin.fs.promises.<member>`. */
+const FS_PROMISES_EVIDENCE =
+  /^(?:surface-manifest:node-builtin\.fs\.promises\.|compiler-feature:fs\.fsPromises\.)/;
+
 describe("Node compatibility generator", () => {
   test("does not attribute bare fs APIs to fs/promises lowering", () => {
     const bareFsRows = snapshot.rows.filter(
@@ -22,7 +32,9 @@ describe("Node compatibility generator", () => {
     );
 
     expect(bareFsRows.length).toBeGreaterThan(0);
-    expect(bareFsRows.every((row) => !row.static?.evidence?.includes("fs.promises"))).toBe(true);
+    expect(bareFsRows.every((row) => !FS_PROMISES_EVIDENCE.test(row.static?.evidence ?? ""))).toBe(
+      true,
+    );
   });
 
   test("keeps fsPromises APIs attributed to fs/promises lowering", () => {
@@ -31,9 +43,9 @@ describe("Node compatibility generator", () => {
     );
 
     expect(promiseRows.length).toBeGreaterThan(0);
-    expect(
-      promiseRows.some((row) => row.static?.evidence?.includes("node-builtin.fs.promises")),
-    ).toBe(true);
+    expect(promiseRows.some((row) => FS_PROMISES_EVIDENCE.test(row.static?.evidence ?? ""))).toBe(
+      true,
+    );
   });
 
   test("island-served rows name their differential island evidence", () => {

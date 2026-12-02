@@ -719,13 +719,6 @@ test.each([
     message: "parameter 1",
   },
   {
-    id: "unused-missing",
-    name: "an unused manifest binding with no source declaration",
-    source: ["console.log('ok');", ""].join("\n"),
-    code: "SC5002",
-    message: "signature-only",
-  },
-  {
     id: "never-parameter",
     name: "an uninhabited TypeScript parameter presented as a native ABI slot",
     source: ["declare function nativeScale(value: never): number;", "console.log('ok');", ""].join(
@@ -781,6 +774,34 @@ test.each([
   if (!result.ok) {
     expect(result.diagnostics[0]?.code).toBe(code);
     expect(result.diagnostics[0]?.message).toContain(message);
+  }
+});
+
+test("a shared manifest may list bindings this program does not declare", async () => {
+  const outDir = join(cacheRoot, "unused-binding");
+  mkdirSync(outDir, { recursive: true });
+  const entry = join(outDir, "main.ts");
+  const profilePath = join(outDir, "profile.json");
+  writeFileSync(entry, "console.log('ok');\n");
+  writeFileSync(
+    profilePath,
+    JSON.stringify({
+      ffi_format: 1,
+      functions: [{ name: "nativeScale", symbol: "sf_scale", params: ["f64"], returns: "f64" }],
+    }),
+  );
+  // IR emission types and lowers the program without a native toolchain, so
+  // this covers the diagnostic path the build's warning rides on.
+  const result = await compile(entry, {
+    outDir,
+    outPath: join(outDir, "main.ir.json"),
+    outputKind: "ir",
+    ffiProfilePath: profilePath,
+  });
+  expect(result.ok).toBe(true);
+  if (result.ok) {
+    expect(result.warnings?.map((warning) => warning.code)).toEqual(["SC5005"]);
+    expect(result.warnings?.[0]?.message).toContain("not declared");
   }
 });
 
@@ -1253,3 +1274,284 @@ test("a missing FFI symbol is an SC5004 diagnostic, not a rejected compile", asy
     expect(result.diagnostics[0]?.message).not.toContain("CcCompileError");
   }
 });
+
+test("an unused manifest name does not claim a scoped function of the same name", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-unused-name-"));
+  const entry = join(dir, "main.ts");
+  const profile = join(dir, "profile.json");
+  try {
+    writeFileSync(
+      entry,
+      [
+        "function outer(): void {",
+        '  function guard(): void { throw new Error("denied"); }',
+        "  guard();",
+        "}",
+        "outer();",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      profile,
+      JSON.stringify({
+        ffi_format: 1,
+        functions: [{ name: "guard", symbol: "guard", params: [], returns: "void" }],
+        libraries: [],
+        system_libraries: [],
+      }),
+    );
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "program"),
+      sanitize,
+      ffiProfilePath: profile,
+    });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    // The manifest entry is unused capacity; the call resolves to the
+    // program's own function and must run, reaching the uncaught throw.
+    const run = spawnSync(result.binaryPath, [], { encoding: "utf8" });
+    expect(run.stdout).toBe("");
+    expect(run.stderr).toContain("Error: denied");
+    expect(run.status).not.toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a scoped overload set named by an unused entry keeps its implementation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-overload-name-"));
+  const entry = join(dir, "main.ts");
+  const profile = join(dir, "profile.json");
+  try {
+    writeFileSync(
+      profile,
+      JSON.stringify({
+        ffi_format: 1,
+        functions: [{ name: "guard", symbol: "guard", params: ["string"], returns: "void" }],
+        libraries: [],
+        system_libraries: [],
+      }),
+    );
+    writeFileSync(
+      entry,
+      [
+        "function outer(): void {",
+        "  function guard(x: string): void;",
+        '  function guard(x: string): void { throw new Error("denied"); }',
+        '  guard("x");',
+        "}",
+        "outer();",
+        "",
+      ].join("\n"),
+    );
+    const scoped = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "program"),
+      sanitize,
+      ffiProfilePath: profile,
+    });
+    if (!scoped.ok) {
+      throw new Error(scoped.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    // The overload set has an implementation, so the entry binds nothing and
+    // the call must reach the program's own function.
+    const run = spawnSync(scoped.binaryPath, [], { encoding: "utf8" });
+    expect(run.stdout).toBe("");
+    expect(run.stderr).toContain("Error: denied");
+    expect(run.status).not.toBe(0);
+
+    // The same overload set at module scope is a diagnosed binding
+    // collision, not an unused entry.
+    writeFileSync(
+      entry,
+      [
+        "function guard(x: string): void;",
+        'function guard(x: string): void { throw new Error("denied"); }',
+        'guard("x");',
+        "",
+      ].join("\n"),
+    );
+    const top = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "program"),
+      sanitize,
+      ffiProfilePath: profile,
+    });
+    expect(top.ok).toBe(false);
+    if (!top.ok) expect(top.diagnostics.map((d) => d.code)).toContain("SC5002");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a used manifest binding still intercepts its call", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-ffi-used-binding-"));
+  const entry = join(dir, "main.ts");
+  const profile = join(dir, "profile.json");
+  try {
+    writeFileSync(
+      entry,
+      "declare function nativeScale(value: number): number;\nconsole.log(nativeScale(21));\n",
+    );
+    writeFileSync(
+      profile,
+      JSON.stringify({
+        ffi_format: 1,
+        functions: [{ name: "nativeScale", symbol: "sf_scale", params: ["f64"], returns: "f64" }],
+        libraries: [nativeArchive()],
+        system_libraries: [],
+      }),
+    );
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "program"),
+      sanitize,
+      ffiProfilePath: profile,
+    });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    expect(execFileSync(result.binaryPath, [], { encoding: "utf8" })).toBe("42\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+// The sanitized lane compiles the generated C with -std=c11, which OpenCL
+// sources reject; the executable cache only exists on the plain lane.
+test.skipIf(sanitize)(
+  "a header behind a compiled link input stays out of the executable cache",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-link-source-cache-"));
+    const header = join(dir, "value.h");
+    const source = join(dir, "extra.cl");
+    const entry = join(dir, "main.ts");
+    const profile = join(dir, "profile.json");
+    const outPath = join(dir, "program");
+    const oldCache = process.env["SCRIPTC_CACHE_DIR"];
+    const oldNoCache = process.env["SCRIPTC_NO_CACHE"];
+    try {
+      process.env["SCRIPTC_CACHE_DIR"] = join(dir, "cache");
+      delete process.env["SCRIPTC_NO_CACHE"];
+      writeFileSync(header, "#define VALUE 41\n");
+      writeFileSync(source, '#include "value.h"\nint header_value(void) { return VALUE + 1; }\n');
+      writeFileSync(
+        entry,
+        "declare function headerValue(): number;\nconsole.log(headerValue());\n",
+      );
+      writeFileSync(
+        profile,
+        JSON.stringify({
+          ffi_format: 1,
+          functions: [{ name: "headerValue", symbol: "header_value", params: [], returns: "i32" }],
+          libraries: [source],
+          system_libraries: [],
+        }),
+      );
+      const build = async (): Promise<string> => {
+        const result = await compile(entry, {
+          outDir: dir,
+          outPath,
+          sanitize,
+          ffiProfilePath: profile,
+        });
+        if (!result.ok) {
+          throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+        }
+        return execFileSync(result.binaryPath, [], { encoding: "utf8" }).trim();
+      };
+      expect(await build()).toBe("42");
+      // The driver compiles the .cl input at link time and reads this header,
+      // which the link's own trace does not name. A cached executable would
+      // keep the first value.
+      writeFileSync(header, "#define VALUE 40\n");
+      expect(await build()).toBe("41");
+    } finally {
+      if (oldCache === undefined) delete process.env["SCRIPTC_CACHE_DIR"];
+      else process.env["SCRIPTC_CACHE_DIR"] = oldCache;
+      if (oldNoCache === undefined) delete process.env["SCRIPTC_NO_CACHE"];
+      else process.env["SCRIPTC_NO_CACHE"] = oldNoCache;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("an unused manifest name does not claim an aliased builtin import", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-ffi-aliased-import-"));
+  try {
+    const cases: { name: string; files: Record<string, string> }[] = [
+      {
+        name: "named-alias",
+        files: {
+          "main.ts": 'import { ok as checkAuth } from "node:assert";\ncheckAuth(false);\n',
+        },
+      },
+      {
+        name: "reexported-alias",
+        files: {
+          "mid.ts": 'export { ok as checkAuth } from "node:assert";\n',
+          "main.ts": 'import { checkAuth } from "./mid.ts";\ncheckAuth(false);\n',
+        },
+      },
+      {
+        name: "namespace-member",
+        files: {
+          "main.ts": 'import * as assert from "node:assert";\nassert.ok(false);\n',
+        },
+      },
+      {
+        name: "default-alias",
+        files: {
+          "main.ts": 'import checkAuth from "node:assert";\ncheckAuth(false);\n',
+        },
+      },
+    ];
+    for (const entryCase of cases) {
+      const dir = join(root, entryCase.name);
+      mkdirSync(dir, { recursive: true });
+      for (const [file, text] of Object.entries(entryCase.files)) {
+        writeFileSync(join(dir, file), text);
+      }
+      assertUnusedEntry(dir);
+      const result = await compile(join(dir, "main.ts"), {
+        outDir: dir,
+        outPath: join(dir, "program"),
+        sanitize,
+        ffiProfilePath: join(dir, "profile.json"),
+      });
+      if (!result.ok) {
+        throw new Error(
+          `${entryCase.name}: ` +
+            result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        );
+      }
+      // The entry is unused capacity; the call must reach the imported
+      // function and fail the assertion, exactly as Node does.
+      const run = spawnSync(result.binaryPath, [], { encoding: "utf8" });
+      expect(run.stdout, entryCase.name).toBe("");
+      expect(run.stderr, entryCase.name).toContain("AssertionError");
+      expect(run.status, entryCase.name).not.toBe(0);
+      const oracle = spawnSync(process.execPath, ["--no-warnings", join(dir, "main.ts")], {
+        encoding: "utf8",
+      });
+      expect(oracle.status, entryCase.name).not.toBe(0);
+      expect(oracle.stdout, entryCase.name).toBe("");
+      expect(oracle.stderr, entryCase.name).toContain("AssertionError");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function assertUnusedEntry(dir: string): void {
+  writeFileSync(
+    join(dir, "profile.json"),
+    JSON.stringify({
+      ffi_format: 1,
+      functions: [{ name: "checkAuth", symbol: "checkAuth", params: [], returns: "void" }],
+      libraries: [],
+      system_libraries: [],
+    }),
+  );
+}

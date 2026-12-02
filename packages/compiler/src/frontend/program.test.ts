@@ -18,6 +18,7 @@ import { SemanticChecker } from "./ts7/semantic-checker.js";
 import { DECL_BOUNDARY_PREFIX } from "./decl-projection.js";
 import { elideProgramImports } from "./import-elision.js";
 import { cjsVoidInitPreambleTargets, type CjsVoidInitPreamble } from "./program.js";
+import { isFallbackDtsPath } from "./dts-paths.js";
 import * as adapter from "./ts7/adapter.js";
 import { closeSourceParser, parseSourceFile } from "./ts7/source-parser-node.js";
 
@@ -347,10 +348,6 @@ test.for([
     "const Main = require('./main.cjs');\nmodule.exports = { Dep: 1 };\n",
   ],
   [
-    "a top-level use of the cycle binding",
-    "module.exports = 1;\nconst Main = require('./main.cjs');\nnew Main();\n",
-  ],
-  [
     "an escaping export object",
     "module.exports = 1;\nconst Main = require('./main.cjs');\nObject.assign(exports, {});\n",
   ],
@@ -366,6 +363,97 @@ module.exports = Main;
 const dep = require('./dep.cjs');
 `,
     dependency,
+  );
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
+test("a require cycle admits a top-level use after the binding's own export", () => {
+  // Node runs this program: main.cjs initializes the class and exports it
+  // BEFORE it requires the dependency, so the dependency's `new Main()` runs
+  // after the export settled (Node exits 0 with no output, and the corpus
+  // program `cjs-cycle-use-after-export` compares the compiled answer with
+  // Node's). The cycle analysis admits the same shape.
+  const diagnostics = requireOrderDiagnostics(
+    `
+class Main {}
+module.exports = Main;
+const dep = require('./dep.cjs');
+`,
+    "module.exports = 1;\nconst Main = require('./main.cjs');\nnew Main();\n",
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a module-scope const keeps SC1016", () => {
+  // Node throws the const's TDZ ReferenceError from the call itself: the
+  // answer depends on the cycle's evaluation order, so the cycle stays
+  // refused by name.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return LIMIT;
+}
+const LIMIT = 7;
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
+test("an early call whose function uses function-local const and let is admitted", () => {
+  // A function-local binding is initialized by its own statement before any
+  // later statement of the same function reads it, and a local that shadows
+  // a module binding resolves to the local: Node answers the call normally.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  const base = 20;
+  let extra = 1;
+  extra = extra + 1;
+  return base + extra;
+}
+`,
+    'const main = require("./main.cjs");\nconsole.log(main.read());\n',
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a let require alias is admitted", () => {
+  // The alias is the cycle's own require binding: an early read is its TDZ
+  // ReferenceError, which the require done flag reproduces at run time, and
+  // a later read answers the module object.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return alias;
+}
+let alias = require('./dep.cjs');
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a var require alias keeps SC1016", () => {
+  // A var alias is hoisted: an early read answers undefined in Node, and the
+  // alias plumbing has no done flag to answer that with yet, so the call
+  // keeps the refusal instead of reading the module view.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return alias;
+}
+var alias = require('./dep.cjs');
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
   );
   expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
 });
@@ -856,6 +944,88 @@ test("`export *` over a CommonJS module re-exports the names Node's lexer finds"
     expect(sf?.text).toContain('import "./runtime.cjs";');
     expect(sf?.text).toContain('export { "jsx", "Fragment" } from "./runtime.cjs";');
     expect(sf?.text).toContain('as "module.exports"');
+    expect(checkPreflight(load)).toEqual([]);
+  } finally {
+    load.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a config-less project retires the bundled fallback when a dependency pulls @types/node", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-node-fallback-"));
+  const write = (name: string, text: string): void => {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  };
+  // No tsconfig.json: the project plans the bundled Node fallback. A
+  // dependency's type directive still resolves the installed @types/node,
+  // and the two declaration sets must not both load.
+  write("package.json", '{"type":"module","dependencies":{"dep":"1.0.0"}}');
+  write(
+    "node_modules/@types/node/package.json",
+    '{"name":"@types/node","version":"24.10.1","types":"index.d.ts"}',
+  );
+  write(
+    "node_modules/@types/node/index.d.ts",
+    "declare var BufferEncoding: string;\ndeclare var console: { log(...data: unknown[]): void };\ndeclare var __scriptcNodeTypesProbe: number;\n",
+  );
+  write(
+    "node_modules/dep/package.json",
+    '{"name":"dep","version":"1.0.0","type":"module","main":"./index.js","types":"./index.d.ts"}',
+  );
+  write(
+    "node_modules/dep/index.d.ts",
+    '/// <reference types="node" />\nexport declare function env(): string;\n',
+  );
+  write("node_modules/dep/index.js", 'export function env() {\n  return "value";\n}\n');
+  write("main.ts", 'import { env } from "dep";\nconsole.log(env());\n');
+  const load = loadProgram(join(dir, "main.ts"));
+  try {
+    const files = load.program.getSourceFiles().map((file) => file.fileName);
+    expect(files.some((file) => file.includes("@types/node"))).toBe(true);
+    expect(files.some((file) => isFallbackDtsPath(file))).toBe(false);
+    expect(load.typeWorld?.nodeFallback).toBe(false);
+    expect(checkPreflight(load)).toEqual([]);
+  } finally {
+    load.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("undici-types pulled by a dependency does not retire the bundled fallback", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-undici-only-"));
+  const write = (name: string, text: string): void => {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  };
+  // No tsconfig.json and no @types/node: the fallback declarations carry the
+  // Node globals. A dependency's reference to undici-types alone must not
+  // make them stand down.
+  write("package.json", '{"type":"module","dependencies":{"dep":"1.0.0"}}');
+  write(
+    "node_modules/undici-types/package.json",
+    '{"name":"undici-types","version":"7.0.0","types":"index.d.ts"}',
+  );
+  write(
+    "node_modules/undici-types/index.d.ts",
+    "declare var __undiciTypesProbe: number;\nexport {};\n",
+  );
+  write(
+    "node_modules/dep/package.json",
+    '{"name":"dep","version":"1.0.0","type":"module","main":"./index.js","types":"./index.d.ts"}',
+  );
+  write(
+    "node_modules/dep/index.d.ts",
+    '/// <reference types="undici-types" />\nexport declare function env(): string;\n',
+  );
+  write("node_modules/dep/index.js", 'export function env() {\n  return "value";\n}\n');
+  write("main.ts", 'import { env } from "dep";\nconsole.log(env());\n');
+  const load = loadProgram(join(dir, "main.ts"));
+  try {
+    const files = load.program.getSourceFiles().map((file) => file.fileName);
+    expect(files.some((file) => file.includes("undici-types"))).toBe(true);
+    expect(files.some((file) => isFallbackDtsPath(file))).toBe(true);
+    expect(load.typeWorld?.nodeFallback).toBe(true);
     expect(checkPreflight(load)).toEqual([]);
   } finally {
     load.dispose();

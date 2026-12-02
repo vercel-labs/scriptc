@@ -28,7 +28,13 @@ import {
   packageShimFor,
   throughBundledShimForwarder,
 } from "./package-shims.js";
-import { provenanceEntryFor } from "./provenance-registry.js";
+import {
+  isProvenanceSourceFile,
+  provenanceEntryFor,
+  provenancePublishedSpecifier,
+  provenanceRealmEntry,
+  provenanceStrictLane,
+} from "./provenance-registry.js";
 import { SCRIPTC_CONDITION, scriptcConditionFirst } from "./scriptc-condition.js";
 import {
   trackedAccessibleEntries,
@@ -728,7 +734,13 @@ export function resolveProjectImport(fromFile: string, specifier: string): strin
   }
   if (target === null) return null;
   const path = join(pkgDir, target);
-  return normalizeResolvedAnswer(loadAsFile(path) ?? (isFile(path) ? path : null));
+  // A target spelling `./x.mjs` beside `x.d.mts` answers the declaration:
+  // bundler resolution substitutes .mjs -> .mts -> .d.mts. Node loads the
+  // .mjs, so project code takes the declaration's runtime sibling (the
+  // same rule relative imports and tsconfig paths apply), while a
+  // third-party declaration keeps its types-only answer.
+  const answer = normalizeResolvedAnswer(loadAsFile(path) ?? (isFile(path) ? path : null));
+  return answer === null ? null : (projectDtsRuntimeSibling(answer) ?? answer);
 }
 
 /** The one resolver entry point for source modules that compile into the
@@ -1031,8 +1043,8 @@ export function resolveBareModule(
     return withWorkspace(packageAnswer(answerDir, name, file));
   };
 
-  const passOnce = (pass: ResolutionPass): BareResolution | null => {
-    for (let dir = dirname(resolve(fromFile)); ;) {
+  const passOnce = (pass: ResolutionPass, from = fromFile): BareResolution | null => {
+    for (let dir = dirname(resolve(from)); ;) {
       const nm = join(dir, "node_modules");
       if (isDirectory(nm)) {
         // 1. The package directory.
@@ -1064,10 +1076,67 @@ export function resolveBareModule(
     }
   };
 
-  if (mode === "types-only" || byPath) return passOnce("types");
-  if (mode === "runtime-source") return passOnce("source");
-  if (mode === "runtime-js") return passOnce("js");
-  return npmStatic ? passOnce("js") : (passOnce("types") ?? passOnce("js"));
+  const resolveFrom = (from: string): BareResolution | null => {
+    if (mode === "types-only" || byPath) {
+      const types = passOnce("types", from);
+      if (types !== null || byPath) return types;
+      // A package whose exports map names no types condition answers the
+      // types pass with nothing; its runtime file is what the declarations
+      // BESIDE it type, so the types-only query falls through to that file
+      // only when a same-stem declaration exists (withSiblingTypes below
+      // takes it). Any other package keeps the types pass's refusal.
+      const js = passOnce("js", from);
+      return js !== null && siblingDeclarationFor(js.typesFile) !== null ? js : null;
+    }
+    if (mode === "runtime-source") return passOnce("source", from);
+    if (mode === "runtime-js") return passOnce("js", from);
+    return npmStatic ? passOnce("js", from) : (passOnce("types", from) ?? passOnce("js", from));
+  };
+  const answer = resolveFrom(fromFile);
+  if (answer !== null) {
+    // The sibling declaration is a TYPES answer. A default-mode query for an
+    // opted-in (--npm-static) package answers its runtime JavaScript, which
+    // the program compiles: that answer is never rewritten to a declaration,
+    // or the runtime entry never joins the compiled program.
+    const takesTypes =
+      mode !== "js-only" && !runtimeImport && !byPath && !(npmStatic && mode === undefined);
+    return takesTypes ? withSiblingTypes(answer) : answer;
+  }
+  // --provenance-sources: a mapped source lives inside its attested source
+  // tree, which has no installed node_modules. The published packages it
+  // imports are the APP's installs — the realm the declaration mapping
+  // reads — so a lookup the fetched tree cannot answer retries from the
+  // app's entry. Only the specifiers recorded as published imports of a
+  // mapped source take this path.
+  const realm = provenanceRealmEntry();
+  if (realm === null || !provenanceStrictLane()) return null;
+  if (!provenancePublishedSpecifier(specifier)) return null;
+  if (!isProvenanceSourceFile(fromFile)) return null;
+  return resolveFrom(realm);
+}
+
+/** A package whose "exports" map has no "types" condition answers a
+ * types-first query with its runtime file (index.mjs); the declarations it
+ * ships live beside it (index.d.ts at the same stem), which is where
+ * TypeScript's own declaration lookup looks for a resolved JS file. Only a
+ * same-stem sibling is taken, so a package without declarations keeps its
+ * refusal. */
+/** The declaration beside a runtime file (`index.mjs` -> `index.d.ts`), or
+ * null when the package ships none at that stem. */
+function siblingDeclarationFor(runtimeFile: string): string | null {
+  if (/\.d\.(ts|mts|cts)$/.test(runtimeFile)) return null;
+  const stem = runtimeFile.replace(/\.(mjs|cjs|js|tsx?|mts|cts)$/, "");
+  if (stem === runtimeFile) return null;
+  for (const ext of [".d.ts", ".d.mts", ".d.cts"]) {
+    const candidate = stem + ext;
+    if (isFile(candidate)) return normalizeResolvedPath(candidate);
+  }
+  return null;
+}
+
+function withSiblingTypes(r: BareResolution): BareResolution {
+  const sibling = siblingDeclarationFor(r.typesFile);
+  return sibling !== null ? { ...r, typesFile: sibling } : r;
 }
 
 /** A name under one of a project's `typeRoots`. tsc resolves the name under

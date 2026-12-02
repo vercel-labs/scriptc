@@ -69,21 +69,24 @@ test("a name only the project's libraries declare compiles; without the library 
     "SC0001: Cannot find name 'window'.",
     "SC0001: Element implicitly has an 'any' type because type 'typeof globalThis' has no index signature.",
   ]);
-  expect(await build(null, source)).toHaveLength(4);
+  // A project that names no `lib` gets tsc's default for its target, which
+  // includes dom: the same program type-checks there, as `tsc -p` on
+  // typescript 7.1.0-beta reports (no diagnostics), and the DOM names are
+  // admitted as values that throw at run time.
+  expect(await build(null, source)).toEqual([]);
 });
 
 test("a global Node defines is never treated as absent", async () => {
-  // The bundled Node declarations declare navigator and BroadcastChannel,
-  // which Node 24 defines; the DOM library declares the rest, and Node
-  // defines them too, but the bundled declarations do not, so using one is
-  // refused by name.
+  // The bundled Node declarations declare navigator, BroadcastChannel and
+  // the WebSocket client, which Node 24 defines; the DOM library declares
+  // the latter too, but the bundled declarations are what decide. A name
+  // neither declares is refused by name.
   expect(await build(["es2023", "dom"], "console.log(typeof navigator);\n")).toEqual([]);
   expect(await build(["es2023", "dom"], "console.log(typeof BroadcastChannel);\n")).toEqual([]);
-  for (const name of ["WebSocket", "toString"]) {
-    expect(await build(["es2023", "dom"], `console.log(typeof ${name});\n`), name).toEqual([
-      expect.stringContaining(`SC0001: Cannot find name '${name}'.`),
-    ]);
-  }
+  expect(await build(["es2023", "dom"], "console.log(typeof WebSocket);\n")).toEqual([]);
+  expect(await build(["es2023", "dom"], "console.log(typeof toString);\n")).toEqual([
+    expect.stringContaining("SC0001: Cannot find name 'toString'."),
+  ]);
   // The declared global is the same value on globalThis, as in Node.
   expect(await build(["es2023", "dom"], "console.log(typeof globalThis.navigator);\n")).toEqual([]);
 });

@@ -102,7 +102,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     source: "symbols",
     scope: "file",
     setBy:
-      "a CommonJS module binding or inline require() of a table module used as a value (anything but a static export's member read or call), or a plain write of one of its exports",
+      "a CommonJS module binding or inline require() of a table module used as a value (anything but a static export's member read or call), a plain write of one of its exports, or the module handing its own exports object to a reflective Object/Reflect call",
     gates:
       "that module's exports: its export writes also fill a real exports object, and every static member read, call and write of the module goes through that object",
     narrower:
@@ -164,6 +164,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["namesWebStreamClass"],
   },
   {
+    name: "uses-compression-streams",
+    file: `${SRC}/frontend/lowering/builtins/web-streams-dyn.ts`,
+    symbol: "programUsesCompressionStreams",
+    source: "symbols",
+    scope: "runtime-build",
+    setBy:
+      "an identifier naming CompressionStream or DecompressionStream that resolves to the global",
+    gates:
+      "the compression streams' unit links with its zlib and Brotli engines; every construction, brand test and computed global read of the two classes lowers to its runtime entry",
+    narrower: "the construction or brand-test site",
+    tracked: null,
+    lowererFields: ["compressionStreams"],
+  },
+  {
     name: "reads-node-object-value",
     file: `${SRC}/frontend/lowering/node-value-reads.ts`,
     symbol: "programReadsGlobalValue",
@@ -199,6 +213,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     setBy: "a class that extends Array",
     gates: "every species-creating Array method consults the receiver's species",
     narrower: "the receiver's static type",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
+    name: "overrides-array-methods",
+    file: `${SRC}/frontend/lowering/builtins/array-classes.ts`,
+    symbol: "programOverriddenArrayMethods",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a class that extends Array implementing a method whose name an Array prototype method also has",
+    gates:
+      "a call to that method on an array the checker types as a plain array tests the receiver's class and calls the class's method when the array is its instance",
+    narrower: "the receiver's static type and the classes reachable at the call site",
     tracked: null,
     lowererFields: [],
   },
@@ -756,6 +784,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "held-constructor-values",
   ),
   scan(
+    "frontend/cjs-getter-table.ts#cjsGetterTableOf",
+    1,
+    "prefilter",
+    "an esbuild getter table's module has to spell `__export`; the walk behind it decides the shape from the module's syntax tree (the `__export(T, {...})` call and the kept `module.exports = T`), one module at a time",
+  ),
+  scan(
     "frontend/fork-target.ts#namesChildProcess",
     4,
     "discovery",
@@ -821,13 +855,18 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "web-stream-only-members",
   ),
   decides(
+    "frontend/lowering/builtins/web-streams-dyn.ts#programUsesCompressionStreams",
+    1,
+    "uses-compression-streams",
+  ),
+  decides(
     "frontend/lowering/constant-conditions.ts#changesEnvironmentByComputedName",
     1,
     "computed-environment-write",
   ),
   decides(
     "frontend/lowering/cjs-exports-object-value.ts#cjsExportsObjectModules",
-    1,
+    2,
     "cjs-exports-object",
   ),
   scan(
@@ -997,15 +1036,21 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    1,
+    2,
     "prefilter",
-    "analyzeDateJsonResults: a toJSON call spells `toJSON`; the result types individual bindings",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",
     1,
     "discovery",
     "the declarations that carry a configured binding's name",
+  ),
+  scan(
+    "frontend/lowering/native-ffi.ts#programDeclaresOrdinaryName",
+    1,
+    "discovery",
+    "whether the program implements a manifest name as an ordinary declaration",
   ),
   scan(
     "frontend/lowering/open-enumerations.ts#analyzeOpenEnumerations",
@@ -1058,9 +1103,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/pipeline.ts#detectAutoPackages",
-    2,
+    3,
     "discovery",
-    "the packages the program requires; the text test skips files without `require`",
+    "the packages the program requires and the ones a literal import() names; the text tests skip files without `require` or `import`",
   ),
   scan("frontend/pipeline.ts#scanDroppedPackages", 1, "discovery", "the packages a load dropped"),
   scan(
@@ -1107,6 +1152,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/program.ts#programNamesTemporal7", 2, "names-temporal"),
   scan(
+    "frontend/program.ts#programNamesWebStreams7",
+    2,
+    "prefilter",
+    "whether any program source names a web stream global; the declaration joins only when no declaration file of the program declares the global (programDeclaresWebStreamGlobals7)",
+  ),
+  scan(
     "frontend/program.ts#lowerProgramJsx7",
     1,
     "discovery",
@@ -1135,6 +1186,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "closed-world",
     "the importers of one exported createRequire loader",
+  ),
+  scan(
+    "frontend/program.ts#exportedMemberCallIsExact7",
+    1,
+    "closed-world",
+    "the module a require-bound member call names, whose publish timing decides the call's exact cycle answer",
   ),
   scan("frontend/program.ts#registerWorkspaceEdges", 1, "discovery", "workspace package edges"),
   scan(

@@ -16,13 +16,38 @@
 // be read, or describes a build laid out differently (scripts/build-native-cli.mts).
 export const WARN_BELOW = 0.95;
 
+/** How far a build's mismatched functions may exceed the record beside the
+ * profile, as a share of the functions the profile describes. The refresh
+ * writes the record with the profile, so a build that is more mismatched than
+ * that describes compiler code that moved without a refresh. */
+export const MAX_MISMATCH_GROWTH_SHARE = 0.005;
+
+/** The record beside a profile: how many of the functions it describes the
+ * build that collected it matched (`<profile without .gz>.json`, written by
+ * the refresh with SCRIPTC_NATIVE_PROFILE_RECORD). */
+export function profileRecordPath(profile) {
+  return profile.replace(/\.gz$/, "") + ".json";
+}
+
+/** What a build reports against the record beside its profile, or null when
+ * its mismatch is within MAX_MISMATCH_GROWTH_SHARE of the record's. */
+export function judgeProfileRecord(match, recorded) {
+  const described = recorded.annotated + recorded.mismatched;
+  const allowed = recorded.mismatched + Math.floor(described * MAX_MISMATCH_GROWTH_SHARE);
+  if (match.mismatched <= allowed) return null;
+  return `the native compiler profile describes ${match.mismatched} of the compiler's functions as changed, against ${recorded.mismatched} of ${described} when it was collected (more than ${MAX_MISMATCH_GROWTH_SHARE * 100}% of what it describes has moved); refresh packages/compiler/native/cli.profdata.gz with \`${REFRESH_COMMAND}\` on a Linux x64 host and commit it with its record`;
+}
+
 export const REFRESH_COMMAND = "node scripts/refresh-cli-profile.mjs --tsc-ts <tsc-ts checkout>";
 
 /** The report on a build's profile match: the summary line, and a warning
  * below WARN_BELOW. A build laid out differently from the instrumented build,
  * or one that reused partitions from its cache without their counts, has no
  * comparable match, so it gets neither. */
-export function judgeProfileMatch(match, { layoutMatchesProfile = true } = {}) {
+export function judgeProfileMatch(
+  match,
+  { layoutMatchesProfile = true, recorded = undefined } = {},
+) {
   const profiled = match.annotated + match.mismatched;
   const share = profiled === 0 ? 0 : match.annotated / profiled;
   const percent = (Math.floor(share * 1000) / 10).toFixed(1);
@@ -44,10 +69,13 @@ export function judgeProfileMatch(match, { layoutMatchesProfile = true } = {}) {
       ? `; ${match.unknownPartitions} partitions reused without counts`
       : "");
   if (match.unknownPartitions > 0 || !layoutMatchesProfile) return { summary };
+  const failure = recorded === undefined ? null : judgeProfileRecord(match, recorded);
+  const fail = failure === null ? {} : { failure };
   if (share < WARN_BELOW)
     return {
       summary,
       warning: `the native compiler profile matches ${percent}% of the functions it describes, below ${WARN_BELOW * 100}%; refresh packages/compiler/native/cli.profdata.gz with \`${REFRESH_COMMAND}\` on a Linux x64 host and commit it`,
+      ...fail,
     };
-  return { summary };
+  return { summary, ...fail };
 }

@@ -115,6 +115,7 @@ void scr_wasm_table_copy(void *inst, int32_t dt, int32_t st, int32_t d, int32_t 
 void scr_wasm_table_init(void *inst, int32_t t, int32_t seg, int32_t d, int32_t s, int32_t n);
 void scr_wasm_elem_drop(void *inst, int32_t seg);
 void scr_wasm_global_set_ref(void *cell, void *value);
+void *scr_wasm_import_funcref(void *inst, int32_t index);
 
 #define SCR_WASM_PAGE 65536u
 #define SCR_WASM_MAX_PAGES 65536u
@@ -633,31 +634,64 @@ static void scr_wasm_fault(int sig, siginfo_t *info, void *context) {
   scr_wasm_chain(sig, info, context);
 }
 
+static void scr_wasm_forget_stack(uintptr_t low);
+
 static void scr_wasm_install_handler(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = scr_wasm_fault;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigemptyset(&sa.sa_mask);
-  if (sigaction(SIGSEGV, &sa, &scr_wasm_prev_segv) == 0 && sigaction(SIGBUS, &sa, &scr_wasm_prev_bus) == 0)
+  if (sigaction(SIGSEGV, &sa, &scr_wasm_prev_segv) == 0 && sigaction(SIGBUS, &sa, &scr_wasm_prev_bus) == 0) {
     scr_wasm_handler_installed = true;
+    scr_wasm_stack_unmapped = scr_wasm_forget_stack;
+  }
 }
 
 /* The thread's own stack, which the system ends with a guard page. */
 static _Thread_local uintptr_t scr_wasm_thread_low, scr_wasm_thread_high;
-/* The stack guard of the last stack an outermost export call ran on. */
+/* The lowest page already protected for a fiber's own mapping, and the
+ * stack guard of the last stack the fallback below reasoned about. */
+static _Thread_local uintptr_t scr_wasm_guarded_low;
 static _Thread_local uintptr_t scr_wasm_guarded_stack;
 
-/* Async fibers run on SCR_FIBER_STACK-byte mappings without a guard page
- * (compiled code checks scr_stack_guard instead), so recursion in
- * translated code there would run past the mapping. The first export call
- * on a fiber therefore protects the lowest page of its mapping, which the
- * fault handler then reports as stack exhaustion; scr_stack_guard, which
- * sits scr_stack_guard_for's reserve above that page, locates it. The
- * page stays protected while the runtime reuses the stack. A stack that
- * does not match the fiber layout is left alone. */
+/* A fiber stack mapping is going away (scr_async.h scr_wasm_stack_unmapped):
+ * forget its guarded-page record, or a later mmap that reuses the address
+ * would skip installing the guard page on the fresh, writable mapping.
+ * Clearing both entries is conservative and cheap: the next export call
+ * re-checks, and an already-protected page takes a no-op mprotect. */
+static void scr_wasm_forget_stack(uintptr_t low) {
+  (void)low;
+  scr_wasm_guarded_low = 0;
+  scr_wasm_guarded_stack = 0;
+}
+
+/* Async fibers run on native mappings without a guard page (compiled code
+ * checks scr_stack_guard instead), so recursion in translated code there
+ * would run past the mapping. The first export call on a fiber therefore
+ * protects the lowest page of its mapping, which the fault handler then
+ * reports as stack exhaustion. The fiber names its own stack
+ * (scr_fiber_native_stack), which is right for every fiber size — an
+ * ordinary 512 KiB stack and a module evaluation body's SCR_MODULE_STACK
+ * alike. The page stays protected while the runtime reuses a pooled stack.
+ * A stack the accessor does not name falls back to the guard arithmetic,
+ * and a frame on the thread's own stack needs no page. */
 static void scr_wasm_guard_fiber(uintptr_t frame) {
   if (!scr_wasm_handler_installed) return;
+  long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0) return;
+  uintptr_t low;
+  size_t size;
+  if (scr_fiber_native_stack(&low, &size)) {
+    if (frame >= low && frame < low + size) {
+      if (frame <= low + (uintptr_t)page || low == scr_wasm_guarded_low) return;
+      scr_wasm_guarded_low = low;
+      (void)mprotect((void *)low, (size_t)page, PROT_NONE);
+      return;
+    }
+    /* Another stack entirely (a nested entry switched the fiber away):
+     * fall through to the generic checks. */
+  }
   uintptr_t guard = scr_stack_guard;
   if (!guard || guard == scr_wasm_guarded_stack) return;
   scr_wasm_guarded_stack = guard;
@@ -670,19 +704,18 @@ static void scr_wasm_guard_fiber(uintptr_t frame) {
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {
       void *addr;
-      size_t size;
-      if (pthread_attr_getstack(&attr, &addr, &size) == 0) {
+      size_t got;
+      if (pthread_attr_getstack(&attr, &addr, &got) == 0) {
         scr_wasm_thread_low = (uintptr_t)addr;
-        scr_wasm_thread_high = (uintptr_t)addr + size;
+        scr_wasm_thread_high = (uintptr_t)addr + got;
       }
       pthread_attr_destroy(&attr);
     }
 #endif
   }
   if (frame >= scr_wasm_thread_low && frame < scr_wasm_thread_high) return;
-  uintptr_t low = guard - (scr_stack_guard_for(0, SCR_FIBER_STACK));
-  long page = sysconf(_SC_PAGESIZE);
-  if (page <= 0 || (low & ((uintptr_t)page - 1)) != 0) return;
+  low = guard - (scr_stack_guard_for(0, SCR_FIBER_STACK));
+  if ((low & ((uintptr_t)page - 1)) != 0) return;
   if (frame <= low + (uintptr_t)page || frame >= low + SCR_FIBER_STACK) return;
   (void)mprotect((void *)low, (size_t)page, PROT_NONE);
 }
@@ -1177,6 +1210,9 @@ static ScrDyn *scr_wasm_to_js(char t, uint64_t v) {
       memcpy(&d, &v, 8);
       return scr_dyn_new_num(d);
     }
+    case 'V':
+      scr_wasm_type_error("type incompatibility when transforming from/to JS");
+      return NULL;
     case 'r': {
       ScrWasmFuncRef *ref = (ScrWasmFuncRef *)(uintptr_t)v;
       if (!ref) return scr_dyn_new_null();
@@ -1239,6 +1275,9 @@ static bool scr_wasm_from_js_as(char t, const ScrDyn *v, uint64_t *out, const ch
       scr_bigint_release(b);
       return true;
     }
+    case 'V':
+      scr_wasm_type_error("type incompatibility when transforming from/to JS");
+      return false;
     case 'r': {
       if (v->kind == SCR_DYN_NULL) {
         *out = 0;
@@ -1288,6 +1327,13 @@ static ScrDyn *scr_wasm_export_call(ScrClosure *clo, ScrDyn *const *args, size_t
   ScrWasmInst *host = scr_box_get_ref(clo->caps[0]);
   uint32_t func = (uint32_t)scr_box_get_f64(clo->caps[1]);
   const char *sig = host->desc->func_sigs[func];
+  if (strchr(sig, 'V') != NULL) {
+    /* v128 has no JavaScript representation: reject before converting any
+     * argument (whose valueOf could otherwise run) or entering the body. */
+    scr_wasm_inst_release(host);
+    scr_wasm_type_error("type incompatibility when transforming from/to JS");
+    return NULL;
+  }
   ScrWasmThunk thunk = NULL;
   for (uint64_t i = 0; i < host->desc->export_count; i++) {
     const ScrWasmExportDesc *ex = &host->desc->exports[i];
@@ -1336,6 +1382,10 @@ static ScrDyn *scr_wasm_export_call(ScrClosure *clo, ScrDyn *const *args, size_t
 static ScrDyn *scr_wasm_function_value(ScrWasmInst *host, uint32_t func) {
   if (host->export_fns[func]) return scr_dyn_retain(host->export_fns[func]);
   bool callable = host->desc->func_call_thunks[func] != NULL && host->funcrefs[func].code != NULL;
+  /* A v128 function has no slot thunk, but its wrapper still exists so it
+   * can be passed to another instance or table; calling it from JavaScript
+   * is rejected by scr_wasm_export_call. */
+  if (strchr(host->desc->func_sigs[func], 'V') != NULL) callable = true;
   for (uint64_t i = 0; i < host->desc->export_count && !callable; i++) {
     const ScrWasmExportDesc *ex = &host->desc->exports[i];
     if (ex->kind == SCR_WASM_FUNC && ex->index == func) callable = true;
@@ -1369,6 +1419,22 @@ static ScrWasmFuncRef *scr_wasm_funcref_of(const ScrDyn *v) {
   uint32_t func = (uint32_t)scr_box_get_f64(clo->caps[1]);
   scr_wasm_inst_release(host);
   return &host->funcrefs[func];
+}
+
+/* Resolve a v128 import to its function reference, or throw Node's
+ * TypeError when the import is a plain JavaScript function. */
+void *scr_wasm_import_funcref(void *hostp, int32_t index) {
+  ScrWasmInst *host = hostp;
+  ScrWasmFuncRef *ref = scr_wasm_funcref_of(host->funcs[index]);
+  if (!ref) {
+    /* The import is a plain JavaScript function (or not a function at
+     * all): Node throws this TypeError instead of calling it. The trap
+     * abandons the call with the pending exception; this function never
+     * returns a null reference to the stub. */
+    scr_wasm_type_error("type incompatibility when transforming from/to JS");
+    scr_wasm_trap(SCR_WASM_TRAP_HOST);
+  }
+  return ref;
 }
 
 /* ── imported functions ──────────────────────────────────────────────── */
@@ -1449,7 +1515,15 @@ static ScrDyn *scr_wasm_memory_buffer(ScrWasmMemory *m) {
   return scr_dyn_retain(m->buffer);
 }
 
-static ScrDyn *scr_wasm_global_value(ScrWasmGlobal *g) { return scr_wasm_to_js(g->type, g->value); }
+static ScrDyn *scr_wasm_global_value(ScrWasmGlobal *g, const char *prefix) {
+  if (g->type == 'V') {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%sCan't get the value of s128 WebAssembly.Global", prefix);
+    scr_wasm_type_error(msg);
+    return NULL;
+  }
+  return scr_wasm_to_js(g->type, g->value);
+}
 
 static ScrDyn *scr_wasm_get(void *h, const char *key, size_t len) {
   ScrWasmObj *o = h;
@@ -1464,7 +1538,7 @@ static ScrDyn *scr_wasm_get(void *h, const char *key, size_t len) {
       if (len == 6 && !memcmp(key, "length", 6)) return scr_dyn_new_num(o->table->size);
       return NULL;
     case SCR_WASM_K_GLOBAL:
-      if (len == 5 && !memcmp(key, "value", 5)) return scr_wasm_global_value(o->global);
+      if (len == 5 && !memcmp(key, "value", 5)) return scr_wasm_global_value(o->global, "get WebAssembly.Global.value): ");
       return NULL;
     default:
       return NULL;
@@ -1472,6 +1546,10 @@ static ScrDyn *scr_wasm_get(void *h, const char *key, size_t len) {
 }
 
 static bool scr_wasm_global_assign(ScrWasmGlobal *g, const ScrDyn *value) {
+  if (g->type == 'V') {
+    scr_wasm_type_error("set WebAssembly.Global.value): Can't set the value of s128 WebAssembly.Global");
+    return false;
+  }
   if (!g->mutable_) {
     scr_wasm_type_error("set WebAssembly.Global.value): Can't set the value of an immutable global.");
     return false;
@@ -1586,7 +1664,8 @@ static ScrDyn *scr_wasm_invoke(void *h, ScrDyn *self, const char *method, ScrDyn
       return scr_dyn_new_num((double)old);
     }
   }
-  if (o->kind == SCR_WASM_K_GLOBAL && !strcmp(method, "valueOf")) return scr_wasm_global_value(o->global);
+  if (o->kind == SCR_WASM_K_GLOBAL && !strcmp(method, "valueOf"))
+    return scr_wasm_global_value(o->global, "WebAssembly.Global.valueOf(): ");
   char msg[200];
   snprintf(msg, sizeof msg, "%s is not a function", what ? what : method);
   scr_wasm_type_error(msg);
@@ -1660,7 +1739,7 @@ static const ScrWasmModuleDesc *scr_wasm_lookup(const uint8_t *data, size_t len)
   bool hashed = false;
   for (uint64_t i = 0; i < scr_wasm_registry.count; i++) {
     const ScrWasmModuleDesc *d = scr_wasm_registry.modules[i];
-    if (d->byte_length != len || d->abi_version != SCR_WASM_ABI_VERSION) continue;
+    if (d->byte_length != len || (d->abi_version != 2 && d->abi_version != SCR_WASM_ABI_VERSION)) continue;
     if (!hashed) {
       scr_wasm_sha256(data, len, digest);
       hashed = true;
@@ -1895,6 +1974,9 @@ static ScrDyn *scr_wasm_instance_from(const ScrWasmModuleDesc *desc, ScrDyn *imp
           scr_wasm_link_error(what, i, im, "imported global does not match the expected type");
           ok = false;
         }
+      } else if (type == 'V') {
+        scr_wasm_link_error(what, i, im, "global import of type v128 must be a WebAssembly.Global");
+        ok = false;
       } else if (mutable_) {
         scr_wasm_link_error(what, i, im, "imported mutable global must be a WebAssembly.Global object");
         ok = false;
@@ -2347,7 +2429,7 @@ ScrDyn *scr_wasm_module_custom_sections(ScrDyn *module, ScrDyn *name) {
  * other value answers what the generic valueOf answers. */
 ScrDyn *scr_wasm_value_of(ScrDyn *value) {
   ScrWasmObj *g = scr_wasm_unbox(value, SCR_WASM_K_GLOBAL);
-  if (g) return scr_wasm_global_value(g->global);
+  if (g) return scr_wasm_global_value(g->global, "WebAssembly.Global.valueOf(): ");
   ScrStr *what = scr_str_new("valueOf", 7);
   ScrDyn *out = scr_dyn_value_of(value, what);
   scr_str_release(what);

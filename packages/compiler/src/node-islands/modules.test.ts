@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix as posixPath, win32 as win32Path } from "node:path";
 import { describe, expect, test } from "vitest";
 import { clearVirtualSources, setVirtualSource } from "../frontend/input-tracker.js";
+import { walkedPath } from "./modules.js";
 import {
   ModuleSpecifierScans,
   NodeIslandModuleCollector,
@@ -692,4 +693,43 @@ describe("modules the program provides", () => {
       `),
     ).toEqual(["./plugin.mjs"]);
   });
+});
+
+test("a path walk keeps the volume root in Windows spellings", () => {
+  // The walk behind a collected module's real path starts at the path's own
+  // root; starting at the separator built "\C:\..." on Windows, a path that
+  // does not exist there.
+  expect(walkedPath("C:\\Users\\maintainer\\tla\\helper.cjs", win32Path)).toBe(
+    "C:\\Users\\maintainer\\tla\\helper.cjs",
+  );
+  expect(walkedPath("c:/Users/a", win32Path)).toBe("c:\\Users\\a");
+  expect(walkedPath("\\\\server\\share\\a", win32Path)).toBe("\\\\server\\share\\a");
+  expect(walkedPath("/home/a/b", posixPath)).toBe("/home/a/b");
+  for (const path of ["C:\\Users\\a", "c:/Users/a", "\\\\server\\share\\a"])
+    expect(walkedPath(path, win32Path).startsWith("\\C:")).toBe(false);
+});
+
+test("the walk placed() uses keeps drive and network roots", () => {
+  // placed() hands walkedPath() the real path of each component; the walk
+  // itself is what must keep the root, so it is checked here with a visit
+  // that records every component it resolves.
+  const seen: string[] = [];
+  walkedPath("C:\\Users\\maintainer\\tla\\helper.cjs", win32Path, (lexical) => {
+    seen.push(lexical);
+    return lexical;
+  });
+  expect(seen).toEqual([
+    "C:\\Users",
+    "C:\\Users\\maintainer",
+    "C:\\Users\\maintainer\\tla",
+    "C:\\Users\\maintainer\\tla\\helper.cjs",
+  ]);
+  const unc: string[] = [];
+  walkedPath("\\\\server\\share\\a\\b", win32Path, (lexical) => {
+    unc.push(lexical);
+    return lexical;
+  });
+  expect(unc[0]).toBe("\\\\server\\share\\a");
+  expect(unc[unc.length - 1]).toBe("\\\\server\\share\\a\\b");
+  for (const lexical of [...seen, ...unc]) expect(lexical.startsWith("\\C:")).toBe(false);
 });

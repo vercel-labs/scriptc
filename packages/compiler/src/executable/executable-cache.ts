@@ -65,6 +65,7 @@ export interface EarlyExecutableNativeFeatures {
   bigintBytes: boolean;
   fileHandle: boolean;
   fetch: boolean;
+  webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
   warningReplace?: boolean;
@@ -75,6 +76,7 @@ export interface EarlyExecutableNativeFeatures {
   fsFlags?: boolean;
   fsExistsValue?: boolean;
   moduleCompileCache?: boolean;
+  sourceMap?: boolean;
   /** A function's inherited member shadowed by an own data property:
    * SCR_FN_MEMBER_PROPS. */
   fnMemberProps?: boolean;
@@ -95,6 +97,11 @@ export interface EarlyExecutableNativeFeatures {
   streamPipeEvents?: boolean;
   /** fs stream options that can hold a signal: SCR_FS_STREAM_SIGNAL. */
   fsStreamSignal?: boolean;
+  /** The IncomingMessage body bridge, the http unit's only code that
+   * reaches the stream unit: SCR_HTTP_BODY_ITER. */
+  httpBodyIter?: boolean;
+  /** assert.ifError: the SCR_ASSERT_INSPECT_OPS build of scr_inspect.c. */
+  assertIfErrorDyn?: boolean;
   /** The spawnSync result's `.error` errnoException fields: SCR_CHILD_ERR_FIELDS. */
   childErrorFields?: boolean;
   /** A child output stream's flowing state: SCR_CHILD_STREAM_FLOW. */
@@ -150,6 +157,7 @@ export interface EarlyExecutableNativeFeatures {
   webStreams?: boolean;
   /** filehandle.readableWebStream: scr_fs_web_stream.c. */
   fsWebStream?: boolean;
+  fsUtf8Stream?: boolean;
   webBodies?: boolean;
   abortSignal?: boolean;
   utilTiming?: boolean;

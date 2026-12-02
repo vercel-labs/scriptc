@@ -657,7 +657,13 @@ const void *scr_ni_export_identity(uint32_t id) {
   return identity;
 }
 
+static void ni_exit_cleanup_ensure(void);
+
 uint32_t scr_ni_live_exports(void) {
+  /* The island start reads this count to register the exit pass before its
+   * stop handler; the stack runs newest first, so the pass runs after
+   * Node's shutdown work. */
+  ni_exit_cleanup_ensure();
   uint32_t n = 0;
   bool held = ni_exports_take();
   for (uint32_t i = 1; i < ni_exports_len; i++) n += ni_exports[i].value != NULL;
@@ -969,7 +975,15 @@ static size_t ni_nmethods = 0, ni_methods_cap = 0;
 /* The class tables, the export table and the shared modules all release in
  * one pass at exit. The first registration from either side registers it:
  * a program whose islands never share a module still leaves class tables,
- * and the RC audit counts whatever they hold. */
+ * and the RC audit counts whatever they hold.
+ *
+ * The pass runs AFTER Node's own shutdown work. The exit stack runs newest
+ * first, so it must be registered before the island's stop handler
+ * (scr_node_island.c ni_start registers this first, then ni_stop_atexit,
+ * whose exit listeners, shutdown microtasks and Node stop therefore run
+ * before it). A class table registered lazily while Node is already running
+ * finds the pass already registered and does not re-register it ahead of
+ * the stop handler. */
 static bool ni_exit_cleanup_registered = false;
 static void ni_exit_cleanup_ensure(void) {
   if (ni_exit_cleanup_registered) return;

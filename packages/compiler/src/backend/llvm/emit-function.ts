@@ -127,6 +127,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.frames = [];
   emitter.scopes = [];
   emitter.unwindCleanups.clear();
+  emitter.unwindChainBlocks.length = 0;
+  emitter.unwindScopeChains.clear();
+  emitter.unwindTerminators.clear();
   emitter.unwindReleases.length = 0;
   emitter.unwindReleaseLabels.clear();
   emitter.jumpTargets = [];
@@ -815,6 +818,20 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     B.startBlock(cleanup.label);
     emitter.releaseScope(cleanup.entries);
     B.terminate(cleanup.terminator);
+  }
+  // The many-binding cleanup chain ends each block in the block it
+  // continues to; LLVM would otherwise sink the blocks' release calls into
+  // shared successors and choose each operand with a phi.
+  B.unmergedCalls = true;
+  for (const block of emitter.unwindChainBlocks) {
+    B.startBlock(block.label);
+    emitter.releaseScope(block.entries);
+    B.br(block.next);
+  }
+  B.unmergedCalls = false;
+  for (const [terminator, label] of emitter.unwindTerminators) {
+    B.startBlock(label);
+    B.terminate(terminator);
   }
 
   if (emitter.usesLandingPads && emitter.currentUnwindAbi)

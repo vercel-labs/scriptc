@@ -230,10 +230,15 @@ function neverNullishCallee(lowerer: Lowerer, node: ts.Expression): boolean {
 function alwaysDefinedGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   let inner = node;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
-  // The bare global's own spelling (`console?.log`) keeps its existing path.
+  // The bare global's own spelling keeps its existing path, except the
+  // process global itself: Node always defines it, so `process?.env.NODE_ENV`
+  // is the plain read (an alias or `globalThis.process` was already admitted
+  // below, through stdlibGlobalAliases).
   if (ts.isIdentifier(inner)) {
     const symbol = lowerer.resolveValueSymbol(inner);
-    if (symbol === null || !lowerer.stdlibGlobalAliases.has(symbol)) return false;
+    if (symbol === null) return false;
+    const bareName = stdlibGlobalNameOf(lowerer, inner);
+    if (bareName !== "process" && !lowerer.stdlibGlobalAliases.has(symbol)) return false;
   } else if (!ts.isPropertyAccessExpression(inner)) {
     return false;
   }

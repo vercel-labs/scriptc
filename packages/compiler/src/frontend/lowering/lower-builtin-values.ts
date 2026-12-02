@@ -174,6 +174,19 @@ export function isNativeBuiltinValueInitializer(
     builtinModuleFnOf(lowerer, builtin.module, builtin.member)?.fn === "fs.callbackCall"
   )
     return true;
+  // fs.realpathSync and its .native read as values answer the runtime's
+  // validated realpath callable (fs.realpathValue, via
+  // lowerBuiltinCallableValue), whatever the ambient declaration's shape is.
+  // #4689 gave the member an overload set with a generic arm, which the type
+  // mapper cannot intern: without this the binding's declared type maps to
+  // null and the module's `var origRealpathSync = fs.realpathSync` is
+  // refused (and every read of it cascades as SC1030).
+  if (
+    builtin?.module === "fs" &&
+    (builtin.member === "realpathSync" || builtin.member === "realpathSync.native") &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr))
+  )
+    return true;
   // JS global snapshots may use an opaque builtin identity rather than
   // the ambient constructor's callable ABI. Store that actual value in
   // the checked representation, including optional capability probes.
@@ -1127,6 +1140,8 @@ export function checkedNativeCallableValue(
       fn.valueName ?? display.slice(display.lastIndexOf(".") + 1),
     );
     if (fn.valueNameMainThreadOnly) lowerer.builtinCallableValueMainThreadNames.add(fnName);
+    if (fn.valueLength !== undefined)
+      lowerer.builtinCallableValueLengths.set(fnName, fn.valueLength);
     const params = valueParams.map((_, index) => ({
       localId: `arg.${index}`,
       name: `arg${index}`,
@@ -1192,7 +1207,11 @@ export function checkedNativeCallableValue(
     const call: IrExpr = {
       kind: "libCall",
       fn: callee,
-      args: [...args, ...(fn.checked?.args ?? []).map((value) => boolLit(value, loc))],
+      args: [
+        ...(fn.checked?.leadingArgs ?? []).map((value) => boolLit(value, loc)),
+        ...args,
+        ...(fn.checked?.args ?? []).map((value) => boolLit(value, loc)),
+      ],
       type: result,
       loc,
     };
@@ -1232,7 +1251,8 @@ function checkedTwinSignature(fn: BuiltinModuleFn): {
     type: DYN,
   }));
   const funcType = funcTypeFromParamShapes(shapes, result);
-  const key = `checked:${callee}:${JSON.stringify(fn.checked?.args ?? [])}:${typeKey(funcType)}`;
+  const leading = fn.checked?.leadingArgs;
+  const key = `checked:${callee}:${leading === undefined ? "" : `${JSON.stringify(leading)}:`}${JSON.stringify(fn.checked?.args ?? [])}:${typeKey(funcType)}`;
   return { callee, result, funcType, key };
 }
 

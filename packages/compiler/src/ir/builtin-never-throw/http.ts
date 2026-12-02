@@ -47,7 +47,12 @@ export const httpNeverThrow: readonly IrLibFn[] = [
   "http.reqUnpipeRes",
   "http.reqUnpipeClient",
   "http.reqUnpipeSock",
-  // The async-iteration bridge's handle: a plain field read of the request,
-  // with no allocation or program code.
+  // The async-iterator body bridge: scr_http_req_body_stream retains the
+  // request and builds its readable from stored state; an allocation failure
+  // ends the process, and no program code runs.
   "http.reqBodyStream",
+  // destroy(err) records the error and queues the deferred 'error'/'close'
+  // emits; the teardown neither throws nor runs a listener now.
+  "http.reqDestroyError",
+  "http.resDestroyError",
 ];

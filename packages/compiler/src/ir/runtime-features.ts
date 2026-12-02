@@ -2317,6 +2317,7 @@ const RUNTIME_FEATURE_RULES = {
       "buffer.byteLenValue",
       "buffer.allocValue",
       "fs.realpathValue",
+      "fsp.realpathDyn",
       "buffer.constructor",
       "buffer.installValue",
       "buffer.staticValue",
@@ -2502,6 +2503,15 @@ const RUNTIME_FEATURE_RULES = {
    * none of the stream unit the bridge needs. */
   httpBodyIter: rule({
     fns: ["http.reqBodyStream"],
+  }),
+  /** assert.ifError renders a non-Error value with util.inspect's defaults.
+   * The inspect unit installs its scr_insp_dyn entry through a constructor
+   * only in the SCR_ASSERT_INSPECT_OPS build: that constructor keeps the
+   * whole dyn renderer alive through --gc-sections, so every other program
+   * (a console.log record, the regex class) links the inspected unit
+   * without it and none of the dyn tier. */
+  assertIfErrorDyn: rule({
+    fns: ["assert.ifErrorDyn"],
   }),
   /** util.debounce and util.throttle (scr_util_timing.c). */
   utilTiming: rule({ fns: ["util.debounce", "util.throttle"] }),
@@ -3184,6 +3194,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     httpSignal: false,
     dynSignalKey: false,
     httpBodyIter: false,
+    assertIfErrorDyn: false,
     utilTiming: false,
     utilMarkPromiseAsHandled: false,
     utilTraceSigInt: false,

@@ -4,9 +4,9 @@
     "objWidth": 5,
     "ovf": 2,
     "tupleArr": 4,
-    "width": 288
+    "width": 321
   },
-  "warnedIdentical": 19,
+  "warnedIdentical": 21,
   "refused": [
     "empty/declaration/push",
     "instance/declaration/write",

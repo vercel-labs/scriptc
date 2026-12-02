@@ -174,7 +174,11 @@ import {
 import { discoverWasmModules, type WasmModuleReport } from "../../wasm/discover.js";
 import { encodeBase64 } from "../../wasm/base64.js";
 import { resolveRequireRuntime } from "../runtime-resolve.js";
-import { isInstalledPackagePath, projectDtsRuntimeSibling } from "../resolve.js";
+import {
+  isInstalledPackagePath,
+  nearestPkgJsonPath,
+  projectDtsRuntimeSibling,
+} from "../resolve.js";
 import { lowerKeyObjectCall, lowerKeyObjectFromCall } from "./builtins/key-object.js";
 import { lowerX509Call, refuseX509DynValues } from "./builtins/x509.js";
 import { lowerCertificateCall } from "./builtins/certificate.js";
@@ -8219,6 +8223,7 @@ export class Lowerer {
         this.genericClassInstanceType(decl, ref, mapArgument),
       runtimeClassValue: (type) => runtimeClassValueOfType(this, type),
       classTwinDeclaration: (decl) => this.declarationTwinClassDeclarationOf(decl),
+      classTwinByName: (decl) => this.declarationTwinClassByName(decl),
       localClassValue: (type) =>
         this.instanceResultClass !== null && this.instanceResultClass.declared === type.id
           ? (noteScopeSensitiveMapping(), this.instanceResultClass.value)
@@ -9439,6 +9444,72 @@ export class Lowerer {
     if (symbol === undefined) return null;
     const value = this.declarationTwinExportSymbolOf(symbol, null)?.valueDeclaration;
     return value && (ts.isClassDeclaration(value) || ts.isClassExpression(value)) ? value : null;
+  }
+
+  /** The compiled class a declaration-file class describes when the
+   * declaration pair does not name it: a package whose runtime is bundled
+   * into one module while its declarations are vendored as many (a native
+   * build copies a package's declarations beside its sources, so
+   * `deps/d5-Vector3.d.ts` describes a class the compiled
+   * `deps/d260-three.module.js` exports). The class's declared name is the
+   * only link the checker keeps, so the answer is the UNIQUE compiled class
+   * of that name; a name no class carries, or that two do, answers null and
+   * the type maps structurally as before. */
+  private declarationTwinClassByName(
+    decl: ts.ClassLikeDeclaration,
+  ): ts.ClassLikeDeclaration | null {
+    const name = decl.name?.text;
+    if (name === undefined) return null;
+    if (this.compiledClassNames.size !== this.classes.size) {
+      this.compiledClassNames.clear();
+      for (const [className, info] of this.classes) {
+        const declared = info.decl?.name?.text;
+        if (declared === undefined) continue;
+        // A second class of the same declared name makes the name
+        // ambiguous: null marks it (and no later scan can make it unique
+        // while both are registered).
+        this.compiledClassNames.set(
+          declared,
+          this.compiledClassNames.has(declared) ? null : className,
+        );
+      }
+    }
+    const className = this.compiledClassNames.get(name);
+    if (className === undefined || className === null) return null;
+    const implementation = this.classes.get(className)?.decl;
+    if (implementation === undefined || implementation === null) return null;
+    // A generic compiled class has per-instantiation layouts: only the
+    // generic-instance machinery names one, never a declared name.
+    if (
+      implementation.typeParameters !== undefined &&
+      implementation.typeParameters.nodes.length > 0
+    )
+      return null;
+    // The two files must belong to one package scope (a project without a
+    // package.json is one scope too). A same-named class in another package
+    // is a different class: `@types/foo` declaring `class Client` says
+    // nothing about the `Client` a program compiled from its dependencies.
+    const declScope = this.packageScopeOf(ts.getSourceFileOfNode(decl).fileName);
+    const implScope = this.packageScopeOf(ts.getSourceFileOfNode(implementation).fileName);
+    if (declScope !== implScope) return null;
+    return implementation;
+  }
+
+  /** Lazily built declared-name → compiled class name (null when
+   * ambiguous), invalidated whenever another class is registered. */
+  private readonly compiledClassNames = new Map<string, string | null>();
+
+  /** The nearest package.json above a file, remembered per file (the walk
+   * runs on every class type that reaches the twin lookup). */
+  private readonly packageScopeOfFile = new Map<string, string | null>();
+
+  private packageScopeOf(fileName: string): string | null {
+    let scope = this.packageScopeOfFile.get(fileName);
+    if (scope === undefined) {
+      scope = nearestPkgJsonPath(fileName);
+      this.packageScopeOfFile.set(fileName, scope);
+    }
+    return scope;
   }
 
   /** The program file implementing a project declaration (`lib.d.ts` →

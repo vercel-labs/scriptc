@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-symbol-iterator-method-next-only.ts"
+ ],
+ "diags": []
+}

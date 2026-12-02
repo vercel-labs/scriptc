@@ -9328,6 +9328,41 @@ export function lowerStreamSymbolIteratorCall(
     loc,
   });
   const receiver = streamReceiverExpr(lowerer, access.expression);
+  // A getter or setter for the member on the static class or a subclass
+  // answers the property read with something other than the stream's own
+  // iterator (a permission-checking wrapper, or an exception): read the
+  // member and call it through the property, as Node's GetMethod does,
+  // instead of answering the stream's iterator.
+  if (info !== undefined && streamSymbolAccessorOnChain(info, "sym:asyncIterator")) {
+    const slot = lowerer.declareHiddenLocal("%iteratorRecv", receiver.type);
+    const recv = (): IrExpr => varRef(slot.id, receiver.type, loc);
+    const recvDyn = lowerer.coerceToExpected(recv(), DYN);
+    const symbol: IrExpr = {
+      kind: "libCall",
+      fn: "sym.wellKnown",
+      args: [{ kind: "strLit", value: "asyncIterator", type: STRING, loc }],
+      type: { kind: "symbol" },
+      loc,
+    };
+    const key = lowerer.coerceToExpected(symbol, DYN);
+    const callee: IrExpr = { kind: "dynKeyGet", value: recvDyn, key, type: DYN, loc };
+    const answer: IrExpr = {
+      kind: "dynCall",
+      callee,
+      receiver: recvDyn,
+      calleeName: "value[Symbol.asyncIterator]",
+      args: [],
+      type: DYN,
+      loc,
+    };
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: slot.id, init: receiver, loc }],
+      result: answer,
+      type: DYN,
+      loc,
+    };
+  }
   const overriders = streamSymbolMethodOverriders(info!, "sym:asyncIterator");
   // Node dispatches the member on the prototype chain, so a value typed as a
   // base class can hold a subclass whose [Symbol.asyncIterator] runs instead
@@ -9412,6 +9447,18 @@ export function lowerStreamAsyncDisposeCall(
  * [Symbol.asyncDispose], most-derived first. */
 function streamAsyncDisposeOverriders(info: ClassInfo): ClassInfo[] {
   return streamSymbolMethodOverriders(info, "sym:asyncDispose");
+}
+
+/** True when `info` or any class below it declares an accessor (`get:`/
+ * `set:` keys in `methods`) for the symbol member. A getter can answer a
+ * filtering or permission-checking member, or throw; the stream's direct
+ * lowering cannot run it, so the member must go through the property. */
+export function streamSymbolAccessorOnChain(info: ClassInfo, name: string): boolean {
+  if (info.methods.has(`get:${name}`) || info.methods.has(`set:${name}`)) return true;
+  for (const child of info.subclasses) {
+    if (streamSymbolAccessorOnChain(child, name)) return true;
+  }
+  return false;
 }
 
 /** The stream subclasses below `info` that declare their own concrete

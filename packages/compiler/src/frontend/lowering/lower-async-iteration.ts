@@ -23,7 +23,11 @@ import {
 } from "../../ir/ir.js";
 import { locOf } from "../program.js";
 import { extractIteratorValue, type GenType } from "./lower-generators.js";
-import { streamSidesOf, streamSymbolMethodOverriders } from "./lower-stream.js";
+import {
+  streamSidesOf,
+  streamSymbolAccessorOnChain,
+  streamSymbolMethodOverriders,
+} from "./lower-stream.js";
 import { staticReadableStreamElementType } from "./lower-stdlib.js";
 import { genResultRecord } from "../type-mapper.js";
 import { sideEffectFreeOptionValue } from "./surfaces.js";
@@ -1404,7 +1408,11 @@ function lowerNodeReadableOverrides(
         loc,
       };
     }
-    const loop = lowerForOfDyn(lowerer, stmt, iterable, undefined, true);
+    // Both arms answer an iterator record already (the override's result or
+    // the stream's own iterator), and Node's GetIterator steps the method's
+    // answer as it is: opening it again would call [Symbol.asyncIterator] a
+    // second time and reject a valid next-only iterator.
+    const loop = lowerForOfDyn(lowerer, stmt, iterable, undefined, true, false, true);
     return {
       kind: "block",
       body: [
@@ -1429,24 +1437,27 @@ export function lowerForAwaitBuiltin(lowerer: Lowerer, stmt: ts.ForOfStatement):
   if (node) {
     // A program that wrote Symbol.asyncIterator on an instance or prototype
     // may hand the loop a JS wrapper: the compiled value's checked protocol
-    // sees it, the stream's own chunk loop cannot. `s.iterator(options)` is
-    // a different member, untouched by such a write.
-    // A bridged request body keeps the runtime bridge: the source holds no
-    // iterator of its own to open.
+    // sees it, the stream's own chunk loop cannot. A getter or setter
+    // declared for the member on the static class or a subclass answers the
+    // same way and must run, whether the loop names the value or calls the
+    // member itself; an override of an explicit call must see the call's
+    // answer too. `s.iterator(options)` is a different member, untouched by
+    // either. A bridged request body keeps the runtime bridge: the source
+    // holds no iterator of its own to open.
+    const info = lowerer.classes.get(node.type.className);
+    const accessor = info !== undefined && streamSymbolAccessorOnChain(info, "sym:asyncIterator");
+    const memberOverride =
+      node.shape === "symbol" &&
+      info !== undefined &&
+      streamSymbolMethodOverriders(info, "sym:asyncIterator").length > 0;
     if (
       (node.shape === "value" || node.shape === "symbol") &&
-      lowerer.replacedSymbolMethods.has("sym:asyncIterator")
+      (lowerer.replacedSymbolMethods.has("sym:asyncIterator") || accessor || memberOverride)
     ) {
       const loc = locOf(stmt);
-      if (node.shape === "symbol") {
-        // The source is the member call itself: the loop opens what the call
-        // answered, as Node's GetIterator does — the answer's own
-        // [Symbol.asyncIterator] (a wrapper on it included) answers first.
-        const iterator = lowerer.coerceToExpected(lowerer.lowerExpr(stmt.expression), DYN);
-        return lowerForOfDyn(lowerer, stmt, iterator, undefined, true);
-      }
-      // The stream value itself: call its member once, on the receiver
-      // bound once (a source expression with side effects runs once).
+      // Dispatch the member through the property on the receiver bound once
+      // (a source expression with side effects runs once), so a getter or an
+      // override answers as it does in Node.
       lowerer.scopes.push(new Map());
       try {
         const receiver = lowerer.declareHiddenLocal("%faMember", DYN);
@@ -1469,14 +1480,20 @@ export function lowerForAwaitBuiltin(lowerer: Lowerer, stmt: ts.ForOfStatement):
           type: DYN,
           loc,
         };
-        const loop = lowerForOfDyn(lowerer, stmt, iterator, undefined, true, false, true);
+        // The value itself: its member's answer is the iterator the loop
+        // steps. The explicit call: that answer is the loop's iterable, and
+        // Node's GetIterator opens it once more, so it is not marked open.
+        const loop =
+          node.shape === "symbol"
+            ? lowerForOfDyn(lowerer, stmt, iterator, undefined, true)
+            : lowerForOfDyn(lowerer, stmt, iterator, undefined, true, false, true);
         return {
           kind: "block",
           body: [
             {
               kind: "varDecl",
               localId: receiver.id,
-              init: lowerer.coerceToExpected(lowerer.lowerExpr(stmt.expression), DYN),
+              init: lowerer.coerceToExpected(lowerer.lowerExpr(node.source), DYN),
               loc,
             },
             loop,

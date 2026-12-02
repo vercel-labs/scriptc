@@ -1,5 +1,11 @@
 import { primitiveConstructorOr } from "./lower-exprs.js";
-import { TO_STRING_TAG_FIELD, wellKnownSymbolOfField } from "./symbol-fields.js";
+import {
+  TO_STRING_TAG_FIELD,
+  registeredSymbolDescriptionOf,
+  symbolIdentityValue,
+  type ClassSymbolIdentity,
+  wellKnownSymbolOfField,
+} from "./symbol-fields.js";
 import { InternalCompilerError } from "../../errors.js";
 import { dynUndefinedExpr, helperLoc, nodeThrowExpr, numLit, varRef } from "../../ir/build.js";
 import { classKeyHash, classValueSlot, classValueSlotBits } from "../../ir/class-key-index.js";
@@ -335,15 +341,15 @@ function symbolMemberKey(
   if (info.symbolFields !== undefined) {
     for (const [symbol, member] of info.symbolFields) {
       if (member !== name) continue;
-      const global = lowerer.globalsBySymbol.get(symbol);
-      if (global) return lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN);
+      const value = symbolIdentityValue(lowerer, symbol, loc);
+      if (value) return lowerer.coerceToExpected(value, DYN);
     }
   }
   if (info.symbolMethods !== undefined) {
     for (const [symbol, member] of info.symbolMethods) {
       if (member !== name) continue;
-      const global = lowerer.globalsBySymbol.get(symbol);
-      if (global) return lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN);
+      const value = symbolIdentityValue(lowerer, symbol, loc);
+      if (value) return lowerer.coerceToExpected(value, DYN);
     }
   }
   return null;
@@ -3490,8 +3496,13 @@ export class ClassDynamicDispatch {
       if (info.symbolFields && info.def.symbolFields === undefined) {
         info.def.symbolFields = [...info.symbolFields].flatMap(
           ([symbol, field]): NonNullable<IrClassDef["symbolFields"]> => {
-            const global = lowerer.globalsBySymbol.get(symbol);
-            if (global?.type.kind === "symbol") return [{ field, globalId: global.id }];
+            if (typeof symbol !== "string") {
+              const global = lowerer.globalsBySymbol.get(symbol);
+              if (global?.type.kind === "symbol") return [{ field, globalId: global.id }];
+            } else {
+              const registry = registeredSymbolDescriptionOf(symbol);
+              if (registry !== null) return [{ field, registry }];
+            }
             const wellKnown = wellKnownSymbolOfField(field);
             return wellKnown === null ? [] : [{ field, wellKnown }];
           },
@@ -6251,13 +6262,13 @@ export class ClassDynamicDispatch {
         };
         if (dispatch.dynamicKey) {
           const symbols = new Map<string, IrExpr>();
-          const symbolEntries: [ts.Symbol, string][] = [];
+          const symbolEntries: [ClassSymbolIdentity, string][] = [];
           if (info.symbolFields)
             for (const [symbol, name] of info.symbolFields) symbolEntries.push([symbol, name]);
           if (info.symbolMethods)
             for (const [symbol, name] of info.symbolMethods) symbolEntries.push([symbol, name]);
           for (const [symbol, name] of symbolEntries) {
-            const declaration = symbol.valueDeclaration;
+            const declaration = typeof symbol === "string" ? undefined : symbol.valueDeclaration;
             // Module-scope consts and CommonJS key-table properties
             // (classSymbolKeyOfSymbol) both hold their key in a global.
             if (
@@ -6265,12 +6276,21 @@ export class ClassDynamicDispatch {
               ((ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)) ||
                 ts.isPropertyAssignment(declaration))
             ) {
-              const global = lowerer.globalsBySymbol.get(symbol);
-              if (global)
+              const symbolValue =
+                typeof symbol === "string" ? null : lowerer.globalsBySymbol.get(symbol);
+              if (symbolValue)
                 symbols.set(
                   name,
-                  lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN),
+                  lowerer.coerceToExpected(varRef(symbolValue.id, symbolValue.type, loc), DYN),
                 );
+            } else if (typeof symbol === "string") {
+              // A registered identity (`registered:<name>`) has no binding;
+              // its runtime key is the registry entry, which
+              // symbolIdentityValue spells. Without this branch a dynamic
+              // symbol key fell to the property bag and a native symbol field
+              // read as undefined.
+              const registry = symbolIdentityValue(lowerer, symbol, loc);
+              if (registry) symbols.set(name, lowerer.coerceToExpected(registry, DYN));
             } else if (wellKnownSymbolOfField(name) !== null) {
               // A field keyed by a well-known symbol (Symbol.toStringTag).
               symbols.set(name, {
@@ -9367,35 +9387,49 @@ export class ClassDynamicDispatch {
           );
           const body: IrStmt[] = [];
           const symbol = symbolMemberKey(lowerer, info, name, loc);
-          // An Array subclass instance keeps no property bag and no prototype
-          // data behind one: its method is the class's.
-          if (
-            info.extendsArray === undefined &&
-            (symbol || (isClassOwnEnumerableFieldName(name) && !name.startsWith("sym:")))
-          ) {
-            const prototypeMethod = observedPrototypeMethod(lowerer, info, name, loc, receiver);
+          // An Array subclass instance keeps its named properties in the
+          // array's own table, which the instance answers as its bag: an own
+          // property written under a method's name shadows the method. It
+          // keeps no other prototype data behind the array, so when no own
+          // property answers, the method is the class's. Other classes read
+          // their bag through the prototype chain, where an inherited member
+          // may answer too.
+          const ownName = isClassOwnEnumerableFieldName(name) && !name.startsWith("sym:");
+          if (info.extendsArray !== undefined ? ownName : symbol || ownName) {
+            const prototypeMethod =
+              info.extendsArray === undefined &&
+              observedPrototypeMethod(lowerer, info, name, loc, receiver);
             // Selecting the method must not give the object own storage.
             const bag = this.branchPropertyBag(lowerer, info, receiver, false, loc);
             const key: IrExpr = symbol ?? { kind: "strLit", value: name, type: STRING, loc };
             body.push({
               kind: "if",
-              cond: this.readBagHas(
-                lowerer,
-                symbol ? "dyn.hasOwnComputed" : "dyn.hasKey",
-                bag,
-                key,
-                loc,
-              ),
+              cond:
+                info.extendsArray !== undefined
+                  ? this.readBagHasOwn(lowerer, bag, key, loc)
+                  : this.readBagHas(
+                      lowerer,
+                      symbol ? "dyn.hasOwnComputed" : "dyn.hasKey",
+                      bag,
+                      key,
+                      loc,
+                    ),
               then: [
                 {
                   kind: "return",
-                  value: {
-                    kind: "libCall",
-                    fn: symbol ? "dyn.reflectGet" : "dyn.bagGet",
-                    args: [bag, key, lowerer.coerceToExpected(receiver, DYN)],
-                    type: DYN,
-                    loc,
-                  },
+                  value:
+                    info.extendsArray !== undefined
+                      ? // The array's own table answers this name: read it as
+                        // a dynamic key does, which resolves the instance's
+                        // view when the value is a checked class reference.
+                        { kind: "dynKeyGet", value: bag, key, type: DYN, loc }
+                      : {
+                          kind: "libCall",
+                          fn: symbol ? "dyn.reflectGet" : "dyn.bagGet",
+                          args: [bag, key, lowerer.coerceToExpected(receiver, DYN)],
+                          type: DYN,
+                          loc,
+                        },
                   loc,
                 },
               ],

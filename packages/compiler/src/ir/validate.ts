@@ -563,7 +563,11 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       const global =
         "globalId" in symbol ? mod.globals?.find((global) => global.id === symbol.globalId) : null;
       if (
-        ("globalId" in symbol ? global?.type.kind !== "symbol" : symbol.wellKnown === "") ||
+        ("globalId" in symbol
+          ? global?.type.kind !== "symbol"
+          : "registry" in symbol
+            ? symbol.registry === ""
+            : symbol.wellKnown === "") ||
         !cls.fields.some((field) => field.name === symbol.field)
       ) {
         errors.push({ message: `class ${cls.name}: invalid symbol field metadata`, loc: cls.loc });

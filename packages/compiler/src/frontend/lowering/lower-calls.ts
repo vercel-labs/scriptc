@@ -441,6 +441,7 @@ import { builtinConstructorNames, builtinConstructorText } from "./held-construc
 import { fenceDatePrototypeWriteCall } from "./expressions/property-access.js";
 import { lowerFetchDispatcherHook } from "./fetch-dispatcher.js";
 import { withClassInitFlag } from "./cycle-initialization.js";
+import { missingNamespaceMemberValue } from "./missing-namespace-member.js";
 
 const ZLIB_STREAM_METHODS: ReadonlySet<string> = new Set(["flush", "params", "close", "reset"]);
 
@@ -2697,8 +2698,17 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     // x.toFixed()).
     lowerer.stdlibMemberFence(expr.expression);
     // The npm METHOD-CALL chokepoint: a call on a package-typed receiver
-    // in a static build — attributed to the package.
-    lowerer.npmMemberFence(expr.expression);
+    // in a static build — attributed to the package. A name the JavaScript
+    // module does not export, called through its namespace object, is not a
+    // package value: the callee is undefined and Node's TypeError names it
+    // (the dyn call below).
+    if (
+      !(
+        ts.isPropertyAccessExpression(expr.expression) &&
+        missingNamespaceMemberValue(lowerer, expr.expression) !== null
+      )
+    )
+      lowerer.npmMemberFence(expr.expression);
     // The chalk shape: a FUNCTION carrying properties
     // (`Object.assign(identity, { bold })`, typed `F & { bold: F }`) —
     // a callable-record hybrid this representation doesn't model yet.
@@ -2743,6 +2753,10 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           `calls of the generic method '${expr.expression.name.text}' through this receiver (no compiled declaration with a body resolves statically here — ambient 'declare class' and interface-only methods are signature-only, and only class, static, and object-literal generic methods with bodies monomorphize)`,
         );
       }
+    }
+    {
+      const optionalCall = lowerOptionalMemberCall(lowerer, expr, expr.expression);
+      if (optionalCall) return optionalCall;
     }
     {
       const unionCall = lowerUnionReceiverMethodCall(lowerer, expr, expr.expression);
@@ -5295,6 +5309,69 @@ function isFreshCallResult(node: ts.Expression): boolean {
  *   evaluate, as JavaScript reads the member first.
  *
  * Null for anything else, leaving the method-call fence in place. */
+
+/** `x.m(...)` where `m` is an OPTIONAL function member (`F | undefined`) on a
+ * statically-typed receiver, or a name the receiver's type does not declare at
+ * all in a JavaScript file. Node reads the member and calls it with the
+ * receiver as `this`; a missing member is the runtime's
+ * "<callee> is not a function" TypeError. Lowering it as a checked-dynamic
+ * call answers exactly that — and it is what a part-API object with its own
+ * `bind`/`call`/`apply` method needs (the Tooltip `content.bind(el, part)`
+ * shape), instead of a name-based refusal. */
+function lowerOptionalMemberCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (access.questionDotToken || call.questionDotToken) return null;
+  if (call.arguments.nodes.some(ts.isSpreadElement)) return null;
+  const name = access.name.text;
+  const propSym = lowerer.checker.getPropertyOfType(lowerer.typeOf(access.expression), name);
+  if (propSym !== undefined) {
+    const member = lowerer.checker.getTypeOfSymbol(propSym);
+    if (member === undefined) return null;
+    const nonNullable = lowerer.checker.getNonNullableType(member);
+    if (nonNullable === undefined) return null;
+    if (lowerer.checker.getCallSignatures(nonNullable).length === 0) return null;
+    if (nonNullable.id === member.id) return null; /* not optional */
+  } else if (!isJsSourceFile(ts.getSourceFileOfNode(call))) {
+    return null;
+  }
+  // A UNION receiver keeps the existing dispatch fence: a primitive method
+  // that only one arm carries must stay the named unsupported-operation
+  // diagnostic (a checked-dynamic call cannot run a string's own methods, so
+  // it would throw where Node answers). The union path decides.
+  if (lowerer.mapTypeOf(lowerer.typeOf(access.expression))?.kind === "union") return null;
+  const value = tryLowerExpression(lowerer, access.expression);
+  if (!value || value.type.kind === "union" || !lowerer.dynConvertible(value.type)) return null;
+  const loc = locOf(call);
+  const boxed = lowerer.coerceToExpected(value, DYN);
+  const local = lowerer.declareHiddenLocal("%optionalReceiver", DYN);
+  const receiver: IrExpr = { kind: "varRef", localId: local.id, type: DYN, loc };
+  const member: IrExpr = {
+    kind: "dynKeyGet",
+    value: receiver,
+    key: { kind: "strLit", value: name, type: STRING, loc },
+    type: DYN,
+    loc,
+  };
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: local.id, init: boxed, loc }],
+    result: {
+      kind: "dynCall",
+      callee: member,
+      receiver,
+      calleeName: v8CalleeText(access),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
+      type: DYN,
+      loc,
+    },
+    type: DYN,
+    loc,
+  };
+}
+
 function lowerUnionReceiverMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -10736,7 +10813,13 @@ function lowerObjectStaticCall(
       member === "getOwnPropertyNames" &&
       object.type.kind === "record" &&
       lowerer.shapes.get(object.type.shapeId)?.tuple !== true;
-    if (!staticWalk && object.type.kind !== "dyn" && lowerer.dynConvertible(object.type))
+    // A class value reaches the reflection through the runtime's interned constructor (a
+    // runtime-provided class such as `Symbol` has no other untyped form).
+    if (
+      !staticWalk &&
+      object.type.kind !== "dyn" &&
+      (lowerer.dynConvertible(object.type) || object.type.kind === "classval")
+    )
       object = lowerer.coerceToExpected(object, DYN);
     if (object.type.kind === "dyn")
       return {

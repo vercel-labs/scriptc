@@ -77,6 +77,9 @@ using v8::TryCatch;
 using v8::Value;
 
 const ScrNodeBridgeHost *g_host = nullptr;
+
+void FromV8(v8::Isolate *isolate, v8::Local<v8::Context> context, v8::Local<v8::Value> v,
+            ScrNodeValue *out);
 void DropAllHandles();
 void ResetPairHelpers();
 void DropAllExports();
@@ -747,6 +750,23 @@ void Emit(uint32_t event, uint32_t listener, const char *name, int arg) {
     TryCatch try_catch(e.isolate);
     try_catch.SetVerbose(true);
     (void)g_emit.Get(e.isolate)->Call(e.context, e.context->Global(), 4, argv);
+    return;
+  }
+  if (event == SCR_NODE_EVENT_SIGNAL_EMIT) {
+    // process.emit('<signal>') from the runtime: Node calls the listener
+    // synchronously and a throw propagates to the emitting caller. A plain
+    // call in a TryCatch hands the exception back to the runtime as its
+    // pending exception; MakeCallback would take Node's uncaught path.
+    TryCatch try_catch(e.isolate);
+    Local<Value> result;
+    if (!g_emit.Get(e.isolate)->Call(e.context, e.context->Global(), 4, argv).ToLocal(&result) &&
+        try_catch.HasCaught()) {
+      Local<Value> exception = try_catch.Exception();
+      ScrNodeValue thrown;
+      FromV8(e.isolate, e.context, exception, &thrown);
+      try_catch.Reset();
+      if (g_host != nullptr && g_host->emit_threw != nullptr) g_host->emit_threw(&thrown);
+    }
     return;
   }
   node::MakeCallback(e.isolate, e.context->Global(), g_emit.Get(e.isolate), 4, argv,

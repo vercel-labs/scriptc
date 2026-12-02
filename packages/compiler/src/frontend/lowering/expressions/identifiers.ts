@@ -745,7 +745,12 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
   }
   // `undefined` — tsc's intrinsic global (a local shadowing the name
   // resolved above): a unit literal, exactly like the `null` keyword.
-  if (expr.text === "undefined" && lowerer.typeOf(expr).flags & ts.TypeFlags.Undefined) {
+  if (expr.text === "undefined") {
+    // The intrinsic global: a local (or import) shadowing the name resolved
+    // above, so reaching here means tsc's own `undefined`. Its checker type
+    // is not reliable in every position this read can take (an optional
+    // chain receiver, an argument coercion), so the name alone answers the
+    // unit literal, exactly like the `null` keyword.
     return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
   }
   // `__dirname` / `__filename` — the CommonJS module globals: per-

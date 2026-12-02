@@ -7,6 +7,9 @@ import {
   lowerCjsExportsObjectWrite,
 } from "./cjs-exports-object-value.js";
 import { lowerStaticPrivateAssignment } from "./private-statics.js";
+import { strictUndeclaredWriteExpr } from "./expressions/binary.js";
+import { strictUndeclaredWriteValue } from "./expressions/binary.js";
+import { strictUndeclaredCompound } from "./expressions/binary.js";
 import { requireLiveBytes } from "./buffers.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import {
@@ -13263,11 +13266,14 @@ export function lowerExprStatement(
         return { kind: "block", body, loc: locOf(expr) };
       }
       const target = lowerer.resolveWritable(expr.left);
-      if (!target)
+      if (!target) {
+        const write = strictUndeclaredWriteValue(lowerer, expr.left, expr.right, locOf(expr));
+        if (write !== null) return { kind: "exprStmt", expr: write, loc: locOf(expr) };
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
         );
+      }
       const value = lowerer.lowerExprExpecting(expr.right, target.type);
       refuseCopiedStore(lowerer, expr.left, target.type, expr.right);
       const runtimeOptionalRoot = lowerer.runtimeOptionalRootOf(target);
@@ -13317,11 +13323,28 @@ export function lowerExprStatement(
         lowerer.unsupported("SC1090", expr.left, "assignment to non-variables");
       }
       const target = lowerer.resolveWritable(expr.left);
-      if (!target)
+      if (!target) {
+        const compoundWrite = strictUndeclaredCompound(
+          lowerer,
+          expr.left,
+          expr,
+          compound,
+          locOf(expr),
+        );
+        if (compoundWrite !== null)
+          return { kind: "exprStmt", expr: compoundWrite, loc: locOf(expr) };
+        const referenceError = strictUndeclaredWriteExpr(lowerer, expr.left, locOf(expr));
+        if (referenceError !== null)
+          return {
+            kind: "block",
+            body: [{ kind: "exprStmt", expr: referenceError, loc: locOf(expr) }],
+            loc: locOf(expr),
+          };
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
         );
+      }
       return lowerCompoundToTarget(lowerer, expr, compound, target);
     }
     if (

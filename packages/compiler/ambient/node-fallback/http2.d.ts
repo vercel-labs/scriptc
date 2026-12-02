@@ -40,8 +40,11 @@ declare module "http2" {
     readonly httpVersionMinor: number;
     readonly aborted: boolean;
     readonly complete: boolean;
+    /* request.destroy([error]): ends the request; the optional error is
+     * reported to the request's 'error' listeners before 'close'. */
+    readonly destroyed: boolean;
     resume(): void;
-    destroy(): void;
+    destroy(error?: Error): void;
     setEncoding(encoding: string): void;
     /* The body as an async iterable: for-await yields the request's chunks
      * (strings after setEncoding, Buffers otherwise), as Node's Readable. */

@@ -56,6 +56,8 @@ const TRANSLATABLE: ReadonlySet<string> = new Set([
   "multi-value",
   "reference-types",
   "extended-const",
+  "simd",
+  "relaxed-simd",
 ]);
 
 /** True for proposals inside the translatable feature level. */

@@ -102,8 +102,9 @@ export const http2Signatures = defineLibFnSignatures({
    * closure (if any) is the 'connect' once-listener. */
   "http2.connect": { argTypes: [STRING, BOOL, null], result: HTTP2SESSION_T },
   "http2.performServerHandshake": { argTypes: [NETSOCKET_T], result: HTTP2SESSION_T },
-  /** performServerHandshake(socket, options): the options literal still
-   * evaluates (its calls and spreads run); the value is inert here. */
+  /** performServerHandshake(socket, options): the options record still
+   * evaluates (its calls and spreads run) and reaches the runtime, which
+   * applies its maxSessionMemory budget and settings.maxConcurrentStreams. */
   "http2.performServerHandshakeOpts": {
     argTypes: [NETSOCKET_T, DYN],
     result: HTTP2SESSION_T,

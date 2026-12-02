@@ -5912,6 +5912,10 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // the same numeric-handle story over the check-phase queue — its own id
   // space, so clearTimeout of an Immediate no-ops like Node.
   if (isStdlibTimerHandle("Immediate")) return F64;
+  // The standard library's `Function` interface names a value that can be
+  // called with any arguments (and carries apply/call/bind). The
+  // checked-dynamic value carries the call.
+  if (isStdlibInterface("Function")) return DYN;
   if (
     isStdlibInterface("ArrayBuffer") ||
     isStdlibInterface("SharedArrayBuffer") ||
@@ -9198,6 +9202,55 @@ function unionDiscriminant(
  * qualify. Construction and coercion must still supply that actual class.
  * Undefined means no class view, while null is a recognized but unsupported
  * view: do not fall through and copy an identity-bearing object to a record. */
+/** How a record diagnostic spells a member. A symbol key is `[brand]` or
+ * `[Symbol.toStringTag]`, not the checker's `__@…` spelling. */
+function recordMemberLabel(property: ts.Symbol): string {
+  const name = ts.symbolName(property);
+  const known =
+    /^__@(toStringTag|iterator|asyncIterator|toPrimitive|hasInstance|dispose|asyncDispose|species)(?:@|$)/.exec(
+      name,
+    );
+  if (known) return `[Symbol.${known[1]}]`;
+  for (const declaration of property.declarations) {
+    const named = declaration as { name?: ts.Node };
+    const propertyName = named.name;
+    if (propertyName === undefined || !ts.isComputedPropertyName(propertyName)) continue;
+    let expr = propertyName.expression;
+    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    if (ts.isIdentifier(expr)) return `[${expr.text}]`;
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      ts.isIdentifier(expr.expression) &&
+      expr.expression.text === "Symbol" &&
+      ts.isIdentifier(expr.name)
+    )
+      return `[Symbol.${expr.name.text}]`;
+  }
+  return name.startsWith("__@") ? "symbol key" : name;
+}
+
+/** A well-known symbol the class path lowers as a protocol method
+ * (`sym:toStringTag`, `sym:iterator`, …), spelled as the checker's
+ * `__@name@id` property name. */
+function isProtocolSymbolName(name: string): boolean {
+  return /^__@(?:toStringTag|iterator|asyncIterator|toPrimitive|hasInstance|dispose|asyncDispose|species)(?:@|$)/.test(
+    name,
+  );
+}
+
+/** `getPropertyOfType` for `name`, including a symbol-keyed member. The
+ * checker's name lookup misses those (`__@toStringTag@…`); the property list
+ * still has them, and the base and the interface spell one symbol the same. */
+function propertyOfType(
+  checker: ts.TypeChecker,
+  type: ts.Type,
+  name: string,
+): ts.Symbol | undefined {
+  const direct = checker.getPropertyOfType(type, name);
+  if (direct !== undefined || !name.startsWith("__@")) return direct;
+  return checker.getPropertiesOfType(type).find((property) => ts.symbolName(property) === name);
+}
+
 function mapClassView(
   type: ts.Type,
   ctx: TypeMapperCtx,
@@ -9272,7 +9325,10 @@ function mapClassView(
     )
       return null;
     for (const property of checker.getPropertiesOfType(type)) {
-      const original = checker.getPropertyOfType(baseType, ts.symbolName(property));
+      // getPropertyOfType answers string names only. A symbol-keyed member
+      // (`get [Symbol.toStringTag]()`) is on the base's property list under
+      // the same `__@…` name, and missing it rejects the whole view.
+      const original = propertyOfType(checker, baseType, ts.symbolName(property));
       if (!original) return null;
       if (original === property) continue;
       const originalDeclarations = original.declarations;
@@ -13316,11 +13372,16 @@ export function describeRecordMemberBlocker(
   const widenedSym = widened.getSymbol();
   if (widenedSym !== undefined && (widenedSym.flags & ts.SymbolFlags.Enum) !== 0) return null;
   const computed = isMappedShape(widened);
+  const blockedSlots: string[] = [];
   for (const p of checker.getPropertiesOfType(widened)) {
-    // Accessor members and symbol-keyed members have their own multi-shaped
-    // rules (mapRecordTypeInner) — no single-member claim is honest there.
+    // A symbol key has no data slot. Name it: the residual fence otherwise
+    // says only the type. A plain accessor keeps the residual fence too when
+    // it is not the one member a data-field failure can point at.
+    if (ts.symbolName(p).startsWith("__@")) {
+      if (!isProtocolSymbolName(ts.symbolName(p))) blockedSlots.push(recordMemberLabel(p));
+      continue;
+    }
     if ((p.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0) continue;
-    if (ts.symbolName(p).startsWith("__@")) continue;
     // Computed shapes over LIBRARY members (`Readonly<Date>`): the record
     // fence there is per-member PROVENANCE (mapRecordTypeInner's rule), not
     // any one member's type — that story stays with the residual fence.
@@ -13347,6 +13408,14 @@ export function describeRecordMemberBlocker(
       return `the record shape is supported, but its member '${ts.symbolName(p)}${inner.path}' has type '${checker.typeToString(inner.type)}', which does not compile${slotReason(inner.type, ctx, depth + 1, seen)}`;
     }
     return `the record shape is supported, but its member '${ts.symbolName(p)}' has type '${checker.typeToString(fieldTs)}', which does not compile`;
+  }
+  if (blockedSlots.length > 0) {
+    const named = [...new Set(blockedSlots)];
+    const member =
+      named.length === 1
+        ? `member '${named[0]}'`
+        : `members ${named.map((name) => `'${name}'`).join(", ")}`;
+    return `the record shape is supported, but its ${member} has no record slot (an accessor or a symbol key)`;
   }
   return null;
 }

@@ -383,6 +383,22 @@ ScrStr *scr_error_to_string(ScrError *e) {
 
 ScrStr *scr_error_stack(ScrError *e) {
   if (!e->stack) {
+    /* Node calls the program's Error.prepareStackTrace formatter when a stack
+     * is formatted, with the error and its call sites, and the stack IS its
+     * answer. A stack that already holds a value (assigned, or formatted at
+     * an earlier read) is returned without running the formatter, so the
+     * refusal belongs exactly here, where a format would run. Native stacks
+     * are formatted here and no call-site objects are exposed, so a program
+     * that installed its own formatter is refused by name at that point.
+     * Undefined, null and non-callable values are Node's own formatter,
+     * which native formatting reproduces. */
+    if (scr_error_prepare_stack_trace_custom()) {
+      static const char msg[] =
+          "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted "
+          "without calling the program's function)";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
+      return NULL;
+    }
     ScrStr *heading = scr_error_to_string(e);
     if (!heading) return NULL;
     e->stack = e->stack_frames ? scr_str_concat(heading, e->stack_frames) : scr_str_retain(heading);

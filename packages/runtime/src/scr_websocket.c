@@ -1153,6 +1153,51 @@ static bool scr_ws_is_token(const char *p, size_t n) {
   return true;
 }
 
+/* The order two subprotocol tokens sort in: bytes first, then length, so a
+ * token that is a prefix of another sorts first. */
+static int scr_ws_token_order(const ScrStr *a, const ScrStr *b) {
+  size_t shared = a->len < b->len ? a->len : b->len;
+  int cmp = memcmp(a->data, b->data, shared);
+  if (cmp != 0) return cmp;
+  return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
+}
+
+/* Whether the offered tokens are pairwise distinct. An index array is sorted
+ * with a stable bottom-up merge sort, whose worst case is O(count log count)
+ * comparisons however the tokens are chosen, and equal neighbours are looked
+ * for once. A list whose tokens all collide in some hash costs no more than
+ * any other list of its size: the constructor's work is bounded by the list's
+ * length, not by an adversary's choice of tokens. */
+static bool scr_ws_tokens_distinct(ScrStr *const *tokens, size_t count) {
+  size_t *order = malloc(count * sizeof *order);
+  size_t *scratch = malloc(count * sizeof *scratch);
+  if (order == NULL || scratch == NULL) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < count; i++) order[i] = i;
+  for (size_t width = 1; width < count; width = width > count / 2 ? count : width * 2) {
+    size_t step = width > count / 2 ? count : width * 2;
+    for (size_t left = 0; left < count; left += step) {
+      size_t mid = width > count - left ? count : left + width;
+      size_t right = step > count - left ? count : left + step;
+      size_t a = left, b = mid, k = left;
+      while (a < mid && b < right) {
+        if (scr_ws_token_order(tokens[order[a]], tokens[order[b]]) <= 0)
+          scratch[k++] = order[a++];
+        else
+          scratch[k++] = order[b++];
+      }
+      while (a < mid) scratch[k++] = order[a++];
+      while (b < right) scratch[k++] = order[b++];
+    }
+    memcpy(order, scratch, count * sizeof *order);
+  }
+  bool distinct = true;
+  for (size_t i = 1; i < count && distinct; i++)
+    if (scr_ws_token_order(tokens[order[i - 1]], tokens[order[i]]) == 0) distinct = false;
+  free(order);
+  free(scratch);
+  return distinct;
+}
+
 /* The Sec-WebSocket-Protocol request value. A string is one protocol, a
  * sequence contributes each element (coerced), and anything else — Node's
  * tolerates a non-iterable second argument — offers none. false = the
@@ -1194,43 +1239,23 @@ static bool scr_ws_protocols(ScrDyn *protocols, ScrStr **offered) {
     if (items == NULL || tokens == NULL) scr_trap("scriptc: out of memory\n");
     for (size_t i = 0; i < count; i++) items[i] = scr_dyn_retain(protocols->v.arr.items[i]);
     bool ok = true;
-    /* Duplicates are found through a hash set: a list of distinct tokens
-     * costs one probe per token, not a comparison per pair. */
-    size_t slots = 16;
-    while (slots <= count && slots <= (SIZE_MAX >> 3)) slots <<= 1;
-    size_t *seen = calloc(slots ? slots : 1, sizeof *seen);
-    if (seen == NULL) scr_trap("scriptc: out of memory\n");
-    for (size_t i = 0; i < count && ok; i++) {
+    /* Node's sequence conversion coerces every element before it looks at
+     * the list, so each element's ToString runs in order; an exception it
+     * throws is the constructor's error, not the list's SyntaxError. */
+    for (size_t i = 0; i < count; i++) {
       tokens[i] = scr_dyn_string_coerce_js(items[i]);
       if (tokens[i] == NULL) {
         ok = false;
         break;
       }
-      if (!scr_ws_is_token(tokens[i]->data, tokens[i]->len)) {
-        ok = false;
-        break;
-      }
-      uint64_t hash = 1469598103934665603ull;
-      for (size_t at = 0; at < tokens[i]->len; at++) {
-        hash ^= (unsigned char)tokens[i]->data[at];
-        hash *= 1099511628211ull;
-      }
-      size_t slot = (size_t)hash & (slots - 1);
-      for (;;) {
-        if (seen[slot] == 0) {
-          seen[slot] = i + 1;
-          break;
-        }
-        ScrStr *other = tokens[seen[slot] - 1];
-        if (other->len == tokens[i]->len &&
-            memcmp(other->data, tokens[i]->data, tokens[i]->len) == 0) {
-          ok = false;
-          break;
-        }
-        slot = (slot + 1) & (slots - 1);
-      }
     }
-    free(seen);
+    for (size_t i = 0; ok && i < count; i++) {
+      if (!scr_ws_is_token(tokens[i]->data, tokens[i]->len)) ok = false;
+    }
+    /* Duplicates are found by sorting an index array and comparing
+     * neighbours: deterministic O(n log n) work whichever tokens the caller
+     * offers, with no hash probe sequence an attacker can lengthen. */
+    if (ok && count > 1) ok = scr_ws_tokens_distinct(tokens, count);
     if (ok) {
       size_t total = 0;
       for (size_t i = 0; i < count; i++) total += tokens[i]->len + (i ? 2 : 0);
@@ -1470,6 +1495,9 @@ ScrDyn *scr_websocket_new(ScrDyn *url, ScrDyn *protocols) {
     scr_str_release(offered);
     scr_str_release(ws_url);
     scr_url_release(parsed);
+    /* An element's ToString threw: Node reports that exception, not the
+     * list's SyntaxError. */
+    if (scr_exc_pending()) return NULL;
     scr_throw_domex("SyntaxError", "Invalid Sec-WebSocket-Protocol value");
     return NULL;
   }

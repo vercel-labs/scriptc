@@ -770,7 +770,7 @@ function islandImportSite(
     // `const { name } = require("pkg")`: a member of module.exports, read
     // at each use (shortcut: not copied once at the declaration).
     const property = requiredPropertyOf(decl);
-    if (property !== null && loadsAtStatement(property.declaration)) {
+    if (property !== null && islandMemberBindingSite(property.declaration)) {
       const spec = requireInitSpecOf(checker, property.declaration);
       if (spec === null) return null;
       const file = ts.getSourceFileOfNode(decl).fileName;
@@ -1341,10 +1341,27 @@ function programClassInstance(type: ts.Type): boolean {
   );
 }
 
-/** An array whose elements are copied values or such arrays. */
+/** An array whose elements are copied values or such arrays. A tuple is a
+ * plain JS array at run time (`[1, "a"]`), so its positional fields answer
+ * the same test, and a field with no static representation (a function typed
+ * through a callable interface, `Dispatch<SetStateAction<S>>`) crosses as
+ * the island's handle, the value a dyn slot already holds. */
 function copiedArrayType(lowerer: Lowerer, t: IrType): boolean {
-  if (t.kind !== "array") return false;
-  return copiedType(lowerer, t.elem) || copiedArrayType(lowerer, t.elem);
+  if (t.kind === "array") return copiedType(lowerer, t.elem) || copiedArrayType(lowerer, t.elem);
+  if (t.kind === "record") {
+    const shape = lowerer.shapes.get(t.shapeId);
+    return (
+      shape?.tuple === true &&
+      shape.fields.every(
+        (f) =>
+          copiedType(lowerer, f.type) ||
+          copiedArrayType(lowerer, f.type) ||
+          f.type.kind === "func" ||
+          f.type.kind === "dyn",
+      )
+    );
+  }
+  return false;
 }
 
 /** An array of copied values, or a union of one with null and/or
@@ -1927,6 +1944,13 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
  * it. Everything else crosses as it always did. (This runs before the island analysis a full
  * crossing needs, so it uses the class tables directly rather than toIsland.) */
 export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  // A fresh literal crosses as the plain object (or array) the island may
+  // reshape: deleting a property, adding one, reading the keys back. Build
+  // it for the untyped destination, as every other untyped argument does,
+  // so its properties stay configurable instead of the record's own layout.
+  const inner = withoutParenthesesTypeWrappers(node);
+  if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
+    return lowerer.lowerExprExpecting(node, DYN);
   const lowered = lowerer.lowerExpr(node);
   if (lowered.type.kind === "object") {
     const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
@@ -3712,6 +3736,17 @@ function requireSpecOf(checker: ts.TypeChecker, decl: ts.VariableDeclaration): s
   return requireInitSpecOf(checker, decl);
 }
 
+/** The specifier a `const { a, b: c } = require("spec")` declaration takes
+ * when every element is a plain member (islandPatternBindable): the names
+ * read the required module's members at each use. */
+function patternRequireSpecOf(
+  checker: ts.TypeChecker,
+  decl: ts.VariableDeclaration,
+): string | null {
+  if (!ts.isObjectBindingPattern(decl.name) || !islandPatternBindable(decl.name)) return null;
+  return requireInitSpecOf(checker, decl);
+}
+
 /** Whether the names `decl` binds hold the required module for good, so
  * each is the module (or its member) at every use: a `const`, or a `let` or
  * `var` that nothing in its file writes again (binding-writes.ts: an
@@ -3797,6 +3832,22 @@ function loadsAtStatement(decl: ts.VariableDeclaration): boolean {
   return ts.isObjectBindingPattern(decl.name) && islandPatternBindable(decl.name);
 }
 
+/** Whether a top-level `const { name } = require("<island>")` binds a
+ * member read at each use: a JavaScript module loads the island module at
+ * the statement (loadsAtStatement), any other module loads it in its %init
+ * prelude (collectIslandRequires), so the names read the module global
+ * either way. A declaration inside a function is the function's own
+ * binding and keeps the ordinary lowering. */
+function islandMemberBindingSite(decl: ts.VariableDeclaration): boolean {
+  if (loadsAtStatement(decl)) return true;
+  const list = decl.parent;
+  if (list === undefined || !ts.isVariableDeclarationList(list)) return false;
+  const statement = list.parent;
+  if (statement === undefined || !ts.isVariableStatement(statement)) return false;
+  if (!ts.isSourceFile(statement.parent)) return false;
+  return ts.isObjectBindingPattern(decl.name) && islandPatternBindable(decl.name);
+}
+
 /** The top-level statement `const x = require("<island>")` or `const { a,
  * b: c } = require("<island>")` of a JavaScript module: assigns the island
  * module (deferred like any top-level require) to its module global at the
@@ -3847,12 +3898,13 @@ function requireInitSpecOf(checker: ts.TypeChecker, decl: ts.VariableDeclaration
   return ts.isStringLiteralLike(arg) ? arg.text : null;
 }
 
-/** Top-level `const x = require("pkg")` statements of island packages in a
- * compiled module (a native package requiring an island package): load the
- * island module in the module's %init prelude (shortcut: before the body,
- * not at the statement; JavaScript `const` declarations load at the
- * statement instead, loadsAtStatement), deferred exactly like a static import (scope-B
- * NI-7d: the build decides from the probe, stubs stand in until first use). */
+/** Top-level `const x = require("pkg")` and `const { name } = require("pkg")`
+ * statements of island packages in a compiled module (a native package
+ * requiring an island package): load the island module in the module's
+ * %init prelude (shortcut: before the body, not at the statement; JavaScript
+ * `const` declarations load at the statement instead, loadsAtStatement),
+ * deferred exactly like a static import (scope-B NI-7d: the build decides
+ * from the probe, stubs stand in until first use). */
 export function collectIslandRequires(lowerer: Lowerer, sf: ts.SourceFile): void {
   const islands = lowerer.nodeIslands;
   if (islands === null) return;
@@ -3872,7 +3924,8 @@ export function collectIslandRequires(lowerer: Lowerer, sf: ts.SourceFile): void
         }
         continue;
       }
-      const spec = requireSpecOf(lowerer.checker, decl);
+      const spec =
+        requireSpecOf(lowerer.checker, decl) ?? patternRequireSpecOf(lowerer.checker, decl);
       if (spec === null) continue;
       const path = islandModuleFile(islands, sf.fileName, spec, "require");
       if (path === null || !keepsRequiredModule(islands, lowerer.checker, decl)) continue;

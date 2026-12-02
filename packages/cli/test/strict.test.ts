@@ -39,11 +39,16 @@ const cli = (args: string[], cacheRoot: string): Promise<Result> =>
 const launcherCli = (args: string[], cacheRoot: string, cwd: string): Promise<Result> =>
   run([launcher, ...args], cacheRoot, cwd);
 
+// A conversion to a different layout copies: the target adds an optional
+// property, so the write reaches the copy and Node's aliasing prints 2 where
+// the program prints 1. A conversion to a projection the record already
+// presents keeps the object (a view), which is why this shape is not the
+// narrower-only one.
 const COPY = `interface Narrow { a: number }
-interface Wide { a: number; b: string }
-const wide: Wide = { a: 1, b: "x" };
-const narrow: Narrow = wide;
-narrow.a = 2;
+interface OptionalB { a: number; b?: string }
+const wide: Narrow = { a: 1 };
+function annotate(target: OptionalB) { target.a = 2 }
+annotate(wide);
 console.log(wide.a);
 `;
 
@@ -259,10 +264,7 @@ test("build --strict fails on a copy, accepts an allow comment, and a cached bui
     const allowed = join(dir, "allowed.ts");
     await writeFile(
       allowed,
-      COPY.replace(
-        "const narrow: Narrow = wide;",
-        "const narrow: Narrow = wide; // scriptc-allow SC6001",
-      ),
+      COPY.replace("annotate(wide);", "annotate(wide); // scriptc-allow SC6001"),
     );
     const ok = await cli(["build", allowed, "-o", join(dir, "ok-program")], join(dir, "ok-cache"));
     expect(ok.code).toBe(0);

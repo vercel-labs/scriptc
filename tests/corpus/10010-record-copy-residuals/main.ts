@@ -24,8 +24,11 @@ function show(label: string, rec: Declared): void {
 
 show("data", hiddenData() as Declared);
 show("frozen", frozenHidden() as Declared);
+// The checked conversion reads a declared field (a later typed read must
+// answer the getter's value), so the copy's own count starts after it.
+const getterSource = hiddenGetter() as Declared;
 const before = getterReadCount();
-console.log("getter", "spread", JSON.stringify(spreadOf(hiddenGetter() as Declared)), "reads", getterReadCount() - before);
+console.log("getter", "spread", JSON.stringify(spreadOf(getterSource)), "reads", getterReadCount() - before);
 const target = hiddenData();
 show("proxy", new Proxy(target, {}) as Declared);
 show("plain", visibleOnly() as Declared);

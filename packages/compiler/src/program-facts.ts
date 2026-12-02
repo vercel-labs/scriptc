@@ -1036,9 +1036,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    2,
+    3,
     "prefilter",
-    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings. exportedClassByName reads each package scope's export table from the program's own modules, a pure function of the program that decides whether a declaration-file class can be unified with the class its runtime export holds",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

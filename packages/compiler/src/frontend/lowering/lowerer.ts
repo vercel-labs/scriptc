@@ -6972,6 +6972,12 @@ export class Lowerer {
     // to, by symbol and by the import alias it was read through.
     "declarationTwinSymbols",
     "declarationTwinRouted",
+    // The package scope of a file and the classes each scope's program
+    // modules export, by name: both are pure functions of the program's
+    // files and export tables, built on first use and read again when a
+    // unit replays.
+    "packageScopeOfFile",
+    "exportedClassesByScope",
     "socketEncodingReachable",
     "thenablesMayBeDefined",
     "unixListenReachable",
@@ -9451,33 +9457,27 @@ export class Lowerer {
    * into one module while its declarations are vendored as many (a native
    * build copies a package's declarations beside its sources, so
    * `deps/d5-Vector3.d.ts` describes a class the compiled
-   * `deps/d260-three.module.js` exports). The class's declared name is the
-   * only link the checker keeps, so the answer is the UNIQUE compiled class
-   * of that name; a name no class carries, or that two do, answers null and
-   * the type maps structurally as before. */
+   * `deps/d260-three.module.js` exports). The declared name is the only
+   * link the checker keeps, so the answer is the class a program module in
+   * the same package exports under that name, following aliases and a
+   * variable's initializer: the class the runtime binding actually holds,
+   * not a same-named class elsewhere in the package. An export under
+   * that name that is no class, two classes under one name, or a class the
+   * program never compiled answers null and the type maps structurally as
+   * before. */
   private declarationTwinClassByName(
     decl: ts.ClassLikeDeclaration,
   ): ts.ClassLikeDeclaration | null {
     const name = decl.name?.text;
     if (name === undefined) return null;
-    if (this.compiledClassNames.size !== this.classes.size) {
-      this.compiledClassNames.clear();
-      for (const [className, info] of this.classes) {
-        const declared = info.decl?.name?.text;
-        if (declared === undefined) continue;
-        // A second class of the same declared name makes the name
-        // ambiguous: null marks it (and no later scan can make it unique
-        // while both are registered).
-        this.compiledClassNames.set(
-          declared,
-          this.compiledClassNames.has(declared) ? null : className,
-        );
-      }
-    }
-    const className = this.compiledClassNames.get(name);
-    if (className === undefined || className === null) return null;
-    const implementation = this.classes.get(className)?.decl;
+    // The two files must belong to one package scope (a project without a
+    // package.json is one scope too). A same-named class in another package
+    // is a different class: `@types/foo` declaring `class Client` says
+    // nothing about the `Client` a program compiled from its dependencies.
+    const declScope = this.packageScopeOf(ts.getSourceFileOfNode(decl).fileName);
+    const implementation = this.exportedClassByName(declScope).get(name);
     if (implementation === undefined || implementation === null) return null;
+    if (!this.classes.has(this.classNamer(implementation))) return null;
     // A generic compiled class has per-instantiation layouts: only the
     // generic-instance machinery names one, never a declared name.
     if (
@@ -9485,23 +9485,83 @@ export class Lowerer {
       implementation.typeParameters.nodes.length > 0
     )
       return null;
-    // The two files must belong to one package scope (a project without a
-    // package.json is one scope too). A same-named class in another package
-    // is a different class: `@types/foo` declaring `class Client` says
-    // nothing about the `Client` a program compiled from its dependencies.
-    const declScope = this.packageScopeOf(ts.getSourceFileOfNode(decl).fileName);
-    const implScope = this.packageScopeOf(ts.getSourceFileOfNode(implementation).fileName);
-    if (declScope !== implScope) return null;
     return implementation;
   }
 
-  /** Lazily built declared-name → compiled class name (null when
-   * ambiguous), invalidated whenever another class is registered. */
-  private readonly compiledClassNames = new Map<string, string | null>();
+  /** Every class one of `scope`'s program modules exports, by export name.
+   * A name two different classes are exported under answers null: the
+   * declaration's runtime binding cannot be proven, so the type maps
+   * structurally. Built once per package scope from the export tables of
+   * the program's own modules. */
+  private exportedClassByName(scope: string | null): Map<string, ts.ClassLikeDeclaration | null> {
+    const cached = this.exportedClassesByScope.get(scope);
+    if (cached !== undefined) return cached;
+    const exported = new Map<string, ts.ClassLikeDeclaration | null>();
+    for (const file of this.program.getSourceFiles()) {
+      if (file.isDeclarationFile || !this.fileTag.has(file)) continue;
+      if (this.packageScopeOf(file.fileName) !== scope) continue;
+      const moduleSymbol = this.checker.getSymbolAtLocation(file);
+      if (moduleSymbol === undefined) continue;
+      for (const exportedSymbol of this.checker.getExportsOfModule(moduleSymbol)) {
+        const exportName = ts.symbolName(exportedSymbol);
+        const identity = this.classIdentityOfExport(exportedSymbol);
+        if (identity === null) continue;
+        const previous = exported.get(exportName);
+        if (previous === undefined) exported.set(exportName, identity);
+        // Two different classes under one name: no runtime binding is
+        // provable for a declaration of that name.
+        else if (previous !== identity) exported.set(exportName, null);
+      }
+    }
+    this.exportedClassesByScope.set(scope, exported);
+    return exported;
+  }
+
+  /** The class an export's value is, following alias hops and a variable's
+   * initializer: `export class C`, `export const C = D`, and the
+   * `export { C }` re-export of either all answer the class declaration
+   * itself. Null when the value is not provably a class. */
+  private classIdentityOfExport(symbol: ts.Symbol): ts.ClassLikeDeclaration | null {
+    let target = symbol;
+    for (let hop = 0; hop < 16; hop++) {
+      if ((target.flags & ts.SymbolFlags.Alias) === 0) break;
+      const aliased = this.checker.getAliasedSymbol(target);
+      if (aliased === undefined || aliased === target) break;
+      target = aliased;
+    }
+    return this.classIdentityOfValue(target.valueDeclaration);
+  }
+
+  private classIdentityOfValue(node: ts.Node | undefined): ts.ClassLikeDeclaration | null {
+    if (node === undefined) return null;
+    if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) return node;
+    if (!ts.isVariableDeclaration(node) || node.initializer === undefined) return null;
+    const init = withoutParenthesesTypeWrappers(node.initializer);
+    if (ts.isClassExpression(init)) return init;
+    if (!ts.isIdentifier(init)) return null;
+    const initializerSymbol = this.checker.getSymbolAtLocation(init);
+    if (initializerSymbol === undefined) return null;
+    let target = initializerSymbol;
+    for (let hop = 0; hop < 16; hop++) {
+      if ((target.flags & ts.SymbolFlags.Alias) === 0) break;
+      const aliased = this.checker.getAliasedSymbol(target);
+      if (aliased === undefined || aliased === target) break;
+      target = aliased;
+    }
+    const value = target.valueDeclaration;
+    return value === undefined || value === node ? null : this.classIdentityOfValue(value);
+  }
 
   /** The nearest package.json above a file, remembered per file (the walk
    * runs on every class type that reaches the twin lookup). */
   private readonly packageScopeOfFile = new Map<string, string | null>();
+
+  /** The exported classes of each package scope, built on its first twin
+   * lookup (see exportedClassByName). */
+  private readonly exportedClassesByScope = new Map<
+    string | null,
+    Map<string, ts.ClassLikeDeclaration | null>
+  >();
 
   private packageScopeOf(fileName: string): string | null {
     let scope = this.packageScopeOfFile.get(fileName);

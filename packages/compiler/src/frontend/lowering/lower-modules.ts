@@ -5035,6 +5035,45 @@ export function lowerFileInit(
       const promiseT: IrType = { kind: "promise", inner: DYN };
       const local = lowerer.declareHiddenLocal("%islandLoad", promiseT);
       header.push({ kind: "varDecl", localId: local.id, init: action.value, loc: action.loc });
+      // The namespace becomes readable the moment the island finishes
+      // evaluating, as Node's live binding does: a callback another
+      // dependency runs while this module is still initializing may read
+      // it after the island settled but before this module's own awaits
+      // reach it. A one-shot async reaction assigns it on settlement.
+      const assignName = `%island.assign.${action.localId.replace(/[^A-Za-z0-9_]/g, "_")}`;
+      if (lowerer.liftedFnNamed(assignName) === undefined)
+        lowerer.liftedFns.push({
+          name: assignName,
+          params: [{ localId: "load.0", name: "load", type: promiseT }],
+          locals: [{ id: "load.0", name: "load", type: promiseT, mutable: false }],
+          returnType: VOID,
+          async: true,
+          body: [
+            {
+              kind: "assign",
+              localId: action.localId,
+              value: {
+                kind: "awaitExpr",
+                value: { kind: "varRef", localId: "load.0", type: promiseT, loc: action.loc },
+                type: DYN,
+                loc: action.loc,
+              },
+              loc: action.loc,
+            },
+          ],
+          loc: action.loc,
+        });
+      header.push({
+        kind: "exprStmt",
+        expr: {
+          kind: "call",
+          callee: assignName,
+          args: [{ kind: "varRef", localId: local.id, type: promiseT, loc: action.loc }],
+          type: { kind: "promise", inner: VOID },
+          loc: action.loc,
+        },
+        loc: action.loc,
+      });
       islandAsyncStarts.push({
         promiseId: local.id,
         globalId: action.localId,

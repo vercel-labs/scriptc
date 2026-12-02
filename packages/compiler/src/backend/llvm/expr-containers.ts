@@ -547,21 +547,19 @@ export function emitStrIntrinsic(
         true,
       );
     case "padStart":
-      return call(
-        "scr_str_pad_start",
+    case "padEnd": {
+      // A target past Node's maximum string length throws its catchable
+      // RangeError.
+      const result = call(
+        method === "padStart" ? "scr_str_pad_start" : "scr_str_pad_end",
         "ptr (ptr, double, ptr)",
         `ptr ${r.name}, double ${args[0]!.name}, ptr ${args[1]!.name}`,
         "ptr",
         true,
       );
-    case "padEnd":
-      return call(
-        "scr_str_pad_end",
-        "ptr (ptr, double, ptr)",
-        `ptr ${r.name}, double ${args[0]!.name}, ptr ${args[1]!.name}`,
-        "ptr",
-        true,
-      );
+      host.emitPendingCheck();
+      return result;
+    }
     case "toLowerCase":
       return call("scr_str_to_lower", "ptr (ptr)", `ptr ${r.name}`, "ptr", true);
     case "toUpperCase":

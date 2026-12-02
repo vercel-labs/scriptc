@@ -389,7 +389,16 @@ export function computeMayThrow(
           f.throws = true;
           break;
         case "strIntrinsic":
-          if (rec.method === "normalize" || rec.method === "repeat") f.throws = true;
+          // normalize and repeat validate their form/count; padStart and
+          // padEnd can pass the maximum string length (a target past it),
+          // and the runtime throws Node's catchable RangeError there.
+          if (
+            rec.method === "normalize" ||
+            rec.method === "repeat" ||
+            rec.method === "padStart" ||
+            rec.method === "padEnd"
+          )
+            f.throws = true;
           break;
         case "regexIntrinsic":
           // Keep the conservative exception check for these operations;

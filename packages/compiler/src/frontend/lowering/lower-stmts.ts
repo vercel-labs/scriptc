@@ -1,6 +1,9 @@
+import { defaultExportSymbolOf } from "./lower-modules.js";
+import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
   cjsExportStatementObjectWrites,
+  cjsExportsObjectRef,
   lowerCjsExportsObjectWrite,
 } from "./cjs-exports-object-value.js";
 import { lowerStaticPrivateAssignment } from "./private-statics.js";
@@ -349,6 +352,8 @@ import { staticAssertInstanceDecl } from "./assert-instances.js";
 import {
   lowerHttpClientFnBindingDecl,
   lowerHttpClientMaxHeadersCountAssignment,
+  lowerHttpReqHeaderWrite,
+  lowerHttpReqPropertyAssignment,
   lowerHttpResPropertyAssignment,
   lowerHttpServerTimeoutAssignment,
   lowerNetServerMaxConnectionsAssignment,
@@ -370,7 +375,7 @@ import {
   createRequireProgramModuleDecl,
   createRequireProgramModuleOf,
 } from "./builtins/module-bindings.js";
-import { lowerNodeModuleCall } from "./builtins/module-resolution.js";
+import { createRequireCreatorThrow, lowerNodeModuleCall } from "./builtins/module-resolution.js";
 import { registerBuiltinCallableAlias } from "./builtins/callable-aliases.js";
 import { builtinClassAliasOwnsNoSlot, registerBuiltinClassAlias } from "./builtins/class-values.js";
 import { lowerEnumDeclaration } from "./lower-enums.js";
@@ -434,11 +439,13 @@ import { npmStaticAccessorExport, npmStaticPackageOfPath } from "../npm-static.j
 import { constructorStaticValue } from "./builtin-statics.js";
 import { packageBuiltWithoutMember } from "./package-built-values.js";
 import { fenceNodeModuleMutation, isNodeModuleHandle } from "./lower-node-module.js";
+import { builtinConstantsModuleOf } from "./builtins/constants.js";
 import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { sharedInitFlagStores } from "./lower-shared-modules.js";
 
 interface UsingRegistration {
   acquire: IrStmt[];
@@ -1778,6 +1785,16 @@ function lowerJsVarFromExisting(
   };
 }
 
+/** Whether `access` reads a member on a binding whose storage is a
+ * checked-dynamic value (a JS object another module fills): the read yields
+ * the stored value, so a binding initialized by it holds the dynamic value. */
+function dynamicStorageReceiver(lowerer: Lowerer, access: ts.PropertyAccessExpression): boolean {
+  const recv = access.expression;
+  if (!ts.isIdentifier(recv)) return false;
+  const storage = lowerer.peekLocal(recv)?.type ?? lowerer.globalOf(recv)?.type;
+  return storage?.kind === "dyn";
+}
+
 /** Whether a JavaScript declaration's object value changes shape after its
  * initializer (jsOpenObjectType, jsObjectBindingExpands) or carries
  * methods, so only the checked-dynamic representation holds it.
@@ -1794,6 +1811,10 @@ function jsDeclarationExpandsObject(
         ? [inferred]
         : [];
   return (
+    (isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      decl.initializer !== undefined &&
+      ts.isPropertyAccessExpression(decl.initializer) &&
+      dynamicStorageReceiver(lowerer, decl.initializer)) ||
     (!decl.type &&
       !hasJsTypeAnnotation(decl) &&
       inferred !== null &&
@@ -3032,7 +3053,8 @@ export function lowerVarStatement(lowerer: Lowerer, stmt: ts.VariableStatement):
     // A require binding earlier code can read is initialized from here on
     // (require-initialization.ts).
     const initialized = requireInitFlagStmt(lowerer, decl);
-    return initialized ? [...lowered, initialized] : lowered;
+    const sharedFlags = sharedInitFlagStores(lowerer, decl);
+    return [...lowered, ...(initialized ? [initialized] : []), ...sharedFlags];
   });
 }
 
@@ -3055,6 +3077,22 @@ function lowerRequireDeclaration(
 ): IrStmt[] {
   const init = lowerer.requireInitStmt(spec, decl);
   const out: IrStmt[] = init ? [init] : [];
+  // The binding leaves its TDZ when the require returns (the done flag the
+  // early-reference reads test is false while the module evaluates).
+  if (ts.isIdentifier(decl.name)) {
+    const symbol =
+      lowerer.checker.getSymbolAtLocation(decl.name) ??
+      lowerer.resolveValueSymbol(decl.name) ??
+      undefined;
+    const done = symbol === undefined ? undefined : lowerer.requireTdzDoneBySymbol.get(symbol);
+    if (done !== undefined)
+      out.push({
+        kind: "assign",
+        localId: done.id,
+        value: { kind: "boolLit", value: true, type: BOOL, loc: locOf(decl) },
+        loc: locOf(decl),
+      });
+  }
   // A binding of a partial require() cycle module keeps the exports
   // object this require answered (per-requirer identity).
   if (ts.isIdentifier(decl.name)) {
@@ -3073,27 +3111,50 @@ function lowerRequireDeclaration(
       });
   }
   // A require binding the file reassigns: the module's value is stored in
-  // the checked-dynamic global collectGlobals registered, and the
-  // assignment replaces it (rebindable-requires.ts).
+  // the checked-dynamic storage the binding owns, and the assignment
+  // replaces it (rebindable-requires.ts). A top-level binding stores it in
+  // the module global collectGlobals registered; a `var` inside a function
+  // (React's development jsx-runtime reassigns its IIFE's require result)
+  // stores it in the function-scoped hoisted slot.
   if (ts.isIdentifier(decl.name) && isRebindableRequireDecl(lowerer, decl)) {
     const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
     const global = symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol);
-    const stored =
-      global === undefined ? null : requireReboundValue(lowerer, decl, decl.name, spec);
-    if (global === undefined || stored === null) {
-      lowerer.unsupported(
-        "SC1090",
-        decl,
-        `reassigning '${decl.name.text}', a require() binding whose module value has no static representation`,
-      );
+    // A declaration in a block at the module's top level owns no global and
+    // no function slot; it keeps the alias plumbing, and the assignment
+    // keeps its own named refusal.
+    const nested = global === undefined && nestedRequireRebindPosition(decl);
+    if (global !== undefined || nested) {
+      const stored =
+        symbol === undefined ? null : requireReboundValue(lowerer, decl, decl.name, spec);
+      if (stored === null) {
+        lowerer.unsupported(
+          "SC1090",
+          decl,
+          `reassigning '${decl.name.text}', a require() binding whose module value has no static representation`,
+        );
+      }
+      if (global !== undefined) {
+        out.push({
+          kind: "assign",
+          localId: global.id,
+          value: stored!,
+          loc: locOf(decl),
+        });
+        return out;
+      }
+      lowerer.runtimeOptionalBindingTypes.set(symbol!, DYN);
+      lowerer.jsWidenedBindings.add(symbol!);
+      const local = hoistVarBinding(lowerer, symbol!, decl.name, stored!.type);
+      if (local.type.kind !== "dyn") {
+        lowerer.unsupported(
+          "SC1090",
+          decl,
+          `reassigning '${decl.name.text}', a require() binding the function reads before its declaration`,
+        );
+      }
+      out.push({ kind: "assign", localId: local.id, value: stored!, loc: locOf(decl) });
+      return out;
     }
-    out.push({
-      kind: "assign",
-      localId: global!.id,
-      value: stored!,
-      loc: locOf(decl),
-    });
-    return out;
   }
   // Snapshot bindings and nested patterns evaluate in pattern order,
   // immediately after the required module has initialized.
@@ -3218,6 +3279,17 @@ function lowerRequireDeclaration(
     );
   }
   return out;
+}
+
+/** Whether a declaration sits inside a function body (its rebound require
+ * storage is a function-scoped local) rather than at the module's top
+ * level (where collectGlobals registered a module global). */
+function nestedRequireRebindPosition(decl: ts.VariableDeclaration): boolean {
+  for (let node: ts.Node | undefined = decl.parent; node !== undefined; node = node.parent) {
+    if (ts.isFunctionLike(node)) return true;
+    if (ts.isSourceFile(node)) return false;
+  }
+  return false;
 }
 
 function lowerVarDeclarator(
@@ -3404,8 +3476,81 @@ function lowerVarDeclarator(
   if (numericIterator) return numericIterator;
   const drained = lowerMatchAllDrainDecl(lowerer, decl, isConst);
   if (drained) return drained;
+  /* TypeScript's `void` says a value is not meant to be used, not that it is
+   * undefined: a void-declared method of a checked-dynamic receiver keeps
+   * its runtime answer (MessagePort.postMessage answers true), so the
+   * binding takes dynamic storage rather than a checked cast to
+   * null | undefined that would throw on the real value. */
+  if (
+    decl.initializer !== undefined &&
+    ts.isIdentifier(decl.name) &&
+    (voidDeclaredDynCall(lowerer, decl.initializer) ||
+      initializerAnswersCheckedDynamic(lowerer, decl.initializer))
+  ) {
+    const symbol = lowerer.resolveValueSymbol(decl.name);
+    if (symbol !== null) {
+      lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+      // Read as the storage holds it: the truthiness expression's value is
+      // checked-dynamic, not the checker's declared type.
+      if (initializerAnswersCheckedDynamic(lowerer, decl.initializer))
+        lowerer.jsWidenedBindings.add(symbol);
+    }
+  }
   const lowered = lowerer.lowerVarDecl(decl, isLet);
   return lowered ? [lowered] : [];
+}
+
+/** Whether `expr` answers a checked-dynamic value because a truthiness
+ * test inside it reads a void-typed call's runtime value (tsc-codes.ts
+ * TS1345): the operator's result is the dyn value, so a binding initialized
+ * from it must store dyn rather than coerce to the checker's declared type
+ * (a plain object answer would throw a string conversion). */
+function initializerAnswersCheckedDynamic(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  for (;;) {
+    if (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e)) {
+      e = e.expression;
+      continue;
+    }
+    break;
+  }
+  if (
+    ts.isBinaryExpression(e) &&
+    (e.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+      e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+  ) {
+    return operandAnswersCheckedDynamic(lowerer, e.left) ||
+      operandAnswersCheckedDynamic(lowerer, e.right)
+      ? true
+      : initializerAnswersCheckedDynamic(lowerer, e.left) ||
+          initializerAnswersCheckedDynamic(lowerer, e.right);
+  }
+  return operandAnswersCheckedDynamic(lowerer, e);
+}
+
+/** Whether an operand of a logical pair is a void-typed call whose result
+ * the 1345 opinion reads at run time (the awaited or direct form). */
+function operandAnswersCheckedDynamic(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e))
+    e = e.expression;
+  if (!ts.isCallExpression(e) && !ts.isAwaitExpression(e)) return false;
+  return lowerer.opinionAt(expr, 1345);
+}
+
+/** Whether `expr` is a call through a checked-dynamic receiver whose
+ * declared type is void: the callee's runtime value is checked-dynamic, so a
+ * void-declared result may still be a real value. */
+function voidDeclaredDynCall(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression)) return false;
+  if ((lowerer.typeOf(e).flags & ts.TypeFlags.Void) === 0) return false;
+  let receiver: ts.Expression = e.expression.expression;
+  while (ts.isParenthesizedExpression(receiver) || ts.isNonNullExpression(receiver))
+    receiver = receiver.expression;
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(receiver));
+  return mapped !== null && mapped.kind === "dyn";
 }
 
 function lowerCjsBindingSnapshot(
@@ -5370,14 +5515,51 @@ function lowerModuleNamespacePattern(
       exported = lowerer.checker.getAliasedSymbol(exported);
     }
     const declared = exported?.valueDeclaration?.name as ts.Node | undefined;
-    if (declared === undefined || !ts.isIdentifier(declared)) {
-      lowerer.unsupported(
-        "SC1031",
-        el,
-        "destructuring module namespace members that are not named value exports",
-      );
+    let value: IrExpr;
+    if (declared !== undefined && ts.isIdentifier(declared)) {
+      value = lowerer.lowerExpr(declared);
+    } else {
+      // An unnamed default: the module's registered global of the export
+      // symbol holds the value (the same storage a default import reads).
+      const defaultSym = propName === "default" ? defaultExportSymbolOf(lowerer, source) : null;
+      const global =
+        (exported === undefined ? undefined : lowerer.globalsBySymbol.get(exported)) ??
+        (defaultSym === null ? undefined : lowerer.globalsBySymbol.get(defaultSym));
+      if (global !== undefined) {
+        value = { kind: "varRef", localId: global.id, type: global.type, loc: locOf(el) };
+      } else {
+        // An unnamed FUNCTION default interns a zero-capture closure under its
+        // collected signature (what a default import reads).
+        const sig =
+          (exported === undefined ? undefined : lowerer.fnSigsBySymbol.get(exported)) ??
+          (defaultSym === null ? undefined : lowerer.fnSigsBySymbol.get(defaultSym));
+        if (sig !== undefined) {
+          lowerer.noteEdge(sig.name);
+          value = {
+            kind: "closure",
+            fnName: sig.name,
+            captures: [],
+            type: funcTypeFromParamShapes(sig.params, sig.returnType),
+            loc: locOf(el),
+          };
+        } else {
+          // An unnamed CLASS default has neither a global nor a signature:
+          // its registered class object is the value, as the dotted read and
+          // the computed namespace read answer.
+          const info =
+            (exported === undefined ? undefined : lowerer.classBySymbol.get(exported)) ??
+            (defaultSym === null ? undefined : lowerer.classBySymbol.get(defaultSym));
+          if (info === undefined) {
+            lowerer.unsupported(
+              "SC1031",
+              el,
+              "destructuring module namespace members that are not named value exports",
+            );
+          }
+          value = lowerer.classValueRef(info, el);
+        }
+      }
     }
-    let value = lowerer.lowerExpr(declared);
     if (el.initializer) value = applyBindingDefault(lowerer, el, value);
     lowerer.bindPatternTarget(el.name, value, isLet, out);
   }
@@ -7913,6 +8095,12 @@ export function lowerVarDecl(
   // effects happen and its throws unwind the module, even though the
   // loader value stays the deferred fence.
   if (createRequireBindingDecl(lowerer, decl.name, decl.initializer)) {
+    // A statically invalid base makes no loader at all: Node throws its
+    // argument error here, at the declaration, before any use of the
+    // binding, so the declaration lowerings that keep only the base must
+    // not evaluate it as a plain value.
+    const invalid = createRequireCreatorThrow(lowerer, decl.initializer, locOf(decl.initializer!));
+    if (invalid !== null) return { kind: "exprStmt", expr: invalid, loc: locOf(decl.initializer!) };
     const base = createRequireEvaluatedBaseOf(lowerer, decl.initializer);
     return base === null
       ? null
@@ -7967,7 +8155,17 @@ export function lowerVarDecl(
         const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
         return symbol !== undefined && bindingNeverReassigned(lowerer.bindingScope(), symbol, decl);
       })());
-  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) return null;
+  if (stableStdlibAlias && stdlibGlobalAliasDecl(lowerer, decl.name, decl.initializer)) {
+    // A WebCrypto alias names a member of an initializer's receiver. When
+    // that receiver is not a plain spelling, evaluate it where it is
+    // written: a call, its arguments, getters and exceptions are Node's,
+    // and alias plumbing that emits no code would drop them.
+    const effectBase =
+      decl.initializer !== undefined ? webcryptoAliasEffectBase(lowerer, decl.initializer) : null;
+    if (effectBase !== null)
+      return { kind: "exprStmt", expr: lowerer.lowerExpr(effectBase), loc: locOf(effectBase) };
+    return null;
+  }
 
   // `const f = <T>(x: T) => x` — a generic function value binding: the
   // initializer monomorphizes per call-site-resolved signature exactly
@@ -9072,6 +9270,37 @@ export function lowerVarDecl(
  * lowering built the map from every entry, so the initializer's layout is
  * the one the value really has; there is no layout mapping between the two,
  * and converting would store a map the program did not build. */
+/** The expression a WebCrypto alias initializer must evaluate where it is
+ * written: the receiver of the member the alias names, when that receiver is
+ * not a plain spelling. Null for an identifier or a property chain over one,
+ * which evaluates nothing. */
+function webcryptoAliasEffectBase(lowerer: Lowerer, init: ts.Expression): ts.Expression | null {
+  const name = stdlibGlobalAliasNameOf(lowerer, init);
+  if (name !== "crypto" && name !== "crypto.subtle") return null;
+  let e: ts.Expression = init;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isPropertyAccessExpression(e) || e.questionDotToken) return null;
+  let base: ts.Expression = e.expression;
+  while (ts.isParenthesizedExpression(base)) base = base.expression;
+  if (
+    ts.isPropertyAccessExpression(base) &&
+    !base.questionDotToken &&
+    base.name.text === "webcrypto"
+  ) {
+    base = base.expression;
+    while (ts.isParenthesizedExpression(base)) base = base.expression;
+  }
+  let probe: ts.Expression = base;
+  for (;;) {
+    if (ts.isPropertyAccessExpression(probe) && !probe.questionDotToken) {
+      probe = probe.expression;
+      while (ts.isParenthesizedExpression(probe)) probe = probe.expression;
+      continue;
+    }
+    return ts.isIdentifier(probe) ? null : base;
+  }
+}
+
 function jsCollectionKeepsLayout(
   decl: ts.VariableDeclaration,
   actual: IrType,
@@ -11992,7 +12221,12 @@ export function lowerExprStatement(
         const dereferenced = lowerDereferencedElementWrite(lowerer, expr);
         if (dereferenced) return dereferenced;
       }
-      if (ts.isElementAccessExpression(expr.left)) return lowerer.lowerElementWrite(expr);
+      if (ts.isElementAccessExpression(expr.left)) {
+        // req.headers[name] = value — the headers object Node mutates.
+        const headerWrite = lowerHttpReqHeaderWrite(lowerer, expr.left, expr.right, locOf(expr));
+        if (headerWrite) return headerWrite;
+        return lowerer.lowerElementWrite(expr);
+      }
       if (ts.isPropertyAccessExpression(expr.left)) {
         fenceNodeModuleMutation(lowerer, expr.left, "assignment");
         // The writable Event accessors on Event subclass instances.
@@ -12086,6 +12320,17 @@ export function lowerExprStatement(
             locOf(expr),
           );
           if (closeOverride) return closeOverride;
+        }
+        // req.method / req.url / req.headers — IncomingMessage's own data
+        // properties (util/dev/server.ts builds a request this way).
+        {
+          const reqProp = lowerHttpReqPropertyAssignment(
+            lowerer,
+            expr.left,
+            expr.right,
+            locOf(expr),
+          );
+          if (reqProp) return reqProp;
         }
         // res.statusCode = 404 / res.statusMessage = "..." — Node's
         // writable ServerResponse properties (same routing).
@@ -12521,6 +12766,16 @@ export function lowerExprStatement(
             const value = lowerer.lowerExprExpecting(expr.right, callableWrite.fieldType);
             return lowerer.fieldSetStmt(callableWrite, value, locOf(expr), expr.left);
           }
+        }
+        // A member of a baked constants object is read-only in Node
+        // (`perf_hooks.constants.NODE_PERFORMANCE_GC_MAJOR = 1` throws its
+        // TypeError), and the table's names bake where a source spells
+        // them rather than living on the value: the write is refused like
+        // any other non-variable. zlib.constants and crypto.constants reach
+        // the same refusal below (their readonly fields give no field
+        // target).
+        if (builtinConstantsModuleOf(lowerer, expr.left.expression) !== null) {
+          lowerer.unsupported("SC1090", expr.left, "assignment to non-variables");
         }
         const target = lowerer.fieldTarget(expr.left);
         if (target) {
@@ -14988,11 +15243,17 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       !classAsync &&
       lowerer.findMethodOn(headClass, "sym:iterator") !== null;
     const classIterable = classAsync || classSync;
+    // An http2 stream is Node's Duplex: the loop opens the runtime
+    // Symbol.asyncIterator over the boxed stream handle (scr_http2.c).
+    const h2Stream = headT?.kind === "http2Stream";
     const syncGenerator =
       (headT?.kind === "generator" && headT.async !== true) ||
       classIterable ||
       isJsSourceFile(stmt.getSourceFile());
-    if (lowerer.ctx.isAsync && (syncGenerator || isUntypedIterable(lowerer, stmt.expression))) {
+    if (
+      lowerer.ctx.isAsync &&
+      (syncGenerator || h2Stream || isUntypedIterable(lowerer, stmt.expression))
+    ) {
       const iterable = lowerer.lowerExpr(stmt.expression);
       if (iterable.type.kind === "generator" && iterable.type.async)
         return lowerForAwaitGenerator(
@@ -15004,6 +15265,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       if (iterable.type.kind === "dyn") return lowerForOfDyn(lowerer, stmt, iterable, labels, true);
       if (
         (iterable.type.kind === "generator" ||
+          h2Stream ||
           classIterable ||
           isJsSourceFile(stmt.getSourceFile())) &&
         lowerer.dynConvertible(iterable.type)
@@ -18180,6 +18442,16 @@ function requireReboundValue(
     };
     const boxed = lowerer.moduleNamespaceDyn(ns);
     if (boxed !== null) return boxed;
+  }
+  // A table module's real `module.exports` object: the pre-pass gives one to
+  // every module a rebound require names (cjs-exports-object-value.ts), so
+  // the binding stores the object Node's require answers — the identity
+  // every require of the module sees, extensible and in write order. A
+  // module whose export a condition chooses between static tables (React's
+  // index.js) hands out the chosen table's object the same way.
+  if (dep !== null) {
+    const object = cjsExportsObjectRef(lowerer, dep, locOf(decl));
+    if (object !== null) return object;
   }
   // A module whose exports are one object literal (`module.exports = { … }`)
   // has no first-class exports object in the lowering, so a checked-dynamic

@@ -1,3 +1,4 @@
+import { emittedSourcePath, type SourcePathMap } from "../../source-path-map.js";
 import { llvmQuoted as quoted } from "../literals.js";
 import { basename, dirname } from "node:path";
 import {
@@ -61,6 +62,11 @@ export class LlvmDebugInfo {
     private readonly unions: readonly IrUnionDef[] = [],
     /** Unions whose values are the nullable arm pointer itself. */
     private readonly nullableArms: ReadonlyMap<string, IrType> = new Map(),
+    /** The name a file EMITS as (a library profile's file_prefix_map);
+     * diagnostics keep the read path. A plain record, not a callback: a
+     * function-typed field made its holder a dynamic value in the compiler's
+     * own build. */
+    private readonly sourcePathMap: SourcePathMap | undefined = undefined,
   ) {
     this.source = new SourceLocations(sources);
     this.unit(sourceFile);
@@ -77,8 +83,10 @@ export class LlvmDebugInfo {
   private file(path: string): string {
     let file = this.files.get(path);
     if (file === undefined) {
+      const emitted =
+        this.sourcePathMap === undefined ? path : emittedSourcePath(this.sourcePathMap, path);
       file = this.add(
-        `!DIFile(filename: ${quoted(basename(path))}, directory: ${quoted(dirname(path))})`,
+        `!DIFile(filename: ${quoted(basename(emitted))}, directory: ${quoted(dirname(emitted))})`,
       );
       this.files.set(path, file);
     }

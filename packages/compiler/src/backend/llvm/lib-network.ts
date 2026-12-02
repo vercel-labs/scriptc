@@ -16,6 +16,7 @@ import { undefinedArmTag } from "../../ir/analysis.js";
 import { MAY_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
 import { arrayOf, NETSOCKET_T, STRING } from "../../ir/ir.js";
 import { mangleRecordNew, mangleRecordStruct } from "../mangle.js";
+import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 
@@ -207,6 +208,32 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     host.declare(`declare ptr @scr_net_create_server(ptr, ptr)`);
     const t = B.tmp();
     B.line(`${t} = call ptr @scr_net_create_server(ptr ${cb}, ptr ${adapter})`);
+    return host.own({ name: t, type: e.type });
+  }
+  if (e.fn === "net.createServerOpts" || e.fn === "net.createServerOptsCb") {
+    // net.createServer(options[, listener]): the ServerOpts record plus
+    // the optional connection handler. The runtime validates the record
+    // (the option ladders can throw) and applies it to accepted sockets.
+    const args = e.args.map((a) => host.emitExpr(a));
+    let cb = "null";
+    let adapter = "null";
+    if (e.fn === "net.createServerOptsCb") {
+      const cbT = e.args[1]!.type;
+      if (cbT.kind !== "func")
+        throw new InternalCompilerError(
+          "llvm emitter bug: net.createServerOptsCb handler not a func",
+        );
+      host.toHeap(args[1]!);
+      cb = args[1]!.name;
+      adapter = cbT.params.length === 0 ? "@scr_net_conn_thunk0" : "@scr_net_conn_thunk_sock";
+      host.declare(`declare void ${adapter}(ptr, ptr)`);
+    }
+    host.declare(`declare ptr @scr_net_create_server_opts(ptr, ptr, ptr)`);
+    const t = B.tmp();
+    B.line(
+      `${t} = call ptr @scr_net_create_server_opts(ptr ${args[0]!.name}, ptr ${cb}, ptr ${adapter})`,
+    );
+    host.emitPendingCheck();
     return host.own({ name: t, type: e.type });
   }
   if (e.fn === "net.listen" || e.fn === "net.listenCb") {
@@ -430,29 +457,31 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     e.fn === "http.clientOnContinue"
   ) {
     // Adapter-free registrations: (recv, cb /moves/, once).
-    const entry = {
-      "net.serverOnClose": "scr_net_server_on_close",
-      "net.serverOnListening": "scr_net_server_on_listening",
-      "net.sockOnEnd": "scr_net_sock_on_end",
-      "net.sockOnClose": "scr_net_sock_on_close",
-      "net.sockOnConnect": "scr_net_sock_on_connect",
-      "net.sockOnTimeout": "scr_net_sock_on_timeout",
-      "net.sockOnDrain": "scr_net_sock_on_drain",
-      "net.sockOnReadable": "scr_net_sock_on_readable",
-      "net.sockOnReady": "scr_net_sock_on_ready",
-      "http.reqOnEnd": "scr_http_req_on_end",
-      "http.reqOnClose": "scr_http_req_on_close",
-      "http.reqOnAborted": "scr_http_req_on_aborted",
-      "http.resOnClose": "scr_http_res_on_close",
-      "http.resOnPrefinish": "scr_http_res_on_prefinish",
-      "http.resOnDrain": "scr_http_res_on_drain",
-      "http.clientOnDrain": "scr_http_client_on_drain",
-      "http.clientOnTimeout": "scr_http_client_on_timeout",
-      "http.clientOnClose": "scr_http_client_on_close",
-      "http.clientOnFinish": "scr_http_client_on_finish",
-      "http.clientOnAbort": "scr_http_client_on_abort",
-      "http.clientOnContinue": "scr_http_client_on_continue",
-    }[e.fn]!;
+    const entry = (
+      {
+        "net.serverOnClose": "scr_net_server_on_close",
+        "net.serverOnListening": "scr_net_server_on_listening",
+        "net.sockOnEnd": "scr_net_sock_on_end",
+        "net.sockOnClose": "scr_net_sock_on_close",
+        "net.sockOnConnect": "scr_net_sock_on_connect",
+        "net.sockOnTimeout": "scr_net_sock_on_timeout",
+        "net.sockOnDrain": "scr_net_sock_on_drain",
+        "net.sockOnReadable": "scr_net_sock_on_readable",
+        "net.sockOnReady": "scr_net_sock_on_ready",
+        "http.reqOnEnd": "scr_http_req_on_end",
+        "http.reqOnClose": "scr_http_req_on_close",
+        "http.reqOnAborted": "scr_http_req_on_aborted",
+        "http.resOnClose": "scr_http_res_on_close",
+        "http.resOnPrefinish": "scr_http_res_on_prefinish",
+        "http.resOnDrain": "scr_http_res_on_drain",
+        "http.clientOnDrain": "scr_http_client_on_drain",
+        "http.clientOnTimeout": "scr_http_client_on_timeout",
+        "http.clientOnClose": "scr_http_client_on_close",
+        "http.clientOnFinish": "scr_http_client_on_finish",
+        "http.clientOnAbort": "scr_http_client_on_abort",
+        "http.clientOnContinue": "scr_http_client_on_continue",
+      } as Record<IrLibFn, string>
+    )[e.fn]!;
     const args = e.args.map((a) => host.emitExpr(a));
     host.toHeap(args[1]!);
     host.declare(`declare void @${entry}(ptr, ptr, i1 zeroext)`);
@@ -534,6 +563,37 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     B.line(
       `call void @scr_net_sock_connect_port(ptr ${args[0]!.name}, double ${args[1]!.name}, ptr ${args[2]!.name}, ptr ${cb})`,
     );
+    host.emitPendingCheck();
+    return { name: "", type: e.type };
+  }
+  if (e.fn === "net.sockConnectMissing") {
+    // socket.connect(): Node's ERR_MISSING_ARGS is thrown at the call.
+    const args = e.args.map((a) => host.emitExpr(a));
+    host.declare(`declare void @scr_net_sock_connect_missing(ptr)`);
+    B.line(`call void @scr_net_sock_connect_missing(ptr ${args[0]!.name})`);
+    host.emitPendingCheck();
+    return { name: "", type: e.type };
+  }
+  if (e.fn === "net.sockConnectPath" || e.fn === "net.sockConnectPathCb") {
+    // socket.connect(path, ...): the idle socket dials a Unix socket. The
+    // two dyn slots carry argument expressions Node evaluates and ignores
+    // (the middle of a three-argument call, or a non-function callback
+    // slot), so the runtime sees the evaluation even though it uses only
+    // the path and the listener.
+    const args = e.args.map((a) => host.emitExpr(a));
+    let cb = "null";
+    if (e.fn === "net.sockConnectPathCb") {
+      host.toHeap(args[4]!);
+      cb = args[4]!.name;
+    }
+    host.declare(`declare void @scr_net_sock_connect_path(ptr, ptr, ptr, ptr, ptr)`);
+    B.line(
+      `call void @scr_net_sock_connect_path(ptr ${args[0]!.name}, ptr ${args[1]!.name}, ptr ${args[2]!.name}, ptr ${args[3]!.name}, ptr ${cb})`,
+    );
+    // validatePort's ladder throws synchronously for the empty, whitespace
+    // and out-of-range port strings; the pending exception must reach the
+    // statement (a try/catch, or the unwind the caller expects). A refused
+    // path is the async 'error' event instead.
     host.emitPendingCheck();
     return { name: "", type: e.type };
   }
@@ -662,15 +722,17 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     const undefTag = undefinedArmTag(e.type, host.unionsById);
     if (strTag < 0 || undefTag < 0)
       throw new InternalCompilerError(`llvm emitter bug: ${e.fn} union lacks its arms`);
-    const entry = {
-      "net.sockRemoteAddress": "scr_net_sock_remote_address",
-      "http.reqHeader": "scr_http_req_header",
-      "http.reqTrailer": "scr_http_req_trailer",
-      "http.resGetHeader": "scr_http_res_get_header",
-      "http.clientGetHeader": "scr_http_client_get_header",
-      "http.reqStatusMessage": "scr_http_req_status_message",
-      "http.resStatusMsgGet": "scr_http_res_status_msg_get",
-    }[e.fn]!;
+    const entry = (
+      {
+        "net.sockRemoteAddress": "scr_net_sock_remote_address",
+        "http.reqHeader": "scr_http_req_header",
+        "http.reqTrailer": "scr_http_req_trailer",
+        "http.resGetHeader": "scr_http_res_get_header",
+        "http.clientGetHeader": "scr_http_client_get_header",
+        "http.reqStatusMessage": "scr_http_req_status_message",
+        "http.resStatusMsgGet": "scr_http_res_status_msg_get",
+      } as Record<IrLibFn, string>
+    )[e.fn]!;
     const args = e.args.map((a) => host.emitExpr(a));
     const argList = args.map((a) => `${host.llType(a.type)} ${a.name}`).join(", ");
     host.declare(`declare ptr @${entry}(${args.map((a) => host.llType(a.type)).join(", ")})`);
@@ -899,12 +961,14 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
           : cbT.params.length === 0
             ? "scr_child_err_thunk0"
             : "scr_child_err_thunk_error";
-    const entry = {
-      "http.clientOnResponse": "scr_http_client_on_response",
-      "http.clientOnInformation": "scr_http_client_on_information",
-      "http.clientOnError": "scr_http_client_on_error",
-      "http.reqOnError": "scr_http_req_on_error",
-    }[e.fn]!;
+    const entry = (
+      {
+        "http.clientOnResponse": "scr_http_client_on_response",
+        "http.clientOnInformation": "scr_http_client_on_information",
+        "http.clientOnError": "scr_http_client_on_error",
+        "http.reqOnError": "scr_http_req_on_error",
+      } as Record<IrLibFn, string>
+    )[e.fn]!;
     host.declare(`declare void @${adapter}(ptr, ptr)`);
     host.declare(`declare void @${entry}(ptr, ptr, ptr, i1 zeroext)`);
     B.line(
@@ -915,7 +979,8 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
   if (
     e.fn === "http.resWriteContinueCb" ||
     e.fn === "http.resWriteProcessingCb" ||
-    e.fn === "http.resWriteEarlyHintsCb"
+    e.fn === "http.resWriteEarlyHintsCb" ||
+    e.fn === "http.resWriteInformationCb"
   ) {
     // The informational writers move the callback into the response's
     // write-flush list; the caller must not release it after the call.
@@ -926,7 +991,19 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
         ? "scr_http_res_write_continue_cb"
         : e.fn === "http.resWriteProcessingCb"
           ? "scr_http_res_write_processing_cb"
-          : "scr_http_res_write_early_hints_cb";
+          : e.fn === "http.resWriteInformationCb"
+            ? "scr_http_res_write_information_cb"
+            : "scr_http_res_write_early_hints_cb";
+    if (e.fn === "http.resWriteInformationCb") {
+      /* answers write()'s backpressure boolean */
+      host.declare(`declare i1 @${entry}(ptr, double, ptr, ptr)`);
+      const raw = B.tmp();
+      B.line(
+        `${raw} = call i1 @${entry}(ptr ${args[0]!.name}, double ${args[1]!.name}, ptr ${args[2]!.name}, ptr ${args[3]!.name})`,
+      );
+      host.emitPendingCheck();
+      return { name: raw, type: e.type };
+    }
     if (e.fn === "http.resWriteEarlyHintsCb") {
       host.declare(`declare void @${entry}(ptr, ptr, ptr)`);
       B.line(

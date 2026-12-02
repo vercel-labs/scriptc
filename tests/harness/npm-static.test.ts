@@ -1668,7 +1668,10 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
       refused,
       { package: "escape-string-regexp", status: "static" },
     ]);
-    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001", "SC2013"]);
+    // The refused package would run in a Node island (the auto policy islands
+    // it), so coverage reports it in the island section instead of keeping the
+    // fatal SC2013 diagnostic.
+    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001"]);
     expect(alone.diagnostics[0]?.[1]).toContain("implicitly has an 'any' type");
     expect(beside.diagnostics).toEqual(alone.diagnostics);
     expect(beside.preflightFailed).toBe(alone.preflightFailed);
@@ -2016,6 +2019,27 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     },
     180_000,
   );
+
+  // 2471: a package whose internal CLASS HERITAGE reads a getter-table
+  // export through a require binding — @vercel/drives' api-client.js shape.
+  // api-client.js installs its table by naming it (`module.exports = T`)
+  // and tcm-client.js through __toCommonJS(T); both extend BaseClient from
+  // a sibling getter-table module, so the heritage clause resolves like a
+  // plain `exports.BaseClient = BaseClient` export.
+  test("bundler-emitted CJS 2471-getter-table-heritage compiles statically and byte-matches Node", async () => {
+    const entry = join(fixturesRoot, "npm/cases/2471-getter-table-heritage/main.ts");
+    const { coverage } = analyze(entry, { npmStatic: ["gtheritage"] });
+    expect(coverage.npmStatic).toEqual([{ package: "gtheritage", status: "static" }]);
+    expect(coverage.preflightFailed).toBe(false);
+    expect(coverage.diagnostics).toHaveLength(0);
+    const binary = await buildStatic(entry, ["gtheritage"]);
+    const [nodeRes, nativeRes] = await Promise.all([
+      runBinary("node", [entry]),
+      runBinary(binary, []),
+    ]);
+    expect(nativeRes.stdout.toString("utf8")).toBe(nodeRes.stdout.toString("utf8"));
+    expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+  }, 180_000);
 
   /* ── 2556-2557: esbuild's __toESM interop around EXTERNAL (unbundled)
    * dependencies ─ the wrapper erases (the recognized helper pads down to
@@ -2498,12 +2522,14 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
   // workspace installers copy members into node_modules), so detection
   // reads the workspace ROOT's "workspaces" globs instead. The member is
   // UNTYPED: its implicit-any module error (the import-site 7016) must
-  // never gate. Package-specific diagnostics retain the workspace attribution.
+  // never gate. The auto policy islands the member, so coverage reports it
+  // in npmStatic (refused, with the workspace attribution) instead of the
+  // fatal SC2013 diagnostic.
   test("a copied workspace member classifies identically to a symlinked one", () => {
     const { coverage } = analyze(join(fixturesRoot, "npm/cases/workspace-copied/main.ts"));
     expect(coverage.preflightFailed).toBe(false);
     const all = JSON.stringify(coverage.diagnostics);
-    expect(all).toContain("wscopied");
+    expect(JSON.stringify(coverage.npmStatic)).toContain("wscopied");
     expect(all).not.toContain("nothing installed resolves");
     expect(all).not.toContain("implicitly has an 'any' type");
   }, 120_000);

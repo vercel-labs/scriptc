@@ -11,6 +11,7 @@ import {
   CHILDSTREAM_T,
   CHILDWRITER_T,
   DYN,
+  F64,
   type IrExpr,
   type IrType,
   STRING,
@@ -63,6 +64,29 @@ export function lowerChildMethodCall(
       type: VOID,
       loc,
     };
+  }
+  // child.removeAllListeners([event]) and
+  // child.listenerCount(event[, listener]): Node's ChildProcess extends
+  // EventEmitter, and the runtime keeps one live list per event for both
+  // lanes. Lower them through the checked-dynamic child dispatch (the same
+  // code the JavaScript lane uses), so a typed program compiles them and
+  // answers Node's removals and counts — including the listener filter.
+  const listenerArgs = name === "listenerCount" ? 2 : 1;
+  if (
+    (name === "removeAllListeners" || name === "listenerCount") &&
+    call.arguments.nodes.length <= listenerArgs &&
+    !call.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    const invoke: IrExpr = {
+      kind: "dynInvoke",
+      recv: lowerer.lowerExprExpecting(access.expression, DYN),
+      method: name,
+      calleeName: `child.${name}`,
+      args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+      type: DYN,
+      loc,
+    };
+    return name === "listenerCount" ? lowerer.coerceToExpected(invoke, F64) : invoke;
   }
   if ((name === "on" || name === "once") && call.arguments.nodes.length === 2) {
     const evT = lowerer.typeOf(call.arguments.nodes[0]!);

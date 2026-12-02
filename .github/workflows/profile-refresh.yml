@@ -4,14 +4,14 @@ name: Profile refresh
 # matches a smaller share of the functions it describes every day, and a stale
 # profile leaves the compiler's cold code inline (11 MB more text at 85.4%
 # than with a fresh one). The release workflow collects a fresh profile on the
-# release commit; this job collects one on main every night, builds the native
-# compiler with it to report its match, and opens a pull request that replaces
-# packages/compiler/native/cli.profdata.gz.
+# release commit; this job collects one on canary every night, builds the native
+# compiler with it to report its match, and opens a pull request into canary
+# that replaces packages/compiler/native/cli.profdata.gz.
 #
-# The profile is collected with the committed layout, the one builds on main
+# The profile is collected with the committed layout, the one builds on canary
 # lay the compiler out with (scripts/refresh-cli-layout.mjs). A profile
 # collected with a fresh layout would describe functions partitioned unlike
-# the committed layout's and match fewer of the functions builds on main
+# the committed layout's and match fewer of the functions builds on canary
 # compile, so refreshing the layout is a separate change.
 #
 # The repository accepts only signed commits on every branch, and a commit
@@ -22,9 +22,11 @@ name: Profile refresh
 # it, so the branch is always that commit plus the profile.
 #
 # Changes made with the repository's default token do not start workflows, so
-# a pull request this job opens with it carries no CI run. Configure a
-# PROFILE_REFRESH_TOKEN secret (a fine-grained token with contents and pull
-# request write access) to have the pull request run CI as any other.
+# a push to the pull request's branch with it carries no CI run. After it
+# points the branch at the commit it made, the job dispatches CI on that branch
+# itself -- the workflow_dispatch scripts/ci-review-gate.mjs uses, with the
+# built-in token (hence actions: write) -- so the pull request's required checks
+# run on the commit it shows.
 on:
   schedule:
     # Nightly, off the hour so the run does not start with every other job.
@@ -34,6 +36,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # Dispatching CI on the pull request's branch (below) is an actions write.
+  actions: write
 
 # One refresh at a time. A manual run restarts a nightly one rather than
 # collecting beside it.
@@ -53,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: main
+          ref: canary
           persist-credentials: false
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
@@ -83,13 +87,17 @@ jobs:
       - name: Replace the committed profile
         run: cp "$RUNNER_TEMP/cli-profile/cli.profdata.gz" packages/compiler/native/cli.profdata.gz
       # A profile that does not build or does not read fails here, on the
-      # refresh that produced it, rather than in the pull request or in main's
+      # refresh that produced it, rather than in the pull request or in canary's
       # CI. The build also prints the match the pull request describes. `tee`
       # reports its own status, so the step sets pipefail to keep the build's:
       # a build that fails after printing its summary has to fail the refresh.
       - name: Build the native compiler with the refreshed profile
         env:
           SCRIPTC_NATIVE_PROFILE_CHECK: "1"
+          # The build writes the record beside the profile it verified, so the
+          # refresh commits both together and the mismatch guard has a record
+          # to judge later builds against.
+          SCRIPTC_NATIVE_PROFILE_RECORD: ${{ runner.temp }}/cli.profdata.json
         run: |
           set -o pipefail
           pnpm build:native-compiler 2>&1 | tee "$RUNNER_TEMP/profile-check.log"
@@ -98,8 +106,13 @@ jobs:
           GH_TOKEN: ${{ secrets.PROFILE_REFRESH_TOKEN || github.token }}
         run: |
           set -euo pipefail
-          if git diff --quiet -- packages/compiler/native/cli.profdata.gz; then
-            echo "the committed profile is unchanged"
+          record=packages/compiler/native/cli.profdata.json
+          # Nothing to commit when neither the profile nor its record moved. The
+          # build writes the record to $RUNNER_TEMP, so it is compared to the
+          # committed one rather than to the working tree (today's profile has
+          # no record, and `cmp` then reports a difference as it should).
+          if git diff --quiet -- packages/compiler/native/cli.profdata.gz && cmp -s "$RUNNER_TEMP/cli.profdata.json" "$record"; then
+            echo "the committed profile and its record are unchanged"
             exit 0
           fi
           summary=$(grep -m1 '^native compiler profile: ' "$RUNNER_TEMP/profile-check.log" || true)
@@ -112,20 +125,26 @@ jobs:
           # has it, and the scratch branch starts with the branch's name.
           ref="repos/$GITHUB_REPOSITORY/git/ref"
           head=$(git rev-parse HEAD)
-          # The commit: the checked-out commit of main plus the profile, made
+          # The commit: the checked-out commit of canary plus the profile, made
           # by GitHub on a scratch branch that this step removes again.
           scratch="$branch-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh api --method POST "$refs" -f ref="refs/heads/$scratch" -f sha="$head" > /dev/null
           trap 'gh api --method DELETE "$refs/heads/$scratch" > /dev/null || true' EXIT
           base64 -w0 "$profile" > "$RUNNER_TEMP/profile.b64"
+          base64 -w0 "$RUNNER_TEMP/cli.profdata.json" > "$RUNNER_TEMP/record.b64"
           jq -n --rawfile contents "$RUNNER_TEMP/profile.b64" \
-            --arg repository "$GITHUB_REPOSITORY" --arg branch "$scratch" --arg head "$head" --arg path "$profile" '{
+            --rawfile recordContents "$RUNNER_TEMP/record.b64" \
+            --arg repository "$GITHUB_REPOSITORY" --arg branch "$scratch" --arg head "$head" \
+            --arg path "$profile" --arg record "$record" '{
               query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
               variables: { input: {
                 branch: { repositoryNameWithOwner: $repository, branchName: $branch },
                 expectedHeadOid: $head,
                 message: { headline: "Refresh the native compiler profile" },
-                fileChanges: { additions: [{ path: $path, contents: $contents }] }
+                fileChanges: { additions: [
+                  { path: $path, contents: $contents },
+                  { path: $record, contents: $recordContents }
+                ] }
               } }
             }' > "$RUNNER_TEMP/commit.json"
           # The request carries the whole profile and its answer can be lost.
@@ -143,30 +162,39 @@ jobs:
           verified=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit" --jq .commit.verification.verified)
           test "$verified" = true || { echo "commit $commit is not signed"; exit 1; }
           # Point the pull request's branch at it. An open pull request keeps
-          # its number and shows the new profile on the new commit of main.
+          # its number and shows the new profile on the new commit of canary.
           if gh api "$ref/heads/$branch" > /dev/null 2>&1; then
             gh api --method PATCH "$refs/heads/$branch" -f sha="$commit" -F force=true > /dev/null
           else
             gh api --method POST "$refs" -f ref="refs/heads/$branch" -f sha="$commit" > /dev/null
           fi
-          if gh pr list --head "$branch" --state open --json number --jq '.[].number' | grep -q .; then
+          PR=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$PR" ]; then
             echo "updated the open pull request"
-            exit 0
+          else
+            {
+              echo "Refreshes \`packages/compiler/native/cli.profdata.gz\` on canary with"
+              echo '`node scripts/refresh-cli-profile.mjs --tsc-ts <tsc-ts checkout> --context-sensitive`,'
+              echo "using the committed layout."
+              echo
+              echo "A build of this commit with the refreshed profile reports:"
+              echo
+              echo '```'
+              echo "$summary"
+              echo '```'
+              echo
+              echo "Collected by the nightly profile refresh:"
+              echo "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            } > "$RUNNER_TEMP/pr-body.md"
+            gh pr create --base canary --head "$branch" \
+              --title "Refresh the native compiler profile" \
+              --body-file "$RUNNER_TEMP/pr-body.md"
+            PR=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')
           fi
-          {
-            echo "Refreshes \`packages/compiler/native/cli.profdata.gz\` on main with"
-            echo '`node scripts/refresh-cli-profile.mjs --tsc-ts <tsc-ts checkout> --context-sensitive`,'
-            echo "using the committed layout."
-            echo
-            echo "A build of this commit with the refreshed profile reports:"
-            echo
-            echo '```'
-            echo "$summary"
-            echo '```'
-            echo
-            echo "Collected by the nightly profile refresh:"
-            echo "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          } > "$RUNNER_TEMP/pr-body.md"
-          gh pr create --base main --head "$branch" \
-            --title "Refresh the native compiler profile" \
-            --body-file "$RUNNER_TEMP/pr-body.md"
+          # A push made with the repository's default token starts no workflow,
+          # so the pull request's branch would carry no CI run and the required
+          # checks would never go green. Dispatch CI on the branch itself, with
+          # the built-in token: the run reports its checks on the commit the
+          # pull request shows, and CI's `sha` input makes it a no-op if the
+          # branch has moved on since this run.
+          GH_TOKEN="${{ github.token }}" gh workflow run ci.yml --ref "$branch" -f pr="$PR" -f sha="$commit"

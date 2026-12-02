@@ -1,5 +1,5 @@
 {
-  "note": "Stripped --optimization=release executable sizes (bytes) of the programs tests/harness/runtime-dce-guard.test.ts compiles, recorded on Linux x64 with the 0.4.17 LLVM helper and a Zig 0.16-built linux-x64-gnu pack. A change that grows one of them past the allowance records the new size here, so the growth shows up as a diff in review.",
+  "note": "Stripped --optimization=release executable sizes (bytes) of the programs tests/harness/runtime-dce-guard.test.ts compiles, recorded on Linux x64 with the 0.4.17 LLVM helper and a Zig 0.16-built linux-x64-gnu pack. A change that grows one of them past the allowance records the new size here, so the growth shows up as a diff in review. http-plain's entry was raised for the commit that links the x509/TLS-verifier units wherever TLS links: scr_x509.o and scr_tls_x509.o (~110 KB) join every TLS-linking program so tls.connect's checkServerIdentity can verify the peer certificate, and the entry now records the resulting size.",
   "allowance": {
     "percent": 2,
     "bytes": 2048
@@ -12,7 +12,7 @@
       "http-signal": 1178040,
       "abort-controller": 1503272,
       "inspect-stack": 816272,
-      "http-plain": 1550840,
+      "http-plain": 1663064,
       "http-iterate": 972568
     }
   }

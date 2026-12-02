@@ -1079,7 +1079,14 @@ static inline const ScrDynTypedArrayOps *scr_dyn_typed_ref_array_ops(const ScrDy
              : d->v.typed_ref.array;
 }
 
-/* BORROWED member lookup on a SCR_DYN_OBJ; NULL when the key is absent. */
+/* BORROWED own-member lookup on a SCR_DYN_OBJ; NULL when the key is absent.
+ * Own DATA properties answer their value. An own ACCESSOR answers this
+ * object model's placeholder for it (the undefined value): it is present,
+ * but a reader that wants its value must take a semantic Get
+ * (scr_dyn_option_read) so the getter runs with the right receiver, exactly
+ * once per read. A member a class view synthesizes is not an own property of
+ * the view and answers NULL. This is the lookup compiler-emitted presence
+ * probes call, so it deliberately never runs code. */
 ScrDyn *scr_dyn_obj_get(const ScrDyn *d, const char *key, size_t key_len);
 /* A member read for the iterator protocols (next/return): a property Get
  * (accessors run once, as Node's does), a compiled generator's own method
@@ -2395,6 +2402,16 @@ ScrDyn *scr_dyn_obj_read(const ScrDyn *d, const char *key, size_t key_len);
  * owned. */
 ScrDyn *scr_dyn_obj_read_with_receiver(const ScrDyn *d, const char *key, size_t key_len,
                                        const ScrDyn *receiver);
+/* A runtime reader's semantic read of an OPTION object: an own data property
+ * answers directly (the fast path), an own accessor runs its getter with the
+ * option object as receiver, an inherited member is found on the prototype
+ * chain the same way, an exotic object answers through its own trap (a
+ * Proxy's get), and a checked-dynamic typed reference is materialized first.
+ * Missing members answer the undefined value. +1, or NULL with the exception
+ * pending, so a throwing getter stays catchable where the runtime call is.
+ * Runtime-internal: no compiler-emitted caller, so the compiler-facing ABI
+ * is unchanged. */
+ScrDyn *scr_dyn_option_read(const ScrDyn *options, const char *key, size_t key_len);
 /* A compiler-emitted read site with a constant key keeps one of these in
  * zero-initialized thread-local storage: the entry position where the key
  * was last found as an own data property and a reference to the interned

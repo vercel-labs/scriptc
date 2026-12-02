@@ -22,8 +22,14 @@ import { execFile } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { expect, test } from "vitest";
+import { beforeEach, expect, test } from "vitest";
 import { compile } from "@scriptc/compiler";
+import { skipUnownedCanaryTest, suiteCosts } from "./shard.js";
+
+// This file splits its cases only when the canary runner shards it;
+// every other lane runs it whole (tests/harness/shard.ts).
+const testCosts = suiteCosts(import.meta.filename);
+beforeEach((context) => skipUnownedCanaryTest(context, testCosts));
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../..");

@@ -360,14 +360,24 @@ bool scr_process_emit_signal(ScrStr *name) {
   ScrSigReg *reg = scr_sig_regs;
   while (reg && reg->sig != sig) reg = reg->next;
   if (!reg || reg->n == 0) return false;
-  size_t n = reg->n;
-  ScrSigListener *snap = calloc(n, sizeof *snap);
+  // Only the emitted NAME's listeners run: several names share one signal
+  // number (SIGABRT and SIGIOT, and every unknown SIG* name in the
+  // unwatched slot), and Node keys listeners by the event name, so an emit
+  // leaves the other names' listeners untouched.
+  size_t n = 0;
+  ScrSigListener *snap = calloc(reg->n, sizeof *snap);
   if (!snap) scr_events_oom();
-  for (size_t i = 0; i < n; i++) {
-    snap[i] = reg->ls[i];
-    scr_dyn_retain(snap[i].cb);
-    scr_str_retain(snap[i].name);
-    if (snap[i].onceState != NULL) snap[i].onceState->refs++;
+  for (size_t i = 0; i < reg->n; i++) {
+    if (!scr_str_eq(reg->ls[i].name, name)) continue;
+    snap[n] = reg->ls[i];
+    scr_dyn_retain(snap[n].cb);
+    scr_str_retain(snap[n].name);
+    if (snap[n].onceState != NULL) snap[n].onceState->refs++;
+    n++;
+  }
+  if (n == 0) {
+    free(snap);
+    return false;
   }
   for (size_t i = 0; i < n; i++) {
     if (!scr_exc_pending()) {

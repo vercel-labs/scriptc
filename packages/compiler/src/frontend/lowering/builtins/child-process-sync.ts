@@ -6,6 +6,7 @@ import {
   type ChildEvalStep,
   encodingNameValue,
   lowerChildArgsArg,
+  lowerDynamicInput,
   windowsOnlyOption,
   withChildArgsCheck,
 } from "./child-process.js";
@@ -122,6 +123,9 @@ export function lowerExecSyncCall(
   // empty stdin — immediate EOF), Node's exact reading of the member.
   let input: IrExpr = emptyStr;
   let hasInput: IrExpr = boolLit(false, loc);
+  // A checked-dynamic input's stdio[0] refusal: Node raises it after every
+  // other option is known, so it rides the launch's checks.
+  let inputCheck: IrStmt | null = null;
   let cwd: IrExpr = emptyStr;
   let hasEnv: IrExpr = boolLit(false, loc);
   let envPairs: IrExpr = emptyPairs;
@@ -330,17 +334,18 @@ export function lowerExecSyncCall(
           optionSteps.push(5);
           break;
         case "input": {
-          // string | undefined, Node's exact member semantics: the
-          // undefined arm means the option is ABSENT (no stdin pipe),
-          // "" pipes EMPTY stdin (the child reads immediate EOF). A
-          // union-typed value re-reads for the presence test (the
-          // readOpt discipline), so only pure reads qualify — the
-          // `options?.input` shape verbatim.
+          // Node's exact member semantics: the undefined arm means the
+          // option is ABSENT (no stdin pipe), "" pipes EMPTY stdin (the
+          // child reads immediate EOF). A union-typed value re-reads for
+          // the presence test (the readOpt discipline), so only pure reads
+          // qualify — the `options?.input` shape verbatim. A
+          // checked-dynamic value follows Node's stdio[0] rule: truthy
+          // means present (a string carries the text; anything else is
+          // refused after the launch's other checks), falsy means absent.
           if (lowerer.typeOf(m.value).flags & ts.TypeFlags.Undefined) {
             // `input: undefined` — Node treats the member as absent.
             break;
           }
-          optionSteps.push(3, 4);
           const it = lowerer.mapTypeOf(lowerer.typeOf(m.value));
           const uTag = it?.kind === "union" ? lowerer.armTag(it.unionId, UNDEFINED_T) : -1;
           const sTag = it?.kind === "union" ? lowerer.armTag(it.unionId, STRING) : -1;
@@ -352,6 +357,7 @@ export function lowerExecSyncCall(
                 "the undefined test re-reads the expression — bind the input to a const first",
               );
             }
+            optionSteps.push(3, 4);
             const read = lowerer.lowerExpr(m.value);
             hasInput = {
               kind: "unionIsTag",
@@ -387,7 +393,36 @@ export function lowerExecSyncCall(
             };
             break;
           }
-          input = lowerer.lowerExprExpecting(m.value, STRING);
+          // The LOWERED value decides a checked-dynamic member: `any` has
+          // no mapped type of its own, and an assertion keeps the value's
+          // own kind. Node's stdio[0] rule applies there (see
+          // lowerDynamicInput), with the type refusal raised only after the
+          // launch's other checks.
+          const readValue = lowerer.lowerExpr(m.value);
+          if (readValue.type.kind === "dyn") {
+            const dynamic = lowerDynamicInput(lowerer, m.value, readValue, loc);
+            optionSteps.push({
+              effect: {
+                kind: "seqExpr",
+                stmts: dynamic.stmts,
+                result: numLit(0, loc),
+                type: F64,
+                loc,
+              },
+            });
+            input = dynamic.input;
+            hasInput = dynamic.hasInput;
+            inputCheck = dynamic.check;
+            break;
+          }
+          if (isUnitType(readValue.type)) {
+            // A null or undefined value is an ABSENT option; the expression
+            // still evaluates for its side effects.
+            if (!isSafeToDiscard(readValue)) optionSteps.push({ effect: readValue });
+            break;
+          }
+          optionSteps.push(3, 4);
+          input = lowerer.coerceInto(m.value, readValue, STRING);
           hasInput = boolLit(true, loc);
           break;
         }
@@ -763,6 +798,7 @@ export function lowerExecSyncCall(
       order,
       shellAdaptArgs ?? undefined,
       shellPathRef ?? undefined,
+      inputCheck === null ? undefined : [inputCheck],
     );
   };
   if (condEnvSpread !== null && optionSteps.some((step) => typeof step === "object")) {

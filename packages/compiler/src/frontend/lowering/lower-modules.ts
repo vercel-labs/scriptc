@@ -23,11 +23,7 @@ import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-f
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
 import { bindingSource } from "../binding-source.js";
 import type { Lowerer } from "./lowerer.js";
-import {
-  sharedInitFlagStores,
-  sharedModulePlans,
-  sharedModuleRegistrations,
-} from "./lower-shared-modules.js";
+import { sharedModulePlans, sharedModuleRegistrations } from "./lower-shared-modules.js";
 import { dirname as dirnamePath, resolve as resolvePath } from "node:path";
 import {
   packageNameOfPath,
@@ -4568,7 +4564,7 @@ function registerRequireDeclBindings(
   // a done flag; lowerRequireDeclaration sets it once the require returns.
   if (
     ts.isIdentifier(decl.name) &&
-    (list.flags & ts.NodeFlags.Const) !== 0 &&
+    (list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0 &&
     isJsSourceFile(sf) &&
     decl.initializer !== undefined &&
     requireSpecOf(decl.initializer) !== null
@@ -5340,7 +5336,6 @@ export function lowerFileInit(
         stmt,
         deferred ? [deferred] : lowerer.lowerStmts([stmt]),
       );
-      if (lowerer.sharedInitFlags.size > 0) stmtIr.push(...sharedInitFlagStores(lowerer, stmt));
       // Mixin instantiations created while THIS statement lowered (a class
       // expression's heritage is such a call) evaluate at this statement,
       // so their declaration-time code lands here, before the statement's

@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-symbol-in-namespace-key/lib.ts",
+  "<repo>/tests/corpus/class-symbol-in-namespace-key/main.ts"
+ ],
+ "diags": []
+}

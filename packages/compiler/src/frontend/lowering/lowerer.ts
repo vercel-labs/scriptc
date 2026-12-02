@@ -76,6 +76,7 @@ import {
   type AdmittedOpinion,
   isJsSourceFileName,
   jsArrayFieldAppendOwner,
+  jsCallArgumentImplementationParameter,
   jsFieldDeclaringClass,
   jsStoresWrittenValue,
   jsWritableBindingDeclaration,
@@ -174,7 +175,12 @@ import {
 import { discoverWasmModules, type WasmModuleReport } from "../../wasm/discover.js";
 import { encodeBase64 } from "../../wasm/base64.js";
 import { resolveRequireRuntime } from "../runtime-resolve.js";
-import { isInstalledPackagePath, projectDtsRuntimeSibling } from "../resolve.js";
+import {
+  isInstalledPackagePath,
+  projectDeclarationSiblingOf,
+  projectDtsRuntimeSibling,
+} from "../resolve.js";
+import { jsRuntimeExportOf } from "../js-runtime-exports.js";
 import { lowerKeyObjectCall, lowerKeyObjectFromCall } from "./builtins/key-object.js";
 import { lowerX509Call, refuseX509DynValues } from "./builtins/x509.js";
 import { lowerCertificateCall } from "./builtins/certificate.js";
@@ -912,6 +918,7 @@ import {
   isParseArgsDynCheckerType,
   lowerVarDeclList,
   lowerVarDecl,
+  rawCallAnswer,
   lowerSwitch,
   lowerTry,
   lowerExprStatement,
@@ -4018,7 +4025,7 @@ export class Lowerer {
   readonly registeredClassSymbols = new Map<string, ts.Symbol>();
   /** Symbol-key identities by description, in resolution order (the slot
    * ordinals of key-table keys — symbolKeyOf). */
-  readonly symbolFieldIdentities = new Map<string, ts.Symbol[]>();
+  readonly symbolFieldIdentities = new Map<string, (ts.Symbol | string)[]>();
   readonly httpClientFnBindings = new Map<ts.Symbol, HttpClientFnBinding>();
   streamPropMutatedSyms: Set<ts.Symbol> | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
@@ -5445,6 +5452,12 @@ export class Lowerer {
   /** Export names ES-module importers bind from each CommonJS module; null
    * entries bind every name (lower-exprs.ts esmBoundNamesOf). */
   cjsEsmBoundNames: Map<ts.SourceFile, Set<string> | null> | null = null;
+  /** The builtin members the program's sources write ("Owner member"),
+   * collected once by builtinMemberMayBeWritten: a static answer (a typeof
+   * fold, a namespace member read) must not stand in for a member the
+   * program replaced. Owned by the lowerer, not a weak collection keyed by
+   * it: the self-compiled compiler must not hand the class over as a key. */
+  builtinWrittenMemberKeys: ReadonlySet<string> | null = null;
   /** The module whose ES-module link first copied each changing data export. */
   readonly cjsLinkedDataModules = new Map<ts.Symbol, ts.SourceFile>();
   /** Interned `%iter.drain.<n>` helpers (classIteratorDrainCall): one per
@@ -5864,6 +5877,10 @@ export class Lowerer {
    * (noteDeferredRefusal), one per statement. Warnings, so they leave with
    * the divergences and never fail the build. */
   readonly deferredRefusalWarnings: ScrDiagnostic[] = [];
+  /** The statements of a JavaScript source whose compile fence stays a BUILD
+   * ERROR (refuseFenceDeferral): a top-level statement that always runs, or a
+   * check whose answer is a run-time fact, has no fence to defer to. */
+  readonly hardFenceStmts = new Set<ts.Node>();
   /** SC6016 warnings: `value as unknown as T` where T is a layout type the
    * value's static type cannot have (noteCastThroughUnknown), one per cast.
    * The cast is still checked when it runs; the warning names it first. */
@@ -6582,6 +6599,10 @@ export class Lowerer {
       checkedTable("sharedModuleWarnings", () => this.sharedModuleWarnings.length),
       checkedTable("islandWorkerWarnings", () => this.islandWorkerWarnings.length),
       checkedTable("deferredRefusalWarnings", () => this.deferredRefusalWarnings.length),
+      // A statement whose fence stays a build error (refuseFenceDeferral):
+      // read after lowering to decide the fence reports, so a unit that adds
+      // one lowers again rather than replaying a record.
+      checkedTable("hardFenceStmts", () => this.hardFenceStmts.size),
       checkedTable("castThroughUnknownWarnings", () => this.castThroughUnknownWarnings.length),
       // Node island call sites hold literals of the unit's IR that lowering's
       // end rewrites to module tree paths (nodeIslandRecord): a unit that adds
@@ -6954,6 +6975,10 @@ export class Lowerer {
     "importsNodeApi",
     "importsDiagnosticsChannel",
     "inspectTablesTouched",
+    // The builtin members the program's sources write (builtinMemberMayBeWritten):
+    // a pure function of the modules, computed once and read again when a unit
+    // replays.
+    "builtinWrittenMemberKeys",
     // The census of the program's writes on the global object, a pure
     // function of its modules, read again when a unit replays.
     "globalObjectWrites",
@@ -9316,7 +9341,13 @@ export class Lowerer {
     const namespaceImport = this.checker
       .getSymbolAtLocation(receiver)
       ?.declarations.find(ts.isNamespaceImport);
-    if (namespaceImport === undefined) return null;
+    if (namespaceImport === undefined) {
+      // A binding holding a dynamic import's namespace (`const m = await
+      // import("./d13.js")`): the binding's mapped type names the module.
+      const type = this.mapTypeOf(this.typeOf(receiver));
+      const source = type?.kind === "moduleNs" ? this.sourceFileOfModuleNamespace(type) : null;
+      return source === null ? null : this.moduleExportSymbolOf(source, ident.text, symbol);
+    }
     const stmt = namespaceImport.parent?.parent;
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) return null;
     const dep = this.facts.importedModule(
@@ -9376,6 +9407,44 @@ export class Lowerer {
     name: string,
     symbol: ts.Symbol,
   ): ts.Symbol | null {
+    // A project JavaScript module beside a declaration is ONE module to the
+    // checker, whose exports are the declaration's — value re-exports
+    // included. Node runs the JavaScript: the export the name reaches there
+    // is the module's own statement, following the runtime import graph
+    // (js-runtime-exports.ts). Only the checker's answer for a module with
+    // no sibling declaration (or a CommonJS module's export table) is left.
+    if (
+      !module.isDeclarationFile &&
+      !isCjsJsFile(module, this.program) &&
+      projectDeclarationSiblingOf(tsgoPath(module.fileName)) !== null
+    ) {
+      const runtime = jsRuntimeExportOf(
+        {
+          checker: this.checker,
+          resolveImport: (from, specifier) => this.facts.importedModule(from, specifier),
+          isCjsModule: (source) => isCjsJsFile(source, this.program),
+        },
+        module,
+        name,
+      );
+      // The JavaScript provides no such export (or its star exports
+      // disagree, which the module's own link rejects): the declaration
+      // beside it cannot substitute for the implementation Node loads.
+      if (runtime === null || runtime.conflict === true) return null;
+      // An export list's local name is an ALIAS symbol: the storage and
+      // body belong to the declaration it names.
+      let exported = runtime.symbol;
+      for (let hop = 0; hop < 16 && exported !== null; hop++) {
+        if ((exported.flags & ts.SymbolFlags.Alias) === 0) break;
+        const next = this.checker.getAliasedSymbol(exported);
+        if (next === undefined || next === exported) break;
+        exported = next;
+      }
+      // Provided, but the syntax names no single declaration (an anonymous
+      // default): the checker's table below is the only other answer, and
+      // its callers reject a declaration-only symbol.
+      if (exported !== null) return exported !== symbol ? exported : null;
+    }
     const moduleSymbol = this.checker.getSymbolAtLocation(module);
     if (moduleSymbol === undefined) return null;
     // The RESOLVED export table: a star re-export (`export * from
@@ -11323,7 +11392,10 @@ export class Lowerer {
         return undefined;
       });
     }
-    if (widened.size === 0) return;
+    // The propagation below also carries a return the call-argument scan
+    // widened (analyzeJsCallArgumentParameters) into the functions that
+    // forward it, so it runs whenever either set has an entry.
+    if (widened.size === 0 && this.jsWidenedReturnDecls.size === 0) return;
     // The value a widened binding holds flows into the bindings that store
     // it (`var out = key`) and into the functions that return it (`return
     // key`). Both slots are fixed when the declaration or signature is
@@ -11531,6 +11603,168 @@ export class Lowerer {
     }
   }
 
+  /** The JavaScript parameters an admitted TS2739 call argument reaches
+   * (jsCallArgumentImplementationParameter): a value missing properties its
+   * parameter's declared type requires is legal JavaScript, and Node passes
+   * it as it is, so the parameter's storage follows the value and every
+   * read of a missing property answers undefined (checked-dynamic
+   * storage). This runs with the other pre-collection scans because
+   * paramShape fixes each parameter's storage while collectProgram builds
+   * its signature. A callee declared only in a declaration file widens the
+   * runtime sibling's parameter; a callee with no JavaScript implementation
+   * never reached this pass because preflight did not admit its site. */
+  analyzeJsCallArgumentParameters(parts: FileParts[]): void {
+    if (!this.admittedOpinions.some((site) => site.code === 2739)) return;
+    const files = parts.map((part) => part.sf);
+    for (const { sf } of parts) {
+      if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
+      if (this.checkedJsFile(sf)) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+        for (const argument of node.arguments?.nodes ?? []) {
+          if (!this.opinionAtNode(argument, 2739)) continue;
+          const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
+          if (parameter === null) continue;
+          const symbol = this.checker.getSymbolAtLocation(parameter.name);
+          if (symbol === null || symbol === undefined) continue;
+          this.runtimeOptionalBindingTypes.set(symbol, DYN);
+          this.jsWidenedBindings.add(symbol);
+          // A local the function initializes from the parameter carries the
+          // caller's value too (`const b = value.b`): its inferred slot must
+          // not convert a missing property back to the documented type.
+          if (parameter.parent !== undefined)
+            this.widenLocalsReadingParameter(parameter.parent, symbol);
+          // The function's result follows the values its callers pass too:
+          // a return that reads the widened parameter answers what the
+          // caller supplied, so the checker's inferred (or documented)
+          // return slot cannot convert it back (declaredReturnTypeInner).
+          const owner = parameter.parent;
+          if (
+            owner !== undefined &&
+            ts.isSignatureDeclaration(owner) &&
+            this.returnsValueReadingParameter(owner, symbol)
+          )
+            this.jsWidenedReturnDecls.add(owner);
+        }
+        return undefined;
+      });
+    }
+  }
+
+  /** Local bindings `fn` initializes from a read of the widened parameter
+   * `symbol` (directly or through another such local): each carries the
+   * caller's value, so its storage follows the value too. */
+  private widenLocalsReadingParameter(fn: ts.Node, symbol: ts.Symbol): void {
+    if (!ts.isSourceFile(fn) && (fn as { body?: ts.Node }).body === undefined) return;
+    const body = (fn as { body?: ts.Node }).body;
+    if (body === undefined) return;
+    const carried = new Set<ts.Symbol>([symbol]);
+    const reads = (expression: ts.Node): boolean => {
+      let hit = false;
+      const walk = (node: ts.Node): void => {
+        if (hit) return;
+        if (ts.isIdentifier(node)) {
+          const found = this.checker.getSymbolAtLocation(node);
+          if (found !== undefined && carried.has(found)) {
+            hit = true;
+            return;
+          }
+        }
+        if (ts.isFunctionLike(node)) return;
+        ts.forEachChild(node, walk);
+      };
+      walk(expression);
+      return hit;
+    };
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node) && node !== fn) return;
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer !== undefined
+      ) {
+        const local = this.checker.getSymbolAtLocation(node.name);
+        if (local !== undefined && !carried.has(local) && reads(node.initializer)) {
+          carried.add(local);
+          this.runtimeOptionalBindingTypes.set(local, DYN);
+          this.jsWidenedBindings.add(local);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(body);
+  }
+
+  /** Whether `fn` returns a value that reads the parameter `symbol`: a
+   * missing property of the caller's value is undefined, which the typed
+   * return slot would convert and throw on instead of answering it.
+   * Returns inside nested functions are not this function's. */
+  private returnsValueReadingParameter(fn: ts.SignatureDeclaration, symbol: ts.Symbol): boolean {
+    if (
+      !ts.isFunctionDeclaration(fn) &&
+      !ts.isMethodDeclaration(fn) &&
+      !ts.isArrowFunction(fn) &&
+      !ts.isFunctionExpression(fn)
+    )
+      return false;
+    if (fn.asteriskToken !== undefined || fn.body === undefined) return false;
+    const carried = new Set<ts.Symbol>([symbol]);
+    const ownedByFn = (node: ts.Node): boolean => {
+      let owner: ts.Node | undefined = node.parent;
+      while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+      return owner === fn;
+    };
+    const reads = (expression: ts.Node): boolean => {
+      let hit = false;
+      const walk = (node: ts.Node): void => {
+        if (hit) return;
+        if (ts.isIdentifier(node)) {
+          const found = this.checker.getSymbolAtLocation(node);
+          if (found !== undefined) {
+            if (carried.has(found)) {
+              hit = true;
+              return;
+            }
+            // A local constant initialized from a read of the parameter (or
+            // of another such binding) carries the value it read: `const b =
+            // value.b; return b;` answers the caller's missing property too.
+            const declaration = found.valueDeclaration;
+            if (
+              declaration !== undefined &&
+              ts.isVariableDeclaration(declaration) &&
+              ts.isIdentifier(declaration.name) &&
+              declaration.initializer !== undefined &&
+              ownedByFn(declaration)
+            ) {
+              carried.add(found);
+              if (reads(declaration.initializer)) {
+                hit = true;
+                return;
+              }
+            }
+          }
+        }
+        if (ts.isFunctionLike(node)) return;
+        ts.forEachChild(node, walk);
+      };
+      walk(expression);
+      return hit;
+    };
+    if (ts.isArrowFunction(fn) && !ts.isBlock(fn.body)) return reads(fn.body);
+    let found = false;
+    const visit = (node: ts.Node): void => {
+      if (found) return;
+      if (ts.isFunctionLike(node) && node !== fn) return;
+      if (ts.isReturnStatement(node)) {
+        if (node.expression !== undefined && reads(node.expression)) found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(fn.body);
+    return found;
+  }
+
   /** A JavaScript `let`/`var` binding assigned a value its declared type
    * does not admit (`let t = parseInt(s); if (isNaN(t)) t = undefined`):
    * TypeScript types the binding from its initializer and reports the
@@ -11591,6 +11825,119 @@ export class Lowerer {
         ) {
           const setterParam = this.resolveValueSymbol(node.name);
           if (setterParam) this.jsWidenedBindings.add(setterParam);
+          return undefined;
+        }
+        // A binding initialized by a call whose callee answers a raw JS
+        // value (`var out = process(u)`, where `process` returns an array
+        // literal holding a reused binding) takes checked-dynamic storage:
+        // the checker inferred its union from the callee's spelling, but
+        // the call lowers at that raw result, and a typed slot converts on
+        // extraction (`out[0]` throws where Node reads the element). Covers
+        // `var`, `let` and `const` locals and module bindings alike.
+        if (
+          !checked &&
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.initializer !== undefined &&
+          !node.type &&
+          !hasJsTypeAnnotation(node)
+        ) {
+          const symbol = this.resolveValueSymbol(node.name);
+          if (
+            symbol &&
+            !this.runtimeOptionalBindingTypes.has(symbol) &&
+            rawCallAnswer(this, node.initializer)
+          )
+            widenBinding(symbol);
+        }
+        // A later ASSIGNMENT of a value read through an UNTYPED receiver
+        // (`var lane = u.lane & -1; …; lane = pendingQueue.callback`) stores
+        // whatever that read answered: the checker's type for the binding
+        // describes only its initializer, so the binding takes
+        // checked-dynamic storage. The prepass owns this decision (a carried
+        // void answer reaches the same binding; widening here covers it, so
+        // the lowering's initializer rule keeps only what this does not).
+        // Compound assignments (`+=`, `|=`) and destructuring targets keep
+        // their declared lowering: their result is derived arithmetically or
+        // destructured structurally, not stored as a new value.
+        if (
+          !checked &&
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(node.left)
+        ) {
+          const target = this.resolveValueSymbol(node.left);
+          const decl = target?.valueDeclaration;
+          if (
+            target &&
+            decl !== undefined &&
+            (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) &&
+            isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName) &&
+            !this.checkedJsFile(ts.getSourceFileOfNode(decl))
+          ) {
+            const declared = this.checker.getTypeOfSymbol(target);
+            if (
+              jsTypeIsTyped(declared) &&
+              (declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
+            ) {
+              let rhs: ts.Expression = node.right;
+              while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
+              const receiver =
+                ts.isPropertyAccessExpression(rhs) || ts.isElementAccessExpression(rhs)
+                  ? rhs.expression
+                  : ts.isCallExpression(rhs)
+                    ? rhs.expression
+                    : undefined;
+              if (receiver !== undefined) {
+                const receiverType = this.checker.getTypeAtLocation(receiver);
+                if (
+                  (receiverType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
+                  !this.runtimeOptionalBindingTypes.has(target)
+                )
+                  widenBinding(target);
+              }
+            }
+          }
+          // Fall through: the rules below own the rest of the assignment
+          // analysis (a void-typed member call the reassignment answers at
+          // run time, and the general JavaScript storage widening). The
+          // match above covers every assignment in unchecked JavaScript,
+          // so returning here would skip them.
+        }
+        // A `for (x of u.list)` head without a declaration writes each
+        // element of an untyped iterable into the binding (`x`): same rule.
+        if (
+          !checked &&
+          ts.isForOfStatement(node) &&
+          !ts.isVariableDeclarationList(node.initializer)
+        ) {
+          let target: ts.Node = node.initializer;
+          while (ts.isParenthesizedExpression(target)) target = target.expression;
+          if (ts.isIdentifier(target)) {
+            const symbol = this.resolveValueSymbol(target);
+            const decl = symbol?.valueDeclaration;
+            if (
+              symbol &&
+              decl !== undefined &&
+              (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) &&
+              isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName) &&
+              !this.checkedJsFile(ts.getSourceFileOfNode(decl))
+            ) {
+              const declared = this.checker.getTypeOfSymbol(symbol);
+              const source = this.checker.getTypeAtLocation(
+                ts.isParenthesizedExpression(node.expression)
+                  ? node.expression.expression
+                  : node.expression,
+              );
+              if (
+                jsTypeIsTyped(declared) &&
+                (declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 &&
+                (source.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 &&
+                !this.runtimeOptionalBindingTypes.has(symbol)
+              )
+                widenBinding(symbol);
+            }
+          }
           return undefined;
         }
         // A `for (k in obj)` head writes the key string into its binding,
@@ -15568,6 +15915,7 @@ export class Lowerer {
     // collected, since their storage is fixed there.
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
+      this.analyzeJsCallArgumentParameters(parts);
       this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
@@ -16417,6 +16765,7 @@ export class Lowerer {
       // collected, since their storage is fixed there.
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
+        this.analyzeJsCallArgumentParameters(parts);
         this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();
@@ -17750,6 +18099,11 @@ export class Lowerer {
       )
     )
       this.deferredRefusalWarnings.push(diag);
+  }
+
+  /** Keep `stmt`'s compile fence a build error in a JavaScript source. */
+  refuseFenceDeferral(stmt: ts.Node): void {
+    this.hardFenceStmts.add(stmt);
   }
 
   /** SC6016 for a double assertion whose target layout the source's static

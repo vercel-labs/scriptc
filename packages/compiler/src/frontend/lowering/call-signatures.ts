@@ -676,7 +676,9 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     if (type.kind === "dyn") return { type: DYN, mode: "dynRest" };
     // Tuple-typed rest params don't map to an array; generic rest is the
     // generic path's business. Anything non-array here is unmappable.
-    if (type.kind !== "array") lowerer.badType(param.name, restTs);
+    if (type.kind !== "array") {
+      lowerer.badType(param.name, restTs);
+    }
     return { type, mode: "rest" };
   }
   if (param.initializer) {
@@ -803,6 +805,27 @@ export function paramShapes(
     const tsType = symbol
       ? lowerer.checker.getTypeOfSymbol(symbol)
       : lowerer.typeOf(declParam.name);
+    // An any[]/unknown[] parameter of a package instance maps as the
+    // checked-dynamic array, the JavaScript fallback's unknown[]: the value
+    // is whatever the caller passes, and its length/index still lower. A
+    // rest parameter takes the variadic dyn ABI instead — the instance
+    // receives its surplus arguments as one dyn array, as the declaration's
+    // own shape and the type mapper already do. Published JavaScript
+    // packages write both shapes (`...partialArgs: any[]`, `array: any[]`)
+    // and these instances are what their call sites reach.
+    if (
+      declParam.dotDotDotToken &&
+      lowerer.mapTypeOf(tsType) === null &&
+      (isAnyArrayType(tsType, lowerer.checker) ||
+        // A JavaScript rest parameter the checker typed bare `any` (a
+        // declaration without an element type) gathers its surplus
+        // arguments as one dyn array too; there is no element type to
+        // build a typed slot from.
+        ((tsType.flags & ts.TypeFlags.Any) !== 0 &&
+          isJsSourceFile(ts.getSourceFileOfNode(declParam))))
+    ) {
+      return { type: DYN, mode: "dynRest" };
+    }
     // A call-site instantiation whose concrete argument type does not map
     // is that argument's blocker: name it there, with its concrete type,
     // rather than as the declaration's unbound type parameter.

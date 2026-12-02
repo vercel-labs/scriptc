@@ -3358,7 +3358,20 @@ export function lowerDynMemberAssignment(
   const loc = locOf(expr);
   const target = expr.left as ts.ElementAccessExpression | ts.PropertyAccessExpression;
   const reference = dynMemberReference(lowerer, target, recv, loc);
-  const raw = lowerer.lowerExpr(expr.right);
+  // In UNCHECKED JavaScript the stored value is whatever the program
+  // computed, and a checked-dynamic member slot holds it unconverted: build
+  // it AT that destination. Lowering it without one takes the checker's
+  // static type and converts on the way in (`q.callbacks = [updateLane]`
+  // with a reused var holding a callback throws "expected number at $, got
+  // function" — react-dom's processUpdateQueue), where Node stores it.
+  // TypeScript and checked JavaScript keep their destination conversion:
+  // the checker's type there is the program's contract, not a hint.
+  const uncheckedJs =
+    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    !lowerer.checkedJsFile(ts.getSourceFileOfNode(expr));
+  const raw = uncheckedJs
+    ? lowerer.lowerExprExpecting(expr.right, DYN)
+    : lowerer.lowerExpr(expr.right);
   const value: IrExpr =
     raw.type.kind === "void"
       ? {

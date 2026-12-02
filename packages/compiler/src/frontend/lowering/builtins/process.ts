@@ -3,6 +3,8 @@ import {
   processListenerAdd,
   processListenerRemove,
   processListenersValue,
+  processOnceListener,
+  processOnceRecord,
 } from "../process-reflection.js";
 import { keyedHelperName } from "../stable-names.js";
 import { stdinKeypressListener } from "./readline.js";
@@ -2804,24 +2806,43 @@ export function lowerProcessMethodCall(
           ? name
           : { kind: "dynCheck" as const, value: name, type: STRING, loc };
       const cb = lowerDiagnosticsSubscriber(lowerer, call.arguments.nodes[1]!);
-      const native: IrExpr = {
-        kind: "libCall",
-        fn: isOff ? "process.offSignal" : isPrepend ? "process.prependSignal" : "process.onSignal",
-        args: isOff
-          ? [signal, cb]
-          : isPrepend
-            ? [signal, cb]
-            : [signal, cb, boolLit(member === "once", loc)],
-        type: VOID,
-        loc,
-      };
       // The reflection shadow process.listeners reads (process-reflection.ts):
       // updated at the same registration site, before the native call (no
       // user code runs between them).
-      const shadow = isOff
-        ? processListenerRemove(lowerer, signal, cb, loc)
-        : processListenerAdd(lowerer, signal, cb, loc);
-      return { kind: "seqExpr", stmts: [shadow], result: native, type: VOID, loc };
+      if (isOff) {
+        // The helper splices the shadow entry and removes the runtime
+        // registration it names (the callback, or a once listener's
+        // wrapper).
+        return processListenerRemove(lowerer, signal, cb, loc);
+      }
+      const stmts: IrStmt[] = [];
+      let registered: IrExpr = cb;
+      if (member === "once") {
+        // A once listener leaves the runtime registry when it fires; its
+        // wrapper drops the shadow record at the same moment, so the shadow
+        // never keeps a fired listener.
+        const wrapper = lowerer.declareHiddenLocal("%processOnceListener", DYN);
+        stmts.push({
+          kind: "varDecl",
+          localId: wrapper.id,
+          init: processOnceListener(lowerer, signal, cb, loc),
+          loc,
+        });
+        stmts.push(processOnceRecord(lowerer, signal, varRef(wrapper.id, DYN, loc), cb, loc));
+        registered = varRef(wrapper.id, DYN, loc);
+      } else {
+        stmts.push(processListenerAdd(lowerer, signal, cb, loc));
+      }
+      const native: IrExpr = {
+        kind: "libCall",
+        fn: isPrepend ? "process.prependSignal" : "process.onSignal",
+        args: isPrepend
+          ? [signal, registered]
+          : [signal, registered, boolLit(member === "once", loc)],
+        type: VOID,
+        loc,
+      };
+      return { kind: "seqExpr", stmts, result: native, type: VOID, loc };
     }
     if (event !== "exit" && event !== "beforeExit") {
       lowerer.noLowering(`process.${member}("${event}", ...)`, call.arguments.nodes[0]!);

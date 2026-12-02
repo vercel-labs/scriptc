@@ -92,9 +92,11 @@ static void hp_cleanup(void) {
     /* A fetch unit adopted its table, and the native object releases it
      * (the collector frees both when the handle is unreachable). */
     if (slots[i].owns_props) scr_dyn_release(slots[i].props);
-    /* A fetch entry never retained its handle, so there is nothing to
-     * release (and the slot's pointer may already name a freed object). */
-    if (hp_fetch_tag(slots[i].tag)) continue;
+    /* An adopted table (the fetch classes and the X509 certificate) belongs
+     * to its native object, which releases it with itself: the slot kept a
+     * weak pointer and retained nothing, so the handle must not be released
+     * again here — a certificate still held at exit would be freed twice. */
+    if (!slots[i].owns_props) continue;
     hp_orig[slots[i].tag]->release(slots[i].ptr);
   }
   free(slots);
@@ -1257,3 +1259,9 @@ void scr_dyn_handle_props_check(ScrDyn *value, ScrStr *consumer) {
   hp_seen_free(&seen);
   if (found) hp_refuse(consumer);
 }
+
+#if defined(SCR_HANDLE_PROPS_TEST)
+/* Test-only: run the thread-exit cleanup now, as a thread's exit does, so a
+ * test can check what it releases while the handle is still held. */
+void scr_dyn_handle_props_cleanup_for_test(void) { hp_cleanup(); }
+#endif

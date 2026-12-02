@@ -441,6 +441,7 @@ import { builtinConstructorNames, builtinConstructorText } from "./held-construc
 import { fenceDatePrototypeWriteCall } from "./expressions/property-access.js";
 import { lowerFetchDispatcherHook } from "./fetch-dispatcher.js";
 import { withClassInitFlag } from "./cycle-initialization.js";
+import { missingNamespaceMemberValue } from "./missing-namespace-member.js";
 
 const ZLIB_STREAM_METHODS: ReadonlySet<string> = new Set(["flush", "params", "close", "reset"]);
 
@@ -2697,8 +2698,17 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     // x.toFixed()).
     lowerer.stdlibMemberFence(expr.expression);
     // The npm METHOD-CALL chokepoint: a call on a package-typed receiver
-    // in a static build — attributed to the package.
-    lowerer.npmMemberFence(expr.expression);
+    // in a static build — attributed to the package. A name the JavaScript
+    // module does not export, called through its namespace object, is not a
+    // package value: the callee is undefined and Node's TypeError names it
+    // (the dyn call below).
+    if (
+      !(
+        ts.isPropertyAccessExpression(expr.expression) &&
+        missingNamespaceMemberValue(lowerer, expr.expression) !== null
+      )
+    )
+      lowerer.npmMemberFence(expr.expression);
     // The chalk shape: a FUNCTION carrying properties
     // (`Object.assign(identity, { bold })`, typed `F & { bold: F }`) —
     // a callable-record hybrid this representation doesn't model yet.

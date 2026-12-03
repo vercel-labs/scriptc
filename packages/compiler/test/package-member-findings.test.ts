@@ -137,3 +137,53 @@ console.log(data.value);
     expect(effect).toBeLessThan(retained);
   });
 });
+
+describe("package member reachability review regressions", () => {
+  test("a deferred package object member's body contributes its field reads", async () => {
+    const text = await ir(
+      `
+export interface Widget { id: number; extra: string; render(): void }
+export declare function make(): Widget;
+export interface Api { run(): string }
+export const api: Api = {
+  run(): string { return make().extra; },
+};
+`,
+      `import { api, make } from "pkg";
+console.log(make().id);
+console.log(api.run());
+`,
+    );
+    expect(text).toContain('"id"');
+    expect(text).toContain('"extra"');
+  });
+
+  test("a value returned through an unknown return type keeps its toJSON hook", async () => {
+    const text = await ir(
+      ROW_PACKAGE,
+      `import { makeRow } from "pkg";
+console.log(makeRow().value);
+function wrap(): unknown { return makeRow(); }
+console.log(JSON.stringify(wrap()));
+`,
+    );
+    expect(text).toContain('"toJSON"');
+    const records = [...text.matchAll(/\{"id":"([^"]+)","fields":\[(.*?)\]\}/g)];
+    expect(records.length).toBeGreaterThan(0);
+    for (const [, , fields] of records) expect(fields).not.toBe("");
+  });
+
+  test("JSON.stringify of a nullable array widens its record element", async () => {
+    const text = await ir(
+      ROW_PACKAGE,
+      `import { makeRow, type Row } from "pkg";
+console.log(makeRow().value);
+const rows: (Row | null)[] = [makeRow(), null];
+console.log(JSON.stringify(rows));
+`,
+    );
+    expect(text).toContain('"toJSON"');
+    const records = [...text.matchAll(/\{"id":"([^"]+)","fields":\[(.*?)\]\}/g)];
+    for (const [, , fields] of records) expect(fields).not.toBe("");
+  });
+});

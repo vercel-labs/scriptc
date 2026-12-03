@@ -313,7 +313,7 @@ class ReachabilityWalker {
   private drainBodies(): void {
     while (this.pendingBodies.length > 0) {
       const node = this.pendingBodies.pop()!;
-      this.walk(node);
+      this.walk(node, true);
     }
   }
 
@@ -418,10 +418,13 @@ class ReachabilityWalker {
     this.pendingBodies.push(decl);
   }
 
-  private walk(node: ts.Node): void {
+  /** `reachedBody` walks a deferred package object member because reachable
+   * code demanded it: the member must not be deferred again (its body is
+   * what contributes the field reads). */
+  private walk(node: ts.Node, reachedBody = false): void {
     if (this.walkedNodes.has(node)) return;
+    if (!reachedBody && this.isDeferredPackageMethod(node)) return;
     this.walkedNodes.add(node);
-    if (this.isDeferredPackageMethod(node)) return;
 
     if (ts.isPropertyAccessExpression(node)) {
       this.reachSymbol(node.expression);
@@ -434,6 +437,10 @@ class ReachabilityWalker {
     } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       this.seedCall(node);
       this.reachSymbol(node.expression);
+    } else if (ts.isReturnStatement(node)) {
+      this.seedReturnedValue(node.expression);
+    } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) {
+      this.seedReturnedValue(node.body);
     } else if (ts.isVariableDeclaration(node)) {
       this.seedDeclaration(node);
     } else if (ts.isSpreadAssignment(node) || ts.isSpreadElement(node)) {
@@ -476,11 +483,15 @@ class ReachabilityWalker {
     else if (ts.isPropertyDeclaration(node)) nameNode = node.name;
     if (nameNode === undefined || !ts.isIdentifier(nameNode)) return false;
     if (!isPackageFile(ts.getSourceFileOfNode(node), this.isStdlibFile)) return false;
-    const owner = this.checker.getTypeAtLocation(parent);
+    // The owner a demand names is the type the value is USED at — the
+    // annotated or contextual interface — not the literal's fresh type.
+    const owner = this.checker.getContextualType(parent) ?? this.checker.getTypeAtLocation(parent);
     const name = nameNode.text;
     let byName = this.deferredPackageMethods.get(name);
     if (byName === undefined) this.deferredPackageMethods.set(name, (byName = []));
-    byName.push({ type: owner, node });
+    // Discovery can meet a member more than once (a declaration walked on
+    // its own and again as its initializer's child); register it once.
+    if (!byName.some((entry) => entry.node === node)) byName.push({ type: owner, node });
     return true;
   }
 
@@ -579,6 +590,19 @@ class ReachabilityWalker {
     }
     const ret = this.checker.getReturnTypeOfSignature(signature);
     this.addFlow(ret, this.typeOf(node), site);
+  }
+
+  /** A returned value converts into the enclosing function's declared return
+   * type: an opaque one (unknown, any, object) reads the whole value, so a
+   * package record returned through it keeps every member a later
+   * destination observes. */
+  private seedReturnedValue(value: ts.Expression | undefined): void {
+    if (value === undefined) return;
+    let fn: ts.Node | undefined = value.parent;
+    while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
+    const typeNode = fn === undefined ? undefined : (fn as { type?: ts.TypeNode }).type;
+    if (typeNode === undefined || ts.isTypePredicateNode(typeNode)) return;
+    this.addFlow(this.typeOf(value), this.checker.getTypeAtLocation(typeNode), locOf(value));
   }
 
   /** Whether the callee of a call is declared in package code. */
@@ -865,10 +889,13 @@ class ReachabilityWalker {
       seen.add(id);
       this.widenType(current, reason, site);
       // Arrays, tuples and other references: their element types are data
-      // the value holds.
+      // the value holds. An element type that is a union (`(Row | null)[]`)
+      // contributes each arm: the record arm's members are the value's own.
       if (current.isTypeReference())
-        for (const arg of this.checker.getTypeArguments(current)) visit(arg, depth + 1);
-      for (const info of this.checker.getIndexInfosOfType(current)) visit(info.type, depth + 1);
+        for (const arg of this.checker.getTypeArguments(current))
+          for (const part of this.constituents(arg)) visit(part, depth + 1);
+      for (const info of this.checker.getIndexInfosOfType(current))
+        for (const part of this.constituents(info.type)) visit(part, depth + 1);
       for (const prop of this.checker.getPropertiesOfType(current)) {
         const propType = this.checker.getTypeOfSymbol(prop);
         if (this.checker.getCallSignatures(propType).length > 0) continue;

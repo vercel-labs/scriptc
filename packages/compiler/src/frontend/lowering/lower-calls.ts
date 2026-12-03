@@ -12766,20 +12766,12 @@ function lowerObjectEnumerationOverRecord(
             : null;
         }
         if (valueT.kind === "union" && vt.kind !== "union") {
+          const lift = lowerer.widthLiftPlan(vt, valueT);
+          if (lift) return lowerer.applyWidthLift(lift, value, valueT, loc);
           const tag = lowerer.armTag(valueT.unionId, vt);
           if (tag >= 0) {
             return { kind: "unionWrap", unionId: valueT.unionId, tag, value, type: valueT, loc };
           }
-          // A field value the element union has no arm for, but which
-          // WIDTH-LIFTS into one: a concrete record field enumerated
-          // against a checker-typed element that is a shared record's
-          // union of layouts (a table of metric definitions whose value
-          // type is the declared `counter | histogram` shape, a settings
-          // map whose declared value type is the option record). The
-          // lift picks the arm and copies the value into it — the same
-          // conversion coerceToExpected applies at a union slot.
-          const lift = lowerer.widthLiftPlan(vt, valueT);
-          if (lift) return lowerer.applyWidthLift(lift, value, valueT, loc);
         }
         return null;
       };

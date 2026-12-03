@@ -257,6 +257,7 @@ import {
   strandedCoercionTrap,
   recordUnionRouteHelper,
   recordUnionWrapHelper,
+  discriminatedSingleArmRetagHelper,
   unionRetagHelper,
   narrowedArmHelper,
   checkedNarrowCall,
@@ -21174,6 +21175,56 @@ export class Lowerer {
       return expr;
     }
     if (expr.type.kind === "union") {
+      // A single-record-arm union (like `{ kind: "callValue", ... } | undefined`)
+      // carries no IR discriminant of its own; when the site's checker type
+      // proves its literal discriminant belongs to a different arm of the
+      // discriminated destination than its structural identity match, route that
+      // arm directly to its semantic owner.
+      const fromDef = this.unions.get(expr.type.unionId);
+      const toDef = this.unions.get(expected.unionId);
+      if (
+        fromDef &&
+        toDef &&
+        fromDef.discriminant === undefined &&
+        toDef.discriminant !== undefined
+      ) {
+        let recTag = -1;
+        let singleRecord = true;
+        for (let i = 0; i < fromDef.arms.length; i++) {
+          const arm = fromDef.arms[i]!;
+          if (isUnitType(arm)) continue;
+          if (arm.kind === "record" && recTag < 0) recTag = i;
+          else {
+            singleRecord = false;
+            break;
+          }
+        }
+        if (singleRecord && recTag >= 0) {
+          const identity = this.armTag(expected.unionId, fromDef.arms[recTag]!);
+          if (identity >= 0) {
+            const ownerTag = this.siteDiscriminantOwnerTag(expected, toDef);
+            if (ownerTag !== undefined && ownerTag !== identity) {
+              const singleHelper = discriminatedSingleArmRetagHelper(
+                this,
+                expr.type.unionId,
+                expected.unionId,
+                recTag,
+                ownerTag,
+                expr.loc,
+              );
+              if (singleHelper) {
+                return {
+                  kind: "call",
+                  callee: singleHelper,
+                  args: [expr],
+                  type: expected,
+                  loc: expr.loc,
+                };
+              }
+            }
+          }
+        }
+      }
       // A DIFFERENT union flowing into this slot: re-tag at runtime when
       // every arm maps (unionRetagHelper); anything unmappable falls
       // through to requireExactShape's SC2003.
@@ -21258,10 +21309,46 @@ export class Lowerer {
       return expr;
     }
     const tag = this.armTag(expected.unionId, expr.type);
-    if (tag >= 0 && expr.type.kind === "record" && expr.kind !== "recordLit") {
-      const helper = this.recordUnionWrapHelper(expr.type, expected.unionId, expr.loc);
-      if (helper)
-        return { kind: "call", callee: helper, args: [expr], type: expected, loc: expr.loc };
+    if (tag >= 0 && expr.type.kind === "record") {
+      const def = this.unions.get(expected.unionId);
+      const knownTag =
+        expr.kind === "unionNarrow" && expr.unionId === expected.unionId && expr.tag === tag;
+      if (!knownTag && def?.discriminant !== undefined) {
+        let ownerTag: number | undefined;
+        if (expr.kind === "recordLit") {
+          const field = expr.fields.find((f) => f.name === def.discriminant!.field)?.value;
+          const literal =
+            field &&
+            (field.kind === "strLit" || field.kind === "numLit" || field.kind === "boolLit")
+              ? field.value
+              : undefined;
+          ownerTag =
+            literal === undefined
+              ? undefined
+              : def.discriminant.cases.find((c) => c.values.includes(literal))?.tag;
+        } else {
+          ownerTag = this.siteDiscriminantOwnerTag(expected, def);
+        }
+        if (ownerTag !== tag) {
+          if (ownerTag !== undefined) {
+            const arm = def.arms[ownerTag];
+            const inner = arm ? this.widthLiftPlan(expr.type, arm) : null;
+            if (arm && inner) {
+              return {
+                kind: "unionWrap",
+                unionId: expected.unionId,
+                tag: ownerTag,
+                value: this.applyWidthLift(inner, expr, arm, expr.loc),
+                type: expected,
+                loc: expr.loc,
+              };
+            }
+          }
+          const lift = this.widthLiftPlan(expr.type, expected);
+          if (lift && (lift.how === "discriminantWrap" || lift.how === "discriminantRoute"))
+            return this.applyWidthLift(lift, expr, expected, expr.loc);
+        }
+      }
     }
     if (tag < 0) {
       // A derived class flowing into a union with a base-class arm widens
@@ -21590,6 +21677,34 @@ export class Lowerer {
     loc: SrcLoc,
   ): IrExpr | null {
     return strandedCoercionTrap(this, expr, expected, loc);
+  }
+
+  /** When the current coercion site's checker type fixes the discriminant
+   * property of `def` to literal values that all belong to one arm of `def`,
+   * returns that arm's tag; otherwise undefined. */
+  private siteDiscriminantOwnerTag(
+    expected: IrType & { kind: "union" },
+    def: IrUnionDef,
+  ): number | undefined {
+    const discriminant = def.discriminant;
+    if (
+      !discriminant ||
+      this.slotSiteNode === null ||
+      this.slotSiteType === null ||
+      !typeEquals(this.slotSiteType, expected)
+    )
+      return undefined;
+    const siteType = this.checker.getNonNullableType(this.typeOf(this.slotSiteNode));
+    const prop = this.checker.getPropertyOfType(siteType, discriminant.field);
+    const vals = prop ? literalValues(this.checker.getTypeOfSymbol(prop)) : null;
+    if (!vals || vals.length === 0) return undefined;
+    const matchedTags = new Set<number>();
+    for (const val of vals) {
+      const owner = discriminant.cases.find((c) => c.values.includes(val));
+      if (!owner) return undefined;
+      matchedTags.add(owner.tag);
+    }
+    return matchedTags.size === 1 ? [...matchedTags][0] : undefined;
   }
 
   recordUnionWrapHelper(

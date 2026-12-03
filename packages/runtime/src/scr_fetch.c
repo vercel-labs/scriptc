@@ -4146,6 +4146,9 @@ struct SfTransform {
   /* The abort request's outcome between SFT_ABORT_DONE and
    * SFT_ABORT_SETTLE: a rejection reason (+1), or NULL to fulfill. */
   ScrDyn *abort_settle_error;
+  /* The close's readable-side error (+1) carried from SFT_CLOSE_DONE to
+   * SFT_CLOSE_SETTLE, where the sink's finish settles. */
+  ScrDyn *close_settle_error;
   ScrDyn *pending_abort_reason;
   bool pending_abort_was_erroring;
   bool backpressure;
@@ -4196,6 +4199,7 @@ static void sf_transform_release(SfTransform *t) {
   scr_promise_release(t->pending_abort);
   scr_dyn_release(t->pending_abort_reason);
   scr_dyn_release(t->abort_settle_error);
+  scr_dyn_release(t->close_settle_error);
   scr_promise_release(t->bp_change);
   scr_promise_release(t->finish);
   scr_dyn_release(t->write_error);
@@ -4263,6 +4267,7 @@ enum {
   SFT_WRITE_DONE,
   SFT_WRITE_CONTINUE,
   SFT_CLOSE_DONE,
+  SFT_CLOSE_SETTLE,
   SFT_ABORT_DONE,
   SFT_START,
   SFT_CANCEL_DONE,
@@ -4748,8 +4753,22 @@ static void sf_transform_step(SfTransform *t, int op) {
         sf_stream_close(r);
       }
       sft_finish_pull(t);
-      if (error) sf_reject_promise_reason(t->finish, error);
-      else scr_promise_fulfill_void(t->finish);
+      /* Node resolves the sink's finish — and with it the writer's close
+       * promise — after the readable side's pending body reads settle. The
+       * close above queues a body read's settle job, so the finish takes
+       * the next microtask: the read's continuation keeps its place ahead
+       * of the writer's. */
+      t->close_settle_error = error; /* the field owns the reference */
+      sf_transform_defer(t, SFT_CLOSE_SETTLE, 1);
+      return;
+    }
+    case SFT_CLOSE_SETTLE: {
+      ScrDyn *error = t->close_settle_error;
+      t->close_settle_error = NULL;
+      if (t->finish && scr_promise_is_pending(t->finish)) {
+        if (error) sf_reject_promise_reason(t->finish, error);
+        else scr_promise_fulfill_void(t->finish);
+      }
       if (t->in_flight_close) sfw_finish_close(t, error);
       scr_dyn_release(error);
       return;

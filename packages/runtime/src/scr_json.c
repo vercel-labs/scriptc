@@ -25016,9 +25016,15 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
       size_t field;
       return scr_typed_ref_record_field(record, key, &field) && record->has(v->v.typed_ref.ptr, field);
     }
-    if (scr_dyn_typed_ref_array_ops(v) &&
-        (scr_typed_ref_is_length(key) || scr_typed_ref_canonical_index(key->data, key->len, &index)))
-      return scr_typed_ref_array_has_own(v, key);
+    if (scr_dyn_typed_ref_array_ops(v)) {
+      if (scr_typed_ref_is_length(key) ||
+          scr_typed_ref_canonical_index(key->data, key->len, &index))
+        return scr_typed_ref_array_has_own(v, key);
+      /* A named member (a class field, a property added to the instance)
+       * lives in the live array's own tables: ask those directly. Rebuilding
+       * the whole view for every method read costs one copy of the array. */
+      return scr_arr_has_named_key(v->v.typed_ref.ptr, (ScrStr *)key);
+    }
     /* The capsule's view is rebuilt from its native source on every check:
      * a property added, deleted or redefined there since the last check has
      * to answer exactly as Node's one object would. */

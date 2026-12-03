@@ -329,8 +329,9 @@ export interface CcOptions {
    * unit's only code that reaches the stream unit (a program that can reach
    * a message's Symbol.asyncIterator). */
   httpBodyIter?: boolean;
-  /** SCR_ASSERT_INSPECT_OPS: scr_inspect.c installs scr_insp_dyn for
-   * assert.ifError (the unit's constructor keeps the dyn renderer alive). */
+  /** SCR_ASSERT_INSPECT_OPS: scr_inspect.c carries the scr_insp_dyn table for
+   * assert.ifError, installed by scr_inspect_install() from main() (the
+   * table keeps the dyn renderer alive). */
   assertIfErrorDyn?: boolean;
   /** SCR_FS_STREAM_SIGNAL: fs.ReadStream and fs.WriteStream apply their
    * options' `signal` (a program whose stream options can hold one). */
@@ -602,6 +603,9 @@ export interface LibArchiveOptions {
   regex?: boolean;
   assert?: boolean;
   inspect?: boolean;
+  /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
+   * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
+  assertIfErrorDyn?: boolean;
   consoleOptions?: boolean;
   symbol?: boolean;
   bigint?: boolean;

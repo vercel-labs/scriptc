@@ -2579,7 +2579,12 @@ export class LlEmitter {
   private readonly sourcePathMap: ((file: string) => string) | undefined;
   /** The name a source file EMITS as (sourcePathMap), or the path read. */
   emittedSourceFile(file: string): string {
-    return this.sourcePathMap === undefined ? file : this.sourcePathMap(file);
+    // Called through a local: a function-valued member called as a method
+    // (`this.sourcePathMap(file)`) hands the emitter to the callee as its
+    // receiver, which makes the emitter a dynamic value in the compiler's own
+    // build (self-compile budget, neverDynamicClasses).
+    const map = this.sourcePathMap;
+    return map === undefined ? file : map(file);
   }
   /** The frame name of the function being emitted (frameNameOf). */
   currentFrameName: string | undefined = undefined;

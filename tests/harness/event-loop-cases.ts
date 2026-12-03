@@ -70,6 +70,16 @@ export const eventLoopCases: EventLoopCase[] = [
     },
   },
   {
+    title: "typed stdio: a 'data' chunk is a Buffer and concatenates as UTF-8 text",
+    fixture: "stdin-data-concat.ts",
+    script: { writes: [{ delayMs: 0, data: "hi\n" }], end: true },
+  },
+  {
+    title: "typed stdio: off('data') removes a listener before input arrives",
+    fixture: "stdin-off-data.ts",
+    script: { writes: [{ delayMs: 0, data: "abcdef" }], end: true },
+  },
+  {
     title: "typed stdio: read(undefined) evaluates its argument, its throw included",
     fixture: "stdin-read-argument.ts",
     script: { writes: [{ delayMs: 0, data: "abc" }], end: true },

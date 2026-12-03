@@ -6648,6 +6648,21 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return { kind: "object", className: "%Error" };
   }
+  // Intl.ResolvedNumberFormatOptions and the `{ type, value }` part records
+  // of formatToParts — the runtime builds them (scr_intl.c) as checked-dynamic
+  // records, so the TYPE maps to dyn: properties read through the
+  // checked-dynamic path instead of fencing as an unmapped stdlib interface.
+  if (
+    psym !== undefined &&
+    (psymName === "ResolvedNumberFormatOptions" ||
+      psymName === "NumberFormatPart" ||
+      psymName === "DateTimeFormatPart") &&
+    psym.declarations.some(
+      (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+    )
+  ) {
+    return { kind: "dyn" };
+  }
   // http.Agent / https.Agent — the Agent VALUE is a checked-dynamic
   // handle (new http.Agent lowers to the dyn handle whose members
   // dispatch through the handle ops), so the TYPE maps to dyn: a typed
@@ -8864,7 +8879,16 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
 
     // arity ABI selected by lambdaSignature. Treating an inferred any[]
     // declaration as a typed packed-array closure would bypass its boxed
-    // spread/error semantics and change coverage classification.
+    // spread/error semantics and change coverage classification. A
+    // JavaScript source rest parameter keeps the checked-dynamic function
+    // VALUE it has always had: its lifted body takes one hidden dyn array
+    // (call-signatures.ts), and giving the value a typed function type turns
+    // every store of it into a conversion with no lowering (a Set of
+    // `(...args: any[]) => T` refuses the store at compile time, where the
+    // checked-dynamic value was accepted). Calls still reach the
+    // implementation's variadic ABI through the declaration-file arm below
+    // and the call-signature shapes; only the packed-array value type stays
+    // unmapped.
     if (rest && decl !== undefined && isJsSourceFile(ts.getSourceFileOfNode(decl))) return null;
     // A fixed-tuple rest (`...args: [A, B]`, `...args: Parameters<F>` over
     // a bound F) flattens to its positional parameters. Pattern rests keep
@@ -9009,11 +9033,19 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     // node:test's default mock function type, `(...args: any[]) =>
     // undefined` (the type parameter default of mock.fn), takes the same
     // ABI: mock.fn() without an original records whatever its callers pass.
+    // A package's published declaration takes it too: es-toolkit's
+    // `(object, key, ...partialArgs: any[])` implementations and the
+    // `(...args: any[]) => any` functions they return are called with
+    // whatever a program passes, and a typed slot cannot hold that. The
+    // standard library keeps its existing paths: its callback slots such
+    // as String#replace's `(substring, ...args: any[])` have intrinsic
+    // lowerings that inspect the unmapped type.
     if (
       rest &&
       decl !== undefined &&
       (!ts.getSourceFileOfNode(decl).isDeclarationFile ||
-        isNodeTestDefaultFunctionParam(decl, ctx)) &&
+        isNodeTestDefaultFunctionParam(decl, ctx) ||
+        !ctx.isStdlibFile(ts.getSourceFileOfNode(decl))) &&
       (pt?.kind === "dyn" || (!pt && isAnyArrayType(checker.getTypeOfSymbol(p), checker)))
     ) {
       dynRest = true;

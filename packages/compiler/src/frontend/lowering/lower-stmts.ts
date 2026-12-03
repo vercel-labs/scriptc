@@ -315,7 +315,7 @@ import {
   nullishExprUnitOf,
   nullishGenericBindingUnitOf,
 } from "./binding-analysis.js";
-import { hasExplicitJsDocReturn } from "./function-returns.js";
+import { hasExplicitJsDocReturn, returnsOpenJsBinding } from "./function-returns.js";
 import { recordKeysArrayCall } from "./lower-calls.js";
 import { registerOverloadedCallableAlias } from "./call-signatures.js";
 import {
@@ -414,6 +414,7 @@ import {
   unitEffectStatements,
 } from "./lower-exprs.js";
 import { keptIdentityAssertion } from "./assertion-identity.js";
+import { jsArrayHoldsRawValue } from "./expressions/array-literals.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { lowerUnionFieldDelete, lowerUnionFieldWrite } from "./expressions/union-fields.js";
@@ -1171,7 +1172,7 @@ export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): Ir
         // the statement never runs (Node parity: the construct never
         // executed) or it reports exactly what the compile fence would
         // have said.
-        if (deferFences && lowerer.diagSink === null) {
+        if (deferFences && lowerer.diagSink === null && !lowerer.hardFenceStmts.has(stmt)) {
           const fence = lowerer.deferToRuntimeFence(diagsBefore, stmt, {
             kind: "statement",
             fallback: {
@@ -1840,6 +1841,20 @@ function jsDeclarationExpandsObject(
   );
 }
 
+/** Whether a JavaScript binding's initializer is a fresh array literal that
+ * holds a raw value (jsArrayHoldsRawValue: a jsval or checked-dynamic
+ * binding). The array keeps the dynamic value, so the binding does too
+ * instead of converting the element to the literal's inferred element type. */
+function jsArrayInitializerHoldsStoredDyn(
+  lowerer: Lowerer,
+  initializer: ts.Expression | undefined,
+): boolean {
+  if (initializer === undefined) return false;
+  let e = initializer;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  return ts.isArrayLiteralExpression(e) && jsArrayHoldsRawValue(lowerer, e);
+}
+
 /** The `var` symbol's function-scoped binding TYPE — the declared type at
  * the binding name, with the JS-source fallbacks every mutable binding
  * takes (an empty-object-literal type is checked-dynamic because tsc
@@ -1911,7 +1926,9 @@ function varBindingType(lowerer: Lowerer, nameNode: ts.Identifier): IrType | nul
     nameNode.parent.name === nameNode &&
     isJsSourceFile(ts.getSourceFileOfNode(nameNode)) &&
     (jsBindingHasOpenWrites(lowerer, nameNode.parent) ||
-      jsDeclarationExpandsObject(lowerer, nameNode.parent, type))
+      jsDeclarationExpandsObject(lowerer, nameNode.parent, type) ||
+      (!hasJsTypeAnnotation(nameNode.parent) &&
+        jsArrayInitializerHoldsStoredDyn(lowerer, nameNode.parent.initializer)))
   )
     return DYN;
   // A binding readable before its first store holds undefined until then.
@@ -3293,6 +3310,31 @@ function nestedRequireRebindPosition(decl: ts.VariableDeclaration): boolean {
     if (ts.isSourceFile(node)) return false;
   }
   return false;
+}
+
+/** Whether `init` is a call whose callee's declared result is a raw JS
+ * value (`var out = process(u)` where `process` returns an array literal
+ * holding a reused binding): the binding takes checked-dynamic storage, as
+ * the checker's inferred union describes only the callee's spelling. */
+export function rawCallAnswer(lowerer: Lowerer, init: ts.Expression): boolean {
+  let call: ts.Expression = init;
+  while (ts.isParenthesizedExpression(call)) call = call.expression;
+  if (!ts.isCallExpression(call)) return false;
+  let callee: ts.Expression = call.expression;
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  if (!ts.isIdentifier(callee)) return false;
+  const symbol = lowerer.resolveValueSymbol(callee);
+  const decl = symbol?.valueDeclaration;
+  if (decl === undefined || !ts.isSignatureDeclaration(decl)) return false;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(decl))) return false;
+  const answer = lowerer.declaredReturnType(decl, decl);
+  if (answer.kind !== "dyn" && answer.kind !== "jsval") return false;
+  // Only a callee whose body ANSWERS an open JavaScript binding (a bare
+  // reference, or an array/object literal holding one) has a result the
+  // checker's spelling undercounts. A checked-dynamic object answer with no
+  // such return (the closure of `makeCounter`, a record) converts into the
+  // checker's callable or record type faithfully and keeps its static slot.
+  return returnsOpenJsBinding(lowerer, decl);
 }
 
 function lowerVarDeclarator(
@@ -8496,7 +8538,19 @@ export function lowerVarDecl(
   if (isVarDeclared(decl) && declSymbol) {
     const fromExisting = lowerJsVarFromExisting(lowerer, decl, declSymbol);
     if (fromExisting) return fromExisting;
-    const local = hoistVarBinding(lowerer, declSymbol, decl.name);
+    // A JavaScript `var` whose initializer is an array holding a raw JS
+    // value (a jsval local, or a checked-dynamic one the checker still
+    // types narrowly) stores the checked-dynamic array: the checker's
+    // inferred element type would convert the value on the way in and
+    // throw where Node stores it (`var lane = u.lane & -1; lane = u.cb;
+    // var arr = [lane]`).
+    const rawElements =
+      decl.type === undefined &&
+      isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      !lowerer.checkedJsFile(ts.getSourceFileOfNode(decl)) &&
+      decl.initializer !== undefined &&
+      jsArrayHoldsRawValue(lowerer, decl.initializer);
+    const local = hoistVarBinding(lowerer, declSymbol, decl.name, rawElements ? DYN : undefined);
     if (!decl.initializer) return null;
     const init = lowerer.lowerExprExpecting(decl.initializer, local.type);
     return { kind: "assign", localId: local.id, value: init, loc: locOf(decl) };
@@ -9961,6 +10015,14 @@ export function hasShapeOverlayType(decl: ts.VariableDeclaration): boolean {
   return text !== null && /\/\*\*[^*]*@type\b[^*]*@scriptcShape\b/.test(text);
 }
 
+/** The `for (x of <source>)` head sources each owner writes into a name,
+ * collected by the same single walk as jsBindingWrites (a pure index over
+ * the source, so it needs no unit-journal entry). */
+const jsForOfHeadSources = new WeakMap<
+  ts.Node,
+  Map<string, { target: ts.Identifier; source: ts.Expression }[]>
+>();
+
 /** The assignments to a declaration's binding in its function (or file),
  * `=` and compound alike. Null when the name has no symbol. */
 function jsBindingWrites(
@@ -9975,7 +10037,19 @@ function jsBindingWrites(
   let writes = lowerer.jsBindingWritesByOwner.get(owner);
   if (!writes) {
     const indexed = new Map<string, ts.BinaryExpression[]>();
+    const loopHeads = new Map<string, { target: ts.Identifier; source: ts.Expression }[]>();
     ts.walkPreorder(owner, (node) => {
+      if (ts.isForOfStatement(node) && !ts.isVariableDeclarationList(node.initializer)) {
+        let target: ts.Node = node.initializer;
+        while (ts.isParenthesizedExpression(target)) target = target.expression;
+        if (ts.isIdentifier(target)) {
+          const entry = { target, source: node.expression };
+          const entries = loopHeads.get(target.text);
+          if (entries) entries.push(entry);
+          else loopHeads.set(target.text, [entry]);
+        }
+        return;
+      }
       if (
         !ts.isBinaryExpression(node) ||
         node.operatorToken.kind < ts.SyntaxKind.FirstAssignment ||
@@ -9989,10 +10063,31 @@ function jsBindingWrites(
     });
     writes = indexed;
     lowerer.jsBindingWritesByOwner.set(owner, writes);
+    jsForOfHeadSources.set(owner, loopHeads);
   }
   return (writes.get(name.text) ?? []).filter(
     (node) => lowerer.resolveValueSymbol(node.left as ts.Identifier) === symbol,
   );
+}
+
+/** Whether an UNTYPED `for (x of …)` head without a declaration writes
+ * elements of an untyped iterable into `x` (the analyseJsWidenedBindings
+ * rule): those writes store whatever the iterable answered, so a binding
+ * they reach has no static type to convert back to. */
+function jsBindingForOfHeadIsOpen(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+  name: ts.Identifier,
+): boolean {
+  const symbol = lowerer.resolveValueSymbol(name);
+  if (!symbol) return false;
+  let owner: ts.Node = decl;
+  while (owner.parent && !ts.isFunctionLike(owner) && !ts.isSourceFile(owner)) owner = owner.parent;
+  return (jsForOfHeadSources.get(owner)?.get(name.text) ?? []).some(({ target, source }) => {
+    if (lowerer.resolveValueSymbol(target) !== symbol) return false;
+    const type = lowerer.typeOf(ts.isParenthesizedExpression(source) ? source.expression : source);
+    return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  });
 }
 
 /** Whether a JavaScript binding always holds a string: the checker types it
@@ -10020,6 +10115,9 @@ export function jsBindingHasOpenWrites(lowerer: Lowerer, decl: ts.VariableDeclar
     return false;
   const candidates = jsBindingWrites(lowerer, decl, decl.name);
   if (candidates === null) return false;
+  // A `for (x of u.list)` head without a declaration is a write too, which
+  // the assignment scan above does not see.
+  if (jsBindingForOfHeadIsOpen(lowerer, decl, decl.name)) return true;
   if (
     candidates.some(
       (node) =>

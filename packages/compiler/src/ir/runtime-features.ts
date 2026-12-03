@@ -1202,6 +1202,9 @@ export const PKI_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "crypto.x509PublicKey",
   "crypto.x509Verify",
   "crypto.x509CheckPrivateKey",
+  /* The certificate's dynamic handle answers publicKey, verify and
+   * checkPrivateKey through this unit too. */
+  "crypto.x509Dyn",
   "crypto.spkacVerify",
   "crypto.spkacChallenge",
   "crypto.spkacPublicKey",
@@ -2505,13 +2508,21 @@ const RUNTIME_FEATURE_RULES = {
     fns: ["http.reqBodyStream"],
   }),
   /** assert.ifError renders a non-Error value with util.inspect's defaults.
-   * The inspect unit installs its scr_insp_dyn entry through a constructor
-   * only in the SCR_ASSERT_INSPECT_OPS build: that constructor keeps the
-   * whole dyn renderer alive through --gc-sections, so every other program
-   * (a console.log record, the regex class) links the inspected unit
-   * without it and none of the dyn tier. */
+   * The inspect unit installs its scr_insp_dyn entry only in the
+   * SCR_ASSERT_INSPECT_OPS build, and the emitter calls scr_inspect_install()
+   * from main() and the library initializer for this fact: the table is
+   * deliberately not a constructor, since .init_array is a linker GC root
+   * that would keep the whole dyn renderer in every program printing. */
   assertIfErrorDyn: rule({
     fns: ["assert.ifErrorDyn"],
+    // assert.ifError used as a VALUE — stored, passed to another function,
+    // destructured, or run through Reflect.apply/call/bind — reaches the
+    // same runtime entry through the dynamic tier, where the direct-call
+    // libCall above does not exist. The value read itself names the method.
+    libCall: (node) =>
+      node.fn === "assert.methodValue" &&
+      node.args[0]?.kind === "strLit" &&
+      node.args[0].value === "ifError",
   }),
   /** util.debounce and util.throttle (scr_util_timing.c). */
   utilTiming: rule({ fns: ["util.debounce", "util.throttle"] }),
@@ -2897,6 +2908,11 @@ const RUNTIME_FEATURE_RULES = {
           node.executor.type.params[1].params[0] !== undefined &&
           node.executor.type.params[1].params[0].kind === "dyn"
         );
+      /* Promise.reject with a checked-dynamic reason: the reason rides the
+       * promise's REF payload and the default unhandled-rejection report
+       * renders it through this build's scr_urj_reason_text. */
+      if (node.kind === "intrinsic" && node.name === "promise.reject")
+        return node.args[0] !== undefined && node.args[0].type.kind === "dyn";
       if (node.kind !== "promiseWithResolvers" || node.type.kind !== "record") return false;
       const shape = tables().records.get(node.type.shapeId);
       const promT = shape?.fields.find((f) => f.name === "promise")?.type;
@@ -2989,6 +3005,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.x509RawDer",
       "crypto.x509RawStr",
       "crypto.x509RawDyn",
+      "crypto.x509Dyn",
+      "crypto.x509IsDyn",
       "crypto.x509SerialNumber",
       "crypto.x509SignatureAlgorithm",
       "crypto.x509SignatureAlgorithmOid",

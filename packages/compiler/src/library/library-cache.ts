@@ -105,6 +105,9 @@ export interface EarlyLibraryNativeFeatures {
   /** An instanceof on an untyped value reads the class's prototype
    * (scr_dyn_class_test.c). Absent (false) otherwise. */
   classTestPrototype?: boolean;
+  /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
+   * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
+  assertIfErrorDyn?: boolean;
   /** Volatile exact-source build identity emitted from the tiny identity TU. */
   buildId?: string;
 }

@@ -274,7 +274,7 @@ struct ScrStreamState {
      * stream without _write sends each write through it. */
     ScrClosure *writev_cb;
     ScrStreamWritevInv writev_inv;
-    bool ending, finished, prefinished, final_called, finish_scheduled;
+    bool ending, finished, prefinished, final_called, finish_scheduled, final_done, prefinish_emitted;
     bool final_pending; /* _final called, its callback not yet run */
     ScrClosure *inflight_cb; /* owned or NULL */
     ScrDyn *cur_enc;         /* borrowed: the running write's encoding argument */
@@ -2996,7 +2996,7 @@ static void scr_stream_finish_maybe(ScrStream *s) {
   ScrStreamState *st = s->st;
   if (!st->w.ending || st->w.writing || st->w.err_pending || st->w.head < st->w.n ||
       st->w.finished || st->destroyed || st->w.finish_scheduled || st->w.final_pending ||
-      st->flush_pending || st->constructing) {
+      (st->flush_pending && !st->w.final_done) || st->constructing) {
     /* a pending _final/_flush callback holds the finish (Node's
      * pendingcb), as does a construction in progress */
     return;
@@ -3010,8 +3010,11 @@ static void scr_stream_finish_maybe(ScrStream *s) {
       st->flush_inv(st->flush_cb, s);
       if (scr_exc_pending()) return;
     }
-    scr_stream_emit0(s, "prefinish");
-    if (scr_exc_pending()) return;
+    if (!st->w.prefinish_emitted) {
+      st->w.prefinish_emitted = true;
+      scr_stream_emit0(s, "prefinish");
+      if (scr_exc_pending()) return;
+    }
   }
   if (!st->w.prefinished) {
     if ((st->is_transform || st->passthrough) && !st->flush_called) {
@@ -3032,8 +3035,11 @@ static void scr_stream_finish_maybe(ScrStream *s) {
       return; /* final_done resumes the finish path */
     }
     st->w.prefinished = true;
-    scr_stream_emit0(s, "prefinish");
-    if (scr_exc_pending()) return;
+    if (!st->w.prefinish_emitted) {
+      st->w.prefinish_emitted = true;
+      scr_stream_emit0(s, "prefinish");
+      if (scr_exc_pending()) return;
+    }
   }
   /* prefinish ran; without a _final the deferred afterWrites still hold
    * 'finish' (Node's pendingcb), and the last of them comes back here.
@@ -8562,8 +8568,12 @@ void scr_stream_final_done(ScrStream *s, ScrError *err /*moves*/) {
     return;
   }
   st->w.prefinished = true;
-  scr_stream_emit0(s, "prefinish");
-  if (scr_exc_pending()) return;
+  st->w.final_done = true;
+  if (!st->w.prefinish_emitted) {
+    st->w.prefinish_emitted = true;
+    scr_stream_emit0(s, "prefinish");
+    if (scr_exc_pending()) return;
+  }
   scr_stream_finish_maybe(s);
 }
 
@@ -11339,6 +11349,11 @@ ScrPromise *scr_stream_async_dispose(ScrStream *s) {
       scr_str_release(message);
       scr_str_release(error->name);
       error->name = scr_str_new("AbortError", 10);
+      /* The name is the error's own, as Node's AbortError reports it: a
+       * checked-dynamic view of a plain Error chains to Error.prototype
+       * (name "Error"), so a name that is not the class's marks itself. */
+      error->name_present = true;
+      error->name_enumerable = true;
       scr_error_set_code(error, "ABORT_ERR");
     }
     scr_stream_do_destroy(s, error);

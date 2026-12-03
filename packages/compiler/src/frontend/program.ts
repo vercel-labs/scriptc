@@ -67,6 +67,7 @@ import {
   nearestPackageType,
   nearestPkgJsonPath,
   packageImportTarget,
+  projectDeclarationSiblingOf,
   projectDtsRuntimeSibling,
   resolveBareModule,
   resolveNodeRuntimeModule,
@@ -82,6 +83,7 @@ import {
   setProjectRealm,
 } from "./resolve.js";
 import { probeNodeImportRefusal, probeNodeRequireRefusal } from "./npm.js";
+import { jsRuntimeExportOf } from "./js-runtime-exports.js";
 import { boundSpecifier, specifierBoundContextOf } from "./specifier-bounds.js";
 import type { SpecifierBoundContext } from "./specifier-bounds.js";
 import {
@@ -990,6 +992,11 @@ export interface StartupCrash {
   /** How to change the source so Node accepts it, for the build's warning
    * (SC6201). The compiled program never reads it. */
   hint?: string;
+  /** A named export Node's linker proved missing: the module Node loads and
+   * the name it does not export. A reference to that binding never
+   * evaluates — the link error precedes every module — so the lowering
+   * answers such reads as unreachable instead of refusing the program. */
+  missingExport?: { module: string; name: string };
 }
 
 /** True when a coverage mapping names one exact bare host module. TypeScript
@@ -1532,12 +1539,22 @@ function entryPackageProgramRoots7(
     )
       return null;
     const npm = resolveBareModule(from, spec, undefined, kind);
-    return npm !== null &&
-      isNpmStaticPackage(npm.packageName) &&
-      (isNodeModulesPath(npm.typesFile) || npm.workspaceDir !== undefined) &&
-      isJsSourceFileName(npm.typesFile) &&
-      npmStaticProgramFile(program, npm.typesFile) === null
-      ? tsgoPath(resolve(npm.typesFile))
+    if (npm === null || !isNpmStaticPackage(npm.packageName)) return null;
+    // A package whose declarations sit beside its runtime file (index.d.ts
+    // beside index.mjs, with an "exports" map that names no types
+    // condition) answers the types-first query with the declaration; the
+    // program compiles the runtime file the js-only pass resolves, which is
+    // the edge's JavaScript.
+    let runtimeFile = npm.typesFile;
+    if (!isJsSourceFileName(runtimeFile)) {
+      const js = resolveBareModule(from, spec, "js-only", kind);
+      if (js === null) return null;
+      runtimeFile = js.typesFile;
+    }
+    return (isNodeModulesPath(runtimeFile) || npm.workspaceDir !== undefined) &&
+      isJsSourceFileName(runtimeFile) &&
+      npmStaticProgramFile(program, runtimeFile) === null
+      ? tsgoPath(resolve(runtimeFile))
       : null;
   };
   for (const sf of program.getImplementationSourceFiles()) {
@@ -4337,6 +4354,18 @@ function isAssignmentTarget7(node: ts.Node): boolean {
  * for-in/for-of head, or an element of a destructuring pattern — through
  * parentheses and pattern containers, exactly the shapes a sloppy-mode
  * implicit global can be introduced by. */
+/** The assignment operators a write target can sit under: plain and
+ * compound assignments, plus the three logical assignments, whose SyntaxKind
+ * values do not all fall inside FirstAssignment..LastAssignment. */
+export function isAssignmentOperatorKind7(kind: ts.SyntaxKind): boolean {
+  return (
+    (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) ||
+    kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
+    kind === ts.SyntaxKind.BarBarEqualsToken ||
+    kind === ts.SyntaxKind.QuestionQuestionEqualsToken
+  );
+}
+
 export function isJsWriteTarget7(node: ts.Node): boolean {
   let cur: ts.Node = node;
   for (;;) {
@@ -4347,11 +4376,7 @@ export function isJsWriteTarget7(node: ts.Node): boolean {
       continue;
     }
     if (ts.isBinaryExpression(parent))
-      return (
-        parent.left === cur &&
-        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-      );
+      return parent.left === cur && isAssignmentOperatorKind7(parent.operatorToken.kind);
     if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
       return (
         parent.operand === cur &&
@@ -4576,6 +4601,25 @@ function voidCallResultReadDiags7(
   return diags;
 }
 
+/** The identifier is the left side of an assignment expression (through
+ * parentheses): the one strict write shape the lowering implements. */
+function isAssignmentExpressionTarget7(node: ts.Node): boolean {
+  let cur: ts.Node = node;
+  for (;;) {
+    const parent: ts.Node | undefined = cur.parent;
+    if (parent === undefined) return false;
+    if (ts.isParenthesizedExpression(parent)) {
+      cur = parent;
+      continue;
+    }
+    return (
+      ts.isBinaryExpression(parent) &&
+      parent.left === cur &&
+      isAssignmentOperatorKind7(parent.operatorToken.kind)
+    );
+  }
+}
+
 function jsUndeclaredWriteDiags(
   program: ts.Program,
   files: readonly ts.SourceFile[],
@@ -4596,18 +4640,19 @@ function jsUndeclaredWriteDiags(
         isJsWriteTarget7(node) &&
         undeclaredJsName7(checker, node)
       ) {
-        const sloppyWrite = !isStrictCode(node);
+        // A strict-mode write throws the catchable ReferenceError at the
+        // assignment, which the lowering emits for an assignment expression
+        // target (strictUndeclaredWriteExpr, expressions/binary.ts, and the
+        // statement form in lower-stmts.ts), so it reports no diagnostic.
+        // Other strict write shapes (`++`, a for-in/of initializer, a
+        // destructuring target) keep the refusal.
+        if (isStrictCode(node) && isAssignmentExpressionTarget7(node)) continue;
         const diag = unsupportedDiag(
           "SC1091",
           { file: sf.fileName, start: node.getStart(sf), end: node.end },
           `writing the undeclared name '${node.text}' in a JavaScript source`,
         );
-        // A sloppy-mode write creates the global at run time, a sloppy-only
-        // semantic the native tier does not implement: the reason lets an
-        // automatic island policy put this module in a Node island instead
-        // of refusing the build. A strict-mode write throws ReferenceError,
-        // which is an ordinary lowering gap and stays a plain refusal.
-        if (sloppyWrite) diag.reason = "implicit-global-write";
+        diag.reason = "implicit-global-write";
         diags.push(diag);
       }
       ts.forEachChild(node, (child) => {
@@ -7897,9 +7942,16 @@ function resolveImport7(
       return program.getSourceFile(json.typesFile) ?? null;
   }
   const npm = resolveNpmImport7(from.fileName, specifier, resolutionKind);
-  return npm && isNpmStaticPackage(npm.packageName)
-    ? npmStaticProgramDep(program, npm.packageName, npm.typesFile, reportMiss)
-    : null;
+  if (!npm || !isNpmStaticPackage(npm.packageName)) return null;
+  if (!isJsSourceFileName(npm.typesFile)) {
+    // Types-first resolution answered the package's declarations (a package
+    // whose "exports" map has no "types" condition, resolved to the sibling
+    // index.d.ts): the program compiles the RUNTIME entry, resolved with the
+    // js-only pass.
+    const js = resolveBareModule(from.fileName, specifier, "js-only", resolutionKind);
+    if (js !== null) return npmStaticProgramDep(program, npm.packageName, js.typesFile, reportMiss);
+  }
+  return npmStaticProgramDep(program, npm.packageName, npm.typesFile, reportMiss);
 }
 
 function resolveNpmImport7(
@@ -10484,6 +10536,9 @@ interface BadEsmImport {
   /** The module the request names: a source file, or a builtin module by
    * its name. */
   dep: ts.SourceFile | string;
+  /** Node's star-conflict failure ("contains conflicting star exports for
+   * name 'x'") rather than the generic missing-export one. */
+  conflict?: boolean;
 }
 
 interface EsmNamedImportLinkAnalysis {
@@ -10623,6 +10678,37 @@ function analyzeEsmNamedImportLinks(
     return starExport;
   };
 
+  /** Whether the module provides `name` at RUNTIME. A project JavaScript
+   * module beside a declaration is one module to the checker, whose export
+   * table is the declaration's: a value the declaration re-exports from a
+   * package must not stand in for a binding the JavaScript Node loads does
+   * not export. Node's linker reads the JavaScript's own export syntax;
+   * two star paths that disagree are its separate "conflicting star
+   * exports" failure, which names this module. */
+  const runtimeExportStatus = (
+    dep: ts.SourceFile,
+    name: string,
+  ): "present" | "missing" | "conflict" => {
+    if (
+      !dep.isDeclarationFile &&
+      !isCjsJsFile7(dep, program) &&
+      projectDeclarationSiblingOf(tsgoPath(dep.fileName)) !== null
+    ) {
+      const runtime = jsRuntimeExportOf(
+        {
+          checker,
+          resolveImport: (from, specifier) => resolveEdge(from, specifier),
+          isCjsModule: (source) => isCjsJsFile7(source, program),
+        },
+        dep,
+        name,
+      );
+      if (runtime === null) return "missing";
+      return runtime.conflict === true ? "conflict" : "present";
+    }
+    return runtimeExport(dep, name) !== undefined ? "present" : "missing";
+  };
+
   const firstMissingOf = (sf: ts.SourceFile): BadEsmImport | null => {
     // A request's target: a program ES module, or a builtin module by its
     // canonical name. Node links a builtin's named imports against the
@@ -10687,17 +10773,23 @@ function analyzeEsmNamedImportLinks(
     // more than one erased TypeScript export.
     imports.sort((a, b) => (a.local < b.local ? -1 : a.local > b.local ? 1 : 0));
     for (const request of imports) {
-      const missing =
+      // A builtin the member census does not enumerate answers null: Node's
+      // linker still decides, so only a known absent member is a missing
+      // export here.
+      const status =
         typeof request.dep === "string"
           ? builtinModuleHasMember(request.dep, "esm", request.exportName) === false
-          : runtimeExport(request.dep, request.exportName) === undefined;
-      if (missing) {
+            ? ("missing" as const)
+            : ("present" as const)
+          : runtimeExportStatus(request.dep, request.exportName);
+      if (status !== "present") {
         return {
           exportName: request.exportName,
           spec: request.spec,
           nameNode: request.nameNode,
           sf,
           dep: request.dep,
+          conflict: status === "conflict",
         };
       }
     }
@@ -10714,8 +10806,16 @@ function analyzeEsmNamedImportLinks(
       for (const element of exportClause.elements.nodes) {
         if (element.isTypeOnly) continue;
         const nameNode = element.propertyName ?? element.name;
-        if (runtimeExport(dep, nameNode.text) === undefined) {
-          return { exportName: nameNode.text, spec, nameNode, sf, dep };
+        const status = runtimeExportStatus(dep, nameNode.text);
+        if (status !== "present") {
+          return {
+            exportName: nameNode.text,
+            spec,
+            nameNode,
+            sf,
+            dep,
+            conflict: status === "conflict",
+          };
         }
       }
     }
@@ -10756,20 +10856,38 @@ function analyzeEsmNamedImportLinks(
     // The usual cause: the name is a type, which Node's type stripping
     // leaves in a plain import. A builtin module has no source file to ask.
     const dep = bad.dep;
+    const implementationMissing =
+      bad.conflict !== true &&
+      typeof dep !== "string" &&
+      !dep.isDeclarationFile &&
+      !isCjsJsFile7(dep, program) &&
+      projectDeclarationSiblingOf(tsgoPath(dep.fileName)) !== null;
     const declaresType =
+      bad.conflict !== true &&
+      !implementationMissing &&
       typeof dep !== "string" &&
       checker.getSymbolAtLocation(dep)?.getExports().get(ts.escapedSymbolName(bad.exportName)) !==
         undefined;
     return {
       crash: {
-        message: `The requested module '${bad.spec}' does not provide an export named '${bad.exportName}'`,
+        message:
+          bad.conflict === true
+            ? `The requested module '${bad.spec}' contains conflicting star exports for name '${bad.exportName}'`
+            : `The requested module '${bad.spec}' does not provide an export named '${bad.exportName}'`,
         className: "%SyntaxError",
         loc: locOf7(bad.nameNode),
-        ...(declaresType
+        ...(typeof dep === "string"
+          ? {}
+          : { missingExport: { module: dep.fileName, name: bad.exportName } }),
+        ...(implementationMissing
           ? {
-              hint: `'${bad.exportName}' is a type, and Node's type stripping keeps a plain import of it: mark it 'type' (import type { … } or import { type … }). In a project whose tsconfig.json does not set verbatimModuleSyntax, scriptc drops such imports as tsc does`,
+              hint: `the JavaScript Node loads (${typeof dep === "string" ? bad.spec : dep.fileName}) exports no '${bad.exportName}': the declaration beside it names a binding the implementation does not export. Export the binding from the implementation, or import one it does export`,
             }
-          : {}),
+          : declaresType
+            ? {
+                hint: `'${bad.exportName}' is a type, and Node's type stripping keeps a plain import of it: mark it 'type' (import type { … } or import { type … }). In a project whose tsconfig.json does not set verbatimModuleSyntax, scriptc drops such imports as tsc does`,
+              }
+            : {}),
       },
       visited,
       firstMissingOf,

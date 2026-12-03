@@ -1948,6 +1948,7 @@ static void leak_scan_record_names_nodes(void) {
 #endif
 }
 
+
 int main(void) {
   json_string_boundaries();
   record_frozen_bit();

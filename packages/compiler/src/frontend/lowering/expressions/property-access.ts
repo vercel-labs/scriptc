@@ -2,10 +2,12 @@ import { callableMemberFieldTarget } from "../callable-properties.js";
 import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { reprototypedGuard } from "../reprototyped-reads.js";
 import { lowerIteratorMemberValue } from "../iterator-prototype.js";
+import { lowerCollectionIteratorFirstValue } from "../collection-ingestion.js";
 import { widensReducedRecords } from "../function-returns.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
 import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
+import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
@@ -29,8 +31,13 @@ import {
 } from "../builtins/array-classes.js";
 import { indexedUnionArms, lowerIndexedUnionMember } from "../indexed-unions.js";
 import { keyedHelperName } from "../stable-names.js";
-import { builtinNamespaceValue, wellKnownSymbolValue } from "../builtin-namespaces.js";
+import {
+  builtinNamespaceMemberValue,
+  builtinNamespaceValue,
+  wellKnownSymbolValue,
+} from "../builtin-namespaces.js";
 import { staticallySelected } from "../static-typeof.js";
+import { builtinMemberMayBeWritten, builtinObjectOf } from "../builtin-member-writes.js";
 import { lowerWebStreamClassRead } from "../builtins/web-streams-dyn.js";
 import * as ts from "../../ts7/adapter.js";
 import {
@@ -81,10 +88,11 @@ import {
   type DynCollectionClass,
   globalObjectMemberName,
   isChildSurfaceMember,
+  isWebcryptoObject,
   stdlibGlobalNameOf,
 } from "../surfaces.js";
 import { lowerIdentifierExpr } from "./identifiers.js";
-import { globalObjectWrites } from "../global-object-writes.js";
+import { globalObjectWrites, programMayWriteGlobalName } from "../global-object-writes.js";
 import {
   isGenericCallableMemberType,
   isLegacyUrlSymbol,
@@ -562,11 +570,51 @@ function namesStdlibGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   return sym !== undefined && lowerer.isStdlibSymbol(sym);
 }
 
+/** A JavaScript source's read of one member of a standard namespace object
+ * (`Intl.ListFormat`): the member's own value, WITHOUT materializing the
+ * whole namespace object — which would make every other member a fenced
+ * function value and report a fence for each. The typed path resolves the
+ * same single member. Left to the generic read when the program may replace
+ * the namespace or the member, when the access is a call/new callee (those
+ * lowerings claim it), and for a name the namespace does not have. */
+function lowerBuiltinNamespaceMemberRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.questionDotToken !== undefined) return null;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
+  if (ts.isPrivateIdentifier(expr.name)) return null;
+  // Only the operand of `typeof` takes this path: that is the typed path's
+  // static answer (a feature probe), and it observes neither the member's
+  // `length` nor its name. Every other read keeps the namespace object,
+  // whose members carry Node's arity and attributes.
+  let outer: ts.Node = expr;
+  while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
+    outer = outer.parent;
+  if (outer.parent === undefined || !ts.isTypeOfExpression(outer.parent)) return null;
+  const owner = builtinObjectOf(lowerer, expr.expression);
+  if (owner === null || owner.includes(".")) return null;
+  if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
+  if (builtinMemberMayBeWritten(lowerer, owner, expr.name.text)) return null;
+  return builtinNamespaceMemberValue(lowerer, owner, expr.name.text, loc);
+}
+
 export function lowerPropertyAccessExpr(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // `map.keys().next().value` on a fresh iterator: the first key (or value),
+  // read through the native iteration primitives (no boxed iterator).
+  {
+    const first = lowerCollectionIteratorFirstValue(lowerer, expr, loc);
+    if (first !== null) return first;
+  }
+  // A name the JavaScript module does not export, read through its
+  // namespace object: undefined (only a named import is a link error).
+  const missingNamespaceMember = missingNamespaceMemberValue(lowerer, expr);
+  if (missingNamespaceMember !== null) return missingNamespaceMember;
   // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
   // read takes the export dispatch a computed read takes (the receiver
   // evaluates first). Bound namespaces keep their identifier paths.
@@ -577,6 +625,11 @@ export function lowerPropertyAccessExpr(
   // module's own object, so `exports` is the module's exports object.
   const moduleViewMember = lowerModuleViewMember(lowerer, expr);
   if (moduleViewMember) return moduleViewMember;
+  // A JavaScript source reads one member of a standard namespace object
+  // (`Intl.ListFormat`): resolve that member alone instead of building the
+  // whole namespace object.
+  const namespaceMember = lowerBuiltinNamespaceMemberRead(lowerer, expr, loc);
+  if (namespaceMember !== null) return namespaceMember;
   // worker.performance: the Worker's event-loop utilization object. It is a
   // runtime call rather than a plain handle read so a program that reads it
   // links the loop metrics and marks the loop's start, which is what the
@@ -1774,15 +1827,42 @@ export function lowerPropertyAccessExpr(
   if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     if (object !== null) {
-      const value = unloweredGlobalObjectMember(
-        lowerer,
-        object,
-        expr.name.text,
-        expr,
-        loc,
-        lowerer.isStdlibMember(expr),
-      );
-      if (value !== null) return value;
+      // The Crypto object's subtle member is the module's SubtleCrypto
+      // instance, read through the object the direct path initializes. Only
+      // a receiver PROVEN to hold that object at this use can skip the
+      // property read: an unproven binding (a var initialized in dead code,
+      // a let without a dominating initializer) may be undefined or hold
+      // another value, and Node evaluates the read, throwing.
+      if (object === "crypto" && expr.name.text === "subtle") {
+        let receiverExpr: ts.Expression = expr.expression;
+        while (ts.isParenthesizedExpression(receiverExpr)) receiverExpr = receiverExpr.expression;
+        const proven =
+          stdlibGlobalNameOf(lowerer, receiverExpr) === "crypto" ||
+          (!ts.isIdentifier(receiverExpr) &&
+            nodeGlobalObjectOf(lowerer, receiverExpr) === "crypto") ||
+          isWebcryptoObject(lowerer, receiverExpr, new Set(), expr);
+        if (proven) {
+          const value = lowerer.webcryptoSubtleValue(loc);
+          const receiver = lowerer.lowerExpr(expr.expression);
+          return {
+            kind: "seqExpr",
+            stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+            result: value,
+            type: DYN,
+            loc,
+          };
+        }
+      } else {
+        const value = unloweredGlobalObjectMember(
+          lowerer,
+          object,
+          expr.name.text,
+          expr,
+          loc,
+          lowerer.isStdlibMember(expr),
+        );
+        if (value !== null) return value;
+      }
     }
   }
   // A JS receiver whose CHECKER type has no mapping (`mustCallChecks
@@ -3377,6 +3457,26 @@ export function lowerIntrinsicProperty(
       kind: "libCall",
       fn: "dyn.stdlibPrototype",
       args: [{ kind: "strLit", value: "ArrayBuffer", type: STRING, loc: locOf(expr) }],
+      type: DYN,
+      loc: locOf(expr),
+    };
+  }
+  // The standard error subclasses' prototype objects as values: ordinary
+  // objects whose parent is Error.prototype (Error.prototype itself has its
+  // own lowering above).
+  for (const errorClass of [
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "EvalError",
+    "URIError",
+  ]) {
+    if (lowerer.stdlibGlobalMember(expr, errorClass) !== "prototype") continue;
+    return {
+      kind: "libCall",
+      fn: "dyn.stdlibPrototype",
+      args: [{ kind: "strLit", value: errorClass, type: STRING, loc: locOf(expr) }],
       type: DYN,
       loc: locOf(expr),
     };
@@ -7376,6 +7476,9 @@ export function builtinGlobalValueAt(
   loc: SrcLoc,
   js: boolean,
 ): IrExpr | null {
+  // node:crypto's subtle export bound to a name: the Crypto object's own
+  // SubtleCrypto, through the object the direct path initializes.
+  if (canonical === "crypto.subtle") return lowerer.webcryptoSubtleValue(loc);
   // A namespace object models its own properties, so member reads and
   // reflection read it like any object.
   const namespace = js ? builtinNamespaceValue(lowerer, canonical, loc) : null;

@@ -64067,6 +64067,8 @@
           "tests/corpus/http2-check-continue.ts",
           "tests/corpus/http2-compat-request-state.ts",
           "tests/corpus/http2-compat-trailers.ts",
+          "tests/corpus/http2-handshake-max-concurrent-streams.ts",
+          "tests/corpus/http2-handshake-max-session-memory.ts",
           "tests/corpus/http2-informational.ts",
           "tests/corpus/http2-perform-handshake-connect.ts",
           "tests/corpus/http2-perform-handshake-options-throw.ts",
@@ -64074,6 +64076,7 @@
           "tests/corpus/http2-perform-handshake-upgrade-repeat.ts",
           "tests/corpus/http2-perform-handshake-upgrade.ts",
           "tests/corpus/http2-perform-handshake.ts",
+          "tests/corpus/http2-request-destroy.ts",
           "tests/corpus/http2-respond-with-file/main.ts",
           "tests/corpus/http2-send-trailers-shapes.ts",
           "tests/corpus/http2-server-close-late-stream.ts",
@@ -67365,6 +67368,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.http2.performServerHandshake",
         "tests": [
+          "tests/corpus/http2-handshake-max-concurrent-streams.ts",
+          "tests/corpus/http2-handshake-max-session-memory.ts",
           "tests/corpus/http2-perform-handshake-connect.ts",
           "tests/corpus/http2-perform-handshake-options-throw.ts",
           "tests/corpus/http2-perform-handshake-paused.ts",
@@ -67600,8 +67605,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:http2.request.destroy"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.request.destroy",
+        "tests": [
+          "tests/corpus/http2-request-destroy.ts"
+        ]
       },
       "anchorSource": "exact"
     },

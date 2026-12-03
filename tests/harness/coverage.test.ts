@@ -49,6 +49,29 @@ test("unsupported operations appear as native compilation blockers", async () =>
   );
 });
 
+test("a contract a build rejects blocks coverage", () => {
+  // The frontend compiles the program, but a build's contract check refuses
+  // it: a possibly-missing element widens a NoThrow function's parameter,
+  // whose read can throw. Coverage runs the same check, so the gate that
+  // reported the program fully static now fails it.
+  const { coverage } = analyze(fixture("contract-nothrow.ts"));
+  expect(coverage.diagnostics.map((d) => d.code)).toContain("SC7001");
+  expect(coveragePasses(coverage, "dynamic")).toBe(false);
+});
+
+test("an interface extending a class with a Symbol.toStringTag getter maps as its class", () => {
+  // projects/scriptc-gaps msg_ecdb2388: `export function f(b: B): B` with
+  // `interface B extends A {}` and `get [Symbol.toStringTag]()` on A was
+  // refused SC2001 naming no member on canary (this analyzer's static tier);
+  // the class view finds the symbol-keyed member on the base's property list.
+  const program = fixture("interface-extends-class-tostringtag.ts");
+  for (const options of [{}, { tier: "static-only" as const }]) {
+    const { coverage } = analyze(program, options);
+    expect(coverage.diagnostics).toEqual([]);
+    expect(coverage.preflightFailed).toBe(false);
+  }
+});
+
 test("unreached blockers report in their own group", async () => {
   // Bodies nothing on the entry path reaches lower only for analysis:
   // their blockers render dim, under "in unreached code" — and the same
@@ -84,7 +107,7 @@ test("WebAssembly modules the build can see report with their sources", async ()
       [],
       ["package"],
     ],
-    ["tests/coverage-fixtures/wasm/build/generated.wasm", "unsupported", ["simd"], ["config"]],
+    ["tests/coverage-fixtures/wasm/build/generated.wasm", "valid", [], ["config"]],
   ]);
   const envelope = coverageEnvelope(coverage, { compilerVersion: "test" });
   expect(envelope.wasmModules?.map((m) => m.sha256.length)).toEqual([64, 64, 64, 64, 64]);
@@ -208,6 +231,17 @@ test("the performance warning names the untyped value of each function", () => {
     "  countRegions (typed-hot.ts:11): `parsed` holds an untyped `JSON.parse` result, in a loop",
     "  weights (typed-hot.ts:18): `rows` is `any`, in a loop",
   ]);
+});
+
+test("TextDecoder and TextEncoder construction stays in the static tier", () => {
+  const { coverage } = analyze(fixture("dynamic-tier/text-codec.ts"), { explainDynamic: true });
+  expect(coverage.diagnostics).toEqual([]);
+  expect(coverage.performance).toBeUndefined();
+  const dynamic = (coverage.tiers?.dynamicFunctions ?? []).map((fn) => fn.name);
+  expect(dynamic).not.toContain("makeDefault");
+  expect(dynamic).not.toContain("makeDecoder");
+  expect(dynamic).not.toContain("makeConfigured");
+  expect(dynamic).not.toContain("makeEncoder");
 });
 
 test("untyped setup code that runs once reports no performance warning", () => {

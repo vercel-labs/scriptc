@@ -12392,13 +12392,26 @@ export function lowerExprStatement(
   if (ts.isBinaryExpression(expr)) {
     const opKind = expr.operatorToken.kind;
     // Statement-position comma (`({} = a, [] = a);`, `i++, j++` in a
-    // for-incrementor): both operands run for effect in source order and
-    // both values are discarded — a block of the two statement
-    // lowerings. Chains associate left, so recursion flattens them.
+    // for-incrementor): every operand runs for effect in source order and
+    // every value is discarded — a block of the operand statement
+    // lowerings. Chains associate left, so flatten the spine iteratively:
+    // generated output can chain enough commas for recursion through the
+    // left operand to overflow the compiler's own stack.
     if (opKind === ts.SyntaxKind.CommaToken) {
+      const operands: ts.Expression[] = [];
+      let spine: ts.Expression = expr;
+      while (
+        ts.isBinaryExpression(spine) &&
+        spine.operatorToken.kind === ts.SyntaxKind.CommaToken
+      ) {
+        operands.push(spine.right);
+        spine = spine.left;
+      }
+      operands.push(spine);
+      operands.reverse();
       return {
         kind: "block",
-        body: [lowerExprStatement(lowerer, expr.left), lowerExprStatement(lowerer, expr.right)],
+        body: operands.map((operand) => lowerExprStatement(lowerer, operand)),
         loc: locOf(expr),
       };
     }

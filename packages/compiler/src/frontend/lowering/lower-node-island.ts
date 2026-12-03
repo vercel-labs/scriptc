@@ -1941,8 +1941,11 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
 
 /** An argument of a call whose callee is a checked-dynamic (island) value: a class-typed argument
  * crosses with the class it has at run time, and that class's method table is registered beside
- * it. Everything else crosses as it always did. (This runs before the island analysis a full
- * crossing needs, so it uses the class tables directly rather than toIsland.) */
+ * it. Everything else crosses as it always did, through the checked-dynamic destination: a fresh
+ * data literal builds as the plain object the callee receives there (`lowerExprExpecting`'s dyn
+ * rules), not as a record layout a JavaScript callee that reshapes the object — a `delete`, say —
+ * cannot hold. (This runs before the island analysis a full crossing needs, so it uses the class
+ * tables directly rather than toIsland.) */
 export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
   // A fresh literal crosses as the plain object (or array) the island may
   // reshape: deleting a property, adding one, reading the keys back. Build
@@ -1951,23 +1954,30 @@ export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
   const inner = withoutParenthesesTypeWrappers(node);
   if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
     return lowerer.lowerExprExpecting(node, DYN);
-  const lowered = lowerer.lowerExpr(node);
-  if (lowered.type.kind === "object") {
-    const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
-      withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
-    );
-    if (exact !== null) return exact;
-    // A class below no other has one class to cross at, its own: the tests have nothing to
-    // tell apart, but its method table still has to be registered beside it (an app class's
-    // table exists nowhere else), or the island's call reads undefined.
-    return withClassMethods(
-      lowerer,
-      lowerer.coerceInto(node, lowered, DYN),
-      lowered.type.className,
-      node,
-    );
+  // The crossing is decided before lowering: a class-typed value needs its own layout, and its
+  // lowering asks for no destination. Every other argument keeps the destination-directed build
+  // the checked-dynamic slot gives it.
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(node));
+  if (mapped?.kind === "object") {
+    const lowered = lowerer.lowerExpr(node);
+    if (lowered.type.kind === "object") {
+      const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+        withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
+      );
+      if (exact !== null) return exact;
+      // A class below no other has one class to cross at, its own: the tests have nothing to
+      // tell apart, but its method table still has to be registered beside it (an app class's
+      // table exists nowhere else), or the island's call reads undefined.
+      return withClassMethods(
+        lowerer,
+        lowerer.coerceInto(node, lowered, DYN),
+        lowered.type.className,
+        node,
+      );
+    }
+    return lowerer.coerceInto(node, lowered, DYN);
   }
-  return lowerer.coerceInto(node, lowered, DYN);
+  return lowerer.lowerExprExpecting(node, DYN);
 }
 
 function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {

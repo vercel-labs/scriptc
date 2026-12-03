@@ -7908,7 +7908,11 @@ bool scr_stream_unshift_dyn(ScrStream *s, const ScrDyn *d) {
   return scr_stream_push_dyn(s, d);
 }
 
-static void scr_stream_listener_error(ScrClosure *adapter, ScrError *error) {
+/* The fixed-arity invoke shims (scr_ee_inv_fixed*) call the adapter through
+ * pointer-typed slots; the adapter takes them as void * and casts back, so
+ * the call is through its own signature (UBSan's function check holds). */
+static void scr_stream_listener_error(ScrClosure *adapter, void *error_value) {
+  ScrError *error = (ScrError *)error_value;
   ScrDyn *fn = scr_dyn_listener_fn(adapter);
   ScrDyn *arg = scr_dyn_from_error(error);
   ScrDyn *answer = scr_dyn_call(fn, &arg, 1, "listener");

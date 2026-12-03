@@ -590,6 +590,33 @@ function nullableRetainSym(host: ShapeHost, arm: IrType): string {
   return sym;
 }
 
+/** A `void *`-shaped release wrapper around `arm`'s typed release, for a
+ * store site whose pointer type is `void (*)(void *)` (a box). Objects and
+ * records use their emitted helpers, which already have that shape. */
+function nullableReleaseSym(host: ShapeHost, arm: IrType): string {
+  if (arm.kind === "object" || arm.kind === "record") return releaseSym(host, arm);
+  const sym = `@sc_nrelease_${arm.kind}`;
+  if (!host.nullableUnions.releaseWrappers.has(sym))
+    host.nullableUnions.releaseWrappers.set(sym, releaseSym(host, arm));
+  host.journalEntry?.("releaseWrapper", sym, host.nullableUnions.releaseWrappers.get(sym));
+  return sym;
+}
+
+/** Definitions of the requested `void *`-shaped release wrappers. */
+export function emitNullableReleaseWrappers(host: ShapeHost): string[] {
+  const out: string[] = [];
+  for (const [sym, inner] of host.nullableUnions.releaseWrappers)
+    out.push(
+      `define internal void ${sym}(ptr %o) ${FN_ATTRS} { ; void *-shaped release`,
+      `entry:`,
+      `  call void ${inner}(ptr %o)`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+  return out;
+}
+
 /** Definitions of the requested NULL-skipping retain wrappers. */
 export function emitNullableRetainWrappers(host: ShapeHost): string[] {
   const out: string[] = [];
@@ -1511,6 +1538,16 @@ export function boxNewCall(host: ShapeHost, t: IrType): string {
   if (t.kind === "array" && traceAdapter(host, t) === null) {
     host.declare(`declare ptr @scr_box_new(i32)`);
     return `call ptr @scr_box_new(i32 3)`; // SCR_BOX_ARR
+  }
+  if (t.kind === "caught") {
+    // A captured exception's typed entry points (ScrCaught *) are not the
+    // box's `void *`-shaped RC adapters; the sanitized lane's function-type
+    // check traps that indirect call. Emitted thunks wrap the typed entry
+    // points, so nothing new is exported by the runtime.
+    host.declare(`declare ptr @scr_box_new_obj(ptr, ptr, ptr)`);
+    const retain = nullableRetainSym(host, t);
+    const release = nullableReleaseSym(host, t);
+    return `call ptr @scr_box_new_obj(ptr ${retain}, ptr ${release}, ptr ${traceArg(host, t)})`;
   }
   if (isRefCounted(t)) {
     const v = vAdapters(host, t);

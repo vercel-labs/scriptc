@@ -30,6 +30,10 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     zlib: options.zlib ?? false,
     assert: options.assert ?? false,
     inspect: options.inspect ?? false,
+    // assert.ifError's inspect table: the archive must carry the
+    // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose installer the
+    // library initializer calls.
+    ...(options.assertIfErrorDyn === true ? { assertIfErrorDyn: true } : {}),
     dynInvoke: options.dynInvoke ?? false,
     ...(options.dynBuffer === true ? { dynBuffer: true } : {}),
     ...(options.dynTier === true ? { dynTier: true } : {}),

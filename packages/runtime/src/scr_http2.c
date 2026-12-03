@@ -1124,15 +1124,35 @@ static void scr_h2_session_drop_lists(ScrH2Session *s) {
   scr_net_ls_drop(&s->timeout_ls);
 }
 
-static void scr_h2_session_free(ScrH2Session *s) {
+/* Darwin's idle timers hold a session ref through their closures and are
+ * loop refs of their own: a destroyed or peer-closed session must drop both,
+ * or the path keeps the session and the process alive until the timeout
+ * expires. A graceful session.close() is different: Node stops forwarding
+ * the server-level timeout but keeps the session's own socket timeout, so
+ * an open stream can still hear 'timeout'. */
+static void scr_h2_session_clear_srv_idle_timer(ScrH2Session *s) {
   if (s->srv_timeout_handle > 0) {
     scr_clear_interval(s->srv_timeout_handle);
     s->srv_timeout_handle = 0;
   }
+  s->srv_timeout_ms = 0;
+}
+
+static void scr_h2_session_clear_sock_idle_timer(ScrH2Session *s) {
   if (s->sock_timeout_handle > 0) {
     scr_clear_interval(s->sock_timeout_handle);
     s->sock_timeout_handle = 0;
   }
+  s->sock_timeout_ms = 0;
+}
+
+static void scr_h2_session_clear_idle_timers(ScrH2Session *s) {
+  scr_h2_session_clear_srv_idle_timer(s);
+  scr_h2_session_clear_sock_idle_timer(s);
+}
+
+static void scr_h2_session_free(ScrH2Session *s) {
+  scr_h2_session_clear_idle_timers(s);
   if (s->destroy_timer_handle > 0) {
     scr_clear_interval(s->destroy_timer_handle);
     s->destroy_timer_handle = 0;
@@ -2476,14 +2496,7 @@ void scr_http2_session_destroy(ScrH2Session *s) {
     sent_goaway_here = true;
   }
   s->destroyed = true;
-  if (s->srv_timeout_handle > 0) {
-    scr_clear_interval(s->srv_timeout_handle);
-    s->srv_timeout_handle = 0;
-  }
-  if (s->sock_timeout_handle > 0) {
-    scr_clear_interval(s->sock_timeout_handle);
-    s->sock_timeout_handle = 0;
-  }
+  scr_h2_session_clear_idle_timers(s);
   scr_h2_session_abort_streams(s, s->goaway_recv ? s->goaway_code
                                                  : 0 /* NGHTTP2_NO_ERROR */);
   scr_h2_session_queue_close(s);
@@ -2511,6 +2524,10 @@ void scr_http2_session_close(ScrH2Session *s, ScrClosure *cb /*moves, nullable*/
   if (s->closed || s->destroyed) return;
   s->closed = true;
   s->close_requested = true;
+  /* Node drops server.timeout forwarding on close but keeps the session's
+   * own setTimeout through a graceful close (an open stream still hears
+   * 'timeout'); only destroy and a peer close clear that timer. */
+  scr_h2_session_clear_srv_idle_timer(s);
   scr_h2_send_goaway(s, 0 /* NGHTTP2_NO_ERROR */);
   scr_h2_session_maybe_finish_close(s);
 }
@@ -3127,6 +3144,7 @@ static void scr_h2_on_closed(void *ctx) {
 static void scr_h2_on_closed_in(void *ctx) {
   ScrH2Session *s = ctx;
   s->destroyed = true;
+  scr_h2_session_clear_idle_timers(s);
   if (s->destroy_timer_handle > 0) {
     scr_clear_interval(s->destroy_timer_handle);
     s->destroy_timer_handle = 0;
@@ -4499,7 +4517,10 @@ void scr_http2_stream_set_timeout(ScrH2Stream *st, double msecs) {
   tick->caps[0] = scr_box_new_obj(scr_http2_stream_retain_v, scr_http2_stream_release_v, NULL);
   scr_box_set_ref(tick->caps[0], scr_http2_stream_retain(st));
   double handle = scr_set_timeout_handle(tick, msecs);
-  if (handle > 0) st->timeout_handle = handle;
+  if (handle > 0) {
+    st->timeout_handle = handle;
+    scr_timer_unref(handle);
+  }
 }
 
 /* Stream activity refreshes the idle timer (Node's stream timeout is
@@ -5783,12 +5804,15 @@ static void scr_h2_srv_timeout_arm(ScrH2Session *s, double ms) {
     s->srv_timeout_handle = 0;
   }
   s->srv_timeout_ms = ms > 0 ? ms : 0;
-  if (!(ms > 0) || s->destroyed) return;
+  if (!(ms > 0) || s->destroyed || s->closed) return;
   ScrClosure *tick = scr_closure_new((void *)&scr_h2_srv_timeout_tick, 1);
   tick->caps[0] = scr_box_new_obj(scr_http2_session_retain_v, scr_http2_session_release_v, NULL);
   scr_box_set_ref(tick->caps[0], scr_http2_session_retain(s));
   double handle = scr_set_timeout_handle(tick, ms);
-  if (handle > 0) s->srv_timeout_handle = handle;
+  if (handle > 0) {
+    s->srv_timeout_handle = handle;
+    scr_timer_unref(handle);
+  }
 #else
   (void)s;
   (void)ms;
@@ -6530,7 +6554,10 @@ static void scr_h2_session_timeout_arm(ScrH2Session *s, double ms) {
   tick->caps[0] = scr_box_new_obj(scr_http2_session_retain_v, scr_http2_session_release_v, NULL);
   scr_box_set_ref(tick->caps[0], scr_http2_session_retain(s));
   double handle = scr_set_timeout_handle(tick, ms);
-  if (handle > 0) s->sock_timeout_handle = handle;
+  if (handle > 0) {
+    s->sock_timeout_handle = handle;
+    scr_timer_unref(handle);
+  }
 #else
   (void)s;
   (void)ms;

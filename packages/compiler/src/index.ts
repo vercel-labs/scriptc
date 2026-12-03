@@ -2837,6 +2837,12 @@ async function compileLibraryNative(
   if (features.dynBuffer === true) archiveOptions.dynBuffer = true;
   if (features.dynTier === true) archiveOptions.dynTier = true;
   if (features.hostAbsentGlobals === true) archiveOptions.hostAbsentGlobals = true;
+  // A library whose program can call assert.ifError with a non-Error value
+  // compiles the SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and calls
+  // scr_inspect_install from its initializer (libraryNativeFeatures); the
+  // archive must carry the same flag or the installer is not defined for an
+  // embedder to link.
+  if (features.assertIfErrorDyn === true) archiveOptions.assertIfErrorDyn = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);

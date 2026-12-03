@@ -4530,15 +4530,15 @@ function voidCallResultReadDiags7(
       while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (fn === undefined || !ts.isFunctionLikeDeclaration(fn)) return false;
       const signature = checker.getSignatureFromDeclaration(fn);
-      return voidType(
-        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
-      );
+      const returns =
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+      return voidType(returns);
     }
     if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && parent.body === node) {
       const signature = checker.getSignatureFromDeclaration(parent);
-      return voidType(
-        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
-      );
+      const returns =
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+      return voidType(returns);
     }
     return false;
   };

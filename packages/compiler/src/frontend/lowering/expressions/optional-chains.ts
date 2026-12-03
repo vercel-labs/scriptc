@@ -230,10 +230,15 @@ function neverNullishCallee(lowerer: Lowerer, node: ts.Expression): boolean {
 function alwaysDefinedGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   let inner = node;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
-  // The bare global's own spelling (`console?.log`) keeps its existing path.
+  // The bare global's own spelling keeps its existing path, except the
+  // process global itself: Node always defines it, so `process?.env.NODE_ENV`
+  // is the plain read (an alias or `globalThis.process` was already admitted
+  // below, through stdlibGlobalAliases).
   if (ts.isIdentifier(inner)) {
     const symbol = lowerer.resolveValueSymbol(inner);
-    if (symbol === null || !lowerer.stdlibGlobalAliases.has(symbol)) return false;
+    if (symbol === null) return false;
+    const bareName = stdlibGlobalNameOf(lowerer, inner);
+    if (bareName !== "process" && !lowerer.stdlibGlobalAliases.has(symbol)) return false;
   } else if (!ts.isPropertyAccessExpression(inner)) {
     return false;
   }
@@ -391,6 +396,20 @@ export function lowerOptionalChain(
     loweredReceiver = lowerer.lowerExpr(recvNode);
   }
   const receiver = lowerer.runtimeOptionalSourceValue(recvNode, loweredReceiver) ?? loweredReceiver;
+  // A statically nullish receiver (`null?.x`, `undefined?.x`) is never
+  // present: the whole chain answers undefined, as Node does. A unit
+  // literal has nothing to evaluate; any other unit-typed receiver keeps
+  // its evaluation, which Node runs before the guard short-circuits.
+  if (isUnitType(receiver.type)) {
+    if (receiver.kind === "unitLit") return dynUndefinedExpr(loc);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: lowerer.coerceInto(recvNode, receiver, DYN), loc }],
+      result: dynUndefinedExpr(loc),
+      type: DYN,
+      loc,
+    };
+  }
   if (receiver.type.kind === "dyn") {
     if (dotNode === expr && ts.isCallExpression(expr)) {
       const id = lowerer.closureName(loc, "", "chain");

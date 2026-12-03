@@ -1078,6 +1078,21 @@ export function lowerNetConnectCall(
         });
       if (typedLookup) return lowerNetConnectOptions(lowerer, expr, member, loc);
     }
+    // A first argument the checker calls a string is Node's path-or-port
+    // form even in a JavaScript source: the runtime decides which one the
+    // string is (isPipeName), exactly like the typed lane.
+    // Only a lone string, or a string followed by the connect listener,
+    // is the path-or-port form of the typed lane; a host (or any other
+    // second argument) is Node's (port, host[, listener]) shape, which the
+    // checked-dynamic ladder reads — including a numeric-string port.
+    if (
+      args.length >= 1 &&
+      args.length <= 2 &&
+      lowerer.mapTypeOf(lowerer.typeOf(args[0]!))?.kind === "string" &&
+      (args.length === 1 || lowerer.mapTypeOf(lowerer.typeOf(args[1]!))?.kind === "func")
+    ) {
+      return lowerNetConnectPath(lowerer, expr, member, lowerer.lowerExpr(args[0]!), true, args[1]);
+    }
     return lowerNetConnectDyn(lowerer, expr, member, args, loc);
   }
   // The options-object form — connect({ port, host?, autoSelectFamily?,
@@ -9271,8 +9286,7 @@ function lowerHttp2ModuleCall(
   }
   if (bi.member === "performServerHandshake") {
     // http2.performServerHandshake(socket[, options]): a server session
-    // over an existing connected socket. The tuning options are accepted
-    // as an object literal and inert in this unit.
+    // over an existing connected socket.
     if (args.length < 1 || args.length > 2) {
       lowerer.noLowering(
         `http2.performServerHandshake with ${args.length} arguments`,
@@ -9296,9 +9310,11 @@ function lowerHttp2ModuleCall(
       );
     }
     if (args.length === 2) {
-      // The options are inert here, but the literal is still EVALUATED: calls
-      // and spreads inside it run (an authorization helper must not be
-      // erased), then the value is handed to the runtime and ignored.
+      // The runtime applies the options' maxSessionMemory budget and its
+      // settings.maxConcurrentStreams limit, so the literal is EVALUATED
+      // rather than erased: calls and spreads inside it run (an
+      // authorization helper must not be dropped), then the record reaches
+      // the runtime as a dynamic value.
       const optsV = lowerer.lowerExpr(args[1]!);
       const dynOpts: IrExpr =
         optsV.type.kind === "dyn" ? optsV : { kind: "dynFrom", value: optsV, type: DYN, loc };

@@ -1245,14 +1245,28 @@ ScrDyn *scr_fs_readlink_dyn(const ScrDyn *path, const ScrDyn *options) {
 
 ScrStr *scr_fs_readlink_str(const ScrDyn *path, const ScrDyn *options) {
   ScrDyn *result = scr_fs_readlink_dyn(path, options);
-  ScrStr *text = result && result->kind == SCR_DYN_STR ? scr_str_retain(result->v.str) : NULL;
+  if (result == NULL) return NULL; /* the read's exception is pending */
+  if (result->kind != SCR_DYN_STR) {
+    /* The call was typed for a string, but the option object answered
+     * 'buffer'. Report it to the string consumer instead of answering NULL. */
+    scr_dyn_arg_type_fail("result", "of type string", result);
+    scr_dyn_release(result);
+    return NULL;
+  }
+  ScrStr *text = scr_str_retain(result->v.str);
   scr_dyn_release(result);
   return text;
 }
 
 ScrBytes *scr_fs_readlink_buffer(const ScrDyn *path, const ScrDyn *options) {
   ScrDyn *result = scr_fs_readlink_dyn(path, options);
-  ScrBytes *bytes = result ? scr_dyn_bytes_unbox(result) : NULL;
+  if (result == NULL) return NULL; /* the read's exception is pending */
+  ScrBytes *bytes = scr_dyn_bytes_unbox(result);
+  if (bytes == NULL) {
+    scr_dyn_arg_type_fail("result", "of type Buffer", result);
+    scr_dyn_release(result);
+    return NULL;
+  }
   scr_dyn_release(result);
   return bytes;
 }
@@ -2201,6 +2215,14 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
       ownedBuffer = scr_dyn_retain((ScrDyn *)options);
       options = ARG(2);
       buffer = ownedBuffer;
+    } else if (!readOp && (count == 2 || (count == 3 && ARG(2)->kind != SCR_DYN_NUM))) {
+      /* write(fd, buffer[, options], cb): the buffer is the first
+       * argument; the options object (absent in the three-argument form,
+       * where the buffer's whole length is written at the current offset)
+       * carries offset, length and position. */
+      ownedBuffer = scr_dyn_retain((ScrDyn *)options);
+      options = count == 3 && !scr_fs_dyn_absent(ARG(2)) ? ARG(2) : NULL;
+      buffer = ownedBuffer;
     } else buffer = options;
     ScrBytes *bytes = buffer && buffer->kind == SCR_DYN_BYTES ? scr_dyn_bytes_unbox(buffer) : NULL;
     if (!bytes) {
@@ -2213,15 +2235,17 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
       scr_dyn_release(ownedBuffer);
       return NULL;
     } else {
-      double offset = ownedBuffer ? scr_fs_cb_option_number(options, "offset", 0) : scr_fs_cb_number(ARG(2), "offset", 0);
+      double offset = ownedBuffer ? (options ? scr_fs_cb_option_number(options, "offset", 0) : 0)
+                                  : scr_fs_cb_number(ARG(2), "offset", 0);
       double length = bytes->len - offset;
-      if (ownedBuffer) length = scr_fs_cb_option_number(options, "length", length);
-      else if (readOp && count >= 4) length = readLength;
+      if (ownedBuffer) {
+        if (options) length = scr_fs_cb_option_number(options, "length", length);
+      } else if (readOp && count >= 4) length = readLength;
       else length = scr_fs_cb_number(ARG(3), "length", length);
       /* The position option is read once, so a getter runs once. A bigint
        * read position takes readSync's range check against `length |= 0`
        * and reads at its exact value: a double would round it past 2^53. */
-      ScrDyn *positionValue = ownedBuffer ? scr_fs_cb_option(options, "position")
+      ScrDyn *positionValue = ownedBuffer ? (options ? scr_fs_cb_option(options, "position") : NULL)
                                           : scr_dyn_retain(ARG(4));
       bool bigPosition = readOp && positionValue && positionValue->kind == SCR_DYN_BIGINT;
       double position = bigPosition || !positionValue
@@ -2918,20 +2942,30 @@ static bool scr_fs_encoding_chk(const ScrDyn *opts) {
     scr_dyn_arg_type_fail("options", "one of type string or object", opts);
     return false;
   }
+  ScrDyn *enc_owned = NULL;
   const ScrDyn *enc = opts;
   if (opts->kind != SCR_DYN_STR) {
-    enc = opts->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(opts, "encoding", 8) : NULL;
-    if (enc == NULL) return true;
+    /* The option read is a semantic Get: an own or inherited getter runs
+     * once, and its throw stays pending for the call site. */
+    enc_owned = scr_dyn_option_read(opts, "encoding", 8);
+    if (enc_owned == NULL) return false;
+    enc = enc_owned;
   }
-  if (scr_fs_dyn_absent(enc)) return true;
-  if (enc->kind == SCR_DYN_STR) {
-    if (enc->v.str->len == 0) return true; /* falsy: assertEncoding's `encoding &&` gate */
-    if (scr_bytes_is_encoding(enc->v.str) || scr_fs_str_is(enc->v.str, "buffer")) return true;
+  bool valid = true;
+  if (scr_fs_dyn_absent(enc)) valid = true;
+  else if (enc->kind == SCR_DYN_STR) {
+    if (enc->v.str->len == 0) valid = true; /* falsy: assertEncoding's `encoding &&` gate */
+    else valid = scr_bytes_is_encoding(enc->v.str) || scr_fs_str_is(enc->v.str, "buffer");
+  } else if (enc->kind == SCR_DYN_BOOL && !enc->v.b) {
+    valid = true;
+  } else if (enc->kind == SCR_DYN_NUM && (enc->v.num == 0 || enc->v.num != enc->v.num)) {
+    valid = true; /* 0, NaN */
+  } else {
+    valid = false;
   }
-  if (enc->kind == SCR_DYN_BOOL && !enc->v.b) return true;
-  if (enc->kind == SCR_DYN_NUM && (enc->v.num == 0 || enc->v.num != enc->v.num)) return true; /* 0, NaN */
-  scr_dyn_arg_value_fail("encoding", "is invalid encoding", enc);
-  return false;
+  if (!valid) scr_dyn_arg_value_fail("encoding", "is invalid encoding", enc);
+  scr_dyn_release(enc_owned);
+  return valid;
 }
 
 /* Node's parseFileMode(value, name, def): a nullish value takes the
@@ -3203,11 +3237,16 @@ ScrStr *scr_fs_mkdtemp_sync_chk(const ScrDyn *prefix, const ScrDyn *opts, const 
   if (opts->kind == SCR_DYN_OBJ) {
     for (size_t i = 0; i < scr_dyn_obj_count(opts); i++) {
       ScrDynProp e = scr_dyn_obj_prop_at(opts, i);
-      if (scr_fs_dyn_absent(e.value)) continue;
       if (strcmp(e.key, "encoding") == 0) {
-        if (!scr_fs_utf8_encoding(e.value)) utf8 = false;
+        /* The member is a Get: an accessor's value is its getter's answer,
+         * not the placeholder own-property walks report. */
+        ScrDyn *enc = scr_dyn_option_read(opts, "encoding", 8);
+        if (enc == NULL) return NULL;
+        if (!scr_fs_utf8_encoding(enc)) utf8 = false;
+        scr_dyn_release(enc);
         continue;
       }
+      if (scr_fs_dyn_absent(e.value)) continue;
       utf8 = false; /* an unmodeled effectful option */
     }
   } else if (opts->kind != SCR_DYN_FUNC) {
@@ -3536,14 +3575,25 @@ void scr_fs_read_chk(const ScrDyn *fd, const ScrDyn *buffer, const ScrDyn *offse
 bool scr_fs_stream_opts_valid(const ScrDyn *path, const ScrDyn *opts) {
   if (!scr_fs_encoding_chk(opts)) return false;
   if (path == NULL) return true; /* a FileHandle's stream: options.fd is the handle */
-  const ScrDyn *fd = opts->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(opts, "fd", 2) : NULL;
+  ScrDyn *fd_owned = NULL;
+  if (opts->kind == SCR_DYN_OBJ || opts->kind == SCR_DYN_TYPED_REF ||
+      opts->kind == SCR_DYN_PROXY || opts->kind == SCR_DYN_ARR) {
+    fd_owned = scr_dyn_option_read(opts, "fd", 2);
+    if (fd_owned == NULL) return false;
+  }
+  const ScrDyn *fd = fd_owned;
   if (fd != NULL && !scr_fs_dyn_absent(fd)) {
+    bool ok;
     if (fd->kind != SCR_DYN_NUM) {
       scr_dyn_prop_type_fail("options.fd", "of type number or an instance of FileHandle", fd);
-      return false;
+      ok = false;
+    } else {
+      ok = scr_fs_int_range_chk(fd, "fd", 0, 2147483647.0, ">= 0 && <= 2147483647");
     }
-    return scr_fs_int_range_chk(fd, "fd", 0, 2147483647.0, ">= 0 && <= 2147483647");
+    scr_dyn_release(fd_owned);
+    return ok;
   }
+  scr_dyn_release(fd_owned);
   return scr_fs_path_chk(path, "path");
 }
 

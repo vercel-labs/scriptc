@@ -111,6 +111,7 @@ typedef struct ScrUtf8Stream {
   size_t release_units; /* the accounting units that flush carried */
   ScrU8FlushCb *flush_cbs;
   ScrU8Listener *listeners;
+  struct ScrUtf8Stream *next_live; /* the exit hook's live-stream list */
 } ScrUtf8Stream;
 
 static void scr_u8_oom(void) { scr_trap("scriptc: out of memory\n"); }
@@ -122,6 +123,61 @@ static void scr_u8_listener_drop(ScrU8Listener *l) {
     free(l);
     l = next;
   }
+}
+
+static ScrUtf8Stream *scr_u8_retain(ScrUtf8Stream *s);
+static void scr_u8_release(ScrUtf8Stream *s);
+
+/* ── live-stream teardown at exit ─────────────────────────────────────
+ * A listener often closes over the stream itself (stream -> listener
+ * closure -> checked-dynamic handle -> stream). The cycle collector does
+ * not follow a handle into its native object, so a stream that never
+ * reaches its close completion (an open failure the program leaves
+ * unhandled, a destroy queued as the process ends) would keep its
+ * listeners — and through them itself — alive to the exit audit. Node
+ * relies on its GC here. Breaking the listener edges at exit is
+ * observationally free: no JavaScript runs after the exit hooks. */
+static SCR_TL ScrUtf8Stream *scr_u8_live_head = NULL;
+static SCR_TL bool scr_u8_live_cleanup = false;
+
+static void scr_u8_live_shutdown(void) {
+  /* A listener's release can drop another live stream's last reference (one
+   * stream's listener closing over another), so every entry is held for the
+   * whole walk. */
+  for (ScrUtf8Stream *s = scr_u8_live_head; s != NULL; s = s->next_live)
+    scr_u8_retain(s);
+  ScrUtf8Stream *s = scr_u8_live_head;
+  while (s != NULL) {
+    ScrUtf8Stream *next = s->next_live;
+    scr_u8_listener_drop(s->listeners);
+    s->listeners = NULL;
+    while (s->flush_cbs != NULL) {
+      ScrU8FlushCb *cb = s->flush_cbs;
+      s->flush_cbs = cb->next;
+      scr_dyn_release(cb->cb);
+      free(cb);
+    }
+    scr_dyn_release(s->open_error);
+    s->open_error = NULL;
+    scr_u8_release(s);
+    s = next;
+  }
+}
+
+static void scr_u8_live_add(ScrUtf8Stream *s) {
+  if (!scr_u8_live_cleanup) {
+    scr_atexit(scr_u8_live_shutdown);
+    scr_u8_live_cleanup = true;
+  }
+  s->next_live = scr_u8_live_head;
+  scr_u8_live_head = s;
+}
+
+static void scr_u8_live_remove(ScrUtf8Stream *s) {
+  ScrUtf8Stream **link = &scr_u8_live_head;
+  while (*link != NULL && *link != s) link = &(*link)->next_live;
+  if (*link == s) *link = s->next_live;
+  s->next_live = NULL;
 }
 
 static ScrUtf8Stream *scr_u8_retain(ScrUtf8Stream *s) {
@@ -151,6 +207,7 @@ static void scr_u8_release(ScrUtf8Stream *s) {
     s->flush_cbs = next;
   }
   free(s->buf);
+  scr_u8_live_remove(s);
   free(s);
 }
 
@@ -302,7 +359,12 @@ static void scr_u8_tick(ScrUtf8Stream *s, int event) {
  * attached. An 'error' nobody listens for then throws, as Node's EventEmitter
  * does. */
 static ScrDyn *scr_u8_defer_open_error(ScrUtf8Stream *s) {
-  s->open_error = scr_caught_to_dyn(scr_exc_take());
+  /* scr_caught_to_dyn borrows the caught value: the pending exception's
+   * wrapper has to go, or every failed open leaks its error (the caught
+   * record plus the strings it holds). */
+  ScrCaught *caught = scr_exc_take();
+  s->open_error = scr_caught_to_dyn(caught);
+  scr_caught_release(caught);
   s->fd = -1;
   ScrDyn *box = scr_dyn_new_handle(s, SCR_DYNH_UTF8_STREAM);
   scr_u8_defer(s, scr_u8_step_open_error);
@@ -953,9 +1015,16 @@ static bool scr_u8_option_number(const ScrDyn *value, const char *name, double *
   return true;
 }
 
+/* One option member as Node's Get reads it (own or inherited, an accessor
+ * runs once); +1, or NULL with the getter's exception pending. */
+static ScrDyn *scr_u8_option(const ScrDyn *options, const char *key, size_t key_len) {
+  return scr_dyn_option_read(options, key, key_len);
+}
+
 static void scr_u8_option_bool(const ScrDyn *options, const char *key, size_t key_len, bool *out) {
-  const ScrDyn *v = scr_dyn_obj_get(options, key, key_len);
+  ScrDyn *v = scr_u8_option(options, key, key_len);
   if (v != NULL && v->kind != SCR_DYN_UNDEF) *out = scr_dyn_truthy(v);
+  scr_dyn_release(v);
 }
 
 ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
@@ -963,6 +1032,7 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
   ScrUtf8Stream *s = calloc(1, sizeof *s);
   if (s == NULL) scr_u8_oom();
   s->rc = 1;
+  scr_u8_live_add(s);
   s->fd = -1;
   s->retired_fd = -1;
   s->worker_fd = -1;
@@ -976,59 +1046,123 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
       scr_u8_release(s);
       return NULL;
     }
-    const ScrDyn *v;
-    scr_u8_option_bool(options, "append", 6, &s->append);
-    scr_u8_option_bool(options, "fsync", 5, &s->fsync);
-    scr_u8_option_bool(options, "mkdir", 5, &s->mkdir);
-    scr_u8_option_bool(options, "sync", 4, &s->sync);
-    if ((v = scr_dyn_obj_get(options, "contentMode", 11)) != NULL && v->kind == SCR_DYN_STR) {
-      s->content_mode = v->v.str->len == 6 && memcmp(v->v.str->data, "buffer", 6) == 0 ? 1 : 0;
-    }
-    double option = 0;
-    if ((v = scr_dyn_obj_get(options, "maxLength", 9)) != NULL && v->kind != SCR_DYN_UNDEF) {
-      if (!scr_u8_option_number(v, "options.maxLength", &option)) {
-        scr_u8_release(s);
-        return NULL;
-      }
-      s->max_length = (size_t)option;
-    }
-    if ((v = scr_dyn_obj_get(options, "minLength", 9)) != NULL && v->kind != SCR_DYN_UNDEF) {
-      if (!scr_u8_option_number(v, "options.minLength", &option)) {
-        scr_u8_release(s);
-        return NULL;
-      }
-      s->min_length = (size_t)option;
-    }
-    if ((v = scr_dyn_obj_get(options, "periodicFlush", 13)) != NULL && v->kind != SCR_DYN_UNDEF) {
-      if (!scr_u8_option_number(v, "options.periodicFlush", &option)) {
-        scr_u8_release(s);
-        return NULL;
-      }
-      s->periodic_flush = option;
-    }
-    if (scr_exc_pending()) {
+    /* Node reads the options in its destructuring order and stops at the
+     * first getter that throws: fd, dest, minLength, maxLength, maxWrite,
+     * periodicFlush, sync, append, mkdir, retryEAGAIN, fsync, contentMode,
+     * mode, fs. This reader covers that subset in the same order. A getter's
+     * exception propagates unchanged, and nothing the constructor has not
+     * opened is closed (the user's fd is only recorded after every read). */
+    /* Node destructures every member before it validates one, so a getter
+     * that throws later in the list wins over a bad fd value. The fd and
+     * dest answers are held as values and applied after the reads. */
+    ScrDyn *fd_dyn = scr_u8_option(options, "fd", 2);
+    if (fd_dyn == NULL) {
       scr_u8_release(s);
       return NULL;
     }
-    if (s->min_length > s->hwm) s->hwm = s->min_length;
-    if ((v = scr_dyn_obj_get(options, "mode", 4)) != NULL && v->kind != SCR_DYN_UNDEF) {
-      s->mode_value = scr_dyn_retain((ScrDyn *)v);
+    ScrDyn *v = scr_u8_option(options, "dest", 4);
+    if (v == NULL) {
+      scr_dyn_release(fd_dyn);
+      scr_u8_release(s);
+      return NULL;
     }
-    if ((v = scr_dyn_obj_get(options, "fd", 2)) != NULL && v->kind != SCR_DYN_UNDEF) {
-      /* Node accepts a number (an open descriptor) or a path string. */
-      if (v->kind == SCR_DYN_NUM) {
-        s->fd = v->v.num;
-        descriptor_given = true;
-      } else if (v->kind == SCR_DYN_STR) {
-        s->file = scr_str_retain(v->v.str);
-      } else {
-        scr_dyn_arg_type_fail("fd", "one of type number or string", v);
-        scr_u8_release(s);
-        return NULL;
+    ScrStr *dest_text = v->kind == SCR_DYN_STR ? scr_str_retain(v->v.str) : NULL;
+    scr_dyn_release(v);
+    bool fd_number = false;
+    double fd_value = -1;
+    ScrStr *fd_text = NULL;
+    double option = 0;
+    v = scr_u8_option(options, "minLength", 9);
+    if (v == NULL) goto fail_options;
+    if (v->kind != SCR_DYN_UNDEF) {
+      if (!scr_u8_option_number(v, "options.minLength", &option)) {
+        scr_dyn_release(v);
+        goto fail_options;
       }
-    } else if ((v = scr_dyn_obj_get(options, "dest", 4)) != NULL && v->kind == SCR_DYN_STR) {
-      s->file = scr_str_retain(v->v.str);
+      s->min_length = (size_t)option;
     }
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "maxLength", 9);
+    if (v == NULL) goto fail_options;
+    if (v->kind != SCR_DYN_UNDEF) {
+      if (!scr_u8_option_number(v, "options.maxLength", &option)) {
+        scr_dyn_release(v);
+        goto fail_options;
+      }
+      s->max_length = (size_t)option;
+    }
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "periodicFlush", 13);
+    if (v == NULL) goto fail_options;
+    if (v->kind != SCR_DYN_UNDEF) {
+      if (!scr_u8_option_number(v, "options.periodicFlush", &option)) {
+        scr_dyn_release(v);
+        goto fail_options;
+      }
+      s->periodic_flush = option;
+    }
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "sync", 4);
+    if (v == NULL) goto fail_options;
+    if (v->kind != SCR_DYN_UNDEF) s->sync = scr_dyn_truthy(v);
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "append", 6);
+    if (v == NULL) goto fail_options;
+    if (v->kind != SCR_DYN_UNDEF) s->append = scr_dyn_truthy(v);
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "mkdir", 5);
+    if (v == NULL) goto fail_options;
+    if (v->kind != SCR_DYN_UNDEF) s->mkdir = scr_dyn_truthy(v);
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "fsync", 5);
+    if (v == NULL) goto fail_options;
+    if (v->kind != SCR_DYN_UNDEF) s->fsync = scr_dyn_truthy(v);
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "contentMode", 11);
+    if (v == NULL) goto fail_options;
+    if (v->kind == SCR_DYN_STR) {
+      s->content_mode = v->v.str->len == 6 && memcmp(v->v.str->data, "buffer", 6) == 0 ? 1 : 0;
+    }
+    scr_dyn_release(v);
+    v = scr_u8_option(options, "mode", 4);
+    if (v == NULL) goto fail_options;
+    if (v->kind != SCR_DYN_UNDEF) s->mode_value = scr_dyn_retain(v);
+    scr_dyn_release(v);
+    if (s->min_length > s->hwm) s->hwm = s->min_length;
+    /* fd ??= dest, then the fd contract: a number or a path string. */
+    if (fd_dyn->kind == SCR_DYN_NUM) {
+      fd_number = true;
+      fd_value = fd_dyn->v.num;
+    } else if (fd_dyn->kind == SCR_DYN_STR) {
+      fd_text = scr_str_retain(fd_dyn->v.str);
+    } else if (fd_dyn->kind != SCR_DYN_UNDEF && fd_dyn->kind != SCR_DYN_NULL) {
+      scr_dyn_arg_type_fail("fd", "one of type number or string", fd_dyn);
+      scr_dyn_release(fd_dyn);
+      scr_str_release(dest_text);
+      scr_u8_release(s);
+      return NULL;
+    }
+    scr_dyn_release(fd_dyn);
+    if (!fd_number && fd_text == NULL && dest_text != NULL) {
+      fd_text = dest_text;
+      dest_text = NULL;
+    }
+    scr_str_release(dest_text);
+    if (fd_number) {
+      s->fd = fd_value;
+      descriptor_given = true;
+    } else if (fd_text != NULL) {
+      s->file = fd_text;
+      fd_text = NULL;
+    }
+    goto options_done;
+  fail_options:
+    scr_dyn_release(fd_dyn);
+    scr_str_release(dest_text);
+    scr_str_release(fd_text);
+    scr_u8_release(s);
+    return NULL;
+  options_done:;
   }
 
   if (!descriptor_given) {

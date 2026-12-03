@@ -20,6 +20,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { compile } from "@scriptc/compiler";
+import { nativeCodegenTarget } from "../../packages/compiler/src/backend/targets.js";
 
 const repoRoot = join(import.meta.dirname, "../..");
 const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests/runtime-dce-guard");
@@ -198,6 +199,23 @@ describeDce("the runtime pays for what a program uses", () => {
         expect(selected(pattern).length, `${fixture.id} must select ${pattern}`).toBeGreaterThan(0);
     });
   }
+
+  test("the recorded ceilings are measured on the pack's zig/lld link route", () => {
+    // Every ceiling in scripts/runtime-size-budget.json was measured on the
+    // precompiled-pack route, whose driver is the pack's zig/lld. Without a
+    // native codegen target the compiler links through the clang driver and
+    // GNU ld, which keeps the merged .rodata string sections --gc-sections
+    // cannot split (hello measures 81,360 B there against 49,888 B): a
+    // sandbox or runner that fell back that way must fail here, not read as
+    // a size regression in the ceilings below.
+    expect(
+      nativeCodegenTarget(),
+      "no native codegen target for this host: the compiler would link through the clang driver (GNU ld), so the recorded ceilings would be compared against a different binary shape",
+    ).not.toBeNull();
+    // The guard follows the compiler's own selection: a host no target
+    // covers answers null, which is what the assertion above refuses.
+    expect(nativeCodegenTarget({}, "aix")).toBeNull();
+  });
 
   test("the stripped executables stay within their recorded ceiling", async () => {
     for (const fixture of FIXTURES) {

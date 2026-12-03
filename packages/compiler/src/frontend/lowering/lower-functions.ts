@@ -194,6 +194,8 @@ export function lowerNestedFunctionDecl(lowerer: Lowerer, stmt: ts.FunctionDecla
         if (capture.localId === local.id) capture.type = init.type;
       }
   }
+  if (!rebindable && init.kind === "closure")
+    lowerer.localClosureFunctions.set(local.id, init.fnName);
   return { kind: "assign", localId: local.id, value: init, loc: locOf(stmt) };
 }
 
@@ -793,6 +795,11 @@ export function lowerLambda(
       lifted.generator = bindsAtCall ? { ...fnCtx.generator, bindAtCall: true } : fnCtx.generator;
     }
     lowerer.liftedFns.push(lifted);
+    // A plain function whose body does not read `this` observes no
+    // receiver; an arrow never receives one (it captures a lexical `this`).
+    // Adapters may call these values without a dynamic receiver.
+    if (!isClassMember(node) && (ts.isArrowFunction(node) || !fnCtx.thisRead))
+      lowerer.callReceiverFreeFunctions.add(fnName);
     noteObjectMethodName(lowerer, node, fnName);
     // What the function prints as when the module boxes it into a checked
     // value (function-source-text.ts).

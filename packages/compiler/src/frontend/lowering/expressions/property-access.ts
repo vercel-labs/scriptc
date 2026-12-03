@@ -2748,16 +2748,36 @@ export function lowerPropertyAccessExpr(
     if (read) return read;
   }
   // A member the static type does not declare, read in a JavaScript source
-  // file (`__expected.input`, a record's added `note`): JavaScript's [[Get]]
-  // answers the own property the program added, then the prototype chain,
-  // then undefined. The checked-dynamic view is where such properties live
+  // file (`__expected.input`, a record's added `note`) or through an
+  // untyped value (an `as any` receiver): JavaScript's [[Get]] answers the
+  // own property the program added, then the prototype chain, then
+  // undefined. The checked-dynamic view is where such properties live
   // (the `.x = v` statement routes the write there), and only the
   // identity-preserving conversions qualify, so the read sees a write made
   // through any other view of the same object.
+  const untypedReceiver =
+    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
   if (
     !expr.questionDotToken &&
     !ts.isPrivateIdentifier(expr.name) &&
-    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    untypedReceiver &&
+    recvLowered.type.kind === "dyn"
+  ) {
+    return lowerer.maybeNarrow(
+      {
+        kind: "dynKeyGet",
+        value: recvLowered,
+        key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      expr,
+    );
+  }
+  if (
+    !expr.questionDotToken &&
+    !ts.isPrivateIdentifier(expr.name) &&
+    (isJsSourceFile(ts.getSourceFileOfNode(expr)) || untypedReceiver) &&
     lowerer.jsDynamicMemberTarget(recvLowered.type) &&
     !declaredMemberOf(lowerer, expr.expression, expr.name.text)
   ) {

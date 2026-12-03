@@ -1,7 +1,8 @@
 import * as ts from "../../ts7/adapter.js";
-import { isJsSourceFile, locOf } from "../../program.js";
+import { locOf } from "../../program.js";
 import { DYN, type IrExpr } from "../../../ir/ir.js";
 import type { Lowerer } from "../lowerer.js";
+import { lowerDynObjectLiteral } from "./object-literals.js";
 
 /** These values must stay checked-native instead of being copied into the
  * target's inferred record layout, including hoisted and module bindings. */
@@ -25,7 +26,7 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
   if (args.length !== 2 || args.some(ts.isSpreadElement))
     lowerer.noLowering("new Proxy with this argument list", expr);
   const handler = args[1]!;
-  if (isJsSourceFile(ts.getSourceFileOfNode(expr)) && ts.isObjectLiteralExpression(handler)) {
+  if (ts.isObjectLiteralExpression(handler)) {
     for (const prop of handler.properties.nodes) {
       const callback = ts.isMethodDeclaration(prop)
         ? prop
@@ -46,9 +47,12 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
     }
   }
   const inputs = args.map((arg, index) => {
-    let value = ts.isObjectLiteralExpression(arg)
-      ? lowerer.lowerExprExpecting(arg, DYN)
-      : lowerer.lowerExpr(arg);
+    let value =
+      index === 1 && ts.isObjectLiteralExpression(arg)
+        ? lowerDynObjectLiteral(lowerer, arg)
+        : ts.isObjectLiteralExpression(arg)
+          ? lowerer.lowerExprExpecting(arg, DYN)
+          : lowerer.lowerExpr(arg);
     if (value.type.kind !== "dyn" && lowerer.dynConvertible(value.type))
       value = lowerer.coerceToExpected(value, DYN);
     if (value.type.kind !== "dyn") {

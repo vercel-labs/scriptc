@@ -93,6 +93,40 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
     // traps as method values, so it is refused here. Other typed values (a
     // union of records, say) are decided at run time.
     const typed = value.kind === "dynFrom" ? value.value.type : null;
+    if (index === 1) {
+      // A dynamically typed handler still names its class when the
+      // construction sits in the handler expression itself, as the
+      // memoization idiom `this.handler ??= new Handler()` does: the
+      // field is only ever assigned by this same expression, so the
+      // value is an instance of that one class.
+      const found = new Set<string>();
+      const walk = (node: unknown): void => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          for (const item of node) walk(item);
+          return;
+        }
+        const rec = node as { kind?: string; className?: string };
+        if (rec.kind === "new" && rec.className) found.add(rec.className);
+        for (const v of Object.values(rec)) walk(v);
+      };
+      walk(value);
+      if (found.size === 1 && trapsObject === null) {
+        const info = lowerer.classes.get([...found][0]!);
+        if (info) {
+          const fields: { key: IrExpr; value: IrExpr }[] = [];
+          for (const name of PROXY_TRAP_NAMES) {
+            const thunk = classMethodValue(lowerer, arg, info, name, loc);
+            if (!thunk) continue;
+            fields.push({
+              key: { kind: "strLit", value: name, type: STRING, loc },
+              value: lowerer.coerceToExpected(thunk, DYN),
+            });
+          }
+          trapsObject = { kind: "dynObjLit", fields, type: DYN, loc };
+        }
+      }
+    }
     if (typed !== null) {
       if (
         index === 1 &&
@@ -106,24 +140,39 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
           "Proxy handlers whose traps have typed signatures",
           "declare each trap's parameters and result as 'any', for example get(target: any, key: string | symbol): any, so the handler is built as an untyped object",
         );
-      if (index === 1 && typed.kind === "object") {
-        const info = lowerer.classes.get(typed.className);
-        if (!info)
-          lowerer.unsupported(
-            "SC1090",
-            arg,
-            "Proxy handlers of a class the program does not compile",
-          );
-        const fields: { key: IrExpr; value: IrExpr }[] = [];
-        for (const name of PROXY_TRAP_NAMES) {
-          const thunk = classMethodValue(lowerer, arg, info, name, loc);
-          if (!thunk) continue;
-          fields.push({
-            key: { kind: "strLit", value: name, type: STRING, loc },
-            value: lowerer.coerceToExpected(thunk, DYN),
-          });
+      if (index === 1) {
+        // The handler's class is the one object type the value can be: a
+        // bare class instance, or a union whose only object arm is one
+        // class (the `handler ??= new Handler()` idiom, whose other arms
+        // are nullish). A union of classes has no single answer at compile
+        // time and keeps the runtime's forwarding behavior.
+        const classNames: string[] = [];
+        if (typed.kind === "object") classNames.push(typed.className);
+        else if (typed.kind === "union") {
+          for (const arm of lowerer.unions.get(typed.unionId)?.arms ?? []) {
+            if (arm.kind === "object" && !classNames.includes(arm.className))
+              classNames.push(arm.className);
+          }
         }
-        trapsObject = { kind: "dynObjLit", fields, type: DYN, loc };
+        if (classNames.length === 1 && trapsObject === null) {
+          const info = lowerer.classes.get(classNames[0]!);
+          if (!info)
+            lowerer.unsupported(
+              "SC1090",
+              arg,
+              "Proxy handlers of a class the program does not compile",
+            );
+          const fields: { key: IrExpr; value: IrExpr }[] = [];
+          for (const name of PROXY_TRAP_NAMES) {
+            const thunk = classMethodValue(lowerer, arg, info, name, loc);
+            if (!thunk) continue;
+            fields.push({
+              key: { kind: "strLit", value: name, type: STRING, loc },
+              value: lowerer.coerceToExpected(thunk, DYN),
+            });
+          }
+          trapsObject = { kind: "dynObjLit", fields, type: DYN, loc };
+        }
       }
     }
     return value;

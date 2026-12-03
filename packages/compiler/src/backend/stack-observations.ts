@@ -54,6 +54,12 @@ const STACK_READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "insp.dynHidden",
   "insp.dynFormatS",
   "insp.formatList",
+  // Renderers reached through a function value: util.inspect held in a
+  // variable or passed as a callback, and a Console's output method bound
+  // to an instance or to the global console.
+  "insp.inspectFunction",
+  "console.bind",
+  "console.native",
 ]);
 
 /** Intrinsics that read a captured stack trace: console.trace prints the

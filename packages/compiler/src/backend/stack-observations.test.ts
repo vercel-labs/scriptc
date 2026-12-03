@@ -10,6 +10,7 @@ import {
   type IrStmt,
 } from "../ir/ir.js";
 import { captureFreeFunctions, observesStacks } from "./stack-observations.js";
+import type { IrLibFn } from "../ir/builtin-signatures.js";
 
 const loc = { file: "stack-observations.ts", start: 0, end: 0 };
 const ERROR = { kind: "object", className: "%Error" } as const;
@@ -48,6 +49,28 @@ const mod = (functions: IrFunction[], extra: Partial<IrModule> = {}): IrModule =
 
 test("a reachable stack read is observed", () => {
   expect(observesStacks(mod([fn("%main", [call("parse")]), fn("parse", [stackRead])]))).toBe(true);
+});
+
+test("every renderer that inspects an error counts, function values included", () => {
+  const render = (fn: IrLibFn): IrStmt => ({
+    loc,
+    kind: "exprStmt",
+    expr: { loc, kind: "libCall", fn, args: [], type: STRING },
+  });
+  const renderers: IrLibFn[] = [
+    "insp.error",
+    "insp.dyn",
+    "insp.dynHidden",
+    "insp.dynFormatS",
+    "insp.formatList",
+    "insp.inspectFunction",
+    "console.bind",
+    "console.native",
+  ];
+  for (const renderer of renderers)
+    expect(observesStacks(mod([fn("%main", [render(renderer)])]))).toBe(true);
+  // A renderer that prints no error stack is not a reader.
+  expect(observesStacks(mod([fn("%main", [render("insp.str")])]))).toBe(false);
 });
 
 test("a stack read on a checked-dynamic value is observed", () => {

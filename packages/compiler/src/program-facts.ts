@@ -1052,6 +1052,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "prefilter",
     "an enumeration of an open spread value spells `...` and `Object.entries` or `Object.values`; the result types the bindings that take its values",
   ),
+  scan(
+    "frontend/lowering/package-member-reachability.ts#computePackageMemberReachability",
+    1,
+    "discovery",
+    "whether the loaded program contains any package file at all; without one the analysis returns null and no package shape is narrowed",
+  ),
   decides(
     "frontend/lowering/partial-assertions.ts#partialTargetOf",
     1,

@@ -59,6 +59,7 @@ import {
 } from "./map-number-lookup.js";
 import { RUNTIME_ABI_MARKER } from "../runtime-abi.js";
 import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
+import { FunctionTexts } from "./function-texts.js";
 import { threadSlotsBlockDefinitions } from "./thread-slots.js";
 import {
   ABSENT_FIELD_PAYLOAD,
@@ -570,7 +571,11 @@ function siteUses(def: string): SiteUse[] {
  * partition the LLVM helper could reuse (native-codegen.ts). Named by its
  * function, a site keeps its name wherever its function lands. A site
  * another function or a helper also names keeps its number. */
-function nameSitesByOwner(emitter: LlEmitter, fnDefs: TextPart[]): Map<string, string> {
+function nameSitesByOwner(
+  emitter: LlEmitter,
+  fnDefs: TextPart[],
+  spill?: (text: string) => TextPart,
+): Map<string, string> {
   const owner = new Map<string, number>();
   const usesOf: (SiteUse[] | undefined)[] = [];
   fnDefs.forEach((part, index) => {
@@ -612,41 +617,59 @@ function nameSitesByOwner(emitter: LlEmitter, fnDefs: TextPart[]): Map<string, s
     if (parts.length === 0) return;
     parts.push(def.slice(from));
     const text = parts.join("");
-    const rewritten: TextPart = typeof original === "string" ? text : bytesOfText(text);
+    // A spilled module keeps the rewritten text on disk too: only its range
+    // stays in memory.
+    const rewritten: TextPart =
+      spill !== undefined ? spill(text) : typeof original === "string" ? text : bytesOfText(text);
     fnDefs[index] = rewritten;
     if (emitter.fnDefText.get(fn.name) === original) emitter.fnDefText.set(fn.name, rewritten);
   });
   return renames;
 }
 
-/** The emitted function texts past this many characters are kept as UTF-8
- * bytes, off the V8 heap: on a large program they are most of the heap the
- * build holds while it emits (see `emitModuleParts`). A program whose text
- * stays under it keeps the strings and pays no re-decoding. */
+/** The emitted function texts past this many characters leave the V8 heap: on
+ * a large program they are most of the heap the build holds while it emits
+ * (see `emitModuleParts`). They are written to a temporary file, and only
+ * their byte ranges stay in memory. A program whose text stays under the
+ * threshold keeps its strings and touches no file. */
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
 export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
   const chunks = emitter.targetOptions.functionChunks ?? 1;
+  let texts: FunctionTexts | null = null;
   const fnDefs: TextPart[] =
     (chunks > 1 ? emitFunctionsInChunks(emitter, chunks) : null) ??
     emitFunctionsOnWorkers(emitter, emitter.targetOptions.functionWorkers ?? 1) ??
     [];
   if (fnDefs.length === 0) {
     // A function's whole text is built once and then held until the file is
-    // written; on a very large program that holding is the heap's peak, and a
-    // 2 GB heap cannot hold the text beside the typed IR. Past the threshold,
-    // every text emitted so far and every later one is kept as UTF-8 bytes,
-    // which V8 does not count in its heap; the passes that read a text then
-    // decode it one at a time.
+    // written; on a very large program that holding is the heap's peak. Past
+    // the threshold every text emitted so far and every later one is written
+    // to a temporary file, and the passes that read a text read it back one at
+    // a time (FunctionTexts). A build with a pass that reads the module's
+    // whole text after the emission (the unwinding bridge, the CPU-copy
+    // passes) keeps the texts on the heap instead, as it always has: those
+    // passes need the text as it was emitted, before its entry alignment.
+    const spill = !emitter.keepsWholeText();
     const offHeapChars = emitter.targetOptions.offHeapTextChars ?? OFF_HEAP_TEXT_CHARS;
     let chars = 0;
     let offHeap = false;
     for (const fn of emitter.mod.functions) {
       const def = emitter.emitFunction(fn);
       chars += def.length;
-      if (!offHeap && chars >= offHeapChars) {
+      if (spill && texts === null && chars >= offHeapChars) {
+        texts = new FunctionTexts();
+        for (let i = 0; i < fnDefs.length; i++) {
+          const spilled = texts.add(textOfPart(fnDefs[i]!));
+          fnDefs[i] = spilled;
+          emitter.fnDefText.set(emitter.mod.functions[i]!.name, spilled);
+        }
+      }
+      // Without a spill, a very large text is kept as UTF-8 bytes past the
+      // threshold, which V8 does not count in its heap.
+      if (!spill && !offHeap && chars >= offHeapChars) {
         offHeap = true;
         for (const [name, part] of emitter.fnDefText) {
           if (typeof part === "string") emitter.fnDefText.set(name, bytesOfText(part));
@@ -656,14 +679,17 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           if (converted !== undefined) fnDefs[i] = converted;
         }
       }
-      const part = offHeap ? bytesOfText(def) : def;
+      const part: TextPart = texts !== null ? texts.add(def) : offHeap ? bytesOfText(def) : def;
       fnDefs.push(part);
       emitter.fnDefText.set(fn.name, part);
       relieveHeapPressure();
     }
   }
-  emitter.selectStacklessAsync(fnDefs);
-  const siteNames = nameSitesByOwner(emitter, fnDefs);
+  const store = texts;
+  const spillText = store === null ? undefined : (text: string): TextPart => store.add(text);
+  emitter.selectStacklessAsync(fnDefs, spillText);
+  const siteNames = nameSitesByOwner(emitter, fnDefs, spillText);
+  if (store !== null) store.finish();
   const errorViews: string[] = [];
   for (const property of ERROR_READER_PROPERTIES) {
     const reader = errorReaderName(property);
@@ -953,15 +979,22 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.declare(`declare void @scr_tls_ca_install()`);
   }
   // Inline exit listeners run when something they must beat exists:
-  // the refcounted-global releases, or the retained-FFI atexit ledger
+  // the refcounted-global releases, the retained-FFI atexit ledger
   // sweep (a listener may legitimately release or pump a registration,
   // and only the inline call orders ahead of every atexit handler —
-  // the runtime ABI’s runExitListeners stance). Plain event programs
-  // with neither keep the atexit path, so their listener timing is
-  // unchanged.
+  // the runtime ABI’s runExitListeners stance), or fs.Utf8Stream, whose
+  // unit registers its listener-edge teardown when the first stream is
+  // created — later than scr_events_install, so that atexit runs before
+  // the exit listeners and takes the listeners a synchronous write from
+  // one of them still needs. Plain event programs with none keep the
+  // atexit path, so their listener timing is unchanged.
   const hasRefGlobals = globals.some((g) => isRefCounted(g.type)) || fnValueProps.length > 0;
   const inlineExitListeners =
-    usesEvents && (emitter.mod.workers || hasRefGlobals || emitter.ffiHasRetainedCallback);
+    usesEvents &&
+    (emitter.mod.workers ||
+      hasRefGlobals ||
+      emitter.ffiHasRetainedCallback ||
+      runtimeFeatures.fsUtf8Stream);
   emitter.declare(`declare i32 @scr_exit_code_hint_get()`);
   if (inlineExitListeners) {
     emitter.declare(`declare void @scr_run_exit_listeners(double)`);
@@ -1003,6 +1036,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // fibers as abandoned, so the RC audit downgrades exactly like the
   // async loop-exhaustion story.
   const runsLoop =
+    emitter.needsLoop ||
     emitter.usesTimers ||
     emitter.usesPromises ||
     usesWebSocket ||
@@ -1704,7 +1738,16 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   }
   if (emitter.abortFrames) out.push(...abortFramesDefinition(FN_ATTRS));
   const entryStart = out.length;
-  out.push(
+  // A large module has one release line pair per refcounted global: spreading
+  // them (or the other epilogues' releases) into push() overflows the engine's
+  // argument limit on a big batch. Append an array element by element.
+  const pushAll = (...items: (string | readonly string[])[]): void => {
+    for (const item of items) {
+      if (typeof item === "string") out.push(item);
+      else for (const line of item) out.push(line);
+    }
+  };
+  pushAll(
     `define i32 @${emitter.mod.workers ? "sc_context_entry" : emitter.wasi ? "__main_argc_argv" : "main"}(i32 %argc, ptr %argv) ${FN_ATTRS} {`,
     `entry:`,
     ...(emitter.runtimeAbiMarker ? [`  call void @${RUNTIME_ABI_MARKER}()`] : []),
@@ -1799,7 +1842,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `fatal:`,
           `  call void @scr_exc_print_uncaught()`,
           ...exitListenerLines("xu"),
-          ...uncaughtReleases,
+          uncaughtReleases,
           `  %failure_code_0 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_0`,
           `ok:`,
@@ -1820,7 +1863,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  call void @scr_exc_print_uncaught()`,
           ...(asyncEntry ? [`  call void @scr_promise_release(ptr %top)`] : []),
           ...exitListenerLines("xl"),
-          ...loopReleasesU,
+          loopReleasesU,
           `  %failure_code_1 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_1`,
           `lok:`,
@@ -1829,7 +1872,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  call void @scr_discard_unhandled_rejections()`,
           ...(asyncEntry ? [`  call void @scr_promise_release(ptr %top)`] : []),
           ...exitListenerLines("xq"),
-          ...loopReportedReleases,
+          loopReportedReleases,
           `  %failure_code_2 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_2`,
           `lclean:`,
@@ -1847,7 +1890,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
                 `  call void @scr_promise_release(ptr %top)`,
                 `  call void @scr_exc_print_uncaught()`,
                 ...exitListenerLines("xt"),
-                ...topRejectReleases,
+                topRejectReleases,
                 `  %failure_code_3 = call i32 @scr_exit_code_hint_get()`,
                 `  ret i32 %failure_code_3`,
                 `tla_not_rejected:`,
@@ -1858,7 +1901,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  br i1 %rej, label %lrej, label %lrok`,
           `lrej:`,
           ...exitListenerLines("xr"),
-          ...loopReleasesR,
+          loopReleasesR,
           `  %failure_code_4 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_4`,
           `lrok:`,
@@ -1867,7 +1910,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
                 `  %tla_pending = icmp eq i32 %tla_status, 13`,
                 `  br i1 %tla_pending, label %tla_stuck, label %tla_ok`,
                 `tla_stuck:`,
-                ...topPendingExitLines(),
+                // A release pair per refcounted global; pass the array as one
+                // item (pushAll flattens it) rather than spreading it into
+                // this call, which overflows on a large module.
+                topPendingExitLines(),
                 `tla_ok:`,
               ]
             : []),
@@ -1881,7 +1927,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       ? [`  call void @scr_perf_loop_mark()`, `  call void @scr_perf_loop_end()`]
       : []),
     ...exitListenerLines("xn"),
-    ...globalReleases,
+    globalReleases,
     ...(usesNodeTest
       ? [`  %test_exit = call i32 @scr_test_exit_code()`, `  ret i32 %test_exit`]
       : [`  %native_exit = call i32 @scr_exit_code_hint_get()`, `  ret i32 %native_exit`]),

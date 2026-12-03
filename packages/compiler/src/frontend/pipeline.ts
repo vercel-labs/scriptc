@@ -1445,11 +1445,13 @@ function loadFrontend(
           admittedOpinions: l.admittedOpinions,
           inlineRequireCycleCalls: l.inlineRequireCycleCalls,
           moduleEdges: l.moduleEdges,
+          unitOriginalTexts: l.elidedSources,
           dynamicImportRejections: l.dynamicImportRejections,
           projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
           dependencyJs: l.dependencyJs,
           parameterPropertiesFirst: l.parameterPropertiesFirst,
           legacyDecoratorFiles: l.typeWorld?.legacyDecoratorFiles,
+          decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
           externalTypes: l.externalTypes,
           externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
         });

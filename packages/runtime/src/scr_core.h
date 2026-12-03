@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>  /* getenv in the environment predicate below */
 #include <string.h>    /* memcpy in the inline slot accessors */
 #include <sys/types.h> /* ssize_t in the transport ops table */
 
@@ -421,6 +422,11 @@ uint64_t scr_context_script_end_ns(void);
  * report. Zero (the default) disables the check on that stack. */
 extern SCR_TL uintptr_t scr_stack_guard;
 void scr_stack_guard_init(void);
+#if defined(_WIN32)
+/* Points the guard at the stack that is running now: a Windows fiber switches
+ * to a stack of its own, so the thread's first answer no longer describes it. */
+void scr_stack_guard_follow_current_stack(void);
+#endif
 SCR_COLD void scr_stack_overflow(void);
 /* The base of the allocator's window (scr_alloc.c), which holds the small
  * blocks and the program-lifetime region that compressed class fields refer
@@ -481,5 +487,13 @@ char **scr_worker_argv(void);
 #else
 #define scr_getenv(name) getenv(name)
 #endif
+
+/** Whether NODE_NO_WARNINGS leaves out the default warning report: Node
+ * parses the variable at startup and accepts exactly the value "1" (a value
+ * that merely starts with "1", or "true", is not it). */
+static inline bool scr_env_no_warnings(void) {
+  const char *value = scr_getenv("NODE_NO_WARNINGS");
+  return value != NULL && strcmp(value, "1") == 0;
+}
 
 #endif /* SCR_CORE_H */

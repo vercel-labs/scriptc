@@ -3,7 +3,7 @@ import { loopEntryInlines } from "./loop-entry-versions.js";
 import { alignFunctionEntries } from "./function-alignment.js";
 import type { FunctionLayout } from "./function-layout.js";
 import type { CompilationTiming } from "../../timing.js";
-import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
+import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../text-parts.js";
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
@@ -406,6 +406,7 @@ import {
   assignCompactLayouts,
   buildClassGraph,
   classFieldTypes,
+  classHolderNames,
   classMembershipIntervals,
   classFieldIndex,
   compactRefBaseOf,
@@ -1163,15 +1164,21 @@ function verifyRetriedEmission(
 }
 
 export function emitLlvmModule(input: IrModule, options: LlvmTargetOptions = {}): string {
-  return emitModuleText(input, options).map(textOfPart).join("\n");
+  const parts = emitModuleText(input, options);
+  const text = parts.map(textOfPart).join("\n");
+  releaseTextParts(parts);
+  return text;
 }
 
 /** emitLlvmModule's text as parts that concatenate to it, without the copy
  * that joining them makes: a large program's text is 150 MB. */
 export function emitLlvmModuleParts(input: IrModule, options: LlvmTargetOptions = {}): string[] {
-  return emitModuleText(input, options).flatMap((part, index) =>
+  const parts = emitModuleText(input, options);
+  const out = parts.flatMap((part, index) =>
     index === 0 ? [textOfPart(part)] : ["\n", textOfPart(part)],
   );
+  releaseTextParts(parts);
+  return out;
 }
 
 /** Keep large translation units below the host's single-string limit. */
@@ -2048,6 +2055,11 @@ export class LlEmitter {
    * Promise.withResolvers): main runs the event loop, whose end reports an
    * unhandled rejection as Node does, even without async functions. */
   usesPromises = false;
+  /** A lib call schedules work on the event loop from the synchronous main
+   * body (fs.Utf8Stream's open completion and its events): main must run
+   * the loop even in a program with no timers, promises or async functions,
+   * or that work never runs. */
+  needsLoop = false;
   /** The program calls mock.timers members (moduleUsesMockTimers): timer
    * calls emit scr_test.c's mock-aware entry points. */
   readonly mockTimers: boolean;
@@ -2188,11 +2200,29 @@ export class LlEmitter {
   /** Scope slots dominate every throw site. Share their exceptional cleanup
    * for identical live bindings and handlers; statement temporaries stay at
    * their own throw sites because their SSA values are path-dependent,
-   * unless a site holds many of them (unwindReleases). */
+   * unless a site holds many of them (unwindReleases). A live list longer
+   * than UNWIND_CHAIN_MIN_VALUES bindings releases from a shared chain
+   * instead (unwindChainBlocks): a throw site adds only a block for the bindings
+   * declared since the previous site rather than one full release sequence
+   * per site. */
   readonly unwindCleanups = new Map<
     string,
     { label: string; entries: LlScopeEntry[]; terminator: string }
   >();
+  /** The blocks of the many-binding cleanup chain (emitUnwind), in creation
+   * order: each releases its bindings in order and branches to `next`. */
+  readonly unwindChainBlocks: { label: string; entries: LlScopeEntry[]; next: string }[] = [];
+  /** A scope's chain blocks by the block they continue to: each entry
+   * releases the scope's first `count` bindings and then continues. A throw
+   * site whose scope has grown since releases only the new bindings and
+   * continues into the previous chain. */
+  readonly unwindScopeChains = new Map<
+    LlScopeEntry[],
+    Map<string, { count: number; label: string }[]>
+  >();
+  /** The block ending a chain (the handler branch or the dummy return), by
+   * its terminator text. */
+  readonly unwindTerminators = new Map<string, string>();
   /** The shared release blocks of throw sites that hold more than
    * UNWIND_CHAIN_MIN_VALUES statement values (emitUnwind), in creation
    * order: each releases one value and branches to `next`. */
@@ -2549,7 +2579,12 @@ export class LlEmitter {
   private readonly sourcePathMap: ((file: string) => string) | undefined;
   /** The name a source file EMITS as (sourcePathMap), or the path read. */
   emittedSourceFile(file: string): string {
-    return this.sourcePathMap === undefined ? file : this.sourcePathMap(file);
+    // Called through a local: a function-valued member called as a method
+    // (`this.sourcePathMap(file)`) hands the emitter to the callee as its
+    // receiver, which makes the emitter a dynamic value in the compiler's own
+    // build (self-compile budget, neverDynamicClasses).
+    const map = this.sourcePathMap;
+    return map === undefined ? file : map(file);
   }
   /** The frame name of the function being emitted (frameNameOf). */
   currentFrameName: string | undefined = undefined;
@@ -3570,14 +3605,18 @@ export class LlEmitter {
   }
 
   emit(): string {
-    return this.emitParts().map(textOfPart).join("\n");
+    const parts = this.emitParts();
+    const text = parts.map(textOfPart).join("\n");
+    releaseTextParts(parts);
+    return text;
   }
   emitParts(): TextPart[] {
     const parts = emitParts(this);
     const bridged = this.unwindAbi.size > 0 ? bridgePlainUnwindCalls(parts) : parts;
     // The CPU-copy passes read whole functions across a part, so a build that
-    // copies code (`--cpu-dispatch`) decodes its text as it always did;
-    // other builds keep the function texts as bytes when they are large.
+    // copies code (`--cpu-dispatch`) decodes its text as it always did. A
+    // large module keeps its function texts in a temporary file only when no
+    // such pass runs (keepsWholeText).
     const out =
       this.cpuCopies === null
         ? this.keepCopyBodiesOutOfLine
@@ -3714,6 +3753,21 @@ export class LlEmitter {
         : []),
       ``,
     ];
+  }
+  /** Whether a pass after the emission reads the module's whole text: the
+   * unwinding bridge and the CPU-copy passes rewrite every function they see,
+   * and they need each text as it was emitted. A build with one keeps the
+   * texts on the heap; otherwise a large module's texts are written to a
+   * temporary file as they are emitted (FunctionTexts). */
+  keepsWholeText(): boolean {
+    // An ELF worker executable rewrites every thread-local access in the
+    // module's text, so it reads each function whole, as the passes above do.
+    return (
+      this.unwindAbi.size > 0 ||
+      this.cpuCopies !== null ||
+      this.keepCopyBodiesOutOfLine ||
+      this.executableTls
+    );
   }
   emitModuleParts(): TextPart[] {
     return emitModuleParts(this);
@@ -3898,7 +3952,7 @@ export class LlEmitter {
    * through the resolution procedure, which never parks the body: a promise
    * it holds is adopted by a reaction on it (scr_promise_resolve_dyn). The
    * runtime traps if a stackless body ever parks. */
-  selectStacklessAsync(fnDefs: TextPart[]): void {
+  selectStacklessAsync(fnDefs: TextPart[], keepText?: (text: string) => TextPart): void {
     if (!this.stacklessAsyncAllowed) return;
     const parks = this.parkingFunctions();
     if (parks === null) return;
@@ -3930,7 +3984,8 @@ export class LlEmitter {
         this.stacklessAsync.delete(fn.name);
         return;
       }
-      const part = bytesOfText(coroText);
+      // A spilled module keeps the coroutine body on disk with the rest.
+      const part = keepText === undefined ? bytesOfText(coroText) : keepText(coroText);
       fnDefs[index] = part;
       this.fnDefText.set(fn.name, part);
     });
@@ -5314,15 +5369,16 @@ export class LlEmitter {
                   ? "ret i1 false"
                   : "ret ptr null";
     }
-    // Copy the entries now: later declarations extend these lexical scopes.
-    // Release order and the handler are part of the shared block's identity.
+    // Copy the scopes now: later declarations extend these lexical scopes.
+    // Their bindings release in releaseScope's order: each scope's bindings
+    // in declaration order, its arena list after them.
+    const liveScopes: LlScopeEntry[][] = [];
     const entries: LlScopeEntry[] = [];
-    let key = terminator;
     for (let i = this.scopes.length - 1; i >= scopeDepth; i--) {
-      for (const entry of this.scopes[i]!) {
-        entries.push(entry);
-        key += `\0${entry.slot}\0${entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
-      }
+      const scope = this.scopes[i]!;
+      liveScopes.push(scope);
+      for (const entry of scope) if (entry.arena !== true) entries.push(entry);
+      for (const entry of scope) if (entry.arena === true) entries.push(entry);
     }
     if (entries.length === 0 && !chained) {
       if (
@@ -5338,14 +5394,88 @@ export class LlEmitter {
       this.B.terminate(terminator);
       return;
     }
-    let cleanup = this.unwindCleanups.get(key);
-    if (!cleanup) {
-      cleanup = { label: this.B.newLabel("exc.cleanup"), entries, terminator };
-      this.unwindCleanups.set(key, cleanup);
+    let cleanup: string;
+    const chainedScopes =
+      entries.length > UNWIND_CHAIN_MIN_VALUES && !entries.some((entry) => entry.arena === true);
+    if (!chainedScopes) {
+      // Few live bindings: one block releases them all and ends in the
+      // handler (or the dummy return). Release order and the handler are
+      // part of the block's identity.
+      let key = terminator;
+      for (const entry of entries)
+        key += `\0${entry.slot}\0${entry.boxed ? "@scr_box_release" : releaseSym(this.shapeHost, entry.type)}`;
+      let shared = this.unwindCleanups.get(key);
+      if (!shared) {
+        shared = { label: this.B.newLabel("exc.cleanup"), entries, terminator };
+        this.unwindCleanups.set(key, shared);
+      }
+      cleanup = shared.label;
+    } else {
+      // Many live bindings: release from the shared chain, so a site adds
+      // only the bindings declared since the previous site rather than one
+      // full release sequence per site.
+      cleanup = this.unwindScopeChain(liveScopes, 0, terminator);
     }
-    // The shared blocks end in the cleanup, which is then the scope's
-    // releases (none for a function without bindings) and the terminator.
-    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanup.label) : cleanup.label);
+    this.B.br(chained ? this.unwindReleaseChain(frameDepth, cleanup) : cleanup);
+  }
+
+  /** The head of the shared blocks that release the live scopes from
+   * `depth` outward, innermost first, and then end with `terminator`.
+   *
+   * A scope's bindings live in its scope array, which only ever gains
+   * entries at the end, so the release of an earlier throw site is a prefix
+   * of a later site's. Each block releases the bindings a site added since
+   * the last block at that scope and continues into the previous chain; a
+   * function that declares a binding between every two throw sites emits
+   * one block per site instead of one full release sequence per site.
+   * Scopes with arena lists keep the single-block cleanup (emitUnwind):
+   * their lists drop after all the scope's bindings, which a prefix chain
+   * cannot order across sites. */
+  private unwindScopeChain(
+    scopes: readonly LlScopeEntry[][],
+    depth: number,
+    terminator: string,
+  ): string {
+    const next =
+      depth + 1 < scopes.length
+        ? this.unwindScopeChain(scopes, depth + 1, terminator)
+        : this.unwindTerminator(terminator);
+    const scope = scopes[depth]!;
+    if (scope.length === 0) return next;
+    let byNext = this.unwindScopeChains.get(scope);
+    if (byNext === undefined) {
+      byNext = new Map();
+      this.unwindScopeChains.set(scope, byNext);
+    }
+    let chains = byNext.get(next);
+    if (chains === undefined) {
+      chains = [];
+      byNext.set(next, chains);
+    }
+    let previous: { count: number; label: string } | undefined;
+    for (const chain of chains)
+      if (chain.count <= scope.length && (previous === undefined || chain.count > previous.count))
+        previous = chain;
+    if (previous !== undefined && previous.count === scope.length) return previous.label;
+    const label = this.B.newLabel("exc.release");
+    this.unwindChainBlocks.push({
+      label,
+      entries: scope.slice(previous?.count ?? 0),
+      next: previous?.label ?? next,
+    });
+    chains.push({ count: scope.length, label });
+    return label;
+  }
+
+  /** The label of the block that only ends the chain: the handler branch or
+   * the dummy return, shared by every chain with the same terminator. */
+  private unwindTerminator(terminator: string): string {
+    let label = this.unwindTerminators.get(terminator);
+    if (label === undefined) {
+      label = this.B.newLabel("exc.cleanup");
+      this.unwindTerminators.set(terminator, label);
+    }
+    return label;
   }
 
   /** The label of the shared blocks that release the statement frames from
@@ -6255,33 +6385,13 @@ export class LlEmitter {
       .map((meta) => meta.def.name);
   }
 
-  private readonly classHoldersByName = new Map<string, readonly string[]>();
-
-  /** The classes a value that is a `name` can be statically typed as
-   * without being typed as `name` or one of its subtypes: every class
-   * outside `name`'s membership whose own membership shares a class with
-   * it (the ancestors, and the families along them), nearest first. A
-   * capsule boxed at one of them may hold an instance of `name`
-   * (dyn.ts typedRefBranch). Classes rooted at Error are left out: their
-   * instances become dynamic values as errors, never as capsules. */
+  /** The classes a value that is a `name` can have been boxed as without
+   * being a `name` or one of its subtypes, nearest first (classHolderNames).
+   * Computed per call: the emitted test that consumes it keeps the names it
+   * needs, and retaining one list per class would be quadratic in
+   * hierarchy depth. */
   private classHolders(name: string): readonly string[] {
-    const known = this.classHoldersByName.get(name);
-    if (known !== undefined) return known;
-    const own = classMembershipIntervals(this.classMeta, this.classMetaOf(name).def.name);
-    const holders = [...this.classMeta.values()]
-      .filter(
-        (meta) =>
-          meta.root.def.name !== "%Error" &&
-          isDynTypedRefType({ kind: "object", className: meta.def.name }) &&
-          !own.some((range) => range.pre <= meta.pre && meta.pre <= range.post) &&
-          classMembershipIntervals(this.classMeta, meta.def.name).some((held) =>
-            own.some((range) => held.pre <= range.post && range.pre <= held.post),
-          ),
-      )
-      .sort((a, b) => b.pre - a.pre)
-      .map((meta) => meta.def.name);
-    this.classHoldersByName.set(name, holders);
-    return holders;
+    return classHolderNames(this.classMeta, name);
   }
 
   classMetaOf(className: string): LlClassMeta {
@@ -6456,7 +6566,10 @@ export class LlEmitter {
         layout = this.nullableUnions.fieldBase(arm.shapeId) === 2 ? "record:tagged;" : "record:";
         for (let i = 0; i <= index; i++) {
           const type = shape.fields[i]!.type;
-          layout += `${llFieldType(type, this.inlineUnions.record(type))};`;
+          // An optional field's slot carries its presence, so two shapes
+          // whose fields differ only in optionality do not share offsets:
+          // a shared read block would read one shape's slot in the other.
+          layout += `${llFieldType(type, this.inlineUnions.record(type))}${shape.fields[i]!.optional ? "opt" : ""};`;
         }
       }
       const group = groups.get(layout);

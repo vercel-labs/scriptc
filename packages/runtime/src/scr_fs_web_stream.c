@@ -235,14 +235,17 @@ ScrDyn *scr_file_handle_readable_web_stream(ScrFileHandle *h, ScrDyn *options) {
     if (options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_ARR ||
         options->kind == SCR_DYN_TYPED_REF || options->kind == SCR_DYN_HANDLE ||
         options->kind == SCR_DYN_PROXY || options->kind == SCR_DYN_BYTES) {
-      const ScrDyn *value = scr_dyn_obj_get(options, "autoClose", 9); /* borrowed */
-      if (value != NULL && value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+      ScrDyn *value = scr_dyn_option_read(options, "autoClose", 9);
+      if (value == NULL) return NULL; /* the getter's exception is pending */
+      if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
         if (value->kind != SCR_DYN_BOOL) {
           scr_dyn_arg_type_fail("options.autoClose", "of type boolean", value);
+          scr_dyn_release(value);
           return NULL;
         }
         auto_close = scr_dyn_truthy(value);
       }
+      scr_dyn_release(value);
     } else {
       scr_dyn_arg_type_fail("options", "of type object", options);
       return NULL;

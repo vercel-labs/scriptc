@@ -34,6 +34,7 @@ import type { Frontend, FrontendFactory } from "../frontend/pipeline.js";
 import { shapeOverlayEnabled } from "../frontend/shape-inference/index.js";
 import type { NpmStaticStatus } from "../coverage/report.js";
 import type { UnitStore } from "../frontend/lowering/unit-reuse.js";
+import type { UnitObservation } from "../units/types.js";
 import type { CompilationTiming } from "../timing.js";
 import { readProjectConfig } from "../project-config.js";
 import {
@@ -54,6 +55,7 @@ import type { IslandModule, IslandPackage, NodeIslandSet } from "../node-islands
 import {
   classifyDiagnostic,
   classifyMarker,
+  classifyRefusal,
   isIslandReasonCode,
 } from "../node-islands/classify.js";
 import { packageDirOf, packageVersionOf } from "../node-islands/origin.js";
@@ -88,6 +90,9 @@ export interface PreparedExecutableModule {
   /** The first place the program reached into Node (LowerResult), for
    * SC8005's hint when no pack can be recorded. */
   nodeIslandUse?: { file: string; api: string };
+  /** SCRIPTC_UNITS=observe: the unit observation the host reports and
+   * stores (units/observe.ts). Absent in every other build. */
+  unitObservation?: UnitObservation;
 }
 
 /** prepareRounds, with each diagnostic and warning on a line a source shadow
@@ -826,10 +831,18 @@ function prepareRound(
     stats: lowered.stats,
     ...(lowered.changedUnits !== undefined ? { changedUnits: lowered.changedUnits } : {}),
     ...(lowered.nodeIslandUse !== undefined ? { nodeIslandUse: lowered.nodeIslandUse } : {}),
+    ...(lowered.unitObservation !== undefined ? { unitObservation: lowered.unitObservation } : {}),
     warnings: [
       ...(islandDecision?.notes ?? []),
       ...(fe.warnings ?? []),
       ...(lowered.divergences ?? []),
+      // Strict mode's dynamic-tier finding (SC6107) rides with the build's
+      // warnings so its cache entry keeps it; whether the build reports it
+      // is decided where the result and the command's output are assembled
+      // (a --strict build of a cached ordinary build still sees it). An
+      // ordinary compile leaves it out (index.ts, withCompileWarnings) and
+      // the command drops it while printing (diagnostics/build-warnings.ts);
+      // --strict keeps it and promotes it to an error.
       ...(lowered.strictDynamic === undefined ? [] : [lowered.strictDynamic]),
       ...(lowered.performance ?? []),
       ...contractWarnings,
@@ -1474,12 +1487,25 @@ function refusalIslands(
     // A refusal whose directory cannot be resolved has nothing to island;
     // the fatal diagnostic keeps it visible.
     if (dir === null) continue;
+    // The class and reason the island report gives this refusal: both paths
+    // name one island the same way (a createRequire refusal is the runtime
+    // class, rule R1.2, reason dynamic-require).
+    const classified = classifyRefusal(entry.detail ?? "", {
+      package: entry.package,
+      kind: "offender",
+      diag: null,
+    });
     grown.set(entry.package, {
       name: entry.package,
       version: packageVersionOf(dir),
       dir,
-      class: "packaging",
-      reason: entry.detail ?? "its static compilation was refused",
+      class: classified?.class ?? "packaging",
+      // A classified rule names the reason id; every other refusal keeps its
+      // own detail, which names the construct.
+      reason:
+        classified !== null && classified.rule !== null
+          ? classified.reason
+          : (entry.detail ?? "its static compilation was refused"),
     });
   }
   return grown.size === known.size ? null : grown;

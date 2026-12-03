@@ -5204,11 +5204,22 @@ export function collectClassShapeInner(
             ...(asyncMember ? { async: true as const } : {}),
           });
         } else {
+          // An async method answers a promise whatever the inference
+          // precision: unchecked JavaScript (npm packages) leaves the
+          // checker's return checked-dynamic without the promise framing,
+          // and the slot must still answer the promise the body settles.
+          const methodRet =
+            asyncMember &&
+            !returnAdapters.has(mName) &&
+            ft.ret.kind !== "promise" &&
+            ft.ret.kind !== "generator"
+              ? ({ kind: "promise", inner: ft.ret } as IrType)
+              : ft.ret;
           methods.set(
             mName,
             asyncMember && !returnAdapters.has(mName) && !refusedMembers.has(mName)
-              ? { params: shapes, ret: ft.ret, async: true as const }
-              : { params: shapes, ret: ft.ret },
+              ? { params: shapes, ret: methodRet, async: true as const }
+              : { params: shapes, ret: methodRet },
           );
         }
         // Overrides keep the inherited ABI exactly, so only non-override

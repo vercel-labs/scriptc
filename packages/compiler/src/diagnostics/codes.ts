@@ -108,6 +108,7 @@ export const DIAGNOSTIC_CODES = {
   SC5002: "FFI binding is not an ambient function declaration",
   SC5003: "FFI signature does not match its native ABI",
   SC5004: "FFI native build failure",
+  SC5005: "FFI manifest binding the program does not declare (warning)",
   SC6001: "divergence: width copy written or compared through",
   SC6002: "divergence: observed object key order",
   SC6003: "divergence: localeCompare outside the built-in collation",
@@ -187,8 +188,14 @@ export const RETIRED_DIAGNOSTIC_CODES = {
 
 /** Codes that open work already uses, so no other change claims them. When
  * that work lands it moves its codes into DIAGNOSTIC_CODES; when it is
- * abandoned, delete them here. Empty today: the last reserved code (SC8012)
- * shipped with the worker-thread island refusal. */
-export const RESERVED_DIAGNOSTIC_CODES = {} as const satisfies Record<`SC${number}`, string>;
+ * abandoned, delete them here. The serialized IR input format holds
+ * SC3010–SC3014 until its validator and entry point produce them. */
+export const RESERVED_DIAGNOSTIC_CODES = {
+  SC3010: "malformed IR envelope, encoding, or schema violation",
+  SC3011: "unsupported IR format version, IR version, codec layout, or capability",
+  SC3012: "IR semantic or safety validation failure",
+  SC3013: "IR runtime-ABI requirement incompatible with compiler or runtime pack",
+  SC3014: "privileged or internal-only IR construct disallowed on the external IR entry point",
+} as const satisfies Record<`SC${number}`, string>;
 
 export type DiagnosticCode = keyof typeof DIAGNOSTIC_CODES;

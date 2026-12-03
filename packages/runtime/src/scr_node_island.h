@@ -136,6 +136,7 @@ void scr_node_island_leave_stack(uintptr_t sp);
 enum {
   SCR_NODE_ISLAND_EVENT_SIGNAL = SCR_EVENTS_ISLAND_SIGNAL,
   SCR_NODE_ISLAND_EVENT_EXIT = SCR_EVENTS_ISLAND_EXIT,
+  SCR_NODE_ISLAND_EVENT_SIGNAL_EMIT = SCR_EVENTS_ISLAND_SIGNAL_EMIT,
   SCR_NODE_ISLAND_EVENT_TURN = 3,
 };
 void scr_node_island_emit(uint32_t event, uint32_t listener, ScrStr *name, int arg);
@@ -373,6 +374,11 @@ void scr_ni_stop(void);
 bool scr_ni_value_out(ScrDyn *v, struct ScrNodeValue *out); /* NI-4's into-V8 conversion */
 ScrDyn *scr_ni_value_in(const struct ScrNodeValue *v);      /* +1 */
 ScrDyn *scr_ni_arg_in(const struct ScrNodeValue *v); /* +1; island Errors as their ScrError */
+/* Leaves a thrown island value pending as the runtime's exception: an
+ * island Error becomes the native error of its nearest class (a native
+ * catch sees instanceof, name, message, stack and code), anything else the
+ * value itself. Borrows `v` for the call. */
+void scr_ni_throw_value_in(const struct ScrNodeValue *v);
 bool scr_ni_exportable(const ScrDyn *v);
 void scr_ni_export_out(ScrDyn *v, struct ScrNodeValue *out);
 uint32_t scr_ni_export_id(ScrDyn *v); /* the export id of `v` (borrowed), minted on first crossing */

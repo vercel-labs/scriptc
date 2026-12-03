@@ -6,13 +6,20 @@ import {
   isModuleExportsAccess,
 } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
-import type { IrType } from "../../ir/ir.js";
+import { positionTag } from "./structural-positions.js";
+import { STRING, SYMBOL_T, type IrExpr, type IrType, type SrcLoc } from "../../ir/ir.js";
+
+export type ClassSymbolIdentity = ts.Symbol | string;
 
 export interface ClassSymbolKey {
-  sym: ts.Symbol;
+  /** The declaring symbol when the key comes from one (a module-scope const
+   * or a well-known Symbol member). A direct `Symbol.for("...")` key names
+   * the registry entry with no symbol of its own. */
+  sym?: ts.Symbol;
   /** Registry keys share identity across bindings and modules; ordinary
-   * Symbol() calls retain the declaring binding's distinct identity. */
-  identity: ts.Symbol;
+   * Symbol() calls retain the declaring binding's distinct identity;
+   * registry keys carry the registry name. */
+  identity: ClassSymbolIdentity;
   fieldName: string;
 }
 
@@ -25,6 +32,30 @@ function constantSymbolDescription(
 ): string | null {
   while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
   if (ts.isStringLiteralLike(expression)) return expression.text;
+  // A template of constants spells its own description (the AI SDK's
+  // `Symbol.for(\`vercel.ai.gateway.error.${name}\`)`): fold every part
+  // through the same rule. Each part folds with its own `seen` copy, so
+  // the same constant may appear in more than one substitution.
+  if (ts.isTemplateExpression(expression)) {
+    let out = expression.head.text;
+    for (const span of expression.templateSpans.nodes) {
+      const part = constantSymbolDescription(lowerer, span.expression, new Set(seen));
+      if (part === null) return null;
+      out += part + span.literal.text;
+    }
+    return out;
+  }
+  // A `+` of two constant strings is their concatenation. Numbers would
+  // need ToString's own spelling, so only strings fold here.
+  if (
+    ts.isBinaryExpression(expression) &&
+    expression.operatorToken.kind === ts.SyntaxKind.PlusToken
+  ) {
+    const left = constantSymbolDescription(lowerer, expression.left, new Set(seen));
+    if (left === null) return null;
+    const right = constantSymbolDescription(lowerer, expression.right, new Set(seen));
+    return right === null ? null : left + right;
+  }
   if (!ts.isIdentifier(expression) && !ts.isPropertyAccessExpression(expression)) return null;
   const name = ts.isPropertyAccessExpression(expression) ? expression.name : expression;
   if (!ts.isIdentifier(name)) return null;
@@ -44,7 +75,12 @@ function constantSymbolDescription(
 }
 
 export function symbolFieldDisplayName(field: string): string {
-  return field.slice(FIELD_PREFIX.length).replace(/^\d+:/, "");
+  // Drop the table ordinal and the identity tag: both exist to keep two
+  // slots apart, and Node prints neither.
+  return field
+    .slice(FIELD_PREFIX.length)
+    .replace(/^\d+:/, "")
+    .replace(/%[0-9a-f]+$/, "");
 }
 
 /** CopyDataProperties includes symbols, unlike the string-keyed view used
@@ -116,6 +152,53 @@ export function isPromisifyCustomAccess(lowerer: Lowerer, expr: ts.Expression): 
   return isUtilFunctionCustomAccess(lowerer, expr, "promisify");
 }
 
+/** A key spelled directly as `Symbol.for(<constant>)`: the registry entry's
+ * identity is its name, shared with every module-scope binding of it. */
+function registeredSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymbolKey | null {
+  let e = key;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  const call = literalSymbolCallOf(lowerer, e);
+  if (call === null || !call.registered) return null;
+  return {
+    identity: `registered:${call.description}`,
+    fieldName: `${FIELD_PREFIX}Symbol(${call.description})`,
+  };
+}
+
+/** The registry name a `registered:<name>` identity carries, or null. */
+export function registeredSymbolDescriptionOf(identity: ClassSymbolIdentity): string | null {
+  return typeof identity === "string" && identity.startsWith("registered:")
+    ? identity.slice("registered:".length)
+    : null;
+}
+
+/** The runtime value of a class symbol identity: the binding's symbol
+ * global, or the registry entry a `registered:<name>` identity names (one
+ * identity for every spelling). Null when neither applies. */
+export function symbolIdentityValue(
+  lowerer: Lowerer,
+  identity: ClassSymbolIdentity,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (typeof identity !== "string") {
+    const global = lowerer.globalsBySymbol.get(identity);
+    return global === undefined
+      ? null
+      : { kind: "varRef", localId: global.id, type: global.type, loc };
+  }
+  const description = identity.startsWith("registered:")
+    ? identity.slice("registered:".length)
+    : null;
+  if (description === null) return null;
+  return {
+    kind: "libCall",
+    fn: "sym.for",
+    args: [{ kind: "strLit", value: description, type: STRING, loc }],
+    type: SYMBOL_T,
+    loc,
+  };
+}
+
 export function classSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymbolKey | null {
   // util.inspect.custom is the registered Symbol.for(INSPECT_CUSTOM_DESCRIPTION),
   // one identity with the program's own Symbol.for calls of that name.
@@ -127,6 +210,8 @@ export function classSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSym
   }
   const wellKnown = wellKnownSymbolKeyOf(lowerer, key);
   if (wellKnown !== undefined) return wellKnown;
+  const registered = registeredSymbolKeyOf(lowerer, key);
+  if (registered !== null) return registered;
   if (
     !ts.isIdentifier(key) &&
     (!ts.isPropertyAccessExpression(key) || key.questionDotToken || !ts.isIdentifier(key.name))
@@ -294,12 +379,11 @@ function symbolKeyOf(
   // A registry name denotes one symbol even when several source bindings
   // initialize it. Intern those names into a representative checker symbol;
   // the layout table then has one identity-keyed domain for both forms.
-  let identity = sym;
-  if (registered) {
-    const existing = lowerer.registeredClassSymbols.get(description);
-    if (existing) identity = existing;
-    else lowerer.registeredClassSymbols.set(description, sym);
-  }
+  // A registry name denotes one symbol for the whole process, whichever
+  // binding (or inline spelling) names it.
+  const identity: ClassSymbolIdentity = registered ? `registered:${description}` : sym;
+  if (registered && !lowerer.registeredClassSymbols.has(description))
+    lowerer.registeredClassSymbols.set(description, sym);
   // Distinct identities can share a description (undici's core and mock
   // key tables both hold a `Symbol('close')`, and MockClient inherits one
   // and declares the other). A key-table key whose description an earlier
@@ -309,13 +393,28 @@ function symbolKeyOf(
   if (!identities) lowerer.symbolFieldIdentities.set(description, (identities = []));
   let ordinal = identities.indexOf(identity);
   if (ordinal < 0) ordinal = identities.push(identity) - 1;
+  // Two ordinary `Symbol()` calls may share a description and are still
+  // two symbols, so the description alone cannot name their slots: the
+  // tag of the declaring `const` keeps each identity's slot its own, which
+  // is what a subclass keyed by the other symbol reads. Registered
+  // (`Symbol.for`) symbols keep the plain description: they intern one
+  // identity per name, and a field name keyed by the description is exact
+  // for them. The tag is the identity's structural position (its file and
+  // declaration, relative to the entry), so it does not depend on lowering
+  // order or on where the checkout lives.
+  const identityDecl =
+    typeof identity === "string"
+      ? undefined
+      : (identity.valueDeclaration ?? identity.declarations?.[0]);
+  const identityTag =
+    registered || identityDecl === undefined ? "" : `%${positionTag(lowerer, identityDecl)}`;
   return {
     sym,
     identity,
     // Symbol slots are not string properties. The reserved prefix keeps
     // them out of the native class's string-keyed dynamic view, including
     // Object.keys/JSON serialization and string-property writeback.
-    fieldName: `${FIELD_PREFIX}${table && ordinal > 0 ? `${ordinal}:` : ""}Symbol(${description})`,
+    fieldName: `${FIELD_PREFIX}${table && ordinal > 0 ? `${ordinal}:` : ""}Symbol(${description})${identityTag}`,
   };
 }
 
@@ -529,7 +628,8 @@ export function tableKeyFieldType(
     return null;
   const resolved = classSymbolKeyOf(lowerer, key);
   if (!resolved) return null;
-  const decl = resolved.identity.valueDeclaration;
+  const decl =
+    typeof resolved.identity === "string" ? undefined : resolved.identity.valueDeclaration;
   if (!decl || !ts.isPropertyAssignment(decl)) return null;
   const receiver = lowerer.mapTypeOf(lowerer.checker.getTypeAtLocation(node.expression));
   if (receiver?.kind !== "object") return null;

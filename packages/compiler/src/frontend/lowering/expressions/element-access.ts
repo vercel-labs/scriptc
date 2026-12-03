@@ -66,6 +66,9 @@ import { hostGlobalValue } from "../host-global-values.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { MUTABLE_BUFFER_MEMBERS } from "../buffers.js";
 import { lowerGlobalObjectValue } from "../lower-global-value.js";
+import { constructorStaticValue } from "../builtin-statics.js";
+import { defineRefusingFunction, refusingFunctionRef } from "../builtin-function-fences.js";
+import { unsupportedDiag } from "../../../diagnostics/diagnostic.js";
 import { fenceExpandoRead } from "../lower-expando.js";
 import {
   assertedElementKeepsUndefined,
@@ -83,6 +86,19 @@ import {
   symbolFieldTarget,
 } from "../lower-exprs.js";
 import { hasRuntimeStatics } from "../class-runtime-statics.js";
+import {
+  classMemberNameOf,
+  classValueIsExactlyOwn,
+  findStaticOn,
+  lowerClassStaticRead,
+  staticReceiverClass,
+  staticShadowBelow,
+  type ClassInfo,
+} from "../lower-classes.js";
+import { usesStaticReceiver } from "../static-this.js";
+import { classSymbolKeyOf, symbolFieldDisplayName } from "../symbol-fields.js";
+import { literalRegistrySlot } from "../symbol-methods.js";
+import { lowerMethodValueSelector } from "../class-method-values.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import {
   assertedMemberRead,
@@ -187,6 +203,25 @@ function classKeyedReadResult(
   return optional ? lowerer.coerceInto(expr, read, optional) : lowerer.maybeNarrow(read, expr);
 }
 
+/** The well-known symbols `Symbol[name]` answers. */
+const SYMBOL_WELL_KNOWN_NAMES = [
+  "asyncIterator",
+  "hasInstance",
+  "isConcatSpreadable",
+  "iterator",
+  "match",
+  "matchAll",
+  "replace",
+  "search",
+  "species",
+  "split",
+  "toPrimitive",
+  "toStringTag",
+  "unscopables",
+  "dispose",
+  "asyncDispose",
+];
+
 export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpression): IrExpr {
   // The bracket spelling of the mutableBuffers fact (`b["transfer"]()`,
   // buffers.ts, t262-dc §2.4).
@@ -205,6 +240,40 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
       type: DYN,
       loc: locOf(expr),
     };
+  }
+
+  // A member of the object require() returned, in the bracket spelling
+  // (`a["first"]`): a binding that holds a partial-cycle capture reads the
+  // member off THAT object, as the dot spelling does, because a later
+  // `module.exports = …` does not change what require answered.
+  if (expr.questionDotToken === undefined) {
+    let recvExpr: ts.Expression = expr.expression;
+    while (ts.isParenthesizedExpression(recvExpr) || ts.isNonNullExpression(recvExpr))
+      recvExpr = recvExpr.expression;
+    const key = lowerer.foldedStringKeyOf(expr.argumentExpression);
+    if (key !== null && ts.isIdentifier(recvExpr)) {
+      const raw = (() => {
+        try {
+          return lowerer.checker.getSymbolAtLocation(recvExpr);
+        } catch {
+          return undefined;
+        }
+      })();
+      const binding = lowerer.resolveValueSymbol(recvExpr);
+      const capture =
+        (raw === undefined ? undefined : lowerer.cjsPartialRequireObjects.get(raw)) ??
+        (binding === null ? undefined : lowerer.cjsPartialRequireObjects.get(binding));
+      if (capture !== undefined) {
+        const loc = locOf(expr);
+        return {
+          kind: "dynKeyGet",
+          key: { kind: "strLit", value: key, type: STRING, loc },
+          value: { kind: "varRef", localId: capture.object.id, type: DYN, loc },
+          type: DYN,
+          loc,
+        };
+      }
+    }
   }
 
   // `Module["isBuiltin"]` / `Module[name]`: the class's statics are the
@@ -367,6 +436,90 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
       loc,
     };
   }
+  // A computed member read on a bare builtin global whose members are values the compiler already
+  // produces: Symbol's well-known symbols and Array's statics. The object literal holds exactly the
+  // members the property spelling reads, so a computed key answers the same value and a key the
+  // global does not carry answers undefined, as Node does.
+  if (!expr.questionDotToken && (globalName === "Symbol" || globalName === "Array")) {
+    const loc = locOf(expr);
+    const fields: { key: IrExpr; value: IrExpr }[] = [];
+    const field = (name: string, value: IrExpr): void => {
+      fields.push({
+        key: { kind: "strLit", value: name, type: STRING, loc },
+        value: lowerer.coerceToExpected(value, DYN),
+      });
+    };
+    const refusing = (member: string, length: number): void => {
+      const lifted = `%globalComputed.${globalName}.${member}`;
+      const diag = unsupportedDiag(
+        "SC1090",
+        loc,
+        `${globalName}.${member} through a computed member read`,
+      );
+      defineRefusingFunction(lowerer, lifted, diag, `${diag.message} [SC1090]`, loc);
+      field(member, refusingFunctionRef(lifted, member, length, loc));
+    };
+    if (globalName === "Symbol") {
+      // for/keyFor keep their real functions; the well-known symbols are the interned values.
+      for (const name of ["for", "keyFor"]) {
+        const value = constructorStaticValue(lowerer, "Symbol", name, loc);
+        if (value !== null) field(name, value);
+        else refusing(name, 1);
+      }
+      for (const name of SYMBOL_WELL_KNOWN_NAMES) {
+        field(name, {
+          kind: "libCall",
+          fn: "sym.wellKnown",
+          args: [{ kind: "strLit", value: name, type: STRING, loc }],
+          type: { kind: "symbol" },
+          loc,
+        });
+      }
+    } else {
+      const isArray = constructorStaticValue(lowerer, "Array", "isArray", loc);
+      if (isArray !== null) field("isArray", isArray);
+      const from = constructorStaticValue(lowerer, "Array", "from", loc);
+      if (from !== null) field("from", from);
+      else refusing("from", 1);
+      refusing("fromAsync", 1);
+      refusing("of", 0);
+    }
+    // Every constructor function answers `name` and `length`, and Array answers
+    // its own prototype object; the replacement object carries them too, so a
+    // computed key reads the value the property spelling does.
+    field("name", { kind: "strLit", value: globalName, type: STRING, loc });
+    field("length", { kind: "numLit", value: globalName === "Array" ? 1 : 0, type: F64, loc });
+    if (globalName === "Array")
+      field("prototype", { kind: "libCall", fn: "dyn.arrayPrototype", args: [], type: DYN, loc });
+    // Array's @@species getter answers the constructor itself; a SYMBOL key is a
+    // legal computed key, and the holder stores it as one (a symbol key typed
+    // IR would fail validation, so the key is the checked-dynamic form).
+    if (globalName === "Array")
+      fields.push({
+        key: lowerer.coerceToExpected(
+          {
+            kind: "libCall",
+            fn: "sym.wellKnown",
+            args: [{ kind: "strLit", value: "species", type: STRING, loc }],
+            type: { kind: "symbol" },
+            loc,
+          },
+          DYN,
+        ),
+        value: lowerer.coerceToExpected(
+          { kind: "libCall", fn: "dyn.arrayConstructor", args: [], type: DYN, loc },
+          DYN,
+        ),
+      });
+    const holder: IrExpr = { kind: "dynObjLit", fields, type: DYN, loc };
+    const key = lowerer.lowerExpr(expr.argumentExpression);
+    // A string key keeps the interned string read; every other key (a symbol,
+    // a number, a checked-dynamic value) takes the computed-key form, which is
+    // the ToPropertyKey Node applies.
+    const keyExpr: IrExpr =
+      key.type.kind === "string" ? key : lowerer.coerceInto(expr.argumentExpression, key, DYN);
+    return { kind: "dynKeyGet", value: holder, key: keyExpr, type: DYN, loc };
+  }
   // `req.headers["x-name"]` — the computed twin of `req.headers.host`
   // (the server spoke owns both; the envGet precedent).
   {
@@ -418,6 +571,31 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   if (lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression))?.kind === "symbol") {
     const target = symbolFieldTarget(lowerer, expr);
     if (target) return lowerer.maybeNarrow(lowerer.fieldGetExpr(target, locOf(expr), expr), expr);
+    // Reading a symbol-keyed METHOD as a value (`const f = obj[Symbol.for(x)]`)
+    // answers the same method value the string spelling does.
+    {
+      const receiverType = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+      if (receiverType?.kind === "object") {
+        const methodInfo = lowerer.classes.get(receiverType.className);
+        const key = classSymbolKeyOf(lowerer, expr.argumentExpression);
+        const slot = key?.fieldName ?? literalRegistrySlot(lowerer, expr.argumentExpression);
+        if (methodInfo && slot !== null && lowerer.findMethodOn(methodInfo, slot) !== null) {
+          // The selector dispatches on the instance's class, so an override
+          // answers (a classMethodValue of the static class would not).
+          const methodValue = lowerMethodValueSelector(
+            lowerer,
+            expr.argumentExpression,
+            expr.expression,
+            methodInfo,
+            slot,
+            locOf(expr),
+          );
+          // The selector evaluates the receiver once; a side-effecting
+          // receiver (a call or a getter) must not run twice.
+          if (methodValue !== null) return lowerer.maybeNarrow(methodValue, expr);
+        }
+      }
+    }
     let receiver = lowerer.lowerExpr(expr.expression);
     // TextEncoder and TextDecoder define Symbol.toStringTag on their
     // prototypes as the class name.
@@ -443,6 +621,129 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     }
     const classInfo =
       receiver.type.kind === "classval" ? lowerer.classes.get(receiver.type.className) : undefined;
+    // A symbol-keyed STATIC member read through a class value
+    // (`C[kError]`): the nearest declaration decides where the value lives —
+    // the lowering's own module global or function, or a runtime-statics
+    // class's constructor property table — and a subclass's declaration
+    // overrides an inherited one in either storage. A class-value BINDING can
+    // hold a subclass, so a redeclaration below it is dispatched by the
+    // runtime class exactly as a named static read through a value is.
+    if (classInfo !== undefined) {
+      const keyInfo = classSymbolKeyOf(lowerer, expr.argumentExpression);
+      if (keyInfo !== null) {
+        const name = keyInfo.fieldName;
+        const exactReceiver = staticReceiverClass(lowerer, expr.expression) !== null;
+        if (!exactReceiver && staticShadowBelow(classInfo, name))
+          lowerer.unsupported(
+            "SC1090",
+            expr,
+            `reading the symbol-keyed static '${symbolFieldDisplayName(name)}' through a class value (a subclass of '${classInfo.def.name.replace(/^%|^%m\d+\./, "")}' redeclares it, so the runtime class decides which declaration answers)`,
+          );
+        let storage: "module" | "table" | "declared" | null = null;
+        let accessor = false;
+        let declarer: ClassInfo | null = null;
+        for (let owner: ClassInfo | null = classInfo; owner !== null; owner = owner.base) {
+          const ownerAccessor =
+            owner.staticMethods?.has(`get:${name}`) === true ||
+            owner.staticMethods?.has(`set:${name}`) === true;
+          if (
+            owner.staticFields.some((field) => field.name === name) ||
+            owner.staticMethods?.has(name) === true ||
+            ownerAccessor
+          ) {
+            storage = "module";
+            accessor = ownerAccessor;
+            break;
+          }
+          const inTable = (owner.runtimeStatics ?? []).some((member) => {
+            const memberName = (member as { name?: ts.PropertyName }).name;
+            return memberName !== undefined && classMemberNameOf(lowerer, memberName) === name;
+          });
+          if (inTable) {
+            storage = "table";
+            declarer = owner;
+            break;
+          }
+          // The class declares the member but nothing lowered it: Node's
+          // class object has the property, so answering `undefined` would be
+          // a silent wrong value (an authorization getter, for instance).
+          if (owner.declaredStatics?.has(name) === true) {
+            storage = "declared";
+            break;
+          }
+        }
+        if (
+          storage === "module" &&
+          accessor &&
+          !classValueIsExactlyOwn(lowerer, expr.expression, classInfo)
+        ) {
+          // Only a getter that reads the static receiver differs between a
+          // class and its subclasses; a constant getter answers the same
+          // value through every receiver, exactly as the named read does.
+          const getter = findStaticOn(lowerer, classInfo, `get:${name}`);
+          if (getter?.method && usesStaticReceiver(getter.method.member))
+            lowerer.unsupported(
+              "SC1090",
+              expr,
+              "receiver-dependent symbol-keyed static accessors through a polymorphic class value",
+            );
+        }
+        if (storage === "module") {
+          const staticRead = lowerClassStaticRead(lowerer, classInfo, name, expr.expression, expr);
+          if (staticRead !== null) return lowerer.maybeNarrow(staticRead, expr);
+        }
+        // Declared, but the lowering has no storage for it: refuse by name
+        // rather than answer a value Node does not.
+        if (storage === "declared")
+          lowerer.unsupported(
+            "SC1090",
+            expr,
+            `reading the symbol-keyed static '${symbolFieldDisplayName(name)}' the class declares but the lowering cannot represent (the read would answer a value Node does not)`,
+          );
+        // A class that keeps its statics in the constructor's property table
+        // keys the member by the SYMBOL; and a key no class DECLARES may
+        // still be installed at run time (`Object.defineProperty(A, k, …)`).
+        // Both answers come from the class value's own property table, which
+        // answers undefined for a key nobody installed — Node's answer. A
+        // class value that could carry properties set outside the
+        // declaration (a callable base) keeps its fence instead of guessing.
+        if (storage === "table") {
+          // The table answers a method as a bare function: calling it drops
+          // the class receiver a `this`-reading body needs, so refuse by name.
+          const method = (declarer?.runtimeStatics ?? []).find((member) => {
+            const memberName = (member as { name?: ts.PropertyName }).name;
+            return (
+              memberName !== undefined &&
+              ts.isMethodDeclaration(member) &&
+              classMemberNameOf(lowerer, memberName) === name &&
+              member.body !== undefined &&
+              usesStaticReceiver(member)
+            );
+          });
+          if (method !== undefined)
+            lowerer.unsupported(
+              "SC1090",
+              expr,
+              "receiver-dependent symbol-keyed static methods on a class whose statics live in its property table",
+            );
+        }
+        if (storage === "table" || (storage === null && !classInfo.callableBase)) {
+          // The RECEIVER's class object answers — the value the expression
+          // holds, which may be a subclass of the static class (a class-value
+          // binding) and carries its own run-time-installed properties.
+          return lowerer.maybeNarrow(
+            {
+              kind: "dynKeyGet",
+              value: lowerer.coerceToExpected(receiver, DYN),
+              key: lowerer.lowerExprExpecting(expr.argumentExpression, DYN),
+              type: DYN,
+              loc: locOf(expr),
+            },
+            expr,
+          );
+        }
+      }
+    }
     if (
       receiver.type.kind === "func" ||
       receiver.type.kind === "generator" ||

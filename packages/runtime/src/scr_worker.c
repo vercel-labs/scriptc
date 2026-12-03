@@ -538,12 +538,12 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
 #else
   /* An explicit size keeps recursion depth independent of the C library's
    * default thread stack (as small as 128 KiB with musl and 512 KiB on
-   * macOS): workers get the 8 MiB a main thread usually has, or
+   * macOS): workers get Node's default worker stack (4 MiB), or
    * resourceLimits.stackSizeMb. Pages are committed only as the stack
    * grows. */
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) != 0) goto failed;
-  if (!stack_size) stack_size = (size_t)8 << 20;
+  if (!stack_size) stack_size = (size_t)4 << 20;
   long page = sysconf(_SC_PAGESIZE);
   if (page > 0 && stack_size % (size_t)page) stack_size += (size_t)page - stack_size % (size_t)page;
   if (pthread_attr_setstacksize(&attr, stack_size) != 0) {

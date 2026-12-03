@@ -302,7 +302,7 @@ function defineNodeObject(lowerer: Lowerer, name: string, helper: string, node: 
       // process.nextTick`, and a call through the stored object runs it);
       // the refusing function the spelled read answers otherwise.
       const real =
-        name === "process" ? processFunctionMemberValue(lowerer, member, loc, true, true) : null;
+        name === "process" ? processFunctionMemberValue(lowerer, member, loc, true) : null;
       descriptor = [
         field("value", dyn(real ?? memberFunctionFence(lowerer, display, member, kind, node, loc))),
         field("writable", dyn(boolLit(true, loc))),
@@ -418,6 +418,24 @@ export function unloweredModuleMemberValue(
   loc: SrcLoc,
   esmNamed: boolean,
 ): IrExpr {
+  // node:crypto's subtle export: the Crypto object's own SubtleCrypto,
+  // read through the same object the direct path initializes. A direct
+  // property read evaluates its receiver exactly once, as Node does: a
+  // factory call typed as the module must run, and may throw.
+  if (bi.module === "crypto" && bi.member === "subtle") {
+    const value = lowerer.webcryptoSubtleValue(loc);
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+      const receiver = lowerer.lowerExpr(node.expression);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+        result: value,
+        type: DYN,
+        loc,
+      };
+    }
+    return value;
+  }
   // async_hooks.asyncWrapProviders: Node's published provider table, which
   // the runtime builds exactly (scr_ah_providers).
   if (bi.module === "async_hooks" && bi.member === "asyncWrapProviders")

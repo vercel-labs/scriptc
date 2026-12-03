@@ -803,7 +803,14 @@ static void scr_module_dyn_children_remove(ScrModuleRecord *m, double child_id) 
 /* Node's Module.prototype, from the module-class unit: a program that never
  * names `Module` links none of it, and its module views keep the plain
  * object prototype. */
-extern ScrDyn *scr_module_class_prototype(void) __attribute__((weak));
+/* A program that links no Module class unit resolves this private stub; the
+ * module-class unit's strong definition overrides it at link. A weak
+ * *declaration* alone left an undefined weak reference in a localized
+ * library archive, where the embedder's linker could bind it to another
+ * instance's copy. */
+__attribute__((weak)) ScrDyn *scr_module_class_prototype(void) {
+  return NULL;
+}
 
 /* require.extensions (node:module's Module._extensions): Node's loader
  * table. A compiled program loads no module at run time, so the three
@@ -1020,9 +1027,10 @@ ScrDyn *scr_module_cache_object(void) {
 void scr_module_strip_types_warning(void) {
   static SCR_TL bool emitted = false;
   if (emitted) return;
-  /* NODE_NO_WARNINGS silences warnings, as it does in Node. */
-  const char *no_warnings = getenv("NODE_NO_WARNINGS");
-  if (no_warnings != NULL && no_warnings[0] != '\0') {
+  /* NODE_NO_WARNINGS=1 silences warnings, as it does in Node (exactly the
+   * value "1", read through the environment accessor like every other read:
+   * a worker sees its own environment and the process read takes the lock). */
+  if (scr_env_no_warnings()) {
     emitted = true;
     return;
   }
@@ -18685,3 +18693,4 @@ ScrDyn *scr_crypto_get_random_values_dyn(ScrDyn *value) {
  * a constructor. */
 const ScrEventTargetOps *scr_optional_event_target = NULL;
 const ScrDcOps *scr_optional_dc = NULL;
+const ScrInspectOps *scr_optional_inspect = NULL;

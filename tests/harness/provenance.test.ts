@@ -22,10 +22,14 @@ const outDir = join(repoRoot, "node_modules/.cache/scriptc-tests/provenance", fl
 
 const EXPECTED = "hello, world\nHELLO, COMPILER!\nhello, chain!\n";
 
-async function buildAndRun(name: string, program = entry): Promise<string> {
+async function buildAndRun(
+  name: string,
+  program = entry,
+  options: { strict?: boolean; npmStatic?: "auto" } = {},
+): Promise<string> {
   mkdirSync(outDir, { recursive: true });
   const outPath = join(outDir, name);
-  const result = await compile(program, { outPath, outDir, backend: "llvm" });
+  const result = await compile(program, { outPath, outDir, backend: "llvm", ...options });
   if (!result.ok) {
     throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
   }
@@ -103,6 +107,17 @@ describe("provenance sources", () => {
     );
   });
 
+  test("a chained member call on a recorded receiver compiles and matches Node", async () => {
+    // provider-utils-shaped: an optional receiver whose checker interface
+    // has no IR mapping while the value is a record whose `close` member is
+    // a function, called on the tail of an optional chain from a closure.
+    const caseEntry = join(fixtureDir, "cases/chained-close/main.ts");
+    const node = await execFileAsync(process.execPath, [caseEntry], { encoding: "utf8" });
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(fixtureDir, "manifest.json");
+    setProvenanceSources(await resolveProvenanceSources(caseEntry));
+    expect(await buildAndRun("chained-close", caseEntry)).toBe(node.stdout);
+  });
+
   test("an unmappable source reports a note and uses native package resolution", async () => {
     process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(fixtureDir, "manifest-broken.json");
     const sources = await resolveProvenanceSources(entry);
@@ -113,5 +128,107 @@ describe("provenance sources", () => {
     setProvenanceSources(sources);
 
     expect(await buildAndRun("greet-published")).toBe(EXPECTED);
+  });
+
+  test("--strict compiles a mapped source's published dependency from its shipped JavaScript", async () => {
+    // The mapped source (greeter's src/labeled.ts) imports greeter-dep at
+    // run time; greeter-dep is installed only in the APP's node_modules
+    // (tests/fixtures/provenance-published), never in the attested tree's
+    // own realm. The resolution order under --strict: no attested source
+    // exists, so the package compiles from its shipped JavaScript, typed by
+    // the declarations the app's dependency mapping finds.
+    const publishedEntry = join(repoRoot, "tests/fixtures/provenance-published/main.ts");
+    const node = await execFileAsync(process.execPath, [publishedEntry], { encoding: "utf8" });
+    expect(node.stdout).toBe("label: mapped\n");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(publishedEntry));
+    expect(await buildAndRun("labeled-strict", publishedEntry, { strict: true })).toBe(node.stdout);
+  });
+
+  test("--strict --npm-static=auto still compiles a published dependency with no declarations", async () => {
+    // The automatic selection refuses a package that ships no .d.ts of its
+    // own and marks it judged. That refusal belongs to the auto policy, not
+    // to the strict provenance lane: the package is selected and compiled
+    // anyway, so the scout's packaging refusal (SC2013 "it ships no own .d.ts
+    // declaration surface") is gone. The import itself stays the typed-import
+    // error TypeScript's policy keeps for a bare import of a package with no
+    // declarations (SC0001), which is pre-existing and also appears without
+    // --npm-static=auto.
+    const plainEntry = join(repoRoot, "tests/fixtures/provenance-published/plain.ts");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(plainEntry));
+    const { coverage } = analyze(plainEntry, { strict: true, npmStatic: "auto" });
+    expect(coverage.npmStatic?.find((entry) => entry.package === "plain-dep")).toEqual({
+      package: "plain-dep",
+      status: "static",
+    });
+    expect(coverage.diagnostics.map((d) => `${d.code} ${d.message}`).join("\n")).not.toContain(
+      "it ships no own .d.ts declaration surface",
+    );
+  });
+
+  test("--strict --npm-static=auto compiles a declaration-less published dependency end to end", async () => {
+    // The auto policy selects nothing here (it refuses the package for
+    // shipping no declarations of its own), so its scout is retained and the
+    // strict lane then adds the package. The program is loaded again with
+    // it: lowering the retained program would report the package static
+    // without its implementation. The import resolves to the compiled
+    // JavaScript (a dependency with no declaration mapping of its own), so
+    // the call lowers and the output matches Node byte for byte.
+    const plainEntry = join(repoRoot, "tests/fixtures/provenance-published/plain.ts");
+    const node = await execFileAsync(process.execPath, [plainEntry], { encoding: "utf8" });
+    expect(node.stdout).toBe("PLAIN: hi\n");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(plainEntry));
+    expect(
+      await buildAndRun("plain-strict-auto-e2e", plainEntry, { strict: true, npmStatic: "auto" }),
+    ).toBe(node.stdout);
+  });
+
+  test("--strict --npm-static=auto compiles a typed published dependency end to end", async () => {
+    // The same auto policy over a published dependency that does ship its
+    // own declarations: selected by the scout or by the strict lane either
+    // way, and byte-identical to Node.
+    const publishedEntry = join(repoRoot, "tests/fixtures/provenance-published/main.ts");
+    const node = await execFileAsync(process.execPath, [publishedEntry], { encoding: "utf8" });
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(publishedEntry));
+    expect(
+      await buildAndRun("labeled-strict-auto", publishedEntry, { strict: true, npmStatic: "auto" }),
+    ).toBe(node.stdout);
+  });
+
+  test("outside --strict the published dependency keeps today's refusal", async () => {
+    // The default build does not compile shipped JavaScript: the value
+    // import stays the SC2013 refusal that names the package, and the
+    // island path is what strict refuses.
+    const publishedEntry = join(repoRoot, "tests/fixtures/provenance-published/main.ts");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(publishedEntry));
+    mkdirSync(outDir, { recursive: true });
+    const result = await compile(publishedEntry, {
+      outPath: join(outDir, "labeled-default"),
+      outDir,
+      backend: "llvm",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.ok ? [] : result.diagnostics.map((d) => `${d.code} ${d.message}`)).toContain(
+      "SC2013 cannot compile npm package 'greeter-dep' statically: its implementation is not part of the compiled module graph",
+    );
   });
 });

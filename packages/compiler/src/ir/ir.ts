@@ -1814,7 +1814,11 @@ export interface IrClassDef {
   /** Stable symbol identities for public instance layout fields: the
    * module global holding the key, or the name of the well-known symbol
    * (`toStringTag` for `Symbol.toStringTag`). */
-  symbolFields?: ({ field: string } & ({ globalId: string } | { wellKnown: string }))[];
+  symbolFields?: ({ field: string } & (
+    | { globalId: string }
+    | { wellKnown: string }
+    | { registry: string }
+  ))[];
   /** RUNTIME-PROVIDED class (the builtin Error hierarchy): the struct, RC
    * helpers, and vtable live in the runtime (ScrError / scr_error_*), so
    * backends emit no definitions for it — only the preorder-interval
@@ -2738,7 +2742,17 @@ export type IrStmt =
    * `try` block of a `try`/`catch` of the same function, in the source: the
    * program has its own handler for the statement, so the build names the
    * site (SC6012) and the run reports it only when asked to. */
-  | { kind: "runtimeFence"; code: string; message: string; guarded?: true; loc: SrcLoc }
+  | {
+      kind: "runtimeFence";
+      code: string;
+      message: string;
+      guarded?: true;
+      /** A parameter boundary the compiler guards Node's way: throws a
+       * TypeError (a value outside the declared parameter type) rather
+       * than the generic Error a deferred compiler fence throws. */
+      errorClass?: "type";
+      loc: SrcLoc;
+    }
   /** Rethrow of a catch binding (`throw e` where e is the binding):
    * re-raises the SAVED exception exactly — kind and payload preserved,
    * payload retained (the binding stays live until its scope exits).
@@ -2863,6 +2877,9 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
+  // Array.prototype.join raises Node's RangeError for a result past the
+  // maximum string length.
+  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw
@@ -3140,6 +3157,9 @@ export type IrBytesIntrinsicMethod =
  * may-throw analyses seed on these exactly like MAY_THROW_LIB_FNS. */
 export const MAY_THROW_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new Set([
   "sortCompare",
+  // Buffer#toString raises ERR_STRING_TOO_LONG for a result past the
+  // maximum string length, whichever encoding form.
+  "toString",
   "toStringVar",
   "with",
   "setFrom",
@@ -5286,11 +5306,15 @@ function canBoxDynCompositeAt(
     case "date":
       return true;
     case "generator":
-      // A generator boxes by identity wherever the walker meets it, exactly
-      // as at the top level: a method whose result is a union with a
-      // generator arm (a promise settled with one, a record field holding
-      // one) still has a checked-dynamic form.
-      return true;
+      // An ASYNC generator boxes by identity wherever the walker meets it,
+      // exactly as at the top level: a method whose result is a union with
+      // one (a promise settled with it, a record field holding it) still has
+      // a checked-dynamic form. A SYNCHRONOUS generator does not: the value
+      // a program reads back is not the iterator (a native read answers
+      // undefined for its typeof, DIFFERENT for its identity, and an empty
+      // iteration), so it keeps the conversion fence instead of boxing into
+      // an answer that differs from Node's.
+      return t.async === true;
     case "func":
       return canBoxFuncIntoDyn(t, getRecord, getUnion, visiting);
     case "promise":

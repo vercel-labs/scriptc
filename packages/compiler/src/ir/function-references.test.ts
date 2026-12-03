@@ -110,6 +110,7 @@ const EXPR_FIELDS: Classified<IrExpr> = {
   unionEq: { unionId: "other" },
   jsonStringify: { indent: "other" },
   dynCheck: { inferredSite: "other", pathKey: "other" },
+  libCall: { fn: "other" },
 };
 
 const STMT_FIELDS: Classified<IrStmt> = {
@@ -180,6 +181,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "classes[].symbolFields[].field": "other",
   "classes[].symbolFields[].globalId": "other",
   "classes[].symbolFields[].wellKnown": "other",
+  "classes[].symbolFields[].registry": "other",
   "classes[].fields[].name": "other",
   "classes[].methods[]": "method",
   "classes[].prototypeNames[]": "other",

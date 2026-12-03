@@ -28,6 +28,7 @@
  * Ownership: ScrStr/ScrBytes/ScrDyn/ScrError arguments are BORROWED;
  * ScrStr results return +1. Nothing here throws; OOM aborts. */
 #include "scr_runtime.h"
+#include "scr_optional.h"
 #include "scr_util_style.h"
 
 #include <math.h>
@@ -2239,12 +2240,12 @@ static ScrStr *insp_improve_stack(const ScrStr *text, const char *name, size_t n
   if (display == NULL || name_len == 0 || name_len < 5 ||
       memcmp(name + name_len - 5, "Error", 5) != 0 ||
       text->len < name_len || memcmp(text->data, name, name_len) != 0)
-    return scr_str_retain(text);
+    return scr_str_retain((ScrStr *)text);
   bool boundary = text->len == name_len ||
                   text->data[name_len] == ':' || text->data[name_len] == '\n';
-  if (!boundary) return scr_str_retain(text);
+  if (!boundary) return scr_str_retain((ScrStr *)text);
   if (display_len == name_len && memcmp(display, name, display_len) == 0)
-    return scr_str_retain(text);
+    return scr_str_retain((ScrStr *)text);
   InspBuf out = {0};
   ib_bytes(&out, display, display_len);
   if (scr_str_find_bytes(display, display_len, name, name_len) == NULL) {
@@ -3165,24 +3166,36 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     ib_char(&out, ']');
     return insp_styled(ib_take(&out), INSP_SPECIAL);
   }
+  /* Snapshot the entries that render before any of them does. Rendering a
+   * key (or a Set member) runs program code — a custom inspector, the style
+   * tables — and that code can delete entries or clear the collection; a
+   * value fetched afterwards at a tombstoned slot would trap. Node's
+   * formatMap reads the entries into a list first, and this answers the
+   * entries that were there when the render began. */
+  const double limit = g_max_array_length;
+  const size_t want = limit >= (double)size ? size : (size_t)limit;
+  ScrDyn **keys = want ? malloc(want * sizeof *keys) : NULL;
+  ScrDyn **values = is_map && want ? malloc(want * sizeof *values) : NULL;
+  if (want && (keys == NULL || (is_map && values == NULL))) scr_trap("scriptc: out of memory\n");
+  size_t taken = 0;
+  scr_map_iter_enter(map);
+  for (double i = 0; i < scr_map_iter_count(map) && taken < want; i++) {
+    if (!scr_map_iter_live(map, i)) continue;
+    keys[taken] = scr_map_dyn_key(map, i);
+    if (is_map) values[taken] = scr_map_dyn_value(map, i);
+    taken++;
+  }
+  scr_map_iter_exit(map);
   ScrStr *base = ib_take(&head);
   scr_insp_begin(recurse + 1);
-  scr_map_iter_enter(map);
-  size_t shown = 0;
-  for (double i = 0; i < scr_map_iter_count(map) && (double)shown < g_max_array_length; i++) {
-    if (!scr_map_iter_live(map, i)) continue;
-    shown++;
-    ScrDyn *key = scr_map_dyn_key(map, i);
-    ScrStr *k = scr_insp_dyn(key, recurse + 1, depth);
-    scr_dyn_release(key);
+  for (size_t e = 0; e < taken; e++) {
+    ScrStr *k = scr_insp_dyn(keys[e], recurse + 1, depth);
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
       continue;
     }
-    ScrDyn *value = scr_map_dyn_value(map, i);
-    ScrStr *v = scr_insp_dyn(value, recurse + 1, depth);
-    scr_dyn_release(value);
+    ScrStr *v = scr_insp_dyn(values[e], recurse + 1, depth);
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);
     ib_cstr(&eb, " => ");
@@ -3193,9 +3206,14 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
     scr_insp_entry(entry, false);
     scr_str_release(entry);
   }
-  scr_map_iter_exit(map);
-  if (size > shown) {
-    ScrStr *more = scr_insp_more_items((double)(size - shown));
+  for (size_t e = 0; e < taken; e++) {
+    scr_dyn_release(keys[e]);
+    if (is_map) scr_dyn_release(values[e]);
+  }
+  free(keys);
+  free(values);
+  if (size > taken) {
+    ScrStr *more = scr_insp_more_items((double)(size - taken));
     scr_insp_entry(more, false);
     scr_str_release(more);
   }
@@ -4638,7 +4656,7 @@ ScrStr *scr_insp_custom_result(ScrDyn *result, double recurse, double depth) {
 /* A custom function's string result: each newline followed by the
  * current indentation. +1. */
 ScrStr *scr_insp_custom_text(ScrStr *text) {
-  if (!memchr(text->data, '\n', text->len)) return scr_str_retain(text);
+  if (!memchr(text->data, '\n', text->len)) return scr_str_retain((ScrStr *)text);
   InspBuf out = {0};
   for (size_t i = 0; i < text->len; i++) {
     ib_char(&out, text->data[i]);
@@ -4988,6 +5006,20 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
   scr_str_release(text);
   return ib_take(&indented);
 }
+
+/* assert.ifError reaches util.inspect's defaults through scr_optional.h.
+ * The constructor that installs the entry keeps scr_insp_dyn and its dyn
+ * renderer reachable across --gc-sections, so only the build a program
+ * using assert.ifError selects has it: every other program (a console.log
+ * of records, the regex class, which links this unit too) keeps the
+ * default object with no constructor, and the dyn tier with it drops. */
+#ifdef SCR_ASSERT_INSPECT_OPS
+static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
+
+__attribute__((constructor)) static void scr_inspect_install(void) {
+  scr_optional_inspect = &scr_inspect_ops;
+}
+#endif
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);

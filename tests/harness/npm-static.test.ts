@@ -1641,8 +1641,9 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
 
   // A package that is not compiled is typed the same whether or not another
   // package compiles beside it: typegapped ships no declarations, so its
-  // import is the implicit-any error and the package refusal in both
-  // programs, and its JavaScript (which does not typecheck) is in neither.
+  // import is the implicit-any error in both programs, and its JavaScript
+  // (which does not typecheck) is in neither. The package's own refusal is
+  // an island the build runs in Node, so it is not a preflight blocker.
   test("an untyped package is reported the same beside a compiled dependency", () => {
     const refused = {
       package: "typegapped",
@@ -1668,7 +1669,7 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
       refused,
       { package: "escape-string-regexp", status: "static" },
     ]);
-    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001", "SC2013"]);
+    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001"]);
     expect(alone.diagnostics[0]?.[1]).toContain("implicitly has an 'any' type");
     expect(beside.diagnostics).toEqual(alone.diagnostics);
     expect(beside.preflightFailed).toBe(alone.preflightFailed);
@@ -2523,8 +2524,11 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
   test("a copied workspace member classifies identically to a symlinked one", () => {
     const { coverage } = analyze(join(fixturesRoot, "npm/cases/workspace-copied/main.ts"));
     expect(coverage.preflightFailed).toBe(false);
+    // The untyped member is refused and islanded, so it names the package in
+    // the npm report without a fatal diagnostic; the attribution survives.
+    const reported = JSON.stringify(coverage.npmStatic);
+    expect(reported).toContain("wscopied");
     const all = JSON.stringify(coverage.diagnostics);
-    expect(all).toContain("wscopied");
     expect(all).not.toContain("nothing installed resolves");
     expect(all).not.toContain("implicitly has an 'any' type");
   }, 120_000);

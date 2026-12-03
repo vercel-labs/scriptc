@@ -3747,6 +3747,12 @@ export class Lowerer {
   /** Syntactic writes indexed once per JS scope. Symbol and RHS type
    * checks remain contextual to each binding probe. */
   readonly jsBindingWritesByOwner = new Map<ts.Node, Map<string, ts.BinaryExpression[]>>();
+  /** The `for (x of <source>)` head sources each owner writes into a name,
+   * collected by the same walk as jsBindingWritesByOwner. */
+  readonly jsForOfHeadSourcesByOwner = new Map<
+    ts.Node,
+    Map<string, { target: ts.Identifier; source: ts.Expression }[]>
+  >();
   /** JavaScript function declarations their own module reassigns
    * (rebindable-functions.ts). */
   readonly rebindableFunctions = new Set<ts.FunctionDeclaration>();
@@ -6767,6 +6773,7 @@ export class Lowerer {
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
       checkedTable("neverReassignedCache", () => this.neverReassignedCache.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
+      checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
       checkedTable("rebindableFunctions", () => this.rebindableFunctions.size),
       checkedTable("rebindableRequireDecls", () => this.rebindableRequireDecls.size),
       checkedTable("trapBindings", () => this.trapBindings.size),
@@ -21747,7 +21754,13 @@ export class Lowerer {
     // another holder still reads it in dynamic form changes what the other
     // name sees.
     const own = panicSafe(() => this.mapTypeOf(this.typeOf(node)), null);
-    if (own !== null && own.kind === "record" && typeEquals(own, expected)) return out;
+    // A value the program names directly (a module binding, a stored field)
+    // may be structurally mutated through another of its names, so only a
+    // value a call just answered keeps the slot's identity: the caller holds
+    // what the function returned, and the function's own stored reference is
+    // the one adoption makes the same object.
+    if (own !== null && own.kind === "record" && typeEquals(own, expected) && expr.kind === "call")
+      return out;
     const copied = { ...out };
     delete copied.shared;
     return copied;

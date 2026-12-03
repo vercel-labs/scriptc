@@ -10015,14 +10015,6 @@ export function hasShapeOverlayType(decl: ts.VariableDeclaration): boolean {
   return text !== null && /\/\*\*[^*]*@type\b[^*]*@scriptcShape\b/.test(text);
 }
 
-/** The `for (x of <source>)` head sources each owner writes into a name,
- * collected by the same single walk as jsBindingWrites (a pure index over
- * the source, so it needs no unit-journal entry). */
-const jsForOfHeadSources = new WeakMap<
-  ts.Node,
-  Map<string, { target: ts.Identifier; source: ts.Expression }[]>
->();
-
 /** The assignments to a declaration's binding in its function (or file),
  * `=` and compound alike. Null when the name has no symbol. */
 function jsBindingWrites(
@@ -10063,7 +10055,7 @@ function jsBindingWrites(
     });
     writes = indexed;
     lowerer.jsBindingWritesByOwner.set(owner, writes);
-    jsForOfHeadSources.set(owner, loopHeads);
+    lowerer.jsForOfHeadSourcesByOwner.set(owner, loopHeads);
   }
   return (writes.get(name.text) ?? []).filter(
     (node) => lowerer.resolveValueSymbol(node.left as ts.Identifier) === symbol,
@@ -10083,11 +10075,15 @@ function jsBindingForOfHeadIsOpen(
   if (!symbol) return false;
   let owner: ts.Node = decl;
   while (owner.parent && !ts.isFunctionLike(owner) && !ts.isSourceFile(owner)) owner = owner.parent;
-  return (jsForOfHeadSources.get(owner)?.get(name.text) ?? []).some(({ target, source }) => {
-    if (lowerer.resolveValueSymbol(target) !== symbol) return false;
-    const type = lowerer.typeOf(ts.isParenthesizedExpression(source) ? source.expression : source);
-    return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-  });
+  return (lowerer.jsForOfHeadSourcesByOwner.get(owner)?.get(name.text) ?? []).some(
+    ({ target, source }) => {
+      if (lowerer.resolveValueSymbol(target) !== symbol) return false;
+      const type = lowerer.typeOf(
+        ts.isParenthesizedExpression(source) ? source.expression : source,
+      );
+      return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+    },
+  );
 }
 
 /** Whether a JavaScript binding always holds a string: the checker types it

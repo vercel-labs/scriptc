@@ -605,7 +605,10 @@ export function lowerIncDec(
     const privateName =
       ts.isPropertyAccessExpression(access) && ts.isPrivateIdentifier(access.name);
     if (
-      (isJsSourceFile(ts.getSourceFileOfNode(expr)) || checkedNumber || callableBoxed !== null) &&
+      (isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+        raw.type.kind === "dyn" ||
+        checkedNumber ||
+        callableBoxed !== null) &&
       (raw.type.kind === "dyn" || callableBoxed !== null) &&
       !privateName
     ) {

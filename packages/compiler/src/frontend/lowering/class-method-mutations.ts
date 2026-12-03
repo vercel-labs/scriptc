@@ -266,31 +266,52 @@ export function collectClassMethodMutations(
         ts.TypeFlags.Union |
         ts.TypeFlags.Intersection)) !==
     0;
-  /** The types a value can carry into untyped code: a generic container
-   * (an array, a tuple, a Set, a record) carries its type arguments, and a
-   * union any of its arms. The type itself stays a candidate too — a generic
-   * class instance is a reference — and a type the checker cannot open keeps
-   * every class a candidate. */
-  const noteEscapeType = (type: ts.Type | undefined): void => {
+  /** The types a value can carry into untyped code: everything reachable
+   * from it. A generic container (an array, a tuple, a Set, a Map, a record)
+   * carries its type arguments, an object carries its property and index
+   * types, and a union any of its arms. The type itself stays a candidate too
+   * — a generic class instance is a reference — and a type the checker cannot
+   * open keeps every class a candidate. Function-typed values are not walked
+   * into (a callback's returns are the separate route the call scan covers),
+   * and the walk is a bounded graph traversal: a type visited once is not
+   * revisited, and a value nested deeper than the cap keeps every class. */
+  const visitedEscapeTypes = new Set<ts.Type>();
+  const noteEscapeType = (type: ts.Type | undefined, depth = 0): void => {
     if (type === undefined || isAnyOrUnknown(type)) {
       escapeUnjudged = true;
       return;
     }
     if (type.isUnionType()) {
-      for (const part of ts.constituentTypes(type)) noteEscapeType(part);
+      for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth);
       return;
     }
     escapeTypes.push(type);
-    if (
-      (type.flags & ts.TypeFlags.Object) !== 0 &&
-      ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0
-    ) {
+    if ((type.flags & ts.TypeFlags.Object) === 0 || visitedEscapeTypes.has(type)) return;
+    visitedEscapeTypes.add(type);
+    if (depth > 6) {
+      escapeUnjudged = true;
+      return;
+    }
+    const callable = escapeQuery(
+      () =>
+        lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0 ||
+        lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0,
+    );
+    if (callable !== false) return;
+    if (((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0) {
       const elements = escapeQuery(() =>
         lowerer.checker.getTypeArguments(type as ts.TypeReference),
       );
       if (elements === undefined) return;
-      for (const element of elements) noteEscapeType(element);
+      for (const element of elements) noteEscapeType(element, depth + 1);
     }
+    const properties = escapeQuery(() => lowerer.checker.getPropertiesOfType(type)) ?? [];
+    for (const property of properties) {
+      const propertyType = escapeQuery(() => lowerer.checker.getTypeOfSymbol(property));
+      if (propertyType !== undefined) noteEscapeType(propertyType, depth + 1);
+    }
+    const indexes = escapeQuery(() => lowerer.checker.getIndexInfosOfType(type)) ?? [];
+    for (const index of indexes) noteEscapeType(index.type, depth + 1);
   };
   /** The values a spread argument hands to the call: an array literal's
    * elements, a container's type arguments, or every class when the checker

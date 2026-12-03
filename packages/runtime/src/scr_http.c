@@ -7980,41 +7980,56 @@ static void scr_http_client_settle(struct ScrHttpClientReq *c) {
    * their callbacks now with ERR_STREAM_DESTROYED, after 'close' (Node's
    * afterWrite on a destroyed stream). Callbacks still waiting in the
    * message's own buffer are dropped silently, as Node drops a write that
-   * never left the message. */
+   * never left the message.
+   *
+   * A response that completed while its request's bytes were still in a
+   * live socket is not a destroyed stream: Node's afterWrite completes those
+   * write callbacks without an error once the socket drains them (the socket
+   * may be pooled and keep sending them to the server that still reads). */
+  const bool write_drains =
+      c->response_done && !c->had_error && !c->aborted && c->sock != NULL &&
+      !scr_net_sock_destroyed(c->sock);
   if ((c->socket_emitted && scr_net_ls_has_live(&c->wcb_ls)) ||
       scr_net_ls_has_live(&c->destroy_cb_ls)) {
-    static const char destroyed_text[] = "Cannot call write after a stream was destroyed";
-    ScrStr *text = scr_str_new(destroyed_text, sizeof destroyed_text - 1);
-    ScrError *err = scr_error_new(SCR_ERR_ERROR, text);
-    scr_error_set_code(err, "ERR_STREAM_DESTROYED");
-    ScrError *saved = scr_event_error_payload;
-    scr_event_error_payload = err;
-    ScrNetLs due = c->wcb_ls;
-    ScrNetLs posted = c->destroy_cb_ls;
-    c->wcb_ls = (ScrNetLs){0};
-    c->destroy_cb_ls = (ScrNetLs){0};
-    ScrNetL *snap;
-    size_t due_n = scr_net_ls_snapshot(&due, &snap);
-    scr_dyn_this_push(c, SCR_DYNH_HTTP_CLIENT);
-    for (size_t i = 0; i < due_n; i++) {
-      if (!scr_exc_pending()) scr_dyn_listener_fire_err(snap[i].cb, text);
-      scr_closure_release(snap[i].cb);
+    if (write_drains && !scr_net_ls_has_live(&c->destroy_cb_ls)) {
+      ScrNetLs due = c->wcb_ls;
+      c->wcb_ls = (ScrNetLs){0};
+      scr_net_fire0_this(&due, c, SCR_DYNH_HTTP_CLIENT);
+      scr_net_ls_drop(&due);
+    } else {
+      static const char destroyed_text[] = "Cannot call write after a stream was destroyed";
+      ScrStr *text = scr_str_new(destroyed_text, sizeof destroyed_text - 1);
+      ScrError *err = scr_error_new(SCR_ERR_ERROR, text);
+      scr_error_set_code(err, "ERR_STREAM_DESTROYED");
+      ScrError *saved = scr_event_error_payload;
+      scr_event_error_payload = err;
+      ScrNetLs due = c->wcb_ls;
+      ScrNetLs posted = c->destroy_cb_ls;
+      c->wcb_ls = (ScrNetLs){0};
+      c->destroy_cb_ls = (ScrNetLs){0};
+      ScrNetL *snap;
+      size_t due_n = scr_net_ls_snapshot(&due, &snap);
+      scr_dyn_this_push(c, SCR_DYNH_HTTP_CLIENT);
+      for (size_t i = 0; i < due_n; i++) {
+        if (!scr_exc_pending()) scr_dyn_listener_fire_err(snap[i].cb, text);
+        scr_closure_release(snap[i].cb);
+      }
+      scr_dyn_this_pop();
+      free(snap);
+      free(due.ls);
+      scr_dyn_this_push(c, SCR_DYNH_HTTP_CLIENT);
+      size_t post_n = scr_net_ls_snapshot(&posted, &snap);
+      for (size_t i = 0; i < post_n; i++) {
+        if (!scr_exc_pending()) scr_dyn_listener_fire_err(snap[i].cb, text);
+        scr_closure_release(snap[i].cb);
+      }
+      scr_dyn_this_pop();
+      free(snap);
+      free(posted.ls);
+      scr_event_error_payload = saved;
+      scr_error_release(err);
+      scr_str_release(text);
     }
-    scr_dyn_this_pop();
-    free(snap);
-    free(due.ls);
-    scr_dyn_this_push(c, SCR_DYNH_HTTP_CLIENT);
-    size_t post_n = scr_net_ls_snapshot(&posted, &snap);
-    for (size_t i = 0; i < post_n; i++) {
-      if (!scr_exc_pending()) scr_dyn_listener_fire_err(snap[i].cb, text);
-      scr_closure_release(snap[i].cb);
-    }
-    scr_dyn_this_pop();
-    free(snap);
-    free(posted.ls);
-    scr_event_error_payload = saved;
-    scr_error_release(err);
-    scr_str_release(text);
   }
   scr_net_ls_drop(&c->wcb_ls);
   scr_net_ls_drop(&c->wcb_pre_ls);

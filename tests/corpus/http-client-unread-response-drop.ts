@@ -14,7 +14,11 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 
 const BODY = "hello";
-const PROBES = 10_000;
+// macOS has 16,384 ephemeral ports (49152-65535) and a closed loopback
+// connection keeps its client port in TIME_WAIT, so a lane that also runs
+// other network programs can exhaust them; Node's oracle fails there too.
+// 2,000 probes keep the repeated drop path well covered with headroom.
+const PROBES = 2_000;
 
 const server = http.createServer((_request, response) => {
   response.writeHead(200, { "content-length": String(BODY.length) });

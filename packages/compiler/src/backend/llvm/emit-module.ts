@@ -981,15 +981,22 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.declare(`declare void @scr_tls_ca_install()`);
   }
   // Inline exit listeners run when something they must beat exists:
-  // the refcounted-global releases, or the retained-FFI atexit ledger
+  // the refcounted-global releases, the retained-FFI atexit ledger
   // sweep (a listener may legitimately release or pump a registration,
   // and only the inline call orders ahead of every atexit handler —
-  // the runtime ABI’s runExitListeners stance). Plain event programs
-  // with neither keep the atexit path, so their listener timing is
-  // unchanged.
+  // the runtime ABI’s runExitListeners stance), or fs.Utf8Stream, whose
+  // unit registers its listener-edge teardown when the first stream is
+  // created — later than scr_events_install, so that atexit runs before
+  // the exit listeners and takes the listeners a synchronous write from
+  // one of them still needs. Plain event programs with none keep the
+  // atexit path, so their listener timing is unchanged.
   const hasRefGlobals = globals.some((g) => isRefCounted(g.type)) || fnValueProps.length > 0;
   const inlineExitListeners =
-    usesEvents && (emitter.mod.workers || hasRefGlobals || emitter.ffiHasRetainedCallback);
+    usesEvents &&
+    (emitter.mod.workers ||
+      hasRefGlobals ||
+      emitter.ffiHasRetainedCallback ||
+      runtimeFeatures.fsUtf8Stream);
   emitter.declare(`declare i32 @scr_exit_code_hint_get()`);
   if (inlineExitListeners) {
     emitter.declare(`declare void @scr_run_exit_listeners(double)`);

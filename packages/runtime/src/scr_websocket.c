@@ -124,10 +124,11 @@ static void scr_ws_drop_client(ScrWs *ws) {
 
 static void scr_ws_destroy_socket(ScrWs *ws) {
   if (ws->sock == NULL) return;
-  scr_net_sock_clear_native_reader(ws->sock);
-  scr_net_sock_destroy(ws->sock);
-  scr_net_sock_release(ws->sock);
+  ScrNetSocket *sock = ws->sock;
   ws->sock = NULL;
+  scr_net_sock_clear_native_reader(sock);
+  scr_net_sock_destroy(sock);
+  scr_net_sock_release(sock);
 }
 
 /* A handler that captures its own socket makes a cycle: the socket holds
@@ -778,8 +779,8 @@ static bool scr_ws_protocol_ok(ScrWs *ws, ScrStr *chosen) {
 static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *socket,
                               ScrBytes *head) {
   ScrWs *ws = scr_ws_from(cb);
-  scr_http_req_release(res);
   if (ws == NULL) {
+    scr_http_req_release(res);
     scr_bytes_release(head);
     scr_net_sock_destroy(socket);
     scr_net_sock_release(socket);
@@ -787,6 +788,7 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
   }
   if (ws->discard || ws->ready_state == SCR_WS_CLOSED || ws->ready_state == SCR_WS_CLOSING) {
     /* A close() during the handshake fails the connection. */
+    scr_http_req_release(res);
     scr_bytes_release(head);
     scr_net_sock_destroy(socket);
     scr_net_sock_release(socket);
@@ -805,6 +807,7 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
   ScrStr *protocol_name = scr_str_new("sec-websocket-protocol", 22);
   ScrStr *chosen = scr_http_req_header(res, protocol_name);
   scr_str_release(protocol_name);
+  scr_http_req_release(res);
   bool protocol_ok = scr_ws_protocol_ok(ws, chosen);
   scr_str_release(chosen);
   if (!accept_ok || !protocol_ok) {
@@ -816,9 +819,13 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
     return;
   }
   ws->sock = socket; /* takes the callback's reference */
-  /* The HTTP parser's context stays registered on the socket (freed at its
-   * death); the frame reader's callbacks receive the WebSocket instead. */
-  scr_net_sock_set_native_reader_keep_ctx(ws->sock, scr_ws_on_data, scr_ws_on_eof, scr_ws_on_eof, ws);
+  scr_ws_drop_client(ws);
+  /* The live socket takes ownership of the WebSocket (retiring the HTTP
+   * parser context until socket death), so an open WebSocket whose listeners
+   * do not capture the handle stays alive after the upgrade HTTP request
+   * settles; scr_ws_destroy_socket breaks the ws->sock edge on teardown. */
+  scr_net_sock_adopt_native_reader(ws->sock, scr_ws_on_data, scr_ws_on_eof, scr_ws_on_eof,
+                                   scr_ws_retain_v(ws), scr_ws_release_v);
   ws->ready_state = SCR_WS_OPEN;
   scr_ws_emit_type(ws, "open");
   if (head != NULL && head->len > 0) scr_ws_on_data(ws, (const char *)head->data, (size_t)head->len);

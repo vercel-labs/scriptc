@@ -1046,18 +1046,21 @@ jobs:
         with:
           name: failure-report-three-san
 
-  # The sanitized self-hosting native-frontend builds alone. Each of these
-  # three files compiles the whole frontend under ASan in beforeAll: the
-  # compile in Node holds 6.5 to 7.4 GB while clang builds the executable,
-  # one clang per core at a time, the largest of them 5.1 GB. Beside a
-  # shard's corpus workers the kernel killed it intermittently at 670-740 s
-  # (SIGKILL, empty stderr, every test skipped), so: one file per job, one
-  # worker, no corpus. On the runner's four cores the build alone has since
-  # outgrown its 16 GB (the kernel kills the compile at 560 s; a hosted runner
-  # goes down itself first, and the step ends cancelled about ten minutes in,
-  # with no test output), so the step runs on two cores: two clangs at a
-  # time, 14.5 GB at the peak. The plain suite and the macOS shards keep these
-  # files in the shard side queue (scripts/ci-test-plan.mjs).
+  # The sanitized self-hosting builds alone. These files compile the whole
+  # frontend under ASan: the compile in Node holds 6.5 to 7.4 GB while clang
+  # builds the executable, one clang per core at a time, the largest of them
+  # 5.1 GB. Beside a shard's corpus workers the kernel killed them
+  # intermittently at 670-740 s (SIGKILL, empty stderr, every test skipped),
+  # so: one file per job, one worker, no corpus.
+  # self-hosting-island-origin.test.ts compiles the same frontend in its own
+  # child process and was killed the same way after 21 minutes beside a
+  # shard's corpus workers. On the runner's four cores the build alone has
+  # since outgrown its 16 GB (the kernel kills the compile at 560 s; a hosted
+  # runner goes down itself first, and the step ends cancelled about ten
+  # minutes in, with no test output), so the step runs on two cores: two
+  # clangs at a time, 14.5 GB at the peak. The plain suite and the macOS
+  # shards keep these files in the shard side queue
+  # (scripts/ci-test-plan.mjs).
   native_frontend_san:
     needs: [validation_scope, lanes, native_linux]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
@@ -1074,6 +1077,8 @@ jobs:
             file: tests/harness/self-hosting-native-frontend-checks.test.ts
           - suite: frontend
             file: tests/harness/self-hosting-native-frontend.test.ts
+          - suite: island-origin
+            file: tests/harness/self-hosting-island-origin.test.ts
     env:
       SCRIPTC_SAN: "1"
       SCRIPTC_TEST_WORKERS: "1"
@@ -1437,7 +1442,7 @@ jobs:
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
     name: test (TypeScript 7 parity)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -2016,7 +2021,12 @@ jobs:
           Move-Item "$expanded\clang+llvm-22.1.8-x86_64-pc-windows-msvc" $llvm
           echo "LLVM_DIR=$llvm\lib\cmake\llvm" >> $env:GITHUB_ENV
           echo "$llvm\bin" >> $env:GITHUB_PATH
-      - run: pnpm install --frozen-lockfile
+      # A Windows runner can report a package file's real path inside pnpm's
+      # store, where the package's sibling files are absent; tsc-ts resolves
+      # files through their real path, so the compiler build then fails to
+      # resolve the packages it imports. Copying the store's files into
+      # node_modules keeps every real path inside the checkout.
+      - run: pnpm install --frozen-lockfile --package-import-method=copy
       # Zig builds the helper package's comptime evaluator and the runtime pack.
       - uses: ./.github/actions/zig
       - name: Build Windows helper

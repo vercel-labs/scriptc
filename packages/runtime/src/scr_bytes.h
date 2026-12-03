@@ -397,6 +397,10 @@ typedef struct ScrJsBufferOps {
    * false with the exception pending on a bad receiver or argument. */
   bool (*resize)(ScrBytes *owner, double length);
   bool (*grow)(ScrBytes *owner, double length);
+  /* The clone of a SharedArrayBuffer: a fresh owner over the same store at
+   * the source's current byte length, and a growable source's capacity and
+   * growable flag (+1). NULL for a source that has no shared store. */
+  ScrBytes *(*shared_clone)(const ScrBytes *source);
 } ScrJsBufferOps;
 
 extern SCR_TL const ScrJsBufferOps *scr_js_buffer_ops;

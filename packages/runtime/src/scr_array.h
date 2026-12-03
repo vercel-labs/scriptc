@@ -267,14 +267,6 @@ static inline bool scr_arr_frozen(const ScrArr *a) { return (a->spare & SCR_ARR_
 /* Sets SCR_ARR_FROZEN; immortal arrays are left as they are. */
 void scr_arr_freeze(ScrArr *a);
 bool scr_arr_is_frozen(const ScrArr *a);
-/* Throws Node's TypeError for the first write that the array operation
- * `op` makes to a frozen array of length `len`, or answers false when the
- * operation writes nothing. op: 0 index write (x = index), 1 push (y =
- * argument count), 2 pop, 3 length write, 4 unshift (y = argument count),
- * 5 delete (x = index), 6 shift, 7 reverse, 8 fill (x = start, y = end),
- * 9 copyWithin (x = target, y = start, z = end), 10 splice (x = start, y =
- * delete count, z = item count), 11 default (no comparator) sort. */
-bool scr_array_frozen_error(int op, size_t len, double x, double y, double z);
 /* How the immutable-array guard's operation ends. */
 enum {
   /* The operation must run (the array is not immutable, or its writes
@@ -287,12 +279,37 @@ enum {
    * an array that stays as it is. */
   SCR_FROZEN_NOOP = 2,
 };
-/* The same walk for an emitted guard that has the array: it follows the
- * elements the array actually holds (a hole is absent) and answers
- * SCR_FROZEN_NOOP where the operation writes nothing. `a` may be NULL when
- * the caller has no array (scr_array_frozen_error): presence is then
- * unknown and every index counts as holding a value. */
-int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double y, double z);
+/* The frozen-array walk (its TypeError throws and its presence walk) runs
+ * only in a program that can hold a frozen array: one that calls
+ * Object.freeze (the dyn.freeze libCall), uses node:test's snapshot
+ * helpers, or crosses a Node island (a frozen array can arrive from it).
+ * The compiler emits scr_arr_frozen_install() from main, and from the
+ * library initializer, for exactly those programs; everywhere else the
+ * hooks stay NULL and the walk's sections are unreachable, so the linker
+ * drops them. A NULL hook is a no-op, which no frozen array can reach.
+ *
+ * scr_array_frozen_error throws Node's TypeError for the first write the
+ * array operation `op` makes to a frozen array of length `len`, or answers
+ * false when the operation writes nothing (op: 0 index write, x = index;
+ * 1 push, y = count; 2 pop; 3 length write; 4 unshift, y = count; 5
+ * delete, x = index; 6 shift; 7 reverse; 8 fill, x = start, y = end; 9
+ * copyWithin, x = target, y = start, z = end; 10 splice, x = start, y =
+ * delete count, z = item count; 11 default sort). scr_array_frozen_guard
+ * is the same walk for an emitted guard that has the array; `a` may be
+ * NULL when the caller has no array, and presence is then unknown (every
+ * index counts as holding a value). */
+extern bool (*scr_arr_frozen_error_hook)(int op, size_t len, double x, double y, double z);
+extern int (*scr_arr_frozen_guard_hook)(int op, const ScrArr *a, size_t len, double x, double y,
+                                        double z);
+void scr_arr_frozen_install(void);
+static inline bool scr_array_frozen_error(int op, size_t len, double x, double y, double z) {
+  return scr_arr_frozen_error_hook != NULL && scr_arr_frozen_error_hook(op, len, x, y, z);
+}
+static inline int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double y,
+                                         double z) {
+  return scr_arr_frozen_guard_hook != NULL ? scr_arr_frozen_guard_hook(op, a, len, x, y, z)
+                                           : SCR_FROZEN_RUN;
+}
 /* Node's TypeErrors for a write that a non-extensible or sealed array
  * refuses: adding the element at `index`, or deleting it. */
 void scr_array_not_extensible_error(double index);

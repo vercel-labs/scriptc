@@ -216,6 +216,11 @@ export interface NativeLinkFeatures {
   /** A partial record assertion to a type whose values may be frozen
    * compiles scr_record_view_frozen.c; absent (false) otherwise. */
   recordViewFrozen?: boolean;
+  /** A program that can hold a frozen array (dyn.freeze, node:test's
+   * snapshot helpers, or a Node island): the compiler emits
+   * scr_arr_frozen_install() so the frozen walk is linked. Absent (false)
+   * otherwise. */
+  frozenArrays?: boolean;
   /** A generator that binds its parameters at the call: scr_gen_bind.c.
    * Absent (false) for programs without one. */
   genBind?: boolean;

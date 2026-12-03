@@ -15512,12 +15512,24 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
       scr_dyn_obj_dict_entries(d)[d->v.obj.len - 1].enumerable = e->message_enumerable;
     }
     ScrDyn *info = scr_dyn_new_obj();
-    scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
-    if (e->system_path) scr_dyn_obj_set(info, "path", 4, scr_dyn_new_str(e->system_path));
-    if (e->system_dest) scr_dyn_obj_set(info, "dest", 4, scr_dyn_new_str(e->system_dest));
-    if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
-    scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
-    if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+    if (e->system_path != NULL || e->system_dest != NULL) {
+      /* A filesystem SystemError carries its context in the order its
+       * producer wrote it (fs.cp: message, path, syscall, errno, code). */
+      scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
+      if (e->system_path) scr_dyn_obj_set(info, "path", 4, scr_dyn_new_str(e->system_path));
+      if (e->system_dest) scr_dyn_obj_set(info, "dest", 4, scr_dyn_new_str(e->system_dest));
+      if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
+      scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
+      if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+    } else {
+      /* Node's SystemError class (dgram's buffer size, os.setPriority):
+       * errno, code, message, syscall — the insertion order JSON.stringify
+       * and Object.keys see. */
+      scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
+      if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+      scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
+      if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
+    }
     scr_dyn_obj_set(d, "info", 4, info);
     scr_dyn_obj_dict_entries(d)[d->v.obj.len - 1].writable = false;
     scr_dyn_obj_set(d, "errno", 5, scr_dyn_new_num(e->system_errno));

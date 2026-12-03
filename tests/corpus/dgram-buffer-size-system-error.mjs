@@ -15,9 +15,21 @@ for (const [label, call] of [
     console.log(label, "no throw");
   } catch (error) {
     console.log(label, error.name, error.code, error.message);
-    const info = error.info;
-    console.log(label, "info", info.errno, info.code, JSON.stringify(info.message), info.syscall);
-    console.log(label, "info keys", Object.keys(info).sort().join(","));
+    // Node's SystemError.name is own, writable and configurable, but not
+    // enumerable: Object.keys and JSON.stringify leave it out.
+    const descriptor = Object.getOwnPropertyDescriptor(error, "name");
+    console.log(
+      label,
+      "name descriptor",
+      descriptor.value,
+      descriptor.writable,
+      descriptor.enumerable,
+      descriptor.configurable,
+    );
+    console.log(label, "keys", Object.keys(error).join(","));
+    // Node's info key insertion order: errno, code, message, syscall.
+    console.log(label, "info", JSON.stringify(error.info));
+    console.log(label, "json", JSON.stringify(error));
     console.log(label, "errno syscall", error.errno, error.syscall);
     console.log(label, "own", Object.getOwnPropertyNames(error).sort().join(","));
   }

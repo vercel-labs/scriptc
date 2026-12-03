@@ -14,4 +14,20 @@ console.log("errored", readable.errored && readable.errored.name, readable.error
 console.log("errored message", readable.errored && readable.errored.message);
 console.log("errored keys", Object.keys(readable.errored).join(","));
 console.log("errored own", Object.getOwnPropertyNames(readable.errored).join(","));
+// Node's AbortError.name is own, writable, configurable and enumerable, so
+// Object.keys and JSON.stringify include it. A caught error reaches the
+// descriptor read the compiler lowers.
+try {
+  throw readable.errored;
+} catch (error) {
+  const nameDescriptor = Object.getOwnPropertyDescriptor(error, "name");
+  console.log(
+    "errored name descriptor",
+    nameDescriptor.value,
+    nameDescriptor.writable,
+    nameDescriptor.enumerable,
+    nameDescriptor.configurable,
+  );
+  console.log("errored json", JSON.stringify(error));
+}
 

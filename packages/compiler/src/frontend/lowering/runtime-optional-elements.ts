@@ -47,6 +47,13 @@ export interface ElementStateHost {
   ownerOf(node: ts.Expression): ts.Symbol | null;
   /** The owning slot a newly built array is stored into. */
   allocationOwner(node: ts.Expression): ts.Symbol | null;
+  /** The initializer of the `const` binding `node` names, one hop (null
+   * for let/var, parameters and destructured bindings). */
+  constInitializer?(node: ts.Expression): ts.Expression | null;
+  /** `node`'s declared type is the standard library's RegExpExecArray or
+   * RegExpMatchArray: a match result whose non-participating capture
+   * groups read as undefined. */
+  regexMatchArray?(node: ts.Expression): boolean;
   /** `node` is a dynamic value (`any`, `unknown`, `unknown[]`): when it is
    * a live view of a native array, a store through it writes that array's
    * storage. */
@@ -411,7 +418,7 @@ export class ArrayElementStates {
   /** Contents of the array `node` evaluates to; null when its element ABI
    * is generic. Arrays the expression creates are judged by how they are
    * built; any other array by the facts of its element ABI. */
-  private contents(node: ts.Expression): Contents | null {
+  private contents(node: ts.Expression, seen?: Set<ts.Node>): Contents | null {
     const e = withoutParenthesesTypeWrappers(node);
     if (ts.isArrayLiteralExpression(e)) {
       let undefinedValue = false;
@@ -423,13 +430,13 @@ export class ArrayElementStates {
       return { undefined: undefinedValue, holes };
     }
     if (ts.isConditionalExpression(e))
-      return merge(this.contents(e.whenTrue), this.contents(e.whenFalse));
+      return merge(this.contents(e.whenTrue, seen), this.contents(e.whenFalse, seen));
     if (ts.isBinaryExpression(e)) {
       const op = e.operatorToken.kind;
       if (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken)
-        return merge(this.contents(e.left), this.contents(e.right));
+        return merge(this.contents(e.left, seen), this.contents(e.right, seen));
       if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.CommaToken)
-        return this.contents(e.right);
+        return this.contents(e.right, seen);
     }
     if (ts.isCallExpression(e) || ts.isNewExpression(e)) {
       const built = this.builtContents(e);
@@ -457,19 +464,52 @@ export class ArrayElementStates {
         holes: own.holes || built.holes.size > 0,
       };
     }
-    return this.storedIn(e);
+    return this.storedIn(e, seen);
   }
 
   /** The facts recorded for the arrays `node` can evaluate to. A generic
    * array has none here; it is noted as a source for its instances. */
-  private storedIn(node: ts.Expression): Contents | null {
+  private storedIn(node: ts.Expression, seen?: Set<ts.Node>): Contents | null {
     const keys = this.host.arrayKeys(node);
     if (keys === null || (keys.length === 0 && (this.host.instanceTyped?.(node) ?? false))) {
       this.genericReads++;
       this.sources?.add(node);
       if (this.genericArrays === "missing") return { undefined: true, holes: true };
     }
-    return this.stored(keys);
+    let contents = this.stored(keys);
+    // A regex match result's missing captures belong to that value, not to
+    // every array of its element type. Its declared type names the result
+    // (through a parameter too), and a const binding follows its
+    // initializer, so the fact stays with the value it describes.
+    if (this.host.regexMatchArray?.(node) === true)
+      contents = orContents(contents, { undefined: true, holes: false });
+    const e = withoutParenthesesTypeWrappers(node);
+    if (ts.isIdentifier(e)) {
+      const initializer = this.host.constInitializer?.(e);
+      // Only a binding that can itself build or carry an array is worth
+      // following; a literal initializer answers nothing new.
+      const source =
+        initializer === undefined || initializer === null
+          ? null
+          : withoutParenthesesTypeWrappers(initializer);
+      if (
+        source !== null &&
+        (ts.isCallExpression(source) ||
+          ts.isNewExpression(source) ||
+          ts.isIdentifier(source) ||
+          ts.isArrayLiteralExpression(source) ||
+          ts.isConditionalExpression(source) ||
+          ts.isBinaryExpression(source))
+      ) {
+        const visited = seen ?? new Set<ts.Node>();
+        if (!visited.has(e)) {
+          visited.add(e);
+          const fromInitializer = this.contents(source, visited);
+          if (fromInitializer !== null) contents = orContents(contents, fromInitializer);
+        }
+      }
+    }
+    return contents;
   }
 
   /** Contents of an array a call creates; undefined when the call is not a
@@ -714,6 +754,23 @@ export class ArrayElementStates {
     return this.host.mayBeUndefined(value);
   }
 
+  /** A call whose fresh array holds regex captures: `exec`/`match` on a
+   * regex (the result's declared type is a match array), or a `split` with
+   * a non-string (regex) separator. Non-participating groups read as
+   * undefined. */
+  private regexCaptureArray(node: ts.Expression): boolean {
+    if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+    const callee = withoutParenthesesTypeWrappers(node.expression);
+    if (!ts.isPropertyAccessExpression(callee)) return false;
+    const method = callee.name.text;
+    if (method === "exec" || method === "match") return this.host.regexMatchArray?.(node) === true;
+    if (method !== "split" || !this.host.isString(callee.expression)) return false;
+    const separator = node.arguments?.nodes[0];
+    return (
+      separator !== undefined && !ts.isSpreadElement(separator) && !this.host.isString(separator)
+    );
+  }
+
   /** Records an array the expression creates, for the slot that owns it
    * or else under its element ABI. */
   private record(node: ts.Expression): boolean {
@@ -741,6 +798,12 @@ export class ArrayElementStates {
       if (changed) this.host.changed?.(owner);
       return changed;
     }
+    // A regex result's missing captures are a fact about that value: its
+    // declared match-array type or its const binding carries it (storedIn),
+    // and an immediate consumer reads the call expression itself
+    // (builtContents). Recording them under the shared element ABI would
+    // make every array of the element type optional from one regex use.
+    if (this.regexCaptureArray(node)) return false;
     let changed = false;
     if (contents.undefined && this.addUndefined(keys)) changed = true;
     if (contents.holes && this.addHoles(keys)) changed = true;
@@ -1148,6 +1211,12 @@ function consumedWhereBuilt(node: ts.Expression): boolean {
     );
   }
   return false;
+}
+
+/** The union of two content facts. A null (unknown, generic element ABI)
+ * stays unknown: the instance supplies its own facts. */
+function orContents(a: Contents | null, b: Contents): Contents | null {
+  return a === null ? null : { undefined: a.undefined || b.undefined, holes: a.holes || b.holes };
 }
 
 function merge(a: Contents | null, b: Contents | null): Contents | null {

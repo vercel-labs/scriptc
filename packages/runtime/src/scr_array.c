@@ -6597,7 +6597,12 @@ bool scr_arr_has_named_key(ScrArr *a, ScrStr *key) {
   if (scr_arr_prop_index(a, key->data, key->len) != SIZE_MAX) return true;
   const ScrDyn *metadata = x->metadata;
   if (metadata && metadata->kind == SCR_DYN_HANDLE && metadata->v.handle.tag == SCR_DYNH_MATCH_SOURCE)
-    return true; /* index, input and groups, the only keys a pending result lists */
+    /* A pending match result's own named properties are index, input and
+     * groups (groups is own even when the pattern names no group); indices
+     * exists only with the `d` flag, which this engine refuses. */
+    return (key->len == 5 &&
+            (memcmp(key->data, "index", 5) == 0 || memcmp(key->data, "input", 5) == 0)) ||
+           (key->len == 6 && memcmp(key->data, "groups", 6) == 0);
   if (!metadata || metadata->kind != SCR_DYN_OBJ) return false;
   for (size_t i = 0; i < scr_dyn_obj_count(metadata); i++) {
     ScrDynProp entry = scr_dyn_obj_prop_at(metadata, i);

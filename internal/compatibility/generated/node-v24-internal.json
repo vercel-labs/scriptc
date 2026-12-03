@@ -59002,6 +59002,8 @@
           "tests/corpus/http-global-proxy-auth-port.ts",
           "tests/corpus/http-global-proxy-bypass.ts",
           "tests/corpus/http-global-proxy-plain.ts",
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-max-requests-per-socket.ts",
           "tests/corpus/http-outgoing-pipe.ts",
           "tests/corpus/http-response-cork.ts",
@@ -62303,6 +62305,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.aborted",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62332,6 +62336,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.complete",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62387,6 +62393,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.headers",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62416,6 +62424,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.headersDistinct",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62445,6 +62455,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.httpVersion",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62474,6 +62486,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.method",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62503,6 +62517,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.rawHeaders",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62532,6 +62548,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.rawTrailers",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62587,6 +62605,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.socket",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62668,6 +62688,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.trailers",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62697,6 +62719,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.trailersDistinct",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62726,6 +62750,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.url",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",

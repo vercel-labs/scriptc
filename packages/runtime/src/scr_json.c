@@ -10826,6 +10826,9 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_SQLITE_SESSION ||
       tag == SCR_DYNH_CIPHER || tag == SCR_DYNH_DECIPHER || tag == SCR_DYNH_SIGN ||
       tag == SCR_DYNH_VERIFY || tag == SCR_DYNH_FETCH_REQUEST ||
+      /* The http request and response are collector nodes (scr_http.c): a
+       * value a program hangs off one can point back at it. */
+      tag == SCR_DYNH_HTTP_REQ || tag == SCR_DYNH_HTTP_RES ||
       tag == SCR_DYNH_FETCH_RESPONSE || tag == SCR_DYNH_FETCH_HEADERS ||
       /* WeakMap/WeakSet keys: a formatter key's entry can name the key
        * itself, which only the weak-key analysis can reclaim when the key

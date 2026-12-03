@@ -2129,6 +2129,9 @@ export class LlEmitter {
   readonly recordCloneShapes = new Set<string>();
   readonly tracedShapes: Set<string>;
   readonly tracedUnions: Set<string>;
+  /** Message types whose per-module trace stubs this module must define
+   * (shapes.ts traceAdapter records the kind; emit-module defines them). */
+  readonly traceStubs = new Set<string>();
   /** The array element kinds the program gives a prototype
    * (IrModule.prototypeOverrideArrayKinds): emit-module stamps them before
    * %main, so arrays of them always carry the collector header and their
@@ -3084,6 +3087,7 @@ export class LlEmitter {
       cycleBufOffset: this.cycleBufOffset,
       tracedShapes: this.tracedShapes,
       tracedUnions: this.tracedUnions,
+      traceStubs: this.traceStubs,
       forcedCyclicArrayKinds: this.forcedCyclicArrayKinds,
       prototypeOverrideShapes: this.prototypeOverrideShapes,
       ...(cyclic !== null

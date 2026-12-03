@@ -3045,6 +3045,16 @@ static bool scr_http_res_request_expects_continue(const ScrHttpRes *r) {
   return false;
 }
 
+/* Sets res.shouldKeepAlive where Node's writeHead/_storeHeader rewrite it:
+ * the property is what a program reads after writeHead, not only the
+ * private verdict the head writer uses. A NULL property (the h2 compat
+ * response) stays NULL. */
+static void scr_http_res_should_keep_alive_set(ScrHttpRes *r, bool value) {
+  if (r->should_keep_alive == NULL) return;
+  scr_dyn_release(r->should_keep_alive);
+  r->should_keep_alive = scr_dyn_new_bool(value);
+}
+
 /* The HTTP/1 head serialization behind scr_http_res_send_head: fills *out
  * (caller frees) and commits head_sent/chunked, or throws
  * ERR_HTTP_TRAILER_INVALID and returns false with nothing to free. Callers
@@ -3069,6 +3079,13 @@ static bool scr_http_res_build_head(ScrHttpRes *r, long long body_len, ScrHttpBu
    * names (case-insensitive, as scr_http_res_has_header compares). */
   bool user_chunked = false, have_date = false, have_connection = false, user_close = false;
   bool have_len = false, declared_trailer = false, user_keep_alive = false;
+  /* Node's writeHead: a final response to a request whose Expect:
+   * 100-continue is still unanswered cannot keep the connection, since the
+   * client may still put bytes on the wire. Setting the property here lets
+   * a Connection header the program set itself take it back below, as
+   * Node's matchHeader can after writeHead's rule. */
+  if (!r->sent100 && scr_http_res_request_expects_continue(r))
+    scr_http_res_should_keep_alive_set(r, false);
   /* Node's _storeHeader reads this.shouldKeepAlive: a program's assignment
    * decides whether the head says keep-alive and whether the connection
    * closes after it (an assignment after the head is out changes neither —
@@ -3129,8 +3146,10 @@ static bool scr_http_res_build_head(ScrHttpRes *r, long long body_len, ScrHttpBu
   if (r->chunked && (status == 204 || status == 304)) {
     r->chunked = false;
     r->keep_alive = false;
+    /* Node's _storeHeader forces the property false here too (a program
+     * reads it after writeHead). */
+    scr_http_res_should_keep_alive_set(r, false);
   }
-  if (!r->sent100 && scr_http_res_request_expects_continue(r)) r->keep_alive = false;
   if (have_connection) {
     /* the user's own Connection header is already serialized; "close"
      * ends the connection after this response */
@@ -4905,7 +4924,6 @@ typedef struct ScrHttpConn {
   ScrHttpReq *req; /* the in-flight request (server) or response (client),
                     * +1; NULL between requests / before the head */
   ScrHttpRes *res; /* +1; server mode only */
-  bool close_after; /* the response said Connection: close */
   /* HTTP/1.1 requests this connection has served (Node's
    * state.requestsCount); counted only while maxRequestsPerSocket is a
    * positive number, like Node. */
@@ -4932,6 +4950,7 @@ typedef struct ScrHttpConn {
                                     * this idle socket (borrowed), or NULL */
   bool header_overflow; /* client mode: the response head exceeded a bound */
   bool client_errored; /* server: 'clientError' listeners took a parse error; later bytes drop */
+  bool request_close; /* the last request said Connection: close: the parser refuses later bytes */
   bool late_error; /* the request carried a Transfer-Encoding that does not
                     * end in chunked: the parser fails it after 'request' */
   bool res_close_deferred; /* the response finished inside the pump while
@@ -5600,7 +5619,7 @@ static void scr_http_conn_response_finished(ScrHttpConn *conn, bool keep_alive) 
    * the request, so the exchange stays attached and the request still
    * aborts. The error path tears the exchange down. */
   if (conn->late_error && r != NULL && !r->ended) return;
-  bool close = !keep_alive || conn->close_after;
+  bool close = !keep_alive;
   if (r != NULL && !r->ended && r->gated && !r->flowing) scr_http_req_dump(r);
   if (r != NULL && !r->ended && conn->state != SCR_HTTP_HEAD) {
     /* The rest of the body may already sit in the buffer: inside the pump
@@ -5774,6 +5793,25 @@ static bool scr_http_conn_client_error(ScrHttpConn *conn, const char *code, cons
   char text[160];
   int n = snprintf(text, sizeof text, "Parse Error: %s", reason);
   return scr_http_conn_client_error_message(conn, code, text);
+}
+
+/* llhttp reports HPE_CLOSED_CONNECTION for any bytes after a message whose
+ * request said Connection: close — even when the response's own verdict kept
+ * the socket open (a handler's shouldKeepAlive override). Node's socketOnError
+ * hands the error to 'clientError' listeners; without one it writes the fixed
+ * 400 when no in-flight response head is attached (the finished response has
+ * detached from the socket) and destroys the socket. */
+static void scr_http_conn_after_request_close(ScrHttpConn *conn) {
+  static const char response[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+  if (!scr_http_conn_client_error(conn, "HPE_CLOSED_CONNECTION",
+                                  "Data after `Connection: close`")) {
+    bool in_flight = conn->res != NULL && !conn->res->finished && conn->res->head_sent;
+    scr_http_conn_cancel_request_timers(conn);
+    if (!in_flight) scr_net_sock_write_native(conn->sock, response, sizeof response - 1);
+    scr_net_sock_end(conn->sock);
+  }
+  conn->len = 0;
+  conn->client_errored = true;
 }
 
 /* ── request deadlines (Node's connections checker) ───────────────────
@@ -6044,7 +6082,7 @@ static void scr_http_conn_body_done(ScrHttpConn *conn) {
     scr_http_req_release(r);
   }
   if (conn->res && conn->res->finished) {
-    bool keep = conn->res->keep_alive && !conn->close_after;
+    bool keep = conn->res->keep_alive;
     scr_http_conn_drop_request(conn, false);
     if (!keep) scr_net_sock_end(conn->sock);
   }
@@ -6307,7 +6345,7 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
   res->req_ref = scr_http_req_retain(req); /* res.req — req never points back */
   conn->req = req; /* conn's +1 */
   conn->res = res;
-  conn->close_after = !req_keep_alive;
+  conn->request_close = !req_keep_alive;
 
   /* Node's parserOnIncoming: the response's constructor publishes
    * response.created, then request.start goes out — both before the
@@ -6439,6 +6477,11 @@ static void scr_http_conn_pump(ScrHttpConn *conn) {
       }
       /* between requests, or awaiting a head */
       if (conn->len == 0) return;
+      /* byte after a Connection: close message: the parser is closed */
+      if (!conn->client_mode && conn->request_close) {
+        scr_http_conn_after_request_close(conn);
+        return;
+      }
       /* the first byte of a request starts its deadlines (Node's parser
        * records message-begin before the head is complete) */
       if (!conn->client_mode && !conn->request_timers_armed)

@@ -71,6 +71,10 @@ import {
 import { planInlineArrays } from "../ir/inline-arrays.js";
 import { checkInlineArraySources } from "../ir/inline-array-sources.js";
 
+/** A location no use site can fall inside: flow walks that only compute an
+ * outgoing state pass it to their nested lists. */
+const NO_LOC: SrcLoc = { file: "", start: -1, end: -1 };
+
 /** The largest array index: 2^32 - 2 (ECMA-262 array index). */
 const MAX_ARRAY_INDEX = 2 ** 32 - 2;
 
@@ -361,6 +365,13 @@ class ContractChecker {
     );
   }
 
+  /** A write of a non-nullish literal cannot be the value that is missing:
+   * `alias = "fallback"` in a guard arm only replaces the absent value. */
+  private isNonMissingLiteral(value: IrExpr): boolean {
+    const inner = value.kind === "unionWrap" ? value.value : value;
+    return inner.kind === "strLit" || inner.kind === "numLit" || inner.kind === "boolLit";
+  }
+
   /** The value that made `fn`'s parameter `index` admit undefined, traced
    * back through the calls that pass it along: the parameter's declaration
    * when a callback supplies it, otherwise the expression or local write
@@ -420,13 +431,21 @@ class ContractChecker {
           hops: [hop],
         };
       }
-      const reaching = this.reachingValue(caller, arg.localId, call.loc);
-      if (reaching !== null) {
+      const reaching = this.reachingValues(caller, arg.localId, call.loc).filter(
+        (value) => !this.isNonMissingLiteral(value),
+      );
+      // One write that can be missing names the origin. None, or several,
+      // means the local alone does not prove where the value came from: name
+      // the argument at this call instead of guessing.
+      if (reaching.length !== 1)
+        return { describe: `the argument '${this.text(arg.loc)}'`, loc: arg.loc, hops: [] };
+      {
+        const value = reaching[0]!;
         // A local copy of a callback parameter carries its value: name the
         // callback parameter, not the copy. The copy may re-tag the value
         // into the widened union first. A copy of an ordinary parameter
         // carries the value that reached that parameter, so follow it on.
-        const carried = reaching.kind === "unionWrap" ? reaching.value : reaching;
+        const carried = value.kind === "unionWrap" ? value.value : value;
         if (carried.kind === "varRef") {
           if (this.isCallbackFunction(caller)) {
             const callback = this.callbackParameterOrigin(caller, carried.localId, hop);
@@ -441,9 +460,8 @@ class ContractChecker {
             }
           }
         }
-        return { ...this.describeOriginExpression(reaching), hops: [hop] };
+        return { ...this.describeOriginExpression(value), hops: [hop] };
       }
-      return { describe: `the value '${this.text(arg.loc)}'`, loc: arg.loc, hops: [hop] };
     }
     return { ...this.describeOriginExpression(arg), hops: [hop] };
   }
@@ -478,33 +496,161 @@ class ContractChecker {
     return fn.locals.find((l) => l.id === localId)?.source?.loc ?? null;
   }
 
-  /** The write that reaches a use of `localId` at `before` in `fn`: the last
-   * declaration initializer or assignment before it in source order, so a
-   * reassigned alias names the value it holds at the call rather than the
-   * value it was declared with. */
-  private reachingValue(fn: IrFunction, localId: string, before: SrcLoc): IrExpr | null {
-    let reaching: IrExpr | null = null;
-    let reachingStart = -1;
-    const consider = (value: IrExpr, loc: SrcLoc): void => {
-      if (loc.file !== before.file || loc.start > before.start) return;
-      if (loc.start >= reachingStart) {
-        reaching = value;
-        reachingStart = loc.start;
+  /** The writes to `localId` that can reach a use at `before` in `fn`. The
+   * walk follows the IR's control flow, so a write in a branch that cannot
+   * reach the use (one that returns, breaks, or continues first) is not a
+   * candidate, and a branch that may not run keeps the earlier value. */
+  private reachingValues(fn: IrFunction, localId: string, before: SrcLoc): IrExpr[] {
+    const result = this.flowList(fn.body, new Set(), localId, before);
+    return result.hit ? [...result.state] : [];
+  }
+
+  /** Whether `inner` lies inside `outer` in the same source file. */
+  private locWithin(inner: SrcLoc, outer: SrcLoc): boolean {
+    return inner.file === outer.file && inner.start >= outer.start && inner.end <= outer.end;
+  }
+
+  private flowList(
+    stmts: readonly IrStmt[],
+    incoming: Set<IrExpr>,
+    localId: string,
+    use: SrcLoc,
+  ): { state: Set<IrExpr>; hit: boolean } {
+    let state = new Set(incoming);
+    for (const stmt of stmts) {
+      if (this.locWithin(use, stmt.loc)) {
+        const inside = this.flowContaining(stmt, state, localId, use);
+        if (inside !== null) return { state: inside, hit: true };
       }
-    };
-    walk(fn.body, {
-      stmt: (s) => {
-        if (s.kind === "varDecl" && s.localId === localId) {
-          if (s.init !== null) consider(s.init, s.loc);
-        } else if (s.kind === "assign" && s.localId === localId) {
-          consider(s.value, s.loc);
+      state = this.flowTransfer(stmt, state, localId);
+    }
+    return { state, hit: false };
+  }
+
+  /** The reaching writes at a use inside `stmt`, or null when the use is not
+   * in a part this walker can place (the caller then keeps `state`). */
+  private flowContaining(
+    stmt: IrStmt,
+    state: Set<IrExpr>,
+    localId: string,
+    use: SrcLoc,
+  ): Set<IrExpr> | null {
+    switch (stmt.kind) {
+      case "block":
+        return this.flowList(stmt.body, state, localId, use).state;
+      case "if": {
+        if (this.locWithin(use, stmt.cond.loc)) return state;
+        if (stmt.then.some((s) => this.locWithin(use, s.loc)))
+          return this.flowList(stmt.then, state, localId, use).state;
+        if (stmt.else_ !== null && stmt.else_.some((s) => this.locWithin(use, s.loc)))
+          return this.flowList(stmt.else_, state, localId, use).state;
+        return state;
+      }
+      case "while": {
+        if (this.locWithin(use, stmt.cond.loc)) return state;
+        return this.flowList(stmt.body, state, localId, use).state;
+      }
+      case "doWhile": {
+        if (this.locWithin(use, stmt.cond.loc))
+          return this.flowList(stmt.body, state, localId, use).state;
+        return this.flowList(stmt.body, state, localId, use).state;
+      }
+      case "for": {
+        if (stmt.init !== null && this.locWithin(use, stmt.init.loc)) return state;
+        if (stmt.cond !== null && this.locWithin(use, stmt.cond.loc)) return state;
+        if (stmt.update !== null && this.locWithin(use, stmt.update.loc)) return state;
+        return this.flowList(stmt.body, state, localId, use).state;
+      }
+      case "forOf":
+        return this.flowList(stmt.body, state, localId, use).state;
+      case "switch": {
+        for (const c of stmt.cases) {
+          if (c.body.some((s) => this.locWithin(use, s.loc)))
+            return this.flowList(c.body, state, localId, use).state;
         }
-      },
-      expr: (e) => {
-        if (e.kind === "assignExpr" && e.localId === localId) consider(e.value, e.loc);
-      },
-    });
-    return reaching;
+        return state;
+      }
+      case "tryCatch": {
+        if (stmt.tryBody.some((s) => this.locWithin(use, s.loc)))
+          return this.flowList(stmt.tryBody, state, localId, use).state;
+        if (stmt.catchBody !== null && stmt.catchBody.some((s) => this.locWithin(use, s.loc)))
+          return this.flowList(stmt.catchBody, state, localId, use).state;
+        if (stmt.finallyBody !== null && stmt.finallyBody.some((s) => this.locWithin(use, s.loc)))
+          return this.flowList(stmt.finallyBody, state, localId, use).state;
+        return state;
+      }
+      default:
+        return state;
+    }
+  }
+
+  /** The reaching-write state after `stmt`. Writes to other locals leave the
+   * state alone; branches join the writes that survive each arm. */
+  private flowTransfer(stmt: IrStmt, state: Set<IrExpr>, localId: string): Set<IrExpr> {
+    switch (stmt.kind) {
+      case "varDecl":
+        if (stmt.localId !== localId) return state;
+        return stmt.init === null ? new Set() : new Set([stmt.init]);
+      case "assign":
+        return stmt.localId === localId ? new Set([stmt.value]) : state;
+      case "exprStmt":
+        return stmt.expr.kind === "assignExpr" && stmt.expr.localId === localId
+          ? new Set([stmt.expr.value])
+          : state;
+      case "block":
+        return this.flowList(stmt.body, state, localId, NO_LOC).state;
+      case "if": {
+        const thenState = this.flowList(stmt.then, state, localId, NO_LOC).state;
+        const elseState =
+          stmt.else_ === null ? state : this.flowList(stmt.else_, state, localId, NO_LOC).state;
+        return new Set([...thenState, ...elseState]);
+      }
+      case "while": {
+        const bodyState = this.flowList(stmt.body, state, localId, NO_LOC).state;
+        return new Set([...state, ...bodyState]);
+      }
+      case "doWhile": {
+        const bodyState = this.flowList(stmt.body, state, localId, NO_LOC).state;
+        return new Set([
+          ...bodyState,
+          ...this.flowList(stmt.body, bodyState, localId, NO_LOC).state,
+        ]);
+      }
+      case "for": {
+        const entry = stmt.init === null ? state : this.flowTransfer(stmt.init, state, localId);
+        const bodyState = this.flowList(stmt.body, entry, localId, NO_LOC).state;
+        return new Set([...entry, ...bodyState]);
+      }
+      case "forOf": {
+        const bodyState = this.flowList(stmt.body, state, localId, NO_LOC).state;
+        return new Set([...state, ...bodyState]);
+      }
+      case "switch": {
+        const out = new Set(state);
+        for (const c of stmt.cases)
+          for (const held of this.flowList(c.body, state, localId, NO_LOC).state) out.add(held);
+        return out;
+      }
+      case "tryCatch": {
+        const tryState = this.flowList(stmt.tryBody, state, localId, NO_LOC).state;
+        const catchState =
+          stmt.catchBody === null
+            ? state
+            : this.flowList(stmt.catchBody, state, localId, NO_LOC).state;
+        const merged = new Set([...tryState, ...catchState]);
+        return stmt.finallyBody === null
+          ? merged
+          : this.flowList(stmt.finallyBody, merged, localId, NO_LOC).state;
+      }
+      case "return":
+      case "throw":
+      case "rethrow":
+      case "break":
+      case "continue":
+        return new Set();
+      default:
+        return state;
+    }
   }
 
   /** Whether `fn` is a lifted inline callback (an arrow or function

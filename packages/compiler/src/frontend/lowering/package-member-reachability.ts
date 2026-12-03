@@ -627,9 +627,26 @@ class ReachabilityWalker {
     if (value === undefined) return;
     let fn: ts.Node | undefined = value.parent;
     while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
-    const typeNode = fn === undefined ? undefined : (fn as { type?: ts.TypeNode }).type;
-    if (typeNode === undefined || ts.isTypePredicateNode(typeNode)) return;
-    this.addFlow(this.typeOf(value), this.checker.getTypeAtLocation(typeNode), locOf(value));
+    if (fn === undefined) return;
+    const typeNode = (fn as { type?: ts.TypeNode }).type;
+    let declared: ts.Type | undefined;
+    if (typeNode !== undefined) {
+      if (ts.isTypePredicateNode(typeNode)) return;
+      declared = this.checker.getTypeAtLocation(typeNode);
+    } else if (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) {
+      // A CONTEXTUALLY typed function (a callback typed by its caller) has
+      // no return annotation: the caller's parameter type is the contract,
+      // and an opaque one reads the whole returned value.
+      const contextual = this.checker.getContextualType(fn);
+      const signature =
+        contextual === undefined
+          ? undefined
+          : this.checker.getSignaturesOfType(contextual, ts.SignatureKind.Call)[0];
+      declared =
+        signature === undefined ? undefined : this.checker.getReturnTypeOfSignature(signature);
+    }
+    if (declared === undefined) return;
+    this.addFlow(this.typeOf(value), declared, locOf(value));
   }
 
   /** Whether the callee of a call is declared in package code. */

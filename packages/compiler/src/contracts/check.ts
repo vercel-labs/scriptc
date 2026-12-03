@@ -71,9 +71,24 @@ import {
 import { planInlineArrays } from "../ir/inline-arrays.js";
 import { checkInlineArraySources } from "../ir/inline-array-sources.js";
 
-/** A location no use site can fall inside: flow walks that only compute an
- * outgoing state pass it to their nested lists. */
-const NO_LOC: SrcLoc = { file: "", start: -1, end: -1 };
+type FlowState = Set<IrExpr>;
+interface FlowExit {
+  label: string | undefined;
+  state: FlowState;
+}
+/** A statement's outgoing state and the break/continue edges it leaves for
+ * an enclosing construct to consume (or pass on). */
+interface FlowOut {
+  state: FlowState;
+  breaks: FlowExit[];
+  continues: FlowExit[];
+}
+
+function unionStates(...states: readonly FlowState[]): FlowState {
+  const out: FlowState = new Set();
+  for (const state of states) for (const value of state) out.add(value);
+  return out;
+}
 
 /** The largest array index: 2^32 - 2 (ECMA-262 array index). */
 const MAX_ARRAY_INDEX = 2 ** 32 - 2;
@@ -84,6 +99,8 @@ export interface ContractCheckResult {
    * (SC6105). */
   warnings: ScrDiagnostic[];
   contracts: IrContracts | null;
+  /** Statements visited by the reaching-write origin walk. */
+  flowVisits: number;
 }
 
 /** Walk every expression and statement of a function body, parents first. */
@@ -205,6 +222,14 @@ function baseName(file: string): string {
   return slash >= 0 ? file.slice(slash + 1) : file;
 }
 
+let lastFlowVisitCount = 0;
+
+/** Statements visited by the most recent contract check's origin flow walk
+ * (a linearity assertion for the compiler tests). */
+export function lastContractFlowVisits(): number {
+  return lastFlowVisitCount;
+}
+
 export function checkContracts(
   mod: IrModule,
   annotations: ContractAnnotations,
@@ -212,7 +237,9 @@ export function checkContracts(
 ): ContractCheckResult {
   // Range proofs are keyed by node identity: check the module emission sees.
   const checker = new ContractChecker(unshareNodes(mod), annotations, sourceTexts);
-  return checker.run();
+  const result = checker.run();
+  lastFlowVisitCount = result.flowVisits;
+  return result;
 }
 
 class ContractChecker {
@@ -229,6 +256,8 @@ class ContractChecker {
   private readonly contracts: IrContracts = {};
   /** Whether any verified fact was recorded. */
   private recorded = false;
+  /** Statements visited by the reaching-write walk (tests bound it). */
+  private flowVisits = 0;
 
   constructor(
     readonly mod: IrModule,
@@ -498,11 +527,13 @@ class ContractChecker {
 
   /** The writes to `localId` that can reach a use at `before` in `fn`. The
    * walk follows the IR's control flow, so a write in a branch that cannot
-   * reach the use (one that returns, breaks, or continues first) is not a
-   * candidate, and a branch that may not run keeps the earlier value. */
+   * reach the use (one that returns, throws, or breaks past it) is not a
+   * candidate, and a branch that may not run keeps the earlier value. Every
+   * statement is visited once, so nested loops cannot multiply the work. */
   private reachingValues(fn: IrFunction, localId: string, before: SrcLoc): IrExpr[] {
-    const result = this.flowList(fn.body, new Set(), localId, before);
-    return result.hit ? [...result.state] : [];
+    this.flowVisits = 0;
+    const result = this.flowBody(fn.body, new Set(), localId, before);
+    return result.hit === null ? [] : [...result.hit];
   }
 
   /** Whether `inner` lies inside `outer` in the same source file. */
@@ -510,21 +541,45 @@ class ContractChecker {
     return inner.file === outer.file && inner.start >= outer.start && inner.end <= outer.end;
   }
 
-  private flowList(
+  private flowBody(
     stmts: readonly IrStmt[],
     incoming: Set<IrExpr>,
     localId: string,
-    use: SrcLoc,
-  ): { state: Set<IrExpr>; hit: boolean } {
+    use: SrcLoc | null,
+  ): { hit: Set<IrExpr> | null; out: FlowOut } {
     let state = new Set(incoming);
+    const breaks: FlowExit[] = [];
+    const continues: FlowExit[] = [];
     for (const stmt of stmts) {
-      if (this.locWithin(use, stmt.loc)) {
-        const inside = this.flowContaining(stmt, state, localId, use);
-        if (inside !== null) return { state: inside, hit: true };
+      this.flowVisits++;
+      if (use !== null && this.locWithin(use, stmt.loc)) {
+        const hit = this.flowContaining(stmt, state, localId, use);
+        if (hit !== null) return { hit, out: { state, breaks, continues } };
       }
-      state = this.flowTransfer(stmt, state, localId);
+      const out = this.flowOne(stmt, state, localId);
+      state = out.state;
+      breaks.push(...out.breaks);
+      continues.push(...out.continues);
     }
-    return { state, hit: false };
+    return { hit: null, out: { state, breaks, continues } };
+  }
+
+  /** Split the exits of `kind` a construct consumes (`label` null means it
+   * takes the unlabeled exits; a defined label list takes those names too). */
+  private consumeExits(
+    exits: FlowExit[],
+    labels: readonly string[] | undefined,
+    consumeUnlabeled: boolean,
+  ): { consumed: Set<IrExpr>; rest: FlowExit[] } {
+    const consumed = new Set<IrExpr>();
+    const rest: FlowExit[] = [];
+    for (const exit of exits) {
+      const taken =
+        exit.label === undefined ? consumeUnlabeled : labels?.includes(exit.label) === true;
+      if (taken) for (const value of exit.state) consumed.add(value);
+      else rest.push(exit);
+    }
+    return { consumed, rest };
   }
 
   /** The reaching writes at a use inside `stmt`, or null when the use is not
@@ -537,46 +592,52 @@ class ContractChecker {
   ): Set<IrExpr> | null {
     switch (stmt.kind) {
       case "block":
-        return this.flowList(stmt.body, state, localId, use).state;
+        return this.flowBody(stmt.body, state, localId, use).hit;
       case "if": {
         if (this.locWithin(use, stmt.cond.loc)) return state;
         if (stmt.then.some((s) => this.locWithin(use, s.loc)))
-          return this.flowList(stmt.then, state, localId, use).state;
+          return this.flowBody(stmt.then, state, localId, use).hit;
         if (stmt.else_ !== null && stmt.else_.some((s) => this.locWithin(use, s.loc)))
-          return this.flowList(stmt.else_, state, localId, use).state;
+          return this.flowBody(stmt.else_, state, localId, use).hit;
         return state;
       }
       case "while": {
         if (this.locWithin(use, stmt.cond.loc)) return state;
-        return this.flowList(stmt.body, state, localId, use).state;
+        return this.flowBody(stmt.body, state, localId, use).hit;
       }
       case "doWhile": {
-        if (this.locWithin(use, stmt.cond.loc))
-          return this.flowList(stmt.body, state, localId, use).state;
-        return this.flowList(stmt.body, state, localId, use).state;
+        const body = this.flowBody(stmt.body, state, localId, use);
+        if (body.hit !== null) return body.hit;
+        if (this.locWithin(use, stmt.cond.loc)) return body.out.state;
+        return state;
       }
       case "for": {
         if (stmt.init !== null && this.locWithin(use, stmt.init.loc)) return state;
         if (stmt.cond !== null && this.locWithin(use, stmt.cond.loc)) return state;
-        if (stmt.update !== null && this.locWithin(use, stmt.update.loc)) return state;
-        return this.flowList(stmt.body, state, localId, use).state;
+        const body = this.flowBody(stmt.body, state, localId, use);
+        if (body.hit !== null) return body.hit;
+        if (stmt.update !== null && this.locWithin(use, stmt.update.loc)) return body.out.state;
+        return state;
       }
-      case "forOf":
-        return this.flowList(stmt.body, state, localId, use).state;
+      case "forOf": {
+        return this.flowBody(stmt.body, state, localId, use).hit;
+      }
       case "switch": {
+        let fallthrough = state;
         for (const c of stmt.cases) {
           if (c.body.some((s) => this.locWithin(use, s.loc)))
-            return this.flowList(c.body, state, localId, use).state;
+            return this.flowBody(c.body, fallthrough, localId, use).hit;
+          fallthrough = this.flowBody(c.body, fallthrough, localId, null).out.state;
         }
         return state;
       }
       case "tryCatch": {
         if (stmt.tryBody.some((s) => this.locWithin(use, s.loc)))
-          return this.flowList(stmt.tryBody, state, localId, use).state;
+          return this.flowBody(stmt.tryBody, state, localId, use).hit;
         if (stmt.catchBody !== null && stmt.catchBody.some((s) => this.locWithin(use, s.loc)))
-          return this.flowList(stmt.catchBody, state, localId, use).state;
+          return this.flowBody(stmt.catchBody, state, localId, use).hit;
         if (stmt.finallyBody !== null && stmt.finallyBody.some((s) => this.locWithin(use, s.loc)))
-          return this.flowList(stmt.finallyBody, state, localId, use).state;
+          return this.flowBody(stmt.finallyBody, state, localId, use).hit;
         return state;
       }
       default:
@@ -584,73 +645,142 @@ class ContractChecker {
     }
   }
 
-  /** The reaching-write state after `stmt`. Writes to other locals leave the
-   * state alone; branches join the writes that survive each arm. */
-  private flowTransfer(stmt: IrStmt, state: Set<IrExpr>, localId: string): Set<IrExpr> {
+  /** The outgoing state of one statement, with the break and continue edges
+   * it produces. A loop or switch consumes the edges that target it; the
+   * rest travel outward. */
+  private flowOne(stmt: IrStmt, entry: Set<IrExpr>, localId: string): FlowOut {
+    const empty = (): FlowOut => ({ state: new Set(), breaks: [], continues: [] });
     switch (stmt.kind) {
       case "varDecl":
-        if (stmt.localId !== localId) return state;
-        return stmt.init === null ? new Set() : new Set([stmt.init]);
+        return {
+          state:
+            stmt.localId === localId
+              ? stmt.init === null
+                ? new Set()
+                : new Set([stmt.init])
+              : entry,
+          breaks: [],
+          continues: [],
+        };
       case "assign":
-        return stmt.localId === localId ? new Set([stmt.value]) : state;
+        return {
+          state: stmt.localId === localId ? new Set([stmt.value]) : entry,
+          breaks: [],
+          continues: [],
+        };
       case "exprStmt":
-        return stmt.expr.kind === "assignExpr" && stmt.expr.localId === localId
-          ? new Set([stmt.expr.value])
-          : state;
-      case "block":
-        return this.flowList(stmt.body, state, localId, NO_LOC).state;
-      case "if": {
-        const thenState = this.flowList(stmt.then, state, localId, NO_LOC).state;
-        const elseState =
-          stmt.else_ === null ? state : this.flowList(stmt.else_, state, localId, NO_LOC).state;
-        return new Set([...thenState, ...elseState]);
+        return {
+          state:
+            stmt.expr.kind === "assignExpr" && stmt.expr.localId === localId
+              ? new Set([stmt.expr.value])
+              : entry,
+          breaks: [],
+          continues: [],
+        };
+      case "block": {
+        const body = this.flowBody(stmt.body, entry, localId, null).out;
+        const breaks = this.consumeExits(body.breaks, stmt.labels, false);
+        return {
+          state: unionStates(body.state, breaks.consumed),
+          breaks: breaks.rest,
+          continues: body.continues,
+        };
       }
-      case "while": {
-        const bodyState = this.flowList(stmt.body, state, localId, NO_LOC).state;
-        return new Set([...state, ...bodyState]);
+      case "if": {
+        const thenOut = this.flowBody(stmt.then, entry, localId, null).out;
+        const elseOut =
+          stmt.else_ === null
+            ? { state: entry, breaks: [], continues: [] }
+            : this.flowBody(stmt.else_, entry, localId, null).out;
+        return {
+          state: unionStates(thenOut.state, elseOut.state),
+          breaks: [...thenOut.breaks, ...elseOut.breaks],
+          continues: [...thenOut.continues, ...elseOut.continues],
+        };
+      }
+      case "while":
+      case "forOf": {
+        const body = this.flowBody(stmt.body, entry, localId, null).out;
+        return this.loopOut(stmt.labels, entry, body, false);
       }
       case "doWhile": {
-        const bodyState = this.flowList(stmt.body, state, localId, NO_LOC).state;
-        return new Set([
-          ...bodyState,
-          ...this.flowList(stmt.body, bodyState, localId, NO_LOC).state,
-        ]);
+        const body = this.flowBody(stmt.body, entry, localId, null).out;
+        return this.loopOut(stmt.labels, entry, body, true);
       }
       case "for": {
-        const entry = stmt.init === null ? state : this.flowTransfer(stmt.init, state, localId);
-        const bodyState = this.flowList(stmt.body, entry, localId, NO_LOC).state;
-        return new Set([...entry, ...bodyState]);
-      }
-      case "forOf": {
-        const bodyState = this.flowList(stmt.body, state, localId, NO_LOC).state;
-        return new Set([...state, ...bodyState]);
+        const init = stmt.init === null ? entry : this.flowOne(stmt.init, entry, localId).state;
+        const body = this.flowBody(stmt.body, init, localId, null).out;
+        return this.loopOut(stmt.labels, init, body, false);
       }
       case "switch": {
-        const out = new Set(state);
-        for (const c of stmt.cases)
-          for (const held of this.flowList(c.body, state, localId, NO_LOC).state) out.add(held);
-        return out;
+        const breaks: FlowExit[] = [];
+        const continues: FlowExit[] = [];
+        let fallthrough = entry;
+        for (const c of stmt.cases) {
+          const out = this.flowBody(c.body, unionStates(entry, fallthrough), localId, null).out;
+          fallthrough = out.state;
+          breaks.push(...out.breaks);
+          // `continue` inside a switch always targets an enclosing loop, so
+          // its writes travel outward with the switch, not into its output.
+          continues.push(...out.continues);
+        }
+        const taken = this.consumeExits(breaks, stmt.labels, true);
+        return {
+          state: unionStates(fallthrough, taken.consumed),
+          breaks: taken.rest,
+          continues,
+        };
       }
       case "tryCatch": {
-        const tryState = this.flowList(stmt.tryBody, state, localId, NO_LOC).state;
-        const catchState =
+        const tryOut = this.flowBody(stmt.tryBody, entry, localId, null).out;
+        const catchOut =
           stmt.catchBody === null
-            ? state
-            : this.flowList(stmt.catchBody, state, localId, NO_LOC).state;
-        const merged = new Set([...tryState, ...catchState]);
-        return stmt.finallyBody === null
-          ? merged
-          : this.flowList(stmt.finallyBody, merged, localId, NO_LOC).state;
+            ? { state: new Set<IrExpr>(), breaks: [], continues: [] }
+            : this.flowBody(stmt.catchBody, entry, localId, null).out;
+        const merged = unionStates(tryOut.state, catchOut.state);
+        const breaks = [...tryOut.breaks, ...catchOut.breaks];
+        const continues = [...tryOut.continues, ...catchOut.continues];
+        if (stmt.finallyBody === null) return { state: merged, breaks, continues };
+        const final = this.flowBody(stmt.finallyBody, merged, localId, null).out;
+        return { state: final.state, breaks: [...breaks, ...final.breaks], continues };
       }
       case "return":
       case "throw":
       case "rethrow":
+        return empty();
       case "break":
+        return { state: new Set(), breaks: [{ label: stmt.label, state: entry }], continues: [] };
       case "continue":
-        return new Set();
+        return {
+          state: new Set(),
+          breaks: [],
+          continues: [{ label: stmt.label, state: entry }],
+        };
       default:
-        return state;
+        return { state: entry, breaks: [], continues: [] };
     }
+  }
+
+  /** A loop's outgoing state: the entry, the body's fallthrough, and every
+   * break/continue edge that targets the loop. Other labeled edges pass on. */
+  private loopOut(
+    labels: readonly string[] | undefined,
+    entry: Set<IrExpr>,
+    body: FlowOut,
+    executesOnce: boolean,
+  ): FlowOut {
+    const breaks = this.consumeExits(body.breaks, labels, true);
+    const continues = this.consumeExits(body.continues, labels, true);
+    return {
+      state: unionStates(
+        executesOnce ? new Set() : entry,
+        body.state,
+        breaks.consumed,
+        continues.consumed,
+      ),
+      breaks: breaks.rest,
+      continues: continues.rest,
+    };
   }
 
   /** Whether `fn` is a lifted inline callback (an arrow or function
@@ -732,9 +862,19 @@ class ContractChecker {
     const immutable = new ImmutableContracts(this);
     immutable.run();
     if (this.diagnostics.length > 0)
-      return { diagnostics: this.diagnostics, warnings: this.warnings, contracts: null };
+      return {
+        diagnostics: this.diagnostics,
+        warnings: this.warnings,
+        contracts: null,
+        flowVisits: this.flowVisits,
+      };
     const c = this.contracts;
-    return { diagnostics: [], warnings: this.warnings, contracts: this.recorded ? c : null };
+    return {
+      diagnostics: [],
+      warnings: this.warnings,
+      contracts: this.recorded ? c : null,
+      flowVisits: this.flowVisits,
+    };
   }
 
   record(field: keyof IrContracts, values: readonly string[]): void {

@@ -2,6 +2,7 @@ import { callableMemberFieldTarget } from "../callable-properties.js";
 import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { reprototypedGuard } from "../reprototyped-reads.js";
 import { lowerIteratorMemberValue } from "../iterator-prototype.js";
+import { lowerCollectionIteratorFirstValue } from "../collection-ingestion.js";
 import { widensReducedRecords } from "../function-returns.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
@@ -87,6 +88,7 @@ import {
   type DynCollectionClass,
   globalObjectMemberName,
   isChildSurfaceMember,
+  isWebcryptoObject,
   stdlibGlobalNameOf,
 } from "../surfaces.js";
 import { lowerIdentifierExpr } from "./identifiers.js";
@@ -603,6 +605,12 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // `map.keys().next().value` on a fresh iterator: the first key (or value),
+  // read through the native iteration primitives (no boxed iterator).
+  {
+    const first = lowerCollectionIteratorFirstValue(lowerer, expr, loc);
+    if (first !== null) return first;
+  }
   // A name the JavaScript module does not export, read through its
   // namespace object: undefined (only a named import is a link error).
   const missingNamespaceMember = missingNamespaceMemberValue(lowerer, expr);
@@ -1820,27 +1828,41 @@ export function lowerPropertyAccessExpr(
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     if (object !== null) {
       // The Crypto object's subtle member is the module's SubtleCrypto
-      // instance, read through the object the direct path initializes.
+      // instance, read through the object the direct path initializes. Only
+      // a receiver PROVEN to hold that object at this use can skip the
+      // property read: an unproven binding (a var initialized in dead code,
+      // a let without a dominating initializer) may be undefined or hold
+      // another value, and Node evaluates the read, throwing.
       if (object === "crypto" && expr.name.text === "subtle") {
-        const value = lowerer.webcryptoSubtleValue(loc);
-        const receiver = lowerer.lowerExpr(expr.expression);
-        return {
-          kind: "seqExpr",
-          stmts: [{ kind: "exprStmt", expr: receiver, loc }],
-          result: value,
-          type: DYN,
+        let receiverExpr: ts.Expression = expr.expression;
+        while (ts.isParenthesizedExpression(receiverExpr)) receiverExpr = receiverExpr.expression;
+        const proven =
+          stdlibGlobalNameOf(lowerer, receiverExpr) === "crypto" ||
+          (!ts.isIdentifier(receiverExpr) &&
+            nodeGlobalObjectOf(lowerer, receiverExpr) === "crypto") ||
+          isWebcryptoObject(lowerer, receiverExpr, new Set(), expr);
+        if (proven) {
+          const value = lowerer.webcryptoSubtleValue(loc);
+          const receiver = lowerer.lowerExpr(expr.expression);
+          return {
+            kind: "seqExpr",
+            stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+            result: value,
+            type: DYN,
+            loc,
+          };
+        }
+      } else {
+        const value = unloweredGlobalObjectMember(
+          lowerer,
+          object,
+          expr.name.text,
+          expr,
           loc,
-        };
+          lowerer.isStdlibMember(expr),
+        );
+        if (value !== null) return value;
       }
-      const value = unloweredGlobalObjectMember(
-        lowerer,
-        object,
-        expr.name.text,
-        expr,
-        loc,
-        lowerer.isStdlibMember(expr),
-      );
-      if (value !== null) return value;
     }
   }
   // A JS receiver whose CHECKER type has no mapping (`mustCallChecks

@@ -2742,7 +2742,17 @@ export type IrStmt =
    * `try` block of a `try`/`catch` of the same function, in the source: the
    * program has its own handler for the statement, so the build names the
    * site (SC6012) and the run reports it only when asked to. */
-  | { kind: "runtimeFence"; code: string; message: string; guarded?: true; loc: SrcLoc }
+  | {
+      kind: "runtimeFence";
+      code: string;
+      message: string;
+      guarded?: true;
+      /** A parameter boundary the compiler guards Node's way: throws a
+       * TypeError (a value outside the declared parameter type) rather
+       * than the generic Error a deferred compiler fence throws. */
+      errorClass?: "type";
+      loc: SrcLoc;
+    }
   /** Rethrow of a catch binding (`throw e` where e is the binding):
    * re-raises the SAVED exception exactly — kind and payload preserved,
    * payload retained (the binding stays live until its scope exits).

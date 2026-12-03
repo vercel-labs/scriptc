@@ -2734,6 +2734,11 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   if (features.dynBuffer) out.dynBuffer = true;
   if (features.dynTier) out.dynTier = true;
   if (features.hostAbsentGlobals) out.hostAbsentGlobals = true;
+  // A checked cast of a dynamic value calls the adoption unit, and an
+  // instanceof on one reads the prototype unit. The archive must carry
+  // both or the embedder's link fails on the symbols.
+  if (features.declAdopt) out.declAdopt = true;
+  if (features.classTestPrototype) out.classTestPrototype = true;
   // assert.ifError's inspect table: the archive compiles the
   // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and its initializer calls
   // scr_inspect_install(), without a constructor.

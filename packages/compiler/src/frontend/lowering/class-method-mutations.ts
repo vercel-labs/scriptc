@@ -275,43 +275,64 @@ export function collectClassMethodMutations(
    * into (a callback's returns are the separate route the call scan covers),
    * and the walk is a bounded graph traversal: a type visited once is not
    * revisited, and a value nested deeper than the cap keeps every class. */
-  const visitedEscapeTypes = new Set<ts.Type>();
-  const noteEscapeType = (type: ts.Type | undefined, depth = 0): void => {
+  /** Types already walked in each mode. A returns walk covers the plain
+   * walk's children and more, so a type seen by a returns walk is done; a
+   * type seen only as a plain escape is walked again when a spread later
+   * hands it to untyped code, or the callback's returns stay untracked. */
+  const visitedPlainTypes = new Set<ts.Type>();
+  const visitedReturnTypes = new Set<ts.Type>();
+  /** `returns`: the value is a spread element handed to untyped code, which
+   * can call a function among the elements and keep what it answers, so a
+   * callable type's return types escape too. Ordinary escapes leave it off:
+   * a callback reached as a direct argument's return is the expression route
+   * noteFunctionReturns covers. */
+  const noteEscapeType = (type: ts.Type | undefined, depth = 0, returns = false): void => {
     if (type === undefined || isAnyOrUnknown(type)) {
       escapeUnjudged = true;
       return;
     }
     if (type.isUnionType()) {
-      for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth);
+      for (const part of ts.constituentTypes(type)) noteEscapeType(part, depth, returns);
       return;
     }
     escapeTypes.push(type);
-    if ((type.flags & ts.TypeFlags.Object) === 0 || visitedEscapeTypes.has(type)) return;
-    visitedEscapeTypes.add(type);
+    if ((type.flags & ts.TypeFlags.Object) === 0) return;
+    if (visitedReturnTypes.has(type)) return;
+    if (!returns && visitedPlainTypes.has(type)) return;
+    visitedPlainTypes.add(type);
+    if (returns) visitedReturnTypes.add(type);
     if (depth > 6) {
       escapeUnjudged = true;
       return;
     }
-    const callable = escapeQuery(
-      () =>
-        lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0 ||
-        lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0,
-    );
-    if (callable !== false) return;
+    const signatures = escapeQuery(() => [
+      ...lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Call),
+      ...lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Construct),
+    ]);
+    const callable = signatures === undefined ? undefined : signatures.length > 0;
+    if (callable !== false) {
+      if (returns && signatures !== undefined) {
+        for (const signature of signatures) {
+          const answer = escapeQuery(() => lowerer.checker.getReturnTypeOfSignature(signature));
+          if (answer !== undefined) noteEscapeType(answer, depth + 1, returns);
+        }
+      }
+      return;
+    }
     if (((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0) {
       const elements = escapeQuery(() =>
         lowerer.checker.getTypeArguments(type as ts.TypeReference),
       );
       if (elements === undefined) return;
-      for (const element of elements) noteEscapeType(element, depth + 1);
+      for (const element of elements) noteEscapeType(element, depth + 1, returns);
     }
     const properties = escapeQuery(() => lowerer.checker.getPropertiesOfType(type)) ?? [];
     for (const property of properties) {
       const propertyType = escapeQuery(() => lowerer.checker.getTypeOfSymbol(property));
-      if (propertyType !== undefined) noteEscapeType(propertyType, depth + 1);
+      if (propertyType !== undefined) noteEscapeType(propertyType, depth + 1, returns);
     }
     const indexes = escapeQuery(() => lowerer.checker.getIndexInfosOfType(type)) ?? [];
-    for (const index of indexes) noteEscapeType(index.type, depth + 1);
+    for (const index of indexes) noteEscapeType(index.type, depth + 1, returns);
   };
   /** The values a spread argument hands to the call: an array literal's
    * elements, a container's type arguments, or every class when the checker
@@ -326,11 +347,17 @@ export function collectClassMethodMutations(
           noteSpread(element.expression);
           continue;
         }
-        noteEscape(element);
+        // The elements escape to untyped code, which can call a callback
+        // among them and keep the instance it answers.
+        noteEscape(element, true);
       }
       return;
     }
-    noteEscapeType(escapeQuery(() => lowerer.checker.getTypeAtLocation(expr)));
+    noteEscapeType(
+      escapeQuery(() => lowerer.checker.getTypeAtLocation(expr)),
+      0,
+      true,
+    );
   };
   /** The values a function value can answer: code that receives a callback
    * can call it and keep what it returns. A function value the scan cannot
@@ -374,7 +401,7 @@ export function collectClassMethodMutations(
   };
   /** The values `value` can hand to untyped code: a spread's elements, an
    * array or object literal's contents, or the value's own type. */
-  const noteEscape = (value: ts.Expression | undefined): void => {
+  const noteEscape = (value: ts.Expression | undefined, returns = false): void => {
     if (value === undefined) return;
     let expr = value;
     while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
@@ -389,21 +416,29 @@ export function collectClassMethodMutations(
           noteSpread(element.expression);
           continue;
         }
-        noteEscape(element);
+        noteEscape(element, returns);
       }
       return;
     }
     if (ts.isObjectLiteralExpression(expr)) {
       for (const property of expr.properties.nodes) {
-        if (ts.isPropertyAssignment(property)) noteEscape(property.initializer);
+        if (ts.isPropertyAssignment(property)) noteEscape(property.initializer, returns);
         else if (ts.isShorthandPropertyAssignment(property) && ts.isIdentifier(property.name))
-          noteEscape(property.name);
+          noteEscape(property.name, returns);
         else if (ts.isSpreadAssignment(property))
-          noteEscapeType(escapeQuery(() => lowerer.checker.getTypeAtLocation(property.expression)));
+          noteEscapeType(
+            escapeQuery(() => lowerer.checker.getTypeAtLocation(property.expression)),
+            0,
+            returns,
+          );
       }
       return;
     }
-    noteEscapeType(escapeQuery(() => lowerer.checker.getTypeAtLocation(expr)));
+    noteEscapeType(
+      escapeQuery(() => lowerer.checker.getTypeAtLocation(expr)),
+      0,
+      returns,
+    );
   };
   /** Whether a parameter type carries an untyped value (an `any[]`, an
    * `ArrayLike<any>`), so the argument's whole contents reach the callee. */
@@ -456,7 +491,7 @@ export function collectClassMethodMutations(
     const noteAll = (): void => {
       for (const arg of args) {
         if (ts.isSpreadElement(arg)) noteSpread(arg.expression);
-        else if (!ts.isOmittedExpression(arg)) noteEscape(arg);
+        else if (!ts.isOmittedExpression(arg)) noteEscape(arg, true);
       }
     };
     const noteCallbackReturns = (): void => {
@@ -527,7 +562,7 @@ export function collectClassMethodMutations(
         isAnyOrUnknown(parameterType) ||
         holdsUntyped(parameterType)
       ) {
-        noteEscape(arg);
+        noteEscape(arg, true);
         noteCallbackReturns();
       }
     }

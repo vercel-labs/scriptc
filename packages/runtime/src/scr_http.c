@@ -11748,8 +11748,15 @@ static bool scr_http_agent_same(const ScrDyn *a, const ScrDyn *b) {
  * with that exception pending: Node's `name += value` throws there and
  * names the key no further. */
 static bool scr_http_agent_put_text(ScrJsonBuf *b, const ScrDyn *v) {
+  /* The conversion below runs program code (Symbol.toPrimitive, toString),
+   * which can delete the option that owns `v`; Node's `name += value` keeps
+   * the value it read, so hold it for the conversion. */
+  ScrDyn *held = v != NULL ? scr_dyn_retain((ScrDyn *)v) : NULL;
   ScrDyn *view = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
-  if (v->kind == SCR_DYN_TYPED_REF && view == NULL) return false; /* the exception is pending */
+  if (v->kind == SCR_DYN_TYPED_REF && view == NULL) { /* the exception is pending */
+    scr_dyn_release(held);
+    return false;
+  }
   if (view != NULL) v = view;
   ScrStr *s = scr_dyn_string_coerce(v);
   /* A proxy's ToString answers "" with its failed conversion pending. */
@@ -11759,6 +11766,38 @@ static bool scr_http_agent_put_text(ScrJsonBuf *b, const ScrDyn *v) {
   }
   scr_str_release(s);
   if (view) scr_dyn_release(view);
+  scr_dyn_release(held);
+  return ok;
+}
+
+/* A pfx entry (or its buf/passphrase) is interpolated into the key as a
+ * template literal, so the program's ToString runs: a plain object's own
+ * toString answers the text (or throws), where the option's own text path
+ * answers the class tag. Node's `${entry}` does the same. */
+static bool scr_http_agent_put_entry(ScrJsonBuf *b, const ScrDyn *v) {
+  /* The entry's toString can delete the pfx member (or the option) that
+   * owns it; the value being converted stays alive, as Node's reference
+   * does. */
+  ScrDyn *held = v != NULL ? scr_dyn_retain((ScrDyn *)v) : NULL;
+  ScrDyn *view = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
+  if (v->kind == SCR_DYN_TYPED_REF && view == NULL) { /* the exception is pending */
+    scr_dyn_release(held);
+    return false;
+  }
+  const ScrDyn *value = view != NULL ? view : v;
+  bool ok;
+  if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_PROXY) {
+    ScrStr *s = scr_dyn_string_coerce_js(value);
+    ok = s != NULL && !scr_exc_pending();
+    if (ok) {
+      for (size_t i = 0; i < s->len; i++) scr_jb_putc(b, s->data[i]);
+    }
+    scr_str_release(s);
+  } else {
+    ok = scr_http_agent_put_text(b, value);
+  }
+  if (view) scr_dyn_release(view);
+  scr_dyn_release(held);
   return ok;
 }
 
@@ -11775,7 +11814,7 @@ static bool scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDy
   const ScrDyn *value = view != NULL ? view : pfx;
   bool ok = true;
   if (value->kind != SCR_DYN_ARR) {
-    ok = scr_http_agent_put_text(b, value);
+    ok = scr_http_agent_put_entry(b, value);
   } else {
     size_t n = (size_t)scr_dyn_arr_len(value);
     for (size_t i = 0; i < n; i++) {
@@ -11800,12 +11839,20 @@ static bool scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDy
         if (buf != NULL && scr_http_agent_truthy(buf)) raw = buf;
         if (own != NULL && scr_http_agent_truthy(own)) pair = own;
       }
+      /* The buf conversion runs program code that can delete this entry's
+       * members (its own passphrase included) or the option's passphrase:
+       * hold both values before converting either, so the second conversion
+       * still reads the values Node's local references keep. */
+      ScrDyn *raw_hold = raw != NULL ? scr_dyn_retain((ScrDyn *)raw) : NULL;
+      ScrDyn *pair_hold = pair != NULL ? scr_dyn_retain((ScrDyn *)pair) : NULL;
       scr_jb_putc(b, ':');
-      ok = scr_http_agent_put_text(b, raw);
+      ok = scr_http_agent_put_entry(b, raw_hold);
       if (ok) {
         scr_jb_putc(b, ':');
-        ok = scr_http_agent_put_text(b, pair != NULL ? pair : scr_dyn_undefined());
+        ok = scr_http_agent_put_entry(b, pair_hold != NULL ? pair_hold : scr_dyn_undefined());
       }
+      scr_dyn_release(raw_hold);
+      scr_dyn_release(pair_hold);
       if (itemView) scr_dyn_release(itemView);
       scr_dyn_release(item);
       if (!ok) break;
@@ -11818,7 +11865,13 @@ static bool scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDy
 static ScrStr *scr_http_agent_public_name(const ScrDyn *opts, bool secure) {
   ScrJsonBuf b;
   scr_jb_init(&b);
-  const ScrDyn *host = scr_http_agent_opt(opts, "host");
+  /* The host is read once here and compared again at the servername field,
+   * after conversions that run program code and can delete the option: hold
+   * it for the whole key, as Node's local reference does. */
+  const ScrDyn *host_borrowed = scr_http_agent_opt(opts, "host");
+  ScrDyn *host_hold = host_borrowed != NULL ? scr_dyn_retain((ScrDyn *)host_borrowed) : NULL;
+  const ScrDyn *host = host_hold;
+  ScrDyn *pass_hold = NULL;
   if (scr_http_agent_truthy(host)) {
     if (!scr_http_agent_put_text(&b, host)) goto pending;
   } else {
@@ -11841,7 +11894,10 @@ static ScrStr *scr_http_agent_public_name(const ScrDyn *opts, bool secure) {
     scr_jb_putc(&b, ':');
     if (!scr_http_agent_put_text(&b, spath)) goto pending;
   }
-  if (!secure) return scr_jb_finish(&b);
+  if (!secure) {
+    scr_dyn_release(host_hold);
+    return scr_jb_finish(&b);
+  }
   /* https.Agent's fields, in Node's order; a truthy option appends
    * String(value) after the field's own ':' (an absent one leaves the
    * colon), and the definedness-tested ones append anything but undefined. */
@@ -11858,7 +11914,12 @@ static ScrStr *scr_http_agent_public_name(const ScrDyn *opts, bool secure) {
       { "secureOptions", 1 }, { "sessionIdContext", 0 }, { "sigalgs", 4 },
       { "privateKeyIdentifier", 0 }, { "privateKeyEngine", 0 },
     };
-    const ScrDyn *pass = scr_http_agent_opt(opts, "passphrase");
+    /* The passphrase is read before the fields but used by pfx, after the
+     * earlier fields' conversions may have run program code that deletes
+     * it: hold it across the loop. */
+    const ScrDyn *pass_borrowed = scr_http_agent_opt(opts, "passphrase");
+    pass_hold = pass_borrowed != NULL ? scr_dyn_retain((ScrDyn *)pass_borrowed) : NULL;
+    const ScrDyn *pass = pass_hold;
     for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
       const ScrDyn *v = scr_http_agent_opt(opts, fields[i].key);
       scr_jb_putc(&b, ':');
@@ -11880,14 +11941,20 @@ static ScrStr *scr_http_agent_public_name(const ScrDyn *opts, bool secure) {
           break;
         case 4:
           if (scr_http_agent_truthy(v)) {
+            /* JSON serialization runs the program's toJSON/getters: the
+             * value stays alive across them. */
+            ScrDyn *held = v != NULL ? scr_dyn_retain((ScrDyn *)v) : NULL;
             scr_jb_put_dyn(&b, v);
+            scr_dyn_release(held);
             if (scr_exc_pending()) goto pending;
           }
           break;
         default: break;
       }
     }
+    scr_dyn_release(pass_hold);
   }
+  scr_dyn_release(host_hold);
   return scr_jb_finish(&b);
 pending:
   /* Node's `name += value` throws at the failing field: the key is not
@@ -11896,6 +11963,8 @@ pending:
     ScrStr *unused = scr_jb_finish(&b);
     scr_str_release(unused);
   }
+  scr_dyn_release(pass_hold);
+  scr_dyn_release(host_hold);
   return NULL;
 }
 

@@ -195,7 +195,7 @@ export function lowerNestedFunctionDecl(lowerer: Lowerer, stmt: ts.FunctionDecla
       }
   }
   if (!rebindable && init.kind === "closure")
-    lowerer.localClosureFunctions.set(local.id, init.fnName);
+    lowerer.ctx.localClosureFunctions.set(local.id, init.fnName);
   return { kind: "assign", localId: local.id, value: init, loc: locOf(stmt) };
 }
 

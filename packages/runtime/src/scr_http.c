@@ -568,14 +568,17 @@ void scr_http_req_set_headers(ScrHttpReq *r, ScrDyn *value /*borrowed*/) {
   if (value == NULL || value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF) {
     /* Unlink both slots BEFORE releasing: a release can run a collection,
      * and with a slot still pointing at the object the request's trace would
-     * count an edge that is being dropped. A promoted view sits in both
-     * slots, so the object is released once. */
+     * count an edge that is being dropped. Each slot holds a reference of
+     * its own: promotion retains the parsed view for headers_override while
+     * headers_view keeps the reference it was built with, so an object in
+     * both slots holds two. Release both references even when the pointers
+     * are equal, or the promoted object keeps the extra one forever. */
     ScrDyn *override = r->headers_override;
     ScrDyn *view = r->headers_view;
     r->headers_override = NULL;
     r->headers_view = NULL;
     if (override != NULL) scr_dyn_release(override);
-    if (view != NULL && view != override) scr_dyn_release(view);
+    if (view != NULL) scr_dyn_release(view);
     return;
   }
   /* Link the replacement first and release the unlinked old value: a

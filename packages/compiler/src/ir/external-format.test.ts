@@ -254,3 +254,57 @@ test("the parser accepts a Uint8Array as well as a string", () => {
   const envelope = expectOk(parseIrEnvelope(Buffer.from(envelopeText(module), "utf8")));
   expect(envelope.irVersion).toBe(IR_VERSION);
 });
+
+test("escaped field names decode for the module span and duplicate detection", () => {
+  const module = valuesModule([0]);
+  // A JSON escape spelling of the `module` key is the same field name.
+  const escapedModule = `"${String.fromCharCode(92)}u006dodule":`;
+  const accepted = envelopeText(module).replace('"module":', escapedModule);
+  const envelope = expectOk(parseIrEnvelope(accepted));
+  expect(envelope.module.functions[0]!.body.length).toBe(1);
+
+  const duplicate = envelopeText(module).replace('"module":', `${escapedModule}null,"module":`);
+  const failures = expectFailures(parseIrEnvelope(duplicate));
+  expect(failures[0]?.code).toBe("SC3010");
+  expect(failures[0]?.message).toContain("duplicate envelope field");
+
+  const escapedFormat = envelopeText(module).replace(
+    '"format":',
+    `"${String.fromCharCode(92)}u0066ormat":`,
+  );
+  expectOk(parseIrEnvelope(escapedFormat));
+});
+
+test("unknown fields inside runtimeAbi, producer, and sources entries fail closed", () => {
+  const module = valuesModule([0]);
+  const abi = expectFailures(
+    parseIrEnvelope(
+      envelopeText(module).replace('{"min":54,"max":54}', '{"min":54,"max":54,"x":1}'),
+    ),
+  );
+  expect(abi[0]?.code).toBe("SC3010");
+  expect(abi[0]?.irPath).toBe("$.runtimeAbi.x");
+
+  const producer = expectFailures(
+    parseIrEnvelope(
+      envelopeText(module, { beforeModule: `"producer":{"name":"p","version":"1","x":1},` }),
+    ),
+  );
+  expect(producer[0]?.code).toBe("SC3010");
+  expect(producer[0]?.irPath).toBe("$.producer.x");
+
+  const sources = expectFailures(
+    parseIrEnvelope(envelopeText(module, { beforeModule: `"sources":[{"file":"a","x":1}],` })),
+  );
+  expect(sources[0]?.code).toBe("SC3010");
+  expect(sources[0]?.irPath).toBe("$.sources[0].x");
+
+  const secondSource = expectFailures(
+    parseIrEnvelope(
+      envelopeText(module, {
+        beforeModule: `"sources":[{"file":"a"},{"file":"b","x":1}],`,
+      }),
+    ),
+  );
+  expect(secondSource[0]?.irPath).toBe("$.sources[1].x");
+});

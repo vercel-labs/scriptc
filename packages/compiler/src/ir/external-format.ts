@@ -182,6 +182,20 @@ function malformed(message: string, byteOffset: number): ScanResult {
   return { ok: false, failure: { message, byteOffset } };
 }
 
+/** The field name a quoted JSON string token spells, with its escapes
+ * decoded. The scan reads the envelope's field names before JSON.parse sees
+ * them, so an escape-spelled `module` has to decode here too: otherwise a
+ * valid spelling is missed, and a duplicate written another way bypasses
+ * detection. */
+function decodeFieldName(bytes: Buffer, index: number, keyEnd: number): string | null {
+  try {
+    const value: unknown = JSON.parse(bytes.toString("utf8", index, keyEnd));
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Skip one JSON value starting at `from`, counting its containers as nested
  * `baseDepth` levels deep. Structural errors are found here; the parsed
  * pieces report exact syntax errors. */
@@ -256,7 +270,10 @@ function envelopeModuleSpan(
     if (keyEnd < 0) {
       return { ok: false, failure: { message: "unterminated field name", byteOffset: index } };
     }
-    const key = bytes.toString("utf8", index + 1, keyEnd - 1);
+    const key = decodeFieldName(bytes, index, keyEnd);
+    if (key === null) {
+      return { ok: false, failure: { message: "invalid field name", byteOffset: index } };
+    }
     index = skipSpace(bytes, keyEnd);
     if (index >= bytes.length || bytes[index] !== COLON) {
       return { ok: false, failure: { message: `expected ':' after ${key}`, byteOffset: index } };
@@ -317,6 +334,14 @@ function asBytes(input: string | Uint8Array): Buffer {
 
 function isJsonObject(value: unknown): boolean {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The first own key of `value` outside `allowed`, or null. Envelope
+ * records other than `extensions` fail closed on fields the format does not
+ * define. */
+function firstUnknownField(value: object, allowed: readonly string[]): string | null {
+  for (const key of Object.keys(value)) if (!allowed.includes(key)) return key;
+  return null;
 }
 
 function isCapability(name: string): name is IrCapability {
@@ -471,6 +496,18 @@ function parseHeader(
       result: failure("SC3010", "runtimeAbi must be an object", undefined, "$.runtimeAbi"),
     };
   }
+  const unknownAbiField = firstUnknownField(runtimeAbi as object, ["min", "max"]);
+  if (unknownAbiField !== null) {
+    return {
+      ok: false,
+      result: failure(
+        "SC3010",
+        `unknown runtimeAbi field ${JSON.stringify(unknownAbiField)}`,
+        undefined,
+        `$.runtimeAbi.${unknownAbiField}`,
+      ),
+    };
+  }
   const abi = runtimeAbi as { readonly min?: unknown; readonly max?: unknown };
   const min = abi.min;
   const max = abi.max;
@@ -531,6 +568,20 @@ function parseHeader(
     }
     capabilities.push(name);
   }
+  if (raw.producer !== undefined && isJsonObject(raw.producer)) {
+    const unknownProducerField = firstUnknownField(raw.producer, ["name", "version"]);
+    if (unknownProducerField !== null) {
+      return {
+        ok: false,
+        result: failure(
+          "SC3010",
+          `unknown producer field ${JSON.stringify(unknownProducerField)}`,
+          undefined,
+          `$.producer.${unknownProducerField}`,
+        ),
+      };
+    }
+  }
   const producer = parseProducer(raw.producer);
   if (producer === "invalid") {
     return {
@@ -542,6 +593,24 @@ function parseHeader(
         "$.producer",
       ),
     };
+  }
+  if (Array.isArray(raw.sources)) {
+    for (let index = 0; index < raw.sources.length; index++) {
+      const entry = raw.sources[index];
+      if (!isJsonObject(entry)) continue;
+      const unknownSourceField = firstUnknownField(entry, ["file", "text", "sourceMap"]);
+      if (unknownSourceField !== null) {
+        return {
+          ok: false,
+          result: failure(
+            "SC3010",
+            `unknown sources entry field ${JSON.stringify(unknownSourceField)}`,
+            undefined,
+            `$.sources[${index}].${unknownSourceField}`,
+          ),
+        };
+      }
+    }
   }
   const sources = parseSources(raw.sources);
   if (sources === "invalid") {

@@ -266,24 +266,188 @@ export function collectClassMethodMutations(
         ts.TypeFlags.Union |
         ts.TypeFlags.Intersection)) !==
     0;
+  /** The types a value can carry into untyped code: a generic container
+   * (an array, a tuple, a Set, a record) carries its type arguments, and a
+   * union any of its arms. The type itself stays a candidate too — a generic
+   * class instance is a reference — and a type the checker cannot open keeps
+   * every class a candidate. */
+  const noteEscapeType = (type: ts.Type | undefined): void => {
+    if (type === undefined || isAnyOrUnknown(type)) {
+      escapeUnjudged = true;
+      return;
+    }
+    if (type.isUnionType()) {
+      for (const part of ts.constituentTypes(type)) noteEscapeType(part);
+      return;
+    }
+    escapeTypes.push(type);
+    if (
+      (type.flags & ts.TypeFlags.Object) !== 0 &&
+      ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0
+    ) {
+      const elements = escapeQuery(() =>
+        lowerer.checker.getTypeArguments(type as ts.TypeReference),
+      );
+      if (elements === undefined) return;
+      for (const element of elements) noteEscapeType(element);
+    }
+  };
+  /** The values a spread argument hands to the call: an array literal's
+   * elements, a container's type arguments, or every class when the checker
+   * cannot say what the spread holds. */
+  const noteSpread = (value: ts.Expression): void => {
+    let expr = value;
+    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    if (ts.isArrayLiteralExpression(expr)) {
+      for (const element of expr.elements.nodes) {
+        if (ts.isOmittedExpression(element)) continue;
+        if (ts.isSpreadElement(element)) {
+          noteSpread(element.expression);
+          continue;
+        }
+        noteEscape(element);
+      }
+      return;
+    }
+    noteEscapeType(escapeQuery(() => lowerer.checker.getTypeAtLocation(expr)));
+  };
+  /** The values a function value can answer: code that receives a callback
+   * can call it and keep what it returns. A function value the scan cannot
+   * open may answer any value. */
+  const noteFunctionReturns = (value: ts.Expression): void => {
+    let expr = value;
+    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    let body: ts.ConciseBody | undefined;
+    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) body = expr.body;
+    else if (ts.isIdentifier(expr)) {
+      const symbol = escapeQuery(() => lowerer.checker.getSymbolAtLocation(expr));
+      const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      if (declaration !== undefined) {
+        if (
+          ts.isFunctionDeclaration(declaration) ||
+          ts.isFunctionExpression(declaration) ||
+          ts.isArrowFunction(declaration)
+        )
+          body = declaration.body;
+      }
+    }
+    if (body === undefined) {
+      escapeUnjudged = true;
+      return;
+    }
+    // One batched query for the body's types: the scan runs inside the
+    // census' batched collection, whose counted queries must stay batched.
+    lowerer.checker.prefetchRoots([body]);
+    if (!ts.isBlock(body)) {
+      noteEscape(body);
+      return;
+    }
+    const walk = (node: ts.Node): void => {
+      if (ts.isReturnStatement(node) && node.expression !== undefined) noteEscape(node.expression);
+      ts.forEachChild(node, (child) => {
+        if (ts.isFunctionLike(child)) return;
+        walk(child);
+      });
+    };
+    walk(body);
+  };
+  /** The values `value` can hand to untyped code: a spread's elements, an
+   * array or object literal's contents, or the value's own type. */
   const noteEscape = (value: ts.Expression | undefined): void => {
-    if (value === undefined || ts.isSpreadElement(value)) return;
-    const type = escapeQuery(() => lowerer.checker.getTypeAtLocation(value));
-    if (type === undefined || isAnyOrUnknown(type)) escapeUnjudged = true;
-    else escapeTypes.push(type);
+    if (value === undefined) return;
+    let expr = value;
+    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    if (ts.isSpreadElement(expr)) {
+      noteSpread(expr.expression);
+      return;
+    }
+    if (ts.isArrayLiteralExpression(expr)) {
+      for (const element of expr.elements.nodes) {
+        if (ts.isOmittedExpression(element)) continue;
+        if (ts.isSpreadElement(element)) {
+          noteSpread(element.expression);
+          continue;
+        }
+        noteEscape(element);
+      }
+      return;
+    }
+    if (ts.isObjectLiteralExpression(expr)) {
+      for (const property of expr.properties.nodes) {
+        if (ts.isPropertyAssignment(property)) noteEscape(property.initializer);
+        else if (ts.isShorthandPropertyAssignment(property) && ts.isIdentifier(property.name))
+          noteEscape(property.name);
+        else if (ts.isSpreadAssignment(property))
+          noteEscapeType(escapeQuery(() => lowerer.checker.getTypeAtLocation(property.expression)));
+      }
+      return;
+    }
+    noteEscapeType(escapeQuery(() => lowerer.checker.getTypeAtLocation(expr)));
+  };
+  /** Whether a parameter type carries an untyped value (an `any[]`, an
+   * `ArrayLike<any>`), so the argument's whole contents reach the callee. */
+  const holdsUntyped = (type: ts.Type, depth = 0): boolean => {
+    if (depth > 4) return true;
+    if (isAnyOrUnknown(type)) return true;
+    if (type.isUnionType())
+      return ts.constituentTypes(type).some((part) => holdsUntyped(part, depth + 1));
+    if (
+      (type.flags & ts.TypeFlags.Object) !== 0 &&
+      ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0
+    ) {
+      const elements =
+        escapeQuery(() => lowerer.checker.getTypeArguments(type as ts.TypeReference)) ?? [];
+      return elements.some((element) => holdsUntyped(element, depth + 1));
+    }
+    return false;
   };
   const noteEscapeArgument = (call: ts.CallExpression | ts.NewExpression): void => {
     const args = call.arguments?.nodes ?? [];
-    const values = args.filter(
-      (arg): arg is ts.Expression => !ts.isSpreadElement(arg) && !ts.isOmittedExpression(arg),
-    );
-    if (
-      !values.some((arg) => {
+    const values: ts.Expression[] = [];
+    let spread = false;
+    let couldHold = false;
+    for (const arg of args) {
+      if (ts.isSpreadElement(arg)) {
+        spread = true;
+        const type = escapeQuery(() => lowerer.checker.getTypeAtLocation(arg.expression));
+        if (type === undefined || isAnyOrUnknown(type)) {
+          couldHold = true;
+          continue;
+        }
+        if (
+          (type.flags & ts.TypeFlags.Object) !== 0 &&
+          ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0
+        ) {
+          const elements =
+            escapeQuery(() => lowerer.checker.getTypeArguments(type as ts.TypeReference)) ?? [];
+          // An empty argument list is a container the checker could not open.
+          if (elements.length === 0 || elements.some((element) => couldHoldInstance(element)))
+            couldHold = true;
+        } else if (couldHoldInstance(type)) couldHold = true;
+        continue;
+      }
+      if (ts.isOmittedExpression(arg)) continue;
+      values.push(arg);
+      const type = escapeQuery(() => lowerer.checker.getTypeAtLocation(arg));
+      if (type !== undefined && couldHoldInstance(type)) couldHold = true;
+    }
+    if (!couldHold) return;
+    const noteAll = (): void => {
+      for (const arg of args) {
+        if (ts.isSpreadElement(arg)) noteSpread(arg.expression);
+        else if (!ts.isOmittedExpression(arg)) noteEscape(arg);
+      }
+    };
+    const noteCallbackReturns = (): void => {
+      for (const arg of values) {
         const type = escapeQuery(() => lowerer.checker.getTypeAtLocation(arg));
-        return type !== undefined && couldHoldInstance(type);
-      })
-    )
-      return;
+        if (type === undefined) continue;
+        const callable = escapeQuery(
+          () => lowerer.checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0,
+        );
+        if (callable === true) noteFunctionReturns(arg);
+      }
+    };
     // A value handed to a package's own function or constructor can reach
     // that package's untyped code, whatever the declaration says.
     const calleeSymbol = lowerer.checker.getSymbolAtLocation(call.expression);
@@ -291,12 +455,21 @@ export function collectClassMethodMutations(
     const calleeFile =
       calleeDeclaration === undefined ? undefined : ts.getSourceFileOfNode(calleeDeclaration);
     if (calleeFile !== undefined && npmPackageNameOf(calleeFile.fileName) !== null) {
-      for (const arg of values) noteEscape(arg);
+      noteAll();
+      noteCallbackReturns();
       return;
     }
     const calleeType = escapeQuery(() => lowerer.checker.getTypeAtLocation(call.expression));
     if (calleeType === undefined || isAnyOrUnknown(calleeType)) {
-      for (const arg of values) noteEscape(arg);
+      noteAll();
+      noteCallbackReturns();
+      return;
+    }
+    // A spread makes the argument positions unreliable: any argument can land
+    // in any remaining parameter, and the spread's own elements escape.
+    if (spread) {
+      noteAll();
+      noteCallbackReturns();
       return;
     }
     // A constructor's declaration names its parameters under the construct
@@ -310,12 +483,14 @@ export function collectClassMethodMutations(
         lowerer.checker.getResolvedSignature(call),
     );
     if (signature === undefined) {
-      for (const arg of values) noteEscape(arg);
+      noteAll();
+      noteCallbackReturns();
       return;
     }
     const parameters = signature.getParameters();
     if (parameters.length === 0) {
-      for (const arg of values) noteEscape(arg);
+      noteAll();
+      noteCallbackReturns();
       return;
     }
     for (let index = 0; index < values.length; index++) {
@@ -325,7 +500,15 @@ export function collectClassMethodMutations(
       const parameterType = escapeQuery(() =>
         lowerer.checker.getTypeOfSymbolAtLocation(parameter, call),
       );
-      if (rest || parameterType === undefined || isAnyOrUnknown(parameterType)) noteEscape(arg);
+      if (
+        rest ||
+        parameterType === undefined ||
+        isAnyOrUnknown(parameterType) ||
+        holdsUntyped(parameterType)
+      ) {
+        noteEscape(arg);
+        noteCallbackReturns();
+      }
     }
   };
   const enclosingReturnType = (node: ts.Node): ts.Type | undefined => {
@@ -579,19 +762,24 @@ export function collectClassMethodMutations(
       // internal any-typed values are the package's own and never a reason to
       // mark an application class.
       const applicationFile = npmPackageNameOf(file.fileName) === null;
-      if (applicationFile && (ts.isCallExpression(node) || ts.isNewExpression(node)))
+      if (applicationFile && (ts.isCallExpression(node) || ts.isNewExpression(node))) {
+        lowerer.checker.prefetchRoots(node.arguments?.nodes ?? []);
         noteEscapeArgument(node);
-      else if (applicationFile && ts.isReturnStatement(node) && node.expression !== undefined) {
-        if (isAnyOrUnknown(enclosingReturnType(node))) noteEscape(node.expression);
+      } else if (applicationFile && ts.isReturnStatement(node) && node.expression !== undefined) {
+        if (isAnyOrUnknown(enclosingReturnType(node))) {
+          lowerer.checker.prefetchRoots([node.expression]);
+          noteEscape(node.expression);
+        }
       } else if (
         applicationFile &&
         (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) &&
         node.initializer !== undefined &&
         node.type !== undefined &&
         isAnyOrUnknown(lowerer.checker.getTypeAtLocation(node.type))
-      )
+      ) {
+        lowerer.checker.prefetchRoots([node.initializer]);
         noteEscape(node.initializer);
-      else if (
+      } else if (
         applicationFile &&
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -599,8 +787,10 @@ export function collectClassMethodMutations(
           ts.isPropertyAccessExpression(node.left) ||
           ts.isElementAccessExpression(node.left)) &&
         isAnyOrUnknown(lowerer.checker.getTypeAtLocation(node.left))
-      )
+      ) {
+        lowerer.checker.prefetchRoots([node.right]);
         noteEscape(node.right);
+      }
       if (
         (ts.isPropertyDeclaration(node) ||
           ts.isPropertyAssignment(node) ||

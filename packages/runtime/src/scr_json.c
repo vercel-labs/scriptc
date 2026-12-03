@@ -5407,20 +5407,15 @@ ScrDyn *scr_dyn_proxy_new(const ScrDyn *target, const ScrDyn *handler) {
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return NULL;
   }
-  bool native_record = target->kind == SCR_DYN_TYPED_REF &&
-    strncmp(target->v.typed_ref.type_key, "record:", 7) == 0;
-  if (native_record) {
-    ScrDyn *view = scr_dyn_typed_ref_materialize(target);
-    bool plain = view && view->kind == SCR_DYN_OBJ;
-    if (plain) for (size_t i = 0; i < view->v.obj.len; i++) {
-      ScrDynEntry *entry = &scr_dyn_obj_dict_entries(view)[i];
-      if (entry->accessor || !entry->configurable || !entry->writable) plain = false;
-    }
-    scr_dyn_release(view);
-    if (scr_exc_pending()) return NULL;
-    native_record = plain;
-  }
-  if ((target->kind != SCR_DYN_OBJ && target->kind != SCR_DYN_FUNC && !native_record) || handler->kind != SCR_DYN_OBJ) {
+  /* Any object the checked-dynamic tree holds is a legal target: plain
+   * dynamic objects and functions, and typed capsules (records, class
+   * instances, arrays) whose materialized views answer the traps' forwarding
+   * and the invariant checks. The handler is still an untyped object: a
+   * class instance's methods are compiler-resolved at the program's own
+   * read sites and no runtime value carries them. */
+  if ((target->kind != SCR_DYN_OBJ && target->kind != SCR_DYN_FUNC &&
+       target->kind != SCR_DYN_TYPED_REF) ||
+      handler->kind != SCR_DYN_OBJ) {
     scr_dyn_proxy_unsupported("non-plain targets or handlers");
     return NULL;
   }

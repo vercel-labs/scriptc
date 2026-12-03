@@ -300,6 +300,20 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "fetch.responseBlob",
   "abort.timeout",
   "abort.any",
+  "abort.anyArray",
+  // The signal and controller members validate their receiver
+  // ("Illegal invocation"), and add/remove/dispatch/throwIfAborted raise
+  // Node's argument errors or the abort reason.
+  "abort.controllerSignal",
+  "abort.controllerAbort",
+  "abort.signalAborted",
+  "abort.signalReason",
+  "abort.signalOnAbort",
+  "abort.signalOnAbortSet",
+  "abort.signalThrowIfAborted",
+  "abort.signalAddEventListener",
+  "abort.signalRemoveEventListener",
+  "abort.signalDispatchEvent",
   "event.new",
   "event.customNew",
   "event.messageNew",

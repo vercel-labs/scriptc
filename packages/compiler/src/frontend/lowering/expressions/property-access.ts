@@ -264,6 +264,7 @@ import { lowerWebSocketStaticProperty } from "../builtins/websocket.js";
 import { lowerStreamProperty, lowerStreamStateProperty, streamSidesOf } from "../lower-stream.js";
 import { lowerValueStreamProperty } from "../builtins/hash-stream.js";
 import { lowerEventObjectProperty } from "../lower-event-target.js";
+import { lowerAbortHandleProperty, lowerOptionalAbortProperty } from "../builtins/abort-signal.js";
 import { iteratorResultValueRead } from "../lower-generators.js";
 import { lowerGlobalObjectValue, lowerGlobalValue } from "../lower-global-value.js";
 import {
@@ -1251,6 +1252,8 @@ export function lowerPropertyAccessExpr(
   // the plain property lowering below); the handled marker keeps this
   // re-entrant dispatch from looping.
   if (expr.questionDotToken && !lowerer.chainHandled.has(expr)) {
+    const optionalAbort = lowerOptionalAbortProperty(lowerer, expr);
+    if (optionalAbort !== null) return optionalAbort;
     return lowerer.lowerOptionalChain(expr);
   }
   // `a?.b.c` — the tail of a chain whose token sits deeper: the whole
@@ -1715,6 +1718,7 @@ export function lowerPropertyAccessExpr(
     // the inner access maps no type of its own.
     lowerStreamStateProperty(lowerer, expr) ??
     lowerStreamObjectProperty(lowerer, expr) ??
+    lowerAbortHandleProperty(lowerer, expr) ??
     lowerEventObjectProperty(lowerer, expr) ??
     lowerer.lowerUnionProperty(expr) ??
     // A builtin constructor reached through another binding (`const D =

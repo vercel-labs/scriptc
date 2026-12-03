@@ -216,6 +216,23 @@ ScrPromise *scr_fetch_response_bytes(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_blob(ScrDyn *response); /* +1 promise<Blob> */
 ScrDyn *scr_fetch_abort_controller_new(void); /* +1 AbortController handle */
 bool scr_dyn_abort_signal_is(const ScrDyn *value); /* `value instanceof AbortSignal` */
+/* The typed AbortSignal/AbortController member entries the compiler lowers
+ * a typed receiver to (scr_fetch.c, also in the signal-only scr_abort.c
+ * build). `signal`/`controller` are borrowed handles; `reason`, `type`,
+ * `listener` and `options` are borrowed dyn values. */
+ScrDyn *scr_abort_controller_signal(ScrDyn *controller); /* +1 signal or NULL pending */
+void scr_abort_controller_abort(ScrDyn *controller, ScrDyn *reason);
+bool scr_abort_signal_aborted(ScrDyn *signal);
+ScrDyn *scr_abort_signal_reason(ScrDyn *signal); /* +1 */
+ScrDyn *scr_abort_signal_onabort(ScrDyn *signal); /* +1 */
+void scr_abort_signal_set_onabort(ScrDyn *signal, const ScrDyn *value);
+void scr_abort_signal_throw_if_aborted(ScrDyn *signal);
+void scr_abort_signal_add_listener(ScrDyn *signal, ScrDyn *type,
+                                   ScrDyn *listener, ScrDyn *options);
+void scr_abort_signal_remove_listener(ScrDyn *signal, ScrDyn *type,
+                                      ScrDyn *listener, ScrDyn *options);
+bool scr_abort_signal_dispatch(ScrDyn *signal, ScrDyn *event);
+ScrDyn *scr_abort_signal_any_array(ScrArr *signals); /* borrowed elements; +1 */
 /* Borrowed number; +1 AbortSignal handle or NULL pending. */
 ScrDyn *scr_fetch_abort_timeout(ScrDyn *delay);
 ScrDyn *scr_fetch_abort_now(ScrDyn *reason); /* borrowed reason; +1 handle */

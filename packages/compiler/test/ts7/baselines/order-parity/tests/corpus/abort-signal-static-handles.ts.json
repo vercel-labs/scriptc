@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/abort-signal-static-handles.ts"
+ ],
+ "diags": []
+}

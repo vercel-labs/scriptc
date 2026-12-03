@@ -342,6 +342,20 @@ export function dgramCreateReadsSignal(arg: IrExpr | undefined): boolean {
 
 /** Signal-taking readline, stream and timers/promises entry points, which register abort listeners. */
 const ABORT_SIGNAL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
+  // The typed AbortSignal/AbortController member calls run on the signal's
+  // EventTarget core, so they select the event-target unit with the abort
+  // unit.
+  "abort.controllerSignal",
+  "abort.controllerAbort",
+  "abort.signalAborted",
+  "abort.signalReason",
+  "abort.signalOnAbort",
+  "abort.signalOnAbortSet",
+  "abort.signalThrowIfAborted",
+  "abort.signalAddEventListener",
+  "abort.signalRemoveEventListener",
+  "abort.signalDispatchEvent",
+  "abort.anyArray",
   "events.onceSignal",
   "events.onceAny",
   "fileHandle.createReadStreamSignal",

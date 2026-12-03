@@ -1589,3 +1589,13 @@ test("island packages: package data types and callable handles cross the boundar
     ).toContain(pkg);
   }
 });
+
+test("a typed AbortSignal's fixed members compile statically under --strict", () => {
+  // The handle stays checked-dynamic (identity and listener state are the
+  // runtime's), but aborted, the inherited EventTarget methods,
+  // throwIfAborted and AbortController's signal/abort lower to typed native
+  // calls. No function in the fixture may enter the dynamic tier.
+  const { coverage } = analyze(fixture("abort-signal-static.ts"), { strict: true });
+  expect(coverage.diagnostics).toEqual([]);
+  expect(coverage.strictDynamic).toBeUndefined();
+});

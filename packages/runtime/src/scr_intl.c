@@ -1465,6 +1465,10 @@ ScrStr *scr_intl_locale_value(ScrDyn *value) {
 typedef struct {
   size_t rc;
   UNumberFormatter *formatter;
+  /* formatRange's formatter, built from the same skeleton on first use. */
+  UNumberRangeFormatter *range;
+  UChar skeleton[192];
+  int32_t skeletonLength;
   /* The settings the constructor resolved, kept for resolvedOptions():
    * the same values serialized into the ICU skeleton above. */
   char locale[ULOC_FULLNAME_CAPACITY];
@@ -1488,6 +1492,7 @@ static void *scr_intl_number_format_retain(void *ptr) {
 static void scr_intl_number_format_gcfree(void *ptr) {
   ScrIntlNumberFormat *value = ptr;
   if (value->formatter != NULL) unumf_close(value->formatter);
+  if (value->range != NULL) unumrf_close(value->range);
   scr_cyc_free(value);
 }
 
@@ -2044,6 +2049,10 @@ static ScrIntlNumberFormat *scr_intl_number_format_resolve(const ScrStr *locale,
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->formatter = formatter;
+  if (wideLen > 0 && wideLen <= (int32_t)(sizeof result->skeleton / sizeof *result->skeleton)) {
+    memcpy(result->skeleton, wide, (size_t)wideLen * sizeof *wide);
+    result->skeletonLength = wideLen;
+  }
   result->style = (unsigned char)style;
   result->currencyDisplay = (unsigned char)currencyDisplay;
   result->currencySign = (unsigned char)currencySign;
@@ -2128,7 +2137,7 @@ static ScrStr *scr_intl_number_format_run(const ScrIntlNumberFormat *format, dou
     scr_intl_no_data();
     return NULL;
   }
-  unumf_formatDouble(format->formatter, x, formatted, &status);
+  unumf_formatDouble(format->formatter, isnan(x) ? fabs(x) : x, formatted, &status);
   int32_t len = 0;
   const UChar *text = NULL;
   if (U_SUCCESS(status)) {
@@ -2239,6 +2248,467 @@ static ScrDyn *scr_intl_number_format_resolved(const ScrIntlNumberFormat *format
   return options;
 }
 
+/** One ECMA-402 formatToParts part: `{ type, value }`, the value being the
+ * formatted text from `start` to `end` (UTF-16 code units). */
+static ScrDyn *scr_intl_part_object(const char *type, const UChar *text, int32_t start, int32_t end) {
+  ScrDyn *part = scr_dyn_new_obj();
+  ScrStr *name = scr_str_new(type, strlen(type));
+  scr_dyn_obj_set(part, "type", 4, scr_dyn_new_str(name));
+  scr_str_release(name);
+  ScrStr *value = scr_intl_from_utf16(text + start, end - start);
+  if (value != NULL) {
+    scr_dyn_obj_set(part, "value", 5, scr_dyn_new_str(value));
+    scr_str_release(value);
+  }
+  return part;
+}
+
+/** The ECMA-402 part type of an ICU number field. NULL for a field whose
+ * text the caller answers as a literal. */
+static const char *scr_intl_number_part_type(int32_t field, const UChar *text, int32_t begin,
+                                             int32_t end, bool unitStyle) {
+  switch (field) {
+  case UNUM_INTEGER_FIELD: return "integer";
+  case UNUM_FRACTION_FIELD: return "fraction";
+  case UNUM_DECIMAL_SEPARATOR_FIELD: return "decimal";
+  case UNUM_GROUPING_SEPARATOR_FIELD: return "group";
+  case UNUM_CURRENCY_FIELD: return "currency";
+  /* Node's unit style reports the percent sign as the unit it is; the
+   * percent style reports a percentSign. */
+  case UNUM_PERCENT_FIELD: return unitStyle ? "unit" : "percentSign";
+  case UNUM_PERMILL_FIELD: return "permille";
+  case UNUM_SIGN_FIELD: return end > begin && text[begin] == '+' ? "plusSign" : "minusSign";
+  case UNUM_EXPONENT_SYMBOL_FIELD: return "exponentSeparator";
+  case UNUM_EXPONENT_FIELD: return "exponentInteger";
+  case UNUM_EXPONENT_SIGN_FIELD:
+    return end > begin && text[begin] == '+' ? "exponentPlusSign" : "exponentMinusSign";
+  case UNUM_MEASURE_UNIT_FIELD: return "unit";
+  case UNUM_COMPACT_FIELD: return "compact";
+  case UNUM_APPROXIMATELY_SIGN_FIELD: return "approximatelySign";
+  default: return NULL;
+  }
+}
+
+/* --- ranges: NumberFormat.formatRange and DateTimeFormat.formatRange --- */
+
+/** One field position of a formatted range. */
+typedef struct {
+  int32_t category, field, start, limit;
+} ScrIntlRangeField;
+
+/** A formatted range's field positions and the two ranges they may sit in
+ * (the span markers ICU reports: field 0 for the start value, field 1 for
+ * the end value). Positions inside a span are startRange/endRange; the rest
+ * are shared. */
+typedef struct {
+  ScrIntlRangeField fields[64];
+  int32_t count;
+  bool truncated;
+  int32_t spanStart[2], spanEnd[2];
+  bool hasSpan[2];
+} ScrIntlRangeFields;
+
+static const char *scr_intl_date_part_type(int32_t field);
+
+static void scr_intl_range_fields_collect(const UFormattedValue *value, int32_t spanCategory,
+                                          ScrIntlRangeFields *out) {
+  UErrorCode status = U_ZERO_ERROR;
+  out->count = 0;
+  out->truncated = false;
+  out->hasSpan[0] = out->hasSpan[1] = false;
+  out->spanStart[0] = out->spanEnd[0] = out->spanStart[1] = out->spanEnd[1] = 0;
+  UConstrainedFieldPosition *marker = ucfpos_open(&status);
+  if (U_SUCCESS(status) && marker != NULL) {
+    ucfpos_constrainCategory(marker, spanCategory, &status);
+    while (U_SUCCESS(status) && ufmtval_nextPosition(value, marker, &status)) {
+      int32_t field = ucfpos_getField(marker, &status);
+      int32_t start = 0, limit = 0;
+      ucfpos_getIndexes(marker, &start, &limit, &status);
+      if (U_FAILURE(status)) break;
+      if (field == 0 || field == 1) {
+        out->spanStart[field] = start;
+        out->spanEnd[field] = limit;
+        out->hasSpan[field] = true;
+      }
+    }
+    ucfpos_close(marker);
+  }
+  status = U_ZERO_ERROR;
+  UConstrainedFieldPosition *pos = ucfpos_open(&status);
+  if (U_FAILURE(status) || pos == NULL) return;
+  while (ufmtval_nextPosition(value, pos, &status)) {
+    int32_t category = ucfpos_getCategory(pos, &status);
+    int32_t field = ucfpos_getField(pos, &status);
+    int32_t start = 0, limit = 0;
+    ucfpos_getIndexes(pos, &start, &limit, &status);
+    if (U_FAILURE(status)) break;
+    // The span markers themselves are not parts.
+    if (category == spanCategory && (field == 0 || field == 1) && out->hasSpan[field] &&
+        start == out->spanStart[field] && limit == out->spanEnd[field])
+      continue;
+    if (out->count >= (int32_t)(sizeof out->fields / sizeof *out->fields)) {
+      out->truncated = true;
+      break;
+    }
+    out->fields[out->count].category = category;
+    out->fields[out->count].field = field;
+    out->fields[out->count].start = start;
+    out->fields[out->count].limit = limit;
+    out->count++;
+  }
+  ucfpos_close(pos);
+}
+
+static const char *scr_intl_range_source(const ScrIntlRangeFields *fields, int32_t start, int32_t limit) {
+  if (fields->hasSpan[0] && start >= fields->spanStart[0] && limit <= fields->spanEnd[0])
+    return "startRange";
+  if (fields->hasSpan[1] && start >= fields->spanStart[1] && limit <= fields->spanEnd[1])
+    return "endRange";
+  return "shared";
+}
+
+/** A `{ type, value, source }` part. */
+static ScrDyn *scr_intl_range_part(const char *type, const char *source, const UChar *text,
+                                   int32_t start, int32_t end) {
+  ScrDyn *part = scr_intl_part_object(type, text, start, end);
+  ScrStr *name = scr_str_new(source, strlen(source));
+  scr_dyn_obj_set(part, "source", 6, scr_dyn_new_str(name));
+  scr_str_release(name);
+  return part;
+}
+
+/** Emits the text between fields: an integer inside a number span's integer
+ * region (the digits ICU reports only as one field over the whole value),
+ * a literal elsewhere. */
+static void scr_intl_range_emit(ScrDyn *parts, const UChar *text, const ScrIntlRangeFields *fields,
+                                bool numbers, const int32_t *regionStart, const int32_t *regionEnd,
+                                const bool *hasRegion, int32_t from, int32_t to) {
+  int32_t at = from;
+  while (at < to) {
+    bool inRegion = false;
+    int32_t next = to;
+    for (int32_t s = 0; s < 6; s++) {
+      if (!hasRegion[s]) continue;
+      if (at >= regionStart[s] && at < regionEnd[s]) {
+        inRegion = true;
+        if (regionEnd[s] < next) next = regionEnd[s];
+      } else if (at < regionStart[s] && regionStart[s] < next) {
+        next = regionStart[s];
+      }
+    }
+    if (next <= at) next = at + 1;
+    const char *type = numbers && inRegion ? "integer" : "literal";
+    scr_dyn_arr_push(parts,
+                     scr_intl_range_part(type, scr_intl_range_source(fields, at, next), text, at, next));
+    at = next;
+  }
+}
+
+/** The parts of a formatted range: each field with its span source, and the
+ * literal/integer runs between them. */
+static ScrDyn *scr_intl_range_parts(const ScrIntlRangeFields *fields, const UChar *text, int32_t len,
+                                    bool numbers, bool unitStyle) {
+  /* ICU reports a number's digits as one integer field over the whole value,
+   * with the grouping separators nested inside it. The digits are emitted
+   * from the text around those nested fields instead, so each run of digits
+   * is its own integer part (Node's order). */
+  int32_t regionStart[6] = { 0, 0, 0, 0, 0, 0 };
+  int32_t regionEnd[6] = { 0, 0, 0, 0, 0, 0 };
+  bool hasRegion[6] = { false, false, false, false, false, false };
+  int32_t regions = 0;
+  bool dropped[64] = { false };
+  if (numbers) {
+    for (int32_t i = 0; i < fields->count; i++) {
+      if (fields->fields[i].field != UNUM_INTEGER_FIELD) continue;
+      bool contains = false;
+      for (int32_t j = 0; j < fields->count; j++) {
+        if (j == i) continue;
+        if (fields->fields[j].start >= fields->fields[i].start &&
+            fields->fields[j].limit <= fields->fields[i].limit && fields->fields[j].start > fields->fields[i].start)
+          contains = true;
+      }
+      if (!contains) continue;
+      dropped[i] = true;
+      if (regions < (int32_t)(sizeof regionStart / sizeof *regionStart)) {
+        regionStart[regions] = fields->fields[i].start;
+        regionEnd[regions] = fields->fields[i].limit;
+        hasRegion[regions] = true;
+        regions++;
+      }
+    }
+  }
+  /* The parts follow the text: sort the fields by start. */
+  int32_t order[64];
+  for (int32_t i = 0; i < fields->count; i++) order[i] = i;
+  for (int32_t i = 1; i < fields->count; i++) {
+    int32_t at = i;
+    while (at > 0 && fields->fields[order[at - 1]].start > fields->fields[order[at]].start) {
+      int32_t swap = order[at - 1];
+      order[at - 1] = order[at];
+      order[at] = swap;
+      at--;
+    }
+  }
+  ScrDyn *parts = scr_dyn_new_arr();
+  int32_t position = 0;
+  for (int32_t k = 0; k < fields->count; k++) {
+    int32_t i = order[k];
+    if (dropped[i]) continue;
+    const ScrIntlRangeField *field = &fields->fields[i];
+    if (field->start > position)
+      scr_intl_range_emit(parts, text, fields, numbers, regionStart, regionEnd, hasRegion, position,
+                          field->start);
+    const char *type =
+      numbers ? scr_intl_number_part_type(field->field, text, field->start, field->limit, unitStyle)
+              : scr_intl_date_part_type(field->field);
+    scr_dyn_arr_push(parts, scr_intl_range_part(type != NULL ? type : "literal",
+                                                scr_intl_range_source(fields, field->start,
+                                                                      field->limit),
+                                                text, field->start, field->limit));
+    if (field->limit > position) position = field->limit;
+  }
+  if (position < len)
+    scr_intl_range_emit(parts, text, fields, numbers, regionStart, regionEnd, hasRegion, position, len);
+  return parts;
+}
+
+/** `nf.formatToParts(x)`: the formatted text split at the field positions
+ * ICU reports, with the literal runs between them. NaN is one `nan` part
+ * and an infinity its sign/currency fields plus an `infinity` part, as
+ * Node answers them. */
+static ScrDyn *scr_intl_number_format_parts(ScrIntlNumberFormat *format, const ScrDyn *arg) {
+  if (arg->kind != SCR_DYN_NUM && arg->kind != SCR_DYN_UNDEF) {
+    scr_intl_refuse("Intl.NumberFormat.prototype.formatToParts of a value that is not a number");
+    return NULL;
+  }
+  double x = arg->kind == SCR_DYN_NUM ? arg->v.num : NAN;
+  UErrorCode status = U_ZERO_ERROR;
+  UFormattedNumber *formatted = unumf_openResult(&status);
+  if (U_FAILURE(status) || formatted == NULL) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  unumf_formatDouble(format->formatter, isnan(x) ? fabs(x) : x, formatted, &status);
+  const UFormattedValue *value = NULL;
+  int32_t len = 0;
+  const UChar *text = NULL;
+  if (U_SUCCESS(status)) value = unumf_resultAsValue(formatted, &status);
+  if (U_SUCCESS(status) && value != NULL) text = ufmtval_getString(value, &len, &status);
+  if (U_FAILURE(status) || text == NULL) {
+    unumf_closeResult(formatted);
+    scr_intl_no_data();
+    return NULL;
+  }
+  UFieldPositionIterator *iter = ufieldpositer_open(&status);
+  if (U_FAILURE(status) || iter == NULL) {
+    unumf_closeResult(formatted);
+    scr_intl_no_data();
+    return NULL;
+  }
+  unumf_resultGetAllFieldPositions(formatted, iter, &status);
+  int32_t capacity = 16, count = 0;
+  int32_t *fields = malloc((size_t)capacity * sizeof *fields);
+  int32_t *begins = malloc((size_t)capacity * sizeof *begins);
+  int32_t *ends = malloc((size_t)capacity * sizeof *ends);
+  if (fields == NULL || begins == NULL || ends == NULL) {
+    free(fields);
+    free(begins);
+    free(ends);
+    ufieldpositer_close(iter);
+    unumf_closeResult(formatted);
+    scr_trap("scriptc: out of memory\n");
+  }
+  for (;;) {
+    int32_t begin = 0, end = 0;
+    int32_t field = ufieldpositer_next(iter, &begin, &end);
+    if (field < 0) break;
+    if (count == capacity) {
+      capacity *= 2;
+      fields = realloc(fields, (size_t)capacity * sizeof *fields);
+      begins = realloc(begins, (size_t)capacity * sizeof *begins);
+      ends = realloc(ends, (size_t)capacity * sizeof *ends);
+      if (fields == NULL || begins == NULL || ends == NULL) scr_trap("scriptc: out of memory\n");
+    }
+    // Insertion sort by start so the parts follow the text order.
+    int32_t at = count++;
+    while (at > 0 && begins[at - 1] > begin) {
+      fields[at] = fields[at - 1];
+      begins[at] = begins[at - 1];
+      ends[at] = ends[at - 1];
+      at--;
+    }
+    fields[at] = field;
+    begins[at] = begin;
+    ends[at] = end;
+  }
+  ufieldpositer_close(iter);
+  // The result owns the formatted text the parts slice; it stays open until
+  // every part has copied its range.
+  ScrDyn *parts = scr_dyn_new_arr();
+  bool infinite = isinf(x);
+  int32_t position = 0;
+  for (int32_t i = 0; i < count; i++) {
+    if (begins[i] < 0 || begins[i] < position) continue;  // nested, already emitted
+    // NaN and the infinities: the digit field IS the nan/infinity part and
+    // everything else (currency, percent, sign) keeps its own type.
+    if (isnan(x) || infinite) {
+      if (begins[i] > position)
+        scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begins[i]));
+      const char *type = fields[i] == UNUM_INTEGER_FIELD
+                           ? (isnan(x) ? "nan" : "infinity")
+                           : scr_intl_number_part_type(fields[i], text, begins[i], ends[i],
+                                                       format->style == SCR_NF_UNIT);
+      scr_dyn_arr_push(parts,
+                       scr_intl_part_object(type != NULL ? type : "literal", text, begins[i], ends[i]));
+      if (ends[i] > position) position = ends[i];
+      continue;
+    }
+    // ICU's integer field spans the grouping separators inside it; ECMA-402
+    // (and Node) split it at each of them, so the group parts stand alone.
+    if (fields[i] == UNUM_INTEGER_FIELD) {
+      if (begins[i] > position)
+        scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begins[i]));
+      int32_t at = begins[i];
+      for (int32_t j = i + 1; j < count; j++) {
+        if (begins[j] < at || begins[j] >= ends[i]) continue;
+        if (fields[j] != UNUM_GROUPING_SEPARATOR_FIELD) continue;
+        if (begins[j] > at)
+          scr_dyn_arr_push(parts, scr_intl_part_object("integer", text, at, begins[j]));
+        scr_dyn_arr_push(parts, scr_intl_part_object("group", text, begins[j], ends[j]));
+        at = ends[j];
+        begins[j] = -1;
+      }
+      if (at < ends[i]) scr_dyn_arr_push(parts, scr_intl_part_object("integer", text, at, ends[i]));
+      position = ends[i];
+      continue;
+    }
+    if (begins[i] > position)
+      scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begins[i]));
+    const char *type =
+      scr_intl_number_part_type(fields[i], text, begins[i], ends[i], format->style == SCR_NF_UNIT);
+    scr_dyn_arr_push(parts,
+                     scr_intl_part_object(type != NULL ? type : "literal", text, begins[i], ends[i]));
+    if (ends[i] > position) position = ends[i];
+  }
+  if (position < len)
+    scr_dyn_arr_push(parts,
+                     scr_intl_part_object(infinite ? "infinity" : "literal", text, position, len));
+  unumf_closeResult(formatted);
+  free(fields);
+  free(begins);
+  free(ends);
+  return parts;
+}
+
+/** One formatRange argument as a number: ToNumber (strings convert), with
+ * Node's RangeError for NaN and TypeError for undefined. */
+static bool scr_intl_range_number(const ScrDyn *arg, const char *which, double *out) {
+  if (arg->kind == SCR_DYN_NUM) {
+    *out = arg->v.num;
+    if (isnan(*out)) {
+      char message[64];
+      int length = snprintf(message, sizeof message, "Invalid %s : NaN", which);
+      scr_throw_error(SCR_ERR_RANGE, scr_str_new(message, (size_t)length));
+      return false;
+    }
+    return true;
+  }
+  if (arg->kind == SCR_DYN_UNDEF) {
+    char message[64];
+    int length = snprintf(message, sizeof message, "Invalid %s : undefined", which);
+    scr_throw_error(SCR_ERR_TYPE, scr_str_new(message, (size_t)length));
+    return false;
+  }
+  if (!scr_dyn_number_coerce_js(arg, out)) return false;
+  if (isnan(*out)) {
+    char message[64];
+    int length = snprintf(message, sizeof message, "Invalid %s : NaN", which);
+    scr_throw_error(SCR_ERR_RANGE, scr_str_new(message, (size_t)length));
+    return false;
+  }
+  return true;
+}
+
+static UNumberRangeFormatter *scr_intl_number_format_range_formatter(ScrIntlNumberFormat *format) {
+  if (format->range != NULL) return format->range;
+  UErrorCode status = U_ZERO_ERROR;
+  if (format->skeletonLength > 0) {
+    format->range = unumrf_openForSkeletonWithCollapseAndIdentityFallback(
+      format->skeleton, format->skeletonLength, UNUM_RANGE_COLLAPSE_AUTO,
+      UNUM_IDENTITY_FALLBACK_APPROXIMATELY, format->locale, NULL, &status);
+  }
+  if (U_FAILURE(status) || format->range == NULL) {
+    format->range = NULL;
+    scr_intl_no_data();
+    return NULL;
+  }
+  return format->range;
+}
+
+/** Formats the range; NULL with the exception pending on failure. */
+static UFormattedNumberRange *scr_intl_number_format_range_run(ScrIntlNumberFormat *format, double a,
+                                                               double b) {
+  UNumberRangeFormatter *range = scr_intl_number_format_range_formatter(format);
+  if (range == NULL) return NULL;
+  UErrorCode status = U_ZERO_ERROR;
+  UFormattedNumberRange *result = unumrf_openResult(&status);
+  if (U_FAILURE(status) || result == NULL) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  unumrf_formatDoubleRange(range, a, b, result, &status);
+  if (U_FAILURE(status)) {
+    unumrf_closeResult(result);
+    scr_intl_no_data();
+    return NULL;
+  }
+  return result;
+}
+
+/** `nf.formatRange(a, b)`: the range text, boxed. */
+static ScrDyn *scr_intl_number_format_range_text(ScrIntlNumberFormat *format, const ScrDyn *first,
+                                                  const ScrDyn *second) {
+  double a, b;
+  if (!scr_intl_range_number(first, "start", &a)) return NULL;
+  if (!scr_intl_range_number(second, "end", &b)) return NULL;
+  UFormattedNumberRange *result = scr_intl_number_format_range_run(format, a, b);
+  if (result == NULL) return NULL;
+  UErrorCode status = U_ZERO_ERROR;
+  const UFormattedValue *value = unumrf_resultAsValue(result, &status);
+  int32_t len = 0;
+  const UChar *text = value == NULL ? NULL : ufmtval_getString(value, &len, &status);
+  ScrStr *answer = text == NULL ? NULL : scr_intl_from_utf16(text, len);
+  unumrf_closeResult(result);
+  if (answer == NULL) return NULL;
+  ScrDyn *boxed = scr_dyn_new_str(answer);
+  scr_str_release(answer);
+  return boxed;
+}
+
+/** `nf.formatRangeToParts(a, b)`: the range's parts. */
+static ScrDyn *scr_intl_number_format_range_to_parts(ScrIntlNumberFormat *format,
+                                                      const ScrDyn *first, const ScrDyn *second) {
+  double a, b;
+  if (!scr_intl_range_number(first, "start", &a)) return NULL;
+  if (!scr_intl_range_number(second, "end", &b)) return NULL;
+  UFormattedNumberRange *result = scr_intl_number_format_range_run(format, a, b);
+  if (result == NULL) return NULL;
+  UErrorCode status = U_ZERO_ERROR;
+  const UFormattedValue *value = unumrf_resultAsValue(result, &status);
+  int32_t len = 0;
+  const UChar *text = value == NULL ? NULL : ufmtval_getString(value, &len, &status);
+  if (text == NULL) {
+    unumrf_closeResult(result);
+    scr_intl_no_data();
+    return NULL;
+  }
+  ScrIntlRangeFields fields;
+  scr_intl_range_fields_collect(value, UFIELD_CATEGORY_NUMBER_RANGE_SPAN, &fields);
+  ScrDyn *parts = scr_intl_range_parts(&fields, text, len, true, format->style == SCR_NF_UNIT);
+  unumrf_closeResult(result);
+  return parts;
+}
+
 /** The members a checked-dynamic use of a formatter reaches: `format`; the
  * other methods are refused. */
 static ScrDyn *scr_intl_number_format_invoke(void *ptr, ScrDyn *self, const char *method,
@@ -2253,19 +2723,14 @@ static ScrDyn *scr_intl_number_format_invoke(void *ptr, ScrDyn *self, const char
     return boxed;
   }
   if (strcmp(method, "resolvedOptions") == 0) return scr_intl_number_format_resolved(format);
-  if (strcmp(method, "formatToParts") == 0 || strcmp(method, "formatRange") == 0 ||
-      strcmp(method, "formatRangeToParts") == 0) {
-    ScrJsonBuf name;
-    scr_jb_init(&name);
-    scr_jb_puts(&name, "Intl.NumberFormat.prototype.");
-    scr_jb_puts(&name, method);
-    ScrStr *text = scr_jb_finish(&name);
-    char buffer[96];
-    snprintf(buffer, sizeof buffer, "%.*s", (int)text->len, text->data);
-    scr_str_release(text);
-    scr_intl_refuse(buffer);
-    return NULL;
-  }
+  if (strcmp(method, "formatToParts") == 0)
+    return scr_intl_number_format_parts(format, argc ? args[0] : scr_dyn_undefined());
+  if (strcmp(method, "formatRange") == 0)
+    return scr_intl_number_format_range_text(format, argc ? args[0] : scr_dyn_undefined(),
+                                              argc > 1 ? args[1] : scr_dyn_undefined());
+  if (strcmp(method, "formatRangeToParts") == 0)
+    return scr_intl_number_format_range_to_parts(format, argc ? args[0] : scr_dyn_undefined(),
+                                                  argc > 1 ? args[1] : scr_dyn_undefined());
   ScrJsonBuf message;
   scr_jb_init(&message);
   scr_jb_puts(&message, what);
@@ -2347,6 +2812,12 @@ ScrStr *scr_intl_number_to_locale_string(double x, ScrStr *locale, ScrDyn *optio
 typedef struct {
   size_t rc;
   UDateFormat *format;
+  /* formatRange's interval formatter, built from the pattern's skeleton on
+   * first use, and the locale and zone it needs. */
+  UDateIntervalFormat *range;
+  char locale[ULOC_FULLNAME_CAPACITY];
+  UChar zone[64];
+  int32_t zoneLength;
 } ScrIntlDateTimeFormat;
 
 static void *scr_intl_date_time_format_retain(void *ptr) {
@@ -2355,14 +2826,20 @@ static void *scr_intl_date_time_format_retain(void *ptr) {
   return value;
 }
 
-/** Closes the ICU formatter and frees the node; see the number formatter's
- * gcfree for why the formatter is a collector node. */
+/** Closes the ICU formatter(s) and frees the node. The collector's free and
+ * the reference-counted path both end here; scr_cyc_free reports the free to
+ * weak collections keyed by this formatter. */
 static void scr_intl_date_time_format_gcfree(void *ptr) {
   ScrIntlDateTimeFormat *value = ptr;
+  if (value->range != NULL) udtitvfmt_close(value->range);
   if (value->format != NULL) udat_close(value->format);
   scr_cyc_free(value);
 }
 
+/** The formatter is a collector node with no ScrDyn children: a pass never
+ * frees it, but a WeakMap entry whose value names its formatter key can only
+ * be judged and reclaimed when the key carries a header the analysis can
+ * color. */
 static ScrCycType scr_intl_date_time_format_cyc_type = {
     &scr_cyc_no_children, &scr_intl_date_time_format_gcfree, SCR_CYC_KIND_NONE, 0};
 
@@ -2778,6 +3255,12 @@ static ScrIntlDateTimeFormat *scr_intl_date_time_format_resolve(const ScrStr *lo
   if (result == NULL) scr_trap("scriptc: out of memory\n");
   result->rc = 1;
   result->format = format;
+  snprintf(result->locale, sizeof result->locale, "%s", icuLocale);
+  if (zoneId != NULL && zoneLen > 0 &&
+      zoneLen <= (int32_t)(sizeof result->zone / sizeof *result->zone)) {
+    memcpy(result->zone, zoneId, (size_t)zoneLen * sizeof *zoneId);
+    result->zoneLength = zoneLen;
+  }
   return result;
 }
 
@@ -2812,6 +3295,251 @@ static ScrStr *scr_intl_date_time_format_value(const ScrIntlDateTimeFormat *form
   return scr_intl_date_time_format_run(format, clipped);
 }
 
+/** The ECMA-402 part type of an ICU date field; NULL keeps the text as a
+ * literal run. */
+static const char *scr_intl_date_part_type(int32_t field) {
+  switch (field) {
+  case UDAT_ERA_FIELD: return "era";
+  case UDAT_YEAR_FIELD: return "year";
+  case UDAT_YEAR_NAME_FIELD: return "yearName";
+  case UDAT_RELATED_YEAR_FIELD: return "relatedYear";
+  case UDAT_MONTH_FIELD:
+  case UDAT_STANDALONE_MONTH_FIELD: return "month";
+  case UDAT_DATE_FIELD: return "day";
+  case UDAT_HOUR_OF_DAY1_FIELD:
+  case UDAT_HOUR_OF_DAY0_FIELD:
+  case UDAT_HOUR1_FIELD:
+  case UDAT_HOUR0_FIELD: return "hour";
+  case UDAT_MINUTE_FIELD: return "minute";
+  case UDAT_SECOND_FIELD: return "second";
+  case UDAT_FRACTIONAL_SECOND_FIELD: return "fractionalSecond";
+  case UDAT_DAY_OF_WEEK_FIELD:
+  case UDAT_DOW_LOCAL_FIELD:
+  case UDAT_STANDALONE_DAY_FIELD: return "weekday";
+  case UDAT_AM_PM_FIELD:
+  case UDAT_AM_PM_MIDNIGHT_NOON_FIELD:
+  case UDAT_FLEXIBLE_DAY_PERIOD_FIELD: return "dayPeriod";
+  case UDAT_TIMEZONE_FIELD:
+  case UDAT_TIMEZONE_RFC_FIELD:
+  case UDAT_TIMEZONE_GENERIC_FIELD:
+  case UDAT_TIMEZONE_SPECIAL_FIELD:
+  case UDAT_TIMEZONE_LOCALIZED_GMT_OFFSET_FIELD:
+  case UDAT_TIMEZONE_ISO_FIELD:
+  case UDAT_TIMEZONE_ISO_LOCAL_FIELD: return "timeZoneName";
+  default: return NULL;
+  }
+}
+
+/** `dtf.formatToParts(x)`: the formatted text split at the date fields ICU
+ * reports, with the literal runs between them. */
+static ScrDyn *scr_intl_date_time_format_parts(ScrIntlDateTimeFormat *format, const ScrDyn *arg) {
+  double ms;
+  if (arg->kind == SCR_DYN_UNDEF) {
+    ms = scr_date_now();
+  } else if (!scr_dyn_date_class_time(arg, &ms)) {
+    if (!scr_dyn_number_coerce_js(arg, &ms)) return NULL;
+  }
+  double clipped = scr_intl_time_clip(ms);
+  if (isnan(clipped)) {
+    static const char message[] = "Invalid time value";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return NULL;
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  UFieldPositionIterator *iter = ufieldpositer_open(&status);
+  if (U_FAILURE(status) || iter == NULL) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  UChar text[512];
+  int32_t len = udat_formatForFields(format->format, clipped, text,
+                                     (int32_t)(sizeof text / sizeof *text), iter, &status);
+  if (U_FAILURE(status) || len < 0 || len > (int32_t)(sizeof text / sizeof *text)) {
+    ufieldpositer_close(iter);
+    scr_intl_no_data();
+    return NULL;
+  }
+  // Parts keep ICU's narrow no-break space (Node's formatToParts does too;
+  // only format() maps it to a plain space).
+  ScrDyn *parts = scr_dyn_new_arr();
+  int32_t position = 0;
+  for (;;) {
+    int32_t begin = 0, end = 0;
+    int32_t field = ufieldpositer_next(iter, &begin, &end);
+    if (field < 0) break;
+    if (begin < position) continue;
+    if (begin > position)
+      scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, begin));
+    const char *type = scr_intl_date_part_type(field);
+    scr_dyn_arr_push(parts, scr_intl_part_object(type != NULL ? type : "literal", text, begin, end));
+    if (end > position) position = end;
+  }
+  ufieldpositer_close(iter);
+  if (position < len) scr_dyn_arr_push(parts, scr_intl_part_object("literal", text, position, len));
+  return parts;
+}
+
+/** One formatRange argument as a time value: a Date's time value, anything
+ * else ToNumber, then TimeClip. An undefined bound is Node's TypeError;
+ * anything else whose time value is NaN is its RangeError. */
+static bool scr_intl_range_time(const ScrDyn *arg, double *out) {
+  if (arg->kind == SCR_DYN_UNDEF) {
+    static const char message[] = "Invalid time value";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return false;
+  }
+  if (!scr_dyn_date_class_time(arg, out)) {
+    if (!scr_dyn_number_coerce_js(arg, out)) return false;
+  }
+  *out = scr_intl_time_clip(*out);
+  if (isnan(*out)) {
+    static const char message[] = "Invalid time value";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return false;
+  }
+  return true;
+}
+
+static UDateIntervalFormat *scr_intl_date_time_format_range_formatter(ScrIntlDateTimeFormat *format) {
+  if (format->range != NULL) return format->range;
+  UErrorCode status = U_ZERO_ERROR;
+  UChar pattern[256];
+  int32_t patternLen = udat_toPattern(format->format, true, pattern,
+                                      (int32_t)(sizeof pattern / sizeof *pattern), &status);
+  if (U_FAILURE(status) || patternLen <= 0) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  UChar skeleton[256];
+  int32_t skeletonLen = 0;
+  UDateTimePatternGenerator *generator = udatpg_open(format->locale, &status);
+  if (U_SUCCESS(status) && generator != NULL) {
+    skeletonLen = udatpg_getSkeleton(generator, pattern, patternLen, skeleton,
+                                     (int32_t)(sizeof skeleton / sizeof *skeleton), &status);
+    udatpg_close(generator);
+  }
+  if (U_FAILURE(status) || skeletonLen <= 0) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  format->range = udtitvfmt_open(format->locale, skeleton, skeletonLen, format->zone,
+                                 format->zoneLength, &status);
+  if (U_FAILURE(status) || format->range == NULL) {
+    format->range = NULL;
+    scr_intl_no_data();
+    return NULL;
+  }
+  return format->range;
+}
+
+/** A calendar cloned from the formatter's own, at `ms`: the range formats
+ * through the same calendar its single-date format does (the proleptic
+ * Gregorian cutover included), as V8's formatRange does. NULL with the
+ * exception pending. */
+static UCalendar *scr_intl_range_calendar(ScrIntlDateTimeFormat *format, double ms) {
+  UErrorCode status = U_ZERO_ERROR;
+  UCalendar *calendar = ucal_clone(udat_getCalendar(format->format), &status);
+  if (U_FAILURE(status) || calendar == NULL) {
+    scr_intl_no_data();
+    return NULL;
+  }
+  ucal_setMillis(calendar, ms, &status);
+  if (U_FAILURE(status)) {
+    ucal_close(calendar);
+    scr_intl_no_data();
+    return NULL;
+  }
+  return calendar;
+}
+
+/** `dtf.formatRange(a, b)`: the range text, boxed. */
+static ScrDyn *scr_intl_date_time_format_range_text(ScrIntlDateTimeFormat *format, const ScrDyn *first,
+                                                     const ScrDyn *second) {
+  double a, b;
+  if (!scr_intl_range_time(first, &a)) return NULL;
+  if (!scr_intl_range_time(second, &b)) return NULL;
+  UDateIntervalFormat *range = scr_intl_date_time_format_range_formatter(format);
+  if (range == NULL) return NULL;
+  UCalendar *from = scr_intl_range_calendar(format, a);
+  if (from == NULL) return NULL;
+  UCalendar *to = scr_intl_range_calendar(format, b);
+  if (to == NULL) {
+    ucal_close(from);
+    return NULL;
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  UFormattedDateInterval *result = udtitvfmt_openResult(&status);
+  if (U_FAILURE(status) || result == NULL) {
+    ucal_close(from);
+    ucal_close(to);
+    scr_intl_no_data();
+    return NULL;
+  }
+  udtitvfmt_formatCalendarToResult(range, from, to, result, &status);
+  ucal_close(from);
+  ucal_close(to);
+  const UFormattedValue *value = U_SUCCESS(status) ? udtitvfmt_resultAsValue(result, &status) : NULL;
+  int32_t len = 0;
+  const UChar *text = value == NULL ? NULL : ufmtval_getString(value, &len, &status);
+  UChar buffer[512];
+  ScrStr *answer = NULL;
+  if (text != NULL && len <= (int32_t)(sizeof buffer / sizeof *buffer)) {
+    memcpy(buffer, text, (size_t)len * sizeof *text);
+    // Node's formatRange keeps ICU's narrow no-break space (its format()
+    // maps it to a plain space; the parts keep it too).
+    answer = scr_intl_from_utf16(buffer, len);
+  }
+  udtitvfmt_closeResult(result);
+  if (answer == NULL) {
+    if (text == NULL) scr_intl_no_data();
+    return NULL;
+  }
+  ScrDyn *boxed = scr_dyn_new_str(answer);
+  scr_str_release(answer);
+  return boxed;
+}
+
+/** `dtf.formatRangeToParts(a, b)`: the range's parts. */
+static ScrDyn *scr_intl_date_time_format_range_to_parts(ScrIntlDateTimeFormat *format,
+                                                         const ScrDyn *first, const ScrDyn *second) {
+  double a, b;
+  if (!scr_intl_range_time(first, &a)) return NULL;
+  if (!scr_intl_range_time(second, &b)) return NULL;
+  UDateIntervalFormat *range = scr_intl_date_time_format_range_formatter(format);
+  if (range == NULL) return NULL;
+  UCalendar *from = scr_intl_range_calendar(format, a);
+  if (from == NULL) return NULL;
+  UCalendar *to = scr_intl_range_calendar(format, b);
+  if (to == NULL) {
+    ucal_close(from);
+    return NULL;
+  }
+  UErrorCode status = U_ZERO_ERROR;
+  UFormattedDateInterval *result = udtitvfmt_openResult(&status);
+  if (U_FAILURE(status) || result == NULL) {
+    ucal_close(from);
+    ucal_close(to);
+    scr_intl_no_data();
+    return NULL;
+  }
+  udtitvfmt_formatCalendarToResult(range, from, to, result, &status);
+  ucal_close(from);
+  ucal_close(to);
+  const UFormattedValue *value = U_SUCCESS(status) ? udtitvfmt_resultAsValue(result, &status) : NULL;
+  int32_t len = 0;
+  const UChar *text = value == NULL ? NULL : ufmtval_getString(value, &len, &status);
+  if (text == NULL) {
+    udtitvfmt_closeResult(result);
+    scr_intl_no_data();
+    return NULL;
+  }
+  ScrIntlRangeFields fields;
+  scr_intl_range_fields_collect(value, UFIELD_CATEGORY_DATE_INTERVAL_SPAN, &fields);
+  ScrDyn *parts = scr_intl_range_parts(&fields, text, len, false, false);
+  udtitvfmt_closeResult(result);
+  return parts;
+}
+
 /** `format(value)` over a checked-dynamic value: undefined is the current
  * time, a Date its time value, anything else ToNumber. */
 static ScrStr *scr_intl_date_time_format_dyn_value(const ScrIntlDateTimeFormat *format, const ScrDyn *arg) {
@@ -2835,8 +3563,15 @@ static ScrDyn *scr_intl_date_time_format_invoke(void *ptr, ScrDyn *self, const c
     scr_str_release(text);
     return boxed;
   }
-  if (strcmp(method, "formatToParts") == 0 || strcmp(method, "formatRange") == 0 ||
-      strcmp(method, "formatRangeToParts") == 0 || strcmp(method, "resolvedOptions") == 0) {
+  if (strcmp(method, "formatToParts") == 0)
+    return scr_intl_date_time_format_parts(format, argc ? args[0] : scr_dyn_undefined());
+  if (strcmp(method, "formatRange") == 0)
+    return scr_intl_date_time_format_range_text(format, argc ? args[0] : scr_dyn_undefined(),
+                                                 argc > 1 ? args[1] : scr_dyn_undefined());
+  if (strcmp(method, "formatRangeToParts") == 0)
+    return scr_intl_date_time_format_range_to_parts(format, argc ? args[0] : scr_dyn_undefined(),
+                                                     argc > 1 ? args[1] : scr_dyn_undefined());
+  if (strcmp(method, "resolvedOptions") == 0) {
     char buffer[96];
     snprintf(buffer, sizeof buffer, "Intl.DateTimeFormat.prototype.%s", method);
     scr_intl_refuse(buffer);
@@ -2939,14 +3674,19 @@ static void *scr_intl_list_format_retain(void *ptr) {
   return value;
 }
 
-/** Closes the ICU formatter and frees the node; see the number formatter's
- * gcfree for why the formatter is a collector node. */
+/** Closes the ICU formatter(s) and frees the node. The collector's free and
+ * the reference-counted path both end here; scr_cyc_free reports the free to
+ * weak collections keyed by this formatter. */
 static void scr_intl_list_format_gcfree(void *ptr) {
   ScrIntlListFormat *value = ptr;
   if (value->formatter != NULL) ulistfmt_close(value->formatter);
   scr_cyc_free(value);
 }
 
+/** The formatter is a collector node with no ScrDyn children: a pass never
+ * frees it, but a WeakMap entry whose value names its formatter key can only
+ * be judged and reclaimed when the key carries a header the analysis can
+ * color. */
 static ScrCycType scr_intl_list_format_cyc_type = {
     &scr_cyc_no_children, &scr_intl_list_format_gcfree, SCR_CYC_KIND_NONE, 0};
 

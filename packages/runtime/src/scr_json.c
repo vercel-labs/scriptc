@@ -7554,6 +7554,32 @@ static void scr_typed_ref_view_keep_own(
   }
 }
 
+static ScrStr *scr_dyn_symbol_storage_key(const ScrDyn *key);
+
+/* Carry only the cached symbol properties the fresh view lacks. A class
+ * capsule's fresh view rebuilds declared symbol-keyed fields from their
+ * native slots; replacing it wholesale with the cached table would keep a
+ * stale value after a direct native field write. Entries the fresh view
+ * lacks are dynamic additions the native storage cannot hold. */
+static void scr_typed_ref_view_keep_symbols(const ScrDyn *cached, ScrDyn *fresh) {
+  if (!cached->symbol_keys || cached->symbol_keys->kind != SCR_DYN_ARR) return;
+  for (size_t i = 0; i < cached->symbol_keys->v.arr.len && !scr_exc_pending(); i++) {
+    ScrDyn *key = cached->symbol_keys->v.arr.items[i];
+    if (key->kind != SCR_DYN_SYMBOL) continue;
+    ScrStr *name = scr_dyn_symbol_storage_key(key);
+    bool present = fresh->symbol_properties && scr_dyn_entry(fresh->symbol_properties, name);
+    if (!present && cached->symbol_properties) {
+      ScrDyn *descriptor = scr_dyn_own_descriptor(cached->symbol_properties, name);
+      if (descriptor && descriptor->kind != SCR_DYN_UNDEF) {
+        ScrDyn *defined = scr_dyn_define_property(fresh, key, descriptor);
+        scr_dyn_release(defined);
+      }
+      scr_dyn_release(descriptor);
+    }
+    scr_str_release(name);
+  }
+}
+
 ScrDyn *scr_dyn_typed_ref_materialize(const ScrDyn *d) {
   ScrDyn *capsule = (ScrDyn *)d;
   /* The record's prototype slot answers only while the capsule has no view:
@@ -7611,10 +7637,7 @@ ScrDyn *scr_dyn_typed_ref_materialize(const ScrDyn *d) {
     scr_dyn_release(fresh->prototype);
     fresh->prototype = capsule->v.typed_ref.materialized->prototype ? scr_dyn_retain(capsule->v.typed_ref.materialized->prototype) : NULL;
     fresh->null_proto = capsule->v.typed_ref.materialized->null_proto;
-    scr_dyn_release(fresh->symbol_properties);
-    scr_dyn_release(fresh->symbol_keys);
-    fresh->symbol_properties = capsule->v.typed_ref.materialized->symbol_properties ? scr_dyn_retain(capsule->v.typed_ref.materialized->symbol_properties) : NULL;
-    fresh->symbol_keys = capsule->v.typed_ref.materialized->symbol_keys ? scr_dyn_retain(capsule->v.typed_ref.materialized->symbol_keys) : NULL;
+    scr_typed_ref_view_keep_symbols(capsule->v.typed_ref.materialized, fresh);
     size_t cached_rc = capsule->v.typed_ref.materialized->rc;
     size_t fresh_rc = fresh->rc;
     ScrDyn old = *capsule->v.typed_ref.materialized;

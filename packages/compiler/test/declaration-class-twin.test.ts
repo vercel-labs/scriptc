@@ -100,3 +100,131 @@ test("a declaration class bundled away from its declaration maps to the compiled
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("an unrelated exported class of the same name is not a declaration's twin", async () => {
+  // The declaration's implementation module is not part of the program (a
+  // type-only use), while another module in the same package exports a
+  // different class under the declared name. Matching by name alone would
+  // bind the declared type to that unrelated class, and a structurally valid
+  // assignment would fail with SC2002.
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-declaration-class-unrelated-"));
+  try {
+    const files: [string, string][] = [
+      ["types.d.ts", `export declare class Widget { label(): string; }\n`],
+      ["api.d.ts", `export { Widget } from "./types.js";\n`],
+      ["api.js", `export { Widget } from "./impl.js";\n`],
+      ["impl.js", `class Gadget { label() { return "gadget"; } }\nexport const Widget = Gadget;\n`],
+      ["unrelated.js", `export class Widget { count() { return 1; } }\n`],
+      [
+        "local.ts",
+        `export function makeLocal(): { label(): string } { return { label: () => "local" }; }\n`,
+      ],
+      [
+        "main.ts",
+        `import type { Widget } from "./api.js";
+import { Widget as Unrelated } from "./unrelated.js";
+import { makeLocal } from "./local.ts";
+console.log(new Unrelated().count());
+const w: Widget = makeLocal();
+console.log(w.label());
+`,
+      ],
+    ];
+    for (const [name, text] of files) await writeFile(join(dir, name), text);
+    const result = await compile(join(dir, "main.ts"), {
+      outDir: dir,
+      outPath: join(dir, "main.ir.json"),
+      outputKind: "ir",
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    // The structural assignment is valid: the declaration maps structurally
+    // because no program module implements it.
+    expect((result.diagnostics ?? []).filter((d) => d.code === "SC2002")).toEqual([]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mutually referencing variable exports give up the twin instead of overflowing", async () => {
+  // The declaration's implementation module exports a variable whose
+  // initializer references another variable that references it back. The
+  // identity walk must stop at the cycle and let the type map structurally.
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-declaration-class-cycle-"));
+  try {
+    const files: [string, string][] = [
+      ["types.d.ts", `export declare class Widget { label(): string; }\n`],
+      ["api.d.ts", `export { Widget } from "./types.js";\n`],
+      ["api.js", `export { Widget } from "./cycle.js";\n`],
+      ["cycle.js", `export var Widget = Other;\nexport var Other = Widget;\n`],
+      [
+        "main.ts",
+        `import type { Widget } from "./api.js";
+import { Widget as RuntimeWidget } from "./api.js";
+console.log(typeof RuntimeWidget);
+const w: Widget = { label: () => "x" };
+console.log(w.label());
+`,
+      ],
+    ];
+    for (const [name, text] of files) await writeFile(join(dir, name), text);
+    const result = await compile(join(dir, "main.ts"), {
+      outDir: dir,
+      outPath: join(dir, "main.ir.json"),
+      outputKind: "ir",
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a declaration typed value uses the runtime export's class, not a same-named unrelated class", async () => {
+  // The runtime module exports a constructor variable holding a differently
+  // named class (StrictValidator); another module of the package exports an
+  // unrelated class under the declared name. A value typed by the
+  // declaration must be the runtime export's class.
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-declaration-class-runtime-"));
+  try {
+    const files: [string, string][] = [
+      ["types.d.ts", `export declare class Validator { check(x: unknown): boolean; }\n`],
+      ["api.d.ts", `export { Validator } from "./types.js";\n`],
+      [
+        "api.js",
+        `class StrictValidator { check(x) { return typeof x === "number"; } }\nexport const Validator = StrictValidator;\n`,
+      ],
+      ["unrelated.js", `export class Validator { check(x) { return true; } }\n`],
+      [
+        "main.ts",
+        `import { Validator } from "./api.js";
+import { Validator as Permissive } from "./unrelated.js";
+const v = new Validator();
+console.log(v.check("x"));
+console.log(new Permissive().check("x"));
+function call(x: Validator): boolean { return x.check("x"); }
+console.log(call(v));
+`,
+      ],
+    ];
+    for (const [name, text] of files) await writeFile(join(dir, name), text);
+    const outPath = join(dir, "main.ir.json");
+    const result = await compile(join(dir, "main.ts"), {
+      outDir: dir,
+      outPath,
+      outputKind: "ir",
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const module = JSON.parse(await readFile(outPath, "utf8")) as {
+      functions: { name: string; params: { type: { className?: string } }[] }[];
+    };
+    const call = module.functions.find((fn) => fn.name === "call");
+    expect(call).toBeDefined();
+    // The declared-type parameter maps to the strict runtime class, not the
+    // unrelated class exported under the declared name.
+    expect(call!.params[0]!.type.className).toContain("StrictValidator");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

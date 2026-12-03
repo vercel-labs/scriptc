@@ -7133,12 +7133,13 @@ export class Lowerer {
     // to, by symbol and by the import alias it was read through.
     "declarationTwinSymbols",
     "declarationTwinRouted",
-    // The package scope of a file and the classes each scope's program
-    // modules export, by name: both are pure functions of the program's
-    // files and export tables, built on first use and read again when a
-    // unit replays.
+    // The package scope of a file, the implementation modules of a
+    // declaration file, and each scope's declaration bridges: pure functions
+    // of the program's files, built on first use and read again when a unit
+    // replays.
     "packageScopeOfFile",
-    "exportedClassesByScope",
+    "twinImplementationModulesByFile",
+    "declarationBridgesByScope",
     "socketEncodingReachable",
     "thenablesMayBeDefined",
     "unixListenReachable",
@@ -9671,27 +9672,38 @@ export class Lowerer {
    * into one module while its declarations are vendored as many (a native
    * build copies a package's declarations beside its sources, so
    * `deps/d5-Vector3.d.ts` describes a class the compiled
-   * `deps/d260-three.module.js` exports). The declared name is the only
-   * link the checker keeps, so the answer is the class a program module in
-   * the same package exports under that name, following aliases and a
-   * variable's initializer: the class the runtime binding actually holds,
-   * not a same-named class elsewhere in the package. An export under
-   * that name that is no class, two classes under one name, or a class the
-   * program never compiled answers null and the type maps structurally as
-   * before. */
+   * `deps/d260-three.module.js` exports). The declaration's module is
+   * followed through declaration bridges (`export { X } from "./types.js"`)
+   * to the program module that implements it; the class that module exports
+   * under the declared name is the twin. A same-named class the declaration's
+   * module does not reach is not a twin, whichever package it sits in. An
+   * export under the name that is no class, two classes under one name, or a
+   * declaration no program module implements answers null and the type maps
+   * structurally as before. */
   private declarationTwinClassByName(
     decl: ts.ClassLikeDeclaration,
   ): ts.ClassLikeDeclaration | null {
-    const name = decl.name?.text;
-    if (name === undefined) return null;
-    // The two files must belong to one package scope (a project without a
-    // package.json is one scope too). A same-named class in another package
-    // is a different class: `@types/foo` declaring `class Client` says
-    // nothing about the `Client` a program compiled from its dependencies.
-    const declScope = this.packageScopeOf(ts.getSourceFileOfNode(decl).fileName);
-    const implementation = this.exportedClassByName(declScope).get(name);
-    if (implementation === undefined || implementation === null) return null;
-    if (!this.classes.has(this.classNamer(implementation))) return null;
+    const nameNode = decl.name;
+    if (nameNode === undefined) return null;
+    const name = nameNode.text;
+    const symbol = this.checker.getSymbolAtLocation(nameNode);
+    if (symbol === undefined) return null;
+    const file = ts.getSourceFileOfNode(decl);
+    let implementation: ts.ClassLikeDeclaration | null = null;
+    for (const module of this.declarationTwinImplementationModulesOf(
+      file,
+      this.packageScopeOf(file.fileName),
+    )) {
+      const exported = this.moduleExportSymbolOf(module, name, symbol);
+      if (exported === null) continue;
+      const identity = this.classIdentityOfExport(exported);
+      if (identity === null || !this.classes.has(this.classNamer(identity))) continue;
+      // Two implementation modules exporting different classes under one
+      // name: the declaration's runtime binding is not provable.
+      if (implementation !== null && implementation !== identity) return null;
+      implementation = identity;
+    }
+    if (implementation === null) return null;
     // A generic compiled class has per-instantiation layouts: only the
     // generic-instance machinery names one, never a declared name.
     if (
@@ -9702,33 +9714,66 @@ export class Lowerer {
     return implementation;
   }
 
-  /** Every class one of `scope`'s program modules exports, by export name.
-   * A name two different classes are exported under answers null: the
-   * declaration's runtime binding cannot be proven, so the type maps
-   * structurally. Built once per package scope from the export tables of
-   * the program's own modules. */
-  private exportedClassByName(scope: string | null): Map<string, ts.ClassLikeDeclaration | null> {
-    const cached = this.exportedClassesByScope.get(scope);
+  /** The program modules that implement `file` (a declaration file): its
+   * runtime sibling, or a declaration bridge that re-exports it and has one,
+   * following bridges until a module with a runtime body is reached. Empty
+   * when no program module implements the declaration; the class then maps
+   * structurally. */
+  private declarationTwinImplementationModulesOf(
+    file: ts.SourceFile,
+    scope: string | null,
+  ): readonly ts.SourceFile[] {
+    const cached = this.twinImplementationModulesByFile.get(file.fileName);
     if (cached !== undefined) return cached;
-    const exported = new Map<string, ts.ClassLikeDeclaration | null>();
+    const bridges = this.declarationBridgesInScope(scope);
+    const modules: ts.SourceFile[] = [];
+    const seen = new Set<string>();
+    const queue: ts.SourceFile[] = [file];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const key = tsgoPath(current.fileName);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const runtime = this.declarationTwinFileOf(current.fileName);
+      if (runtime !== null && !runtime.isDeclarationFile) {
+        modules.push(runtime);
+        continue;
+      }
+      for (const bridge of bridges.get(key) ?? []) queue.push(bridge);
+    }
+    this.twinImplementationModulesByFile.set(file.fileName, modules);
+    return modules;
+  }
+
+  /** Declaration files of one package scope that re-export another
+   * declaration module, by the module they re-export (`export { X } from
+   * "./types.js"` and `export * from "./types.js"`). Built once per scope. */
+  private declarationBridgesInScope(scope: string | null): Map<string, ts.SourceFile[]> {
+    const cached = this.declarationBridgesByScope.get(scope);
+    if (cached !== undefined) return cached;
+    const bridges = new Map<string, ts.SourceFile[]>();
     for (const file of this.program.getSourceFiles()) {
-      if (file.isDeclarationFile || !this.fileTag.has(file)) continue;
+      if (!file.isDeclarationFile) continue;
       if (this.packageScopeOf(file.fileName) !== scope) continue;
-      const moduleSymbol = this.checker.getSymbolAtLocation(file);
-      if (moduleSymbol === undefined) continue;
-      for (const exportedSymbol of this.checker.getExportsOfModule(moduleSymbol)) {
-        const exportName = ts.symbolName(exportedSymbol);
-        const identity = this.classIdentityOfExport(exportedSymbol);
-        if (identity === null) continue;
-        const previous = exported.get(exportName);
-        if (previous === undefined) exported.set(exportName, identity);
-        // Two different classes under one name: no runtime binding is
-        // provable for a declaration of that name.
-        else if (previous !== identity) exported.set(exportName, null);
+      for (const statement of file.statements.nodes) {
+        if (!ts.isExportDeclaration(statement)) continue;
+        const specifier = statement.moduleSpecifier;
+        if (specifier === undefined || !ts.isStringLiteral(specifier)) continue;
+        const target = this.facts.importedModule(file, specifier.text);
+        if (target === null) continue;
+        // The bridge names the module it re-exports: the declaration itself,
+        // or the declaration beside the JavaScript the specifier resolves to.
+        const targetPath = target.isDeclarationFile
+          ? tsgoPath(target.fileName)
+          : projectDeclarationSiblingOf(tsgoPath(target.fileName));
+        if (targetPath === null) continue;
+        const list = bridges.get(targetPath);
+        if (list === undefined) bridges.set(targetPath, [file]);
+        else list.push(file);
       }
     }
-    this.exportedClassesByScope.set(scope, exported);
-    return exported;
+    this.declarationBridgesByScope.set(scope, bridges);
+    return bridges;
   }
 
   /** The class an export's value is, following alias hops and a variable's
@@ -9743,11 +9788,19 @@ export class Lowerer {
       if (aliased === undefined || aliased === target) break;
       target = aliased;
     }
-    return this.classIdentityOfValue(target.valueDeclaration);
+    return this.classIdentityOfValue(target.valueDeclaration, new Set());
   }
 
-  private classIdentityOfValue(node: ts.Node | undefined): ts.ClassLikeDeclaration | null {
-    if (node === undefined) return null;
+  /** `seen` guards the initializer walk: two variable exports can reference
+   * each other (`export var A = B; export var B = A`), which is no class and
+   * must not recurse forever. A node already walked answers null. */
+  private classIdentityOfValue(
+    node: ts.Node | undefined,
+    seen: Set<ts.Node>,
+    depth = 0,
+  ): ts.ClassLikeDeclaration | null {
+    if (node === undefined || seen.has(node) || depth > 32) return null;
+    seen.add(node);
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) return node;
     if (!ts.isVariableDeclaration(node) || node.initializer === undefined) return null;
     const init = withoutParenthesesTypeWrappers(node.initializer);
@@ -9763,18 +9816,23 @@ export class Lowerer {
       target = aliased;
     }
     const value = target.valueDeclaration;
-    return value === undefined || value === node ? null : this.classIdentityOfValue(value);
+    return value === undefined || value === node
+      ? null
+      : this.classIdentityOfValue(value, seen, depth + 1);
   }
 
   /** The nearest package.json above a file, remembered per file (the walk
    * runs on every class type that reaches the twin lookup). */
   private readonly packageScopeOfFile = new Map<string, string | null>();
 
-  /** The exported classes of each package scope, built on its first twin
-   * lookup (see exportedClassByName). */
-  private readonly exportedClassesByScope = new Map<
+  /** The implementation modules of a declaration file, and the declaration
+   * bridges of each package scope: both are pure functions of the program's
+   * files, built on first use. */
+  private readonly twinImplementationModulesByFile = new Map<string, readonly ts.SourceFile[]>();
+
+  private readonly declarationBridgesByScope = new Map<
     string | null,
-    Map<string, ts.ClassLikeDeclaration | null>
+    Map<string, ts.SourceFile[]>
   >();
 
   private packageScopeOf(fileName: string): string | null {

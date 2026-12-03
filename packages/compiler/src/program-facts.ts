@@ -1038,7 +1038,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "frontend/lowering/lowerer.ts#Lowerer",
     4,
     "prefilter",
-    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units. exportedClassByName reads each package scope's export table from the program's own modules, a pure function of the program that decides whether a declaration-file class can be unified with the class its runtime export holds",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units. declarationBridgesInScope reads the program's declaration files to follow a declaration's module to the program module that implements it, a pure function of the program that decides whether a declaration-file class can be unified with the class its runtime export holds",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

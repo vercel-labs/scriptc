@@ -213,6 +213,7 @@ import {
 import { clearResolveCaches } from "./frontend/resolve.js";
 import { loadFfiProfile, type FfiProfile } from "./ffi/ffi-manifest.js";
 import { carriesDebugSources, executableLinkFeatures } from "./backend/executable-features.js";
+import { noLinkFeatures } from "./backend/native-link-info-core.js";
 import { sourceTextLoader } from "./backend/source-text-loader.js";
 import { youngNurseryRequested } from "./backend/young-nursery.js";
 import { heapCensusRequested } from "./backend/llvm/heap-census.js";
@@ -2706,30 +2707,39 @@ async function compileTracked(
 
 function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNativeFeatures {
   const features = moduleRuntimeFeatures(mod);
-  return {
+  // The key set lives once, in NativeLinkFeatures: start from the shared
+  // all-off link list and turn on what this program links, so this function
+  // spells no list of keys of its own.
+  const out: EarlyLibraryNativeFeatures = {
+    ...noLinkFeatures(),
     backend,
-    regex: features.regex,
-    assert: features.assert,
-    inspect: features.inspect,
-    symbol: features.symbol,
-    bigint: features.bigint,
-    searchParams: features.searchParams,
-    emitter: features.emitter,
-    zlib: features.zlib,
-    x509: features.x509,
-    copying: features.copying,
-    textDecoderLegacy: features.legacyTextDecoder,
-    bigintBytes: features.bigintBytes,
-    dynInvoke: features.dynInvoke,
-    ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
-    ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
-    ...(features.dynBuffer ? { dynBuffer: true } : {}),
-    ...(features.dynTier ? { dynTier: true } : {}),
-    ...(features.hostAbsentGlobals ? { hostAbsentGlobals: true } : {}),
     mutableBuffers: features.mutableBuffers,
     fnMemberProps: features.fnMemberProps,
-    ...(mod.lib?.identity !== undefined ? { buildId: mod.lib.identity.buildId } : {}),
   };
+  out.regex = features.regex;
+  out.assert = features.assert;
+  out.inspect = features.inspect;
+  out.symbol = features.symbol;
+  out.bigint = features.bigint;
+  out.searchParams = features.searchParams;
+  out.emitter = features.emitter;
+  out.zlib = features.zlib;
+  out.x509 = features.x509;
+  out.copying = features.copying;
+  out.textDecoderLegacy = features.legacyTextDecoder;
+  out.bigintBytes = features.bigintBytes;
+  out.dynInvoke = features.dynInvoke;
+  if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.arrJoinStr) out.arrJoinStr = true;
+  if (features.dynBuffer) out.dynBuffer = true;
+  if (features.dynTier) out.dynTier = true;
+  if (features.hostAbsentGlobals) out.hostAbsentGlobals = true;
+  // assert.ifError's inspect table: the archive compiles the
+  // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and its initializer calls
+  // scr_inspect_install(), without a constructor.
+  if (features.assertIfErrorDyn) out.assertIfErrorDyn = true;
+  if (mod.lib?.identity !== undefined) out.buildId = mod.lib.identity.buildId;
+  return out;
 }
 
 async function compileLibraryNative(

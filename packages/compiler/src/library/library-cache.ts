@@ -99,6 +99,9 @@ export interface EarlyLibraryNativeFeatures {
    * inside the archive, so the library selects the same build the
    * executable lane does. */
   fnMemberProps: boolean;
+  /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
+   * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
+  assertIfErrorDyn?: boolean;
   /** Volatile exact-source build identity emitted from the tiny identity TU. */
   buildId?: string;
 }

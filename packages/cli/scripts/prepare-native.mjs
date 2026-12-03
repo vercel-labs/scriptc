@@ -10,7 +10,7 @@ export function prepareNativeCommand(directory) {
   // Installation replaces this placeholder with the platform executable.
   writeFileSync(
     join(bin, "scriptc.exe"),
-    "echo 'scriptc: native installation is incomplete; enable install scripts and reinstall scriptc' >&2\nexit 1\n",
+    "echo 'scriptc: native installation is incomplete because its install script did not run. pnpm 10 and later skip dependency build scripts by default: run pnpm approve-builds and select scriptc, or add scriptc to pnpm.onlyBuiltDependencies in package.json and run pnpm rebuild scriptc.' >&2\nexit 1\n",
     { mode: 0o755 },
   );
   rmSync(join(bin, "scriptc.exe.json"), { force: true });

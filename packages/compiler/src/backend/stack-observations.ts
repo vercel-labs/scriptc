@@ -48,6 +48,12 @@ const STACK_READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "insp.format",
   "insp.formatSnapshot",
   "insp.formatWithOptions",
+  // The remaining renderers that inspect an error: %o's showHidden walk,
+  // %s of a checked-dynamic value, and the runtime formatter a format
+  // string picked at run time takes.
+  "insp.dynHidden",
+  "insp.dynFormatS",
+  "insp.formatList",
 ]);
 
 /** Intrinsics that read a captured stack trace: console.trace prints the

@@ -28,6 +28,13 @@ async function across() {
 const thrown = await across();
 console.log("across", JSON.stringify(inspect(thrown).split("\n")[0]), inspect(thrown).includes("\n    at "));
 
+// %o renders with showHidden and %s inspects an object argument; an error
+// keeps its frames through both, as it does through inspect.
+const shown = format("%o", fresh);
+console.log("o", JSON.stringify(shown.split("\n")[0]), shown.includes("\n    at "));
+const shownS = format("%s", fresh);
+console.log("s", JSON.stringify(shownS.split("\n")[0]), shownS.includes("\n    at "));
+
 // The console channels' exact text for an error whose stack has no frames.
 const cleared = new Error("cleared");
 cleared.stack = "";

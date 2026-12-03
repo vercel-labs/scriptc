@@ -35,8 +35,11 @@ test(
     expect(llvm).not.toContain("cannot be adopted as the key type");
     // The archive links the adoption unit: the symbol is defined by one of
     // its own objects (the probe below links the archive without an extra
-    // adoption library).
-    expect(execFileSync("nm", [archive], { encoding: "utf8" })).toMatch(/\bT scr_dyn_adopt_key\b/);
+    // adoption library). Mach-O `nm` prefixes C symbols with an underscore,
+    // so the definition reads `T _scr_dyn_adopt_key` on macOS.
+    expect(execFileSync("nm", [archive], { encoding: "utf8" })).toMatch(
+      /\bT _?scr_dyn_adopt_key\b/,
+    );
 
     // The built library's answer, compared with Node's answer for the same
     // program: the same object added twice is one Set key.

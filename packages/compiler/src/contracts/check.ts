@@ -1117,7 +1117,14 @@ class Int32Contracts {
         const items: number[] = [];
         let ok = true;
         for (const element of value.elems) {
-          if (element.kind !== "numLit" || !Number.isSafeInteger(element.value)) {
+          // A negative zero is a distinct value Node keeps through
+          // Math.min/Math.max; Int32 cannot represent it, so the array is
+          // not an int32 source (the store needs an explicit '| 0').
+          if (
+            element.kind !== "numLit" ||
+            !Number.isSafeInteger(element.value) ||
+            Object.is(element.value, -0)
+          ) {
             ok = false;
             break;
           }

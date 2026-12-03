@@ -163,3 +163,27 @@ console.log(echo("5" as any));
     ),
   ).toBe(true);
 });
+
+test("a module array containing -0 is not an int32 source", async () => {
+  const { result } = await build(`${contract}
+const m = [-0, 1];
+let x: Int32 = Math.min(...m);
+console.log(Object.is(x, -0), 1 / x);
+`);
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  // -0 is a distinct value Node keeps through Math.min; Int32 cannot
+  // represent it, so the array is refused as a source instead of being
+  // converted to 0.
+  expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toContain("SC7002");
+});
+
+test("a module array of int32s stays a Math.min/Math.max source", async () => {
+  const stdout = await run(`${contract}
+const m = [3, 5];
+let lo: Int32 = Math.min(...m);
+let hi: Int32 = Math.max(...m);
+console.log(lo, hi);
+`);
+  expect(stdout).toBe("3 5\n");
+});

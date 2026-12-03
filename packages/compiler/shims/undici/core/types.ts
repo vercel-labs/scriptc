@@ -3,6 +3,7 @@
 // shim implements; test/package-shims/undici-types.test.ts checks them
 // against the installed 5.x and 7.x declarations.
 import type { Socket } from "node:net";
+import type { Readable } from "node:stream";
 import type { PeerCertificate } from "node:tls";
 import type { Dispatcher } from "./dispatcher.ts";
 
@@ -13,9 +14,14 @@ export type IncomingHttpHeaders = Record<string, string | string[] | undefined>;
  * [name, value, ...] array. */
 export type UndiciHeaders = Record<string, string | string[] | undefined> | string[] | null;
 
-/** The payloads the shim writes. Streams, iterables, Blob and FormData
- * bodies are outside the implemented subset. */
-export type RequestBody = string | Buffer | Uint8Array | null;
+/** The payloads the shim writes: strings and bytes with a known length,
+ * and a Node Readable written as a stream (undici's own declarations take
+ * `Readable` here). At run time any async iterable of bytes or strings is
+ * streamed too; the request path checks the protocol on the untyped
+ * value, so a JavaScript caller may pass one where the declarations ask
+ * for a Readable. Blob and FormData bodies are outside the implemented
+ * subset. */
+export type RequestBody = string | Buffer | Uint8Array | Readable | null;
 
 /** undici's Dispatcher.DispatchOptions. The method is any string, as it
  * is in 7.x's declarations (5.x's name nine). A dispatcher typed by a
@@ -28,8 +34,9 @@ export interface DispatchOptions {
   path: string;
   method: string;
   /** undici-types declare streams and FormData here beside strings and
-   * bytes; what is sent is RequestBody, and any other value is refused
-   * where the request is made (request.ts). */
+   * bytes; strings, bytes and async iterables are sent (a streamed body
+   * with chunked framing), and any other value is refused where the
+   * request is made (request.ts). */
   body?: unknown;
   headers?: UndiciHeaders;
   idempotent?: boolean;
@@ -130,7 +137,9 @@ export interface ConnectorBuildOptions {
   maxVersion?: string;
   ciphers?: string;
   crl?: string | Buffer | (string | Buffer)[];
-  ALPNProtocols?: string[] | Uint8Array[];
+  /* node:tls also takes the already-encoded, length-prefixed list as one
+   * Buffer/Uint8Array; undici forwards it to tls.connect unchanged. */
+  ALPNProtocols?: string[] | Uint8Array[] | Uint8Array;
   localAddress?: string;
   /** any other field of the connect record is forwarded too */
   [option: string]: unknown;

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/response-body-empty-stream-order.mjs"
+ ],
+ "diags": []
+}

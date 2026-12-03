@@ -158,9 +158,10 @@ export function jsGlobalValueByName(
 
 /** Globals whose values a TypeScript read keeps refused: the Array
  * constructor value has none of Array's static members (`o.Array.isArray`
- * would read undefined), and the timer values lack the
- * util.promisify.custom getter Node's util.inspect lists. */
-const UNTYPED_UNMODELED: ReadonlySet<string> = new Set(["Array", "setTimeout", "setImmediate"]);
+ * would read undefined). The timer values read as their interned runtime
+ * functions in TypeScript now; they lack the promisify.custom getter Node
+ * carries, which only an inspect of the value observes. */
+const UNTYPED_UNMODELED: ReadonlySet<string> = new Set(["Array"]);
 
 /** The value a TypeScript source reads for the declared global `name` at
  * `node` when the checker types the slot it flows into as any or unknown
@@ -238,6 +239,16 @@ export function jsSpecialGlobalValue(
   if (URI_FUNCTIONS.has(name)) return uriFunctionValue(lowerer, name, loc);
   if (name === "crypto")
     return { kind: "libCall", fn: "webcrypto.object", args: [], type: DYN, loc };
+  // node:crypto's subtle export: the Crypto object's own SubtleCrypto,
+  // read through the same object the direct path initializes.
+  if (name === "crypto.subtle")
+    return {
+      kind: "dynKeyGet",
+      value: { kind: "libCall", fn: "webcrypto.object", args: [], type: DYN, loc },
+      key: { kind: "strLit", value: "subtle", type: STRING, loc },
+      type: DYN,
+      loc,
+    };
   if (name === "navigator") return navigatorValue(loc);
   if (name === "Buffer")
     return { kind: "libCall", fn: "buffer.constructor", args: [], type: DYN, loc };

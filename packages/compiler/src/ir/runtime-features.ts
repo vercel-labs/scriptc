@@ -1202,6 +1202,9 @@ export const PKI_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "crypto.x509PublicKey",
   "crypto.x509Verify",
   "crypto.x509CheckPrivateKey",
+  /* The certificate's dynamic handle answers publicKey, verify and
+   * checkPrivateKey through this unit too. */
+  "crypto.x509Dyn",
   "crypto.spkacVerify",
   "crypto.spkacChallenge",
   "crypto.spkacPublicKey",
@@ -2317,6 +2320,7 @@ const RUNTIME_FEATURE_RULES = {
       "buffer.byteLenValue",
       "buffer.allocValue",
       "fs.realpathValue",
+      "fsp.realpathDyn",
       "buffer.constructor",
       "buffer.installValue",
       "buffer.staticValue",
@@ -2502,6 +2506,15 @@ const RUNTIME_FEATURE_RULES = {
    * none of the stream unit the bridge needs. */
   httpBodyIter: rule({
     fns: ["http.reqBodyStream"],
+  }),
+  /** assert.ifError renders a non-Error value with util.inspect's defaults.
+   * The inspect unit installs its scr_insp_dyn entry through a constructor
+   * only in the SCR_ASSERT_INSPECT_OPS build: that constructor keeps the
+   * whole dyn renderer alive through --gc-sections, so every other program
+   * (a console.log record, the regex class) links the inspected unit
+   * without it and none of the dyn tier. */
+  assertIfErrorDyn: rule({
+    fns: ["assert.ifErrorDyn"],
   }),
   /** util.debounce and util.throttle (scr_util_timing.c). */
   utilTiming: rule({ fns: ["util.debounce", "util.throttle"] }),
@@ -2887,6 +2900,11 @@ const RUNTIME_FEATURE_RULES = {
           node.executor.type.params[1].params[0] !== undefined &&
           node.executor.type.params[1].params[0].kind === "dyn"
         );
+      /* Promise.reject with a checked-dynamic reason: the reason rides the
+       * promise's REF payload and the default unhandled-rejection report
+       * renders it through this build's scr_urj_reason_text. */
+      if (node.kind === "intrinsic" && node.name === "promise.reject")
+        return node.args[0] !== undefined && node.args[0].type.kind === "dyn";
       if (node.kind !== "promiseWithResolvers" || node.type.kind !== "record") return false;
       const shape = tables().records.get(node.type.shapeId);
       const promT = shape?.fields.find((f) => f.name === "promise")?.type;
@@ -2979,6 +2997,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.x509RawDer",
       "crypto.x509RawStr",
       "crypto.x509RawDyn",
+      "crypto.x509Dyn",
+      "crypto.x509IsDyn",
       "crypto.x509SerialNumber",
       "crypto.x509SignatureAlgorithm",
       "crypto.x509SignatureAlgorithmOid",
@@ -3184,6 +3204,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     httpSignal: false,
     dynSignalKey: false,
     httpBodyIter: false,
+    assertIfErrorDyn: false,
     utilTiming: false,
     utilMarkPromiseAsHandled: false,
     utilTraceSigInt: false,

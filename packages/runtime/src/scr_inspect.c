@@ -2240,12 +2240,12 @@ static ScrStr *insp_improve_stack(const ScrStr *text, const char *name, size_t n
   if (display == NULL || name_len == 0 || name_len < 5 ||
       memcmp(name + name_len - 5, "Error", 5) != 0 ||
       text->len < name_len || memcmp(text->data, name, name_len) != 0)
-    return scr_str_retain(text);
+    return scr_str_retain((ScrStr *)text);
   bool boundary = text->len == name_len ||
                   text->data[name_len] == ':' || text->data[name_len] == '\n';
-  if (!boundary) return scr_str_retain(text);
+  if (!boundary) return scr_str_retain((ScrStr *)text);
   if (display_len == name_len && memcmp(display, name, display_len) == 0)
-    return scr_str_retain(text);
+    return scr_str_retain((ScrStr *)text);
   InspBuf out = {0};
   ib_bytes(&out, display, display_len);
   if (scr_str_find_bytes(display, display_len, name, name_len) == NULL) {
@@ -4656,7 +4656,7 @@ ScrStr *scr_insp_custom_result(ScrDyn *result, double recurse, double depth) {
 /* A custom function's string result: each newline followed by the
  * current indentation. +1. */
 ScrStr *scr_insp_custom_text(ScrStr *text) {
-  if (!memchr(text->data, '\n', text->len)) return scr_str_retain(text);
+  if (!memchr(text->data, '\n', text->len)) return scr_str_retain((ScrStr *)text);
   InspBuf out = {0};
   for (size_t i = 0; i < text->len; i++) {
     ib_char(&out, text->data[i]);
@@ -5007,13 +5007,19 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
   return ib_take(&indented);
 }
 
-/* assert.ifError reaches util.inspect's defaults through scr_optional.h
- * (a program links this unit only when one of its features needs it). */
+/* assert.ifError reaches util.inspect's defaults through scr_optional.h.
+ * The constructor that installs the entry keeps scr_insp_dyn and its dyn
+ * renderer reachable across --gc-sections, so only the build a program
+ * using assert.ifError selects has it: every other program (a console.log
+ * of records, the regex class, which links this unit too) keeps the
+ * default object with no constructor, and the dyn tier with it drops. */
+#ifdef SCR_ASSERT_INSPECT_OPS
 static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
 
 __attribute__((constructor)) static void scr_inspect_install(void) {
   scr_optional_inspect = &scr_inspect_ops;
 }
+#endif
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);

@@ -23,11 +23,7 @@ import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-f
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
 import { bindingSource } from "../binding-source.js";
 import type { Lowerer } from "./lowerer.js";
-import {
-  sharedInitFlagStores,
-  sharedModulePlans,
-  sharedModuleRegistrations,
-} from "./lower-shared-modules.js";
+import { sharedModulePlans, sharedModuleRegistrations } from "./lower-shared-modules.js";
 import { dirname as dirnamePath, resolve as resolvePath } from "node:path";
 import {
   packageNameOfPath,
@@ -87,6 +83,7 @@ import {
   splitRequireBindingOf,
   splitRequireBindingOfIdent,
   wholeExportSymbolOfModule,
+  cjsDynamicExportStorage,
 } from "./cjs-inline-require.js";
 import {
   isCjsExportsIdentifier,
@@ -166,6 +163,7 @@ import {
   isVarDeclared,
   numericIteratorSourceOf,
   provenanceElidedConstDecl,
+  rawCallAnswer,
   stdlibBufferVarAlias,
 } from "./lower-stmts.js";
 import { objectFactoryGlobalType } from "./object-factory-new.js";
@@ -731,6 +729,7 @@ export function collectProgram(lowerer: Lowerer, parts: FileParts[]): void {
   }
   markCycleEarlyBindings(lowerer);
   markRequireEarlyBindings(lowerer);
+  relaxPreCallModuleConstants(lowerer);
   lowerer.globalsCollected = true;
 }
 
@@ -4160,6 +4159,25 @@ export function collectGlobals(
               ? inferredEvolvingLetType(lowerer, decl)
               : null;
           if (evolvedGlobal) type = evolvedGlobal;
+          // A MODULE-LEVEL JavaScript binding initialized by a call whose
+          // callee answers a raw JS value (`var out = process(u)`, where
+          // `process` returns an array literal holding a reused binding)
+          // holds whatever the call answered. The checker inferred its
+          // union from the callee's spelling; a typed slot converts on
+          // extraction (`out[0]` throws "expected number at $[0]" where
+          // Node reads the element). lowerVarDecl applies the same rule to
+          // locals (rawCallAnswer).
+          if (
+            isJsSourceFile(sf) &&
+            !lowerer.checkedJsFile(sf) &&
+            !decl.type &&
+            !hasJsTypeAnnotation(decl) &&
+            ts.isIdentifier(decl.name) &&
+            nameNode === decl.name &&
+            decl.initializer !== undefined &&
+            rawCallAnswer(lowerer, decl.initializer)
+          )
+            type = DYN;
           if (
             isJsSourceFile(sf) &&
             !decl.type &&
@@ -4405,6 +4423,16 @@ export function collectGlobals(
               "initialize let or const TextEncoder/TextDecoder bindings at their declaration",
             );
           }
+          // A JS binding that copies a CommonJS member the exporter holds as
+          // a checked-dynamic value takes that same value: its own writes
+          // must land on the exporter's object.
+          if (
+            isJsSourceFile(sf) &&
+            decl.initializer !== undefined &&
+            ts.isPropertyAccessExpression(decl.initializer) &&
+            cjsDynamicExportStorage(lowerer, decl.initializer, true) !== null
+          )
+            type = DYN;
           const symbol = lowerer.checker.getSymbolAtLocation(nameNode);
           // Merged `var` redeclarations (`var y = 1; ...; var y = 2;` —
           // one symbol) register exactly one global; later declarations
@@ -4557,7 +4585,7 @@ function registerRequireDeclBindings(
   // a done flag; lowerRequireDeclaration sets it once the require returns.
   if (
     ts.isIdentifier(decl.name) &&
-    (list.flags & ts.NodeFlags.Const) !== 0 &&
+    (list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0 &&
     isJsSourceFile(sf) &&
     decl.initializer !== undefined &&
     requireSpecOf(decl.initializer) !== null
@@ -5329,7 +5357,6 @@ export function lowerFileInit(
         stmt,
         deferred ? [deferred] : lowerer.lowerStmts([stmt]),
       );
-      if (lowerer.sharedInitFlags.size > 0) stmtIr.push(...sharedInitFlagStores(lowerer, stmt));
       // Mixin instantiations created while THIS statement lowered (a class
       // expression's heritage is such a call) evaluate at this statement,
       // so their declaration-time code lands here, before the statement's
@@ -5755,4 +5782,69 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...(isAsync ? { async: true as const } : {}),
     loc,
   };
+}
+
+/** A module-level `const`/`let` declared among the statements before the
+ * first one that can run code, initialized by a function literal or a
+ * literal, is initialized before any call into its module can observe it:
+ * imports finish before the body starts, nothing in the module runs earlier,
+ * and the import cycle machinery already keeps a check for a binding a cycle
+ * can reach (its `initFlag`). Such a binding needs no TDZ sentinel — no read
+ * can throw the ReferenceError — so a NoThrow function may read it. */
+function relaxPreCallModuleConstants(lowerer: Lowerer): void {
+  for (const sf of lowerer.programSourceFiles) {
+    let runsCode = false;
+    for (const stmt of sf.statements.nodes) {
+      if (runsCode) break;
+      const pure = pureModuleInitializerDeclarations(lowerer, stmt);
+      if (pure === null) {
+        runsCode = true;
+        continue;
+      }
+      for (const decl of pure) {
+        if (!ts.isIdentifier(decl.name)) continue;
+        const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
+        if (symbol === undefined) continue;
+        const global = lowerer.globalsBySymbol.get(symbol);
+        if (global === undefined || global.tdz === undefined || global.initFlag !== undefined)
+          continue;
+        delete (global as { tdz?: true }).tdz;
+      }
+    }
+  }
+}
+
+/** The declarations of a module statement that only create values, all of
+ * them from a function literal or a literal; null when the statement can run
+ * code (any other statement, or one declaration that calls out). */
+function pureModuleInitializerDeclarations(
+  lowerer: Lowerer,
+  stmt: ts.Statement,
+): readonly ts.VariableDeclaration[] | null {
+  if (
+    ts.isImportDeclaration(stmt) ||
+    ts.isFunctionDeclaration(stmt) ||
+    ts.isInterfaceDeclaration(stmt) ||
+    ts.isTypeAliasDeclaration(stmt)
+  )
+    return [];
+  if (!ts.isVariableStatement(stmt)) return null;
+  const out: ts.VariableDeclaration[] = [];
+  for (const decl of stmt.declarationList.declarations.nodes) {
+    if (decl.initializer === undefined) continue;
+    let e = decl.initializer;
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    const pure =
+      ts.isArrowFunction(e) ||
+      ts.isFunctionExpression(e) ||
+      ts.isStringLiteralLike(e) ||
+      ts.isNumericLiteral(e) ||
+      e.kind === ts.SyntaxKind.TrueKeyword ||
+      e.kind === ts.SyntaxKind.FalseKeyword ||
+      e.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(e) && stdlibGlobalNameOf(lowerer, e) === "undefined");
+    if (!pure) return null;
+    out.push(decl);
+  }
+  return out;
 }

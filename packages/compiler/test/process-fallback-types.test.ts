@@ -40,7 +40,10 @@ test("bundled declarations accept the uncaughtException shapes @types/node accep
     entry,
     [
       'process.on("uncaughtException", (err: unknown, origin: "uncaughtException" | "unhandledRejection") => console.log(typeof err, origin));',
-      'process.on("uncaughtException", (err: Error, origin: "uncaughtException" | "unhandledRejection") => console.log(err.message, origin));',
+      'const onError = (err: Error, origin: "uncaughtException" | "unhandledRejection"): void => console.log(err.message, origin);',
+      'process.on("uncaughtException", onError);',
+      'process.off("uncaughtException", onError);',
+      'process.removeListener("uncaughtException", onError);',
       'process.once("uncaughtExceptionMonitor", (err: Error, origin: "uncaughtException" | "unhandledRejection") => console.log(err.message, origin));',
       "",
     ].join("\n"),

@@ -695,6 +695,10 @@ declare var process: {
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
+  off(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
   /* removeListener IS off — Node aliases them; both lower identically. */
   removeListener(
     event: NodeJS.Signals,
@@ -715,6 +719,10 @@ declare var process: {
   removeListener(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  removeListener(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
   /* emitWarning — Node's full grammar (string or Error warning; type/
    * ctor/options second; code/ctor third). */

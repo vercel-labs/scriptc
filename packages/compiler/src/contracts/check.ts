@@ -1167,7 +1167,16 @@ class Int32Contracts {
           const arg = args[i - offset];
           if (i < offset) return;
           if (arg === undefined) fail(note, null, at, "a call passes no argument for");
-          else if (!int32(arg)) fail(note, arg, arg.loc, "the argument for");
+          // A public Int32 parameter accepts a plain number: the call edge
+          // converts it with ToInt32. Only a value that is not a number
+          // needs changing.
+          else if (arg.type.kind !== "f64")
+            c.report(
+              "SC7002",
+              arg.loc,
+              `the argument for '${note.name}' (Int32) is not a number: '${c.text(arg.loc)}'`,
+              "pass a number (Int32 converts it with ToInt32 at the boundary), or remove Int32 from the parameter",
+            );
         });
       };
       const incDecStored = (e: IrExpr, prefix: boolean, op: "+" | "-"): boolean => {

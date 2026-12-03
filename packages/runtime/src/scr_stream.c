@@ -1791,6 +1791,16 @@ static void scr_stream_next_wake_job(ScrClosure *job) {
 static void scr_stream_settle_next_waiter(ScrStream *s) {
   ScrStreamState *st = s->st;
   if (!st->r.next_waiter || st->r.next_reading) return;
+  if (st->destroyed && st->destroy_cb != NULL && !st->close_scheduled &&
+      !st->error_scheduled) {
+    /* A destroy hook that has not called its callback back yet may still
+     * report an error of its own: Node's iterator waits for the eos
+     * 'error'/'close' the callback precedes, so a destroy() with no
+     * argument is not a premature close until the hook has answered.
+     * Once the callback has scheduled its close/error tick the answer is
+     * in and the waiter settles below. */
+    return;
+  }
   if (st->errored && !st->error_emitted) {
     /* Node's iterator learns of the error from its eos 'error' listener,
      * after the listeners registered before it: the waiter rejects once
@@ -1844,6 +1854,19 @@ static void scr_stream_settle_next_waiter(ScrStream *s) {
        * the loop reads readableEnded/destroyed true. */
       scr_stream_end_readable(s);
       scr_st_tick(s, SCR_ST_NEXT_EOF, NULL, NULL);
+      return;
+    }
+    if (!st->r.ended) {
+      /* Node's iterator reports a readable destroyed before its end as the
+       * eos premature close; destroy(err) reached the errored branch above. */
+      ScrPromise *w = st->r.next_waiter;
+      st->r.next_waiter = NULL;
+      ScrError *err = scr_stream_mkerr("ERR_STREAM_PREMATURE_CLOSE", "Premature close");
+      scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
+                    scr_error_trace_arg());
+      scr_error_release(err);
+      scr_promise_reject_pending(w);
+      scr_promise_release(w);
       return;
     }
     ScrPromise *w = st->r.next_waiter;
@@ -8595,6 +8618,26 @@ void scr_stream_destroy_done(ScrStream *s, ScrError *err /*moves*/) {
   if (!st->close_scheduled) {
     st->close_scheduled = true;
     scr_st_tick(s, SCR_ST_CLOSE, NULL, NULL);
+  }
+  /* The hook's answer decides a parked iterator now: its error through the
+   * queued 'error' tick, a swallowed destroy(err) at once, or the premature
+   * close a clean callback leaves. A stream torn down without a destroy hook
+   * keeps its old close-tick path (do_destroy/run_destroy) untouched. */
+  if (!scr_exc_pending()) {
+    if (!err && st->errored && !st->error_emitted && !st->error_scheduled) {
+      ScrPromise *w = st->r.next_waiter;
+      if (w != NULL && !st->r.next_reading) {
+        st->r.next_waiter = NULL;
+        st->next_err_consumed = true;
+        st->r.next_open = false;
+        scr_throw_obj(scr_error_retain(st->errored), &scr_error_retain_v,
+                      &scr_error_release_v, scr_error_trace_arg());
+        scr_promise_reject_pending(w);
+        scr_promise_release(w);
+      }
+    } else {
+      scr_stream_settle_next(s);
+    }
   }
 }
 

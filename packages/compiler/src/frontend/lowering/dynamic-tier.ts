@@ -25,6 +25,7 @@ import {
   type DynamicTierPackageCount,
   type HotReason,
   type UntypedCause,
+  type UntypedConstruct,
 } from "../../diagnostics/dynamic-tier.js";
 import type { IrExpr, IrFunction, IrModule, IrStmt, SrcLoc } from "../../ir/ir.js";
 import {
@@ -46,6 +47,8 @@ export interface HotDynamicFunction {
   /** Dynamic operations inside the function's loops. */
   loopOperations: number;
   cause: UntypedCause;
+  /** The source construct the named dynamic operation came from. */
+  construct: UntypedConstruct | null;
 }
 
 export interface DynamicFunctionFact {
@@ -267,15 +270,10 @@ function nodeCause(lowerer: Lowerer, n: ts.Node): UntypedCause | null {
   return id === null ? null : identifierCause(lowerer, id);
 }
 
-/** Why the dynamic operation at `loc` has no static type, or null when
- * the source does not say. The site's own subexpressions are asked first
- * (the operand of a dynamic `for...of`), then its ancestors. */
-function causeAt(lowerer: Lowerer, loc: SrcLoc): UntypedCause | null {
-  return causeSiteAt(lowerer, loc)?.cause ?? null;
-}
-
-/** causeAt, with the node that names the cause (none for an untyped
- * JavaScript file). */
+/** Why the dynamic operation at `loc` has no static type, and the node
+ * that names the cause (none for an untyped JavaScript file). The site's
+ * own subexpressions are asked first (the operand of a dynamic
+ * `for...of`), then its ancestors. */
 function causeSiteAt(
   lowerer: Lowerer,
   loc: SrcLoc,
@@ -306,14 +304,77 @@ function causeSiteAt(
   return found;
 }
 
-/** The first cause the function's dynamic operations name, loop sites
- * first, or null when none names one. */
-function causeOf(lowerer: Lowerer, sites: readonly { loc: SrcLoc }[]): UntypedCause | null {
+/** The first dynamic operation whose source names an untyped cause, loop
+ * sites first, with the site and the node the cause search named. */
+function namedCause(
+  lowerer: Lowerer,
+  sites: readonly { loc: SrcLoc }[],
+): { site: { loc: SrcLoc }; cause: UntypedCause; node?: ts.Node } | null {
   for (const site of sites) {
-    const cause = causeAt(lowerer, site.loc);
-    if (cause !== null) return cause;
+    const found = causeSiteAt(lowerer, site.loc);
+    if (found !== null) return { site, ...found };
   }
   return null;
+}
+
+/** The checked type of `node` as the warning spells it. */
+function typeText(lowerer: Lowerer, node: ts.Node): string {
+  const text = lowerer.checker.typeToString(lowerer.checker.getTypeAtLocation(node));
+  return text.length > 48 ? `${text.slice(0, 45)}...` : text;
+}
+
+/** The first property or element access in `root`, in source order: the
+ * value a loop's condition reads is usually the untyped one. */
+function firstAccess(
+  root: ts.Node,
+): ts.PropertyAccessExpression | ts.ElementAccessExpression | null {
+  let found: ts.PropertyAccessExpression | ts.ElementAccessExpression | null = null;
+  const walk = (n: ts.Node): void => {
+    if (found !== null) return;
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+      found = n;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(root);
+  return found;
+}
+
+/** The source construct the named dynamic operation came from: the loop it
+ * runs in (with the type of the value that loop reads) or the operation's
+ * own shape. */
+function constructAt(
+  lowerer: Lowerer,
+  loc: SrcLoc,
+  cause: UntypedCause | null,
+  causeNode: ts.Node | undefined,
+): UntypedConstruct | null {
+  const sf = lowerer.program.getSourceFile(loc.file);
+  if (sf === undefined) return null;
+  const node = nodeAt(sf, loc.start, loc.end);
+  // An untyped JavaScript file has no type annotations: every value a loop
+  // reads there is `any`.
+  const anyFile = cause?.kind === "javascript";
+  for (let n: ts.Node | undefined = node; n !== undefined && n !== sf; n = n.parent) {
+    if (ts.isForOfStatement(n))
+      return { kind: "for-of", type: anyFile ? "any" : typeText(lowerer, n.expression) };
+    if (ts.isForStatement(n) || ts.isWhileStatement(n) || ts.isDoStatement(n)) {
+      const access = firstAccess(n);
+      const source = anyFile ? null : access !== null ? access.expression : (causeNode ?? node);
+      const type = source === null ? "any" : typeText(lowerer, source);
+      return { kind: ts.isForStatement(n) ? "for" : "while", type };
+    }
+    if (ts.isFunctionLike(n)) break;
+  }
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+    return { kind: "property", type: typeText(lowerer, node.expression) };
+  if (ts.isCallExpression(node) || ts.isNewExpression(node))
+    return { kind: "call", type: typeText(lowerer, node.expression) };
+  if (ts.isObjectLiteralExpression(node)) return { kind: "object-literal" };
+  if (ts.isArrayLiteralExpression(node)) return { kind: "array-literal" };
+  const id = causeNode === undefined ? null : rootIdentifier(causeNode);
+  return id === null ? null : { kind: "operation", type: typeText(lowerer, id) };
 }
 
 /** Generated functions (see scanDynamicTier), after any module prefix. */
@@ -369,7 +430,8 @@ export function scanDynamicTier(lowerer: Lowerer, module: IrModule): DynamicTier
     // operations without a static lowering would stay dynamic with more types.
     const looped = new Set(inLoops.map((s) => `${s.loc.file}:${s.loc.start}:${s.loc.end}`));
     const rest = sites.filter((s) => !looped.has(`${s.loc.file}:${s.loc.start}:${s.loc.end}`));
-    const cause = causeOf(lowerer, [...inLoops, ...rest]);
+    const named = namedCause(lowerer, [...inLoops, ...rest]);
+    const cause = named?.cause ?? null;
     // A top level that is dynamic only because the code it runs calls a
     // dynamic function would stay dynamic until that function is fixed; strict
     // mode already fails on the function, so the top level is named only when
@@ -385,6 +447,7 @@ export function scanDynamicTier(lowerer: Lowerer, module: IrModule): DynamicTier
       hot: reason,
       loopOperations: inLoops.length,
       cause,
+      construct: named === null ? null : constructAt(lowerer, named.site.loc, cause, named.node),
     });
   }
   const rank = { loop: 0, "called-in-loop": 1, recursive: 2 } as const;
@@ -469,12 +532,13 @@ export function dynamicTierWarnings(
     const line = sf === undefined ? 0 : ts.getLineAndCharacterOfPosition(sf, loc.start).line + 1;
     return `${relative(root, loc.file) || loc.file}:${line}`;
   };
-  const entry = (f: DynamicFunctionFact) => ({
+  const entry = (f: DynamicFunctionFact, construct?: UntypedConstruct) => ({
     name: displayName(lowerer, f),
     where: where(f.loc),
     loc: f.loc,
     cause: f.cause,
     hot: f.hot,
+    ...(construct === undefined ? {} : { construct }),
   });
   const first = report.hot[0];
   const top = report.all[0];
@@ -482,12 +546,16 @@ export function dynamicTierWarnings(
     hot:
       first === undefined
         ? null
-        : dynamicTierDiag(report.hot.map(entry), report.packages, first.loc),
+        : dynamicTierDiag(
+            report.hot.map((f) => entry(f, f.construct ?? undefined)),
+            report.packages,
+            first.loc,
+          ),
     strict:
       top === undefined && report.packages.length === 0
         ? null
         : strictDynamicTierDiag(
-            report.all.map(entry),
+            report.all.map((f) => entry(f)),
             report.packages,
             top?.loc ?? {
               file: lowerer.moduleOrder[0]?.fileName ?? module.sourceFile,

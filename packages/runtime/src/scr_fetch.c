@@ -98,8 +98,6 @@ struct SfCollector {
    * none). The type is read from it when the read settles, as the body
    * readers do: a Content-Type set after the call applies. */
   SfHeaders *blob_headers;
-  /* The body already held every byte it will have when the read began. */
-  bool buffered;
 };
 
 static SfHeaders *sf_headers_retain(SfHeaders *h);
@@ -146,11 +144,6 @@ struct SfStream {
   /* A zero high-water mark (a TransformStream's readable side): pull only
    * while a read is pending. */
   bool hwm_zero;
-  /* Built from bytes the constructor already held (a string, Blob,
-   * ArrayBuffer or JSON body) rather than produced over time by a source:
-   * Node's buffered read path settles such a body a job after the chunks
-   * are handed over. */
-  bool buffered_body;
   ScrDyn *error;
   SfReader *reader;       /* owned while locked */
   SfCollector *collector; /* owned while a body reader is active */
@@ -1891,22 +1884,14 @@ static void sf_collector_settle_drop(void *ctx) {
 static const ScrPromiseReaction sf_collector_settle = {
     sf_collector_settle_react, sf_collector_settle_drop};
 
-/* A buffered body (one the constructor already held the bytes of) keeps
- * Node's buffered ordering: its read settles a job after the chunks are
- * handed over. A body produced over time settles where its last chunk is
- * processed, as Node's reader does — an extra job there would put
- * `new Response(stream).text()` behind the writer's own close
- * continuation, which Node settles it ahead of. The queue is FIFO either
- * way, so reads keep the order their bodies completed in. */
+/* A body reader awaits the body's stream before it builds its value, so a
+ * read settles one microtask after the body's last chunk, and a blob()
+ * reads the Content-Type at that settle. The completion job runs there;
+ * the queue is FIFO, so reads keep the order their bodies completed in. */
 static void sf_collector_finish(SfStream *s) {
   SfCollector *c = s->collector;
   if (!c) return;
   s->collector = NULL;
-  if (!c->buffered) {
-    sf_collector_settle_react(c, NULL);
-    sf_collector_free(c);
-    return;
-  }
   ScrPromise *hop = scr_promise_new();
   scr_promise_fulfill_void(hop);
   scr_promise_react(hop, &sf_collector_settle, c);
@@ -2953,12 +2938,6 @@ static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_head
   c->held_stream = sf_stream_retain(s);
   c->mode = mode;
   c->blob_headers = blob_headers ? sf_headers_retain(blob_headers) : NULL;
-  /* Node's buffered path answers a read whose body already holds its
-   * bytes: one the constructor kept (a string, Blob, ArrayBuffer or JSON
-   * body), or one whose first chunk is already queued or which has already
-   * ended. A body still being produced settles where its last chunk is
-   * processed instead. */
-  c->buffered = s->buffered_body || s->queued > 0 || s->closed;
   s->collector = c;
   sf_stream_drain(s);
   /* The collector reads to the end: a queue it emptied asks the source
@@ -4167,6 +4146,9 @@ struct SfTransform {
   /* The abort request's outcome between SFT_ABORT_DONE and
    * SFT_ABORT_SETTLE: a rejection reason (+1), or NULL to fulfill. */
   ScrDyn *abort_settle_error;
+  /* The close's readable-side error (+1) carried from SFT_CLOSE_DONE to
+   * SFT_CLOSE_SETTLE, where the sink's finish settles. */
+  ScrDyn *close_settle_error;
   ScrDyn *pending_abort_reason;
   bool pending_abort_was_erroring;
   bool backpressure;
@@ -4217,6 +4199,7 @@ static void sf_transform_release(SfTransform *t) {
   scr_promise_release(t->pending_abort);
   scr_dyn_release(t->pending_abort_reason);
   scr_dyn_release(t->abort_settle_error);
+  scr_dyn_release(t->close_settle_error);
   scr_promise_release(t->bp_change);
   scr_promise_release(t->finish);
   scr_dyn_release(t->write_error);
@@ -4284,6 +4267,7 @@ enum {
   SFT_WRITE_DONE,
   SFT_WRITE_CONTINUE,
   SFT_CLOSE_DONE,
+  SFT_CLOSE_SETTLE,
   SFT_ABORT_DONE,
   SFT_START,
   SFT_CANCEL_DONE,
@@ -4769,8 +4753,22 @@ static void sf_transform_step(SfTransform *t, int op) {
         sf_stream_close(r);
       }
       sft_finish_pull(t);
-      if (error) sf_reject_promise_reason(t->finish, error);
-      else scr_promise_fulfill_void(t->finish);
+      /* Node resolves the sink's finish — and with it the writer's close
+       * promise — after the readable side's pending body reads settle. The
+       * close above queues a body read's settle job, so the finish takes
+       * the next microtask: the read's continuation keeps its place ahead
+       * of the writer's. */
+      t->close_settle_error = error; /* the field owns the reference */
+      sf_transform_defer(t, SFT_CLOSE_SETTLE, 1);
+      return;
+    }
+    case SFT_CLOSE_SETTLE: {
+      ScrDyn *error = t->close_settle_error;
+      t->close_settle_error = NULL;
+      if (t->finish && scr_promise_is_pending(t->finish)) {
+        if (error) sf_reject_promise_reason(t->finish, error);
+        else scr_promise_fulfill_void(t->finish);
+      }
       if (t->in_flight_close) sfw_finish_close(t, error);
       scr_dyn_release(error);
       return;
@@ -7864,7 +7862,6 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
     scr_str_release(encoding);
     scr_dyn_release(serialized);
     stream = sf_stream_new_native();
-    stream->buffered_body = true;
     light_length_bytes = body_bytes->len;
     sf_stream_enqueue_bytes(stream, body_bytes);
     sf_stream_close(stream);
@@ -7872,7 +7869,6 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
     body_bytes = NULL;
   } else if (null_body) {
     stream = sf_stream_new_native();
-    stream->buffered_body = true;
     sf_stream_close(stream);
   } else if (body->kind == SCR_DYN_HANDLE &&
              body->v.handle.tag == SCR_DYNH_WEB_STREAM) {
@@ -7897,7 +7893,6 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
 #endif
   } else {
     stream = sf_stream_new_native();
-    stream->buffered_body = true;
     light_length_bytes = body_bytes->len;
     sf_stream_enqueue_bytes(stream, body_bytes);
     sf_stream_close(stream);

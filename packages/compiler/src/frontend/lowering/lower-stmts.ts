@@ -7809,6 +7809,32 @@ function evolvingArrayHolderType(lowerer: Lowerer, decl: ts.VariableDeclaration)
   return evolvingArrayHold(lowerer, decl.initializer) === null ? null : DYN;
 }
 
+/** Whether evaluating `expr` can answer `undefined` from an indexed read the
+ * checker types as its element type: an array's missing element, a string
+ * index past the end, or an absent record key. The lowering of every such
+ * read widens its result with `undefined`, so a value derived from one can
+ * hold it even when the checker's type does not. Nested functions and class
+ * bodies are skipped: their element reads do not run as part of this value. */
+function expressionMayReadAbsentElement(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let found = false;
+  ts.walkPreorder(expr, (node) => {
+    if (found) return "stop";
+    if (ts.isFunctionLike(node) || ts.isClassLikeDeclaration(node)) return "skip";
+    if (ts.isElementAccessExpression(node)) {
+      const receiver = lowerer.typeOf(node.expression);
+      if (lowerer.checker.isTupleType(receiver) && ts.isNumericLiteral(node.argumentExpression)) {
+        const elements = lowerer.checker.getTypeArguments(receiver as ts.TypeReference);
+        const index = Number(node.argumentExpression.text);
+        if (index >= 0 && index < elements.length) return undefined;
+      }
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
+}
+
 /** A single static type for an initializer-less `let` without an
  * annotation whose later plain writes all agree. An evolving local reads as
  * `undefined` until control flow proves a write, so a scalar slot is sound
@@ -7864,7 +7890,7 @@ export function inferredEvolvingLetType(
     return captured;
   };
 
-  const writes: IrType[] = [];
+  const writes: { type: IrType; mayReadAbsentElement: boolean }[] = [];
   const reads: ts.Identifier[] = [];
   let invalid = false;
   let captured = false;
@@ -7897,20 +7923,19 @@ export function inferredEvolvingLetType(
           invalid = true;
           return "stop";
         }
-        // An index read's checker type omits the undefined a read past the
-        // end (or of an absent key) answers.
-        let right = node.right;
-        while (ts.isParenthesizedExpression(right)) right = right.expression;
-        if (ts.isElementAccessExpression(right)) {
-          invalid = true;
-          return "stop";
-        }
         const mapped = lowerer.mapTypeOf(lowerer.typeOf(node.right));
         if (!mapped || mapped.kind === "dyn" || mapped.kind === "void") {
           invalid = true;
           return "stop";
         }
-        writes.push(mapped);
+        // An indexed read lowers with an undefined arm even though the
+        // checker types it as the element type (a regex capture that did not
+        // participate, a hole, a key past the end). The binding's storage
+        // must hold that arm.
+        writes.push({
+          type: mapped,
+          mayReadAbsentElement: expressionMayReadAbsentElement(lowerer, node.right),
+        });
       }
     }
     if (
@@ -7941,10 +7966,12 @@ export function inferredEvolvingLetType(
   const valueArms: IrType[] = [];
   const unitArms: IrType[] = [];
   for (const write of writes) {
-    for (const arm of armsOf(write)) {
+    for (const arm of armsOf(write.type)) {
       const seen = isUnitType(arm) ? unitArms : valueArms;
       if (!seen.some((other) => typeEquals(other, arm))) seen.push(arm);
     }
+    if (write.mayReadAbsentElement && !unitArms.some((other) => typeEquals(other, UNDEFINED_T)))
+      unitArms.push(UNDEFINED_T);
   }
   const value = valueArms[0];
   if (invalid || value === undefined || valueArms.length > 1) return null;

@@ -6,19 +6,18 @@ import { pathToFileURL } from "node:url";
 
 const PHASES = ["all", "commands", "rebuild", "rebuild-frontend", "rebuild-emit"];
 
-/** The sanitized self-rebuild runs as two halves split at the IR boundary:
+/** The self-rebuild runs as two halves split at the IR boundary:
  * rebuild-frontend lowers the compiler and compares its IR with the seed's;
  * rebuild-emit emits, links and probes the next generation from the seed's
  * IR. "rebuild" and "all" select both halves in the sanitizer lane. The plain
- * lane keeps its single chained rebuild and fixed-point check. */
+ * lane keeps its single chained rebuild and fixed-point check for a direct
+ * invocation, and CI asks for the two halves explicitly so they run beside
+ * each other; rebuild-emit keeps the plain lane's fixed-point check. */
 export function nativeBootstrapPlan({ phase = "all", sanitize = false } = {}) {
   if (!PHASES.includes(phase)) {
     throw new Error(
       "SCRIPTC_BOOTSTRAP_PHASE must be all, commands, rebuild, rebuild-frontend, or rebuild-emit",
     );
-  }
-  if (!sanitize && phase.startsWith("rebuild-")) {
-    throw new Error(`${phase} is a sanitizer bootstrap phase; the plain lane uses rebuild`);
   }
   const rebuild = sanitize ? ["rebuild-frontend", "rebuild-emit"] : ["rebuild"];
   const phases =

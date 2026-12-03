@@ -11349,6 +11349,11 @@ ScrPromise *scr_stream_async_dispose(ScrStream *s) {
       scr_str_release(message);
       scr_str_release(error->name);
       error->name = scr_str_new("AbortError", 10);
+      /* The name is the error's own, as Node's AbortError reports it: a
+       * checked-dynamic view of a plain Error chains to Error.prototype
+       * (name "Error"), so a name that is not the class's marks itself. */
+      error->name_present = true;
+      error->name_enumerable = true;
       scr_error_set_code(error, "ABORT_ERR");
     }
     scr_stream_do_destroy(s, error);

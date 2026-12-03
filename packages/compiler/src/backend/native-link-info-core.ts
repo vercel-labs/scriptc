@@ -217,6 +217,10 @@ export interface NativeLinkFeatures {
   /** A partial record assertion to a type whose values may be frozen
    * compiles scr_record_view_frozen.c; absent (false) otherwise. */
   recordViewFrozen?: boolean;
+  /** A program that can register a rejection listener: the compiler emits
+   * scr_rjh_owed_install() so the owed queue is linked. Absent (false)
+   * otherwise. */
+  rejectionEvents?: boolean;
   /** A generator that binds its parameters at the call: scr_gen_bind.c.
    * Absent (false) for programs without one. */
   genBind?: boolean;

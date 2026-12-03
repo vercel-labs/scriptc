@@ -737,7 +737,7 @@ struct ScrDyn {
      * adapter promise otherwise). */
     ScrPromise *promise;
 
-    struct { ScrDyn *target; ScrDyn *handler; } proxy; /* both owned */
+    struct { ScrDyn *target; ScrDyn *handler; ScrDyn *traps; } proxy; /* all owned; traps NULL for a plain proxy */
   } v;
   /* Keep the checked value payload at its established offset: generated
    * native converters read array and object fields directly. */
@@ -1638,6 +1638,7 @@ ScrDyn *scr_dyn_seal(ScrDyn *object);
 bool scr_dyn_is_sealed(const ScrDyn *object);
 bool scr_dyn_is_sealed_query(const ScrDyn *object);
 ScrDyn *scr_dyn_proxy_new(const ScrDyn *target, const ScrDyn *handler);
+ScrDyn *scr_dyn_proxy_new_class(const ScrDyn *target, const ScrDyn *handler, const ScrDyn *traps);
 bool scr_dyn_is_callable(const ScrDyn *value);
 ScrDyn *scr_dyn_proxy_get(const ScrDyn *proxy, const ScrStr *key);
 bool scr_dyn_proxy_has(const ScrDyn *proxy, const ScrStr *key);

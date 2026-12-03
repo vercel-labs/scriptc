@@ -1,8 +1,27 @@
 import * as ts from "../../ts7/adapter.js";
 import { locOf } from "../../program.js";
-import { DYN, type IrExpr } from "../../../ir/ir.js";
+import { DYN, STRING, type IrExpr } from "../../../ir/ir.js";
 import type { Lowerer } from "../lowerer.js";
+import { classMethodValue } from "../class-method-values.js";
 import { lowerDynObjectLiteral } from "./object-literals.js";
+
+/** The trap names a Proxy handler may define. A class-instance handler's
+ * traps are the class's methods of these names, its bases' included. */
+const PROXY_TRAP_NAMES = [
+  "get",
+  "set",
+  "has",
+  "deleteProperty",
+  "ownKeys",
+  "getOwnPropertyDescriptor",
+  "defineProperty",
+  "getPrototypeOf",
+  "setPrototypeOf",
+  "isExtensible",
+  "preventExtensions",
+  "apply",
+  "construct",
+];
 
 /** These values must stay checked-native instead of being copied into the
  * target's inferred record layout, including hoisted and module bindings. */
@@ -46,6 +65,7 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
       }
     }
   }
+  let trapsObject: IrExpr | null = null;
   const inputs = args.map((arg, index) => {
     let value =
       index === 1 && ts.isObjectLiteralExpression(arg)
@@ -62,18 +82,23 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
         "Proxy targets and handlers outside checked-native object storage",
       );
     }
-    // The runtime's Proxy constructor takes an untyped object as the handler
-    // and any object value as the target, typed capsules included. A handler
-    // that reaches it as a reference to typed storage (dynFrom's typed
-    // capsule: a record boxed with liveRef, or any class instance) cannot
-    // answer its traps as runtime method values, so it is refused here.
-    // Other typed values (a union of records, say) are decided at run time.
+    // The runtime's Proxy constructor takes any object value as the target,
+    // typed capsules included, and an untyped object or a class instance as
+    // the handler. A class instance's methods are no runtime values, so the
+    // construction passes them in a side table (dyn.proxyNewClass): one
+    // unbound method value per trap the class or its bases declare, which
+    // the runtime reads on every operation as GetMethod does, invoking them
+    // with the instance itself as the receiver. A handler that reaches the
+    // constructor as a reference to typed record storage cannot answer its
+    // traps as method values, so it is refused here. Other typed values (a
+    // union of records, say) are decided at run time.
     const typed = value.kind === "dynFrom" ? value.value.type : null;
     if (typed !== null) {
       if (
         index === 1 &&
-        ((value.kind === "dynFrom" && value.liveRef === true && typed.kind === "record") ||
-          typed.kind === "object")
+        value.kind === "dynFrom" &&
+        value.liveRef === true &&
+        typed.kind === "record"
       )
         lowerer.unsupported(
           "SC1090",
@@ -81,8 +106,35 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
           "Proxy handlers whose traps have typed signatures",
           "declare each trap's parameters and result as 'any', for example get(target: any, key: string | symbol): any, so the handler is built as an untyped object",
         );
+      if (index === 1 && typed.kind === "object") {
+        const info = lowerer.classes.get(typed.className);
+        if (!info)
+          lowerer.unsupported(
+            "SC1090",
+            arg,
+            "Proxy handlers of a class the program does not compile",
+          );
+        const fields: { key: IrExpr; value: IrExpr }[] = [];
+        for (const name of PROXY_TRAP_NAMES) {
+          const thunk = classMethodValue(lowerer, arg, info, name, loc);
+          if (!thunk) continue;
+          fields.push({
+            key: { kind: "strLit", value: name, type: STRING, loc },
+            value: lowerer.coerceToExpected(thunk, DYN),
+          });
+        }
+        trapsObject = { kind: "dynObjLit", fields, type: DYN, loc };
+      }
     }
     return value;
   });
+  if (trapsObject)
+    return {
+      kind: "libCall",
+      fn: "dyn.proxyNewClass",
+      args: [...inputs, trapsObject],
+      type: DYN,
+      loc,
+    };
   return { kind: "libCall", fn: "dyn.proxyNew", args: inputs, type: DYN, loc };
 }

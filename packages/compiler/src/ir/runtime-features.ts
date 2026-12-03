@@ -2178,6 +2178,7 @@ const RUNTIME_FEATURE_RULES = {
       // A native Proxy converts and forwards Get through the invoke unit's
       // Object.prototype table (scr_dyn_inherited_member_hook).
       "dyn.proxyNew",
+      "dyn.proxyNewClass",
       "buffer.prototypeMember",
       "buffer.prototypeObject",
       // scr_webstreams.c calls the iterators ReadableStream.from reads.
@@ -2892,7 +2893,13 @@ const RUNTIME_FEATURE_RULES = {
    * the unit makes (scr_sym_well_known_make_hook). */
   symbol: rule({
     initial: (mod) => (mod.records ?? []).some(isDirentShape),
-    fns: [...SYMBOL_LIB_FNS, "dir.readCb", "dyn.proxyNew", "readable.iterator"],
+    fns: [
+      ...SYMBOL_LIB_FNS,
+      "dir.readCb",
+      "dyn.proxyNew",
+      "dyn.proxyNewClass",
+      "readable.iterator",
+    ],
     // %Iterator.prototype% (scr_js_iterator.c) defines its Symbol.iterator,
     // Symbol.toStringTag and Symbol.dispose members with the well-known
     // symbols scr_sym_well_known makes. An island symbol the program

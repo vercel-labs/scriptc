@@ -11762,6 +11762,29 @@ static bool scr_http_agent_put_text(ScrJsonBuf *b, const ScrDyn *v) {
   return ok;
 }
 
+/* A pfx entry (or its buf/passphrase) is interpolated into the key as a
+ * template literal, so the program's ToString runs: a plain object's own
+ * toString answers the text (or throws), where the option's own text path
+ * answers the class tag. Node's `${entry}` does the same. */
+static bool scr_http_agent_put_entry(ScrJsonBuf *b, const ScrDyn *v) {
+  ScrDyn *view = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
+  if (v->kind == SCR_DYN_TYPED_REF && view == NULL) return false; /* the exception is pending */
+  const ScrDyn *value = view != NULL ? view : v;
+  bool ok;
+  if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_PROXY) {
+    ScrStr *s = scr_dyn_string_coerce_js(value);
+    ok = s != NULL && !scr_exc_pending();
+    if (ok) {
+      for (size_t i = 0; i < s->len; i++) scr_jb_putc(b, s->data[i]);
+    }
+    scr_str_release(s);
+  } else {
+    ok = scr_http_agent_put_text(b, value);
+  }
+  if (view) scr_dyn_release(view);
+  return ok;
+}
+
 /* Node's getName for pfx: a value that is not an array appends
  * String(value) (the passphrase is not part of it); an array appends each
  * entry's `buf` (or the entry) and `passphrase` (or the option's), each
@@ -11775,7 +11798,7 @@ static bool scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDy
   const ScrDyn *value = view != NULL ? view : pfx;
   bool ok = true;
   if (value->kind != SCR_DYN_ARR) {
-    ok = scr_http_agent_put_text(b, value);
+    ok = scr_http_agent_put_entry(b, value);
   } else {
     size_t n = (size_t)scr_dyn_arr_len(value);
     for (size_t i = 0; i < n; i++) {
@@ -11801,10 +11824,10 @@ static bool scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDy
         if (own != NULL && scr_http_agent_truthy(own)) pair = own;
       }
       scr_jb_putc(b, ':');
-      ok = scr_http_agent_put_text(b, raw);
+      ok = scr_http_agent_put_entry(b, raw);
       if (ok) {
         scr_jb_putc(b, ':');
-        ok = scr_http_agent_put_text(b, pair != NULL ? pair : scr_dyn_undefined());
+        ok = scr_http_agent_put_entry(b, pair != NULL ? pair : scr_dyn_undefined());
       }
       if (itemView) scr_dyn_release(itemView);
       scr_dyn_release(item);

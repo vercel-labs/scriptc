@@ -5744,7 +5744,7 @@ function lowerChainTailMethodCall(
   // present callee that returned null/undefined, which must throw on this
   // non-optional member access as Node does.
   if (ts.isCallExpression(access.expression) && access.expression.questionDotToken) {
-    const tail: OptionalChainTail = { inner: access.expression, call, consumed: false };
+    const tail: OptionalChainTail = { inner: access.expression, tail: call, consumed: false };
     const previous = lowerer.chainTail;
     lowerer.chainTail = tail;
     let lowered: IrExpr;

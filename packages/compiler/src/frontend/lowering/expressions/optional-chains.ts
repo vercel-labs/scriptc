@@ -173,7 +173,20 @@ export function hasOptionalChainGuard(expr: ts.Expression, lowerer?: Lowerer): b
       // lowerer), the enclosing optChain already short-circuits on the
       // consumed token, so the steps above it read normally: `a?.b.c`
       // throws when `a.b` is undefined.
-      if (cur.questionDotToken) return lowerer === undefined || !lowerer.chainHandled.has(cur);
+      if (cur.questionDotToken) {
+        if (lowerer !== undefined && lowerer.chainHandled.has(cur)) return false;
+        // A guard on a receiver the checker types never-nullish folds to the
+        // plain member/call: it cannot short-circuit, so a step above it
+        // reads the RESULT and throws where Node throws
+        // (`(() => undefined)?.().x`, `h?.m().x` with `h` narrowed to
+        // Holder). A deeper guard in the guarded expression still counts
+        // (`a?.m?.().x`).
+        if (lowerer !== undefined && neverNullishCallee(lowerer, cur.expression)) {
+          cur = cur.expression;
+          continue;
+        }
+        return true;
+      }
       cur = cur.expression;
       continue;
     }
@@ -250,20 +263,20 @@ function alwaysDefinedGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
  * call lowers (member-call-receivers.ts). */
 const optionalCallReceivers = new Map<ts.CallExpression, IrExpr | null>();
 
-/** A METHOD call on the tail of an optional chain whose guard sits behind
- * an optional CALL (`x?.m?.(...).p()`, `getDate?.().getTime()`). JavaScript
- * short-circuits the WHOLE tail when that call's callee is nullish; when the
- * callee is present its result runs the tail, so a nullish result throws on
- * a non-optional member access exactly as Node does. The chain lowering
- * binds holder and callee once and hands the call's result to this tail,
- * which lowers INSIDE the guard. `consumed` is set once a guarded chain
- * accepted it; a guard that folds away (`?.` on a never-nullish callee)
- * leaves it false so the plain path lowers the tail. */
+/** A member operation on the tail of an optional chain whose guard sits
+ * behind an optional CALL (`x?.m?.(...).p()`, `getDate?.().getTime()`,
+ * `f?.().x`). JavaScript short-circuits the WHOLE tail when that call's
+ * callee is nullish; when the callee is present its result runs the tail,
+ * so a nullish result throws on a non-optional member exactly as Node does.
+ * The chain lowering binds holder and callee once and hands the call's
+ * result to this tail, which lowers INSIDE the guard. `consumed` is set
+ * once a guarded chain accepted it; a guard that folds away (`?.` on a
+ * never-nullish callee) leaves it false so the plain path lowers the tail. */
 export interface OptionalChainTail {
   /** The optional call that guards the tail (the tail's receiver). */
   inner: ts.CallExpression;
-  /** The tail call being lowered. */
-  call: ts.CallExpression;
+  /** The tail expression lowered on the call's result. */
+  tail: ts.Expression;
   consumed: boolean;
 }
 
@@ -720,6 +733,34 @@ export function lowerOptionalChain(
   return lowerer.finishOptionalChain(expr, id, receiver, body, loc);
 }
 
+/** A member READ on the tail of a chain guarded by an optional call
+ * (`f?.().x`, `a?.m().x`): the chain lowering binds holder and callee once
+ * and hands the call's result to the read INSIDE the guard, so an absent
+ * callee short-circuits the whole tail while a present callee's nullish
+ * result reaches the required member and throws Node's TypeError. Null when
+ * the read is not such a tail (`a?.b.c` is the chain's own dot), or the
+ * guard folds away because the callee is never nullish. */
+export function lowerChainTailRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+): IrExpr | null {
+  if (expr.questionDotToken) return null;
+  const inner = expr.expression;
+  if (!ts.isCallExpression(inner)) return null;
+  if (lowerer.chainRecvByNode.has(inner)) return null;
+  if (!hasOptionalChainGuard(inner, lowerer)) return null;
+  const tail: OptionalChainTail = { inner, tail: expr, consumed: false };
+  const previous = lowerer.chainTail;
+  lowerer.chainTail = tail;
+  let lowered: IrExpr;
+  try {
+    lowered = lowerOptionalChain(lowerer, inner);
+  } finally {
+    lowerer.chainTail = previous;
+  }
+  return tail.consumed ? lowered : null;
+}
+
 /** The type of a chain's receiver before the chain narrows it: the
  * checker's, or, where the checker calls it `any` while a refused statement
  * lowers again (Lowerer.bindingTypedRetry), the type its bindings declare. */
@@ -771,15 +812,38 @@ export function finishOptionalChain(
         : lowerer.checker.getNonNullableType(lowerer.checker.getTypeAtLocation(expr));
     const previousType = narrowedTs === null ? undefined : lowerer.chainNarrowedType.get(expr);
     if (narrowedTs !== null) lowerer.chainNarrowedType.set(expr, narrowedTs);
+    // The tail reads the present result: a member read must not treat the
+    // inner call's guard as its own (that would turn a present callee's
+    // undefined result back into a short-circuit).
+    const wasHandled = lowerer.chainHandled.has(tail.inner);
+    lowerer.chainHandled.add(tail.inner);
     try {
-      body = lowerer.withExpressionOverride(expr, receiver, () => lowerer.lowerExpr(tail.call));
+      body = lowerer.withExpressionOverride(expr, receiver, () => lowerer.lowerExpr(tail.tail));
     } finally {
+      if (!wasHandled) lowerer.chainHandled.delete(tail.inner);
       if (narrowedTs !== null) {
         if (previousType !== undefined) lowerer.chainNarrowedType.set(expr, previousType);
         else lowerer.chainNarrowedType.delete(expr);
       }
     }
-    expr = tail.call;
+    expr = tail.tail;
+  }
+  // A checked-dynamic chain answers in the checked-dynamic tree: its body
+  // must be dyn (or void). A caller's tail can lower to a typed union
+  // (`string | undefined` read off a nullable result through the dynamic
+  // dispatch); box it and keep the chain's dyn result.
+  if (receiver.type.kind === "dyn") {
+    if (body.type.kind === "void") {
+      return { kind: "optChain", id, receiver, body, type: VOID, loc };
+    }
+    return {
+      kind: "optChain",
+      id,
+      receiver,
+      body: body.type.kind === "dyn" ? body : lowerer.coerceToExpected(body, DYN),
+      type: DYN,
+      loc,
+    };
   }
   if (body.type.kind === "void") {
     return { kind: "optChain", id, receiver, body, type: VOID, loc };

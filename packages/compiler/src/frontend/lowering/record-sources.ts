@@ -3,9 +3,10 @@
  * A checked conversion from an ordinary object into a closed declared-field
  * record (JSON.parse results, `any` values) stores only the declared fields
  * natively. When the source object carried other own properties, the
- * runtime keeps them beside the record (scr_record_source_note), and the
- * reflective surfaces that Node answers from the whole object — JSON
- * serialization, untyped views, inspect, Object.keys/values/entries —
+ * runtime keeps them beside the record (scr_record_source_note), together
+ * with a null prototype the layout cannot store, and the reflective
+ * surfaces that Node answers from the whole object — JSON serialization,
+ * untyped views, inspect, Object.keys/values/entries, getPrototypeOf —
  * answer through the record's live checked view instead of its static
  * field list. This module names the record types that can carry such a
  * source, the runtime test the surfaces branch on, and whether the program

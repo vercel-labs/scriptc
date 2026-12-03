@@ -6625,17 +6625,21 @@ static __attribute__((noinline)) void scr_record_source_hide(ScrDyn *view, const
 
 /* Called by the checked record builder after it filled `rec` from `src`;
  * `names` lists the shape's fields in declaration order. Keeps nothing
- * unless the source has an own property the shape does not declare, holds
- * the declared ones in another order than the record serializes them, or
- * holds a declared one as a non-enumerable data property: the record has
- * no place for that attribute, so the view's entry for the key keeps it
- * (scr_record_source_hide). Borrows both. */
+ * unless the source has a null prototype, has an own property the shape
+ * does not declare, holds the declared ones in another order than the
+ * record serializes them, or holds a declared one as a non-enumerable data
+ * property: the record has no place for that prototype or attribute, so
+ * the view carries them (scr_record_source_hide). Borrows both. */
 void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
                             const size_t *lens, size_t count) {
   if (!rec || !src || src->kind != SCR_DYN_OBJ || src->v.obj.source_identity) return;
   ScrRecordSource probe = { rec, NULL, (const char *)names, (const char *)lens,
                             sizeof *names, sizeof *lens, count };
-  bool keep = false;
+  /* A null prototype is not a key, so it never falls out of the scan
+   * below. Keep the source view for it too: the closed record has no
+   * prototype slot of its own, and this view is the one place the
+   * conversion can preserve the object's prototype exactly. */
+  bool keep = src->null_proto;
   size_t next = 0;
   for (size_t i = 0; i < src->v.obj.len && !keep; i++) {
     const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
@@ -6670,6 +6674,7 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
       scr_str_release(name);
     }
   }
+  if (src->null_proto) view->null_proto = true;
   probe.view = view;
   scr_record_source_put(&probe);
 }
@@ -6903,6 +6908,8 @@ static ScrDyn *scr_record_source_merge(const ScrRecordSource *source, const ScrD
     if (scr_dyn_obj_get(out, entry->key, entry->key_len)) continue;
     scr_dyn_obj_set(out, entry->key, entry->key_len, scr_dyn_retain(entry->value));
   }
+  if (cached->prototype) out->prototype = scr_dyn_retain(cached->prototype);
+  out->null_proto = cached->null_proto;
   return out;
 }
 

@@ -47,6 +47,7 @@ import {
 import {
   anyAssertedUndeclaredWrite,
   declaredMemberOf,
+  lowerAnyAssertedUndeclaredWrite,
   fenceDatePrototypeWrite,
   isDataViewPrototypeRead,
   isPromisePrototypeRead,
@@ -13329,6 +13330,9 @@ export function lowerExprStatement(
         }
       }
       if (ts.isPropertyAccessExpression(expr.left) && !expr.left.questionDotToken) {
+        const dynamicWrite = lowerAnyAssertedUndeclaredWrite(lowerer, expr.left, expr.right);
+        if (dynamicWrite !== null)
+          return { kind: "exprStmt", expr: dynamicWrite, loc: locOf(expr) };
         const undeclared = anyAssertedUndeclaredWrite(lowerer, expr.left);
         if (undeclared !== null) lowerer.unsupported("SC1090", expr.left, undeclared);
       }

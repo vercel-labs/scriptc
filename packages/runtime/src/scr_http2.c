@@ -1218,6 +1218,8 @@ static bool scr_h2_sock_alive(ScrH2Session *s) {
   return s->sock != NULL && !scr_net_sock_destroyed(s->sock);
 }
 
+static void scr_h2_session_touch_timeout(ScrH2Session *s);
+
 static void scr_h2_send_frame(ScrH2Session *s, uint8_t type, uint8_t flags,
                                int32_t stream_id, const void *payload, size_t n) {
   if (!scr_h2_sock_alive(s)) return;
@@ -1233,6 +1235,7 @@ static void scr_h2_send_frame(ScrH2Session *s, uint8_t type, uint8_t flags,
   head[8] = (uint8_t)stream_id;
   scr_net_sock_write_native(s->sock, (const char *)head, 9);
   if (n > 0) scr_net_sock_write_native(s->sock, payload, n);
+  scr_h2_session_touch_timeout(s);
 }
 
 /* Record a SETTINGS frame about to go out; `after` is the local record its
@@ -2963,6 +2966,23 @@ static void scr_h2_on_data_in(void *ctx, const char *buf, size_t n);
 static void scr_h2_srv_timeout_arm(ScrH2Session *s, double ms);
 static void scr_h2_session_timeout_arm(ScrH2Session *s, double ms);
 
+/* Activity (inbound reads or outbound writes) postpones both the server-level
+ * idle timeout and session.setTimeout on Darwin, matching Linux's
+ * scr_net_sock_touch and Node's session[kUpdateTimer](). */
+static void scr_h2_session_touch_timeout(ScrH2Session *s) {
+  if (s == NULL || s->destroyed || s->close_emitted) return;
+  if (!s->client && s->srv_timeout_forward && s->srv_timeout_ms > 0) {
+    scr_h2_srv_timeout_arm(s, s->srv_timeout_ms);
+  }
+  if (s->sock_timeout_ms > 0) {
+    scr_h2_session_timeout_arm(s, s->sock_timeout_ms);
+  }
+}
+
+static void scr_h2_on_write_progress(void *ctx) {
+  scr_h2_session_touch_timeout((ScrH2Session *)ctx);
+}
+
 /* The socket's callbacks run in the session's context. */
 static void scr_h2_on_data(void *ctx, const char *buf, size_t n) {
   ScrAlsCtx *prev = scr_als_dispatch_enter(((ScrH2Session *)ctx)->als);
@@ -2973,10 +2993,7 @@ static void scr_h2_on_data(void *ctx, const char *buf, size_t n) {
 static void scr_h2_on_data_in(void *ctx, const char *buf, size_t n) {
   ScrH2Session *s = ctx;
   if (s->destroyed) return;
-  /* Activity postpones the server's idle timeout, as Node's socket idle
-   * timer does. */
-  if (!s->client && s->srv_timeout_ms > 0) scr_h2_srv_timeout_arm(s, s->srv_timeout_ms);
-  if (s->sock_timeout_ms > 0) scr_h2_session_timeout_arm(s, s->sock_timeout_ms);
+  scr_h2_session_touch_timeout(s);
   /* append to the reassembly buffer */
   if (s->rlen + n > s->rcap) {
     size_t ncap = s->rcap ? s->rcap : 4096;
@@ -3281,6 +3298,7 @@ static void scr_h2_stream_flush(ScrH2Stream *st) {
       }
     } else {
       scr_h2_send_frame(s, SCR_H2_F_DATA, SCR_H2_FLAG_END_STREAM, st->id, NULL, 0);
+      scr_h2_stream_touch_timeout(st);
       scr_h2_stream_mark_local_closed(st);
     }
   }
@@ -3528,6 +3546,7 @@ void scr_http2_stream_respond_wait(ScrH2Stream *st, ScrArr *pairs /*borrowed, nu
    * END_STREAM even when the caller asked to end: the trailer block ends
    * it after 'wantTrailers'. */
   bool close_here = end_stream && !wait_trailers;
+  scr_h2_stream_touch_timeout(st);
   scr_h2_send_headers(s, st->id, &block, close_here);
   free(block.data);
   if (close_here) {
@@ -3624,6 +3643,7 @@ void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs /*borrow
     scr_h2_hpack_encode(&block, ":status", 7, stbuf, (size_t)stn);
   }
   scr_h2_encode_regulars(&block, pairs);
+  scr_h2_stream_touch_timeout(st);
   scr_h2_send_headers(st->sess, st->id, &block, false);
   free(block.data);
 }
@@ -3676,6 +3696,7 @@ void scr_http2_stream_send_trailers(ScrH2Stream *st, ScrArr *pairs /*borrowed, n
     scr_str_release(name);
   }
   if (!scr_h2_regular_names_valid(pairs)) return;
+  scr_h2_stream_touch_timeout(st);
   scr_h2_send_trailers_block(st, pairs);
 }
 
@@ -5660,6 +5681,7 @@ static void scr_h2_srv_fire_timeout(ScrH2Session *s) {
    * SESSION arms afterwards (session.setTimeout) reaches only its own
    * listeners and never the server again. */
   s->srv_timeout_forward = false;
+  s->srv_timeout_ms = 0;
   ScrH2SrvCtx *srv = s->srv;
   size_t n = srv->timeout_ls.n;
   if (n > 0) {
@@ -5747,6 +5769,7 @@ static void scr_h2_on_connection(void *ctx, ScrNetSocket *sock) {
   scr_net_sock_set_native_reader(sock, &scr_h2_on_data, &scr_h2_on_eof, &scr_h2_on_closed,
                                   sess, &scr_h2_session_ctx_free);
   scr_net_sock_set_native_events(sock, &scr_h2_on_timeout, &scr_h2_on_err);
+  scr_net_sock_set_native_write_progress(sock, &scr_h2_on_write_progress);
   scr_net_sock_set_native_http_timeout(sock, &scr_h2_srv_socket_timeout);
   /* the server's own idle timeout (server.timeout / setTimeout) arms each
    * accepted session's socket, as Node's Http2Server applies it per session —
@@ -6044,6 +6067,7 @@ static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
    * path forwards its fire exactly as the accepted-connection and client
    * paths do */
   scr_net_sock_set_native_events(sock, &scr_h2_on_timeout, &scr_h2_on_err);
+  scr_net_sock_set_native_write_progress(sock, &scr_h2_on_write_progress);
   scr_net_sock_set_native_http_timeout(sock, &scr_h2_srv_socket_timeout);
   /* the server's own idle timeout (server.timeout / setTimeout) arms each
    * accepted session's socket, as Node's Http2Server applies it per session —
@@ -6177,6 +6201,7 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
   scr_net_sock_set_native_reader(sock, &scr_h2_on_data, &scr_h2_on_eof, &scr_h2_on_closed,
                                   s, &scr_h2_session_ctx_free);
   scr_net_sock_set_native_events(sock, &scr_h2_on_timeout, &scr_h2_on_err);
+  scr_net_sock_set_native_write_progress(sock, &scr_h2_on_write_progress);
   scr_net_sock_set_h2_bound(sock);
   scr_net_sock_set_native_established(sock, &scr_h2_on_established);
   scr_net_sock_write_native(sock, SCR_H2_PREFACE, 24);

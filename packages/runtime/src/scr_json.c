@@ -3599,6 +3599,19 @@ static ScrDyn *scr_error_ctor_call(ScrClosure *closure, ScrDyn *const *args, siz
   return NULL;
 }
 
+/* SystemError's internal NodeError class as a value and its prototype:
+ * Node's class for uv errors, not constructible from a program, but its
+ * `constructor.name`, identity and prototype chain are observable. */
+static ScrDyn *scr_node_error_constructor_value(void) {
+  if (!scr_node_error_ctor) {
+    scr_node_error_ctor = scr_dyn_new_func(scr_closure_new((void *)"NodeError", 0),
+                                           scr_error_ctor_call, 1, "native:constructor",
+                                           "NodeError");
+    scr_atexit(scr_node_error_ctor_cleanup);
+  }
+  return scr_dyn_retain(scr_node_error_ctor);
+}
+
 ScrDyn *scr_dyn_error_constructor(const char *name) {
   for (size_t i = 0; i < SCR_ERROR_CTORS; i++) {
     /* The first byte rules out most names without a call. */
@@ -3617,7 +3630,15 @@ ScrDyn *scr_dyn_error_constructor(const char *name) {
           scr_dyn_new_func(scr_closure_new((void *)scr_error_ctor_names[i], 0), scr_error_ctor_call, length,
                            "native:constructor", scr_error_ctor_names[i]);
       /* Error.prototype is modeled; the other error prototypes are not. */
-      if (i == 0) scr_dyn_fn_seed_prototype(scr_error_ctor_values[i], scr_dyn_error_prototype());
+      if (i == 0) {
+        scr_dyn_fn_seed_prototype(scr_error_ctor_values[i], scr_dyn_error_prototype());
+      } else {
+        /* Every standard error subclass extends Error, so its constructor
+         * inherits from the Error constructor (Object.getPrototypeOf). */
+        ScrDyn *error_ctor = scr_dyn_error_constructor("Error"); /* +1 */
+        scr_dyn_release(scr_dyn_set_prototype(scr_error_ctor_values[i], error_ctor));
+        scr_dyn_release(error_ctor);
+      }
     }
     return scr_dyn_retain(scr_error_ctor_values[i]);
   }
@@ -3663,13 +3684,16 @@ ScrDyn *scr_dyn_array_prototype_base(void) {
 /* Error.prototype as a checked-dynamic object, for JavaScript constructor
  * functions that inherit from it (`F.prototype =
  * Object.create(Error.prototype)`): non-enumerable `constructor`, `name`
- * ("Error"), `message` ("") and `toString`, on Object.prototype. The Error
- * constructor has no checked-dynamic value, so `constructor` is a function
- * named Error that throws when called. */
+ * ("Error"), `message` ("") and `toString`, on Object.prototype. The
+ * constructor is the interned Error value `new Error().constructor` and the
+ * global `Error` both answer, so the identity holds as in Node. */
 static const ScrDyn *scr_dyn_proto_next(const ScrDyn *object);
 static void scr_builtin_error_prototype_cleanup(void) {
   ScrDyn *prototype = scr_builtin_error_prototype;
   scr_builtin_error_prototype = NULL;
+  /* Break the prototype <-> Error constructor cycle (the constructor's
+   * seeded `prototype` property and this object's `constructor`). */
+  scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_undefined());
   scr_dyn_release(prototype);
 }
 static ScrDyn *scr_error_prototype_to_string(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
@@ -3697,12 +3721,6 @@ static ScrDyn *scr_error_prototype_to_string(ScrClosure *closure, ScrDyn *const 
   scr_dyn_release(self);
   return result;
 }
-static ScrDyn *scr_error_prototype_constructor(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
-  (void)closure; (void)args; (void)argc;
-  static const char message[] = "calling Error.prototype.constructor is not supported yet";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  return NULL;
-}
 static void scr_error_prototype_hide(ScrDyn *object, const char *key, size_t key_len) {
   ScrDynEntry *entry = scr_dyn_find_entry(object, key, key_len);
   entry->enumerable = false;
@@ -3710,9 +3728,10 @@ static void scr_error_prototype_hide(ScrDyn *object, const char *key, size_t key
 ScrDyn *scr_dyn_error_prototype(void) {
   if (!scr_builtin_error_prototype) {
     ScrDyn *prototype = scr_dyn_alloc(SCR_DYN_OBJ);
-    scr_dyn_obj_set(prototype, "constructor", 11,
-        scr_dyn_new_func(scr_closure_new(NULL, 0), scr_error_prototype_constructor, 1, "native:Error", "Error"));
-    scr_error_prototype_hide(prototype, "constructor", 11);
+    /* Publish the object before its constructor is interned: the interned
+     * Error constructor seeds its own `prototype` property through this
+     * getter. */
+    scr_builtin_error_prototype = prototype;
     ScrStr *name = scr_str_new("Error", 5);
     scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(name));
     scr_str_release(name);
@@ -3724,10 +3743,94 @@ ScrDyn *scr_dyn_error_prototype(void) {
     scr_dyn_obj_set(prototype, "toString", 8,
         scr_dyn_new_func(scr_closure_new(NULL, 0), scr_error_prototype_to_string, 0, "native:Error", "toString"));
     scr_error_prototype_hide(prototype, "toString", 8);
-    scr_builtin_error_prototype = prototype;
+    scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_error_constructor("Error"));
+    scr_error_prototype_hide(prototype, "constructor", 11);
     scr_atexit(scr_builtin_error_prototype_cleanup);
   }
   return scr_dyn_retain(scr_builtin_error_prototype);
+}
+
+/* Node's internal error classes for uv errors: SystemError extends Error,
+ * NodeError extends SystemError. Neither constructor is a program global,
+ * but their names, identity and prototype chain are observable through a
+ * SystemError. Error.prototype -> SystemError.prototype -> NodeError.prototype
+ * is the chain every SystemError view follows. */
+static SCR_TL ScrDyn *scr_system_error_ctor_value;
+static SCR_TL ScrDyn *scr_system_error_prototype_value;
+static SCR_TL ScrDyn *scr_node_error_prototype_value;
+
+static void scr_system_error_ctor_cleanup(void) {
+  ScrDyn *ctor = scr_system_error_ctor_value;
+  scr_system_error_ctor_value = NULL;
+  if (ctor) scr_dyn_release(ctor);
+}
+static ScrDyn *scr_system_error_constructor_value(void) {
+  if (!scr_system_error_ctor_value) {
+    scr_system_error_ctor_value =
+        scr_dyn_new_func(scr_closure_new((void *)"SystemError", 0), scr_error_ctor_call, 1,
+                         "native:constructor", "SystemError");
+    scr_atexit(scr_system_error_ctor_cleanup);
+  }
+  return scr_dyn_retain(scr_system_error_ctor_value);
+}
+static void scr_system_error_prototype_cleanup(void) {
+  ScrDyn *prototype = scr_system_error_prototype_value;
+  if (!prototype) return;
+  scr_system_error_prototype_value = NULL;
+  scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_undefined());
+  scr_dyn_release(prototype);
+}
+static ScrDyn *scr_system_error_prototype(void) {
+  if (!scr_system_error_prototype_value) {
+    ScrDyn *parent = scr_dyn_error_prototype(); /* +1 */
+    ScrDyn *prototype = scr_dyn_obj_create(parent);
+    scr_dyn_release(parent);
+    ScrDyn *ctor = scr_system_error_constructor_value(); /* +1, moved below */
+    scr_dyn_obj_set(prototype, "constructor", 11, ctor);
+    scr_error_prototype_hide(prototype, "constructor", 11);
+    /* The constructor value answers this object as its `prototype`, and
+     * SystemError extends Error, so the value inherits from Error's
+     * constructor as the program's class graph does. */
+    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    ScrDyn *error_ctor = scr_dyn_error_constructor("Error"); /* +1 */
+    scr_dyn_release(scr_dyn_set_prototype(ctor, error_ctor));
+    scr_dyn_release(error_ctor);
+    ScrDyn *to_string =
+        scr_dyn_new_func(scr_closure_new(NULL, 0), scr_error_prototype_to_string, 0,
+                         "native:SystemError", "toString");
+    scr_dyn_obj_set(prototype, "toString", 8, to_string);
+    scr_error_prototype_hide(prototype, "toString", 8);
+    scr_system_error_prototype_value = prototype;
+    scr_atexit(scr_system_error_prototype_cleanup);
+  }
+  return scr_dyn_retain(scr_system_error_prototype_value);
+}
+static void scr_node_error_prototype_cleanup(void) {
+  ScrDyn *prototype = scr_node_error_prototype_value;
+  if (!prototype) return;
+  scr_node_error_prototype_value = NULL;
+  scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_undefined());
+  scr_dyn_release(prototype);
+}
+static ScrDyn *scr_node_error_prototype(void) {
+  if (!scr_node_error_prototype_value) {
+    ScrDyn *parent = scr_system_error_prototype(); /* +1 */
+    ScrDyn *prototype = scr_dyn_obj_create(parent);
+    scr_dyn_release(parent);
+    ScrDyn *ctor = scr_node_error_constructor_value(); /* +1, moved below */
+    scr_dyn_obj_set(prototype, "constructor", 11, ctor);
+    scr_error_prototype_hide(prototype, "constructor", 11);
+    scr_node_error_prototype_value = prototype;
+    /* The constructor value answers this object as its `prototype`, and
+     * NodeError extends SystemError, so the value inherits from
+     * SystemError's constructor as the program's class graph does. */
+    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    ScrDyn *system_ctor = scr_system_error_constructor_value(); /* +1 */
+    scr_dyn_release(scr_dyn_set_prototype(ctor, system_ctor));
+    scr_dyn_release(system_ctor);
+    scr_atexit(scr_node_error_prototype_cleanup);
+  }
+  return scr_dyn_retain(scr_node_error_prototype_value);
 }
 
 /* The standard error subclasses' prototype objects, indexed by the SCR_ERR_*
@@ -15328,8 +15431,21 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   scr_error_dyn_add_stack(d);
   bool domex = e->vt == &scr_error_vts[SCR_ERR_DOMEX];
   int kind = scr_error_kind_of_vt(e->vt);
-  bool standard = !domex && (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
-  if (standard) {
+  /* A SystemError is Node's internal NodeError class, not a plain Error:
+   * its view keeps the shape the constructor read below expects, so
+   * `error.constructor` still answers NodeError rather than the Error
+   * prototype's constructor. */
+  bool standard =
+      !domex && e->system_message == NULL &&
+      (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+  if (e->system_message != NULL) {
+    /* A SystemError is Node's internal NodeError: its view chains to
+     * NodeError.prototype, so reflection and the inherited constructor
+     * agree, while the constructor read below answers NodeError. */
+    ScrDyn *prototype = scr_node_error_prototype(); /* +1 */
+    scr_dyn_release(scr_dyn_set_prototype(d, prototype));
+    scr_dyn_release(prototype);
+  } else if (standard) {
     /* A standard error class's prototype is the shared object the class
      * answers: the view chains to it, so a write the program makes to
      * TypeError.prototype reaches the instance, and getPrototypeOf agrees
@@ -22447,13 +22563,7 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
      * from a program, but its `constructor.name` is observable. */
     if (vt == &scr_error_vts[SCR_ERR_ERROR] && hit != SIZE_MAX &&
         scr_errdyn_cache[hit].err->system_message != NULL) {
-      if (!scr_node_error_ctor) {
-        scr_node_error_ctor = scr_dyn_new_func(scr_closure_new((void *)"NodeError", 0),
-                                               scr_error_ctor_call, 1, "native:constructor",
-                                               "NodeError");
-        scr_atexit(scr_node_error_ctor_cleanup);
-      }
-      return scr_dyn_retain(scr_node_error_ctor);
+      return scr_node_error_constructor_value();
     }
     /* Every other error's constructor: the interned function value its
      * global reads as (scr_dyn_error_constructor). */

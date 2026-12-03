@@ -1341,10 +1341,27 @@ function programClassInstance(type: ts.Type): boolean {
   );
 }
 
-/** An array whose elements are copied values or such arrays. */
+/** An array whose elements are copied values or such arrays. A tuple is a
+ * plain JS array at run time (`[1, "a"]`), so its positional fields answer
+ * the same test, and a field with no static representation (a function typed
+ * through a callable interface, `Dispatch<SetStateAction<S>>`) crosses as
+ * the island's handle, the value a dyn slot already holds. */
 function copiedArrayType(lowerer: Lowerer, t: IrType): boolean {
-  if (t.kind !== "array") return false;
-  return copiedType(lowerer, t.elem) || copiedArrayType(lowerer, t.elem);
+  if (t.kind === "array") return copiedType(lowerer, t.elem) || copiedArrayType(lowerer, t.elem);
+  if (t.kind === "record") {
+    const shape = lowerer.shapes.get(t.shapeId);
+    return (
+      shape?.tuple === true &&
+      shape.fields.every(
+        (f) =>
+          copiedType(lowerer, f.type) ||
+          copiedArrayType(lowerer, f.type) ||
+          f.type.kind === "func" ||
+          f.type.kind === "dyn",
+      )
+    );
+  }
+  return false;
 }
 
 /** An array of copied values, or a union of one with null and/or

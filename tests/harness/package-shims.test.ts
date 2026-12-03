@@ -452,6 +452,36 @@ describe("package shims", () => {
     180_000,
   );
 
+  for (const major of [7, 8]) {
+    test(`undici${major}: EnvHttpProxyAgent NO_PROXY routes as the real package does`, async () => {
+      const { dir, binary } = await buildInCase(`undici${major}`, "undici-env-proxy-no-proxy.ts");
+      const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+      const out = await run(binary, [], dir);
+      // undici 7 folds every entry to a bare hostname (`*.a.test` exempts the
+      // apex, `*` counts only as the whole value); 8 keeps `*.a.test` to the
+      // subdomains and treats a bare `*` entry anywhere as a wildcard.
+      const eight = major === 8;
+      expect(out).toBe(
+        [
+          "bare-apex direct ENOTFOUND",
+          "bare-sub direct ENOTFOUND",
+          "bare-other proxy 204",
+          "dot-apex direct ENOTFOUND",
+          "dot-sub direct ENOTFOUND",
+          eight ? "wild-apex proxy 204" : "wild-apex direct ENOTFOUND",
+          "wild-sub direct ENOTFOUND",
+          "star direct ENOTFOUND",
+          eight ? "star-in-list direct ENOTFOUND" : "star-in-list proxy 204",
+          "space-separated direct ENOTFOUND",
+          "port-hit direct ENOTFOUND",
+          "port-miss proxy 204",
+          "",
+        ].join("\n"),
+      );
+      expect(expected).toBe(out);
+    }, 180_000);
+  }
+
   test("undici5: a Host value with CR or LF throws before the request is written", async () => {
     const { dir, binary } = await buildInCase("undici5", "undici5-host.ts");
     // undici 5.29.0's output.

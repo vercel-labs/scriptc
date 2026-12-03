@@ -396,6 +396,20 @@ export function lowerOptionalChain(
     loweredReceiver = lowerer.lowerExpr(recvNode);
   }
   const receiver = lowerer.runtimeOptionalSourceValue(recvNode, loweredReceiver) ?? loweredReceiver;
+  // A statically nullish receiver (`null?.x`, `undefined?.x`) is never
+  // present: the whole chain answers undefined, as Node does. A unit
+  // literal has nothing to evaluate; any other unit-typed receiver keeps
+  // its evaluation, which Node runs before the guard short-circuits.
+  if (isUnitType(receiver.type)) {
+    if (receiver.kind === "unitLit") return dynUndefinedExpr(loc);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: lowerer.coerceInto(recvNode, receiver, DYN), loc }],
+      result: dynUndefinedExpr(loc),
+      type: DYN,
+      loc,
+    };
+  }
   if (receiver.type.kind === "dyn") {
     if (dotNode === expr && ts.isCallExpression(expr)) {
       const id = lowerer.closureName(loc, "", "chain");

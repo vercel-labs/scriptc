@@ -406,6 +406,7 @@ import {
   assignCompactLayouts,
   buildClassGraph,
   classFieldTypes,
+  classHolderNames,
   classMembershipIntervals,
   classFieldIndex,
   compactRefBaseOf,
@@ -2578,7 +2579,12 @@ export class LlEmitter {
   private readonly sourcePathMap: ((file: string) => string) | undefined;
   /** The name a source file EMITS as (sourcePathMap), or the path read. */
   emittedSourceFile(file: string): string {
-    return this.sourcePathMap === undefined ? file : this.sourcePathMap(file);
+    // Called through a local: a function-valued member called as a method
+    // (`this.sourcePathMap(file)`) hands the emitter to the callee as its
+    // receiver, which makes the emitter a dynamic value in the compiler's own
+    // build (self-compile budget, neverDynamicClasses).
+    const map = this.sourcePathMap;
+    return map === undefined ? file : map(file);
   }
   /** The frame name of the function being emitted (frameNameOf). */
   currentFrameName: string | undefined = undefined;
@@ -6379,33 +6385,13 @@ export class LlEmitter {
       .map((meta) => meta.def.name);
   }
 
-  private readonly classHoldersByName = new Map<string, readonly string[]>();
-
-  /** The classes a value that is a `name` can be statically typed as
-   * without being typed as `name` or one of its subtypes: every class
-   * outside `name`'s membership whose own membership shares a class with
-   * it (the ancestors, and the families along them), nearest first. A
-   * capsule boxed at one of them may hold an instance of `name`
-   * (dyn.ts typedRefBranch). Classes rooted at Error are left out: their
-   * instances become dynamic values as errors, never as capsules. */
+  /** The classes a value that is a `name` can have been boxed as without
+   * being a `name` or one of its subtypes, nearest first (classHolderNames).
+   * Computed per call: the emitted test that consumes it keeps the names it
+   * needs, and retaining one list per class would be quadratic in
+   * hierarchy depth. */
   private classHolders(name: string): readonly string[] {
-    const known = this.classHoldersByName.get(name);
-    if (known !== undefined) return known;
-    const own = classMembershipIntervals(this.classMeta, this.classMetaOf(name).def.name);
-    const holders = [...this.classMeta.values()]
-      .filter(
-        (meta) =>
-          meta.root.def.name !== "%Error" &&
-          isDynTypedRefType({ kind: "object", className: meta.def.name }) &&
-          !own.some((range) => range.pre <= meta.pre && meta.pre <= range.post) &&
-          classMembershipIntervals(this.classMeta, meta.def.name).some((held) =>
-            own.some((range) => held.pre <= range.post && range.pre <= held.post),
-          ),
-      )
-      .sort((a, b) => b.pre - a.pre)
-      .map((meta) => meta.def.name);
-    this.classHoldersByName.set(name, holders);
-    return holders;
+    return classHolderNames(this.classMeta, name);
   }
 
   classMetaOf(className: string): LlClassMeta {

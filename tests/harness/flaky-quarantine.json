@@ -139,21 +139,6 @@
         "canary run 46480268475, plain shard 18/20 (job 142073177855): profile mismatch 6.79% > 0.05",
         "local refresh at the canary-fix tip (2026-11-30): instrumented pack built, benchmark training build-failed for dynamic-class-tests/line-reader/stream-buffered-drain/http-api server, script exit 1, profile file unchanged"
       ]
-    },
-    {
-      "test": "fs-utf8-stream.cjs",
-      "files": [
-        "tests/harness/differential.test.ts",
-        "tests/harness/llvm-differential.test.ts"
-      ],
-      "owner": "worker-np-fs",
-      "reason": "sanitized RC-audit leak (15 heap strings, 4 closures, 4 objects, 12 dyn values) in the Utf8Stream corpus row; np-fs owns the stream/RC leak (it reported the same counts on pristine canary b1505f82a6). Not fixed in #4727; quarantined so the sanitized lane stays honest.",
-      "added": "2026-11-30",
-      "expires": "2026-12-14",
-      "evidence": [
-        "canary-fix tip 54590587d9, sanitized differential fresh run (LLVM 22.1.8 pinned, direct --sanitize nm __asan 523): 'scriptc RC AUDIT FAILED: 15 heap strings, 4 closures, 4 objects, 12 dyn values' on fs-utf8-stream.cjs",
-        "np-fs reported the same sanitized RC-audit leak on pristine canary b1505f82a6 (coordinator d-edcef9)"
-      ]
     }
   ]
 }

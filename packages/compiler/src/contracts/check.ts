@@ -363,8 +363,8 @@ class ContractChecker {
 
   /** The value that made `fn`'s parameter `index` admit undefined, traced
    * back through the calls that pass it along: the parameter's declaration
-   * when a callback supplies it, otherwise the expression or local
-   * initializer at the originating site. */
+   * when a callback supplies it, otherwise the expression or local write
+   * that reaches the originating site. */
   private wideningOrigin(
     fn: IrFunction,
     index: number,
@@ -420,17 +420,28 @@ class ContractChecker {
           hops: [hop],
         };
       }
-      const initializer = this.localInitializer(caller, arg.localId);
-      if (initializer !== null) {
+      const reaching = this.reachingValue(caller, arg.localId, call.loc);
+      if (reaching !== null) {
         // A local copy of a callback parameter carries its value: name the
         // callback parameter, not the copy. The copy may re-tag the value
-        // into the widened union first.
-        const carried = initializer.kind === "unionWrap" ? initializer.value : initializer;
-        if (carried.kind === "varRef" && this.isCallbackFunction(caller)) {
-          const callback = this.callbackParameterOrigin(caller, carried.localId, hop);
-          if (callback !== null) return callback;
+        // into the widened union first. A copy of an ordinary parameter
+        // carries the value that reached that parameter, so follow it on.
+        const carried = reaching.kind === "unionWrap" ? reaching.value : reaching;
+        if (carried.kind === "varRef") {
+          if (this.isCallbackFunction(caller)) {
+            const callback = this.callbackParameterOrigin(caller, carried.localId, hop);
+            if (callback !== null) return callback;
+          }
+          const parameterIndex = caller.params.findIndex((p) => p.localId === carried.localId);
+          if (parameterIndex >= 0 && depth < 6) {
+            const sub = this.wideningOrigin(caller, parameterIndex, depth + 1, new Set(visited));
+            if (sub !== null) {
+              sub.hops.push(hop);
+              return sub;
+            }
+          }
         }
-        return { ...this.describeOriginExpression(initializer), hops: [hop] };
+        return { ...this.describeOriginExpression(reaching), hops: [hop] };
       }
       return { describe: `the value '${this.text(arg.loc)}'`, loc: arg.loc, hops: [hop] };
     }
@@ -467,16 +478,33 @@ class ContractChecker {
     return fn.locals.find((l) => l.id === localId)?.source?.loc ?? null;
   }
 
-  /** The initializer of the `varDecl` that binds `localId` in `fn`. */
-  private localInitializer(fn: IrFunction, localId: string): IrExpr | null {
-    let init: IrExpr | null = null;
+  /** The write that reaches a use of `localId` at `before` in `fn`: the last
+   * declaration initializer or assignment before it in source order, so a
+   * reassigned alias names the value it holds at the call rather than the
+   * value it was declared with. */
+  private reachingValue(fn: IrFunction, localId: string, before: SrcLoc): IrExpr | null {
+    let reaching: IrExpr | null = null;
+    let reachingStart = -1;
+    const consider = (value: IrExpr, loc: SrcLoc): void => {
+      if (loc.file !== before.file || loc.start > before.start) return;
+      if (loc.start >= reachingStart) {
+        reaching = value;
+        reachingStart = loc.start;
+      }
+    };
     walk(fn.body, {
       stmt: (s) => {
-        if (init === null && s.kind === "varDecl" && s.localId === localId && s.init !== null)
-          init = s.init;
+        if (s.kind === "varDecl" && s.localId === localId) {
+          if (s.init !== null) consider(s.init, s.loc);
+        } else if (s.kind === "assign" && s.localId === localId) {
+          consider(s.value, s.loc);
+        }
+      },
+      expr: (e) => {
+        if (e.kind === "assignExpr" && e.localId === localId) consider(e.value, e.loc);
       },
     });
-    return init;
+    return reaching;
   }
 
   /** Whether `fn` is a lifted inline callback (an arrow or function

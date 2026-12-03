@@ -11679,68 +11679,93 @@ static bool scr_http_agent_same(const ScrDyn *a, const ScrDyn *b) {
 
 /* A TLS option appended the way Node's `name += options.x` does it. A
  * typed reference (an array or buffer a native cell carries) answers the
- * checked-dynamic value it materializes to first. */
-static void scr_http_agent_put_text(ScrJsonBuf *b, const ScrDyn *v) {
+ * checked-dynamic value it materializes to first. False when the text
+ * cannot be produced — a throwing getter, a Symbol, a failing coercion —
+ * with that exception pending: Node's `name += value` throws there and
+ * names the key no further. */
+static bool scr_http_agent_put_text(ScrJsonBuf *b, const ScrDyn *v) {
   ScrDyn *view = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
+  if (v->kind == SCR_DYN_TYPED_REF && view == NULL) return false; /* the exception is pending */
   if (view != NULL) v = view;
   ScrStr *s = scr_dyn_string_coerce(v);
-  if (s == NULL) {
-    if (view) scr_dyn_release(view);
-    return; /* the exception is pending */
+  /* A proxy's ToString answers "" with its failed conversion pending. */
+  bool ok = s != NULL && !scr_exc_pending();
+  if (ok) {
+    for (size_t i = 0; i < s->len; i++) scr_jb_putc(b, s->data[i]);
   }
-  for (size_t i = 0; i < s->len; i++) scr_jb_putc(b, s->data[i]);
   scr_str_release(s);
   if (view) scr_dyn_release(view);
+  return ok;
 }
 
 /* Node's getName for pfx: a value that is not an array appends
  * String(value) (the passphrase is not part of it); an array appends each
  * entry's `buf` (or the entry) and `passphrase` (or the option's), each
- * between colons. */
-static void scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDyn *pass) {
+ * between colons. False with the failure pending when an entry read or a
+ * conversion throws: Node's iterator reads each index through the
+ * prototype chain, so a hole whose inherited getter throws stops the key
+ * with that error. */
+static bool scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDyn *pass) {
   ScrDyn *view = pfx->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(pfx) : NULL;
+  if (pfx->kind == SCR_DYN_TYPED_REF && view == NULL) return false; /* the exception is pending */
   const ScrDyn *value = view != NULL ? view : pfx;
+  bool ok = true;
   if (value->kind != SCR_DYN_ARR) {
-    scr_http_agent_put_text(b, value);
-    if (view) scr_dyn_release(view);
-    return;
-  }
-  size_t n = (size_t)scr_dyn_arr_len(value);
-  for (size_t i = 0; i < n; i++) {
-    ScrDyn *item = scr_dyn_arr_at(value, (double)i);
-    ScrDyn *itemView =
-        item != NULL && item->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(item) : NULL;
-    const ScrDyn *entry = itemView != NULL ? itemView : item;
-    const ScrDyn *raw = entry;
-    const ScrDyn *pair = pass;
-    if (entry != NULL && entry->kind == SCR_DYN_OBJ) {
-      const ScrDyn *buf = scr_dyn_obj_get(entry, "buf", 3);
-      const ScrDyn *own = scr_dyn_obj_get(entry, "passphrase", 10);
-      if (buf != NULL && scr_http_agent_truthy(buf)) raw = buf;
-      if (own != NULL && scr_http_agent_truthy(own)) pair = own;
+    ok = scr_http_agent_put_text(b, value);
+  } else {
+    size_t n = (size_t)scr_dyn_arr_len(value);
+    for (size_t i = 0; i < n; i++) {
+      ScrDyn *item = scr_dyn_arr_at(value, (double)i);
+      if (item == NULL) {
+        ok = false; /* a hole's inherited getter threw */
+        break;
+      }
+      ScrDyn *itemView =
+          item->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(item) : NULL;
+      if (item->kind == SCR_DYN_TYPED_REF && itemView == NULL) {
+        scr_dyn_release(item);
+        ok = false;
+        break;
+      }
+      const ScrDyn *entry = itemView != NULL ? itemView : item;
+      const ScrDyn *raw = entry;
+      const ScrDyn *pair = pass;
+      if (entry->kind == SCR_DYN_OBJ) {
+        const ScrDyn *buf = scr_dyn_obj_get(entry, "buf", 3);
+        const ScrDyn *own = scr_dyn_obj_get(entry, "passphrase", 10);
+        if (buf != NULL && scr_http_agent_truthy(buf)) raw = buf;
+        if (own != NULL && scr_http_agent_truthy(own)) pair = own;
+      }
+      scr_jb_putc(b, ':');
+      ok = scr_http_agent_put_text(b, raw);
+      if (ok) {
+        scr_jb_putc(b, ':');
+        ok = scr_http_agent_put_text(b, pair != NULL ? pair : scr_dyn_undefined());
+      }
+      if (itemView) scr_dyn_release(itemView);
+      scr_dyn_release(item);
+      if (!ok) break;
     }
-    scr_jb_putc(b, ':');
-    scr_http_agent_put_text(b, raw);
-    scr_jb_putc(b, ':');
-    scr_http_agent_put_text(b, pair != NULL ? pair : scr_dyn_undefined());
-    if (itemView) scr_dyn_release(itemView);
-    scr_dyn_release(item);
   }
   if (view) scr_dyn_release(view);
+  return ok;
 }
 
 static ScrStr *scr_http_agent_public_name(const ScrDyn *opts, bool secure) {
   ScrJsonBuf b;
   scr_jb_init(&b);
   const ScrDyn *host = scr_http_agent_opt(opts, "host");
-  if (scr_http_agent_truthy(host)) scr_http_agent_put_text(&b, host);
-  else scr_jb_puts(&b, "localhost");
+  if (scr_http_agent_truthy(host)) {
+    if (!scr_http_agent_put_text(&b, host)) goto pending;
+  } else {
+    scr_jb_puts(&b, "localhost");
+  }
   scr_jb_putc(&b, ':');
   const ScrDyn *port = scr_http_agent_opt(opts, "port");
-  if (scr_http_agent_truthy(port)) scr_http_agent_put_text(&b, port);
+  if (scr_http_agent_truthy(port) && !scr_http_agent_put_text(&b, port)) goto pending;
   scr_jb_putc(&b, ':');
   const ScrDyn *laddr = scr_http_agent_opt(opts, "localAddress");
-  if (scr_http_agent_truthy(laddr)) scr_http_agent_put_text(&b, laddr);
+  if (scr_http_agent_truthy(laddr) && !scr_http_agent_put_text(&b, laddr)) goto pending;
   const ScrDyn *family = scr_http_agent_opt(opts, "family");
   if (family != NULL && family->kind == SCR_DYN_NUM &&
       (family->v.num == 4 || family->v.num == 6)) {
@@ -11750,7 +11775,7 @@ static ScrStr *scr_http_agent_public_name(const ScrDyn *opts, bool secure) {
   const ScrDyn *spath = scr_http_agent_opt(opts, "socketPath");
   if (scr_http_agent_truthy(spath)) {
     scr_jb_putc(&b, ':');
-    scr_http_agent_put_text(&b, spath);
+    if (!scr_http_agent_put_text(&b, spath)) goto pending;
   }
   if (!secure) return scr_jb_finish(&b);
   /* https.Agent's fields, in Node's order; a truthy option appends
@@ -11774,22 +11799,40 @@ static ScrStr *scr_http_agent_public_name(const ScrDyn *opts, bool secure) {
       const ScrDyn *v = scr_http_agent_opt(opts, fields[i].key);
       scr_jb_putc(&b, ':');
       switch (fields[i].kind) {
-        case 0: if (scr_http_agent_truthy(v)) scr_http_agent_put_text(&b, v); break;
+        case 0:
+          if (scr_http_agent_truthy(v) && !scr_http_agent_put_text(&b, v)) goto pending;
+          break;
         case 1:
-          if (v != NULL && v->kind != SCR_DYN_UNDEF) scr_http_agent_put_text(&b, v);
+          if (v != NULL && v->kind != SCR_DYN_UNDEF && !scr_http_agent_put_text(&b, v))
+            goto pending;
           break;
         case 2:
-          if (scr_http_agent_truthy(v) && !scr_http_agent_same(v, host)) {
-            scr_http_agent_put_text(&b, v);
+          if (scr_http_agent_truthy(v) && !scr_http_agent_same(v, host) &&
+              !scr_http_agent_put_text(&b, v))
+            goto pending;
+          break;
+        case 3:
+          if (scr_http_agent_truthy(v) && !scr_http_agent_put_pfx(&b, v, pass)) goto pending;
+          break;
+        case 4:
+          if (scr_http_agent_truthy(v)) {
+            scr_jb_put_dyn(&b, v);
+            if (scr_exc_pending()) goto pending;
           }
           break;
-        case 3: if (scr_http_agent_truthy(v)) scr_http_agent_put_pfx(&b, v, pass); break;
-        case 4: if (scr_http_agent_truthy(v)) scr_jb_put_dyn(&b, v); break;
         default: break;
       }
     }
   }
   return scr_jb_finish(&b);
+pending:
+  /* Node's `name += value` throws at the failing field: the key is not
+   * answered, and the exception reaches the caller. */
+  {
+    ScrStr *unused = scr_jb_finish(&b);
+    scr_str_release(unused);
+  }
+  return NULL;
 }
 
 /* A registered agent (+1), the half of new http.Agent(opts) after option
@@ -14070,9 +14113,13 @@ static ScrDyn *scr_http_dynh_agent_invoke(void *h, ScrDyn *self, const char *met
   if (strcmp(method, "getName") == 0) {
     const ScrDyn *opts = argc > 0 ? args[0] : scr_dyn_undefined();
     ScrDyn *view = opts->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(opts) : NULL;
+    if (opts->kind == SCR_DYN_TYPED_REF && view == NULL) return NULL; /* pending */
     if (view != NULL) opts = view;
     ScrStr *name = scr_http_agent_public_name(opts, a->secure);
     scr_dyn_release(view);
+    /* A failing option (a throwing getter, a Symbol, a failing coercion)
+     * throws out of getName, as Node's key construction does. */
+    if (name == NULL) return NULL;
     ScrDyn *d = scr_dyn_new_str(name);
     scr_str_release(name);
     return d;

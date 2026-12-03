@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-set-encoding-runtime-encoding.ts"
+ ],
+ "diags": []
+}

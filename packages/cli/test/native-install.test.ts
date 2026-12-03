@@ -290,7 +290,7 @@ test.skipIf(process.platform === "win32")(
     // npm links bin/scriptc.exe before it runs postinstall. When install
     // scripts are blocked, this placeholder is what the user runs, so it
     // names the fix instead of failing with a missing file. pnpm 10 and
-    // later skip dependency build scripts unless the project allows them.
+    // later block dependency build scripts unless the project allows them.
     // The placeholder is a shell script with no shebang (a shebang would
     // pin npm's Windows shim to an interpreter, prepare-native.mjs), so it
     // runs through a shell's ENOEXEC fallback: bash and zsh from a prompt,
@@ -303,6 +303,8 @@ test.skipIf(process.platform === "win32")(
     expect(result.stderr).toContain("native installation is incomplete");
     expect(result.stderr).toContain("pnpm approve-builds");
     expect(result.stderr).toContain("pnpm.onlyBuiltDependencies");
+    expect(result.stderr).toContain("allowBuilds");
+    expect(result.stderr).toContain("pnpm-workspace.yaml");
     expect(result.stderr).toContain("pnpm rebuild scriptc");
   },
 );

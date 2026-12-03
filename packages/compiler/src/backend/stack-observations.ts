@@ -36,6 +36,18 @@ const STACK_READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "error.stack",
   "console.instTrace",
   "util.getCallSites",
+  // util.inspect, util.format and the console channels render an error by
+  // its captured stack (Node's formatError); an error reaching any of them
+  // is a stack reader, a caught or dynamic value included.
+  "insp.error",
+  "insp.errorCause",
+  "insp.dyn",
+  "insp.dynS",
+  "insp.inspect",
+  "insp.inspectDir",
+  "insp.format",
+  "insp.formatSnapshot",
+  "insp.formatWithOptions",
 ]);
 
 /** Intrinsics that read a captured stack trace: console.trace prints the

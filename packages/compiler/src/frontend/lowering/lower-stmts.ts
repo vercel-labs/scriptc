@@ -15337,14 +15337,6 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   // desugars drop them — a labeled jump naming those loops fences at the
   // jump site (no label point exists in their desugared shape).
   const labels = lowerer.takeLabels();
-  // A PRE-DECLARED loop target assigns the existing binding or member once
-  // per pass. The checked-dynamic iterator carries every iterable kind and
-  // yields the element as a dynamic value, so one path covers arrays,
-  // strings, Map/Set, and program iterables alike.
-  if (!stmt.awaitModifier && !ts.isVariableDeclarationList(stmt.initializer)) {
-    const iterable = lowerer.coerceToExpected(lowerer.lowerExpr(stmt.expression), DYN);
-    return lowerForOfDyn(lowerer, stmt, iterable, labels, false);
-  }
   // A synchronous array iterator is also valid in `for await`. Its values
   // take the async-from-sync path below; other async sources retain their
   // dedicated request protocols.

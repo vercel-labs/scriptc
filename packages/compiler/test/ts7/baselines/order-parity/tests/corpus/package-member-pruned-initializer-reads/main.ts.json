@@ -1,6 +1,6 @@
 {
  "order": [
-  "<repo>/tests/corpus/package-member-pruned-initializer-reads/pkg-src/index.ts",
+  "<repo>/tests/corpus/package-member-pruned-initializer-reads/node_modules/pkg/index.ts",
   "<repo>/tests/corpus/package-member-pruned-initializer-reads/main.ts"
  ],
  "diags": []

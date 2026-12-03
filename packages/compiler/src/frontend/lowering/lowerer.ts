@@ -559,6 +559,7 @@ import {
   isStdlibGlobal,
   stdlibGlobalNameOf,
   stdlibGlobalMember,
+  isWebcryptoObject,
   nodeTypesOnlySymbol,
 } from "./surfaces.js";
 import {
@@ -7375,6 +7376,12 @@ export class Lowerer {
     "refusedProbeFrame",
     "refusedProbeFrames",
     "closureNamesIssued",
+    // An identity index over the diagnostics a parameter fence marked: the
+    // mark is read only while the fence built from that same diagnostic is
+    // emitted, which writes the class into the IR. A unit replayed from a
+    // record does not lower, and a deferred diagnostic may be fenced while a
+    // later unit lowers, so the set cannot be truncated at a unit boundary.
+    "typeErrorFenceDiags",
     // Set and restored around one call's dispatch (lowerCall), so a unit
     // begins and ends with none.
     "dispatchedReceiver",
@@ -18471,6 +18478,11 @@ export class Lowerer {
    * the same capture-free trap-function construction, while statement
    * targets return the fence inline. Null means the conversion was not
    * eligible (probe mode, no diagnostic/fallback, or an ICE). */
+  /** Diagnostics that fence a parameter boundary, not a compiler gap: the
+   * deferred fence they become throws a TypeError (Node's class for a value
+   * outside a declared parameter type) instead of the generic Error. */
+  readonly typeErrorFenceDiags = new Set<ScrDiagnostic>();
+
   deferToRuntimeFence(
     diagsBefore: number,
     node: ts.Node,
@@ -18558,6 +18570,9 @@ export class Lowerer {
       message: bareMessage
         ? baseMessage
         : `${baseMessage} [${code} at ${messageLoc.file}:${pos.line + 1}]`,
+      ...(first !== undefined && this.typeErrorFenceDiags.has(first)
+        ? { errorClass: "type" as const }
+        : {}),
       loc,
     };
   }
@@ -18584,7 +18599,10 @@ export class Lowerer {
   /** All diagnostics land here; while a generic instance body is lowering,
    * the instantiation context is appended so the user knows which concrete
    * types made the (source-anchored) construct fail. */
-  pushDiag(diag: ScrDiagnostic): void {
+  /** Stores `diag` (cloned with the instantiation context appended when one
+   * is active) and answers the diagnostic as stored: its identity is what a
+   * later fence reads, so a site that marks a diagnostic marks this one. */
+  pushDiag(diag: ScrDiagnostic): ScrDiagnostic {
     const d = this.instantiationContext
       ? { ...diag, message: `${diag.message} (${this.instantiationContext})` }
       : diag;
@@ -18606,11 +18624,11 @@ export class Lowerer {
     if (this.diagSink) {
       if (pending && d !== diag) this.pendingFlushes.set(d, pending);
       this.diagSink.push(d);
-      return;
+      return d;
     }
     // A probe's copy of a declaration's flushed diagnostics, committed
     // after a flush retry registered the declaration: nothing to report.
-    if (pending && this.retriedSymbols.has(pending.symbol)) return;
+    if (pending && this.retriedSymbols.has(pending.symbol)) return d;
     if (pending) {
       this.commitFlush(pending.symbol, pending.source);
       const group = this.rejectedGroups.get(pending.symbol);
@@ -18629,9 +18647,10 @@ export class Lowerer {
           p.message === d.message,
       )
     ) {
-      return;
+      return d;
     }
     this.diags.push(d);
+    return d;
   }
 
   /** The module's Node island record: the collected module tree, with each
@@ -18742,6 +18761,20 @@ export class Lowerer {
     const diag = unsupportedDiag(code, locOf(node), featureOverride, hintOverride);
     if (reason !== undefined) diag.reason = reason;
     this.pushDiag(diag);
+    throw new PoisonError();
+  }
+
+  /** An unsupported parameter boundary (a value outside a declared
+   * parameter type): the deferred fence throws a TypeError, Node's class
+   * for the same mistake, instead of the generic Error. */
+  unsupportedTypeError(
+    code: keyof typeof UNSUPPORTED & DiagnosticCode,
+    node: ts.Node,
+    featureOverride?: string,
+    hintOverride?: string,
+  ): never {
+    const diag = unsupportedDiag(code, locOf(node), featureOverride, hintOverride);
+    this.typeErrorFenceDiags.add(this.pushDiag(diag));
     throw new PoisonError();
   }
 
@@ -20517,14 +20550,13 @@ export class Lowerer {
     // diagnostic, not the record one. Arm-into-union coercions were already
     // wrapped by coerceToExpected before this check runs.
     if (containsUnion(actual) || containsUnion(expected)) {
-      this.pushDiag(
-        unionMismatchDiag(
-          this.fmt(expected),
-          this.fmt(actual),
-          locOf(node),
-          this.unionWidthAmbiguity(actual, expected) ?? undefined,
-        ),
+      const unionDiag = unionMismatchDiag(
+        this.fmt(expected),
+        this.fmt(actual),
+        locOf(node),
+        this.unionWidthAmbiguity(actual, expected) ?? undefined,
       );
+      this.typeErrorFenceDiags.add(this.pushDiag(unionDiag));
       throw new PoisonError();
     }
     if (containsRecord(actual) || containsRecord(expected)) {
@@ -20535,9 +20567,13 @@ export class Lowerer {
         actual.kind === "record" && expected.kind === "record"
           ? (this.describeRecordWidthBlocker(actual.shapeId, expected.shapeId) ?? undefined)
           : this.promiseIntoThenableRecord(actual, expected);
-      this.pushDiag(
-        recordShapeMismatchDiag(this.fmt(expected), this.fmt(actual), locOf(node), detail),
+      const recordDiag = recordShapeMismatchDiag(
+        this.fmt(expected),
+        this.fmt(actual),
+        locOf(node),
+        detail,
       );
+      this.typeErrorFenceDiags.add(this.pushDiag(recordDiag));
       throw new PoisonError();
     }
     // Instances of two unrelated classes: class identity is nominal here,
@@ -20579,7 +20615,7 @@ export class Lowerer {
     // Promise reject called with a non-Error reason, clean under the lib's
     // `reason?: any`). The honest fence; silence would hand the emitter a
     // reinterpret and the validator an ICE.
-    this.unsupported(
+    this.unsupportedTypeError(
       "SC1090",
       node,
       `'${this.fmt(actual)}' values where '${this.fmt(expected)}' is expected`,
@@ -27196,8 +27232,14 @@ export class Lowerer {
       const callable = this.lowerBuiltinCallableValue(bi, loc);
       if (callable) return callable;
     }
-    // node:crypto's webcrypto is the WebCrypto global's object.
-    if (bi.module === "crypto" && bi.member === "webcrypto") {
+    // node:crypto's webcrypto is the WebCrypto global's object, read only
+    // through a receiver that provably names the module: a call result's
+    // static type alone could name a wrapper object.
+    if (
+      bi.module === "crypto" &&
+      bi.member === "webcrypto" &&
+      isWebcryptoObject(this, expr, new Set(), expr)
+    ) {
       return { kind: "libCall", fn: "webcrypto.object", args: [], type: DYN, loc };
     }
     // crypto.fips is getFips() behind a once-per-process DEP0093 report:

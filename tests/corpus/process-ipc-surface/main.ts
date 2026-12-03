@@ -25,9 +25,14 @@ child.once("disconnect", () => {
   pending.push(`parent disconnect ${child.connected}`);
 });
 child.once("exit", (code) => {
-  console.log("parent connected", connected);
-  console.log("send", sent);
-  for (const line of pending) console.log(line);
-  console.log("parent exit", code);
+  // 'exit' can run before a queued 'disconnect' from the closing IPC
+  // channel; one macrotask lets it land so the summary is the same either
+  // way.
+  setTimeout(() => {
+    console.log("parent connected", connected);
+    console.log("send", sent);
+    for (const line of pending) console.log(line);
+    console.log("parent exit", code);
+  }, 20);
 });
 const sent = child.send({ kind: "ping" });

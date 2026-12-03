@@ -134,11 +134,17 @@ export class ProxyAgent extends DispatcherBase {
         `scriptc's undici ProxyAgent tunnels through http: and https: proxies, not '${proxy.protocol}'`,
       );
     }
-    appliedOnly("requestTls", opts.requestTls, ["servername", "rejectUnauthorized", "ca"]);
+    appliedOnly("requestTls", opts.requestTls, [
+      "servername",
+      "rejectUnauthorized",
+      "ca",
+      "checkServerIdentity",
+    ]);
     appliedOnly("proxyTls", opts.proxyTls, [
       "servername",
       "rejectUnauthorized",
       "ca",
+      "checkServerIdentity",
       "timeout",
       "maxCachedSessions",
       "socketPath",
@@ -236,6 +242,7 @@ function appliedOnly(
   if (record.rejectUnauthorized !== undefined) set.push("rejectUnauthorized");
   if (record.ca !== undefined) set.push("ca");
   if (record.servername !== undefined) set.push("servername");
+  if (record.checkServerIdentity !== undefined) set.push("checkServerIdentity");
   if (record.lookup !== undefined) set.push("lookup");
   if (record.keepAlive !== undefined) set.push("keepAlive");
   if (record.keepAliveInitialDelay !== undefined) set.push("keepAliveInitialDelay");
@@ -360,6 +367,9 @@ function tunnelConnector(
               ? asked
               : serverNameOf(params.host ?? params.hostname);
           const secure = tls.connect({
+            ...(requestTls !== undefined && requestTls.checkServerIdentity !== undefined
+              ? { checkServerIdentity: requestTls.checkServerIdentity }
+              : {}),
             socket: tunnel,
             host: params.hostname,
             ...(servername !== undefined && servername !== "" ? { servername } : {}),

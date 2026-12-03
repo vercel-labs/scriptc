@@ -695,6 +695,14 @@ describe("package shims", () => {
     );
   }, 180_000);
 
+  test("undici5: requestTls.checkServerIdentity pins the origin's certificate through a proxy", async () => {
+    const { dir, binary } = await buildInCase("undici5", "undici5-proxy-agent-pinning.ts");
+    cpSync(join(shimFixtures, "tls"), join(dir, "tls"), { recursive: true });
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    expect(expected).toContain("threw pin rejected");
+    expect(await run(binary, [], dir)).toBe(expected);
+  }, 180_000);
+
   // The global RequestInit a program holds, spread whole into the package's
   // fetch and into a wrapper's init that names the package's dispatch(),
   // under the declarations the compiler bundles (these cases have no

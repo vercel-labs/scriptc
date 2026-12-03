@@ -507,6 +507,12 @@ class ReachabilityWalker {
     // The owner a demand names is the type the value is USED at — the
     // annotated or contextual interface — not the literal's fresh type.
     const owner = this.checker.getContextualType(parent) ?? this.checker.getTypeAtLocation(parent);
+    // A literal type the analysis does not narrow (an unannotated object
+    // literal) can never wake a deferred member: its whole shape is kept,
+    // but a member the program reads still runs. Walk the member with the
+    // literal instead of deferring it, so the reads inside it demand their
+    // own sources' members.
+    if (this.analysis.packagePropertyNames(owner) === null) return false;
     const name = nameNode.text;
     let byName = this.deferredPackageMethods.get(name);
     if (byName === undefined) this.deferredPackageMethods.set(name, (byName = []));

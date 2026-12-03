@@ -25,7 +25,7 @@ import { refuseWrittenParamCopy, structuralCallInstance } from "./structural-ins
 import { classViewOf } from "./class-views.js";
 import { checkedPrivateMethodReceiver, privateNameClass } from "./private-brands.js";
 import { lowerStaticPrivateCall } from "./private-statics.js";
-import { hasOptionalChainGuard } from "./expressions/optional-chains.js";
+import { hasOptionalChainGuard, type OptionalChainTail } from "./expressions/optional-chains.js";
 import { assertFunctionAliasOf } from "./lower-assert.js";
 import { keyedHelperName } from "./stable-names.js";
 import { perKeyOrder } from "./key-order-witness.js";
@@ -2373,6 +2373,15 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     }
   }
   if (ts.isPropertyAccessExpression(expr.expression)) {
+    // A method call on the TAIL of an optional chain whose guard sits
+    // behind an optional call (`getDate?.().getTime()`): JavaScript
+    // short-circuits the WHOLE tail, so the chain lowering owns the call
+    // before any receiver-typed dispatch below reads a member off the
+    // short-circuit answer.
+    {
+      const chainTail = lowerChainTailMethodCall(lowerer, expr, expr.expression);
+      if (chainTail) return chainTail;
+    }
     const intrinsic =
       // Checked-dynamic stream slots dispatch per value (dyn-streams.ts).
       lowerDynStreamMemberCall(lowerer, expr, expr.expression) ??
@@ -2691,14 +2700,6 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     {
       const unionSearch = lowerUnionSearchMethodCall(lowerer, expr, expr.expression);
       if (unionSearch) return unionSearch;
-    }
-    // A method call on the TAIL of an optional chain the chain lowering
-    // cannot enter (the guard sits behind a `f?.()` step): JS
-    // short-circuits the whole tail, so the call runs only on the chain's
-    // present arm.
-    if (ts.isPropertyAccessExpression(expr.expression)) {
-      const chainTail = lowerChainTailMethodCall(lowerer, expr, expr.expression);
-      if (chainTail) return chainTail;
     }
     // A mutating array method on a union of an array and a unit before the
     // lib fence, which has no union form of the member.
@@ -5733,19 +5734,30 @@ function lowerChainTailMethodCall(
   if (access.questionDotToken || call.questionDotToken) return null;
   if (lowerer.chainRecvByNode.has(access.expression)) return null;
   if (!hasOptionalChainGuard(access.expression, lowerer)) return null;
-  // A tail over an OPTIONAL CALL on a checked-dynamic callee
-  // (`x?.m?.().p()`, `x` untyped): guard the ORIGINAL callee, not the
-  // chain's result. The chain machinery binds the callee and lowers the
-  // call and the steps above it inside that guard, so a present callee
-  // answering undefined reaches those steps — and throws where Node
-  // throws — while a nullish callee short-circuits without evaluating
-  // them. A guard on the completed result cannot tell the two apart. A
-  // typed callee keeps the path below (its tail's chain type carries the
-  // member check).
+  // A tail whose guard is an OPTIONAL CALL (`x?.m?.(...).p()`,
+  // `getDate?.().getTime()`): the chain lowering binds the holder and the
+  // callee exactly once, guards on the CALLEE, and runs this call inside
+  // that guard on the saved call's result. Re-dispatching the inner call
+  // instead would evaluate an effectful selection twice and could call a
+  // different function than the one that was tested; guarding the call's
+  // RESULT instead cannot tell an absent callee (short-circuit) from a
+  // present callee that returned null/undefined, which must throw on this
+  // non-optional member access as Node does.
   if (ts.isCallExpression(access.expression) && access.expression.questionDotToken) {
-    const result = lowerer.checker.getTypeAtLocation(access.expression);
-    if ((result.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
-      return lowerer.lowerOptionalChain(call);
+    const tail: OptionalChainTail = { inner: access.expression, call, consumed: false };
+    const previous = lowerer.chainTail;
+    lowerer.chainTail = tail;
+    let lowered: IrExpr;
+    try {
+      lowered = lowerer.lowerOptionalChain(access.expression);
+    } finally {
+      lowerer.chainTail = previous;
+    }
+    if (tail.consumed) return lowered;
+    // The guard folded away: the callee is never nullish, so the inner call
+    // cannot short-circuit and the tail is an ordinary call on its result (a
+    // nullish result throws there). Keep the plain lowering.
+    return null;
   }
   const value = tryLowerExpression(lowerer, access.expression);
   if (value?.type.kind !== "union") return null;

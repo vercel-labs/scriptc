@@ -47,7 +47,7 @@ import { constituentTypes } from "../../ts7/checker.js";
 function chainTailDot(
   lowerer: Lowerer,
   expr: ts.Expression,
-): ts.PropertyAccessExpression | ts.ElementAccessExpression | ts.CallExpression | null {
+): ts.PropertyAccessExpression | ts.ElementAccessExpression | null {
   let cur: ts.Expression = expr;
   for (;;) {
     // An active chain's bound receiver read is a LEAF — its own token
@@ -58,26 +58,9 @@ function chainTailDot(
       continue;
     }
     if (ts.isCallExpression(cur)) {
-      if (cur.questionDotToken) {
-        // The token sits on a CALL under the tail (`x?.m?.().p()`): the
-        // guarded step is the CALLEE, and the steps above it run only when
-        // that callee was present. Guarding the call's RESULT instead
-        // cannot tell an absent callee (short-circuit) from a present
-        // callee that returned undefined (the steps above run and throw
-        // where Node throws). A step already being handled is this
-        // chain's own body re-lowering; its own token was consumed.
-        if (lowerer.chainHandled.has(cur)) {
-          cur = cur.expression;
-          continue;
-        }
-        // Only a checked-dynamic callee (an untyped one) takes this route:
-        // its value IS the chain's short-circuit answer, so the tail's
-        // guard can sit on the callee. A typed callee's tail keeps its own
-        // lowering.
-        const calleeType = lowerer.checker.getTypeAtLocation(cur.expression);
-        if ((calleeType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null;
-        return cur;
-      }
+      // `f?.()` steps route through their own entry (or are being
+      // handled); a deeper token under one is that chain's business.
+      if (cur.questionDotToken) return null;
       cur = cur.expression;
       continue;
     }
@@ -266,6 +249,23 @@ function alwaysDefinedGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
 /** The receiver an optional call of a member (`x.f?.()`) passes, while that
  * call lowers (member-call-receivers.ts). */
 const optionalCallReceivers = new Map<ts.CallExpression, IrExpr | null>();
+
+/** A METHOD call on the tail of an optional chain whose guard sits behind
+ * an optional CALL (`x?.m?.(...).p()`, `getDate?.().getTime()`). JavaScript
+ * short-circuits the WHOLE tail when that call's callee is nullish; when the
+ * callee is present its result runs the tail, so a nullish result throws on
+ * a non-optional member access exactly as Node does. The chain lowering
+ * binds holder and callee once and hands the call's result to this tail,
+ * which lowers INSIDE the guard. `consumed` is set once a guarded chain
+ * accepted it; a guard that folds away (`?.` on a never-nullish callee)
+ * leaves it false so the plain path lowers the tail. */
+export interface OptionalChainTail {
+  /** The optional call that guards the tail (the tail's receiver). */
+  inner: ts.CallExpression;
+  /** The tail call being lowered. */
+  call: ts.CallExpression;
+  consumed: boolean;
+}
 
 export function lowerOptionalChain(
   lowerer: Lowerer,
@@ -467,8 +467,8 @@ export function lowerOptionalChain(
         type: DYN,
         loc,
       };
-      const result: IrExpr = { kind: "optChain", id, receiver: guarded, body, type: DYN, loc };
-      return stmts.length ? { kind: "seqExpr", stmts, result, type: DYN, loc } : result;
+      const result = lowerer.finishOptionalChain(expr, id, guarded, body, loc);
+      return stmts.length ? { kind: "seqExpr", stmts, result, type: result.type, loc } : result;
     }
     // `pkg?.name` / `pkg?.scripts?.[k]` on a JSON.parse result: dyn
     // represents undefined directly, so the chain step IS the keyed
@@ -495,15 +495,8 @@ export function lowerOptionalChain(
       lowerer.chainRecvByNode.set(recvNode, reference);
       lowerer.chainHandled.add(dotNode);
       try {
-        const body = lowerer.lowerExpr(expr);
-        return {
-          kind: "optChain",
-          id,
-          receiver,
-          body: lowerer.coerceToExpected(body, DYN),
-          type: DYN,
-          loc,
-        };
+        const body = lowerer.coerceToExpected(lowerer.lowerExpr(expr), DYN);
+        return lowerer.finishOptionalChain(expr, id, receiver, body, loc);
       } finally {
         lowerer.chainRecvByNode.delete(recvNode);
         lowerer.chainHandled.delete(dotNode);
@@ -544,11 +537,11 @@ export function lowerOptionalChain(
           );
         }
         if (body.type.kind === "void") {
-          return { kind: "optChain", id, receiver, body, type: VOID, loc };
+          return lowerer.finishOptionalChain(expr, id, receiver, body, loc);
         }
         body = { kind: "dynFrom", value: body, type: DYN, loc };
       }
-      return { kind: "optChain", id, receiver, body, type: DYN, loc };
+      return lowerer.finishOptionalChain(expr, id, receiver, body, loc);
     }
     const id = lowerer.closureName(loc, "", "chain");
     const reference: IrExpr = { kind: "chainRecv", id, type: DYN, loc };
@@ -556,16 +549,13 @@ export function lowerOptionalChain(
     lowerer.chainHandled.add(dotNode);
     try {
       const body = lowerer.lowerExpr(expr);
-      if (body.type.kind === "void")
-        return { kind: "optChain", id, receiver, body, type: VOID, loc };
-      return {
-        kind: "optChain",
+      return lowerer.finishOptionalChain(
+        expr,
         id,
         receiver,
-        body: lowerer.coerceToExpected(body, DYN),
-        type: DYN,
+        body.type.kind === "void" ? body : lowerer.coerceToExpected(body, DYN),
         loc,
-      };
+      );
     } finally {
       lowerer.chainRecvByNode.delete(recvNode);
       lowerer.chainHandled.delete(dotNode);
@@ -710,11 +700,7 @@ export function lowerOptionalChain(
       }
       cur = next;
     }
-    // A CALL dot is not narrowed: the guard proves the CALLEE present, not
-    // its result. A present callee answering undefined leaves the steps
-    // above it reading that value, where Node throws — the receiver keeps
-    // its checked union so the read traps.
-    if (!ts.isCallExpression(dotNode) && !lowerer.chainNarrowedType.has(dotNode)) {
+    if (!lowerer.chainNarrowedType.has(dotNode)) {
       lowerer.chainNarrowedType.set(
         dotNode,
         lowerer.checker.getNonNullableType(lowerer.checker.getTypeAtLocation(dotNode)),
@@ -756,6 +742,45 @@ export function finishOptionalChain(
   body: IrExpr,
   loc: SrcLoc,
 ): IrExpr {
+  // A method-call tail over this guarded chain (`x?.m?.(...).p()`,
+  // `getDate?.().getTime()`): lower the tail on the call's result INSIDE
+  // the guard. `withExpressionOverride` substitutes the saved call for the
+  // optional call node, so the holder and the callee selection are
+  // evaluated exactly once. A nullish callee short-circuits the whole tail;
+  // a present callee whose result is nullish reaches the non-optional
+  // member access and throws there, exactly as Node does.
+  const tail = lowerer.chainTail;
+  if (tail !== null && !tail.consumed && tail.inner === expr) {
+    tail.consumed = true;
+    // A declared result that still carries a nullish arm (unchecked JS: a
+    // native nullable Date, a callback that answers null) is read through
+    // the checked-dynamic dispatch: a nullish result throws Node's
+    // TypeError reading the non-optional member, and a present one reads
+    // its real kind. A statically non-nullish result keeps its typed
+    // lowering, narrowed the way the chain's own steps are: the checker
+    // still spells the call `T | undefined`, and the member dispatch must
+    // read the present value.
+    let receiver = body;
+    if (body.type.kind === "union") {
+      const arms = lowerer.unions.get(body.type.unionId)?.arms ?? [];
+      if (arms.some(isUnitType)) receiver = lowerer.coerceToExpected(body, DYN);
+    }
+    const narrowedTs =
+      receiver.type.kind === "dyn"
+        ? null
+        : lowerer.checker.getNonNullableType(lowerer.checker.getTypeAtLocation(expr));
+    const previousType = narrowedTs === null ? undefined : lowerer.chainNarrowedType.get(expr);
+    if (narrowedTs !== null) lowerer.chainNarrowedType.set(expr, narrowedTs);
+    try {
+      body = lowerer.withExpressionOverride(expr, receiver, () => lowerer.lowerExpr(tail.call));
+    } finally {
+      if (narrowedTs !== null) {
+        if (previousType !== undefined) lowerer.chainNarrowedType.set(expr, previousType);
+        else lowerer.chainNarrowedType.delete(expr);
+      }
+    }
+    expr = tail.call;
+  }
   if (body.type.kind === "void") {
     return { kind: "optChain", id, receiver, body, type: VOID, loc };
   }

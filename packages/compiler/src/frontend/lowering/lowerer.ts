@@ -986,6 +986,7 @@ import {
   finishOptionalChain,
   isOptionalChainTail,
   lowerOptionalChain,
+  type OptionalChainTail,
 } from "./expressions/optional-chains.js";
 import {
   foldedStringKeyOf,
@@ -5671,6 +5672,10 @@ export class Lowerer {
   readonly neverValued = new Set<IrExpr>();
   readonly chainNarrowedType = new Map<ts.Node, ts.Type>();
   readonly chainHandled = new Set<ts.Node>();
+  /** The method-call tail waiting for the guarded optional call it hangs
+   * off (`x?.m?.(...).p()`), while the chain lowering builds that guard
+   * (optional-chains.ts, finishOptionalChain). */
+  chainTail: OptionalChainTail | null = null;
   /** One arm's narrowed value for a spread source while a distributed
    * union spread lowers that arm (lowerDistributedUnionSpread). */
   readonly spreadArmOverrides = new Map<ts.Node, IrExpr>();

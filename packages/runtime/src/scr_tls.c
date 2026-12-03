@@ -1652,8 +1652,15 @@ static void scr_tls_crl_check_chain(ScrTlsSock *t) {
     } else {
       /* The top of the chain has no issuer of its own unless it is the
        * self-signed root, and OpenSSL still checks a root's CRL: a CRL the
-       * root issued may revoke the root itself. */
-      if (!scr_tls_cert_self_signed(cert)) break;
+       * root issued may revoke the root itself. A directly trusted
+       * intermediate is not the end of OpenSSL's walk: its issuer's CRL is
+       * required too, and without the issuer certificate no CRL can be
+       * verified, so the check reports the missing CRL instead of
+       * accepting the certificate. */
+      if (!scr_tls_cert_self_signed(cert)) {
+        missing = true;
+        break;
+      }
       issuer = cert;
     }
     /* OpenSSL's store keeps the first CRL for an issuer name that is

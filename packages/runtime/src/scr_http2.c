@@ -2473,7 +2473,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
       s->hblock.len = 0;
       if (!ok) {
         scr_h2_headers_free(&h);
-        goto proto_err;
+        goto compression_err;
       }
       scr_h2_dispatch_headers(s, stream_id, s->hblock_flags, &h);
       scr_h2_headers_free(&h);
@@ -2492,7 +2492,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
       s->hblock.len = 0;
       if (!ok) {
         scr_h2_headers_free(&h);
-        goto proto_err;
+        goto compression_err;
       }
       scr_h2_dispatch_headers(s, stream_id, s->hblock_flags, &h);
       scr_h2_headers_free(&h);
@@ -2574,6 +2574,15 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
         for (size_t i = 0; i < s->nstreams; i++) s->streams[i]->recv_window += delta;
       }
       s->local_settings = done.after;
+      /* The HEADER_TABLE_SIZE this side advertised is the HPACK decoder's
+       * ceiling: once the peer acknowledges the frame, its encoder may size
+       * its dynamic table up to it (RFC 7541 §6.3). A lowered setting
+       * shrinks the current table too. */
+      s->dec_table.settings_max = done.after.header_table_size;
+      if (s->dec_table.max > s->dec_table.settings_max) {
+        s->dec_table.max = s->dec_table.settings_max;
+        scr_h2_dyntab_evict(&s->dec_table, 0);
+      }
       if (done.cb != NULL) {
         scr_dyn_this_push(s, SCR_DYNH_H2_SESSION);
         done.fn(done.cb, scr_h2_settings_dom(&s->local_settings, false));
@@ -2768,7 +2777,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
     ScrH2Headers h = {0};
     bool ok = scr_h2_hpack_decode(&s->dec_table, p + 4, n - 4, &h);
     scr_h2_headers_free(&h);
-    if (!ok) goto proto_err;
+    if (!ok) goto compression_err;
     scr_h2_send_rst(s, promised, 7 /* NGHTTP2_REFUSED_STREAM */);
     break;
   }
@@ -2823,6 +2832,14 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
 proto_err:
   scr_h2_send_goaway(s, 1 /* NGHTTP2_PROTOCOL_ERROR */);
   scr_h2_session_fail(s, "Protocol error", true);
+  scr_http2_session_destroy(s);
+  return false;
+compression_err:
+  /* A header block that does not decode leaves the shared HPACK state
+   * unusable: the connection ends with Node's COMPRESSION_ERROR (RFC 7540
+   * 4.3), not a protocol error and not a stream reset. */
+  scr_h2_send_goaway(s, 9 /* NGHTTP2_COMPRESSION_ERROR */);
+  scr_h2_session_fail(s, "Compression error", true);
   scr_http2_session_destroy(s);
   return false;
 }

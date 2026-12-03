@@ -1,0 +1,1 @@
+{ "name": "pkg", "type": "module", "exports": { ".": "./index.ts" } }

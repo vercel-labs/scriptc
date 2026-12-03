@@ -29,6 +29,7 @@
 import * as ts from "../ts7/adapter.js";
 import { isDeclBoundaryFile } from "../decl-projection.js";
 import { isJsSourceFile } from "../program.js";
+import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { isProvenanceSourceFile } from "../provenance-registry.js";
 import { isInstalledPackagePath } from "../resolve.js";
 import { workspacePackageOfPath } from "../workspace-registry.js";
@@ -423,7 +424,15 @@ class ReachabilityWalker {
    * what contributes the field reads). */
   private walk(node: ts.Node, reachedBody = false): void {
     if (this.walkedNodes.has(node)) return;
-    if (!reachedBody && this.isDeferredPackageMethod(node)) return;
+    if (!reachedBody && this.isDeferredPackageMethod(node)) {
+      // An ordinary property initializer runs when the literal is built, even
+      // when its member is pruned from the shape: the reads it makes keep
+      // their sources' members. Function, arrow and class values only run
+      // when called or constructed, so their bodies stay deferred.
+      if (ts.isPropertyAssignment(node) && this.initializerRunsWhenBuilt(node.initializer))
+        this.walk(node.initializer);
+      return;
+    }
     this.walkedNodes.add(node);
 
     if (ts.isPropertyAccessExpression(node)) {
@@ -465,6 +474,18 @@ class ReachabilityWalker {
       this.demand(part, "toString", site);
       this.demand(part, "valueOf", site);
     }
+  }
+
+  /** Whether a property initializer's expression runs when the object
+   * literal is built. A function, arrow or class VALUE is created then but
+   * its body only runs when called or constructed, so it stays deferred. */
+  private initializerRunsWhenBuilt(init: ts.Expression): boolean {
+    const value = withoutParenthesesTypeWrappers(init);
+    return !(
+      ts.isFunctionExpression(value) ||
+      ts.isArrowFunction(value) ||
+      ts.isClassExpression(value)
+    );
   }
 
   /** A body declared inside a package object literal: deferred until its

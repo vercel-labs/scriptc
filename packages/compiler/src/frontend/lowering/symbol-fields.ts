@@ -314,6 +314,23 @@ function staticTableAccessKeyOf(
     );
     if (table !== undefined)
       return staticTableEntryKeyOf(lowerer, table.initializer, keyName, seen);
+    // Reflected JavaScript classes keep public statics in the constructor's
+    // property table rather than module storage. The member was omitted
+    // from staticFields for that representation, but its initializer is
+    // still the one static table the class evaluates once at definition.
+    const runtimeTable = owner.runtimeStatics?.find(
+      (member) =>
+        ts.isPropertyDeclaration(member) &&
+        ts.isIdentifier(member.name) &&
+        member.name.text === "Symbol" &&
+        member.initializer !== undefined,
+    );
+    if (
+      runtimeTable !== undefined &&
+      ts.isPropertyDeclaration(runtimeTable) &&
+      runtimeTable.initializer !== undefined
+    )
+      return staticTableEntryKeyOf(lowerer, runtimeTable.initializer, keyName, seen);
   }
   return null;
 }
@@ -340,7 +357,9 @@ export function classSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSym
     return null;
   const id = ts.isPropertyAccessExpression(key) ? key.name : key;
   if (!ts.isIdentifier(id)) return null;
-  const sym = lowerer.resolveValueSymbol(id);
+  let sym = lowerer.resolveValueSymbol(id);
+  if (sym !== null && (sym.flags & ts.SymbolFlags.Alias) !== 0)
+    sym = lowerer.checker.getAliasedSymbol(sym);
   const resolved = sym ? classSymbolKeyOfSymbol(lowerer, sym) : null;
   if (resolved) return resolved;
   const type = lowerer.typeOf(key);

@@ -98,6 +98,23 @@ function walk(
   for (const s of body) stmt(s);
 }
 
+/** One call the value crosses on its way to the widened parameter. */
+interface WideningHop {
+  /** The function called there, as the diagnostic displays it. */
+  name: string;
+  loc: SrcLoc;
+}
+
+/** Where a widened parameter's possibly-missing value comes from: the
+ * originating expression (or callback parameter), with the calls that
+ * carried it there, outermost last. */
+interface WideningOriginValue {
+  /** A plain-words phrase naming the origin, without its location. */
+  describe: string;
+  loc: SrcLoc;
+  hops: WideningHop[];
+}
+
 /** Whether two expressions name the same storage place (`xs`, `this.rows`,
  * `b.rows`) without evaluating anything. */
 function samePlace(a: IrExpr, b: IrExpr): boolean {
@@ -256,6 +273,10 @@ class ContractChecker {
 
   displayName(fnName: string): string {
     const fn = this.functions.get(fnName);
+    // A function in another module is named `%m<id>.<source name>`: its name
+    // in the source is the readable one, never the module id.
+    if (/^%m\d+\./.test(fnName) && fn?.sourceName !== undefined && fn.sourceName !== "<anonymous>")
+      return fn.sourceName;
     const method = /^%(.*)\.([^.]+)$/.exec(fnName);
     if (method && !fnName.startsWith("%fn") && !fnName.startsWith("%init")) {
       const cls = this.classes.get(method[1]!);
@@ -294,35 +315,218 @@ class ContractChecker {
    * safe: the frontend compiles a parameter as `T | undefined` (or null)
    * when a caller can pass a missing value, typically a non-null asserted
    * element read `xs[i]!`, so the TypeError Node raises inside the callee
-   * happens there too. Names the parameter and the first such call. */
+   * happens there too. Names the originating site the value comes from,
+   * following the calls that pass it along (a value read in a callback
+   * reaches a helper, then the function being checked). */
   private widenedParams(fnName: string | undefined): string {
     const fn = fnName === undefined ? undefined : this.functions.get(fnName);
     if (fn === undefined) return "";
-    const nullable = (t: IrType): boolean =>
+    const params = fn.params.filter((p) => this.isNullableType(p.type));
+    if (params.length === 0) return "";
+    const p = params[0]!;
+    const index = fn.params.indexOf(p);
+    const origin = this.wideningOrigin(fn, index);
+    let because = "";
+    if (origin !== null) {
+      const through =
+        origin.hops.length > 0
+          ? `, through ${origin.hops.map((h) => `'${h.name}' at ${this.where(h.loc)}`).join(" and ")}`
+          : "";
+      because = `: a value that can be missing reaches it from ${origin.describe} at ${this.where(origin.loc)}${through}`;
+    } else {
+      let site: SrcLoc | null = null;
+      for (const caller of this.mod.functions) {
+        if (site !== null) break;
+        walk(caller.body, {
+          expr: (e) => {
+            if (site !== null || e.kind !== "call" || e.callee !== fn.name) return;
+            const arg = e.args[index];
+            if (arg !== undefined && this.isNullableType(arg.type)) site = arg.loc;
+          },
+        });
+      }
+      if (site !== null) because = `: the argument at ${this.where(site)} can be missing`;
+    }
+    return ` (parameter '${p.name}' is compiled as ${this.typeText(p.type)}${because})`;
+  }
+
+  private isNullableType(t: IrType): boolean {
+    return (
       t.kind === "undefinedT" ||
       t.kind === "nullT" ||
       (t.kind === "union" &&
         this.mod.unions
           ?.find((u) => u.id === t.unionId)
-          ?.arms.some((a) => a.kind === "undefinedT" || a.kind === "nullT") === true);
-    const params = fn.params.filter((p) => nullable(p.type));
-    if (params.length === 0) return "";
-    const p = params[0]!;
-    const index = fn.params.indexOf(p);
-    let site: SrcLoc | null = null;
+          ?.arms.some((a) => a.kind === "undefinedT" || a.kind === "nullT") === true)
+    );
+  }
+
+  /** The value that made `fn`'s parameter `index` admit undefined, traced
+   * back through the calls that pass it along: the parameter's declaration
+   * when a callback supplies it, otherwise the expression or local
+   * initializer at the originating site. */
+  private wideningOrigin(
+    fn: IrFunction,
+    index: number,
+    depth = 0,
+    visited = new Set<string>(),
+  ): WideningOriginValue | null {
+    if (depth > 6 || visited.has(fn.name)) return null;
+    visited.add(fn.name);
+    let origin: WideningOriginValue | null = null;
     for (const caller of this.mod.functions) {
-      if (site !== null) break;
+      if (origin !== null) break;
       walk(caller.body, {
         expr: (e) => {
-          if (site !== null || e.kind !== "call" || e.callee !== fn.name) return;
+          if (origin !== null || e.kind !== "call" || e.callee !== fn.name) return;
           const arg = e.args[index];
-          if (arg !== undefined && nullable(arg.type)) site = arg.loc;
+          if (arg === undefined || !this.isNullableType(arg.type)) return;
+          origin = this.originFromArgument(caller, e, arg, fn, index, depth, visited);
         },
       });
     }
-    const name = p.name;
-    const because = site !== null ? `: the argument at ${this.where(site)} can be missing` : "";
-    return ` (parameter '${name}' is compiled as ${this.typeText(p.type)}${because})`;
+    return origin;
+  }
+
+  private originFromArgument(
+    caller: IrFunction,
+    call: IrExpr & { kind: "call" },
+    arg: IrExpr,
+    fn: IrFunction,
+    index: number,
+    depth: number,
+    visited: Set<string>,
+  ): WideningOriginValue {
+    const hop: WideningHop = { name: this.displayName(fn.name), loc: call.loc };
+    if (arg.kind === "varRef") {
+      const parameterIndex = caller.params.findIndex((p) => p.localId === arg.localId);
+      if (parameterIndex >= 0) {
+        const parameter = caller.params[parameterIndex]!;
+        const parameterLoc = this.localSourceLoc(caller, parameter.localId) ?? caller.loc;
+        if (this.isCallbackFunction(caller)) {
+          const callback = this.callbackParameterOrigin(caller, parameter.localId, hop);
+          if (callback !== null) return callback;
+        }
+        if (depth < 6) {
+          const sub = this.wideningOrigin(caller, parameterIndex, depth + 1, new Set(visited));
+          if (sub !== null) {
+            sub.hops.push(hop);
+            return sub;
+          }
+        }
+        return {
+          describe: `the parameter '${parameter.name}' of '${this.displayName(caller.name)}'`,
+          loc: parameterLoc,
+          hops: [hop],
+        };
+      }
+      const initializer = this.localInitializer(caller, arg.localId);
+      if (initializer !== null) {
+        // A local copy of a callback parameter carries its value: name the
+        // callback parameter, not the copy. The copy may re-tag the value
+        // into the widened union first.
+        const carried = initializer.kind === "unionWrap" ? initializer.value : initializer;
+        if (carried.kind === "varRef" && this.isCallbackFunction(caller)) {
+          const callback = this.callbackParameterOrigin(caller, carried.localId, hop);
+          if (callback !== null) return callback;
+        }
+        return { ...this.describeOriginExpression(initializer), hops: [hop] };
+      }
+      return { describe: `the value '${this.text(arg.loc)}'`, loc: arg.loc, hops: [hop] };
+    }
+    return { ...this.describeOriginExpression(arg), hops: [hop] };
+  }
+
+  /** How the message names an originating expression, in plain words. */
+  private describeOriginExpression(e: IrExpr): { describe: string; loc: SrcLoc } {
+    const text = this.text(e.loc);
+    switch (e.kind) {
+      case "arrayGet":
+      case "arrayState":
+        return { describe: `the element read '${text}'`, loc: e.loc };
+      case "fieldGet":
+      case "recordGet":
+        return { describe: `the property read '${text}'`, loc: e.loc };
+      case "call":
+        // An array's optional element read lowers to the interned helper
+        // (`%arr.idxOr...`); the source names the read.
+        if (e.callee.startsWith("%arr."))
+          return { describe: `the element read '${text}'`, loc: e.loc };
+        return { describe: `the result of the call '${text}'`, loc: e.loc };
+      case "callValue":
+      case "dynCall":
+      case "dynInvoke":
+        return { describe: `the result of the call '${text}'`, loc: e.loc };
+      default:
+        return { describe: `the value '${text}'`, loc: e.loc };
+    }
+  }
+
+  /** The source location of a parameter or local binding. */
+  private localSourceLoc(fn: IrFunction, localId: string): SrcLoc | null {
+    return fn.locals.find((l) => l.id === localId)?.source?.loc ?? null;
+  }
+
+  /** The initializer of the `varDecl` that binds `localId` in `fn`. */
+  private localInitializer(fn: IrFunction, localId: string): IrExpr | null {
+    let init: IrExpr | null = null;
+    walk(fn.body, {
+      stmt: (s) => {
+        if (init === null && s.kind === "varDecl" && s.localId === localId && s.init !== null)
+          init = s.init;
+      },
+    });
+    return init;
+  }
+
+  /** Whether `fn` is a lifted inline callback (an arrow or function
+   * expression lowered under a synthetic name). */
+  private isCallbackFunction(fn: IrFunction): boolean {
+    return /^%fn\.[0-9a-f]{12}$/.test(fn.name);
+  }
+
+  /** The parameter `localId` of the callback `caller`, named with the array
+   * method whose helper receives the callback when that helper is present
+   * (`the forEach callback parameter 'name'`). */
+  private callbackParameterOrigin(
+    caller: IrFunction,
+    localId: string,
+    hop: WideningHop,
+  ): WideningOriginValue | null {
+    const parameter = caller.params.find((p) => p.localId === localId);
+    if (parameter === undefined) return null;
+    const method = this.arrayCallbackMethod(caller.name);
+    return {
+      describe:
+        method === null
+          ? `the callback parameter '${parameter.name}'`
+          : `the ${method} callback parameter '${parameter.name}'`,
+      loc: this.localSourceLoc(caller, parameter.localId) ?? caller.loc,
+      hops: [hop],
+    };
+  }
+
+  /** The array method that receives the inline callback `fnName` (`forEach`,
+   * `map`, ...): the `%arr.<method>` helper call takes the closure as its
+   * callback argument. */
+  private arrayCallbackMethod(fnName: string): string | null {
+    for (const caller of this.mod.functions) {
+      let method: string | null = null;
+      walk(caller.body, {
+        expr: (e) => {
+          if (method !== null || e.kind !== "call") return;
+          const match =
+            /^%arr\.(forEach|map|filter|flatMap|find|findLast|some|every|reduce|reduceRight)(?:\.|$)/.exec(
+              e.callee,
+            );
+          if (match === null) return;
+          if (e.args.some((arg) => arg.kind === "closure" && arg.fnName === fnName))
+            method = match[1]!;
+        },
+      });
+      if (method !== null) return method;
+    }
+    return null;
   }
 
   /* ── binding annotations to IR ── */

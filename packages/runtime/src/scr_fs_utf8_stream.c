@@ -111,7 +111,9 @@ typedef struct ScrUtf8Stream {
   size_t release_units; /* the accounting units that flush carried */
   ScrU8FlushCb *flush_cbs;
   ScrU8Listener *listeners;
-  struct ScrUtf8Stream *next_live; /* the exit hook's live-stream list */
+  /* The exit hook's live-stream list: doubly linked so a stream frees in
+   * constant time however many are live. */
+  struct ScrUtf8Stream *prev_live, *next_live;
 } ScrUtf8Stream;
 
 static void scr_u8_oom(void) { scr_trap("scriptc: out of memory\n"); }
@@ -169,14 +171,17 @@ static void scr_u8_live_add(ScrUtf8Stream *s) {
     scr_atexit(scr_u8_live_shutdown);
     scr_u8_live_cleanup = true;
   }
+  s->prev_live = NULL;
   s->next_live = scr_u8_live_head;
+  if (scr_u8_live_head != NULL) scr_u8_live_head->prev_live = s;
   scr_u8_live_head = s;
 }
 
 static void scr_u8_live_remove(ScrUtf8Stream *s) {
-  ScrUtf8Stream **link = &scr_u8_live_head;
-  while (*link != NULL && *link != s) link = &(*link)->next_live;
-  if (*link == s) *link = s->next_live;
+  if (s->prev_live != NULL) s->prev_live->next_live = s->next_live;
+  else scr_u8_live_head = s->next_live;
+  if (s->next_live != NULL) s->next_live->prev_live = s->prev_live;
+  s->prev_live = NULL;
   s->next_live = NULL;
 }
 

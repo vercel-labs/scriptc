@@ -2224,6 +2224,11 @@ static void scr_dgram_throw_buffer_size(int err, const char *syscall) {
   scr_str_release(msg);
   scr_str_release(e->name);
   e->name = scr_str_new("SystemError", 11);
+  /* The name is the error's own, as Node's SystemError reports it: a
+   * checked-dynamic view of a plain Error chains to Error.prototype
+   * (name "Error"), so a name that is not the class's marks itself. */
+  e->name_present = true;
+  e->name_enumerable = true;
   scr_error_set_code(e, "ERR_SOCKET_BUFFER_SIZE");
   e->system_errno = uv->value;
   e->system_call = scr_str_new(syscall, strlen(syscall));

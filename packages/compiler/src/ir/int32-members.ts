@@ -1,7 +1,8 @@
 import { F64, type IrExpr, type IrModule, type IrStmt } from "./ir.js";
 import { transformStmtList } from "./traverse.js";
 
-const BITWISE = new Set<string>(["|", "&", "^", "<<", ">>", ">>>"]);
+// `>>>` is a ToUint32 (0..2^32-1), not an int32: its result converts.
+const BITWISE = new Set<string>(["|", "&", "^", "<<", ">>"]);
 
 /** A value the Int32 slot can store without converting: an integer literal
  * inside the signed 32-bit range, or a bitwise result (already ToInt32). */

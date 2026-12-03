@@ -187,3 +187,25 @@ console.log(lo, hi);
 `);
   expect(stdout).toBe("3 5\n");
 });
+
+test("an unsigned right shift is not a proven Int32 member value", async () => {
+  const stdout = await run(`${contract}
+type S = { id: Int32 };
+const x = -1;
+const a: S = { id: x >>> 0 };
+const b: S = { id: x >>> 1 };
+console.log(a.id, b.id);
+`);
+  // `-1 >>> 0` is 4294967295 in JavaScript; Int32 stores ToInt32, so the
+  // member converts it (-1). `-1 >>> 1` is 2147483647, already an int32.
+  expect(stdout).toBe("-1 2147483647\n");
+});
+
+test("a plain record keeps the unsigned shift's value", async () => {
+  const stdout = await run(`
+const x = -1;
+const o = { id: x >>> 0 };
+console.log(o.id);
+`);
+  expect(stdout).toBe("4294967295\n");
+});

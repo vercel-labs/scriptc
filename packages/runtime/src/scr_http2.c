@@ -833,6 +833,23 @@ static void scr_h2_settings_defaults(ScrH2Settings *s) {
   s->enable_connect_protocol = false;
 }
 
+/* The settings a record may name, in the order Node packs them. */
+static const struct {
+  const char *key;
+  uint16_t id;
+  bool boolean;
+  double max;
+} SCR_H2_SETTING_KEYS[] = {
+  { "headerTableSize", 0x1, false, 4294967295.0 },
+  { "enablePush", 0x2, true, 0 },
+  { "maxConcurrentStreams", 0x3, false, 4294967295.0 },
+  { "initialWindowSize", 0x4, false, 2147483647.0 },
+  { "maxFrameSize", 0x5, false, 16777215.0 },
+  { "maxHeaderListSize", 0x6, false, 4294967295.0 },
+  { "enableConnectProtocol", 0x8, true, 0 },
+};
+enum { SCR_H2_NSETTINGS = sizeof SCR_H2_SETTING_KEYS / sizeof *SCR_H2_SETTING_KEYS };
+
 /* A SETTINGS frame this side sent and the peer has not acknowledged: the
  * local record as it reads once it is (frames are acknowledged in order),
  * and settings()'s callback. */
@@ -5809,12 +5826,30 @@ static void scr_h2_on_established(void *ctx) {
   }
 }
 
+/* Defined after the session and stream code they walk; the handshake below
+ * sends its options' record through them. */
+static ScrDyn *scr_h2_settings_plain(const ScrDyn *settings);
+static bool scr_h2_settings_validate(const ScrDyn *settings);
+static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after, uint8_t *payload);
+static void scr_h2_received_text(char *out, size_t cap, const ScrDyn *value);
+
+/* Sends this side's SETTINGS frame from a validated record (NULL leaves the
+ * frame empty), recording the local record its ACK brings. */
+static void scr_h2_send_settings_record(ScrH2Session *s, const ScrDyn *settings) {
+  ScrH2Settings after = s->local_settings;
+  uint8_t payload[SCR_H2_NSETTINGS * 6];
+  size_t n = scr_h2_settings_pack(settings, &after, payload);
+  scr_h2_settings_pending_push(s, &after, NULL, NULL);
+  scr_h2_send_frame(s, SCR_H2_F_SETTINGS, 0, 0, n > 0 ? payload : NULL, n);
+}
+
 /* http2.performServerHandshake(socket[, options]): adopt an already
  * connected socket (ALPN h2 on TLS, prior knowledge on cleartext) as a
  * server session. The session has no owning server, so only the session's
- * own 'stream' listeners see its streams. */
+ * own 'stream' listeners see its streams. `settings` is the options'
+ * validated record (borrowed, nullable). */
 static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
-                                              uint32_t max_concurrent_streams,
+                                              const ScrDyn *settings /*borrowed, nullable*/,
                                               size_t max_session_memory) {
   /* Node binds a socket to one session: a second handshake over it (or over
    * a socket a server or client session already owns) is SOCKET_BOUND rather
@@ -5853,11 +5888,11 @@ static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
   sess->srv_timeout_forward = server_idle_ms > 0;
   if (server_idle_ms > 0) scr_net_sock_set_timeout(sock, server_idle_ms);
   scr_net_sock_set_h2_bound(sock);
-  /* The options' settings: the advertised limit goes out with the first
-   * SETTINGS frame and is what the peer sees; localSettings takes it when
-   * the peer ACKs the frame (the ACKED record is what Node answers), and a
-   * peer stream past it is refused below from the pending frame's record. */
-  scr_h2_send_settings(sess, max_concurrent_streams);
+  /* The options' settings record goes out with the first SETTINGS frame, so
+   * the peer sees every configured limit; localSettings takes the record
+   * when the peer ACKs the frame (the ACKED record is what Node answers),
+   * and the receive limits apply from the pending frame's record. */
+  scr_h2_send_settings_record(sess, settings);
   /* Node resumes the socket it takes over: a paused one would never read the
    * preface */
   scr_net_sock_release(scr_net_sock_resume(sock));
@@ -5872,35 +5907,60 @@ static ScrH2Session *scr_h2_handshake_with(ScrNetSocket *sock /*borrowed*/,
 }
 
 ScrH2Session *scr_http2_perform_server_handshake(ScrNetSocket *sock /*borrowed*/) {
-  return scr_h2_handshake_with(sock, 0xffffffffu, SCR_H2_DEFAULT_SESSION_MEMORY);
+  return scr_h2_handshake_with(sock, NULL, SCR_H2_DEFAULT_SESSION_MEMORY);
 }
 
-/* performServerHandshake(socket, options): the options' settings are the
- * session's, so settings.maxConcurrentStreams is advertised in the first
- * SETTINGS frame and enforced when the peer opens streams, and
- * maxSessionMemory (megabytes, Node's default 10) is the budget the
- * stream-admission checks count against, floored at one megabyte. */
+/* performServerHandshake(socket, options): the options' settings record is
+ * the session's, so every setting it names goes out in the first SETTINGS
+ * frame and takes effect when the peer ACKs it (the advertised limits are
+ * what the peer sees; the receive limits of the session are the local
+ * record), and maxSessionMemory (megabytes, Node's default 10) is the
+ * budget the stream-admission checks count against, floored at one
+ * megabyte. Invalid settings throw Node's error rather than being dropped. */
 ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borrowed*/,
                                                        const ScrDyn *opts /*borrowed*/) {
-  uint32_t max_concurrent_streams = 0xffffffffu;
   size_t max_session_memory = SCR_H2_DEFAULT_SESSION_MEMORY;
+  ScrDyn *settings = NULL;
   if (opts != NULL && opts->kind == SCR_DYN_OBJ) {
-    const ScrDyn *memory = scr_dyn_obj_get(opts, "maxSessionMemory", 16);
+    /* Node spreads the options and then the settings before it reads them,
+     * so an accessor is read through a property access here too. */
+    ScrDyn *memory = scr_dyn_option_read(opts, "maxSessionMemory", 16); /* +1 */
+    if (memory == NULL) return NULL; /* the getter threw */
     /* Node reads only a number here; any other value states nothing and the
      * default stands. */
-    if (memory != NULL && memory->kind == SCR_DYN_NUM) {
-      max_session_memory = scr_h2_memory_budget(memory->v.num);
-    }
-    const ScrDyn *settings = scr_dyn_obj_get(opts, "settings", 8);
-    if (settings != NULL && settings->kind == SCR_DYN_OBJ) {
-      const ScrDyn *mcs = scr_dyn_obj_get(settings, "maxConcurrentStreams", 20);
-      if (mcs != NULL && mcs->kind == SCR_DYN_NUM && mcs->v.num >= 0 &&
-          mcs->v.num <= 4294967295.0) {
-        max_concurrent_streams = (uint32_t)mcs->v.num;
+    if (memory->kind == SCR_DYN_NUM) max_session_memory = scr_h2_memory_budget(memory->v.num);
+    scr_dyn_release(memory);
+    ScrDyn *record = scr_dyn_option_read(opts, "settings", 8); /* +1 */
+    if (record == NULL) return NULL; /* the getter threw */
+    if (record->kind != SCR_DYN_UNDEF) {
+      settings = scr_h2_settings_plain(record); /* +1 */
+      if (settings == NULL) { /* a settings getter threw while the record was copied */
+        scr_dyn_release(record);
+        return NULL;
+      }
+      if (settings->kind != SCR_DYN_OBJ && settings->kind != SCR_DYN_UNDEF) {
+        char received[256];
+        scr_h2_received_text(received, sizeof received, record);
+        char text[512];
+        int n = snprintf(text, sizeof text,
+                         "The \"options.settings\" property must be of type object. Received %s",
+                         received);
+        scr_throw_error_msg_code(SCR_ERR_TYPE, text, (size_t)n, "ERR_INVALID_ARG_TYPE");
+        scr_dyn_release(settings);
+        scr_dyn_release(record);
+        return NULL;
+      }
+      if (!scr_h2_settings_validate(settings)) {
+        scr_dyn_release(settings);
+        scr_dyn_release(record);
+        return NULL;
       }
     }
+    scr_dyn_release(record);
   }
-  return scr_h2_handshake_with(sock, max_concurrent_streams, max_session_memory);
+  ScrH2Session *sess = scr_h2_handshake_with(sock, settings, max_session_memory);
+  scr_dyn_release(settings);
+  return sess;
 }
 
 /* http2.connect(authority[, listener]): an http authority dials h2c
@@ -6403,29 +6463,86 @@ void scr_http2_session_on_goaway(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH
 
 /* ── the settings surface ────────────────────────────────────────────── */
 
-/* The settings a record may name, in the order Node packs them. */
-static const struct {
-  const char *key;
-  uint16_t id;
-  bool boolean;
-  double max;
-} SCR_H2_SETTING_KEYS[] = {
-  { "headerTableSize", 0x1, false, 4294967295.0 },
-  { "enablePush", 0x2, true, 0 },
-  { "maxConcurrentStreams", 0x3, false, 4294967295.0 },
-  { "initialWindowSize", 0x4, false, 2147483647.0 },
-  { "maxFrameSize", 0x5, false, 16777215.0 },
-  { "maxHeaderListSize", 0x6, false, 4294967295.0 },
-  { "enableConnectProtocol", 0x8, true, 0 },
-};
-enum { SCR_H2_NSETTINGS = sizeof SCR_H2_SETTING_KEYS / sizeof *SCR_H2_SETTING_KEYS };
-
 /* A settings record as a plain dynamic object: a typed record arrives as a
- * typed reference. +1 (NULL stays NULL). */
+ * typed reference, and the record itself is copied the way Node's
+ * initializeOptions copies it (a spread of its own enumerable string keys,
+ * each value read through a property access, so an accessor runs once in
+ * the record's own key order). Validation and packing then read the copy,
+ * and no accessor is left unread. +1, or NULL with the exception pending
+ * when a getter threw. */
 static ScrDyn *scr_h2_settings_plain(const ScrDyn *settings) {
   if (settings == NULL) return NULL;
-  if (settings->kind == SCR_DYN_TYPED_REF) return scr_dyn_typed_ref_materialize((ScrDyn *)settings);
-  return scr_dyn_retain((ScrDyn *)settings);
+  const ScrDyn *source = settings;
+  ScrDyn *view = NULL;
+  if (settings->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize((ScrDyn *)settings);
+    if (view == NULL) return NULL;
+    source = view;
+  }
+  if (source->kind != SCR_DYN_OBJ) {
+    ScrDyn *out = scr_dyn_retain((ScrDyn *)source);
+    scr_dyn_release(view);
+    return out;
+  }
+  ScrArr *names = scr_dyn_own_key_strs_all(source); /* +1 */
+  if (names == NULL) {
+    scr_dyn_release(view);
+    return NULL;
+  }
+  ScrDyn *copy = scr_dyn_new_obj();
+  size_t count = (size_t)scr_arr_len(names);
+  for (size_t i = 0; i < count; i++) {
+    ScrStr *key = scr_arr_get_ref(names, (double)i); /* +1 */
+    if (scr_dyn_obj_enumerable(source, key->data, key->len)) {
+      ScrDyn *value = scr_dyn_obj_read(source, key->data, key->len); /* +1 */
+      if (value == NULL || scr_exc_pending()) {
+        if (value != NULL) scr_dyn_release(value);
+        scr_str_release(key);
+        break;
+      }
+      scr_dyn_obj_set(copy, key->data, key->len, value); /* takes the reference */
+    }
+    scr_str_release(key);
+    if (scr_exc_pending()) break;
+  }
+  scr_arr_release(names);
+  scr_dyn_release(view);
+  if (scr_exc_pending()) {
+    scr_dyn_release(copy);
+    return NULL;
+  }
+  return copy;
+}
+
+/* Node's ERR_INVALID_ARG_TYPE "Received" text for a value. */
+static void scr_h2_received_text(char *out, size_t cap, const ScrDyn *value) {
+  if (value == NULL) {
+    snprintf(out, cap, "undefined");
+    return;
+  }
+  switch (value->kind) {
+  case SCR_DYN_UNDEF: snprintf(out, cap, "undefined"); break;
+  case SCR_DYN_NULL: snprintf(out, cap, "null"); break;
+  case SCR_DYN_BOOL:
+    snprintf(out, cap, "type boolean (%s)", value->v.b ? "true" : "false");
+    break;
+  case SCR_DYN_NUM: {
+    ScrStr *text = scr_f64_to_scrstr(value->v.num);
+    if (text == NULL) {
+      snprintf(out, cap, "type number");
+      break;
+    }
+    snprintf(out, cap, "type number (%.*s)", (int)text->len, text->data);
+    scr_str_release(text);
+    break;
+  }
+  case SCR_DYN_STR:
+    snprintf(out, cap, "type string ('%.*s')", (int)value->v.str->len, value->v.str->data);
+    break;
+  case SCR_DYN_ARR: snprintf(out, cap, "an instance of Array"); break;
+  case SCR_DYN_FUNC: snprintf(out, cap, "function"); break;
+  default: snprintf(out, cap, "an instance of Object"); break;
+  }
 }
 
 static void scr_h2_setting_invalid(int kind, const char *key, const ScrDyn *value) {
@@ -6533,6 +6650,10 @@ static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after,
 void scr_http2_session_settings(ScrH2Session *s, const ScrDyn *record /*borrowed, nullable*/,
                                  ScrClosure *cb /*moves, nullable*/, ScrH2SettingsFn cbfn) {
   ScrDyn *settings = scr_h2_settings_plain(record);
+  if (settings == NULL && record != NULL) {
+    if (cb != NULL) scr_closure_release(cb);
+    return; /* a settings getter threw while the record was copied */
+  }
   if (!scr_h2_settings_validate(settings)) {
     if (cb != NULL) scr_closure_release(cb);
     if (settings != NULL) scr_dyn_release(settings);
@@ -6551,9 +6672,14 @@ void scr_http2_session_settings(ScrH2Session *s, const ScrDyn *record /*borrowed
  * Buffer. +1, or NULL with the exception pending. */
 ScrBytes *scr_http2_get_packed_settings(const ScrDyn *record /*borrowed, nullable*/) {
   ScrDyn *settings = scr_h2_settings_plain(record);
+  if (settings == NULL && record != NULL) return NULL; /* a getter threw */
   if (settings != NULL && settings->kind != SCR_DYN_OBJ && settings->kind != SCR_DYN_UNDEF) {
-    static const char text[] = "The \"settings\" argument must be of type object.";
-    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_ARG_TYPE");
+    char received[256];
+    scr_h2_received_text(received, sizeof received, record);
+    char text[512];
+    int n = snprintf(text, sizeof text,
+                     "The \"settings\" argument must be of type object. Received %s", received);
+    scr_throw_error_msg_code(SCR_ERR_TYPE, text, (size_t)n, "ERR_INVALID_ARG_TYPE");
     scr_dyn_release(settings);
     return NULL;
   }
@@ -7328,9 +7454,14 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
     const ScrDyn *payload = has_payload ? args[0] : NULL;
     const ScrDyn *cb = argc > (has_payload ? 1u : 0u) ? args[has_payload ? 1 : 0] : scr_dyn_undefined();
     if (payload != NULL && payload->kind != SCR_DYN_BYTES && payload->kind != SCR_DYN_UNDEF) {
-      static const char text[] =
-          "The \"payload\" argument must be an instance of Buffer, TypedArray, or DataView.";
-      scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_ARG_TYPE");
+      char received[256];
+      scr_h2_received_text(received, sizeof received, payload);
+      char text[512];
+      int n = snprintf(text, sizeof text,
+                       "The \"payload\" argument must be an instance of Buffer, TypedArray, or "
+                       "DataView. Received %s",
+                       received);
+      scr_throw_error_msg_code(SCR_ERR_TYPE, text, (size_t)n, "ERR_INVALID_ARG_TYPE");
       return NULL;
     }
     ScrH2PingAnswer answer =

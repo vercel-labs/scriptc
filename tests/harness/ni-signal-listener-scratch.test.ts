@@ -15,6 +15,19 @@ import { libnodePack } from "./libnode.js";
 const root = join(import.meta.dirname, "../..");
 const entry = join(root, "tests/corpus/ni-signal-listener-primitive-throws/main.mjs");
 const pack = libnodePack();
+const sanitize = process.env["SCRIPTC_SAN"] === "1";
+
+/* AddressSanitizer keeps freed allocations in its quarantine, so RSS counts
+ * memory the program has already released. This check is about memory the
+ * program still holds, so the sanitized run turns the quarantine off and
+ * keeps the other ASan options (CI sets detect_leaks=0). */
+function asanOptionsWithoutQuarantine(configured: string | undefined): string {
+  const options = (configured ?? "")
+    .split(":")
+    .filter((option) => option.length > 0 && !option.startsWith("quarantine_size_mb="));
+  options.push("quarantine_size_mb=0");
+  return options.join(":");
+}
 
 test.skipIf(pack === null)(
   "a signal listener that throws a string does not grow the bridge scratch",
@@ -24,7 +37,7 @@ test.skipIf(pack === null)(
       const built = await compile(entry, {
         backend: "llvm",
         libnode: pack!,
-        sanitize: process.env["SCRIPTC_SAN"] === "1",
+        sanitize,
         optimization: "dev",
         outDir: dir,
         outPath: join(dir, "program"),
@@ -35,10 +48,20 @@ test.skipIf(pack === null)(
         cwd: join(root, "tests/corpus/ni-signal-listener-primitive-throws"),
         encoding: "utf8",
         timeout: 240_000,
+        ...(sanitize
+          ? {
+              env: {
+                ...process.env,
+                ASAN_OPTIONS: asanOptionsWithoutQuarantine(process.env["ASAN_OPTIONS"]),
+              },
+            }
+          : {}),
       });
       expect(run.error).toBeUndefined();
       expect(run.status, run.stderr).toBe(0);
-      const match = /caught (\d+) rssDeltaMB (\d+)/.exec(run.stdout);
+      // RSS can also fall below the starting value, so the delta may be
+      // negative; the bound still applies to growth.
+      const match = /caught (\d+) rssDeltaMB (-?\d+)/.exec(run.stdout);
       expect(match).not.toBeNull();
       expect(Number(match![1])).toBe(200_000);
       // The unfixed scratch grew to ~55 MB at this count.

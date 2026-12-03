@@ -5496,6 +5496,14 @@ function lowerOptionalMemberCall(
     if (nonNullable.id === member.id) return null; /* not optional */
   } else if (!isJsSourceFile(ts.getSourceFileOfNode(call))) {
     return null;
+  } else if (lowerer.mapTypeOf(lowerer.typeOf(access.expression)) == null) {
+    // A receiver the type mapper cannot place — an untyped read in package
+    // JavaScript, say — keeps the method-call fence. The package body lowers
+    // a second time with its reads typed by the record at the call, which is
+    // where a member's kind (a number's toFixed, a Date's toISOString)
+    // becomes a static call. Admitting the checked-dynamic read here would
+    // lose that kind and call a non-function on the boxed value.
+    return null;
   }
   // A UNION receiver keeps the existing dispatch fence: a primitive method
   // that only one arm carries must stay the named unsupported-operation

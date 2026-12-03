@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-field-definition-order-tracked.cjs"
+ ],
+ "diags": []
+}

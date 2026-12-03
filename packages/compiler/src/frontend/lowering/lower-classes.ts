@@ -4406,8 +4406,17 @@ export function collectClassShapeInner(
             `${dynFieldTypeSpelling(lowerer, member.name)}-typed class fields`,
           );
         }
+        const admitsUndefined =
+          (type.kind === "union" &&
+            (lowerer.unions.get(type.unionId)?.arms.some((a) => a.kind === "undefinedT") ??
+              false)) ||
+          type.kind === "dyn";
         const undefinedInitializer =
-          type.kind === "dyn" && !member.initializer ? locOf(member) : undefined;
+          !member.initializer &&
+          (type.kind === "dyn" ||
+            (isJsSourceFile(ts.getSourceFileOfNode(member)) && admitsUndefined))
+            ? locOf(member)
+            : undefined;
         if (fields.has(fieldStorageName)) {
           // REDECLARING an inherited field: Node [[Define]]s the OWN
           // property again when THIS class's field initializers run
@@ -4463,11 +4472,6 @@ export function collectClassShapeInner(
         // project's strictness knobs) — the field goes on the deferred
         // list checked against the constructor after the member loop
         // (the constructor may be declared later in the class body).
-        const admitsUndefined =
-          (type.kind === "union" &&
-            (lowerer.unions.get(type.unionId)?.arms.some((a) => a.kind === "undefinedT") ??
-              false)) ||
-          type.kind === "dyn";
         if (!member.initializer && !admitsUndefined) {
           const opts = lowerer.program.getCompilerOptions();
           const spi = opts.strictPropertyInitialization ?? opts.strict ?? false;
@@ -12825,12 +12829,19 @@ export function fieldInitStmts(lowerer: Lowerer, info: ClassInfo, thisLocal: IrL
     }
     if (f.undefinedInitializer) {
       const loc = f.undefinedInitializer;
+      const value =
+        f.type.kind === "dyn" ? dynUndefinedExpr(loc) : lowerer.wrappedUndefined(f.type, loc);
+      if (value === null) {
+        throw new InternalCompilerError(
+          `initializer-less field ${info.def.name}.${f.name} has no undefined representation`,
+        );
+      }
       out.push({
         kind: "fieldSet",
         obj: { kind: "varRef", localId: thisLocal.id, type: thisType, loc },
         className: info.def.name,
         field: f.name,
-        value: dynUndefinedExpr(loc),
+        value,
         define: true,
         loc,
       });

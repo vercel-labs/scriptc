@@ -1532,6 +1532,24 @@ static void scr_stdio_resize_listener(ScrStdio *stream, ScrDyn *listener, bool r
 #endif
 }
 
+/* The static 'resize' registration: a compiled listener (moved in) is
+ * boxed as a zero-argument function value for the stream's resize list, so
+ * a later dynamic removeListener("resize", fn) matches the program's own
+ * function. The listener runs with the stream as `this`, as Node calls it. */
+static ScrDyn *scr_stdio_static_resize_adapter(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  ((void (*)(ScrClosure *))cb->fn)(cb);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+void scr_stdio_on_resize_static(double fd, ScrClosure *cb /*moves*/, bool once) {
+  ScrStdio *stream = &scr_stdio_streams[fd == 2 ? 2 : 1];
+  ScrDyn *listener = scr_dyn_new_func(cb, scr_stdio_static_resize_adapter, 0, "", "");
+  scr_stdio_resize_listener(stream, listener, false, once);
+  scr_dyn_release(listener);
+}
+
 /* 'close' on a process stream: Node's destroy() tears the stream down and
  * emits 'close' on a later tick, after the synchronous code that called it.
  * The listeners run once per stream, in registration order; a nullish

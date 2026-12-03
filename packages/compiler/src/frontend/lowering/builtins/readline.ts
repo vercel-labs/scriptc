@@ -25,7 +25,7 @@ import { stdioIntoGeneralStream } from "../general-streams.js";
 import type { IrLibFn } from "../../../ir/builtin-signatures.js";
 import { voidizedCallback } from "../lower-server.js";
 import { builtinImportOf } from "./module-bindings.js";
-import { processStreamMemberOf } from "./process.js";
+import { isStdinStreamValue, processStreamMemberOf } from "./process.js";
 
 /** The ambient module declaring `d`, or null. */
 function ambientModuleOf(d: ts.Node): string | null {
@@ -1275,6 +1275,8 @@ function lowerInput(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
   // node:process (`const { stdin } = require("node:process")`): the
   // interface reads the descriptor the runtime holds.
   if (processStreamMemberOf(lowerer, node) === "stdin") return null;
+  // An alias or parameter of process.stdin names the same descriptor.
+  if (isStdinStreamValue(lowerer, node)) return null;
   const v = streamFromDyn(lowerer, node, false);
   const info = v.type.kind === "object" ? lowerer.classes.get(v.type.className) : undefined;
   const sides = streamSidesOf(lowerer, info);

@@ -1009,7 +1009,10 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.prependSignal",
   "process.stdio",
   "process.stdioOf",
+  "process.stdioFdOf",
   "process.stdinIsRaw",
+  "stdin.setEncoding",
+  "stdio.onResize",
   "process.stdioSlot",
   "process.stdioWriteDyn",
   "process.stdioWriteStr",
@@ -2839,7 +2842,10 @@ const RUNTIME_FEATURE_RULES = {
    * stream object has the two methods on a terminal. Every other program
    * keeps the default events unit, byte for byte, and its stream object
    * answers undefined for the two names. */
-  ttyColors: rule({ scan: terminalColorMethodScan }),
+  ttyColors: rule({
+    scan: terminalColorMethodScan,
+    fns: ["stdio.colorDepth", "stdio.hasColors"],
+  }),
 
   stream: rule({
     initial: (mod) => (mod.classes ?? []).some((c) => RUNTIME_STREAM_CLASSES.has(c.name)),

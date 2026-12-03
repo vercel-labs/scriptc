@@ -1330,6 +1330,12 @@ export function ensureString(
     const boxed: IrExpr = { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
     return { kind: "toString", operand: boxed, type: STRING, loc: e.loc };
   }
+  if (e.type.kind === "procStream") {
+    // String(stream) / `${stream}`: the stream object's Object.prototype
+    // toString ("[object Object]"), through the boxed handle.
+    const boxed: IrExpr = { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
+    return { kind: "toString", operand: boxed, type: STRING, loc: e.loc };
+  }
 
   if (e.type.kind === "object") {
     // String(err) / `${err}` uses the same dispatch as err.toString().

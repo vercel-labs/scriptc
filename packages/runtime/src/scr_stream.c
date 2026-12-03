@@ -1228,8 +1228,13 @@ static void scr_stream_call_read(ScrStream *s) {
   st->r.in_read_call = false;
   st->r.in_read_sync = false;
   /* Node's read: a synchronous throw from _read (or from a listener it
-   * emits) is an error on the stream, not the caller's. */
-  if (scr_exc_pending()) scr_stream_error_or_destroy(s, scr_stream_take_error());
+   * emits) is an error on the stream, not the caller's. The error taken
+   * from the exception is owned here; errorOrDestroy borrows it. */
+  if (scr_exc_pending()) {
+    ScrError *error = scr_stream_take_error();
+    scr_stream_error_or_destroy(s, error);
+    scr_error_release(error);
+  }
 }
 
 /* readableAddChunk. Borrows chunk (retains its own ref). Returns the
@@ -1739,7 +1744,11 @@ static void scr_stream_iter_step(ScrStream *s) {
       st->r.read_inv(st->r.read_cb, s, (double)st->r.hwm);
       st->r.in_read_call = false;
       st->r.in_read_sync = false;
-      if (scr_exc_pending()) scr_stream_error_or_destroy(s, scr_stream_take_error());
+      if (scr_exc_pending()) {
+        ScrError *error = scr_stream_take_error();
+        scr_stream_error_or_destroy(s, error);
+        scr_error_release(error);
+      }
     }
     if (st->r.next_single && !st->r.object_entries && st->r.n > 0) {
       /* Take the head entry directly: an explicit read size would grow the
@@ -3488,8 +3497,13 @@ static void scr_stream_dynopt_read_inv(ScrClosure *cb, ScrStream *s, double size
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
   /* A throw from a dyn _read is the stream's error, as Node's read catches
-   * it. */
-  if (r == NULL && scr_exc_pending()) scr_stream_error_or_destroy(s, scr_stream_take_error());
+   * it. The error taken from the exception is owned here; errorOrDestroy
+   * borrows it. */
+  if (r == NULL && scr_exc_pending()) {
+    ScrError *error = scr_stream_take_error();
+    scr_stream_error_or_destroy(s, error);
+    scr_error_release(error);
+  }
 }
 
 static void scr_stream_dynopt_chunk3(ScrClosure *cb, ScrStream *s, ScrBytes *chunk,

@@ -1510,10 +1510,11 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       return conv;
     };
     const valueNode = expr.arguments.nodes[0]!;
-    // A NON-EMPTY transfer array of static values: nothing static is
-    // transferable, so the call is Node's DataCloneError — decided here
-    // (the list's values need no dyn representation to fail). An EMPTY
-    // literal transfer list is a no-op member and drops.
+    // A non-empty transfer list is the runtime's to process: the cloner
+    // detaches each ArrayBuffer and the clone owns its bytes. The transfer
+    // path needs the buffer views registry armed, so the program carries the
+    // mutable-buffers arm. An EMPTY literal transfer list is a no-op member
+    // and drops.
     {
       let optNode = expr.arguments.nodes[1];
       while (optNode && ts.isParenthesizedExpression(optNode)) optNode = optNode.expression;
@@ -1525,37 +1526,18 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
             (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) &&
             p.name.text === "transfer",
         );
-        if (
-          tr &&
+        /* A `transfer` the build can see is the empty literal is the one
+         * shape that detaches nothing; any other value (a variable, a call,
+         * a non-empty or spread list) may carry buffers. */
+        const emptyList =
+          tr !== undefined &&
           ts.isArrayLiteralExpression(tr.initializer) &&
-          tr.initializer.elements.nodes.length > 0
-        ) {
-          // An ArrayBuffer first member may be a Buffer pool slab, which
-          // Node reports as untransferable.
-          const first = tr.initializer.elements.nodes[0]!;
-          const firstType = ts.isSpreadElement(first) ? undefined : lowerer.typeOf(first);
-          const parts = !firstType
-            ? []
-            : firstType.isUnionType()
-              ? ts.constituentTypes(firstType)
-              : [firstType];
-          const isStorage =
-            parts.length > 0 &&
-            parts.every((part) => {
-              const name = ts.symbolNameOf(part.getSymbol());
-              return name === "ArrayBuffer" || name === "SharedArrayBuffer";
-            });
-          if (isStorage) {
-            return {
-              kind: "libCall",
-              fn: "dyn.cloneTransferFailWith",
-              args: [toDynArg(first)],
-              type: DYN,
-              loc,
-            };
-          }
-          return { kind: "libCall", fn: "dyn.cloneTransferFail", args: [], type: DYN, loc };
-        }
+          tr.initializer.elements.nodes.length === 0;
+        if (tr !== undefined && !emptyList) lowerer.buffersMutable = true;
+      } else if (expr.arguments.nodes[1] !== undefined) {
+        /* Options the build cannot read (a variable, a call): the list may
+         * carry a transfer, so the registry is armed for it too. */
+        lowerer.buffersMutable = true;
       }
     }
     const optsArg = toDynArg(expr.arguments.nodes[1]);

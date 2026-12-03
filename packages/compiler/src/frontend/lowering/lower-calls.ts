@@ -5407,9 +5407,10 @@ function lowerUnionArrayMutationCall(
             const lowered = lowerer.withExpressionOverride(access.expression, narrowed, () =>
               lowerer.lowerExpr(call),
             );
-            return resultType.kind === "dyn"
-              ? lowered
-              : lowerer.coerceToExpected(lowered, resultType);
+            // The branch answers the call's own result type: an `any` result
+            // (a checked-dynamic arm's member makes the checker type any)
+            // still takes the array's unboxed value, so it is boxed here.
+            return lowerer.coerceToExpected(lowered, resultType);
           } finally {
             if (declared !== null) {
               if (previous === undefined) lowerer.chainNarrowedType.delete(access.expression);

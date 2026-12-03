@@ -7366,6 +7366,7 @@ export class Lowerer {
     "neverValued",
     "chainNarrowedType",
     "chainHandled",
+    "chainTail",
     // Refused probes are held only while the expression or statement that
     // probed is being lowered, so a unit begins and ends with none; the
     // closure-name count is only compared across one probe.

@@ -733,23 +733,48 @@ export function lowerOptionalChain(
   return lowerer.finishOptionalChain(expr, id, receiver, body, loc);
 }
 
-/** A member READ on the tail of a chain guarded by an optional call
- * (`f?.().x`, `a?.m().x`): the chain lowering binds holder and callee once
- * and hands the call's result to the read INSIDE the guard, so an absent
- * callee short-circuits the whole tail while a present callee's nullish
- * result reaches the required member and throws Node's TypeError. Null when
- * the read is not such a tail (`a?.b.c` is the chain's own dot), or the
- * guard folds away because the callee is never nullish. */
-export function lowerChainTailRead(
+/** The call in `expr`'s receiver spine that the chain lowering must enter
+ * when the tail's guard sits behind an optional CALL: the last call before
+ * the first `?.` token. Null when no call sits on the path (a member-token
+ * tail the chain lowering's own dot handles) or the spine leaves the chain
+ * (parentheses end it). */
+export function chainTailInner(expr: ts.Expression): ts.CallExpression | null {
+  let cur: ts.Expression = expr;
+  let call: ts.CallExpression | null = null;
+  for (;;) {
+    if (ts.isNonNullExpression(cur)) {
+      cur = cur.expression;
+      continue;
+    }
+    if (ts.isCallExpression(cur)) {
+      call = cur;
+      if (cur.questionDotToken) break;
+      cur = cur.expression;
+      continue;
+    }
+    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+      if (cur.questionDotToken) break;
+      cur = cur.expression;
+      continue;
+    }
+    return null;
+  }
+  return call;
+}
+
+/** Lower `tail` INSIDE the guard of the optional call `inner`: the callee is
+ * bound once, its result is substituted for the call, and the whole
+ * remaining tail runs on that result. Null when the guard cannot start here
+ * (already bound, or it folds away because the callee is never nullish),
+ * leaving the plain lowering. */
+export function runChainTail(
   lowerer: Lowerer,
-  expr: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  inner: ts.CallExpression,
+  tailExpr: ts.Expression,
 ): IrExpr | null {
-  if (expr.questionDotToken) return null;
-  const inner = expr.expression;
-  if (!ts.isCallExpression(inner)) return null;
   if (lowerer.chainRecvByNode.has(inner)) return null;
   if (!hasOptionalChainGuard(inner, lowerer)) return null;
-  const tail: OptionalChainTail = { inner, tail: expr, consumed: false };
+  const tail: OptionalChainTail = { inner, tail: tailExpr, consumed: false };
   const previous = lowerer.chainTail;
   lowerer.chainTail = tail;
   let lowered: IrExpr;
@@ -759,6 +784,26 @@ export function lowerChainTailRead(
     lowerer.chainTail = previous;
   }
   return tail.consumed ? lowered : null;
+}
+
+/** A member READ on the tail of a chain guarded by an optional call
+ * (`f?.().x`, `a?.m().x`, `a.f?.().p[key()]`): the chain lowering binds
+ * holder and callee once and hands the call's result to the WHOLE remaining
+ * tail INSIDE the guard, so an absent callee short-circuits every later
+ * link (computed keys included) while a present callee's nullish result
+ * reaches the required member and throws Node's TypeError. Null when the
+ * read is not such a tail (`a?.b.c` is the chain's own dot), or the guard
+ * folds away because the callee is never nullish. */
+export function lowerChainTailRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+): IrExpr | null {
+  if (expr.questionDotToken) return null;
+  if (lowerer.chainRecvByNode.has(expr)) return null;
+  if (isOptionalChainTail(lowerer, expr)) return null;
+  const inner = chainTailInner(expr);
+  if (inner === null) return null;
+  return runChainTail(lowerer, inner, expr);
 }
 
 /** The type of a chain's receiver before the chain narrows it: the
@@ -801,8 +846,19 @@ export function finishOptionalChain(
     // lowering, narrowed the way the chain's own steps are: the checker
     // still spells the call `T | undefined`, and the member dispatch must
     // read the present value.
+    // The link right above the call may itself answer null/undefined (an
+    // unchecked JS call or field); a tail with further links reads that
+    // value through the checked-dynamic dispatch, which throws Node's
+    // TypeError on the next required member instead of fencing or
+    // short-circuiting. A single-link tail keeps its typed lowering.
+    const tailReceiver = ts.isCallExpression(tail.tail) ? tail.tail.expression : tail.tail;
+    const oneLink =
+      (ts.isPropertyAccessExpression(tailReceiver) || ts.isElementAccessExpression(tailReceiver)) &&
+      tailReceiver.expression === tail.inner;
     let receiver = body;
-    if (body.type.kind === "union") {
+    if (!oneLink) {
+      receiver = lowerer.coerceToExpected(body, DYN);
+    } else if (body.type.kind === "union") {
       const arms = lowerer.unions.get(body.type.unionId)?.arms ?? [];
       if (arms.some(isUnitType)) receiver = lowerer.coerceToExpected(body, DYN);
     }

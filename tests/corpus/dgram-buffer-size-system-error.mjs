@@ -1,6 +1,8 @@
 // A failed dgram buffer-size call raises Node's ERR_SOCKET_BUFFER_SIZE
 // SystemError; its name is the error's own ("SystemError", not the plain
-// Error class's), and the message carries libuv's error name and text.
+// Error class's), the message carries libuv's error name and text, and
+// the error has Node's SystemError fields: an own `info` record with the
+// call's detail, plus own errno and syscall.
 import dgram from "node:dgram";
 
 const socket = dgram.createSocket("udp4");
@@ -13,6 +15,11 @@ for (const [label, call] of [
     console.log(label, "no throw");
   } catch (error) {
     console.log(label, error.name, error.code, error.message);
+    const info = error.info;
+    console.log(label, "info", info.errno, info.code, JSON.stringify(info.message), info.syscall);
+    console.log(label, "info keys", Object.keys(info).sort().join(","));
+    console.log(label, "errno syscall", error.errno, error.syscall);
+    console.log(label, "own", Object.getOwnPropertyNames(error).sort().join(","));
   }
 }
 socket.close();

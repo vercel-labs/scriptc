@@ -6584,6 +6584,14 @@ ScrArr *scr_arr_named_keys(ScrArr *a) {
 }
 
 bool scr_arr_has_named_key(ScrArr *a, ScrStr *key) {
+  ScrDyn *fields = scr_arr_class_fields(a);
+  if (fields != NULL) {
+    /* An Array subclass's declared fields are own properties of the
+     * instance, whether or not a view has copied them. */
+    bool found = scr_dyn_obj_get(fields, key->data, key->len) != NULL;
+    scr_dyn_release(fields);
+    if (found) return true;
+  }
   const ScrArrExt *x = scr_arr_ext_of(a);
   if (!x) return false;
   if (scr_arr_prop_index(a, key->data, key->len) != SIZE_MAX) return true;

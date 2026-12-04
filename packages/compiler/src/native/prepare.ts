@@ -753,6 +753,14 @@ export function prepareNativeExecutable(
   return input;
 }
 
+/** A library's input, and the wait for its frontend cache entry, which a
+ * forked process may still be writing. */
+export interface PreparedLibrary {
+  ok: true;
+  input: NativeExecutableInput;
+  cacheWritten: () => void;
+}
+
 /** Library preparation also ends before the native optimizer starts. The
  * cached form contains emitted artifacts, source frames, and the sidecar. */
 export function prepareNativeLibrary(
@@ -763,7 +771,7 @@ export function prepareNativeLibrary(
   frontend: FrontendFactory,
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
-): NativeExecutableInput | CompileFailure {
+): PreparedLibrary | CompileFailure {
   const stem = basename(profile.entry).replace(/\.(ts|mts|cts|js|mjs|cjs)$/, "");
   const outputPaths = [
     archivePath,
@@ -803,7 +811,7 @@ export function prepareNativeLibrary(
       const cached = readFrontendCache(cache, key, exclusions);
       if (cached !== null && "input" in cached) {
         timing("frontend-cache-hit");
-        return cached.input;
+        return { ok: true, input: cached.input, cacheWritten: () => {} };
       }
     } catch {
       key = null;
@@ -859,10 +867,39 @@ export function prepareNativeLibrary(
   timing("link-features");
   const probes = tracker.snapshot();
   const unpublished = cache === null || key === null ? null : unpublishable(probes, exclusions);
+  let cacheWritten = (): void => {};
   if (cache !== null && key !== null && unpublished === null)
-    publishFrontendCache(cache, key, probes, input);
+    cacheWritten = publishFrontendCacheForked(cache, key, probes, input);
   timing("frontend-cache-publish", unpublished === null ? undefined : { skipped: unpublished });
-  return input;
+  return { ok: true, input, cacheWritten };
+}
+
+/** publishFrontendCache in a forked process, which has the input as it is,
+ * while this one compiles it. Returns the wait for that process. Where the
+ * compiler cannot fork, the entry is written here first. A forked write that
+ * fails leaves the entry unwritten, as a crash would, and the input's
+ * llvmDigest stays unset here, which the library lane does not read. */
+function publishFrontendCacheForked(
+  cache: NativeCache,
+  key: string,
+  probes: FrontendInputSnapshot,
+  input: NativeExecutableInput,
+): () => void {
+  const fork = emitForkPrimitives();
+  const pid = fork?.fork() ?? -1;
+  if (fork === undefined || pid < 0) {
+    publishFrontendCache(cache, key, probes, input);
+    return () => {};
+  }
+  if (pid === 0) {
+    try {
+      publishFrontendCache(cache, key, probes, input);
+    } catch {
+      // The entry stays unwritten.
+    }
+    fork.exit(0);
+  }
+  return () => void fork.wait(pid);
 }
 
 /** Worker processes that emit function bodies at a time: up to eight, one

@@ -707,6 +707,10 @@ async function build() {
                     ...matrix.executable_section_elimination.compile_flags,
                     "-std=c11",
                     "-Os",
+                    // scriptc's lre_check_timeout always answers 0, so the
+                    // per-opcode poll in lre_exec only costs a decrement.
+                    // The standalone harnesses keep it for their deadlines.
+                    "-DSCR_LRE_NO_TIMEOUT=1",
                     "-I",
                     quickjs,
                   ]),

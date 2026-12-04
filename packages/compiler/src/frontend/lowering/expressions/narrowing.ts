@@ -697,7 +697,13 @@ function dynTupleRestRead(lowerer: Lowerer, node: ts.ElementAccessExpression): b
   if (decl === undefined || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl)))
     return false;
   if (ts.isParameter(decl) && decl.dotDotDotToken !== undefined) return true;
-  const typeNode = decl.type;
+  let typeNode = decl.type;
+  while (
+    typeNode !== undefined &&
+    (ts.isParenthesizedTypeNode(typeNode) ||
+      (ts.isTypeOperatorNode(typeNode) && typeNode.operator === ts.SyntaxKind.ReadonlyKeyword))
+  )
+    typeNode = typeNode.type;
   if (typeNode === undefined || !ts.isTupleTypeNode(typeNode)) return false;
   const elements = typeNode.elements.nodes;
   for (let index = 0; index < elements.length; index++) {

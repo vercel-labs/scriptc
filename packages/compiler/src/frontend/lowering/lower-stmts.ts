@@ -7819,10 +7819,16 @@ function declaredTupleRestStart(lowerer: Lowerer, receiver: ts.Expression): numb
   while (ts.isParenthesizedExpression(e)) e = e.expression;
   if (!ts.isIdentifier(e)) return null;
   const decl = lowerer.checker.getSymbolAtLocation(e)?.valueDeclaration;
-  const typeNode =
+  let typeNode =
     decl !== undefined && (ts.isVariableDeclaration(decl) || ts.isParameter(decl))
       ? decl.type
       : undefined;
+  while (
+    typeNode !== undefined &&
+    (ts.isParenthesizedTypeNode(typeNode) ||
+      (ts.isTypeOperatorNode(typeNode) && typeNode.operator === ts.SyntaxKind.ReadonlyKeyword))
+  )
+    typeNode = typeNode.type;
   if (typeNode === undefined || !ts.isTupleTypeNode(typeNode)) return null;
   const elements = typeNode.elements.nodes;
   for (let index = 0; index < elements.length; index++) {

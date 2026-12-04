@@ -50,7 +50,12 @@ export function webStreamClassKindOf(lowerer: Lowerer, node: ts.Expression): num
     stdlibGlobalNameOf(lowerer, expr);
   if (name === null) return null;
   const index = CLASS_NAMES.indexOf(name);
-  return index < 0 ? null : index;
+  if (index < 0) return null;
+  /* A byte stream's BYOB read detaches the caller's buffer, so a program
+   * that names a web stream class arms the buffer views registry (the
+   * mutableBuffers fact), which the read path needs for Node's detach. */
+  lowerer.buffersMutable = true;
+  return index;
 }
 
 /** Whether a JavaScript source of the program names one of the classes.
@@ -77,6 +82,10 @@ export function programNamesWebStreamClass(lowerer: Lowerer): boolean {
     if (found) break;
   }
   lowerer.namesWebStreamClass = found;
+  /* A byte stream's BYOB read detaches the caller's buffer, so every web
+   * stream program arms the buffer views registry (the mutableBuffers
+   * fact), which the read path needs to carry Node's detach. */
+  if (found) lowerer.buffersMutable = true;
   return found;
 }
 
@@ -188,6 +197,7 @@ export function programUsesTypedWebStreams(lowerer: Lowerer): boolean {
     if (found) break;
   }
   lowerer.typedWebStreams = found;
+  if (found) lowerer.buffersMutable = true;
   return found;
 }
 

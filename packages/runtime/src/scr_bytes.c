@@ -5446,6 +5446,33 @@ bool scr_bytes_storage_movable(const ScrBytes *owner) {
 
 /* scr_bytes.h. Here for the same reason: the descriptor I/O unit is built
  * once, so it asks the build of this unit the program links. */
+ScrBytes *scr_bytes_take_owner(ScrBytes *owner) {
+#ifdef SCR_JS_OBJECT_MODEL
+  if (owner == NULL) return NULL;
+  /* Node's ArrayBuffer.prototype.transfer refusal: the same TypeError a BYOB
+   * read into such a buffer rejects with. */
+  if (owner->shared || owner->untransferable || owner->external) {
+    static const char message[] = "ArrayBuffer is not detachable and could not be cloned.";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return NULL;
+  }
+  if (scr_js_buffer_ops == NULL || scr_js_buffer_ops->transfer == NULL) return NULL;
+  /* No length change: the transferred buffer keeps every byte, so the answer
+   * view can hold the read's whole elements at the destination's own
+   * offset, exactly as Node answers. */
+  ScrDyn *moved = scr_js_buffer_ops->transfer(owner, false, 0, false);
+  if (moved == NULL) return NULL;
+  ScrBytes *fresh =
+      moved->kind == SCR_DYN_HANDLE ? (ScrBytes *)moved->v.handle.ptr : NULL;
+  if (fresh != NULL) scr_bytes_retain(fresh);
+  scr_dyn_release(moved);
+  return fresh;
+#else
+  (void)owner;
+  return NULL;
+#endif
+}
+
 bool scr_bytes_view_usable(const ScrBytes *b) {
 #ifdef SCR_JS_OBJECT_MODEL
   return scr_js_bytes_live(b);

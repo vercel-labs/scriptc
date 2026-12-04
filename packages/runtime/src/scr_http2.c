@@ -3124,7 +3124,6 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
         s->remote_settings.enable_push = v != 0;
       } else if (id == 0x3) {
         s->remote_settings.max_concurrent_streams = v;
-        scr_h2_session_flush_deferred(s);
       } else if (id == 0x6) {
         s->remote_settings.max_header_list_size = v;
       } else if (id == 0x8) {
@@ -3135,6 +3134,12 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
        * for the remoteSettings read (MAX_CONCURRENT_STREAMS backpressure
        * is not modeled). */
     }
+    /* The whole frame is applied before a raised MAX_CONCURRENT_STREAMS
+     * releases the requests it held back, so one frame that also changes
+     * INITIAL_WINDOW_SIZE sends them with the new window (RFC 9113 6.9.2:
+     * the change applies to every existing stream, queued ones included),
+     * whichever order the two settings appear in. */
+    scr_h2_session_flush_deferred(s);
     scr_h2_send_settings_ack(s);
     scr_h2_fire_settings(&s->remote_settings_ls, s, &s->remote_settings);
     if (scr_exc_pending()) return false;

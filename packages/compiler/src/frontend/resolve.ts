@@ -89,6 +89,23 @@ interface PkgJson {
   scriptc?: unknown;
 }
 
+/** The fields a package reader here takes as strings. */
+const PACKAGE_STRING_FIELDS = ["name", "version", "type", "types", "typings", "main", "module"];
+
+/** A package.json as Node reads it: null unless the text is a JSON object,
+ * and a field read as a string dropped when it holds something else, as
+ * Node ignores it (math-intrinsics has `"main": false`). A compiled reader
+ * checks the parse against its type, so it would refuse the whole file.
+ * Throws when the text is not JSON. */
+export function parsePackageJson(text: string): Record<string, unknown> | null {
+  const value = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) as unknown;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  for (const field of PACKAGE_STRING_FIELDS)
+    if (field in record && typeof record[field] !== "string") delete record[field];
+  return record;
+}
+
 const pkgJsonCache = new Map<string, PkgJson | null>();
 
 function pkgJsonOf(dir: string): PkgJson | null {
@@ -98,7 +115,7 @@ function pkgJsonOf(dir: string): PkgJson | null {
     let parsed: PkgJson | null = null;
     if (trackedExists(path)) {
       try {
-        parsed = JSON.parse(trackedReadFile(path)!) as PkgJson;
+        parsed = parsePackageJson(trackedReadFile(path)!) as PkgJson | null;
       } catch {
         parsed = null;
       }

@@ -546,22 +546,31 @@ export function emitStrIntrinsic(
         "ptr",
         true,
       );
-    case "padStart":
-      return call(
+    case "padStart": {
+      // A target past Node's maximum string length throws its catchable
+      // RangeError, so the pending check must follow the inline emission in
+      // expression position too (as repeat and normalize do).
+      const result = call(
         "scr_str_pad_start",
         "ptr (ptr, double, ptr)",
         `ptr ${r.name}, double ${args[0]!.name}, ptr ${args[1]!.name}`,
         "ptr",
         true,
       );
-    case "padEnd":
-      return call(
+      host.emitPendingCheck();
+      return result;
+    }
+    case "padEnd": {
+      const result = call(
         "scr_str_pad_end",
         "ptr (ptr, double, ptr)",
         `ptr ${r.name}, double ${args[0]!.name}, ptr ${args[1]!.name}`,
         "ptr",
         true,
       );
+      host.emitPendingCheck();
+      return result;
+    }
     case "toLowerCase":
       return call("scr_str_to_lower", "ptr (ptr)", `ptr ${r.name}`, "ptr", true);
     case "toUpperCase":

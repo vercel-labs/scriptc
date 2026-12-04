@@ -33,3 +33,89 @@ show("normal truncation", () => "abc".padStart(4, "😀"));
 show("normal empty fill", () => "abc".padStart(10, ""));
 show("normal under", () => "abcdef".padStart(3, "-"));
 show("normal default", () => "ab".padEnd(5));
+
+// The pending check must follow every emission, including where the call is
+// not a statement of its own: an operand, a loop body, a template literal, a
+// call argument, a conditional, a method chain, an object literal and an
+// async frame all reach the surrounding catch, as they do under Node.
+const HUGE = 2 ** 53;
+
+function report(label: string, error: unknown): void {
+  const e = error as Error;
+  console.log(label, e.name, e.message);
+}
+
+try {
+  console.log("top start", "a".padStart(1e300).length);
+} catch (error) {
+  report("top start", error);
+}
+try {
+  console.log("top end", "a".padEnd(1e300).length);
+} catch (error) {
+  report("top end", error);
+}
+
+function padInFunction(width: number): string {
+  return "a".padEnd(width);
+}
+
+try {
+  console.log("function", padInFunction(1e300).length);
+} catch (error) {
+  report("function", error);
+}
+
+for (let i = 0; i < 3; i++) {
+  try {
+    console.log("loop", i, "a".padStart(1e300).length);
+  } catch (error) {
+    report("loop", error);
+  }
+}
+
+try {
+  console.log("expression", "a".padStart(1e300).length + 1);
+} catch (error) {
+  report("expression", error);
+}
+try {
+  console.log("template", `x${"a".padEnd(1e300)}y`);
+} catch (error) {
+  report("template", error);
+}
+try {
+  console.log("argument", String("a".padStart(HUGE)).length);
+} catch (error) {
+  report("argument", error);
+}
+try {
+  console.log("conditional", "a".padEnd(1e300) ? "taken" : "empty");
+} catch (error) {
+  report("conditional", error);
+}
+try {
+  console.log("chain", "a".padStart(1e300).toUpperCase().length);
+} catch (error) {
+  report("chain", error);
+}
+try {
+  console.log("object", { value: "a".padEnd(1e300) }.value.length);
+} catch (error) {
+  report("object", error);
+}
+
+async function padAsync(width: number, atStart: boolean): Promise<string> {
+  return atStart ? "a".padStart(width) : "a".padEnd(width);
+}
+
+try {
+  console.log("async start", (await padAsync(HUGE, true)).length);
+} catch (error) {
+  report("async start", error);
+}
+try {
+  console.log("async end", (await padAsync(HUGE, false)).length);
+} catch (error) {
+  report("async end", error);
+}

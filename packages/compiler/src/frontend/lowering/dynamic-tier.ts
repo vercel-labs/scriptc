@@ -534,6 +534,7 @@ function classCrossingCause(
     name: best.name,
     className: best.name,
     where: best.where,
+    ...(best.callback === true ? { callback: true } : {}),
     ...(best.parameter === undefined ? {} : { parameter: best.parameter }),
   };
 }

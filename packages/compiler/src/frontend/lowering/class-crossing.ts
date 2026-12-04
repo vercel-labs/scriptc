@@ -32,6 +32,10 @@ export interface ClassCrossing {
   loc: SrcLoc;
   /** `file:line`, relative to the entry's directory. */
   where: string;
+  /** The crossing hands the class to untyped code as a function parameter
+   * (a callback checked into a signature that accepts the class), rather
+   * than handing it to untyped code as a value. */
+  callback?: boolean;
   parameter?: ClassCrossingParameter;
 }
 
@@ -62,9 +66,11 @@ export function classCrossings(
   const seen = new Set<string>();
   const crossings: ClassCrossing[] = [];
   for (const site of sites) {
-    // `dynamic` is the value becoming dynamic; `argument` and `cast` are
-    // consequences of that value being dynamic somewhere else.
-    if (site.kind !== "dynamic" || site.loc === undefined) continue;
+    // `dynamic` is a value becoming dynamic; `argument` is an untyped
+    // callback checked into a signature that accepts the class, so the
+    // callback receives its instances as dynamic values. Both are crossings
+    // a user can fix. `cast` is a consequence of a value already dynamic.
+    if ((site.kind !== "dynamic" && site.kind !== "argument") || site.loc === undefined) continue;
     const key = `${site.class}\0${site.loc.file}\0${site.loc.start}\0${site.loc.end}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -73,7 +79,7 @@ export function classCrossings(
       name: site.name,
       loc: site.loc,
       where: whereOf(lowerer, site.loc, root),
-      ...parameterOf(lowerer, site.loc),
+      ...(site.kind === "argument" ? { callback: true } : parameterOf(lowerer, site.loc)),
     });
   }
   const fileOrder = new Map(lowerer.moduleOrder.map((file, index) => [file.fileName, index]));
@@ -99,19 +105,40 @@ function whereOf(lowerer: Lowerer, loc: SrcLoc, root: string): string {
 function parameterOf(lowerer: Lowerer, loc: SrcLoc): { parameter?: ClassCrossingParameter } {
   const node = lowerer.nodeAtLoc(loc);
   if (node === null) return {};
-  let call: ts.Node | undefined = node;
-  while (call !== undefined && !ts.isCallExpression(call) && !ts.isNewExpression(call))
-    call = call.parent;
-  if (call === undefined) return {};
-  const args = (call as ts.CallExpression).arguments?.nodes ?? [];
-  // Only the argument itself is the crossing. A conversion inside a larger
-  // argument (a template literal, an operator) is not: the callee sees the
-  // larger value, so naming one of the callee's parameters would be wrong.
-  const index = args.findIndex(
-    (arg) => ts.tokenStartOfNode(arg) === loc.start && arg.end === loc.end,
-  );
-  if (index < 0) return {};
-  const signature = safely(() => lowerer.checker.getResolvedSignature(call as ts.CallExpression));
+  // The crossing may itself be a call (`untyped(makeBox())`) or a `new`
+  // (`untyped(new Box())`) whose node is the argument. Walk outward and ask
+  // each enclosing call whether the crossing is exactly one of its
+  // arguments; the argument's own call is not the receiver of the instance.
+  for (let current: ts.Node | undefined = node; current !== undefined;) {
+    const parent: ts.Node | undefined = current.parent;
+    if (parent === undefined) break;
+    if (!ts.isCallExpression(parent) && !ts.isNewExpression(parent)) {
+      current = parent;
+      continue;
+    }
+    const args = (parent as ts.CallExpression).arguments?.nodes ?? [];
+    // Only the argument itself is the crossing. A conversion inside a larger
+    // argument (a template literal, an operator) is not: the callee sees the
+    // larger value, so naming one of the callee's parameters would be wrong.
+    const index = args.findIndex(
+      (arg) => ts.tokenStartOfNode(arg) === loc.start && arg.end === loc.end,
+    );
+    if (index < 0) {
+      current = parent;
+      continue;
+    }
+    return parameterAt(lowerer, parent as ts.CallExpression, index);
+  }
+  return {};
+}
+
+/** The declared parameter at `index` of `call`'s resolved signature. */
+function parameterAt(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  index: number,
+): { parameter?: ClassCrossingParameter } {
+  const signature = safely(() => lowerer.checker.getResolvedSignature(call));
   const symbols = signature?.getParameters() ?? [];
   const symbol = symbols.length === 0 ? undefined : symbols[Math.min(index, symbols.length - 1)];
   if (symbol === undefined) return { parameter: { name: "", type: "any" } };

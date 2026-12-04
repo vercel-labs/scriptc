@@ -35,6 +35,9 @@ export type UntypedCause =
       name: string;
       className: string;
       where: string;
+      /** An untyped callback checked into a signature that accepts the
+       * class, rather than an instance handed to untyped code. */
+      callback?: boolean;
       parameter?: { name: string; type: string };
     }
   | {
@@ -56,6 +59,8 @@ export function causePhrase(cause: UntypedCause): string {
     case "javascript":
       return "untyped JavaScript file";
     case "class-crossing": {
+      if (cause.callback === true)
+        return `an untyped callback receiving \`${cause.className}\` values is checked at ${cause.where}`;
       if (cause.parameter === undefined)
         return `an instance of \`${cause.className}\` flows into untyped code at ${cause.where}`;
       const { type, name } = cause.parameter;

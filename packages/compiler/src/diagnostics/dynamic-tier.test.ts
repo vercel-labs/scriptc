@@ -159,3 +159,28 @@ describe("SC6107 names the crossing that makes a class dynamic", () => {
     expect(value?.message).toContain("an instance of `Box` flows into untyped code at app.ts:4");
   });
 });
+
+test("a callback crossing says the callback receives the class", () => {
+  const value = strictDynamicTierDiag(
+    [
+      {
+        name: "class.branchPropertiesOrEmpty:Box",
+        where: "app.ts:7",
+        loc,
+        hot: null,
+        cause: {
+          kind: "class-crossing",
+          name: "Box",
+          className: "Box",
+          where: "app.ts:9",
+          callback: true,
+        },
+      },
+    ],
+    [],
+    loc,
+  );
+  expect(value?.message).toContain(
+    "an untyped callback receiving `Box` values is checked at app.ts:9",
+  );
+});

@@ -129,3 +129,57 @@ console.log(box.double);
   expect(crossing.where).toBe("main.ts:16");
   expect(entries.map((entry) => entry.name)).not.toContain("Box.add");
 });
+
+test("an untyped callback checked into a signature accepting the class names the check", () => {
+  const entries = strictEntries(`
+class Box {
+  value = 1;
+  get double(): number { return this.value * 2; }
+}
+const box = new Box();
+console.log(box.value);
+const dynamic: any = { cb: (value: any) => { console.log(value.double); } };
+const cb: (box: Box) => void = dynamic.cb;
+void cb;
+`);
+  const crossing = crossingOf(entries, "class.branchProperties");
+  expect(crossing).toMatchObject({ className: "Box", callback: true });
+  expect(crossing.where).toBe("main.ts:9");
+});
+
+test("an instance built in the argument still names the receiving parameter", () => {
+  const entries = strictEntries(`
+class Box {
+  value: number;
+  constructor(value: number) { this.value = value; }
+  get double(): number { return this.value * 2; }
+}
+function untyped(value: any): void { console.log(value.double); }
+untyped(new Box(1));
+`);
+  const crossing = crossingOf(entries, "class.branchProperties");
+  expect(crossing).toMatchObject({
+    className: "Box",
+    parameter: { name: "value", type: "any" },
+  });
+  expect(crossing.where).toBe("main.ts:8");
+});
+
+test("an instance returned by a call in the argument still names the receiving parameter", () => {
+  const entries = strictEntries(`
+class Box {
+  value: number;
+  constructor(value: number) { this.value = value; }
+  get double(): number { return this.value * 2; }
+}
+function makeBox(): Box { return new Box(1); }
+function untyped(value: any): void { console.log(value.double); }
+untyped(makeBox());
+`);
+  const crossing = crossingOf(entries, "class.branchProperties");
+  expect(crossing).toMatchObject({
+    className: "Box",
+    parameter: { name: "value", type: "any" },
+  });
+  expect(crossing.where).toBe("main.ts:9");
+});

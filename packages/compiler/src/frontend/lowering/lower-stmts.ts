@@ -7809,6 +7809,30 @@ function evolvingArrayHolderType(lowerer: Lowerer, decl: ts.VariableDeclaration)
   return evolvingArrayHold(lowerer, decl.initializer) === null ? null : DYN;
 }
 
+/** The tuple element position where a rest element starts, from the
+ * receiver binding's declared tuple type (`[string, ...string[]]` -> 1),
+ * or null when the type is not a tuple with a rest element. The checker's
+ * semantic tuple exposes no element flags here, so the source annotation is
+ * the rest marker. */
+function declaredTupleRestStart(lowerer: Lowerer, receiver: ts.Expression): number | null {
+  let e = receiver;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isIdentifier(e)) return null;
+  const decl = lowerer.checker.getSymbolAtLocation(e)?.valueDeclaration;
+  const typeNode =
+    decl !== undefined && (ts.isVariableDeclaration(decl) || ts.isParameter(decl))
+      ? decl.type
+      : undefined;
+  if (typeNode === undefined || !ts.isTupleTypeNode(typeNode)) return null;
+  const elements = typeNode.elements.nodes;
+  for (let index = 0; index < elements.length; index++) {
+    const element = elements[index]!;
+    if (ts.isRestTypeNode(element)) return index;
+    if (ts.isNamedTupleMember(element) && element.dotDotDotToken !== undefined) return index;
+  }
+  return null;
+}
+
 /** Whether evaluating `expr` can answer `undefined` from an indexed read the
  * checker types as its element type: an array's missing element, a string
  * index past the end, or an absent record key. The lowering of every such
@@ -7839,12 +7863,29 @@ function expressionMayReadAbsentElement(lowerer: Lowerer, expr: ts.Expression): 
         const flags = (ref.elementFlags as ts.ElementFlags[] | undefined) ?? [];
         const elements = lowerer.checker.getTypeArguments(ref);
         const index = Number(node.argumentExpression.text);
-        // Only a REQUIRED tuple position is present: a rest, variadic or
-        // optional position is absent when the value is shorter, and a
-        // homogeneous rest tuple (`[...string[]]`) can be empty.
-        if (index >= 0 && index < flags.length && (flags[index]! & ts.ElementFlags.Required) !== 0)
-          return undefined;
-        if (flags.length === 0 && index >= 0 && index < elements.length) return undefined;
+        // A rest/variadic slot can be absent at every position from the
+        // rest onward (`[string, ...string[]]` -> 1, 2, ...), and a
+        // homogeneous rest tuple (`[...string[]]`) starts at 0. Without
+        // element flags, the rest slot is the array-typed element.
+        const restFlag = ts.ElementFlags.Rest | ts.ElementFlags.Variadic;
+        const declaredRest = declaredTupleRestStart(lowerer, node.expression);
+        const restIndex =
+          declaredRest ??
+          (flags.length > 0
+            ? flags.findIndex((flag) => (flag & restFlag) !== 0)
+            : elements.findIndex((element) => lowerer.checker.isArrayType(element)));
+        if (index >= 0) {
+          if (restIndex >= 0 && index >= restIndex) {
+            // Rest slot: absent-capable.
+          } else if (flags.length > 0) {
+            // Only a REQUIRED position before the rest is present; an
+            // optional or past-the-end position keeps the absent arm.
+            if (index < flags.length && (flags[index]! & ts.ElementFlags.Required) !== 0)
+              return undefined;
+          } else if (index < elements.length) {
+            return undefined;
+          }
+        }
       }
       found = true;
       return "stop";
@@ -8005,6 +8046,12 @@ export function inferredEvolvingLetType(
   }
   const storage: IrType =
     arms.length === 1 ? value : { kind: "union", unionId: lowerer.unions.intern(arms) };
+  // The binding's storage carries an absent arm the checker's narrowed
+  // reads drop; presence tests and consumers must observe the stored value.
+  if (storage.kind === "union" && lowerer.armTag(storage.unionId, UNDEFINED_T) >= 0) {
+    lowerer.runtimeOptionalBindingTypes.set(symbol, storage);
+    lowerer.runtimeOptionalAssignedSymbols.add(symbol);
+  }
   // A narrowed read sees an arm, or a sub-union of arms, of the storage.
   if (
     !reads.every((read) => {

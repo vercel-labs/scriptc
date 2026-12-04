@@ -198,6 +198,7 @@ import {
   hasOptionalChainGuard,
   isOptionalChainTail,
   isRequireMainFilename,
+  lowerChainTailRead,
 } from "./optional-chains.js";
 import {
   isCjsModuleGlobal,
@@ -1256,6 +1257,14 @@ export function lowerPropertyAccessExpr(
     const optionalAbort = lowerOptionalAbortProperty(lowerer, expr);
     if (optionalAbort !== null) return optionalAbort;
     return lowerer.lowerOptionalChain(expr);
+  }
+  // A member read on the tail of a chain guarded by an optional call
+  // (`f?.().x`, `a?.m().x`): the read runs on the call's result inside the
+  // callee guard, so an absent callee short-circuits and a present callee's
+  // undefined result reaches the required member.
+  if (!expr.questionDotToken) {
+    const chainRead = lowerChainTailRead(lowerer, expr);
+    if (chainRead) return chainRead;
   }
   // `a?.b.c` — the tail of a chain whose token sits deeper: the whole
   // tail short-circuits with the guard.

@@ -2723,7 +2723,9 @@ export function lowerExecFileCall(
         // An optional timeout (number | undefined) is Node's absent
         // deadline; lower it as `value ?? 0` so its effects run where the
         // member sits and a present value keeps its runtime validation.
-        timeout = lowerBuiltinOptionalDefault(lowerer, member.value, F64, numLit(0, loc));
+        // null is Node's absent deadline too (validateTimeout accepts a
+        // nullish value), so the slot's default covers both arms.
+        timeout = lowerBuiltinOptionalDefault(lowerer, member.value, F64, numLit(0, loc), true);
         optionSteps.push(7);
       } else if (member.name === "killSignal") {
         // sanitizeKillSignal's name form: a literal from Node's table

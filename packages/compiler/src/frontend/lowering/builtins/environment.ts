@@ -95,6 +95,15 @@ export function lowerOptionalEnvOption(
       envPairs: recordToEnvPairs(lowerer, node),
     };
   }
+  // An `any` / untyped env keeps the checked record conversion: the value
+  // arrives as a checked-dynamic record and the runtime validates it. An
+  // explicit undefined still takes the absent branch above.
+  if (absentType === null || absentType.kind === "dyn") {
+    return {
+      hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
+      envPairs: recordToEnvPairs(lowerer, node),
+    };
+  }
   if (absentType?.kind !== "union" || !isPureReadShape(node)) return null;
   const def = lowerer.unions.get(absentType.unionId);
   if (!def) return null;

@@ -22,17 +22,28 @@ import {
   WATCHEVENTS_T,
 } from "../../ir/ir.js";
 import { locOf } from "../program.js";
+import { checkedIterableSpread } from "./checked-iterable-spread.js";
 import { extractIteratorValue, type GenType } from "./lower-generators.js";
-import { streamSidesOf } from "./lower-stream.js";
+import {
+  streamSidesOf,
+  streamSymbolAccessorOnChain,
+  streamSymbolMethodOverriders,
+} from "./lower-stream.js";
 import { staticReadableStreamElementType } from "./lower-stdlib.js";
 import { genResultRecord } from "../type-mapper.js";
 import { sideEffectFreeOptionValue } from "./surfaces.js";
 import { isReadlineTyped } from "./builtins/readline.js";
+import { lowerForOfDyn } from "./lower-stmts.js";
 
 interface NodeReadablePlan {
   source: ts.Expression;
   type: IrType & { kind: "object" };
   destroyOnReturn: boolean;
+  /** The member the loop opens: the stream value itself (Symbol.asyncIterator),
+   * an explicit `s[Symbol.asyncIterator]()`, or `s.iterator(options)` — a
+   * method of its own that a Symbol.asyncIterator override does not change.
+   * A bridged request body opens no member of the source at all. */
+  shape: "value" | "symbol" | "iterator" | "request";
   /** An http.IncomingMessage (a server request or a client response): the
    * loop consumes the Readable the runtime bridges from the message's body
    * events (http.reqBodyStream), not a stream value the source holds. */
@@ -144,13 +155,14 @@ function nodeReadablePlan(lowerer: Lowerer, expression: ts.Expression): NodeRead
       source: expression,
       type: BRIDGE_READABLE_T,
       destroyOnReturn: true,
+      shape: "request",
       requestBody: true,
     };
   }
   if (direct?.kind === "object") {
     const sides = streamSidesOf(lowerer, lowerer.classes.get(direct.className));
     if (sides === "r" || sides === "rw") {
-      return { source: expression, type: direct, destroyOnReturn: true };
+      return { source: expression, type: direct, destroyOnReturn: true, shape: "value" };
     }
   }
   const call = withoutParenthesesAssertionsNonNull(expression);
@@ -173,6 +185,7 @@ function nodeReadablePlan(lowerer: Lowerer, expression: ts.Expression): NodeRead
     destroyOnReturn: iteratorCall
       ? literalBooleanOption(lowerer, call, "destroyOnReturn", true, "readable.iterator")
       : true,
+    shape: iteratorCall ? "iterator" : "symbol",
   };
 }
 
@@ -1339,6 +1352,81 @@ function lowerWatchEvents(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   }
 }
 
+/** A for-await over a stream value whose static class has subclasses that
+ * override [Symbol.asyncIterator]: Node opens the member on the instance, so
+ * the loop must run the override (a filtering or permission-checking
+ * iterator) and fall back to the stream's own iterator only for the exact
+ * class. The value is bound once and each concrete overrider below the
+ * static type is tested, as the explicit member call dispatches. Null when
+ * no subclass overrides it, where the native stream loop serves. */
+function lowerNodeReadableOverrides(
+  lowerer: Lowerer,
+  stmt: ts.ForOfStatement,
+  plan: NodeReadablePlan,
+): IrStmt | null {
+  // `s.iterator(options)` is a different member from [Symbol.asyncIterator]:
+  // a subclass overriding the symbol does not change it, and the call's
+  // destroyOnReturn must still be honored by the native loop.
+  if (plan.shape === "iterator") return null;
+  const info = lowerer.classes.get(plan.type.className);
+  if (info === undefined) return null;
+  const overriders = streamSymbolMethodOverriders(info, "sym:asyncIterator");
+  if (overriders.length === 0) return null;
+  const loc = locOf(stmt);
+  lowerer.scopes.push(new Map());
+  try {
+    const source = lowerer.declareHiddenLocal("%faSource", plan.type);
+    const recv = (): IrExpr => ({ kind: "varRef", localId: source.id, type: plan.type, loc });
+    let iterable: IrExpr = {
+      kind: "libCall",
+      fn: "readable.iterator",
+      args: [recv(), { kind: "boolLit", value: true, type: BOOL, loc }],
+      type: DYN,
+      loc,
+    };
+    for (let i = overriders.length - 1; i >= 0; i--) {
+      const child = overriders[i]!;
+      const sig = child.methods.get("sym:asyncIterator")!;
+      const overridden = lowerer.accessorCall(
+        child.def.name,
+        "sym:asyncIterator",
+        {
+          kind: "downcast",
+          value: recv(),
+          type: { kind: "object", className: child.def.name },
+          loc,
+        },
+        lowerer.completeArgs([], sig.params, loc, stmt),
+        sig.ret,
+        loc,
+      );
+      iterable = {
+        kind: "ternary",
+        cond: { kind: "instanceOf", value: recv(), className: child.def.name, type: BOOL, loc },
+        then: lowerer.coerceToExpected(overridden, DYN),
+        else_: iterable,
+        type: DYN,
+        loc,
+      };
+    }
+    // Both arms answer an iterator record already (the override's result or
+    // the stream's own iterator), and Node's GetIterator steps the method's
+    // answer as it is: opening it again would call [Symbol.asyncIterator] a
+    // second time and reject a valid next-only iterator.
+    const loop = lowerForOfDyn(lowerer, stmt, iterable, undefined, true, false, true);
+    return {
+      kind: "block",
+      body: [
+        { kind: "varDecl", localId: source.id, init: streamSource(lowerer, plan, loc), loc },
+        loop,
+      ],
+      loc,
+    };
+  } finally {
+    lowerer.scopes.pop();
+  }
+}
+
 export function lowerForAwaitBuiltin(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt | null {
   const watching = watchEventsCall(lowerer, stmt.expression);
   if (watching) return lowerWatchEvents(lowerer, stmt);
@@ -1347,7 +1435,102 @@ export function lowerForAwaitBuiltin(lowerer: Lowerer, stmt: ts.ForOfStatement):
   const readline = readlinePlan(lowerer, stmt.expression);
   if (readline) return lowerReadlineLines(lowerer, stmt, readline);
   const node = nodeReadablePlan(lowerer, stmt.expression);
-  if (node) return lowerNodeReadable(lowerer, stmt, node);
+  if (node) {
+    // A program that wrote Symbol.asyncIterator on an instance or prototype
+    // may hand the loop a JS wrapper: the compiled value's checked protocol
+    // sees it, the stream's own chunk loop cannot. A getter or setter
+    // declared for the member on the static class or a subclass answers the
+    // same way and must run, whether the loop names the value or calls the
+    // member itself; an override of an explicit call must see the call's
+    // answer too. `s.iterator(options)` is a different member, untouched by
+    // either. A bridged request body keeps the runtime bridge: the source
+    // holds no iterator of its own to open.
+    const info = lowerer.classes.get(node.type.className);
+    const accessor = info !== undefined && streamSymbolAccessorOnChain(info, "sym:asyncIterator");
+    const memberOverride =
+      node.shape === "symbol" &&
+      info !== undefined &&
+      streamSymbolMethodOverriders(info, "sym:asyncIterator").length > 0;
+    if (
+      (node.shape === "value" || node.shape === "symbol") &&
+      (lowerer.replacedSymbolMethods.has("sym:asyncIterator") || accessor || memberOverride)
+    ) {
+      const loc = locOf(stmt);
+      // Dispatch the member through the property on the receiver bound once
+      // (a source expression with side effects runs once), so a getter or an
+      // override answers as it does in Node.
+      lowerer.scopes.push(new Map());
+      try {
+        const receiver = lowerer.declareHiddenLocal("%faMember", DYN);
+        const receiverRef: IrExpr = { kind: "varRef", localId: receiver.id, type: DYN, loc };
+        const symbol: IrExpr = {
+          kind: "libCall",
+          fn: "sym.wellKnown",
+          args: [{ kind: "strLit", value: "asyncIterator", type: STRING, loc }],
+          type: { kind: "symbol" },
+          loc,
+        };
+        const key = lowerer.coerceToExpected(symbol, DYN);
+        const callee: IrExpr = { kind: "dynKeyGet", value: receiverRef, key, type: DYN, loc };
+        // The explicit call's arguments evaluate after the member read and
+        // before the call, in source order (Node's MemberExpression then
+        // ArgumentList): they ride the dynamic call so their effects and
+        // values are not lost. A value loop has no call of its own.
+        const spreads: { arg: number; what: string }[] = [];
+        const args =
+          node.shape === "symbol" && ts.isCallExpression(stmt.expression)
+            ? stmt.expression.arguments.nodes.map((argument, index) => {
+                if (!ts.isSpreadElement(argument)) {
+                  return lowerer.lowerExprExpecting(argument, DYN);
+                }
+                const spelling = ts.getTextOfNode(argument.expression);
+                spreads.push({ arg: index, what: spelling });
+                return checkedIterableSpread(
+                  lowerer,
+                  lowerer.lowerExpr(argument.expression),
+                  spelling,
+                  loc,
+                );
+              })
+            : [];
+        const iterator: IrExpr = {
+          kind: "dynCall",
+          callee,
+          receiver: receiverRef,
+          calleeName: "value[Symbol.asyncIterator]",
+          args,
+          ...(spreads.length > 0 ? { spreads } : {}),
+          type: DYN,
+          loc,
+        };
+        // The value itself: its member's answer is the iterator the loop
+        // steps. The explicit call: that answer is the loop's iterable, and
+        // Node's GetIterator opens it once more, so it is not marked open.
+        const loop =
+          node.shape === "symbol"
+            ? lowerForOfDyn(lowerer, stmt, iterator, undefined, true)
+            : lowerForOfDyn(lowerer, stmt, iterator, undefined, true, false, true);
+        return {
+          kind: "block",
+          body: [
+            {
+              kind: "varDecl",
+              localId: receiver.id,
+              init: lowerer.coerceToExpected(lowerer.lowerExpr(node.source), DYN),
+              loc,
+            },
+            loop,
+          ],
+          loc,
+        };
+      } finally {
+        lowerer.scopes.pop();
+      }
+    }
+    const overrides = lowerNodeReadableOverrides(lowerer, stmt, node);
+    if (overrides) return overrides;
+    return lowerNodeReadable(lowerer, stmt, node);
+  }
   const web = webReadablePlan(lowerer, stmt.expression);
   if (web) return lowerWebReadable(lowerer, stmt, web);
   const classIterator = classAsyncIteratorPlan(lowerer, stmt.expression);

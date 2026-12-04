@@ -3656,6 +3656,9 @@ export class Lowerer {
   readonly checker: ts.TypeChecker;
   readonly diags: ScrDiagnostic[] = [];
   readonly fnSigsBySymbol = new Map<ts.Symbol, FnSig>();
+
+  /** The folded static-string memo this lowering pass fills (lower-exprs.ts). */
+  readonly staticStringMemos = new Map<ts.Node, string>();
   /** Per file: whether it assigns `exports` and `module.exports`
    * (cjs-exports-object.ts). */
   readonly cjsExportsAssignments = new Map<
@@ -7110,6 +7113,9 @@ export class Lowerer {
     "programSourceFiles",
     "classHierarchyCache",
     "nanCodedReads",
+    // The folded static-string memo: a per-lowering cache of fold results,
+    // recomputed when asked; a replay folds what its units need again.
+    "staticStringMemos",
     "mentionsProcessVersions",
     "createsWrappers",
     "memberReceivers",
@@ -11182,16 +11188,12 @@ export class Lowerer {
   jsonStringifyMayAnswerUndefined(e: ts.CallExpression): boolean {
     const argNode = e.arguments.nodes[0];
     if (!argNode || ts.isSpreadElement(argNode)) return false;
-    const root = this.typeOf(argNode);
-    const mapped = this.mapTypeOf(root);
-    if (
-      mapped?.kind === "dyn" ||
-      (mapped === null && (root.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) ||
-      (mapped?.kind === "union" && this.armTag(mapped.unionId, UNDEFINED_T) >= 0) ||
-      (mapped?.kind === "object" &&
-        this.findMethodOn(this.classes.get(mapped.className) ?? null, "toJSON") !== null)
-    )
-      return true;
+    // The lowered-root predicate the JSON lowering itself uses (an untyped
+    // root, a maybe-undefined root, a class's toJSON).
+    if (jsonStringifyRootMaybeUndefined(this, argNode)) return true;
+    // A checked-dictionary read the checker calls present can still answer
+    // an absent key: `read!` performs no check and the dictionary answers
+    // undefined, so a `string` slot would trap at the declaration.
     const readRoot = withoutParenthesesAssertionsNonNull(argNode);
     return (
       (ts.isElementAccessExpression(readRoot) || ts.isPropertyAccessExpression(readRoot)) &&
@@ -11212,6 +11214,10 @@ export class Lowerer {
       ts.walkPreorder(sf, (node) => {
         if (!ts.isVariableDeclaration(node) || node.type || !node.initializer) return undefined;
         if (!ts.isIdentifier(node.name)) return undefined;
+        // A JavaScript binding stays whatever it is assigned: the source
+        // widening analysis owns its storage, and pinning `string |
+        // undefined` here would make a later `s = 3` throw.
+        if (isJsSourceFile(ts.getSourceFileOfNode(node))) return undefined;
         let init: ts.Expression = node.initializer;
         while (ts.isParenthesizedExpression(init)) init = init.expression;
         // The syntactic guard keeps every other call's arguments out of the
@@ -13093,12 +13099,10 @@ export class Lowerer {
         if (mapped !== null && jsonTypeMaybeUndefined(this, mapped)) return true;
         // A JavaScript parameter has no mapping yet: its checker type says.
         // An instance of a class with a toJSON method serializes what the
-        // method returns, which can be undefined too — unless every use
-        // reads the result as text (jsonResultTextOnly).
-        if (!jsonResultTextOnly(this, e) && jsonStringifyRootMaybeUndefined(this, rootNode))
-          return true;
-        // A checked dictionary read the checker calls present: a missing
-        // key answers undefined.
+        // method returns, which can be undefined too, and a checked
+        // dictionary read the checker calls present can answer an absent
+        // key; both keep the missing arm unless every use reads the result
+        // as text (jsonResultTextOnly).
         if (!jsonResultTextOnly(this, e) && this.jsonStringifyMayAnswerUndefined(e)) return true;
       }
       if (

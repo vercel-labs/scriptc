@@ -2271,6 +2271,14 @@ const RUNTIME_FEATURE_RULES = {
    * record's kept source (scr_record_source_delete.c, a unit of its own so
    * scr_json.c keeps its layout). */
   recordSourceDelete: rule({ fns: ["record.sourceDelete"] }),
+  /** A program that can register a rejection listener: the
+   * rejectionHandled / unhandledRejection registrations (or any process
+   * event, or a Node island). Selects the owed-queue hooks in scr_async.c;
+   * without a listener no notification runs, so the queue is unreachable
+   * and dropped. */
+  rejectionEvents: rule({
+    fns: ["process.onRejectionHandled", "process.onUnhandledRejection"],
+  }),
   /** A partial record assertion to a type whose values may be frozen
    * (scr_record_view_frozen.c): a view of such a type shares the frozen bit
    * with frozen records, and the unit tells the two apart. The frontend
@@ -3278,6 +3286,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     classTestPrototype: false,
     recordSourceDelete: false,
     recordViewFrozen: false,
+    rejectionEvents: false,
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,

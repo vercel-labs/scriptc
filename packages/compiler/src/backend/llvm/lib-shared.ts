@@ -2653,7 +2653,12 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   // loop drains that immediate), and the queued dispatch would leak.
   "perf.observerNew",
   "abort.controllerNew",
+  // AbortSignal.abort(), any and any over an array literal create signal
+  // engines whose listeners report exceptions from a nextTick, so the loop
+  // must stay alive to report them.
+  "abort.now",
   "abort.any",
+  "abort.anyArray",
   "fetch.streamNew",
   "fetch.streamFrom",
   "fetch.transformNew",

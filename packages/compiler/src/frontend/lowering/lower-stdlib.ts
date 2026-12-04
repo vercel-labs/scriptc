@@ -1678,7 +1678,8 @@ export function lowerStaticFetchCompanionCall(
         let sparseLiteral = false;
         if (first && ts.isArrayLiteralExpression(first)) {
           for (const element of first.elements.nodes) {
-            if (ts.isSpreadElement(element) || ts.isOmittedExpression(element)) sparseLiteral = true;
+            if (ts.isSpreadElement(element) || ts.isOmittedExpression(element))
+              sparseLiteral = true;
           }
         }
         if (first && ts.isArrayLiteralExpression(first) && !sparseLiteral) {

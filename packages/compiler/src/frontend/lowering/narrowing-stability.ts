@@ -169,6 +169,13 @@ export class NarrowingStability {
       if (declaredIr === null || typeEquals(declaredIr, narrowed)) return false;
       return !this.trusted(node);
     }
+    if (ts.isElementAccessExpression(node)) {
+      const declared = this.declaredElementType(node);
+      if (declared === null) return false;
+      const declaredIr = this.lowerer.mapTypeOf(declared);
+      if (declaredIr === null || typeEquals(declaredIr, narrowed)) return false;
+      return !this.trusted(node);
+    }
     if (ts.isIdentifier(node)) {
       const symbol = this.bindingOf(node);
       if (!symbol || !this.mayHoldStaleNarrowing(symbol)) return false;
@@ -595,8 +602,33 @@ export class NarrowingStability {
     const receiver = checker.getTypeAtLocation(node.expression);
     const property =
       checker.getPropertyOfType(receiver, node.name.text) ?? checker.getSymbolAtLocation(node.name);
-    if (!property) return null;
-    return checker.getTypeOfSymbol(property);
+    if (property) return checker.getTypeOfSymbol(property);
+    // A member read through an index signature declares no property of its
+    // own: its declared type is the signature's value type.
+    const indexes = checker.getIndexInfosOfType(receiver);
+    const index =
+      indexes.find((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0) ?? indexes[0];
+    return index ? index.type : null;
+  }
+
+  /** The declared type of an element read: a literal key's property when
+   * one is declared, otherwise the receiver's index-signature value. */
+  private declaredElementType(node: ts.ElementAccessExpression): ts.Type | null {
+    const checker = this.lowerer.checker;
+    const receiver = checker.getTypeAtLocation(node.expression);
+    const key = node.argumentExpression;
+    const literal =
+      ts.isStringLiteral(key) || ts.isNumericLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)
+        ? key.text
+        : null;
+    if (literal !== null) {
+      const property = checker.getPropertyOfType(receiver, literal);
+      if (property) return checker.getTypeOfSymbol(property);
+    }
+    const indexes = checker.getIndexInfosOfType(receiver);
+    const index =
+      indexes.find((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0) ?? indexes[0];
+    return index ? index.type : null;
   }
 
   private trusted(node: ts.Expression): boolean {
@@ -1032,6 +1064,16 @@ export class NarrowingStability {
       if (!CONVERTING_OPERATORS.has(node.operatorToken.kind)) return false;
       return !this.isPrimitive(node.left) || !this.isPrimitive(node.right);
     }
+    if (ts.isElementAccessExpression(node)) {
+      // A literal-key element read is the bracket spelling of a property
+      // read: it runs no code unless the program declares an accessor for
+      // the name (or reflective stores can define one).
+      const name = accessName(node);
+      if (name !== null) {
+        const program = this.program();
+        return program.wildcard || program.accessors.has(name);
+      }
+    }
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const symbol = checker.getSymbolAtLocation(
         ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression,
@@ -1067,8 +1109,20 @@ export class NarrowingStability {
   private isInertLibraryCall(call: ts.CallExpression): boolean {
     if (call.expression.kind === ts.SyntaxKind.SuperKeyword) return false;
     if (call.expression.kind === ts.SyntaxKind.ImportKeyword) return false;
-    if (!this.inertArguments(call.arguments.nodes)) return false;
     const callee = withoutParenthesesTypeWrappers(call.expression);
+    // `Array.isArray(x)` only inspects the value's kind; a non-primitive
+    // argument is not a callback it could run.
+    if (ts.isPropertyAccessExpression(callee)) {
+      const receiver = withoutParenthesesTypeWrappers(callee.expression);
+      if (
+        callee.name.text === "isArray" &&
+        ts.isIdentifier(receiver) &&
+        receiver.text === "Array" &&
+        this.lowerer.isStdlibGlobal(receiver, "Array")
+      )
+        return true;
+    }
+    if (!this.inertArguments(call.arguments.nodes)) return false;
     if (ts.isIdentifier(callee)) {
       if (!INERT_GLOBAL_FUNCTIONS.has(callee.text)) return false;
       if (!this.lowerer.isStdlibGlobal(callee, callee.text)) return false;

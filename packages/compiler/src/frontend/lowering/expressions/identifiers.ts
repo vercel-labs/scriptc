@@ -579,9 +579,74 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       }
       const callback = requiredLibraryCallbackRead(lowerer, expr, local, loc);
       if (callback) return callback;
+      // Control flow can prove a hidden absent arm gone before a plain
+      // read (`const size = item.size; if (typeof size !== "number") throw
+      // ...; sum += size`). The checker's narrowed type at this use is the
+      // arm to extract, as for a declared-union binding.
+      {
+        const narrowed = lowerer.mapTypeOf(lowerer.typeOf(expr));
+        const declaration = symbol?.valueDeclaration;
+        const declared =
+          declaration !== undefined &&
+          (ts.isVariableDeclaration(declaration) ||
+            ts.isBindingElement(declaration) ||
+            ts.isParameter(declaration))
+            ? declaration.name === undefined
+              ? null
+              : lowerer.mapTypeOf(lowerer.typeOf(declaration.name))
+            : null;
+        // Only a USE the checker narrowed below the binding's declaration
+        // type is flow-proven. The checker's declared type can itself omit a
+        // hidden absent arm the storage keeps (`const later = await pick(8)`
+        // types string while a missing element reads undefined): narrowing to
+        // it would throw at that use.
+        const primitive =
+          narrowed !== null &&
+          (narrowed.kind === "f64" ||
+            narrowed.kind === "string" ||
+            narrowed.kind === "bool" ||
+            narrowed.kind === "bigint");
+        // A storage that is exactly this arm beside undefined is the
+        // ordinary runtime-optional union: its absent arm is consumed by the
+        // existing arithmetic/narrowing lowerings, and extracting here would
+        // trap on an undefined Node accepts.
+        const presentArms =
+          local.type.kind === "union"
+            ? (lowerer.unions.get(local.type.unionId)?.arms ?? []).filter((arm) => !isUnitType(arm))
+            : [];
+        const storageIsArmOnly =
+          narrowed !== null && presentArms.length === 1 && typeEquals(presentArms[0]!, narrowed);
+        if (
+          local.type.kind === "union" &&
+          narrowed &&
+          declared !== null &&
+          !typeEquals(narrowed, declared) &&
+          primitive &&
+          !storageIsArmOnly &&
+          !lowerer.narrowing.untrusted(expr, narrowed)
+        ) {
+          const helper = lowerer.narrowedArmHelper(local.type.unionId, narrowed, loc);
+          if (helper)
+            return lowerer.checkedNarrowCall(
+              helper,
+              { kind: "varRef", localId: local.id, type: local.type, loc },
+              narrowed,
+              loc,
+            );
+        }
+      }
       if (runtimeOptionalObjectWalkerArg(lowerer, expr)) {
         const narrowed = lowerer.mapTypeOf(lowerer.typeOf(expr));
-        if (local.type.kind === "union" && narrowed) {
+        // A storage that is exactly this arm beside undefined already
+        // carries the arm the walker consumes; extracting it would trap on
+        // the absent value Node spreads/copies as nothing.
+        const present =
+          local.type.kind === "union"
+            ? (lowerer.unions.get(local.type.unionId)?.arms ?? []).filter((arm) => !isUnitType(arm))
+            : [];
+        const armOnly =
+          narrowed !== null && present.length === 1 && typeEquals(present[0]!, narrowed);
+        if (local.type.kind === "union" && narrowed && !armOnly) {
           const helper =
             narrowed.kind === "union"
               ? lowerer.narrowedRetagHelper(expr, local.type.unionId, narrowed.unionId, loc)

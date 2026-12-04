@@ -49,6 +49,22 @@ import { knownBufEncoding } from "../containers/bytes.js";
  * builds element-wise (its contextual type is the optional parameter's
  * `string[] | undefined`, which the generic literal path cannot map —
  * the Set-seed situation exactly); everything else lowers as itself. */
+/** The text of a stdio slot that must be written as a literal: the
+ * lowering never evaluates the expression, so a value produced by a call
+ * would drop its side effects and its throws. Parentheses and type
+ * assertions around the string are unwrapped; anything else is refused. */
+function stdioLiteralText(node: ts.Expression): string | null {
+  let value = node;
+  while (
+    ts.isParenthesizedExpression(value) ||
+    ts.isAsExpression(value) ||
+    ts.isTypeAssertion(value)
+  )
+    value = value.expression;
+  if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)) return value.text;
+  return null;
+}
+
 export function lowerChildArgsArg(
   lowerer: Lowerer,
   node: ts.Expression | undefined,
@@ -1872,6 +1888,9 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
   let inMode: IrExpr = numLit(0, loc);
   let outMode: IrExpr = numLit(0, loc);
   let errMode: IrExpr = numLit(0, loc);
+  // The child fd of an "ipc" stdio slot (3 for the documented
+  // ["ignore", "pipe", "pipe", "ipc"] form); -1 when there is none.
+  let ipcFd: IrExpr = numLit(-1, loc);
   let outFd: IrExpr = numLit(0, loc);
   let errFd: IrExpr = numLit(0, loc);
   let detached: IrExpr = boolLit(false, loc);
@@ -1965,7 +1984,20 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
           // A slot EXPRESSION whose type is a union of the three literals
           // (`useStdin ? "pipe" : "ignore"`) evaluates once into a hidden
           // local and maps to its mode at the call.
-          if (ts.isArrayLiteralExpression(m.value) && m.value.elements.nodes.length === 3) {
+          const stdioSlots = ts.isArrayLiteralExpression(m.value) ? m.value.elements.nodes : null;
+          const ipcSlot = stdioSlots !== null && stdioSlots.length === 4;
+          if (stdioSlots !== null && (stdioSlots.length === 3 || ipcSlot)) {
+            if (ipcSlot) {
+              const ipcEl = stdioSlots[3]!;
+              if (stdioLiteralText(ipcEl) !== "ipc") {
+                lowerer.noLowering(
+                  "spawn with this stdio option",
+                  ipcEl,
+                  '"ipc" is the supported fourth stdio slot (written as a string literal; the channel process.send writes to)',
+                );
+              }
+              ipcFd = numLit(3, loc);
+            }
             const slot = (el: ts.Expression, which: 0 | 1 | 2): void => {
               const t = lowerer.typeOf(el);
               // null and undefined mean Node's default "pipe" entry.
@@ -2026,7 +2058,7 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
                 errFd = fd;
               }
             };
-            m.value.elements.nodes.forEach((el, i) => slot(el, i as 0 | 1 | 2));
+            stdioSlots.slice(0, 3).forEach((el, i) => slot(el, i as 0 | 1 | 2));
             sawStdio = true;
             plain = false;
             break;
@@ -2205,6 +2237,7 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
               timeoutMs,
               killSignalOpt,
               signalOpt,
+              ipcFd,
             ],
             type: CHILD_T,
             loc,
@@ -2225,6 +2258,7 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
               hasEnv,
               envPairs,
               cwd,
+              ipcFd,
             ],
             type: CHILD_T,
             loc,
@@ -2369,8 +2403,7 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
               );
             }
             const ipc = member.value.elements.nodes[3]!;
-            const ipcType = lowerer.typeOf(ipc);
-            if (!ipcType.isStringLiteralType() || ipcType.value !== "ipc") {
+            if (stdioLiteralText(ipc) !== "ipc") {
               lowerer.noLowering(
                 "fork without a fourth-slot IPC channel",
                 ipc,

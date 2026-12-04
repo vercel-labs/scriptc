@@ -27,6 +27,11 @@
 #include "scr_child_flow.h"
 #endif
 
+/* Whether a closed-send tick still references a settled child's 'error'
+ * listeners (defined with the closed-send queue below). */
+static bool scr_ipc_closed_sends_pending(void);
+static void scr_ipc_closed_refresh_snapshots(ScrChild *c);
+
 /* The Node island build (scr_child.h, "a child process a Node island
  * made"): an entry point hands a handle whose `island` member is set to the
  * island's table before it reads a native field. Every other build, and the
@@ -546,6 +551,10 @@ static void scr_fail_end_drain(void) {
   free(item);
   if (scr_fail_end_head != NULL) scr_next_tick_raw(&scr_fail_end_drain);
 }
+
+/* A failed launch abandons the channel it opened: close its parent side so
+ * repeated failures cannot accumulate descriptors. */
+static void scr_ipc_abandon(ScrIpc *ipc);
 
 #ifdef _WIN32
 /* ── Windows arm: real children via CreateProcessW ────────────────────
@@ -2425,7 +2434,7 @@ static void scr_child_stream_fail_end(ScrChildStream *s) {
   /* Both write ends closed with the failure, so the pipe is at EOF. A husk
    * with a consumer is left to the read path; one without a consumer has
    * nothing to deliver and would sit in the registry forever, so it is
-   * ended here. (The Windows arm has no capture entry point.) */
+   * ended here. */
   if (s->n_end > 0 || s->n_data > 0) return;
   ScrChildStream **link = &scr_child_streams;
   while (*link != NULL) {
@@ -3222,7 +3231,7 @@ ScrChildWriter *scr_child_stdin(ScrChild *c) {
 /* ── spawn ───────────────────────────────────────────────────────────── */
 
 ScrChild *scr_spawn(ScrStr *cmd, ScrArr *args) {
-  return scr_spawn_opts(cmd, args, 0, 0, 0, 0, 0, false, false, false, NULL, NULL);
+  return scr_spawn_opts(cmd, args, 0, 0, 0, 0, 0, false, false, false, NULL, NULL, -1);
 }
 
 /* PER-SLOT stdio modes (the POSIX arm's numbering): in 0 = ignore (NUL),
@@ -3314,13 +3323,14 @@ static void scr_child_record_spawn(ScrChild *c, ScrStr *cmd, ScrArr *args, bool 
 }
 
 /* The spawn core, with the fork's two IPC ends: only scr_fork (same arm,
- * below) passes them, so the exported scr_spawn_opts keeps its twelve
- * parameters for the emitted calls. */
+ * below) passes them. The exported scr_spawn_opts adds the "ipc" stdio
+ * slot's child fd, which Windows records without opening a channel. */
 static ScrChild *scr_win_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
                                     double out_mode, double err_mode, double out_fd,
                                     double err_fd, bool detached, bool shell, bool has_env,
                                     ScrArr *env_pairs, ScrStr *cwd,
-                                    intptr_t ipc_child_in, intptr_t ipc_child_out) {
+                                    intptr_t ipc_child_in, intptr_t ipc_child_out,
+                                    double ipc_fd) {
   if ((int)out_mode == 1 || (int)err_mode == 1 || (int)out_mode == 2 || (int)err_mode == 2) {
     scr_stdout_settle();
     fflush(stdout);
@@ -3331,6 +3341,13 @@ static ScrChild *scr_win_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
   c->rc = 1;
   c->als = scr_als_capture();
   scr_child_record_spawn(c, cmd, args, shell);
+  /* An "ipc" stdio slot on Windows: the channel handle would have to reach
+   * the child as a CRT fd through its inherited handle list, which this
+   * spawn path does not build. The slot is reported (child.stdio's length)
+   * but no channel opens, so child.send answers false and the message and
+   * disconnect events never fire. POSIX opens the channel (socketpair plus
+   * NODE_CHANNEL_FD). */
+  if ((int)ipc_fd >= 0) c->ipc_slot = true;
 
   /* Piped slots: the pipe NOW; a pipe failure degrades the slot to NUL
    * and the stream husk answers eof (fd exhaustion — nothing real). */
@@ -3408,6 +3425,10 @@ static ScrChild *scr_win_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
     c->reffed = true;
     scr_child_liveness_apply(c, before);
   }
+  /* The IPC channel stays referenced, as Node's does and fork's does here:
+   * unref() drops the process handle, not the channel. Set after the
+   * reference above so the loop's counter sees the child exactly once. */
+  if (c->ipc != NULL) c->channel_reffed = true;
   c->next = scr_children;
   scr_children = scr_child_retain(c);
   scr_child_loop_install();
@@ -3417,9 +3438,9 @@ static ScrChild *scr_win_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
 ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
                          double out_mode, double err_mode, double out_fd,
                          double err_fd, bool detached, bool shell, bool has_env,
-                         ScrArr *env_pairs, ScrStr *cwd) {
+                         ScrArr *env_pairs, ScrStr *cwd, double ipc_fd) {
   return scr_win_spawn_opts(cmd, args, in_mode, out_mode, err_mode, out_fd, err_fd,
-                            detached, shell, has_env, env_pairs, cwd, 0, 0);
+                            detached, shell, has_env, env_pairs, cwd, 0, 0, ipc_fd);
 }
 
 ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
@@ -3441,7 +3462,7 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
   ScrChild *child = scr_win_spawn_opts(
       command, spawn_args, in_mode, out_mode, err_mode, 0, 0, false,
       false, has_env, env_pairs, cwd, (intptr_t)child_read,
-      (intptr_t)child_write);
+      (intptr_t)child_write, -1);
   scr_str_release(command);
   scr_arr_release(spawn_args);
   CloseHandle(child_read);
@@ -3512,7 +3533,7 @@ ScrChild *scr_exec_file(ScrStr *cmd, ScrArr *args, ScrClosure *cb,
   double max_buffer = scr_child_max_take();
   ScrStr *empty = scr_str_new("", 0);
   ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, false,
-                               NULL, empty);
+                               NULL, empty, -1);
   scr_str_release(empty);
   c->exec_cb = cb;
   c->exec_fn = fn;
@@ -3716,10 +3737,9 @@ static ScrError *scr_child_spawn_error(ScrChild *c) {
 void scr_child_error_event_install(void) { scr_child_spawn_error_hook = &scr_child_spawn_error; }
 
 void scr_child_on_error(ScrChild *c, ScrClosure *cb /*moves*/, ScrChildErrFn fn) {
-  if (c->settled) {
-    scr_closure_release(cb);
-    return;
-  }
+  /* Node's EventEmitter takes a listener whenever it is added, even after a
+   * settle: a queued closed-channel error resolves the listeners at emit
+   * time, so a late registration must be reachable. */
   if (c->n_err == c->cap_err) {
     c->cap_err = c->cap_err ? c->cap_err * 2 : 2;
     c->err_cbs = realloc(c->err_cbs, c->cap_err * sizeof(*c->err_cbs));
@@ -3924,6 +3944,7 @@ bool scr_children_wait(double max_wait_ms) {
 /* Fires one settled child's terminal event — the POSIX arm's settle,
  * verbatim (streams drain first so 'end' precedes 'exit'; spawn
  * failures fire 'error' or die unhandled). */
+static ScrChildErrEntry *scr_child_error_snapshot(ScrChild *c, size_t *held);
 static void scr_child_settle_in(ScrChild *c);
 
 /* A child's terminal events run in its spawn() call's context. */
@@ -3965,6 +3986,13 @@ static void scr_child_settle_in(ScrChild *c) {
     return;
   }
   if (c->state == SCR_CHILD_SPAWN_FAILED) {
+    /* A failed launch never uses its channel: close the parent side here
+     * so a program that fails spawns in a loop cannot accumulate fds. */
+    if (c->ipc != NULL) {
+      scr_ipc_abandon(c->ipc);
+      c->ipc = NULL;
+      c->channel_reffed = false;
+    }
     if (c->n_err == 0 && c->exec_cb == NULL) {
       scr_stdout_settle();
       fflush(stdout);
@@ -3978,26 +4006,18 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    /* Snapshot with retained entries: an 'error' listener may remove the
-     * others from inside the emit. */
-    size_t err_n = c->n_err;
-    ScrChildErrEntry *err_snapshot = NULL;
-    if (err_n > 0) {
-      err_snapshot = malloc(err_n * sizeof *err_snapshot);
-      if (err_snapshot == NULL) scr_child_oom();
-      for (size_t i = 0; i < err_n; i++) {
-        err_snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
-        err_snapshot[i].fn = c->err_cbs[i].fn;
-      }
-    }
-    for (size_t i = 0; i < err_n; i++) {
-      err_snapshot[i].fn(err_snapshot[i].cb, c->err_msg);
+    /* Node's errorhandler snapshots the listeners when the emit begins: a
+     * listener that removes a sibling (or itself) here still hears this
+     * emission, and the snapshot's references keep it alive through the
+     * call. */
+    size_t spawn_heard = 0;
+    ScrChildErrEntry *spawn_hearers = scr_child_error_snapshot(c, &spawn_heard);
+    for (size_t i = 0; i < spawn_heard; i++) {
+      spawn_hearers[i].fn(spawn_hearers[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
-    if (err_snapshot != NULL) {
-      for (size_t i = 0; i < err_n; i++) scr_closure_release(err_snapshot[i].cb);
-      free(err_snapshot);
-    }
+    for (size_t i = 0; i < spawn_heard; i++) scr_closure_release(spawn_hearers[i].cb);
+    free(spawn_hearers);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);
@@ -4046,6 +4066,9 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_bridge_flush(c->out_stream);
     scr_child_bridge_flush(c->err_stream);
   }
+  /* A queued closed-channel 'error' takes the listeners as of this settle,
+   * then the terminal listeners drop as usual. */
+  if (scr_ipc_closed_sends_pending()) scr_ipc_closed_refresh_snapshots(c);
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
@@ -4283,7 +4306,7 @@ ScrSpawnRes *scr_spawn_sync_ext(ScrStr *cmd, ScrArr *args, double timeout_ms,
 ScrChild *scr_exec_file_cwd(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/,
                              ScrExecFileFn fn, bool shell, ScrStr *cwd) {
   double max_buffer = scr_child_max_take();
-  ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, false, NULL, cwd);
+  ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, false, NULL, cwd, -1);
   c->exec_cb = cb;
   c->exec_fn = fn;
   c->exec_file = scr_str_retain(cmd);
@@ -4339,7 +4362,7 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
     return NULL;
   }
   ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, has_env,
-                               env_pairs, cwd);
+                               env_pairs, cwd, -1);
   /* The signal an abort sends: killSignal, resolved above (Node kills with
    * the same one on timeout and abort). */
   c->kill_signo = signo;
@@ -4377,6 +4400,7 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -7438,7 +7462,7 @@ ScrChildWriter *scr_child_stdin(ScrChild *c) {
 }
 
 ScrChild *scr_spawn(ScrStr *cmd, ScrArr *args) {
-  return scr_spawn_opts(cmd, args, 0, 0, 0, 0, 0, false, false, false, NULL, NULL);
+  return scr_spawn_opts(cmd, args, 0, 0, 0, 0, 0, false, false, false, NULL, NULL, -1);
 }
 
 /* Node's normalizeSpawnArguments result, kept for ChildProcess.spawnfile
@@ -7484,10 +7508,37 @@ static void scr_child_record_spawn(ScrChild *c, ScrStr *cmd, ScrArr *args, bool 
  * child environment ([k,v,...] like the exec core's); cwd (NULL/"" =
  * inherit) chdirs the child. Spawn failure stays an event, never a
  * throw. */
+/* A copy of the child environment with Node's channel variables appended:
+ * the base is the caller's replacement environment (freed by the caller) or
+ * this process's own. Every entry is malloc'd, so scr_exec_envp_free frees
+ * the result like a built one. */
+static char *scr_env_strdup(const char *text) {
+  size_t len = strlen(text);
+  char *copy = malloc(len + 1);
+  if (!copy) scr_child_oom();
+  memcpy(copy, text, len + 1);
+  return copy;
+}
+
+static char **scr_env_with_ipc(char *const *base, int ipc_fd) {
+  char *const *source = base != NULL ? base : environ;
+  size_t n = 0;
+  while (source[n] != NULL) n++;
+  char **envp = malloc((n + 3) * sizeof(char *));
+  if (!envp) scr_child_oom();
+  for (size_t i = 0; i < n; i++) envp[i] = scr_env_strdup(source[i]);
+  char fd_text[32];
+  snprintf(fd_text, sizeof fd_text, "NODE_CHANNEL_FD=%d", ipc_fd);
+  envp[n] = scr_env_strdup(fd_text);
+  envp[n + 1] = scr_env_strdup("NODE_CHANNEL_SERIALIZATION_MODE=json");
+  envp[n + 2] = NULL;
+  return envp;
+}
+
 ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
                           double out_mode, double err_mode, double out_fd,
                           double err_fd, bool detached, bool shell, bool has_env,
-                          ScrArr *env_pairs, ScrStr *cwd) {
+                          ScrArr *env_pairs, ScrStr *cwd, double ipc_fd) {
   if ((int)out_mode == 1 || (int)err_mode == 1 || (int)out_mode == 2 || (int)err_mode == 2) {
     /* Inherited or fd-redirected stdio: flush the parent's buffered
      * output first so everything logged BEFORE the spawn lands before
@@ -7527,6 +7578,20 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
     if (out_pipe[i] >= 0) fcntl(out_pipe[i], F_SETFD, FD_CLOEXEC);
     if (err_pipe[i] >= 0) fcntl(err_pipe[i], F_SETFD, FD_CLOEXEC);
   }
+  /* An "ipc" stdio slot: one socketpair carries the channel in both
+   * directions (Node's IPC handle). Both ends are cloexec; only the
+   * dup2'd child end reaches the child, which learns it through
+   * NODE_CHANNEL_FD below. */
+  int ipc_pair[2] = {-1, -1};
+  bool has_ipc = (int)ipc_fd >= 0;
+  if (has_ipc && socketpair(AF_UNIX, SOCK_STREAM, 0, ipc_pair) != 0) {
+    ipc_pair[0] = ipc_pair[1] = -1;
+    has_ipc = false;
+  }
+  if (has_ipc) {
+    fcntl(ipc_pair[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ipc_pair[1], F_SETFD, FD_CLOEXEC);
+  }
 
   posix_spawn_file_actions_t fa;
   posix_spawn_file_actions_init(&fa);
@@ -7549,6 +7614,7 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
   } else if ((int)err_mode == 3) {
     posix_spawn_file_actions_adddup2(&fa, err_pipe[1], 2);
   }
+  if (has_ipc) posix_spawn_file_actions_adddup2(&fa, ipc_pair[1], (int)ipc_fd);
 #if defined(__APPLE__) || defined(__GLIBC__) || defined(SCR_MUSL)
   if (cwd != NULL && cwd->len > 0) {
     posix_spawn_file_actions_addchdir_np(&fa, cwd->data);
@@ -7572,15 +7638,35 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
                         shell_line != NULL ? shell_line->data : cmd->data, NULL};
   char **argv = shell ? shell_argv : scr_child_argv(cmd, args);
   char **envp = has_env && env_pairs != NULL ? scr_exec_envp(env_pairs) : NULL;
+  char **ipc_envp = has_ipc ? scr_env_with_ipc(envp, (int)ipc_fd) : NULL;
   pid_t pid = -1;
   const char *file = shell ? "/bin/sh" : cmd->data;
-  int spawn_err = scr_spawn_command(&pid, file, &fa, &at, argv, envp,
+  int spawn_err = scr_spawn_command(&pid, file, &fa, &at, argv,
+                                    ipc_envp != NULL ? ipc_envp : envp,
                                     cwd != NULL && cwd->len > 0 ? cwd->data : NULL);
   posix_spawnattr_destroy(&at);
   posix_spawn_file_actions_destroy(&fa);
   if (!shell) free(argv);
   scr_str_release(shell_line);
+  scr_exec_envp_free(ipc_envp);
   scr_exec_envp_free(envp);
+  if ((int)ipc_fd >= 0) c->ipc_slot = true;
+  if (has_ipc) close(ipc_pair[1]);
+  if (has_ipc) {
+    /* Node's channel exists as soon as the stdio slot is configured, so a
+     * FAILED launch still answers connected === true (its child end is
+     * closed, so the first send reports the closed channel). Two
+     * descriptors over the one socket: the reader takes one, the writer
+     * the other, so each end closes independently. */
+    int read_fd = dup(ipc_pair[0]);
+    int write_fd = dup(ipc_pair[0]);
+    close(ipc_pair[0]);
+    c->ipc = scr_ipc_new(scr_child_stream_new(read_fd), scr_child_writer_new(write_fd));
+  } else if ((int)ipc_fd >= 0) {
+    /* The socketpair failed (fd exhaustion): the slot exists, the channel
+     * does not, like Node's degraded stdio under the same pressure. */
+    close(ipc_pair[0]);
+  }
 
   /* Parent keeps only its side of each pipe. A failed spawn still exposes
    * the stream husks until the deferred child error settles them. */
@@ -7627,6 +7713,10 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
     c->reffed = true;
     scr_child_liveness_apply(c, before);
   }
+  /* The IPC channel stays referenced, as Node's does and fork's does here:
+   * unref() drops the process handle, not the channel. Set after the
+   * reference above so the loop's counter sees the child exactly once. */
+  if (c->ipc != NULL) c->channel_reffed = true;
   ScrChild **tail = &scr_children;
   while (*tail) tail = &(*tail)->next;
   *tail = scr_child_retain(c);
@@ -7657,7 +7747,7 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
   ScrStr *command = scr_process_exec_path();
   ScrChild *child = scr_spawn_opts(
       command, spawn_args, in_mode, out_mode, err_mode, 0, 0, false,
-      false, has_env, env_pairs, cwd);
+      false, has_env, env_pairs, cwd, -1);
   scr_str_release(command);
   scr_arr_release(spawn_args);
   close(parent_to_child[0]);
@@ -7736,7 +7826,7 @@ ScrChild *scr_exec_file(ScrStr *cmd, ScrArr *args, ScrClosure *cb,
   double max_buffer = scr_child_max_take();
   ScrStr *empty = scr_str_new("", 0);
   ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, false,
-                               NULL, empty);
+                               NULL, empty, -1);
   scr_str_release(empty);
   c->exec_cb = cb;
   c->exec_fn = fn;
@@ -8009,10 +8099,9 @@ void scr_child_error_event_install(void) { scr_child_spawn_error_hook = &scr_chi
 
 void scr_child_on_error(ScrChild *c, ScrClosure *cb /*moves*/, ScrChildErrFn fn) {
   SCR_IF_ISLAND(c, scr_child_island_ops->on(c->island, SCR_CHILD_EV_ERROR, cb, (void *)fn, false); return);
-  if (c->settled) {
-    scr_closure_release(cb);
-    return;
-  }
+  /* Node's EventEmitter takes a listener whenever it is added, even after a
+   * settle: a queued closed-channel error resolves the listeners at emit
+   * time, so a late registration must be reachable. */
   if (c->n_err == c->cap_err) {
     c->cap_err = c->cap_err ? c->cap_err * 2 : 2;
     c->err_cbs = realloc(c->err_cbs, c->cap_err * sizeof(*c->err_cbs));
@@ -8214,6 +8303,7 @@ static void scr_children_closing_poll(void) {
  * ordering runs first: consumer-owning piped streams drain to EOF/EAGAIN
  * so their 'end' events fire BEFORE 'exit' (Node-exact — verified: data*,
  * end, then exit for every output shape). */
+static ScrChildErrEntry *scr_child_error_snapshot(ScrChild *c, size_t *held);
 static void scr_child_settle_in(ScrChild *c);
 
 /* A child's terminal events run in its spawn() call's context. */
@@ -8268,6 +8358,13 @@ static void scr_child_settle_in(ScrChild *c) {
     return;
   }
   if (c->state == SCR_CHILD_SPAWN_FAILED) {
+    /* A failed launch never uses its channel: close the parent side here
+     * so a program that fails spawns in a loop cannot accumulate fds. */
+    if (c->ipc != NULL) {
+      scr_ipc_abandon(c->ipc);
+      c->ipc = NULL;
+      c->channel_reffed = false;
+    }
     scr_fail_end_schedule(c->out_stream);
     scr_fail_end_schedule(c->err_stream);
     if (c->n_err == 0 && c->exec_cb == NULL) {
@@ -8289,26 +8386,18 @@ static void scr_child_settle_in(ScrChild *c) {
         scr_child_spawn_error_hook != NULL && c->n_err > 0 ? scr_child_spawn_error_hook(c) : NULL;
     ScrError *outer_payload = scr_event_error_payload;
     if (spawn_error != NULL) scr_event_error_payload = spawn_error;
-    /* Snapshot with retained entries: an 'error' listener may remove the
-     * others from inside the emit. */
-    size_t err_n = c->n_err;
-    ScrChildErrEntry *err_snapshot = NULL;
-    if (err_n > 0) {
-      err_snapshot = malloc(err_n * sizeof *err_snapshot);
-      if (err_snapshot == NULL) scr_child_oom();
-      for (size_t i = 0; i < err_n; i++) {
-        err_snapshot[i].cb = scr_closure_retain(c->err_cbs[i].cb);
-        err_snapshot[i].fn = c->err_cbs[i].fn;
-      }
-    }
-    for (size_t i = 0; i < err_n; i++) {
-      err_snapshot[i].fn(err_snapshot[i].cb, c->err_msg);
+    /* Node's errorhandler snapshots the listeners when the emit begins: a
+     * listener that removes a sibling (or itself) here still hears this
+     * emission, and the snapshot's references keep it alive through the
+     * call. */
+    size_t spawn_heard = 0;
+    ScrChildErrEntry *spawn_hearers = scr_child_error_snapshot(c, &spawn_heard);
+    for (size_t i = 0; i < spawn_heard; i++) {
+      spawn_hearers[i].fn(spawn_hearers[i].cb, c->err_msg);
       if (scr_exc_pending()) break; /* the loop surfaces it */
     }
-    if (err_snapshot != NULL) {
-      for (size_t i = 0; i < err_n; i++) scr_closure_release(err_snapshot[i].cb);
-      free(err_snapshot);
-    }
+    for (size_t i = 0; i < spawn_heard; i++) scr_closure_release(spawn_hearers[i].cb);
+    free(spawn_hearers);
     if (spawn_error != NULL) {
       scr_event_error_payload = outer_payload;
       scr_error_release(spawn_error);
@@ -8357,6 +8446,9 @@ static void scr_child_settle_in(ScrChild *c) {
     scr_child_bridge_flush(c->out_stream);
     scr_child_bridge_flush(c->err_stream);
   }
+  /* A queued closed-channel 'error' takes the listeners as of this settle,
+   * then the terminal listeners drop as usual. */
+  if (scr_ipc_closed_sends_pending()) scr_ipc_closed_refresh_snapshots(c);
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
@@ -8807,7 +8899,7 @@ ScrSpawnRes *scr_spawn_sync_ext(ScrStr *cmd, ScrArr *args, double timeout_ms,
 ScrChild *scr_exec_file_cwd(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/,
                              ScrExecFileFn fn, bool shell, ScrStr *cwd) {
   double max_buffer = scr_child_max_take();
-  ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, false, NULL, cwd);
+  ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, false, NULL, cwd, -1);
   c->exec_cb = cb;
   c->exec_fn = fn;
   c->exec_file = scr_str_retain(cmd);
@@ -8863,7 +8955,7 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
     return NULL;
   }
   ScrChild *c = scr_spawn_opts(cmd, args, 3, 3, 3, 0, 0, false, false, has_env,
-                               env_pairs, cwd);
+                               env_pairs, cwd, -1);
   /* The signal an abort sends: killSignal, resolved above (Node kills with
    * the same one on timeout and abort). */
   c->kill_signo = signo;
@@ -9173,7 +9265,7 @@ ScrChild *scr_spawn_armed(ScrStr *cmd, ScrArr *args, double in_mode, double out_
                           double err_mode, double out_fd, double err_fd, bool detached,
                           bool shell, bool has_env, ScrArr *env_pairs, ScrStr *cwd,
                           double timeout_ms, const ScrDyn *kill_signal, ScrDyn *signal,
-                          ScrAbortAddFn add) {
+                          double ipc_fd, ScrAbortAddFn add) {
   if (!scr_exec_timeout_ok(timeout_ms)) {
     scr_exec_timeout_throw(timeout_ms);
     return NULL;
@@ -9187,7 +9279,7 @@ ScrChild *scr_spawn_armed(ScrStr *cmd, ScrArr *args, double in_mode, double out_
   int signo = SIGTERM;
   if (!scr_spawn_kill_signal(kill_signal, &signo)) return NULL;
   ScrChild *c = scr_spawn_opts(cmd, args, in_mode, out_mode, err_mode, out_fd, err_fd,
-                               detached, shell, has_env, env_pairs, cwd);
+                               detached, shell, has_env, env_pairs, cwd, ipc_fd);
   c->kill_signo = signo;
   double delay = scr_exec_timeout_delay(timeout_ms);
   if (delay > 0) {
@@ -9801,7 +9893,7 @@ ScrChild *scr_spawn_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *options) {
   if (!scr_spawn_kill_signal(value, &kill_signo)) { scr_dyn_release(value); value = NULL; goto done; }
   scr_dyn_release(value); value = NULL;
   child = scr_spawn_opts(cmd, args, modes[0], modes[1], modes[2],
-    fds[1], fds[2], detached, shell, has_env, pairs, cwd);
+    fds[1], fds[2], detached, shell, has_env, pairs, cwd, -1);
   if (child != NULL) {
     child->kill_signo = kill_signo;
     double delay = scr_exec_timeout_delay(timeout_ms);
@@ -9898,6 +9990,43 @@ static void scr_ipc_drop_writer_error(ScrIpc *ipc) {
     break;
   }
   ipc->writer_error_cb = NULL;
+}
+
+/* A failed spawn's channel: its reader is a stream in the registry (the
+ * same reference a husk holds), so it is ended first and then released. */
+/* A writer the failure path ends: the registry holds its own reference, so
+ * it is unlinked before the release, exactly like a failed spawn's husk. */
+static void scr_child_writer_abandon(ScrChildWriter *w) {
+  if (w == NULL) return;
+  ScrChildWriter **link = &scr_child_writers;
+  while (*link != NULL) {
+    if (*link == w) {
+      *link = w->next;
+      w->next = NULL;
+      scr_child_writer_release(w); /* the registry's reference */
+      break;
+    }
+    link = &(*link)->next;
+  }
+}
+
+/* A failed spawn's channel: its reader is a stream in the registry and its
+ * writer in the writers registry (the same references a husk holds), so both
+ * are ended first and then released. */
+static void scr_ipc_unregister(ScrIpc *ipc);
+
+static void scr_ipc_abandon(ScrIpc *ipc) {
+  if (ipc == NULL) return;
+  /* The writer holds the channel's error closure, whose captures retain the
+   * channel: dropping the writer's listeners breaks that cycle, so the
+   * releases below reach zero and the writer's descriptor closes. */
+  if (ipc->writer != NULL) scr_child_writer_drop_listeners(ipc->writer);
+  scr_child_stream_fail_end(ipc->reader);
+  scr_child_writer_abandon(ipc->writer);
+  /* The service registry holds its own reference; a failed launch never
+   * takes it back on its own, so the writer's descriptor would survive. */
+  scr_ipc_unregister(ipc);
+  scr_ipc_release(ipc);
 }
 
 static void scr_ipc_release(ScrIpc *ipc) {
@@ -10095,10 +10224,38 @@ typedef struct {
   ScrIpcSendFn fn;
   ScrError *error; /* +1, the callback takes it */
   ScrAlsCtx *ctx;
+  /* Set when fn is NULL: the completion is Node's asynchronous 'error'
+   * event. The listeners are resolved at EMIT time; the child drops its
+   * terminal listeners once 'exit' has fired, so for a child that settled
+   * before the tick this holds the snapshot taken at the settle (the last
+   * point a listener could be resolved), and `settled_snapshot` says so. */
+  ScrChildErrEntry *errs;
+  size_t n_errs;
+  bool settled_snapshot;
+  /* Retained: the 'error' listeners are resolved at EMIT time, as Node's
+   * EventEmitter does, so a listener added after the send still sees it. */
+  ScrChild *child;
 } ScrIpcClosedSend;
 
 static SCR_TL ScrIpcClosedSend *scr_ipc_closed_sends = NULL;
 static SCR_TL size_t scr_ipc_closed_n = 0;
+
+static bool scr_ipc_closed_sends_pending(void) { return scr_ipc_closed_n > 0; }
+
+/* A settled child is about to drop its terminal listeners: any queued
+ * 'error' emission for it takes the listeners AS OF NOW (Node resolves
+ * them at emit time, which is after this settle), so a listener registered
+ * inside the exit handler is included and nothing outlives the settle. */
+static void scr_ipc_closed_refresh_snapshots(ScrChild *c) {
+  for (size_t i = 0; i < scr_ipc_closed_n; i++) {
+    ScrIpcClosedSend *e = &scr_ipc_closed_sends[i];
+    if (e->fn != NULL || e->child != c) continue;
+    for (size_t j = 0; j < e->n_errs; j++) scr_closure_release(e->errs[j].cb);
+    free(e->errs);
+    e->errs = scr_child_error_snapshot(c, &e->n_errs);
+    e->settled_snapshot = true;
+  }
+}
 
 /* One tick delivers one send's completion: Node's send queues a
  * process.nextTick per callback, so a user nextTick scheduled between two
@@ -10112,12 +10269,36 @@ static void scr_ipc_closed_send_tick(void) {
   scr_ipc_closed_n--;
   if (!scr_exc_pending()) {
     ScrAlsCtx *prev = scr_als_dispatch_enter(entry.ctx);
-    entry.fn(entry.cb, entry.error); /* takes the error */
+    if (entry.fn != NULL) {
+      entry.fn(entry.cb, entry.error); /* takes the error */
+    } else {
+      /* Node resolves the 'error' listeners at EMIT time: one removed
+       * after the send does not hear the queued error, and with none left
+       * the event is uncaught. A child that settled before this tick has
+       * already dropped its terminal listeners, so its refreshed snapshot
+       * stands for the set at emit time. */
+      size_t live = 0;
+      ScrChildErrEntry *liveErrs =
+          entry.child != NULL ? scr_child_error_snapshot(entry.child, &live) : NULL;
+      if (live != 0) {
+        scr_child_emit_error_snapshot(liveErrs, live, entry.error);
+      } else if (entry.settled_snapshot && entry.n_errs != 0) {
+        scr_child_emit_error_snapshot(entry.errs, entry.n_errs, entry.error);
+        entry.errs = NULL;
+        entry.n_errs = 0;
+      } else {
+        /* No 'error' listener: Node's uncaught 'error' event. */
+        scr_throw_obj(scr_error_retain(entry.error), &scr_error_retain_v,
+                      &scr_error_release_v, scr_error_trace_arg());
+      }
+      for (size_t j = 0; j < entry.n_errs; j++) scr_closure_release(entry.errs[j].cb);
+      free(entry.errs);
+      scr_error_release(entry.error);
+    }
     scr_als_dispatch_leave(prev);
-  } else {
-    scr_error_release(entry.error);
   }
   scr_closure_release(entry.cb);
+  scr_child_release(entry.child);
   scr_als_ctx_release(entry.ctx);
   if (scr_ipc_closed_n == 0) {
     free(scr_ipc_closed_sends);
@@ -10128,7 +10309,7 @@ static void scr_ipc_closed_send_tick(void) {
 static void scr_ipc_closed_sends_teardown(void);
 
 static void scr_ipc_queue_closed_send(ScrStr *send_error, ScrClosure *cb,
-                                      ScrIpcSendFn fn) {
+                                      ScrIpcSendFn fn, ScrChild *child) {
   ScrIpcClosedSend *items =
       realloc(scr_ipc_closed_sends, (scr_ipc_closed_n + 1) * sizeof *items);
   if (!items) scr_trap("out of memory");
@@ -10139,7 +10320,12 @@ static void scr_ipc_queue_closed_send(ScrStr *send_error, ScrClosure *cb,
   ScrError *error = scr_error_new(0, message);
   scr_str_release(message);
   scr_error_set_code(error, "ERR_IPC_CHANNEL_CLOSED");
-  items[scr_ipc_closed_n++] = (ScrIpcClosedSend){cb, fn, error, scr_als_capture()};
+  ScrChildErrEntry *errs = NULL;
+  size_t n_errs = 0;
+  if (fn == NULL && child != NULL) errs = scr_child_error_snapshot(child, &n_errs);
+  items[scr_ipc_closed_n++] = (ScrIpcClosedSend){
+      cb, fn, error, scr_als_capture(), errs, n_errs, false,
+      child != NULL ? scr_child_retain(child) : NULL};
   /* The teardown hook registers on first use rather than from a unit
    * constructor: a constructor is a link root, and it would keep this
    * unit's closed-send queue reachable in every program that links the
@@ -10160,6 +10346,10 @@ static void scr_ipc_closed_sends_teardown(void) {
     scr_closure_release(scr_ipc_closed_sends[i].cb);
     scr_error_release(scr_ipc_closed_sends[i].error);
     scr_als_ctx_release(scr_ipc_closed_sends[i].ctx);
+    for (size_t j = 0; j < scr_ipc_closed_sends[i].n_errs; j++)
+      scr_closure_release(scr_ipc_closed_sends[i].errs[j].cb);
+    free(scr_ipc_closed_sends[i].errs);
+    scr_child_release(scr_ipc_closed_sends[i].child);
   }
   scr_ipc_closed_n = 0;
   free(scr_ipc_closed_sends);
@@ -10174,7 +10364,7 @@ static bool scr_ipc_send(ScrIpc *ipc, ScrStr *json, ScrClosure *cb,
   if (!ipc || !ipc->connected) {
     if (cb) {
       if (ipc) {
-        scr_ipc_queue_closed_send(ipc->send_error, cb, fn);
+        scr_ipc_queue_closed_send(ipc->send_error, cb, fn, NULL);
       } else {
         ScrStr *message = scr_str_new("Channel closed", sizeof("Channel closed") - 1);
         ScrError *error = scr_error_new(0, message);
@@ -10514,9 +10704,24 @@ static void scr_ipc_settle(ScrIpc *ipc) {
   if (!ipc->armed) {
     /* No 'message' or 'disconnect' listener ever armed the reader, so
      * nothing observes the pipe's EOF; the child's exit closed its end
-     * all the same, and Node's channel reads null from 'exit' on. */
+     * all the same, and Node's channel reads null from 'exit' on. Closing
+     * the channel here too keeps a one-way (send-only) channel from
+     * staying in the service registry with both parent ends open for the
+     * life of the process. Close both ends before 'exit' is delivered:
+     * Node closes the channel with the child, so a listener that counts
+     * descriptors inside the exit handler sees none of them. The channel
+     * object stays: the child holds its own reference until it is
+     * released. */
     ipc->connected = false;
     ipc->eof = true;
+    if (ipc->registered) {
+      if (ipc->writer != NULL) {
+        scr_child_writer_drop_listeners(ipc->writer);
+        scr_child_writer_destroy(ipc->writer);
+      }
+      scr_child_stream_fail_end(ipc->reader);
+      scr_ipc_unregister(ipc); /* the service-registry reference */
+    }
     return;
   }
   scr_child_stream_drain_now(ipc->reader);
@@ -10636,6 +10841,13 @@ void scr_child_stdio_store(ScrChild *c, ScrArr *array) {
 }
 bool scr_child_ipc_send(ScrChild *c, ScrStr *json) {
   SCR_IF_ISLAND(c, return scr_child_island_ops->send(c->island, json, NULL, NULL));
+  if (c->ipc == NULL || !c->ipc->connected) {
+    /* Node: send answers false, and the error arrives as an asynchronous
+     * 'error' event (ERR_IPC_CHANNEL_CLOSED on an existing closed channel)
+     * delivered to the listeners registered when the send ran. */
+    scr_ipc_queue_closed_send(c->ipc != NULL ? c->ipc->send_error : NULL, NULL, NULL, c);
+    return false;
+  }
   return scr_ipc_send(c->ipc, json, NULL, NULL);
 }
 bool scr_child_ipc_send_cb(ScrChild *c, ScrStr *json, ScrClosure *cb,

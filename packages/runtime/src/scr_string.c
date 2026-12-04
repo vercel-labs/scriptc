@@ -27,6 +27,14 @@ static void scr_oom(void) {
   scr_trap("scriptc: out of memory\n");
 }
 
+/* Node's catchable RangeError for a string past its maximum length. The
+ * operation that was building it returns the empty string, which generated
+ * code never observes: it polls the pending exception after the call. */
+static void scr_str_throw_too_long(void) {
+  static const char message[] = "Invalid string length";
+  scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+}
+
 /* Weak, bounded interning for tiny slices (including non-ASCII characters).
  * Unlike an owning cache, this never keeps a string alive: its last release
  * removes the entry. Collisions simply replace the weak pointer. A unique
@@ -2863,10 +2871,27 @@ ScrStr *scr_str_repeat(ScrStr *s, double count) {
     return scr_str_empty();
   }
   if (n == 0 || s->len == 0) return scr_str_empty();
-  /* n is a finite non-negative integer here. Reject sizes malloc could not
-   * satisfy anyway before the double→size_t conversion can overflow. */
-  if (n > (double)((SIZE_MAX - sizeof(ScrStr) - 1) / s->len)) scr_oom();
-  size_t total = (size_t)n * s->len;
+  /* n is a finite non-negative integer here. Beyond the limit itself a
+   * result cannot fit even with a one-unit receiver, so refuse before
+   * counting the receiver. Node's maximum length counts UTF-16 units, so
+   * inside the limit the exact check is n * units(s) <= SCR_STR_MAX_UNITS.
+   * Both comparisons are exact integer arithmetic: n is below 2^29 when it
+   * reaches the conversion, and integer division rounds down (converting the
+   * huge SIZE_MAX quotient to double rounds up). */
+  if (n > (double)SCR_STR_MAX_UNITS) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
+  size_t units = scr_str_len16(s);
+  size_t copies = (size_t)n;
+  if (units == 0 || copies > SCR_STR_MAX_UNITS / units) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
+  /* The unit check bounds the byte count too (a unit costs at most three
+   * bytes), but prove the multiplication cannot overflow before doing it. */
+  if (copies > (SCR_STR_MAX_CAP - sizeof(ScrStr) - 1) / s->len) scr_oom();
+  size_t total = copies * s->len;
   ScrStr *r = scr_str_alloc(total, total);
   memcpy(r->data, s->data, s->len);
   size_t filled = s->len;
@@ -3524,18 +3549,22 @@ static __attribute__((noinline)) ScrStr *scr_str_replace_literal_long(ScrStr *s,
  * filler built from whole repetitions of `fill` plus a truncated prefix.
  * A target at or below the length (or an empty fill) returns the receiver
  * unchanged. A truncation that would split an astral char in the fill
- * keeps its high half as a lone surrogate, as JS does. Sizes beyond what malloc can satisfy abort (the
- * repeat() policy; JS's RangeError fires around 2^29 units). Borrows both;
- * returns +1. */
+ * keeps its high half as a lone surrogate, as JS does. A target past Node's
+ * maximum length throws its catchable RangeError. Borrows both; returns
+ * +1. */
 static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
                              bool at_start) {
   double target = scr_to_integer_or_infinity(maxLength);
   size_t len16 = scr_str_len16(s);
   if (!(target > (double)len16) || fill->len == 0) return scr_str_retain(s);
-  /* Reject pad sizes malloc could not satisfy before the double→size_t
-   * conversion can overflow (each unit is at most 3 bytes here: BMP chars
-   * and lone surrogates; astral chars are 4 bytes for 2 units). */
-  if (target > (double)((SIZE_MAX - sizeof(ScrStr) - 1) / 4)) scr_oom();
+  /* The target length IS the result's UTF-16 length: past Node's maximum
+   * it throws its RangeError, and a target it admits keeps every size below
+   * exact (target is an integer double at most SCR_STR_MAX_UNITS, so the
+   * conversion below is exact and the byte count fits SCR_STR_MAX_CAP). */
+  if (target > (double)SCR_STR_MAX_UNITS) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
   size_t pad16 = (size_t)target - len16;
   size_t fill16 = scr_str_len16(fill);
   /* A one-unit fill, the common case, needs no division. */

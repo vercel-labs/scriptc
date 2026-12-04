@@ -2669,8 +2669,12 @@ static void scr_h2_proto_sweep(void) {
       break;
     case SCR_H2_EMIT_STREAM_RST: {
       ScrH2Stream *st = (ScrH2Stream *)e.h;
-      if (st->sess != NULL && !st->sess->destroyed && !st->sess->goaway_sent &&
-          scr_h2_sock_alive(st->sess)) {
+      /* A stream destroyed while its session is still alive sends its
+       * RST_STREAM, even after session.goaway(): Node's goaway() only
+       * signals no new streams, and a destroyed stream still cancels the
+       * peer's side. Only a destroyed session (which tears its streams down
+       * with it) suppresses the RST. */
+      if (st->sess != NULL && !st->sess->destroyed && scr_h2_sock_alive(st->sess)) {
         scr_h2_send_rst(st->sess, st->id, st->rst_code);
       }
       break;
@@ -7387,6 +7391,13 @@ void scr_http2_session_set_timeout(ScrH2Session *s, double msecs) {
   if (!scr_h2_timeout_msecs_valid(msecs)) return;
   /* on Darwin the runtime timer loop owns the period on this platform */
   if (s->sock != NULL) scr_h2_socket_set_timeout(s->sock, msecs);
+  /* Node keeps one socket timeout per session: server.timeout installed it
+   * through session.setTimeout, so setTimeout(0) disables the server-level
+   * timeout as well. */
+  if (msecs == 0) {
+    scr_h2_session_clear_srv_idle_timer(s);
+    s->srv_timeout_forward = false;
+  }
   scr_h2_session_timeout_arm(s, msecs);
 }
 
@@ -7400,6 +7411,12 @@ void scr_http2_session_set_timeout_cb(ScrH2Session *s, double msecs, ScrClosure 
     return;
   }
   if (s->sock != NULL) scr_h2_socket_set_timeout(s->sock, msecs);
+  /* Node keeps one socket timeout per session: setTimeout(0) disables the
+   * server-level timeout installed by server.timeout too. */
+  if (msecs == 0) {
+    scr_h2_session_clear_srv_idle_timer(s);
+    s->srv_timeout_forward = false;
+  }
   scr_h2_session_timeout_arm(s, msecs);
   /* setTimeout(0, cb) disables the timer and does NOT register the
    * callback; a registration of that same function leaves with it

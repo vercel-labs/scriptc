@@ -94,6 +94,10 @@ static bool scr_dyn_class_reflection_fence(const ScrDyn *value) {
 
 /* Set by scr_node_island_handle.c in programs that link the island units. */
 const ScrNiDynOps *scr_ni_dyn_ops = NULL;
+/* Set by scr_node_island_export.c in programs that link the island units:
+ * whether a class value has crossed into an island. NULL in a program
+ * without islands, where nothing can replace a Symbol.hasInstance hook. */
+bool (*scr_ni_class_crossed_hook)(const ScrDyn *cls) = NULL;
 /* Set by the perf histogram unit the first time a thread builds a bucket
  * map: frees that thread's view as a worker thread exits (scr_worker.c reads
  * it). Defined here, in the unit every program links, so a program using
@@ -8874,6 +8878,46 @@ int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
   return truthy ? 1 : 0;
 }
 
+static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *key, bool own);
+
+/* A function's own-property table when it already exists (+1), or NULL. The
+ * presence probe must not create one: a name/length-only table marks the
+ * class's static_data, and reflection then answers from an empty table
+ * instead of refusing. */
+static ScrDyn *scr_dyn_fn_properties_if_present(const ScrDyn *function) {
+  ScrClosure *owner = scr_closure_identity(function->v.fn.clo);
+  const ScrBox *box = owner->props != NULL ? owner->props
+                     : function->v.fn.class_obj && function->v.fn.class_obj->static_data
+                         ? function->v.fn.class_obj->static_data
+                         : NULL;
+  return box != NULL ? (ScrDyn *)scr_box_get_ref(box) : NULL;
+}
+
+/* Whether `callee` defines Symbol.hasInstance anywhere on its static
+ * chain, without calling it. The entry decides, not a read: an accessor is
+ * a hook a read cannot see (it may answer undefined while the class
+ * registers and a function later), so it counts without being called. A
+ * data entry counts when its value is not undefined. Every function reads
+ * the intrinsic Function.prototype[Symbol.hasInstance] through that chain,
+ * and this runtime models no default hook, so only a class that defines
+ * one — itself, or through a class it extends — answers here. 0 when the
+ * runtime was never told the symbol. */
+int scr_dyn_has_instance_property(const ScrDyn *callee) {
+  if (!scr_has_instance_symbol || callee->kind != SCR_DYN_FUNC) return 0;
+  ScrDyn *table = scr_dyn_fn_properties_if_present(callee);
+  if (table == NULL) return 0;
+  if (scr_exc_pending()) {
+    scr_dyn_release(table);
+    return 0;
+  }
+  ScrDynEntry *entry = scr_dyn_symbol_entry(table, scr_has_instance_symbol, false);
+  /* Read the entry before the table is released: it is the table's storage. */
+  bool has = entry != NULL &&
+             (entry->accessor || (entry->value != NULL && entry->value->kind != SCR_DYN_UNDEF));
+  scr_dyn_release(table);
+  return has;
+}
+
 /* `value instanceof Object`: whether Object.prototype is on the value's
  * prototype chain. Primitives answer false, and so does an object whose
  * chain ends in null first (Object.create(null), a null-prototype record).
@@ -10845,6 +10889,9 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_SQLITE_SESSION ||
       tag == SCR_DYNH_CIPHER || tag == SCR_DYNH_DECIPHER || tag == SCR_DYNH_SIGN ||
       tag == SCR_DYNH_VERIFY || tag == SCR_DYNH_FETCH_REQUEST ||
+      /* The http request and response are collector nodes (scr_http.c): a
+       * value a program hangs off one can point back at it. */
+      tag == SCR_DYNH_HTTP_REQ || tag == SCR_DYNH_HTTP_RES ||
       tag == SCR_DYNH_FETCH_RESPONSE || tag == SCR_DYNH_FETCH_HEADERS ||
       /* WeakMap/WeakSet keys: a formatter key's entry can name the key
        * itself, which only the weak-key analysis can reclaim when the key
@@ -13762,8 +13809,32 @@ void scr_dyn_symbol_field_set(ScrDyn *obj, ScrDyn *key, ScrDyn *value) {
     obj->symbol_properties->non_extensible = table ? table_non_extensible : non_extensible;
 }
 
+/* Whether `key` is the well-known Symbol.hasInstance the runtime was told. */
+static bool scr_dyn_is_has_instance_key(const ScrDyn *key) {
+  if (scr_has_instance_symbol == NULL) return false;
+  ScrStr *name = scr_dyn_symbol_storage_key(key);
+  ScrStr *wanted = scr_dyn_symbol_storage_key(scr_has_instance_symbol);
+  bool same = name != NULL && wanted != NULL && name->len == wanted->len &&
+              memcmp(name->data, wanted->data, name->len) == 0;
+  scr_str_release(name);
+  scr_str_release(wanted);
+  return same;
+}
+
 static ScrDyn *scr_dyn_define_symbol(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor) {
   if (target->kind == SCR_DYN_BYTES && !scr_bytes_symbol_write(target, key, false)) return NULL;
+  /* A class that crossed into a Node island answers `instanceof` through
+   * the island representative, which carries the hierarchy check; a
+   * Symbol.hasInstance hook added to it now would be silently replaced
+   * (the compiler refuses a hook declared on the class itself). */
+  if (scr_has_instance_symbol != NULL && target->kind == SCR_DYN_FUNC &&
+      scr_ni_class_crossed_hook != NULL && scr_ni_class_crossed_hook(target) &&
+      scr_dyn_is_has_instance_key(key)) {
+    static const char message[] =
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
+    return NULL;
+  }
   ScrDyn *receiver = scr_dyn_symbol_receiver(target);
   if (!receiver) {
     if (!scr_exc_pending()) {
@@ -13782,6 +13853,17 @@ static ScrDyn *scr_dyn_define_symbol(ScrDyn *target, ScrDyn *key, ScrDyn *descri
   scr_dyn_release(encoded);
   scr_str_release(name);
   scr_dyn_release(receiver);
+  /* A crossing that published its mark while this definition ran: the hook
+   * completed concurrently with it, and it is refused too rather than
+   * admitted into a class the island already answers for. */
+  if (!scr_exc_pending() && scr_has_instance_symbol != NULL && target->kind == SCR_DYN_FUNC &&
+      scr_ni_class_crossed_hook != NULL && scr_ni_class_crossed_hook(target) &&
+      scr_dyn_is_has_instance_key(key)) {
+    static const char message[] =
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
+    return NULL;
+  }
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
 }
 
@@ -15531,12 +15613,24 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
       scr_dyn_obj_dict_entries(d)[d->v.obj.len - 1].enumerable = e->message_enumerable;
     }
     ScrDyn *info = scr_dyn_new_obj();
-    scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
-    if (e->system_path) scr_dyn_obj_set(info, "path", 4, scr_dyn_new_str(e->system_path));
-    if (e->system_dest) scr_dyn_obj_set(info, "dest", 4, scr_dyn_new_str(e->system_dest));
-    if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
-    scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
-    if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+    if (e->system_path != NULL || e->system_dest != NULL) {
+      /* A filesystem SystemError carries its context in the order its
+       * producer wrote it (fs.cp: message, path, syscall, errno, code). */
+      scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
+      if (e->system_path) scr_dyn_obj_set(info, "path", 4, scr_dyn_new_str(e->system_path));
+      if (e->system_dest) scr_dyn_obj_set(info, "dest", 4, scr_dyn_new_str(e->system_dest));
+      if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
+      scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
+      if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+    } else {
+      /* Node's SystemError class (dgram's buffer size, os.setPriority):
+       * errno, code, message, syscall — the insertion order JSON.stringify
+       * and Object.keys see. */
+      scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
+      if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+      scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
+      if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
+    }
     scr_dyn_obj_set(d, "info", 4, info);
     scr_dyn_obj_dict_entries(d)[d->v.obj.len - 1].writable = false;
     scr_dyn_obj_set(d, "errno", 5, scr_dyn_new_num(e->system_errno));
@@ -22086,6 +22180,18 @@ static void scr_sc_backing_record(const ScrBytes *source, ScrBytes *copy) {
   scr_sc_backings.count++;
 }
 
+/* The fresh owner a SharedArrayBuffer clone gets: with the buffer registry
+ * armed, the ops table's shared clone, which answers the source's CURRENT
+ * byte length and carries a growable source's capacity and growable flag;
+ * without it, a plain wrap of the store, whose length is fixed. */
+static ScrBytes *scr_sc_shared_clone_owner(const ScrBytes *source) {
+#ifdef SCR_JS_OBJECT_MODEL
+  if (scr_js_buffer_ops != NULL && scr_js_buffer_ops->shared_clone != NULL)
+    return scr_js_buffer_ops->shared_clone(source);
+#endif
+  return source->shared != NULL ? scr_shared_wrap(source->shared) : NULL;
+}
+
 /* The clone is a document tagged like a parse result (ScrDynRegion); a
  * leaf the region may not hold clears it. A value the input holds twice
  * answers one copy (the alias table above); a cycle still throws, since the
@@ -22144,7 +22250,36 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
     region->intact = false;
     ScrBytes *src = v->v.bytes;
     ScrDyn *result;
-    if (src->backing && !src->shared) {
+    if (src->shared != NULL) {
+      /* A view of a SharedArrayBuffer shares the buffer's memory: one fresh
+       * owner over the store, keyed by the buffer object so the buffer and
+       * every view of it answer views of that one owner. Two buffers over
+       * the same store stay distinct objects, as Node's serializer keeps
+       * them. The owner is taken from the buffer the view reads, so a
+       * growable buffer that has grown gives its full current length. */
+      const ScrBytes *owner = src->backing != NULL ? src->backing : src;
+      ScrBytes *storage = scr_sc_backing_find(owner);
+      if (storage == NULL) {
+        storage = scr_sc_shared_clone_owner(owner);
+        scr_sc_backing_record(owner, storage);
+      }
+      /* A view built without an explicit length tracks its buffer, which
+       * stays growable: the clone's view does too. */
+      bool tracks = false;
+#ifdef SCR_JS_OBJECT_MODEL
+      if (src->backing != NULL && scr_js_buffer_ops != NULL && scr_js_buffer_ops->view_tracks != NULL)
+        tracks = scr_js_buffer_ops->view_tracks(src);
+#endif
+      ScrBytes *copy = src->is_data_view
+                           ? scr_dataview_new(storage, scr_bytes_byte_offset(src), !tracks,
+                                              scr_bytes_byte_len(src))
+                           : scr_bytes_buffer_view(storage, src->elem, scr_bytes_byte_offset(src),
+                                                   !tracks, (double)src->len);
+      scr_bytes_release(storage);
+      if (copy == NULL) return NULL;
+      result = scr_dyn_new_bytes(copy);
+      scr_bytes_release(copy);
+    } else if (src->backing && !src->shared) {
       ScrBytes *storage = scr_sc_backing_find(src->backing);
       if (storage == NULL) {
         storage = scr_bytes_copy(src->backing);
@@ -25035,9 +25170,15 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
       size_t field;
       return scr_typed_ref_record_field(record, key, &field) && record->has(v->v.typed_ref.ptr, field);
     }
-    if (scr_dyn_typed_ref_array_ops(v) &&
-        (scr_typed_ref_is_length(key) || scr_typed_ref_canonical_index(key->data, key->len, &index)))
-      return scr_typed_ref_array_has_own(v, key);
+    if (scr_dyn_typed_ref_array_ops(v)) {
+      if (scr_typed_ref_is_length(key) ||
+          scr_typed_ref_canonical_index(key->data, key->len, &index))
+        return scr_typed_ref_array_has_own(v, key);
+      /* A named member (a class field, a property added to the instance)
+       * lives in the live array's own tables: ask those directly. Rebuilding
+       * the whole view for every method read costs one copy of the array. */
+      return scr_arr_has_named_key(v->v.typed_ref.ptr, (ScrStr *)key);
+    }
     /* The capsule's view is rebuilt from its native source on every check:
      * a property added, deleted or redefined there since the last check has
      * to answer exactly as Node's one object would. */
@@ -25710,6 +25851,30 @@ static ScrDyn *scr_array_buffer_clone(void *ptr) {
   return out;
 }
 
+/* structuredClone of a SharedArrayBuffer: Node's serializer shares the
+ * memory, so the clone is a fresh owner over the same store, at the buffer's
+ * current byte length and, when it is growable, with its maxByteLength and
+ * growable flag. The backing table keys the copy on the BUFFER OBJECT, so a
+ * typed array or DataView over the buffer answers a view of that one owner
+ * while two distinct buffers over one store clone to two objects that share
+ * the memory, as Node keeps them. */
+static ScrDyn *scr_shared_array_buffer_clone(void *ptr) {
+  ScrBytes *source = ptr;
+  ScrSharedBytes *store = source->shared;
+  ScrBytes *storage = store != NULL ? scr_sc_backing_find(source) : NULL;
+  if (storage == NULL) {
+    if (store != NULL) {
+      storage = scr_sc_shared_clone_owner(source);
+      scr_sc_backing_record(source, storage);
+    } else {
+      storage = scr_bytes_copy(source);
+    }
+  }
+  ScrDyn *out = scr_dyn_new_handle(storage, SCR_DYNH_SHARED_ARRAY_BUFFER);
+  scr_bytes_release(storage);
+  return out;
+}
+
 ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view) {
   static const ScrDynHandleOps ops = {
     "ArrayBuffer", &scr_bytes_retain_v, &scr_bytes_release_v,
@@ -25728,6 +25893,7 @@ ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view) {
 #ifdef SCR_JS_OBJECT_MODEL
     .methods = scr_shared_array_buffer_methods,
 #endif
+    .clone = scr_shared_array_buffer_clone,
     .json_empty_object = true,
   };
   ScrDynHandleTag tag = view->shared ? SCR_DYNH_SHARED_ARRAY_BUFFER : SCR_DYNH_ARRAY_BUFFER;

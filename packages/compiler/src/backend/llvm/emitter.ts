@@ -2131,6 +2131,9 @@ export class LlEmitter {
   readonly recordCloneShapes = new Set<string>();
   readonly tracedShapes: Set<string>;
   readonly tracedUnions: Set<string>;
+  /** Message types whose per-module trace stubs this module must define
+   * (shapes.ts traceAdapter records the kind; emit-module defines them). */
+  readonly traceStubs = new Set<string>();
   /** The array element kinds the program gives a prototype
    * (IrModule.prototypeOverrideArrayKinds): emit-module stamps them before
    * %main, so arrays of them always carry the collector header and their
@@ -3083,6 +3086,7 @@ export class LlEmitter {
       cycleBufOffset: this.cycleBufOffset,
       tracedShapes: this.tracedShapes,
       tracedUnions: this.tracedUnions,
+      traceStubs: this.traceStubs,
       forcedCyclicArrayKinds: this.forcedCyclicArrayKinds,
       prototypeOverrideShapes: this.prototypeOverrideShapes,
       ...(cyclic !== null
@@ -3141,9 +3145,10 @@ export class LlEmitter {
       checkedCollectionNew: (type) => checkedCollectionNewCall(this, type),
       liveDynUnionRefAdapter: (type) => this.liveDynUnionRefAdapter(type),
       declBoundary: () => this.mod.declBoundary === true,
-      // A library's archive carries a fixed runtime selection without the
-      // adoption unit (libraryArchiveFeatures): its conversions keep the copy.
-      declAdopt: () => this.runtimeFeatures.declAdopt && this.mod.lib === undefined,
+      // A library's archive carries the adoption unit too
+      // (libraryArchiveFeatures): a checked cast must keep the object Node
+      // shares instead of copying it.
+      declAdopt: () => this.runtimeFeatures.declAdopt,
       dynPromiseAdapter: (type) => this.dynPromiseAdapter(type),
       isErrorClass: (name) => this.classMeta.get(name)?.root.def.name === "%Error",
       classRootOf: (name) => this.classMeta.get(name)?.root.def.name,

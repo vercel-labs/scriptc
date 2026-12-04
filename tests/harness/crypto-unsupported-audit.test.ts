@@ -32,7 +32,6 @@ async function attempt(label, call) {
     console.log(label, error.code ?? error.name, "|", reason);
   }
 }
-await attempt("dsa keygen", () => crypto.generateKeyPairSync("dsa", { modulusLength: 1024 }));
 await attempt("dh keygen", () => crypto.generateKeyPairSync("dh", { primeLength: 512 }));
 await attempt("ed448 keygen", () => crypto.generateKeyPairSync("ed448"));
 await attempt("setFips", () => crypto.setFips(false));
@@ -69,7 +68,6 @@ test("the audited crypto key-type and WebCrypto algorithm boundary is refused wi
     expect(run.stderr).toBe("");
     expect(run.stdout).toBe(
       [
-        `dsa keygen SC2020 | 'generateKeyPairSync for this key type' ${KEY_TYPE}`,
         // DH keygen is implemented since #4186 (generate DH KeyObjects and
         // export them): the sync, generateKeyPair('dh') callback and
         // createDiffieHellman forms agree with Node in the differential

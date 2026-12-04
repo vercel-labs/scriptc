@@ -572,12 +572,39 @@ function lowerProcStreamCursorCall(
 }
 
 /** The canonical name of a stdin setEncoding literal (Node accepts any
- * letter case); a non-literal or unknown spelling fences through
- * bufEncoding's message. */
-function stdinEncoding(lowerer: Lowerer, node: ts.Expression): string {
+ * letter case), and the argument's evaluation when the expression is not
+ * side-effect-free: a helper can return the literal type "utf8" after an
+ * authorization check or throw, so evaluating it is part of the call. A
+ * non-literal or unknown spelling fences through bufEncoding's message. */
+function stdinEncoding(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): { encoding: string; effect: IrExpr | null } {
   const type = lowerer.typeOf(node);
   const known = type.isStringLiteralType() ? knownBufEncoding(type.value) : undefined;
-  return known ?? bufEncoding(lowerer, "stdin.setEncoding", node);
+  if (known === undefined) {
+    bufEncoding(lowerer, "stdin.setEncoding", node);
+    return { encoding: "", effect: null };
+  }
+  const evaluated = lowerer.lowerExpr(node);
+  return { encoding: known, effect: isSafeToDiscard(evaluated) ? null : evaluated };
+}
+
+/** Run a setEncoding argument's side effects before the native call when the
+ * encoding was folded from its type. */
+function withEncodingEffect(
+  spec: { encoding: string; effect: IrExpr | null },
+  call: IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  if (spec.effect === null) return call;
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: spec.effect, loc: spec.effect.loc }],
+    result: call,
+    type: call.type,
+    loc,
+  };
 }
 
 /** `out.on("resize", cb)` / `out.once("resize", cb)` on a process stream
@@ -745,27 +772,36 @@ function lowerStdinValueCallBody(
   };
   if (name === "setEncoding") {
     if (args.length > 1 || args.some(ts.isSpreadElement)) return null;
-    const encoding = args[0] === undefined ? "utf8" : stdinEncoding(lowerer, args[0]);
+    const encoding =
+      args[0] === undefined ? { encoding: "utf8", effect: null } : stdinEncoding(lowerer, args[0]);
     if (!resultIsDiscarded(call)) {
       // Node answers `this`; a used result keeps the dynamic invocation,
       // exactly as the spelled process.stdin.setEncoding does.
-      return {
-        kind: "dynInvoke",
-        recv: lowerer.coerceToExpected(receiver ?? lowerer.lowerExpr(access.expression), DYN),
-        method: "setEncoding",
-        calleeName: ts.getTextOfNode(call.expression),
-        args: [lowerer.coerceToExpected(strLit(encoding, loc), DYN)],
-        type: DYN,
+      return withEncodingEffect(
+        encoding,
+        {
+          kind: "dynInvoke",
+          recv: lowerer.coerceToExpected(receiver ?? lowerer.lowerExpr(access.expression), DYN),
+          method: "setEncoding",
+          calleeName: ts.getTextOfNode(call.expression),
+          args: [lowerer.coerceToExpected(strLit(encoding.encoding, loc), DYN)],
+          type: DYN,
+          loc,
+        },
         loc,
-      };
+      );
     }
-    return {
-      kind: "libCall",
-      fn: "stdin.setEncoding",
-      args: [strLit(encoding, loc)],
-      type: VOID,
+    return withEncodingEffect(
+      encoding,
+      {
+        kind: "libCall",
+        fn: "stdin.setEncoding",
+        args: [strLit(encoding.encoding, loc)],
+        type: VOID,
+        loc,
+      },
       loc,
-    };
+    );
   }
   if (name === "setRawMode") {
     if (args.length !== 1 || args.some(ts.isSpreadElement)) return null;
@@ -1478,8 +1514,21 @@ export function processStreamValueMember(
   stdin = false,
 ): IrExpr | null {
   if (!PROCESS_STREAM_VALUE_MEMBERS.includes(member)) return null;
+  // A member answered without reading the descriptor still evaluates the
+  // receiver: a helper or getter that returns the stdin value runs its side
+  // effects (and throws) once, in order, as the property read would.
+  const withEffect = (value: IrExpr): IrExpr => {
+    if (isSafeToDiscard(receiver)) return value;
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: receiver, loc: receiver.loc }],
+      result: value,
+      type: value.type,
+      loc,
+    };
+  };
   const constant = processStreamConstantMember(member, loc);
-  if (constant !== null) return constant;
+  if (constant !== null) return withEffect(constant);
   // The members a stream VALUE answers: the descriptor scalar names the
   // stream, and the runtime's probes read it directly — no property lookup
   // on a checked-dynamic object, so a typed function that reads them stays
@@ -1517,16 +1566,16 @@ export function processStreamValueMember(
     };
   }
   if (stdin && member === "isRaw") {
-    return {
+    return withEffect({
       kind: "libCall",
       fn: "process.stdinIsRaw",
       args: [],
       type: lowerer.withUndefinedArm(BOOL),
       loc,
-    };
+    });
   }
   if (stdin && member === "readableLength") {
-    return { kind: "libCall", fn: "stdin.readableLength", args: [], type: F64, loc };
+    return withEffect({ kind: "libCall", fn: "stdin.readableLength", args: [], type: F64, loc });
   }
   // `destroyed` has no static accessor yet; a checked-dynamic read keeps
   // Node's value (the stdin socket flips it, stdout/stderr stay false).
@@ -2491,15 +2540,19 @@ export function lowerProcessMethodCall(
   ) {
     const encoding =
       call.arguments.nodes[0] === undefined
-        ? "utf8"
+        ? { encoding: "utf8", effect: null }
         : stdinEncoding(lowerer, call.arguments.nodes[0]);
-    return {
-      kind: "libCall",
-      fn: "stdin.setEncoding",
-      args: [strLit(encoding, locOf(call))],
-      type: VOID,
-      loc: locOf(call),
-    };
+    return withEncodingEffect(
+      encoding,
+      {
+        kind: "libCall",
+        fn: "stdin.setEncoding",
+        args: [strLit(encoding.encoding, locOf(call))],
+        type: VOID,
+        loc: locOf(call),
+      },
+      locOf(call),
+    );
   }
   // process.stdin.setRawMode(mode): termios raw mode when stdin IS a
   // TTY (libuv's UV_TTY_MODE_RAW — the flag set Node applies; false

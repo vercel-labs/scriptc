@@ -1294,7 +1294,11 @@ function lowerInput(lowerer: Lowerer, node: ts.Expression, pre: IrStmt[]): IrExp
       "process.stdin and readable streams are the supported inputs",
     );
   }
-  return v;
+  // Hold the value where the option appears, so input and output helpers run
+  // in source order rather than input-before-output at the rl.create call.
+  const slot = lowerer.declareHiddenLocal("%rlInputStream", v.type);
+  pre.push({ kind: "varDecl", localId: slot.id, init: v, loc: locOf(node) });
+  return { kind: "varRef", localId: slot.id, type: v.type, loc: locOf(node) };
 }
 
 /** The interface's output: the direct process.stdout fast path, none, or
@@ -1400,6 +1404,18 @@ export function lowerReadlineCreateCall(
     undefinedTag: number;
   } | null;
   const pre: IrStmt[] = [];
+  // An output expression is evaluated where its option appears too: it used
+  // to ride into the rl.create argument list, which runs after every prelude
+  // statement and so after a later input helper.
+  const holdOutput = (value: LoweredOutput): LoweredOutput => {
+    if (value.kind !== "stream") return value;
+    const slot = lowerer.declareHiddenLocal("%rlOutput", value.value.type);
+    pre.push({ kind: "varDecl", localId: slot.id, init: value.value, loc: value.value.loc });
+    return {
+      ...value,
+      value: { kind: "varRef", localId: slot.id, type: value.value.type, loc: value.value.loc },
+    };
+  };
   // Only terminal interfaces call the completer. A checked-dynamic value
   // must be callable (Node's ERR_INVALID_ARG_VALUE, after the history
   // checks); a function is not checked. The slot in `pre` is filled once
@@ -1467,7 +1483,7 @@ export function lowerReadlineCreateCall(
       );
     }
     input = lowerInput(lowerer, optsNode, pre);
-    if (argNodes[1] !== undefined) output = lowerOutput(lowerer, argNodes[1]);
+    if (argNodes[1] !== undefined) output = holdOutput(lowerOutput(lowerer, argNodes[1]));
     const completerNode = argNodes[2];
     if (
       completerNode !== undefined &&
@@ -1512,7 +1528,7 @@ export function lowerReadlineCreateCall(
         input = lowerInput(lowerer, value, pre);
         sawInput = true;
       } else if (member === "output") {
-        output = lowerOutput(lowerer, value);
+        output = holdOutput(lowerOutput(lowerer, value));
       } else if (member === "tabSize") {
         tabSize = numeric();
       } else if (member === "escapeCodeTimeout") {

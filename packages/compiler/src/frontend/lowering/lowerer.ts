@@ -7113,6 +7113,9 @@ export class Lowerer {
     "programSourceFiles",
     "classHierarchyCache",
     "nanCodedReads",
+    // The folded static-string memo: a per-lowering cache of fold results,
+    // recomputed when asked; a replay folds what its units need again.
+    "staticStringMemos",
     "mentionsProcessVersions",
     "createsWrappers",
     "memberReceivers",

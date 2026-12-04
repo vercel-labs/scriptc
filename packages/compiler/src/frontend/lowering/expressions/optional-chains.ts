@@ -805,15 +805,46 @@ export function runChainTail(
     lowerer.chainTail = previous;
   }
   if (tail.consumed) return lowered;
-  // The guard folded away because the lowered callee is statically present.
-  // The tail still reads the call's result, and a member above it stays
-  // required: lower it with the guard marked handled.
-  const wasHandled = lowerer.chainHandled.has(inner);
-  lowerer.chainHandled.add(inner);
+  // The guard folded away because the lowered receiver is statically
+  // present. The tail still reads the call's result, and a member above it
+  // stays required: lower it with the folded guard marked handled. The
+  // guard may be the call's own token (`f?.()`) or an optional member in
+  // its callee spine (`a?.b()`), and the member is the node the lowering
+  // re-enters if only the call is marked.
+  const guard = chainTailGuardNode(inner);
+  const handled: ts.Node[] = [];
+  for (const node of guard === null || guard === inner ? [inner] : [inner, guard]) {
+    if (!lowerer.chainHandled.has(node)) {
+      lowerer.chainHandled.add(node);
+      handled.push(node);
+    }
+  }
   try {
     return lowerer.lowerExpr(tailExpr);
   } finally {
-    if (!wasHandled) lowerer.chainHandled.delete(inner);
+    for (const node of handled) lowerer.chainHandled.delete(node);
+  }
+}
+
+/** The `?.` token node of the guard `chainTailInner` selected: the first
+ * optional member or call on the expression spine from `inner`. */
+function chainTailGuardNode(inner: ts.CallExpression): ts.Node | null {
+  let cur: ts.Expression = inner;
+  for (;;) {
+    if (ts.isNonNullExpression(cur)) {
+      cur = cur.expression;
+      continue;
+    }
+    if (cur.questionDotToken !== undefined) return cur;
+    if (
+      ts.isCallExpression(cur) ||
+      ts.isPropertyAccessExpression(cur) ||
+      ts.isElementAccessExpression(cur)
+    ) {
+      cur = cur.expression;
+      continue;
+    }
+    return null;
   }
 }
 

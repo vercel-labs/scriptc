@@ -34,6 +34,7 @@ import type { Frontend, FrontendFactory } from "../frontend/pipeline.js";
 import { shapeOverlayEnabled } from "../frontend/shape-inference/index.js";
 import type { NpmStaticStatus } from "../coverage/report.js";
 import type { UnitStore } from "../frontend/lowering/unit-reuse.js";
+import { removeUnreachableInitializerResets } from "../backend/may-throw.js";
 import type { CompilationTiming } from "../timing.js";
 import { readProjectConfig } from "../project-config.js";
 import {
@@ -783,6 +784,9 @@ function prepareRound(
         return fail([targetRefusalDiag("wasm32-wasi", unavailable.surface, unavailable.loc)]);
       }
     }
+    // Platform fences can throw. Settle the executable body before the
+    // exception proof, contract checks, serialization, and LLVM emission.
+    removeUnreachableInitializerResets(lowered.module);
     sourceTexts = fe.sourceTexts();
     if (lowered.contracts) {
       const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts);

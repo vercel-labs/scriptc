@@ -5,7 +5,7 @@ import { afterAll, expect, test, vi } from "vitest";
 import { checkPreflight, loadProgram } from "../program-node.js";
 import * as ts from "../ts7/adapter.js";
 import { closeSourceParser, parseSourceFile } from "../ts7/source-parser-node.js";
-import { Lowerer } from "./lowerer.js";
+import { Lowerer, lowerToIr } from "./lowerer.js";
 import {
   cjsModuleLacksExport,
   cjsNamespaceTargetOf,
@@ -34,6 +34,29 @@ function withProgram(
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("a directly run CommonJS entry drops only its unreachable retry cleanup", () => {
+  const source = 'try { throw 1; } catch { console.log("handled"); }\nthrow 2;\n';
+  for (const [prefix, direct] of [
+    ["", true],
+    ['if (process.argv.length > 2) require("./main.cjs");\n', false],
+    ["void require.cache;\n", false],
+    ["class init { value() { return 7; } }\nconsole.log(new init().value());\n", false],
+  ] as const) {
+    withProgram({ "main.cjs": prefix + source }, (lowerer) => {
+      for (const options of direct ? [{}, { libRoots: [] }] : [{}]) {
+        const result = lowerToIr(lowerer.program, lowerer.entry, lowerer.moduleOrder, options);
+        expect(result.diagnostics).toEqual([]);
+        const init = result.module!.functions.find((fn) => fn.name === "%init.0")!;
+        const retainsReset = !direct || "libRoots" in options;
+        expect(init.locals.some((local) => local.name === "%moduleError")).toBe(retainsReset);
+        const outer = init.body.find((statement) => statement.kind === "tryCatch");
+        expect(outer).toBeDefined();
+        expect(outer!.catchBody?.at(-1)?.kind === "rethrow").toBe(retainsReset);
+      }
+    });
+  }
+});
 
 test("table re-export resolution does not rescan modules for each member lookup", () => {
   withProgram(

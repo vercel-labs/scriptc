@@ -49,6 +49,7 @@ import {
   entryPackageFilePredicate,
   isCjsJsFile,
   isJsSourceFile,
+  isNodeEsmFile,
   isRequireStatement,
   locOf,
   makeCycleAdmission,
@@ -4870,6 +4871,33 @@ function runsAfterModuleInit(lowerer: Lowerer, sf: ts.SourceFile, pos: number): 
   return later;
 }
 
+/** Prefix and suffix statements belong to the module loader. Late declaration
+ * effects belong between them, inside the generated evaluation handler if present. */
+const declarationRegions = new WeakMap<
+  SrcLoc,
+  { prefix: number; suffix: number; guarded: boolean }
+>();
+
+export function insertFileDeclarationEffect(init: IrFunction, call: IrStmt): void {
+  const region = declarationRegions.get(init.loc);
+  if (!region) throw new InternalCompilerError("missing file initializer declaration region");
+  const wrapper = region.guarded ? init.body.at(-1) : undefined;
+  if (region.guarded && wrapper?.kind !== "tryCatch")
+    throw new InternalCompilerError("missing file initializer evaluation handler");
+  const body = wrapper?.kind === "tryCatch" ? wrapper.tryBody : init.body;
+  let at = region.prefix;
+  for (let i = at; i < body.length - region.suffix; i++) {
+    const { loc } = body[i]!;
+    if (loc.file === call.loc.file && loc.start < call.loc.end) at = i + 1;
+  }
+  // Dispatch and deferred-initializer scans cache the root body identity.
+  const updated = [...body.slice(0, at), call, ...body.slice(at)];
+  init.body =
+    wrapper?.kind === "tryCatch"
+      ? [...init.body.slice(0, -1), { ...wrapper, tryBody: updated }]
+      : updated;
+}
+
 export function lowerFileInit(
   lowerer: Lowerer,
   sf: ts.SourceFile,
@@ -5022,7 +5050,7 @@ export function lowerFileInit(
         // to the importing module): Node answers it from the module
         // cache mid-evaluation — no re-evaluation, nothing to call (and
         // the ENTRY has no run-once guard, so a self-call would recurse).
-        const depInit = lowerer.initNameOf.get(dep);
+        const depInit = importedModuleInit(lowerer, dep);
         if (depInit !== undefined) {
           const loc = locOf(stmt);
           const depAsync = lowerer.asyncInitFiles.has(dep);
@@ -5281,6 +5309,7 @@ export function lowerFileInit(
       }
     };
     const body = [...header, ...islandUnplaced, ...prelude];
+    const region = { prefix: body.length, suffix: 0, guarded: false };
     let at = 0;
     let funduleAt = 0;
     // Mixin instantiations the statics list above already carries. One the
@@ -5351,6 +5380,7 @@ export function lowerFileInit(
       body.push(...funduleFnStoreAt(funduleFns[funduleAt]!));
       funduleAt++;
     }
+    const declarationsEnd = body.length;
     // The value an ESM default import of this module binds: module.exports
     // after every statement of the module ran (a top-level return records it
     // at its own position, lower-stmts.ts).
@@ -5384,30 +5414,36 @@ export function lowerFileInit(
         loc: loc0,
       });
     }
+    region.suffix = body.length - declarationsEnd;
     const moduleRef = cjsModuleRef(lowerer, sf);
-    if (moduleRef !== null) {
+    // A failed require clears the run-once flag even when the program
+    // never reads module metadata.
+    const retriesCommonJs = guardId !== undefined && !isNodeEsmFile(sf, lowerer.program);
+    if (moduleRef !== null || retriesCommonJs) {
       const preamble = (guardId !== undefined ? 2 : 0) + (evaluatingId !== undefined ? 1 : 0);
       const guardedBody = body.splice(preamble);
+      region.guarded = true;
+      region.prefix -= preamble;
+      if (moduleRef !== null) {
+        region.prefix++; // module.enter
+        region.suffix++; // module.finish
+      }
       const catchLocal = lowerer.declareHiddenLocal("%moduleError", { kind: "caught" });
-      guardedBody.unshift({
-        kind: "exprStmt",
-        expr: { kind: "libCall", fn: "module.enter", args: [moduleRef], type: VOID, loc: loc0 },
-        loc: loc0,
-      });
-      guardedBody.push({
-        kind: "exprStmt",
-        expr: { kind: "libCall", fn: "module.finish", args: [moduleRef], type: VOID, loc: loc0 },
-        loc: loc0,
-      });
+      const moduleEvent = (fn: "module.enter" | "module.finish" | "module.fail"): IrStmt[] =>
+        moduleRef === null
+          ? []
+          : [
+              {
+                kind: "exprStmt",
+                expr: { kind: "libCall", fn, args: [moduleRef], type: VOID, loc: loc0 },
+                loc: loc0,
+              },
+            ];
       body.push({
         kind: "tryCatch",
-        tryBody: guardedBody,
+        tryBody: [...moduleEvent("module.enter"), ...guardedBody, ...moduleEvent("module.finish")],
         catchBody: [
-          {
-            kind: "exprStmt",
-            expr: { kind: "libCall", fn: "module.fail", args: [moduleRef], type: VOID, loc: loc0 },
-            loc: loc0,
-          },
+          ...moduleEvent("module.fail"),
           ...(guardId !== undefined
             ? [
                 {
@@ -5425,15 +5461,37 @@ export function lowerFileInit(
         loc: loc0,
       });
     }
-    if (
-      moduleRef === null &&
-      guardId !== undefined &&
-      !isAsync &&
-      importRetryModules(lowerer).has(sf)
-    ) {
-      rememberEvaluationError(lowerer, guardId, body, loc0);
+    if (guardId !== undefined && !isAsync && importRetryModules(lowerer).has(sf)) {
+      if (retriesCommonJs) {
+        // Imports remember a failed CommonJS evaluation. A later require
+        // still calls this raw initializer and can evaluate the module again.
+        lowerer.fnStack.push(newFnCtx(false, null, null, VOID));
+        try {
+          const evaluate: IrStmt = {
+            kind: "exprStmt",
+            expr: { kind: "call", callee: name, args: [], type: VOID, loc: loc0 },
+            loc: loc0,
+          };
+          const importBody = cacheEvaluationFailure(lowerer, guardId, [evaluate], loc0);
+          lowerer.liftedFns.push({
+            name: commonJsImportInitName(name),
+            params: [],
+            returnType: VOID,
+            locals: lowerer.ctx.locals,
+            body: importBody,
+            loc: loc0,
+          });
+        } finally {
+          lowerer.fnStack.pop();
+        }
+      } else if (moduleRef === null) {
+        rememberEvaluationError(lowerer, guardId, body, loc0);
+        region.guarded = true;
+        region.prefix -= 2; // The run-once guard and its assignment stay outside the handler.
+      }
     }
     const loc: SrcLoc = { file: sf.fileName, start: 0, end: 0 };
+    declarationRegions.set(loc, region);
     return {
       name,
       params: [],
@@ -5451,6 +5509,26 @@ export function lowerFileInit(
     lowerer.fnStack.pop();
     markModuleInitFences(lowerer, sf, fencesBefore);
   }
+}
+
+function commonJsImportInitName(raw: string): string {
+  return `%import${raw}`;
+}
+
+/** Static and dynamic imports of the same CommonJS file share its import
+ * evaluation. require() continues to use the ordinary module initializer. */
+export function importedModuleInit(lowerer: Lowerer, sf: ts.SourceFile): string | undefined {
+  const raw = lowerer.initNameOf.get(sf);
+  if (
+    raw !== undefined &&
+    lowerer.moduleGuardOf.has(sf) &&
+    !lowerer.asyncInitFiles.has(sf) &&
+    !isNodeEsmFile(sf, lowerer.program) &&
+    importRetryModules(lowerer).has(sf)
+  ) {
+    return commonJsImportInitName(raw);
+  }
+  return raw;
 }
 
 /** Program modules whose evaluation can be requested again after it
@@ -5486,53 +5564,61 @@ function rememberEvaluationError(
   body: IrStmt[],
   loc: SrcLoc,
 ): void {
+  const [throwIfFailed, evaluate] = cacheEvaluationFailure(lowerer, guardId, body.splice(2), loc);
+  body[0] = {
+    kind: "if",
+    cond: { kind: "varRef", localId: guardId, type: BOOL, loc },
+    then: [throwIfFailed, { kind: "return", value: null, loc }],
+    else_: null,
+    loc,
+  };
+  body.push(evaluate);
+}
+
+function cacheEvaluationFailure(
+  lowerer: Lowerer,
+  guardId: string,
+  statements: IrStmt[],
+  loc: SrcLoc,
+): [IrStmt, IrStmt] {
   const errorId = `${guardId}%error`;
   const failedId = `${guardId}%failed`;
   if (!lowerer.globalsList.some((g) => g.id === errorId)) {
     lowerer.globalsList.push({ id: errorId, name: "%error", type: CAUGHT, mutable: true });
     lowerer.globalsList.push({ id: failedId, name: "%failed", type: BOOL, mutable: true });
   }
-  const guarded = body.splice(2);
-  const failed: IrExpr = { kind: "varRef", localId: failedId, type: BOOL, loc };
-  body[0] = {
-    kind: "if",
-    cond: { kind: "varRef", localId: guardId, type: BOOL, loc },
-    then: [
-      {
-        kind: "if",
-        cond: failed,
-        then: [{ kind: "rethrow", localId: errorId, loc }],
-        else_: null,
-        loc,
-      },
-      { kind: "return", value: null, loc },
-    ],
-    else_: null,
-    loc,
-  };
   const caught = lowerer.declareHiddenLocal("%moduleError", CAUGHT);
-  body.push({
-    kind: "tryCatch",
-    tryBody: guarded,
-    catchBody: [
-      {
-        kind: "assign",
-        localId: errorId,
-        value: { kind: "varRef", localId: caught.id, type: CAUGHT, loc },
-        loc,
-      },
-      {
-        kind: "assign",
-        localId: failedId,
-        value: { kind: "boolLit", value: true, type: BOOL, loc },
-        loc,
-      },
-      { kind: "rethrow", localId: caught.id, loc },
-    ],
-    catchLocalId: caught.id,
-    finallyBody: null,
-    loc,
-  });
+  return [
+    {
+      kind: "if",
+      cond: { kind: "varRef", localId: failedId, type: BOOL, loc },
+      then: [{ kind: "rethrow", localId: errorId, loc }],
+      else_: null,
+      loc,
+    },
+    {
+      kind: "tryCatch",
+      tryBody: statements,
+      catchBody: [
+        {
+          kind: "assign",
+          localId: errorId,
+          value: { kind: "varRef", localId: caught.id, type: CAUGHT, loc },
+          loc,
+        },
+        {
+          kind: "assign",
+          localId: failedId,
+          value: { kind: "boolLit", value: true, type: BOOL, loc },
+          loc,
+        },
+        { kind: "rethrow", localId: caught.id, loc },
+      ],
+      catchLocalId: caught.id,
+      finallyBody: null,
+      loc,
+    },
+  ];
 }
 
 /** %main is just the entry's %init call: Node's whole module evaluation

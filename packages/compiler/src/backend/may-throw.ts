@@ -1,12 +1,33 @@
 /* Cheap whole-module may-throw analysis (see computeMayThrow). Pure function
  * of the IR module; the emitter consults the result to place unwind checks. */
-import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
+import type { IrExpr, IrFunction, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
 import { isFfiCallbackParam, MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } from "../ir/ir.js";
+import { withoutInitializerReset } from "../ir/initializer-bindings.js";
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
 import { hasRetainedFfiCallback } from "./ffi-callbacks.js";
 import { computePublishedTypes, writesPublished } from "./publication.js";
+
+/** A generated reset-and-rethrow itself seeds may-throw. Analyze the original
+ * bodies together so direct and indirect calls see their real exception paths.
+ * Keep handlers that can unwind, including native stack checks in call cycles. */
+export function removeUnreachableInitializerResets(mod: IrModule): void {
+  let unwrapped: IrFunction[] | null = null;
+  for (let i = 0; i < mod.functions.length; i++) {
+    const fn = mod.functions[i]!;
+    const body = withoutInitializerReset(fn);
+    if (body === fn) continue;
+    unwrapped ??= mod.functions.slice();
+    unwrapped[i] = body;
+  }
+  if (unwrapped === null) return;
+  const may = computeMayThrow(
+    { ...mod, functions: unwrapped },
+    { stackChecks: "everyCycleMember" },
+  );
+  mod.functions = unwrapped.map((fn, i) => (may.fns.has(fn.name) ? mod.functions[i]! : fn));
+}
 
 /** Why a function may throw (computeMayThrow's `explain` option): its own
  * throwing operation, or the first call edge to a function that may throw. */

@@ -1,4 +1,5 @@
 import { InternalCompilerError } from "../../errors.js";
+import { exprFunctionReference } from "../../ir/function-references.js";
 import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
@@ -24,6 +25,7 @@ export interface FunctionFacts {
   libFns: ReadonlySet<string>;
   /** The names of the intrinsics the body calls, once each. */
   intrinsics: ReadonlySet<string>;
+  referencesWatchedFunction: boolean;
 }
 
 const CHECK_CENSUS = process.env["SCRIPTC_CHECK_FUNCTION_CENSUS"] === "1";
@@ -36,6 +38,8 @@ const CHECK_CENSUS = process.env["SCRIPTC_CHECK_FUNCTION_CENSUS"] === "1";
 export class FunctionCensus {
   private readonly facts = new Map<IrFunction, FunctionFacts>();
 
+  constructor(private readonly watchedFunctions?: ReadonlySet<string>) {}
+
   of(fn: IrFunction): FunctionFacts {
     const cached = this.facts.get(fn);
     if (
@@ -45,11 +49,11 @@ export class FunctionCensus {
       cached.first === fn.body[0] &&
       cached.last === fn.body[fn.body.length - 1]
     ) {
-      if (CHECK_CENSUS && !sameFacts(cached, scanFacts(fn.body)))
+      if (CHECK_CENSUS && !sameFacts(cached, scanFacts(fn.body, this.watchedFunctions)))
         throw new InternalCompilerError(`reused census of ${fn.name} disagrees with a fresh scan`);
       return cached;
     }
-    const facts = scanFacts(fn.body);
+    const facts = scanFacts(fn.body, this.watchedFunctions);
     this.facts.set(fn, facts);
     return facts;
   }
@@ -104,12 +108,17 @@ export class FunctionCensus {
   }
 }
 
-function scanFacts(statements: IrStmt[]): FunctionFacts {
+function scanFacts(statements: IrStmt[], watched?: ReadonlySet<string>): FunctionFacts {
   let exprKinds: Set<string> | null = null;
   let stmtKinds: Set<string> | null = null;
   let libFns: Set<string> | null = null;
   let intrinsics: Set<string> | null = null;
+  let referencesWatchedFunction = false;
   const expr = (node: IrExpr): boolean => {
+    if (watched !== undefined && !referencesWatchedFunction) {
+      const target = node.kind === "call" ? node.callee : exprFunctionReference(node);
+      if (target !== undefined && watched.has(target)) referencesWatchedFunction = true;
+    }
     if (exprKinds === null) exprKinds = new Set();
     exprKinds.add(node.kind);
     if (node.kind === "libCall") {
@@ -136,6 +145,7 @@ function scanFacts(statements: IrStmt[]): FunctionFacts {
     stmtKinds: stmtKinds ?? EMPTY,
     libFns: libFns ?? EMPTY,
     intrinsics: intrinsics ?? EMPTY,
+    referencesWatchedFunction,
   };
 }
 
@@ -143,6 +153,7 @@ function sameFacts(left: FunctionFacts, right: FunctionFacts): boolean {
   const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean =>
     a.size === b.size && [...a].every((item) => b.has(item));
   return (
+    left.referencesWatchedFunction === right.referencesWatchedFunction &&
     sameSet(left.exprKinds, right.exprKinds) &&
     sameSet(left.stmtKinds, right.stmtKinds) &&
     sameSet(left.libFns, right.libFns) &&

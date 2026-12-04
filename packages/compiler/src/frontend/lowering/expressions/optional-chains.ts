@@ -274,6 +274,9 @@ export interface OptionalChainTail {
  * the runtime value instead of trusting the declared type. */
 function boxRuntimeOptionalCallee(lowerer: Lowerer, node: ts.Expression, value: IrExpr): IrExpr {
   if (value.type.kind === "dyn") return value;
+  // A bare null/undefined callee can never be called: the chain's unit path
+  // short-circuits it, and there is nothing to box.
+  if (isUnitType(value.type)) return value;
   if (
     value.type.kind === "union" &&
     (lowerer.unions.get(value.type.unionId)?.arms.some(isUnitType) ?? false)
@@ -440,6 +443,10 @@ export function lowerOptionalChain(
   // literal has nothing to evaluate; any other unit-typed receiver keeps
   // its evaluation, which Node runs before the guard short-circuits.
   if (isUnitType(receiver.type)) {
+    // A caller's tail short-circuits with this statically nullish guard:
+    // consume it so the tail is never lowered (and cannot fence).
+    const staticTail = lowerer.chainTail;
+    if (staticTail !== null && staticTail.inner === expr) staticTail.consumed = true;
     if (receiver.kind === "unitLit") return dynUndefinedExpr(loc);
     return {
       kind: "seqExpr",
@@ -636,6 +643,10 @@ export function lowerOptionalChain(
   }
   const rest = def.arms.filter((a) => !isUnitType(a));
   if (rest.length === 0) {
+    // Every present arm is a unit: the guard always short-circuits. A
+    // caller's tail is unreachable and must not be lowered.
+    const staticTail = lowerer.chainTail;
+    if (staticTail !== null && staticTail.inner === expr) staticTail.consumed = true;
     const result = dynUndefinedExpr(loc);
     return {
       kind: "seqExpr",

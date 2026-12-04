@@ -10,10 +10,17 @@
 /** Every non-library executable flavor carries scr_intl.c; a system-ICU pack
  * carries scr_intl_icu_system.c too. `data` is the pack's run-time ICU data
  * file (a system-only build may deliberately ship none). */
-export function missingPackIcu({ config, flavors, archives = [], data = [], systemOnlyData = false }) {
+export function missingPackIcu({
+  config,
+  flavors,
+  archives = [],
+  data = [],
+  systemOnlyData = false,
+}) {
   if (config.icu !== true && config.icu !== "system") return [];
   const problems = [];
-  const required = config.icu === "system" ? ["scr_intl.c", "scr_intl_icu_system.c"] : ["scr_intl.c"];
+  const required =
+    config.icu === "system" ? ["scr_intl.c", "scr_intl_icu_system.c"] : ["scr_intl.c"];
   for (const [name, flavor] of Object.entries(flavors)) {
     if (name.startsWith("library")) continue;
     const sources = new Set(flavor.runtime_units.map((unit) => unit.source));

@@ -1126,18 +1126,175 @@ static bool scr_tls_cipher_keyword_adds(const char *text) {
   return strcmp(text, "DEFAULT") == 0 || strcmp(text, "HIGH") == 0 || strcmp(text, "ALL") == 0;
 }
 
-/* Exclusion keywords whose class this engine never offers (anonymous, NULL
- * encryption, MD5, RC4, 3DES/DES, EXPORT/LOW grade, PSK/SRP/DSS and the
- * obsolete protocol methods): the exclusion changes nothing. */
-static bool scr_tls_cipher_keyword_ignored(const char *text) {
+/* An OpenSSL cipher-string class such as kRSA or SHA1 names every suite of
+ * that class rather than one suite by name. The predicate answers
+ * membership for the suites this engine can offer; a class with no suite
+ * here is an empty class, accepted like OpenSSL accepts it with nothing to
+ * remove. */
+typedef bool (*ScrTlsCipherClassFn)(int id);
+
+static bool scr_tls_cipher_class_none(int id) {
+  (void)id;
+  return false;
+}
+
+/* kRSA: the certificate's RSA key performs the key exchange (static RSA). */
+static bool scr_tls_cipher_class_static_rsa(int id) {
+  return id == MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384 ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA;
+}
+
+/* aRSA: every suite that authenticates with an RSA certificate — static
+ * RSA together with ECDHE-RSA. */
+static bool scr_tls_cipher_class_rsa_auth(int id) {
+  return scr_tls_cipher_class_static_rsa(id) ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA;
+}
+
+/* SHA1: the CBC suites whose MAC is SHA-1. */
+static bool scr_tls_cipher_class_cbc_sha1(int id) {
+  return id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA;
+}
+
+/* SSLv3: the static-RSA AES-CBC-SHA1 suites. TLSv1: the ECDHE
+ * AES-CBC-SHA1 suites. TLSv1.2: the GCM and ChaCha20 suites. */
+static bool scr_tls_cipher_class_sslv3(int id) {
+  return id == MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA;
+}
+
+static bool scr_tls_cipher_class_tlsv1(int id) {
+  return id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA;
+}
+
+static bool scr_tls_cipher_class_tlsv12(int id) {
+  return id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384;
+}
+
+static const struct {
+  const char *name;
+  ScrTlsCipherClassFn covers;
+} SCR_TLS_CIPHER_CLASSES[] = {
+  {"kRSA", scr_tls_cipher_class_static_rsa},
+  {"aRSA", scr_tls_cipher_class_rsa_auth},
+  {"SHA1", scr_tls_cipher_class_cbc_sha1},
+  {"SSLv3", scr_tls_cipher_class_sslv3},
+  {"TLSv1", scr_tls_cipher_class_tlsv1},
+  {"TLSv1.0", scr_tls_cipher_class_tlsv1},
+  {"TLSv1.2", scr_tls_cipher_class_tlsv12},
+  /* Classes with no suite in this engine: the class is recognized, the
+   * exclusion removes nothing. */
+  {"3DES", scr_tls_cipher_class_none},
+  {"aNULL", scr_tls_cipher_class_none},
+  {"eNULL", scr_tls_cipher_class_none},
+  {"NULL", scr_tls_cipher_class_none},
+  {"MD5", scr_tls_cipher_class_none},
+  {"RC4", scr_tls_cipher_class_none},
+  {"DES", scr_tls_cipher_class_none},
+  {"EXPORT", scr_tls_cipher_class_none},
+  {"LOW", scr_tls_cipher_class_none},
+  {"MEDIUM", scr_tls_cipher_class_none},
+  {"DEFAULT", scr_tls_cipher_class_none},
+  {"COMPLEMENTOFDEFAULT", scr_tls_cipher_class_none},
+  {"COMPLEMENTOFALL", scr_tls_cipher_class_none},
+  {"PSK", scr_tls_cipher_class_none},
+  {"RSA-PSK", scr_tls_cipher_class_none},
+  {"DHE-PSK", scr_tls_cipher_class_none},
+  {"ECDHE-PSK", scr_tls_cipher_class_none},
+  {"SRP", scr_tls_cipher_class_none},
+  {"DSS", scr_tls_cipher_class_none},
+  {"aDSS", scr_tls_cipher_class_none},
+  {"DH", scr_tls_cipher_class_none},
+  {"kDH", scr_tls_cipher_class_none},
+  {"aDH", scr_tls_cipher_class_none},
+  {"DHE", scr_tls_cipher_class_none},
+  {"EDH", scr_tls_cipher_class_none},
+  {"kDHE", scr_tls_cipher_class_none},
+  {"aDHE", scr_tls_cipher_class_none},
+  {"CAMELLIA", scr_tls_cipher_class_none},
+  {"ARIA", scr_tls_cipher_class_none},
+  {"SEED", scr_tls_cipher_class_none},
+  {"AESCCM", scr_tls_cipher_class_none},
+  {"CCM", scr_tls_cipher_class_none},
+  {"CCM8", scr_tls_cipher_class_none},
+  {"SHA224", scr_tls_cipher_class_none},
+  {"SHA256", scr_tls_cipher_class_none},
+  {"SHA384", scr_tls_cipher_class_none},
+  {"SHA512", scr_tls_cipher_class_none},
+  {"SSLv2", scr_tls_cipher_class_none},
+  {"TLSv1.1", scr_tls_cipher_class_none},
+  {"GOST", scr_tls_cipher_class_none},
+  {"kGOST", scr_tls_cipher_class_none},
+  {"aGOST", scr_tls_cipher_class_none},
+  {"GOST01", scr_tls_cipher_class_none},
+  {"SUITEB128", scr_tls_cipher_class_none},
+  {"SUITEB128ONLY", scr_tls_cipher_class_none},
+  {"SUITEB192", scr_tls_cipher_class_none},
+  {NULL, NULL},
+};
+
+/* Recognized OpenSSL classes that do cover suites this engine offers but
+ * whose coverage is not modeled here. An exclusion of one of them cannot be
+ * applied faithfully, and dropping it would leave suites the caller
+ * excluded on the list, so the whole string is refused instead. */
+static bool scr_tls_cipher_class_unmapped(const char *text) {
   static const char *const names[] = {
-    "aNULL", "eNULL", "NULL", "MD5", "RC4", "3DES", "DES", "EXPORT", "LOW",
-    "PSK", "SRP", "DSS", "SSLv2", "SSLv3", NULL,
+    "RSA", "kECDHE", "aECDHE", "ECDHE", "kECDH", "aECDH", "ECDH",
+    "kECDSA", "aECDSA", "ECDSA", "AES", "AES128", "AES256", "GCM", "CBC",
+    "CHACHA20", "AEAD", "HIGH", "ALL", NULL,
   };
   for (size_t i = 0; names[i] != NULL; i++) {
     if (strcmp(names[i], text) == 0) return true;
   }
   return false;
+}
+
+static ScrTlsCipherClassFn scr_tls_cipher_class(const char *text) {
+  for (size_t i = 0; SCR_TLS_CIPHER_CLASSES[i].name != NULL; i++) {
+    if (strcmp(SCR_TLS_CIPHER_CLASSES[i].name, text) == 0)
+      return SCR_TLS_CIPHER_CLASSES[i].covers;
+  }
+  return NULL;
+}
+
+static void scr_tls_cipher_append_class(int **ids, size_t *n, size_t *cap,
+                                        ScrTlsCipherClassFn covers, bool *added) {
+  for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_NAMES / sizeof *SCR_TLS_CIPHER_NAMES; i++) {
+    int id = SCR_TLS_CIPHER_NAMES[i].id;
+    if (scr_tls_cipher_is_tls13(id) || !covers(id)) continue;
+    size_t before = *n;
+    scr_tls_cipher_append(ids, n, cap, id);
+    if (*n != before) *added = true;
+  }
+}
+
+static void scr_tls_cipher_drop_class(int *ids, size_t *n, ScrTlsCipherClassFn covers) {
+  size_t keep = 0;
+  for (size_t i = 0; i < *n; i++) {
+    if (!covers(ids[i])) ids[keep++] = ids[i];
+  }
+  *n = keep;
 }
 
 /* A ':'-separated token Node sends to SSL_CTX_set_ciphersuites: a TLS 1.3
@@ -1203,14 +1360,16 @@ static bool scr_tls_cipher_no_ciphers_available(void) {
 
 /* The TLS 1.2 half of `ciphers` (Node's SSL_CTX_set_cipher_list): the
  * ':'-separated tokens that do not begin TLS_, with OpenSSL's ' ' and ','
- * separators inside a token, '!'/'-' removing a suite, '+' adding one, an
- * addition keyword (DEFAULT/HIGH/ALL) adding this engine's TLS 1.2 suites,
- * a recognized exclusion keyword accepted as removing nothing, '@...'
- * ordering ignored (it ends the parse, as OpenSSL's does), and an unknown
- * name skipped. A non-empty list that adds nothing is Node's
- * ERR_SSL_NO_CIPHER_MATCH; a tab, newline or carriage return in it is
- * ERR_SSL_INVALID_COMMAND. `given` reports a non-empty option, because
- * set_cipher_list("") clears the list rather than restoring the defaults. */
+ * separators inside a token, '!'/'-' removing a suite or a class of suites,
+ * '+' adding one, an addition keyword (DEFAULT/HIGH/ALL) or class adding
+ * this engine's TLS 1.2 suites of that class, '@...' ordering ignored (it
+ * ends the parse, as OpenSSL's does), and an unknown name skipped. An
+ * exclusion of a recognized class this engine cannot apply refuses the
+ * string rather than leaving the excluded suites listed. A non-empty list
+ * that ends with no suite is Node's ERR_SSL_NO_CIPHER_MATCH; a tab, newline
+ * or carriage return in it is ERR_SSL_INVALID_COMMAND. `given` reports a
+ * non-empty option, because set_cipher_list("") clears the list rather than
+ * restoring the defaults. */
 static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out_n,
                                       bool *given) {
   *out = NULL;
@@ -1232,7 +1391,13 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
   size_t cap = 16, n = 0;
   int *ids = malloc(cap * sizeof *ids);
   if (ids == NULL) scr_tls_oom();
-  bool has_list = false, list_adds = false;
+  /* adds_any: a recognized addition keyword or class appeared, so the list
+   * supersedes the defaults even when this engine has no suite in it.
+   * added_named: an individual suite or a covered class put a suite on the
+   * list, so an empty final list means an exclusion removed what was
+   * added — OpenSSL's setter then fails (the all-empty class case is
+   * ERR_SSL_NO_CIPHER_MATCH, not a defaults restoration). */
+  bool has_list = false, adds_any = false, added_named = false;
   for (size_t at = 0; at <= list->len;) {
     size_t end = at;
     while (end < list->len && list->data[end] != ':') end++;
@@ -1261,26 +1426,37 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
           char text[96];
           for (size_t i = first; i < last; i++) text[i - first] = token[i];
           text[last - first] = '\0';
+          ScrTlsCipherClassFn covers = scr_tls_cipher_class(text);
           if (op == 0 && scr_tls_cipher_keyword_adds(text)) {
-            list_adds = true;
+            adds_any = true;
+            added_named = true;
             for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_NAMES / sizeof *SCR_TLS_CIPHER_NAMES;
                  i++) {
               int id = SCR_TLS_CIPHER_NAMES[i].id;
               if (!scr_tls_cipher_is_tls13(id)) scr_tls_cipher_append(&ids, &n, &cap, id);
             }
-          } else if (op == 0 && scr_tls_cipher_keyword_ignored(text)) {
-            /* A class OpenSSL recognizes but this engine never offers: the
-             * list parses, so it still supersedes the defaults. */
-            list_adds = true;
-          } else if (op != 0 && scr_tls_cipher_keyword_ignored(text)) {
-            /* Nothing to remove. */
+          } else if (op == 0 && covers != NULL) {
+            /* A class addition adds the suites it covers; a class with no
+             * suite here parses and still supersedes the defaults. */
+            adds_any = true;
+            if (covers != scr_tls_cipher_class_none)
+              scr_tls_cipher_append_class(&ids, &n, &cap, covers, &added_named);
+          } else if ((op == '!' || op == '-') && covers != NULL) {
+            if (covers != scr_tls_cipher_class_none)
+              scr_tls_cipher_drop_class(ids, &n, covers);
+          } else if ((op == '!' || op == '-') && scr_tls_cipher_class_unmapped(text)) {
+            /* A class this engine cannot apply: refusing the string keeps
+             * the exclusion from being silently dropped. */
+            free(ids);
+            return scr_tls_cipher_no_match();
           } else {
             int id = scr_tls_cipher_id(text, last - first);
             if (id != 0 && !scr_tls_cipher_is_tls13(id)) {
               if (op == '!' || op == '-') scr_tls_cipher_drop(ids, &n, id);
               else {
                 scr_tls_cipher_append(&ids, &n, &cap, id);
-                list_adds = true;
+                adds_any = true;
+                added_named = true;
               }
             }
           }
@@ -1290,7 +1466,7 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
     }
     at = end + 1;
   }
-  if (has_list && !list_adds) {
+  if (has_list && n == 0 && (added_named || !adds_any)) {
     free(ids);
     return scr_tls_cipher_no_match();
   }
@@ -6053,10 +6229,14 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   } else if (unix_path != NULL) {
     /* the Unix-socket TLS client: the same wrap over a path dial */
     s = scr_net_connect_path(unix_path, false);
-    if (cb) scr_net_sock_on_connect(s, cb, true); /* post-handshake */
+    if (cb) {
+      scr_net_sock_on_connect(s, cb, true); /* post-handshake */
+      cb = NULL; /* the socket's connect listener list owns it now */
+    }
   } else {
     ScrStr *dial_addr = dial_host != NULL ? scr_net_blocking_lookup(dial_host) : NULL;
     s = scr_net_connect(port, dial_addr, cb); /* cb fires post-handshake — secureConnect */
+    cb = NULL; /* the socket owns the connect listener, even when the dial failed */
     if (dial_addr) scr_str_release(dial_addr);
   }
   ScrTlsCli *cli = scr_tls_cli_new2(verify_host, reject, scr_tls_ca_data(ca),

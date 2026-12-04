@@ -105,6 +105,8 @@ import {
   type NativeArtifactDependency,
 } from "./backend/native-toolchain.js";
 import { buildCacheRoot, prepareBuildCacheRoot, pruneBuildCache } from "./backend/build-cache.js";
+import { finishObservedUnits } from "./units/finalize.js";
+import { unitsModeRefusal, unitsModeValue } from "./units/mode.js";
 import {
   CcCompileError,
   compileExternalC,
@@ -211,6 +213,7 @@ import {
 import { clearResolveCaches } from "./frontend/resolve.js";
 import { loadFfiProfile, type FfiProfile } from "./ffi/ffi-manifest.js";
 import { carriesDebugSources, executableLinkFeatures } from "./backend/executable-features.js";
+import { noLinkFeatures } from "./backend/native-link-info-core.js";
 import { sourceTextLoader } from "./backend/source-text-loader.js";
 import { youngNurseryRequested } from "./backend/young-nursery.js";
 import { heapCensusRequested } from "./backend/llvm/heap-census.js";
@@ -574,6 +577,26 @@ function clearCompileSessionCaches(): void {
   clearFenceEvalCaches();
 }
 
+/** Whether this build sets SCRIPTC_UNITS at all (a refused value still takes
+ * the full path, so its refusal is the one diagnostic). */
+function unitsObserving(): boolean {
+  const raw = unitsModeValue();
+  return raw !== undefined && raw !== "";
+}
+
+/** SCRIPTC_UNITS' gate: separate compilation is a development-build feature,
+ * and only M0's observe mode exists. A refused build reports one diagnostic
+ * before any load, so it costs nothing. */
+function unitsOptionRefusal(entryPath: string, opts: CompileRequestOptions): CompileFailure | null {
+  const refusal = unitsModeRefusal(opts.optimization);
+  if (refusal === null) return null;
+  return {
+    ok: false,
+    diagnostics: [nativeCodegenDiag("SC3002", refusal.message, entryPath, refusal.hint)],
+    sourceTexts: new Map(),
+  };
+}
+
 export function compile(
   entryPath: string,
   opts: CompileSourceOptions,
@@ -587,6 +610,8 @@ export async function compile(
   entryPath: string,
   opts: CompileRequestOptions,
 ): Promise<CompileRequestResult> {
+  const unitsRefusal = unitsOptionRefusal(entryPath, opts);
+  if (unitsRefusal !== null) return unitsRefusal;
   clearCompileSessionCaches();
   // `shapeOverlay` reaches the frontend (and its child process) through
   // the environment the overlay reads.
@@ -1330,6 +1355,8 @@ async function prepareExecutableInput(
     frontend,
   );
   if (!prepared.ok) return prepared;
+  if (prepared.unitObservation !== undefined)
+    await finishObservedUnits(prepared.unitObservation, opts, ffi, buildPlatform);
   const { mod, sourceTexts } = prepared;
   // The island steps (executable/islands.ts): the libnode record, the
   // deferral probe and the module tree.
@@ -2304,8 +2331,13 @@ async function compileTracked(
   }
   // A cache hit emits no module, so it would write no representation report,
   // and it runs no frontend, so it would write or read no lowered program.
+  // SCRIPTC_UNITS=observe reports from a lowering a hit would skip, so it
+  // never reads the cache (it still writes its own unit store entries).
   const cachedHit =
-    earlyCacheOptions === null || representationReportPath() !== null || usesLoweredProgram(opts)
+    earlyCacheOptions === null ||
+    representationReportPath() !== null ||
+    usesLoweredProgram(opts) ||
+    unitsObserving()
       ? null
       : await readEarlyExecutableCache(cacheRoot, earlyCacheOptions);
   // A --libnode=beside build that calls into Node places its island modules
@@ -2675,30 +2707,44 @@ async function compileTracked(
 
 function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNativeFeatures {
   const features = moduleRuntimeFeatures(mod);
-  return {
+  // The key set lives once, in NativeLinkFeatures: start from the shared
+  // all-off link list and turn on what this program links, so this function
+  // spells no list of keys of its own.
+  const out: EarlyLibraryNativeFeatures = {
+    ...noLinkFeatures(),
     backend,
-    regex: features.regex,
-    assert: features.assert,
-    inspect: features.inspect,
-    symbol: features.symbol,
-    bigint: features.bigint,
-    searchParams: features.searchParams,
-    emitter: features.emitter,
-    zlib: features.zlib,
-    x509: features.x509,
-    copying: features.copying,
-    textDecoderLegacy: features.legacyTextDecoder,
-    bigintBytes: features.bigintBytes,
-    dynInvoke: features.dynInvoke,
-    ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
-    ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
-    ...(features.dynBuffer ? { dynBuffer: true } : {}),
-    ...(features.dynTier ? { dynTier: true } : {}),
-    ...(features.hostAbsentGlobals ? { hostAbsentGlobals: true } : {}),
     mutableBuffers: features.mutableBuffers,
     fnMemberProps: features.fnMemberProps,
-    ...(mod.lib?.identity !== undefined ? { buildId: mod.lib.identity.buildId } : {}),
   };
+  out.regex = features.regex;
+  out.assert = features.assert;
+  out.inspect = features.inspect;
+  out.symbol = features.symbol;
+  out.bigint = features.bigint;
+  out.searchParams = features.searchParams;
+  out.emitter = features.emitter;
+  out.zlib = features.zlib;
+  out.x509 = features.x509;
+  out.copying = features.copying;
+  out.textDecoderLegacy = features.legacyTextDecoder;
+  out.bigintBytes = features.bigintBytes;
+  out.dynInvoke = features.dynInvoke;
+  if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.arrJoinStr) out.arrJoinStr = true;
+  if (features.dynBuffer) out.dynBuffer = true;
+  if (features.dynTier) out.dynTier = true;
+  if (features.hostAbsentGlobals) out.hostAbsentGlobals = true;
+  // A checked cast of a dynamic value calls the adoption unit, and an
+  // instanceof on one reads the prototype unit. The archive must carry
+  // both or the embedder's link fails on the symbols.
+  if (features.declAdopt) out.declAdopt = true;
+  if (features.classTestPrototype) out.classTestPrototype = true;
+  // assert.ifError's inspect table: the archive compiles the
+  // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and its initializer calls
+  // scr_inspect_install(), without a constructor.
+  if (features.assertIfErrorDyn) out.assertIfErrorDyn = true;
+  if (mod.lib?.identity !== undefined) out.buildId = mod.lib.identity.buildId;
+  return out;
 }
 
 async function compileLibraryNative(

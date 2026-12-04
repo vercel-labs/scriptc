@@ -295,7 +295,8 @@ typedef enum {
   Y(WEAK_REF) /* WeakRef (scr_json.c) */ \
   Y(WEBSOCKET) /* the global WebSocket client (scr_websocket.c) */ \
   Y(WS_COMPRESSION) /* CompressionStream (scr_webstream_compress.c) */ \
-  Y(WS_DECOMPRESSION) /* DecompressionStream (scr_webstream_compress.c) */
+  Y(WS_DECOMPRESSION) /* DecompressionStream (scr_webstream_compress.c) */ \
+  Y(X509_CERT) /* node:crypto X509Certificate in dynamic slots (scr_x509.c) */
 
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */
@@ -2338,6 +2339,9 @@ ScrDyn *scr_dyn_object_prototype(void);
  * reads answer. +1, one function per thread. */
 ScrDyn *scr_dyn_function_prototype(void);
 ScrDyn *scr_dyn_error_prototype(void);
+/* The prototype object of the standard error class `kind` (SCR_ERR_*), or
+ * Error.prototype for kinds without a modelled standard class. +1. */
+ScrDyn *scr_dyn_error_prototype_for_kind(int kind);
 bool scr_dyn_inherits_error_prototype(const ScrDyn *value);
 ScrDyn *scr_dyn_error_capture_stack_trace_function(void);
 ScrDyn *scr_dyn_function_apply(void);
@@ -2533,6 +2537,10 @@ double scr_dyn_math_fold(const ScrDyn *src, bool max, const ScrStr *what);
  * pending when a conversion throws. */
 double scr_dyn_math_fold_many(const ScrDyn *pack, double mode);
 int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee);
+/* Whether `callee` defines Symbol.hasInstance anywhere on its static chain,
+ * without calling it (an island class crossing asks before it registers a
+ * representative that would replace the hook). */
+int scr_dyn_has_instance_property(const ScrDyn *callee);
 /* JS String() over a dyn value (arrays join, [object Object], the error
  * encoding renders "name: message"); borrowed, result +1, never throws. */
 ScrStr *scr_dyn_display(const ScrDyn *d);
@@ -2991,6 +2999,11 @@ typedef struct ScrDynHandleOps {
    * database's Object.keys and for-in keep working). NULL hook = the
    * own_names list, all of whose properties are enumerable. */
   ScrDyn *(*own_enumerable_names)(void *h);
+  /* A JSON value for the class (+1) whose serialization is a primitive or
+   * a value of another kind — the X509Certificate's PEM string, which its
+   * toJSON() gives: JSON.stringify writes this value in place of the
+   * handle. NULL hook = the own-property walk above answers. */
+  ScrDyn *(*json_value)(void *h);
   /* Object.defineProperty and Reflect.defineProperty on the class's own
    * properties, `descriptor` read as any descriptor object: the class
    * applies the definition (an added property, or a class accessor's

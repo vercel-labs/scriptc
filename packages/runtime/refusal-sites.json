@@ -1213,6 +1213,12 @@
  },
  {
   "file": "scr_json.c",
+  "function": "scr_dyn_define_symbol",
+  "message": "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
   "function": "scr_dyn_reflect_delete_property",
   "message": "Reflect.deleteProperty on a compiled object is not supported yet",
   "code": "SC2020"
@@ -1636,6 +1642,12 @@
   "function": "ni_async_main_thread",
   "message": "asynchronous island calls from a worker thread are not supported; call the island synchronously (@scriptc/node callSync) from the worker [SC8012]",
   "code": "SC8012"
+ },
+ {
+  "file": "scr_node_island_export.c",
+  "function": "scr_node_island_class_methods_of",
+  "message": "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+  "code": "SC2020"
  },
  {
   "file": "scr_node_island_export.c",
@@ -2136,12 +2148,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_watch.c",
-  "function": "scr_watch_refuse_dir_names",
-  "message": "fs.watch of a directory with a listener that reads the filename has no lowering on macOS yet [SC2020]",
-  "code": "SC2020"
- },
- {
   "file": "scr_webcrypto.c",
   "function": "scr_wc_unsupported",
   "message": "crypto.subtle.%s with %s is not supported yet",
@@ -2553,6 +2559,12 @@
   "file": "scr_util_timing.c",
   "function": "ut_fence",
   "message": "",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_x509.c",
+  "function": "scr_x509_unlinked",
+  "message": "%s needs a dynamically carried certificate",
   "code": "SC2020"
  },
  {

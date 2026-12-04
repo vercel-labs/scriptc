@@ -621,6 +621,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
           narrowed &&
           declared !== null &&
           !typeEquals(narrowed, declared) &&
+          !(declared.kind === "union" && lowerer.armTag(declared.unionId, UNDEFINED_T) >= 0) &&
           primitive &&
           !storageIsArmOnly &&
           !lowerer.narrowing.untrusted(expr, narrowed)

@@ -758,7 +758,12 @@ export class NarrowingStability {
 
   private constructionOnly(name: string): boolean {
     const program = this.program();
-    return !program.wildcard && !program.mutable.has(name) && !program.accessors.has(name);
+    return (
+      !program.wildcard &&
+      !program.dictionaryStores &&
+      !program.mutable.has(name) &&
+      !program.accessors.has(name)
+    );
   }
 
   /** A binding whose narrowed reads may observe a narrowing that no longer
@@ -887,6 +892,7 @@ export class NarrowingStability {
       wildcard: false,
       conversion: false,
       iteration: false,
+      dictionaryStores: false,
     };
     this.programFacts = facts;
     for (const file of this.files) {
@@ -925,6 +931,17 @@ export class NarrowingStability {
         if (target) {
           forEachWriteTarget(target, (t) => {
             if (ts.isIdentifier(t)) return;
+            // A keyed store can replace any member of a dictionary, even
+            // when its key is a parameter the scan cannot resolve.
+            if (ts.isElementAccessExpression(t)) {
+              const receiver = this.lowerer.checker.getTypeAtLocation(t.expression);
+              if (
+                this.lowerer.checker
+                  .getIndexInfosOfType(receiver)
+                  .some((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0)
+              )
+                facts.dictionaryStores = true;
+            }
             const name = accessName(t);
             if (name === null) {
               if (!this.isPlainContainerWrite(t)) facts.wildcard = true;
@@ -1205,6 +1222,8 @@ interface ProgramFacts {
   conversion: boolean;
   /** The program defines generators or `Symbol.iterator` members. */
   iteration: boolean;
+  /** A keyed store can replace any member of an index-signature value. */
+  dictionaryStores: boolean;
 }
 
 /** A node and the source position at which its evaluation takes effect. */

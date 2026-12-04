@@ -626,7 +626,7 @@ class ContractChecker {
         let fallthrough = state;
         for (const c of stmt.cases) {
           if (c.body.some((s) => this.locWithin(use, s.loc)))
-            return this.flowBody(c.body, fallthrough, localId, use).hit;
+            return this.flowBody(c.body, unionStates(state, fallthrough), localId, use).hit;
           fallthrough = this.flowBody(c.body, fallthrough, localId, null).out.state;
         }
         return state;
@@ -725,8 +725,11 @@ class ContractChecker {
           continues.push(...out.continues);
         }
         const taken = this.consumeExits(breaks, stmt.labels, true);
+        // A switch with no default falls through to the next statement
+        // when no test matches: the incoming writes survive that path.
+        const unmatched = stmt.cases.some((c) => c.test === null) ? undefined : entry;
         return {
-          state: unionStates(fallthrough, taken.consumed),
+          state: unionStates(unmatched ?? new Set(), fallthrough, taken.consumed),
           breaks: taken.rest,
           continues,
         };

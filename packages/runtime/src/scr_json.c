@@ -5491,7 +5491,7 @@ typedef struct {
   const ScrDyn *setter;
 } ScrDynProxyTargetProp;
 
-static bool scr_dyn_proxy_typed_property(const ScrDyn *target, const ScrStr *key,
+static inline __attribute__((always_inline)) bool scr_dyn_proxy_typed_property(const ScrDyn *target, const ScrStr *key,
                                          ScrDynProxyTargetProp *out) {
   *out = (ScrDynProxyTargetProp){0};
   ScrDyn *descriptor = scr_dyn_own_descriptor(target, key);
@@ -5510,11 +5510,11 @@ static bool scr_dyn_proxy_typed_property(const ScrDyn *target, const ScrStr *key
   return true;
 }
 
-static void scr_dyn_proxy_typed_property_drop(ScrDynProxyTargetProp *prop) {
+static inline __attribute__((always_inline)) void scr_dyn_proxy_typed_property_drop(ScrDynProxyTargetProp *prop) {
   scr_dyn_release(prop->descriptor);
 }
 
-static bool scr_dyn_proxy_typed_get_invariant(const ScrDyn *target, const ScrStr *key,
+static inline __attribute__((always_inline)) bool scr_dyn_proxy_typed_get_invariant(const ScrDyn *target, const ScrStr *key,
                                               const ScrDyn *result) {
   ScrDynProxyTargetProp prop;
   if (!scr_dyn_proxy_typed_property(target, key, &prop)) return false;
@@ -5527,7 +5527,7 @@ static bool scr_dyn_proxy_typed_get_invariant(const ScrDyn *target, const ScrStr
   return violates;
 }
 
-static bool scr_dyn_proxy_typed_set_invariant(const ScrDyn *target, const ScrStr *key,
+static inline __attribute__((always_inline)) bool scr_dyn_proxy_typed_set_invariant(const ScrDyn *target, const ScrStr *key,
                                               const ScrDyn *value) {
   ScrDynProxyTargetProp prop;
   if (!scr_dyn_proxy_typed_property(target, key, &prop)) return false;
@@ -5539,7 +5539,7 @@ static bool scr_dyn_proxy_typed_set_invariant(const ScrDyn *target, const ScrStr
   return violates;
 }
 
-static bool scr_dyn_proxy_typed_present_invariant(const ScrDyn *target, const ScrStr *key) {
+static inline __attribute__((always_inline)) bool scr_dyn_proxy_typed_present_invariant(const ScrDyn *target, const ScrStr *key) {
   ScrDynProxyTargetProp prop;
   if (!scr_dyn_proxy_typed_property(target, key, &prop)) return false;
   bool present = prop.present && !prop.configurable;

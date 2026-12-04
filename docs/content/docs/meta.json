@@ -18,6 +18,7 @@
     "native-objects",
     "---Reference---",
     "cli",
+    "ir-format",
     "limitations",
     "[Node.js Compatibility](/compatibility)",
     "how-it-works"

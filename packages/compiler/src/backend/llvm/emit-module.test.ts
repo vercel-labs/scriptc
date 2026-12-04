@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { VOID, type IrModule } from "../../ir/ir.js";
+import { STRING, VOID, type IrModule } from "../../ir/ir.js";
 import { LlEmitter } from "./emitter.js";
 import { textOfPart } from "../../text-parts.js";
 
@@ -39,6 +39,27 @@ test("the library module emits the same large field-alias table", () => {
     {},
   );
   expectLargeFieldAliasTable(emitter);
+});
+
+test("an async entry with a large refcounted-global set emits its pending exits", () => {
+  // The pending-exit epilogue carries a release pair per refcounted global
+  // (topPendingExitLines). Spreading that array into the entry's push()
+  // overflows the engine's argument limit on a large program; every global
+  // must still be released there.
+  const tags = 80_000;
+  const module = emptyModule();
+  module.globals = Array.from({ length: tags }, (_, i) => ({
+    id: `%g.n${i}`,
+    name: `n${i}`,
+    type: STRING,
+    mutable: true,
+  }));
+  const entry = module.functions[0]!;
+  entry.async = true;
+  const lines = new LlEmitter(module, {}).emitParts().map(textOfPart);
+  const pendingLoads = lines.filter((line) => /^ {2}%gp\d+ = load ptr/.test(line));
+  expect(pendingLoads).toHaveLength(tags);
+  expect(lines.some((line) => line.includes(`; n${tags - 1}`))).toBe(true);
 });
 
 test("a source file keeps its partition group number when a file is added", () => {

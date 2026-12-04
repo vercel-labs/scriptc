@@ -489,6 +489,36 @@
     ]
   },
   {
+    "href": "/docs/ir-format",
+    "title": "IR Input Format",
+    "headings": [
+      {
+        "text": "Envelope",
+        "id": "envelope"
+      },
+      {
+        "text": "Encoding",
+        "id": "encoding"
+      },
+      {
+        "text": "Versioning",
+        "id": "versioning"
+      },
+      {
+        "text": "Runtime ABI compatibility",
+        "id": "runtime-abi-compatibility"
+      },
+      {
+        "text": "Capabilities",
+        "id": "capabilities"
+      },
+      {
+        "text": "Fail closed",
+        "id": "fail-closed"
+      }
+    ]
+  },
+  {
     "legacy": "/how-it-works",
     "href": "/docs/how-it-works",
     "title": "How It Works",

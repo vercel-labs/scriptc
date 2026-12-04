@@ -31,8 +31,11 @@ server.listen(0, "127.0.0.1", () => {
     agent,
     headers: { "content-length": String(body.length) },
   });
+  let settleWrite!: () => void;
+  const writeSettled = new Promise<void>((resolve) => (settleWrite = resolve));
   first.write(body, (err?: Error) => {
     writeState = (err as NodeJS.ErrnoException | undefined)?.code ?? "done";
+    settleWrite();
   });
   first.end();
   first.on("error", (err: NodeJS.ErrnoException) => console.log("first error", err.code));
@@ -41,21 +44,22 @@ server.listen(0, "127.0.0.1", () => {
     res.on("end", () => {
       const second = http.get({ port, host: "127.0.0.1", path: "/after", agent }, (res2: http.IncomingMessage) => {
         res2.resume();
-        res2.on("end", () => {
-          setTimeout(() => {
-            console.log(
-              "first",
-              res.statusCode,
-              "second",
-              res2.statusCode,
-              "write",
-              writeState,
-              "connections",
-              connections,
-            );
-            agent.destroy();
-            server.close();
-          }, 50);
+        res2.on("end", async () => {
+          // The upload's callback settles after the response on a loaded
+          // host; wait for it so the summary never races the write.
+          await writeSettled;
+          console.log(
+            "first",
+            res.statusCode,
+            "second",
+            res2.statusCode,
+            "write",
+            writeState,
+            "connections",
+            connections,
+          );
+          agent.destroy();
+          server.close();
         });
       });
       second.on("error", (err: NodeJS.ErrnoException) => console.log("second error", err.code));

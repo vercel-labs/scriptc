@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-import-empty-clause-missing/main.mjs"
+ ],
+ "diags": []
+}

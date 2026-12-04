@@ -1,6 +1,7 @@
 import { dynUndefinedExpr, varRef } from "../../ir/build.js";
 import { builtinClassKind, builtinClassValue } from "./builtins/builtin-class-dyn.js";
 import * as ts from "../ts7/adapter.js";
+import { symbolIdentityValue, type ClassSymbolIdentity } from "./symbol-fields.js";
 import {
   BOOL,
   DYN,
@@ -1173,6 +1174,28 @@ export function lowerClassPrototypeData(
   // Object.create(Error.prototype)`).
   if (isErrorPrototypeValue(lowerer, expr))
     return { kind: "libCall", fn: "dyn.errorPrototype", args: [], type: DYN, loc: locOf(expr) };
+  // A standard error subclass's prototype object as a value: the stdlib unit
+  // models Error's six standard subclasses' prototypes.
+  if (
+    info.builtinError &&
+    [
+      "%TypeError",
+      "%RangeError",
+      "%SyntaxError",
+      "%ReferenceError",
+      "%EvalError",
+      "%URIError",
+    ].includes(info.def.name)
+  ) {
+    const className = info.def.name.replace(/^%/, "");
+    return {
+      kind: "libCall",
+      fn: "dyn.stdlibPrototype",
+      args: [{ kind: "strLit", value: className, type: STRING, loc: locOf(expr) }],
+      type: DYN,
+      loc: locOf(expr),
+    };
+  }
   // EventEmitter.prototype and the stream prototypes: the untyped
   // constructor's prototype object (builtin-class-dyn.ts).
   const builtinKind = builtinClassKind(info.def.name);
@@ -1364,18 +1387,21 @@ function prototypeProtectedKeys(
           loc,
         });
       } else if (name.startsWith("%symbol:")) {
-        const entries: [ts.Symbol, string][] = owner.symbolMethods ? [...owner.symbolMethods] : [];
+        const entries: [ClassSymbolIdentity, string][] = owner.symbolMethods
+          ? [...owner.symbolMethods]
+          : [];
         const entry = entries.find(([, field]) => field === name);
-        const declaration = entry ? entry[0].valueDeclaration : undefined;
-        // A CommonJS key-table property holds its key in the table's global.
-        const tableKey =
-          declaration && ts.isPropertyAssignment(declaration)
-            ? lowerer.globalsBySymbol.get(entry![0])
-            : undefined;
-        if (tableKey) {
-          keys.push({ kind: "varRef", localId: tableKey.id, type: tableKey.type, loc });
+        // The runtime symbol: the binding's global, or the registry entry the
+        // identity names (every spelling of a registry key is one property).
+        const keyValue = entry === undefined ? null : symbolIdentityValue(lowerer, entry[0], loc);
+        if (keyValue !== null) {
+          keys.push(keyValue);
           continue;
         }
+        const declaration =
+          entry === undefined || typeof entry[0] === "string"
+            ? undefined
+            : entry[0].valueDeclaration;
         if (
           !declaration ||
           !ts.isVariableDeclaration(declaration) ||

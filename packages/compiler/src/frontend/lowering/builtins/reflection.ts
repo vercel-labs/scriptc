@@ -903,6 +903,35 @@ export function lowerPrototypeReflectionCall(
   rejectPrimitiveTarget = false,
 ): IrExpr | null {
   let object = lowerer.lowerExpr(call.arguments.nodes[0]!);
+  // A generator object's prototype has no value here; the runtime refuses the
+  // edge by name, as it did before the checked-dynamic generator capsule
+  // existed (which would otherwise answer a null prototype or a wrapper).
+  if (member === "getPrototypeOf" && object.type.kind === "generator") {
+    const name = "%getPrototypeOf.generatorFence";
+    if (lowerer.liftedFnNamed(name) === undefined)
+      lowerer.liftedFns.push({
+        name,
+        params: [],
+        returnType: DYN,
+        locals: [],
+        loc,
+        body: [
+          {
+            kind: "runtimeFence",
+            code: "SC2020",
+            message: "Object.getPrototypeOf on this value is not supported yet",
+            loc,
+          },
+        ],
+      });
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: object, loc }],
+      result: { kind: "call", callee: name, args: [], type: DYN, loc },
+      type: DYN,
+      loc,
+    };
+  }
   // The runtime's getPrototypeOf refuses a built-in constructor's function
   // value when it runs (another function answers once the program has set
   // its prototype): the build names the statement (SC6015).

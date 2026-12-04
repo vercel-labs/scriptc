@@ -4355,13 +4355,11 @@ const MAX_FOLD_VISITS = 1 << 14;
 /** Per-lowering memo of folded const initializers: the same binding is
  * re-expanded at every reference, and a doubling chain would otherwise
  * refold its whole prefix each time. Successful folds only — a null can be a
- * budget answer from one call site, while the string itself is intrinsic. */
-const staticStringMemos = new WeakMap<Lowerer, Map<ts.Node, string>>();
-
+ * budget answer from one call site, while the string itself is intrinsic.
+ * It lives on the Lowerer so that typing a map by the class does not make
+ * the class a dynamic value in the compiler's own build. */
 function staticStringMemoOf(lowerer: Lowerer): Map<ts.Node, string> {
-  let memo = staticStringMemos.get(lowerer);
-  if (memo === undefined) staticStringMemos.set(lowerer, (memo = new Map()));
-  return memo;
+  return lowerer.staticStringMemos;
 }
 
 interface FoldBudget {

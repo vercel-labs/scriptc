@@ -3128,9 +3128,20 @@ static void scr_h2_on_eof(void *ctx) {
 static void scr_h2_on_eof_in(void *ctx) {
   ScrH2Session *s = ctx;
   if (s->destroyed) return;
-  /* The peer is done sending. After a graceful GOAWAY exchange this is
-   * the normal wind-down; streams still open aborted. */
+  /* The peer is done sending and can no longer carry frames: Node ends the
+   * session with its socket. Abort any open streams, then a closed session
+   * with nothing left destroys itself (kMaybeDestroy), releasing the idle
+   * timers and the socket so the process can exit. */
   scr_h2_session_abort_streams(s, 8 /* NGHTTP2_CANCEL */);
+  /* A server session the peer ended cannot carry anything more: Node ends it
+   * with the socket, so release it once the streams are settled rather than
+   * leaving its idle timers and socket to outlive the peer. A session from
+   * performServerHandshake has no Http2Server owner and keeps the old
+   * wind-down (its socket close still settles it). */
+  if (!s->destroyed && s->srv != NULL) {
+    s->closed = true;
+    scr_http2_session_destroy(s);
+  }
 }
 
 static void scr_h2_on_closed_in(void *ctx);
@@ -5737,44 +5748,49 @@ static void scr_h2_fire_server_session(ScrH2Session *sess) {
   scr_http2_session_release(sess);
 }
 
-/* The server-level idle timeout on a session's socket: the server's
- * 'timeout' listeners hear the SESSION (Node's Http2Server), and with none
- * the session is destroyed (Node's unhandled server timeout). Answering
- * handled keeps the net layer from firing the socket payload or destroying
- * the socket itself. */
 /* The server-level idle timeout fired: the server's 'timeout' listeners
  * hear the SESSION (Node's Http2Server), and with none the session is
- * destroyed (Node's unhandled server timeout). */
+ * destroyed (Node's unhandled server timeout). Node's internal session
+ * listener returns once the session is closed (a peer GOAWAY): forwarding
+ * stops then, but the session's own 'timeout' event still fires. */
 static void scr_h2_srv_fire_timeout(ScrH2Session *s) {
   if (s == NULL || s->destroyed || s->srv == NULL) return;
-  if (!s->srv_timeout_forward) return;
-  /* The server's idle timeout is one timer per session (Node fires it once
-   * and does not re-arm): the decision is consumed here, so a timer the
-   * SESSION arms afterwards (session.setTimeout) reaches only its own
-   * listeners and never the server again. */
-  s->srv_timeout_forward = false;
-  s->srv_timeout_ms = 0;
-  ScrH2SrvCtx *srv = s->srv;
-  size_t n = srv->timeout_ls.n;
-  if (n > 0) {
-    ScrNetL *snap;
-    size_t count = scr_net_ls_snapshot(&srv->timeout_ls, &snap);
-    /* Node emits the event on the SERVER (a normal-function listener sees
-     * the server as `this`) and hands it the session as the argument. */
-    ScrNetServer *server = s->sock != NULL ? scr_net_sock_server(s->sock) : NULL;
-    scr_dyn_this_push(server, SCR_DYNH_NET_SERVER);
-    for (size_t i = 0; i < count; i++) {
-      if (!scr_exc_pending())
-        ((ScrH2SessionFn)snap[i].fn)(snap[i].cb, scr_http2_session_retain(s));
-      scr_closure_release(snap[i].cb);
+  if (s->srv_timeout_forward && !s->closed) {
+    /* The server's idle timeout is one timer per session (Node fires it once
+     * and does not re-arm): the decision is consumed here, so a timer the
+     * SESSION arms afterwards (session.setTimeout) reaches only its own
+     * listeners and never the server again. */
+    s->srv_timeout_forward = false;
+    s->srv_timeout_ms = 0;
+    ScrH2SrvCtx *srv = s->srv;
+    size_t n = srv->timeout_ls.n;
+    if (n > 0) {
+      ScrNetL *snap;
+      size_t count = scr_net_ls_snapshot(&srv->timeout_ls, &snap);
+      /* Node emits the event on the SERVER (a normal-function listener sees
+       * the server as `this`) and hands it the session as the argument. */
+      ScrNetServer *server = s->sock != NULL ? scr_net_sock_server(s->sock) : NULL;
+      scr_dyn_this_push(server, SCR_DYNH_NET_SERVER);
+      for (size_t i = 0; i < count; i++) {
+        if (!scr_exc_pending())
+          ((ScrH2SessionFn)snap[i].fn)(snap[i].cb, scr_http2_session_retain(s));
+        scr_closure_release(snap[i].cb);
+      }
+      scr_dyn_this_pop();
+      free(snap);
     }
-    scr_dyn_this_pop();
-    free(snap);
+    /* the count is the one taken before firing: a once listener that just ran
+     * was a listener, so the timeout was handled (Node destroys only when no
+     * listener exists) */
+    if (!scr_exc_pending() && n == 0) scr_http2_session_destroy(s);
   }
-  /* the count is the one taken before firing: a once listener that just ran
-   * was a listener, so the timeout was handled (Node destroys only when no
-   * listener exists) */
-  if (!scr_exc_pending() && n == 0) scr_http2_session_destroy(s);
+#ifdef __APPLE__
+  /* Darwin's server.timeout rides the runtime timer loop instead of the
+   * net socket's idle timer, so deliver the session 'timeout' event here,
+   * after the internal server decision (Node's sessionOnTimeout listener
+   * runs first). */
+  if (!scr_exc_pending()) scr_net_fire0_this(&s->timeout_ls, s, SCR_DYNH_H2_SESSION);
+#endif
 }
 
 static bool scr_h2_srv_socket_timeout(void *ctx) {
@@ -5804,7 +5820,7 @@ static void scr_h2_srv_timeout_arm(ScrH2Session *s, double ms) {
     s->srv_timeout_handle = 0;
   }
   s->srv_timeout_ms = ms > 0 ? ms : 0;
-  if (!(ms > 0) || s->destroyed || s->closed) return;
+  if (!(ms > 0) || s->destroyed) return;
   ScrClosure *tick = scr_closure_new((void *)&scr_h2_srv_timeout_tick, 1);
   tick->caps[0] = scr_box_new_obj(scr_http2_session_retain_v, scr_http2_session_release_v, NULL);
   scr_box_set_ref(tick->caps[0], scr_http2_session_retain(s));

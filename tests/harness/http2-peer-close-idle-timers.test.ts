@@ -6,9 +6,10 @@
  * against the suite's Node (24.22.1 on the pinned lanes). The corpus
  * differential also compares both programs under Node and the native binary.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
+import * as net from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
@@ -37,6 +38,51 @@ async function compileProgram(program: string): Promise<{ binary: string; file: 
     throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
   }
   return { binary: result.binaryPath, file };
+}
+
+/** Run a server fixture, send a raw net peer's HTTP/2 preface and FIN, and
+ * resolve when the process exits; the fixture closes its server from the
+ * session 'close' event, so a session the peer left alive keeps it up. */
+async function peerFinExit(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+): Promise<{ code: number | null; stdout: string }> {
+  const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
+  child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
+  const port = await new Promise<number>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no PORT line: ${stdout}${stderr}`)), 10_000);
+    const check = (): void => {
+      const match = /PORT (\d+)/.exec(stdout);
+      if (match !== null) {
+        clearTimeout(timer);
+        child.stdout.off("data", check);
+        resolve(Number(match[1]));
+      }
+    };
+    child.stdout.on("data", check);
+    check();
+  });
+  const peer = net.connect(port, "127.0.0.1", () => {
+    peer.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    setTimeout(() => peer.end(), 30);
+  });
+  peer.on("error", () => {});
+  const code = await new Promise<number | null>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`server did not exit (${stdout}${stderr})`));
+    }, timeoutMs);
+    child.on("close", (exitCode) => {
+      clearTimeout(timer);
+      peer.destroy();
+      resolve(exitCode);
+    });
+  });
+  return { code, stdout };
 }
 
 describe("http2 idle timers", () => {
@@ -76,6 +122,68 @@ describe("http2 idle timers", () => {
       // Node 24.22.1: calling close, session timeout, ending stream, client end.
       expect(node.stdout).toContain("session timeout");
       expect(run.stdout).toBe(node.stdout);
+    },
+  );
+
+  test(
+    "a peer GOAWAY with an unfinished upload keeps the session timeout (Node 24.22.1 row)",
+    { timeout: 120_000 },
+    async () => {
+      const { binary, file } = await compileProgram(
+        "tests/corpus/http2-goaway-unfinished-upload-timeout.ts",
+      );
+      const [run, node] = await Promise.all([
+        execFileAsync(binary, [], { timeout: 20_000, maxBuffer: 16 * 1024 * 1024 }),
+        execFileAsync(process.execPath, ["--experimental-strip-types", file], {
+          timeout: 20_000,
+          maxBuffer: 16 * 1024 * 1024,
+        }),
+      ]);
+      // Node 24.22.1: the session timeout still fires; the server timeout does not.
+      expect(node.stdout).toContain("session timeout");
+      expect(node.stdout).not.toContain("server timeout");
+      expect(run.stdout).toBe(node.stdout);
+    },
+  );
+
+  test(
+    "a peer FIN with no streams releases the session promptly (Node 24.22.1 row)",
+    { timeout: 120_000 },
+    async () => {
+      const { binary, file } = await compileProgram(
+        "tests/corpus/http2-peer-fin-no-streams-released.ts",
+      );
+      const [run, node] = await Promise.all([
+        execFileAsync(binary, [], { timeout: 20_000, maxBuffer: 16 * 1024 * 1024 }),
+        execFileAsync(process.execPath, ["--experimental-strip-types", file], {
+          timeout: 20_000,
+          maxBuffer: 16 * 1024 * 1024,
+        }),
+      ]);
+      expect(node.stdout).toContain("destroyed=true");
+      expect(run.stdout).toBe(node.stdout);
+    },
+  );
+
+  test(
+    "a peer FIN with no streams lets the server process exit promptly (Node 24.22.1 row)",
+    { timeout: 120_000 },
+    async () => {
+      const { binary } = await compileProgram("tests/fixtures/http2/peer-fin-server-exit.ts");
+      const native = await peerFinExit(binary, [], 10_000);
+      const node = await peerFinExit(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          join(repoRoot, "tests/fixtures/http2/peer-fin-server-exit.ts"),
+        ],
+        10_000,
+      );
+      expect(native.code).toBe(0);
+      expect(native.stdout).toContain("server closed");
+      expect(node.code).toBe(0);
+      const stripPort = (out: string): string => out.replace(/PORT \d+/g, "PORT");
+      expect(stripPort(native.stdout)).toBe(stripPort(node.stdout));
     },
   );
 });

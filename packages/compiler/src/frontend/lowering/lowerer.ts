@@ -5524,6 +5524,11 @@ export class Lowerer {
    * reads `this` or `super`: each checks its receiver on every call, even
    * when no read of the receiver is left in the method's lowered body. */
   readonly receiverReadingMethodValues = new Set<string>();
+  /** Lifted closures that never read the call receiver (their lowered body
+   * has no `this` lookup; an arrow captures a lexical one instead). A
+   * signature adapter may call such a value without a receiver, which keeps
+   * the adapter static. */
+  readonly callReceiverFreeFunctions = new Set<string>();
   /** The method value adapters built for an island's method table with the
    * exact-return variant (`%method.value:…exact`). Their name carries a
    * `.exact` suffix, which a method the source names `exact` also produces
@@ -6708,6 +6713,7 @@ export class Lowerer {
       mapTable("inspectHelpers", this.inspectHelpers),
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
       setTable("receiverReadingMethodValues", this.receiverReadingMethodValues),
+      setTable("callReceiverFreeFunctions", this.callReceiverFreeFunctions),
       setTable("exactReturnMethodValues", this.exactReturnMethodValues),
       setTable("freshClosureAdapters", this.freshClosureAdapters),
       setTable("islandResultLambdas", this.islandResultLambdas),
@@ -21048,7 +21054,12 @@ export class Lowerer {
     // conversions per call. Runs after the specialized adapters above so
     // their pointed shapes keep winning.
     if (expected.kind === "func" && expr.type.kind === "func" && !typeEquals(expr.type, expected)) {
-      const adapter = this.funcCoerceAdapter(expr.type, expected, expr.loc);
+      const adapter = this.funcCoerceAdapter(
+        expr.type,
+        expected,
+        expr.loc,
+        this.callReceiverFreeValue(expr),
+      );
       if (adapter) return adaptedFunction(adapter, expr, expected, expr.loc);
     }
     // Derived-into-base widening: a legal implicit upcast (prefix layout —
@@ -21645,8 +21656,23 @@ export class Lowerer {
     fromT: IrType & { kind: "func" },
     toT: IrType & { kind: "func" },
     loc: SrcLoc,
+    receiverless = false,
   ): string | null {
-    return funcCoerceAdapter(this, fromT, toT, loc);
+    return funcCoerceAdapter(this, fromT, toT, loc, receiverless);
+  }
+
+  /** Whether the function value `expr` is known to ignore its call
+   * receiver: a closure whose lifted body never reads `this`, or an
+   * immutable local of the function being lowered holding exactly that
+   * closure. */
+  callReceiverFreeValue(expr: IrExpr): boolean {
+    const fnName =
+      expr.kind === "closure"
+        ? expr.fnName
+        : expr.kind === "varRef"
+          ? this.ctx.localClosureFunctions.get(expr.localId)
+          : undefined;
+    return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
   }
 
   namespacePromiseFnAdapter(

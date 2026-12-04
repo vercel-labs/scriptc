@@ -2294,13 +2294,28 @@ function dynTupleRestReadMayBeAbsent(lowerer: Lowerer, expr: ts.ElementAccessExp
  * is the string "undefined". */
 function lowerRecordPropertyKey(lowerer: Lowerer, key: IrExpr, node: ts.Expression): IrExpr {
   if (key.type.kind === "union" && lowerer.dynConvertible(key.type)) {
-    return {
-      kind: "libCall",
-      fn: "dyn.toStringCoerce",
-      args: [lowerer.coerceInto(node, key, DYN)],
-      type: STRING,
-      loc: key.loc,
-    };
+    // A key whose arms all have a static ToString (a runtime-optional
+    // string gains an undefined arm, an array element read gains one too)
+    // converts through the per-union formatter instead of the dynamic
+    // tier. Object/array arms still need the runtime's ToPropertyKey.
+    const arms = lowerer.unions.get(key.type.unionId)?.arms ?? [];
+    const staticArms = arms.every(
+      (arm) =>
+        arm.kind === "string" ||
+        arm.kind === "f64" ||
+        arm.kind === "bool" ||
+        arm.kind === "bigint" ||
+        isUnitType(arm),
+    );
+    if (!staticArms)
+      return {
+        kind: "libCall",
+        fn: "dyn.toStringCoerce",
+        args: [lowerer.coerceInto(node, key, DYN)],
+        type: STRING,
+        loc: key.loc,
+      };
+    return lowerer.ensureString(key, node);
   }
   if (
     key.type.kind === "f64" ||

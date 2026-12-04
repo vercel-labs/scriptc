@@ -1562,6 +1562,9 @@ static void scr_h2_dc_close(ScrH2Stream *st) {
  * (Node's _final runs inside end()), after the pending flush otherwise. */
 static void scr_h2_dc_close_end(ScrH2Stream *st) {
   if (!st->sess->client || st->dc_ended) return;
+  /* A request the session could not open never reaches its writable: Node
+   * publishes no bodySent for it (its destroy publishes close then error). */
+  if (st->doomed) return;
   st->dc_ended = true;
   if (!st->sess->connected) return;
   if (!st->dc_write_inflight && st->dc_queue == NULL) {
@@ -2908,6 +2911,9 @@ static void scr_h2_session_fail_deferred(ScrH2Session *s) {
      * instead of taking the fatal path; only a raw stream nobody listens to
      * is fatal, as on the stream's own error path. */
     scr_h2_err_override = e;
+    /* Node's destroy publishes the error channel ahead of the 'error'
+     * listeners; the close channel went out as the close began above. */
+    scr_h2_dc_publish_error(st, m);
     scr_h2_iter_error(st, m);
     if (st->err_ls.n > 0 ||
         (st->compat_req == NULL && st->compat_res == NULL && st->iter == NULL)) {
@@ -6720,16 +6726,63 @@ static void scr_h2_session_flush_deferred(ScrH2Session *s) {
 
 static void scr_h2_doomed_tick(ScrClosure *cb);
 
+/* The header object Node's client exposes for a request: the caller's
+ * headers with the pseudo set filled in from the session's defaults. It is
+ * the `sentHeaders` readback and the `created` message's headers, and Node
+ * uses the same object for a request whose session cannot open a stream. */
+static ScrDyn *scr_h2_request_headers_dom(ScrH2Session *s, ScrArr *pairs /*borrowed, nullable*/) {
+  ScrStr *method = scr_h2_pairs_pseudo(pairs, ":method");
+  ScrStr *path = scr_h2_pairs_pseudo(pairs, ":path");
+  ScrStr *scheme = scr_h2_pairs_pseudo(pairs, ":scheme");
+  ScrStr *authority = scr_h2_pairs_pseudo(pairs, ":authority");
+  ScrStr *protocol = scr_h2_pairs_pseudo(pairs, ":protocol");
+  bool plain_connect = method != NULL && scr_h2_name_is(method, "CONNECT") && protocol == NULL;
+  const char *def_scheme = s->sock != NULL && scr_net_sock_encrypted(s->sock) ? "https" : "http";
+  ScrArr *sent = scr_arr_new(SCR_ELEM_STR, 8);
+  scr_arr_push_ref(sent, scr_str_new(":method", 7));
+  scr_arr_push_ref(sent, method != NULL ? scr_str_retain(method) : scr_str_new("GET", 3));
+  scr_arr_push_ref(sent, scr_str_new(":authority", 10));
+  scr_arr_push_ref(sent, authority != NULL
+                            ? scr_str_retain(authority)
+                            : scr_str_new(s->authority != NULL ? s->authority : "",
+                                          s->authority_len));
+  if (!plain_connect) {
+    scr_arr_push_ref(sent, scr_str_new(":scheme", 7));
+    scr_arr_push_ref(sent, scheme != NULL ? scr_str_retain(scheme)
+                                          : scr_str_new(def_scheme, strlen(def_scheme)));
+    scr_arr_push_ref(sent, scr_str_new(":path", 5));
+    scr_arr_push_ref(sent, path != NULL ? scr_str_retain(path) : scr_str_new("/", 1));
+  }
+  size_t npairs = pairs != NULL ? (size_t)scr_arr_len(pairs) : 0;
+  for (size_t i = 0; i < npairs; i++) scr_arr_push_ref(sent, scr_arr_get_ref(pairs, (double)i));
+  ScrDyn *headers = scr_h2_pairs_to_dom(sent, 0);
+  scr_arr_release(sent);
+  if (method) scr_str_release(method);
+  if (path) scr_str_release(path);
+  if (scheme) scr_str_release(scheme);
+  if (authority) scr_str_release(authority);
+  if (protocol) scr_str_release(protocol);
+  return headers;
+}
+
 /* A request a session that can no longer open streams answers on the
  * returned stream: Node keeps the session-state failure out of the call for
  * exactly this reason (a retry from a stream's error handler must not
  * throw), then destroys the stream on the next tick with the error and a
  * close at rst 2. */
-static ScrH2Stream *scr_h2_request_doomed(ScrH2Session *s, bool destroyed) {
+static ScrH2Stream *scr_h2_request_doomed(ScrH2Session *s, bool destroyed,
+                                           ScrArr *pairs /*borrowed, nullable*/) {
   ScrH2Stream *st = scr_h2_stream_new(s, 0);
   st->doomed = true;
   st->doomed_destroyed = destroyed;
   st->deferred = true; /* nothing of it reaches the wire */
+  /* Node's request() publishes created at the end of the call even though
+   * the session can no longer open a stream; the message carries the
+   * caller's headers, and the destroy it schedules publishes close and
+   * error. */
+  ScrDyn *headers = scr_h2_request_headers_dom(s, pairs);
+  scr_h2_dc_publish_headers(SCR_H2_DC_CLIENT_CREATED, st, headers);
+  scr_dyn_release(headers);
   ScrClosure *cb = scr_closure_new((void *)&scr_h2_doomed_tick, 1);
   cb->caps[0] = scr_box_new_obj(scr_http2_stream_retain_v, scr_http2_stream_release_v, NULL);
   scr_box_set_ref(cb->caps[0], scr_http2_stream_retain(st));
@@ -6753,6 +6806,11 @@ static void scr_h2_doomed_tick(ScrClosure *cb) {
   ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
   scr_error_set_code(e, code);
   scr_h2_err_override = e;
+  /* Node's destroy publishes the close channel as the close begins and the
+   * error channel ahead of the 'error' listeners; this deferred destroy is
+   * the whole of the stream's life, so it owes both. */
+  scr_h2_dc_close(st);
+  scr_h2_dc_publish_error(st, m);
   /* An async iterator is Node's internal error listener while the loop
    * reads, so a stream read with for await rejects its pending next()
    * instead of taking the unhandled 'error' path. This deferred error is
@@ -6785,7 +6843,7 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
      * a session whose streams are all gone reports the same state a
      * destroyed session does; one that still carries a stream is only
      * closed. */
-    return scr_h2_request_doomed(s, s->destroyed || s->nstreams == 0);
+    return scr_h2_request_doomed(s, s->destroyed || s->nstreams == 0, pairs);
   }
   if (!scr_h2_regular_names_valid(pairs)) return NULL; /* no stream was created */
   ScrStr *method = scr_h2_pairs_pseudo(pairs, ":method");
@@ -6858,29 +6916,8 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
     st->slot_held = true;
   }
   /* sentHeaders reads back the request block Node would have sent. */
-  {
-    const char *def_scheme = s->sock != NULL && scr_net_sock_encrypted(s->sock) ? "https" : "http";
-    ScrArr *sent = scr_arr_new(SCR_ELEM_STR, 8);
-    scr_arr_push_ref(sent, scr_str_new(":method", 7));
-    scr_arr_push_ref(sent, method != NULL ? scr_str_retain(method) : scr_str_new("GET", 3));
-    scr_arr_push_ref(sent, scr_str_new(":authority", 10));
-    scr_arr_push_ref(sent, authority != NULL
-                              ? scr_str_retain(authority)
-                              : scr_str_new(s->authority != NULL ? s->authority : "",
-                                            s->authority_len));
-    if (!plain_connect) {
-      scr_arr_push_ref(sent, scr_str_new(":scheme", 7));
-      scr_arr_push_ref(sent, scheme != NULL ? scr_str_retain(scheme)
-                                            : scr_str_new(def_scheme, strlen(def_scheme)));
-      scr_arr_push_ref(sent, scr_str_new(":path", 5));
-      scr_arr_push_ref(sent, path != NULL ? scr_str_retain(path) : scr_str_new("/", 1));
-    }
-    size_t npairs = pairs != NULL ? (size_t)scr_arr_len(pairs) : 0;
-    for (size_t i = 0; i < npairs; i++) scr_arr_push_ref(sent, scr_arr_get_ref(pairs, (double)i));
-    if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
-    st->sent_headers_dom = scr_h2_pairs_to_dom(sent, 0);
-    scr_arr_release(sent);
-  }
+  if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
+  st->sent_headers_dom = scr_h2_request_headers_dom(s, pairs);
   st->want_trailers = wait_trailers;
   ScrH2Buf block = {0};
   scr_h2_hpack_encode(&block, ":method", 7, method ? method->data : "GET", method ? method->len : 3);

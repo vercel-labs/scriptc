@@ -687,14 +687,44 @@ function lowerStaticColorMethod(
   };
 }
 
-/** Method calls on a std IN stream VALUE (an alias or parameter of
- * process.stdin). The runtime's stdin surface takes no receiver: there is
- * one stdin, so the lowering dispatches to the same lib calls the spelled
- * `process.stdin.m(...)` uses. Null for a member this does not cover. */
+/** Evaluate a stdin-typed receiver expression before the native stdin call.
+ * Node evaluates the receiver (and so runs an authorizing helper's throw or a
+ * getter) even though the runtime operation addresses fd 0. Only a plain
+ * process.stdin member read is side-effect free and skipped. */
 function lowerStdinValueCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
   access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  const statements: IrStmt[] = [];
+  let receiver: IrExpr | null = null;
+  if (processStreamMemberOf(lowerer, access.expression) !== "stdin") {
+    const value = lowerer.lowerExpr(access.expression);
+    const loc = locOf(access.expression);
+    const slot = lowerer.declareHiddenLocal("%stdinReceiver", value.type);
+    statements.push({ kind: "varDecl", localId: slot.id, init: value, loc });
+    receiver = varRef(slot.id, value.type, loc);
+  }
+  const lowered = lowerStdinValueCallBody(lowerer, call, access, receiver);
+  if (lowered === null || statements.length === 0) return lowered;
+  return {
+    kind: "seqExpr",
+    stmts: statements,
+    result: lowered,
+    type: lowered.type,
+    loc: locOf(call),
+  };
+}
+
+/** Method calls on a std IN stream VALUE (an alias or parameter of
+ * process.stdin). The runtime's stdin surface takes no receiver: there is
+ * one stdin, so the lowering dispatches to the same lib calls the spelled
+ * `process.stdin.m(...)` uses. Null for a member this does not cover. */
+function lowerStdinValueCallBody(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  receiver: IrExpr | null,
 ): IrExpr | null {
   const name = access.name.text;
   const loc = locOf(call);
@@ -716,7 +746,7 @@ function lowerStdinValueCall(
       // exactly as the spelled process.stdin.setEncoding does.
       return {
         kind: "dynInvoke",
-        recv: lowerer.coerceToExpected(lowerer.lowerExpr(access.expression), DYN),
+        recv: lowerer.coerceToExpected(receiver ?? lowerer.lowerExpr(access.expression), DYN),
         method: "setEncoding",
         calleeName: ts.getTextOfNode(call.expression),
         args: [lowerer.coerceToExpected(strLit(encoding, loc), DYN)],
@@ -836,7 +866,7 @@ function lowerStdinValueCall(
       return null;
     return {
       kind: "dynInvoke",
-      recv: lowerer.coerceToExpected(lowerer.lowerExpr(access.expression), DYN),
+      recv: lowerer.coerceToExpected(receiver ?? lowerer.lowerExpr(access.expression), DYN),
       method: name === "removeListener" ? "removeListener" : name === "addListener" ? "on" : "off",
       calleeName: ts.getTextOfNode(call.expression),
       args: args.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),

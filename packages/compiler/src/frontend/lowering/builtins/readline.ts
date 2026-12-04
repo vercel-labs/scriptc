@@ -1270,13 +1270,20 @@ function streamFromDyn(lowerer: Lowerer, node: ts.Expression, output: boolean): 
 }
 
 /** The interface's input: process.stdin (null) or a readable stream. */
-function lowerInput(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
+function lowerInput(lowerer: Lowerer, node: ts.Expression, pre: IrStmt[]): IrExpr | null {
   // The process stdin, spelled `process.stdin` or bound by an import from
   // node:process (`const { stdin } = require("node:process")`): the
   // interface reads the descriptor the runtime holds.
   if (processStreamMemberOf(lowerer, node) === "stdin") return null;
-  // An alias or parameter of process.stdin names the same descriptor.
-  if (isStdinStreamValue(lowerer, node)) return null;
+  // An alias or parameter of process.stdin names the same descriptor, but
+  // the expression still evaluates: an authorizing helper's throw (or a
+  // getter's) happens before Node reads the descriptor.
+  if (isStdinStreamValue(lowerer, node)) {
+    const value = lowerer.lowerExpr(node);
+    const slot = lowerer.declareHiddenLocal("%rlInput", value.type);
+    pre.push({ kind: "varDecl", localId: slot.id, init: value, loc: locOf(node) });
+    return null;
+  }
   const v = streamFromDyn(lowerer, node, false);
   const info = v.type.kind === "object" ? lowerer.classes.get(v.type.className) : undefined;
   const sides = streamSidesOf(lowerer, info);
@@ -1459,7 +1466,7 @@ export function lowerReadlineCreateCall(
         "pass createInterface(input, output, completer, terminal) or one options object",
       );
     }
-    input = lowerInput(lowerer, optsNode);
+    input = lowerInput(lowerer, optsNode, pre);
     if (argNodes[1] !== undefined) output = lowerOutput(lowerer, argNodes[1]);
     const completerNode = argNodes[2];
     if (
@@ -1502,7 +1509,7 @@ export function lowerReadlineCreateCall(
         return lowerer.lowerExprExpecting(value, F64);
       };
       if (member === "input") {
-        input = lowerInput(lowerer, value);
+        input = lowerInput(lowerer, value, pre);
         sawInput = true;
       } else if (member === "output") {
         output = lowerOutput(lowerer, value);

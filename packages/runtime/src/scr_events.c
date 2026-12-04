@@ -1227,6 +1227,10 @@ static const char *const scr_stdio_names[] = {
 };
 static SCR_TL ScrDyn *scr_stdio_methods[STDIO_METHOD_COUNT];
 static SCR_TL bool scr_stdio_initialized;
+/* The static resize registration stores listeners in this registry without
+ * boxing a stream through scr_process_stdio, which sets initialized. Keep a
+ * second live flag so exit-time cleanup frees that registry in every thread. */
+static SCR_TL bool scr_stdio_registry_live;
 
 static ScrDyn *scr_stdio_refusal(const char *name) {
   char message[192];
@@ -1544,6 +1548,7 @@ static ScrDyn *scr_stdio_static_resize_adapter(ScrClosure *cb, ScrDyn *const *ar
 }
 
 void scr_stdio_on_resize_static(double fd, ScrClosure *cb /*moves*/, bool once) {
+  scr_stdio_registry_live = true;
   ScrStdio *stream = &scr_stdio_streams[fd == 2 ? 2 : 1];
   ScrDyn *listener = scr_dyn_new_func(cb, scr_stdio_static_resize_adapter, 0, "", "");
   scr_stdio_resize_listener(stream, listener, false, once);
@@ -2002,6 +2007,7 @@ static void scr_stdio_cleanup(void) {
   scr_dyn_release(scr_stdio_console_handler);
   scr_stdio_console_handler = NULL;
   scr_stdio_initialized = false;
+  scr_stdio_registry_live = false;
 }
 
 static void *scr_stdio_retain(void *ptr) { return ptr; }
@@ -2740,7 +2746,7 @@ static void scr_events_cleanup_atexit(void) {
   scr_stdin_settle_done();
   scr_stdin_drop_listeners();
   scr_stdin_drop_held();
-  if (scr_stdio_initialized) scr_stdio_cleanup();
+  if (scr_stdio_initialized || scr_stdio_registry_live) scr_stdio_cleanup();
 }
 
 void scr_events_install(void) {

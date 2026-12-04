@@ -108,6 +108,7 @@ typedef struct ScrWs {
  * network callbacks below). */
 static void scr_ws_on_data(void *ctx, const char *buf, size_t n);
 static void scr_ws_on_eof(void *ctx);
+static bool scr_ws_on_sock_err(void *ctx, ScrStr *msg);
 static size_t scr_ws_send_frame(ScrWs *ws, int opcode, const unsigned char *payload,
                                 size_t length);
 
@@ -126,6 +127,9 @@ static void scr_ws_destroy_socket(ScrWs *ws) {
   if (ws->sock == NULL) return;
   ScrNetSocket *sock = ws->sock;
   ws->sock = NULL;
+  /* The WebSocket is about to be freed; no native callback may still hold
+   * its ctx when the socket's teardown reports an error. */
+  scr_net_sock_set_native_events(sock, NULL, NULL);
   scr_net_sock_clear_native_reader(sock);
   scr_net_sock_destroy(sock);
   scr_net_sock_release(sock);
@@ -826,6 +830,9 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
    * settles; scr_ws_destroy_socket breaks the ws->sock edge on teardown. */
   scr_net_sock_adopt_native_reader(ws->sock, scr_ws_on_data, scr_ws_on_eof, scr_ws_on_eof,
                                    scr_ws_retain_v(ws), scr_ws_release_v);
+  /* adopt_native_reader moved native_ctx to the WebSocket; the inherited
+   * HTTP error/timeout callbacks would still cast that ctx to ScrHttpConn. */
+  scr_net_sock_set_native_events(ws->sock, NULL, &scr_ws_on_sock_err);
   ws->ready_state = SCR_WS_OPEN;
   scr_ws_emit_type(ws, "open");
   if (head != NULL && head->len > 0) scr_ws_on_data(ws, (const char *)head->data, (size_t)head->len);
@@ -875,6 +882,22 @@ static void scr_ws_on_eof(void *ctx) {
   scr_ws_retain_v(ws);
   scr_ws_on_eof_impl(ws);
   scr_ws_release_v(ws);
+}
+
+/* The socket's error owner after the upgrade. The HTTP client's native error
+ * callback expects its ScrHttpConn as the context; the socket's native_ctx is
+ * now the ScrWs, so that callback would read a ScrHttpConn out of a WebSocket
+ * (a heap-buffer-overflow and a type confusion). The WebSocket owns the
+ * socket's error story: a transport error fails it exactly like an unclean
+ * peer close, and is consumed here. */
+static bool scr_ws_on_sock_err(void *ctx, ScrStr *msg) {
+  (void)msg; /* the socket error is borrowed; the fail path reports its own */
+  ScrWs *ws = ctx;
+  if (ws == NULL) return true;
+  scr_ws_retain_v(ws);
+  scr_ws_fail(ws);
+  scr_ws_release_v(ws);
+  return true;
 }
 
 /* ── the member surface ────────────────────────────────────────────── */

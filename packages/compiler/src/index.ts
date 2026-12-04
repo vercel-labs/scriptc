@@ -2848,6 +2848,11 @@ async function compileLibraryNative(
   // archive must carry the same flag or the installer is not defined for an
   // embedder to link.
   if (features.assertIfErrorDyn === true) archiveOptions.assertIfErrorDyn = true;
+  // A dynamic record cast adopts through scr_decl_adopt.c and an instanceof
+  // on a checked-dynamic value walks scr_dyn_class_test.c; the archive must
+  // carry both units or the embedder's link fails on the symbols.
+  if (features.declAdopt === true) archiveOptions.declAdopt = true;
+  if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);

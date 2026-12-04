@@ -3658,6 +3658,9 @@ export class Lowerer {
   readonly checker: ts.TypeChecker;
   readonly diags: ScrDiagnostic[] = [];
   readonly fnSigsBySymbol = new Map<ts.Symbol, FnSig>();
+
+  /** The folded static-string memo this lowering pass fills (lower-exprs.ts). */
+  readonly staticStringMemos = new Map<ts.Node, string>();
   /** Per file: whether it assigns `exports` and `module.exports`
    * (cjs-exports-object.ts). */
   readonly cjsExportsAssignments = new Map<
@@ -7112,6 +7115,9 @@ export class Lowerer {
     "programSourceFiles",
     "classHierarchyCache",
     "nanCodedReads",
+    // The folded static-string memo: a per-lowering cache of fold results,
+    // recomputed when asked; a replay folds what its units need again.
+    "staticStringMemos",
     "mentionsProcessVersions",
     "createsWrappers",
     "memberReceivers",

@@ -60,6 +60,7 @@ import {
 import { foldedStringKeyOf, lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { builtinConstantsEsmNamespace } from "./lower-builtin-values.js";
 import { noteEventListeners } from "./lower-event-target.js";
+import { abortHandleOf, isStdlibEventTargetReceiver } from "./builtins/abort-signal.js";
 import { PoisonError, newFnCtx, own } from "./lowerer.js";
 import { builtinCalleeName, refuseWrittenBuiltin } from "./lower-calls.js";
 import { node24FetchCompatProfile, staticFetchMembers } from "../../compat/fetch-profile.js";
@@ -1667,24 +1668,47 @@ export function lowerStaticFetchCompanionCall(
             loc,
           }),
         );
-      case "any":
-        if (call.arguments.nodes[0] && ts.isSpreadElement(call.arguments.nodes[0])) {
-          return null;
+      case "any": {
+        const first = call.arguments.nodes[0];
+        if (first && ts.isSpreadElement(first)) return null;
+        // An array literal of signals crosses as a native array of dyn
+        // elements; a generic iterable keeps the checked-dynamic sequence
+        // path (a declared AbortSignal[] maps to the checked-dynamic array
+        // representation itself).
+        let sparseLiteral = false;
+        if (first && ts.isArrayLiteralExpression(first)) {
+          for (const element of first.elements.nodes) {
+            if (ts.isSpreadElement(element) || ts.isOmittedExpression(element))
+              sparseLiteral = true;
+          }
+        }
+        if (first && ts.isArrayLiteralExpression(first) && !sparseLiteral) {
+          return staticCallWithSurplusArgs(
+            lowerer,
+            call,
+            lowerer.lowerExprExpecting(first, arrayOf(DYN)),
+            (value) => ({
+              kind: "libCall",
+              fn: "abort.anyArray",
+              args: [value],
+              type: DYN,
+              loc,
+            }),
+          );
         }
         return staticCallWithSurplusArgs(
           lowerer,
           call,
-          call.arguments.nodes[0]
-            ? lowerer.lowerExprExpecting(call.arguments.nodes[0], DYN)
-            : dynUndefinedExpr(loc),
-          (first) => ({
+          first ? lowerer.lowerExprExpecting(first, DYN) : dynUndefinedExpr(loc),
+          (value) => ({
             kind: "libCall",
             fn: "abort.any",
-            args: [first],
+            args: [value],
             type: DYN,
             loc,
           }),
         );
+      }
       default:
         return null;
     }
@@ -1808,13 +1832,11 @@ export function lowerStaticAbortControllerCall(
     "abort",
     receiver,
     args,
-    (receiverRef, argumentRefs) => ({
-      kind: "dynInvoke",
-      recv: receiverRef,
-      method: "abort",
-      calleeName: ts.getTextOfNode(access),
-      args: argumentRefs,
-      type: DYN,
+    (receiverRef, [reason]) => ({
+      kind: "libCall",
+      fn: "abort.controllerAbort",
+      args: [receiverRef, reason!],
+      type: VOID,
       loc,
     }),
   );
@@ -1927,10 +1949,14 @@ export function lowerStaticReadableStreamCancelCall(
   );
 }
 
-/** AbortSignal retains listener object identity for duplicate detection and
- * removeEventListener(). Functions already box by closure identity; mutable
- * record/array/bytes listeners need the same live capsule used by stream
- * chunks so repeated crossings still denote one EventListener object. */
+/** The EventTarget surface AbortSignal inherits, plus throwIfAborted, on a
+ * typed signal. The signal keeps its checked-dynamic handle (identity,
+ * listener state, reason), but the fixed declared members lower to typed
+ * native calls: the runtime checks the receiver and runs the same event
+ * engine. Listeners keep their JavaScript identity — functions box by
+ * closure identity and mutable record/array/bytes listeners cross as live
+ * capsules — so duplicate detection and removeEventListener still match
+ * Node. */
 export function lowerStaticAbortSignalListenerCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -1938,49 +1964,99 @@ export function lowerStaticAbortSignalListenerCall(
   const access = call.expression;
   if (
     call.questionDotToken ||
-    call.arguments.nodes.length < 2 ||
     call.arguments.nodes.some((arg) => ts.isSpreadElement(arg)) ||
     (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) ||
-    access.questionDotToken
+    (access.questionDotToken && !lowerer.chainHandled.has(access))
   ) {
     return null;
   }
   const member = staticResponseMemberName(lowerer, access);
-  if (member !== "addEventListener" && member !== "removeEventListener") {
-    return null;
+  if (member === null) return null;
+  const handle = abortHandleOf(lowerer, access.expression);
+  const plainTarget = handle === null && isStdlibEventTargetReceiver(lowerer, access.expression);
+  if (handle !== "AbortSignal" && !plainTarget) return null;
+  const args = call.arguments.nodes;
+  // A plain EventTarget keeps its checked-dynamic dispatch: the listener
+  // object's identity is the only thing the native EventTarget engine needs
+  // from the call, and the runtime resolves the remaining method surface.
+  if (plainTarget) {
+    if ((member !== "addEventListener" && member !== "removeEventListener") || args.length < 2) {
+      return null;
+    }
+    const recv = lowerer.lowerExpr(access.expression);
+    if (recv.type.kind !== "dyn") return null;
+    const loc = locOf(call);
+    noteEventListeners(lowerer, loc);
+    const values = args.map((arg, index) =>
+      index === 1 ? lowerLiveWebValue(lowerer, arg) : lowerer.lowerExprExpecting(arg, DYN),
+    );
+    return lowerStaticFixedFetchMethodCall(
+      lowerer,
+      call,
+      access,
+      member,
+      recv,
+      values,
+      (receiver, argumentRefs) => ({
+        kind: "dynInvoke",
+        recv: receiver,
+        method: member,
+        calleeName: ts.getTextOfNode(access),
+        args: argumentRefs,
+        type: DYN,
+        loc,
+      }),
+    );
   }
-  const receiverTs = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(access.expression));
-  const symbol = receiverTs.getAliasSymbol() ?? receiverTs.getSymbol();
   if (
-    ((symbol === undefined || ts.symbolName(symbol) !== "AbortSignal") &&
-      (symbol === undefined || ts.symbolName(symbol) !== "EventTarget")) ||
-    !symbol.declarations.some(
-      (d) => ts.isInterfaceDeclaration(d) && lowerer.isStdlibFile(ts.getSourceFileOfNode(d)),
-    )
+    ((member === "addEventListener" || member === "removeEventListener") &&
+      (args.length < 2 || args.length > 3)) ||
+    (member === "dispatchEvent" && args.length !== 1) ||
+    (member === "throwIfAborted" && args.length !== 0) ||
+    (member !== "addEventListener" &&
+      member !== "removeEventListener" &&
+      member !== "dispatchEvent" &&
+      member !== "throwIfAborted")
   ) {
     return null;
   }
   const recv = lowerer.lowerExpr(access.expression);
   if (recv.type.kind !== "dyn") return null;
   const loc = locOf(call);
-  noteEventListeners(lowerer, loc);
-  const args = call.arguments.nodes.map((arg, index) =>
-    index === 1 ? lowerLiveWebValue(lowerer, arg) : lowerer.lowerExprExpecting(arg, DYN),
-  );
+  if (member !== "throwIfAborted") noteEventListeners(lowerer, loc);
+  let values: IrExpr[];
+  if (member === "addEventListener" || member === "removeEventListener") {
+    values = [
+      lowerer.lowerExprExpecting(args[0]!, DYN),
+      lowerLiveWebValue(lowerer, args[1]!),
+      args[2] === undefined ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(args[2], DYN),
+    ];
+  } else if (member === "dispatchEvent") {
+    values = [lowerer.lowerExprExpecting(args[0]!, DYN)];
+  } else {
+    values = [];
+  }
+  const fn =
+    member === "addEventListener"
+      ? "abort.signalAddEventListener"
+      : member === "removeEventListener"
+        ? "abort.signalRemoveEventListener"
+        : member === "dispatchEvent"
+          ? "abort.signalDispatchEvent"
+          : "abort.signalThrowIfAborted";
+  const type: IrType = member === "dispatchEvent" ? BOOL : VOID;
   return lowerStaticFixedFetchMethodCall(
     lowerer,
     call,
     access,
     member,
     recv,
-    args,
+    values,
     (receiver, argumentRefs) => ({
-      kind: "dynInvoke",
-      recv: receiver,
-      method: member,
-      calleeName: ts.getTextOfNode(access),
-      args: argumentRefs,
-      type: DYN,
+      kind: "libCall",
+      fn,
+      args: [receiver, ...argumentRefs],
+      type,
       loc,
     }),
   );

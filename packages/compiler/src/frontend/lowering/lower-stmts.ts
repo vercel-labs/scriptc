@@ -98,6 +98,7 @@ import {
 } from "./builtin-member-writes.js";
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
+import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
@@ -12330,6 +12331,11 @@ export function lowerExprStatement(
       }
       if (ts.isPropertyAccessExpression(expr.left)) {
         fenceNodeModuleMutation(lowerer, expr.left, "assignment");
+        // `signal.onabort = handler` on a typed AbortSignal.
+        {
+          const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
+          if (abortWrite) return { kind: "exprStmt", expr: abortWrite, loc: locOf(expr) };
+        }
         // The writable Event accessors on Event subclass instances.
         {
           const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);

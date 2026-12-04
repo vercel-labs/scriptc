@@ -974,6 +974,127 @@ static bool sf_signal_set(void *ptr, const char *key, size_t len,
   return true;
 }
 
+/* ── Typed AbortSignal / AbortController members ───────────────────────
+ * The compiler lowers the fixed members of a typed signal or controller to
+ * these entries instead of a checked-dynamic property read or method
+ * invoke. A receiver that is not the interface's handle gets Node's
+ * "Illegal invocation" TypeError, exactly as the prototype getters and
+ * methods do; the values are otherwise the same ones the handle's dynamic
+ * surface answers. */
+bool scr_abort_signal_aborted(ScrDyn *signal) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  return s != NULL && s->aborted;
+}
+
+ScrDyn *scr_abort_signal_reason(ScrDyn *signal) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return NULL;
+  return s->aborted ? sf_signal_reason_ref(s)
+                    : scr_dyn_retain(scr_dyn_undefined());
+}
+
+ScrDyn *scr_abort_signal_onabort(ScrDyn *signal) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return NULL;
+  return scr_et_handler_get(&s->core, "abort");
+}
+
+void scr_abort_signal_set_onabort(ScrDyn *signal, const ScrDyn *value) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return;
+  scr_et_handler_set(&s->core, "abort", value);
+}
+
+void scr_abort_signal_throw_if_aborted(ScrDyn *signal) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s || !s->aborted) return;
+  ScrDyn *reason = sf_signal_reason_ref(s);
+  sf_throw_dyn_reason(reason);
+  scr_dyn_release(reason);
+}
+
+/* The EventTarget methods over the signal's core. `type`, `listener` and
+ * `options` are borrowed dyn values; `options` is dyn undefined when the
+ * caller omitted it. */
+static ScrDyn *sf_signal_target_call(ScrDyn *signal, const char *method,
+                                     ScrDyn *type, ScrDyn *listener,
+                                     ScrDyn *options) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return NULL;
+  ScrDyn *args[3] = {type, listener, options};
+  size_t argc = options && options->kind != SCR_DYN_UNDEF ? 3 : 2;
+  if (strcmp(method, "addEventListener") == 0)
+    return scr_et_add_listener(&s->core, args, argc);
+  return scr_et_remove_listener(&s->core, args, argc);
+}
+
+void scr_abort_signal_add_listener(ScrDyn *signal, ScrDyn *type,
+                                   ScrDyn *listener, ScrDyn *options) {
+  scr_dyn_release(
+      sf_signal_target_call(signal, "addEventListener", type, listener, options));
+}
+
+void scr_abort_signal_remove_listener(ScrDyn *signal, ScrDyn *type,
+                                      ScrDyn *listener, ScrDyn *options) {
+  scr_dyn_release(sf_signal_target_call(signal, "removeEventListener", type,
+                                        listener, options));
+}
+
+bool scr_abort_signal_dispatch(ScrDyn *signal, ScrDyn *event) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return false;
+  ScrDyn *self = scr_dyn_new_handle(s, SCR_DYNH_ABORT_SIGNAL);
+  ScrDyn *args[1] = {event};
+  ScrDyn *result = scr_et_dispatch_event(&s->core, self, args, 1);
+  scr_dyn_release(self);
+  if (!result) return false;
+  bool dispatched = result->kind == SCR_DYN_BOOL && result->v.b;
+  scr_dyn_release(result);
+  return dispatched;
+}
+
+/* AbortSignal.any over a compiler-built array of signal handles (borrowed
+ * elements): the runtime's checked-dynamic sequence, built without the
+ * caller entering the dynamic tier. */
+ScrDyn *scr_abort_signal_any_array(ScrArr *signals) {
+  ScrDyn *array = scr_dyn_new_arr();
+  if (signals) {
+    for (uint32_t i = 0; i < signals->len; i++) {
+      ScrDyn *value = scr_arr_borrow_ref(signals, (double)i);
+      scr_dyn_arr_push(array, scr_dyn_retain(value));
+    }
+  }
+  ScrDyn *out = scr_fetch_abort_any(array);
+  scr_dyn_release(array);
+  return out;
+}
+
+ScrDyn *scr_abort_controller_signal(ScrDyn *controller) {
+  if (!controller || controller->kind != SCR_DYN_HANDLE ||
+      controller->v.handle.tag != SCR_DYNH_ABORT_CONTROLLER) {
+    sf_type_error("Illegal invocation");
+    return NULL;
+  }
+  return scr_dyn_new_handle(controller->v.handle.ptr, SCR_DYNH_ABORT_SIGNAL);
+}
+
+void scr_abort_controller_abort(ScrDyn *controller, ScrDyn *reason) {
+  if (!controller || controller->kind != SCR_DYN_HANDLE ||
+      controller->v.handle.tag != SCR_DYNH_ABORT_CONTROLLER) {
+    sf_type_error("Illegal invocation");
+    return;
+  }
+  SfSignal *s = controller->v.handle.ptr;
+  if (s->aborted) return;
+  if (!reason || reason->kind == SCR_DYN_UNDEF) {
+    sf_signal_abort_default(s, false);
+    return;
+  }
+  ScrError *e = sf_is_error_dyn(reason) ? scr_error_from_dyn(reason) : NULL;
+  sf_signal_abort_full(s, reason, e);
+  scr_error_release(e);
+}
+
 /* ── ReadableStream ──────────────────────────────────────────────── */
 
 #ifndef SCR_FETCH_SIGNAL_ONLY

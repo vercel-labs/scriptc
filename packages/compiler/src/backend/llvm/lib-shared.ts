@@ -1421,6 +1421,16 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fetch.input": "scr_fetch_input",
   "abort.controllerNew": "scr_fetch_abort_controller_new",
   "abort.signalIs": "scr_dyn_abort_signal_is",
+  "abort.controllerSignal": "scr_abort_controller_signal",
+  "abort.controllerAbort": "scr_abort_controller_abort",
+  "abort.signalAborted": "scr_abort_signal_aborted",
+  "abort.signalReason": "scr_abort_signal_reason",
+  "abort.signalOnAbort": "scr_abort_signal_onabort",
+  "abort.signalOnAbortSet": "scr_abort_signal_set_onabort",
+  "abort.signalThrowIfAborted": "scr_abort_signal_throw_if_aborted",
+  "abort.signalAddEventListener": "scr_abort_signal_add_listener",
+  "abort.signalRemoveEventListener": "scr_abort_signal_remove_listener",
+  "abort.signalDispatchEvent": "scr_abort_signal_dispatch",
   "event.targetNew": "scr_event_target_new",
   "event.new": "scr_event_new",
   "event.customNew": "scr_custom_event_new",
@@ -1476,6 +1486,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "abort.timeout": "scr_fetch_abort_timeout",
   "abort.now": "scr_fetch_abort_now",
   "abort.any": "scr_fetch_abort_any",
+  "abort.anyArray": "scr_abort_signal_any_array",
   "fetch.function": "scr_fetch_function",
   "fetch.requestNew": "scr_fetch_request_new",
   "fetch.headersNew": "scr_fetch_headers_new",
@@ -2642,7 +2653,12 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   // loop drains that immediate), and the queued dispatch would leak.
   "perf.observerNew",
   "abort.controllerNew",
+  // AbortSignal.abort(), any and any over an array literal create signal
+  // engines whose listeners report exceptions from a nextTick, so the loop
+  // must stay alive to report them.
+  "abort.now",
   "abort.any",
+  "abort.anyArray",
   "fetch.streamNew",
   "fetch.streamFrom",
   "fetch.transformNew",

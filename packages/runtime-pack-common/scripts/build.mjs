@@ -32,6 +32,7 @@ import {
   icuSourceList,
 } from "./icu-data.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
+import { assertPackIcu } from "./pack-icu-check.mjs";
 
 const run = promisify(execFile);
 
@@ -934,6 +935,13 @@ async function build() {
       system_libraries: matrix.system_libraries,
       licenses: licensed.map(([, path, license]) => ({ path, license })),
     };
+    assertPackIcu(packageManifest.name, {
+      config,
+      flavors,
+      archives: manifest.archives,
+      data: manifest.data ?? [],
+      systemOnlyData,
+    });
     await writeFile(stagedManifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     const suffix = `${process.pid}-${Math.random().toString(36).slice(2)}`;
     await installRuntimePack({

@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/9025-aliased-readonly-rest-tuple.ts"],
+  "diags": []
+}

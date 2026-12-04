@@ -135,15 +135,17 @@ interface ViewOptions {
   readonly workers?: boolean;
 }
 
-function plainShape(shape: IrRecordShape, allowEmpty = false): boolean {
+function plainShape(shape: IrRecordShape, allowEmpty = false, allowKeyOrder = false): boolean {
   return (
     !shape.tuple &&
     !shape.indexValue &&
     (allowEmpty || shape.fields.length > 0) &&
     !isDirentShape(shape) &&
     !shapeHasAccessorSlots(shape) &&
-    shapeKeyOrders(shape).length === 1 &&
-    !shape.fields.some((field) => field.name === KEY_ORDER_FIELD || field.name.startsWith("%"))
+    (allowKeyOrder || shapeKeyOrders(shape).length === 1) &&
+    !shape.fields.some(
+      (field) => field.name.startsWith("%") && !(allowKeyOrder && field.name === KEY_ORDER_FIELD),
+    )
   );
 }
 
@@ -294,14 +296,35 @@ export function planRecordViews(mod: IrModule, options: ViewOptions): RecordView
     const target = shapes.get(pair.target);
     const source = shapes.get(pair.source);
     if (!target || !source) continue;
-    if (covers(source, target)) continue;
+    // A covered pair is an ordinary full view — except when the asserted
+    // type tracks key orders: full views keep one layout, so its order slot
+    // still needs the partial view's answer.
+    if (covers(source, target) && !target.fields.some((f) => f.name === KEY_ORDER_FIELD)) continue;
     const decline = (reason: PartialDeclineReason): void => {
       if (!declined.has(pairKey(pair))) declined.set(pairKey(pair), reason);
     };
     // The source of a partial pair may declare no field at all (an empty
     // literal asserted to a wider type): every target field is then the
     // view's to keep.
-    if (!plainShape(target) || !plainShape(source, true)) {
+    if (!plainShape(target, false, true) || !plainShape(source, true, true)) {
+      decline("layout");
+      continue;
+    }
+    // A view answers the asserted type's hidden key-order slot from the
+    // viewed record when the asserted type tracks per-instance orders; the
+    // literal's shape carries that slot for it (key-order-witness.ts).
+    if (
+      target.fields.some((field) => field.name === KEY_ORDER_FIELD) &&
+      !source.fields.some((field) => field.name === KEY_ORDER_FIELD)
+    ) {
+      decline("layout");
+      continue;
+    }
+    // A source shape that tracks orders of its own keeps an index into ITS
+    // table; the asserted type reads the viewed slot as an index into its
+    // own table, and the two need not agree — the view would enumerate in
+    // the wrong order. Such a pair keeps the named refusal.
+    if (shapeKeyOrders(source).length > 1) {
       decline("layout");
       continue;
     }

@@ -1104,8 +1104,21 @@ static SCR_TL size_t scr_layout_key_bytes;
 static SCR_TL size_t scr_layout_array_bytes;
 static SCR_TL bool scr_layout_registered;
 
-const ScrLayout *scr_layout_root(void) { return &scr_layout_empty; }
+static void scr_layout_exit_register(void);
 
+const ScrLayout *scr_layout_root(void) {
+  /* Registering here keeps the reset after an island stop handler that is
+   * registered next: the exit stack runs newest first. */
+  scr_layout_exit_register();
+  return &scr_layout_empty;
+}
+
+/* Registered on the exit stack when the first layout is created. An island
+ * program may create its first layout while Node is already running (a class
+ * instance crossing lazily), which would put this ahead of the island's stop
+ * handler on the newest-first exit stack and free the layouts Node's exit
+ * listeners still read. A shared module or island start registers it early
+ * through scr_layout_root, as it does for the island's export release. */
 static void scr_layout_reset(void) {
   while (scr_layout_all) {
     ScrLayout *layout = scr_layout_all;
@@ -1126,6 +1139,15 @@ static void scr_layout_reset(void) {
   scr_layout_key_bytes = 0;
   scr_layout_array_bytes = 0;
   scr_layout_registered = false;
+}
+
+/* Registers the exit reset once, early enough to run after the island's
+ * stop handler (the exit stack is newest-first). scr_layout_root's callers
+ * are the registration point: the island start reads the empty root before
+ * its stop handler is registered. */
+static void scr_layout_exit_register(void) {
+  if (scr_layout_registered) return;
+  if (scr_atexit(scr_layout_reset) == 0) scr_layout_registered = true;
 }
 
 #ifdef SCR_RC_AUDIT
@@ -1232,10 +1254,7 @@ const ScrLayout *scr_layout_add(const ScrLayout *layout, const char *key, size_t
   store->items[store->used++] = (ScrLayoutKey){scr_dyn_key_copy(key, key_len), (uint32_t)key_len, hash};
   *child = (ScrLayout){store->items, count, 0, NULL, parent, NULL, store, scr_layout_all, owns};
   scr_layout_all = child;
-  if (!scr_layout_registered) {
-    scr_layout_registered = true;
-    scr_atexit(scr_layout_reset);
-  }
+  scr_layout_exit_register();
   scr_layout_insert(child);
   scr_layout_count++;
   scr_layout_key_bytes += key_len;
@@ -4562,6 +4581,13 @@ ScrDyn *scr_dyn_primitive_prototype(double kind) {
   return scr_dyn_retain(scr_dyn_primitive_protos[k]);
 }
 
+/* The prototype of a builtin kind the runtime does not model. The answer is
+ * a named refusal, never a plain object Node's chain would disagree with. */
+static void scr_dyn_get_prototype_unsupported(void) {
+  static const char message[] = "Object.getPrototypeOf on this value is not supported yet";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+}
+
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object == scr_builtin_object_prototype) return scr_dyn_new_null();
   if (object->kind == SCR_DYN_OBJ && scr_errdyn_view_prototype_unchanged(object)) {
@@ -4671,7 +4697,13 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
     /* Any other capsule reflects through the view it shows, whose own
      * prototype is the class's or the value's. */
     ScrDyn *view = scr_dyn_typed_ref_materialize(object);
-    if (!view) return NULL;
+    if (!view) {
+      if (scr_exc_pending()) return NULL;
+      /* A capsule no ordinary view of the kind exists for (a generator
+       * object): Node's prototype of it has no value here. */
+      scr_dyn_get_prototype_unsupported();
+      return NULL;
+    }
     ScrDyn *result = scr_dyn_get_prototype(view);
     scr_dyn_release(view);
     return result;
@@ -4739,26 +4771,12 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
       ScrDyn *collection = scr_dyn_collection_proto_hook(object);
       if (collection) return collection;
     }
-    /* A handle whose class the program does not link (and Buffer views and
-     * typed arrays): the kind's own ordinary object, so the plain-object
-     * test answers false as Node does and kinds stay distinct. */
-    {
-      int tag = (int)object->v.handle.tag;
-      if (tag < 0 || tag >= SCR_DYNH_CAPACITY) tag = 0;
-      if (!scr_dyn_handle_protos[tag]) {
-        bool first = true;
-        for (int i = 0; i < SCR_DYNH_CAPACITY; i++)
-          if (scr_dyn_handle_protos[i]) {
-            first = false;
-            break;
-          }
-        ScrDyn *prototype = scr_dyn_new_obj();
-        prototype->prototype = scr_dyn_object_prototype();
-        scr_dyn_handle_protos[tag] = prototype;
-        if (first) scr_atexit(scr_dyn_primitive_protos_cleanup);
-      }
-      return scr_dyn_retain(scr_dyn_handle_protos[tag]);
-    }
+    /* A handle whose class the program does not link (Buffer views, typed
+     * arrays, and the host classes without a modeled prototype): neither
+     * its class's prototype nor a plain object matches Node's chain, so the
+     * edge keeps the named refusal instead of answering a stand-in. */
+    scr_dyn_get_prototype_unsupported();
+    return NULL;
   }
   if (object == scr_builtin_array_prototype) return scr_dyn_object_prototype();
   if (object->kind == SCR_DYN_NULL || object->kind == SCR_DYN_UNDEF) {
@@ -4773,9 +4791,10 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object->kind == SCR_DYN_BOOL) return scr_dyn_primitive_prototype(2);
   if (object->kind == SCR_DYN_BIGINT) return scr_dyn_primitive_prototype(3);
   if (object->kind == SCR_DYN_SYMBOL) return scr_dyn_primitive_prototype(4);
-  /* A promise and any other checked-dynamic value: an object, so the edge
-   * never refuses a value Node answers for. */
-  return scr_dyn_primitive_prototype(5);
+  /* A promise, a byte view and every other checked-dynamic value whose
+   * prototype this runtime does not model: the named refusal. */
+  scr_dyn_get_prototype_unsupported();
+  return NULL;
 }
 
 /* scr_dyn_get_prototype for a walk that compares each prototype with a
@@ -25220,6 +25239,14 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
     return has;
   }
   if (v->kind == SCR_DYN_HANDLE) {
+    /* The global object's own-property checks are not modeled: answer the
+     * named refusal 0.4.17 raised instead of a silent false (the handle has
+     * no own-property table, while Node reports every global as own). */
+    if (v->v.handle.tag == SCR_DYNH_GLOBAL) {
+      const char *m = "Own-property checks on this checked-dynamic kind are not supported yet";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, m, strlen(m), "SC1090");
+      return false;
+    }
     ScrDyn *props = scr_dyn_handle_added_props(v);
     if (props != NULL) return scr_dyn_has_own(props, key);
 #ifdef SCR_JS_OBJECT_MODEL

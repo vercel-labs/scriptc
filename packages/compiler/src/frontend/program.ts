@@ -4453,6 +4453,59 @@ function voidCallResultReadDiags7(
       parent.arguments.nodes.includes(consumed as ts.Expression)
     );
   };
+  // A function declaration no source references cannot run: a refusal
+  // inside its body would refuse a program that never reaches the read (a
+  // polyfill installed only when a host API is missing, a dead helper). This
+  // narrows only where the refusal fires; lowering is unchanged.
+  // EVERY identifier that spells a name counts as a reference: a shorthand
+  // property (`{ f }`), an export specifier, `typeof f`, a computed key, a
+  // class field initializer, a destructured default — any binding use. A
+  // function is dead only when its name appears nowhere else, so no use can
+  // be missed (a spelling that names an unrelated value only keeps the
+  // refusal, which is the safe direction).
+  let referencedNames: Set<string> | undefined;
+  const references = (): Set<string> => {
+    if (referencedNames !== undefined) return referencedNames;
+    const seen = new Set<string>();
+    for (const sf of program.getSourceFiles()) {
+      if (sf.isDeclarationFile) continue;
+      const stack: ts.Node[] = [sf];
+      while (stack.length > 0) {
+        const node = stack.pop()!;
+        if (ts.isIdentifier(node)) {
+          const ownName = ts.isFunctionDeclaration(node.parent) && node.parent.name === node;
+          if (!ownName) seen.add(node.text);
+        }
+        ts.forEachChild(node, (child) => {
+          stack.push(child);
+          return undefined;
+        });
+      }
+    }
+    referencedNames = seen;
+    return seen;
+  };
+  const unreachableFunctionBody = (node: ts.Node): boolean => {
+    for (
+      let current: ts.Node | undefined = node.parent;
+      current !== undefined;
+      current = current.parent
+    ) {
+      if (!ts.isFunctionDeclaration(current)) continue;
+      if (
+        current.modifiers?.nodes.some(
+          (modifier) =>
+            modifier.kind === ts.SyntaxKind.ExportKeyword ||
+            modifier.kind === ts.SyntaxKind.DefaultKeyword,
+        )
+      )
+        continue;
+      const name = current.name;
+      if (name === undefined) continue;
+      if (!references().has(name.text)) return true;
+    }
+    return false;
+  };
   // A void return, or a union of void and undefined (an optional call
   // through a void-typed callee, `cb?.(req)`).
   const voidType = (type: ts.Type | undefined): boolean => {
@@ -4577,7 +4630,8 @@ function voidCallResultReadDiags7(
         // alias are unproven, while a function declaration keeps the value
         // its body answers and a host function answers undefined by its
         // contract.
-        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node))
+        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node)) &&
+        !unreachableFunctionBody(node)
       ) {
         // An awaited result is read where the await is: walk out of it, then
         // judge that node's position.

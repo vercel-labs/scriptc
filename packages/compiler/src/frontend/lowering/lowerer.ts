@@ -857,6 +857,8 @@ import {
   lowerLiveWebValue,
   lowerDynamicImportCall,
   lowerFetchCall,
+  lowerStaticHeadersCall,
+  lowerStaticResponseRead,
   lowerFetchElementMethodCall,
   lowerResponseNew,
   lowerFetchWebNew,
@@ -987,6 +989,7 @@ import {
   finishOptionalChain,
   isOptionalChainTail,
   lowerOptionalChain,
+  type OptionalChainTail,
 } from "./expressions/optional-chains.js";
 import {
   foldedStringKeyOf,
@@ -5680,6 +5683,10 @@ export class Lowerer {
   readonly neverValued = new Set<IrExpr>();
   readonly chainNarrowedType = new Map<ts.Node, ts.Type>();
   readonly chainHandled = new Set<ts.Node>();
+  /** The method-call tail waiting for the guarded optional call it hangs
+   * off (`x?.m?.(...).p()`), while the chain lowering builds that guard
+   * (optional-chains.ts, finishOptionalChain). */
+  chainTail: OptionalChainTail | null = null;
   /** One arm's narrowed value for a spread source while a distributed
    * union spread lowers that arm (lowerDistributedUnionSpread). */
   readonly spreadArmOverrides = new Map<ts.Node, IrExpr>();
@@ -7374,6 +7381,7 @@ export class Lowerer {
     "neverValued",
     "chainNarrowedType",
     "chainHandled",
+    "chainTail",
     // Refused probes are held only while the expression or statement that
     // probed is being lowered, so a unit begins and ends with none; the
     // closure-name count is only compared across one probe.
@@ -19365,6 +19373,16 @@ export class Lowerer {
     return stdlibMemberFence(this, access);
   }
 
+  lowerStaticResponseRead(
+    access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  ): IrExpr | null {
+    return lowerStaticResponseRead(this, access);
+  }
+
+  lowerStaticHeadersCall(call: ts.CallExpression): IrExpr | null {
+    return lowerStaticHeadersCall(this, call);
+  }
+
   fenceStaticResponseMember(
     access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
     use: "read" | "call",
@@ -26241,6 +26259,7 @@ export class Lowerer {
       lowerStaticReadableStreamControllerCall(this, expr) ??
       lowerStaticReadableStreamReaderCall(this, expr) ??
       lowerStaticResponseCall(this, expr) ??
+      lowerStaticHeadersCall(this, expr) ??
       lowerStaticBlobCall(this, expr) ??
       lowerWebCryptoCall(this, expr) ??
       lowerKeyObjectFromCall(this, expr) ??

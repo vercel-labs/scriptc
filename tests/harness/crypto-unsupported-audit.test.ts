@@ -1,11 +1,12 @@
 /* The audited boundary of node:crypto's key types and WebCrypto's
  * algorithms. Node 24 implements each shape exercised here; this runtime
- * refuses them, and the refusal is what users can rely on: a coded SC2020
- * error naming the surface, raised where the call runs. The program is
- * JavaScript because the bundled declarations already exclude most of these
- * names from the typed surface; the audit pins the run-time behavior that
- * JavaScript reaches, and is the evidence the compatibility ledger cites for
- * the partial key-creation and SubtleCrypto rows.
+ * implements DH key generation, whose shape is asserted to work, and refuses
+ * the rest, and the refusal is what users can rely on: a coded SC2020 error
+ * naming the surface, raised where the call runs. The program is JavaScript
+ * because the bundled declarations already exclude most of these names from
+ * the typed surface; the audit pins the run-time behavior that JavaScript
+ * reaches, and is the evidence the compatibility ledger cites for the
+ * partial key-creation and SubtleCrypto rows.
  *
  * The setFips call is the compile-time fence: a deferred statement that
  * throws when it runs (SCRIPTC_DEFERRED_REPORT=0 keeps the one-time stderr
@@ -44,7 +45,7 @@ await attempt("subtle mldsa", () =>
 
 const KEY_TYPE = "is part of the standard library types but has no scriptc lowering yet";
 
-test("the audited crypto key-type and WebCrypto algorithm boundary is refused with SC2020", async () => {
+test("the audited crypto key-type and WebCrypto algorithm boundary is refused with SC2020, except DH key generation", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-crypto-audit-"));
   try {
     const entry = join(dir, "main.mjs");
@@ -59,7 +60,10 @@ test("the audited crypto key-type and WebCrypto algorithm boundary is refused wi
       encoding: "utf8",
       env: { ...process.env, SCRIPTC_DEFERRED_REPORT: "0" },
       maxBuffer: 16 * 1024 * 1024,
-      timeout: 20_000,
+      // DH key generation searches for a random prime each run: 0.2 s to
+      // 22 s per run on an idle Linux x64 host, so under a loaded CI runner
+      // the 20 s this test first allowed times out now and then.
+      timeout: 90_000,
     });
     expect(run.stderr).toBe("");
     expect(run.stdout).toBe(

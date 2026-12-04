@@ -27,6 +27,19 @@ export type UntypedCause =
   | { kind: "json-binding"; name: string }
   | { kind: "json" }
   | { kind: "javascript" }
+  /** A class instance the program makes a dynamic value. `where` is the
+   * crossing source site (`file:line`); `parameter` is the call parameter
+   * that received it, when the crossing is a call argument. */
+  | {
+      kind: "class-crossing";
+      name: string;
+      className: string;
+      where: string;
+      /** An untyped callback checked into a signature that accepts the
+       * class, rather than an instance handed to untyped code. */
+      callback?: boolean;
+      parameter?: { name: string; type: string };
+    }
   | {
       kind: "slot";
       name: string;
@@ -45,6 +58,16 @@ export function causePhrase(cause: UntypedCause): string {
       return "untyped `JSON.parse` result";
     case "javascript":
       return "untyped JavaScript file";
+    case "class-crossing": {
+      if (cause.callback === true)
+        return `an untyped callback receiving \`${cause.className}\` values is checked at ${cause.where}`;
+      if (cause.parameter === undefined)
+        return `an instance of \`${cause.className}\` flows into untyped code at ${cause.where}`;
+      const { type, name } = cause.parameter;
+      const article = /^(any|unknown)$/.test(type) ? "an" : "a";
+      const parameter = name === "" ? `\`${type}\` parameter` : `\`${type}\` parameter \`${name}\``;
+      return `an instance of \`${cause.className}\` flows into ${article} ${parameter} at ${cause.where}`;
+    }
     case "slot":
       return cause.owner === undefined
         ? `\`${cause.name}\` is a dynamic slot (declared \`${cause.declaredType}\`, which does not compile)`

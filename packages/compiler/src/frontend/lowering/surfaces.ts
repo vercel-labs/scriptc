@@ -5621,18 +5621,17 @@ function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | n
  * code, so an awaited initializer (a literal import's microtask hop) would
  * be dropped; such declarations keep their ordinary lane. */
 function containsAwait(node: ts.Node): boolean {
-  // An explicit stack: the walk visits a program's whole initializer, and a
-  // deeply nested expression (a 7000-level cast chain) would overflow the
-  // call stack before the lowering's own depth fence reports it.
-  const pending: ts.Node[] = [node];
-  while (pending.length > 0) {
-    const n = pending.pop()!;
-    if (ts.isAwaitExpression(n)) return true;
-    ts.forEachChild(n, (child) => {
-      pending.push(child);
-    });
-  }
-  return false;
+  let found = false;
+  // Iterative walking keeps absurd nesting (the binderBinaryExpressionStress
+  // program) from overflowing the stack before the lowering's nesting fence.
+  ts.walkPreorder(node, (child) => {
+    if (ts.isAwaitExpression(child)) {
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
 }
 
 export function stdlibGlobalAliasNameOf(

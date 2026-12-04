@@ -3,6 +3,7 @@ import { discriminantField, discriminantOwners } from "../../union-discriminants
 import type { WidthLift } from "../width-lift.js";
 import type { IrRecordField, IrRecordShape, IrType, IrUnionDef } from "../../../ir/ir.js";
 import {
+  KEY_ORDER_FIELD,
   canDynCheckTo,
   isUnitType,
   shapeHasAccessorSlots,
@@ -758,6 +759,10 @@ export function recordWidthPlan(
   try {
     const plan = new Map<string, FieldLift>();
     for (const tf of to.fields) {
+      // The hidden key-order slot is the witness pass's: a copy literal
+      // records its source's order, so the plan neither requires nor
+      // writes it.
+      if (tf.name === KEY_ORDER_FIELD) continue;
       const ff = from.fields.find((f) => f.name === tf.name);
       if (!ff) {
         // A target field MISSING on the source: the source's INDEX

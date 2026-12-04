@@ -857,6 +857,8 @@ import {
   lowerLiveWebValue,
   lowerDynamicImportCall,
   lowerFetchCall,
+  lowerStaticHeadersCall,
+  lowerStaticResponseRead,
   lowerFetchElementMethodCall,
   lowerResponseNew,
   lowerFetchWebNew,
@@ -19365,6 +19367,16 @@ export class Lowerer {
     return stdlibMemberFence(this, access);
   }
 
+  lowerStaticResponseRead(
+    access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  ): IrExpr | null {
+    return lowerStaticResponseRead(this, access);
+  }
+
+  lowerStaticHeadersCall(call: ts.CallExpression): IrExpr | null {
+    return lowerStaticHeadersCall(this, call);
+  }
+
   fenceStaticResponseMember(
     access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
     use: "read" | "call",
@@ -26221,6 +26233,7 @@ export class Lowerer {
       lowerStaticReadableStreamControllerCall(this, expr) ??
       lowerStaticReadableStreamReaderCall(this, expr) ??
       lowerStaticResponseCall(this, expr) ??
+      lowerStaticHeadersCall(this, expr) ??
       lowerStaticBlobCall(this, expr) ??
       lowerWebCryptoCall(this, expr) ??
       lowerKeyObjectFromCall(this, expr) ??

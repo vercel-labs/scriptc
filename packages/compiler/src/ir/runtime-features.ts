@@ -2007,6 +2007,12 @@ const RUNTIME_FEATURE_RULES = {
   cipher: rule({
     fns: [
       "crypto.cipherNew",
+      "crypto.cipherUpdate",
+      "crypto.cipherFinal",
+      "crypto.cipherSetAAD",
+      "crypto.cipherSetAutoPadding",
+      "crypto.cipherGetAuthTag",
+      "crypto.cipherSetAuthTag",
       "webcrypto.encrypt",
       "webcrypto.decrypt",
       "webcrypto.wrapKey",
@@ -2081,6 +2087,7 @@ const RUNTIME_FEATURE_RULES = {
       ...READABLE_DYN_ASYNC_LIB_FNS,
       ...LEGACY_URL_LIB_FNS,
       "crypto.cipherNew",
+      "crypto.cipherSetAuthTag",
       "crypto.hmacNewDyn",
       "crypto.hmacNewAny",
       "webcrypto.encrypt",
@@ -2088,6 +2095,7 @@ const RUNTIME_FEATURE_RULES = {
       "webcrypto.wrapKey",
       "webcrypto.unwrapKey",
       "crypto.ecdhNew",
+      "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
       "crypto.generateKeyPairCb",
@@ -2362,7 +2370,18 @@ const RUNTIME_FEATURE_RULES = {
   /** scr_ecdh.c over the mbedTLS archive; DEP0031 reports through the
    * process-warning unit, and unknown encodings and formats render through
    * the inspect unit. */
-  ecdh: rule({ fns: ["crypto.ecdhNew", "crypto.ecdhConvertKey"] }),
+  ecdh: rule({
+    fns: [
+      "crypto.ecdhNew",
+      "crypto.ecdhConvertKey",
+      "crypto.ecdhGenerateKeys",
+      "crypto.ecdhComputeSecret",
+      "crypto.ecdhGetPublicKey",
+      "crypto.ecdhGetPrivateKey",
+      "crypto.ecdhSetPrivateKey",
+      "crypto.ecdhSetPublicKey",
+    ],
+  }),
   /** scr_dh.c over the mbedTLS archive, also for checkPrime and
    * generatePrime; unknown encodings and argument values render through
    * the inspect unit. */

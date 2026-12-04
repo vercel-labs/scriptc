@@ -1277,6 +1277,13 @@ export function lowerPropertyAccessExpr(
   lowerer.fenceStaticResponseMember(expr, "read");
   lowerer.fenceStaticHeadersMember(expr, "read");
   lowerer.fenceStaticReadableStreamMember(expr, "read");
+  // A typed Response property read stays in the static tier: read the
+  // modeled property through the native handle and convert its box at the
+  // boundary, rather than the class-dispatch helper's dynamic operation.
+  {
+    const staticResponse = lowerer.lowerStaticResponseRead(expr);
+    if (staticResponse !== null) return staticResponse;
+  }
 
   // — reading off null/undefined — bridged catchably like everything
   // at the boundary). `o?.x` arrives here too, through the chain

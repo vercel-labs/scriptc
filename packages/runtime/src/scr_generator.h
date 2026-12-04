@@ -209,6 +209,36 @@ ScrDyn *scr_fetch_response_json_static(ScrDyn *data, ScrDyn *init); /* Response.
 ScrDyn *scr_fetch_response_error(void); /* Response.error(); +1 Response handle */
 ScrDyn *scr_fetch_response_redirect(ScrDyn *url, ScrDyn *status); /* Response.redirect(url, status?); borrowed args; +1 Response handle or NULL pending */
 ScrArr *scr_fetch_response_light(ScrDyn *response); /* @hono/node-server shim: borrowed; +1 string[] */
+/* The typed Response property reads (lowerStaticResponseRead): the value
+ * sf_response_get models, unboxed; a receiver that is not a Response handle
+ * throws Node's "Illegal invocation" TypeError (may throw). */
+double scr_fetch_response_status(ScrDyn *response);
+bool scr_fetch_response_ok(ScrDyn *response);
+ScrStr *scr_fetch_response_status_text(ScrDyn *response); /* +1 */
+ScrStr *scr_fetch_response_url(ScrDyn *response); /* +1 */
+bool scr_fetch_response_redirected(ScrDyn *response);
+ScrStr *scr_fetch_response_type(ScrDyn *response); /* +1 */
+bool scr_fetch_response_body_used(ScrDyn *response);
+ScrDyn *scr_fetch_response_headers(ScrDyn *response); /* +1 Headers handle */
+ScrDyn *scr_fetch_response_body(ScrDyn *response); /* +1 web-stream handle or null */
+ScrDyn *scr_fetch_response_clone(ScrDyn *response); /* +1 Response handle or NULL pending */
+/* The typed Headers methods (lowerStaticHeadersCall): the handle's own
+ * get/has/forEach, called at a fixed name; borrowed args, result +1. */
+ScrDyn *scr_fetch_headers_get(ScrDyn *headers, ScrDyn *name); /* +1 string or null */
+bool scr_fetch_headers_has(ScrDyn *headers, ScrDyn *name);
+void scr_fetch_headers_for_each(ScrDyn *headers, ScrDyn *callback, ScrDyn *this_arg);
+/* The typed RequestInit literal (lowerStaticRequestInit): the fields a
+ * static literal names at their static types; absent fields carry a false
+ * flag. +1 dictionary for the existing constructor. */
+ScrDyn *scr_fetch_request_init(
+    bool has_method, ScrStr *method, bool has_headers, ScrDyn *headers,
+    bool has_body, ScrDyn *body, bool has_signal, ScrDyn *signal,
+    bool has_redirect, ScrStr *redirect, bool has_cache, ScrStr *cache,
+    bool has_credentials, ScrStr *credentials, bool has_duplex, ScrStr *duplex);
+/* The typed HeadersInit literal (lowerStaticHeadersInit): an empty mutable
+ * Headers handle the compiler appends the literal's pairs to. */
+ScrDyn *scr_fetch_headers_builder_new(void); /* +1 Headers handle */
+void scr_fetch_headers_builder_add(ScrDyn *builder, ScrDyn *name, ScrDyn *value);
 ScrPromise *scr_fetch_response_json(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_text(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_array_buffer(ScrDyn *response); /* +1 promise<dyn> */

@@ -7823,9 +7823,28 @@ function expressionMayReadAbsentElement(lowerer: Lowerer, expr: ts.Expression): 
     if (ts.isElementAccessExpression(node)) {
       const receiver = lowerer.typeOf(node.expression);
       if (lowerer.checker.isTupleType(receiver) && ts.isNumericLiteral(node.argumentExpression)) {
-        const elements = lowerer.checker.getTypeArguments(receiver as ts.TypeReference);
+        // A rest binding's array length is caller-controlled: even a
+        // tuple-typed rest parameter (`...xs: [string, ...string[]]`) can
+        // receive fewer arguments through a cast or a JavaScript caller.
+        let restReceiver: ts.Expression = node.expression;
+        while (ts.isParenthesizedExpression(restReceiver)) restReceiver = restReceiver.expression;
+        if (ts.isIdentifier(restReceiver)) {
+          const decl = lowerer.checker.getSymbolAtLocation(restReceiver)?.valueDeclaration;
+          if (decl !== undefined && ts.isParameter(decl) && decl.dotDotDotToken !== undefined) {
+            found = true;
+            return "stop";
+          }
+        }
+        const ref = receiver as ts.TypeReference;
+        const flags = (ref.elementFlags as ts.ElementFlags[] | undefined) ?? [];
+        const elements = lowerer.checker.getTypeArguments(ref);
         const index = Number(node.argumentExpression.text);
-        if (index >= 0 && index < elements.length) return undefined;
+        // Only a REQUIRED tuple position is present: a rest, variadic or
+        // optional position is absent when the value is shorter, and a
+        // homogeneous rest tuple (`[...string[]]`) can be empty.
+        if (index >= 0 && index < flags.length && (flags[index]! & ts.ElementFlags.Required) !== 0)
+          return undefined;
+        if (flags.length === 0 && index >= 0 && index < elements.length) return undefined;
       }
       found = true;
       return "stop";

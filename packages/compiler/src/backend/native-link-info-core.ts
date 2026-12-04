@@ -113,10 +113,11 @@ export interface NativeLinkFeatures {
    * message keeps the default scr_http.o and does not link the stream. */
   httpBodyIter?: boolean;
   /** assert.ifError needs the inspect unit's scr_insp_dyn entry: links the
-   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose constructor
-   * installs it. Absent for every other program, so a program that only
-   * logs records keeps the default inspect object, whose constructor-free
-   * build drops the dyn renderer and the dyn tier with it. */
+   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, which main() installs by
+   * calling scr_inspect_install(). Absent for every other program, so a
+   * program that only logs records keeps the default inspect object, whose
+   * build without the table drops the dyn renderer and the dyn tier with
+   * it. */
   assertIfErrorDyn?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
@@ -216,6 +217,10 @@ export interface NativeLinkFeatures {
   /** A partial record assertion to a type whose values may be frozen
    * compiles scr_record_view_frozen.c; absent (false) otherwise. */
   recordViewFrozen?: boolean;
+  /** A program that can register a rejection listener: the compiler emits
+   * scr_rjh_owed_install() so the owed queue is linked. Absent (false)
+   * otherwise. */
+  rejectionEvents?: boolean;
   /** A generator that binds its parameters at the call: scr_gen_bind.c.
    * Absent (false) for programs without one. */
   genBind?: boolean;

@@ -1227,6 +1227,14 @@ static void scr_stream_call_read(ScrStream *s) {
   st->r.read_inv(st->r.read_cb, s, (double)st->r.hwm);
   st->r.in_read_call = false;
   st->r.in_read_sync = false;
+  /* Node's read: a synchronous throw from _read (or from a listener it
+   * emits) is an error on the stream, not the caller's. The error taken
+   * from the exception is owned here; errorOrDestroy borrows it. */
+  if (scr_exc_pending()) {
+    ScrError *error = scr_stream_take_error();
+    scr_stream_error_or_destroy(s, error);
+    scr_error_release(error);
+  }
 }
 
 /* readableAddChunk. Borrows chunk (retains its own ref). Returns the
@@ -1736,6 +1744,11 @@ static void scr_stream_iter_step(ScrStream *s) {
       st->r.read_inv(st->r.read_cb, s, (double)st->r.hwm);
       st->r.in_read_call = false;
       st->r.in_read_sync = false;
+      if (scr_exc_pending()) {
+        ScrError *error = scr_stream_take_error();
+        scr_stream_error_or_destroy(s, error);
+        scr_error_release(error);
+      }
     }
     if (st->r.next_single && !st->r.object_entries && st->r.n > 0) {
       /* Take the head entry directly: an explicit read size would grow the
@@ -1791,6 +1804,16 @@ static void scr_stream_next_wake_job(ScrClosure *job) {
 static void scr_stream_settle_next_waiter(ScrStream *s) {
   ScrStreamState *st = s->st;
   if (!st->r.next_waiter || st->r.next_reading) return;
+  if (st->destroyed && st->destroy_cb != NULL && !st->close_scheduled &&
+      !st->error_scheduled) {
+    /* A destroy hook that has not called its callback back yet may still
+     * report an error of its own: Node's iterator waits for the eos
+     * 'error'/'close' the callback precedes, so a destroy() with no
+     * argument is not a premature close until the hook has answered.
+     * Once the callback has scheduled its close/error tick the answer is
+     * in and the waiter settles below. */
+    return;
+  }
   if (st->errored && !st->error_emitted) {
     /* Node's iterator learns of the error from its eos 'error' listener,
      * after the listeners registered before it: the waiter rejects once
@@ -1844,6 +1867,19 @@ static void scr_stream_settle_next_waiter(ScrStream *s) {
        * the loop reads readableEnded/destroyed true. */
       scr_stream_end_readable(s);
       scr_st_tick(s, SCR_ST_NEXT_EOF, NULL, NULL);
+      return;
+    }
+    if (!st->r.ended) {
+      /* Node's iterator reports a readable destroyed before its end as the
+       * eos premature close; destroy(err) reached the errored branch above. */
+      ScrPromise *w = st->r.next_waiter;
+      st->r.next_waiter = NULL;
+      ScrError *err = scr_stream_mkerr("ERR_STREAM_PREMATURE_CLOSE", "Premature close");
+      scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
+                    scr_error_trace_arg());
+      scr_error_release(err);
+      scr_promise_reject_pending(w);
+      scr_promise_release(w);
       return;
     }
     ScrPromise *w = st->r.next_waiter;
@@ -2636,6 +2672,8 @@ static void scr_stream_do_write_inner(ScrStream *s, ScrBytes *chunk /*moves*/, S
     st->transform_inv(st->transform_cb, s, chunk);
     scr_stream_wchunk_release(st, chunk, desc);
     st->w.wsync = false;
+    /* Node does not wrap _transform: a synchronous throw escapes to the
+     * caller of write()/end() and the write stays uncompleted. */
     return;
   }
   if (st->w.write_cb == NULL && st->w.writev_cb) {
@@ -2662,6 +2700,8 @@ static void scr_stream_do_write_inner(ScrStream *s, ScrBytes *chunk /*moves*/, S
   st->w.write_inv(st->w.write_cb, s, chunk);
   scr_stream_wchunk_release(st, chunk, desc);
   st->w.wsync = false;
+  /* Node's doWrite does not wrap _write: a synchronous throw escapes to
+   * the caller of write()/end() and the write stays uncompleted. */
 }
 
 #ifdef SCR_STREAM_WRITE_ERRORS
@@ -2896,6 +2936,7 @@ static void scr_stream_writev_call(ScrStream *s, ScrDyn *chunks, size_t len, Scr
   st->w.inflight_cb = cb;
   st->w.writev_inv(st->w.writev_cb, s, chunks);
   st->w.wsync = false;
+  /* Node does not wrap _writev either: a throw escapes to the caller. */
 }
 
 /* Node's clearBuffer with _writev and more than one buffered write: the
@@ -3008,7 +3049,10 @@ static void scr_stream_finish_maybe(ScrStream *s) {
     if (!st->flush_called) {
       st->flush_called = true;
       st->flush_inv(st->flush_cb, s);
-      if (scr_exc_pending()) return;
+      if (scr_exc_pending()) {
+        scr_stream_flush_done(s, scr_stream_take_error(), NULL, NULL);
+        return;
+      }
     }
     if (!st->w.prefinish_emitted) {
       st->w.prefinish_emitted = true;
@@ -3022,6 +3066,7 @@ static void scr_stream_finish_maybe(ScrStream *s) {
       if (st->flush_cb) {
         st->flush_pending = true;
         st->flush_inv(st->flush_cb, s);
+        if (scr_exc_pending()) scr_stream_flush_done(s, scr_stream_take_error(), NULL, NULL);
         return; /* flush_done resumes the finish path */
       }
       /* no flush: EOF the readable side now */
@@ -3032,6 +3077,7 @@ static void scr_stream_finish_maybe(ScrStream *s) {
       st->w.final_called = true;
       st->w.final_pending = true;
       st->w.final_inv(st->w.final_cb, s);
+      if (scr_exc_pending()) scr_stream_final_done(s, scr_stream_take_error());
       return; /* final_done resumes the finish path */
     }
     st->w.prefinished = true;
@@ -3444,13 +3490,20 @@ static ScrDyn *scr_stream_dynopt_done(ScrStream *s, ScrDynThunk glue, uint32_t a
 }
 
 static void scr_stream_dynopt_read_inv(ScrClosure *cb, ScrStream *s, double size) {
-  (void)s;
   ScrDyn *fn = scr_stream_dynopt_target(cb);
   ScrDyn *a = scr_dyn_new_num(size);
   ScrDyn *r = scr_dyn_call(fn, &a, 1, "read");
   scr_dyn_release(a);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  /* A throw from a dyn _read is the stream's error, as Node's read catches
+   * it. The error taken from the exception is owned here; errorOrDestroy
+   * borrows it. */
+  if (r == NULL && scr_exc_pending()) {
+    ScrError *error = scr_stream_take_error();
+    scr_stream_error_or_destroy(s, error);
+    scr_error_release(error);
+  }
 }
 
 static void scr_stream_dynopt_chunk3(ScrClosure *cb, ScrStream *s, ScrBytes *chunk,
@@ -3466,6 +3519,8 @@ static void scr_stream_dynopt_chunk3(ScrClosure *cb, ScrStream *s, ScrBytes *chu
   for (int i = 0; i < 3; i++) scr_dyn_release(args[i]);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  /* A dyn _write that throws leaves the exception pending: it escapes to
+   * the caller, as Node's doWrite lets it. */
 }
 
 static void scr_stream_dynopt_write_inv(ScrClosure *cb, ScrStream *s, ScrBytes *chunk) {
@@ -3482,6 +3537,8 @@ static void scr_stream_dynopt_transform_inv(ScrClosure *cb, ScrStream *s, ScrByt
   for (int i = 0; i < 3; i++) scr_dyn_release(args[i]);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  /* A dyn _transform that throws leaves the exception pending for the
+   * caller, as Node's transform dispatch does. */
 }
 
 static void scr_stream_dynopt_construct_inv(ScrClosure *cb, ScrStream *s) {
@@ -3491,6 +3548,7 @@ static void scr_stream_dynopt_construct_inv(ScrClosure *cb, ScrStream *s) {
   scr_dyn_release(a);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  if (r == NULL && scr_exc_pending()) scr_stream_construct_done(s, scr_stream_take_error());
 }
 
 static void scr_stream_dynopt_writev_inv(ScrClosure *cb, ScrStream *s, ScrDyn *chunks) {
@@ -3503,6 +3561,8 @@ static void scr_stream_dynopt_writev_inv(ScrClosure *cb, ScrStream *s, ScrDyn *c
   scr_dyn_release(args[1]);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  /* A dyn _writev that throws leaves the exception pending for the
+   * caller. */
 }
 
 static void scr_stream_dynopt_final_inv(ScrClosure *cb, ScrStream *s) {
@@ -3512,6 +3572,7 @@ static void scr_stream_dynopt_final_inv(ScrClosure *cb, ScrStream *s) {
   scr_dyn_release(a);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  if (r == NULL && scr_exc_pending()) scr_stream_final_done(s, scr_stream_take_error());
 }
 
 static void scr_stream_dynopt_flush_inv(ScrClosure *cb, ScrStream *s) {
@@ -3521,6 +3582,8 @@ static void scr_stream_dynopt_flush_inv(ScrClosure *cb, ScrStream *s) {
   scr_dyn_release(a);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  if (r == NULL && scr_exc_pending())
+    scr_stream_flush_done(s, scr_stream_take_error(), NULL, NULL);
 }
 
 static void scr_stream_dynopt_destroy_inv(ScrClosure *cb, ScrStream *s, ScrError *err) {
@@ -3533,6 +3596,7 @@ static void scr_stream_dynopt_destroy_inv(ScrClosure *cb, ScrStream *s, ScrError
   scr_dyn_release(args[1]);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  if (r == NULL && scr_exc_pending()) scr_stream_destroy_done(s, scr_stream_take_error());
 }
 
 static ScrClosure *scr_stream_dynopt_clo(ScrDyn *fn, void *inv) {
@@ -8596,6 +8660,26 @@ void scr_stream_destroy_done(ScrStream *s, ScrError *err /*moves*/) {
     st->close_scheduled = true;
     scr_st_tick(s, SCR_ST_CLOSE, NULL, NULL);
   }
+  /* The hook's answer decides a parked iterator now: its error through the
+   * queued 'error' tick, a swallowed destroy(err) at once, or the premature
+   * close a clean callback leaves. A stream torn down without a destroy hook
+   * keeps its old close-tick path (do_destroy/run_destroy) untouched. */
+  if (!scr_exc_pending()) {
+    if (!err && st->errored && !st->error_emitted && !st->error_scheduled) {
+      ScrPromise *w = st->r.next_waiter;
+      if (w != NULL && !st->r.next_reading) {
+        st->r.next_waiter = NULL;
+        st->next_err_consumed = true;
+        st->r.next_open = false;
+        scr_throw_obj(scr_error_retain(st->errored), &scr_error_retain_v,
+                      &scr_error_release_v, scr_error_trace_arg());
+        scr_promise_reject_pending(w);
+        scr_promise_release(w);
+      }
+    } else {
+      scr_stream_settle_next(s);
+    }
+  }
 }
 
 /* Transform._write's callback after the transform pushed its output:
@@ -8736,7 +8820,10 @@ static void scr_stream_run_destroy(ScrStream *s, ScrError *err /*borrowed*/) {
     st->destroy_calling = true;
     st->destroy_inv(st->destroy_cb, s, err);
     st->destroy_calling = false;
-    if (scr_exc_pending()) return;
+    if (scr_exc_pending()) {
+      scr_stream_destroy_done(s, scr_stream_take_error());
+      return;
+    }
     /* the user's destroy must call its callback (destroy_done schedules
      * 'error'/'close'); a user destroy that never calls back leaves the
      * stream half-closed, exactly Node */
@@ -8797,6 +8884,11 @@ ScrStream *scr_stream_iterator_close(ScrStream *s) {
   scr_str_release(message);
   scr_str_release(error->name);
   error->name = scr_str_new("AbortError", 10);
+  /* The name is the error's own, as Node's AbortError reports it: a
+   * checked-dynamic view of a plain Error chains to Error.prototype
+   * (name "Error"), so a name that is not the class's marks itself. */
+  error->name_present = true;
+  error->name_enumerable = true;
   scr_error_set_code(error, "ABORT_ERR");
   /* Node's iterator registers an internal error listener: the AbortError is
    * still observable through stream.errored and user listeners, but it does

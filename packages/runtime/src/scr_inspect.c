@@ -5008,15 +5008,17 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
 }
 
 /* assert.ifError reaches util.inspect's defaults through scr_optional.h.
- * The constructor that installs the entry keeps scr_insp_dyn and its dyn
- * renderer reachable across --gc-sections, so only the build a program
- * using assert.ifError selects has it: every other program (a console.log
- * of records, the regex class, which links this unit too) keeps the
- * default object with no constructor, and the dyn tier with it drops. */
+ * The compiler emits scr_inspect_install() from main() (and the library
+ * initializer) only for a program that can call assert.ifError with a
+ * non-Error value. Deliberately not a constructor: .init_array is a linker
+ * GC root, so a constructor here kept this table, and through it the whole
+ * renderer, in every program that links this unit for its own printing. The
+ * build carrying the table is the one the fact selects, so every other
+ * program keeps the default object without it. */
 #ifdef SCR_ASSERT_INSPECT_OPS
 static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
 
-__attribute__((constructor)) static void scr_inspect_install(void) {
+void scr_inspect_install(void) {
   scr_optional_inspect = &scr_inspect_ops;
 }
 #endif

@@ -145,6 +145,7 @@ import { windowsSubsystemLinkerArgs, type WindowsSubsystem } from "./backend/tar
 import { createNativeLinkInfo } from "./backend/native-link-info.js";
 import {
   RuntimePackError,
+  installedRuntimePackRoot,
   loadRuntimePack,
   type RuntimePackSelection,
 } from "./backend/runtime-pack.js";
@@ -1414,6 +1415,10 @@ async function prepareExecutableInput(
     outPath: opts.outPath,
     libnode: opts.libnode,
     target: () => libnodeTarget(process.env),
+    runtimePack: () => {
+      const target = nativeCodegenTarget();
+      return target === null ? null : installedRuntimePackRoot(target);
+    },
     ...(prepared.nodeIslandUse !== undefined ? { nodeIslandUse: prepared.nodeIslandUse } : {}),
   });
   if (!islands.ok) return { ok: false, diagnostics: [islands.diagnostic], sourceTexts };

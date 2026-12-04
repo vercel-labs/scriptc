@@ -54,6 +54,7 @@ describe("surface manifest generation", () => {
     expect(readJson("packages/runtime-linux-x64-musl/package.json").version).toBe(releaseVersion);
     expect(readJson("packages/runtime-linux-arm64-musl/package.json").version).toBe(releaseVersion);
     expect(readJson("packages/runtime-win32-x64-msvc/package.json").version).toBe(releaseVersion);
+    expect(readJson("packages/runtime-win32-arm64-msvc/package.json").version).toBe(releaseVersion);
     expect(readJson("packages/runtime-wasm32-wasi/package.json").version).toBe(releaseVersion);
     expect(readJson("packages/llvm-darwin-arm64/package.json").version).toBe(releaseVersion);
     expect(readJson("packages/llvm-darwin-x64/package.json").version).toBe(releaseVersion);

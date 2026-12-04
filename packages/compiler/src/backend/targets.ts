@@ -16,6 +16,7 @@ export type NativeTargetName =
   | "linux-x64-gnu"
   | "linux-arm64-gnu"
   | "windows-x64-msvc"
+  | "windows-arm64-msvc"
   | "linux-x64-musl"
   | "linux-arm64-musl"
   | "wasm32-wasi"
@@ -278,6 +279,8 @@ const ARM64_ELF_LAYOUT =
   "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32";
 const X64_COFF_LAYOUT =
   "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+const ARM64_COFF_LAYOUT =
+  "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32";
 const WASI_LAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
 
 const DARWIN_ARM64_HELPER: NativeHelperSpec = {
@@ -482,6 +485,21 @@ export const WINDOWS_X64_MSVC_TARGET: NativeTargetSpec = {
   runtimePackPackage: "@scriptc/runtime-win32-x64-msvc",
 };
 
+export const WINDOWS_ARM64_MSVC_TARGET: NativeTargetSpec = {
+  ...WINDOWS_X64_MSVC_TARGET,
+  name: "windows-arm64-msvc",
+  llvmTriple: "aarch64-pc-windows-msvc",
+  dataLayout: ARM64_COFF_LAYOUT,
+  architecture: "arm64",
+  // As on x64, the runtime pack is built against Zig's MinGW-compatible
+  // Windows sysroot; its ARM64 COFF ABI is compatible with the helper's
+  // MSVC-flavored object.
+  executableLinkerArgs: ["-target", "aarch64-windows-gnu", "-Wl,--gc-sections"],
+  linkerTargetTriple: "aarch64-windows-gnu",
+  llvmBackend: "AArch64",
+  runtimePackPackage: "@scriptc/runtime-win32-arm64-msvc",
+};
+
 export const LINUX_X64_MUSL_TARGET: NativeTargetSpec = {
   ...LINUX_X64_GNU_TARGET,
   name: "linux-x64-musl",
@@ -588,6 +606,7 @@ export const NATIVE_TARGETS = [
   LINUX_X64_GNU_TARGET,
   LINUX_ARM64_GNU_TARGET,
   WINDOWS_X64_MSVC_TARGET,
+  WINDOWS_ARM64_MSVC_TARGET,
   LINUX_X64_MUSL_TARGET,
   LINUX_ARM64_MUSL_TARGET,
   WASM32_WASI_TARGET,
@@ -708,6 +727,9 @@ function requestedTarget(
     case "x86_64-windows-gnu":
     case "x86_64-pc-windows-msvc":
       return WINDOWS_X64_MSVC_TARGET;
+    case "aarch64-windows-gnu":
+    case "aarch64-pc-windows-msvc":
+      return WINDOWS_ARM64_MSVC_TARGET;
     case "aarch64-apple-ios":
       return hostPlatform === "darwin" ? IOS_ARM64_TARGET : null;
     case "aarch64-apple-ios-simulator":

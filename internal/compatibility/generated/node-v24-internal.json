@@ -56375,6 +56375,7 @@
           "tests/corpus/9991-global-channels.ts",
           "tests/corpus/9993-resource-timing-buffered.ts",
           "tests/corpus/9996-resource-timing.ts",
+          "tests/corpus/abort-signal-static-handles.ts",
           "tests/corpus/buffer-atob-btoa.js",
           "tests/corpus/cjs-exports-binding/main.cjs",
           "tests/corpus/compat-cjs-module-globals/main.cjs",
@@ -56457,7 +56458,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56486,7 +56488,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56515,7 +56518,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -56543,7 +56547,8 @@
         "tests": [
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
-          "tests/corpus/6210-typeof-global-static-members.js"
+          "tests/corpus/6210-typeof-global-static-members.js",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56572,7 +56577,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56601,7 +56607,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -56630,7 +56637,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -56659,7 +56667,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -56688,7 +56697,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"

@@ -39,7 +39,11 @@ import {
 import { importMetaField, importMetaValue, isImportMeta } from "../import-meta.js";
 import { boxedHandleReceiver, lowerHandlePropertyWrite } from "../handle-properties.js";
 import { heldEnvValueType } from "../builtins/environment.js";
-import { hasOptionalChainGuard, isOptionalChainTail } from "./optional-chains.js";
+import {
+  hasOptionalChainGuard,
+  isOptionalChainTail,
+  lowerChainTailRead,
+} from "./optional-chains.js";
 import { lowerEnumAccess } from "../lower-enums.js";
 import {
   fenceNodeModuleMutation,
@@ -293,6 +297,14 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   if (expr.questionDotToken && !lowerer.chainHandled.has(expr)) {
     return lowerer.lowerOptionalChain(expr);
   }
+  // A member read on the tail of a chain guarded by an optional call
+  // (`f?.()[i]`): the read runs on the call's result inside the callee
+  // guard, so an absent callee short-circuits and a present callee's
+  // undefined result reaches the required element.
+  if (!expr.questionDotToken) {
+    const chainRead = lowerChainTailRead(lowerer, expr);
+    if (chainRead) return chainRead;
+  }
   // `a?.b[i]` — the tail of a chain whose token sits deeper: the whole
   // tail short-circuits with the guard.
   if (!expr.questionDotToken && isOptionalChainTail(lowerer, expr)) {
@@ -330,6 +342,10 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   lowerer.fenceStaticResponseMember(expr, "read");
   lowerer.fenceStaticHeadersMember(expr, "read");
   lowerer.fenceStaticReadableStreamMember(expr, "read");
+  {
+    const staticResponse = lowerer.lowerStaticResponseRead(expr);
+    if (staticResponse !== null) return staticResponse;
+  }
   // Computed global reads share the stored global object's custom
   // properties. Symbol keys retain their identity-indexed store.
   // `globalThis["WebSocket"]` is the same read as `globalThis.WebSocket`

@@ -25,6 +25,11 @@ import { refuseWrittenParamCopy, structuralCallInstance } from "./structural-ins
 import { classViewOf } from "./class-views.js";
 import { checkedPrivateMethodReceiver, privateNameClass } from "./private-brands.js";
 import { lowerStaticPrivateCall } from "./private-statics.js";
+import {
+  chainTailInner,
+  hasOptionalChainGuard,
+  runChainTail,
+} from "./expressions/optional-chains.js";
 import { assertFunctionAliasOf } from "./lower-assert.js";
 import { keyedHelperName } from "./stable-names.js";
 import { perKeyOrder } from "./key-order-witness.js";
@@ -2372,6 +2377,15 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     }
   }
   if (ts.isPropertyAccessExpression(expr.expression)) {
+    // A method call on the TAIL of an optional chain whose guard sits
+    // behind an optional call (`getDate?.().getTime()`): JavaScript
+    // short-circuits the WHOLE tail, so the chain lowering owns the call
+    // before any receiver-typed dispatch below reads a member off the
+    // short-circuit answer.
+    {
+      const chainTail = lowerChainTailMethodCall(lowerer, expr, expr.expression);
+      if (chainTail) return chainTail;
+    }
     const intrinsic =
       // Checked-dynamic stream slots dispatch per value (dyn-streams.ts).
       lowerDynStreamMemberCall(lowerer, expr, expr.expression) ??
@@ -5716,6 +5730,77 @@ function lowerUnionReceiverMethodCall(
  * Null when the receiver is typed by the checker, is already bound (the
  * dispatch this function started, or an optional chain), or has no nullish
  * arm beside a present one. */
+/** A METHOD call on the TAIL of an optional chain the chain lowering cannot
+ * enter — the guard sits behind a `f?.()` step (`x?.m?.().getTime()`):
+ * JavaScript short-circuits the whole tail with that guard, so a nullish
+ * chain answer yields `undefined` without evaluating the call or its
+ * arguments, and a present answer runs the method on it. The receiver
+ * lowers once; the call lowers inside the guard on the chain's present arm,
+ * which `chainRecv` binds. The result keeps the checker's undefined-armed
+ * type. */
+function lowerChainTailMethodCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (access.questionDotToken || call.questionDotToken) return null;
+  if (lowerer.chainRecvByNode.has(access.expression)) return null;
+  if (!hasOptionalChainGuard(access.expression, lowerer)) return null;
+  // A tail whose guard sits behind an optional CALL (`x?.m?.(...).p()`,
+  // `getDate?.().getTime()`, `f?.().p().getTime()`): the chain lowering
+  // binds holder and callee exactly once, guards on the CALLEE, and runs
+  // this WHOLE call inside that guard on the saved call's result. Every
+  // later link — including computed keys and further calls — then
+  // short-circuits with an absent callee, and a present callee's nullish
+  // result reaches the required member and throws Node's TypeError. A guard
+  // on the chain's own call (a member token in its callee spine) keeps the
+  // result-guard fallback below.
+  {
+    const inner = chainTailInner(call);
+    if (inner !== null && inner !== call) {
+      const lowered = runChainTail(lowerer, inner, call);
+      if (lowered !== null) return lowered;
+      // The guard folded away: the callee is never nullish, so the chain
+      // cannot short-circuit and the tail is the plain call on its result.
+      return null;
+    }
+  }
+  const value = tryLowerExpression(lowerer, access.expression);
+  if (value?.type.kind !== "union") return null;
+  const unionId = value.type.unionId;
+  const def = lowerer.unions.get(unionId);
+  if (!def) return null;
+  const rest = def.arms.filter((arm) => !isUnitType(arm));
+  if (rest.length === 0 || rest.length === def.arms.length) return null;
+  // The tail's checker type already carries the undefined arm; a type
+  // without one is not a chain result and keeps the fence.
+  const resultType = lowerer.irTypeOf(call);
+  if (resultType.kind !== "union" || lowerer.armTag(resultType.unionId, UNDEFINED_T) < 0)
+    return null;
+  const loc = locOf(call);
+  const id = lowerer.closureName(loc, "", "chain");
+  const present: IrType =
+    rest.length === 1 ? rest[0]! : { kind: "union", unionId: lowerer.unions.transform(def, rest) };
+  const recvRef: IrExpr = { kind: "chainRecv", id, type: present, loc };
+  const receiver =
+    rest.length === 1 ? recvRef : lowerer.coerceInto(access.expression, recvRef, present);
+  // Inside the guard the receiver is typed by its non-nullish arm, so the
+  // member dispatch downstream sees the real receiver kind.
+  const narrowedTs = lowerer.checker.getNonNullableType(
+    lowerer.checker.getTypeAtLocation(access.expression),
+  );
+  lowerer.chainNarrowedType.set(access.expression, narrowedTs);
+  let body: IrExpr;
+  try {
+    body = lowerer.withExpressionOverride(access.expression, receiver, () =>
+      lowerer.lowerExpr(call),
+    );
+  } finally {
+    lowerer.chainNarrowedType.delete(access.expression);
+  }
+  return lowerer.finishOptionalChain(call, id, value, body, loc);
+}
+
 function lowerPresentArmReceiverMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,

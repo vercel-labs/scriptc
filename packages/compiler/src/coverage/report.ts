@@ -167,7 +167,12 @@ export function renderCoverage(input: CoverageInput, opts: CoverageRenderOptions
   // (first sites in source order) and what to do about it.
   const renderRows = (group: Blocker[], tone: string, dim = false) => {
     for (const b of group) {
-      const what = capMessage(b.what);
+      // --explain-dynamic prints the per-function lines in full: a class
+      // crossing's site is at the end of a line a fixed cap would cut.
+      const explained =
+        input.tiers !== undefined &&
+        (b.code === DYNAMIC_TIER_CODE || b.code === STRICT_DYNAMIC_TIER_CODE);
+      const what = explained ? b.what : capMessage(b.what);
       out.push(
         `    ${c(dim ? DIM : tone, `×${b.count}`.padStart(4))}  ${c(DIM, b.code)}  ${dim ? c(DIM, what) : what}`,
       );

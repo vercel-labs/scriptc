@@ -199,6 +199,7 @@ import {
   hasOptionalChainGuard,
   isOptionalChainTail,
   isRequireMainFilename,
+  lowerChainTailRead,
 } from "./optional-chains.js";
 import {
   isCjsModuleGlobal,
@@ -266,6 +267,7 @@ import { lowerWebSocketStaticProperty } from "../builtins/websocket.js";
 import { lowerStreamProperty, lowerStreamStateProperty, streamSidesOf } from "../lower-stream.js";
 import { lowerValueStreamProperty } from "../builtins/hash-stream.js";
 import { lowerEventObjectProperty } from "../lower-event-target.js";
+import { lowerAbortHandleProperty, lowerOptionalAbortProperty } from "../builtins/abort-signal.js";
 import { iteratorResultValueRead } from "../lower-generators.js";
 import { lowerGlobalObjectValue, lowerGlobalValue } from "../lower-global-value.js";
 import {
@@ -1258,7 +1260,17 @@ export function lowerPropertyAccessExpr(
   // the plain property lowering below); the handled marker keeps this
   // re-entrant dispatch from looping.
   if (expr.questionDotToken && !lowerer.chainHandled.has(expr)) {
+    const optionalAbort = lowerOptionalAbortProperty(lowerer, expr);
+    if (optionalAbort !== null) return optionalAbort;
     return lowerer.lowerOptionalChain(expr);
+  }
+  // A member read on the tail of a chain guarded by an optional call
+  // (`f?.().x`, `a?.m().x`): the read runs on the call's result inside the
+  // callee guard, so an absent callee short-circuits and a present callee's
+  // undefined result reaches the required member.
+  if (!expr.questionDotToken) {
+    const chainRead = lowerChainTailRead(lowerer, expr);
+    if (chainRead) return chainRead;
   }
   // `a?.b.c` — the tail of a chain whose token sits deeper: the whole
   // tail short-circuits with the guard.
@@ -1271,6 +1283,13 @@ export function lowerPropertyAccessExpr(
   lowerer.fenceStaticResponseMember(expr, "read");
   lowerer.fenceStaticHeadersMember(expr, "read");
   lowerer.fenceStaticReadableStreamMember(expr, "read");
+  // A typed Response property read stays in the static tier: read the
+  // modeled property through the native handle and convert its box at the
+  // boundary, rather than the class-dispatch helper's dynamic operation.
+  {
+    const staticResponse = lowerer.lowerStaticResponseRead(expr);
+    if (staticResponse !== null) return staticResponse;
+  }
 
   // — reading off null/undefined — bridged catchably like everything
   // at the boundary). `o?.x` arrives here too, through the chain
@@ -1722,6 +1741,7 @@ export function lowerPropertyAccessExpr(
     // the inner access maps no type of its own.
     lowerStreamStateProperty(lowerer, expr) ??
     lowerStreamObjectProperty(lowerer, expr) ??
+    lowerAbortHandleProperty(lowerer, expr) ??
     lowerEventObjectProperty(lowerer, expr) ??
     lowerer.lowerUnionProperty(expr) ??
     // A builtin constructor reached through another binding (`const D =

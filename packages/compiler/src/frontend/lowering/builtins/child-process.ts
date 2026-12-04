@@ -2091,7 +2091,7 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
               "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
             );
           }
-          hasEnv = envOption.hasEnv;
+          hasEnv = bind("%spawnHasEnv", envOption.hasEnv);
           envPairs = bind("%spawnEnv", envOption.envPairs);
           plain = false;
           break;
@@ -2712,7 +2712,10 @@ export function lowerExecFileCall(
         }
         envPairs = envOption.envPairs;
         hasEnv = envOption.hasEnv;
-        optionSteps.push(6);
+        // The presence flag and the pairs are two reads of the same
+        // optional value. Snapshot both here, at the env member's source
+        // position: a later option expression may clear or set the holder.
+        optionSteps.push(5, 6);
       } else if (member.name === "timeout") {
         // Node's validateTimeout (the runtime): an unsigned integer, or a
         // nullish value that means no deadline. The delay rides the

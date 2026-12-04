@@ -16,6 +16,7 @@ import {
 import { unsupportedDiag } from "../../diagnostics/diagnostic.js";
 import {
   BOOL,
+  DYN,
   STRING,
   VOID,
   type IrExpr,
@@ -98,7 +99,25 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
   for (const binding of early) {
     const where = `'${binding.name.text}' declared in ${binding.module.fileName} can be accessed before its declaration runs`;
     if (binding.kind === "var") {
-      refuse(binding.reference, `the var binding ${where}, where Node reads undefined`);
+      // ES-module var bindings initialize to undefined during linking,
+      // before any module of the cycle evaluates. Storage exists for module
+      // vars; %main performs that linking-phase write once (buildMain), so
+      // an early read answers undefined exactly instead of trapping on
+      // storage that the declaring module's body has not reached yet.
+      const global = lowerer.globalsBySymbol.get(binding.symbol);
+      if (global === undefined) {
+        refuse(binding.reference, `the var binding ${where}, and it has no module storage`);
+        continue;
+      }
+      // The declared type is only TypeScript's view: before the
+      // declaration assignment runs, the runtime value is undefined even
+      // when the annotation says otherwise. Use checked-dynamic storage
+      // for exactly these cycle-visible vars; narrowing at each read keeps
+      // ordinary later uses typed without letting the linking-phase
+      // undefined enter narrow storage (where it would be a C-level trap).
+      if (global.type.kind !== "dyn") global.type = DYN;
+      lowerer.earlyReadVars.add(binding.symbol);
+      lowerer.exactCycleVarGlobals.add(global.id);
       continue;
     }
     if (binding.kind === "class") {

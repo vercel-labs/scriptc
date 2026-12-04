@@ -2203,41 +2203,6 @@ static bool dyn_is_object_value(const ScrDyn *value) {
   }
 }
 
-/* Function.prototype as a value: the anonymous function every function's
- * prototype chain links to, which answers undefined when called and carries
- * Node's empty name and length 0. One per thread, so identity comparisons
- * in a chain walk agree with every read of the same value. */
-static SCR_TL ScrDyn *dyn_function_prototype_value;
-
-static ScrDyn *dyn_function_prototype_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
-  (void)closure;
-  (void)args;
-  (void)argc;
-  return scr_dyn_undefined();
-}
-
-static void dyn_function_prototype_cleanup(void) {
-  scr_dyn_release(dyn_function_prototype_value);
-  dyn_function_prototype_value = NULL;
-}
-
-/* Object.getPrototypeOf's function arm (scr_json.c): this unit's
- * Function.prototype, installed at load so the edge answers the object the
- * program's Function.prototype read shares. */
-__attribute__((constructor)) static void scr_dyn_install_function_proto_hook(void) {
-  scr_dyn_function_proto_hook = scr_dyn_function_prototype;
-}
-
-ScrDyn *scr_dyn_function_prototype(void) {
-  if (!dyn_function_prototype_value) {
-    ScrClosure *closure = scr_closure_new(NULL, 0);
-    dyn_function_prototype_value =
-        scr_dyn_new_func(closure, dyn_function_prototype_call, 0, "()", "");
-    scr_atexit(dyn_function_prototype_cleanup);
-  }
-  return scr_dyn_retain(dyn_function_prototype_value);
-}
-
 /* One link of Object.prototype.isPrototypeOf's walk. `builtin_tail` is set
  * when the rest of the chain holds only builtin prototypes this runtime
  * does not model as values — a native handle's class prototype, a promise's

@@ -34,7 +34,7 @@ export function bindingNeverReassigned(
 ): boolean {
   const cached = scope.neverReassignedCache.get(sym);
   if (cached !== undefined) return cached;
-  const written = fileWritesBinding(sym, ts.getSourceFileOfNode(decl), resolve);
+  const written = fileWritesBinding(sym, ts.getSourceFileOfNode(decl), resolve, undefined, decl);
   scope.neverReassignedCache.set(sym, !written);
   return !written;
 }
@@ -46,6 +46,7 @@ export function fileWritesBinding(
   file: ts.SourceFile,
   resolve: (ident: ts.Identifier) => ts.Symbol | null | undefined,
   afterPos?: number,
+  decl?: ts.Node,
 ): boolean {
   if (declarationsWriteBinding(sym)) return true;
   let written = false;
@@ -68,12 +69,14 @@ export function fileWritesBinding(
   const symText = ts.symbolName(sym);
   const namesSym = (e: ts.Node): boolean =>
     ts.isIdentifier(e) && e.text === symText && resolve(e) === sym;
-  const scanTarget = (t: ts.Expression): void => {
+  const scanTarget = (t: ts.Expression, write?: ts.BinaryExpression): void => {
     let e: ts.Expression = t;
     while (ts.isParenthesizedExpression(e)) e = e.expression;
     if (namesSym(e)) {
-      written = true;
-      return;
+      if (!(write !== undefined && deadNamespaceMergeWrite(sym, write, decl, resolve))) {
+        written = true;
+        return;
+      }
     }
     // Destructuring assignment targets: any identifier inside the LHS
     // pattern could be the binding — over-approximate by scanning.
@@ -94,7 +97,7 @@ export function fileWritesBinding(
         k <= ts.SyntaxKind.LastAssignment &&
         lateEnough(n)
       ) {
-        scanTarget(n.left);
+        scanTarget(n.left, n);
       }
     } else if (
       (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
@@ -115,6 +118,49 @@ export function fileWritesBinding(
   ts.forEachChild(file, visit);
   return written;
 }
+
+/** Whether `x = {}` is the dead right operand of TypeScript's namespace-merge
+ * guard `x || (x = {})` for a binding initialized with an object-like value.
+ * Class and function values are always truthy, so the assignment cannot run;
+ * treating it as a reassignment needlessly loses the binding's exact class. */
+function deadNamespaceMergeWrite(
+  sym: ts.Symbol,
+  assignment: ts.BinaryExpression,
+  decl: ts.Node | undefined,
+  resolve: (ident: ts.Identifier) => ts.Symbol | null | undefined,
+): boolean {
+  if (assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+  if (
+    !ts.isObjectLiteralExpression(assignment.right) ||
+    assignment.right.properties.nodes.length !== 0
+  )
+    return false;
+  if (!decl || !ts.isVariableDeclaration(decl) || decl.initializer === undefined) return false;
+  let init: ts.Expression = decl.initializer;
+  while (ts.isParenthesizedExpression(init)) init = init.expression;
+  if (
+    !ts.isClassExpression(init) &&
+    !ts.isFunctionExpression(init) &&
+    !ts.isArrowFunction(init) &&
+    !ts.isObjectLiteralExpression(init) &&
+    !ts.isArrayLiteralExpression(init) &&
+    !ts.isNewExpression(init)
+  )
+    return false;
+  if (assignment.parent === undefined) return false;
+  let holder: ts.Node = assignment.parent;
+  while (ts.isParenthesizedExpression(holder) && holder.parent !== undefined)
+    holder = holder.parent;
+  if (!ts.isBinaryExpression(holder) || holder.operatorToken.kind !== ts.SyntaxKind.BarBarToken)
+    return false;
+  let guarded = holder.right;
+  while (ts.isParenthesizedExpression(guarded)) guarded = guarded.expression;
+  if (guarded !== assignment) return false;
+  let left: ts.Expression = holder.left;
+  while (ts.isParenthesizedExpression(left)) left = left.expression;
+  return ts.isIdentifier(left) && resolve(left) === sym;
+}
+
 /** True when `sym`'s own declarations write it after it holds a value:
  * a `var` in a for-in or for-of head is written on every iteration, a
  * `var` with an initializer inside a loop body is written each time the

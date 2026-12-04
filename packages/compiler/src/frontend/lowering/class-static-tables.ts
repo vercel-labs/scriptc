@@ -22,7 +22,7 @@ import {
   type ClassInfo,
 } from "./lower-classes.js";
 import { classPrototypeData } from "./class-prototypes.js";
-import { classSymbolKeyOf } from "./symbol-fields.js";
+import { classSymbolKeyOf, type ClassSymbolKey } from "./symbol-fields.js";
 import {
   reflectedClassStaticMethodValueForTable,
   staticTableMemberRefused,
@@ -71,9 +71,36 @@ export function classStaticsSubtreeReadable(lowerer: Lowerer, info: ClassInfo): 
   return true;
 }
 
+function symbolHasInstanceKey(expr: ts.Expression): boolean {
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    expr.name.text === "hasInstance" &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === "Symbol"
+  );
+}
+
+export function staticSymbolKeyValue(
+  lowerer: Lowerer,
+  key: ClassSymbolKey,
+  loc: SrcLoc,
+): IrExpr | null {
+  const global = lowerer.globalsBySymbol.get(key.identity) ?? lowerer.globalsBySymbol.get(key.sym);
+  return global ? varRef(global.id, global.type, loc) : null;
+}
+
+export function stableSymbolValue(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  const key = classSymbolKeyOf(lowerer, expr);
+  return key ? staticSymbolKeyValue(lowerer, key, loc) : null;
+}
+
 function ownStaticsRepresentable(lowerer: Lowerer, info: ClassInfo): boolean {
   const decl = info.decl;
-  if (!decl || !ts.isClassDeclaration(decl)) return false;
+  if (!decl || !ts.isClassLikeDeclaration(decl)) return false;
   if (
     info.localClass !== undefined ||
     info.generic !== undefined ||
@@ -87,9 +114,7 @@ function ownStaticsRepresentable(lowerer: Lowerer, info: ClassInfo): boolean {
     info.builtinEmitter === true ||
     info.builtinStream !== undefined ||
     info.builtinEventTarget !== undefined ||
-    info.runtimeStatics !== undefined ||
-    info.runtimePrototypeMembers !== undefined ||
-    info.hasInstanceHook === true
+    info.runtimePrototypeMembers !== undefined
   )
     return false;
   for (const member of decl.members.nodes) {
@@ -101,13 +126,23 @@ function ownStaticsRepresentable(lowerer: Lowerer, info: ClassInfo): boolean {
     const name = (member as { name?: ts.PropertyName }).name;
     if (name === undefined) continue;
     if (ts.isComputedPropertyName(name)) {
+      // A stable symbol key is installed under the symbol itself below.
+      // Runtime members (notably Symbol.hasInstance) are already defined
+      // by runtime-static initialization; module-backed fields are copied
+      // after their native initialization by the installer.
+      if (symbolHasInstanceKey(name.expression)) continue;
+      if (classSymbolKeyOf(lowerer, name.expression) !== null) {
+        if (
+          ts.isPropertyDeclaration(member) &&
+          stableSymbolValue(lowerer, name.expression, locOf(member)) !== null
+        )
+          continue;
+        if (ts.isMethodDeclaration(member) || ts.isAccessor(member)) continue;
+        return false;
+      }
       // A symbol or run-time key defines a property no source name reads,
       // and the table could not list it: reflectively it would go missing.
       if (classMemberNameOf(lowerer, name) === null) return false;
-      // A symbol key has no string name the table could list; listing its
-      // `%symbol:` spelling would invent a public STRING property on the
-      // class, so the class keeps its runtime fence instead.
-      if (classSymbolKeyOf(lowerer, name.expression) !== null) return false;
       // A computed field's value has no native storage the table could
       // answer from (`static ["#x"] = v` is a public key, not the private
       // `#x`): the class keeps its fence rather than list it as undefined.
@@ -265,21 +300,23 @@ export function classStaticsInstaller(
     expr: { kind: "libCall", fn: "dyn.classInherit", args: [self, base], type: DYN, loc },
     loc,
   });
-  const define = (key: string, descriptor: IrExpr, at: SrcLoc): IrStmt => ({
+  const defineKey = (key: IrExpr, descriptor: IrExpr, at: SrcLoc): IrStmt => ({
     kind: "exprStmt",
     expr: {
       kind: "libCall",
       fn: "dyn.defineProperty",
-      args: [
-        self,
-        lowerer.coerceToExpected({ kind: "strLit", value: key, type: STRING, loc: at }, DYN),
-        descriptor,
-      ],
+      args: [self, key, descriptor],
       type: DYN,
       loc: at,
     },
     loc: at,
   });
+  const define = (key: string, descriptor: IrExpr, at: SrcLoc): IrStmt =>
+    defineKey(
+      lowerer.coerceToExpected({ kind: "strLit", value: key, type: STRING, loc: at }, DYN),
+      descriptor,
+      at,
+    );
   const descriptor = (entries: { key: string; value: IrExpr }[], at: SrcLoc): IrExpr => ({
     kind: "dynObjLit",
     fields: entries.map((entry) => ({
@@ -313,6 +350,12 @@ export function classStaticsInstaller(
   for (const member of info.decl!.members.nodes) {
     const propertyName = (member as { name?: ts.PropertyName }).name;
     if (propertyName === undefined || ts.isPrivateIdentifier(propertyName)) continue;
+    if (
+      ts.isComputedPropertyName(propertyName) &&
+      (classSymbolKeyOf(lowerer, propertyName.expression) !== null ||
+        symbolHasInstanceKey(propertyName.expression))
+    )
+      continue;
     const key = classMemberNameOf(lowerer, propertyName);
     if (key === null) continue;
     const at = locOf(member);
@@ -370,29 +413,34 @@ export function classStaticsInstaller(
     // `declare static x` is type-only: no runtime property.
     if (modifiers.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) continue;
     if (ts.isPrivateIdentifier(member.name)) continue;
-    const name = classMemberNameOf(lowerer, member.name);
-    if (name === null) continue;
     const at = locOf(member);
     const field = info.staticFields.find((candidate) => candidate.declaration === member);
     const value =
       field === undefined
         ? dynUndefinedExpr(at)
         : lowerer.coerceToExpected(varRef(field.globalId, field.type, at), DYN);
-    statements.push(
-      define(
-        name,
-        descriptor(
-          [
-            { key: "value", value },
-            { key: "writable", value: flag(true, at) },
-            { key: "enumerable", value: flag(true, at) },
-            { key: "configurable", value: flag(true, at) },
-          ],
-          at,
-        ),
+    const makeDescriptor = () =>
+      descriptor(
+        [
+          { key: "value", value },
+          { key: "writable", value: flag(true, at) },
+          { key: "enumerable", value: flag(true, at) },
+          { key: "configurable", value: flag(true, at) },
+        ],
         at,
-      ),
-    );
+      );
+    if (ts.isComputedPropertyName(member.name)) {
+      const symbolKey = classSymbolKeyOf(lowerer, member.name.expression);
+      if (symbolKey !== null) {
+        const keyValue = stableSymbolValue(lowerer, member.name.expression, at);
+        if (keyValue === null) return null;
+        statements.push(defineKey(lowerer.coerceToExpected(keyValue, DYN), makeDescriptor(), at));
+        continue;
+      }
+    }
+    const name = classMemberNameOf(lowerer, member.name);
+    if (name === null) continue;
+    statements.push(define(name, makeDescriptor(), at));
   }
   // From here on a native write to a listed field also updates its entry
   // (syncStaticTableWrites), so the table and the native storage agree.
@@ -433,8 +481,8 @@ export function staticTableReadyGlobal(info: ClassInfo): string {
 export function staticTableFields(
   lowerer: Lowerer,
   info: ClassInfo,
-): { name: string; globalId: string }[] {
-  const fields: { name: string; globalId: string }[] = [];
+): { name: string; globalId: string; symbol?: ClassSymbolKey }[] {
+  const fields: { name: string; globalId: string; symbol?: ClassSymbolKey }[] = [];
   for (const member of info.decl?.members.nodes ?? []) {
     if (!ts.isPropertyDeclaration(member)) continue;
     const modifiers = ts.getModifiers(member);
@@ -444,7 +492,12 @@ export function staticTableFields(
     const name = classMemberNameOf(lowerer, member.name);
     if (name === null) continue;
     const field = info.staticFields.find((candidate) => candidate.declaration === member);
-    if (field) fields.push({ name, globalId: field.globalId });
+    if (field) {
+      const symbol = ts.isComputedPropertyName(member.name)
+        ? classSymbolKeyOf(lowerer, member.name.expression)
+        : null;
+      fields.push({ name, globalId: field.globalId, ...(symbol ? { symbol } : {}) });
+    }
   }
   return fields;
 }

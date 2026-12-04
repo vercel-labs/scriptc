@@ -331,6 +331,7 @@ import { FunctionCensus } from "./function-census.js";
 import { applyHandleProperties, handlePropertyScanRoots } from "./handle-properties.js";
 import { shareIslandProcessState } from "./island-process-state.js";
 import { adoptIslandThenables } from "./island-thenables.js";
+import { programMayDefineThenables } from "./thenables.js";
 import { installBufferValue } from "./containers/bytes.js";
 import { installMutableBuffersArm, programMentionsMutableBuffers } from "./buffers.js";
 import { AsyncProtocolHolders } from "./async-protocol-holders.js";
@@ -6454,6 +6455,10 @@ export class Lowerer {
    * function called above the declaration statement reads that, never a
    * NULL slot. Filled by collectGlobals. */
   readonly varGlobalEntryInits = new Map<ts.SourceFile, IrGlobal[]>();
+  /** Module vars of exactly-initialized import cycles. Their linking-phase
+   * undefined initialization is emitted once in %main, before any module
+   * body can run. */
+  readonly exactCycleVarGlobals = new Set<string>();
   /** Initializer-less JavaScript lets holding a runtime handle or undefined
    * that a closure captures (inferredEvolvingLetType). Reads inside a nested
    * function lower as the checked-dynamic value. */
@@ -11334,6 +11339,37 @@ export class Lowerer {
     }
   }
 
+  /** TypeScript 7 can fail to resolve `await` through a thenable inherited
+   * by interface merging and answer the operand type itself (Drizzle's
+   * query builders). Such a value lowers dynamically and the runtime await
+   * may adopt its `then`, so the operand class is not a sound storage type
+   * for the result. Keep only the case where the checker literally answers
+   * the same type object: an ordinary non-thenable await may lose static
+   * precision, but remains correct in checked-dynamic storage. */
+  analyzeOpaqueAwaitedThenableBindings(parts: FileParts[]): void {
+    for (const { sf } of parts) {
+      if (sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isVariableDeclaration(node) || node.type || !node.initializer) return undefined;
+        if (!ts.isIdentifier(node.name)) return undefined;
+        let init = node.initializer;
+        while (ts.isParenthesizedExpression(init)) init = init.expression;
+        if (!ts.isAwaitExpression(init)) return undefined;
+        let operand = init.expression;
+        while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+        const awaitedType = this.typeOf(init);
+        const operandType = this.typeOf(operand);
+        if (awaitedType !== operandType) return undefined;
+        if ((operandType.flags & ts.TypeFlags.Object) === 0) return undefined;
+        if (this.mapTypeOf(operandType)?.kind === "promise") return undefined;
+        if (!programMayDefineThenables(this)) return undefined;
+        const symbol = this.checker.getSymbolAtLocation(node.name);
+        if (symbol) this.runtimeOptionalBindingTypes.set(symbol, DYN);
+        return undefined;
+      });
+    }
+  }
+
   /** A file-scope get-or-create read (`let e = map[k]; if (e ===
    * undefined) ...` over an index-signature record) keeps a missing key as
    * undefined (isGuardedRecordRead). Its pre-registered global takes the
@@ -13093,6 +13129,10 @@ export class Lowerer {
       if (explicitlyNonNull(node)) return false;
       if (assertsDefined(node)) return false;
       const e = withoutParenthesesAssertionsNonNull(node);
+      if (ts.isIdentifier(e)) {
+        const symbol = symbolOf(e);
+        if (symbol !== null && this.earlyReadVars.has(symbol)) return true;
+      }
       if (isIndexedRead(e)) return true;
       if (ts.isPropertyAccessExpression(e) && isRecordIndexPropertyRead(e)) return true;
       if (ts.isPropertyAccessExpression(e) && isOptionalProcessStreamProperty(this, e)) return true;
@@ -16113,6 +16153,7 @@ export class Lowerer {
       this.analyzeJsWidenedFields(parts);
       this.analyzeJsCallArgumentParameters(parts);
       this.analyzeJsForInKeyBindings(parts);
+      this.analyzeOpaqueAwaitedThenableBindings(parts);
     });
     this.collectProgram(parts);
     this.speculativeTypeQueries(() => {
@@ -16130,6 +16171,7 @@ export class Lowerer {
       this.analyzeDateJsonResults(parts);
       this.analyzeJsonStringifyBindings(parts);
       this.analyzeGuardedRecordReadGlobals(parts);
+      this.analyzeOpaqueAwaitedThenableBindings(parts);
       this.analyzeJsWidenedBindings(parts);
       this.widenRetypedOperatorBindings(parts);
       this.analyzeOpenEnumerations(parts);
@@ -16963,6 +17005,7 @@ export class Lowerer {
         this.analyzeJsWidenedFields(parts);
         this.analyzeJsCallArgumentParameters(parts);
         this.analyzeJsForInKeyBindings(parts);
+        this.analyzeOpaqueAwaitedThenableBindings(parts);
       });
       const collectStarted = performance.now();
       this.collectProgram(parts);
@@ -16983,6 +17026,7 @@ export class Lowerer {
         this.analyzeDateJsonResults(parts);
         this.analyzeJsonStringifyBindings(parts);
         this.analyzeGuardedRecordReadGlobals(parts);
+        this.analyzeOpaqueAwaitedThenableBindings(parts);
         this.analyzeJsWidenedBindings(parts);
         this.widenRetypedOperatorBindings(parts);
         this.analyzeOpenEnumerations(parts);
@@ -20848,6 +20892,22 @@ export class Lowerer {
         const kind = builtinClassKind(expr.type.className);
         if (kind !== null && expr.kind === "classRef" && isJsSourceFileName(expr.loc.file))
           return builtinClassValue(kind, expr.loc);
+        const info = this.classes.get(expr.type.className);
+        if (
+          info?.builtinError &&
+          info.valueCtorParams !== undefined &&
+          expr.kind === "classRef" &&
+          isJsSourceFileName(expr.loc.file)
+        )
+          return {
+            kind: "libCall",
+            fn: "dyn.globalConstructor",
+            args: [
+              { kind: "strLit", value: expr.type.className.slice(1), type: STRING, loc: expr.loc },
+            ],
+            type: DYN,
+            loc: expr.loc,
+          };
         this.pushDiag(
           unsupportedDiag(
             "SC1090",

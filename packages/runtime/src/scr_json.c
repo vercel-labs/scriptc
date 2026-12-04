@@ -9320,6 +9320,123 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
 bool scr_bytes_instanceof(const ScrDyn *value, const ScrDyn *callee) {
   return scr_bytes_instanceof_at(value, callee, NULL);
 }
+
+/* Function.prototype[Symbol.hasInstance]: OrdinaryHasInstance without the
+ * constructor's hook. A program class constructor's prototype object lives
+ * in its class object, not in the constructor's static-member table, so
+ * materialize it through scr_dyn_class_prototype; every other constructor
+ * answers its ordinary `prototype` property. */
+bool scr_dyn_ordinary_has_instance(const ScrDyn *value, const ScrDyn *callee) {
+  if (scr_ni_dyn_handle(callee)) return scr_ni_dyn_ops->instance_of((ScrDyn *)value, (ScrDyn *)callee) == 1;
+  if (!callee || callee->kind != SCR_DYN_FUNC) {
+    static const char message[] = "Right-hand side of 'instanceof' is not callable";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return false;
+  }
+  ScrStr *name = scr_str_new("prototype", 9);
+  ScrDyn *key = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrDyn *prototype = scr_dyn_reflect_get((ScrDyn *)callee, key, (ScrDyn *)callee);
+  scr_dyn_release(key);
+  if (!prototype) return false;
+  bool object_prototype = prototype->kind == SCR_DYN_OBJ || prototype->kind == SCR_DYN_ARR ||
+      prototype->kind == SCR_DYN_FUNC || prototype->kind == SCR_DYN_PROXY;
+  if (!object_prototype) {
+    bool undefined_prototype = prototype->kind == SCR_DYN_UNDEF;
+    scr_dyn_release(prototype);
+    if (!undefined_prototype) return false;
+    if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_BOOL ||
+        value->kind == SCR_DYN_NUM || value->kind == SCR_DYN_STR || value->kind == SCR_DYN_BIGINT ||
+        value->kind == SCR_DYN_SYMBOL)
+      return false;
+    static const char message[] = "Function has non-object prototype 'undefined' in instanceof check";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return false;
+  }
+  if (value->kind != SCR_DYN_OBJ && value->kind != SCR_DYN_ARR && value->kind != SCR_DYN_FUNC &&
+      value->kind != SCR_DYN_PROXY && value->kind != SCR_DYN_TYPED_REF && value->kind != SCR_DYN_HANDLE) {
+    scr_dyn_release(prototype);
+    return false;
+  }
+  ScrDyn *current = scr_dyn_get_prototype((ScrDyn *)value);
+  bool found = false;
+  while (current && current->kind != SCR_DYN_NULL) {
+    if (current == prototype || scr_dyn_strict_eq(current, prototype)) {
+      found = true;
+      break;
+    }
+    ScrDyn *next = scr_dyn_get_prototype(current);
+    scr_dyn_release(current);
+    current = next;
+  }
+  if (current) scr_dyn_release(current);
+  scr_dyn_release(prototype);
+  return found;
+}
+
+/* Function.prototype as a value: the anonymous function every function's
+ * prototype chain links to, which answers undefined when called and carries
+ * Node's empty name and length 0. One per thread, so identity comparisons
+ * in a chain walk agree with every read of the same value. */
+static SCR_TL ScrDyn *dyn_function_prototype_value;
+
+static ScrDyn *dyn_function_prototype_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return scr_dyn_undefined();
+}
+
+static void dyn_function_prototype_cleanup(void) {
+  scr_dyn_release(dyn_function_prototype_value);
+  dyn_function_prototype_value = NULL;
+}
+
+/* Object.getPrototypeOf's function arm (scr_json.c): this unit's
+ * Function.prototype, installed at load so the edge answers the object the
+ * program's Function.prototype read shares. */
+__attribute__((constructor)) static void scr_dyn_install_function_proto_hook(void) {
+  scr_dyn_function_proto_hook = scr_dyn_function_prototype;
+}
+
+static ScrDyn *dyn_function_has_instance_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  ScrDyn *constructor = scr_dyn_this_get();
+  const ScrDyn *value = argc == 0 ? scr_dyn_undefined() : args[0];
+  bool result = scr_dyn_ordinary_has_instance(value, constructor);
+  scr_dyn_release(constructor);
+  return scr_exc_pending() ? NULL : scr_dyn_new_bool(result);
+}
+
+static SCR_TL ScrDyn *dyn_function_has_instance_value;
+
+static void dyn_function_has_instance_cleanup(void) {
+  scr_dyn_release(dyn_function_has_instance_value);
+  dyn_function_has_instance_value = NULL;
+}
+
+/* Function.prototype[Symbol.hasInstance] as a value. OrdinaryHasInstance
+ * deliberately bypasses a constructor's own Symbol.hasInstance hook: the
+ * hook is what invokes this builtin in the first place. */
+ScrDyn *scr_dyn_function_has_instance(void) {
+  if (!dyn_function_has_instance_value) {
+    dyn_function_has_instance_value = scr_dyn_new_func(scr_closure_new(NULL, 0),
+      dyn_function_has_instance_call, 1, "native:Function.prototype[Symbol.hasInstance]", "[Symbol.hasInstance]");
+    scr_atexit(dyn_function_has_instance_cleanup);
+  }
+  return scr_dyn_retain(dyn_function_has_instance_value);
+}
+
+ScrDyn *scr_dyn_function_prototype(void) {
+  if (!dyn_function_prototype_value) {
+    ScrClosure *closure = scr_closure_new(NULL, 0);
+    dyn_function_prototype_value =
+        scr_dyn_new_func(closure, dyn_function_prototype_call, 0, "()", "");
+    scr_atexit(dyn_function_prototype_cleanup);
+  }
+  return scr_dyn_retain(dyn_function_prototype_value);
+}
+
 SCR_TL bool (*scr_dyn_global_construct_fn)(const ScrDyn *callee, const ScrDyn *args, ScrDyn **result) = NULL;
 /* The timerified wrapper's construct form (scr_perf.c installs it when the
  * program first wraps a function): a wrapper constructs its original with
@@ -13847,6 +13964,16 @@ static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn
       scr_str_release(name);
       scr_dyn_release(table);
       return out;
+    }
+  }
+  if (!entry && value->kind == SCR_DYN_FUNC && scr_has_instance_symbol &&
+      key->v.symbol.value == scr_has_instance_symbol->v.symbol.value) {
+    ScrDyn *prototype = scr_dyn_function_prototype();
+    bool function_prototype = prototype == value;
+    scr_dyn_release(prototype);
+    if (function_prototype) {
+      scr_dyn_release(table);
+      return scr_dyn_function_has_instance();
     }
   }
   if (!table) return scr_dyn_retain(scr_dyn_undefined());

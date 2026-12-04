@@ -14,7 +14,7 @@ import {
   type IrStmt,
   type SrcLoc,
 } from "../../ir/ir.js";
-import { locOf } from "../program.js";
+import { isJsSourceFile, locOf } from "../program.js";
 import {
   classMemberNameOf,
   classValueRef,
@@ -1254,9 +1254,19 @@ export function lowerClassPrototypeData(
     });
     return reflectClassPrototype(lowerer, info, locOf(expr), receiver);
   }
+  const definesProperty =
+    ts.isCallExpression(parent) &&
+    parent.arguments.nodes[0] === expr &&
+    ts.isPropertyAccessExpression(parent.expression) &&
+    (lowerer.stdlibGlobalMember(parent.expression, "Object") === "defineProperty" ||
+      lowerer.stdlibGlobalMember(parent.expression, "Reflect") === "defineProperty");
+  const passedAsArgument =
+    ts.isCallExpression(parent) &&
+    parent.arguments.nodes.some((argument) => argument === expr) &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr));
   if (
     name === null &&
-    prototypeViewPosition(lowerer, expr) &&
+    (prototypeViewPosition(lowerer, expr) || definesProperty || passedAsArgument) &&
     viewableClass(lowerer, info, expr.expression)
   )
     return reflectClassPrototype(lowerer, info, locOf(expr), classValueRef(lowerer, info, expr));

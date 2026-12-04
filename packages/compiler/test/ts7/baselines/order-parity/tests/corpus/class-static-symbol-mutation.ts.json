@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-static-symbol-mutation.ts"
+ ],
+ "diags": []
+}

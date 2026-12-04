@@ -6,6 +6,7 @@ import {
   isModuleExportsAccess,
 } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
+import type { ClassInfo } from "./lower-classes.js";
 import { positionTag } from "./structural-positions.js";
 import { STRING, SYMBOL_T, type IrExpr, type IrType, type SrcLoc } from "../../ir/ir.js";
 
@@ -199,6 +200,124 @@ export function symbolIdentityValue(
   };
 }
 
+function staticTableEntryKeyOf(
+  lowerer: Lowerer,
+  initializer: ts.Expression,
+  name: string,
+  seen: Set<ts.Expression>,
+): ClassSymbolKey | null {
+  while (ts.isParenthesizedExpression(initializer)) initializer = initializer.expression;
+  if (seen.has(initializer)) return null;
+  seen.add(initializer);
+  if (ts.isObjectLiteralExpression(initializer)) {
+    for (const property of initializer.properties.nodes) {
+      const propName = property.name;
+      if (
+        propName === undefined ||
+        !ts.isIdentifier(propName) ||
+        propName.text !== name ||
+        (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property))
+      )
+        continue;
+      if (ts.isPropertyAssignment(property)) return classSymbolKeyOf(lowerer, property.initializer);
+      let value =
+        lowerer.checker.getShorthandAssignmentValueSymbol(property) ??
+        lowerer.resolveValueSymbol(propName);
+      if (value !== null && (value.flags & ts.SymbolFlags.Alias) !== 0)
+        value = lowerer.checker.getAliasedSymbol(value);
+      return value === null ? null : classSymbolKeyOfSymbol(lowerer, value);
+    }
+    return null;
+  }
+  if (ts.isCallExpression(initializer)) {
+    const callee = initializer.expression;
+    const objectAssign =
+      ts.isPropertyAccessExpression(callee) &&
+      !callee.questionDotToken &&
+      ts.isIdentifier(callee.expression) &&
+      callee.expression.text === "Object" &&
+      ts.isIdentifier(callee.name) &&
+      callee.name.text === "assign";
+    if (!objectAssign) return null;
+    // CopyDataProperties copies the symbol identities themselves, with
+    // later sources winning. Scan in overwrite order so a redeclared name
+    // resolves to the entry that the finished table actually holds.
+    for (const source of [...initializer.arguments.nodes].reverse()) {
+      const key = staticTableEntryKeyOf(lowerer, source, name, seen);
+      if (key !== null) return key;
+    }
+    return null;
+  }
+  if (ts.isPropertyAccessExpression(initializer) && !initializer.questionDotToken) {
+    const key = staticTableAccessKeyOf(lowerer, initializer, name, seen);
+    if (key !== null) return key;
+  }
+  return null;
+}
+
+function staticTableInfoOf(lowerer: Lowerer, expr: ts.Expression): ClassInfo | null {
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  if (!ts.isIdentifier(expr)) return null;
+  const symbol = lowerer.resolveValueSymbol(expr);
+  if (symbol === null) return null;
+  const registered = lowerer.classBySymbol.get(symbol);
+  if (registered !== undefined) return registered;
+  // Bundlers commonly spell an exported class as
+  // `var C = class extends Base { ... }`. That variable symbol is not the
+  // class expression's own symbol, but the single initializer still names
+  // one exact class while the binding is never reassigned.
+  const declaration = symbol.valueDeclaration;
+  if (
+    declaration !== undefined &&
+    ts.isVariableDeclaration(declaration) &&
+    declaration.initializer !== undefined &&
+    ts.isClassExpression(declaration.initializer) &&
+    !bindingWritten(lowerer, symbol, ts.getSourceFileOfNode(declaration))
+  )
+    return lowerer.lowerClassExpressionInfo(declaration.initializer);
+  return null;
+}
+
+/** `C.Symbol.Key` through a class static key table, resolved from the
+ * table's syntax rather than the checker's property symbol. Bundled
+ * JavaScript often types the Object.assign-built table as any; the table
+ * entries are still the same stable module symbols. */
+function staticTableAccessKeyOf(
+  lowerer: Lowerer,
+  key: ts.Expression,
+  wanted: string | null = null,
+  seen = new Set<ts.Expression>(),
+): ClassSymbolKey | null {
+  while (ts.isParenthesizedExpression(key)) key = key.expression;
+  if (
+    !ts.isPropertyAccessExpression(key) ||
+    key.questionDotToken ||
+    !ts.isIdentifier(key.name) ||
+    (wanted !== null && key.name.text !== wanted)
+  )
+    return null;
+  let tableAccess: ts.Expression = key.expression;
+  while (ts.isParenthesizedExpression(tableAccess)) tableAccess = tableAccess.expression;
+  const keyName = key.name.text;
+  if (
+    !ts.isPropertyAccessExpression(tableAccess) ||
+    tableAccess.questionDotToken ||
+    !ts.isIdentifier(tableAccess.name) ||
+    tableAccess.name.text !== "Symbol"
+  )
+    return null;
+  const info = staticTableInfoOf(lowerer, tableAccess.expression);
+  if (info === null) return null;
+  for (let owner: ClassInfo | null = info; owner !== null; owner = owner.base) {
+    const table = owner.staticFields.find(
+      (field) => field.name === "Symbol" && field.initializer !== undefined,
+    );
+    if (table !== undefined)
+      return staticTableEntryKeyOf(lowerer, table.initializer, keyName, seen);
+  }
+  return null;
+}
+
 export function classSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSymbolKey | null {
   // util.inspect.custom is the registered Symbol.for(INSPECT_CUSTOM_DESCRIPTION),
   // one identity with the program's own Symbol.for calls of that name.
@@ -212,17 +331,21 @@ export function classSymbolKeyOf(lowerer: Lowerer, key: ts.Expression): ClassSym
   if (wellKnown !== undefined) return wellKnown;
   const registered = registeredSymbolKeyOf(lowerer, key);
   if (registered !== null) return registered;
+  const tableKey = staticTableAccessKeyOf(lowerer, key);
+  if (tableKey !== null) return tableKey;
   if (
     !ts.isIdentifier(key) &&
     (!ts.isPropertyAccessExpression(key) || key.questionDotToken || !ts.isIdentifier(key.name))
   )
     return null;
-  const type = lowerer.typeOf(key);
-  if (!(type.flags & (ts.TypeFlags.UniqueESSymbol | ts.TypeFlags.ESSymbol))) return null;
   const id = ts.isPropertyAccessExpression(key) ? key.name : key;
   if (!ts.isIdentifier(id)) return null;
   const sym = lowerer.resolveValueSymbol(id);
-  return sym ? classSymbolKeyOfSymbol(lowerer, sym) : null;
+  const resolved = sym ? classSymbolKeyOfSymbol(lowerer, sym) : null;
+  if (resolved) return resolved;
+  const type = lowerer.typeOf(key);
+  if (!(type.flags & (ts.TypeFlags.UniqueESSymbol | ts.TypeFlags.ESSymbol))) return null;
+  return null;
 }
 
 /** Well-known symbols a class field may be keyed by: those no protocol
@@ -283,8 +406,14 @@ export function classSymbolKeyOfSymbol(lowerer: Lowerer, sym: ts.Symbol): ClassS
   cache.set(sym, null);
   const decls = sym.declarations;
   const decl = sym.valueDeclaration;
-  if (decls.length === 1 && decl && ts.isPropertyAssignment(decl)) {
-    const key = cjsTableSymbolKeyOf(lowerer, sym, decl);
+  if (
+    decls.length === 1 &&
+    decl &&
+    (ts.isPropertyAssignment(decl) || ts.isShorthandPropertyAssignment(decl))
+  ) {
+    const key =
+      staticSymbolTableKeyOf(lowerer, sym, decl) ??
+      (ts.isPropertyAssignment(decl) ? cjsTableSymbolKeyOf(lowerer, sym, decl) : null);
     if (key) cache.set(sym, key);
     return key;
   }
@@ -416,6 +545,60 @@ function symbolKeyOf(
     // Object.keys/JSON serialization and string-property writeback.
     fieldName: `${FIELD_PREFIX}${table && ordinal > 0 ? `${ordinal}:` : ""}Symbol(${description})${identityTag}`,
   };
+}
+
+/** A symbol-valued member of a class static key table (`static Symbol = {
+ * Columns: TableColumns }`). Bundled libraries use these tables to namespace
+ * their stable module symbols; the table object is conventionally immutable.
+ * Resolve only members whose initializer itself resolves to a stable symbol
+ * key, and keep the property symbol as the reference while retaining the
+ * target identity, so the table entry aliases the same layout slot. */
+function staticSymbolTableKeyOf(
+  lowerer: Lowerer,
+  sym: ts.Symbol,
+  decl: ts.PropertyAssignment | ts.ShorthandPropertyAssignment,
+): ClassSymbolKey | null {
+  const table = decl.parent;
+  if (!ts.isObjectLiteralExpression(table)) return null;
+  let field = table.parent;
+  // Bundled tables are often merged rather than written as one literal:
+  // `static Symbol = Object.assign({}, Base.Symbol, { Key })`. The literal's
+  // symbol values copy by identity into the fresh table, so its entries are
+  // exactly as stable as the direct-literal form.
+  if (ts.isCallExpression(field)) {
+    const callee = field.expression;
+    const objectAssign =
+      ts.isPropertyAccessExpression(callee) &&
+      !callee.questionDotToken &&
+      ts.isIdentifier(callee.expression) &&
+      callee.expression.text === "Object" &&
+      ts.isIdentifier(callee.name) &&
+      callee.name.text === "assign";
+    if (!objectAssign || !field.arguments.nodes.includes(table)) return null;
+    field = field.parent;
+  }
+  if (
+    !ts.isPropertyDeclaration(field) ||
+    (field.initializer !== table &&
+      !(field.initializer && ts.isCallExpression(field.initializer))) ||
+    !ts.isIdentifier(field.name) ||
+    field.name.text !== "Symbol" ||
+    !ts.getModifiers(field)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
+  )
+    return null;
+  if (!ts.isIdentifier(decl.name)) return null;
+  const target = ts.isPropertyAssignment(decl)
+    ? classSymbolKeyOf(lowerer, decl.initializer)
+    : (() => {
+        let value =
+          lowerer.checker.getShorthandAssignmentValueSymbol(decl) ??
+          lowerer.resolveValueSymbol(decl.name);
+        if (value !== null && (value.flags & ts.SymbolFlags.Alias) !== 0)
+          value = lowerer.checker.getAliasedSymbol(value);
+        return value === null ? null : classSymbolKeyOfSymbol(lowerer, value);
+      })();
+  if (!target) return null;
+  return { ...target, sym };
 }
 
 /** `Symbol(<constant>)` or `Symbol.for(<constant>)` on the standard global. */

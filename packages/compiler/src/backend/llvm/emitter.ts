@@ -2129,6 +2129,9 @@ export class LlEmitter {
   readonly recordCloneShapes = new Set<string>();
   readonly tracedShapes: Set<string>;
   readonly tracedUnions: Set<string>;
+  /** Message types whose per-module trace stubs this module must define
+   * (shapes.ts traceAdapter records the kind; emit-module defines them). */
+  readonly traceStubs = new Set<string>();
   /** The array element kinds the program gives a prototype
    * (IrModule.prototypeOverrideArrayKinds): emit-module stamps them before
    * %main, so arrays of them always carry the collector header and their
@@ -2579,7 +2582,12 @@ export class LlEmitter {
   private readonly sourcePathMap: ((file: string) => string) | undefined;
   /** The name a source file EMITS as (sourcePathMap), or the path read. */
   emittedSourceFile(file: string): string {
-    return this.sourcePathMap === undefined ? file : this.sourcePathMap(file);
+    // Called through a local: a function-valued member called as a method
+    // (`this.sourcePathMap(file)`) hands the emitter to the callee as its
+    // receiver, which makes the emitter a dynamic value in the compiler's own
+    // build (self-compile budget, neverDynamicClasses).
+    const map = this.sourcePathMap;
+    return map === undefined ? file : map(file);
   }
   /** The frame name of the function being emitted (frameNameOf). */
   currentFrameName: string | undefined = undefined;
@@ -3079,6 +3087,7 @@ export class LlEmitter {
       cycleBufOffset: this.cycleBufOffset,
       tracedShapes: this.tracedShapes,
       tracedUnions: this.tracedUnions,
+      traceStubs: this.traceStubs,
       forcedCyclicArrayKinds: this.forcedCyclicArrayKinds,
       prototypeOverrideShapes: this.prototypeOverrideShapes,
       ...(cyclic !== null
@@ -3137,9 +3146,10 @@ export class LlEmitter {
       checkedCollectionNew: (type) => checkedCollectionNewCall(this, type),
       liveDynUnionRefAdapter: (type) => this.liveDynUnionRefAdapter(type),
       declBoundary: () => this.mod.declBoundary === true,
-      // A library's archive carries a fixed runtime selection without the
-      // adoption unit (libraryArchiveFeatures): its conversions keep the copy.
-      declAdopt: () => this.runtimeFeatures.declAdopt && this.mod.lib === undefined,
+      // A library's archive carries the adoption unit too
+      // (libraryArchiveFeatures): a checked cast must keep the object Node
+      // shares instead of copying it.
+      declAdopt: () => this.runtimeFeatures.declAdopt,
       dynPromiseAdapter: (type) => this.dynPromiseAdapter(type),
       isErrorClass: (name) => this.classMeta.get(name)?.root.def.name === "%Error",
       classRootOf: (name) => this.classMeta.get(name)?.root.def.name,

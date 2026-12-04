@@ -556,10 +556,11 @@ export function lowerTextCodecNew(
       const value = ts.isPropertyAssignment(property) ? property.initializer : property.name;
       // A WebIDL boolean member takes any value through ToBoolean (a
       // string, a number, null), so the value crosses into dyn and the
-      // runtime converts it where Node reads the member.
+      // runtime converts it where Node reads the member. The typed call is
+      // a static-tier boundary, so the constructor's function stays static.
       flags.set(property.name.text, {
         kind: "libCall",
-        fn: "dyn.truthy",
+        fn: "text.decoderFlagValue",
         args: [lowerer.lowerExprExpecting(value, DYN)],
         type: BOOL,
         loc,
@@ -575,7 +576,19 @@ export function lowerTextCodecNew(
       ...(cls === "TextDecoder"
         ? [
             ...[...flags].map(([name, value]) => ({ name: `%${name}`, value })),
-            { name: "%state", value: { kind: "dynObjLit", fields: [], type: DYN, loc } as IrExpr },
+            {
+              name: "%state",
+              // Created by a typed call: the empty streaming state is a
+              // boundary value, so a factory that only constructs decoders
+              // compiles to the static tier.
+              value: {
+                kind: "libCall",
+                fn: "text.decoderState",
+                args: [],
+                type: DYN,
+                loc,
+              } as IrExpr,
+            },
           ]
         : []),
     ],

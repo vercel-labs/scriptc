@@ -149,9 +149,11 @@ describe("analyzeWasm", () => {
         code(body([0x20, 0x00, 0x20, 0x01, 0xfd, 0x6e])),
       ),
     );
-    expect(s.status).toBe("unsupported");
-    expect(s.unsupported).toEqual(["simd"]);
+    expect(s.status).toBe("valid");
+    expect(s.features).toEqual(["simd"]);
+    expect(s.unsupported).toEqual([]);
     expect(s.simdOps).toEqual([0x6e]);
+    expect(isTranslatableFeature("simd")).toBe(true);
   });
 
   test("reports a relaxed-SIMD instruction as the relaxed-simd proposal", () => {
@@ -176,9 +178,11 @@ describe("analyzeWasm", () => {
         ),
       ),
     );
+    expect(s.status).toBe("valid");
     expect(s.features).toEqual(["simd", "relaxed-simd"]);
-    expect(s.unsupported).toEqual(["simd", "relaxed-simd"]);
+    expect(s.unsupported).toEqual([]);
     expect(s.simdOps).toEqual([12, 256]);
+    expect(isTranslatableFeature("relaxed-simd")).toBe(true);
   });
 
   test("rejects SIMD modules V8 rejects instead of only scanning them", () => {
@@ -218,14 +222,6 @@ describe("analyzeWasm", () => {
   });
 
   test.each([
-    [
-      "simd",
-      module(
-        types(funcType([], [V128])),
-        funcs(0),
-        code(body([0xfd, 0x0c, ...Array.from({ length: 16 }, () => 0)])),
-      ),
-    ],
     ["threads", module(memory([0x03, 0x01, 0x01]))],
     ["exceptions", module(types(funcType([], [])), section(13, vec([[0x00, 0x00]])))],
     ["tail-call", module(types(funcType([], [])), funcs(0), code(body([0x12, 0x00])))],

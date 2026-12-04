@@ -7386,19 +7386,33 @@ static void scr_h2_session_timeout_arm(ScrH2Session *s, double ms) {
 #endif
 }
 
+/* One session timeout, two owners: a server session that inherited
+ * server.timeout forwards the deadline to the server's 'timeout' handler
+ * (and the default session destroy with no listener), while any other
+ * session owns a plain socket timeout. Disabling with setTimeout(0) clears
+ * the timer but keeps the inheritance; re-enabling re-arms the inherited
+ * path at the new deadline instead of consuming it. On Darwin the server
+ * timer also delivers the session 'timeout' event, so arming it alone keeps
+ * one deadline where the session timer would add a second one. */
+static void scr_h2_session_timeout_apply(ScrH2Session *s, double msecs) {
+  if (msecs > 0 && !s->client && s->srv_timeout_forward && !s->closed) {
+    scr_h2_session_timeout_arm(s, 0);
+    scr_h2_srv_timeout_arm(s, msecs);
+    return;
+  }
+  scr_h2_session_timeout_arm(s, msecs);
+}
+
 void scr_http2_session_set_timeout(ScrH2Session *s, double msecs) {
   if (s->destroyed || s->close_emitted) return;
   if (!scr_h2_timeout_msecs_valid(msecs)) return;
   /* on Darwin the runtime timer loop owns the period on this platform */
   if (s->sock != NULL) scr_h2_socket_set_timeout(s->sock, msecs);
-  /* Node keeps one socket timeout per session: server.timeout installed it
-   * through session.setTimeout, so setTimeout(0) disables the server-level
-   * timeout as well. */
-  if (msecs == 0) {
-    scr_h2_session_clear_srv_idle_timer(s);
-    s->srv_timeout_forward = false;
-  }
-  scr_h2_session_timeout_arm(s, msecs);
+  /* setTimeout(0) disables the inherited server timeout without consuming
+   * the forwarding decision: a later positive setTimeout must reach the
+   * server handler again. */
+  if (msecs == 0) scr_h2_session_clear_srv_idle_timer(s);
+  scr_h2_session_timeout_apply(s, msecs);
 }
 
 void scr_http2_session_set_timeout_cb(ScrH2Session *s, double msecs, ScrClosure *cb /*moves*/) {
@@ -7411,13 +7425,11 @@ void scr_http2_session_set_timeout_cb(ScrH2Session *s, double msecs, ScrClosure 
     return;
   }
   if (s->sock != NULL) scr_h2_socket_set_timeout(s->sock, msecs);
-  /* Node keeps one socket timeout per session: setTimeout(0) disables the
-   * server-level timeout installed by server.timeout too. */
-  if (msecs == 0) {
-    scr_h2_session_clear_srv_idle_timer(s);
-    s->srv_timeout_forward = false;
-  }
-  scr_h2_session_timeout_arm(s, msecs);
+  /* setTimeout(0) disables the inherited server timeout without consuming
+   * the forwarding decision; a later positive setTimeout reaches the
+   * server handler again (both overloads share the apply path). */
+  if (msecs == 0) scr_h2_session_clear_srv_idle_timer(s);
+  scr_h2_session_timeout_apply(s, msecs);
   /* setTimeout(0, cb) disables the timer and does NOT register the
    * callback; a registration of that same function leaves with it
    * (Node's removeListener('timeout', callback)). */
@@ -7473,11 +7485,16 @@ void scr_http2_session_goaway(ScrH2Session *s, double code, double last_stream_i
   s->goaway_last_stream_id = l32;
 }
 
-/* The socket's idle timer fired: forward to the session's listeners. */
+/* The socket's idle timer fired: first run the inherited server timeout's
+ * decision when it is still forwarded (Node's internal session timeout
+ * listener runs before the session's own listeners), then forward to the
+ * session's listeners. */
 static void scr_h2_on_timeout(void *ctx) {
   ScrH2Session *s = (ScrH2Session *)ctx;
   if (s == NULL || s->destroyed || s->close_emitted) return;
   scr_http2_session_retain(s);
+  if (!s->client && s->srv_timeout_forward && !s->closed)
+    scr_h2_srv_fire_timeout(s);
   scr_net_fire0_this(&s->timeout_ls, s, SCR_DYNH_H2_SESSION);
   scr_http2_session_release(s);
 }

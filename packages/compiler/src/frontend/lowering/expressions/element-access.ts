@@ -5,6 +5,7 @@ import { keptLayoutTypeOf, refuseCopiedStore } from "../structural-instances.js"
 import { constituentTypes } from "../../ts7/checker.js";
 import { withoutParenthesesAssertionsSatisfies } from "../../outer-expressions.js";
 import * as ts from "../../ts7/adapter.js";
+import { declaredTupleRestStart } from "../tuple-rest.js";
 import {
   lowerOptionalIndex,
   splitUndefinedIndex,
@@ -1967,7 +1968,9 @@ export function lowerRecordKeyRead(
     // a missing key. The ordinary read narrows to the checker's declared
     // index value (and therefore validates it); ===/!==, ||, and ?? need
     // to observe the missing value instead of throwing during that check.
-    return includeUndefined ? read : lowerer.maybeNarrow(read, expr);
+    return includeUndefined || dynTupleRestReadMayBeAbsent(lowerer, expr)
+      ? read
+      : lowerer.maybeNarrow(read, expr);
   }
   if (litKey !== null) {
     const nominal = representedClassFieldTarget(lowerer, expr.expression, litKey, obj);
@@ -2265,6 +2268,25 @@ function isCalledAccess(node: ts.Expression): boolean {
   while (ts.isParenthesizedExpression(child.parent) || ts.isNonNullExpression(child.parent))
     child = child.parent;
   return ts.isCallExpression(child.parent) && child.parent.expression === child;
+}
+
+/** A numeric read from a tuple-typed binding at a rest position (or from a
+ * rest parameter) can be absent even when the checker types the element:
+ * the checked-dynamic read must keep undefined instead of validating it
+ * into the declared element type. The checker's semantic tuple carries no
+ * element flags, so the annotation's rest marker decides. */
+function dynTupleRestReadMayBeAbsent(lowerer: Lowerer, expr: ts.ElementAccessExpression): boolean {
+  const key = expr.argumentExpression;
+  if (!ts.isNumericLiteral(key)) return false;
+  let receiver = expr.expression;
+  while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+  if (!ts.isIdentifier(receiver)) return false;
+  const decl = lowerer.checker.getSymbolAtLocation(receiver)?.valueDeclaration;
+  if (decl === undefined || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl)))
+    return false;
+  if (ts.isParameter(decl) && decl.dotDotDotToken !== undefined) return true;
+  const rest = declaredTupleRestStart(lowerer, receiver);
+  return rest !== null && Number(key.text) >= rest;
 }
 
 /** ToPropertyKey for represented record keys. Missing array-derived string

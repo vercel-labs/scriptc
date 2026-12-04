@@ -21,7 +21,6 @@ import {
 import { boolLit, dynUndefinedExpr, numLit, varRef } from "../../../ir/build.js";
 import { READLINE_DOCUMENTED_OPTIONS, fenceOrDropOptionKey } from "../surfaces.js";
 import { streamSidesOf } from "../lower-stream.js";
-import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
 import { stdioIntoGeneralStream } from "../general-streams.js";
 import type { IrLibFn } from "../../../ir/builtin-signatures.js";
 import { voidizedCallback } from "../lower-server.js";
@@ -1407,11 +1406,33 @@ export function lowerReadlineCreateCall(
   const pre: IrStmt[] = [];
   // Node evaluates every option initializer (and every positional argument)
   // in source order, before createInterface validates the options or opens
-  // the interface. A value with effects is held in a hidden local at the
-  // position its option appears, so a later option's helper cannot run
-  // first; a literal or plain read rides through.
+  // the interface. A value that can change is held in a hidden local at the
+  // position its option appears: a later option's helper must not run first,
+  // and its side effects must not change what an earlier option read. A field
+  // read, a mutable binding, or a narrowing over either can change; only a
+  // literal or an immutable binding cannot, so only those ride through.
+  // Re-evaluating a read is unobservable in isolation but not after a later
+  // initializer has written the storage it reads.
+  const isImmutableOptionValue = (value: IrExpr): boolean => {
+    switch (value.kind) {
+      case "numLit":
+      case "strLit":
+      case "boolLit":
+      case "unitLit":
+        return true;
+      case "varRef": {
+        // A source binding that is never reassigned: a `const` (or a `let`
+        // no write reaches). A hidden temporary has no source binding and is
+        // held; its lifetime is the lowering's, not the source's.
+        const local = lowerer.ctx.locals.find((entry) => entry.id === value.localId);
+        return local !== undefined && local.source !== undefined && !local.mutable;
+      }
+      default:
+        return false;
+    }
+  };
   const holdOption = (name: string, value: IrExpr): IrExpr => {
-    if (isSafeToDiscard(value)) return value;
+    if (isImmutableOptionValue(value)) return value;
     const slot = lowerer.declareHiddenLocal(name, value.type);
     pre.push({ kind: "varDecl", localId: slot.id, init: value, loc: value.loc });
     return { kind: "varRef", localId: slot.id, type: value.type, loc: value.loc };

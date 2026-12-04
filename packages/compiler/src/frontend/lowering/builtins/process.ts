@@ -607,6 +607,28 @@ function withEncodingEffect(
   };
 }
 
+/** An event-name argument folded from its literal type still evaluates: a
+ * helper can return the literal type after an authorization check or throw,
+ * so the call reads it before registering its listener. Null when evaluating
+ * the expression is unobservable. */
+function eventArgumentEffect(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
+  const value = lowerer.lowerExpr(node);
+  return isSafeToDiscard(value) ? null : value;
+}
+
+/** Run an event-name argument's side effects before a registration whose
+ * event was folded from the argument's type. */
+function withEventEffect(effect: IrExpr | null, call: IrExpr, loc: SrcLoc): IrExpr {
+  if (effect === null) return call;
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: effect, loc: effect.loc }],
+    result: call,
+    type: call.type,
+    loc,
+  };
+}
+
 /** `out.on("resize", cb)` / `out.once("resize", cb)` on a process stream
  * value: a compiled zero-argument listener joins the stream's resize list
  * (Node registers it on the tty.WriteStream and fires it on SIGWINCH). A
@@ -625,6 +647,7 @@ function lowerStaticResizeRegistration(
   if (!resultIsDiscarded(call)) return null;
   const event = lowerer.typeOf(args[0]!);
   if (!event.isStringLiteralType() || event.value !== "resize") return null;
+  const eventEffect = eventArgumentEffect(lowerer, args[0]!);
   // stdin's value is not a WriteStream; a resize listener there is no
   // lowered surface.
   if (isStdinStreamValue(lowerer, access.expression)) return null;
@@ -634,10 +657,36 @@ function lowerStaticResizeRegistration(
   if (listener === null) return null;
   const stream = receiver ?? lowerer.lowerExpr(access.expression);
   if (stream.type.kind !== "procStream") return null;
+  if (eventEffect === null) {
+    return {
+      kind: "libCall",
+      fn: "stdio.onResize",
+      args: [stream, listener, boolLit(name === "once", locOf(call))],
+      type: VOID,
+      loc: locOf(call),
+    };
+  }
+  // Node evaluates the receiver, then the event argument, then the listener.
+  // The event's value is folded from its type, so it is held only for its
+  // effects; the receiver is held so those effects still follow it.
+  const slot = lowerer.declareHiddenLocal("%resizeStream", stream.type);
   return {
-    kind: "libCall",
-    fn: "stdio.onResize",
-    args: [stream, listener, boolLit(name === "once", locOf(call))],
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: slot.id, init: stream, loc: stream.loc },
+      { kind: "exprStmt", expr: eventEffect, loc: eventEffect.loc },
+    ],
+    result: {
+      kind: "libCall",
+      fn: "stdio.onResize",
+      args: [
+        { kind: "varRef", localId: slot.id, type: stream.type, loc: stream.loc },
+        listener,
+        boolLit(name === "once", locOf(call)),
+      ],
+      type: VOID,
+      loc: locOf(call),
+    },
     type: VOID,
     loc: locOf(call),
   };
@@ -927,6 +976,7 @@ function lowerStdinValueCallBody(
       event !== "keypress"
     )
       return null;
+    const eventEffect = eventArgumentEffect(lowerer, args[0]!);
     if (!resultIsDiscarded(call)) {
       lowerer.unsupported(
         "SC1090",
@@ -937,13 +987,17 @@ function lowerStdinValueCallBody(
     }
     const onceArg: IrExpr = { kind: "boolLit", value: once, type: BOOL, loc };
     if (event === "keypress") {
-      return {
-        kind: "libCall",
-        fn: "stdin.onKeypress",
-        args: [stdinKeypressListener(lowerer, args[1]!), onceArg],
-        type: VOID,
+      return withEventEffect(
+        eventEffect,
+        {
+          kind: "libCall",
+          fn: "stdin.onKeypress",
+          args: [stdinKeypressListener(lowerer, args[1]!), onceArg],
+          type: VOID,
+          loc,
+        },
         loc,
-      };
+      );
     }
     const cb = lowerer.lowerExpr(args[1]!);
     if (cb.type.kind !== "func" || cb.type.params.length > 1) return null;
@@ -957,21 +1011,33 @@ function lowerStdinValueCallBody(
         param.kind !== "string"
       )
         return null;
-      return { kind: "libCall", fn: "stdin.onData", args: [listener, onceArg], type: VOID, loc };
+      return withEventEffect(
+        eventEffect,
+        { kind: "libCall", fn: "stdin.onData", args: [listener, onceArg], type: VOID, loc },
+        loc,
+      );
     }
     if (event === "end" || event === "readable") {
       if (param !== undefined) return null;
-      return {
-        kind: "libCall",
-        fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
-        args: [listener, onceArg],
-        type: VOID,
+      return withEventEffect(
+        eventEffect,
+        {
+          kind: "libCall",
+          fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
+          args: [listener, onceArg],
+          type: VOID,
+          loc,
+        },
         loc,
-      };
+      );
     }
     if (param !== undefined && !(param.kind === "object" && param.className === "%Error"))
       return null;
-    return { kind: "libCall", fn: "stdin.onError", args: [listener, onceArg], type: VOID, loc };
+    return withEventEffect(
+      eventEffect,
+      { kind: "libCall", fn: "stdin.onError", args: [listener, onceArg], type: VOID, loc },
+      loc,
+    );
   }
   return null;
 }
@@ -2850,11 +2916,16 @@ export function lowerProcessMethodCall(
         "chaining stdin listener registration (the result is void here — register each listener as its own statement)",
       );
     }
+    const eventEffect = eventArgumentEffect(lowerer, call.arguments.nodes[0]!);
     if (event === "keypress") {
       // readline.emitKeypressEvents' (str, key) events
       const listener = stdinKeypressListener(lowerer, call.arguments.nodes[1]!);
       const onceKp: IrExpr = { kind: "boolLit", value: once, type: BOOL, loc };
-      return { kind: "libCall", fn: "stdin.onKeypress", args: [listener, onceKp], type: VOID, loc };
+      return withEventEffect(
+        eventEffect,
+        { kind: "libCall", fn: "stdin.onKeypress", args: [listener, onceKp], type: VOID, loc },
+        loc,
+      );
     }
     const cb = lowerer.lowerExpr(call.arguments.nodes[1]!);
     if (cb.type.kind !== "func" || cb.type.params.length > 1) {
@@ -2891,7 +2962,11 @@ export function lowerProcessMethodCall(
           `data listeners whose parameter is not 'Uint8Array' or 'string' (got '${lowerer.fmt(param)}')`,
         );
       }
-      return { kind: "libCall", fn: "stdin.onData", args: [listener, onceArg], type: VOID, loc };
+      return withEventEffect(
+        eventEffect,
+        { kind: "libCall", fn: "stdin.onData", args: [listener, onceArg], type: VOID, loc },
+        loc,
+      );
     }
     if (event === "end" || event === "readable") {
       if (param !== undefined) {
@@ -2901,13 +2976,17 @@ export function lowerProcessMethodCall(
           `${event} listeners with parameters (use ())`,
         );
       }
-      return {
-        kind: "libCall",
-        fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
-        args: [listener, onceArg],
-        type: VOID,
+      return withEventEffect(
+        eventEffect,
+        {
+          kind: "libCall",
+          fn: event === "end" ? "stdin.onEnd" : "stdin.onReadable",
+          args: [listener, onceArg],
+          type: VOID,
+          loc,
+        },
         loc,
-      };
+      );
     }
     if (param !== undefined && !(param.kind === "object" && param.className === "%Error")) {
       lowerer.unsupported(
@@ -2916,7 +2995,11 @@ export function lowerProcessMethodCall(
         `error listeners whose parameter is not 'Error' (got '${lowerer.fmt(param)}')`,
       );
     }
-    return { kind: "libCall", fn: "stdin.onError", args: [listener, onceArg], type: VOID, loc };
+    return withEventEffect(
+      eventEffect,
+      { kind: "libCall", fn: "stdin.onError", args: [listener, onceArg], type: VOID, loc },
+      loc,
+    );
   }
   if (access.name.text === "write" && ts.isPropertyAccessExpression(access.expression)) {
     const stream = lowerer.stdlibGlobalMember(access.expression, "process");

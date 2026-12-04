@@ -19,6 +19,18 @@ const holder = {
 function outputStream(): PassThrough {
   return new PassThrough();
 }
+function resizeEvent(): "resize" {
+  return "resize";
+}
+function stdinEvent(): "end" {
+  return "end";
+}
+function tabSize(): number {
+  return 4;
+}
+function promptText(): string {
+  return "> ";
+}
 
 export function encAlias(): void {
   input.setEncoding(encoding());
@@ -35,9 +47,27 @@ export function raw(): boolean | undefined {
 export function iface(): void {
   createInterface({ output: outputStream(), input: getInput() }).close();
 }
+export function resize(): void {
+  process.stdout.on(resizeEvent(), () => {});
+  process.stdout.once(resizeEvent(), () => {});
+}
+export function stdinRegistration(): void {
+  input.on(stdinEvent(), () => {});
+}
+export function ifaceOptions(): void {
+  createInterface({
+    tabSize: tabSize(),
+    output: outputStream(),
+    prompt: promptText(),
+    input: getInput(),
+  }).close();
+}
 
 encAlias();
 encDirect();
 readable();
 raw();
 iface();
+resize();
+stdinRegistration();
+ifaceOptions();

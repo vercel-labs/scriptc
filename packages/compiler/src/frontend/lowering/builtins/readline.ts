@@ -21,6 +21,7 @@ import {
 import { boolLit, dynUndefinedExpr, numLit, varRef } from "../../../ir/build.js";
 import { READLINE_DOCUMENTED_OPTIONS, fenceOrDropOptionKey } from "../surfaces.js";
 import { streamSidesOf } from "../lower-stream.js";
+import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
 import { stdioIntoGeneralStream } from "../general-streams.js";
 import type { IrLibFn } from "../../../ir/builtin-signatures.js";
 import { voidizedCallback } from "../lower-server.js";
@@ -1404,6 +1405,17 @@ export function lowerReadlineCreateCall(
     undefinedTag: number;
   } | null;
   const pre: IrStmt[] = [];
+  // Node evaluates every option initializer (and every positional argument)
+  // in source order, before createInterface validates the options or opens
+  // the interface. A value with effects is held in a hidden local at the
+  // position its option appears, so a later option's helper cannot run
+  // first; a literal or plain read rides through.
+  const holdOption = (name: string, value: IrExpr): IrExpr => {
+    if (isSafeToDiscard(value)) return value;
+    const slot = lowerer.declareHiddenLocal(name, value.type);
+    pre.push({ kind: "varDecl", localId: slot.id, init: value, loc: value.loc });
+    return { kind: "varRef", localId: slot.id, type: value.type, loc: value.loc };
+  };
   // An output expression is evaluated where its option appears too: it used
   // to ride into the rl.create argument list, which runs after every prelude
   // statement and so after a later input helper.
@@ -1522,7 +1534,7 @@ export function lowerReadlineCreateCall(
             value,
           );
         }
-        return lowerer.lowerExprExpecting(value, F64);
+        return holdOption("%rlNumberOption", lowerer.lowerExprExpecting(value, F64));
       };
       if (member === "input") {
         input = lowerInput(lowerer, value, pre);
@@ -1544,7 +1556,7 @@ export function lowerReadlineCreateCall(
             "pass the history as a string[]",
           );
         }
-        history = h;
+        history = holdOption("%rlHistoryOption", h);
       } else if (member === "removeHistoryDuplicates") {
         if (!(lowerer.typeOf(value).flags & ts.TypeFlags.BooleanLike)) {
           lowerer.noLowering(
@@ -1552,17 +1564,17 @@ export function lowerReadlineCreateCall(
             value,
           );
         }
-        removeDups = lowerer.lowerExprExpecting(value, BOOL);
+        removeDups = holdOption("%rlRemoveDupsOption", lowerer.lowerExprExpecting(value, BOOL));
       } else if (member === "completer") {
         setCompleter(value);
       } else if (member === "terminal") {
         setTerminal(value);
       } else if (member === "crlfDelay") {
-        crlf = lowerer.lowerExprExpecting(value, F64);
+        crlf = holdOption("%rlCrlfOption", lowerer.lowerExprExpecting(value, F64));
       } else if (member === "prompt") {
-        prompt = lowerer.lowerExprExpecting(value, STRING);
+        prompt = holdOption("%rlPromptOption", lowerer.lowerExprExpecting(value, STRING));
       } else if (member === "signal") {
-        signal = lowerer.lowerExprExpecting(value, DYN);
+        signal = holdOption("%rlSignalOption", lowerer.lowerExprExpecting(value, DYN));
       } else {
         fenceOrDropOptionKey(
           lowerer,

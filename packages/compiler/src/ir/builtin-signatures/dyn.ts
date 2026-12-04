@@ -222,6 +222,7 @@ export const dynSignatures = defineLibFnSignatures({
    * no file system state, so it is not an ambient operation (the fs call
    * that takes the path is). */
   "dyn.validateFsPath": { argTypes: [DYN, STRING, BOOL], result: STRING },
+  "dyn.validateFsPathValue": { argTypes: [DYN, STRING], result: DYN },
   /** markAsUncloneable(value) (scr_json.c; the value borrowed). */
   "dyn.markUncloneable": { argTypes: [DYN], result: VOID },
   "dyn.this": { argTypes: [], result: DYN },

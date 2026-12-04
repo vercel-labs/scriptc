@@ -1,0 +1,48 @@
+// fs.promises functions given a path only the runtime knows the type of (an
+// untyped value in a JavaScript source): a string, a file: URL or a
+// Uint8Array reads the file it names, and any other value rejects the
+// promise with Node's ERR_INVALID_ARG_TYPE — nothing throws synchronously,
+// and a later argument's effects still run before the validation.
+import { readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+const dir = await mkdtemp(join(tmpdir(), "fsp-untyped-"));
+const file = join(dir, "data.txt");
+await writeFile(file, "fsp-dynamic-path");
+
+// Opaque wrappers: the compiler cannot narrow what these hold.
+const opaque = (value) => [value][0];
+const asUntyped = (value) => opaque(value);
+
+async function attempt(label, thunk) {
+  try {
+    const result = await thunk();
+    console.log(label, "resolved", typeof result === "string" ? result : result.length);
+  } catch (error) {
+    console.log(label, "rejected", error.code ?? error.message);
+  }
+}
+
+await attempt("string", () => readFile(asUntyped(file), "utf8"));
+await attempt("url", () => readFile(asUntyped(pathToFileURL(file)), "utf8"));
+await attempt("bytes", () => readFile(asUntyped(new Uint8Array(Buffer.from(file))), "utf8"));
+await attempt("number", () => readFile(asUntyped(123), "utf8"));
+await attempt("null", () => readFile(asUntyped(null), "utf8"));
+await attempt("undefined", () => readFile(asUntyped(undefined), "utf8"));
+await attempt("object", () => readFile(asUntyped({}), "utf8"));
+
+// A non-file: URL rejects with the conversion's error rather than the type
+// error, because a URL is a valid path type whose conversion fails.
+await attempt("https-url", () => readFile(asUntyped(new URL("https://example.com/x")), "utf8"));
+
+// The invalid-path rejection does not escape synchronously: the readFile
+// call itself returns a promise, and the rejection arrives at the await.
+let sync = "after-call";
+const pending = readFile(asUntyped(456), "utf8");
+console.log("synchronous", sync);
+await pending.catch((error) => console.log("late-rejection", error.code));
+
+await rm(dir, { recursive: true });
+console.log("done");

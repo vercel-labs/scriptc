@@ -1,0 +1,34 @@
+void-callback-void-union-return.mjs:26:10 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+  25 |   if (flag) return false;
+  26 |   return check(req);
+     |          ^~~~~~~~~~
+  27 | }
+
+void-callback-void-union-return.mjs:36:10 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+  35 |   if (denied.has(req.path)) return true;
+  36 |   return check(req);
+     |          ^~~~~~~~~~
+  37 | }
+
+void-callback-void-union-return.mjs:47:10 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+  46 |   if (flag) return false;
+  47 |   return check(req);
+     |          ^~~~~~~~~~
+  48 | }
+
+void-callback-void-union-return.mjs:58:12 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+  57 |     if (denied.has(req.path)) return true;
+  58 |     return check(req);
+     |            ^~~~~~~~~~
+  59 |   }
+
+void-callback-void-union-return.mjs:69:10 - error SC1090: the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee) is not supported yet
+
+  68 |   if (denied.has(req.path)) return true;
+  69 |   return check(req);
+     |          ^~~~~~~~~~
+  70 | }

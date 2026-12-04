@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/crypto-dsa-der-canonical.mjs"
+ ],
+ "diags": []
+}

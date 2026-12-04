@@ -1213,6 +1213,12 @@
  },
  {
   "file": "scr_json.c",
+  "function": "scr_dyn_define_symbol",
+  "message": "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
   "function": "scr_dyn_reflect_delete_property",
   "message": "Reflect.deleteProperty on a compiled object is not supported yet",
   "code": "SC2020"
@@ -1636,6 +1642,12 @@
   "function": "ni_async_main_thread",
   "message": "asynchronous island calls from a worker thread are not supported; call the island synchronously (@scriptc/node callSync) from the worker [SC8012]",
   "code": "SC8012"
+ },
+ {
+  "file": "scr_node_island_export.c",
+  "function": "scr_node_island_class_methods_of",
+  "message": "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+  "code": "SC2020"
  },
  {
   "file": "scr_node_island_export.c",

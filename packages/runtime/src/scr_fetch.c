@@ -8086,21 +8086,67 @@ static ScrStr *sf_response_generic_string(ScrDyn *response, const char *key,
   return text;
 }
 
+/* A property the program installed on a native Response (a data property or
+ * an accessor's getter, run on the handle), or NULL when the table does not
+ * own the key. +1, or NULL with the exception pending. */
+static ScrDyn *sf_response_override(SfResponse *r, ScrDyn *response,
+                                    const char *key, size_t len) {
+  if (!r->props) return NULL;
+  size_t index = scr_dyn_obj_index_of(r->props, key, len);
+  if (index == SIZE_MAX) return NULL;
+  ScrDynProp prop = scr_dyn_obj_prop_at(r->props, index);
+  if (!prop.accessor) return scr_dyn_retain(prop.value);
+  if (!prop.getter) return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *getter = scr_dyn_retain(prop.getter);
+  scr_dyn_this_push_dyn(response);
+  ScrDyn *result = scr_dyn_call(getter, NULL, 0, "getter");
+  scr_dyn_this_pop();
+  scr_dyn_release(getter);
+  return result;
+}
+
+static double sf_dyn_number(ScrDyn *value) {
+  double number = scr_dyn_number_coerce(value);
+  scr_dyn_release(value);
+  return number;
+}
+
+static bool sf_dyn_bool(ScrDyn *value) {
+  bool truthy = scr_dyn_truthy(value);
+  scr_dyn_release(value);
+  return truthy;
+}
+
+static ScrStr *sf_dyn_string(ScrDyn *value) {
+  ScrStr *text = scr_dyn_to_string(value, NULL);
+  scr_dyn_release(value);
+  return text;
+}
+
 double scr_fetch_response_status(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_number(response, "status", 6);
+  ScrDyn *override = sf_response_override(r, response, "status", 6);
+  if (override) return sf_dyn_number(override);
+  if (scr_exc_pending()) return 0;
   return (double)r->status;
 }
 
 bool scr_fetch_response_ok(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_bool(response, "ok", 2);
+  ScrDyn *override = sf_response_override(r, response, "ok", 2);
+  if (override) return sf_dyn_bool(override);
+  if (scr_exc_pending()) return false;
   return r->status >= 200 && r->status <= 299;
 }
 
 ScrStr *scr_fetch_response_status_text(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_string(response, "statusText", 10);
+  ScrDyn *override = sf_response_override(r, response, "statusText", 10);
+  if (override) return sf_dyn_string(override);
+  if (scr_exc_pending()) return NULL;
   sf_response_materialize(r);
   return scr_str_retain(r->status_text);
 }
@@ -8108,6 +8154,9 @@ ScrStr *scr_fetch_response_status_text(ScrDyn *response) {
 ScrStr *scr_fetch_response_url(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_string(response, "url", 3);
+  ScrDyn *override = sf_response_override(r, response, "url", 3);
+  if (override) return sf_dyn_string(override);
+  if (scr_exc_pending()) return NULL;
   sf_response_materialize(r);
   return scr_str_retain(r->url);
 }
@@ -8115,6 +8164,9 @@ ScrStr *scr_fetch_response_url(ScrDyn *response) {
 bool scr_fetch_response_redirected(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_bool(response, "redirected", 10);
+  ScrDyn *override = sf_response_override(r, response, "redirected", 10);
+  if (override) return sf_dyn_bool(override);
+  if (scr_exc_pending()) return false;
   sf_response_materialize(r);
   return r->redirected;
 }
@@ -8122,6 +8174,9 @@ bool scr_fetch_response_redirected(ScrDyn *response) {
 ScrStr *scr_fetch_response_type(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_string(response, "type", 4);
+  ScrDyn *override = sf_response_override(r, response, "type", 4);
+  if (override) return sf_dyn_string(override);
+  if (scr_exc_pending()) return NULL;
   const char *type =
       r->response_type == 2 ? "error" : r->response_type == 1 ? "basic" : "default";
   return scr_str_new(type, strlen(type));
@@ -8130,6 +8185,9 @@ ScrStr *scr_fetch_response_type(ScrDyn *response) {
 bool scr_fetch_response_body_used(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_bool(response, "bodyUsed", 8);
+  ScrDyn *override = sf_response_override(r, response, "bodyUsed", 8);
+  if (override) return sf_dyn_bool(override);
+  if (scr_exc_pending()) return false;
   sf_response_materialize(r);
 #ifdef SCR_HANDLE_CLASSES
   /* A read, cancel or pipe started on the web view disturbs it at once,
@@ -8144,6 +8202,9 @@ bool scr_fetch_response_body_used(ScrDyn *response) {
 ScrDyn *scr_fetch_response_headers(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_read(response, "headers", 7);
+  ScrDyn *override = sf_response_override(r, response, "headers", 7);
+  if (override) return override;
+  if (scr_exc_pending()) return NULL;
   if (r->light == 1) {
     r->light = 2;
     r->light_default_ct = !r->null_body;
@@ -8156,6 +8217,9 @@ ScrDyn *scr_fetch_response_headers(ScrDyn *response) {
 ScrDyn *scr_fetch_response_body(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return sf_response_generic_read(response, "body", 4);
+  ScrDyn *override = sf_response_override(r, response, "body", 4);
+  if (override) return override;
+  if (scr_exc_pending()) return NULL;
   sf_response_materialize(r);
   return r->null_body ? scr_dyn_new_null()
                       : scr_dyn_new_handle(r->body, SCR_DYNH_WEB_STREAM);
@@ -8164,6 +8228,8 @@ ScrDyn *scr_fetch_response_body(ScrDyn *response) {
 ScrDyn *scr_fetch_response_clone(ScrDyn *response) {
   SfResponse *r = sf_response_receiver(response);
   if (!r) return scr_dyn_invoke(response, "clone", NULL, 0, "Response.clone");
+  if (r->props && scr_dyn_obj_index_of(r->props, "clone", 5) != SIZE_MAX)
+    return scr_dyn_invoke(response, "clone", NULL, 0, "Response.clone");
   sf_response_materialize(r);
   SfResponse *c = sf_response_clone(
       r, "Response.clone: Body has already been consumed.");
@@ -8182,6 +8248,14 @@ static SfHeaders *sf_headers_receiver(ScrDyn *headers) {
              : NULL;
 }
 
+/* Whether the program installed the member on this native Headers: its
+ * own-property table answers before the class's method, so the typed
+ * entry defers to the checked dispatch for it. */
+static bool sf_headers_member_overridden(SfHeaders *h, const char *key,
+                                         size_t len) {
+  return h->props && scr_dyn_obj_index_of(h->props, key, len) != SIZE_MAX;
+}
+
 /* lowerStaticHeadersCall's entries: the handle's own get/has/forEach
  * implementations, called at a fixed method name so the typed call stays
  * in the static tier. A Headers-typed value that is not the native fetch
@@ -8195,7 +8269,8 @@ ScrDyn *scr_fetch_headers_get(ScrDyn *headers, ScrDyn *name) {
     return NULL;
   }
   SfHeaders *h = sf_headers_receiver(headers);
-  if (!h) return scr_dyn_invoke(headers, "get", args, 1, "Headers.get");
+  if (!h || sf_headers_member_overridden(h, "get", 3))
+    return scr_dyn_invoke(headers, "get", args, 1, "Headers.get");
   return sf_headers_invoke(h, headers, "get", args, 1, "Headers.get");
 }
 
@@ -8206,8 +8281,10 @@ bool scr_fetch_headers_has(ScrDyn *headers, ScrDyn *name) {
     return false;
   }
   SfHeaders *h = sf_headers_receiver(headers);
-  ScrDyn *result = h ? sf_headers_invoke(h, headers, "has", args, 1, "Headers.has")
-                     : scr_dyn_invoke(headers, "has", args, 1, "Headers.has");
+  ScrDyn *result =
+      h && !sf_headers_member_overridden(h, "has", 3)
+          ? sf_headers_invoke(h, headers, "has", args, 1, "Headers.has")
+          : scr_dyn_invoke(headers, "has", args, 1, "Headers.has");
   if (!result) return false;
   bool present = scr_dyn_truthy(result);
   scr_dyn_release(result);
@@ -8223,8 +8300,9 @@ void scr_fetch_headers_for_each(ScrDyn *headers, ScrDyn *callback,
   }
   SfHeaders *h = sf_headers_receiver(headers);
   ScrDyn *result =
-      h ? sf_headers_invoke(h, headers, "forEach", args, 2, "Headers.forEach")
-        : scr_dyn_invoke(headers, "forEach", args, 2, "Headers.forEach");
+      h && !sf_headers_member_overridden(h, "forEach", 7)
+          ? sf_headers_invoke(h, headers, "forEach", args, 2, "Headers.forEach")
+          : scr_dyn_invoke(headers, "forEach", args, 2, "Headers.forEach");
   scr_dyn_release(result);
 }
 

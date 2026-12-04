@@ -330,6 +330,10 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   lowerer.fenceStaticResponseMember(expr, "read");
   lowerer.fenceStaticHeadersMember(expr, "read");
   lowerer.fenceStaticReadableStreamMember(expr, "read");
+  {
+    const staticResponse = lowerer.lowerStaticResponseRead(expr);
+    if (staticResponse !== null) return staticResponse;
+  }
   // Computed global reads share the stored global object's custom
   // properties. Symbol keys retain their identity-indexed store.
   // `globalThis["WebSocket"]` is the same read as `globalThis.WebSocket`

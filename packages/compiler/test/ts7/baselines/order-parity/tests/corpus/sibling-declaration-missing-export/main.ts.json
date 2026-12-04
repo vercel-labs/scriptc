@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/sibling-declaration-missing-export/deps/d1-slider.d.ts",
+  "<repo>/tests/corpus/sibling-declaration-missing-export/main.ts"
+ ],
+ "diags": []
+}

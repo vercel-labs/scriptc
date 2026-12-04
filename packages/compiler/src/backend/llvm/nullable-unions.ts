@@ -179,6 +179,12 @@ export class NullableUnions {
   /** NULL-skipping retain wrappers requested so far: symbol → inner retain
    * call target. The emitter defines each once. */
   readonly retainWrappers = new Map<string, string>();
+  /** `void *`-shaped release wrappers requested so far: symbol → inner
+   * release call target. A box stores its payload's release as
+   * `void (*)(void *)`, and a typed runtime entry point (the caught
+   * exception's `ScrCaught *`) is not that type; the sanitized lane's
+   * function check traps the mismatch, so the box uses an emitted thunk. */
+  readonly releaseWrappers = new Map<string, string>();
   /** Some nullable union encodes `null` with NULLABLE_NULL. */
   readonly usesNullSentinel: boolean = false;
   /** The classes whose instances a value of the NULLABLE_NULL sentinel

@@ -494,9 +494,35 @@ static bool scr_js_buffer_grow(ScrBytes *owner, double length) {
     return false;
   }
   if (fresh_length > old_length) memset(owner->data + old_length, 0, fresh_length - old_length);
-  owner->len = fresh_length;
-  scr_js_buffer_refresh(state);
+  /* One block: every wrapper over it reads the grown length, a clone of the
+   * buffer included (Node grows the shared block, not one wrapper). */
+  for (size_t i = 0; i < scr_js_buffer_owners_capacity; i++) {
+    ScrJsBufferOwner *entry = &scr_js_buffer_owners[i];
+    if (entry->owner == NULL || entry->owner == SCR_JS_BUFFER_TOMBSTONE) continue;
+    if (entry->owner->shared != owner->shared) continue;
+    entry->owner->len = fresh_length;
+    scr_js_buffer_refresh(entry);
+  }
   return true;
+}
+
+/* The clone of a SharedArrayBuffer: a fresh owner over the same store, at
+ * the source's CURRENT byte length (a growable buffer that has grown clones
+ * at its grown length), carrying the source's reserved capacity and its
+ * resizable and growable flags, as Node's serializer keeps them. The
+ * resizable flag is what lets a length-tracking view over a length that is
+ * not a multiple of its element size be built again on the clone. */
+static ScrBytes *scr_js_buffer_shared_clone(const ScrBytes *source) {
+  if (source->shared == NULL) return NULL;
+  ScrBytes *fresh = scr_shared_wrap(source->shared);
+  size_t length = (size_t)scr_bytes_byte_len(source);
+  fresh->len = length;
+  ScrJsBufferOwner *state = scr_js_buffer_owner_state(fresh, true);
+  const ScrJsBufferOwner *origin = scr_js_buffer_owner_state((ScrBytes *)source, false);
+  state->resizable = origin != NULL && origin->resizable;
+  state->growable = origin != NULL && origin->growable;
+  state->capacity = origin != NULL && origin->capacity > length ? origin->capacity : length;
+  return fresh;
 }
 
 /* ── construction ────────────────────────────────────────────────────── */
@@ -598,6 +624,7 @@ static const ScrJsBufferOps scr_js_buffer_ops_table = {
   &scr_js_buffer_transfer,
   &scr_js_buffer_resize,
   &scr_js_buffer_grow,
+  &scr_js_buffer_shared_clone,
 };
 
 /* arrayBuffer.armMutable, lowered into the top of %main: from here on the

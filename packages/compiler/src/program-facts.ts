@@ -777,6 +777,12 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
   scan(
+    "frontend/program.ts#voidCallResultReadDiags7",
+    1,
+    "discovery",
+    "every program source, walked for a read of a void-typed call's result; each site the walk finds is refused by name on its own",
+  ),
+  scan(
     "frontend/lowering/held-constructors.ts#programHoldsConstructorValue",
     1,
     "fact",
@@ -1036,9 +1042,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    2,
+    3,
     "prefilter",
-    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

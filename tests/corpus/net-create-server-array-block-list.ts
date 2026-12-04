@@ -14,18 +14,38 @@ const blocked = new net.BlockList();
 blocked.addAddress("127.0.0.1", "ipv4");
 
 const probe = (label: string, options: net.ServerOpts, next: () => void): void => {
-  const server = net.createServer(options, (socket) => {
+  // The server's 'connection' and the client's 'connect' race (either can
+  // run first, in Node too), so the two lines print in one fixed order once
+  // both are known. A blocked connection reports only the client side.
+  let accepted = false;
+  let connected = false;
+  let reported = false;
+  const reportBoth = (): void => {
+    if (reported || !accepted || !connected) return;
+    reported = true;
     say(label, "connection");
+    say(label, "client connect");
+  };
+  const server = net.createServer(options, (socket) => {
+    accepted = true;
+    reportBoth();
     socket.on("error", () => {});
     socket.destroy();
   });
   server.on("error", (err) => say(label, "server error", codeOf(err)));
   server.listen(0, "127.0.0.1", () => {
     const client = net.connect((server.address() as { port: number }).port, "127.0.0.1");
-    client.on("connect", () => say(label, "client connect"));
+    client.on("connect", () => {
+      connected = true;
+      reportBoth();
+    });
     client.on("data", () => {});
     client.on("error", (err) => say(label, "client error", codeOf(err)));
     client.on("close", () => {
+      if (!reported && connected) {
+        reported = true;
+        say(label, "client connect");
+      }
       say(label, "client close");
       server.close(() => {
         say(label, "server closed");

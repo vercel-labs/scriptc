@@ -11,7 +11,7 @@ import { dynUndefinedExpr } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { DYN, STRING, UNDEFINED_T, VOID, isUnitType, typeEquals } from "../../../ir/ir.js";
 import type { IrExpr, IrStmt, SrcLoc } from "../../../ir/ir.js";
-import { isNodeEsmFile, locOf } from "../../program.js";
+import { isJsSourceFile, isNodeEsmFile, locOf } from "../../program.js";
 import type { Lowerer } from "../lowerer.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import { constituentTypes } from "../../ts7/checker.js";
@@ -173,20 +173,7 @@ export function hasOptionalChainGuard(expr: ts.Expression, lowerer?: Lowerer): b
       // lowerer), the enclosing optChain already short-circuits on the
       // consumed token, so the steps above it read normally: `a?.b.c`
       // throws when `a.b` is undefined.
-      if (cur.questionDotToken) {
-        if (lowerer !== undefined && lowerer.chainHandled.has(cur)) return false;
-        // A guard on a receiver the checker types never-nullish folds to the
-        // plain member/call: it cannot short-circuit, so a step above it
-        // reads the RESULT and throws where Node throws
-        // (`(() => undefined)?.().x`, `h?.m().x` with `h` narrowed to
-        // Holder). A deeper guard in the guarded expression still counts
-        // (`a?.m?.().x`).
-        if (lowerer !== undefined && neverNullishCallee(lowerer, cur.expression)) {
-          cur = cur.expression;
-          continue;
-        }
-        return true;
-      }
+      if (cur.questionDotToken) return lowerer === undefined || !lowerer.chainHandled.has(cur);
       cur = cur.expression;
       continue;
     }
@@ -278,6 +265,27 @@ export interface OptionalChainTail {
   /** The tail expression lowered on the call's result. */
   tail: ts.Expression;
   consumed: boolean;
+}
+
+/** In a JavaScript source an unchecked element or member read can be
+ * nullish at runtime whatever the checker infers (a hole, an out-of-range
+ * index, a missing key): `?.` must still short-circuit on the value Node
+ * sees. Box such a callee into the checked-dynamic tree so the guard tests
+ * the runtime value instead of trusting the declared type. */
+function boxRuntimeOptionalCallee(lowerer: Lowerer, node: ts.Expression, value: IrExpr): IrExpr {
+  if (value.type.kind === "dyn") return value;
+  if (
+    value.type.kind === "union" &&
+    (lowerer.unions.get(value.type.unionId)?.arms.some(isUnitType) ?? false)
+  )
+    return value;
+  if (
+    !isJsSourceFile(ts.getSourceFileOfNode(node)) ||
+    !(ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) ||
+    !lowerer.dynConvertible(value.type)
+  )
+    return value;
+  return lowerer.coerceToExpected(value, DYN);
 }
 
 export function lowerOptionalChain(
@@ -425,7 +433,8 @@ export function lowerOptionalChain(
   } else {
     loweredReceiver = lowerer.lowerExpr(recvNode);
   }
-  const receiver = lowerer.runtimeOptionalSourceValue(recvNode, loweredReceiver) ?? loweredReceiver;
+  let receiver = lowerer.runtimeOptionalSourceValue(recvNode, loweredReceiver) ?? loweredReceiver;
+  receiver = boxRuntimeOptionalCallee(lowerer, recvNode, receiver);
   // A statically nullish receiver (`null?.x`, `undefined?.x`) is never
   // present: the whole chain answers undefined, as Node does. A unit
   // literal has nothing to evaluate; any other unit-typed receiver keeps
@@ -463,6 +472,7 @@ export function lowerOptionalChain(
           if (previous) lowerer.chainRecvByNode.set(recvNode.expression, previous);
           else lowerer.chainRecvByNode.delete(recvNode.expression);
         }
+        guarded = boxRuntimeOptionalCallee(lowerer, recvNode, guarded);
       }
       const spreads: { arg: number; what: string }[] = [];
       const args = expr.arguments.nodes.map((arg, index) => {
@@ -783,7 +793,17 @@ export function runChainTail(
   } finally {
     lowerer.chainTail = previous;
   }
-  return tail.consumed ? lowered : null;
+  if (tail.consumed) return lowered;
+  // The guard folded away because the lowered callee is statically present.
+  // The tail still reads the call's result, and a member above it stays
+  // required: lower it with the guard marked handled.
+  const wasHandled = lowerer.chainHandled.has(inner);
+  lowerer.chainHandled.add(inner);
+  try {
+    return lowerer.lowerExpr(tailExpr);
+  } finally {
+    if (!wasHandled) lowerer.chainHandled.delete(inner);
+  }
 }
 
 /** A member READ on the tail of a chain guarded by an optional call

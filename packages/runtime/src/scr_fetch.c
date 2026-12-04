@@ -8340,22 +8340,21 @@ ScrDyn *scr_fetch_request_init(
  * without a checked-dynamic object. Each pair goes through the handle's
  * own name/value conversion (append), so validation and lowercasing are
  * Node's. */
+/* The literal's pairs as a checked array of two-element arrays, without
+ * converting them: Node evaluates every property initializer of the
+ * RequestInit object before the constructor validates the headers, so the
+ * validation must wait for the construction. The constructor's sequence
+ * branch converts and checks each pair in order. */
 ScrDyn *scr_fetch_headers_builder_new(void) {
-  ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, 8);
-  SfHeaders *h = sf_headers_new(pairs, false);
-  ScrDyn *box = scr_dyn_new_handle(h, SCR_DYNH_FETCH_HEADERS);
-  sf_headers_release(h);
-  return box;
+  return scr_dyn_new_arr();
 }
 
 void scr_fetch_headers_builder_add(ScrDyn *builder, ScrDyn *name, ScrDyn *value) {
-  SfHeaders *h = sf_headers_receiver(builder);
-  if (!h) return;
-  ScrStr *converted_name = NULL;
-  ScrStr *converted_value = NULL;
-  if (!sf_headers_convert_pair(name, value, "append", &converted_name, &converted_value))
-    return;
-  sf_headers_append_pair(h, converted_name, converted_value);
+  if (!builder || builder->kind != SCR_DYN_ARR) return;
+  ScrDyn *pair = scr_dyn_new_arr();
+  scr_dyn_arr_push(pair, scr_dyn_retain(name));
+  scr_dyn_arr_push(pair, scr_dyn_retain(value));
+  scr_dyn_arr_push(builder, pair);
 }
 
 ScrDyn *scr_fetch_response_new(ScrDyn *body, ScrDyn *init) {

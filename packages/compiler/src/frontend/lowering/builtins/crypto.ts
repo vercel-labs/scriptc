@@ -1338,7 +1338,8 @@ function cipherOutputType(lowerer: Lowerer, node: ts.Expression | undefined): Ir
   const type = lowerer.typeOf(node);
   const flags = type.flags;
   if ((flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0) return BYTES_U8;
-  if (type.isStringLiteralType()) return type.value === "buffer" ? BYTES_U8 : STRING;
+  if (type.isStringLiteralType())
+    return type.value === "buffer" || type.value === "" ? BYTES_U8 : STRING;
   if ((flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return DYN;
   if (type.isUnionType()) {
     const arms = ts.constituentTypes(type);

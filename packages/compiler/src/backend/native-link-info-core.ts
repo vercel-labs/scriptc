@@ -581,6 +581,13 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // would select them, so the requirement is stated here.
   { feature: "webStreams", requires: ["dynAsync", "dynInvoke"] },
   { feature: "fsOpenAsBlob", requires: ["fileHandle", "dynAsync"] },
+  // scr_cipher.c and scr_ecdh.c format their argument and encoding errors
+  // through scr_crypto_args.h's ca_throw_formatted, which renders numbers and
+  // values with the inspect unit. The typed ECDH methods also fall back to
+  // the checked dispatch for an island-backed value, which lives in the
+  // dyn-invoke unit.
+  { feature: "cipher", requires: ["inspect"] },
+  { feature: "ecdh", requires: ["inspect", "dynInvoke"] },
 ];
 
 /** Turns on, in `features`, every feature that one of its features

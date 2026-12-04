@@ -995,6 +995,10 @@ export class SemanticType {
     }
     return this.constituents;
   }
+  /** What getTypes answers, when it has been asked. */
+  loadedTypes(): readonly SemanticType[] | undefined {
+    return this.constituents;
+  }
   /** The members of this union's widened type, or undefined when widening
    * changes nothing or its members are unreadable too. */
   private widenedConstituents(): SemanticType[] | undefined {

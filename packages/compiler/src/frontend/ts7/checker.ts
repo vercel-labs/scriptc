@@ -28,10 +28,13 @@ import { ABSENT, CheckerCache } from "./checker-cache.js";
  *    type.flags plus the intrinsic-type singletons for the literal kinds
  *    5.9.3 maps to intrinsics (string/number/bigint/boolean literals), with
  *    IPC only for enum-ish and union types. isTupleType answers shape-true
- *    and non-object-false locally; isArrayType likewise answers
- *    non-object-false locally. Both round-trip (memoized) only where object
- *    identity needs the checker. Immutable union/intersection constituents
- *    are memoized too because TypeScript 7's Type.getTypes() otherwise
+ *    and non-object-false locally; isArrayType answers false locally for
+ *    every type that is not a reference. Both round-trip (memoized) only
+ *    where object identity needs the checker. Signatures, properties, index
+ *    infos and isArrayLikeType answer from the declaration of an anonymous
+ *    type that writes all of it (writesNoSignature, writesNoProperty,
+ *    writtenMembers). Immutable union/intersection constituents are
+ *    memoized too because TypeScript 7's Type.getTypes() otherwise
  *    repeats an IPC request. All paths are verified against the raw checker
  *    and against 5.9.3 by the adapter's suites. */
 
@@ -47,13 +50,119 @@ import type {
 } from "./semantic-types.js";
 import { NODE_BATCH_QUERIES, type SemanticChecker as Checker } from "./semantic-checker.js";
 import { symbolNameOf, type SemanticProject as Project } from "./semantic-model.js";
-import { isTypeNode, walkPreorder } from "./ast.js";
-import { SignatureKind, SyntaxKind, TypeFlags, type SymbolFlags } from "./enums.js";
+import {
+  isIdentifier,
+  isNumericLiteral,
+  isObjectLiteralExpression,
+  isSpreadAssignment,
+  isStringLiteral,
+  isTypeLiteralNode,
+  isTypeNode,
+  walkPreorder,
+} from "./ast.js";
+import { ObjectFlags, SignatureKind, SymbolFlags, SyntaxKind, TypeFlags } from "./enums.js";
 import { getSourceFileOfNode } from "./node-functions.js";
 
 /** Array-overload chunk size: large enough that per-request overhead
  * vanishes, small enough to keep any single JSON-RPC payload modest. */
 const BATCH_CHUNK = 2048;
+
+/** The single declaration an anonymous object type is written as, when its
+ * own declaration says everything the checker would: undefined for mapped
+ * types, instantiation expressions, and types of several declarations. */
+function writtenDeclaration(type: Type): { flags: SymbolFlags; node: Node } | undefined {
+  const other =
+    ObjectFlags.Mapped | ObjectFlags.ReverseMapped | ObjectFlags.InstantiationExpressionType;
+  if (
+    (type.flags & TypeFlags.Object) === 0 ||
+    (type.objectFlags & (ObjectFlags.Anonymous | other)) !== ObjectFlags.Anonymous
+  )
+    return undefined;
+  const symbol = type.getSymbol();
+  if (symbol === undefined || symbol.declarationHandles.length !== 1) return undefined;
+  const node = symbol.declarations[0];
+  return node === undefined ? undefined : { flags: symbol.flags, node };
+}
+
+/** Whether one of a union's constituents, as far as they are loaded, has no
+ * members at all, so the union has none either. */
+function hasEmptyConstituent(type: Type): boolean {
+  const empty = TypeFlags.Undefined | TypeFlags.Null | TypeFlags.Void;
+  return (
+    (type.flags & TypeFlags.Union) !== 0 &&
+    (type.loadedTypes()?.some((part) => (part.flags & empty) !== 0) ?? false)
+  );
+}
+
+/** Whether a type has no properties, as far as its declaration or its loaded
+ * constituents tell: false leaves the answer to the checker. */
+function writesNoProperty(type: Type): boolean {
+  if (hasEmptyConstituent(type)) return true;
+  const written = writtenDeclaration(type);
+  return (
+    written !== undefined &&
+    written.flags === SymbolFlags.TypeLiteral &&
+    written.node.kind === SyntaxKind.FunctionType
+  );
+}
+
+/** Whether a type has no signatures of `kind`, as writesNoProperty tells. */
+function writesNoSignature(type: Type, kind: SignatureKind): boolean {
+  if (hasEmptyConstituent(type)) return true;
+  // A union has the signatures all its members have.
+  if ((type.flags & TypeFlags.Union) !== 0)
+    return type.loadedTypes()?.some((part) => writesNoSignature(part, kind)) ?? false;
+  const written = writtenDeclaration(type);
+  if (written === undefined) return false;
+  const { flags, node } = written;
+  if (flags === SymbolFlags.ObjectLiteral) return isObjectLiteralExpression(node);
+  if (flags === SymbolFlags.TypeLiteral && isTypeLiteralNode(node)) {
+    const signature =
+      kind === SignatureKind.Call ? SyntaxKind.CallSignature : SyntaxKind.ConstructSignature;
+    return node.members.nodes.every((member) => member.kind !== signature);
+  }
+  // Arrow functions, methods and function types construct nothing.
+  return (
+    kind === SignatureKind.Construct &&
+    (node.kind === SyntaxKind.ArrowFunction ||
+      node.kind === SyntaxKind.FunctionType ||
+      node.kind === SyntaxKind.MethodSignature ||
+      node.kind === SyntaxKind.MethodDeclaration)
+  );
+}
+
+/** The property names of a type literal, or an object literal in TypeScript,
+ * that writes all of them out, and whether it writes an index signature. */
+function writtenMembers(type: Type): { names: ReadonlySet<string>; indexed: boolean } | undefined {
+  const written = writtenDeclaration(type);
+  if (written === undefined) return undefined;
+  const { flags, node } = written;
+  const names = new Set<string>();
+  let indexed = false;
+  let members: readonly Node[];
+  if (flags === SymbolFlags.TypeLiteral && isTypeLiteralNode(node)) members = node.members.nodes;
+  else if (
+    flags === SymbolFlags.ObjectLiteral &&
+    isObjectLiteralExpression(node) &&
+    /\.[mc]?tsx?$/.test(getSourceFileOfNode(node).fileName)
+  )
+    members = node.properties.nodes;
+  else return undefined;
+  for (const member of members) {
+    if (member.kind === SyntaxKind.IndexSignature) indexed = true;
+    else if (isSpreadAssignment(member)) return undefined;
+    else if (
+      member.kind !== SyntaxKind.CallSignature &&
+      member.kind !== SyntaxKind.ConstructSignature
+    ) {
+      const name = (member as { name?: Node }).name;
+      if (!isIdentifier(name) && !isStringLiteral(name) && !isNumericLiteral(name))
+        return undefined;
+      names.add(name.text);
+    }
+  }
+  return { names, indexed };
+}
 
 /** The bisecting panic fence for batch queries. The prefetch sweeps query
  * nodes/symbols the lowering itself may never ask about, and tsgo can PANIC
@@ -287,7 +396,9 @@ export class CheckerFacade {
     this.ensureActive();
     let sigs = this.cache.callSigsOf.get(type);
     if (sigs === undefined) {
-      sigs = this.raw.getSignaturesOfType(type, SignatureKind.Call);
+      sigs = writesNoSignature(type, SignatureKind.Call)
+        ? []
+        : this.raw.getSignaturesOfType(type, SignatureKind.Call);
       this.cache.callSigsOf.set(type, sigs);
     }
     return sigs;
@@ -298,7 +409,9 @@ export class CheckerFacade {
     this.ensureActive();
     let sigs = this.cache.ctorSigsOf.get(type);
     if (sigs === undefined) {
-      sigs = this.raw.getSignaturesOfType(type, SignatureKind.Construct);
+      sigs = writesNoSignature(type, SignatureKind.Construct)
+        ? []
+        : this.raw.getSignaturesOfType(type, SignatureKind.Construct);
       this.cache.ctorSigsOf.set(type, sigs);
     }
     return sigs;
@@ -909,7 +1022,7 @@ export class CheckerFacade {
     this.ensureActive();
     let props = this.cache.propertiesOfType.get(type);
     if (props === undefined) {
-      props = this.raw.getPropertiesOfType(type);
+      props = writesNoProperty(type) ? [] : this.raw.getPropertiesOfType(type);
       this.cache.propertiesOfType.set(type, props);
     }
     return props;
@@ -961,7 +1074,7 @@ export class CheckerFacade {
     this.ensureActive();
     let infos = this.cache.indexInfosOfType.get(type);
     if (infos === undefined) {
-      infos = this.raw.getIndexInfosOfType(type);
+      infos = writtenMembers(type)?.indexed === false ? [] : this.raw.getIndexInfosOfType(type);
       this.cache.indexInfosOfType.set(type, infos);
     }
     return infos;
@@ -987,7 +1100,9 @@ export class CheckerFacade {
     // union/intersection, and type-parameter objects themselves are not
     // arrays (a narrowed array arm arrives as its object type), so avoid a
     // request for every visibly non-object type just as isTupleType does.
-    if (!(type.flags & TypeFlags.Object)) return false;
+    // An array type is a reference to Array or ReadonlyArray, so an object
+    // type that is not a reference is no array either.
+    if (!type.isTypeReference()) return false;
     let answer = this.cache.arrayTypeAnswer.get(type);
     if (answer === undefined) {
       answer = this.raw.isArrayType(type);
@@ -1018,7 +1133,12 @@ export class CheckerFacade {
     this.ensureActive();
     let answer = this.cache.arrayLikeAnswer.get(type);
     if (answer === undefined) {
-      answer = this.raw.isArrayLikeType(type);
+      // An array-like type has a length.
+      const written = writtenMembers(type);
+      answer =
+        written !== undefined && !written.indexed && !written.names.has("length")
+          ? false
+          : this.raw.isArrayLikeType(type);
       this.cache.arrayLikeAnswer.set(type, answer);
     }
     return answer;

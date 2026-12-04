@@ -5788,8 +5788,12 @@ static void scr_h2_srv_fire_timeout(ScrH2Session *s) {
   /* Darwin's server.timeout rides the runtime timer loop instead of the
    * net socket's idle timer, so deliver the session 'timeout' event here,
    * after the internal server decision (Node's sessionOnTimeout listener
-   * runs first). */
-  if (!scr_exc_pending()) scr_net_fire0_this(&s->timeout_ls, s, SCR_DYNH_H2_SESSION);
+   * runs first). When session.setTimeout armed the session's own loop timer
+   * (sock_timeout_ms > 0), that timer already delivers the event: Node keeps
+   * one socket timeout per session, so the server fire must not add a
+   * second session 'timeout' for the same deadline. */
+  if (!scr_exc_pending() && s->sock_timeout_ms <= 0)
+    scr_net_fire0_this(&s->timeout_ls, s, SCR_DYNH_H2_SESSION);
 #endif
 }
 

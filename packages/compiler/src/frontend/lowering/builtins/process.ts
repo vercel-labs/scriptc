@@ -619,8 +619,10 @@ function lowerStaticResizeRegistration(
 /** `out.getColorDepth([env])` / `out.hasColors([...])` on a process stream
  * value: the runtime's color rules over the environment argument, guarded
  * by the terminal test Node's tty.WriteStream performs by having the method
- * at all (a pipe or file has neither method; an optional call answers
- * undefined, a plain call throws its is-not-a-function TypeError). */
+ * at all. A pipe or file has neither method: an optional call answers
+ * undefined without evaluating its arguments, while a plain call evaluates
+ * its arguments in order and then throws the is-not-a-function TypeError,
+ * as Node does. */
 function lowerStaticColorMethod(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -640,13 +642,15 @@ function lowerStaticColorMethod(
   if (resultType === null) return null;
   const held = lowerer.declareHiddenLocal("%colorStream", stream.type);
   const receiver = varRef(held.id, stream.type, loc);
-  // The arguments evaluate only where the method exists (Node's call
-  // evaluation tests the callee before the argument list).
-  const stmts: IrStmt[] = [];
+  // Node evaluates a plain call's arguments before the callable test fails;
+  // an optional call skips them when the method is absent.
+  const outerStmts: IrStmt[] = [{ kind: "varDecl", localId: held.id, init: stream, loc }];
+  const thenStmts: IrStmt[] = [];
+  const argStmts = optional ? thenStmts : outerStmts;
   const hold = (label: string, node: ts.Expression): IrExpr => {
     const value = lowerer.lowerExprExpecting(node, DYN);
     const slot = lowerer.declareHiddenLocal(label, DYN);
-    stmts.push({ kind: "varDecl", localId: slot.id, init: value, loc: locOf(node) });
+    argStmts.push({ kind: "varDecl", localId: slot.id, init: value, loc: locOf(node) });
     return varRef(slot.id, DYN, loc);
   };
   let body: IrExpr;
@@ -664,7 +668,8 @@ function lowerStaticColorMethod(
       loc,
     };
   }
-  if (stmts.length > 0) body = { kind: "seqExpr", stmts, result: body, type: body.type, loc };
+  if (thenStmts.length > 0)
+    body = { kind: "seqExpr", stmts: thenStmts, result: body, type: body.type, loc };
   const absent: IrExpr = optional
     ? lowerer.coerceToExpected(
         { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
@@ -673,7 +678,7 @@ function lowerStaticColorMethod(
     : nodeThrowExpr(1, "", `${ts.getTextOfNode(call.expression)} is not a function`, base, loc);
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "varDecl", localId: held.id, init: stream, loc }],
+    stmts: outerStmts,
     result: {
       kind: "ternary",
       cond: { kind: "libCall", fn: "process.isTTYOf", args: [receiver], type: BOOL, loc },

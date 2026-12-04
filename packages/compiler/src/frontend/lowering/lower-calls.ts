@@ -4399,6 +4399,41 @@ function lowerObjectOwnCall(
     if (!isSafeToDiscard(effect)) stmts.push({ kind: "exprStmt", expr: effect, loc: locOf(extra) });
   }
   let key: IrExpr | null = keyRef;
+  /* A stream subclass instance's own hook is the stream state's property,
+   * not a class-view copy: answer the own-property and enumerability probes
+   * from there (the latter from the descriptor's enumerable flag). */
+  if (
+    receiverRef.type.kind === "object" &&
+    keyRef?.kind === "strLit" &&
+    (keyRef.value === "_flush" ||
+      keyRef.value === "_final" ||
+      keyRef.value === "_transform" ||
+      keyRef.value === "_write" ||
+      keyRef.value === "_writev")
+  ) {
+    const info = lowerer.classes.get(receiverRef.type.className);
+    if (
+      info !== undefined &&
+      info.def.runtime !== true &&
+      !info.fields.has(keyRef.value) &&
+      lowerer.findMethodOn(info, `get:${keyRef.value}`) === null &&
+      streamSidesOf(lowerer, info) !== null
+    ) {
+      return {
+        kind: "seqExpr",
+        stmts,
+        result: {
+          kind: "libCall",
+          fn: enumerable ? "stream.hookEnumerable" : "stream.hookHas",
+          args: [receiverRef, keyRef],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
+    }
+  }
   if (
     lowerer.dynConvertible(receiverRef.type) &&
     keyRef &&
@@ -10875,6 +10910,16 @@ export function isPlainDescriptorMap(
   );
 }
 
+/** The five instance hooks Node's stream machinery reads as ordinary own
+ * properties when it calls them. */
+const STREAM_HOOK_KEYS: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
+
 /** The receiver of Object.defineProperty, Object.defineProperties and
  * Object.getOwnPropertyDescriptor, lowered. An untyped value whose declared
  * type is a class instance is that instance, so the class lowerings see it. */
@@ -11726,6 +11771,38 @@ function lowerObjectStaticCall(
     if (member === "defineProperty") fenceDatePrototypeWriteCall(lowerer, targetNode);
     let target = lowerDefineReceiver(lowerer, targetNode);
     if (target && member === "defineProperty") {
+      // A defined stream hook is the stream machinery's own property, read
+      // at call time whether the receiver is a plain constructor stream or
+      // a compiler-emitted subclass. Define it on the stream hook state
+      // (the descriptor's value or accessor), not on a class field.
+      const hookKeyNode = call.arguments.nodes[1]!;
+      const hookName = ts.isStringLiteral(hookKeyNode) ? hookKeyNode.text : null;
+      const hookInfo =
+        hookName !== null && target.type.kind === "object"
+          ? lowerer.classes.get(target.type.className)
+          : undefined;
+      if (
+        hookName !== null &&
+        STREAM_HOOK_KEYS.has(hookName) &&
+        hookInfo !== undefined &&
+        streamSidesOf(lowerer, hookInfo) !== null &&
+        !hookInfo.fields.has(hookName) &&
+        lowerer.findMethodOn(hookInfo, `get:${hookName}`) === null
+      ) {
+        const key = lowerer.lowerExprExpecting(hookKeyNode, DYN);
+        const descriptor = lowerer.lowerExprExpecting(call.arguments.nodes[2]!, DYN);
+        if (key.type.kind === "dyn" && descriptor.type.kind === "dyn") {
+          return {
+            kind: "libCall",
+            fn: isPlainObjectLiteral(descriptor)
+              ? "dyn.defineProperty"
+              : "dyn.definePropertyShapes",
+            args: [lowerer.coerceToExpected(target, DYN), key, descriptor],
+            type: DYN,
+            loc: locOf(call),
+          };
+        }
+      }
       const field = lowerClassFieldDefine(lowerer, call, target);
       if (field) return field;
       const native = lowerClassDataDescriptor(lowerer, call, member, target);

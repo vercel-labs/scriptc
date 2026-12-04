@@ -8,6 +8,7 @@ import {
   typeInvolvesWebStream,
 } from "../builtins/web-streams-dyn.js";
 import * as ts from "../../ts7/adapter.js";
+import { declaredTupleRestStart } from "../tuple-rest.js";
 import { type Lowerer, dynFallbackType } from "../lowerer.js";
 import {
   BOOL,
@@ -697,21 +698,8 @@ function dynTupleRestRead(lowerer: Lowerer, node: ts.ElementAccessExpression): b
   if (decl === undefined || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl)))
     return false;
   if (ts.isParameter(decl) && decl.dotDotDotToken !== undefined) return true;
-  let typeNode = decl.type;
-  while (
-    typeNode !== undefined &&
-    (ts.isParenthesizedTypeNode(typeNode) ||
-      (ts.isTypeOperatorNode(typeNode) && typeNode.operator === ts.SyntaxKind.ReadonlyKeyword))
-  )
-    typeNode = typeNode.type;
-  if (typeNode === undefined || !ts.isTupleTypeNode(typeNode)) return false;
-  const elements = typeNode.elements.nodes;
-  for (let index = 0; index < elements.length; index++) {
-    const element = elements[index]!;
-    if (ts.isRestTypeNode(element) || (ts.isNamedTupleMember(element) && element.dotDotDotToken))
-      return Number(key.text) >= index;
-  }
-  return false;
+  const rest = declaredTupleRestStart(lowerer, receiver);
+  return rest !== null && Number(key.text) >= rest;
 }
 
 export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrExpr {

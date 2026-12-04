@@ -5,6 +5,7 @@ import { keptLayoutTypeOf, refuseCopiedStore } from "../structural-instances.js"
 import { constituentTypes } from "../../ts7/checker.js";
 import { withoutParenthesesAssertionsSatisfies } from "../../outer-expressions.js";
 import * as ts from "../../ts7/adapter.js";
+import { declaredTupleRestStart } from "../tuple-rest.js";
 import {
   lowerOptionalIndex,
   splitUndefinedIndex,
@@ -2268,24 +2269,8 @@ function dynTupleRestReadMayBeAbsent(lowerer: Lowerer, expr: ts.ElementAccessExp
   if (decl === undefined || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl)))
     return false;
   if (ts.isParameter(decl) && decl.dotDotDotToken !== undefined) return true;
-  let typeNode = decl.type;
-  while (
-    typeNode !== undefined &&
-    (ts.isParenthesizedTypeNode(typeNode) ||
-      (ts.isTypeOperatorNode(typeNode) && typeNode.operator === ts.SyntaxKind.ReadonlyKeyword))
-  )
-    typeNode = typeNode.type;
-  if (typeNode === undefined || !ts.isTupleTypeNode(typeNode)) return false;
-  const elements = typeNode.elements.nodes;
-  let rest = -1;
-  for (let index = 0; index < elements.length; index++) {
-    const element = elements[index]!;
-    if (ts.isRestTypeNode(element) || (ts.isNamedTupleMember(element) && element.dotDotDotToken)) {
-      rest = index;
-      break;
-    }
-  }
-  return rest >= 0 && Number(key.text) >= rest;
+  const rest = declaredTupleRestStart(lowerer, receiver);
+  return rest !== null && Number(key.text) >= rest;
 }
 
 /** ToPropertyKey for represented record keys. Missing array-derived string

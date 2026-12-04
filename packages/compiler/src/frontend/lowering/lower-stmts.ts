@@ -450,6 +450,7 @@ import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
 import { sharedInitFlagStores } from "./lower-shared-modules.js";
+import { declaredTupleRestStart } from "./tuple-rest.js";
 
 interface UsingRegistration {
   acquire: IrStmt[];
@@ -7807,36 +7808,6 @@ export function holdsEvolvingArray(lowerer: Lowerer, expr: ts.Expression): boole
 function evolvingArrayHolderType(lowerer: Lowerer, decl: ts.VariableDeclaration): IrType | null {
   if (decl.initializer === undefined) return null;
   return evolvingArrayHold(lowerer, decl.initializer) === null ? null : DYN;
-}
-
-/** The tuple element position where a rest element starts, from the
- * receiver binding's declared tuple type (`[string, ...string[]]` -> 1),
- * or null when the type is not a tuple with a rest element. The checker's
- * semantic tuple exposes no element flags here, so the source annotation is
- * the rest marker. */
-function declaredTupleRestStart(lowerer: Lowerer, receiver: ts.Expression): number | null {
-  let e = receiver;
-  while (ts.isParenthesizedExpression(e)) e = e.expression;
-  if (!ts.isIdentifier(e)) return null;
-  const decl = lowerer.checker.getSymbolAtLocation(e)?.valueDeclaration;
-  let typeNode =
-    decl !== undefined && (ts.isVariableDeclaration(decl) || ts.isParameter(decl))
-      ? decl.type
-      : undefined;
-  while (
-    typeNode !== undefined &&
-    (ts.isParenthesizedTypeNode(typeNode) ||
-      (ts.isTypeOperatorNode(typeNode) && typeNode.operator === ts.SyntaxKind.ReadonlyKeyword))
-  )
-    typeNode = typeNode.type;
-  if (typeNode === undefined || !ts.isTupleTypeNode(typeNode)) return null;
-  const elements = typeNode.elements.nodes;
-  for (let index = 0; index < elements.length; index++) {
-    const element = elements[index]!;
-    if (ts.isRestTypeNode(element)) return index;
-    if (ts.isNamedTupleMember(element) && element.dotDotDotToken !== undefined) return index;
-  }
-  return null;
 }
 
 /** Whether evaluating `expr` can answer `undefined` from an indexed read the

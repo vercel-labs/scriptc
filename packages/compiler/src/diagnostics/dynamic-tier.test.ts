@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   dynamicTierDiag,
   renderPerformanceWarnings,
+  strictDynamicTierDiag,
   type DynamicTierEntry,
 } from "./dynamic-tier.js";
 import type { SrcLoc } from "../ir/ir.js";
@@ -88,4 +89,98 @@ describe("SC6101 names the function, its location and the untyped construct", ()
     expect(text).toContain("  emit (app.ts:9): `payload` is `any`, recursive");
     expect(text).toContain("The program compiled.");
   });
+});
+
+describe("SC6107 names the crossing that makes a class dynamic", () => {
+  test("an instance handed to an `any` parameter names the parameter and site", () => {
+    const value = strictDynamicTierDiag(
+      [
+        {
+          name: "class.branchPropertiesOrEmpty:Box",
+          where: "app.ts:14",
+          loc,
+          hot: null,
+          cause: {
+            kind: "class-crossing",
+            name: "Box",
+            className: "Box",
+            where: "app.ts:17",
+            parameter: { name: "value", type: "any" },
+          },
+        },
+      ],
+      [],
+      loc,
+    );
+    expect(value?.message).toContain(
+      "class.branchPropertiesOrEmpty:Box (app.ts:14): an instance of `Box` flows into an `any` parameter `value` at app.ts:17",
+    );
+  });
+
+  test("an interface-typed parameter keeps its spelling and name", () => {
+    const value = strictDynamicTierDiag(
+      [
+        {
+          name: "use",
+          where: "app.ts:6",
+          loc,
+          hot: null,
+          cause: {
+            kind: "class-crossing",
+            name: "Log",
+            className: "Log",
+            where: "app.ts:8",
+            parameter: { name: "sink", type: "Sink" },
+          },
+        },
+      ],
+      [],
+      loc,
+    );
+    expect(value?.message).toContain(
+      "an instance of `Log` flows into a `Sink` parameter `sink` at app.ts:8",
+    );
+  });
+
+  test("a crossing with no call parameter says untyped code", () => {
+    const value = strictDynamicTierDiag(
+      [
+        {
+          name: "main",
+          where: "app.ts:2",
+          loc,
+          hot: null,
+          cause: { kind: "class-crossing", name: "Box", className: "Box", where: "app.ts:4" },
+        },
+      ],
+      [],
+      loc,
+    );
+    expect(value?.message).toContain("an instance of `Box` flows into untyped code at app.ts:4");
+  });
+});
+
+test("a callback crossing says the callback receives the class", () => {
+  const value = strictDynamicTierDiag(
+    [
+      {
+        name: "class.branchPropertiesOrEmpty:Box",
+        where: "app.ts:7",
+        loc,
+        hot: null,
+        cause: {
+          kind: "class-crossing",
+          name: "Box",
+          className: "Box",
+          where: "app.ts:9",
+          callback: true,
+        },
+      },
+    ],
+    [],
+    loc,
+  );
+  expect(value?.message).toContain(
+    "an untyped callback receiving `Box` values is checked at app.ts:9",
+  );
 });

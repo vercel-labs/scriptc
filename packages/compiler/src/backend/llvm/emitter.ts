@@ -27,6 +27,7 @@ import {
 import { youngNurseryRequested } from "../young-nursery.js";
 import { llvmBytes as llBytes, wtf8Bytes } from "../literals.js";
 import { InternalCompilerError } from "../../errors.js";
+import { emittedSourcePath, type SourcePathMap } from "../../source-path-map.js";
 import { serializeModuleParts } from "../../ir/serialize.js";
 import { createHash } from "node:crypto";
 import {
@@ -486,6 +487,7 @@ import {
   expandedForcedArrayKinds,
   prototypeShapeIds,
   emitInlineRcHelpers,
+  emitNullableReleaseWrappers,
   emitNullableRetainWrappers,
   emitShapeUnionHelpers,
   FN_ATTRS,
@@ -659,7 +661,7 @@ export interface LlvmTargetOptions {
   /** The name a source location EMITS as (a library profile's
    * `file_prefix_map`): debug info, stack frames and conversion traces use
    * it, while diagnostics keep the path scriptc read. */
-  sourcePathMap?: (file: string) => string;
+  sourcePathMap?: SourcePathMap;
   /** Exact frontend sources for release-build stack positions (line and
    * column constants): the sources stay in the compiler, only the numbers
    * reach the executable. */
@@ -2578,16 +2580,13 @@ export class LlEmitter {
    * reports the failure when the program is run with
    * SCRIPTC_CONVERSION_TRACE (conversionTraceAt). */
   readonly conversionTrace: boolean;
-  /** The profile's emitted-name mapping for source locations (sourcePathMap). */
-  private readonly sourcePathMap: ((file: string) => string) | undefined;
+  /** The profile's emitted-name mapping for source locations (sourcePathMap).
+   * A plain record, not a callback: a function-typed field made the emitter
+   * a dynamic value in the compiler's own build. */
+  private readonly sourcePathMap: SourcePathMap | undefined;
   /** The name a source file EMITS as (sourcePathMap), or the path read. */
   emittedSourceFile(file: string): string {
-    // Called through a local: a function-valued member called as a method
-    // (`this.sourcePathMap(file)`) hands the emitter to the callee as its
-    // receiver, which makes the emitter a dynamic value in the compiler's own
-    // build (self-compile budget, neverDynamicClasses).
-    const map = this.sourcePathMap;
-    return map === undefined ? file : map(file);
+    return this.sourcePathMap === undefined ? file : emittedSourcePath(this.sourcePathMap, file);
   }
   /** The frame name of the function being emitted (frameNameOf). */
   currentFrameName: string | undefined = undefined;
@@ -3801,9 +3800,16 @@ export class LlEmitter {
       if (inner.startsWith("@scr_") && !flushedDecls.has(decl) && !late.includes(decl))
         late.push(decl);
     }
+    // The same for the `void *`-shaped release wrappers a box requests.
+    for (const inner of this.nullableUnions.releaseWrappers.values()) {
+      const decl = `declare void ${inner}(ptr)`;
+      if (inner.startsWith("@scr_") && !flushedDecls.has(decl) && !late.includes(decl))
+        late.push(decl);
+    }
     return [
       ...late,
       ...emitNullableRetainWrappers(this.shapeHost),
+      ...emitNullableReleaseWrappers(this.shapeHost),
       ...emitShapeUnionHelpers(this.shapeHost),
       ...emitClassUnionHelpers(this.shapeHost, this.classMeta),
       ...emitInlineRcHelpers(this.shapeHost),
@@ -4286,16 +4292,15 @@ export class LlEmitter {
     if (!this.conversionTrace || debug === null) return undefined;
     const name = this.currentFrameName;
     const pos = debug.position(loc);
-    const emitPath = this.sourcePathMap;
+    const sourcePathMap = this.sourcePathMap;
+    const emitPath = (file: string): string =>
+      sourcePathMap === undefined ? file : emittedSourcePath(sourcePathMap, file);
     const text =
       pos !== null
-        ? positionedFrameText(
-            name,
-            emitPath === undefined ? pos : { ...pos, file: emitPath(pos.file) },
-          )
+        ? positionedFrameText(name, { ...pos, file: emitPath(pos.file) })
         : name === undefined
-          ? `    at ${emitPath === undefined ? loc.file : emitPath(loc.file)}`
-          : frameText(name, emitPath === undefined ? loc.file : emitPath(loc.file));
+          ? `    at ${emitPath(loc.file)}`
+          : frameText(name, emitPath(loc.file));
     return () => {
       this.declare("declare void @scr_conversion_trace(ptr)");
       this.B.line(`call void @scr_conversion_trace(ptr ${this.cstr(text)})`);
@@ -4317,12 +4322,14 @@ export class LlEmitter {
     if (this.frameCaptures.constructors.has(fn.name)) return null;
     const name = this.frameNameOf(fn);
     if (name === undefined && !fn.name.startsWith("%init.")) return null;
-    const emitPath = this.sourcePathMap;
+    const sourcePathMap = this.sourcePathMap;
     return new FramePositions(
       name,
       (loc) => {
         const pos = debug.position(loc);
-        return pos === null || emitPath === undefined ? pos : { ...pos, file: emitPath(pos.file) };
+        return pos === null || sourcePathMap === undefined
+          ? pos
+          : { ...pos, file: emittedSourcePath(sourcePathMap, pos.file) };
       },
       (text) => {
         // The slot's address is computed at each store: unoptimized code
@@ -7906,6 +7913,9 @@ export class LlEmitter {
         return;
       case "retainWrapper":
         addEntry(this.nullableUnions.retainWrappers, key, value as string);
+        return;
+      case "releaseWrapper":
+        addEntry(this.nullableUnions.releaseWrappers, key, value as string);
         return;
       case "unit": {
         let own = this.unitInstances.get(key);

@@ -1045,6 +1045,7 @@ void scr_publish_refuse(const char *message);
 struct ScrArr;
 SCR_COLD void scr_throw_published_field(const char *prop, const char *owner);
 int scr_throw_published_array(int op, const struct ScrArr *a, double index, double n);
+int scr_throw_published_array_sloppy(int op, const struct ScrArr *a, double index, double n);
 int scr_throw_published_array_range(int op, const struct ScrArr *a, double x, double y, double z);
 /* The sloppy-mode guard (scr_publish.c): an element write, a length store or
  * a delete on a FROZEN array answers SCR_FROZEN_NOOP, as Node's sloppy

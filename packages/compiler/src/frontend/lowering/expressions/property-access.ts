@@ -13,6 +13,7 @@ import { widthNarrowHelper } from "../coercions/unions.js";
 import { jsSpecialGlobalValue } from "../global-values.js";
 import {
   HOST_GLOBAL_PROTOTYPE_MEMBERS,
+  HOST_GLOBAL_STATICS,
   HOST_GLOBAL_VALUE_MEMBERS,
   hostGlobalCallTarget,
   hostGlobalNameOfMember,
@@ -1167,7 +1168,12 @@ export function lowerPropertyAccessExpr(
   {
     const hostGlobal = hostGlobalNameOfRead(lowerer, expr.expression);
     if (hostGlobal !== null) {
-      if (!HOST_GLOBAL_VALUE_MEMBERS.has(expr.name.text)) lowerer.hostGlobalFence(hostGlobal, expr);
+      const statics = HOST_GLOBAL_STATICS.get(hostGlobal);
+      if (
+        !HOST_GLOBAL_VALUE_MEMBERS.has(expr.name.text) &&
+        !(statics?.has(expr.name.text) ?? false)
+      )
+        lowerer.hostGlobalFence(hostGlobal, expr);
     } else {
       const prototypeOf = hostGlobalPrototypeOf(lowerer, expr.expression);
       if (prototypeOf !== null && !HOST_GLOBAL_PROTOTYPE_MEMBERS.has(expr.name.text))

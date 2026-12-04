@@ -11,6 +11,7 @@ import {
   MACOS_ARM64_TARGET,
   MACOS_X64_TARGET,
   WASM32_WASI_TARGET,
+  WINDOWS_ARM64_MSVC_TARGET,
   WINDOWS_X64_MSVC_TARGET,
   executableHardeningLinkerArgs,
   executableOptimizationLinkerArgs,
@@ -93,6 +94,7 @@ describe("native code-generation targets", () => {
       LINUX_ARM64_GNU_TARGET,
       LINUX_ARM64_MUSL_TARGET,
       WINDOWS_X64_MSVC_TARGET,
+      WINDOWS_ARM64_MSVC_TARGET,
     ]) {
       expect(ffiExtendsNarrowIntegers(target.llvmTriple, "darwin", "arm64")).toBe(false);
     }
@@ -186,6 +188,69 @@ describe("native code-generation targets", () => {
     for (const target of [IOS_ARM64_TARGET, IOS_SIMULATOR_ARM64_TARGET, ANDROID_ARM64_TARGET]) {
       expect(target.supports).toEqual({ asm: true, obj: true, exe: false, library: true });
     }
+  });
+
+  test("Windows ARM64 is a cross target from every helper host", () => {
+    for (const triple of ["aarch64-windows-gnu", "aarch64-pc-windows-msvc"]) {
+      for (const [platform, arch, release, libc] of [
+        ["darwin", "arm64", "24.0.0", undefined],
+        ["darwin", "x64", "24.0.0", undefined],
+        ["linux", "x64", "6.8.0", "gnu"],
+        ["linux", "arm64", "6.8.0", "musl"],
+        ["win32", "x64", "10.0.0", undefined],
+      ] as const) {
+        expect(
+          nativeCodegenTarget({ SCRIPTC_TARGET: triple }, platform, arch, release, libc),
+        ).toEqual(WINDOWS_ARM64_MSVC_TARGET);
+      }
+    }
+    expect(WINDOWS_ARM64_MSVC_TARGET).toMatchObject({
+      name: "windows-arm64-msvc",
+      llvmTriple: "aarch64-pc-windows-msvc",
+      // Clang's layout for the triple: Windows mangling, AArch64 widths.
+      dataLayout:
+        "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+      objectFormat: "coff",
+      outputSuffixes: { asm: ".asm", obj: ".obj", exe: ".exe" },
+      minimumOs: "Windows 10",
+      architecture: "arm64",
+      platform: "win32",
+      executableLinkerArgs: ["-target", "aarch64-windows-gnu", "-Wl,--gc-sections"],
+      defaultLinker: "zig",
+      defaultLinkerArgs: ["cc"],
+      linkerTargetTriple: "aarch64-windows-gnu",
+      runtimeSystemLibraries: WINDOWS_X64_MSVC_TARGET.runtimeSystemLibraries,
+      supports: { asm: true, obj: true, exe: true, library: true },
+      llvmBackend: "AArch64",
+      runtimePackPackage: "@scriptc/runtime-win32-arm64-msvc",
+    });
+    expect(nativeHelperForTarget(WINDOWS_ARM64_MSVC_TARGET, "darwin", "arm64")?.packageName).toBe(
+      "@scriptc/llvm-darwin-arm64",
+    );
+    expect(nativeHelperForTarget(WINDOWS_ARM64_MSVC_TARGET, "win32", "x64")?.packageName).toBe(
+      "@scriptc/llvm-win32-x64-msvc",
+    );
+    // The x64 Windows triples keep their own target.
+    expect(selectNativeTarget("x86_64-windows-gnu", MACOS_ARM64_TARGET, "darwin")).toEqual(
+      WINDOWS_X64_MSVC_TARGET,
+    );
+  });
+
+  test("Windows ARM64 hosts have no helper yet", () => {
+    expect(nativeCodegenTarget({}, "win32", "arm64", "10.0.0")).toBeNull();
+    expect(
+      nativeCodegenTarget({ SCRIPTC_TARGET: "aarch64-windows-gnu" }, "win32", "arm64", "10.0.0"),
+    ).toBeNull();
+    expect(nativeHelperForTarget(WINDOWS_ARM64_MSVC_TARGET, "win32", "arm64")).toBeNull();
+    expect(nativeCodegenTargetRefusal({}, "win32", "arm64", "10.0.0")).toContain("win32 arm64");
+    expect(
+      nativeCodegenTargetRefusal(
+        { SCRIPTC_TARGET: "aarch64-windows-gnu" },
+        "win32",
+        "arm64",
+        "10.0.0",
+      ),
+    ).toContain("SCRIPTC_TARGET=aarch64-windows-gnu");
   });
 
   test.each(["x64", "arm64"])(
@@ -294,7 +359,13 @@ describe("native code-generation targets", () => {
     expect(staticLinkRefusal({ ...request, sanitize: true, target: LINUX_X64_GNU_TARGET })).toMatch(
       "cannot be combined with --sanitize",
     );
-    for (const target of [MACOS_ARM64_TARGET, WINDOWS_X64_MSVC_TARGET, WASM32_WASI_TARGET, null])
+    for (const target of [
+      MACOS_ARM64_TARGET,
+      WINDOWS_X64_MSVC_TARGET,
+      WINDOWS_ARM64_MSVC_TARGET,
+      WASM32_WASI_TARGET,
+      null,
+    ])
       expect(staticLinkRefusal({ ...request, target })).toBe(
         "--static is only supported for Linux executables",
       );

@@ -40,6 +40,7 @@ for (const pkg of [
   "runtime-linux-x64-musl",
   "runtime-linux-arm64-musl",
   "runtime-win32-x64-msvc",
+  "runtime-win32-arm64-msvc",
   "runtime-wasm32-wasi",
   "llvm-darwin-arm64",
   "llvm-darwin-x64",

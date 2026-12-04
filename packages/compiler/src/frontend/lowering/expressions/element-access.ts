@@ -148,6 +148,7 @@ import {
 } from "../class-prototypes.js";
 import { isClassCallback } from "../class-callbacks.js";
 import {
+  elementAccessorFieldTarget,
   isKeyedFieldAccess,
   keyedFieldRead,
   keyedFieldWrite,
@@ -2730,6 +2731,16 @@ export function lowerElementCompoundParts(
   if (isKeyedFieldAccess(lowerer, target))
     return { expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc), stmts: null };
   const checked = lowerer.lowerExpr(target.expression);
+  // `n["x"] op= v` on an accessor property: the bracket spelling of the
+  // dot compound — the accessor's getter, then RHS, then setter.
+  {
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, checked);
+    if (accessorTarget)
+      return {
+        expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc, accessorTarget),
+        stmts: null,
+      };
+  }
   // A typed callable's element is its own-property table entry: the same
   // read-modify-write the checked-dynamic receiver takes, through the
   // identity-preserving box (`fn[k] += 1`, `fn[k] -= 1`).
@@ -3291,6 +3302,18 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
         expr: lowerDynMemberAssignment(lowerer, expr, receiver),
         loc: locOf(expr),
       };
+    }
+  }
+  // `C["x"] = v` on a static accessor: the bracket spelling of the dot
+  // write — the setter runs with the class as `this`.
+  if (
+    checkedReceiver?.type.kind === "classval" ||
+    (checkedReceiver?.type.kind === "union" && hasClassPayload(lowerer, checkedReceiver.type))
+  ) {
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, checkedReceiver);
+    if (accessorTarget) {
+      const value = lowerer.lowerExprExpecting(expr.right, accessorTarget.fieldType);
+      return lowerer.fieldSetStmt(accessorTarget, value, locOf(expr), target);
     }
   }
   // A binding that kept its initializer's layout stores a different record

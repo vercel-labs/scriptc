@@ -342,6 +342,7 @@ import {
   genericIfaceBindingKeepsClass,
   lowerClassStaticRead,
   fenceStaticAccessorUpdate,
+  staticAccessorFieldTarget,
   staticAccessorWrite,
   staticReceiverClass,
   superConditionLead,
@@ -13487,7 +13488,10 @@ export function lowerExprStatement(
         // members (`foo.count += 1`) are callable-member table data.
         if (!expr.left.questionDotToken) {
           fenceReadonlyExpandoWrite(lowerer, expr.left);
-          fenceStaticAccessorUpdate(lowerer, expr.left);
+          // A static accessor whose getter/setter pair can lower takes the
+          // field-compound path below; anything else keeps the named fence.
+          if (staticAccessorFieldTarget(lowerer, expr.left) === null)
+            fenceStaticAccessorUpdate(lowerer, expr.left);
           const nsT = nsWritableTarget(lowerer, expr.left);
           if (nsT) return lowerCompoundToTarget(lowerer, expr, compound, nsT);
         }

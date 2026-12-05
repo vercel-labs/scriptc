@@ -3133,6 +3133,20 @@ static void scr_stream_writev_call(ScrStream *s, ScrDyn *chunks, size_t len, Scr
     if (r != NULL) scr_dyn_release(r);
     return;
   }
+  if (scr_exc_pending()) {
+    /* The defined getter threw on this read; Node's doWrite propagates the
+     * throw, and there is no callee to dispatch. */
+    st->w.wsync = false;
+    return;
+  }
+  if (st->w.writev_inv == NULL) {
+    /* The first read answered truthy and this one no property at all: the
+     * call has no callee, which Node reports as the same TypeError. */
+    st->w.wsync = false;
+    scr_throw_error_msg(SCR_ERR_TYPE, "this._writev is not a function",
+                        sizeof "this._writev is not a function" - 1);
+    return;
+  }
   st->w.writev_inv(st->w.writev_cb, s, chunks);
   st->w.wsync = false;
   /* Node does not wrap _writev either: a throw escapes to the caller. */
@@ -10996,8 +11010,9 @@ static ScrDyn *scr_stream_option_hook(ScrStream *s, const char *key, size_t key_
     return NULL;
   }
   if (cb == NULL || inv != dyn_inv || cb->ncaps == 0 || cb->caps[0] == NULL) return NULL;
-  ScrDyn *fn = scr_box_get_ref(cb->caps[0]);
-  return fn != NULL ? scr_dyn_retain(fn) : NULL;
+  /* scr_box_get_ref already answers +1; retaining it again leaked the
+   * callback (and everything it captured) on every hook read. */
+  return scr_box_get_ref(cb->caps[0]);
 }
 
 /* A compiler-emitted read of an instance hook (`t._flush` where the class

@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/package-member-contextual-return-widening/node_modules/pkg/index.ts",
+  "<repo>/tests/corpus/package-member-contextual-return-widening/main.ts"
+ ],
+ "diags": []
+}

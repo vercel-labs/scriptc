@@ -80,6 +80,10 @@ import { isJsSourceFile, isNodeTypesPath, locOf } from "./program.js";
 import { isProvenanceSourceFile } from "./provenance-registry.js";
 import { functionCanReturnUndefined } from "./function-completion.js";
 import { accessorSlotProp, recordTextCodecClass, shapeHasAccessorSlots } from "../ir/ir.js";
+import type {
+  PackageMemberCycle,
+  PackageMemberDemand,
+} from "./lowering/package-member-reachability.js";
 // typeKey moved to ir/ir.ts (the backend needs it too, for per-type
 // helper interning); re-exported here so frontend call sites keep their
 // import path.
@@ -431,6 +435,18 @@ function samePriority(
 export class ShapeRegistry {
   /** Existing layouts change only when a recursive placeholder closes. */
   revision = 0;
+  /** Shapes that keep only the package members the program's reachable code
+   * reads: their absent members were pruned by analysis, so a value that
+   * carries one may be built without it. */
+  private readonly narrowedPackageShapes = new Set<string>();
+
+  markNarrowedPackageShape(id: string): void {
+    this.narrowedPackageShapes.add(id);
+  }
+
+  isNarrowedPackageShape(id: string): boolean {
+    return this.narrowedPackageShapes.has(id);
+  }
   /** Each shape id with a second hash of its key (keyedHelperName). */
   readonly keyedNameKeys = new Map<string, number>();
   private readonly byKey = new Map<string, string>();
@@ -2475,6 +2491,18 @@ export interface TypeMapperCtx {
    * of the memos above (the lenient mapping) still maps each type it reaches
    * once. */
   canMemoizeWalk?: () => boolean;
+  /** package-member-reachability.ts's answer for a record type: the members
+   * the program's reachable code reads, or "all", or a demand cycle. Absent
+   * when the program loads no package file: every record maps in full. */
+  packageMemberDemand?: (type: ts.Type) => PackageMemberDemand | null;
+  /** Whether a member is declared only by package files. With
+   * packageMemberDemand, a narrowed package record keeps only the demanded
+   * package members. */
+  isPackageProperty?: (prop: ts.Symbol, owner: ts.Type) => boolean;
+  /** A record type whose demand grew through a non-regular self-embedding:
+   * its shape cannot be finite. The record stays unmapped (the caller's
+   * fence reports SC2017) instead of falling back to the checked dynamic. */
+  onPackageMemberCycle?: (type: ts.Type, cycle: PackageMemberCycle) => void;
   /** True for files the Lowerer actually compiles (its module order). A
    * class type can reach the entry through the TYPE world alone — a jsdoc
    * `typeof import('./mod')` over a module never imported at value level
@@ -2700,6 +2728,10 @@ export class TypeWalkBudgetError extends Error {
     readonly steps: number,
     /** The type's declaration, when it has one. */
     readonly loc: SrcLoc | null,
+    /** The frame the walk was mapping when it passed the limit and the
+     * members it was reached through, for the diagnostic
+     * (`'ZodOptional<ZodString>' at .def.out.optional`). */
+    readonly site: string | null = null,
   ) {
     super(`mapping type '${typeText}' takes more than ${steps} steps`);
   }
@@ -2720,13 +2752,27 @@ export function typeWalkOverLimit(): TypeWalkBudgetError | null {
   return walkOverLimit;
 }
 
+/** A type's text for a diagnostic, cut where it would swamp the message. */
+function shortTypeText(type: ts.Type, ctx: TypeMapperCtx, max = 160): string {
+  const text = ctx.checker.typeToString(type);
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
 function walkPassedLimit(walk: TypeWalk, type: ts.Type, ctx: TypeMapperCtx): TypeWalkBudgetError {
   const root = walk.root ?? type;
   const declaration = (root.getAliasSymbol() ?? root.getSymbol())?.declarations[0];
+  // The frame that passed the limit and the members it was reached through:
+  // the repeating shape a build has to cut, which the root's text alone
+  // never names (zod's `stringbool` type is one function whose return type
+  // reaches an unbounded chain of wrapper instantiations).
+  const path = walk.memberPath;
+  const tail = path.length > 8 ? `….${path.slice(-8).join(".")}` : path.join(".");
+  const site = `'${shortTypeText(type, ctx)}'${tail === "" ? "" : ` at ${tail}`}`;
   walkOverLimit = new TypeWalkBudgetError(
     ctx.checker.typeToString(root),
     walkStepLimit,
     declaration === undefined ? null : locOf(declaration),
+    site,
   );
   return walkOverLimit;
 }
@@ -2817,6 +2863,10 @@ class WalkEntry {
     /** Every context resolution the frame moved was a lenient push-down
      * (lenientPushDowns). */
     readonly movedOnlyPushDowns: boolean,
+    /** The recursive types ("kind:id") whose answers this entry holds. */
+    readonly holds: readonly string[] | null,
+    /** The clock when the frame ended. */
+    readonly ended: number,
   ) {}
 }
 
@@ -2829,16 +2879,20 @@ class TypeWalk {
   /** Set when the walk met something the bookkeeping does not describe (a
    * second registry): it then maps without the memo. */
   opaque = false;
-  /** Entries computed at or before this clock may hold an answer of a type
-   * whose recursive placeholder was minted or finished since. */
-  staleBefore = 0;
+  /** The clock at which each recursive type's placeholder last changed (a
+   * mint or a finish), keyed "kind:id": an entry is stale only when a type
+   * its answer holds changed after the entry was computed. */
+  readonly recChanged = new Map<string, number>();
   shapes: ShapeRegistry | null = null;
   unions: UnionRegistry | null = null;
   /** What the walk was started for (the statistics name it). */
   root: ts.Type | null = null;
   rootLenient = false;
-  readonly entries = new Map<TypeMapperCtx, Map<unknown, Map<number, WalkEntry>>>();
-  private lastCtx: TypeMapperCtx | null = null;
+  /** The record members being mapped, outermost first: the path to the
+   * frame being computed, for the SC2016 diagnostic. */
+  readonly memberPath: string[] = [];
+  readonly entries = new Map<object, Map<unknown, Map<number, WalkEntry>>>();
+  private lastCtx: object | null = null;
   private lastScope: unknown = undefined;
   private lastEntries: Map<number, WalkEntry> | null = null;
   readonly active: Map<ts.Type | ts.Symbol, ProgressFrame>[] = [new Map(), new Map(), new Map()];
@@ -2848,13 +2902,13 @@ class TypeWalk {
    * that a mapping below this frame would not give. */
   readonly reentered: ProgressFrame[] = [];
 
-  entriesFor(ctx: TypeMapperCtx, scope: unknown): Map<number, WalkEntry> {
-    if (this.lastCtx === ctx && this.lastScope === scope) return this.lastEntries!;
-    let scopes = this.entries.get(ctx);
-    if (scopes === undefined) this.entries.set(ctx, (scopes = new Map()));
+  entriesFor(bucket: object, scope: unknown): Map<number, WalkEntry> {
+    if (this.lastCtx === bucket && this.lastScope === scope) return this.lastEntries!;
+    let scopes = this.entries.get(bucket);
+    if (scopes === undefined) this.entries.set(bucket, (scopes = new Map()));
     let entries = scopes.get(scope);
     if (entries === undefined) scopes.set(scope, (entries = new Map()));
-    this.lastCtx = ctx;
+    this.lastCtx = bucket;
     this.lastScope = scope;
     this.lastEntries = entries;
     return entries;
@@ -2865,11 +2919,12 @@ class TypeWalk {
     this.clock = 0;
     this.refused = 0;
     this.opaque = false;
-    this.staleBefore = 0;
+    this.recChanged.clear();
     this.shapes = null;
     this.unions = null;
     this.root = null;
     this.rootLenient = false;
+    this.memberPath.length = 0;
     this.entries.clear();
     this.lastCtx = null;
     this.lastScope = undefined;
@@ -2877,6 +2932,56 @@ class TypeWalk {
     for (const table of this.active) table.clear();
     for (const table of this.finished) table.clear();
     this.reentered.length = 0;
+  }
+}
+
+/** The context each erasure of a generic member was made from
+ * (erasedGenericMemberType sets it on the context it maps under). */
+const erasedMemberParents = new WeakMap<object, object>();
+/** The walk memo context of one erasure parent's erasures
+ * (walkEntryBucket), made on first use. */
+const erasedMemberBuckets = new WeakMap<object, object>();
+
+/** The walk memo's context key of the frame mapping under `ctx`. Frames of
+ * one context share their entries. The erasures of a generic member
+ * (erasedGenericMemberType) made from the SAME context share them too while
+ * each has resolved only its own type parameters: such an erasure answers
+ * every own parameter with the checked dynamic and consults no enclosing
+ * binding, so a type two of them reach maps the same in both. Without the
+ * sharing a record whose members are generic functions walked the same graph
+ * again for every member of every record it reached, and a chain of records
+ * that each name the next in two generic members cost 2^depth: a 24-record
+ * chain took 500,001 frames and ended the build with SC2016, and now builds
+ * in 337. An erasure that consults an enclosing binding keeps its own
+ * context from then on, and its entries stay its own: the derived contexts
+ * of a frame (a base's, a pinned binding's) keep their own keys too, since
+ * only the erasure's own context is registered here. */
+function walkEntryBucket(ctx: TypeMapperCtx): object {
+  const member = ctx.erasedMember;
+  const parent = erasedMemberParents.get(ctx);
+  if (
+    parent !== undefined &&
+    member !== undefined &&
+    ctx.erasingSignature !== undefined &&
+    !member.outerConsulted
+  ) {
+    let bucket = erasedMemberBuckets.get(parent);
+    if (bucket === undefined) erasedMemberBuckets.set(parent, (bucket = {}));
+    return bucket;
+  }
+  return ctx;
+}
+
+/** Runs `fn` with `name` on the walk's member path: the members an SC2016
+ * names are the record members being mapped when the limit is passed. */
+function withMemberPath<T>(name: string, fn: () => T): T {
+  const walk = activeWalk;
+  if (walk === null) return fn();
+  walk.memberPath.push(name);
+  try {
+    return fn();
+  } finally {
+    walk.memberPath.pop();
   }
 }
 
@@ -2891,6 +2996,8 @@ const idleWalk = new TypeWalk();
  * its parent's, starts its own, and folds its own into the parent's when it
  * ends. */
 let frameDeps: Set<WalkDep> | null = null;
+/** The recursive types the frame being computed holds the answer of. */
+let frameHolds: Set<string> | null = null;
 let frameSpans: number[] | null = null;
 let frameDeepest = 0;
 
@@ -2932,6 +3039,26 @@ let walkEntriesVerified = 0;
  * (stale, depth, erasure, rank, dependency, re-entered), the frames all
  * walks computed, and the longest walk. */
 const walkStats = walkMemoMode === "stats";
+/** SCRIPTC_TYPE_WALK_DEBUG=1: how a build's walk frames divide over types
+ * and depths, and the types they map most — the measurement that says which
+ * shape an SC2016 is expanding (off: one boolean test per frame). */
+const walkDebug = process.env["SCRIPTC_TYPE_WALK_DEBUG"] === "1";
+const debugFrameByType = new Map<number, number>();
+const debugTextByType = new Map<number, string>();
+const debugTypeDepths = new Set<string>();
+let debugFrames = 0;
+if (walkDebug) {
+  process.on("exit", () => {
+    const top = [...debugFrameByType.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
+    process.stderr.write(
+      `[type-walk-debug] ${debugFrames} frames, ${debugFrameByType.size} distinct types, ` +
+        `${debugTypeDepths.size} distinct (type, depth):\n` +
+        top
+          .map(([id, n]) => `  ${n} x ${id} ${(debugTextByType.get(id) ?? "").slice(0, 160)}\n`)
+          .join(""),
+    );
+  });
+}
 const walkRefusals = [0, 0, 0, 0, 0, 0];
 let walkFrames = 0;
 let walkLongest = 0;
@@ -3050,10 +3177,13 @@ function walkBackReference(kind: number, key: ts.Type | ts.Symbol, strict: boole
 function walkRecursiveChanged(kind: number, key: ts.Type): void {
   const walk = activeWalk;
   if (walk === null) return;
-  const earlier = walk.finished[kind]!.get(key);
-  if (earlier === undefined) return;
-  const last = earlier[earlier.length - 1]!;
-  if (last > walk.staleBefore) walk.staleBefore = last;
+  const id = (key as { id?: number }).id;
+  if (id === undefined) return;
+  const recKey = `${kind}:${id}`;
+  walk.recChanged.set(recKey, walk.clock);
+  // The frame being computed now holds this type's answer.
+  if (frameHolds === null) frameHolds = new Set();
+  frameHolds.add(recKey);
 }
 
 /** The key of an entry that holds for one depth only. Entry keys are
@@ -3085,7 +3215,16 @@ function walkEntryRefusal(
   ctx: TypeMapperCtx,
 ): number {
   const spans = entry.spans;
-  if (spans[0]! <= walk.staleBefore) return 0;
+  // Stale only when a recursive type this answer holds changed after it was
+  // computed: one global clock would invalidate entries a change elsewhere
+  // cannot affect.
+  const holds = entry.holds;
+  if (holds !== null) {
+    for (const recKey of holds) {
+      const changed = walk.recChanged.get(recKey);
+      if (changed !== undefined && changed > entry.ended) return 0;
+    }
+  }
   if (
     depth !== entry.depth &&
     (entry.metDepthLimit || depth + entry.height + 1 >= MAP_TYPE_MAX_DEPTH)
@@ -3144,6 +3283,11 @@ function walkEntryTaken(walk: TypeWalk, entry: WalkEntry, depth: number): void {
   const spans = (frameSpans ??= []);
   for (const bound of entry.spans) spans.push(bound);
   if (depth + entry.height > frameDeepest) frameDeepest = depth + entry.height;
+  const holds = entry.holds;
+  if (holds !== null) {
+    if (frameHolds === null) frameHolds = new Set();
+    for (const held of holds) frameHolds.add(held);
+  }
   const deps = entry.deps;
   if (deps === null) return;
   for (const dep of deps) {
@@ -3928,7 +4072,7 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       walk!.root = type;
       walk!.rootLenient = ctx.lenient === true;
     } else {
-      entries = walk!.entriesFor(ctx, walkScope);
+      entries = walk!.entriesFor(walkEntryBucket(ctx), walkScope);
       const entry = entries.get(walkKey);
       if (entry !== undefined && walkEntryServes(walk!, entry, depth, ctx)) served = entry;
       else {
@@ -3945,6 +4089,7 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     const parentDeps = frameDeps;
     const parentSpans = frameSpans;
     const parentDeepest = frameDeepest;
+    const parentHolds = frameHolds;
     const limitHitsAtEntry = depthLimitHits;
     const progressAtEntry = progressStarts;
     const outerConsulted = ctx.erasedMember?.outerConsulted ?? false;
@@ -3958,7 +4103,15 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           started = ++walk.clock;
           frameDeps = null;
           frameSpans = null;
+          frameHolds = null;
           frameDeepest = depth;
+          if (walkDebug && typeId !== undefined) {
+            debugFrames++;
+            debugFrameByType.set(typeId, (debugFrameByType.get(typeId) ?? 0) + 1);
+            debugTypeDepths.add(`${typeId}@${depth}`);
+            if (!debugTextByType.has(typeId))
+              debugTextByType.set(typeId, ctx.checker.typeToString(type));
+          }
           if (started + walk.refused > walkStepLimit) throw walkPassedLimit(walk, type, ctx);
         }
         mapped = mapTypeInner(type, ctx);
@@ -3997,7 +4150,14 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       // was mapped from scratch at each of its uses (pi's
       // `BedrockRuntimeClientConfig`: forty mappings of half a second each in
       // one function).
-      if (mapped === null && packageTypeIsData(type, ctx)) mapped = DYN;
+      // A demand cycle has no finite shape: the record stays unmapped and
+      // the site reports SC2017, never the checked dynamic.
+      if (
+        mapped === null &&
+        ctx.packageMemberDemand?.(type)?.kind !== "cycle" &&
+        packageTypeIsData(type, ctx)
+      )
+        mapped = DYN;
       // Localized failure: a type that failed at a committed slot maps to its
       // lenient form. It counts as a context resolution so neither it nor a
       // type containing it is memoized: the strict form may map elsewhere.
@@ -4032,6 +4192,14 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           frameDeps ??= new Set();
           for (const dep of deps) frameDeps.add(dep);
         }
+        // The recursive types this frame holds (its own and those of the
+        // entries that served inside it) are its parent's too.
+        const holds = frameHolds === null ? null : [...frameHolds].sort();
+        frameHolds = parentHolds;
+        if (holds !== null) {
+          frameHolds ??= new Set();
+          for (const held of holds) frameHolds.add(held);
+        }
         // The parent's own span covers this frame's; what served in here
         // from before the parent started is the parent's to keep.
         frameSpans = parentSpans;
@@ -4046,7 +4214,10 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           // (Verifying, every frame an entry was about to answer for is
           // compared with it.)
           if (recordable && (progressStarts !== progressAtEntry || served !== undefined)) {
-            entries ??= walk.entriesFor(ctx, walkScope);
+            // The bucket can have changed while this frame computed (an
+            // erasure consulted an enclosing binding): then this frame's
+            // answer is that erasure's, not the shared context's.
+            const storeEntries = walk.entriesFor(walkEntryBucket(ctx), walkScope);
             const entry = new WalkEntry(
               mapped,
               contextResolutions !== sensitivityAtEntry,
@@ -4059,12 +4230,14 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
               ctx.shapes.declaredOrderRank(),
               outerConsulted,
               contextResolutions - sensitivityAtEntry === lenientPushDowns - pushDownsAtFrame,
+              holds,
+              spans[spans.length - 1]!,
             );
             if (served !== undefined) verifyWalkEntry(type, ctx, served, entry);
             // An answer that met the depth limit is the answer at this depth
             // only, and the same type is mapped at several depths (a member's
             // type directly and as a union's arm): one entry per depth.
-            entries.set(entry.metDepthLimit ? depthEntryKey(walkKey, depth) : walkKey, entry);
+            storeEntries.set(entry.metDepthLimit ? depthEntryKey(walkKey, depth) : walkKey, entry);
           }
         }
       }
@@ -4093,7 +4266,6 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     if (liveMemo === contextMemo) {
       // The walk this frame is part of (a top-level frame that started its
       // own has ended it) computed its entries without this answer.
-      if (activeWalk !== null) activeWalk.staleBefore = activeWalk.clock;
       liveMemo?.set(memoKey, mapped);
       if (constructorFunctionMappings !== constructorMappingsAtEntry)
         ctx.constructorFunctionMemo?.add(memoKey);
@@ -11785,7 +11957,10 @@ export function erasedGenericMemberType(t: ts.Type, ctx: TypeMapperCtx): IrType 
     return outer(param);
   };
   erasedMember.resolve = resolveTypeParam;
-  const erased = mapType(t, { ...ctx, erasingSignature: sig, erasedMember, resolveTypeParam });
+  const erasedCtx = { ...ctx, erasingSignature: sig, erasedMember, resolveTypeParam };
+  // The erasure's walk entries are its parent's erasures' (walkEntryBucket).
+  erasedMemberParents.set(erasedCtx, ctx);
+  const erased = mapType(t, erasedCtx);
   return erased?.kind === "func" ? erased : undefined;
 }
 
@@ -11974,6 +12149,10 @@ interface RecordShapeParts {
   indexValue?: IrType;
   declaredOrder?: string[];
   accessorOrder?: string[];
+  /** The shape keeps only the package members reachable code reads
+   * (package-member-reachability.ts): it is a NARROWED record, not a record
+   * whose members all failed to map. */
+  packageNarrowed?: true;
 }
 
 /** A record or union mapping that minted a recursive placeholder for its own
@@ -12108,7 +12287,11 @@ function mapRecordType(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
     // struct for it would copy a checked-dynamic object at each boundary
     // and sever mutation/identity. Keep the same representation as unknown;
     // constrained records and tuples retain their native layouts.
+    // A NARROWED package record's kept members are the ones the program
+    // reads, and they may all be dyn; the record is still a closed native
+    // shape (its unread members are absent by analysis, not by failure).
     if (
+      inner.packageNarrowed !== true &&
       (inner.fields.length > 0 || inner.indexValue !== undefined) &&
       inner.fields.every((field) => field.type.kind === "dyn") &&
       (inner.indexValue === undefined || inner.indexValue.kind === "dyn")
@@ -12123,6 +12306,7 @@ function mapRecordType(widened: ts.Type, ctx: TypeMapperCtx): IrType | null {
     if (refined !== null) return { kind: "record", shapeId: refined };
     const shapeId = shapes.intern(inner.fields, false, inner.indexValue, inner.declaredOrder);
     shapes.adoptAccessorOrder(shapes.get(shapeId), inner.accessorOrder);
+    if (inner.packageNarrowed === true) shapes.markNarrowedPackageShape(shapeId);
     return { kind: "record", shapeId };
   } finally {
     shapes.inProgress.delete(widened);
@@ -12162,6 +12346,9 @@ function coveredOptionalFieldsShape(
   parts: RecordShapeParts,
   ctx: TypeMapperCtx,
 ): string | null {
+  // A narrowed package record is a closed shape by analysis; the optional
+  // fields cover rule describes records whose members failed to map.
+  if (parts.packageNarrowed === true) return null;
   const slot = parts.indexValue;
   if (!slot || parts.fields.length === 0) return null;
   const { checker, shapes, unions } = ctx;
@@ -12691,9 +12878,27 @@ function mapRecordTypeInner(
   {
     const props = checker.getPropertiesOfType(widened);
     if (!declaredLayout && ctx.classImplementedProtocol?.(widened)) return DYN;
+    // A package record keeps only the members the program's reachable code
+    // reads (package-member-reachability.ts). A demand cycle has no finite
+    // shape: the type stays unmapped and the caller reports SC2017.
+    const packageDemand = ctx.packageMemberDemand?.(widened) ?? null;
+    if (packageDemand?.kind === "cycle") {
+      ctx.onPackageMemberCycle?.(widened, packageDemand);
+      return null;
+    }
+    const keptProps =
+      packageDemand?.kind === "subset" && ctx.isPackageProperty !== undefined
+        ? props.filter(
+            (property) =>
+              !ctx.isPackageProperty!(property, widened) ||
+              packageDemand.members.has(ts.symbolName(property)),
+          )
+        : props;
     // Symbol-keyed records use the checked object's descriptor table. A
     // checker-internal __@ name is not a string field in a native struct.
-    if (props.some((property) => ts.symbolName(property).startsWith("__@"))) return DYN;
+    // A narrowed record checks only its KEPT members: an unread symbol
+    // member must not turn the whole shape dynamic.
+    if (keptProps.some((property) => ts.symbolName(property).startsWith("__@"))) return DYN;
     // A computed shape with NO members is not a real empty record: inside a
     // generic body `Partial<T>` resolves to no members at all (keyof T is
     // still unknown there) — interning `{}` would give a wrong type. The
@@ -12732,9 +12937,9 @@ function mapRecordTypeInner(
       return DYN;
     }
     const fields: IrRecordField[] = [];
-    for (let propertyIndex = 0; propertyIndex < props.length; propertyIndex++) {
-      if (propertyIndex % 32 === 0) checker.prefetchMemberTypes(props, propertyIndex);
-      const p = props[propertyIndex]!;
+    for (let propertyIndex = 0; propertyIndex < keptProps.length; propertyIndex++) {
+      if (propertyIndex % 32 === 0) checker.prefetchMemberTypes(keptProps, propertyIndex);
+      const p = keptProps[propertyIndex]!;
       if (p.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) {
         // OBJECT-LITERAL get/set accessors (TS sources): the property has
         // no data slot — the shape carries reserved closure fields instead
@@ -12773,14 +12978,16 @@ function mapRecordTypeInner(
         if (indexValue !== undefined) return null;
         let readT: IrType | null = null;
         if (getDecl) {
-          readT = mapType(checker.getTypeOfSymbol(p), ctx);
+          readT = withMemberPath(ts.symbolName(p), () => mapType(checker.getTypeOfSymbol(p), ctx));
           if (readT === null) return null;
         }
         let writeT: IrType | null = null;
         if (setDecl) {
           const param = (setDecl as ts.SetAccessorDeclaration).parameters.nodes[0];
           if (!param) return null;
-          writeT = mapType(checker.getTypeAtLocation(param), ctx);
+          writeT = withMemberPath(ts.symbolName(p), () =>
+            mapType(checker.getTypeAtLocation(param), ctx),
+          );
           // A void/unit-typed write slot has no value form; DIVERGENT
           // getter/setter types stay out too (one property, one type —
           // the class-accessor stance).
@@ -12814,11 +13021,13 @@ function mapRecordTypeInner(
       // OVERLOADED members hold their erased runtime function (see
       // erasedOverloadMemberType); a set that does not join fails the
       // shape as before.
-      let pt = isGenericCallableMemberType(fieldTs, checker)
-        ? erasedGenericMemberType(fieldTs, ctx)
-        : isOverloadedCallableMemberType(fieldTs, checker)
-          ? (erasedOverloadMemberType(fieldTs, ctx) ?? null)
-          : mapType(fieldTs, ctx);
+      let pt = withMemberPath(ts.symbolName(p), () =>
+        isGenericCallableMemberType(fieldTs, checker)
+          ? erasedGenericMemberType(fieldTs, ctx)
+          : isOverloadedCallableMemberType(fieldTs, checker)
+            ? (erasedOverloadMemberType(fieldTs, ctx) ?? null)
+            : mapType(fieldTs, ctx),
+      );
       if (pt === undefined) continue;
       // tsgo PANICS computing `readonly []` through the symbol-type query
       // (the TupleType conversion — the facade's panic fence answers
@@ -12929,6 +13138,7 @@ function mapRecordTypeInner(
       ...(indexValue ? { indexValue } : {}),
       declaredOrder,
       ...(accessorOrder ? { accessorOrder } : {}),
+      ...(keptProps.length < props.length ? { packageNarrowed: true as const } : {}),
     };
   }
 }

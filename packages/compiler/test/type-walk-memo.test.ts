@@ -157,21 +157,27 @@ afterEach(() => {
  * waits (40). */
 const LIMIT = 30;
 
+/** SC2016's message for a build that passes its 60-step limit: the root
+ * type, then the frame the walk was mapping and the member chain it was
+ * reached through (the shape that repeats). */
+const BUDGET_MESSAGE =
+  /^SC2016: type 'Catalogue' cannot be compiled: mapping the types it reaches takes more than 60 steps; the walk was mapping 'Tier\d+' at \S+$/;
+
 describe("a mapping maps each type it reaches once", () => {
-  // Not in this list, because they are NOT fast yet:
-  //  - "generic" (members with their own type parameters): every erased
-  //    member is mapped under a context of its own, so two members that
-  //    reach the same record share nothing and the cost is still 2^records
-  //    (1,310,827 mapping steps at 16 records).
+  // Not in this list, because it is NOT fast yet:
   //  - "mesh" with three links at 40 records and more, and any strongly
   //    connected graph whose paths reach MAP_TYPE_MAX_DEPTH: up to 30
   //    records the walk is linear (402 steps), at 40 it takes 53,846, and at
   //    60 the build does not end within 150 s.
-  // "the memo changes no mapping" below still covers both at small sizes.
+  // "the memo changes no mapping" below still covers it at small sizes.
   const cases: [Shape, number, Blocker][] = [
     ["chain", 2, "root"],
     ["chain", 2, "none"],
     ["chain", 2, "deep"],
+    ["generic", 2, "root"],
+    ["generic", 2, "none"],
+    ["generic", 2, "deep"],
+    ["generic", 3, "root"],
     ["chain", 3, "root"],
     ["chain", 3, "none"],
     ["lattice", 2, "root"],
@@ -212,6 +218,9 @@ describe("the memo changes no mapping", () => {
     ["mesh", 7, 3, "none"],
     ["methods", 5, 2, "root"],
     ["generic", 7, 2, "root"],
+    ["generic", 7, 2, "none"],
+    ["generic", 7, 2, "deep"],
+    ["generic", 6, 3, "root"],
     ["arrays", 8, 2, "root"],
     ["arrays", 8, 2, "deep"],
     // Paths as deep as the mapping goes, below and above that depth.
@@ -276,9 +285,10 @@ describe("a mapping that passes the step limit ends the build with SC2016", () =
       configureTypeWalk({ steps: 60 });
       const result = await lower(source, tier);
       expect(result.ok).toBe(false);
-      expect(result.errors).toEqual([
-        "SC2016: type 'Catalogue' cannot be compiled: mapping the types it reaches takes more than 60 steps",
-      ]);
+      // The message names the type, and the frame the walk was mapping with
+      // the member chain it was reached through (the repeating shape).
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toMatch(BUDGET_MESSAGE);
       expect(result.errorOffsets).toEqual([declaration]);
     },
   );
@@ -289,9 +299,8 @@ describe("a mapping that passes the step limit ends the build with SC2016", () =
     configureTypeWalk({ steps: 60 });
     const blocked = catalogue("chain", 40, 2, "deep");
     const result = await lower(blocked);
-    expect(result.errors).toEqual([
-      "SC2016: type 'Catalogue' cannot be compiled: mapping the types it reaches takes more than 60 steps",
-    ]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toMatch(BUDGET_MESSAGE);
     expect(result.errorOffsets).toEqual([blocked.indexOf("type Catalogue =")]);
   });
 
@@ -301,10 +310,11 @@ describe("a mapping that passes the step limit ends the build with SC2016", () =
     expect(result.warnings).toEqual([]);
   });
 
-  // Members with their own type parameters are mapped under a context of
-  // their own, so the memo shares nothing between them: 2^24 steps here.
+  // A strongly connected graph whose paths reach MAP_TYPE_MAX_DEPTH: what a
+  // frame may answer depends on the depth it was mapped at, so the memo
+  // cannot shorten it, and the walk ends at the step limit.
   test("a graph the memo does not shorten ends within seconds", async () => {
-    const result = await lower(catalogue("generic", 24, 2, "root"));
+    const result = await lower(catalogue("mesh", 60, 3, "none"));
     expect(result.errors.map((e) => e.slice(0, 6))).toEqual(["SC2016"]);
     expect(result.errors[0]).toContain("type 'Catalogue' cannot be compiled");
     expect(result.seconds).toBeLessThan(LIMIT);

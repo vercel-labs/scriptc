@@ -1737,13 +1737,43 @@ export function componentTypeDiag(typeText: string, detail: string, loc: SrcLoc)
  * that map differently below every ancestor, and the mapping would run for
  * minutes or without end. The build ends here, in every tier: `loc` is the
  * type's declaration. */
-export function typeWalkBudgetDiag(typeText: string, steps: number, loc: SrcLoc): ScrDiagnostic {
+export function typeWalkBudgetDiag(
+  typeText: string,
+  steps: number,
+  loc: SrcLoc,
+  /** The frame the walk was mapping when it passed the limit, and the member
+   * chain it was reached through (TypeWalkBudgetError.site: `'T' at .a.b`). */
+  site: string | null = null,
+): ScrDiagnostic {
   return {
     code: "SC2016",
-    message: `type '${typeText}' cannot be compiled: mapping the types it reaches takes more than ${steps} steps`,
+    message:
+      `type '${typeText}' cannot be compiled: mapping the types it reaches takes more than ${steps} steps` +
+      (site === null ? "" : `; the walk was mapping ${site}`),
     loc,
     milestone: "M2",
     hint: "the type reaches a large graph of types that refer to each other, or members with their own type parameters nested many levels deep; declare the value with a narrower type (the members the program reads), or cut the graph with 'unknown' where it closes",
+  };
+}
+
+/** A member a package record's compiled shape does not carry: reachable
+ * program code never reads it (reachability-driven narrowing), and the
+ * lowering met a read anyway through a path the analysis did not track, or
+ * the member's demand came from a non-regular self-embedding instantiation
+ * (a wrapper chain with no finite shape). Never a silent dynamic fallback:
+ * the build names the type and member. */
+export function packageMemberUnavailableDiag(
+  typeText: string,
+  member: string,
+  reason: string,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  return {
+    code: "SC2017",
+    message: `member '${member}' of package type '${typeText}' is not part of its compiled shape: ${reason}`,
+    loc,
+    milestone: "M2",
+    hint: "the member is not read by reachable program code, so the package record's shape does not carry it; read it where the value's own declaration reaches (an annotation the analysis sees), or hold the value at its declared package type instead of through an unknown or any slot",
   };
 }
 

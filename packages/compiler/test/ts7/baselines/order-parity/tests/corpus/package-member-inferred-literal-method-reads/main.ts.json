@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/package-member-inferred-literal-method-reads/node_modules/pkg/index.ts",
+  "<repo>/tests/corpus/package-member-inferred-literal-method-reads/main.ts"
+ ],
+ "diags": []
+}

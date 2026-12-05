@@ -997,6 +997,17 @@ function lowerOptionalIndexSpreadSource(
 /** The declared type a literal flows into: its contextual type, or for
  * `lit satisfies T` (where the literal is typed by itself) the contextual
  * type of the whole `satisfies` expression. */
+function literalContextualType(lowerer: Lowerer, expr: ts.ObjectLiteralExpression): ts.Type {
+  return viewContextOf(
+    lowerer,
+    expr,
+    lowerer.checker.getContextualType(expr) ?? lowerer.typeOf(expr),
+  );
+}
+
+/** The declared type a literal flows into: its contextual type, or for
+ * `lit satisfies T` (where the literal is typed by itself) the contextual
+ * type of the whole `satisfies` expression. */
 function viewContextOf(
   lowerer: Lowerer,
   expr: ts.ObjectLiteralExpression,
@@ -2056,6 +2067,12 @@ export function lowerObjectLiteral(
   const fields: { name: string; value: IrExpr; overflow?: true }[] = [];
   const spreadStmts: IrStmt[] = [];
   const hasSpread = expr.properties.nodes.some(ts.isSpreadAssignment);
+  // A pruned member whose initializer has side effects is evaluated in
+  // source order; from then on every retained value is snapshotted in that
+  // same order, so a pruned side effect never runs ahead of a retained
+  // value (or its throw).
+  let orderedValues = false;
+  const ordered = (value: IrExpr): IrExpr => (orderedValues ? capture(value) : value);
   const captured = new Set<IrExpr>();
   const capture = (value: IrExpr): IrExpr => {
     const local = lowerer.declareHiddenLocal("%spreadValue", value.type);
@@ -2833,6 +2850,10 @@ export function lowerObjectLiteral(
       // where accessor definitions evaluate nothing.
       if (isJsSourceFile(ts.getSourceFileOfNode(expr))) continue;
       const name = propNameText(lowerer, prop.name); // key-form-checked above
+      // A pruned package member (reachability narrowing): defining an
+      // accessor evaluates nothing, so the member is skipped entirely.
+      if (lowerer.prunedPackageMember(literalContextualType(lowerer, expr), name) !== null)
+        continue;
       const slotName = `${ts.isGetAccessorDeclaration(prop) ? "%get" : "%set"}:${name}`;
       const slotT = fieldTypes.get(slotName);
       if (!slotT || slotT.kind !== "func") {
@@ -2851,7 +2872,7 @@ export function lowerObjectLiteral(
       }
       const closure = lowerer.coerceInto(prop, lowerer.lowerLambda(prop), slotT);
       if (!typeEquals(closure.type, slotT)) lowerer.badType(prop, lowerer.typeOf(prop));
-      fields.push({ name: slotName, value: closure });
+      fields.push({ name: slotName, value: ordered(closure) });
       continue;
     }
     const name = propNameText(lowerer, prop.name!); // key-form-checked above
@@ -2889,6 +2910,28 @@ export function lowerObjectLiteral(
       }
     }
     if (!fieldType && !shape.indexValue) {
+      // A pruned package member (reachability narrowing): its initializer is
+      // not part of the compiled shape. A pure one is skipped; a
+      // side-effectful one is evaluated for its effects in property order,
+      // before the record is built.
+      const pruned =
+        lowerer.prunedPackageMember(literalContextualType(lowerer, expr), name) !== null ||
+        (type.kind === "record" && lowerer.shapes.isNarrowedPackageShape(type.shapeId));
+      if (pruned) {
+        if (purePrunedMember(prop)) continue;
+        if (ts.isPropertyAssignment(prop)) {
+          if (!orderedValues) {
+            orderedValues = true;
+            for (let i = 0; i < fields.length; i++) {
+              const field = fields[i]!;
+              fields[i] = { ...field, value: capture(field.value) };
+            }
+          }
+          const value = lowerer.lowerExpr(prop.initializer);
+          spreadStmts.push({ kind: "exprStmt", expr: value, loc: locOf(prop) });
+          continue;
+        }
+      }
       shapeMismatch(prop);
     }
 
@@ -2976,7 +3019,7 @@ export function lowerObjectLiteral(
       // are last-write-wins already; a duplicate literal key is a tsc
       // error anyway).
       const slotted = lowerer.intoIndexValueSlot(value, shape.indexValue!, valueNode);
-      fields.push({ name, value: slotted, overflow: true });
+      fields.push({ name, value: ordered(slotted), overflow: true });
       continue;
     }
     // A nested literal whose own fields widened for missing-element reads
@@ -3019,7 +3062,7 @@ export function lowerObjectLiteral(
     }
     const at = fields.findIndex((x) => x.name === name);
     if (at >= 0) fields.splice(at, 1);
-    fields.push({ name, value });
+    fields.push({ name, value: ordered(value) });
     orderSegments.push({ kind: "key", name, definite: true });
     widthSegments.push({ kind: "key", name });
   }
@@ -4993,4 +5036,30 @@ function isNamespaceImport(lowerer: Lowerer, expr: ts.Expression): boolean {
   if (!ts.isIdentifier(expr)) return false;
   const decl = lowerer.checker.getSymbolAtLocation(expr)?.declarations[0];
   return decl !== undefined && ts.isNamespaceImport(decl);
+}
+
+/** Whether creating the value of an object-literal member that a narrowed
+ * package record prunes has no side effects (`m() {...}`, a closure, a
+ * literal, a plain identifier read). */
+function purePrunedMember(prop: ts.ObjectLiteralElementLike): boolean {
+  if (ts.isMethodDeclaration(prop) || ts.isShorthandPropertyAssignment(prop)) return true;
+  if (!ts.isPropertyAssignment(prop)) return false;
+  let init: ts.Expression = prop.initializer;
+  // A cast, a satisfies check or a non-null assertion evaluates its operand
+  // and adds nothing: the wrapped expression decides.
+  for (;;) {
+    if (ts.isParenthesizedExpression(init) || ts.isNonNullExpression(init)) init = init.expression;
+    else if (ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
+    else if (ts.isAssertionExpression(init))
+      init = (init as unknown as { expression: ts.Expression }).expression;
+    else break;
+  }
+  return (
+    ts.isArrowFunction(init) ||
+    ts.isFunctionExpression(init) ||
+    ts.isIdentifier(init) ||
+    ts.isStringLiteral(init) ||
+    ts.isNumericLiteral(init) ||
+    ts.isNoSubstitutionTemplateLiteral(init)
+  );
 }

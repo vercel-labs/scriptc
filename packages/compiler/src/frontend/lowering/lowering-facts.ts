@@ -51,6 +51,10 @@ import { AsyncProtocolHolders } from "./async-protocol-holders.js";
 import { ClassProtocols } from "./class-protocols.js";
 import { inPackageFile } from "./decl-origin.js";
 import { jsDynamicDeclarations } from "./js-dynamic-objects.js";
+import {
+  computePackageMemberReachability,
+  type PackageMemberReachability,
+} from "./package-member-reachability.js";
 
 /** SCRIPTC_LOWERING_FACTS_VERIFY: `1` recomputes and compares every shared
  * fact, `stats` does the same and also prints the hit count when the process
@@ -126,6 +130,10 @@ export class LoweringFacts {
   private opinionIndexValue: OpinionIndex | null = null;
   /** jsDynamicDeclarations over the round's moduleOrder. */
   private jsDynamic: ReadonlySet<ts.Node> | null = null;
+  /** packageMemberReachability's answer and the entry it was computed for. */
+  private packageMembers: PackageMemberReachability | null | undefined = undefined;
+  private packageMembersEntry: ts.SourceFile | null = null;
+  private packageMembersVerified = false;
   /** The opinion index and the JavaScript declaration set are whole-program
    * answers over immutable inputs: the verify mode proves each of them once
    * per round rather than on every hit. */
@@ -329,6 +337,45 @@ export class LoweringFacts {
     throw new InternalCompilerError(
       `shared JavaScript dynamic-declaration set does not match a fresh one: ` +
         `${known.size} shared, ${fresh.size} recomputed`,
+    );
+  }
+
+  /** Which members of each package record type the program's reachable code
+   * reads (package-member-reachability.ts), or null when the program loads
+   * no package file. One whole-program answer per round: the reachability
+   * walk and its fixpoint read the AST and the checker alone. */
+  packageMemberReachability(entry: ts.SourceFile): PackageMemberReachability | null {
+    if (this.packageMembers === undefined || this.packageMembersEntry !== entry) {
+      this.packageMembersEntry = entry;
+      // The analysis is an optimization aid: a checker query the server
+      // cannot answer must leave the round without narrowing (every record
+      // maps in full), never fail the build.
+      try {
+        this.packageMembers = computePackageMemberReachability(
+          this.program,
+          this.moduleOrder,
+          entry,
+          this.isStdlibFile,
+        );
+      } catch {
+        this.packageMembers = null;
+      }
+      this.packageMembersVerified = false;
+      return this.packageMembers;
+    }
+    const known = this.packageMembers;
+    if (!this.verify || this.packageMembersVerified) return known;
+    this.packageMembersVerified = true;
+    const fresh = computePackageMemberReachability(
+      this.program,
+      this.moduleOrder,
+      entry,
+      this.isStdlibFile,
+    );
+    this.countVerified("packageMemberReachability");
+    if ((fresh?.digest() ?? "none") === (known?.digest() ?? "none")) return known;
+    throw new InternalCompilerError(
+      "shared package member reachability does not match a fresh analysis over the same program",
     );
   }
 

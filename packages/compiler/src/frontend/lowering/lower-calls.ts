@@ -13435,6 +13435,13 @@ export function lowerRecordFieldCall(
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
   if (lowerer.chainBlocked(call)) return null;
+  // A call of a member the reachability narrowing pruned: a call IS a read,
+  // so this is an analysis miss - name it (SC2017) rather than fall through.
+  {
+    const receiverTs = lowerer.checker.getNonNullableType(lowerer.typeOf(access.expression));
+    if (lowerer.prunedPackageMember(receiverTs, access.name.text) !== null)
+      lowerer.packageMemberUnavailable(access.name, receiverTs, access.name.text);
+  }
   const stored = ts.isIdentifier(access.expression)
     ? (lowerer.peekLocal(access.expression)?.type ?? lowerer.globalOf(access.expression)?.type)
     : undefined;

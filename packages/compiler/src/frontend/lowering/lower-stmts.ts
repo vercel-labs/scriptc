@@ -5236,6 +5236,20 @@ export function lowerBindingPattern(
       lowerer.bindPatternTarget(el.name, value, isLet, out);
       continue;
     }
+    if (!fieldType && shape.indexValue === undefined && shape.tuple !== true) {
+      // A package member the reachability narrowing omitted: the pattern
+      // names a member the compiled shape does not carry. Report it (SC2017)
+      // rather than binding undefined.
+      const pattern = el.parent;
+      if (pattern !== undefined && ts.isObjectBindingPattern(pattern)) {
+        const sourceTs = patternSourceCheckerType(lowerer, pattern);
+        if (sourceTs !== null) {
+          const receiverTs = lowerer.checker.getNonNullableType(sourceTs);
+          if (lowerer.prunedPackageMember(receiverTs, propName) !== null)
+            lowerer.packageMemberUnavailable(el, receiverTs, propName);
+        }
+      }
+    }
     if (!fieldType && isJsSourceFile(ts.getSourceFileOfNode(el))) {
       // Inferred JavaScript shapes can omit optional own properties and
       // inherit values from their prototype. Read the live checked view.
@@ -18750,4 +18764,16 @@ export function exportsObjectLiteralOf(dep: ts.SourceFile): ts.ObjectLiteralExpr
       return value.right;
   }
   return null;
+}
+
+/** The checker type of the value an object binding pattern reads from. */
+function patternSourceCheckerType(
+  lowerer: Lowerer,
+  pattern: ts.ObjectBindingPattern,
+): ts.Type | null {
+  const parent = pattern.parent;
+  if (parent === undefined) return null;
+  if (ts.isVariableDeclaration(parent) && parent.initializer !== undefined)
+    return lowerer.typeOf(parent.initializer);
+  return lowerer.typeOf(pattern);
 }

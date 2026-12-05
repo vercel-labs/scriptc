@@ -1,21 +1,3 @@
-webcrypto-refusals.ts:7:7 - error SC2020: the stdlib-global snapshot 'subtle' ('crypto.subtle') cannot be used as a value: the declaration lowers to alias plumbing (no storage, no code), and a 'SubtleCrypto' is not a value scriptc can hold
-
-  6 | // under @types/node).
-  7 | const subtle = crypto.subtle;
-    |       ^~~~~~
-  8 | console.log(typeof subtle);
-
-  hint: read the members through the global directly ('crypto.subtle.member') instead of passing 'subtle' around as a value
-
-webcrypto-refusals.ts:8:20 - error SC2004: uses of 'subtle' inherit the blocker on its declaration
-
-  7 | const subtle = crypto.subtle;
-  8 | console.log(typeof subtle);
-    |                    ^~~~~~
-  9 | 
-
-  hint: the declaration of 'subtle' did not compile — fix the diagnostic reported there and these sites clear with it
-
 webcrypto-refusals.ts:10:20 - error SC2020: 'crypto.subtle.sign as a value' is part of the standard library types but has no scriptc lowering yet
 
    9 | 

@@ -1,6 +1,6 @@
 {
   "name": "@scriptc/experimental",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Experimental scriptc APIs, with Node.js implementations: lifetime regions for ProgramLifetime objects, intern tables shared between threads, per-thread slots on shared objects, array fields kept in their instances, classes with one owner per instance, and parallel loops",
   "license": "Apache-2.0",
   "homepage": "https://scriptc.dev",

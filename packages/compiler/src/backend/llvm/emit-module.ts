@@ -768,7 +768,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // sc_release_globals tail). Only when the dispatch unit is even
   // linked (defineProps is the only writer).
   const runtimeFeatures = emitter.runtimeFeatures;
-  const usesAssertInspect = runtimeFeatures.assertInspect === true;
+  const usesAssertInspect = runtimeFeatures.assertIfErrorDyn === true;
   const fnValueProps = [...emitter.fnValues];
   if (fnValueProps.length > 0) emitter.declare(`declare void @scr_box_release(ptr)`);
   if (emitter.classObjs.size > 0)
@@ -862,6 +862,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Programs that read Symbol.toPrimitive install ToNumber's
   // Symbol.toPrimitive step; the others do not link it.
   const usesToPrimitiveNumber = runtimeFeatures.toPrimitiveNumber;
+  // A program that can register a rejection listener keeps the owed queue
+  // linked; without one no notification runs, so the queue is unreachable.
+  const usesRejectionEvents =
+    runtimeFeatures.rejectionEvents === true ||
+    runtimeFeatures.processEvents === true ||
+    runtimeFeatures.nodeIsland === true;
   // A program that links the dynamic-invoke unit installs the handle
   // `.constructor` hooks from main(). They used to ride an .init_array
   // constructor, which kept Date, Map, Set and Weak* linked in every
@@ -969,6 +975,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (usesDynBufferMembers) emitter.declare(`declare void @scr_bytes_buffer_members_install()`);
   if (usesSymbolFor) emitter.declare(`declare void @scr_sym_for_install()`);
   if (usesToPrimitiveNumber) emitter.declare(`declare void @scr_dyn_to_primitive_number_install()`);
+  if (usesRejectionEvents) emitter.declare(`declare void @scr_rjh_owed_install()`);
   if (usesDynConstructors) emitter.declare(`declare void @scr_dyn_global_constructor_install()`);
   if (usesDynCtorDate) emitter.declare(`declare void @scr_dyn_ctor_date_install()`);
   if (usesDynCtorCollections) emitter.declare(`declare void @scr_dyn_ctor_collections_install()`);
@@ -1740,7 +1747,16 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   }
   if (emitter.abortFrames) out.push(...abortFramesDefinition(FN_ATTRS));
   const entryStart = out.length;
-  out.push(
+  // A large module has one release line pair per refcounted global: spreading
+  // them (or the other epilogues' releases) into push() overflows the engine's
+  // argument limit on a big batch. Append an array element by element.
+  const pushAll = (...items: (string | readonly string[])[]): void => {
+    for (const item of items) {
+      if (typeof item === "string") out.push(item);
+      else for (const line of item) out.push(line);
+    }
+  };
+  pushAll(
     `define i32 @${emitter.mod.workers ? "sc_context_entry" : emitter.wasi ? "__main_argc_argv" : "main"}(i32 %argc, ptr %argv) ${FN_ATTRS} {`,
     `entry:`,
     ...(emitter.runtimeAbiMarker ? [`  call void @${RUNTIME_ABI_MARKER}()`] : []),
@@ -1804,6 +1820,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesDynBufferMembers ? [`  call void @scr_bytes_buffer_members_install()`] : []),
     ...(usesSymbolFor ? [`  call void @scr_sym_for_install()`] : []),
     ...(usesToPrimitiveNumber ? [`  call void @scr_dyn_to_primitive_number_install()`] : []),
+    ...(usesRejectionEvents ? [`  call void @scr_rjh_owed_install()`] : []),
     ...(usesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(usesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(usesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
@@ -1838,7 +1855,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `fatal:`,
           `  call void @scr_exc_print_uncaught()`,
           ...exitListenerLines("xu"),
-          ...uncaughtReleases,
+          uncaughtReleases,
           `  %failure_code_0 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_0`,
           `ok:`,
@@ -1859,7 +1876,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  call void @scr_exc_print_uncaught()`,
           ...(asyncEntry ? [`  call void @scr_promise_release(ptr %top)`] : []),
           ...exitListenerLines("xl"),
-          ...loopReleasesU,
+          loopReleasesU,
           `  %failure_code_1 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_1`,
           `lok:`,
@@ -1868,7 +1885,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  call void @scr_discard_unhandled_rejections()`,
           ...(asyncEntry ? [`  call void @scr_promise_release(ptr %top)`] : []),
           ...exitListenerLines("xq"),
-          ...loopReportedReleases,
+          loopReportedReleases,
           `  %failure_code_2 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_2`,
           `lclean:`,
@@ -1886,7 +1903,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
                 `  call void @scr_promise_release(ptr %top)`,
                 `  call void @scr_exc_print_uncaught()`,
                 ...exitListenerLines("xt"),
-                ...topRejectReleases,
+                topRejectReleases,
                 `  %failure_code_3 = call i32 @scr_exit_code_hint_get()`,
                 `  ret i32 %failure_code_3`,
                 `tla_not_rejected:`,
@@ -1897,7 +1914,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  br i1 %rej, label %lrej, label %lrok`,
           `lrej:`,
           ...exitListenerLines("xr"),
-          ...loopReleasesR,
+          loopReleasesR,
           `  %failure_code_4 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_4`,
           `lrok:`,
@@ -1906,7 +1923,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
                 `  %tla_pending = icmp eq i32 %tla_status, 13`,
                 `  br i1 %tla_pending, label %tla_stuck, label %tla_ok`,
                 `tla_stuck:`,
-                ...topPendingExitLines(),
+                // A release pair per refcounted global; pass the array as one
+                // item (pushAll flattens it) rather than spreading it into
+                // this call, which overflows on a large module.
+                topPendingExitLines(),
                 `tla_ok:`,
               ]
             : []),
@@ -1920,7 +1940,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       ? [`  call void @scr_perf_loop_mark()`, `  call void @scr_perf_loop_end()`]
       : []),
     ...exitListenerLines("xn"),
-    ...globalReleases,
+    globalReleases,
     ...(usesNodeTest
       ? [`  %test_exit = call i32 @scr_test_exit_code()`, `  ret i32 %test_exit`]
       : [`  %native_exit = call i32 @scr_exit_code_hint_get()`, `  ret i32 %native_exit`]),
@@ -2279,6 +2299,21 @@ export function helperDefs(emitter: LlEmitter): string[] {
       ``,
     );
   };
+  for (const kind of emitter.traceStubs) {
+    // A message type is a collector node whose trace only hands the
+    // referent to the visit callback; the collector walks it through the
+    // descriptor the runtime registered for the type. Local linkage, so no
+    // runtime export is involved.
+    const name = kind === "httpReq" ? "__sc_trace_http_req" : "__sc_trace_http_res";
+    defs.push(
+      `define internal void @${name}(ptr %o, ptr %visit, ptr %ctx) ${FN_ATTRS} {`,
+      `entry:`,
+      `  call void %visit(ptr %o, ptr %ctx)`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+  }
   if (emitter.needsOom) msgHelper("sc_oom", "sc_oom_msg", "scriptc: out of memory\n");
   if (emitter.needsBadTag) {
     msgHelper("sc_bad_tag", "sc_bad_tag_msg", "scriptc: internal error: invalid union tag\n");
@@ -2847,10 +2882,15 @@ export function emitLibDefs(
     ...zeroStores,
     `  call void @scr_library_reset()`,
     ...stamps,
+    ...(emitter.runtimeFeatures.rejectionEvents === true ||
+    emitter.runtimeFeatures.processEvents === true ||
+    emitter.runtimeFeatures.nodeIsland === true
+      ? [`  call void @scr_rjh_owed_install()`]
+      : []),
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
-    ...(emitter.runtimeFeatures.assertInspect === true
+    ...(emitter.runtimeFeatures.assertIfErrorDyn === true
       ? [`  call void @scr_inspect_install()`]
       : []),
     `  call void @${mangleFunction(emitter.mod.entry)}()`,

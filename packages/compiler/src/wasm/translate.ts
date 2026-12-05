@@ -26,11 +26,14 @@
  *
  * Memory accesses compute `base + zext(address) + offset` in 64 bits. With
  * guard pages (64-bit hosts) the runtime reserves enough address space that
- * every such address past the memory faults, so accesses are unchecked and
- * the base is loaded once per function (the memory never moves). With
- * explicit bounds checks (sanitizer builds and hosts without the fault
- * handler) the base and byte length live in function-local slots that are
- * reloaded after every call and memory.grow.
+ * every scalar access past the memory faults, so scalar accesses are
+ * unchecked and the base is loaded once per function (the memory never
+ * moves). With explicit bounds checks (sanitizer builds and hosts without
+ * the fault handler) the base and byte length live in function-local slots
+ * that are reloaded after every call and memory.grow. SIMD accesses check
+ * their full width explicitly in both modes (simdAddress): a vector load
+ * LLVM narrows to the lanes a caller uses would otherwise fault on the
+ * wrong, possibly in-bounds, address.
  *
  * Locals, block results and loop parameters are allocas; LLVM promotes them
  * to SSA values. Traps call scr_wasm_trap, which never returns. Plain
@@ -1162,12 +1165,40 @@ class FunctionTranslator {
     return this.baseValue;
   }
 
+  /** The memory's current byte length. Checked mode keeps it in a slot the
+   * code refreshes after every call and memory.grow; guard mode has no such
+   * slot, so it reads the memory object's size field (OFF_MEMORY points at
+   * the ScrWasmMemory, whose second field is its byte length). */
+  memorySize(): string {
+    if (this.checked) return this.emit(`load i64, ptr ${this.memSlots!.size}`);
+    const mem = this.loadPtrSlot(OFF_MEMORY);
+    const sizePtr = this.emit(`getelementptr inbounds i8, ptr ${mem}, i64 8`);
+    return this.emit(`load i64, ptr ${sizePtr}, align 8`);
+  }
+
   /** The address of an access of `bytes` bytes at `addr + offset`. */
   address(addr: string, offset: number, bytes: number): string {
+    return this.checkedAddress(addr, offset, bytes, this.checked);
+  }
+
+  /** The address of a SIMD access of `bytes` bytes at `addr + offset`.
+   * Unlike a scalar access in guard-page mode, a SIMD access always checks
+   * its full width explicitly. LLVM may narrow a vector load to the lanes a
+   * caller uses, which moves a partially out-of-bounds access inside the
+   * memory and leaves the page fault the guard region produces for the full
+   * access untriggered; and the memory must trap exactly as V8 does even
+   * when the bytes just past it are mapped. Guard mode reads the size from
+   * the memory object on every access, so a memory.grow by the host or
+   * another instance is seen. */
+  simdAddress(addr: string, offset: number, bytes: number): string {
+    return this.checkedAddress(addr, offset, bytes, true);
+  }
+
+  private checkedAddress(addr: string, offset: number, bytes: number, check: boolean): string {
     const wide = this.emit(`zext i32 ${addr} to i64`);
     const ea = offset === 0 ? wide : this.emit(`add i64 ${wide}, ${offset}`);
-    if (this.checked) {
-      const size = this.emit(`load i64, ptr ${this.memSlots!.size}`);
+    if (check) {
+      const size = this.memorySize();
       const endAddr = this.emit(`add i64 ${ea}, ${bytes}`);
       const oob = this.emit(`icmp ugt i64 ${endAddr}, ${size}`);
       const ok = this.label("ok");
@@ -1801,7 +1832,9 @@ class FunctionTranslator {
         const v = this.pop();
         if (v.load !== undefined) {
           const line = this.lines.lines[v.load]!;
-          this.lines.lines[v.load] = line.replace(" = load ", " = load volatile ");
+          if (!line.includes(" = load volatile ")) {
+            this.lines.lines[v.load] = line.replace(" = load ", " = load volatile ");
+          }
         }
         return;
       }
@@ -2026,7 +2059,7 @@ class FunctionTranslator {
       }
     }
     if (sub <= 11 || (sub >= 84 && sub <= 93)) {
-      this.simdMemory(sub, offset, lane);
+      this.simdMemory(sub, offset, lane, op.memory);
       return;
     }
     if (sub === 13) {
@@ -2226,27 +2259,37 @@ class FunctionTranslator {
 
   /** A SIMD memory instruction. Wasm's memarg alignment is a hint: the same
    * instruction may run unaligned, so every access is emitted `align 1`
-   * (like the scalar loads and stores at `instruction`). */
-  simdMemory(sub: number, offset: number, lane: number): void {
+   * (like the scalar loads and stores at `instruction`).
+   *
+   * Every access checks its full encoded width (`memoryBytes`, the SIMD
+   * table's natural access size) in both guard and checked modes. Guard
+   * mode's page fault is not enough by itself: LLVM may narrow a vector
+   * load to the lanes a caller uses, which turns a partially out-of-bounds
+   * access into an in-bounds one, and the bytes just past the memory may be
+   * mapped. The check makes a 16-byte load whose only used lane is in
+   * bounds still trap when the rest of the access is out of bounds, as it
+   * does in V8. Loads also stay volatile as a second line of defence: the
+   * full access executes even if a later change moves or removes the
+   * check. */
+  simdMemory(sub: number, offset: number, lane: number, memoryBytes: number): void {
     const shape =
       sub >= 7 && sub <= 10
         ? [SHAPE_I8, SHAPE_I16, SHAPE_I32, SHAPE_I64][sub - 7]!
         : sub >= 84 && sub <= 91
           ? [SHAPE_I8, SHAPE_I16, SHAPE_I32, SHAPE_I64][(sub - 84) % 4]!
           : SHAPE_I32;
-    const bytes = sub === 0 || sub === 11 ? 16 : sub === 92 ? 4 : sub === 93 ? 8 : 16 / shape.count;
     if (sub === 0) {
       const address = this.popType(VAL_I32, "load address");
-      const p = this.address(address.v, offset, 16);
+      const p = this.simdAddress(address.v, offset, memoryBytes);
       const line = this.lines.lines.length;
-      const loaded = this.emit(`load ${V4I32}, ptr ${p}, align 1`);
+      const loaded = this.emit(`load volatile ${V4I32}, ptr ${p}, align 1`);
       this.stack.push({ v: loaded, t: VAL_V128, load: line });
       return;
     }
     if (sub === 11) {
       const value = this.popType(VAL_V128, "store");
       const address = this.popType(VAL_I32, "store address");
-      const p = this.address(address.v, offset, 16);
+      const p = this.simdAddress(address.v, offset, memoryBytes);
       this.add(`  store ${V4I32} ${value.v}, ptr ${p}, align 1`);
       return;
     }
@@ -2256,9 +2299,9 @@ class FunctionTranslator {
       const signed = sub === 1 || sub === 3 || sub === 5;
       const halfType = sub <= 2 ? "<8 x i8>" : sub <= 4 ? "<4 x i16>" : "<2 x i32>";
       const address = this.popType(VAL_I32, "load address");
-      const p = this.address(address.v, offset, 8);
+      const p = this.simdAddress(address.v, offset, memoryBytes);
       const line = this.lines.lines.length;
-      const loaded = this.emit(`load ${halfType}, ptr ${p}, align 1`);
+      const loaded = this.emit(`load volatile ${halfType}, ptr ${p}, align 1`);
       const extended = this.emit(
         `${signed ? "sext" : "zext"} ${halfType} ${loaded} to ${dst.type}`,
       );
@@ -2267,9 +2310,9 @@ class FunctionTranslator {
     }
     if (sub >= 7 && sub <= 10) {
       const address = this.popType(VAL_I32, "load address");
-      const p = this.address(address.v, offset, bytes);
+      const p = this.simdAddress(address.v, offset, memoryBytes);
       const line = this.lines.lines.length;
-      const scalar = this.emit(`load ${shape.lane}, ptr ${p}, align 1`);
+      const scalar = this.emit(`load volatile ${shape.lane}, ptr ${p}, align 1`);
       this.stack.push({
         v: this.canon(this.splat(scalar, shape.lane, shape), shape),
         t: VAL_V128,
@@ -2280,9 +2323,9 @@ class FunctionTranslator {
     if (sub >= 84 && sub <= 87) {
       const vector = this.popType(VAL_V128, "load lane");
       const address = this.popType(VAL_I32, "load lane address");
-      const p = this.address(address.v, offset, bytes);
+      const p = this.simdAddress(address.v, offset, memoryBytes);
       const line = this.lines.lines.length;
-      const scalar = this.emit(`load ${shape.lane}, ptr ${p}, align 1`);
+      const scalar = this.emit(`load volatile ${shape.lane}, ptr ${p}, align 1`);
       const inserted = this.emit(
         `insertelement ${shape.type} ${this.view(vector.v, shape)}, ${shape.lane} ${scalar}, i32 ${lane}`,
       );
@@ -2292,7 +2335,7 @@ class FunctionTranslator {
     if (sub >= 88 && sub <= 91) {
       const vector = this.popType(VAL_V128, "store lane");
       const address = this.popType(VAL_I32, "store lane address");
-      const p = this.address(address.v, offset, bytes);
+      const p = this.simdAddress(address.v, offset, memoryBytes);
       const scalar = this.emit(
         `extractelement ${shape.type} ${this.view(vector.v, shape)}, i32 ${lane}`,
       );
@@ -2301,14 +2344,14 @@ class FunctionTranslator {
     }
     if (sub === 92 || sub === 93) {
       const address = this.popType(VAL_I32, "load address");
-      const p = this.address(address.v, offset, bytes);
+      const p = this.simdAddress(address.v, offset, memoryBytes);
       const line = this.lines.lines.length;
       let value: string;
       if (sub === 92) {
-        const loaded = this.emit(`load i32, ptr ${p}, align 1`);
+        const loaded = this.emit(`load volatile i32, ptr ${p}, align 1`);
         value = this.emit(`zext i32 ${loaded} to i64`);
       } else {
-        value = this.emit(`load i64, ptr ${p}, align 1`);
+        value = this.emit(`load volatile i64, ptr ${p}, align 1`);
       }
       const inserted = this.emit(`insertelement ${V2I64} zeroinitializer, i64 ${value}, i32 0`);
       this.stack.push({ v: this.canon(inserted, SHAPE_I64), t: VAL_V128, load: line });

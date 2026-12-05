@@ -13,6 +13,7 @@ import { InternalCompilerError } from "../../errors.js";
  * their runtime prefixes ahead of user fields. */
 import type { IrClassDef, IrFunction, IrModule, IrType, IrUnionDef } from "../../ir/ir.js";
 import {
+  isDynTypedRefType,
   isRefCounted,
   RUNTIME_EMITTER_CLASS,
   RUNTIME_EVENT_CLASS,
@@ -274,6 +275,38 @@ export function classMembershipIntervals(
   const target = classes.get(targetName);
   if (!target) throw new InternalCompilerError(`undeclared class ${targetName}`);
   return target.membership;
+}
+
+/** The classes a value that is statically a `name` can have been boxed as
+ * without being a `name` or one of its subtypes: every class whose
+ * membership shares a class with it (the ancestors, the erased families
+ * along them, and a family whose instantiation sits in `name`'s subtree),
+ * nearest first. Classes rooted at Error are left out: their instances
+ * become dynamic values as errors, never as typed references.
+ *
+ * The list is computed per call and the caller does not retain it: the
+ * emitted test that consumes it embeds the names it needs. Caching the
+ * lists per class retained O(depth) entries for every class — quadratic in
+ * hierarchy depth — for a scan each class pays once either way. */
+export function classHolderNames(
+  classes: ReadonlyMap<string, LlClassMeta>,
+  name: string,
+): string[] {
+  const target = classes.get(name);
+  if (!target) throw new InternalCompilerError(`undeclared class ${name}`);
+  const own = target.membership;
+  return [...classes.values()]
+    .filter(
+      (meta) =>
+        meta.root.def.name !== "%Error" &&
+        isDynTypedRefType({ kind: "object", className: meta.def.name }) &&
+        !own.some((range) => range.pre <= meta.pre && meta.pre <= range.post) &&
+        meta.membership.some((held) =>
+          own.some((range) => held.pre <= range.post && range.pre <= held.post),
+        ),
+    )
+    .sort((a, b) => b.pre - a.pre)
+    .map((meta) => meta.def.name);
 }
 
 /** Runtime class-value tests normally use one interval. Only generic

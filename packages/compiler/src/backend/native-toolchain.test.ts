@@ -4598,18 +4598,20 @@ process.exit(result.status ?? 1);
         const runtimeCompiles = invocations.filter((args) =>
           args.some((arg) => arg.endsWith("/scr_cycle.c")),
         );
-        // The posture (O1 + the sanitizer flag) is the subject here, not the
-        // wrapper's object reuse: whether a second invocation through the
-        // instrumented wrapper stages the runtime units again depends on
-        // tool-identity.ts compilerDriverSupportsPersistentCache's probe of
-        // the driver, which a host's clang can answer differently. A cached
-        // build compiles its runtime units once or twice; every compile that
-        // happens must carry the sanitized dev posture asserted below.
+        // The runtime object's cache identity is the runtime source, its flags
+        // (-O1, SANITIZER_FLAG, -DSCR_RC_AUDIT) and the compiler identity, so
+        // the program's -O0 compiles cannot collide with it. An identical
+        // second build reuses that object when the environment carries no
+        // mutable toolchain input (one runtime compile) and must compile it
+        // again when one is set, such as LD_LIBRARY_PATH (two). Both are
+        // correct; the posture is the subject here.
         expect(runtimeCompiles.length).toBeGreaterThanOrEqual(1);
         expect(runtimeCompiles.length).toBeLessThanOrEqual(cached ? 2 : 1);
-        expect(runtimeCompiles[0]!.filter((arg) => /^-O\d$/.test(arg)).at(-1)).toBe("-O1");
-        expect(runtimeCompiles[0]).toContain(SANITIZER_FLAG);
-        expect(runtimeCompiles[0]).toContain("-DSCR_RC_AUDIT");
+        for (const args of runtimeCompiles) {
+          expect(args.filter((arg) => /^-O\d$/.test(arg)).at(-1)).toBe("-O1");
+          expect(args).toContain(SANITIZER_FLAG);
+          expect(args).toContain("-DSCR_RC_AUDIT");
+        }
       } finally {
         for (const [key, value] of previous) {
           if (value === undefined) delete process.env[key];

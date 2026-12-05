@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/webcrypto-call-receivers.ts"
+ ],
+ "diags": []
+}

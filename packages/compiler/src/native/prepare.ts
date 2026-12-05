@@ -40,6 +40,10 @@ import {
 } from "../frontend/input-tracker.js";
 import { compilerOwnedFileRoots } from "../frontend/dts-paths.js";
 import { frontendEnvironment } from "../frontend/environment.js";
+import { unitsModeRefusal, unitsObserveEnabled } from "../units/mode.js";
+import { ffiProfileDigest } from "../units/key.js";
+import { observeUnits } from "../units/observe.js";
+import { unitStoreRootOf } from "../units/store.js";
 import { provenanceSources } from "../frontend/provenance-registry.js";
 import { processFork } from "../frontend/process-fork.js";
 import { unitReuseEnabled, type UnitStore } from "../frontend/lowering/unit-reuse.js";
@@ -519,6 +523,16 @@ export function prepareNativeExecutable(
       diagnostics: [nativeCodegenDiag("SC3002", targetCpuRefusal, entry)],
       sourceTexts: new Map(),
     };
+  // SCRIPTC_UNITS has one mode and is a development-build feature: the
+  // native compiler must refuse a value it cannot honour instead of
+  // silently compiling the whole program.
+  const unitsRefusal = unitsModeRefusal(options.optimization);
+  if (unitsRefusal !== null)
+    return {
+      ok: false,
+      diagnostics: [nativeCodegenDiag("SC3002", unitsRefusal.message, entry, unitsRefusal.hint)],
+      sourceTexts: new Map(),
+    };
   const exclusions = nativeFrontendExclusions(entry, options);
   let key: string | null = null;
   // Why this build has no cache key, for its timing line: an entry cannot
@@ -539,7 +553,9 @@ export function prepareNativeExecutable(
     inputs = null;
     keyless = "the compiler's toolchain could not be identified";
   }
-  if (cache !== null && inputs !== null) {
+  // An observe build reports from its lowering, which a frontend cache hit
+  // would skip; it takes the full path and computes its own store entries.
+  if (cache !== null && inputs !== null && !unitsObserveEnabled()) {
     try {
       key = contentDigest(JSON.stringify(inputs));
       if (unitReuseEnabled()) {
@@ -626,6 +642,28 @@ export function prepareNativeExecutable(
   });
   const { prepared, islandModuleData } = lowered;
   if (!prepared.ok) return prepared;
+  // SCRIPTC_UNITS=observe: the same report and store entry the Node host
+  // makes, with the native toolchain's identity and triple. Report-only.
+  if (prepared.unitObservation !== undefined) {
+    try {
+      observeUnits(prepared.unitObservation, {
+        compilerIdentity: implementationIdentity(toolchain),
+        target: toolchain.target.llvmTriple,
+        optimization: options.optimization ?? "release",
+        lowering: loweringOptions(options),
+        ffiDigest: ffi === null ? null : ffiProfileDigest(ffi),
+        environment: frontendEnvironment().map(([name, value]) => [name, value ?? ""] as const),
+        // Only the root the native cache admission accepted: `cache` is null
+        // when caching is off or a shared/world-writable SCRIPTC_CACHE_DIR
+        // failed the privacy check. The observation still reports, but it
+        // neither reads nor writes persistent entries below a root another
+        // local user can write.
+        storeRoot: unitStoreRootOf(cache === null ? null : dirname(cache.root)),
+      });
+    } catch {
+      /* the observation is a report, not a build step */
+    }
+  }
   const ir =
     outputKind === "ir" || options.emitIr
       ? batchTextParts(serializeModuleParts(prepared.mod, compilerOwnedFileRoots()))
@@ -679,6 +717,7 @@ export function prepareNativeExecutable(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
     conversionTrace,
+    toolchain.target.objectFormat === "coff",
   );
   const input: NativeExecutableInput = {
     ok: true,
@@ -813,7 +852,12 @@ export function prepareNativeLibrary(
       ? batchTextParts(serializeModuleParts(prepared.mod, compilerOwnedFileRoots()))
       : null,
     sidecarJson: prepared.sidecarJson,
-    features: executableLinkFeatures(prepared.mod),
+    features: executableLinkFeatures(
+      prepared.mod,
+      false,
+      false,
+      toolchain.target.objectFormat === "coff",
+    ),
     sources: [...prepared.sourceTexts],
   };
   timing("link-features");

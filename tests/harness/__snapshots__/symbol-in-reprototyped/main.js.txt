@@ -1,0 +1,13 @@
+symbol-in-reprototyped/main.js:12:13 - error SC1090: a symbol-keyed 'in' check on an instance with a replaced class prototype (for a prototype member the answer is a run-time fact) is not supported yet
+
+  11 | const c = new C();
+  12 | console.log(Symbol.for("k") in c);
+     |             ^~~~~~~~~~~~~~~~~~~~
+  13 | Object.setPrototypeOf(c, null);
+
+symbol-in-reprototyped/main.js:14:13 - error SC1090: a symbol-keyed 'in' check on an instance with a replaced class prototype (for a prototype member the answer is a run-time fact) is not supported yet
+
+  13 | Object.setPrototypeOf(c, null);
+  14 | console.log(Symbol.for("k") in c);
+     |             ^~~~~~~~~~~~~~~~~~~~
+  15 | 

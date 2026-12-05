@@ -13,7 +13,9 @@ async function layoutsOf(source: string): Promise<string[]> {
     const result = await compile(entry, { outDir: dir, outPath, outputKind: "llvm" });
     expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
     const llvm = await readFile(outPath, "utf8");
-    return [...llvm.matchAll(/^%sc_o_(?:Base|Derived|Session) = type [^\n]*/gm)].map((m) => m[0]);
+    return [...llvm.matchAll(/^%sc_o_(?:Base|Derived|Session|Holder) = type [^\n]*/gm)].map(
+      (m) => m[0],
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -106,6 +108,30 @@ for (const value of values) console.log(debug(value), session.workers.length);
 test("a length write through an untyped value keeps the property bag", async () => {
   const types = await layouts(`
   (x as any).length = 1;
+  return Object.keys(x).join(",");`);
+  expect(types).toHaveLength(2);
+  for (const type of types) expect(type).toContain("%dynProperties");
+});
+
+test("a length write through an array-typed parameter keeps the property bag", async () => {
+  const types = await layouts(`
+  function resize(target: unknown[]): void {
+    target.length = 1;
+  }
+  resize([x]);
+  return Object.keys(x).join(",");`);
+  expect(types).toHaveLength(2);
+  for (const type of types) expect(type).toContain("%dynProperties");
+});
+
+test("a length write through an array-typed field a dynamic store filled keeps the property bag", async () => {
+  const types = await layouts(`
+  class Holder {
+    items: unknown[] = [];
+  }
+  const holder = new Holder();
+  (holder as any).items = x;
+  holder.items.length = 1;
   return Object.keys(x).join(",");`);
   expect(types).toHaveLength(2);
   for (const type of types) expect(type).toContain("%dynProperties");

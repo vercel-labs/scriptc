@@ -8220,3 +8220,33 @@ export function lowerAnyAssertedUndeclaredWrite(
     loc,
   };
 }
+
+/** A member write through an `any`/`unknown` receiver with no static slot:
+ * a class instance accessor (`(k as any).p = 5`) runs its setter through the
+ * checked-dynamic dispatch, as Node's [[Set]] does. */
+export function lowerUntypedMemberWrite(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  right: ts.Expression,
+): IrExpr | null {
+  const receiverType = lowerer.typeOf(access.expression);
+  if ((receiverType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return null;
+  const loc = locOf(access);
+  const receiver = lowerer.coerceToExpected(lowerer.lowerExpr(access.expression), DYN);
+  const value = lowerer.lowerExprExpecting(right, DYN);
+  if (ts.isPropertyAccessExpression(access))
+    return {
+      kind: "libCall",
+      fn: "dyn.keySet",
+      args: [receiver, { kind: "strLit", value: access.name.text, type: STRING, loc }, value],
+      type: VOID,
+      loc,
+    };
+  return {
+    kind: "libCall",
+    fn: "dyn.keySetComputed",
+    args: [receiver, lowerer.lowerExprExpecting(access.argumentExpression, DYN), value],
+    type: VOID,
+    loc,
+  };
+}

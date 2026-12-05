@@ -2475,6 +2475,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.stdlibPrototype": "scr_dyn_stdlib_prototype",
   "dyn.dataViewPrototype": "scr_data_view_prototype",
   "dyn.classPrototype": "scr_dyn_class_prototype",
+  "dyn.classPrototypeData": "scr_dyn_class_prototype_data",
   "dyn.classBasePrototype": "scr_dyn_class_base_prototype",
   "dyn.classInherit": "scr_dyn_class_inherit",
   "dyn.builtinClass": "scr_dyn_builtin_class",

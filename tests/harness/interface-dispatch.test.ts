@@ -185,3 +185,31 @@ console.log(sum(kept));`),
     expect(dispatch).not.toContain("@sc_bf__x25_Rect_scale(");
   });
 });
+
+test("a callback-field implementation keeps the checked fallback", async () => {
+  const llvm = await emittedLlvm(
+    "callback-field",
+    `interface Op {
+  apply(n: number): number;
+}
+class Method implements Op {
+  apply(n: number): number {
+    return n * 2;
+  }
+}
+class Callback implements Op {
+  apply = (n: number): number => n + 1;
+}
+function run(op: Op, n: number): number {
+  return op.apply(n);
+}
+const method = new Method();
+const callback = new Callback();
+console.log(run(method, 3), run(callback, 3));
+`,
+  );
+  // The method supplies a native arm; the callback field has none, so the
+  // checked fallback must stay or the callback call becomes a TypeError.
+  expect(llvm).toMatch(/@sc_bf__x25_dyn_class_protocol_fallback_0/);
+  expect(bodies(llvm, "sc_bf_run")).toMatch(/dyn_class_protocol/);
+});

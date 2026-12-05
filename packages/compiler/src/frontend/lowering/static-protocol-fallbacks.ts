@@ -41,14 +41,66 @@ import {
 import { numLit, strLit, varRef } from "../../ir/build.js";
 import { dynamicOperationOf } from "../../ir/tiers.js";
 import { everyStmtList } from "../../ir/traverse.js";
+import { isClassCallback } from "./class-callbacks.js";
 import type { Lowerer } from "./lowerer.js";
 
 const PROTOCOL_PREFIX = "%dyn.class.protocol.";
 
-/** Generated machinery: its own operations are the dynamic tier's, and a
- * user function that calls into it is caught at the call. */
+/** Generated machinery. Its bodies are the dynamic tier's, but one can be
+ * reachable from typed code without a dynamic operation in that code (a
+ * method value closure, a signature adapter), so the census follows
+ * references from the program's own functions instead of trusting a name. */
 function generatedName(name: string): boolean {
   return name.startsWith("%dyn.") || name.startsWith("%method.");
+}
+
+/** The part of the class-protocol machinery a retiring pass removes. */
+function protocolFamily(name: string): "dispatch" | "probe" | "fallback" | null {
+  if (!name.startsWith(PROTOCOL_PREFIX)) return null;
+  const rest = name.slice(PROTOCOL_PREFIX.length);
+  if (/^\d+$/.test(rest)) return "dispatch";
+  if (/^callee\.\d+$/.test(rest)) return "probe";
+  if (/^fallback\.\d+$/.test(rest)) return "fallback";
+  return null;
+}
+
+/** The functions reachable once every protocol fallback is gone: the
+ * program's own functions plus the dispatch and probe functions they call.
+ * A generated helper reached this way is part of the program; one reached
+ * only from a fallback is not. String literals that spell a function name
+ * are followed too (the runtime looks up a few by name). */
+function reachableWithoutFallbacks(functions: readonly IrFunction[]): ReadonlySet<string> {
+  const byName = new Map(functions.map((fn) => [fn.name, fn]));
+  const reached = new Set<string>();
+  const pending: IrFunction[] = [];
+  const add = (name: string): void => {
+    if (protocolFamily(name) === "fallback" || reached.has(name)) return;
+    const fn = byName.get(name);
+    if (fn === undefined) return;
+    reached.add(name);
+    pending.push(fn);
+  };
+  for (const fn of functions)
+    if (!generatedName(fn.name) || protocolFamily(fn.name) !== null) add(fn.name);
+  while (pending.length > 0) {
+    const fn = pending.pop()!;
+    // The probe's non-arm read is replaced by this pass; do not let it pull
+    // the fallback's property machinery in.
+    if (protocolFamily(fn.name) === "probe") continue;
+    everyStmtList(fn.body, {
+      stmt: () => true,
+      expr: (expr) => {
+        if (expr.kind === "call") add(expr.callee);
+        else if (expr.kind === "closure") add(expr.fnName);
+        else if (expr.kind === "orDefault" && typeof expr.retag === "string") add(expr.retag);
+        else if (expr.kind === "viewOf" || expr.kind === "viewSource") {
+          if (typeof expr.adapter === "string") add(expr.adapter);
+        } else if (expr.kind === "strLit") add(expr.value);
+        return true;
+      },
+    });
+  }
+  return reached;
 }
 
 /** The classes the program boxes, when every checked-dynamic value the
@@ -114,8 +166,9 @@ function closedDynamicSources(
     }
     return true;
   };
+  const reachable = reachableWithoutFallbacks(functions);
   for (const fn of functions) {
-    if (generatedName(fn.name)) continue;
+    if (!reachable.has(fn.name) || protocolFamily(fn.name) === "probe") continue;
     everyStmtList(fn.body, { expr: scan, stmt: () => closed });
     if (!closed) return null;
   }
@@ -215,17 +268,23 @@ export function retireStaticProtocolFallbacks(
   const boxed = closedDynamicSources(functions, lowerer);
   if (boxed === null || boxed.size === 0) return 0;
   const byName = new Map(functions.map((fn) => [fn.name, fn]));
-  let retired = 0;
+  const candidates: {
+    fn: IrFunction;
+    last: IrStmt & { kind: "return" };
+    method: string;
+    suffix: string;
+  }[] = [];
+  let dispatches = 0;
   for (const fn of functions) {
     if (!fn.name.startsWith(PROTOCOL_PREFIX)) continue;
     const suffix = fn.name.slice(PROTOCOL_PREFIX.length);
     if (!/^\d+$/.test(suffix)) continue; // fallback / callee helpers
+    dispatches++;
     const last = finalReturn(fn);
     if (last === null) continue;
     const call = last.value;
     if (call === null || call.kind !== "call") continue;
-    const fallbackName = call.callee;
-    const fallback = byName.get(fallbackName);
+    const fallback = byName.get(call.callee);
     if (fallback === undefined) continue;
     const method = dispatchedMethod(fallback);
     if (method === null) continue; // a property read keeps checked reads
@@ -241,16 +300,34 @@ export function retireStaticProtocolFallbacks(
         covered = false;
         break;
       }
-      if (lowerer.findMethodOn(info, method) === null) continue;
+      // A class can implement the method through a callback field or a
+      // getter as well as a method declaration; the checked fallback reads
+      // any of them, so any such class needs a native arm (or the fallback
+      // stays).
+      const implementsMethod =
+        lowerer.findMethodOn(info, method) !== null ||
+        lowerer.findMethodOn(info, `get:${method}`) !== null ||
+        info.fields.has(method) ||
+        isClassCallback(lowerer, info, method);
+      if (!implementsMethod) continue;
       if (!arms.has(name)) {
         covered = false;
         break;
       }
     }
     if (!covered) continue;
-    const loc = last.loc;
     const receiver = fn.params[0];
     if (receiver === undefined || receiver.type.kind !== "dyn") continue;
+    candidates.push({ fn, last, method, suffix });
+  }
+  // The census above assumed every protocol fallback disappears. If one
+  // cannot (a callback field, a property read, an arm the dispatch cannot
+  // serve), its checked machinery stays reachable, so retire none of them:
+  // the census then does not describe the final program.
+  if (candidates.length === 0 || candidates.length !== dispatches) return 0;
+  for (const { fn, last, method, suffix } of candidates) {
+    const loc = last.loc;
+    const receiver = fn.params[0]!;
     last.value = unitReadTypeError(varRef(receiver.localId, DYN, loc), method, fn.returnType, loc);
     // A probe reads the member before the arguments for their effect order.
     // Its non-arm path is the same unit receiver, so it throws the same
@@ -267,7 +344,6 @@ export function retireStaticProtocolFallbacks(
           probeReturn.loc,
         );
     }
-    retired++;
   }
-  return retired;
+  return candidates.length;
 }

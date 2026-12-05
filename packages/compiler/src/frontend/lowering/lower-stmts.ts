@@ -12705,11 +12705,20 @@ export function lowerExprStatement(
               (viewTargetOf(lowerer, lowerer.typeOf(expr.left.expression)) !== null
                 ? lowerDeclaredMemberLiteral(lowerer, expr.right)
                 : null) ?? lowerer.lowerExprExpecting(expr.right, DYN);
+            // A write of `.length` on a TypeScript value whose declared type is an array changes the
+            // array (with the runtime's array-length rules), never a class instance's property bag:
+            // `dyn.arrayLengthSet`, which the property-bag analysis reads as an array-only store.
+            // A JavaScript source's inferred array type does not keep the value an array, so it
+            // keeps the generic write.
+            const arrayLength =
+              expr.left.name.text === "length" &&
+              !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+              lowerer.checker.isArrayType(lowerer.typeOf(expr.left.expression));
             return {
               kind: "exprStmt",
               expr: {
                 kind: "libCall",
-                fn: "dyn.keySet",
+                fn: arrayLength ? "dyn.arrayLengthSet" : "dyn.keySet",
                 args: [recv, key, value],
                 type: VOID,
                 loc,

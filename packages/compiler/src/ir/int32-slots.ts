@@ -729,6 +729,10 @@ const DYN_CALLS_ARGUMENT = new Map<IrLibFn, number>([
   ["als.run", 2],
   ["als.exitRun", 1],
 ]);
+
+/** Runtime helpers that store a key into a checked-dynamic value whose static type is an array: the
+ * store changes the array (its length or an element), never a class instance's property bag. */
+const DYN_ARRAY_ONLY_STORES = new Set<IrLibFn>(["dyn.arrayLengthSet"]);
 /** Whether a callee handed to a runtime helper is a function of this module
  * boxed where it is written. An adapter closure holds a boxed function of
  * unknown origin, and any other expression can hold a built-in or a
@@ -866,6 +870,7 @@ export function dynamicFieldStores(
         if (
           e.kind === "libCall" &&
           !DYN_READ_ONLY.has(e.fn) &&
+          !DYN_ARRAY_ONLY_STORES.has(e.fn) &&
           !compiledCallee(e.args[DYN_CALLS_ARGUMENT.get(e.fn) ?? -1]) &&
           e.args.some((a) => dynish(a.type))
         ) {

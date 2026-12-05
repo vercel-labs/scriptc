@@ -1330,6 +1330,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "regex.callChecked",
   "regex.replaceCallback",
   "dyn.keySet",
+  "dyn.arrayLengthSet",
   "dyn.fnOwnSet",
   "dyn.keySetComputed",
   "process.builtinId",

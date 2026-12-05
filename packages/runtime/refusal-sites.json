@@ -1250,6 +1250,12 @@
  {
   "file": "scr_json.c",
   "function": "scr_dyn_define_property",
+  "message": "' is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
+  "function": "scr_dyn_define_property",
   "message": "Object.defineProperty on an array index or length is not supported yet",
   "code": "SC2020"
  },

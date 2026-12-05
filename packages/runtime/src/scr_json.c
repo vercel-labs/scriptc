@@ -14070,6 +14070,32 @@ ScrDyn *scr_dyn_define_property(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor)
       return NULL;
     }
   }
+  if (target->kind == SCR_DYN_TYPED_REF && !target->v.typed_ref.bag_class &&
+      key->kind == SCR_DYN_STR && scr_dyn_typed_ref_class_has(target, key->v.str)) {
+    /* A declared field of a compiled class keeps its native slot: an
+     * accessor descriptor has nowhere to install the getter yet. Refuse it
+     * by name at the define site instead of leaving a silent slot value. */
+    ScrDyn *snapshot = scr_dyn_descriptor_snapshot(descriptor);
+    ScrDyn *fields[6];
+    bool accessor = false;
+    if (snapshot && scr_dyn_descriptor_fields_read(snapshot, fields)) {
+      accessor = fields[4] || fields[5];
+      scr_dyn_descriptor_fields_drop(fields);
+    }
+    scr_dyn_release(snapshot);
+    if (accessor) {
+      ScrJsonBuf buffer;
+      scr_jb_init(&buffer);
+      scr_jb_puts(&buffer,
+                  "Object.defineProperty with an accessor descriptor for the declared field '");
+      scr_jb_write(&buffer, key->v.str->data, key->v.str->len);
+      scr_jb_puts(&buffer, "' is not supported yet");
+      ScrStr *message = scr_jb_finish(&buffer);
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message->data, message->len, "SC2020");
+      scr_str_release(message);
+      return NULL;
+    }
+  }
   if (target->kind == SCR_DYN_TYPED_REF) {
     /* A stream hook is the stream machinery's own property: Node's
      * machinery reads it when it calls the hook. A plain stream capsule

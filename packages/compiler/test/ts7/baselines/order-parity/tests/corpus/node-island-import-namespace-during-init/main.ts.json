@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/node-island-import-namespace-during-init/wait.ts",
+  "<repo>/tests/corpus/node-island-import-namespace-during-init/e.ts",
+  "<repo>/tests/corpus/node-island-import-namespace-during-init/main.ts"
+ ],
+ "diags": []
+}

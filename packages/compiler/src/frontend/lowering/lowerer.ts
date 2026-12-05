@@ -555,6 +555,8 @@ import {
   builtinFenceHintOf,
   builtinModuleFnOf,
   FS_CALLBACK_VALUE_LENGTHS,
+  FS_SYNC_VALUE_LENGTHS,
+  FS_SYNC_VALUE_MEMBERS,
   stdlibMemberFence,
   isStdlibMember,
   isStdlibSymbol,
@@ -27369,6 +27371,14 @@ export class Lowerer {
       return { kind: "libCall", fn: "buffer.constructor", args: [], type: DYN, loc };
     if (bi.module === "fs" && (bi.member === "realpathSync" || bi.member === "realpathSync.native"))
       return fsRealpathValue(this, bi.member === "realpathSync.native", loc);
+    if (bi.module === "fs" && FS_SYNC_VALUE_MEMBERS.has(bi.member))
+      return this.lowerFsSyncValue(bi.member, loc);
+    if (bi.module === "fs" && bi.member === "existsSync") return this.lowerFsExistsSyncValue(loc);
+    if (
+      bi.module === "fs" &&
+      (bi.member === "createReadStream" || bi.member === "createWriteStream")
+    )
+      return this.lowerFsStreamFactoryValue(bi.member, loc);
     if (bi.module === "zlib") {
       const mode = ZLIB_STREAM_FACTORIES[bi.member];
       if (mode !== undefined) return this.lowerZlibStreamFactoryValue(bi.member, mode, loc);
@@ -27689,6 +27699,134 @@ export class Lowerer {
         { kind: "strLit", value: member, type: STRING, loc },
         numLit(FS_CALLBACK_VALUE_LENGTHS[member] ?? 0, loc),
       ],
+      type: DYN,
+      loc,
+    };
+  }
+
+  /** A synchronous filesystem function as a value: the checked-dynamic
+   * function the runtime validates each argument of with Node's order,
+   * carrying Node's own name and length for the member. It is the same
+   * exported entry the error-first callbacks use, so no new runtime symbol
+   * is required. */
+  lowerFsSyncValue(member: string, loc: SrcLoc): IrExpr {
+    return {
+      kind: "libCall",
+      fn: "fs.callbackValue",
+      args: [
+        { kind: "strLit", value: member, type: STRING, loc },
+        numLit(FS_SYNC_VALUE_LENGTHS[member] ?? 0, loc),
+      ],
+      type: DYN,
+      loc,
+    };
+  }
+
+  /** fs.existsSync as a value: the checked-dynamic function that answers
+   * false for every invalid path type (Node's DEP0187 report, whose unit
+   * only this value links), against the same probe the direct call runs. */
+  lowerFsExistsSyncValue(loc: SrcLoc): IrExpr {
+    const fnName = "%builtin.fs.existsSync";
+    if (!this.builtinCallableValueFns.has(fnName)) {
+      this.builtinCallableValueFns.set(fnName, fnName);
+      const path = { localId: "path", name: "path", type: DYN };
+      this.liftedFns.push({
+        name: fnName,
+        params: [path],
+        returnType: DYN,
+        locals: [{ id: path.localId, name: path.name, type: path.type, mutable: false }],
+        loc,
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "dynFrom",
+              value: {
+                kind: "libCall",
+                fn: "fs.existsSyncValue",
+                args: [{ kind: "varRef", localId: "path", type: DYN, loc }],
+                type: BOOL,
+                loc,
+              },
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+        ],
+      });
+    }
+    return {
+      kind: "dynFrom",
+      value: {
+        kind: "closure",
+        fnName,
+        captures: [],
+        type: { kind: "func", params: [DYN], ret: DYN },
+        loc,
+      },
+      fnName: "existsSync",
+      fnLength: 1,
+      type: DYN,
+      loc,
+    };
+  }
+
+  /** fs.createReadStream/createWriteStream as a value: the checked-dynamic
+   * function that builds the same runtime stream the direct call does (the
+   * Signal spelling, since an untyped options value may carry one) and
+   * hands it out as the stream's checked-dynamic view. */
+  lowerFsStreamFactoryValue(member: "createReadStream" | "createWriteStream", loc: SrcLoc): IrExpr {
+    const fnName = `%builtin.fs.${member}`;
+    const readable = member === "createReadStream";
+    const libFn = readable ? "fs.createReadStreamSignal" : "fs.createWriteStreamSignal";
+    if (!this.builtinCallableValueFns.has(fnName)) {
+      this.builtinCallableValueFns.set(fnName, fnName);
+      const streamType: IrType = {
+        kind: "object",
+        className: readable ? "%Readable" : "%Writable",
+      };
+      const params = ["path", "options"].map((id) => ({ localId: id, name: id, type: DYN }));
+      this.liftedFns.push({
+        name: fnName,
+        params,
+        returnType: DYN,
+        locals: params.map((p) => ({ id: p.localId, name: p.name, type: p.type, mutable: false })),
+        loc,
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "dynFrom",
+              value: {
+                kind: "libCall",
+                fn: libFn,
+                args: [
+                  { kind: "varRef", localId: "path", type: DYN, loc },
+                  { kind: "varRef", localId: "options", type: DYN, loc },
+                ],
+                type: streamType,
+                loc,
+              },
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+        ],
+      });
+    }
+    return {
+      kind: "dynFrom",
+      value: {
+        kind: "closure",
+        fnName,
+        captures: [],
+        type: { kind: "func", params: [DYN, DYN], ret: DYN },
+        loc,
+      },
+      fnName: member,
+      fnLength: 2,
       type: DYN,
       loc,
     };

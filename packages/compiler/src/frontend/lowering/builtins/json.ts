@@ -65,7 +65,14 @@ function typeTouchesExtendedRecord(lowerer: Lowerer, type: IrType): boolean {
       if (seenRecords.has(t.shapeId)) return false;
       seenRecords.add(t.shapeId);
       const shape = lowerer.shapes.get(t.shapeId);
-      return shape?.fields.some((field) => visit(field.type)) ?? false;
+      if (shape === undefined) return false;
+      // An index signature's overflow holds values the writer serializes
+      // after the declared fields: an extended record among them needs the
+      // runtime walk too, not only one reachable through a declared field.
+      return (
+        shape.fields.some((field) => visit(field.type)) ||
+        (shape.indexValue !== undefined && visit(shape.indexValue))
+      );
     }
     if (t.kind === "array") return visit(t.elem);
     if (t.kind === "union") {

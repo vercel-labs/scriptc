@@ -2026,9 +2026,98 @@ export function lowerHttpReqHeaderWriteValue(
   };
 }
 
-/** `req.headers.x op= value` over a header: read the member through its
- * ordinary read lowering, combine with the right side, and store through
- * the same header write. Null when the target is not a header member. */
+/** A header target whose receiver and computed key are lowered once and
+ * held: a compound or short-circuit assignment reads and stores through
+ * one evaluation, as Node evaluates the reference once, so a side-effecting
+ * target cannot read one header and write another. */
+export interface HeldHttpReqHeader {
+  /** The receiver and computed-key declarations, in evaluation order. */
+  readonly stmts: readonly IrStmt[];
+  /** The member read over the held receiver and key. */
+  readonly read: IrExpr;
+  /** The member store over the held receiver and key. */
+  readonly write: (value: IrExpr) => IrStmt;
+}
+
+/** Holds the receiver and computed key of a header member, and answers its
+ * read and store over them. Null when the target is not a header member. */
+export function holdHttpReqHeaderTarget(
+  lowerer: Lowerer,
+  target: HttpReqHeaderTarget,
+  loc: SrcLoc,
+): HeldHttpReqHeader | null {
+  if (!isHttpReqHeaderTarget(lowerer, target)) return null;
+  const recv = (target.expression as ts.PropertyAccessExpression).expression;
+  const receiver = coerceToHandle(lowerer, recv, HTTPREQ_T);
+  if (receiver.type.kind !== "httpReq") return null;
+  const key = httpReqHeaderKey(lowerer, target, loc);
+  const recvLocal = lowerer.declareHiddenLocal("%headerReq", HTTPREQ_T);
+  const recvRef = (): IrExpr => varRef(recvLocal.id, HTTPREQ_T, loc);
+  const stmts: IrStmt[] = [{ kind: "varDecl", localId: recvLocal.id, init: receiver, loc }];
+  let keyRef: () => IrExpr;
+  if (key.kind === "strLit") {
+    // A dot name or a literal key: nothing to evaluate again.
+    keyRef = () => key;
+  } else {
+    const keyLocal = lowerer.declareHiddenLocal("%headerName", STRING);
+    stmts.push({ kind: "varDecl", localId: keyLocal.id, init: key, loc });
+    keyRef = () => varRef(keyLocal.id, STRING, loc);
+  }
+  const list = isSetCookieRead(lowerer, target, "headers", key);
+  const type = list ? lowerer.withUndefinedArm(arrayOf(STRING)) : lowerer.envValueType();
+  const read: IrExpr = {
+    kind: "ternary",
+    cond: {
+      kind: "libCall",
+      fn: "http.reqHasHeadersOverride",
+      args: [recvRef()],
+      type: BOOL,
+      loc,
+    },
+    then: lowerer.coerceInto(
+      target,
+      {
+        kind: "dynKeyGet",
+        key: keyRef(),
+        value: {
+          kind: "libCall",
+          fn: "http.reqHeadersOverride",
+          args: [recvRef()],
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      },
+      type,
+    ),
+    else_: {
+      kind: "libCall",
+      fn: list ? "http.reqHeaderValues" : "http.reqHeader",
+      args: [recvRef(), keyRef()],
+      type,
+      loc,
+    },
+    type,
+    loc,
+  };
+  const write = (value: IrExpr): IrStmt => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "http.reqSetHeaderName",
+      args: [recvRef(), keyRef(), lowerer.coerceToExpected(value, DYN)],
+      type: VOID,
+      loc,
+    },
+    loc,
+  });
+  return { stmts, read, write };
+}
+
+/** `req.headers.x op= value` over a header: hold the target's receiver and
+ * key, read the member, combine with the right side, and store through the
+ * same held target. Null when the target is not a header member. */
 export function lowerHttpReqHeaderCompoundValue(
   lowerer: Lowerer,
   target: HttpReqHeaderTarget,
@@ -2036,19 +2125,18 @@ export function lowerHttpReqHeaderCompoundValue(
   rhsNode: ts.Expression,
   loc: SrcLoc,
 ): IrExpr | null {
-  if (!isHttpReqHeaderTarget(lowerer, target)) return null;
-  const stmts: IrStmt[] = [];
+  const held = holdHttpReqHeaderTarget(lowerer, target, loc);
+  if (held === null) return null;
+  const stmts: IrStmt[] = [...held.stmts];
   const save = (value: IrExpr, name: string): IrExpr => {
     const local = lowerer.declareHiddenLocal(name, value.type);
     stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
     return varRef(local.id, value.type, loc);
   };
-  const old = save(lowerer.coerceToExpected(lowerer.lowerExpr(target), DYN), "%headerOld");
+  const old = save(lowerer.coerceToExpected(held.read, DYN), "%headerOld");
   const right = save(lowerer.coerceToExpected(lowerer.lowerExpr(rhsNode), DYN), "%headerRhs");
   const result = save(dynCompoundValue(op, old, right, loc), "%headerResult");
-  const write = lowerHttpReqHeaderWriteValue(lowerer, target, () => result, loc);
-  if (write === null) return null;
-  stmts.push(write);
+  stmts.push(held.write(result));
   return { kind: "seqExpr", stmts, result, type: DYN, loc };
 }
 

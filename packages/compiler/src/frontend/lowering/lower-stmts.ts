@@ -344,6 +344,7 @@ import {
   lowerClassStaticRead,
   fenceStaticAccessorUpdate,
   staticAccessorWrite,
+  staticAccessorWriteValue,
   staticReceiverClass,
   superConditionLead,
 } from "./lower-classes.js";
@@ -1710,6 +1711,45 @@ export function forOfElementAssign(
         loc,
       );
       if (header !== null) return header;
+    }
+    // `for (C.#x of values)` and a static accessor: a static member named
+    // through the declaring class's own name writes the field's module
+    // global or runs its setter, as a plain `C.x = v` does. The string-keyed
+    // fallback below would write a member called "#x" instead of the field.
+    if (ts.isPropertyAccessExpression(target) && !target.questionDotToken) {
+      const info = lowerer.exactClassOfReceiver(target.expression);
+      if (info) {
+        const found = lowerer.findStaticOn(info, target.name.text);
+        if (found?.field !== undefined) {
+          if (found.declarer !== info)
+            lowerer.unsupported(
+              "SC1090",
+              target,
+              `assigning the inherited static '${target.name.text}' through a subclass name (JS creates an OWN property on the subclass — assign through '${found.declarer.def.jsName ?? found.declarer.def.name}' instead)`,
+            );
+          if (found.field.readonly)
+            lowerer.unsupported(
+              "SC1090",
+              target,
+              `assigning the readonly static '${target.name.text}'`,
+            );
+          return {
+            kind: "assign",
+            localId: found.field.globalId,
+            value: lowerer.coerceInto(target, elem, found.field.type),
+            loc,
+          };
+        }
+        const viaSetter = staticAccessorWriteValue(
+          lowerer,
+          info,
+          target.name.text,
+          elem,
+          target.expression,
+          loc,
+        );
+        if (viaSetter) return { kind: "exprStmt", expr: viaSetter, loc };
+      }
     }
     const field = ts.isPropertyAccessExpression(target)
       ? lowerer.fieldTarget(target)

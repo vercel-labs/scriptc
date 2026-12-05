@@ -1,7 +1,21 @@
 // Every assignment spelling of an IncomingMessage headers member stores
 // through the headers object Node mutates: plain dot, destructuring patterns,
 // compound assignment and the short-circuit forms, dot and bracket alike.
-import { createServer, request } from "node:http";
+import { createServer, request, type IncomingMessage } from "node:http";
+
+// A side-effecting receiver and computed key: a compound or short-circuit
+// write evaluates each once, so the header read and the header stored are
+// the same one.
+let receiverCalls = 0;
+let keyCalls = 0;
+function getReq(req: IncomingMessage): IncomingMessage {
+  receiverCalls += 1;
+  return req;
+}
+function missingKey(): string {
+  keyCalls += 1;
+  return "m" + keyCalls;
+}
 
 const server = createServer((req, res) => {
   req.headers.plain = "v1";
@@ -29,6 +43,19 @@ const server = createServer((req, res) => {
   console.log("falsey", req.headers.falsey);
   console.log("fresh", req.headers.fresh);
   console.log("el", req.headers["el"]);
+
+  req.headers.h1 = "one";
+  getReq(req).headers.h1 += "!";
+  console.log("same-receiver", req.headers.h1, receiverCalls);
+
+  req.headers[missingKey()] += "-";
+  console.log("same-key", req.headers.m1, req.headers.m2, keyCalls);
+
+  getReq(req).headers.h3 ??= "fresh";
+  console.log("short-receiver", req.headers.h3, receiverCalls);
+
+  req.headers[missingKey()] ??= "made";
+  console.log("short-key", req.headers.m2, req.headers.m3, keyCalls);
 
   res.end("ok");
 });

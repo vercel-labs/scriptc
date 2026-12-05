@@ -227,6 +227,7 @@ import {
   deferredProbeReadAccess,
   erasedRecordOperand,
   lowerErasedRecordOperand,
+  narrowErasedRecordValue,
   nullishMutationMessage,
 } from "./asserted-receiver.js";
 import { lowerRecordInheritedMember } from "../record-inherited.js";
@@ -8202,20 +8203,39 @@ export function lowerAnyAssertedUndeclaredWrite(
   const erased = anyAssertedRecordOperand(lowerer, access.expression);
   if (erased === null) return null;
   const loc = locOf(access);
-  const obj = lowerErasedRecordOperand(
+  const operandLoc = locOf(erased.operand);
+  const operand = lowerer.lowerExpr(erased.operand);
+  // Node evaluates the receiver's value, then the right-hand side, and only
+  // the property write needs an object, so a nullish receiver throws after
+  // the value's side effects ran and cannot replace its exception. Hold the
+  // receiver, hold the value, and narrow the receiver at the write.
+  const receiver = lowerer.declareHiddenLocal("%assertedTarget", operand.type);
+  const obj = narrowErasedRecordValue(
     lowerer,
-    erased,
+    varRef(receiver.id, operand.type, operandLoc),
+    operandLoc,
     nullishMutationMessage(access, access.name.text),
   );
   if (obj === null) return null;
+  const value = lowerer.lowerExprExpecting(right, DYN);
+  const held = lowerer.declareHiddenLocal("%assertedValue", value.type);
   return {
-    kind: "libCall",
-    fn: "dyn.keySet",
-    args: [
-      lowerer.coerceToExpected(obj, DYN),
-      { kind: "strLit", value: access.name.text, type: STRING, loc },
-      lowerer.lowerExprExpecting(right, DYN),
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: receiver.id, init: operand, loc },
+      { kind: "varDecl", localId: held.id, init: value, loc },
     ],
+    result: {
+      kind: "libCall",
+      fn: "dyn.keySet",
+      args: [
+        lowerer.coerceToExpected(obj, DYN),
+        { kind: "strLit", value: access.name.text, type: STRING, loc },
+        varRef(held.id, value.type, loc),
+      ],
+      type: VOID,
+      loc,
+    },
     type: VOID,
     loc,
   };

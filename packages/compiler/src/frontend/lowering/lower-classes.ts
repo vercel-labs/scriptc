@@ -8342,6 +8342,37 @@ export function staticAccessorWrite(
   };
 }
 
+/** staticAccessorWrite over a value that is already lowered (a for-of
+ * head's element): the setter takes it converted to its parameter type. */
+export function staticAccessorWriteValue(
+  lowerer: Lowerer,
+  receiver: ClassInfo,
+  name: string,
+  value: IrExpr,
+  site: ts.Node,
+  loc: SrcLoc,
+): IrExpr | null {
+  const accessor = findStaticAccessorOn(receiver, name);
+  if (!accessor) return null;
+  if (!accessor.set) {
+    lowerer.unsupported(
+      "SC1090",
+      site,
+      `assigning the static '${name}' of class '${accessor.declarer.def.jsName ?? accessor.declarer.def.name}', which declares a getter and no setter (a TypeError in JavaScript)`,
+    );
+  }
+  const target = staticMethodFunctionFor(lowerer, site, receiver, `set:${name}`);
+  if (!target) return null;
+  if (!target.receiverDependent) lowerer.noteEdge(target.fn);
+  return {
+    kind: "call",
+    callee: target.fn,
+    args: [lowerer.coerceToExpected(value, target.params[0]!.type)],
+    type: target.ret,
+    loc,
+  };
+}
+
 /** The nearest GENERIC static declaration of `name` at/above `info` —
  * findStaticOn's twin over the genericStatics tables. */
 export function findGenericStaticOn(

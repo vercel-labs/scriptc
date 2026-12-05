@@ -43,7 +43,7 @@ import {
   typeofAnswerOf,
 } from "../lower-exprs.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
-import { isJsSourceFile, isNodeEsmFile } from "../../program.js";
+import { isJsSourceFile, isNodeEsmFile, locOf } from "../../program.js";
 import { isSafeToDiscard, isSafeToRepeat } from "./evaluation-safety.js";
 import { varRef } from "../../../ir/build.js";
 import { isExecExceptionType, refuseExecExceptionCode } from "../builtins/errors.js";
@@ -770,13 +770,27 @@ export function withCycleBindingRead(
 ): IrExpr {
   if (lowerer.cycleInitFlags.size === 0) return answer;
   const tested = withoutParenthesesTypeWrappers(operand);
-  if (!ts.isIdentifier(tested)) return answer;
-  const symbol = lowerer.resolveValueSymbol(tested);
+  // A module namespace member read (`typeof ns.member`) reads the
+  // exporter's live binding exactly as the bare identifier does; a
+  // re-export can spell it differently, so the read carries the member's
+  // own location for the ReferenceError's name.
+  let binding: ts.Identifier;
+  let readLoc = loc;
+  if (ts.isIdentifier(tested)) binding = tested;
+  else if (
+    ts.isPropertyAccessExpression(tested) &&
+    tested.questionDotToken === undefined &&
+    ts.isIdentifier(tested.name)
+  ) {
+    binding = tested.name;
+    readLoc = locOf(binding);
+  } else return answer;
+  const symbol = lowerer.resolveValueSymbol(binding);
   const global = symbol === null ? undefined : lowerer.globalsBySymbol.get(symbol);
   if (global === undefined || !lowerer.cycleInitFlags.has(global.id)) return answer;
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: varRef(global.id, global.type, loc), loc }],
+    stmts: [{ kind: "exprStmt", expr: varRef(global.id, global.type, readLoc), loc: readLoc }],
     result: answer,
     type: answer.type,
     loc,

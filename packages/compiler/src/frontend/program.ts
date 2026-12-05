@@ -5235,7 +5235,7 @@ function selfImportTdzFences7(
         node !== bindingName &&
         node.text === bindingName.text &&
         ts.tokenStartOfNode(node) < end &&
-        !insideFunction(node) &&
+        (!insideFunction(node) || evaluatesDuringClassDefinition7(node)) &&
         checker.getSymbolAtLocation(node) === sym
       ) {
         fence(node, bindingName.text);
@@ -5261,12 +5261,18 @@ function selfImportTdzFences7(
         ts.isIdentifier(node.expression) &&
         node.expression.text === nsName.text &&
         ts.isIdentifier(node.name) &&
-        !insideFunction(node) &&
+        (!insideFunction(node) || evaluatesDuringClassDefinition7(node)) &&
         checker.getSymbolAtLocation(node.expression) === nsSym
       ) {
         const memberSym = checker.getSymbolAtLocation(node.name);
         if (memberSym !== undefined) {
-          const end = tdzEndOf(memberSym);
+          // A re-exported name (`export { late as renamed }`) answers the
+          // ALIAS symbol; the TDZ horizon is the re-exported declaration's.
+          const target =
+            (memberSym.flags & ts.SymbolFlags.Alias) !== 0
+              ? checker.getAliasedSymbol(memberSym)
+              : memberSym;
+          const end = tdzEndOf(target);
           if (end !== null && ts.tokenStartOfNode(node) < end)
             fence(node.expression, `${nsName.text}.${node.name.text}`);
         }
@@ -5315,6 +5321,242 @@ function nsBindingUsesAreBareStatements7(
   };
   visit(sf);
   return bareOnly;
+}
+
+/** True when every reference to the namespace-import binding `nsName`
+ * (outside its own declaration) is a shape the exact cycle initialization
+ * can model: a bare expression statement (the lowering is Node's no-op) or
+ * a plain member READ `ns.member` (an identifier member, no optional
+ * chain, not a write or `delete`). The lowering of a member read resolves
+ * to the exporting module's live binding — exactly Node's namespace-object
+ * property read — so the cycle's initialization checks apply at the read.
+ * Any other use (the namespace object as a value, a computed or optional
+ * access, a write, a member read in a position the lowering may fold from
+ * the member's type, like a computed key or an `in` operand) has no such
+ * checked lowering and keeps the SC1016 fence. A self-import's references
+ * all live in the importing file, so one file-local scan answers
+ * completely. */
+/** The call an immediately invoked function runs at: `(function(){…})()`,
+ * `(() => …)()`, and the `.call`/`.apply` spellings. Null when the function
+ * is a binding or an argument, which runs later (or elsewhere). */
+function immediatelyInvokedCallOf7(fn: ts.Node): ts.CallExpression | null {
+  let value: ts.Node = fn;
+  let parent = value.parent;
+  while (
+    parent !== undefined &&
+    (ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isSatisfiesExpression(parent) ||
+      ts.isNonNullExpression(parent))
+  ) {
+    value = parent;
+    parent = value.parent;
+  }
+  if (parent !== undefined && ts.isCallExpression(parent) && parent.expression === value)
+    return parent;
+  // `(function(){ … }).call(this)` and `.apply(...)` run at that call.
+  if (
+    parent !== undefined &&
+    ts.isPropertyAccessExpression(parent) &&
+    parent.expression === value &&
+    ts.isIdentifier(parent.name) &&
+    (parent.name.text === "call" || parent.name.text === "apply")
+  ) {
+    const call = parent.parent;
+    if (call !== undefined && ts.isCallExpression(call) && call.expression === parent) return call;
+  }
+  return null;
+}
+
+/** The call a function is an ARGUMENT of: a callback may run synchronously
+ * there (`[0].map(() => ns.C)`), and the analysis cannot prove it does not,
+ * so the read is judged by the call's own position. */
+function argumentCallOf7(fn: ts.Node): ts.CallExpression | ts.NewExpression | null {
+  let value: ts.Node = fn;
+  let parent = value.parent;
+  while (
+    parent !== undefined &&
+    (ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isSatisfiesExpression(parent) ||
+      ts.isNonNullExpression(parent))
+  ) {
+    value = parent;
+    parent = value.parent;
+  }
+  if (
+    parent !== undefined &&
+    (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
+    parent.arguments !== undefined &&
+    parent.arguments.nodes.some((arg) => (arg as ts.Node) === value)
+  )
+    return parent;
+  return null;
+}
+
+/** Whether a static method of a class is called from the class's own static
+ * initialization (`static x = this.init()` / `Class.init()`), so a read in
+ * its body runs while the class is still being defined. */
+function staticMethodRunsDuringDefinition7(fn: ts.Node): boolean {
+  if (
+    !ts.isMethodDeclaration(fn) ||
+    (ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Static) === 0 ||
+    fn.name === undefined ||
+    !ts.isIdentifier(fn.name)
+  )
+    return false;
+  const owner = fn.parent;
+  if (!ts.isClassDeclaration(owner) && !ts.isClassExpression(owner)) return false;
+  const methodName = fn.name.text;
+  let called = false;
+  const visit = (node: ts.Node): void => {
+    if (called) return;
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const callee = node.expression;
+      if (ts.isIdentifier(callee.name) && callee.name.text === methodName) {
+        const receiver = withoutParenthesesTypeWrappers(callee.expression);
+        if (
+          receiver.kind === ts.SyntaxKind.ThisKeyword ||
+          (owner.name !== undefined &&
+            ts.isIdentifier(receiver) &&
+            receiver.text === owner.name.text)
+        )
+          called = true;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const member of owner.members.nodes) {
+    if (ts.isClassStaticBlockDeclaration(member)) visit(member);
+    else if (
+      ts.isPropertyDeclaration(member) &&
+      (ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) !== 0
+    )
+      visit(member);
+  }
+  return called;
+}
+
+/** Whether `node` evaluates while its class is being DEFINED: a static
+ * field initializer, a static block, a computed member name, a heritage
+ * clause or a decorator. The class's own binding is not initialized yet
+ * then (Node throws its temporal-dead-zone ReferenceError), and a namespace
+ * read there has no checked lowering, so it keeps the fence exactly like
+ * the direct read does. A method, accessor, constructor, instance field
+ * initializer or a function that is not immediately invoked runs later and
+ * stays admitted — except that an immediately invoked function runs at its
+ * call, and a static method the class's own static initialization calls
+ * runs then too, so both are judged by where they run. */
+export function evaluatesDuringClassDefinition7(node: ts.Node): boolean {
+  let current: ts.Node = node;
+  while (current.parent !== undefined) {
+    const p = current.parent;
+    if (ts.isFunctionLike(p)) {
+      const call = immediatelyInvokedCallOf7(p);
+      if (call !== null) {
+        current = call;
+        continue;
+      }
+      if (staticMethodRunsDuringDefinition7(p)) return true;
+      // A callback handed to a call in a definition-time position may run
+      // synchronously there, which no static analysis can rule out.
+      const callbackCall = argumentCallOf7(p);
+      if (callbackCall !== null) {
+        current = callbackCall;
+        continue;
+      }
+      return false;
+    }
+    if (ts.isClassStaticBlockDeclaration(p)) return true;
+    if (ts.isPropertyDeclaration(p))
+      return (ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Static) !== 0;
+    if (ts.isHeritageClause(p) || ts.isDecorator(p)) return true;
+    if (ts.isClassDeclaration(p) || ts.isClassExpression(p)) return false;
+    current = p;
+  }
+  return false;
+}
+
+function nsBindingUsesAreCycleReads7(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  nsName: ts.Identifier,
+): boolean {
+  // The positions the lowering may resolve from the member's type instead
+  // of reading its storage (a computed key, an `in` left operand, an
+  // element key): a cycle read there would skip the initialization check,
+  // so those keep the fence, exactly as the same direct use does.
+  const foldableAccess = (access: ts.Node): boolean => {
+    let child: ts.Node = access;
+    for (let p: ts.Node | undefined = access.parent; p !== undefined; p = p.parent) {
+      if (
+        ts.isParenthesizedExpression(p) ||
+        ts.isAsExpression(p) ||
+        ts.isSatisfiesExpression(p) ||
+        ts.isNonNullExpression(p)
+      ) {
+        child = p;
+        continue;
+      }
+      // A member chain keeps the position of its outermost access: `x[ns.a.b]`
+      // and `[ns.a.b]` fold the whole chain.
+      if (
+        (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) &&
+        p.expression === child
+      ) {
+        child = p;
+        continue;
+      }
+      if (ts.isElementAccessExpression(p)) return p.argumentExpression === child;
+      if (ts.isComputedPropertyName(p)) return true;
+      // A template substitution stringifies the value from its type.
+      if (ts.isTemplateSpan(p) || ts.isTemplateExpression(p)) return true;
+      if (ts.isBinaryExpression(p))
+        return p.operatorToken.kind === ts.SyntaxKind.InKeyword && p.left === child;
+      return false;
+    }
+    return false;
+  };
+  const checker = program.getTypeChecker();
+  const bindingSym = checker.getSymbolAtLocation(nsName);
+  if (bindingSym === undefined) return false;
+  checker.prefetchSymbolNodesExact(identifierOccurrences7(sf, nsName.text));
+  let readsOnly = true;
+  const visit = (node: ts.Node): void => {
+    if (!readsOnly) return;
+    if (
+      ts.isIdentifier(node) &&
+      node !== nsName &&
+      node.text === nsName.text &&
+      checker.getSymbolAtLocation(node) === bindingSym
+    ) {
+      const parent = node.parent;
+      const bare =
+        parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === node;
+      const memberRead =
+        parent !== undefined &&
+        ts.isPropertyAccessExpression(parent) &&
+        parent.expression === node &&
+        parent.questionDotToken === undefined &&
+        ts.isIdentifier(parent.name) &&
+        !inTypePosition7(node) &&
+        !foldableAccess(parent) &&
+        !evaluatesDuringClassDefinition7(parent) &&
+        !isJsWriteTarget7(parent) &&
+        !(
+          parent.parent !== undefined &&
+          ts.isDeleteExpression(parent.parent) &&
+          parent.parent.expression === parent
+        );
+      if (!bare && !memberRead) {
+        readsOnly = false;
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return readsOnly;
 }
 
 /* ── benign-cycle admission ──────────────────────────────────────────────
@@ -6842,11 +7084,7 @@ function exactCycleRefusal7(
       ) {
         const dep = targetOf(stmt);
         const nsName = stmt.importClause.namedBindings.name;
-        if (
-          dep !== null &&
-          members.has(dep) &&
-          !nsBindingUsesAreBareStatements7(program, m, nsName)
-        ) {
+        if (dep !== null && members.has(dep) && !nsBindingUsesAreCycleReads7(program, m, nsName)) {
           return `the namespace import '${nsName.text}' at ${lineOf(stmt)} names a module of the cycle`;
         }
       }
@@ -6891,6 +7129,17 @@ export interface CycleEarlyBinding {
   /** The local name each importing file gives the binding when it differs
    * from the declared one, by file name: Node's ReferenceError names it. */
   localNames?: ReadonlyMap<string, string>;
+  /** The property each namespace member reference spells, by reference
+   * position (referenceNameKeyOf): Node's namespace read reports the
+   * EXPORTED property name, which a re-export can differ from both the
+   * declared name and any local import name. */
+  referenceNames?: ReadonlyMap<string, string>;
+}
+
+/** The key of a reference in CycleEarlyBinding.referenceNames: the file and
+ * the reference's start offset (identifiers do not overlap there). */
+export function referenceNameKeyOf(file: string, start: number): string {
+  return `${file}\0${start}`;
 }
 
 /** Every binding of the program's exactly-initialized cycles that can be
@@ -6920,6 +7169,28 @@ export function cycleEarlyBindings(
   const bindings = computeCycleEarlyBindings7(program, entry, order, singleRoot, exact);
   program.analysis.cycleEarlyBindings = { key, bindings };
   return bindings;
+}
+
+/** Add every exported property name of `sf` to `add`: a namespace member
+ * reference spells the EXPORTED name, which a re-export can differ from the
+ * declaration's (`export { x as y }`). Symbol resolution still decides
+ * which name is a candidate binding. */
+function addExportedNames7(sf: ts.SourceFile, add: (name: string) => void): void {
+  for (const stmt of sf.statements.nodes) {
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.isTypeOnly) continue;
+      const clause = stmt.exportClause;
+      if (clause !== undefined && ts.isNamedExports(clause))
+        for (const el of clause.elements.nodes) if (!el.isTypeOnly) add(el.name.text);
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      add("default");
+    } else if (
+      (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) &&
+      (ts.getCombinedModifierFlags(stmt) & ts.ModifierFlags.Default) !== 0
+    ) {
+      add("default");
+    }
+  }
 }
 
 function computeCycleEarlyBindings7(
@@ -7039,6 +7310,7 @@ function computeCycleEarlyBindings7(
             deferredFolded: null,
             folded: null,
             localNames: new Map(),
+            referenceNames: new Map(),
           });
           names.add(name.text);
         }
@@ -7046,6 +7318,12 @@ function computeCycleEarlyBindings7(
       }
     });
     if (candidates.size === 0) continue;
+    // A namespace-import member read spells the EXPORTED name, which a
+    // re-export can differ from the declaration's (`export { x as y }`):
+    // include every exported name so the scan below resolves those member
+    // references too (the symbol resolution still decides which one is a
+    // candidate).
+    for (const sf of evaluation) addExportedNames7(sf, (name) => names.add(name));
     const rankOf = new Map(evaluation.map((m, i) => [m, i] as const));
     // References: every identifier spelled like a candidate or like a
     // local name the file imports one under (`import { x as y }`, a
@@ -7103,6 +7381,17 @@ function computeCycleEarlyBindings7(
           ref.end <= c.end
         )
           continue;
+        // A namespace member reference reports the EXPORTED property name,
+        // not the declaring binding: `ns.alias` for `export { x as alias }`
+        // (or a re-export chain) throws "Cannot access 'alias'", exactly
+        // what the namespace object's property is spelled.
+        if (
+          ref.parent !== undefined &&
+          ts.isPropertyAccessExpression(ref.parent) &&
+          ref.parent.name === ref
+        ) {
+          c.referenceNames.set(referenceNameKeyOf(sf.fileName, ts.tokenStartOfNode(ref)), ref.text);
+        }
         const foldable = foldablePosition7(ref);
         if (inDeferredPosition7(ref)) {
           if (c.exposed && c.deferredReference === null) c.deferredReference = ref;
@@ -7149,6 +7438,7 @@ function computeCycleEarlyBindings7(
         ...(c.folded !== null ? { folded: c.folded } : {}),
         settled,
         ...(c.localNames.size > 0 ? { localNames: c.localNames } : {}),
+        ...(c.referenceNames.size > 0 ? { referenceNames: c.referenceNames } : {}),
       });
     }
   }
@@ -7236,6 +7526,8 @@ interface CycleCandidate7 {
    * time from the binding's type (a property key, a `typeof` operand). */
   folded: ts.Identifier | null;
   localNames: Map<string, string>;
+  /** Namespace member references and the exported property they spell. */
+  referenceNames: Map<string, string>;
 }
 
 /** For one import cycle with a static evaluation order: the first deferred
@@ -7323,12 +7615,14 @@ function cycleReachedDeferredReferences7(
     innerNames.push(unit.name);
     unitsBySymbol.set(symbol, [...(unitsBySymbol.get(symbol) ?? []), unit]);
   }
-  // The identifier texts worth resolving: declared names, and the local
-  // names of imports (named, default and namespace) in cycle members.
+  // The identifier texts worth resolving: declared names, the local names
+  // of imports (named, default and namespace) in cycle members, and every
+  // exported name a namespace member read can spell.
   const names = new Set<string>();
   for (const c of candidates.values()) names.add(c.name.text);
   for (const name of storedNames) names.add(name.text);
   for (const name of innerNames) names.add(name.text);
+  for (const sf of evaluation) addExportedNames7(sf, (name) => names.add(name));
   for (const sf of evaluation) {
     for (const stmt of sf.statements.nodes) {
       if (!ts.isImportDeclaration(stmt) || stmt.importClause === undefined) continue;

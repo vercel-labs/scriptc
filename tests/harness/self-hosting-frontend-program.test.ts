@@ -298,7 +298,10 @@ function verify(reports: Report[]): void {
     "safe-cycle/first.ts",
     "safe-cycle/main.ts",
   ]);
-  expect(get("unsafe-cycle").diagnostics.some((d) => d.code === "SC1016")).toBe(true);
+  // The cycle's top-level namespace read is admitted by the exact
+  // initialization rule: it lowers to the exporter's live binding with an
+  // initialization check that throws Node's ReferenceError at run time.
+  expect(get("unsafe-cycle").diagnostics).toEqual([]);
   expect(get("commonjs").order).toEqual([
     "commonjs/leaf.cjs",
     "commonjs/left.cjs",

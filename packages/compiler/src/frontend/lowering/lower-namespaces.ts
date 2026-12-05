@@ -1253,6 +1253,14 @@ export function fenceEarlyNsMemberRef(
   memberSym: ts.Symbol,
 ): void {
   if (!initExecutingPosition(access)) return;
+  // A MODULE namespace member read (`import * as ns; ns.member`) observes
+  // the module's initialization state, not a namespace body's source
+  // order: the exported binding is the exporter's own storage, and the
+  // import-cycle and module early-binding passes check it exactly when the
+  // read can run before its declaration. The fence below would misread a
+  // member the receiver re-exports from the reading file as a same-file
+  // namespace-body order violation.
+  if (moduleNsSourceFileOf(lowerer, access.expression) !== null) return;
   const sf = ts.getSourceFileOfNode(access);
   const refStart = ts.tokenStartOfNode(access);
   const memberStart = earliestSameFileDeclStart(lowerer, memberSym, sf);

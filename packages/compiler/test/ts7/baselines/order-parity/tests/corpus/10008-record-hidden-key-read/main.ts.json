@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10008-record-hidden-key-read/hidden.mjs",
+  "<repo>/tests/corpus/10008-record-hidden-key-read/main.ts"
+ ],
+ "diags": []
+}

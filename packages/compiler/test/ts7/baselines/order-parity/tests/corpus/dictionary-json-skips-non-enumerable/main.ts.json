@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dictionary-json-skips-non-enumerable/hidden.mjs",
+  "<repo>/tests/corpus/dictionary-json-skips-non-enumerable/main.ts"
+ ],
+ "diags": []
+}

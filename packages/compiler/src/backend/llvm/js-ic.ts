@@ -64,6 +64,12 @@ type Host = LlvmEmitterContext;
 /** Words of one ScrJsIc record. */
 export const JS_IC_WORDS = 21;
 
+/** The site's record address: the record itself, or in table mode its place
+ * in the per-thread table of the site's source file (emitter.jsIcPointer). */
+function sitePointer(host: Host): string {
+  return host.jsIcPointer(host.jsIcSite());
+}
+
 /** The cache site a call is, when it is emitted in a dynamic-tier function
  * of a 64-bit target. */
 export function jsIcSiteOf(host: Host, e: ExprOf<"call">): JsIcSite | null {
@@ -1142,7 +1148,7 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const B = host.B;
   const receiver = emitBorrowedInput(host, e.args[0]!);
   const name = keyString(host, key, e);
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const object = B.newLabel("icg.obj");
   const probe = B.newLabel("icg.probe");
   const slow = B.newLabel("icg.slow");
@@ -1310,7 +1316,7 @@ function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const grouped = emitGroupedSet(host, e, callee, receiver, word, value);
   if (grouped !== null) return grouped;
   const name = keyString(host, key, e);
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const object = B.newLabel("ics.obj");
   const probe = B.newLabel("ics.probe");
   const slow = B.newLabel("ics.slow");
@@ -1581,7 +1587,7 @@ function emitKeyed(host: Host, e: ExprOf<"call">, callee: IrFunction): LlValue {
   const keyExpr = e.args[1]!;
   const numeric = numberKey(host, keyExpr);
   const key = numeric === null ? emitBorrowedInput(host, keyExpr) : null;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const array = B.newLabel("ick.arr");
   const number = B.newLabel("ick.num");
   const probe = B.newLabel("ick.probe");
@@ -1852,7 +1858,7 @@ function emitNamedSet(
  * scr_dyn_key_set. The key and value are borrowed. */
 export function emitJsIcLiteralMember(host: Host, obj: string, key: string, value: string): void {
   const B = host.B;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   host.declare(`declare zeroext i1 @${LITERAL_PROBE}(ptr, ptr, ptr, ptr)`);
   const done = B.tmp();
   B.line(
@@ -1874,7 +1880,7 @@ export function emitJsIcLiteralMember(host: Host, obj: string, key: string, valu
 export function emitJsIcMethod(host: Host, e: ExprOf<"dynInvoke">, receiver: string): string {
   const B = host.B;
   const method = e.method;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const name = keyString(host, method, e);
   host.declare(`declare ptr @scr_js_load_probe(ptr, ptr, ptr)`);
   const prepare =

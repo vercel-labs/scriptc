@@ -13,4 +13,13 @@ export const streamNeverThrow: readonly IrLibFn[] = [
   "stream.childResume",
   "stream.childIsPaused",
   "stream.childFlowing",
+  // propertyIsEnumerable's probe reads the hook state's own descriptor
+  // flag: no getter runs and no program code is entered.
+  "stream.hookEnumerable",
+  // Storing a constructor option's callable hook retains a value the
+  // program already holds.
+  "stream.setHookValue",
+  // Storing a method-shorthand option's function value retains a value the
+  // program already holds.
+  "stream.setHookShadow",
 ];

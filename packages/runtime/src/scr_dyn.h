@@ -1877,6 +1877,16 @@ typedef struct ScrStreamRefHooks {
    * address is in the unit's set only while the stream is allocated). */
   ScrDyn *(*_Atomic symbol)(void *stream, const ScrDyn *key);
   bool (*_Atomic is_stream)(const void *ptr);
+  /* A checked-dynamic member write on a live stream's capsule
+   * (`stream._flush = fn` after construction): true when the unit stored
+   * the value for the hook it names. */
+  bool (*_Atomic set)(ScrDyn *capsule, const ScrStr *key, const ScrDyn *value);
+  /* A checked-dynamic `delete stream._flush`: true when the unit removed
+   * the hook it names, as Node's own property delete does. */
+  bool (*_Atomic delete_key)(ScrDyn *capsule, const ScrStr *key);
+  /* Object.defineProperty on a live stream's capsule for a hook name: true
+   * when the unit stored the descriptor's value or accessor getter. */
+  bool (*_Atomic define)(ScrDyn *capsule, const ScrStr *key, const ScrDyn *descriptor);
 } ScrStreamRefHooks;
 extern ScrStreamRefHooks scr_stream_ref_hooks;
 /* ScrStreamRefHooks.get: what the view of live stream capsule `capsule`

@@ -342,6 +342,7 @@ import {
   genericIfaceBindingKeepsClass,
   lowerClassStaticRead,
   fenceStaticAccessorUpdate,
+  staticAccessorFieldTarget,
   staticAccessorWrite,
   staticReceiverClass,
   superConditionLead,
@@ -10884,6 +10885,38 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
     }
     if (accessor && errorBase) return { kind: "exprStmt", expr: obj, loc };
   }
+  // A stream instance's hook is an ordinary own property in Node
+  // (`delete t._write`): remove it from the same stream hook state the
+  // machinery reads, before the class-callback property bag below claims
+  // the name, so the class's prototype hook stays the fallback.
+  {
+    const hookKey = constantDeleteKey(lowerer, target);
+    const info = obj.type.kind === "object" ? lowerer.classes.get(obj.type.className) : undefined;
+    if (
+      info !== undefined &&
+      hookKey !== null &&
+      (hookKey === "_flush" ||
+        hookKey === "_final" ||
+        hookKey === "_transform" ||
+        hookKey === "_write" ||
+        hookKey === "_writev") &&
+      !info.fields.has(hookKey) &&
+      lowerer.findMethodOn(info, `get:${hookKey}`) === null &&
+      streamSidesOf(lowerer, info) !== null
+    ) {
+      const hookDelete: IrExpr = {
+        kind: "libCall",
+        fn: "stream.hookDelete",
+        args: [obj, strLit(hookKey, loc)],
+        type: BOOL,
+        loc,
+      };
+      // The class-view copy the define wrote (a compiler-emitted
+      // subclass's, not a plain capsule's) is removed by the runtime along
+      // with the hook state, so reads fall back to the prototype hook.
+      return { kind: "exprStmt", expr: hookDelete, loc };
+    }
+  }
   if (isJsSourceFile(ts.getSourceFileOfNode(expr)) && obj.type.kind === "object") {
     const info = lowerer.classes.get(obj.type.className);
     const keyType = ts.isElementAccessExpression(target)
@@ -13487,7 +13520,10 @@ export function lowerExprStatement(
         // members (`foo.count += 1`) are callable-member table data.
         if (!expr.left.questionDotToken) {
           fenceReadonlyExpandoWrite(lowerer, expr.left);
-          fenceStaticAccessorUpdate(lowerer, expr.left);
+          // A static accessor whose getter/setter pair can lower takes the
+          // field-compound path below; anything else keeps the named fence.
+          if (staticAccessorFieldTarget(lowerer, expr.left) === null)
+            fenceStaticAccessorUpdate(lowerer, expr.left);
           const nsT = nsWritableTarget(lowerer, expr.left);
           if (nsT) return lowerCompoundToTarget(lowerer, expr, compound, nsT);
         }

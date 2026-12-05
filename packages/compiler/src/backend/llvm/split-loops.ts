@@ -178,7 +178,14 @@ export function findSplitStreams(
       if (value.kind === "closure" || value.kind === "classRef")
         for (const id of value.captures ?? []) captures.add(id);
       if (value.kind === "incDec" && candidates.has(value.localId)) writes.add(value.localId);
-      if (value.kind === "incDec" && indexLocals.has(value.localId))
+      // Any write to the counter invalidates the loop: the cursor always
+      // yields the next piece, so a body that moves `i` would run iterations
+      // the original loop skips. Statement assigns are caught below; inc/dec
+      // and assignment expressions (`f(i++)`, `f(i = 3)`, `(i += 2)`) here.
+      if (
+        (value.kind === "incDec" || value.kind === "assignExpr") &&
+        indexLocals.has(value.localId)
+      )
         badIndexWrites.add(value.localId);
       if (
         value.kind === "arrIntrinsic" &&

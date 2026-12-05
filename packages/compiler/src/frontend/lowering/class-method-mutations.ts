@@ -76,6 +76,9 @@ export function collectClassMethodMutations(
    * calls the census found (null: a reference to the function that is not
    * a call, or a call without a target). */
   const allClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
+  /** Classes declared in unchecked JavaScript files, whose methods the
+   * native-call proof skips but whose instances a write can still shadow. */
+  const untypedClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
   const prototypeTargets: (ts.Expression | null)[] = [];
   const symbolMethods = new Set<string>();
   let unknownKey: ts.Node | undefined;
@@ -398,9 +401,27 @@ export function collectClassMethodMutations(
     )
       markTarget(target.left, site);
   };
-  for (const file of files)
+  for (const file of files) {
+    const untypedFile = isJsSourceFile(file) && !lowerer.checkedJsFile(file);
     ts.walkPreorder(file, (node) => {
-      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) allClasses.push(node);
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        allClasses.push(node);
+        if (untypedFile) untypedClasses.push(node);
+      }
+      // A method of an unchecked JavaScript class is a method Node can call
+      // and a write can replace, so its name joins the census even though the
+      // native-call proof does not cover the file.
+      if (
+        untypedFile &&
+        (ts.isMethodDeclaration(node) ||
+          ts.isGetAccessorDeclaration(node) ||
+          ts.isSetAccessorDeclaration(node)) &&
+        (ts.isClassDeclaration(node.parent) || ts.isClassExpression(node.parent)) &&
+        (ts.isIdentifier(node.name) ||
+          ts.isStringLiteralLike(node.name) ||
+          ts.isNumericLiteral(node.name))
+      )
+        methods.add(node.name.text);
       if (
         (ts.isPropertyDeclaration(node) ||
           ts.isPropertyAssignment(node) ||
@@ -547,6 +568,7 @@ export function collectClassMethodMutations(
       )
         reflection.push(node);
     });
+  }
   // The census crosses deferred bodies. Batch only the binding and key
   // queries it actually needs instead of eagerly querying every identifier.
   lowerer.checker.prefetchClassCollection(
@@ -650,6 +672,105 @@ export function collectClassMethodMutations(
   // a generic class (an instantiation may fit where the declaration does not)
   // or an anonymous class with a base or its own such method.
   const ownerTypes = new Map<string, ts.Type[] | null>();
+  type ClassNode = ts.ClassDeclaration | ts.ClassExpression;
+  /** The class a class extends: the class declaration its heritage expression
+   * resolves to. */
+  const classOfBase = (cls: ClassNode): ClassNode | undefined => {
+    for (const clause of cls.heritageClauses?.nodes ?? []) {
+      if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+      const type = clause.types.nodes[0];
+      if (type === undefined) return undefined;
+      let expression = type.expression;
+      if (expression === undefined) return undefined;
+      while (ts.isPropertyAccessExpression(expression)) expression = expression.expression;
+      const declaration = lowerer.checker.getSymbolAtLocation(expression)?.valueDeclaration;
+      if (
+        declaration !== undefined &&
+        (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))
+      )
+        return declaration;
+    }
+    return undefined;
+  };
+  /** The method-like names the class declares itself. */
+  const declaredMethodNames = (cls: ClassNode): string[] => {
+    const names: string[] = [];
+    for (const member of cls.members.nodes) {
+      if (
+        !(
+          ts.isMethodDeclaration(member) ||
+          ts.isGetAccessorDeclaration(member) ||
+          ts.isSetAccessorDeclaration(member) ||
+          ts.isPropertyDeclaration(member)
+        )
+      )
+        continue;
+      if (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name))
+        names.push(member.name.text);
+    }
+    return names;
+  };
+  /** The method names a class declares or inherits, computed once per class
+   * and shared by every method query. Walking the heritage chain per class and
+   * per queried name costs the product of the class count and the name count;
+   * a dependency with a large cyclic hierarchy and many method names is
+   * linear-size source with quadratic-or-worse work. The walk is cycle-safe
+   * (a dependency's unchecked JavaScript can declare `class A extends A {}`
+   * or a longer cycle in code the program never runs) and caches the set for
+   * every class it visits, so a deep or cyclic chain is walked once. */
+  const ancestryMethodNames = new Map<ClassNode, Set<string>>();
+  const methodNamesOf = (cls: ClassNode): Set<string> => {
+    const cached = ancestryMethodNames.get(cls);
+    if (cached !== undefined) return cached;
+    // Walk up to a cached ancestor, which stays out of the chain: filling must
+    // never write a descendant's names onto an ancestor's entry (siblings of a
+    // cached base each added their own name to it, so time and memory grew
+    // with the square of the class count), or to a class already in the walk,
+    // which makes the heritage cyclic.
+    const chain: ClassNode[] = [];
+    const seen = new Set<ClassNode>();
+    let inherited: Set<string> | null = null;
+    let cyclic = false;
+    for (let current: ClassNode | undefined = cls; current !== undefined;) {
+      if (seen.has(current)) {
+        cyclic = true;
+        break;
+      }
+      seen.add(current);
+      if (current !== cls) {
+        const known = ancestryMethodNames.get(current);
+        if (known !== undefined) {
+          inherited = known;
+          break;
+        }
+      }
+      chain.push(current);
+      current = classOfBase(current);
+    }
+    if (cyclic) {
+      // Every class of a cycle inherits every name the cycle declares.
+      const names = new Set<string>(inherited ?? []);
+      for (const node of chain) for (const name of declaredMethodNames(node)) names.add(name);
+      for (const node of chain) ancestryMethodNames.set(node, names);
+      return names;
+    }
+    // Fill ancestors first, so each entry holds exactly that class's ancestry
+    // and a class that declares no method shares its base's set instead of
+    // copying it.
+    let base = inherited;
+    let names = new Set<string>();
+    for (let index = chain.length - 1; index >= 0; index--) {
+      const declared = declaredMethodNames(chain[index]!);
+      if (declared.length === 0 && base !== null) names = base;
+      else {
+        names = new Set<string>(base ?? []);
+        for (const name of declared) names.add(name);
+      }
+      ancestryMethodNames.set(chain[index]!, names);
+      base = names;
+    }
+    return names;
+  };
   const methodOwners = (name: string): ts.Type[] | null => {
     const cached = ownerTypes.get(name);
     if (cached !== undefined) return cached;
@@ -676,6 +797,21 @@ export function collectClassMethodMutations(
       }
       owners.push(type);
     }
+    // A class from an unchecked JavaScript file can have the method too — its
+    // own declaration, or one it inherits (a subclass that adds its own field
+    // and shadows the inherited method declares no method itself). A write onto
+    // one of its instances replaces the method Node calls, even though the
+    // native-call proof leaves those files alone.
+    if (owners !== null)
+      for (const cls of untypedClasses) {
+        if (!methodNamesOf(cls).has(name)) continue;
+        const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+        if (!symbol || (cls.typeParameters !== undefined && cls.typeParameters.nodes.length > 0)) {
+          owners = null;
+          break;
+        }
+        owners.push(lowerer.checker.getDeclaredTypeOfSymbol(symbol));
+      }
     ownerTypes.set(name, owners);
     return owners;
   };

@@ -106,6 +106,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const B = new BlockBuilder();
   emitter.B = B;
   emitter.currentFunctionName = fn.name;
+  emitter.currentFunctionFile = fn.loc.file;
   emitter.currentUnwindAbi = emitter.unwindAbi.has(fn.name);
   emitter.usesLandingPads = false;
   emitter.aliasScopedVersions = 0;

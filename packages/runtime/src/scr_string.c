@@ -591,7 +591,20 @@ static __attribute__((noinline, cold)) ScrStr *scr_str_concat_joined(ScrStr *a, 
   return s;
 }
 
-ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
+/* `a + b`. `slack` is for a consuming concatenation (`s = s + b`, whose
+ * result the caller alone will own): a copy from an interned literal starts
+ * with geometric growth room, so an append loop's next step writes in
+ * place instead of copying the whole text a second time. Without it, a
+ * left side that is not the caller's sole reference is copied at its exact
+ * length, since another holder may keep it.
+ *
+ * The body is always inlined: `scr_str_concat`, the one-off concat, must
+ * compile to the exact-size code it had before builders took slack, with the
+ * flag folded away, so that a hot one-off concat (a key or a SKU) pays
+ * nothing for a builder's growth policy. Only the builder's release path,
+ * reached from scr_str_concat_move, carries the slack copy. */
+static inline __attribute__((always_inline)) ScrStr *
+scr_str_concat_impl(ScrStr *a, ScrStr *b, bool slack) {
   if (a->len == 0) return scr_str_retain(b);
   if (b->len == 0) return scr_str_retain(a);
   if (a->len > SIZE_MAX - b->len - sizeof(ScrStr) - 1) scr_oom();
@@ -629,11 +642,14 @@ ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   }
   /* Copy path. Geometric slack keeps uniquely-owned concat chains and the
    * optimized self-assignment handoff amortized when they outgrow capacity.
-   * Aliases and `s = s + s` deliberately arrive with rc > 1 and stay on this
-   * path, preserving string immutability; their sizable replacement results
-   * can still benefit from the spare-block cache above. */
+   * A consuming copy whose left side is an interned literal also takes
+   * slack: it is the first append of a text whose next step would otherwise
+   * copy the result once more. Aliases and `s = s + s` deliberately arrive
+   * with rc > 1 and stay exact, preserving string immutability; their
+   * sizable replacement results can still benefit from the spare-block
+   * cache above. */
   size_t newcap = newlen;
-  if (a->rc == 1) {
+  if (a->rc == 1 || (slack && a->rc == SIZE_MAX)) {
     size_t grown = (size_t)a->cap + (a->cap >> 1) + 16;
     if (grown > newcap) newcap = grown;
   } else if (newlen >= 512 && newlen <= (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
@@ -648,6 +664,8 @@ ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   s->ascii = ascii;
   return s;
 }
+
+ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) { return scr_str_concat_impl(a, b, false); }
 
 /* Whether some part of a concatenation starts with a lone low surrogate,
  * the only way a seam can complete a pair. A NULL part is a formatted
@@ -683,6 +701,7 @@ static size_t scr_str_first_seam(const ScrStr *out, size_t at, ScrStr *const *pa
  * caller's borrow is its only reference, it has room, and it is not also
  * one of the parts; otherwise copied, with geometric slack when unique. */
 #define SCR_STR_MIXED_MAX 16
+
 static __attribute__((noinline)) ScrStr *
 scr_str_concat_mixed_bytes(ScrStr *head, ScrStr *const *parts, const double *nums, size_t count) {
   if (count > SCR_STR_MIXED_MAX) scr_trap("scriptc: internal error: too many concatenation parts\n");
@@ -899,7 +918,9 @@ static ScrStr *scr_str_grow_owned(ScrStr *a, size_t more) {
 /* The concat of two live strings, then the moved reference's release: every
  * append that is not made in place. */
 static __attribute__((noinline)) ScrStr *scr_str_concat_release(ScrStr *a, ScrStr *b) {
-  ScrStr *r = scr_str_concat(a, b);
+  /* The moved reference is gone after this call, so the copy is a builder
+   * step: it takes growth room for the next append. */
+  ScrStr *r = scr_str_concat_impl(a, b, true);
   scr_str_release(a);
   return r;
 }

@@ -291,7 +291,7 @@ static void scr_sa_pf_populate(char *lo, char *hi) {
  * SCR_SA_PREFAULT_HEAP=0 keeps glibc's defaults and no polling.
  *
  * Where THP is in madvise mode none of this runs. The heap policy below
- * moves the heap to huge pages at the same 32 MiB, so the owner takes one
+ * moves the heap to huge pages from 8 MiB, so the owner takes one
  * fault per 2 MiB and faulting ahead saves it little, while the helper's
  * populates cost more: ranges it reaches before the owner advises them (and
  * the partial huge pages at the ends of each extension) stay on small pages,
@@ -564,8 +564,10 @@ static void scr_sa_prefault_ahead(unsigned c, char *lo, char *hi) {
  * memory when the glibc.malloc.hugetlb tunable is set in the environment,
  * which a program cannot do for itself. So once the brk heap has grown
  * past SCR_SA_HEAP_HUGE_AFTER (small programs keep small pages and their
- * RSS), every large allocation advises the heap grown since the previous
- * one, and the aligned interior of a block mapped outside the heap.
+ * RSS; 8 MiB covers the 20-30 MiB heaps a compiler settles at, which a
+ * 32 MiB trigger left entirely on 4 KiB pages), every large allocation
+ * advises the heap grown since the previous one, and the aligned interior
+ * of a block mapped outside the heap.
  * glibc grows the heap by its top pad beyond each request; the default
  * (128 KiB) is smaller than a huge page, so every 2 MiB range would be
  * first touched while it still straddles the heap end, where it can only
@@ -576,7 +578,7 @@ static void scr_sa_prefault_ahead(unsigned c, char *lo, char *hi) {
 #include <malloc.h>
 #include <stdatomic.h>
 #include <unistd.h>
-#define SCR_SA_HEAP_HUGE_AFTER ((uintptr_t)32 << 20)
+#define SCR_SA_HEAP_HUGE_AFTER ((uintptr_t)8 << 20)
 #define SCR_SA_HEAP_TOP_PAD (32 << 20)
 #define SCR_SA_HEAP_MMAP_THRESHOLD (32 << 20) /* glibc's adaptive maximum */
 #define SCR_SA_HEAP_TRIM_THRESHOLD (64 << 20) /* twice that, as glibc keeps it */

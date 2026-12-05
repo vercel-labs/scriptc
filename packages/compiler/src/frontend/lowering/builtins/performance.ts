@@ -187,6 +187,19 @@ export function lowerPerfHooksCall(
     access.expression.name.text === "measure" &&
     isPerfHooksPerformanceExpr(lowerer, access.expression.expression)
   ) {
+    // Node evaluates the receiver of `measure` before `bind` and the bound
+    // arguments. A non-binding receiver (a call, or a member read one of
+    // those returns) can run code or throw, and the lowered helper runs the
+    // intrinsic measure without it, so only a binding read lowers; the value
+    // a call or accessor returns is never evaluated away.
+    const receiver = access.expression.expression;
+    if (!ts.isIdentifier(receiver)) {
+      lowerer.noLowering(
+        "performance.measure.bind where the performance receiver is not a binding",
+        expr,
+        "bind the performance binding itself: performance.measure.bind(performance, ...)",
+      );
+    }
     return lowerPerfMeasureBind(lowerer, expr, loc);
   }
   if (

@@ -305,7 +305,7 @@ export function nodeIslandDataFileDiag(message: string, loc: SrcLoc): ScrDiagnos
 
 /* ── SC6xxx: divergences from Node (warnings) ─────────────────────────── */
 
-/** SC6009 — code generation from strings (`new Function`, `Function(...)`,
+/** SC6010 — code generation from strings (`new Function`, `Function(...)`,
  * `eval` with a non-literal) inside an npm package. A compiled program
  * cannot compile code at run time, so the site throws the catchable EvalError
  * Node raises under --disallow-code-generation-from-strings. The package
@@ -319,7 +319,7 @@ export function packageCodeGenerationDiag(
 ): ScrDiagnostic {
   const at = `${file.split("\\").join("/")}:${line}`;
   return {
-    code: "SC6009",
+    code: "SC6010",
     severity: "warning",
     message: `code generation from strings in npm package '${pkg}' (${at}) throws EvalError at run time in the compiled program; Node compiles it there. Rerun Node with --disallow-code-generation-from-strings to match`,
     loc,

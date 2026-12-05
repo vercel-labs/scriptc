@@ -236,6 +236,12 @@ const EXPRESSION_PREFIX_KEYWORDS = new Set([
   "await",
 ]);
 
+/** The keywords whose parenthesized header can be followed directly by a
+ * statement: an unbraced body may open with a regex literal
+ * (`if (x) /re/.test(s)`), so the `)` returns to expression-start state
+ * rather than to the value a call's `)` leaves. */
+const CONTROL_HEADER_KEYWORDS = new Set(["if", "while", "for", "with"]);
+
 function isIdentifierStart(code: number): boolean {
   return (
     (code >= 65 && code <= 90) ||
@@ -275,6 +281,14 @@ function lineCommentStart(
   let valueEnd = false;
   /** A `/` inside a regex character class is literal. */
   let regexClass = false;
+  /** One entry per open `(`: the control-flow keyword it belongs to, or
+   * null for a call, a grouping or any other parenthesis. */
+  const parenHeaders: (string | null)[] = [];
+  /** The identifier just read, and whether a `.` preceded it (a member
+   * name is a value, never a control keyword). */
+  let lastWord = "";
+  let lastWordIsMember = false;
+  let afterMemberDot = false;
   for (let j = textStart; j < limit; j++) {
     const c = at(j);
     if (mode === "line") {
@@ -293,6 +307,8 @@ function lineCommentStart(
       else if (c === (mode === "single" ? 39 : 34)) {
         mode = "code";
         valueEnd = true;
+        lastWord = "";
+        lastWordIsMember = false;
       }
       continue;
     }
@@ -301,10 +317,14 @@ function lineCommentStart(
       else if (c === 96 /* ` */) {
         mode = "code";
         valueEnd = true;
+        lastWord = "";
+        lastWordIsMember = false;
       } else if (c === 36 /* $ */ && at(j + 1) === 123 /* { */) {
         expressions.push(0);
         mode = "code";
         valueEnd = false;
+        lastWord = "";
+        lastWordIsMember = false;
         j++;
       }
       continue;
@@ -318,6 +338,8 @@ function lineCommentStart(
         while (j + 1 < limit && isIdentifierPart(at(j + 1))) j++;
         mode = "code";
         valueEnd = true;
+        lastWord = "";
+        lastWordIsMember = false;
       }
       continue;
     }
@@ -336,6 +358,9 @@ function lineCommentStart(
         continue;
       }
       // Division after a value, a regex literal's opening slash otherwise.
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
       if (valueEnd) {
         valueEnd = false;
         continue;
@@ -346,10 +371,16 @@ function lineCommentStart(
     }
     if (c === 34 /* " */ || c === 39 /* ' */) {
       mode = c === 34 ? "double" : "single";
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
       continue;
     }
     if (c === 96 /* ` */) {
       mode = "template";
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
       continue;
     }
     if (isIdentifierStart(c)) {
@@ -360,18 +391,48 @@ function lineCommentStart(
         word += String.fromCharCode(at(end));
       }
       j = end;
-      valueEnd = !EXPRESSION_PREFIX_KEYWORDS.has(word);
+      lastWordIsMember = afterMemberDot;
+      lastWord = afterMemberDot ? "" : word;
+      afterMemberDot = false;
+      valueEnd = lastWordIsMember || !EXPRESSION_PREFIX_KEYWORDS.has(word);
       continue;
     }
     if (c >= 48 && c <= 57) {
       valueEnd = true;
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
       continue;
     }
-    if (c === 41 /* ) */ || c === 93 /* ] */) {
+    if (c === 40 /* ( */) {
+      parenHeaders.push(lastWord !== "" && CONTROL_HEADER_KEYWORDS.has(lastWord) ? lastWord : null);
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
+      valueEnd = false;
+      continue;
+    }
+    if (c === 41 /* ) */) {
+      // A call's `)` ends an expression; a control-flow header's opens the
+      // statement that follows, where a `/` starts a regex literal.
+      const header = parenHeaders.pop() ?? null;
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
+      valueEnd = header === null;
+      continue;
+    }
+    if (c === 93 /* ] */) {
       valueEnd = true;
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
       continue;
     }
     if (c === 125 /* } */) {
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
       if (expressions.length > 0) {
         const top = expressions.length - 1;
         if (expressions[top] === 0) {
@@ -385,6 +446,9 @@ function lineCommentStart(
       continue;
     }
     if (c === 123 /* { */) {
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
       if (expressions.length > 0) {
         const top = expressions.length - 1;
         expressions[top] = expressions[top]! + 1;
@@ -397,10 +461,17 @@ function lineCommentStart(
     if ((c === 43 /* + */ || c === 45) /* - */ && at(j + 1) === c) {
       j++;
       valueEnd = true;
+      lastWord = "";
+      lastWordIsMember = false;
+      afterMemberDot = false;
       continue;
     }
     // Member access keeps the value; every other operator or bracket opens
-    // an expression.
+    // an expression. The word before an operator is spent, so `obj.if(` is
+    // a call rather than a control-flow header.
+    lastWord = "";
+    lastWordIsMember = false;
+    afterMemberDot = c === 46; /* . */
     if (c !== 46 /* . */) valueEnd = false;
   }
   return -1;

@@ -148,7 +148,7 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
     const s = state(m.packageName, m.packageDir);
     for (const marker of m.markers) {
       // Code generation from strings in a package compiles natively and
-      // throws EvalError where it runs; the build warns per site (SC6009)
+      // throws EvalError where it runs; the build warns per site (SC6010)
       // and does not island the package for it.
       if (marker.reason === "code-from-string") continue;
       addReason(s, classifyMarker(marker));

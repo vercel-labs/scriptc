@@ -1443,7 +1443,7 @@ function decideNodeIslands(
   return { ...nodeIslandSet(packages, modules), notes, errors, warnings: codeGenerationWarnings };
 }
 
-/** SC6009 warnings for code generation from strings in npm package code:
+/** SC6010 warnings for code generation from strings in npm package code:
  * each site compiles natively and throws EvalError where it runs. The
  * message names the package, the file relative to it, and the line. */
 function packageCodeGenerationSites(

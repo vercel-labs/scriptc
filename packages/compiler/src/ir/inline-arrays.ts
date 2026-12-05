@@ -174,6 +174,19 @@ export function planInlineArrays(
       reject(reason ?? other!.reason, other?.loc, other?.ordinary);
       continue;
     }
+    // One inline array field per class hierarchy: a class in two planned
+    // hierarchies would keep only one entry in `planned`, and the other
+    // field's count slot would never be written by the derived constructor.
+    const conflicts = subtree.find((name) => {
+      const prior = planned.get(name);
+      return (
+        prior !== undefined && (prior.declaringClass !== declaringClass || prior.field !== field)
+      );
+    });
+    if (conflicts !== undefined) {
+      reject("another inline array field is planned in the same class hierarchy");
+      continue;
+    }
     for (const name of subtree)
       planned.set(name, {
         declaringClass,
@@ -206,9 +219,17 @@ function writtenParam(
   const write = writes[0]!;
   // The write is one of the body's own statements: it runs exactly once.
   if (!ctor.body.includes(write)) return "the constructor writes the field conditionally";
-  if (write.obj.kind !== "varRef" || write.obj.localId !== self)
-    return "the constructor writes the field of another object";
+  if (!isSelf(write.obj, self)) return "the constructor writes the field of another object";
   return parameterOf(ctor, write.value);
+}
+
+/** Whether `e` evaluates to the constructor's `this`. The lowering guards a
+ * derived constructor's first access to `this` with a `seqExpr` that throws
+ * when the base constructor has not run; the guard's result is `this`. */
+export function isSelf(e: IrExpr, self: string | undefined): boolean {
+  if (self === undefined) return false;
+  if (e.kind === "varRef") return e.localId === self;
+  return e.kind === "seqExpr" && isSelf(e.result, self);
 }
 
 /** The index in `ctor.params` of the parameter a subclass constructor

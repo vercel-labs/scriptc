@@ -1003,6 +1003,82 @@ static void test_compact_values(void) {
   for (size_t i = 0; i < N; i++) scr_str_release(keys[i]);
 }
 
+/* The direct index has a movable base: a window of integer keys that walks
+ * forward rebases instead of falling back to the bucket table, a window
+ * below zero indexes from a negative base, and the table stays proportional
+ * to the window rather than to the keys' absolute value. */
+static void test_dense_window(void) {
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  int dense_checks = 0;
+  for (int i = 0; i < 20000; i++) {
+    double k = (double)(i + 1000000);
+    scr_map_set_f64_f64(m, k, (double)i);
+    if (i >= 100) scr_map_delete_f64(m, (double)(i - 100 + 1000000));
+    double out = -1;
+    check(scr_map_get_f64_f64(m, k, &out) && out == (double)i, "newest window key readable");
+    if (i >= 100)
+      check(!scr_map_get_f64_f64(m, (double)(i - 100 + 1000000), &out), "evicted window key absent");
+    if (i > 0 && i % 997 == 0) {
+      check(m->ndense > 0 && m->nbuckets == 0, "moving window stays directly indexed");
+      dense_checks++;
+    }
+  }
+  check(dense_checks > 0 && m->ndense > 0 && m->ndense <= 8 * 100 + 64,
+        "window index stays window-sized");
+  double prev = -1;
+  size_t count = (size_t)scr_map_iter_count(m);
+  for (size_t e = 0; e < count; e++) {
+    if (!scr_map_iter_live(m, (double)e)) continue;
+    double k = scr_map_iter_key_f64(m, (double)e);
+    check(k > prev, "rebased window keeps insertion order");
+    prev = k;
+  }
+  check(scr_map_size(m) == 100, "window size after churn");
+  scr_map_release(m);
+
+  m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (int i = -50; i < 50; i++) scr_map_set_f64_f64(m, (double)i, (double)(i * i));
+  double out = -1;
+  check(m->ndense > 0 && m->nbuckets == 0, "a window below zero uses a negative base");
+  check(scr_map_get_f64_f64(m, -50, &out) && out == 2500, "negative minimum readable");
+  check(scr_map_get_f64_f64(m, 49, &out) && out == 2401, "positive maximum readable");
+  check(!scr_map_has_f64(m, 50) && !scr_map_has_f64(m, -51), "keys outside the window absent");
+  prev = -51;
+  count = (size_t)scr_map_iter_count(m);
+  for (size_t e = 0; e < count; e++) {
+    if (!scr_map_iter_live(m, (double)e)) continue;
+    double k = scr_map_iter_key_f64(m, (double)e);
+    check(k > prev, "negative-base window keeps insertion order");
+    prev = k;
+  }
+  scr_map_release(m);
+
+  m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (int i = 0; i < 11; i++) scr_map_set_f64_f64(m, (double)i, (double)i);
+  scr_map_set_f64_f64(m, -0.0, 42);
+  check(scr_map_get_f64_f64(m, -0.0, &out) && out == 42, "direct index stores -0 as the +0 key");
+  check(scr_map_get_f64_f64(m, 0.0, &out) && out == 42, "+0 reads the -0 insertion");
+  check(scr_map_size(m) == 11, "-0 overwrites the +0 key");
+  scr_map_set_f64_f64(m, NAN, 7);
+  check(scr_map_has_f64(m, NAN) && scr_map_get_f64_f64(m, NAN, &out) && out == 7,
+        "NaN key survives the move off the direct index");
+  check(scr_map_size(m) == 12, "NaN adds one key");
+  scr_map_release(m);
+  /* A tiny fractional key must not alias a large-window base: subtracting
+   * 2^52 rounds 1e-300 onto an integer offset unless the key itself is
+   * tested for integrality. */
+  m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  scr_map_set_f64_f64(m, 4503599627370496.0, 1);
+  scr_map_set_f64_f64(m, 4503599627370497.0, 2);
+  check(m->ndense > 0 && m->nbuckets == 0, "large window uses the direct index");
+  scr_map_set_f64_f64(m, 1e-300, 3);
+  check(scr_map_get_f64_f64(m, 4503599627370496.0, &out) && out == 1, "base key survives a tiny fractional key");
+  check(scr_map_get_f64_f64(m, 4503599627370497.0, &out) && out == 2, "window key survives a tiny fractional key");
+  check(scr_map_get_f64_f64(m, 1e-300, &out) && out == 3, "tiny fractional key keeps its own value");
+  scr_map_release(m);
+
+}
+
 int main(void) {
   test_key_bytes();
   test_string_bucket_collisions();
@@ -1020,6 +1096,7 @@ int main(void) {
   test_churn_stays_bounded();
   test_live_iteration_indices();
   test_small_storage_transitions();
+  test_dense_window();
   test_identity_key_ownership();
   test_identity_scalar_values();
   test_closure_identity_keys();

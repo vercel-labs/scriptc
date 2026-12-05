@@ -790,6 +790,42 @@ test("a parameter stored as its last use takes the owned convention", () => {
   expect(analyze(passed).borrowed.get("%Box.constructor")).toEqual(new Set([0, 1]));
 });
 
+test("a parameter stored through a union wrap takes the owned convention", () => {
+  const cell: IrType = { kind: "object", className: "Cell" };
+  const self: IrType = { kind: "object", className: "Box" };
+  const store = (value: IrExpr): IrStmt => ({
+    kind: "fieldSet",
+    obj: ref("this", self),
+    className: "Box",
+    field: "item",
+    value,
+    loc,
+  });
+  const fn: IrFunction = {
+    name: "%Box.constructor",
+    loc,
+    returnType: { kind: "void" },
+    params: [
+      { localId: "this", name: "this", type: self },
+      { localId: "item", name: "item", type: cell },
+    ],
+    locals: [local("this", self), local("item", cell)],
+    body: [
+      store({
+        kind: "unionWrap",
+        unionId: "optional",
+        tag: 0,
+        value: ref("item", cell),
+        type: optional,
+        loc,
+      }),
+    ],
+  };
+  // The wrap moves the payload into the nullable field, so the last-use
+  // store can take the caller's reference: only `this` stays borrowed.
+  expect(analyze(fn).borrowed.get(fn.name)).toEqual(new Set([0]));
+});
+
 test("a wrap into a pointer union forwards the wrapped binding to the callee's parameter", () => {
   const wrap = (id: string): IrExpr => ({
     kind: "unionWrap",

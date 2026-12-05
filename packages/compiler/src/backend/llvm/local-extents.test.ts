@@ -81,6 +81,72 @@ test("repeated reads, loops and try statements keep the reference", () => {
   expect(lastUseRead(looped, 0, "row")).toBeNull();
 });
 
+const union: IrType = { kind: "union", unionId: "u" };
+const wrapped = (value: IrExpr): IrExpr => ({
+  kind: "unionWrap",
+  unionId: "u",
+  tag: 1,
+  value,
+  type: union,
+  loc,
+});
+const set = (value: IrExpr): IrStmt => ({
+  kind: "arraySet",
+  arr: ref("out", arrayOf(union)),
+  index: { kind: "numLit", value: 0, type: F64, loc },
+  value,
+  loc,
+});
+
+test("a store through a union wrap keeps the read countable", () => {
+  // `out[0] = row!` wraps the reference into a nullable union: the wrap
+  // moves the payload, so the store still moves the binding.
+  const read = ref("row");
+  const stmts = [decl("row", fresh), set(wrapped(read))];
+  expect(storedLastUseRead(stmts, 0, "row")).toBe(read);
+});
+
+test("a store through an identity union retype keeps the read countable", () => {
+  // `out[0] = row as Cell | null` retypes the same pointer in place.
+  const read = ref("row", union);
+  const retyped: IrExpr = {
+    kind: "unionRetype",
+    fromId: "u",
+    unionId: "v",
+    tags: [0, 1],
+    value: read,
+    type: union,
+    loc,
+  };
+  const stmts = [decl("row", fresh), set(retyped)];
+  expect(storedLastUseRead(stmts, 0, "row")).toBe(read);
+});
+
+test("tag tests read without consuming; a second value read still blocks", () => {
+  const isTag = (value: IrExpr): IrExpr => ({
+    kind: "unionIsTag",
+    unionId: "u",
+    tag: 1,
+    negated: false,
+    value,
+    type: BOOL,
+    loc,
+  });
+  const then = ref("row");
+  const ternary = (else_: IrExpr): IrExpr => ({
+    kind: "ternary",
+    cond: isTag(ref("row", union)),
+    then,
+    else_,
+    type: cell,
+    loc,
+  });
+  const once = [decl("row", fresh), push("out", ternary(fresh))];
+  expect(lastUseRead(once, 0, "row")).toBe(then);
+  const twice = [decl("row", fresh), push("out", ternary(ref("row")))];
+  expect(lastUseRead(twice, 0, "row")).toBeNull();
+});
+
 test("parameters count rebound locals as derived only when asked", () => {
   // let n = head; n = n.next; this.head = head; use(n)
   const body: IrStmt[] = [

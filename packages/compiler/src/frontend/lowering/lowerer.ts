@@ -6306,6 +6306,15 @@ export class Lowerer {
   /** The dynamic String(instance) helper generated per class, by class name
    * (pruned for classes the program never boxes). */
   readonly classStringHelpers = new Map<string, string>();
+  /** Whether a closed class protocol may lower to its native class union.
+   * A library's callers are outside the program, so its interfaces stay
+   * live checked views. */
+  closedProtocolsAllowed = true;
+  /** The native union each closed protocol type maps to (null: not
+   * closed), and the answers being computed (a recursive interface falls
+   * back to the live view). */
+  private readonly closedProtocolByType = new Map<ts.Type, IrType | null>();
+  private readonly closedProtocolInProgress = new Set<ts.Type>();
   /** The export keys each builtin namespace box serves, by module id (the
    * box's getter is lifted once per module; its key list comes from
    * module-namespace-elements.ts). */
@@ -7086,6 +7095,12 @@ export class Lowerer {
     // names it generated: final-assembly state, not a unit's lowering.
     "classStringBoxed",
     "classStringHelpers",
+    // Whether closed interfaces may use native class-union storage (an
+    // executable-only setting) and its per-type answers, plus the class
+    // declaration index they are built from.
+    "closedProtocolsAllowed",
+    "closedProtocolByType",
+    "closedProtocolInProgress",
     // What the class-identity helpers were last built as: rebuilt from the
     // class graph whenever an entry is missing.
     "classIdentityBuilt",
@@ -8517,6 +8532,7 @@ export class Lowerer {
       },
       mixinIntersectionInstance: (widened) => mixinIntersectionInstanceType(this, widened),
       classImplementedProtocol: (type) => this.classImplementedProtocol(type),
+      closedProtocol: (type) => this.closedProtocolType(type),
       enumObjectEntries: (symbol) => this.enumObjects.get(symbol)?.entries ?? null,
       isStdlibFile: (sf) => this.isStdlibFile(sf),
       primitiveWrappers: () => (this.createsWrappers ??= programCreatesWrappers(this)),
@@ -8684,6 +8700,90 @@ export class Lowerer {
     return this.verifyProtocol("usesCheckedIdentity", type, (protocols) =>
       protocols.usesCheckedIdentity(type),
     );
+  }
+
+  /** The native storage of a closed class protocol: the union of the
+   * program classes its values can be. Null keeps the live checked view. */
+  closedProtocolType(type: ts.Type): IrType | null {
+    if (!this.closedProtocolsAllowed) return null;
+    const cached = this.closedProtocolByType.get(type);
+    if (cached !== undefined) return cached;
+    if (this.closedProtocolInProgress.has(type)) return null;
+    this.closedProtocolInProgress.add(type);
+    try {
+      const declarations = this.facts.classProtocols().closedProtocolClasses(type);
+      if (declarations === null) {
+        this.closedProtocolByType.set(type, null);
+        return null;
+      }
+      const properties = this.checker.getPropertiesOfType(type);
+      const arms: IrType[] = [];
+      const seen = new Set<string>();
+      for (const declaration of declarations) {
+        if (this.classInsideFunction(declaration)) {
+          this.closedProtocolByType.set(type, null);
+          return null;
+        }
+        const name = declaration.name;
+        if (name === undefined) {
+          this.closedProtocolByType.set(type, null);
+          return null;
+        }
+        const classSymbol = this.checker.getSymbolAtLocation(name);
+        if (classSymbol === undefined) {
+          this.closedProtocolByType.set(type, null);
+          return null;
+        }
+        const classType = this.checker.getDeclaredTypeOfSymbol(classSymbol);
+        // Every interface method must be a compiled method the program
+        // cannot replace: a data property of the same name shadows it, an
+        // async/generator/abstract body has no direct native arm, and a
+        // prototype access may replace it.
+        for (const property of properties) {
+          const memberName = ts.symbolName(property);
+          const member = this.checker.getPropertyOfType(classType, memberName);
+          const method = member?.declarations?.find(ts.isMethodDeclaration);
+          if (
+            method === undefined ||
+            (method.modifiers?.nodes.some(
+              (modifier) =>
+                modifier.kind === ts.SyntaxKind.AsyncKeyword ||
+                modifier.kind === ts.SyntaxKind.AbstractKeyword,
+            ) ??
+              false) ||
+            method.asteriskToken !== undefined ||
+            method.typeParameters !== undefined ||
+            method.parameters.nodes.some(
+              (param) =>
+                param.questionToken !== undefined ||
+                param.initializer !== undefined ||
+                param.dotDotDotToken !== undefined,
+            ) ||
+            this.prototypeMethodAccesses.has(memberName)
+          ) {
+            this.closedProtocolByType.set(type, null);
+            return null;
+          }
+        }
+        const className = this.classNamer(declaration);
+        if (seen.has(className)) continue;
+        seen.add(className);
+        arms.push({ kind: "object", className });
+      }
+      if (arms.length === 0) {
+        this.closedProtocolByType.set(type, null);
+        return null;
+      }
+      arms.sort((left, right) => (typeKey(left) < typeKey(right) ? -1 : 1));
+      // One implementing class is the class itself: a one-arm union has no
+      // representation and no tag to dispatch on.
+      const storage: IrType =
+        arms.length === 1 ? arms[0]! : { kind: "union", unionId: this.unions.intern(arms) };
+      this.closedProtocolByType.set(type, storage);
+      return storage;
+    } finally {
+      this.closedProtocolInProgress.delete(type);
+    }
   }
 
   /** The untyped island values the program stores where their origin is no
@@ -16902,6 +17002,9 @@ export class Lowerer {
     this.narrowing.setFiles(parts.map((fp) => fp.sf));
     this.programSourceFiles = parts.map((fp) => fp.sf);
     this.classHierarchyCache = null;
+    // A library's callers are outside the program, so only an executable
+    // proves an interface's values are exactly its program classes.
+    this.closedProtocolsAllowed = extraRoots === undefined;
     // Normal compilation lowers through this pass, not through run(): the
     // held-constructor fact is decided from the program's syntax and symbols
     // before any body lowers, so a diagnostic is marked only where lowering

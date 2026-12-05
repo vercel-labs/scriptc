@@ -421,6 +421,7 @@ import {
   checkedRestCallArgs,
   lowerSpreadArgsCall,
   completeArgs,
+  spreadCompletedArgTypes,
   omittedArgFor,
 } from "./call-arguments.js";
 import { isThisParameter, type ParamShape } from "./call-signatures.js";
@@ -15191,24 +15192,60 @@ function lowerObjectMethodCallOn(
           return { type: p.type, mode: "omittable" };
         })
       : target.sig.params;
-  const args = lowerer.completeArgs(call.arguments.nodes, slotParams, locOf(call), call);
-  if (lowerer.overrideBelow(info, method)) {
+  // A call checked against a closed interface whose one implementing class
+  // declares fewer parameters: the class is the interface's storage, but the
+  // call site was checked against the interface's parameter list. Evaluate
+  // the extra arguments (JavaScript evaluates them, then the function
+  // ignores what it does not declare) and call the method with its own
+  // parameters.
+  const closedReceiver =
+    adapted === undefined ? lowerer.closedProtocolType(lowerer.typeOf(access.expression)) : null;
+  const extra =
+    closedReceiver?.kind === "object"
+      ? spreadCompletedArgTypes(lowerer, call.arguments.nodes, slotParams.length)
+      : null;
+  const callArgs =
+    extra !== null && extra.length > 0
+      ? [...slotParams, ...extra.map((type): ParamShape => ({ type, mode: "required" }))]
+      : slotParams;
+  const args = lowerer.completeArgs(call.arguments.nodes, callArgs, locOf(call), call);
+  const invoke = (recv: IrExpr, supplied: IrExpr[]): IrExpr => {
+    if (lowerer.overrideBelow(info, method)) {
+      return reconcileOverloadReturn(lowerer, call, {
+        kind: "virtualCall",
+        className: info.def.name,
+        method,
+        args: [lowerer.upcastTo(recv, info.def.name), ...supplied],
+        type: target.sig.ret,
+        loc: locOf(call),
+      });
+    }
     return reconcileOverloadReturn(lowerer, call, {
-      kind: "virtualCall",
-      className: info.def.name,
-      method,
-      args: [lowerer.upcastTo(receiver, info.def.name), ...args],
+      kind: "call",
+      callee: `%${target.declarer.def.name}.${method}`,
+      args: [lowerer.upcastTo(recv, target.declarer.def.name), ...supplied],
       type: target.sig.ret,
       loc: locOf(call),
     });
-  }
-  return reconcileOverloadReturn(lowerer, call, {
-    kind: "call",
-    callee: `%${target.declarer.def.name}.${method}`,
-    args: [lowerer.upcastTo(receiver, target.declarer.def.name), ...args],
-    type: target.sig.ret,
-    loc: locOf(call),
+  };
+  if (extra === null || extra.length === 0) return invoke(receiver, args);
+  // Evaluate the receiver and every argument exactly once, in source order,
+  // then pass only the parameters the method declares. The closure's hidden
+  // locals carry the resolved values across the argument side effects.
+  const loc = locOf(call);
+  const stmts: IrStmt[] = [];
+  const receiverLocal = lowerer.declareHiddenLocal("%callReceiver", receiver.type);
+  stmts.push({ kind: "varDecl", localId: receiverLocal.id, init: receiver, loc });
+  const saved = args.map((arg) => {
+    const local = lowerer.declareHiddenLocal("%callArg", arg.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: arg, loc: arg.loc });
+    return varRef(local.id, arg.type, arg.loc);
   });
+  const result = invoke(
+    varRef(receiverLocal.id, receiver.type, loc),
+    saved.slice(0, slotParams.length),
+  );
+  return { kind: "seqExpr", stmts, result, type: result.type, loc };
 }
 
 /** A direct call of an abstract method with no implementation below the
@@ -15292,7 +15329,25 @@ function lowerUnionObjectMethodCall(
     if (found.sig.abstract === true && !lowerer.overrideBelow(info, method)) return null;
     plans.push({ arm, info, found });
   }
-  const shapes = plans[0]!.found.sig.params;
+  // The widest arm's parameters name the helper's argument slots. An arm
+  // may take fewer (JavaScript ignores the extra arguments the call site
+  // evaluated); its own parameters must match the prefix.
+  const shapes = [
+    ...plans.reduce(
+      (widest, plan) =>
+        plan.found.sig.params.length > widest.length ? plan.found.sig.params : widest,
+      plans[0]!.found.sig.params,
+    ),
+  ];
+  // The interface method may declare parameters no arm names (every
+  // implementation takes fewer). The call still evaluates and passes them;
+  // the helper takes the call's own argument types and each arm ignores the
+  // slots it does not declare. A fixed tuple spread names its slots at
+  // compile time, so it pads like positional arguments; a runtime-length
+  // spread has no slot to pad and keeps the checked dispatch.
+  const supplied = spreadCompletedArgTypes(lowerer, call.arguments.nodes, shapes.length);
+  if (supplied === null) return null;
+  for (const type of supplied) shapes.push({ type, mode: "required" });
   if (plans.some((plan) => isClassCallback(lowerer, plan.info, method))) {
     const loc = locOf(call);
     const local = lowerer.declareHiddenLocal("%unionMethodReceiver", DYN);
@@ -15339,7 +15394,7 @@ function lowerUnionObjectMethodCall(
       loc,
     };
   }
-  if (!plans.every((plan) => paramAbisEqual(shapes, plan.found.sig.params))) return null;
+  if (!plans.every((plan) => paramsArePrefix(shapes, plan.found.sig.params))) return null;
   const resultT = lowerer.mapTypeOf(lowerer.typeOf(call));
   if (!resultT || isUnitType(resultT)) return null;
   const loc = locOf(call);
@@ -15362,19 +15417,24 @@ function lowerUnionObjectMethodCall(
   return { kind: "call", callee: helper, args: [receiver, ...args], type: resultT, loc };
 }
 
-function paramAbisEqual(left: readonly ParamShape[], right: readonly ParamShape[]): boolean {
+function paramAbiEqual(shape: ParamShape, other: ParamShape): boolean {
   return (
-    left.length === right.length &&
-    left.every((shape, i) => {
-      const other = right[i];
-      return (
-        other !== undefined &&
-        typeEquals(shape.type, other.type) &&
-        (shape.mode === other.mode ||
-          (shape.type.kind === "dyn" &&
-            (shape.mode === "required" || shape.mode === "omittable") &&
-            (other.mode === "required" || other.mode === "omittable")))
-      );
+    typeEquals(shape.type, other.type) &&
+    (shape.mode === other.mode ||
+      (shape.type.kind === "dyn" &&
+        (shape.mode === "required" || shape.mode === "omittable") &&
+        (other.mode === "required" || other.mode === "omittable")))
+  );
+}
+
+/** Whether `short` is the leading parameter list of `long`: an arm that
+ * declares fewer parameters ignores the call's extra arguments. */
+function paramsArePrefix(long: readonly ParamShape[], short: readonly ParamShape[]): boolean {
+  return (
+    short.length <= long.length &&
+    short.every((shape, i) => {
+      const other = long[i];
+      return other !== undefined && paramAbiEqual(other, shape);
     })
   );
 }
@@ -15556,6 +15616,9 @@ function unionObjectMethodFunction(
       type: plan.arm,
       loc,
     };
+    // An arm that declares fewer parameters ignores the extra arguments the
+    // call site already evaluated.
+    const armArgs = argRefs.slice(0, plan.found.sig.params.length);
     let invoke: IrExpr;
     if (plan.found.declarer.builtinError) {
       invoke = errorToStringCall(lowerer, concrete);
@@ -15565,7 +15628,7 @@ function unionObjectMethodFunction(
         kind: "virtualCall",
         className: plan.info.def.name,
         method,
-        args: [lowerer.upcastTo(concrete, plan.info.def.name), ...argRefs],
+        args: [lowerer.upcastTo(concrete, plan.info.def.name), ...armArgs],
         type: plan.found.sig.ret,
         loc,
       };
@@ -15574,7 +15637,7 @@ function unionObjectMethodFunction(
       invoke = {
         kind: "call",
         callee: `%${plan.found.declarer.def.name}.${method}`,
-        args: [lowerer.upcastTo(concrete, plan.found.declarer.def.name), ...argRefs],
+        args: [lowerer.upcastTo(concrete, plan.found.declarer.def.name), ...armArgs],
         type: plan.found.sig.ret,
         loc,
       };

@@ -7111,6 +7111,10 @@ export class Lowerer {
     "partialAssertions",
     "foreignElementKeys",
     "elementFacts",
+    // Record shapes a program extends through an `as any` member write: a
+    // whole-program scan of the sources, fixed before any unit lowers and
+    // computed again when asked.
+    "dynamicallyExtendedRecordShapes",
     // caches made when first needed
     "programSourceFiles",
     "classHierarchyCache",

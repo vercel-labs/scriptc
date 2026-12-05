@@ -49,26 +49,34 @@ import { optionalStringTags } from "./arguments.js";
  * dynamically (an undeclared member written through `as any`). The static
  * JSON writer knows only declared fields, so such a value takes the runtime
  * walk over its checked view instead. */
-function typeTouchesExtendedRecord(
-  lowerer: Lowerer,
-  type: IrType,
-  seen: Set<string> = new Set(),
-): boolean {
-  if (type.kind === "record") {
-    if (lowerer.dynamicallyExtendedRecordShapes.has(type.shapeId)) return true;
-    if (seen.has(type.shapeId)) return false;
-    seen.add(type.shapeId);
-    const shape = lowerer.shapes.get(type.shapeId);
-    return (
-      shape?.fields.some((field) => typeTouchesExtendedRecord(lowerer, field.type, seen)) ?? false
-    );
-  }
-  if (type.kind === "array") return typeTouchesExtendedRecord(lowerer, type.elem, seen);
-  if (type.kind === "union") {
-    const union = lowerer.unions.get(type.unionId);
-    return union?.arms.some((arm) => typeTouchesExtendedRecord(lowerer, arm, seen)) ?? false;
-  }
-  return false;
+function typeTouchesExtendedRecord(lowerer: Lowerer, type: IrType): boolean {
+  /* A record shape, union or array type appears once: aliases and shared
+   * subgraphs are visited once, so a deep recursive union (or a graph that
+   * reaches the same union through many fields) walks linearly and a cycle
+   * terminates. */
+  const seenTypes = new Set<IrType>();
+  const seenRecords = new Set<string>();
+  const seenUnions = new Set<string>();
+  const visit = (t: IrType): boolean => {
+    if (seenTypes.has(t)) return false;
+    seenTypes.add(t);
+    if (t.kind === "record") {
+      if (lowerer.dynamicallyExtendedRecordShapes.has(t.shapeId)) return true;
+      if (seenRecords.has(t.shapeId)) return false;
+      seenRecords.add(t.shapeId);
+      const shape = lowerer.shapes.get(t.shapeId);
+      return shape?.fields.some((field) => visit(field.type)) ?? false;
+    }
+    if (t.kind === "array") return visit(t.elem);
+    if (t.kind === "union") {
+      if (seenUnions.has(t.unionId)) return false;
+      seenUnions.add(t.unionId);
+      const union = lowerer.unions.get(t.unionId);
+      return union?.arms.some((arm) => visit(arm)) ?? false;
+    }
+    return false;
+  };
+  return visit(type);
 }
 
 /** JSON parse produces checked-dynamic data; a native reviver walks it
@@ -268,7 +276,9 @@ export function lowerJsonMethodCall(
     // (an added toJSON, or any undeclared property): the static writer
     // walks only the declared layout, so the value takes the runtime walk
     // that reads its checked view.
-    const extendedRecord = typeTouchesExtendedRecord(lowerer, value.type);
+    const extendedRecord =
+      lowerer.dynamicallyExtendedRecordShapes.size > 0 &&
+      typeTouchesExtendedRecord(lowerer, value.type);
     if (toJsonRecord && !lowerer.dynConvertible(value.type)) {
       lowerer.unsupported(
         "SC1090",

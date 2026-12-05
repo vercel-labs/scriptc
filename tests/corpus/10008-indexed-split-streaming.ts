@@ -64,3 +64,42 @@ console.log(codeUnits("aé😀"));
 console.log(limited("p,q,r,s,t"));
 console.log(limited(""));
 console.log(escaping("one two"));
+
+// Writing the loop counter inside the body keeps the eager array: the
+// streamed cursor always yields the next piece, so a body that moves `i`
+// would run iterations the original loop skips.
+function counterSetter(text: string): string {
+  const parts = text.split(" ");
+  let out = "";
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    const q = (i = 3);
+    out += p + (q === 3 ? "" : "?");
+  }
+  return out;
+}
+
+function counterCompound(text: string): string {
+  const parts = text.split(" ");
+  let out = "";
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    const q = (i += 2);
+    out += p + q;
+  }
+  return out;
+}
+
+function counterInc(text: string): string {
+  const parts = text.split(" ");
+  let out = "";
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    out += p + (i++ >= 0 ? "" : "?");
+  }
+  return out;
+}
+
+console.log(counterSetter("a b c d"));
+console.log(counterCompound("a b c d e"));
+console.log(counterInc("a b c d"));

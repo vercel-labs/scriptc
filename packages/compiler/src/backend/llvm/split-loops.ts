@@ -202,7 +202,15 @@ export function findSplitStreams(
   const extraIndexRefs = new Set<string>();
   everyStmtList(fn.body, {
     expr: (value) => {
-      if (value.kind === "incDec" && allowedIndexRefs.has(value.localId))
+      // Any write to the counter invalidates the loop: the cursor always
+      // yields the next piece, so a body that moves `i` would run iterations
+      // the original loop skips (or skip ones it runs). Statement assigns are
+      // rejected above; inc/dec and assignment expressions
+      // (`f(i++)`, `f(i = 3)`, `const q = (i += 2)`) are rejected here.
+      if (
+        (value.kind === "incDec" || value.kind === "assignExpr") &&
+        allowedIndexRefs.has(value.localId)
+      )
         extraIndexRefs.add(value.localId);
       if (value.kind !== "varRef") return true;
       if (candidates.has(value.localId) && !allowedArrayRefs.has(value))

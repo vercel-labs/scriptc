@@ -1,7 +1,6 @@
 // undici's Client (lib/dispatcher/client.js + client-h1.js): HTTP/1.1 over
 // one TCP/TLS connection at a time, with keep-alive reuse, a request queue,
 // headers/body/idle timeouts and the same request lifecycle callbacks.
-import type { Readable } from "node:stream";
 import type { Socket } from "node:net";
 import { buildConnector } from "./connector.ts";
 import { channels } from "./diagnostics.ts";
@@ -92,8 +91,7 @@ export class Client extends DispatcherBase {
   __uploads: {
     stream: AsyncIterable<Uint8Array | string>;
     request: Request;
-    readable: Readable | null;
-    cancel: () => void;
+    cancel: (err?: Error) => void;
   }[];
   __sockCounter: number;
   /** Resolvers waiting for the socket's next 'drain' (streamed request
@@ -574,12 +572,7 @@ export class Client extends DispatcherBase {
     for (const upload of uploads) {
       /* undici's util.destroy(body, err): a Readable reports the socket's
        * error and closes, releasing everything it holds with the request. */
-      try {
-        if (upload.readable !== null) upload.readable.destroy(err);
-        else upload.cancel();
-      } catch {
-        /* a source whose teardown throws still releases with the request */
-      }
+      upload.cancel(err);
     }
   }
 
@@ -592,12 +585,7 @@ export class Client extends DispatcherBase {
       if (upload === undefined || upload.request !== request) continue;
       this.__uploads.splice(i, 1);
       this.__bodyUploads -= 1;
-      try {
-        if (upload.readable !== null) upload.readable.destroy(err);
-        else upload.cancel();
-      } catch {
-        /* a source whose teardown throws still releases with the request */
-      }
+      upload.cancel(err);
       return;
     }
   }
@@ -824,18 +812,24 @@ export class Client extends DispatcherBase {
     const upload = {
       stream,
       request,
-      readable: request.bodyReadable,
-      /* A non-Readable iterable stops through its iterator. undici's
-       * util.bodyIteratorReturn takes the returned promise without letting a
-       * source that already failed surface as an unhandled rejection: a
-       * Web-stream source can reject return() after the request ended. */
-      cancel: (): void => {
-        if (iterator.return === undefined) return;
+      /* A Node Readable reports the error and closes, as undici's
+       * util.destroy(body, err) does; another iterable stops through its
+       * iterator. undici's util.bodyIteratorReturn takes the returned
+       * promise without letting a source that already failed surface as an
+       * unhandled rejection: a Web-stream source can reject return() after
+       * the request ended. */
+      cancel: (err?: Error): void => {
         try {
+          if (request.bodyReadable !== null) {
+            if (err !== undefined) request.bodyReadable.destroy(err);
+            else request.bodyReadable.destroy();
+            return;
+          }
+          if (iterator.return === undefined) return;
           const returned = iterator.return();
           if (returned !== undefined && returned !== null) void settleReturn(returned);
         } catch {
-          /* a source whose return() throws synchronously still releases */
+          /* a source whose teardown throws synchronously still releases */
         }
       },
     };
@@ -843,10 +837,14 @@ export class Client extends DispatcherBase {
     const pump = async (): Promise<void> => {
       let failed = false;
       let written = 0;
+      let completed = false;
       try {
         for (;;) {
           const step = await iterator.next();
-          if (step.done === true) break;
+          if (step.done === true) {
+            completed = true;
+            break;
+          }
           const chunk = step.value;
           if (request.aborted || socket.destroyed) break;
           const bytes = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
@@ -884,6 +882,13 @@ export class Client extends DispatcherBase {
         if (idx !== -1) {
           this.__uploads.splice(idx, 1);
           this.__bodyUploads -= 1;
+          /* The loop stopped on a request abort or a socket teardown, which
+           * a for-await loop would exit through the iterator's return().
+           * The socket's close event may already have passed this upload by,
+           * so close the source here; the socket's recorded error, when
+           * there is one, is what a Readable reports. */
+          if (!completed)
+            upload.cancel(this.__sockError ?? new SocketError("closed", this.__socketInfo()));
         }
         if (!this.destroyed && (idx !== -1 || failed)) this.__resume(false);
       }

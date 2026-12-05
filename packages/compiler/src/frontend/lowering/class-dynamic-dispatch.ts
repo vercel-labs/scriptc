@@ -9798,7 +9798,10 @@ export class ClassDynamicDispatch {
                 loc,
               },
             ],
-            else_: null,
+            // The bag owns this field's presence: an entry it no longer
+            // holds was deleted, so Node reads the property as absent even
+            // though the native slot still carries the old value.
+            else_: [{ kind: "return", value: dynUndefinedExpr(loc), loc }],
             loc,
           },
           { kind: "return", value: boxed, loc },

@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-field-delete-clears-dynamic-read/hidden.mjs",
+  "<repo>/tests/corpus/class-field-delete-clears-dynamic-read/main.ts"
+ ],
+ "diags": []
+}

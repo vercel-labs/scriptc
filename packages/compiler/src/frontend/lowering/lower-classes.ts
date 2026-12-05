@@ -4558,6 +4558,9 @@ export function collectClassShapeInner(
         }
         const demoteField =
           !isJsSourceFile(ts.getSourceFileOfNode(member)) &&
+          // A #private field is not an own property in Node and no accessor
+          // define can reach it; demoting it would publish its value.
+          !ts.isPrivateIdentifier(member.name) &&
           (jsAccessorFieldNames(lowerer).has(member.name.text) ||
             (jsAccessorAllFields(lowerer) &&
               !ts.getSourceFileOfNode(member).fileName.includes("/node_modules/")));
@@ -6063,6 +6066,7 @@ export function collectClassShapeInner(
               }
             }
             if (
+              !name.startsWith("#") &&
               isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
               ((jsAccessorAllFields(lowerer) &&
                 !ts.getSourceFileOfNode(decl).fileName.includes("/node_modules/")) ||
@@ -6073,6 +6077,7 @@ export function collectClassShapeInner(
               continue;
             }
             if (
+              !name.startsWith("#") &&
               !isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
               (jsAccessorFieldNames(lowerer).has(name) ||
                 (jsAccessorAllFields(lowerer) &&

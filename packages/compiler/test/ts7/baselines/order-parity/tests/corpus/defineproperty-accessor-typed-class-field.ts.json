@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/defineproperty-accessor-typed-class-field.ts"
+ ],
+ "diags": []
+}

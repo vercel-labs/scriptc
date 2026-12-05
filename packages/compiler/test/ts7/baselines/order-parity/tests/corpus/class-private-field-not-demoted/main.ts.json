@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-private-field-not-demoted/hidden.mjs",
+  "<repo>/tests/corpus/class-private-field-not-demoted/main.ts"
+ ],
+ "diags": []
+}

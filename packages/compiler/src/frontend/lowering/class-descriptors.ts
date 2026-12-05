@@ -11,11 +11,15 @@ import {
 } from "../../ir/ir.js";
 import { varRef } from "../../ir/build.js";
 import { InternalCompilerError } from "../../errors.js";
-import { locOf } from "../program.js";
+import { isJsSourceFile, locOf } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
 import type { ClassInfo } from "./lower-classes.js";
 import { classPropertiesHelper } from "./class-dynamic-dispatch.js";
-import { classFieldDefine, isDefinableClassField } from "./class-attributes.js";
+import {
+  classFieldDefine,
+  isDefinableClassField,
+  literalAccessorDescriptor,
+} from "./class-attributes.js";
 
 const DESCRIPTOR_FIELDS = ["value", "writable", "enumerable", "configurable", "get", "set"];
 
@@ -270,7 +274,11 @@ export function lowerClassDescriptorMap(
       staticDescriptorFields(lowerer, property.initializer) === null
     )
       return null;
-    const field = isDefinableClassField(lowerer, target, name);
+    const jsAccessorField =
+      literalAccessorDescriptor(property.initializer) &&
+      info.decl !== null &&
+      isJsSourceFile(ts.getSourceFileOfNode(info.decl));
+    const field = isDefinableClassField(lowerer, target, name) && !jsAccessorField;
     if (!field && !bagOnlyProperty(info, name)) return null;
     entries.push({ name, descriptor: property.initializer, field });
   }

@@ -697,7 +697,26 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     }
     return defaultParameterShape(lowerer, param, raw);
   }
-  let type = lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name));
+  const rawType = lowerer.irTypeOf(param.name);
+  const paramSymbol = lowerer.checker.getSymbolAtLocation(param.name);
+  const knownOptional = paramSymbol
+    ? lowerer.runtimeOptionalBindingTypes.get(paramSymbol)
+    : undefined;
+  let type = lowerer.runtimeOptionalBindingType(param.name, rawType);
+  // A generic class instantiation shares one parameter AST and symbol with
+  // every other instantiation, but the widened type recorded for one
+  // instantiation describes its own type arguments (the second
+  // `Lazy<string>` constructor otherwise inherits `Lazy<number>`'s
+  // `() => number` slot). Under instantiation bindings, a recorded type
+  // whose present arm is not this instantiation's mapped parameter type is
+  // re-derived from the parameter below.
+  if (
+    lowerer.typeParamBindings !== undefined &&
+    knownOptional !== undefined &&
+    knownOptional.kind !== "dyn" &&
+    !typeEquals(lowerer.stripUndefinedArm(knownOptional), rawType)
+  )
+    type = rawType;
   const body = param.parent?.body;
   if (isJsSourceFile(ts.getSourceFileOfNode(param)) && body && type.kind !== "dyn") {
     const symbol = lowerer.checker.getSymbolAtLocation(param.name);

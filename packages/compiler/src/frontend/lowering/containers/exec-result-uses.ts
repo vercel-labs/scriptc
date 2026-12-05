@@ -40,6 +40,11 @@ export function execResultCaptureMask(
   const target = resultBinding(lowerer, call);
   if (target === null) return null;
   const { declaration, name, symbol } = target;
+  // The call is assigned to the binding: that assignment EXPRESSION
+  // evaluates to the same result, and a value position around it
+  // (`x = m = exec`, `f(m = exec)`, `(m = exec)[1]`) exposes the captures
+  // the mask would elide.
+  if (target.assignment !== null && assignmentValueEscapes(target.assignment)) return null;
   const list = declaration.parent;
   if (!ts.isVariableDeclarationList(list)) return null;
   const isConst = (list.flags & ts.NodeFlags.Const) !== 0;
@@ -65,8 +70,14 @@ export function execResultCaptureMask(
     const parent = ref.parent;
     // A write is safe when it stores null or an exec result: every write
     // then produces the same match-slice shape, and reads of the binding
-    // are checked below.
-    if (isAssignmentTo(ref)) continue;
+    // are checked below. The assignment EXPRESSION's value is that same
+    // result, though: when it is used (`x = m = exec`, `(m = exec)[1]`, an
+    // argument), a reader of the value can observe the captures elided
+    // here, so the result may not be elided.
+    if (isAssignmentTo(ref)) {
+      if (assignmentValueEscapes(ref.parent!)) return null;
+      continue;
+    }
     if (ts.isBinaryExpression(parent) && EQUALITY.has(parent.operatorToken.kind)) {
       const other = parent.left === ref ? parent.right : parent.left;
       if (other.kind === ts.SyntaxKind.NullKeyword) continue;
@@ -108,7 +119,14 @@ export function execResultCaptureMask(
 function resultBinding(
   lowerer: Lowerer,
   call: ts.CallExpression,
-): { declaration: ts.VariableDeclaration; name: ts.Identifier; symbol: ts.Symbol } | null {
+): {
+  declaration: ts.VariableDeclaration;
+  name: ts.Identifier;
+  symbol: ts.Symbol;
+  /** The `m = exec(...)` assignment the call is the right side of, when
+   * that is how the result reaches the binding. */
+  assignment: ts.BinaryExpression | null;
+} | null {
   let value: ts.Node = call;
   while (value.parent !== undefined && ts.isParenthesizedExpression(value.parent))
     value = value.parent;
@@ -119,7 +137,7 @@ function resultBinding(
     ts.isIdentifier(parent.name)
   ) {
     const symbol = lowerer.resolveValueSymbol(parent.name);
-    return symbol ? { declaration: parent, name: parent.name, symbol } : null;
+    return symbol ? { declaration: parent, name: parent.name, symbol, assignment: null } : null;
   }
   if (
     !ts.isBinaryExpression(parent) ||
@@ -131,7 +149,7 @@ function resultBinding(
   const symbol = lowerer.resolveValueSymbol(parent.left);
   if (!symbol || !symbol.valueDeclaration || !ts.isVariableDeclaration(symbol.valueDeclaration))
     return null;
-  return { declaration: symbol.valueDeclaration, name: parent.left, symbol };
+  return { declaration: symbol.valueDeclaration, name: parent.left, symbol, assignment: parent };
 }
 
 /** Whether `ref` is the target of a plain `=` whose value is null or an
@@ -145,6 +163,41 @@ function isAssignmentTo(ref: ts.Node): boolean {
     parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
     isNullOrExecCall(parent.right)
   );
+}
+
+/** Whether the value of `assignment` (the left side of `m = exec(...)`/
+ * `m = null`) can be read by the program. The write itself does not escape,
+ * but the assignment evaluates to the result, so a value position
+ * (`x = m = exec`, `f(m = exec)`, `(m = exec)[1]`) exposes it. Only a
+ * discarded value — an expression statement, a `for` initializer/update, a
+ * non-final comma operand, `void` — may be elided. */
+function assignmentValueEscapes(assignment: ts.Node): boolean {
+  let value: ts.Node = assignment;
+  for (;;) {
+    const parent = value.parent;
+    if (parent === undefined) return true;
+    if (
+      ts.isParenthesizedExpression(parent) ||
+      ts.isNonNullExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isTypeAssertion(parent) ||
+      ts.isSatisfiesExpression(parent)
+    ) {
+      value = parent;
+      continue;
+    }
+    if (ts.isExpressionStatement(parent)) return false;
+    if (ts.isForStatement(parent) && (parent.initializer === value || parent.incrementor === value))
+      return false;
+    if (ts.isVoidExpression(parent) && parent.expression === value) return false;
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.CommaToken &&
+      parent.left === value
+    )
+      return false;
+    return true;
+  }
 }
 
 function isNullOrExecCall(node: ts.Node): boolean {

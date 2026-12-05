@@ -2792,10 +2792,23 @@ static void scr_stream_do_write_inner(ScrStream *s, ScrBytes *chunk /*moves*/, S
      * caller, as Node's doWrite lets it. */
     return;
   }
+  if (scr_exc_pending()) {
+    /* A defined _write getter threw on the read: Node's doWrite propagates
+     * the throw to the caller of write()/end(); no fallback write runs. */
+    scr_stream_wchunk_release(st, chunk, desc);
+    st->w.wsync = false;
+    return;
+  }
   bool shadow_transform = (st->dyn_hook_shadow & SCR_STREAM_HOOK_SHADOW_TRANSFORM) != 0;
   ScrDyn *transform_hook = scr_stream_dyn_hook_read(
       st, shadow_transform ? NULL : &st->dyn_transform,
       shadow_transform ? NULL : &st->dyn_transform_get);
+  if (transform_hook == NULL && scr_exc_pending()) {
+    /* The _transform getter threw: the exception escapes the write. */
+    scr_stream_wchunk_release(st, chunk, desc);
+    st->w.wsync = false;
+    return;
+  }
   if (transform_hook != NULL) {
     /* Node reads this._transform when the write runs, so a property
      * assigned or defined after construction replaces the configured one. */
@@ -2820,9 +2833,10 @@ static void scr_stream_do_write_inner(ScrStream *s, ScrBytes *chunk /*moves*/, S
                           sizeof "this._transform is not a function" - 1);
     } else if (r != NULL) {
       scr_dyn_release(r);
-    } else if (scr_exc_pending()) {
-      scr_stream_transform_done(s, scr_stream_take_error(), NULL, NULL);
     }
+    /* A synchronous throw from a dyn _transform leaves the exception
+     * pending for the caller, as Node's doWrite lets it escape from
+     * write()/end(); it is not a stream error. */
     return;
   }
   if (st->passthrough && st->transform_cb == NULL) {
@@ -10744,6 +10758,9 @@ static ScrDyn *scr_stream_dyn_hook_call(ScrStreamState *st, ScrDyn *fn, ScrDyn *
 static ScrDyn *scr_stream_dyn_hook_read(ScrStreamState *st, ScrDyn **slot, ScrDyn **get_slot) {
   ScrDyn *getter = get_slot != NULL ? *get_slot : NULL;
   if (getter != NULL) {
+    /* An accessor defined with `get: undefined` has no getter: reading the
+     * property answers undefined, as Node does, and calls nothing. */
+    if (getter->kind == SCR_DYN_UNDEF) return scr_dyn_retain(getter);
     ScrDyn *fn = scr_dyn_retain(getter);
     ScrDyn *self = st->hook_owner != NULL ? scr_dyn_retain(st->hook_owner) : scr_dyn_retain(scr_dyn_undefined());
     scr_dyn_this_push_dyn(self);
@@ -10829,31 +10846,10 @@ static bool scr_stream_ref_delete(ScrDyn *capsule, const ScrStr *key) {
   if (capsule->kind != SCR_DYN_TYPED_REF || capsule->v.typed_ref.ptr == NULL) return false;
   if (!scr_stream_capsule_is_stream(capsule)) return false;
   ScrStream *stream = capsule->v.typed_ref.ptr;
-  uint8_t bit = 0;
-  ScrDyn **slot = scr_stream_dyn_hook_slot(stream->st, key->data, key->len, &bit);
-  if (slot == NULL) return false;
-  /* A property a define left non-configurable: Node's sloppy delete leaves
-   * the own hook in place, so the machinery keeps reading it. */
-  uint8_t nc = scr_stream_dyn_hook_nc_bit(key->data, key->len);
-  if ((stream->st->dyn_hook_nc & nc) != 0) return true;
-  ScrDyn *old = *slot;
-  *slot = NULL;
-  scr_dyn_release(old);
-  ScrDyn **get_slot = scr_stream_dyn_hook_get_slot(stream->st, key->data, key->len);
-  if (get_slot != NULL) {
-    ScrDyn *old_get = *get_slot;
-    *get_slot = NULL;
-    scr_dyn_release(old_get);
-  }
-  stream->st->dyn_hook_flags &=
-      (uint8_t)~scr_stream_dyn_hook_enum_bit(key->data, key->len);
-  stream->st->dyn_hook_shadow &=
-      (uint8_t)~scr_stream_dyn_hook_shadow_bit(key->data, key->len);
-  if (capsule->v.typed_ref.materialize == scr_stream_ref_hooks.view)
-    stream->st->dyn_hook_flags |= bit;
-  else
-    scr_stream_hook_delete_view(stream->st, key->data, key->len);
-  return true;
+  /* The delete the typed spelling performs: the own hook goes, and for a
+   * runtime stream class the configured callback goes with it, so dispatch
+   * falls back as Node does after the property is removed. */
+  return scr_stream_hook_delete(stream, key->data, key->len);
 }
 
 /* ScrStreamRefHooks.define: Object.defineProperty on a live stream's

@@ -1987,6 +1987,7 @@ function literalCarriesStreamHookOption(
   node: ts.ObjectLiteralExpression,
   shape: { accepted: readonly string[] },
 ): boolean {
+  let hook = false;
   for (const prop of node.properties.nodes) {
     if (
       !ts.isMethodDeclaration(prop) &&
@@ -1997,12 +1998,13 @@ function literalCarriesStreamHookOption(
     const name = prop.name;
     const text = ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : null;
     // The dyn-options twin refuses `signal`; a literal carrying one keeps
-    // the static path, which applies it with addAbortSignal.
+    // the static path, which applies it with addAbortSignal. The whole
+    // literal is scanned: a hook before `signal` must not decide first.
     if (text === "signal") return false;
     if (text === null || !STREAM_HOOK_OPTIONS.has(text)) continue;
-    if (text === "writev" || shape.accepted.includes(text)) return true;
+    if (text === "writev" || shape.accepted.includes(text)) hook = true;
   }
-  return false;
+  return hook;
 }
 
 /** The five underscore hook methods an instance assignment can set. */

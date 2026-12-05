@@ -1227,6 +1227,7 @@ class SourceAnalysis {
         if (ARR_COPIES.has(e.method) || e.method === "splice" || e.method === "spliceInsert")
           return [this.site(fn, e)];
         return [];
+      case "arrayNewLen":
       case "arrayLit":
       case "setNew":
       case "mapNew":
@@ -1894,7 +1895,8 @@ class SourceAnalysis {
    * planned field's read is dense: its constructor arguments were checked
    * the same way. */
   private dense(fn: IrFunction, e: IrExpr): boolean {
-    if (e.kind === "fieldGet" && this.isFieldRead(e)) return true;
+    if (e.kind === "fieldGet" && this.isFieldRead(e))
+      return !this.sparse.has(this.fieldSlot(e.className, e.field));
     return this.slotsOf(fn, e).every((slot) => !this.sparse.has(slot));
   }
 
@@ -1920,7 +1922,12 @@ class SourceAnalysis {
     // through one makes the array of every alias sparse, so seeding a write
     // also reaches the slots the receiver may come from.
     const aliasSlot = (slot: string): boolean =>
-      slot.startsWith("l:") || slot.startsWith("r:") || slot.startsWith("g:");
+      slot.startsWith("l:") ||
+      slot.startsWith("r:") ||
+      slot.startsWith("g:") ||
+      slot.startsWith("f:") ||
+      slot.startsWith("s:") ||
+      slot.startsWith("v:");
     const reverse = new Map<string, Set<string>>();
     for (const [from, tos] of this.edges) {
       if (!aliasSlot(from)) continue;
@@ -1939,6 +1946,11 @@ class SourceAnalysis {
         if (seen.has(slot)) continue;
         seen.add(slot);
         seed(slot);
+        if (slot.startsWith("v:")) {
+          const at = this.seeds.get(slot);
+          const owner = at === undefined ? undefined : this.origins.get(at);
+          if (owner !== undefined) queue.push(this.fieldSlot(owner.declaringClass, owner.field));
+        }
         for (const from of reverse.get(slot) ?? NO_SLOTS) queue.push(from);
       }
     };
@@ -2033,6 +2045,14 @@ class SourceAnalysis {
     };
     const scanExpr = (fn: IrFunction, e: IrExpr, bounds: ReadonlyMap<string, Bound>): void => {
       if (e.kind === "arrayNewLen") seed(this.site(fn, e));
+      // A value that reaches dynamic or unknown code may be mutated there:
+      // its density cannot be proved.
+      if (e.kind === "dynFrom" || e.kind === "caughtToDyn") seedWrite(this.slotsOf(fn, e.value));
+      if (e.kind === "callValue") for (const arg of e.args) seedWrite(this.slotsOf(fn, arg));
+      else if (e.kind === "libCall" && !readsArguments(e))
+        for (const arg of e.args) seedWrite(this.slotsOf(fn, arg));
+      else if ((e.kind === "call" || e.kind === "virtualCall") && this.callees(e).length === 0)
+        for (const arg of e.args) seedWrite(this.slotsOf(fn, arg));
       if (e.kind === "arrIntrinsic" && ARR_COPIES.has(e.method)) {
         copies.push({
           sources: this.slotsOf(fn, e.receiver),

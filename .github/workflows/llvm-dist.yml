@@ -67,7 +67,7 @@ jobs:
           node scripts/build-llvm-dist.mjs --source "$RUNNER_TEMP/llvm-project-22.1.8.src"
           --prefix "$RUNNER_TEMP/dist/scriptc-llvm-22.1.8-linux-${{ matrix.arch }}"
           --archive "$RUNNER_TEMP/scriptc-llvm-22.1.8-linux-${{ matrix.arch }}.tar.xz"
-          --work "$RUNNER_TEMP/llvm-dist-work"
+          --work "$RUNNER_TEMP/llvm-dist-work" --with-lld
       - name: Build a helper against each LLVM
         env:
           HELPER: llvm-linux-${{ matrix.arch }}-gnu

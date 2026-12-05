@@ -332,6 +332,35 @@ test("a Linux build that keeps its output does not read the deferred inputs", ()
   expect(deferred).toHaveBeenCalledTimes(3);
 });
 
+test("an embedded job is run by the tracer and never handed to the driver", () => {
+  const f = fixture();
+  const lib = join(f.root, "lib");
+  mkdirSync(lib);
+  const crt = join(lib, "Scrt1.o");
+  writeFileSync(crt, "startup object");
+  const embedded = {
+    embedded: true,
+    run: vi.fn(() => ({
+      output: [crt, f.runtime].join("\n") + "\n",
+      driverInputs: [identity(crt)],
+    })),
+    record: vi.fn(),
+  };
+  const open = () => new NativeExecutableCache(f.cache, f.key, "clang", false, [f.runtime], true);
+  expect(open().trace(["-o", f.output], f.stage, embedded)).toBe(true);
+  // The traced job is recorded and run, with the linker's -t; the driver
+  // never runs.
+  expect(embedded.run.mock.calls[0]).toEqual([["-o", f.output, "-v", "-Wl,-t"], true]);
+  expect(spawnSync).not.toHaveBeenCalled();
+  // A job that cannot run fails the trace instead of asking the driver to
+  // link (it would run the helper as its linker).
+  const before = vi.mocked(spawnSync).mock.calls.length;
+  expect(
+    open().trace(["-o", f.output], f.stage, { embedded: true, run: () => null, record: vi.fn() }),
+  ).toBe(false);
+  expect(vi.mocked(spawnSync).mock.calls.length).toBe(before);
+});
+
 test("a Linux link that runs as its linker job is traced from the job's run, and otherwise records it", () => {
   const f = fixture();
   const lib = join(f.root, "lib");
@@ -346,6 +375,7 @@ test("a Linux link that runs as its linker job is traced from the job's run, and
       driverInputs: [identity(crt), identity(lib)],
     })),
     record: vi.fn(),
+    embedded: false,
   };
   const open = () => new NativeExecutableCache(f.cache, f.key, "clang", false, [f.runtime], true);
   const entry = open();
@@ -364,7 +394,9 @@ test("a Linux link that runs as its linker job is traced from the job's run, and
   // A link without a job runs through the driver, and records the job from
   // the driver's output.
   const record = vi.fn();
-  expect(open().trace(["-o", f.output], f.stage, { run: () => null, record })).toBe(true);
+  expect(
+    open().trace(["-o", f.output], f.stage, { embedded: false, run: () => null, record }),
+  ).toBe(true);
   expect(spawnSync).toHaveBeenCalledTimes(1);
   expect(record).toHaveBeenCalledWith(["-o", f.output, "-v", "-Wl,-t"], f.library + "\n\n", [
     identity(f.sdk),

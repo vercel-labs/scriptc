@@ -33,7 +33,14 @@ import {
   type RuntimePackSelection,
 } from "./runtime-pack.js";
 import type { NativeLinkPlan } from "./link-plan.js";
-import { inputsWithoutLld, lldLinkerArgs, resolveCommandFile, resolvedLldFile } from "./lld.js";
+import {
+  inputsWithoutLld,
+  lldFailureLine,
+  lldFallbackWarning,
+  lldLinkerArgs,
+  resolveCommandFile,
+  resolvedLldFile,
+} from "./lld.js";
 import { hugeTextLinkerArgs, rewriteHugeTextExecutable } from "./huge-text.js";
 import { systemLibraryLinkerArgs } from "./link-plan-core.js";
 import {
@@ -427,6 +434,18 @@ async function startupOrderingFile(plan: NativeLinkPlan, dir: string): Promise<s
  * extensions cannot cover every language a driver accepts. */
 const LINKABLE_INPUT = /\.(?:o|obj|lo|a|lib|so(?:\.\d+)*|dylib|dll|tbd|ld|lds|lscript)$/i;
 
+/** Whether the process already warned that a link fell back from lld. One
+ * warning per build is enough to make the size cost visible. */
+let warnedAboutLldFallback = false;
+
+/** Warns once that a link used the driver's default linker instead of lld,
+ * which produces much larger executables. */
+function warnLldFallback(reason: string): void {
+  if (warnedAboutLldFallback) return;
+  warnedAboutLldFallback = true;
+  process.stderr.write(lldFallbackWarning(reason));
+}
+
 export async function linkNativeExecutable(
   plan: NativeLinkPlan,
   options: {
@@ -554,6 +573,7 @@ export async function linkNativeExecutable(
       // A driver the host cannot start is not retried, since the same command
       // cannot succeed.
       if (lld.length === 0 || error instanceof CcCompileError) throw error;
+      warnLldFallback(`ld.lld failed (${lldFailureLine(subprocessFailureDetail(error))})`);
       await link(false);
       linkedWithDefaultLinker = true;
     });

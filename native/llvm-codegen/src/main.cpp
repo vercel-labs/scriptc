@@ -24,6 +24,12 @@ using namespace llvm;
 #define SCRIPTC_PACKAGE_VERSION "0.0.0-dev"
 #endif
 
+#ifdef SCRIPTC_EMBED_LLD
+namespace scriptc {
+int linkElf(int Argc, char **Argv);
+} // namespace scriptc
+#endif
+
 namespace {
 
 int version(int Argc, char **Argv) {
@@ -49,6 +55,12 @@ int version(int Argc, char **Argv) {
     SupportedTargets.push_back(Split.first);
     TargetsText = Split.second;
   }
+  json::Array Features{"runtime-unit-profile", "profile-functions",
+                        "runtime-unit-optional-bitcode", "partition-jobs",
+                        "dispatch-opt"};
+#ifdef SCRIPTC_EMBED_LLD
+  Features.push_back("link-elf");
+#endif
   json::Object Response{
       {"ok", true},
       {"protocol_version", scriptc::ProtocolVersion},
@@ -61,9 +73,7 @@ int version(int Argc, char **Argv) {
       {"data_layout", Machine->createDataLayout().getStringRepresentation()},
       // Commands and options added within one protocol version, for callers
       // that also run against older helpers.
-      {"features", json::Array{"runtime-unit-profile", "profile-functions",
-                                "runtime-unit-optional-bitcode",
-                                "partition-jobs", "dispatch-opt"}},
+      {"features", std::move(Features)},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -79,6 +89,10 @@ int scriptc::runCommand(int Argc, char **Argv) {
     report_fatal_error("scriptc LLVM fatal diagnostic self-test");
   if (Argc >= 2 && StringRef(Argv[1]) == "version")
     return version(Argc, Argv);
+#ifdef SCRIPTC_EMBED_LLD
+  if (Argc >= 2 && StringRef(Argv[1]) == "link-elf")
+    return scriptc::linkElf(Argc, Argv);
+#endif
   if (Argc >= 2 && StringRef(Argv[1]) == "runtime-unit")
     return scriptc::runtimeUnit(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "prune-import")

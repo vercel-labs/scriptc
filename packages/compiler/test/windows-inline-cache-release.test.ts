@@ -41,12 +41,16 @@ async function emitWindows(functionChunks = 1): Promise<string> {
 test("a Windows worker frees its per-file inline-cache tables when the thread exits", async () => {
   const llvm = await emitWindows();
   // The tables are allocated per context thread; Windows has no pthread key
-  // destructor, so the worker's exit path must free the thread's list.
+  // destructor, so the context registers the release on its exit stack. The
+  // registration happens before any cache record can join the stack, so the
+  // records are cleared before the tables are freed.
   expect(llvm).toMatch(/@sc_ic_head = internal thread_local global ptr null/);
   expect(llvm).toMatch(/define internal void @sc_ic_release_thread\(\)/);
+  const context = /^define [^\n]*@sc_context_entry\([^]*?^}/m.exec(llvm)?.[0] ?? "";
+  expect(context).toMatch(/call i32 @scr_context_atexit\(ptr @sc_ic_release_thread\)/);
   const worker = /^define [^\n]*@sc_worker_entry\([^]*?^}/m.exec(llvm)?.[0] ?? "";
-  expect(worker).toMatch(/call void @sc_ic_release_thread\(\)/);
-  // Windows keeps no pthread registration; the release above replaces it.
+  expect(worker).not.toMatch(/@sc_ic_release_thread/);
+  // Windows keeps no pthread registration; the exit-stack release replaces it.
   expect(llvm).not.toMatch(/@pthread_key_create/);
 });
 

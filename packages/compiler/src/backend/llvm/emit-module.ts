@@ -1159,10 +1159,13 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0) {
     emitter.needOom();
     emitter.declare(`declare ptr @calloc(i64, i64)`);
-    // Windows frees its thread's IC list in sc_worker_entry; the other
-    // platforms free a table through the pthread key destructor.
+    // Windows registers the thread's IC release on the context's exit stack,
+    // after the pass that clears the cache records; the other platforms free
+    // a table through the pthread key destructor.
     emitter.declare(`declare void @free(ptr)`);
-    if (!emitter.targetWindows) {
+    if (emitter.targetWindows) {
+      emitter.declare(`declare i32 @scr_context_atexit(ptr)`);
+    } else {
       emitter.declare(`declare i32 @pthread_key_create(ptr, ptr)`);
       emitter.declare(`declare ptr @pthread_getspecific(${emitter.sizeType})`);
       emitter.declare(`declare i32 @pthread_setspecific(${emitter.sizeType}, ptr)`);
@@ -1446,8 +1449,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     if (!emitter.targetWindows) out.push(`@sc_ic_key = internal global ${emitter.sizeType} 0`);
     if (emitter.targetWindows)
       // Windows has no pthread thread-exit destructors: each context thread
-      // links its blocks on one thread_local head, and the thread's exit path
-      // (sc_worker_entry) frees the list.
+      // links its blocks on one thread_local head, and the last step of the
+      // context's exit stack frees the list.
       out.push(`@sc_ic_head = internal thread_local global ptr null`);
     out.push(
       `define internal void @sc_ic_free_blocks(ptr %head) {`,
@@ -1850,7 +1853,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // the program's module initializers can read them (js-ic table mode).
   const icTableInit: string[] = [];
   let icTableIndex = 0;
-  if (emitter.jsIcTableMode)
+  if (emitter.jsIcTableMode) {
     for (const [group, count] of emitter.icFileSiteCounts) {
       const slot = `%ic_table.${icTableIndex++}`;
       icTableInit.push(
@@ -1858,6 +1861,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         `  store ptr ${slot}, ptr @${emitter.icFileSlot(group)}`,
       );
     }
+    // Windows frees a thread's tables as its last exit-stack step: the cache
+    // records that point into them are cleared by an earlier one, and this
+    // registration runs before any record can join that stack.
+    if (emitter.targetWindows && emitter.icFileSiteCounts.size > 0)
+      icTableInit.push(`  %ic.release = call i32 @scr_context_atexit(ptr @sc_ic_release_thread)`);
+  }
   const entryStart = out.length;
   // A large module has one release line pair per refcounted global: spreading
   // them (or the other epilogues' releases) into push() overflows the engine's
@@ -2078,11 +2087,6 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       `  %argc = call i32 @scr_worker_argc()`,
       `  %argv = call ptr @scr_worker_argv()`,
       `  %result = call i32 @sc_context_entry(i32 %argc, ptr %argv)`,
-      // Windows has no pthread key destructor: the exiting worker frees the
-      // per-file inline-cache tables it allocated in sc_context_entry.
-      ...(emitter.targetWindows && emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0
-        ? [`  call void @sc_ic_release_thread()`]
-        : []),
       `  ret i32 %result`,
       `}`,
       `define i32 @main(i32 %argc, ptr %argv) ${FN_ATTRS} {`,

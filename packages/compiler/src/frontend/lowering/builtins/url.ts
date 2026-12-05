@@ -402,10 +402,14 @@ function lowerSearchParamsInit(lowerer: Lowerer, arg: ts.Expression, loc: SrcLoc
     lowerer.shapes.get(init.type.shapeId)?.tuple !== true &&
     lowerer.dynConvertible(init.type)
   ) {
+    // The record crosses as a live reference, not a copy: the constructor
+    // enumerates the object's own enumerable keys, and a copy rebuilt from
+    // the record's storage would re-create every captured entry as an
+    // enumerable own property.
     return {
       kind: "libCall",
       fn: "sp.newChecked",
-      args: [{ kind: "dynFrom", value: init, type: DYN, loc: init.loc }],
+      args: [{ kind: "dynFrom", value: init, liveRef: true, type: DYN, loc: init.loc }],
       type: SEARCH_PARAMS_T,
       loc,
     };

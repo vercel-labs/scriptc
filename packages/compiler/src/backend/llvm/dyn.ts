@@ -4418,6 +4418,12 @@ export class LlDyn {
             B.line(`${undef} = call ptr @scr_dyn_undefined()`);
             const storedUndef = B.tmp();
             B.line(`${storedUndef} = icmp eq ptr ${ent.value}, ${undef}`);
+            // The entry's key bytes are borrowed from the source. The
+            // property Get below runs program code, which can delete this
+            // very property and free them, so copy the key while the
+            // source still owns it.
+            const ek = B.tmp();
+            B.line(`${ek} = call ptr @scr_str_new(ptr ${ent.key}, ${host.sizeType} ${ent.keyLen})`);
             const lPre = B.currentLabel();
             const lRead = B.newLabel("dcv.get");
             const lHave = B.newLabel("dcv.val");
@@ -4427,12 +4433,28 @@ export class LlDyn {
             B.line(
               `${read} = call ptr @scr_dyn_obj_read(ptr ${src}, ptr ${ent.key}, ${host.sizeType} ${ent.keyLen}) ; value (+1)`,
             );
+            // A getter that throws answers NULL with an exception pending:
+            // release what this entry owns and return it before the value
+            // checker sees the NULL.
+            this.pendingBail(
+              B,
+              "dcv.read",
+              () => {
+                B.line(`call void @scr_str_release(ptr ${ek})`);
+                releaseR();
+                this.releaseIslandSource(B, src, srcOwned);
+              },
+              "ptr null",
+            );
+            // The read may take a bail branch; the block that reaches
+            // `lHave` is whichever block pendingBail leaves current.
+            const lReadDone = B.currentLabel();
             B.br(lHave);
             B.startBlock(lHave);
             const held = B.tmp();
-            B.line(`${held} = phi ptr [ ${ent.value}, %${lPre} ], [ ${read}, %${lRead} ]`);
+            B.line(`${held} = phi ptr [ ${ent.value}, %${lPre} ], [ ${read}, %${lReadDone} ]`);
             const owned = B.tmp();
-            B.line(`${owned} = phi ptr [ null, %${lPre} ], [ ${read}, %${lRead} ]`);
+            B.line(`${owned} = phi ptr [ null, %${lPre} ], [ ${read}, %${lReadDone} ]`);
             /** Releases the property-Get reference on every path out. */
             const dropOwned = (): void => {
               const lDrop = B.newLabel("dcv.drop");
@@ -4452,6 +4474,7 @@ export class LlDyn {
               setPathKeyPtr(ent.key);
               if (sole)
                 this.soleOwnerGuard(B, iv, held, "1", pathSlot, "Map or Set", () => {
+                  B.line(`call void @scr_str_release(ptr ${ek})`);
                   dropOwned();
                   releaseR();
                   this.releaseIslandSource(B, src, srcOwned);
@@ -4464,6 +4487,7 @@ export class LlDyn {
                 B,
                 "dcv",
                 () => {
+                  B.line(`call void @scr_str_release(ptr ${ek})`);
                   dropOwned();
                   releaseR();
                   this.releaseIslandSource(B, src, srcOwned);
@@ -4473,8 +4497,6 @@ export class LlDyn {
                 ev,
               );
             }
-            const ek = B.tmp();
-            B.line(`${ek} = call ptr @scr_str_new(ptr ${ent.key}, ${host.sizeType} ${ent.keyLen})`);
             if (iv.kind === "f64") {
               host.declare(`declare void @scr_map_set_str_f64(ptr, ptr, double)`);
               B.line(`call void @scr_map_set_str_f64(ptr ${ovf}, ptr ${ek}, double ${ev})`);

@@ -6222,6 +6222,8 @@ static ScrDyn *scr_dyn_own_descriptor_or_null(const ScrDyn *source, const ScrStr
  * of the record (a spread, a rest binding) copies the field as any other.
  * Out of line: the callers are linked by most programs and run this for
  * none of their records. */
+static void scr_json_delete_member(ScrDyn *object, const ScrStr *key);
+
 static __attribute__((noinline)) void scr_record_source_hide(ScrDyn *view, const char *key,
                                                             size_t key_len) {
   ScrDynEntry *entry = scr_dyn_find_entry(view, key, key_len);
@@ -6326,6 +6328,16 @@ static void scr_record_source_note_dyn(void *rec, const ScrDyn *src, const char 
   scr_dyn_release(source_symbols);
   probe.view = view;
   scr_record_source_put(&probe);
+}
+
+/* A typed delete on a record that kept its source forgets the key in that
+ * source too: the next dynamic view is merged from the kept source and
+ * would otherwise restore a key the record no longer has. */
+void scr_record_source_forget(void *rec, const ScrStr *key) {
+  if (!rec || !key) return;
+  ScrRecordSource *source = scr_record_source_find(rec);
+  if (!source || !source->view) return;
+  scr_json_delete_member(source->view, key);
 }
 
 /* Records the source of a checked record. A TYPED REF source (a live
@@ -19948,6 +19960,7 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
     if (!scr_exc_pending()) {
       scr_dyn_typed_ref_commit(recv);
       scr_error_sync_slots(recv, materialized, key);
+      scr_record_source_forget(recv->v.typed_ref.ptr, key);
     }
     scr_dyn_release(materialized);
     if (deleted && scr_exc_pending()) {

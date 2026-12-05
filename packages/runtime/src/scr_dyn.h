@@ -1787,6 +1787,10 @@ void scr_dyn_typed_ref_bind_record(ScrDyn *d, const ScrDynTypedRecordOps *ops);
 void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
                             const size_t *lens, size_t count);
 bool scr_record_source_has(const void *rec);
+/* A typed delete of `key` from a record that kept its source: drop the key
+ * from the kept source as well, so a later dynamic view does not restore
+ * it. */
+void scr_record_source_forget(void *rec, const ScrStr *key);
 /* Whether the record answers reflection from its declared fields alone: no
  * kept source, no link to a wider source (looked for when `may_link`), and
  * no live capsule with a view, a prototype or symbol-keyed members of its

@@ -5033,6 +5033,10 @@ export function lowerBindingPattern(
   const shape = lowerer.shapes.get(srcType.shapeId);
   if (!shape)
     throw new InternalCompilerError(`lowerer bug: destructuring unknown shape ${srcType.shapeId}`);
+  // Computed keys a runtime key read evaluated, in pattern order: a rest
+  // binding must exclude the evaluated names from its kept source, and
+  // only the runtime value says which name was consumed.
+  const runtimeExcluded: IrExpr[] = [];
   for (const el of pattern.elements.nodes) {
     if (el.name === undefined) continue; // 7 spells elisions as nameless elements
     // `{ a, ...rest }`: the rest binds a FRESH record of the unconsumed
@@ -5042,7 +5046,7 @@ export function lowerBindingPattern(
     if (el.dotDotDotToken) {
       lowerer.bindPatternTarget(
         el.name,
-        objectRestValue(lowerer, el, srcRef, srcType, shape),
+        objectRestValue(lowerer, el, srcRef, srcType, shape, runtimeExcluded),
         isLet,
         out,
       );
@@ -5065,7 +5069,7 @@ export function lowerBindingPattern(
       // index-signature entry, of the declared field a literal-union key
       // names, or of a JavaScript record's live property.
       const runtimeRead = ts.isComputedPropertyName(prop)
-        ? runtimeKeyPatternRead(lowerer, prop.expression, srcRef(), out, locOf(el))
+        ? runtimeKeyPatternRead(lowerer, prop.expression, srcRef(), out, locOf(el), runtimeExcluded)
         : null;
       if (runtimeRead === null) {
         lowerer.unsupported(
@@ -6955,6 +6959,7 @@ function objectRestValue(
     indexValue?: IrType;
     declaredOrder?: readonly string[];
   },
+  runtimeExcluded: readonly IrExpr[] = [],
 ): IrExpr {
   const loc = locOf(el);
   const restT = patternBindingType(lowerer, el.name!); // callers skip nameless elisions
@@ -6966,8 +6971,17 @@ function objectRestValue(
     for (const sib of el.parent.elements.nodes) {
       if (sib === el || sib.dotDotDotToken) continue;
       const key = sib.propertyName ?? sib.name;
-      if (key && ts.isComputedPropertyName(key)) computedSibling = true;
-      else if (key && (ts.isIdentifier(key) || ts.isStringLiteral(key) || ts.isNumericLiteral(key)))
+      if (key && ts.isComputedPropertyName(key)) {
+        // A computed key that folds to one name is consumed exactly like a
+        // literal key. A runtime-valued one is excluded below from the
+        // evaluated key, and makes the static set incomplete.
+        const folded = patternKeyNameOf(lowerer, key);
+        if (folded !== null) consumed.add(folded);
+        else computedSibling = true;
+      } else if (
+        key &&
+        (ts.isIdentifier(key) || ts.isStringLiteral(key) || ts.isNumericLiteral(key))
+      )
         consumed.add(key.text);
     }
   }
@@ -7181,17 +7195,35 @@ function objectRestValue(
       // record keeps none and answers the dyn undefined here.
       kind: "if",
       cond: { kind: "libCall", fn: "record.sourceHas", args: [builtRef], type: BOOL, loc },
-      then: [...consumed].map((name): IrStmt => ({
-        kind: "exprStmt",
-        expr: {
-          kind: "libCall",
-          fn: "dyn.keyDelete",
-          args: [viewRef, strLit(name, loc), { kind: "boolLit", value: false, type: BOOL, loc }],
-          type: VOID,
+      then: [
+        ...[...consumed].map((name): IrStmt => ({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.keyDelete",
+            args: [viewRef, strLit(name, loc), { kind: "boolLit", value: false, type: BOOL, loc }],
+            type: VOID,
+            loc,
+          },
           loc,
-        },
-        loc,
-      })),
+        })),
+        // A runtime computed sibling consumed the key it evaluated to.
+        ...runtimeExcluded.map((key): IrStmt => ({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.keyDeleteComputed",
+            args: [
+              viewRef,
+              lowerer.coerceInto(el, key, DYN),
+              { kind: "boolLit", value: false, type: BOOL, loc },
+            ],
+            type: VOID,
+            loc,
+          },
+          loc,
+        })),
+      ],
       else_: null,
       loc,
     },

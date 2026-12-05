@@ -698,16 +698,32 @@ export function cjsRuntimeWholeExportValueWritesOf(
 }
 
 /** The expression statement a run-time `module.exports = value` write is,
- * through parentheses, or null when the write is nested in another
- * expression (where the statement lowering does not store it). */
+ * through parentheses and a guard chain, or null when the write is nested in
+ * another expression (where the statement lowering does not store it). A
+ * guarded write (`condition && (module.exports = value)` — react-reconciler's
+ * development build chooses its whole export that way) is an expression
+ * statement's right operand: the statement lowering evaluates the guard and
+ * stores the value when the guard selects it. */
 function runtimeWholeExportWriteStatementOf(node: ts.Node): ts.ExpressionStatement | null {
   let current: ts.Node = node;
-  while (current.parent !== undefined && ts.isParenthesizedExpression(current.parent))
-    current = current.parent;
-  const parent = current.parent;
-  return parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === current
-    ? parent
-    : null;
+  for (;;) {
+    while (current.parent !== undefined && ts.isParenthesizedExpression(current.parent))
+      current = current.parent;
+    const parent = current.parent;
+    if (
+      parent !== undefined &&
+      ts.isBinaryExpression(parent) &&
+      parent.right === current &&
+      (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+    ) {
+      current = parent;
+      continue;
+    }
+    return parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === current
+      ? parent
+      : null;
+  }
 }
 
 /** Whether one run-time whole-export write's value converts to the

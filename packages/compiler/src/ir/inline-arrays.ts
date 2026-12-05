@@ -206,9 +206,17 @@ function writtenParam(
   const write = writes[0]!;
   // The write is one of the body's own statements: it runs exactly once.
   if (!ctor.body.includes(write)) return "the constructor writes the field conditionally";
-  if (write.obj.kind !== "varRef" || write.obj.localId !== self)
-    return "the constructor writes the field of another object";
+  if (!isSelf(write.obj, self)) return "the constructor writes the field of another object";
   return parameterOf(ctor, write.value);
+}
+
+/** Whether `e` evaluates to the constructor's `this`. The lowering guards a
+ * derived constructor's first access to `this` with a `seqExpr` that throws
+ * when the base constructor has not run; the guard's result is `this`. */
+export function isSelf(e: IrExpr, self: string | undefined): boolean {
+  if (self === undefined) return false;
+  if (e.kind === "varRef") return e.localId === self;
+  return e.kind === "seqExpr" && isSelf(e.result, self);
 }
 
 /** The index in `ctor.params` of the parameter a subclass constructor

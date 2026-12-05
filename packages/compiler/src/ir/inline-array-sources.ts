@@ -42,6 +42,10 @@ import { everyExprChild, everyStmtChild } from "./traverse.js";
 export interface InlineArraySourceIssue extends Issue {
   readonly declaringClass: string;
   readonly field: string;
+  /** The issue names the field whose array reaches it, not the first planned
+   * field because no read of any field was found. Inferred fields are only
+   * dropped for the former. */
+  readonly ownerKnown?: true;
 }
 
 interface Issue {
@@ -592,15 +596,18 @@ class SourceAnalysis {
     return { declaringClass: cls.declaringClass, field: cls.field };
   }
 
-  private report(
-    issue: Issue,
-    owner = (issue.origin && this.origins.get(issue.origin)) ?? this.anyField(),
-  ): void {
+  private report(issue: Issue, owner?: { declaringClass: string; field: string }): void {
     // One issue per site.
     const key = `${issue.loc.file}:${issue.loc.start}`;
     if (this.reported.has(key)) return;
     this.reported.add(key);
-    this.issues.push({ ...owner, ...issue });
+    const known =
+      owner ?? (issue.origin === undefined ? undefined : this.origins.get(issue.origin));
+    this.issues.push({
+      ...(known ?? this.anyField()),
+      ...issue,
+      ...(known === undefined ? {} : { ownerKnown: true as const }),
+    });
   }
 
   // ── Calls ──

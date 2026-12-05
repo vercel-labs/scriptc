@@ -151,6 +151,7 @@ import {
 } from "./keyed-field-targets.js";
 import { lowerFieldCompoundValue } from "./updates.js";
 import { readsHeldEvolvingArray } from "../lower-stmts.js";
+import { lowerHttpReqHeaderCompoundValue } from "../lower-server.js";
 import {
   type IndexedArm,
   indexedUnionArms,
@@ -2682,6 +2683,12 @@ export function lowerElementCompoundParts(
   statement: boolean,
 ): { expr: IrExpr | null; stmts: IrStmt[] | null } {
   const target = expr.left as ts.ElementAccessExpression;
+  // `req.headers[k] op= v` stores through the request's headers object,
+  // like the plain bracket write.
+  {
+    const header = lowerHttpReqHeaderCompoundValue(lowerer, target, op, expr.right, locOf(expr));
+    if (header !== null) return { expr: header, stmts: null };
+  }
   fenceNodeModuleMutation(lowerer, target, "assignment");
   fenceAssertedOnlyKeyedWrite(lowerer, target);
   fenceCopiedKeyedWrite(lowerer, target);

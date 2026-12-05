@@ -358,6 +358,7 @@ import {
   lowerHttpClientFnBindingDecl,
   lowerHttpClientMaxHeadersCountAssignment,
   lowerHttpReqHeaderWrite,
+  lowerHttpReqHeaderWriteValue,
   lowerHttpReqPropertyAssignment,
   lowerHttpResPropertyAssignment,
   lowerHttpServerTimeoutAssignment,
@@ -1698,6 +1699,18 @@ export function forOfElementAssign(
   if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target))
     return lowerDestructuringAssign(lowerer, target, elem, target, loc);
   if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+    // `for (req.headers[name] of values)` and its dot spelling write the
+    // request's headers object, the same write plain assignment makes; the
+    // snapshot form would land in a detached copy later reads never see.
+    {
+      const header = lowerHttpReqHeaderWriteValue(
+        lowerer,
+        target,
+        () => lowerer.coerceToExpected(elem, DYN),
+        loc,
+      );
+      if (header !== null) return header;
+    }
     const field = ts.isPropertyAccessExpression(target)
       ? lowerer.fieldTarget(target)
       : (symbolFieldTarget(lowerer, target) ?? keyedFieldTarget(lowerer, target, true));
@@ -12398,6 +12411,10 @@ export function lowerExprStatement(
         return lowerer.lowerElementWrite(expr);
       }
       if (ts.isPropertyAccessExpression(expr.left)) {
+        // `req.headers.name = value` writes the request's headers object,
+        // like the bracket spelling.
+        const headerWrite = lowerHttpReqHeaderWrite(lowerer, expr.left, expr.right, locOf(expr));
+        if (headerWrite) return headerWrite;
         fenceNodeModuleMutation(lowerer, expr.left, "assignment");
         // The writable Event accessors on Event subclass instances.
         {
@@ -14726,6 +14743,23 @@ function lowerAssignTargetInto(
     const sub = destructuringAssignInto(lowerer, t, valueOf(null), null, blame, loc);
     out.push(...sub.stmts);
     return;
+  }
+  if (
+    (ts.isPropertyAccessExpression(t) || ts.isElementAccessExpression(t)) &&
+    !t.questionDotToken
+  ) {
+    // `({ x: req.headers.a } = o)` and `[req.headers.a] = arr` assign the
+    // headers member Node assigns, not a field of a snapshot.
+    const header = lowerHttpReqHeaderWriteValue(
+      lowerer,
+      t,
+      () => lowerer.coerceToExpected(valueOf(null), DYN),
+      loc,
+    );
+    if (header !== null) {
+      out.push(header);
+      return;
+    }
   }
   if (ts.isPropertyAccessExpression(t) && !t.questionDotToken) {
     const ft = lowerer.fieldTarget(t);

@@ -45,6 +45,32 @@ import {
 } from "../../../ir/ir.js";
 import { optionalStringTags } from "./arguments.js";
 
+/** Whether a value of `type` can reach a record shape the program extends
+ * dynamically (an undeclared member written through `as any`). The static
+ * JSON writer knows only declared fields, so such a value takes the runtime
+ * walk over its checked view instead. */
+function typeTouchesExtendedRecord(
+  lowerer: Lowerer,
+  type: IrType,
+  seen: Set<string> = new Set(),
+): boolean {
+  if (type.kind === "record") {
+    if (lowerer.dynamicallyExtendedRecordShapes.has(type.shapeId)) return true;
+    if (seen.has(type.shapeId)) return false;
+    seen.add(type.shapeId);
+    const shape = lowerer.shapes.get(type.shapeId);
+    return (
+      shape?.fields.some((field) => typeTouchesExtendedRecord(lowerer, field.type, seen)) ?? false
+    );
+  }
+  if (type.kind === "array") return typeTouchesExtendedRecord(lowerer, type.elem, seen);
+  if (type.kind === "union") {
+    const union = lowerer.unions.get(type.unionId);
+    return union?.arms.some((arm) => typeTouchesExtendedRecord(lowerer, arm, seen)) ?? false;
+  }
+  return false;
+}
+
 /** JSON parse produces checked-dynamic data; a native reviver walks it
  * bottom-up before any checked cast. Stringify without a callback keeps
  * its type-directed fast path. A function or array replacer boxes the input
@@ -238,6 +264,11 @@ export function lowerJsonMethodCall(
     // value it answers is what gets serialized. Its other methods stay
     // function-valued properties, which Node omits.
     const toJsonRecord = recordDeclaresToJson(lowerer, value.type);
+    // A record shape the program extends through an `as any` member write
+    // (an added toJSON, or any undeclared property): the static writer
+    // walks only the declared layout, so the value takes the runtime walk
+    // that reads its checked view.
+    const extendedRecord = typeTouchesExtendedRecord(lowerer, value.type);
     if (toJsonRecord && !lowerer.dynConvertible(value.type)) {
       lowerer.unsupported(
         "SC1090",
@@ -256,6 +287,7 @@ export function lowerJsonMethodCall(
       value.type.kind === "bytes" ||
       toJsonClass ||
       toJsonRecord ||
+      extendedRecord ||
       isJsonStringifyDynamicType(
         value.type,
         (id) => lowerer.shapes.get(id),
@@ -305,7 +337,7 @@ export function lowerJsonMethodCall(
       // symbol). The result keeps the actual undefined unless every use
       // reads it as the text "undefined" (jsonResultTextOnly); those keep
       // the dyn-root string ABI.
-      return (value.type.kind === "dyn" || toJsonClass || toJsonRecord) &&
+      return (value.type.kind === "dyn" || toJsonClass || toJsonRecord || extendedRecord) &&
         jsonResultTextOnly(lowerer, call)
         ? { kind: "toString", operand: raw, type: STRING, loc }
         : { kind: "dynCheck", value: raw, type: lowerer.withUndefinedArm(STRING), loc };

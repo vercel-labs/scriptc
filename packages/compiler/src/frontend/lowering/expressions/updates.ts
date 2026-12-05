@@ -51,6 +51,7 @@ import { refuseShadowedImplicitReader } from "../handle-properties.js";
 import { classToNumberConversion } from "../class-to-primitive.js";
 import { lowerPrimitiveUnionNumber } from "../lower-calls.js";
 import { dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
+import { lowerHttpReqHeaderCompoundValue } from "../lower-server.js";
 import { fenceNodeModuleMutation } from "../lower-node-module.js";
 import { fenceCopiedKeyedWrite } from "./asserted-receiver.js";
 import { findStaticOn, staticFieldWriteTarget } from "../lower-classes.js";
@@ -1280,6 +1281,11 @@ export function lowerFieldCompoundValue(
       access,
       "compound assignment through 'super' (read and write separately)",
     );
+  }
+  if (ts.isPropertyAccessExpression(access) && rhsNode !== null) {
+    // `req.headers.name op= v` stores through the request's headers object.
+    const header = lowerHttpReqHeaderCompoundValue(lowerer, access, op, rhsNode, loc);
+    if (header !== null) return header;
   }
   // `this.#x op= v` on a static private field (private-statics.ts): the
   // brand check, then the field's native global read before the right side.

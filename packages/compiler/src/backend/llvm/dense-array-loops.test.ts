@@ -219,8 +219,10 @@ test("a two-counter loop covers the arrays indexed at either counter", () => {
   expect([...dense!.arrays.keys()]).toEqual(["a"]);
   expect(dense!.pair).toEqual({ high: "j", lowStart: num(1), highStart: ref("k") });
   expect(dense!.range).toEqual({ min: 0, max: 2147483646 });
-  // Stores at any other index may extend the array.
-  expect(matchPaired([...swap, write("a", num(0), ref("k"))])).toBeNull();
+  // A defined store at any other index can only keep or extend the
+  // hole-free prefix, so the counters' proof stands (a store that may widen
+  // an int32 array or an undefined store still excludes it).
+  expect([...matchPaired([...swap, write("a", num(0), ref("k"))])!.arrays.keys()]).toEqual(["a"]);
 });
 
 test("a present-undefined store is covered only where it stores a covered read's missing arm", () => {
@@ -293,4 +295,89 @@ test("a present-undefined store is covered only where it stores a covered read's
     new Set(["a", "b", "c"]),
   );
   expect([...separate!.arrays.keys()]).toEqual(["b"]);
+});
+
+test("an unproven start becomes an entry test that keeps a non-negative range", () => {
+  const guarded = counted({
+    start: ref("lo"),
+    limit: ref("hi"),
+    step: 1,
+    inclusive: false,
+    range: { min: -Number.MAX_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER },
+  });
+  const shape = countedDenseShape(loop([]), guarded);
+  expect(shape?.start).toEqual(ref("lo"));
+  expect(shape?.range.min).toBe(0);
+  // A literal negative start can never pass, so it stays out.
+  expect(
+    countedDenseShape(
+      loop([]),
+      counted({
+        start: num(-1),
+        limit: ref("hi"),
+        step: 1,
+        inclusive: false,
+        range: { min: -1, max: 100 },
+      }),
+    ),
+  ).toBeNull();
+});
+
+test("a proven non-counter index range bounds the array's hole-free prefix", () => {
+  const idx: IrExpr = {
+    kind: "bin",
+    op: "*",
+    left: ref("i"),
+    right: num(2),
+    type: F64,
+    loc,
+  };
+  const body = [write("b", read("a", idx), idx)];
+  const dense = matchDenseArrayLoop(
+    loop(body),
+    shape,
+    locals,
+    new Set(["a", "b"]),
+    new Set(["a", "b"]),
+    new Map([[idx, { min: 0, max: 10 }]]),
+  );
+  expect([...dense!.arrays.keys()].sort()).toEqual(["a", "b"]);
+  expect(dense!.numericMax.get("a")).toBe(10);
+  expect(dense!.numericMax.get("b")).toBe(10);
+  expect(dense!.provenIndexes.has(idx)).toBe(true);
+});
+
+test("a cursor declared before the loop takes an entry test and a range fact", () => {
+  const k = ref("k");
+  const body: IrStmt[] = [
+    write("a", num(1), k),
+    {
+      kind: "exprStmt",
+      expr: { kind: "incDec", op: "+", prefix: false, localId: "k", type: F64, loc },
+      loc,
+    },
+  ];
+  const guardedShape: DenseLoopShape = {
+    counter: "i",
+    length: null,
+    limit: counted({
+      start: ref("lo"),
+      limit: ref("hi"),
+      step: 1,
+      inclusive: false,
+      range: { min: -Number.MAX_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER },
+    }),
+    start: ref("lo"),
+    range: { min: 0, max: 2147483646 },
+  };
+  const withK = new Map([
+    ...locals,
+    ["k", { id: "k", name: "k", type: F64, mutable: true }],
+    ["lo", { id: "lo", name: "lo", type: F64, mutable: false }],
+    ["hi", { id: "hi", name: "hi", type: F64, mutable: false }],
+  ]);
+  const dense = matchDenseArrayLoop(loop(body), guardedShape, withK, new Set(), new Set(["a"]));
+  expect(dense!.cursorGuards.has("k")).toBe(true);
+  expect(dense!.provenIndexes.has(k)).toBe(true);
+  expect(dense!.ranges.get(k)).toEqual({ min: 0, max: 2147483646 });
 });

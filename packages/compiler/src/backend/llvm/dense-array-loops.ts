@@ -27,12 +27,21 @@
  * low counter's start and its high counter's: the low counter only rises
  * and stays below the high one, which only falls. Its test bounds the low
  * start below by 0 and the high start by 2^31 - 2 and below each indexed
- * array's `filled`, both starts being exact integers. */
+ * array's `filled`, both starts being exact integers.
+ *
+ * An index that is not the counter but whose range is proven an exact
+ * integer in `[0, 2^31 - 1]` is covered too (`a[i * n + k]`, `b[k * n + j]`
+ * in a triple loop). The entry test then requires its largest value to be
+ * below the array's `filled`, a constant comparison when the range is
+ * constant. The fast copy reads and replaces those slots directly, exactly
+ * as it does at the counter; a store at such an index leaves the header
+ * alone because it lands below `filled`, and an undefined store still takes
+ * the ordinary copy. */
 
 import type { IrExpr, IrLocal, IrStmt } from "../../ir/ir.js";
-import type { IntegerRange } from "../../ir/integer-ranges.js";
+import type { IntegerRange, IntegerRanges } from "../../ir/integer-ranges.js";
 import { preservesArrayLength } from "../../ir/array-length-stability.js";
-import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { everyExpr, everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import type { IntegerCountedForLoop, IntegerPairedForLoop } from "../../ir/integer-loops.js";
 import type { LlvmEmitterContext } from "./expr-context.js";
 import { loadArrCount, SCR_ARR_FIELD } from "./common.js";
@@ -57,6 +66,28 @@ export interface DenseArrayLoop {
   /** A two-counter loop's high counter and both starts, when the counter
    * is its low one (`length` and `limit` are then null). */
   pair: DensePair | null;
+  /** Index expressions outside the counter that the entry test covers:
+   * each holds an exact integer in `[0, 2^31 - 1]` at every access, and
+   * its largest value is below the receiving array's `filled`. */
+  provenIndexes: ReadonlySet<IrExpr>;
+  /** The largest proven index of each such expression's array. */
+  numericMax: ReadonlyMap<string, number>;
+  /** Facts for a cursor index in the fast copy: an exact integer in int32
+   * range, so its lowering needs no round trip or exactness test. */
+  ranges: ReadonlyMap<IrExpr, IntegerRange>;
+  /** The counter's start when the entry test must prove it an exact
+   * non-negative int32 (`for (let i = lo; i < hi; i++)`). */
+  start: IrExpr | null;
+  /** Cursors declared outside the loop whose entry value the test bounds by
+   * `start` before the fast copy reads them. */
+  cursorGuards: ReadonlySet<string>;
+  /** A counter access on a double-slot array, which justifies the integer
+   * counter in the fast copy. */
+  numericCounter: boolean;
+  /** Cursors used as an index in the fast copy. One increment per pass
+   * makes such an index reach at most the loop's exclusive bound, so the
+   * entry test requires `bound < filled` rather than `bound <= filled`. */
+  cursorIndexes: ReadonlySet<string>;
 }
 
 /** The high counter of a two-counter dense loop, and the starts its entry
@@ -77,6 +108,13 @@ export interface DenseLoopShape {
   length: (IrExpr & { kind: "varRef" }) | null;
   /** An ascending counted loop bounded by another invariant limit. */
   limit?: IntegerCountedForLoop;
+  /** The counter's start, when the entry test must prove it an exact integer
+   * in int32 range before the fast copy may run (an unproven start). */
+  start?: IrExpr;
+  /** The shape came from a guarded counted loop the ordinary lowering does
+   * not version. Such a copy is worth emitting only to remove element
+   * checks, so it needs a double-slot array. */
+  fromFallback?: boolean;
   /** The counter's proven range on every pass of the ordinary loop; the
    * fast copy keeps its minimum, which must be at least 0. */
   range: IntegerRange;
@@ -113,14 +151,30 @@ export function countedDenseShape(
   loop: IrStmt & { kind: "for" },
   counted: IntegerCountedForLoop,
 ): DenseLoopShape | null {
-  if (counted.range.min < 0) return null;
   if (counted.step > 0) {
     const bound = lengthOffset(counted.limit);
-    if (!bound)
-      return { counter: counted.localId, length: null, limit: counted, range: counted.range };
+    if (!bound) {
+      // An unproven start (`for (let i = lo; i < hi; i++)`) can hold any
+      // double: the entry test proves it an exact non-negative int32, and
+      // then every pass's counter lies in [0, min(limit, 2^31 - 1)).
+      // A literal negative start can never pass the entry test; a runtime
+      // one (`lo`) can, so the fast copy stays a version of the loop.
+      const startTested =
+        counted.range.min < 0 && !(counted.start.kind === "numLit" && counted.start.value < 0);
+      if (counted.range.min < 0 && !startTested) return null;
+      return {
+        counter: counted.localId,
+        length: null,
+        limit: counted,
+        ...(startTested ? { start: counted.start } : {}),
+        range: startTested ? { min: 0, max: counted.range.max } : counted.range,
+      };
+    }
     if (bound.offset < (counted.inclusive ? 1 : 0)) return null;
+    if (counted.range.min < 0) return null;
     return { counter: counted.localId, length: bound.receiver, range: counted.range };
   }
+  if (counted.range.min < 0) return null;
   // The start is evaluated once, before the loop; the counter only falls.
   const start = lengthOffset(counted.start);
   if (!start || start.offset < 1 || loop.init?.kind !== "varDecl") return null;
@@ -245,6 +299,189 @@ function missingArmStore(
   return narrowed.type.kind === "f64" ? { stmt: store, read } : null;
 }
 
+/** Whether a limit-bounded loop can only keep or extend `receiver`'s
+ * hole-free prefix: the binding is read solely as the receiver of element
+ * reads, element stores and `length`/`getNumber`, never escapes to another
+ * binding or a call, and no length-changing method or undefined store runs.
+ * A checked store at an uncovered index may grow the array, but the indices
+ * the entry test covers stay present, and the loop's bound is a stable
+ * value rather than the array's length. */
+function preservesPrefixStability(
+  nodes: readonly (IrExpr | IrStmt)[],
+  receiver: string,
+  unaliased: ReadonlySet<string>,
+): boolean {
+  const expr = (e: IrExpr): boolean => {
+    switch (e.kind) {
+      case "arrayGet":
+      case "arrayState":
+      case "arrayHas":
+        // A read of any array, including another name for this one, only
+        // observes the prefix.
+        return expr(e.index);
+      case "arrIntrinsic":
+        if (e.method === "length" || e.method === "getNumber") return e.args.every(expr);
+        // Any other method may resize or move storage. It is harmless only
+        // on a binding no other name can hold, and never on this one.
+        return (
+          e.receiver.kind === "varRef" &&
+          e.receiver.localId !== receiver &&
+          unaliased.has(e.receiver.localId) &&
+          e.args.every(expr)
+        );
+      case "call":
+        if (e.callee.startsWith("%union.narrow.")) return e.args.every(expr);
+        return e.callee.startsWith("%arr.idxOr.") && e.args.length === 2 && e.args.every(expr);
+      case "dynCall":
+        // A dynamic call may run arbitrary user code, including a method
+        // that resizes an array it was handed.
+        return false;
+      default:
+        return everyExprChild(e, expr, stmt);
+    }
+  };
+  const stmt = (s: IrStmt): boolean => {
+    switch (s.kind) {
+      case "arraySet":
+        // A defined value never removes a present element; if another name
+        // for this array receives it, it can only keep or extend the prefix.
+        // An element store through a field could name an alias this proof
+        // cannot follow, so only bindings are accepted.
+        return s.arr.kind === "varRef" && expr(s.index) && expr(s.value);
+      case "arraySetUndefined":
+        // Live undefined stores disqualify their array (mayStoreUndefined);
+        // one that reaches here is the dead missing arm of a proven read.
+        return expr(s.index);
+      case "assign":
+        return expr(s.value);
+      case "varDecl":
+        return s.init === null || expr(s.init);
+      default:
+        return everyStmtChild(s, expr, stmt);
+    }
+  };
+  return nodes.every((node) => ("type" in node ? expr(node as IrExpr) : stmt(node as IrStmt)));
+}
+
+/** Cursors an ascending counted loop keeps at or below its counter: locals
+ * it only increments by one. A cursor declared inside the loop must start
+ * from the counter's start (or an int32 literal, or another such cursor), so
+ * it stays at most the counter. One declared before the loop (a partition
+ * loop's `i`) carries a runtime entry test instead: an exact integer in
+ * `[0, start]`. Either way it lies below `limit` on every pass, so an
+ * element access at it lies below `filled`. */
+interface CursorFacts {
+  /** Cursors whose declared start proves they stay at or below the counter. */
+  declared: ReadonlySet<string>;
+  /** Cursors declared outside the loop, used when the entry test runs. */
+  guarded: ReadonlySet<string>;
+}
+
+function counterCursors(
+  loop: IrStmt & { kind: "for" },
+  counted: IntegerCountedForLoop,
+  locals: ReadonlyMap<string, IrLocal>,
+): CursorFacts {
+  const startLocal = counted.start.kind === "varRef" ? counted.start.localId : null;
+  interface Writes {
+    declarations: number;
+    init: IrExpr | null;
+    increments: number;
+    onlyIncrements: boolean;
+  }
+  const writes = new Map<string, Writes>();
+  const entry = (id: string): Writes => {
+    let value = writes.get(id);
+    if (value === undefined) {
+      value = { declarations: 0, init: null, increments: 0, onlyIncrements: true };
+      writes.set(id, value);
+    }
+    return value;
+  };
+  const stepOne = (value: IrExpr, id: string): boolean =>
+    (value.kind === "bin" &&
+      value.op === "+" &&
+      value.left.kind === "varRef" &&
+      value.left.localId === id &&
+      value.right.kind === "numLit" &&
+      value.right.value === 1) ||
+    (value.kind === "bin" &&
+      value.op === "+" &&
+      value.right.kind === "varRef" &&
+      value.right.localId === id &&
+      value.left.kind === "numLit" &&
+      value.left.value === 1);
+  const visitor = {
+    stmt: (s: IrStmt): boolean => {
+      if (s.kind === "varDecl") {
+        const w = entry(s.localId);
+        w.declarations++;
+        w.init = s.init;
+      } else if (s.kind === "assign") {
+        const w = entry(s.localId);
+        if (stepOne(s.value, s.localId)) w.increments++;
+        else w.onlyIncrements = false;
+      }
+      return true;
+    },
+    expr: (e: IrExpr): boolean => {
+      if (e.kind === "incDec") {
+        const w = entry(e.localId);
+        if (e.op === "+") w.increments++;
+        else w.onlyIncrements = false;
+      } else if (e.kind === "assignExpr") {
+        const w = entry(e.localId);
+        if (stepOne(e.value, e.localId)) w.increments++;
+        else w.onlyIncrements = false;
+      }
+      return true;
+    },
+  };
+  if (loop.init) everyStmtList([loop.init], visitor);
+  everyStmtList(loop.body, visitor);
+  if (loop.update) everyStmtList([loop.update], visitor);
+  if (loop.cond) everyExpr(loop.cond, visitor);
+  const usable = (id: string): boolean => {
+    const local = locals.get(id);
+    return (
+      id !== counted.localId &&
+      local !== undefined &&
+      local.type.kind === "f64" &&
+      local.mutable &&
+      !local.boxed &&
+      !local.tdz
+    );
+  };
+  const declared = new Set<string>();
+  const guarded = new Set<string>();
+  const accepts = (value: IrExpr): boolean =>
+    (value.kind === "numLit" &&
+      Number.isSafeInteger(value.value) &&
+      value.value >= 0 &&
+      value.value <= INT32_MAX - 1) ||
+    (value.kind === "varRef" &&
+      (value.localId === counted.localId ||
+        value.localId === startLocal ||
+        declared.has(value.localId) ||
+        guarded.has(value.localId)));
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [id, w] of writes) {
+      if (declared.has(id) || guarded.has(id) || !w.onlyIncrements || !usable(id)) continue;
+      if (w.declarations === 1 && w.init !== null && w.increments <= 1 && accepts(w.init)) {
+        declared.add(id);
+        changed = true;
+      } else if (w.declarations === 0 && w.increments === 1) {
+        // Tested at the loop entry: `0 <= i <= start`. Without an entry
+        // start test (`shape.start`) there is nothing to compare against.
+        guarded.add(id);
+        changed = true;
+      }
+    }
+  }
+  return { declared, guarded };
+}
+
 /** Match the fast copy of a loop of the given shape. `initialized` holds the
  * bindings definitely assigned when the loop starts; `unaliased` the local
  * arrays no other binding holds. */
@@ -254,20 +491,80 @@ export function matchDenseArrayLoop(
   locals: ReadonlyMap<string, IrLocal>,
   unaliased: ReadonlySet<string>,
   initialized: ReadonlySet<string>,
+  ranges: IntegerRanges = new Map(),
 ): DenseArrayLoop | null {
   const { counter, length } = shape;
   const high = shape.pair?.high ?? null;
   const isCounter = (id: string): boolean => id === counter || id === high;
   if (shape.range.min < 0 || !loop.cond) return null;
+  const cursorFacts =
+    shape.limit === undefined
+      ? { declared: new Set<string>(), guarded: new Set<string>() }
+      : counterCursors(loop, shape.limit, locals);
+  const cursors = new Set<string>([
+    ...cursorFacts.declared,
+    ...(shape.start === undefined ? [] : cursorFacts.guarded),
+  ]);
+  const cursorGuards = new Set<string>();
+  const cursorIndexes = new Set<string>();
+  /** A counter access on a double-slot array: the fast copy's counter can
+   * take the integer form for it. Reference and boolean arrays keep the
+   * ordinary counter lowering. */
+  let numericCounter = false;
   let nodes = 0,
     nested = false;
   const candidates = new Map<string, IrExpr & { kind: "varRef" }>();
   // Arrays written, resized, or indexed other than at the counter by an
   // element write.
   const disturbed = new Set<string>();
+  // Indexes other than the counter whose proven range the entry test covers,
+  // and the largest such index of each array they touch.
+  const provenIndexes = new Set<IrExpr>();
+  const numericMax = new Map<string, number>();
+  const provenRanges = new Map<IrExpr, IntegerRange>();
+  /** The largest value of an index proven an exact integer in int32 range,
+   * or null when the analysis keeps no such fact. */
+  const numericIndex = (index: IrExpr): number | null => {
+    const range = ranges.get(index);
+    if (range === undefined || range === null || range.min < 0 || range.max > INT32_MAX - 1)
+      return null;
+    return range.max;
+  };
+  /** A non-counter index may skip its check only on a double-slot array:
+   * a store elsewhere in the loop cannot change the slot kind it reads. */
+  const doubleSlots = (id: string): boolean => {
+    const local = locals.get(id);
+    return local?.type.kind === "array" && local.type.elem.kind === "f64";
+  };
   const access = (arr: IrExpr, index: IrExpr): void => {
-    if (arr.kind === "varRef" && index.kind === "varRef" && isCounter(index.localId))
+    if (arr.kind !== "varRef") return;
+    if (index.kind === "varRef" && isCounter(index.localId)) {
       candidates.set(arr.localId, arr);
+      if (doubleSlots(arr.localId)) {
+        numericCounter = true;
+        // An int32-range counter can carry the fact for its access lowering.
+        // A wider one (an integer array loop's uint32 index) keeps the
+        // binding's own integer form.
+        if (shape.range.max <= INT32_MAX - 1)
+          provenRanges.set(index, { min: 0, max: INT32_MAX - 1 });
+      }
+      return;
+    }
+    if (!doubleSlots(arr.localId)) return;
+    if (index.kind === "varRef" && cursors.has(index.localId)) {
+      candidates.set(arr.localId, arr);
+      provenIndexes.add(index);
+      provenRanges.set(index, { min: 0, max: INT32_MAX - 1 });
+      cursorIndexes.add(index.localId);
+      if (cursorFacts.guarded.has(index.localId)) cursorGuards.add(index.localId);
+      return;
+    }
+    const max = numericIndex(index);
+    if (max === null) return;
+    candidates.set(arr.localId, arr);
+    provenIndexes.add(index);
+    const previous = numericMax.get(arr.localId);
+    numericMax.set(arr.localId, previous === undefined ? max : Math.max(previous, max));
   };
   const missing = missingElementStores(loop.body);
   // The element reads behind the guarded present-undefined stores.
@@ -295,30 +592,54 @@ export function matchDenseArrayLoop(
     if (s.kind === "assign" || s.kind === "varDecl") disturbed.add(s.localId);
     if (s.kind === "arraySet") {
       access(s.arr, s.index);
-      if (s.arr.kind === "varRef" && (s.index.kind !== "varRef" || !isCounter(s.index.localId)))
+      // A store below the covered bound leaves the header alone: it neither
+      // extends the length nor moves the storage. An index outside the
+      // counter and the proven ranges may.
+      // A store of a defined value never shrinks the hole-free prefix, so a
+      // checked store at an uncovered index leaves the counter's proof
+      // intact. A store that may widen an int32 array would change the slot
+      // kind its coalesced accesses read, so those arrays keep the old rule.
+      const arrLocal = s.arr.kind === "varRef" ? locals.get(s.arr.localId) : undefined;
+      const f64Array = arrLocal?.type.kind === "array" && arrLocal.type.elem.kind === "f64";
+      if (
+        s.arr.kind === "varRef" &&
+        !(
+          s.index.kind === "varRef" &&
+          (isCounter(s.index.localId) || cursors.has(s.index.localId))
+        ) &&
+        numericIndex(s.index) === null &&
+        !f64Array
+      )
         disturbed.add(s.arr.localId);
     }
     if (s.kind === "arraySetUndefined") {
-      // A present undefined at a counter only where it stores a missing
-      // element read (`a[i] = b[j]!`): the fast copy reads a present value
-      // there, so the store never runs in it.
+      // A present undefined only where it stores a missing element read
+      // (`a[i] = b[j]!`) the fast copy proves present: the store never runs
+      // in it. The read, not the store's index, is what the proof covers.
       const read = missing.get(s);
-      if (read === undefined || s.index.kind !== "varRef" || !isCounter(s.index.localId)) {
-        undefinedStores.push(s.arr);
-      } else {
+      const coveredRead =
+        read !== undefined &&
+        read.arr.kind === "varRef" &&
+        ((read.index.kind === "varRef" &&
+          (isCounter(read.index.localId) || cursors.has(read.index.localId))) ||
+          numericIndex(read.index) !== null);
+      if (!coveredRead) undefinedStores.push(s.arr);
+      else {
         access(s.arr, s.index);
-        guards.push(read);
+        guards.push(read!);
       }
     }
     return everyStmtChild(s, expr, stmt);
   };
-  if (!loop.body.every(stmt) || !expr(loop.cond) || nested) return null;
+  if (!loop.body.every(stmt) || !expr(loop.cond) || nested) {
+    return null;
+  }
   const nodesOfLoop = [loop.cond, ...loop.body];
   if (
     length !== null &&
     !preservesArrayLength(
       nodesOfLoop,
-      { receiver: length.localId, inRange: counter },
+      { receiver: length.localId, inRange: counter, inRangeExtra: cursors },
       locals,
       unaliased,
     )
@@ -344,30 +665,35 @@ export function matchDenseArrayLoop(
       disturbed.has(id) ||
       mayStoreUndefined(id) ||
       (id !== length?.localId && !initialized.has(id))
-    )
+    ) {
       continue;
-    // Without a bounding array, the entry test reads each array's `filled`
-    // once: the loop must not change any of their lengths.
-    if (
-      length === null &&
-      !preservesArrayLength(
-        nodesOfLoop,
-        { receiver: id, inRange: counter, inRangeHigh: high },
-        locals,
-        unaliased,
-      )
-    )
+    }
+    // Without a bounding array the entry test reads each array's `filled`
+    // once. The loop's bound is a stable value, so a store may only keep or
+    // grow that prefix; the binding must not escape or change length.
+    if (length === null && !preservesPrefixStability(nodesOfLoop, id, unaliased)) {
       continue;
+    }
     arrays.set(id, ref);
   }
   if (arrays.size === 0) return null;
+  // A shape the ordinary lowering does not version (a guarded counted loop,
+  // or an unproven start) earns its copy only by removing element checks.
+  // Reference and boolean slots keep the base emission untouched.
+  if (
+    (shape.fromFallback === true || shape.start !== undefined) &&
+    ![...arrays.keys()].some((id) => doubleSlots(id))
+  )
+    return null;
   // Each guarded store's read must be one the fast copy proves present.
   for (const { arr, index } of guards)
     if (
       arr.kind !== "varRef" ||
       !arrays.has(arr.localId) ||
-      index.kind !== "varRef" ||
-      !isCounter(index.localId)
+      !(
+        (index.kind === "varRef" && (isCounter(index.localId) || cursors.has(index.localId))) ||
+        numericIndex(index) !== null
+      )
     )
       return null;
   return {
@@ -377,6 +703,13 @@ export function matchDenseArrayLoop(
     arrays,
     range: { min: shape.range.min, max: Math.min(shape.range.max, INT32_MAX - 1) },
     pair: shape.pair ?? null,
+    provenIndexes,
+    numericMax: new Map([...numericMax].filter(([id]) => arrays.has(id))),
+    ranges: provenRanges,
+    start: shape.start ?? null,
+    cursorGuards,
+    cursorIndexes,
+    numericCounter,
   };
 }
 
@@ -392,14 +725,74 @@ export function emitDenseLoopGuard(host: LlvmEmitterContext, loop: DenseArrayLoo
     host.markMemoryPointer(ptr, "array:header");
     return ptr;
   };
-  if (loop.pair !== null) return emitPairedDenseGuard(host, loop, loop.pair, header);
+  /** Require the array's hole-free prefix to hold its largest proven
+   * non-counter index. Constant indexes make this a comparison of two
+   * loaded values, independent of the loop's own limit. */
+  const numericCoverage = (valid: string, id: string, array: string): string => {
+    const max = loop.numericMax.get(id);
+    if (max === undefined) return valid;
+    const filledPtr = header(array, SCR_ARR_FIELD.filled),
+      filled = B.tmp(),
+      covered = B.tmp(),
+      both = B.tmp();
+    B.line(`${filled} = load i32, ptr ${filledPtr}${host.fieldAliasAttachment(filledPtr)}`);
+    if (size === "i64") {
+      const wide = B.tmp();
+      B.line(`${wide} = zext i32 ${filled} to i64`);
+      B.line(`${covered} = icmp slt i64 ${max}, ${wide}`);
+    } else B.line(`${covered} = icmp slt i32 ${max}, ${filled}`);
+    B.line(`${both} = and i1 ${valid}, ${covered}`);
+    return both;
+  };
+  if (loop.pair !== null) {
+    let valid = emitPairedDenseGuard(host, loop, loop.pair, header);
+    for (const [id, ref] of loop.arrays)
+      valid = numericCoverage(valid, id, host.emitStableReceiver(ref, []).name);
+    return valid;
+  }
   if (loop.length === null) {
     // A limit at or below the start runs no pass, and passes the test.
     const limit = emitCountedLoopLimit(host, loop.limit!);
     const small = B.tmp();
     B.line(`${small} = icmp sle i64 ${limit}, ${INT32_MAX}`);
     let valid = small;
-    for (const ref of loop.arrays.values()) {
+    let startInteger: string | null = null;
+    if (loop.start !== null) {
+      // An unproven start holds any double: require an exact int32 that is
+      // not negative before the fast copy may read elements at the counter.
+      const start = emitStartIntegerTest(host, loop.start, 0, INT32_MAX - 1);
+      const both = B.tmp();
+      B.line(`${both} = and i1 ${valid}, ${start.ok}`);
+      valid = both;
+      startInteger = start.integer;
+    }
+    // A cursor declared before the loop (a partition loop's `i`) is
+    // proven at entry: an exact int32 in [0, start]. It then stays at most
+    // the counter, which the limit test below keeps below every `filled`.
+    for (const id of loop.cursorGuards) {
+      const entry = emitStartIntegerTest(
+        host,
+        {
+          kind: "varRef",
+          localId: id,
+          type: { kind: "f64" },
+          loc: { file: "", start: 0, end: 0 },
+        },
+        0,
+        INT32_MAX - 1,
+      );
+      const first = B.tmp();
+      B.line(`${first} = and i1 ${valid}, ${entry.ok}`);
+      valid = first;
+      if (startInteger !== null) {
+        const below = B.tmp();
+        B.line(`${below} = icmp sle i64 ${entry.integer}, ${startInteger}`);
+        const second = B.tmp();
+        B.line(`${second} = and i1 ${valid}, ${below}`);
+        valid = second;
+      }
+    }
+    for (const [id, ref] of loop.arrays) {
       const array = host.emitStableReceiver(ref, []);
       const filledPtr = header(array.name, SCR_ARR_FIELD.filled),
         filled = B.tmp(),
@@ -408,9 +801,14 @@ export function emitDenseLoopGuard(host: LlvmEmitterContext, loop: DenseArrayLoo
         both = B.tmp();
       B.line(`${filled} = load i32, ptr ${filledPtr}${host.fieldAliasAttachment(filledPtr)}`);
       B.line(`${wide} = zext i32 ${filled} to i64`);
-      B.line(`${covered} = icmp sle i64 ${limit}, ${wide}`);
+      // With a cursor index the loop's bound itself may be reached (a
+      // cursor incremented once per pass is at most `limit`), so the entry
+      // test needs the prefix strictly longer than the bound.
+      B.line(
+        `${covered} = icmp ${loop.cursorIndexes.size > 0 ? "slt" : "sle"} i64 ${limit}, ${wide}`,
+      );
       B.line(`${both} = and i1 ${valid}, ${covered}`);
-      valid = both;
+      valid = numericCoverage(both, id, array.name);
     }
     return valid;
   }
@@ -436,7 +834,7 @@ export function emitDenseLoopGuard(host: LlvmEmitterContext, loop: DenseArrayLoo
     }
     B.line(`${covered} = icmp ule ${size} ${len}, ${bound}`);
     B.line(`${both} = and i1 ${valid}, ${covered}`);
-    valid = both;
+    valid = numericCoverage(both, id, array.name);
   }
   return valid;
 }

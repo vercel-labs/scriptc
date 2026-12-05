@@ -21915,36 +21915,118 @@ export class Lowerer {
     }
   }
 
-  /** coerceIntoTyped, with the one exception to a typed slot keeping one
-   * object with the dynamic value it takes (sharedDynConversion): a value
-   * the program types itself, at a slot naming ANOTHER type, keeps the copy
-   * — a width narrowing or widening, such as an evolving empty array that
-   * takes another element type later. Adoption would hold the source to the
-   * slot's type, a claim the program makes only for a value it left untyped.
-   * A slot naming the value's OWN record type is the dynamic representation of
-   * one object, not a width copy, so it keeps one identity (a JavaScript
-   * function's object read through its declared type is still that object). */
+  /** coerceIntoTyped, with the exceptions to a typed slot keeping one object
+   * with the dynamic value it takes (sharedDynConversion). A conversion that
+   * names the same RECORD type is the dynamic representation of one object, not
+   * a width copy: the program's declaration types the value exactly as the slot
+   * does, so the record the check builds keeps one identity with the source (a
+   * JavaScript function's object read through its declared type is still that
+   * object). A conversion AT A CALL reads the value for the call: a callee's
+   * typed parameter does not become the array's storage, and a value the
+   * program still writes keeps its dynamic element representation — an evolving
+   * empty array passed to a number[] parameter and given a string afterwards
+   * keeps working (7006); a conditional's selected operand, a &&/||/?? side and
+   * a comma's last operand are the value the call receives. Every other typed
+   * slot STORES the value — a record field, an array element, a binding, an
+   * assignment, a return — where JavaScript keeps one object: adopting there
+   * makes a write through the program's other name (a returned closure pushing
+   * into the array it collected) visible through the stored one, as in Node.
+   * Without it the store kept a snapshot of the array. */
   coerceInto(node: ts.Node, expr: IrExpr, expected: IrType, payloadSite?: IrType): IrExpr {
     const out = this.coerceIntoTyped(node, expr, expected, payloadSite);
     if (out.kind !== "dynCheck" || out.shared !== true) return out;
     const untyped = (ts.TypeFlags.Any | ts.TypeFlags.Unknown) as number;
     if ((this.typeOf(node).flags & untyped) !== 0) return out;
     // A conversion that names the same RECORD type is the dynamic
-    // representation of one object, not a width copy: the program's
-    // declaration types the value exactly as the slot does, so the record the
-    // check builds keeps one identity with the source (a JavaScript
-    // function's object read through its declared type is still that object).
-    // The copy stays for a slot that names another type (a width narrowing or
-    // widening), where the program's own type stands, and for a union slot:
-    // a value union (a stream's chunk, a header's value) is read through the
-    // slot, not held as the slot's object, and adopting its array arm where
-    // another holder still reads it in dynamic form changes what the other
-    // name sees.
+    // representation of one object, not a width copy (#4739).
     const own = panicSafe(() => this.mapTypeOf(this.typeOf(node)), null);
     if (own !== null && own.kind === "record" && typeEquals(own, expected)) return out;
+    // A call's argument reads the value for the call (#4298).
+    if (!this.callBoundaryValue(node)) return out;
     const copied = { ...out };
     delete copied.shared;
     return copied;
+  }
+
+  /** Whether `node` is a call's argument, through parentheses, a `satisfies`,
+   * a non-null assertion, and the value-selecting forms of a conditional, a
+   * logical or a comma expression: the conversion there reads the value for
+   * the call rather than storing it (coerceInto). A conditional's selected
+   * operand, either side of `&&`/`||`/`??`, and a comma expression's last
+   * operand ARE the value the call receives, so a conversion inside one
+   * happens at the call — an evolving array passed as `f(flag ? xs : ys)`
+   * keeps its dynamic element representation like `f(xs)`. */
+  private callBoundaryValue(node: ts.Node): boolean {
+    let n: ts.Node = node;
+    for (;;) {
+      const parent = n.parent;
+      if (parent === undefined) return false;
+      if (
+        ts.isParenthesizedExpression(parent) ||
+        ts.isSatisfiesExpression(parent) ||
+        ts.isNonNullExpression(parent)
+      ) {
+        n = parent;
+        continue;
+      }
+      if (ts.isConditionalExpression(parent) && (parent.whenTrue === n || parent.whenFalse === n)) {
+        n = parent;
+        continue;
+      }
+      // A tuple literal spread immediately into a call: `f(...[xs])` reads its
+      // elements for the call exactly like direct arguments, so a conversion
+      // there is a call-boundary read and not a store (4298: an evolving array
+      // the callee only reads must keep its dynamic element representation, so
+      // a later write of another element type still works).
+      if (ts.isArrayLiteralExpression(parent) && parent.elements.nodes.some((e) => e === n)) {
+        // The literal may sit inside parentheses, `as const`, a type
+        // assertion, `satisfies` or a non-null assertion before the spread:
+        // `f(...([xs] as const))` reads the same elements for the call.
+        let operand: ts.Node = parent;
+        for (;;) {
+          const up = operand.parent;
+          if (up === undefined) return false;
+          if (
+            ts.isParenthesizedExpression(up) ||
+            ts.isAsExpression(up) ||
+            ts.isTypeAssertion(up) ||
+            ts.isSatisfiesExpression(up) ||
+            ts.isNonNullExpression(up)
+          ) {
+            operand = up;
+            continue;
+          }
+          break;
+        }
+        const spread = operand.parent;
+        if (spread === undefined || !ts.isSpreadElement(spread) || spread.expression !== operand)
+          return false;
+        const spreadArgs = ts.isCallExpression(spread.parent)
+          ? spread.parent.arguments.nodes
+          : ts.isNewExpression(spread.parent)
+            ? (spread.parent.arguments?.nodes ?? [])
+            : undefined;
+        return spreadArgs !== undefined && spreadArgs.some((arg) => arg === spread);
+      }
+      if (ts.isBinaryExpression(parent)) {
+        const op = parent.operatorToken.kind;
+        const logical =
+          op === ts.SyntaxKind.AmpersandAmpersandToken ||
+          op === ts.SyntaxKind.BarBarToken ||
+          op === ts.SyntaxKind.QuestionQuestionToken;
+        if (logical || (op === ts.SyntaxKind.CommaToken && parent.right === n)) {
+          n = parent;
+          continue;
+        }
+        return false;
+      }
+      const args = ts.isCallExpression(parent)
+        ? parent.arguments.nodes
+        : ts.isNewExpression(parent)
+          ? (parent.arguments?.nodes ?? [])
+          : undefined;
+      return args !== undefined && args.some((arg) => arg === n);
+    }
   }
 
   coerceIntoTyped(node: ts.Node, expr: IrExpr, expected: IrType, payloadSite?: IrType): IrExpr {

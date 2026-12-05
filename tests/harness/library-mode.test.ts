@@ -249,6 +249,33 @@ describe.each(EMISSIONS)("library mode, %s emission", (emission) => {
     expect([...undef].filter((s) => loopish.test(s))).toEqual([]);
   });
 
+  /* ── K17: a split piece in a boxed union key ─────────────────────────────
+   * The piece's inferred `string | undefined` type is the key of a Map and
+   * the element of a Set. A library build represents that union as a tagged
+   * box (string-key unions are boxed there), so the piece local must hold
+   * the box; a streamed split cursor's raw string pointer would be read as
+   * a ScrUnion (memory unsafety). The loop therefore keeps the eager array
+   * when the piece's representation is a boxed union. */
+  test("K17: split pieces into boxed union keys", async () => {
+    const expected = "set: 2\nkey: 3\n";
+    const plain = await buildLibrary("split-union-piece", emission);
+    const plainProbe = buildProbe("split-union-piece", plain.archive, plain.outDir);
+    const run = runProbe(plainProbe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(expected);
+    if (process.platform === "linux") {
+      const sanitized = await buildLibrary("split-union-piece", emission, { sanitize: true });
+      const probe = buildProbe("split-union-piece", sanitized.archive, sanitized.outDir, {
+        sanitize: true,
+      });
+      const sanRun = runProbe(probe);
+      expect(sanRun.signal).toBeNull();
+      expect(sanRun.status).toBe(0);
+      expect(sanRun.stdout).toBe(expected);
+    }
+  });
+
   /* ── K12: the npm posture's compile side ─────────────────────────────── */
 
   test("K12: an eligible npm package (and its own dep) compiles statically", async () => {

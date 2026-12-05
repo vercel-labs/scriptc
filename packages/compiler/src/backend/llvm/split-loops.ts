@@ -60,6 +60,7 @@ function isIndexedSplitCall(value: IrExpr, arrayLocalId: string, indexLocalId: s
 function matchIndexedSplitLoop(
   stmt: IrStmt & { kind: "for" },
   splits: Map<string, StringSplit>,
+  isBoxedUnion: (unionId: string) => boolean,
 ): IndexedSplitMatch | null {
   const init = stmt.init;
   if (!init || init.kind !== "varDecl" || !init.init || init.init.kind !== "numLit") return null;
@@ -89,6 +90,12 @@ function matchIndexedSplitLoop(
   const body = stmt.body[0];
   if (body?.kind !== "varDecl" || !body.init) return null;
   if (!isIndexedSplitCall(body.init, arrayLocalId, indexLocalId)) return null;
+  // The piece local's representation must be the raw string pointer the
+  // cursor yields. A union that the module represents as a tagged box (a
+  // string-or-undefined key of a library's Map/Set, for example) would hold
+  // a ScrUnion, and storing the raw pointer there makes every consumer read
+  // string bytes as union fields. Such a loop keeps the eager array.
+  if (body.init.type.kind === "union" && isBoxedUnion(body.init.type.unionId)) return null;
   return {
     arrayLocalId,
     indexLocalId,
@@ -108,7 +115,10 @@ function matchIndexedSplitLoop(
  * array would only ever have held the same pieces, so dropping it changes no
  * observable behavior; pieces are still materialized one at a time for
  * consumers that need a string object. */
-export function findSplitStreams(fn: IrFunction): SplitStreams {
+export function findSplitStreams(
+  fn: IrFunction,
+  isBoxedUnion: (unionId: string) => boolean = () => true,
+): SplitStreams {
   const result: SplitStreams = {
     splits: new Map(),
     indexed: new Map(),
@@ -134,7 +144,7 @@ export function findSplitStreams(fn: IrFunction): SplitStreams {
     expr: () => true,
     stmt: (stmt) => {
       if (stmt.kind !== "for") return true;
-      const match = matchIndexedSplitLoop(stmt, candidates);
+      const match = matchIndexedSplitLoop(stmt, candidates, isBoxedUnion);
       if (match) matched.set(stmt, match);
       return true;
     },

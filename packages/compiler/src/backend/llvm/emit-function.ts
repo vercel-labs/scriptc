@@ -14,7 +14,7 @@ import { jsImmediates } from "./jsval.js";
 import { textOfPart } from "../../text-parts.js";
 import { BlockBuilder } from "./blocks.js";
 import { emitCoroFrameAlloc, emitCoroFrameFree } from "./alloc.js";
-import { findPrivateSplitLocals } from "./split-loops.js";
+import { findSplitStreams } from "./split-loops.js";
 import {
   conditionalLoopWrites,
   initializerLocalCandidates,
@@ -181,9 +181,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     plainBindings,
     emitter.valueCaptures,
   );
-  emitter.privateSplitLocals = emitter.streamingSplitsEnabled
-    ? findPrivateSplitLocals(fn)
-    : new Map();
+  const splitStreams = emitter.streamingSplitsEnabled ? findSplitStreams(fn) : null;
+  emitter.privateSplitLocals = splitStreams?.splits ?? new Map();
+  emitter.indexedSplitLoops = splitStreams?.indexed ?? new Map();
+  emitter.indexedSplitPieces = splitStreams?.pieceLocals ?? new Set();
+  emitter.currentSplitPiece = null;
+  emitter.splitLengthSlots.clear();
   emitter.storedSplits.clear();
   emitter.splitSpans.clear();
   emitter.stringSlices.clear();

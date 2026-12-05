@@ -194,6 +194,9 @@ const char *scr_str_find_bytes(const char *hay, size_t hay_len, const char *need
                                size_t needle_len);
 struct ScrArr *scr_str_split(ScrStr *s, ScrStr *sep);
 struct ScrArr *scr_str_split_limit(ScrStr *s, ScrStr *sep, double limit);
+/* The piece count scr_str_split_limit would produce, without building the
+ * array: the length of a split whose result never escapes. */
+double scr_str_split_count(ScrStr *s, ScrStr *sep, uint32_t limit);
 /* Internal dense split traversal. The cursor borrows input strings, returns
  * one owned piece per step, and uses NULL only for exhaustion. Its layout
  * is shared with generated stack storage, including wasm32. */

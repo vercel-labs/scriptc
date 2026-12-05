@@ -4,6 +4,7 @@
  * Node-hosted compiler installs Node's own (host-node.ts); the self-hosted
  * compiler installs what its toolchain manifest names (native/compiler.ts). */
 import { resolveCjsRuntime } from "../frontend/cjs-resolve.js";
+import type { IslandModuleSyntax } from "./tla-syntax.js";
 
 /** The static effect gate's verdict on a module (effect-gate.ts). */
 export type IslandEffectGate = (
@@ -27,6 +28,11 @@ export interface IslandBuildHost {
    * probe and words the deferral trace. It parses with the TypeScript 5
    * JavaScript parser, so only the Node-hosted compiler has it. */
   effectGate?: IslandEffectGate;
+  /** The syntax facts the island top-level-await scan needs from one module
+   * file (tla-syntax.ts). Both compilers ship a syntax service that answers
+   * it; a host without one leaves it unset, and an ES module island graph
+   * is then loaded asynchronously. */
+  moduleSyntax?: (path: string, text: string) => IslandModuleSyntax | null;
 }
 
 let host: IslandBuildHost = { compilerPackage: () => null, runtimeSources: () => null };

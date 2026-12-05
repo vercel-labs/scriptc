@@ -9,6 +9,8 @@ import {
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
 import { predeclareForwardClass } from "../lower-stmts.js";
+import { bindingNeverReassigned } from "../binding-analysis.js";
+import { presentAtUse } from "../runtime-optional-guards.js";
 import { cjsMemberAliasValueOf, cjsPartialCaptureVar } from "../cjs-exports-object.js";
 import { builtinClassValue, builtinMemberClassKind } from "../builtins/builtin-class-dyn.js";
 import {
@@ -177,6 +179,26 @@ function isJsWidenedBinding(lowerer: Lowerer, expr: ts.Identifier): boolean {
   if (lowerer.jsWidenedBindings.size === 0) return false;
   const symbol = lowerer.resolveValueSymbol(expr);
   return symbol !== null && symbol !== undefined && lowerer.jsWidenedBindings.has(symbol);
+}
+
+/** Whether the binding's declaration is a `const` (directly or through a
+ * destructuring pattern): a const cannot be written after its declaration,
+ * though a declaration inside a loop body runs once per iteration. */
+function constDeclared(declaration: ts.Node): boolean {
+  let root: ts.Node = declaration;
+  while (
+    ts.isBindingElement(root) ||
+    ts.isObjectBindingPattern(root) ||
+    ts.isArrayBindingPattern(root)
+  ) {
+    if (root.parent === undefined) return false;
+    root = root.parent;
+  }
+  return (
+    ts.isVariableDeclaration(root) &&
+    ts.isVariableDeclarationList(root.parent) &&
+    (root.parent.flags & ts.NodeFlags.Const) !== 0
+  );
 }
 
 export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: SrcLoc): IrExpr {
@@ -621,6 +643,31 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
             : [];
         const storageIsArmOnly =
           narrowed !== null && presentArms.length === 1 && typeEquals(presentArms[0]!, narrowed);
+        // A storage whose undefined arm the declared type omits holds a
+        // hidden absence (a missing element read): every use must be
+        // preceded by control flow that rejects the absent value, or
+        // extracting the narrowed arm would abort where Node reads
+        // undefined (`const x = xs[0]; if (typeof x !== "number")
+        // use(x)` enters with undefined). The declaration's own type
+        // proves nothing about what the initializer stored.
+        const storageHoldsAbsence =
+          local.type.kind === "union" && lowerer.armTag(local.type.unionId, UNDEFINED_T) >= 0;
+        const absenceProvenGone =
+          !storageHoldsAbsence ||
+          (declared !== null &&
+            declared.kind === "union" &&
+            lowerer.armTag(declared.unionId, UNDEFINED_T) >= 0) ||
+          (symbol !== null &&
+            declaration !== undefined &&
+            (constDeclared(declaration) ||
+              bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration)) &&
+            presentAtUse(expr, {
+              sameBinding: (node) => lowerer.resolveValueSymbol(node) === symbol,
+              isUndefined: (node) =>
+                node.text === "undefined" &&
+                (lowerer.typeOf(node).flags & ts.TypeFlags.Undefined) !== 0,
+              neverReturns: (call) => (lowerer.typeOf(call).flags & ts.TypeFlags.Never) !== 0,
+            }));
         if (
           local.type.kind === "union" &&
           narrowed &&
@@ -629,6 +676,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
           !(declared.kind === "union" && lowerer.armTag(declared.unionId, UNDEFINED_T) >= 0) &&
           primitive &&
           !storageIsArmOnly &&
+          absenceProvenGone &&
           !lowerer.narrowing.untrusted(expr, narrowed)
         ) {
           const helper = lowerer.narrowedArmHelper(local.type.unionId, narrowed, loc);

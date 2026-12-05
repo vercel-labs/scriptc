@@ -635,22 +635,25 @@ function lowerUnionLengthRead(
   if (!def) return null;
   const resultT = lowerer.withUndefinedArm(F64);
   if (resultT === null) return null;
-  const read = lowerer.coerceToExpected(
-    {
-      kind: "dynKeyGet",
-      value: lowerer.coerceToExpected(probe, DYN),
-      key: { kind: "strLit", value: "length", type: STRING, loc },
-      type: DYN,
-      loc,
-    },
-    resultT,
-  );
-  if (isSafeToRepeat(probe)) return read;
+  const read = (receiver: IrExpr): IrExpr =>
+    lowerer.coerceToExpected(
+      {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(receiver, DYN),
+        key: { kind: "strLit", value: "length", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      resultT,
+    );
+  if (isSafeToRepeat(probe)) return read(probe);
+  // The receiver cannot be lowered twice (an effectful read): keep the one
+  // evaluation in the temporary and read its length, not the probe's.
   const temp = lowerer.declareHiddenLocal("%lengthReceiver", probe.type);
   return {
     kind: "seqExpr",
     stmts: [{ kind: "varDecl", localId: temp.id, init: probe, loc }],
-    result: read,
+    result: read({ kind: "varRef", localId: temp.id, type: probe.type, loc }),
     type: resultT,
     loc,
   };

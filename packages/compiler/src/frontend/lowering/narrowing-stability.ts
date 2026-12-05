@@ -641,7 +641,17 @@ export class NarrowingStability {
 
   private computeTrusted(node: ts.Expression): boolean {
     const chain = referenceChain(node);
-    if (chain === null) return true;
+    if (chain === null) {
+      // A computed index whose key is not static (`o[key]`) has no reference
+      // key to match writes and reads against: only the absence of an effect
+      // or store between its guard and the use keeps the narrowing. Other
+      // expressions that do not name a reference (a member read off a call's
+      // result) keep their existing stance.
+      const e = withoutParenthesesTypeWrappers(node);
+      if (ts.isElementAccessExpression(e) && accessName(e) === null)
+        return this.dynamicElementTrusted(e);
+      return true;
+    }
     const program = this.program();
     // A getter answers a fresh value on every read: neither its own result
     // nor anything read through it keeps a narrowing.
@@ -741,6 +751,59 @@ export class NarrowingStability {
       // assignment the checker already accounts for.
       if (key !== null && (key === chain.key || chain.key.startsWith(`${key}.`))) continue;
       return false;
+    }
+    return true;
+  }
+
+  /** A computed index (`o[key]`) narrowed by an earlier evaluation of the
+   * same expression: trusted while no call or store between that guard and
+   * this use can replace the entry. Its key has no reference name for
+   * `currentSinceNarrowing` to match, so the earlier guard is found by the
+   * receiver and key spelling instead. */
+  private dynamicElementTrusted(node: ts.ElementAccessExpression): boolean {
+    const receiverKey = referenceKey(node.expression);
+    const key = withoutParenthesesTypeWrappers(node.argumentExpression);
+    if (receiverKey === null || !ts.isIdentifier(key)) return false;
+    const keySymbol = this.lowerer.resolveValueSymbol(key);
+    const boundary = flowBoundary(node);
+    const facts = this.functionFacts(boundary);
+    const useStart = ts.tokenStartOfNode(node);
+    let start = -1;
+    ts.walkPreorder(boundary, (candidate) => {
+      if (candidate !== boundary && isFlowBoundary(candidate)) return "skip";
+      if (candidate === node || !ts.isElementAccessExpression(candidate)) return undefined;
+      if (ts.tokenStartOfNode(candidate) >= useStart) return undefined;
+      // A store target is not a guard: its assignment does not narrow the
+      // entry the way a read in a condition does.
+      const owner = candidate.parent;
+      if (
+        ts.isBinaryExpression(owner) &&
+        owner.left === candidate &&
+        owner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        owner.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      )
+        return undefined;
+      if (referenceKey(candidate.expression) !== receiverKey) return undefined;
+      const other = withoutParenthesesTypeWrappers(candidate.argumentExpression);
+      if (!ts.isIdentifier(other) || other.text !== key.text) return undefined;
+      if (this.lowerer.resolveValueSymbol(other) !== keySymbol) return undefined;
+      start = Math.max(start, candidate.end);
+      return undefined;
+    });
+    if (start < 0) return false;
+    let end = useStart;
+    for (const loop of facts.loops) {
+      const loopStart = ts.tokenStartOfNode(loop);
+      if (loopStart >= start && loopStart <= useStart && loop.end >= node.end)
+        end = Math.max(end, loop.end);
+    }
+    for (const { node: effect } of between(facts.effects, start, end)) {
+      if (this.isEffect(effect)) return false;
+    }
+    // Any member store or reassignment of the receiver can replace the
+    // entry the guard narrowed.
+    for (const { node: write } of between(facts.writes, start, end)) {
+      if (ts.isPropertyAccessExpression(write) || ts.isElementAccessExpression(write)) return false;
     }
     return true;
   }

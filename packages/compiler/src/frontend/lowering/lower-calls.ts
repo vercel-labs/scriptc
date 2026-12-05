@@ -226,6 +226,7 @@ import {
   lowerExtraStringMethodCall,
 } from "./containers/string-and-regexp.js";
 import { createRequireSpecOf } from "./builtins/module-bindings.js";
+import { lowerLocksMethodCall } from "./builtins/worker-locks.js";
 import {
   lowerChildStreamMethodCall,
   lowerChildWriterMethodCall,
@@ -2789,6 +2790,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     {
       const chainedField = lowerChainedRecordFieldCall(lowerer, expr);
       if (chainedField !== null) return chainedField;
+      const locksCall = lowerLocksMethodCall(lowerer, expr, expr.expression);
+      if (locksCall) return locksCall;
     }
     lowerer.unsupported("SC1090", expr, `method calls like '${ts.getTextOfNode(expr.expression)}'`);
   }
@@ -6593,6 +6596,8 @@ function lowerDynReceiverMethodCall(
       ? lowerProtocolMethodCall(lowerer, call, access, recv)
       : null;
   if (protocolCall) return protocolCall;
+  const locksCall = callbackProperty ? null : lowerLocksMethodCall(lowerer, call, access);
+  if (locksCall) return locksCall;
   const dispatched = callbackProperty
     ? null
     : lowerDynDispatchMethodCall(lowerer, call, access, recv, arrayReceiver);

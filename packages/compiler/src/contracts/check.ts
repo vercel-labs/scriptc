@@ -485,6 +485,19 @@ class ContractChecker {
       }
     }
     const explicitSet = new Set(explicit);
+    const rootOf = (className: string): string => {
+      let cls = this.classes.get(className);
+      while (cls?.base !== undefined) cls = this.classes.get(cls.base);
+      return cls?.name ?? className;
+    };
+    // The layout holds one inline array field per class hierarchy: a second
+    // field's count slot would never be written. An inferred field therefore
+    // keeps out of a hierarchy an annotation already plans, and at most one
+    // inferred field per hierarchy is offered to the plan.
+    const explicitRoots = new Set(
+      explicit.map((entry) => rootOf(entry.slice(0, entry.indexOf("\0")))),
+    );
+    const byRoot = new Map<string, string[]>();
     // Array fields of ProgramLifetime classes that no annotation names. The
     // plan below decides each one: a field it keeps gets the layout, one it
     // rejects keeps an ordinary array without a diagnostic.
@@ -495,6 +508,8 @@ class ContractChecker {
         const base = cls.base === undefined ? undefined : this.classes.get(cls.base);
         const ctor = this.functions.get(`%${cls.name}.constructor`);
         if (ctor === undefined) continue;
+        const root = rootOf(cls.name);
+        if (explicitRoots.has(root)) continue;
         for (const f of cls.fields) {
           if (f.type.kind !== "array" || f.type.elem.kind !== "object") continue;
           if (!lifetime(f.type.elem.className)) continue;
@@ -503,8 +518,15 @@ class ContractChecker {
           if (base?.fields.some((inherited) => inherited.name === f.name) === true) continue;
           if (!storesParameter(ctor, cls.name, f.name)) continue;
           const entry = `${cls.name}\0${f.name}`;
-          if (!explicitSet.has(entry)) inferred.add(entry);
+          if (explicitSet.has(entry)) continue;
+          const list = byRoot.get(root);
+          if (list === undefined) byRoot.set(root, [entry]);
+          else list.push(entry);
         }
+      }
+      for (const entries of byRoot.values()) {
+        entries.sort();
+        inferred.add(entries[0]!);
       }
     }
     if (explicit.length === 0 && inferred.size === 0) return;
@@ -517,13 +539,17 @@ class ContractChecker {
       },
       lifetime,
     );
-    let issues = checkInlineArraySources(this.mod, plan);
+    let issues = checkInlineArraySources(this.mod, plan, inferred);
     while (inferred.size > 0) {
       const drop = new Set<string>();
       for (const r of plan.rejected) {
         const entry = `${r.declaringClass}\0${r.field}`;
         if (inferred.has(entry)) drop.add(entry);
       }
+      // A source issue that names no field cannot be attributed to one: be
+      // conservative and leave every inferred field an ordinary array.
+      if (issues.some((issue) => issue.ownerKnown !== true))
+        for (const entry of inferred) drop.add(entry);
       for (const issue of issues) {
         if (issue.ownerKnown !== true) continue;
         const entry = `${issue.declaringClass}\0${issue.field}`;
@@ -538,7 +564,7 @@ class ContractChecker {
         },
         lifetime,
       );
-      issues = checkInlineArraySources(this.mod, plan);
+      issues = checkInlineArraySources(this.mod, plan, inferred);
     }
     for (const r of plan.rejected) {
       const entry = `${r.declaringClass}\0${r.field}`;

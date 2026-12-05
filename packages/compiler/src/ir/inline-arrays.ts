@@ -174,6 +174,19 @@ export function planInlineArrays(
       reject(reason ?? other!.reason, other?.loc, other?.ordinary);
       continue;
     }
+    // One inline array field per class hierarchy: a class in two planned
+    // hierarchies would keep only one entry in `planned`, and the other
+    // field's count slot would never be written by the derived constructor.
+    const conflicts = subtree.find((name) => {
+      const prior = planned.get(name);
+      return (
+        prior !== undefined && (prior.declaringClass !== declaringClass || prior.field !== field)
+      );
+    });
+    if (conflicts !== undefined) {
+      reject("another inline array field is planned in the same class hierarchy");
+      continue;
+    }
     for (const name of subtree)
       planned.set(name, {
         declaringClass,

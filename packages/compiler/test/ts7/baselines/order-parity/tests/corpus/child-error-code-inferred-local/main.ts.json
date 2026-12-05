@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/child-error-code-inferred-local/main.ts"
+ ],
+ "diags": []
+}

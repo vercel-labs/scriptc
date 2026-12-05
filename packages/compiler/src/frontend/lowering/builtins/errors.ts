@@ -1,4 +1,5 @@
 import * as ts from "../../ts7/adapter.js";
+import { withUnitArm } from "../../type-mapper.js";
 import { type Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
@@ -14,7 +15,10 @@ import {
   type IrExpr,
   type IrStmt,
   type IrType,
+  NULL_T,
   STRING,
+  typeKey,
+  UNDEFINED_T,
   VOID,
 } from "../../../ir/ir.js";
 
@@ -26,15 +30,20 @@ const ASSERTION_ERROR_PROPERTIES: ReadonlySet<string> = new Set([
   "diff",
 ]);
 
-/** True for child_process.ExecException, exec's callback error. Its
- * `code` is the child's numeric exit status (null after a signal), which
- * the runtime error's string code slot does not hold, so reads, `in` tests
- * and typeof tests of `code` refuse instead of answering from the slot. */
+/** True for child_process.ExecException and ExecFileException, the
+ * callback errors of exec and execFile. Their `code` is the
+ * child's numeric exit status (null after a signal), which the runtime
+ * error's string code slot does not hold: a direct read answers from the
+ * error's checked-dynamic node, while `in` tests and typeof tests of `code`
+ * still refuse rather than answer from the slot. */
 export function isExecExceptionType(lowerer: Lowerer, t: ts.Type): boolean {
   const sym = t.getSymbol();
+  if (sym === undefined) return false;
+  // `exec`'s callback error is ExecException; `execFile`'s is the
+  // ExecFileException alias over it.
+  const name = ts.symbolName(sym);
   return (
-    sym !== undefined &&
-    ts.symbolName(sym) === "ExecException" &&
+    (name === "ExecException" || name === "ExecFileException") &&
     sym.declarations.some(
       (d) => ts.isInterfaceDeclaration(d) && lowerer.isStdlibFile(ts.getSourceFileOfNode(d)),
     )
@@ -85,6 +94,28 @@ const ERROR_SLOT_MEMBERS = new Set([
   "dest",
 ]);
 
+/** True when the property is declared on child_process's ExecException or
+ * its ExecFileException. The lowered receiver type is the mapped %Error, so
+ * the expression's type no longer names the interface; the member's own
+ * declaration does. ExecFileException is a type alias whose `code` sits in
+ * an intersection member's literal, so the ancestor walk accepts a type
+ * alias as well as an interface. */
+function execExceptionMember(lowerer: Lowerer, expr: ts.PropertyAccessExpression): boolean {
+  const sym = lowerer.checker.getSymbolAtLocation(expr.name);
+  for (const decl of sym?.declarations ?? []) {
+    if (!ts.isPropertySignature(decl)) continue;
+    for (let node: ts.Node | undefined = decl.parent; node; node = node.parent) {
+      const named =
+        ts.isInterfaceDeclaration(node) &&
+        (node.name.text === "ExecException" || node.name.text === "ExecFileException");
+      const alias = ts.isTypeAliasDeclaration(node) && node.name.text === "ExecFileException";
+      if (!named && !alias) continue;
+      if (lowerer.isStdlibFile(ts.getSourceFileOfNode(node))) return true;
+    }
+  }
+  return false;
+}
+
 export function lowerErrorCodeProperty(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
@@ -122,6 +153,47 @@ export function lowerErrorCodeProperty(
         loc: locOf(expr),
       };
     }
+  }
+  // child_process.ExecException's metadata is Node's shape, not Error's
+  // errno slot. The runtime sets `code`, `killed` and `signal` as own
+  // properties of the callback error: a numeric exit status (null after a
+  // signal), the errno string when the spawn itself failed, and killed and
+  // signal only once the child started. Read them from the error's
+  // checked-dynamic node at the shapes Node answers. `code` and `signal`
+  // can be null after a kill even though @types/node declares no null arm,
+  // so the lowered type names the values Node actually answers.
+  if (
+    (expr.name.text === "code" || expr.name.text === "killed" || expr.name.text === "signal") &&
+    execExceptionMember(lowerer, expr)
+  ) {
+    const receiver = lowerer.lowerExpr(expr.expression);
+    const loc = locOf(expr);
+    const value: IrExpr = {
+      kind: "dynKeyGet",
+      value: lowerer.coerceToExpected(receiver, DYN),
+      key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+    // The declared property type (bool | undefined, Signals | undefined,
+    // number | string | undefined), plus the null arm Node answers after a
+    // signal. withUnitArm sorts the arms, which the union's tag mapping
+    // and the checked conversion depend on.
+    const declared = lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? DYN;
+    // `code` is the exit status (a number, null after a signal) or the
+    // errno name of a spawn failure (a string, e.g. ENOENT), whichever
+    // @types/node declares: the lowered type names every value Node
+    // answers, sorted the way the union's tag mapping requires.
+    const codeArms = [F64, STRING, NULL_T, UNDEFINED_T].sort((a, b) =>
+      typeKey(a) < typeKey(b) ? -1 : typeKey(a) > typeKey(b) ? 1 : 0,
+    );
+    const type: IrType =
+      expr.name.text === "killed"
+        ? declared
+        : expr.name.text === "signal"
+          ? (withUnitArm(declared, "nullT", lowerer.unions) ?? declared)
+          : { kind: "union", unionId: lowerer.unions.intern(codeArms) };
+    return lowerer.coerceToExpected(value, type);
   }
   // %AggregateError's `errors` list lives in the runtime slot beyond the
   // ScrError prefix; the read answers the same dyn array every time.

@@ -160,7 +160,10 @@ typedef struct ScrReNative {
    * instructions), for Horspool skipping, or NULL. */
   const uint8_t *lit_prefix;
   int lit_len;
-  uint16_t bmh_shift[256];
+  /* A literal run can be longer than 65535 bytes; the shift is the run's
+   * length, so it must not truncate to zero (which would stop the search
+   * from advancing). */
+  uint32_t bmh_shift[256];
   /* scr_regex.c: the ScrStr text of a pattern that matches only itself,
    * or NULL. Owned by the matcher; released before scr_re_native_free. */
   void *lit;
@@ -496,11 +499,9 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
   p->tabs = malloc((size_t)n * 384 + 1);
   int *open = malloc(((size_t)n + 1) * sizeof *open);
   uint8_t *open_back = calloc((size_t)n + 1, 1);
-  if (!p->ops || !p->tabs || !open || !open_back) {
-    free(open);
-    free(open_back);
-    goto fail;
-  }
+  /* The fail label releases both lookaround stacks it allocated; freeing
+   * them here too would release them twice. */
+  if (!p->ops || !p->tabs || !open || !open_back) goto fail;
   int open_top = 0;
   size_t tab_used = 0;
 
@@ -855,9 +856,9 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
     if (start < p->nops && p->ops[start].op == RN_STR && p->ops[start].a >= 2) {
       p->lit_prefix = p->ops[start].str;
       p->lit_len = p->ops[start].a;
-      for (int c = 0; c < 256; c++) p->bmh_shift[c] = (uint16_t)p->lit_len;
+      for (int c = 0; c < 256; c++) p->bmh_shift[c] = (uint32_t)p->lit_len;
       for (int k = 0; k < p->lit_len - 1; k++)
-        p->bmh_shift[p->lit_prefix[k]] = (uint16_t)(p->lit_len - 1 - k);
+        p->bmh_shift[p->lit_prefix[k]] = (uint32_t)(p->lit_len - 1 - k);
     }
 
     /* Possessive greedy loops: when no continuation path can start with a

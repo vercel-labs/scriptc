@@ -9,7 +9,7 @@ import {
   trackedRealpath,
 } from "./input-tracker.js";
 import { isUnloadedPackage } from "./package-shims.js";
-import { resolveExports, resolvePackageImports } from "./resolve.js";
+import { parsePackageJson, resolveExports, resolvePackageImports } from "./resolve.js";
 
 // Node's conditions plus scriptc's own: the package's scriptc branch is
 // the code scriptc compiles, so the graph must follow the same branch
@@ -86,7 +86,7 @@ export function probeNodeImportRefusal(
     const text = host.readFile(join(dir, "package.json"));
     if (text === null) return null;
     try {
-      return JSON.parse(text) as PkgJson;
+      return parsePackageJson(text) as PkgJson | null;
     } catch {
       return null;
     }
@@ -216,7 +216,7 @@ function commonJsResolveFile(request: string, host: NpmGraphHost): string | null
   if (manifest !== null) {
     let main: unknown;
     try {
-      main = (JSON.parse(manifest) as PkgJson).main;
+      main = parsePackageJson(manifest)?.main;
     } catch {
       main = undefined;
     }
@@ -258,7 +258,7 @@ export function probeNodeRequireRefusal(
     const pkgText = host.readFile(join(dir, "package.json"));
     if (pkgText !== null) {
       try {
-        if ((JSON.parse(pkgText) as PkgJson).name === name) return null;
+        if (parsePackageJson(pkgText)?.name === name) return null;
       } catch {
         return null; // unreadable manifest — conservative
       }
@@ -298,7 +298,7 @@ export class NodePackageResolver {
     let cached = this.pkgJsonCache.get(dir);
     if (cached === undefined) {
       const text = this.host.readFile(join(dir, "package.json"));
-      cached = text === null ? null : (JSON.parse(text) as PkgJson);
+      cached = text === null ? null : (parsePackageJson(text) as PkgJson | null);
       this.pkgJsonCache.set(dir, cached);
     }
     return cached;

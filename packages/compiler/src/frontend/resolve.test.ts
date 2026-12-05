@@ -7,6 +7,8 @@ import {
   clearResolveCaches,
   isNodeModulesPath,
   isSourcePackagePath,
+  nearestInvalidPackageJsonPath,
+  parsePackageJson,
   projectDtsRuntimeSibling,
   resolveBareModule,
   rememberProjectTypes,
@@ -343,6 +345,47 @@ test("the scriptc export condition is selected before node, require and default"
     expect(
       resolveBareModule(main, "platform-choice-require", "js-only", "require")?.typesFile,
     ).toBe(runtime("platform-choice-require/scriptc.cjs"));
+  } finally {
+    clearResolveCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a package.json field Node reads as a string is dropped when it holds something else", async () => {
+  // A compiled compiler checks a typed parse against its type, so a
+  // `"main": false` (math-intrinsics, dunder-proto) would refuse the whole
+  // manifest there; Node ignores the field.
+  expect(
+    parsePackageJson('{"name":"m","main":false,"type":1,"exports":{"./abs":"./abs.js"}}'),
+  ).toEqual({
+    name: "m",
+    exports: { "./abs": "./abs.js" },
+  });
+  expect(parsePackageJson("\uFEFF{}")).toEqual({});
+  expect(parsePackageJson("[]")).toBeNull();
+  expect(() => parsePackageJson("{")).toThrow();
+  const dir = await projectTree({
+    "node_modules/subpaths-only/package.json": JSON.stringify({
+      name: "subpaths-only",
+      version: "1.0.0",
+      main: false,
+      exports: { "./abs": "./abs.js", "./package.json": "./package.json" },
+    }),
+    "node_modules/subpaths-only/abs.js": "module.exports = Math.abs;\n",
+    "node_modules/listed/package.json": "[]",
+    "node_modules/listed/index.js": "module.exports = 1;\n",
+  });
+  try {
+    clearResolveCaches();
+    const main = join(dir, "main.ts");
+    const abs = realpathSync(join(dir, "node_modules/subpaths-only/abs.js"));
+    expect(nearestInvalidPackageJsonPath(abs)).toBeNull();
+    // Node refuses a manifest that is JSON but not an object.
+    const listed = realpathSync(join(dir, "node_modules/listed"));
+    expect(nearestInvalidPackageJsonPath(join(listed, "index.js"))).toBe(
+      join(listed, "package.json"),
+    );
+    expect(resolveBareModule(main, "subpaths-only/abs", "js-only")?.typesFile).toBe(abs);
   } finally {
     clearResolveCaches();
     await rm(dir, { recursive: true, force: true });

@@ -984,6 +984,7 @@ import {
   matchCallbackParamGroupsOf,
   isArrayIterationCallback,
   unitEffectStatements,
+  constInitializerOf,
 } from "./lower-exprs.js";
 import {
   finishOptionalChain,
@@ -14593,6 +14594,16 @@ export class Lowerer {
         !nanCoded.isNumericRead(read)
       );
     };
+    // One-hop value provenance for the element-state scan: a const binding's
+    // initializer, and whether a value's declared type is a regex match
+    // array. Both are fixed facts of the node, so each query is remembered.
+    const constInitializers = new WeakMap<ts.Node, ts.Expression | null>();
+    const regexMatchArrays = new WeakMap<ts.Node, boolean>();
+    const parameterSymbols = new WeakMap<ts.Node, ts.Symbol | null>();
+    const callParameters = new WeakMap<
+      ts.CallExpression | ts.NewExpression,
+      readonly ts.Symbol[] | null
+    >();
     const elementStates = new ArrayElementStates({
       isDynamicArray: (node) => {
         const type = typeOrNull(node);
@@ -14605,6 +14616,64 @@ export class Lowerer {
       },
       ownerOf: (node) => ownership.ownerOf(node),
       allocationOwner: (node) => ownership.allocationOwner(node),
+      // The one-hop provenance step a regex result follows through a const
+      // binding, so its possible-undefined entries stay with that value
+      // instead of becoming a fact about every array of the element type.
+      constInitializer: (node) => {
+        if (!ts.isIdentifier(node)) return null;
+        if (constInitializers.has(node)) return constInitializers.get(node) ?? null;
+        const initializer = constInitializerOf(this, node);
+        constInitializers.set(node, initializer);
+        return initializer;
+      },
+      // A value whose declared type is the standard library's regex match
+      // array can hold a non-participating capture group's undefined,
+      // whatever expression produced it (a parameter of that type too).
+      regexMatchArray: (node) => {
+        const cached = regexMatchArrays.get(node);
+        if (cached !== undefined) return cached;
+        const type = typeOrNull(node);
+        let match = false;
+        if (type !== null) {
+          const nonNull = this.checker.getNonNullableType(type);
+          const symbol = nonNull.getAliasSymbol() ?? nonNull.getSymbol();
+          match =
+            symbol !== undefined &&
+            (ts.symbolName(symbol) === "RegExpExecArray" ||
+              ts.symbolName(symbol) === "RegExpMatchArray") &&
+            this.isStdlibSymbol(symbol);
+        }
+        regexMatchArrays.set(node, match);
+        return match;
+      },
+      parameterOf: (node) => {
+        if (!ts.isIdentifier(node)) return null;
+        if (parameterSymbols.has(node)) return parameterSymbols.get(node) ?? null;
+        const symbol = panicSafe(() => this.checker.getSymbolAtLocation(node), undefined);
+        const declaration = symbol?.valueDeclaration;
+        const parameter =
+          symbol !== undefined && declaration !== undefined && ts.isParameter(declaration)
+            ? symbol
+            : null;
+        parameterSymbols.set(node, parameter);
+        return parameter;
+      },
+      parameterAt: (call, index) => {
+        let parameters = callParameters.get(call);
+        if (parameters === undefined) {
+          const signature = panicSafe(() => this.checker.getResolvedSignature(call), undefined);
+          parameters = signature === undefined ? null : signature.getParameters();
+          callParameters.set(call, parameters);
+        }
+        if (parameters === null || index >= parameters.length) return null;
+        const parameter = parameters[index]!;
+        const declaration = parameter.valueDeclaration;
+        return declaration !== undefined &&
+          ts.isParameter(declaration) &&
+          !declaration.dotDotDotToken
+          ? parameter
+          : null;
+      },
       arrayKeys: arrayKeysOf,
       instanceTyped: (node) => {
         const type = checkerTypes.get(node) ?? typeOrNull(node);
@@ -15385,6 +15454,14 @@ export class Lowerer {
             if (ts.isSpreadElement(arg) || !shape) return;
             const assertion = forwardedAssertion(arg) ?? forwardedElementAssertion(arg);
             if (!assertion && !mayBeOptional(arg)) return;
+            // An inline callback's parameter, and a loop variable over an
+            // array the element-state analysis could not prove free of
+            // holes, hold `T | undefined` as a precaution about the array,
+            // not because a read missed. Keep the callee's declared slot:
+            // the call's checked extraction handles the value at this call
+            // site, and the functions it reaches keep their layouts. A rest
+            // slot is different: its pack is a new array the callee reads,
+            // and Node puts the value in it, so it keeps the widened element.
             if (assertion) {
               if (i === restAt) return;
               // An omittable slot's ABI already holds undefined (an

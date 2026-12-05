@@ -1059,8 +1059,21 @@ static SCR_TL size_t scr_layout_key_bytes;
 static SCR_TL size_t scr_layout_array_bytes;
 static SCR_TL bool scr_layout_registered;
 
-const ScrLayout *scr_layout_root(void) { return &scr_layout_empty; }
+static void scr_layout_exit_register(void);
 
+const ScrLayout *scr_layout_root(void) {
+  /* Registering here keeps the reset after an island stop handler that is
+   * registered next: the exit stack runs newest first. */
+  scr_layout_exit_register();
+  return &scr_layout_empty;
+}
+
+/* Registered on the exit stack when the first layout is created. An island
+ * program may create its first layout while Node is already running (a class
+ * instance crossing lazily), which would put this ahead of the island's stop
+ * handler on the newest-first exit stack and free the layouts Node's exit
+ * listeners still read. A shared module or island start registers it early
+ * through scr_layout_root, as it does for the island's export release. */
 static void scr_layout_reset(void) {
   while (scr_layout_all) {
     ScrLayout *layout = scr_layout_all;
@@ -1081,6 +1094,15 @@ static void scr_layout_reset(void) {
   scr_layout_key_bytes = 0;
   scr_layout_array_bytes = 0;
   scr_layout_registered = false;
+}
+
+/* Registers the exit reset once, early enough to run after the island's
+ * stop handler (the exit stack is newest-first). scr_layout_root's callers
+ * are the registration point: the island start reads the empty root before
+ * its stop handler is registered. */
+static void scr_layout_exit_register(void) {
+  if (scr_layout_registered) return;
+  if (scr_atexit(scr_layout_reset) == 0) scr_layout_registered = true;
 }
 
 #ifdef SCR_RC_AUDIT
@@ -1187,10 +1209,7 @@ const ScrLayout *scr_layout_add(const ScrLayout *layout, const char *key, size_t
   store->items[store->used++] = (ScrLayoutKey){scr_dyn_key_copy(key, key_len), (uint32_t)key_len, hash};
   *child = (ScrLayout){store->items, count, 0, NULL, parent, NULL, store, scr_layout_all, owns};
   scr_layout_all = child;
-  if (!scr_layout_registered) {
-    scr_layout_registered = true;
-    scr_atexit(scr_layout_reset);
-  }
+  scr_layout_exit_register();
   scr_layout_insert(child);
   scr_layout_count++;
   scr_layout_key_bytes += key_len;

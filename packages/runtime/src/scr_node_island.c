@@ -3916,6 +3916,12 @@ static void ni_start(void) {
     scr_process_exit_hook = &ni_process_exit;
   }
   scr_ni_handles_install();
+  /* Registered first: the stack runs the newest entry first, so the stop
+   * handler below runs its exit listeners, drains their microtasks and
+   * stops Node before the layout reset or scr_ni_exports_release_all
+   * releases anything they read. */
+  (void)scr_layout_root();
+  (void)scr_ni_live_exports();
   scr_atexit(ni_stop_atexit);
   ni_hosted = *bridge;
   ni_hosted.run_loop = &ni_run_loop;

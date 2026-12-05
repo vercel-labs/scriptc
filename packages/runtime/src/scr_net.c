@@ -848,6 +848,7 @@ struct ScrNetSocket {
   double timeout_ms;
   bool timeout_ever; /* setTimeout ran: socket.timeout answers the value */
   bool timeout_armed;
+  bool timeout_external; /* a protocol layer runs the period on its own timer */
   ScrNetServer *server; /* +1 backref (accepted sockets), NULL for clients */
   /* protocol layer (scr_http.c): a C-level reader — counts as a consumer
    * for read-arming; its context BORROWS this socket and is freed with it */
@@ -1232,6 +1233,7 @@ static ssize_t scr_net_send(int fd, const void *buf, size_t len) {
  * milliseconds. Re-arming an armed key replaces the deadline. */
 static void scr_net_sock_timer_arm(ScrNetSocket *s) {
   if (scr_net_poller == NULL || s->fd < 0 || s->timeout_ms <= 0) return;
+  if (s->timeout_external) return;
   (void)scrp_timer_arm(scr_net_poller, s, s->timeout_ms, s);
   s->timeout_armed = true;
 }
@@ -1488,24 +1490,26 @@ static void scr_net_sock_update_read(ScrNetSocket *s) {
   /* every consumer and flow change re-arms here: buffered bytes may now
    * have a consumer */
   scr_net_work_add(s);
-  bool want = s->fd >= 0 && !s->connecting && !s->rd_eof && !s->user_paused && !s->hold &&
-              (s->data_ls.n > 0 || s->pipe_dst != NULL || s->native_data != NULL ||
-               (s->tunnel != NULL && !s->tunnel->send_only) /* the proxy's CONNECT answer */ ||
-               s->flowing /* resume(): flow (and discard sans listeners) */ ||
-               s->readable_ls.n > 0 /* paused-mode consumer: bytes buffer */ ||
-               s->tops != NULL /* a transport is ALWAYS a consumer: the TLS
-                                * layer must process protocol frames (the
-                                * handshake, close_notify, 1.3 tickets)
-                                * even when no app consumer exists, and a
-                                * peer's FIN must reach the teardown —
-                                * decrypted app data buffers like the
-                                * paused-mode path's */ ||
-               s->wr_done /* FIN sent: drain to EOF so the peer's close is
-                           * seen even with no consumer — Node resumes a
-                           * finished socket the same way */ ||
-               (!s->eof_pending && s->rlen - s->rhead < s->read_ahead)
-               /* no consumer yet: read ahead into the buffer, as Node's
-                * stream does up to its high-water mark */) &&
+  bool want = s->fd >= 0 && !s->connecting && !s->rd_eof && !s->hold &&
+              ((s->h2_bound && s->native_data == NULL && s->native_eof != NULL) ||
+               (!s->user_paused &&
+                (s->data_ls.n > 0 || s->pipe_dst != NULL || s->native_data != NULL ||
+                 (s->tunnel != NULL && !s->tunnel->send_only) /* the proxy's CONNECT answer */ ||
+                 s->flowing /* resume(): flow (and discard sans listeners) */ ||
+                 s->readable_ls.n > 0 /* paused-mode consumer: bytes buffer */ ||
+                 s->tops != NULL /* a transport is ALWAYS a consumer: the TLS
+                                  * layer must process protocol frames (the
+                                  * handshake, close_notify, 1.3 tickets)
+                                  * even when no app consumer exists, and a
+                                  * peer's FIN must reach the teardown —
+                                  * decrypted app data buffers like the
+                                  * paused-mode path's */ ||
+                 s->wr_done /* FIN sent: drain to EOF so the peer's close is
+                             * seen even with no consumer — Node resumes a
+                             * finished socket the same way */ ||
+                 (!s->eof_pending && s->rlen - s->rhead < s->read_ahead)
+                 /* no consumer yet: read ahead into the buffer, as Node's
+                  * stream does up to its high-water mark */))) &&
               !(s->tunnel != NULL && s->tunnel->send_only);
   if (want && !s->read_armed) {
     scr_net_watch_read(s->fd, s, true);
@@ -1700,6 +1704,24 @@ static bool scr_net_sock_user_write(ScrNetSocket *s, const char *data, size_t le
   return ok;
 }
 
+static void scr_net_sock_append_rbuf(ScrNetSocket *s, const char *data, size_t len);
+
+/* A write failed (EPIPE/ECONNRESET), so the fd is about to close. Drain any
+ * bytes the peer already delivered into the kernel receive buffer first
+ * (for example an HTTP/2 GOAWAY frame or an early HTTP response) so the sweep
+ * delivers them to the protocol layer before the write error and close. */
+static void scr_net_sock_drain_before_close(ScrNetSocket *s) {
+  if (s->fd < 0 || s->tops != NULL || s->rd_eof || s->user_paused || s->hold) return;
+  if (s->data_ls.n == 0 && s->pipe_dst == NULL && s->native_data == NULL && !s->flowing) return;
+  for (int i = 0; i < 8; i++) {
+    char buf[16384];
+    ssize_t n = read(s->fd, buf, sizeof buf);
+    if (n <= 0) break;
+    s->bytes_read += (size_t)n;
+    scr_net_sock_append_rbuf(s, buf, (size_t)n);
+  }
+}
+
 /* The write path shared by write()/end(data)/pipe delivery. Ignored on a
  * dead or ended write half (Node fires 'error' there; this slice drops —
  * SEMANTICS.md documents the bound). */
@@ -1760,6 +1782,7 @@ static void scr_net_sock_write_raw(ScrNetSocket *s, const char *data, size_t len
       snprintf(msg, sizeof msg, "write %s", scr_net_errname(errno));
       if (!s->pending_err) s->pending_err = scr_str_new(msg, strlen(msg));
       s->had_error = true;
+      scr_net_sock_drain_before_close(s);
       scr_net_sock_close_fd(s);
       return;
     }
@@ -1821,6 +1844,7 @@ void scr_net_sock_writev_native(ScrNetSocket *s, const ScrNetSlice *slices, size
       snprintf(msg_text, sizeof msg_text, "write %s", scr_net_errname(errno));
       if (!s->pending_err) s->pending_err = scr_str_new(msg_text, strlen(msg_text));
       s->had_error = true;
+      scr_net_sock_drain_before_close(s);
       scr_net_sock_close_fd(s);
       return;
     }
@@ -1864,6 +1888,7 @@ static void scr_net_sock_flush(ScrNetSocket *s) {
       snprintf(msg, sizeof msg, "write %s", scr_net_errname(errno));
       if (!s->pending_err) s->pending_err = scr_str_new(msg, strlen(msg));
       s->had_error = true;
+      scr_net_sock_drain_before_close(s);
       scr_net_sock_close_fd(s);
       return;
     }
@@ -2023,6 +2048,7 @@ static void scr_net_sock_read(ScrNetSocket *s) {
   if (s->tops && !s->t_est) return; /* readiness feeds the handshake pump instead */
   for (;;) {
     if (s->fd < 0 || s->user_paused || s->hold) return;
+    if (s->h2_bound && s->native_data == NULL && s->native_eof != NULL) return;
     bool flowing = s->data_ls.n > 0 || s->pipe_dst || s->native_data || s->flowing;
     /* buffered (peeked/unshifted) bytes first — they precede the
      * kernel's in the stream; a TLS engine drains them through its bio */
@@ -6763,9 +6789,23 @@ bool scr_net_sock_readable(ScrNetSocket *s) {
 }
 
 /* socket.setTimeout(ms): ms > 0 arms the idle timer NOW (Node starts the
- * clock at the call — connecting time counts), ms <= 0 disables. */
+ * clock at the call — connecting time counts), ms <= 0 disables.
+ *
+ * An internal caller that runs the period on the runtime's timer loop
+ * (HTTP/2 on Darwin, where the kqueue idle timer does not wake the loop)
+ * passes the negated value: socket.timeout still answers the configured
+ * value and the socket's own idle timer stays disarmed. The program-facing
+ * setTimeout paths reject negative values, so the form is not reachable
+ * from a program. */
 void scr_net_sock_set_timeout(ScrNetSocket *s, double ms) {
   s->timeout_ever = true;
+  if (ms < 0) {
+    s->timeout_ms = -ms;
+    s->timeout_external = true;
+    scr_net_sock_timer_cancel(s);
+    return;
+  }
+  s->timeout_external = false;
   if (ms > 0) {
     /* the value is kept even without a descriptor: a socket configured
      * before connect() keeps its deadline, which the dial arms as soon as
@@ -9864,13 +9904,22 @@ static bool scr_net_sock_settle(ScrNetSocket *sock) {
 /* One socket's deferred work, in the order the sweep has always run it;
  * false with an exception pending. */
 static bool scr_net_sweep_sock(ScrNetSocket *sock) {
-  if (sock->fd >= 0 && !sock->user_paused && !sock->hold &&
+  if ((sock->fd >= 0 || (!sock->rd_eof && !sock->tops && sock->rlen > sock->rhead)) &&
+      !sock->user_paused && !sock->hold &&
       (sock->data_ls.n > 0 || sock->pipe_dst || sock->native_data || sock->flowing) &&
       ((sock->tops && sock->t_est && sock->tops->pending && sock->tops->pending(sock->tctx)) ||
        (!sock->tops && sock->rlen > sock->rhead))) {
     /* deliver bytes the kernel can't re-signal (see scr_net_sock_has_work) */
     ScrAlsCtx *prev = scr_als_dispatch_enter(sock->als);
-    scr_net_sock_read(sock);
+    if (sock->fd >= 0) {
+      scr_net_sock_read(sock);
+    } else {
+      while (!sock->user_paused && !sock->hold && sock->rlen > sock->rhead) {
+        char buf[65536];
+        size_t take = scr_net_sock_take_buffered(sock, buf, sizeof buf);
+        if (!scr_net_sock_deliver(sock, buf, take)) break;
+      }
+    }
     scr_als_dispatch_leave(prev);
     if (scr_exc_pending()) return false;
   }
@@ -10167,7 +10216,12 @@ static bool scr_net_sock_event(ScrNetSocket *s, unsigned events) {
     }
   }
   if ((events & SCRP_READABLE) && !scr_exc_pending() && s->fd >= 0) {
-    if (s->tunnel != NULL) scr_net_sock_tunnel_pump(s);
+    if (s->h2_bound && s->native_data == NULL && s->native_eof != NULL) {
+      ScrNetNativeEventFn cb = s->native_eof;
+      void *ctx = s->native_reader_ctx != NULL ? s->native_reader_ctx : s->native_ctx;
+      s->native_eof = NULL;
+      cb(ctx);
+    } else if (s->tunnel != NULL) scr_net_sock_tunnel_pump(s);
     else if (s->tops && !s->t_est) scr_net_sock_transport_pump(s);
     else scr_net_sock_read(s);
   }

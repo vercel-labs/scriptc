@@ -308,7 +308,13 @@ jobs:
         if: endsWith(matrix.cli_target, '-musl')
         run: |
           printf 'supportedArchitectures:\n  libc: [current, musl]\n' >> pnpm-workspace.yaml
-      - run: pnpm install --frozen-lockfile
+      # tsc-ts resolves each file it loads through its real path. A Windows
+      # runner can report a package file's real path inside pnpm's store (the
+      # failing build loaded files from .pnpm-store/v11/files), where the
+      # package's sibling files are absent, and the compiler build then cannot
+      # resolve the packages it imports. Copying the store's files into
+      # node_modules keeps every real path inside the checkout.
+      - run: pnpm install --frozen-lockfile ${{ matrix.platform == 'windows-x64' && '--package-import-method=copy' || '' }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: packs-${{ matrix.platform }}

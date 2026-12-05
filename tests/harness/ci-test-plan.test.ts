@@ -144,21 +144,35 @@ test("the sanitized three.js nodes build leaves the Linux corpus for its own job
 });
 
 test("the sanitized native frontend builds leave the Linux shard side queue", () => {
-  const selected = (flavor: "plain" | "san", platform: string) =>
+  const queues = (flavor: "plain" | "san", platform: string) =>
     Array.from({ length: 20 }, (_, index) =>
       ciTestPlan({ shard: `${index + 1}/20`, flavor, platform }),
-    )
-      .flatMap((plan) =>
-        plan.side.flatMap((task) => task.args).filter((arg) => nativeFrontendFiles.includes(arg)),
-      )
-      .sort();
-  const all = [...nativeFrontendFiles].sort();
+    ).map((plan) => plan.side.flatMap((task) => task.args));
   for (const platform of ["linux", "darwin"]) {
-    // The plain compile fits in the shard's budget; the sanitized Linux one
-    // does not, and it runs in its own jobs instead. The macOS shards, which
-    // have no LeakSanitizer, keep them in the side queue.
-    expect(selected("plain", platform), platform).toEqual(all);
-    expect(selected("san", platform), platform).toEqual(platform === "linux" ? [] : all);
+    for (const flavor of ["plain", "san"] as const) {
+      // The plain compile fits in the shard's budget; the sanitized Linux one
+      // does not, and it runs in its own jobs instead. The macOS shards, which
+      // have no LeakSanitizer, keep them in the side queue. A measured file is
+      // named by exactly one shard; an unmeasured one is left to the
+      // file-sharded run, which gives each file to one shard. A shard that
+      // does not run the file excludes it, so none runs it twice.
+      const dedicated = flavor === "san" && platform === "linux";
+      const args = queues(flavor, platform);
+      for (const file of nativeFrontendFiles) {
+        const named = args.flat().filter((arg) => arg === file).length;
+        const excluded = args.every((shard) => shard.includes(`--exclude=${file}`));
+        if (dedicated) {
+          expect(named, file).toBe(0);
+          expect(excluded, file).toBe(true);
+        } else if (file in testCosts[flavor]) {
+          expect(named, file).toBe(1);
+          expect(excluded, file).toBe(true);
+        } else {
+          expect(named, file).toBe(0);
+          expect(excluded, file).toBe(false);
+        }
+      }
+    }
   }
 });
 

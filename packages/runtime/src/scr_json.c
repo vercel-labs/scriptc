@@ -50,6 +50,31 @@ static ScrDyn *scr_dyn_handle_added_props(const ScrDyn *value) {
 
 static SCR_TL ScrDyn *scr_builtin_object_prototype;
 
+/* The dynamic arrays whose callback loop (forEach, map, filter, some,
+ * every, find, findLast, flatMap) is running on this thread. A checked
+ * conversion of one of them to a typed array must not adopt it in place:
+ * the suspended loop reads the dynamic payload (`v.arr.items`), which the
+ * adoption replaces with a typed capsule. A conversion there keeps the
+ * copy instead. */
+#define SCR_DYN_ARR_ITER_STACK 64
+static SCR_TL ScrDyn *scr_dyn_arr_iter_stack[SCR_DYN_ARR_ITER_STACK];
+static SCR_TL size_t scr_dyn_arr_iter_depth;
+
+void scr_dyn_arr_iter_enter(ScrDyn *arr) {
+  if (arr->kind != SCR_DYN_ARR || scr_dyn_arr_iter_depth >= SCR_DYN_ARR_ITER_STACK) return;
+  scr_dyn_arr_iter_stack[scr_dyn_arr_iter_depth++] = arr;
+}
+
+void scr_dyn_arr_iter_leave(void) {
+  if (scr_dyn_arr_iter_depth > 0) scr_dyn_arr_iter_depth--;
+}
+
+bool scr_dyn_arr_iter_active(const ScrDyn *arr) {
+  for (size_t i = 0; i < scr_dyn_arr_iter_depth; i++)
+    if (scr_dyn_arr_iter_stack[i] == arr) return true;
+  return false;
+}
+
 const ScrDateClassHooks *scr_date_class_hooks = NULL;
 
 /* The checked-dynamic Error.prototype (scr_dyn_error_prototype) is not the

@@ -1701,7 +1701,7 @@ export function lowerPropertyAccessExpr(
   // the declared type does not describe (node-value-reads.ts): answered
   // before the typed lowerings and never narrowed to the declared type.
   if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
-    const untyped = untypedNodeMemberRead(lowerer, expr, loc);
+    const untyped = lowerStreamHookRead(lowerer, expr) ?? untypedNodeMemberRead(lowerer, expr, loc);
     if (untyped !== null) return untyped;
   }
   const handled =
@@ -1741,6 +1741,10 @@ export function lowerPropertyAccessExpr(
     // asserts) — checked before the generic stream property surface:
     // the inner access maps no type of its own.
     lowerStreamStateProperty(lowerer, expr) ??
+    // The five hooks answer from the stream hook state before the generic
+    // stream property surface, which has no lowering for them on a plain
+    // constructor stream.
+    lowerStreamHookRead(lowerer, expr) ??
     lowerStreamObjectProperty(lowerer, expr) ??
     lowerAbortHandleProperty(lowerer, expr) ??
     lowerEventObjectProperty(lowerer, expr) ??
@@ -7451,6 +7455,85 @@ export function fieldGetExpr(
     shapeId: target.shapeId,
     field: target.field,
     type: target.fieldType,
+    loc,
+  };
+}
+
+/** The five underscore methods Node's stream machinery reads as ordinary
+ * instance properties when it calls them. */
+const STREAM_HOOK_NAMES: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
+
+/** A read of one of the five hooks on a stream-rooted class instance: the
+ * instance's own hook (assigned, defined, or a constructor option) when it
+ * has one, else the class's prototype method (or undefined). Node's
+ * machinery reads the instance property at call time; answering from the
+ * same stream state keeps the read and the call in agreement. Null off the
+ * stream hierarchy, for a name the class stores as a field or accessor, and
+ * for every other member. */
+function lowerStreamHookRead(lowerer: Lowerer, expr: ts.PropertyAccessExpression): IrExpr | null {
+  if (expr.questionDotToken) return null;
+  const name = expr.name.text;
+  if (!STREAM_HOOK_NAMES.has(name)) return null;
+  const recvT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+  if (recvT?.kind !== "object") return null;
+  const info = lowerer.classes.get(recvT.className);
+  if (!info || streamSidesOf(lowerer, info) === null) return null;
+  if (info.fields.has(name) || lowerer.findMethodOn(info, `get:${name}`)) return null;
+  const loc = locOf(expr);
+  const recv = lowerer.lowerExpr(expr.expression);
+  if (info.def.runtime) {
+    // A plain constructor stream holds a defined or assigned hook in its
+    // stream state; there is no compiler prototype value to fall back to
+    // here, and no own hook answers undefined.
+    return {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    };
+  }
+  const method = lowerer.findMethodOn(info, name);
+  if (method === null)
+    return {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    };
+  /* The prototype fallback lowers the receiver a second time: only a
+   * repeatable receiver keeps one evaluation, Node's. */
+  if (!isSafeToRepeat(recv)) return null;
+  const methodValue = lowerClassMethodValue(lowerer, expr, info);
+  if (methodValue === null) return null;
+  /* Read the own hook only when the instance has one; the prototype value
+   * is evaluated just when it does not, as Node's read of the property
+   * does. */
+  return {
+    kind: "ternary",
+    cond: {
+      kind: "libCall",
+      fn: "stream.hookHas",
+      args: [recv, strLit(name, loc)],
+      type: BOOL,
+      loc,
+    },
+    then: {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    },
+    else_: methodValue,
+    type: DYN,
     loc,
   };
 }

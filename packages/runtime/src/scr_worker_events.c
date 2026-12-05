@@ -653,7 +653,27 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
         }
         continue;
       }
+#ifdef SCR_JS_OBJECT_MODEL
+      /* A listed buffer: Node refuses a shared one as invalid and a
+       * detached one as untransferable. */
+      if (scr_shared_array_buffer_is(item)) {
+        scr_dyn_release(own);
+        scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
+        return NULL;
+      }
+      if (item && scr_array_buffer_is(item)) {
+        if (!scr_bytes_view_usable((const ScrBytes *)item->v.handle.ptr)) {
+          scr_dyn_release(own);
+          scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
+          return NULL;
+        }
+        continue;
+      }
+#else
+      /* Without the buffer unit a listed buffer cannot be detached; the
+       * encoder refuses the list by name, as before this change. */
       if (scr_array_buffer_is(item) || scr_shared_array_buffer_is(item)) continue;
+#endif
       scr_dyn_release(own);
       scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
       return NULL;

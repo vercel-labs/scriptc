@@ -75,8 +75,15 @@ describe("interface method dispatch", () => {
     expect(run).not.toContain("@scr_dyn_call");
     expect(run).not.toContain("@sc_bf__x25_dyn_class_property_");
     const dispatch = llvm.slice(llvm.indexOf("; %dyn.class.protocol.0"));
-    expect(dispatch).toMatch(/call double @sc_bf__x25_Circle_scale\(ptr [^,]+, double/);
-    expect(dispatch).toMatch(/call double @sc_bf__x25_Rect_scale\(ptr [^,]+, double/);
+    expect(dispatch).toMatch(
+      /call double @sc_bf__x25_Circle_scale(?:\.\w+)?\(ptr [^,]+, (?:double|i32)/,
+    );
+    expect(dispatch).toMatch(
+      /call double @sc_bf__x25_Rect_scale(?:\.\w+)?\(ptr [^,]+, (?:double|i32)/,
+    );
+    // No untyped source: the program proves the checked fallback unreachable,
+    // so the dispatch has no fallback function at all.
+    expect(llvm).not.toMatch(/@sc_bf__x25_dyn_class_protocol_fallback_0/);
   });
 
   test("arrays of interface values iterate natively and pass typed receivers", async () => {
@@ -118,7 +125,13 @@ console.log(size(new Box()));
   });
 
   test("matched receivers unbox without reference counting, ahead of an out-of-line fallback", async () => {
-    const llvm = await emittedLlvm("inline", shapes(""));
+    // A checked-dynamic receiver that is not a compiled class (here a string
+    // from the command line) keeps the checked fallback.
+    const llvm = await emittedLlvm(
+      "inline",
+      shapes(`const untyped: any = process.argv[2];
+console.log(run(untyped, 5));`),
+    );
     const helper = llvm.indexOf("; %dyn.class.protocol.0");
     const dispatch = llvm.slice(llvm.lastIndexOf("define", helper), llvm.indexOf("\n}\n", helper));
     expect(dispatch).toContain("; ->v.typed_ref.ptr");

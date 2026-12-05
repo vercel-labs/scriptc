@@ -1295,11 +1295,11 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     }
     // A checker-`any` receiver that lowers to a string (an implicit-any
     // package parameter specialized for a string argument) indexes the
-    // string the same way.
-    if (
-      receiverIr?.kind === "string" ||
-      (receiverIr === null && receiver?.type.kind === "string")
-    ) {
+    // string the same way. A string parameter's storage may be a union the
+    // checker declares as `string` (runtime-optional storage widens a
+    // parameter so a missing argument holds undefined); the lowered value
+    // narrows back to string, and it indexes like any string receiver.
+    if (receiverIr?.kind === "string" || receiver?.type.kind === "string") {
       // An indexed string property is absent for non-integer and missing
       // indexes. charAt has different coercion and out-of-range semantics.
       const recv = lowerer.lowerExpr(expr.expression);
@@ -1352,7 +1352,6 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           lowerer,
           recv,
           index,
-          expr.argumentExpression,
           lowerer.withUndefinedArm(STRING),
           locOf(expr),
         );

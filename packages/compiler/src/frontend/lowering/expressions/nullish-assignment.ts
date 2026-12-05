@@ -26,6 +26,7 @@ import { fenceNodeModuleMutation } from "../lower-node-module.js";
 import { refuseCopiedStore } from "../structural-instances.js";
 import { staticFieldWriteTarget } from "../lower-classes.js";
 import { fenceCopiedKeyedWrite } from "./asserted-receiver.js";
+import { isHttpReqHeaderTarget, lowerHttpReqHeaderWriteValue } from "../lower-server.js";
 import { globalSymbolKey } from "./global-symbols.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import {
@@ -107,7 +108,13 @@ export function lowerShortCircuitAssignment(lowerer: Lowerer, expr: ts.BinaryExp
     const globalKey = ts.isElementAccessExpression(target)
       ? globalSymbolKey(lowerer, target.expression, target.argumentExpression)
       : null;
-    if (globalKey) {
+    if (isHttpReqHeaderTarget(lowerer, target)) {
+      // `req.headers.x ??= v` (and ||=, &&=) selects on the headers member
+      // and stores through the request's headers object.
+      read = lowerer.coerceToExpected(lowerer.lowerExpr(target), DYN);
+      storage = DYN;
+      write = (value) => lowerHttpReqHeaderWriteValue(lowerer, target, () => value, loc)!;
+    } else if (globalKey) {
       const key = save(globalKey, "%shortCircuitKey");
       storage = DYN;
       read = { kind: "libCall", fn: "dyn.globalSymbolGet", args: [key], type: DYN, loc };

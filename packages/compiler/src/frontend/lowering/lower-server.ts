@@ -1,4 +1,5 @@
 import { keyedHelperName } from "./stable-names.js";
+import { dynCompoundValue } from "./lower-exprs.js";
 import { lowerTlsCertificateCall } from "./builtins/x509.js";
 import { knownBufEncoding } from "./containers/bytes.js";
 import { dynUndefinedExpr, boolLit, numLit, strLit, varRef } from "../../ir/build.js";
@@ -41,6 +42,7 @@ import {
   VOID,
 } from "../../ir/ir.js";
 import {
+  type CompoundOp,
   AGENT_DOCUMENTED_OPTIONS,
   HTTPS_AGENT_DOCUMENTED_OPTIONS,
   builtinFenceHintOf,
@@ -1957,36 +1959,97 @@ export function lowerHttpReqPropertyAssignment(
   };
 }
 
+/** A member of an IncomingMessage headers object: the dot and bracket
+ * spellings Node stores through the same headers object. */
+export type HttpReqHeaderTarget = ts.PropertyAccessExpression | ts.ElementAccessExpression;
+
+/** Whether `target` is a member write `req.headers.<name>` /
+ * `req.headers[name]` the header lowering addresses. */
+export function isHttpReqHeaderTarget(lowerer: Lowerer, target: HttpReqHeaderTarget): boolean {
+  if (target.questionDotToken) return false;
+  if (ts.isPropertyAccessExpression(target) && ts.isPrivateIdentifier(target.name)) return false;
+  if (isJsSourceFile(ts.getSourceFileOfNode(target))) return false;
+  if (httpReqFieldCollection(lowerer, target.expression) !== "headers") return false;
+  const recv = (target.expression as ts.PropertyAccessExpression).expression;
+  return lowerer.mapTypeOf(lowerer.typeOf(recv))?.kind === "httpReq";
+}
+
+/** The property key of a header target: the dot name, or the bracket
+ * expression converted to a string. */
+function httpReqHeaderKey(lowerer: Lowerer, target: HttpReqHeaderTarget, loc: SrcLoc): IrExpr {
+  if (ts.isPropertyAccessExpression(target))
+    return { kind: "strLit", value: target.name.text, type: STRING, loc };
+  return lowerer.lowerExprExpecting(target.argumentExpression, STRING);
+}
+
 /** `req.headers[name] = value`: Node mutates the headers object itself, so
  * the write lands where later reads (typed and checked-dynamic) answer,
  * while rawHeaders and headersDistinct keep the parsed lines. Null when
  * the target isn't one of those writes. */
 export function lowerHttpReqHeaderWrite(
   lowerer: Lowerer,
-  left: ts.ElementAccessExpression,
+  left: HttpReqHeaderTarget,
   right: ts.Expression,
   loc: SrcLoc,
 ): IrStmt | null {
-  const collection = httpReqFieldCollection(lowerer, left.expression);
-  if (collection !== "headers") return null;
-  if (isJsSourceFile(ts.getSourceFileOfNode(left))) return null;
+  return lowerHttpReqHeaderWriteValue(
+    lowerer,
+    left,
+    () => lowerer.lowerExprExpecting(right, DYN),
+    loc,
+  );
+}
+
+/** One header write over an already-lowered value: the plain assignment,
+ * a for-of head's member target and a destructuring target share it. */
+export function lowerHttpReqHeaderWriteValue(
+  lowerer: Lowerer,
+  left: HttpReqHeaderTarget,
+  value: () => IrExpr,
+  loc: SrcLoc,
+): IrStmt | null {
+  if (!isHttpReqHeaderTarget(lowerer, left)) return null;
   const recv = (left.expression as ts.PropertyAccessExpression).expression;
-  if (lowerer.mapTypeOf(lowerer.typeOf(recv))?.kind !== "httpReq") return null;
   const receiver = coerceToHandle(lowerer, recv, HTTPREQ_T);
   if (receiver.type.kind !== "httpReq") return null;
-  const key = lowerer.lowerExprExpecting(left.argumentExpression as ts.Expression, STRING);
-  const value = lowerer.lowerExprExpecting(right, DYN);
+  const key = httpReqHeaderKey(lowerer, left, loc);
   return {
     kind: "exprStmt",
     expr: {
       kind: "libCall",
       fn: "http.reqSetHeaderName",
-      args: [receiver, key, value],
+      args: [receiver, key, lowerer.coerceToExpected(value(), DYN)],
       type: VOID,
       loc,
     },
     loc,
   };
+}
+
+/** `req.headers.x op= value` over a header: read the member through its
+ * ordinary read lowering, combine with the right side, and store through
+ * the same header write. Null when the target is not a header member. */
+export function lowerHttpReqHeaderCompoundValue(
+  lowerer: Lowerer,
+  target: HttpReqHeaderTarget,
+  op: CompoundOp,
+  rhsNode: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isHttpReqHeaderTarget(lowerer, target)) return null;
+  const stmts: IrStmt[] = [];
+  const save = (value: IrExpr, name: string): IrExpr => {
+    const local = lowerer.declareHiddenLocal(name, value.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
+    return varRef(local.id, value.type, loc);
+  };
+  const old = save(lowerer.coerceToExpected(lowerer.lowerExpr(target), DYN), "%headerOld");
+  const right = save(lowerer.coerceToExpected(lowerer.lowerExpr(rhsNode), DYN), "%headerRhs");
+  const result = save(dynCompoundValue(op, old, right, loc), "%headerResult");
+  const write = lowerHttpReqHeaderWriteValue(lowerer, target, () => result, loc);
+  if (write === null) return null;
+  stmts.push(write);
+  return { kind: "seqExpr", stmts, result, type: DYN, loc };
 }
 
 /** `server.timeout = n` and the four HTTP parser/keep-alive timeout

@@ -47,6 +47,7 @@ import {
 import {
   anyAssertedUndeclaredWrite,
   declaredMemberOf,
+  lowerAnyAssertedUndeclaredWrite,
   fenceDatePrototypeWrite,
   isDataViewPrototypeRead,
   isPromisePrototypeRead,
@@ -79,7 +80,8 @@ import {
 import { dynUndefinedExpr, nodeThrowExpr, numLit, strLit, varRef } from "../../ir/build.js";
 import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
 import { markGuardedDeferredFences } from "../../ir/deferred-fence.js";
-import { runtimeKeyPatternRead } from "./expressions/keyed-field-targets.js";
+import { keyedFieldTarget, runtimeKeyPatternRead } from "./expressions/keyed-field-targets.js";
+import { symbolFieldTarget } from "./lower-exprs.js";
 import {
   constantDeleteKey,
   erasedDeletePlan,
@@ -357,6 +359,7 @@ import {
   lowerHttpClientFnBindingDecl,
   lowerHttpClientMaxHeadersCountAssignment,
   lowerHttpReqHeaderWrite,
+  lowerHttpReqHeaderWriteValue,
   lowerHttpReqPropertyAssignment,
   lowerHttpResPropertyAssignment,
   lowerHttpServerTimeoutAssignment,
@@ -1672,6 +1675,85 @@ export function forOfVarTarget(
     return g;
   }
   return hoistVarBinding(lowerer, symbol, decl.name, valueType);
+}
+
+/** One iteration's assignment for a PRE-DECLARED for-of head: `x`, a
+ * destructuring literal, or a member target (`o.p`, `o[k]`). Null when the
+ * target is not one this runtime can assign. */
+export function forOfElementAssign(
+  lowerer: Lowerer,
+  targetNode: ts.Expression,
+  elem: IrExpr,
+  loc: SrcLoc,
+): IrStmt | null {
+  let target: ts.Node = targetNode;
+  while (ts.isParenthesizedExpression(target)) target = target.expression;
+  if (ts.isIdentifier(target)) {
+    const writable = lowerer.resolveWritable(target);
+    if (!writable) return null;
+    return {
+      kind: "assign",
+      localId: writable.id,
+      value: lowerer.coerceInto(target, elem, writable.type),
+      loc,
+    };
+  }
+  if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target))
+    return lowerDestructuringAssign(lowerer, target, elem, target, loc);
+  if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+    // `for (req.headers[name] of values)` and its dot spelling write the
+    // request's headers object, the same write plain assignment makes; the
+    // snapshot form would land in a detached copy later reads never see.
+    {
+      const header = lowerHttpReqHeaderWriteValue(
+        lowerer,
+        target,
+        () => lowerer.coerceToExpected(elem, DYN),
+        loc,
+      );
+      if (header !== null) return header;
+    }
+    const field = ts.isPropertyAccessExpression(target)
+      ? lowerer.fieldTarget(target)
+      : (symbolFieldTarget(lowerer, target) ?? keyedFieldTarget(lowerer, target, true));
+    if (field)
+      return lowerer.fieldSetStmt(
+        field,
+        lowerer.coerceInto(targetNode, elem, field.fieldType),
+        loc,
+        target,
+      );
+    // A receiver without a static layout (an untyped value, a class-backed
+    // view): Node assigns the member on the object the receiver holds.
+    if (lowerer.dynConvertible(elem.type)) {
+      const receiver = lowerer.coerceToExpected(lowerer.lowerExpr(target.expression), DYN);
+      const value = lowerer.coerceToExpected(elem, DYN);
+      if (ts.isPropertyAccessExpression(target))
+        return {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.keySet",
+            args: [receiver, { kind: "strLit", value: target.name.text, type: STRING, loc }, value],
+            type: VOID,
+            loc,
+          },
+          loc,
+        };
+      return {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "dyn.keySetComputed",
+          args: [receiver, lowerer.lowerExprExpecting(target.argumentExpression, DYN), value],
+          type: VOID,
+          loc,
+        },
+        loc,
+      };
+    }
+  }
+  return null;
 }
 
 /** JavaScript: whether an unannotated variable binding whose static type
@@ -12400,6 +12482,10 @@ export function lowerExprStatement(
         return lowerer.lowerElementWrite(expr);
       }
       if (ts.isPropertyAccessExpression(expr.left)) {
+        // `req.headers.name = value` writes the request's headers object,
+        // like the bracket spelling.
+        const headerWrite = lowerHttpReqHeaderWrite(lowerer, expr.left, expr.right, locOf(expr));
+        if (headerWrite) return headerWrite;
         fenceNodeModuleMutation(lowerer, expr.left, "assignment");
         // `signal.onabort = handler` on a typed AbortSignal.
         {
@@ -13405,6 +13491,9 @@ export function lowerExprStatement(
         }
       }
       if (ts.isPropertyAccessExpression(expr.left) && !expr.left.questionDotToken) {
+        const dynamicWrite = lowerAnyAssertedUndeclaredWrite(lowerer, expr.left, expr.right);
+        if (dynamicWrite !== null)
+          return { kind: "exprStmt", expr: dynamicWrite, loc: locOf(expr) };
         const undeclared = anyAssertedUndeclaredWrite(lowerer, expr.left);
         if (undeclared !== null) lowerer.unsupported("SC1090", expr.left, undeclared);
       }
@@ -14731,6 +14820,23 @@ function lowerAssignTargetInto(
     out.push(...sub.stmts);
     return;
   }
+  if (
+    (ts.isPropertyAccessExpression(t) || ts.isElementAccessExpression(t)) &&
+    !t.questionDotToken
+  ) {
+    // `({ x: req.headers.a } = o)` and `[req.headers.a] = arr` assign the
+    // headers member Node assigns, not a field of a snapshot.
+    const header = lowerHttpReqHeaderWriteValue(
+      lowerer,
+      t,
+      () => lowerer.coerceToExpected(valueOf(null), DYN),
+      loc,
+    );
+    if (header !== null) {
+      out.push(header);
+      return;
+    }
+  }
   if (ts.isPropertyAccessExpression(t) && !t.questionDotToken) {
     const ft = lowerer.fieldTarget(t);
     if (ft) {
@@ -15341,6 +15447,14 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   // desugars drop them — a labeled jump naming those loops fences at the
   // jump site (no label point exists in their desugared shape).
   const labels = lowerer.takeLabels();
+  // A PRE-DECLARED loop target assigns the existing binding or member once
+  // per pass. The checked-dynamic iterator carries every iterable kind and
+  // yields the element as a dynamic value, so one path covers arrays,
+  // strings, Map/Set, and program iterables alike.
+  if (!stmt.awaitModifier && !ts.isVariableDeclarationList(stmt.initializer)) {
+    const iterable = lowerer.coerceToExpected(lowerer.lowerExpr(stmt.expression), DYN);
+    return lowerForOfDyn(lowerer, stmt, iterable, labels, false);
+  }
   // A synchronous array iterator is also valid in `for await`. Its values
   // take the async-from-sync path below; other async sources retain their
   // dedicated request protocols.
@@ -16257,48 +16371,21 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     };
   };
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    // `for (x of xs)` over a PRE-DECLARED writable binding: JS assigns
-    // the existing binding once per pass — one shared binding across
-    // iterations, exactly the `var` loop-variable story (and where such
-    // heads usually come from). Identifier targets lower as the
-    // per-iteration assign; destructuring heads run the destructuring-
-    // assignment machinery on the element once per pass; member-write
-    // targets keep the fence.
-    let target: ts.Node = stmt.initializer;
-    while (ts.isParenthesizedExpression(target)) target = target.expression;
-    if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target)) {
-      const elemType = elemValueT;
-      const loc = locOf(target);
-      const tmp = lowerer.declareHiddenLocal("%vof", elemType);
-      const elemRef: IrExpr = { kind: "varRef", localId: tmp.id, type: elemType, loc };
-      const assigns: IrStmt = lowerDestructuringAssign(lowerer, target, elemRef, target, loc);
+    // `for (x of xs)` over a PRE-DECLARED target: JS assigns the existing
+    // binding (or member) once per pass — one shared target across
+    // iterations, exactly the `var` loop-variable story.
+    const loc = locOf(stmt.initializer);
+    const tmp = lowerer.declareHiddenLocal("%vof", elemValueT);
+    const elemRef: IrExpr = { kind: "varRef", localId: tmp.id, type: elemValueT, loc };
+    const write = forOfElementAssign(lowerer, stmt.initializer as ts.Expression, elemRef, loc);
+    if (write !== null) {
       const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
-      return forValues(tmp.id, [assigns, ...body]);
-    }
-    if (ts.isIdentifier(target)) {
-      const writable = lowerer.resolveWritable(target);
-      if (writable) {
-        const elemType = elemValueT;
-        const loc = locOf(target);
-        const tmp = lowerer.declareHiddenLocal("%vof", elemType);
-        const write: IrStmt = {
-          kind: "assign",
-          localId: writable.id,
-          value: lowerer.coerceInto(
-            target,
-            { kind: "varRef", localId: tmp.id, type: elemType, loc },
-            writable.type,
-          ),
-          loc,
-        };
-        const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
-        return forValues(tmp.id, [write, ...body]);
-      }
+      return forValues(tmp.id, [write, ...body]);
     }
     lowerer.unsupported(
       "SC1090",
       stmt.initializer,
-      "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
+      "for-of over a pre-declared target (declare the loop variable in the loop: for (const x of ...))",
     );
   }
   const list = stmt.initializer;
@@ -16843,20 +16930,23 @@ function lowerForOfClassIterator(
 ): IrStmt {
   let exprTarget: { id: string; type: IrType } | null = null;
   let exprTargetNode: ts.Identifier | null = null;
+  let exprMember: ts.PropertyAccessExpression | ts.ElementAccessExpression | null = null;
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    // `for (v of new MyStringIterator)` over a PRE-DECLARED identifier:
-    // assign the existing binding per pass (the string head's rule).
+    // `for (v of new MyStringIterator)` over a PRE-DECLARED target:
+    // assign the existing binding or member per pass.
     let target: ts.Node = stmt.initializer;
     while (ts.isParenthesizedExpression(target)) target = target.expression;
     if (ts.isIdentifier(target)) {
       exprTarget = lowerer.resolveWritable(target);
       exprTargetNode = target;
+    } else if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+      exprMember = target;
     }
-    if (!exprTarget) {
+    if (!exprTarget && exprMember === null) {
       lowerer.unsupported(
         "SC1090",
         stmt.initializer,
-        "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
+        "for-of over a pre-declared target (declare the loop variable in the loop: for (const x of ...))",
       );
     }
   }
@@ -16972,6 +17062,11 @@ function lowerForOfClassIterator(
       // rest of the body does.
       ...patternBind,
     ];
+    if (exprMember !== null) {
+      const write = forOfElementAssign(lowerer, exprMember, xRef, loc);
+      if (write !== null) head.push(write);
+      else lowerer.unsupported("SC1090", exprMember, "for-of into this member target");
+    }
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
     const loop: IrStmt = {
       kind: "while",
@@ -17185,32 +17280,17 @@ function lowerForOfDyn(
   try {
     const binds: IrStmt[] = [];
     if (!ts.isVariableDeclarationList(stmt.initializer)) {
-      // Pre-declared heads: identifier targets assign the existing
-      // binding once per pass (JS's shared-binding rule); literal
-      // patterns run the destructuring-assignment machinery over the
-      // dyn element; member targets keep the fence.
-      let target: ts.Node = stmt.initializer;
-      while (ts.isParenthesizedExpression(target)) target = target.expression;
       const tmp = lowerer.declareHiddenLocal("%vof", DYN);
       binds.push({ kind: "varDecl", localId: tmp.id, init: elemInit(), loc });
       const elemRef: IrExpr = { kind: "varRef", localId: tmp.id, type: DYN, loc };
-      if (ts.isArrayLiteralExpression(target) || ts.isObjectLiteralExpression(target)) {
-        binds.push(lowerDestructuringAssign(lowerer, target, elemRef, target, loc));
-      } else if (ts.isIdentifier(target) && lowerer.resolveWritable(target)) {
-        const writable = lowerer.resolveWritable(target)!;
-        binds.push({
-          kind: "assign",
-          localId: writable.id,
-          value: lowerer.coerceInto(target, elemRef, writable.type),
-          loc,
-        });
-      } else {
+      const write = forOfElementAssign(lowerer, stmt.initializer as ts.Expression, elemRef, loc);
+      if (write === null)
         lowerer.unsupported(
           "SC1090",
           stmt.initializer,
-          "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
+          "for-of over a pre-declared target (declare the loop variable in the loop: for (const x of ...))",
         );
-      }
+      binds.push(write);
     } else {
       const list = stmt.initializer;
       if ((list.flags & ts.NodeFlags.Using) !== 0) {
@@ -17507,13 +17587,13 @@ function lowerForOfString(
 ): IrStmt {
   let exprTarget: { id: string; type: IrType } | null = null;
   let exprTargetNode: ts.Identifier | null = null;
+  let exprMember: ts.PropertyAccessExpression | ts.ElementAccessExpression | null = null;
   let exprPattern: ts.ObjectLiteralExpression | ts.ArrayLiteralExpression | null = null;
   if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    // `for (v of "hello")` over a PRE-DECLARED identifier: assign the
-    // existing binding per pass (the array head's rule). PATTERN heads
+    // `for (v of "hello")` over a PRE-DECLARED target: assign the existing
+    // binding or member per pass (the array head's rule). PATTERN heads
     // (`for ([a] of "xy")`) destructure the per-iteration code point
-    // through the string-source assignment lowerings; member targets
-    // keep the fence.
+    // through the string-source assignment lowerings.
     let target: ts.Node = stmt.initializer;
     while (ts.isParenthesizedExpression(target)) target = target.expression;
     if (ts.isIdentifier(target)) {
@@ -17521,12 +17601,14 @@ function lowerForOfString(
       exprTargetNode = target;
     } else if (ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target)) {
       exprPattern = target;
+    } else if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+      exprMember = target;
     }
-    if (!exprTarget && !exprPattern) {
+    if (!exprTarget && !exprPattern && exprMember === null) {
       lowerer.unsupported(
         "SC1090",
         stmt.initializer,
-        "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
+        "for-of over a pre-declared target (declare the loop variable in the loop: for (const x of ...))",
       );
     }
   }
@@ -17616,6 +17698,11 @@ function lowerForOfString(
     }
     if (exprPattern) {
       head.push(lowerDestructuringAssign(lowerer, exprPattern, chRef, exprPattern, loc));
+    }
+    if (exprMember !== null) {
+      const write = forOfElementAssign(lowerer, exprMember, chRef, loc);
+      if (write !== null) head.push(write);
+      else lowerer.unsupported("SC1090", exprMember, "for-of into this member target");
     }
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
     return {

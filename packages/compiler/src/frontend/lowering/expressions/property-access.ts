@@ -118,6 +118,7 @@ import {
   SYMBOL_T,
   type SrcLoc,
   UNDEFINED_T,
+  VOID,
   arrayOf,
   canBoxFuncIntoDyn,
   isDynTypedRefType,
@@ -2774,16 +2775,36 @@ export function lowerPropertyAccessExpr(
     if (read) return read;
   }
   // A member the static type does not declare, read in a JavaScript source
-  // file (`__expected.input`, a record's added `note`): JavaScript's [[Get]]
-  // answers the own property the program added, then the prototype chain,
-  // then undefined. The checked-dynamic view is where such properties live
+  // file (`__expected.input`, a record's added `note`) or through an
+  // untyped value (an `as any` receiver): JavaScript's [[Get]] answers the
+  // own property the program added, then the prototype chain, then
+  // undefined. The checked-dynamic view is where such properties live
   // (the `.x = v` statement routes the write there), and only the
   // identity-preserving conversions qualify, so the read sees a write made
   // through any other view of the same object.
+  const untypedReceiver =
+    (lowerer.typeOf(expr.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
   if (
     !expr.questionDotToken &&
     !ts.isPrivateIdentifier(expr.name) &&
-    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    untypedReceiver &&
+    recvLowered.type.kind === "dyn"
+  ) {
+    return lowerer.maybeNarrow(
+      {
+        kind: "dynKeyGet",
+        value: recvLowered,
+        key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      expr,
+    );
+  }
+  if (
+    !expr.questionDotToken &&
+    !ts.isPrivateIdentifier(expr.name) &&
+    (isJsSourceFile(ts.getSourceFileOfNode(expr)) || untypedReceiver) &&
     lowerer.jsDynamicMemberTarget(recvLowered.type) &&
     !declaredMemberOf(lowerer, expr.expression, expr.name.text)
   ) {
@@ -8283,4 +8304,35 @@ export function anyAssertedUndeclaredWrite(
   const shape = lowerer.shapes.get(erased.layout.shapeId);
   if (!shape || shape.fields.some((f) => f.name === access.name.text)) return null;
   return `writing '${access.name.text}' through an assertion to 'any' on a '${lowerer.fmt(erased.layout)}' value, whose layout does not declare it (Node adds the property to the object; a native record has no slot for an undeclared member — declare '${access.name.text}' on the value's type)`;
+}
+
+/** `(p as any).k = v` for a member the record's layout does not declare:
+ * the checked-dynamic own-property write Node performs, with the operand
+ * narrowed and its nullish TypeError when the assertion hid a missing value. */
+export function lowerAnyAssertedUndeclaredWrite(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+  right: ts.Expression,
+): IrExpr | null {
+  if (anyAssertedUndeclaredWrite(lowerer, access) === null) return null;
+  const erased = anyAssertedRecordOperand(lowerer, access.expression);
+  if (erased === null) return null;
+  const loc = locOf(access);
+  const obj = lowerErasedRecordOperand(
+    lowerer,
+    erased,
+    nullishMutationMessage(access, access.name.text),
+  );
+  if (obj === null) return null;
+  return {
+    kind: "libCall",
+    fn: "dyn.keySet",
+    args: [
+      lowerer.coerceToExpected(obj, DYN),
+      { kind: "strLit", value: access.name.text, type: STRING, loc },
+      lowerer.lowerExprExpecting(right, DYN),
+    ],
+    type: VOID,
+    loc,
+  };
 }

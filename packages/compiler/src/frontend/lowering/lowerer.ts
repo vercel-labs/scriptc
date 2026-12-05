@@ -680,6 +680,7 @@ import {
   mixinIntersectionInstanceType,
 } from "./lower-mixins.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
+import { assertionOperandOf, presentRecordLayout } from "./expressions/asserted-receiver.js";
 import {
   type ParamShape,
   type FnSig,
@@ -4592,6 +4593,11 @@ export class Lowerer {
    * (SCR_ARR_FOREIGN); "*" for every array. Empty unless the program stores
    * values through a dynamic value that can view a native array. */
   foreignElementKeys: ReadonlySet<string> = new Set();
+  /** Record shapes a program extends with an undeclared member through a
+   * member write on an `as any` receiver. JSON serialization must walk
+   * their checked view for an added toJSON or property the static layout
+   * does not declare. */
+  dynamicallyExtendedRecordShapes: ReadonlySet<string> = new Set();
   /** A for-of loop the analysis judged present reads, where it lowers now,
    * a generic array whose element key can hold a hole or undefined. */
   instanceLoopHoldsMissing(stmt: ts.ForOfStatement): boolean {
@@ -14214,6 +14220,34 @@ export class Lowerer {
         reachableElementKeys(type.ret, keys, 0, depth + 1);
       }
     };
+    // Record shapes a program extends with an undeclared member through an
+    // `as any` member write: JSON.stringify of such a value must take the
+    // checked-dynamic walk, which sees the added toJSON (or property) the
+    // static layout cannot.
+    const extendedRecordShapes = new Set<string>();
+    for (const sf of sourceFiles) {
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+          return undefined;
+        const left = node.left;
+        if (!ts.isPropertyAccessExpression(left)) return undefined;
+        const receiverType = typeOrNull(left.expression);
+        if (receiverType === null || (receiverType.flags & ts.TypeFlags.Any) === 0)
+          return undefined;
+        const operand = assertionOperandOf(left.expression);
+        if (operand === null) return undefined;
+        const operandType = typeOrNull(operand);
+        if (operandType === null) return undefined;
+        const layout = presentRecordLayout(this, this.mapTypeOf(operandType));
+        if (layout === null) return undefined;
+        const shape = this.shapes.get(layout.shapeId);
+        if (!shape || shape.tuple || shape.fields.some((field) => field.name === left.name.text))
+          return undefined;
+        extendedRecordShapes.add(layout.shapeId);
+        return undefined;
+      });
+    }
+    this.dynamicallyExtendedRecordShapes = extendedRecordShapes;
     const ownership = new ArrayOwnership(sourceFiles, {
       symbolOf,
       declarationOf: (symbol) => symbol.valueDeclaration,

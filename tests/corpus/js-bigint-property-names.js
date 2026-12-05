@@ -8,3 +8,7 @@ const names = Object.freeze({
 
 console.log(Object.keys(names).join(","));
 console.log(names.NONE, names[0], names["16"], names["1000"], names["9007199254740993"]);
+console.log(Object.keys({ label: "one", 1n: "ONE" }).join(","));
+
+const callbacks = { 0x10n: () => "called" };
+console.log(callbacks["16"].name, callbacks["16"]());

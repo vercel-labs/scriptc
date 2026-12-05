@@ -249,6 +249,7 @@ function propNameText(lowerer: Lowerer, name: ts.PropertyName): string {
   // Numeric literals name their canonical string key (JS's ToPropertyKey
   // — the same name the checker gives the property symbol).
   if (ts.isNumericLiteral(name)) return String(Number(name.text));
+  if (ts.isBigIntLiteral(name)) return BigInt(name.text.slice(0, -1)).toString();
   return (name as ts.Identifier | ts.StringLiteral).text;
 }
 
@@ -269,7 +270,7 @@ function propertyFunctionName(lowerer: Lowerer, name: ts.PropertyName): string |
       : null;
     return wellKnown ? `[Symbol.${wellKnown}]` : null;
   }
-  if (ts.isNumericLiteral(name)) return String(Number(name.text));
+  if (ts.isNumericLiteral(name) || ts.isBigIntLiteral(name)) return propNameText(lowerer, name);
   if (ts.isIdentifier(name) || ts.isStringLiteral(name)) return name.text;
   return null;
 }
@@ -514,8 +515,8 @@ export function lowerDynObjectLiteral(
       }
     } else if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
       key = { kind: "strLit", value: name.text, type: STRING, loc: locOf(name) };
-    } else if (ts.isNumericLiteral(name)) {
-      key = { kind: "strLit", value: String(Number(name.text)), type: STRING, loc: locOf(name) };
+    } else if (ts.isNumericLiteral(name) || ts.isBigIntLiteral(name)) {
+      key = strLit(propNameText(lowerer, name), locOf(name));
     } else {
       lowerer.unsupported("SC1090", prop, "non-identifier property names");
     }
@@ -1174,18 +1175,15 @@ export function lowerObjectLiteral(
   }
   const unionClone = exact ? null : lowerUnionRecordClone(lowerer, expr);
   if (unionClone !== null) return unionClone;
-  // The RUNTIME-KEYED literal (JS): a computed key that doesn't fold to a
-  // compile-time string means the literal's shape is not a compile-time
-  // fact — no record shape can hold it. The whole literal builds as a dyn
-  // object instead (`{ [field]: criteria, actual: 0, ... }` —
-  // test/common's _mustCallInner context), where keys are runtime string
-  // values. TypeScript keeps the record world and its fence: this shape
-  // only arises in checked-dynamic JS.
+  // A static record would lose computed keys and bigint names the checker omits.
   if (
     isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
     expr.properties.nodes.some((p) => {
       const n = ts.isSpreadAssignment(p) ? undefined : p.name;
-      return n !== undefined && ts.isComputedPropertyName(n);
+      return (
+        n !== undefined &&
+        (ts.isComputedPropertyName(n) || (ts.isBigIntLiteral(n) && lowerer.opinionAtNode(n, 1539)))
+      );
     })
   ) {
     return lowerDynObjectLiteral(lowerer, expr);

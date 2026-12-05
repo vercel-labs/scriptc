@@ -53,6 +53,27 @@ test("calls through captured bindings are charged to the inlining budget", async
   expect(marked).toBeLessThanOrEqual(4);
 });
 
+test("captured local copies of closures are charged to the inlining budget", async () => {
+  // The same chain, but every level copies the closure below into a local that the next
+  // closure captures and calls. The budget has to follow the copy to the closure it holds,
+  // or the two calls per level stay out of the expansion graph.
+  const lines = [
+    "function chain(n: number): number {",
+    "  const f0 = (): number => n;",
+    "  const g0 = f0;",
+  ];
+  for (let i = 1; i <= 24; i++) {
+    lines.push(`  const f${i} = (): number => g${i - 1}() + g${i - 1}() + 1;`);
+    if (i < 24) lines.push(`  const g${i} = f${i};`);
+  }
+  lines.push("  return f24();", "}", "chain(1)");
+  const ir = await llvmFor(lines.join("\n"));
+  const marked =
+    ir.match(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/g)?.length ?? 0;
+  expect(marked).toBeGreaterThanOrEqual(2);
+  expect(marked).toBeLessThanOrEqual(4);
+});
+
 test("a lifted closure body above the inline size keeps the cost model's decision", async () => {
   const body = Array.from({ length: 140 }, () => "    n = n + 1").join("\n");
   const ir = await llvmFor(`

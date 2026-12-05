@@ -221,19 +221,29 @@ function budgetedInlineTargets(emitter: LlEmitter): Set<string> {
     // budget must charge it like any other site.
     const captureTargets = new Map<string, Map<number, Set<string>>>();
     const resolveCaptured = (owner: string, localId: string): readonly string[] => {
-      const direct = localClosures.get(owner)?.get(localId);
-      if (direct !== undefined) return [direct];
-      const ownerFn = byName.get(owner);
-      if (ownerFn?.captures !== undefined) {
-        const index = ownerFn.captures.findIndex((capture) => capture.localId === localId);
-        if (index >= 0) {
-          const known = captureTargets.get(owner)?.get(index);
-          if (known !== undefined) {
-            const names: string[] = [];
-            for (const name of known) names.push(name);
-            return names;
+      // A captured binding may be a local copy of the closure, or a copy of one, so follow the
+      // copies and the creating function's own captures until a closure definition or a capture
+      // already resolved by an earlier round turns up.
+      let id = localId;
+      for (let hop = 0; hop < 16; hop++) {
+        const direct = localClosures.get(owner)?.get(id);
+        if (direct !== undefined) return [direct];
+        const ownerFn = byName.get(owner);
+        if (ownerFn?.captures !== undefined) {
+          const index = ownerFn.captures.findIndex((capture) => capture.localId === id);
+          if (index >= 0) {
+            const known = captureTargets.get(owner)?.get(index);
+            if (known !== undefined) {
+              const names: string[] = [];
+              for (const name of known) names.push(name);
+              return names;
+            }
+            break;
           }
         }
+        const next = localAliases.get(owner)?.get(id);
+        if (next === undefined) break;
+        id = next;
       }
       const none: string[] = [];
       return none;

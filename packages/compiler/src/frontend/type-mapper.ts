@@ -298,6 +298,22 @@ export const FETCH_AMBIENT_TYPES = [
   "FileOptions",
 ] as const;
 
+/** The DOM interfaces a page's runtime hands to a listener or callback: an
+ * input, key or pointer event, or an element a callback parameter names,
+ * belongs to the platform, not to the program, so a value of one is a
+ * checked-dynamic handle exactly like the fetch ambient types above.
+ * Reading the members lib.dom declares (`data`, `inputType`, `isComposing`,
+ * UIEvent's `detail`, an element's `value`) lowers as a checked dynamic
+ * read. Event, CustomEvent, MessageEvent and CloseEvent are in
+ * FETCH_AMBIENT_TYPES; these are the specialised kinds a page annotates. */
+export const DOM_CHECKED_DYN_TYPES = [
+  "UIEvent",
+  "InputEvent",
+  "KeyboardEvent",
+  "MouseEvent",
+  "HTMLInputElement",
+] as const;
+
 /** node:crypto's Cipheriv and Decipheriv names in @types/node. */
 export const CIPHER_TYPE_NAMES: ReadonlySet<string> = new Set([
   "Cipheriv",
@@ -5730,7 +5746,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   }
   if (
     psym &&
-    (FETCH_AMBIENT_TYPES as readonly string[]).includes(psymName) &&
+    ((FETCH_AMBIENT_TYPES as readonly string[]).includes(psymName) ||
+      (DOM_CHECKED_DYN_TYPES as readonly string[]).includes(psymName)) &&
     !(
       (psymName === "ReadableStream" || psymName === "WritableStream") &&
       psym.declarations.some(

@@ -98,6 +98,7 @@ import {
 } from "./builtin-member-writes.js";
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
+import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
@@ -450,6 +451,7 @@ import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
 import { sharedInitFlagStores } from "./lower-shared-modules.js";
+import { declaredTupleRestStart } from "./tuple-rest.js";
 
 interface UsingRegistration {
   acquire: IrStmt[];
@@ -7809,6 +7811,68 @@ function evolvingArrayHolderType(lowerer: Lowerer, decl: ts.VariableDeclaration)
   return evolvingArrayHold(lowerer, decl.initializer) === null ? null : DYN;
 }
 
+/** Whether evaluating `expr` can answer `undefined` from an indexed read the
+ * checker types as its element type: an array's missing element, a string
+ * index past the end, or an absent record key. The lowering of every such
+ * read widens its result with `undefined`, so a value derived from one can
+ * hold it even when the checker's type does not. Nested functions and class
+ * bodies are skipped: their element reads do not run as part of this value. */
+function expressionMayReadAbsentElement(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let found = false;
+  ts.walkPreorder(expr, (node) => {
+    if (found) return "stop";
+    if (ts.isFunctionLike(node) || ts.isClassLikeDeclaration(node)) return "skip";
+    if (ts.isElementAccessExpression(node)) {
+      const receiver = lowerer.typeOf(node.expression);
+      if (lowerer.checker.isTupleType(receiver) && ts.isNumericLiteral(node.argumentExpression)) {
+        // A rest binding's array length is caller-controlled: even a
+        // tuple-typed rest parameter (`...xs: [string, ...string[]]`) can
+        // receive fewer arguments through a cast or a JavaScript caller.
+        let restReceiver: ts.Expression = node.expression;
+        while (ts.isParenthesizedExpression(restReceiver)) restReceiver = restReceiver.expression;
+        if (ts.isIdentifier(restReceiver)) {
+          const decl = lowerer.checker.getSymbolAtLocation(restReceiver)?.valueDeclaration;
+          if (decl !== undefined && ts.isParameter(decl) && decl.dotDotDotToken !== undefined) {
+            found = true;
+            return "stop";
+          }
+        }
+        const ref = receiver as ts.TypeReference;
+        const flags = (ref.elementFlags as ts.ElementFlags[] | undefined) ?? [];
+        const elements = lowerer.checker.getTypeArguments(ref);
+        const index = Number(node.argumentExpression.text);
+        // A rest/variadic slot can be absent at every position from the
+        // rest onward (`[string, ...string[]]` -> 1, 2, ...), and a
+        // homogeneous rest tuple (`[...string[]]`) starts at 0. Without
+        // element flags, the rest slot is the array-typed element.
+        const restFlag = ts.ElementFlags.Rest | ts.ElementFlags.Variadic;
+        const declaredRest = declaredTupleRestStart(lowerer, node.expression);
+        const restIndex =
+          declaredRest ??
+          (flags.length > 0
+            ? flags.findIndex((flag) => (flag & restFlag) !== 0)
+            : elements.findIndex((element) => lowerer.checker.isArrayType(element)));
+        if (index >= 0) {
+          if (restIndex >= 0 && index >= restIndex) {
+            // Rest slot: absent-capable.
+          } else if (flags.length > 0) {
+            // Only a REQUIRED position before the rest is present; an
+            // optional or past-the-end position keeps the absent arm.
+            if (index < flags.length && (flags[index]! & ts.ElementFlags.Required) !== 0)
+              return undefined;
+          } else if (index < elements.length) {
+            return undefined;
+          }
+        }
+      }
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
+}
+
 /** A single static type for an initializer-less `let` without an
  * annotation whose later plain writes all agree. An evolving local reads as
  * `undefined` until control flow proves a write, so a scalar slot is sound
@@ -7864,7 +7928,7 @@ export function inferredEvolvingLetType(
     return captured;
   };
 
-  const writes: IrType[] = [];
+  const writes: { type: IrType; mayReadAbsentElement: boolean }[] = [];
   const reads: ts.Identifier[] = [];
   let invalid = false;
   let captured = false;
@@ -7897,20 +7961,19 @@ export function inferredEvolvingLetType(
           invalid = true;
           return "stop";
         }
-        // An index read's checker type omits the undefined a read past the
-        // end (or of an absent key) answers.
-        let right = node.right;
-        while (ts.isParenthesizedExpression(right)) right = right.expression;
-        if (ts.isElementAccessExpression(right)) {
-          invalid = true;
-          return "stop";
-        }
         const mapped = lowerer.mapTypeOf(lowerer.typeOf(node.right));
         if (!mapped || mapped.kind === "dyn" || mapped.kind === "void") {
           invalid = true;
           return "stop";
         }
-        writes.push(mapped);
+        // An indexed read lowers with an undefined arm even though the
+        // checker types it as the element type (a regex capture that did not
+        // participate, a hole, a key past the end). The binding's storage
+        // must hold that arm.
+        writes.push({
+          type: mapped,
+          mayReadAbsentElement: expressionMayReadAbsentElement(lowerer, node.right),
+        });
       }
     }
     if (
@@ -7941,10 +8004,12 @@ export function inferredEvolvingLetType(
   const valueArms: IrType[] = [];
   const unitArms: IrType[] = [];
   for (const write of writes) {
-    for (const arm of armsOf(write)) {
+    for (const arm of armsOf(write.type)) {
       const seen = isUnitType(arm) ? unitArms : valueArms;
       if (!seen.some((other) => typeEquals(other, arm))) seen.push(arm);
     }
+    if (write.mayReadAbsentElement && !unitArms.some((other) => typeEquals(other, UNDEFINED_T)))
+      unitArms.push(UNDEFINED_T);
   }
   const value = valueArms[0];
   if (invalid || value === undefined || valueArms.length > 1) return null;
@@ -7959,6 +8024,12 @@ export function inferredEvolvingLetType(
   }
   const storage: IrType =
     arms.length === 1 ? value : { kind: "union", unionId: lowerer.unions.intern(arms) };
+  // The binding's storage carries an absent arm the checker's narrowed
+  // reads drop; presence tests and consumers must observe the stored value.
+  if (storage.kind === "union" && lowerer.armTag(storage.unionId, UNDEFINED_T) >= 0) {
+    lowerer.runtimeOptionalBindingTypes.set(symbol, storage);
+    lowerer.runtimeOptionalAssignedSymbols.add(symbol);
+  }
   // A narrowed read sees an arm, or a sub-union of arms, of the storage.
   if (
     !reads.every((read) => {
@@ -12330,6 +12401,11 @@ export function lowerExprStatement(
       }
       if (ts.isPropertyAccessExpression(expr.left)) {
         fenceNodeModuleMutation(lowerer, expr.left, "assignment");
+        // `signal.onabort = handler` on a typed AbortSignal.
+        {
+          const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
+          if (abortWrite) return { kind: "exprStmt", expr: abortWrite, loc: locOf(expr) };
+        }
         // The writable Event accessors on Event subclass instances.
         {
           const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);

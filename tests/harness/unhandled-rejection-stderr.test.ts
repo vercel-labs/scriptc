@@ -80,9 +80,11 @@ function runIn(program: string, args: string[], env: NodeJS.ProcessEnv): Run {
 
 test.for(CASES)("unhandled rejection %s matches Node's report", ([, source]) => {
   const node = runIn(source, ["<entry>"], process.env);
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (sanitize) env["SCRIPTC_SAN"] = "1";
-  const native = runIn(source, [cli, "run", "--cpu-dispatch", "<entry>"], env);
+  const native = runIn(
+    source,
+    [cli, "run", "--cpu-dispatch", ...(sanitize ? ["--sanitize"] : []), "<entry>"],
+    process.env,
+  );
   expect(native.status, `${source}: exit code`).toBe(node.status);
   expect(observable(native.stderr), `${source}: report`).toEqual(observable(node.stderr));
 });

@@ -104,6 +104,7 @@ import { lowerUrlAssignment } from "../builtins/url.js";
 import { lowerClassPrototypeComputedAssignment } from "../class-prototypes.js";
 import { lowerShortCircuitAssignment } from "./nullish-assignment.js";
 import { lowerEventObjectPropertyWrite } from "../lower-event-target.js";
+import { lowerAbortHandlePropertyWrite } from "../builtins/abort-signal.js";
 import { lowerFieldCompoundValue } from "./updates.js";
 import { fenceReadonlyExpandoWrite } from "../lower-expando.js";
 import { nsWritableTarget } from "../lower-namespaces.js";
@@ -2029,6 +2030,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     // The writable Event accessors on Event subclass instances, in value
     // position (`const r = (event.returnValue = false)`).
     if (op === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(expr.left)) {
+      const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
+      if (abortWrite) return abortWrite;
       const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);
       if (eventWrite) return eventWrite;
     }

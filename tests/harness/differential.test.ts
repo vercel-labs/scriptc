@@ -203,7 +203,7 @@ function requiresIcu(file: string): boolean {
  * output to compare a compiled program against. The program still runs on
  * every other platform. A program states the abort in its own comment. */
 function skipsDarwin(file: string): boolean {
-  return directiveHead(file).some((l) => /^\/\/ @skip-darwin\s*$/.test(l));
+  return directiveHead(file).some((l) => /^\/\/ @skip-darwin\b/.test(l));
 }
 
 /** `// @normalize-pid` in the directive head: Node's process warnings

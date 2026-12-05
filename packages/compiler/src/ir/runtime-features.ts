@@ -342,6 +342,20 @@ export function dgramCreateReadsSignal(arg: IrExpr | undefined): boolean {
 
 /** Signal-taking readline, stream and timers/promises entry points, which register abort listeners. */
 const ABORT_SIGNAL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
+  // The typed AbortSignal/AbortController member calls run on the signal's
+  // EventTarget core, so they select the event-target unit with the abort
+  // unit.
+  "abort.controllerSignal",
+  "abort.controllerAbort",
+  "abort.signalAborted",
+  "abort.signalReason",
+  "abort.signalOnAbort",
+  "abort.signalOnAbortSet",
+  "abort.signalThrowIfAborted",
+  "abort.signalAddEventListener",
+  "abort.signalRemoveEventListener",
+  "abort.signalDispatchEvent",
+  "abort.anyArray",
   "events.onceSignal",
   "events.onceAny",
   "fileHandle.createReadStreamSignal",
@@ -1993,6 +2007,12 @@ const RUNTIME_FEATURE_RULES = {
   cipher: rule({
     fns: [
       "crypto.cipherNew",
+      "crypto.cipherUpdate",
+      "crypto.cipherFinal",
+      "crypto.cipherSetAAD",
+      "crypto.cipherSetAutoPadding",
+      "crypto.cipherGetAuthTag",
+      "crypto.cipherSetAuthTag",
       "webcrypto.encrypt",
       "webcrypto.decrypt",
       "webcrypto.wrapKey",
@@ -2067,6 +2087,7 @@ const RUNTIME_FEATURE_RULES = {
       ...READABLE_DYN_ASYNC_LIB_FNS,
       ...LEGACY_URL_LIB_FNS,
       "crypto.cipherNew",
+      "crypto.cipherSetAuthTag",
       "crypto.hmacNewDyn",
       "crypto.hmacNewAny",
       "webcrypto.encrypt",
@@ -2074,6 +2095,7 @@ const RUNTIME_FEATURE_RULES = {
       "webcrypto.wrapKey",
       "webcrypto.unwrapKey",
       "crypto.ecdhNew",
+      "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
       "crypto.generateKeyPairCb",
@@ -2257,6 +2279,14 @@ const RUNTIME_FEATURE_RULES = {
    * record's kept source (scr_record_source_delete.c, a unit of its own so
    * scr_json.c keeps its layout). */
   recordSourceDelete: rule({ fns: ["record.sourceDelete"] }),
+  /** A program that can register a rejection listener: the
+   * rejectionHandled / unhandledRejection registrations (or any process
+   * event, or a Node island). Selects the owed-queue hooks in scr_async.c;
+   * without a listener no notification runs, so the queue is unreachable
+   * and dropped. */
+  rejectionEvents: rule({
+    fns: ["process.onRejectionHandled", "process.onUnhandledRejection"],
+  }),
   /** A partial record assertion to a type whose values may be frozen
    * (scr_record_view_frozen.c): a view of such a type shares the frozen bit
    * with frozen records, and the unit tells the two apart. The frontend
@@ -2340,7 +2370,18 @@ const RUNTIME_FEATURE_RULES = {
   /** scr_ecdh.c over the mbedTLS archive; DEP0031 reports through the
    * process-warning unit, and unknown encodings and formats render through
    * the inspect unit. */
-  ecdh: rule({ fns: ["crypto.ecdhNew", "crypto.ecdhConvertKey"] }),
+  ecdh: rule({
+    fns: [
+      "crypto.ecdhNew",
+      "crypto.ecdhConvertKey",
+      "crypto.ecdhGenerateKeys",
+      "crypto.ecdhComputeSecret",
+      "crypto.ecdhGetPublicKey",
+      "crypto.ecdhGetPrivateKey",
+      "crypto.ecdhSetPrivateKey",
+      "crypto.ecdhSetPublicKey",
+    ],
+  }),
   /** scr_dh.c over the mbedTLS archive, also for checkPrime and
    * generatePrime; unknown encodings and argument values render through
    * the inspect unit. */
@@ -2508,13 +2549,21 @@ const RUNTIME_FEATURE_RULES = {
     fns: ["http.reqBodyStream"],
   }),
   /** assert.ifError renders a non-Error value with util.inspect's defaults.
-   * The inspect unit installs its scr_insp_dyn entry through a constructor
-   * only in the SCR_ASSERT_INSPECT_OPS build: that constructor keeps the
-   * whole dyn renderer alive through --gc-sections, so every other program
-   * (a console.log record, the regex class) links the inspected unit
-   * without it and none of the dyn tier. */
+   * The inspect unit installs its scr_insp_dyn entry only in the
+   * SCR_ASSERT_INSPECT_OPS build, and the emitter calls scr_inspect_install()
+   * from main() and the library initializer for this fact: the table is
+   * deliberately not a constructor, since .init_array is a linker GC root
+   * that would keep the whole dyn renderer in every program printing. */
   assertIfErrorDyn: rule({
     fns: ["assert.ifErrorDyn"],
+    // assert.ifError used as a VALUE — stored, passed to another function,
+    // destructured, or run through Reflect.apply/call/bind — reaches the
+    // same runtime entry through the dynamic tier, where the direct-call
+    // libCall above does not exist. The value read itself names the method.
+    libCall: (node) =>
+      node.fn === "assert.methodValue" &&
+      node.args[0]?.kind === "strLit" &&
+      node.args[0].value === "ifError",
   }),
   /** util.debounce and util.throttle (scr_util_timing.c). */
   utilTiming: rule({ fns: ["util.debounce", "util.throttle"] }),
@@ -3256,6 +3305,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     classTestPrototype: false,
     recordSourceDelete: false,
     recordViewFrozen: false,
+    rejectionEvents: false,
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,

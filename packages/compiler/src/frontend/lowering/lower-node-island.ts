@@ -28,6 +28,7 @@ import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
 import { PoisonError, newFnCtx, type Lowerer } from "./lowerer.js";
 import { exactClassCrossing } from "./exact-class.js";
+import { constructedDynValue } from "./constructor-returns.js";
 import { findMethodOn, genericOverrideBelow } from "./lower-classes.js";
 import { isOptionalChainTail } from "./expressions/optional-chains.js";
 import {
@@ -1941,8 +1942,11 @@ function workerOnlyValueFence(lowerer: Lowerer, node: ts.Expression, inner: ts.E
 
 /** An argument of a call whose callee is a checked-dynamic (island) value: a class-typed argument
  * crosses with the class it has at run time, and that class's method table is registered beside
- * it. Everything else crosses as it always did. (This runs before the island analysis a full
- * crossing needs, so it uses the class tables directly rather than toIsland.) */
+ * it. Everything else crosses as it always did, through the checked-dynamic destination: a fresh
+ * data literal builds as the plain object the callee receives there (`lowerExprExpecting`'s dyn
+ * rules), not as a record layout a JavaScript callee that reshapes the object — a `delete`, say —
+ * cannot hold. (This runs before the island analysis a full crossing needs, so it uses the class
+ * tables directly rather than toIsland.) */
 export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
   // A fresh literal crosses as the plain object (or array) the island may
   // reshape: deleting a property, adding one, reading the keys back. Build
@@ -1951,23 +1955,30 @@ export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
   const inner = withoutParenthesesTypeWrappers(node);
   if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner))
     return lowerer.lowerExprExpecting(node, DYN);
-  const lowered = lowerer.lowerExpr(node);
-  if (lowered.type.kind === "object") {
-    const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
-      withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
-    );
-    if (exact !== null) return exact;
-    // A class below no other has one class to cross at, its own: the tests have nothing to
-    // tell apart, but its method table still has to be registered beside it (an app class's
-    // table exists nowhere else), or the island's call reads undefined.
-    return withClassMethods(
-      lowerer,
-      lowerer.coerceInto(node, lowered, DYN),
-      lowered.type.className,
-      node,
-    );
+  // The crossing is decided before lowering: a class-typed value needs its own layout, and its
+  // lowering asks for no destination. Every other argument keeps the destination-directed build
+  // the checked-dynamic slot gives it.
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(node));
+  if (mapped?.kind === "object") {
+    const lowered = lowerer.lowerExpr(node);
+    if (lowered.type.kind === "object") {
+      const exact = exactClassCrossing(lowerer, lowered, locOf(node), (v, className) =>
+        withClassMethods(lowerer, lowerer.coerceInto(node, v, DYN), className, node),
+      );
+      if (exact !== null) return exact;
+      // A class below no other has one class to cross at, its own: the tests have nothing to
+      // tell apart, but its method table still has to be registered beside it (an app class's
+      // table exists nowhere else), or the island's call reads undefined.
+      return withClassMethods(
+        lowerer,
+        lowerer.coerceInto(node, lowered, DYN),
+        lowered.type.className,
+        node,
+      );
+    }
+    return lowerer.coerceInto(node, lowered, DYN);
   }
-  return lowerer.coerceInto(node, lowered, DYN);
+  return lowerer.lowerExprExpecting(node, DYN);
 }
 
 function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
@@ -2240,10 +2251,10 @@ function classMethodsBuilderOf(
 export function classMethodsBuilder(
   lowerer: Lowerer,
   decl: ts.ClassLikeDeclaration,
-  ident: ts.Identifier,
+  blame: ts.Node,
   loc: SrcLoc,
 ): IrExpr | null {
-  return classMethodsBuilderOf(lowerer, lowerer.classNamer(decl), ident, loc);
+  return classMethodsBuilderOf(lowerer, lowerer.classNamer(decl), blame, loc);
 }
 
 /** NI-6: `new C(...)` from island code for the class a shared module
@@ -2273,24 +2284,24 @@ export function classConstructHelper(
     lowerer.noteEdge(`%${className}.constructor`);
     const params = shapes.map((s, i) => ({ localId: `p${i}`, name: `p${i}`, type: s.type }));
     const objectType: IrType = { kind: "object", className };
+    const instance: IrExpr = {
+      kind: "new",
+      className,
+      args: params.map((p) => varRef(p.localId, p.type, loc)),
+      type: objectType,
+      loc,
+    };
+    // The island gets what Node's `new C(...)` answers: a JavaScript
+    // constructor that returns an object replaces the receiver, so the
+    // construction runs the class's return-slot completion
+    // (constructedDynValue) instead of handing over the raw instance.
+    const result = constructedDynValue(lowerer, info, instance);
     lowerer.liftedFns.push({
       name,
       params,
-      returnType: objectType,
+      returnType: DYN,
       locals: params.map((p) => ({ id: p.localId, name: p.name, type: p.type, mutable: false })),
-      body: [
-        {
-          kind: "return",
-          value: {
-            kind: "new",
-            className,
-            args: params.map((p) => varRef(p.localId, p.type, loc)),
-            type: objectType,
-            loc,
-          },
-          loc,
-        },
-      ],
+      body: [{ kind: "return", value: result, loc }],
       loc,
     });
   }
@@ -2298,7 +2309,7 @@ export function classConstructHelper(
     kind: "closure",
     fnName: name,
     captures: [],
-    type: funcTypeFromParamShapes(shapes, { kind: "object", className }),
+    type: funcTypeFromParamShapes(shapes, DYN),
     loc,
   };
   return lowerer.coerceToExpected(closure, DYN);

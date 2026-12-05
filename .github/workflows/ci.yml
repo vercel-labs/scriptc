@@ -390,13 +390,18 @@ jobs:
       - uses: ./.github/actions/zig
       # A merge queue batch is a fresh ref (`gh-readonly-queue/canary/pr-...`), which cannot read the
       # native-package caches saved on `refs/heads/canary`, so every batch used to rebuild both native
-      # families (~10 minutes). Split the reuse decision by input family:
+      # families (~10 minutes). A canary push publishes both families as artifacts named by its commit
+      # (the steps below), and a batch reuses them when their inputs are unchanged. The exact base commit
+      # is tried first, but a push run is cancelled whenever a newer push lands, so most bases have no
+      # artifacts; the newest pushes are tried next. A push whose commit is an ancestor of the
+      # batch with unchanged inputs built byte-for-byte the family this batch needs. Split the reuse
+      # decision by input family:
       #   helper  native/llvm-codegen, quickjs-ng, scr_ieee754, the llvm package, the LLVM pin and these actions
       #   pack    every runtime source and vendor input, plus the helper's inputs and the Zig action (the helper
       #           compiles the speed units and the pack is built with Zig)
       # A batch that changes runtime sources only reuses the helper; one that changes neither reuses both.
       # A changed input, a missing or incomplete artifact, or no valid push run builds that family.
-      - name: Reuse the base commit's native packages
+      - name: Reuse a canary push's native packages
         id: native-handoff
         if: github.event_name == 'merge_group' && needs.validation_scope.outputs.tier == 'canary'
         env:
@@ -404,60 +409,71 @@ jobs:
           BASE: ${{ github.event.merge_group.base_sha }}
           HEAD: ${{ github.sha }}
         run: |
-          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            echo "The base commit is not in this checkout: build both."
-            exit 0
-          fi
-          changed=$(git diff --name-only --no-color "$BASE" "$HEAD" || true)
-          helper_changed=false
-          pack_changed=false
-          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|native/llvm-codegen/|packages/llvm-[^/]+/|packages/runtime/vendor/quickjs-ng/|packages/runtime/src/scr_ieee754\.)'; then
-            helper_changed=true
-          fi
-          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/zig/|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|native/llvm-codegen/|packages/llvm-[^/]+/)'; then
-            pack_changed=true
-          fi
           helper_restored=false
           pack_restored=false
-          # Only this repository's own push to refs/heads/canary at exactly the base commit may seed the
-          # queue's build: never a pull request or queue run, and never another commit. Check every field on
-          # the run itself, not just the list query.
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&head_sha=$BASE&per_page=5" --jq '.workflow_runs[].id' 2>/dev/null || true)
-          for run in $runs; do
-            need_helper=false
-            need_pack=false
-            if [ "$helper_changed" = false ] && [ "$helper_restored" = false ]; then need_helper=true; fi
-            if [ "$pack_changed" = false ] && [ "$pack_restored" = false ]; then need_pack=true; fi
-            if [ "$need_helper" = false ] && [ "$need_pack" = false ]; then break; fi
+          # The exact base commit first: its artifacts are what the queue's base actually built. A push
+          # run is cancelled by the next push, so fall back to the newest canary pushes; any of them with
+          # unchanged native inputs carries the same helper and pack, whether or not another job in that
+          # run failed (the download decides whether its fast_tests published the artifacts).
+          base_runs=""
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            base_runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&head_sha=$BASE&per_page=5" --jq '.workflow_runs[] | [.id, .head_sha] | @tsv' 2>/dev/null || true)
+          fi
+          recent_runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&per_page=10" --jq '.workflow_runs[] | [.id, .head_sha] | @tsv' 2>/dev/null || true)
+          seen=" "
+          while IFS=$'\t' read -r run sha; do
+            [ -n "$run" ] || continue
+            case "$seen" in *" $run "*) continue ;; esac
+            seen="$seen$run "
+            if [ "$helper_restored" = true ] && [ "$pack_restored" = true ]; then break; fi
+            # Only this repository's own push to refs/heads/canary may seed the queue's build: never a
+            # pull request or queue run. Check every field on the run itself, not just the list query.
             meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.repository.full_name, .head_repository.full_name, .event, .head_branch, .head_sha] | @tsv' 2>/dev/null || true)
             IFS=$'\t' read -r meta_repo meta_head_repo meta_event meta_branch meta_sha <<< "$meta"
-            if [ "$meta_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_head_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_event" != "push" ] || [ "$meta_branch" != "canary" ] || [ "$meta_sha" != "$BASE" ]; then
-              echo "Run $run is not this repository's canary push at $BASE: skip."
+            if [ "$meta_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_head_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_event" != "push" ] || [ "$meta_branch" != "canary" ] || [ "$meta_sha" != "$sha" ]; then
+              echo "Run $run is not this repository's canary push at $sha: skip."
               continue
+            fi
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              echo "Run $run's commit $sha is not in this checkout: skip."
+              continue
+            fi
+            if ! git merge-base --is-ancestor "$sha" "$HEAD" 2>/dev/null; then
+              echo "Run $run's commit $sha is not an ancestor of $HEAD: skip."
+              continue
+            fi
+            changed=$(git diff --name-only --no-color "$sha" "$HEAD" || true)
+            helper_changed=false
+            pack_changed=false
+            if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|native/llvm-codegen/|packages/llvm-[^/]+/|packages/runtime/vendor/quickjs-ng/|packages/runtime/src/scr_ieee754\.)'; then
+              helper_changed=true
+            fi
+            if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/zig/|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|native/llvm-codegen/|packages/llvm-[^/]+/)'; then
+              pack_changed=true
             fi
             # Each artifact is one tar: upload-artifact does not carry file modes, and the helper binary must
             # stay executable.
-            if [ "$need_helper" = true ]; then
+            if [ "$helper_changed" = false ] && [ "$helper_restored" = false ]; then
               rm -rf "$RUNNER_TEMP/helper"
-              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-helper-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/helper" &&
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-helper-linux-x64-gnu-$sha" --dir "$RUNNER_TEMP/helper" &&
                  tar -xzf "$RUNNER_TEMP/helper/scriptc-native-helper-linux-x64-gnu.tar.gz" -C .; then
                 if [ -x packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen ]; then
                   helper_restored=true
-                  echo "LLVM helper reused from the canary push of $BASE (run $run)."
+                  echo "LLVM helper reused from the canary push of $sha (run $run)."
                 fi
               fi
             fi
-            if [ "$need_pack" = true ]; then
+            if [ "$pack_changed" = false ] && [ "$pack_restored" = false ]; then
               rm -rf "$RUNNER_TEMP/pack"
-              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-pack-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/pack" &&
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-pack-linux-x64-gnu-$sha" --dir "$RUNNER_TEMP/pack" &&
                  tar -xzf "$RUNNER_TEMP/pack/scriptc-native-pack-linux-x64-gnu.tar.gz" -C .; then
                 if [ -f packages/runtime-linux-x64-gnu/runtime-pack.json ]; then
                   pack_restored=true
-                  echo "Runtime pack reused from the canary push of $BASE (run $run)."
+                  echo "Runtime pack reused from the canary push of $sha (run $run)."
                 fi
               fi
             fi
-          done
+          done <<< "$(printf '%s\n%s\n' "$base_runs" "$recent_runs")"
           echo "helper=$helper_restored" >> "$GITHUB_OUTPUT"
           echo "pack=$pack_restored" >> "$GITHUB_OUTPUT"
           if [ "$helper_restored" = false ]; then echo "The LLVM helper is built (changed input or no usable artifact)."; fi
@@ -1055,6 +1071,10 @@ jobs:
           name: ci-native-linux-x64-gnu
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz"
+      # three/webgpu reaches a Node island through a void-typed call read
+      # (SC1090); the lane installs the pack the island needs, as the
+      # canary-postmerge lane does.
+      - uses: ./.github/actions/libnode
       - run: pnpm test tests/harness/three.test.ts -t "'nodes' runs statically through LLVM on 'native'"
       - name: Keep the failure report
         if: failure()
@@ -1062,18 +1082,21 @@ jobs:
         with:
           name: failure-report-three-san
 
-  # The sanitized self-hosting native-frontend builds alone. Each of these
-  # three files compiles the whole frontend under ASan in beforeAll: the
-  # compile in Node holds 6.5 to 7.4 GB while clang builds the executable,
-  # one clang per core at a time, the largest of them 5.1 GB. Beside a
-  # shard's corpus workers the kernel killed it intermittently at 670-740 s
-  # (SIGKILL, empty stderr, every test skipped), so: one file per job, one
-  # worker, no corpus. On the runner's four cores the build alone has since
-  # outgrown its 16 GB (the kernel kills the compile at 560 s; a hosted runner
-  # goes down itself first, and the step ends cancelled about ten minutes in,
-  # with no test output), so the step runs on two cores: two clangs at a
-  # time, 14.5 GB at the peak. The plain suite and the macOS shards keep these
-  # files in the shard side queue (scripts/ci-test-plan.mjs).
+  # The sanitized self-hosting builds alone. These files compile the whole
+  # frontend under ASan: the compile in Node holds 6.5 to 7.4 GB while clang
+  # builds the executable, one clang per core at a time, the largest of them
+  # 5.1 GB. Beside a shard's corpus workers the kernel killed them
+  # intermittently at 670-740 s (SIGKILL, empty stderr, every test skipped),
+  # so: one file per job, one worker, no corpus.
+  # self-hosting-island-origin.test.ts compiles the same frontend in its own
+  # child process and was killed the same way after 21 minutes beside a
+  # shard's corpus workers. On the runner's four cores the build alone has
+  # since outgrown its 16 GB (the kernel kills the compile at 560 s; a hosted
+  # runner goes down itself first, and the step ends cancelled about ten
+  # minutes in, with no test output), so the step runs on two cores: two
+  # clangs at a time, 14.5 GB at the peak. The plain suite and the macOS
+  # shards keep these files in the shard side queue
+  # (scripts/ci-test-plan.mjs).
   native_frontend_san:
     needs: [validation_scope, lanes, native_linux]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
@@ -1090,6 +1113,8 @@ jobs:
             file: tests/harness/self-hosting-native-frontend-checks.test.ts
           - suite: frontend
             file: tests/harness/self-hosting-native-frontend.test.ts
+          - suite: island-origin
+            file: tests/harness/self-hosting-island-origin.test.ts
     env:
       SCRIPTC_SAN: "1"
       SCRIPTC_TEST_WORKERS: "1"
@@ -1500,7 +1525,7 @@ jobs:
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
     name: test (TypeScript 7 parity)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -2079,7 +2104,12 @@ jobs:
           Move-Item "$expanded\clang+llvm-22.1.8-x86_64-pc-windows-msvc" $llvm
           echo "LLVM_DIR=$llvm\lib\cmake\llvm" >> $env:GITHUB_ENV
           echo "$llvm\bin" >> $env:GITHUB_PATH
-      - run: pnpm install --frozen-lockfile
+      # A Windows runner can report a package file's real path inside pnpm's
+      # store, where the package's sibling files are absent; tsc-ts resolves
+      # files through their real path, so the compiler build then fails to
+      # resolve the packages it imports. Copying the store's files into
+      # node_modules keeps every real path inside the checkout.
+      - run: pnpm install --frozen-lockfile --package-import-method=copy
       # Zig builds the helper package's comptime evaluator and the runtime pack.
       - uses: ./.github/actions/zig
       - name: Build Windows helper

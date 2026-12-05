@@ -12,6 +12,8 @@ import { classKeyHash, classValueSlot, classValueSlotBits } from "../../ir/class
 import { classCaseBranches, isClassCaseDispatch } from "../../ir/class-case.js";
 import { constructedDynValue } from "./constructor-returns.js";
 import { descendantClasses } from "./class-descendants.js";
+import { classConstructHelper, classMethodsBuilder } from "./lower-node-island.js";
+import { classDeclaresHasInstanceHook } from "./lower-classes.js";
 import { eventTargetApiMembers, eventTargetInheritedMember } from "./lower-event-target.js";
 import {
   DATE_PROTOTYPE_METHOD_NAMES,
@@ -110,7 +112,7 @@ import {
   refreshClassMethodValueSelections,
 } from "./class-method-values.js";
 import { classStaticData } from "./class-static-data.js";
-import { isJsSourceFile } from "../program.js";
+import { isJsSourceFile, locOf } from "../program.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import * as ts from "../ts7/adapter.js";
 import { SYMBOL_T, type IrLibFn } from "../../ir/ir.js";
@@ -3245,6 +3247,70 @@ export class ClassDynamicDispatch {
     }
     return changed;
   }
+  /** Whether a class value boxed into the checked-dynamic tree was
+   * registered with the Node island runtime (method table + constructor
+   * helper), once per class. */
+  private readonly islandRegistered = new Set<string>();
+
+  /** Registers every class value the program boxes with the Node island
+   * runtime (nodeIsland.classMethodsOf): island code that receives the class
+   * value constructs it through the registered constructor helper, and its
+   * instances answer the class's methods (NI-6). Programs without islands
+   * keep their IR. */
+  private installIslandClassRegistration(
+    lowerer: Lowerer,
+    functions: readonly IrFunction[],
+  ): boolean {
+    if (!lowerer.hasNodeIslands() || this.boxedConstructors.size === 0) return false;
+    let changed = false;
+    for (const name of this.boxedConstructors) {
+      if (this.islandRegistered.has(name)) continue;
+      const info = lowerer.classes.get(name);
+      if (!info || !info.decl || info.def.runtime || info.generic || info.localClass) continue;
+      // A class EXPRESSION registers like a declaration: `const A = class {
+      // ... }` (the form bundlers write for a class) boxes the expression's
+      // class value, and the helper names it through the class's IR name. An
+      // anonymous expression has no name node, so the class itself is the
+      // blame for a refused member table.
+      const blame: ts.Node = info.decl.name ?? info.decl;
+      /* An island representative gets the bridge's own Symbol.hasInstance,
+       * so a hook the class (or an ancestor) defines would be silently
+       * replaced and island `instanceof` would answer by the class
+       * hierarchy where the hook would deny, or where it would throw.
+       * Refuse the crossing by name rather than swap the hook. */
+      if (classDeclaresHasInstanceHook(info))
+        lowerer.noLowering(
+          "a class with a Symbol.hasInstance hook that crosses into a Node island",
+          info.decl,
+          "island instanceof answers by the class hierarchy alone, so the hook would be silently replaced",
+        );
+      const loc = locOf(info.decl);
+      let builder: IrExpr | null = null;
+      let ctor: IrExpr | null = null;
+      try {
+        builder = classMethodsBuilder(lowerer, info.decl, blame, loc);
+        ctor = classConstructHelper(lowerer, info.decl, loc);
+      } catch (error) {
+        if (!(error instanceof PoisonError)) throw error;
+        continue;
+      }
+      if (ctor === null) continue;
+      if (
+        !insertIslandClassRegistration(
+          lowerer,
+          info,
+          functions,
+          builder ?? dynUndefinedExpr(loc),
+          ctor,
+        )
+      )
+        continue;
+      this.islandRegistered.add(name);
+      changed = true;
+    }
+    return changed;
+  }
+
   private readonly boxedConstructors = new Set<string>();
   /** Every class a boxed value was statically typed as, runtime error
    * classes included: the value's capsule can be any of its subclasses. */
@@ -3421,6 +3487,7 @@ export class ClassDynamicDispatch {
     sortAdded(lowerer, this.boxed, boxedBefore);
     sortAdded(lowerer, this.boxedConstructors, boxedConstructorsBefore);
     changed = this.installStaticTables(lowerer, functions) || changed;
+    changed = this.installIslandClassRegistration(lowerer, functions) || changed;
     changed = this.branchComputedStaticWrites(lowerer) || changed;
     changed = this.branchStaticDescriptorWrites(lowerer) || changed;
     changed = this.syncStaticTableWrites(lowerer, functions) || changed;
@@ -5246,15 +5313,10 @@ export class ClassDynamicDispatch {
             lowerer.liftedFns.push(helper);
             changed = true;
           }
-          // The helper's parameters are the dynamic ABI: a typed receiver
-          // or value (a narrowed use, a primitive argument) converts here,
-          // so a typed argument never reaches the dynamic helper as-is.
-          const dynArg = (arg: IrExpr): IrExpr =>
-            arg.type.kind === "dyn" ? arg : lowerer.coerceToExpected(arg, DYN);
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [dynArg(read.value)] : [dynArg(write!.args[0]!), dynArg(write!.args[2]!)],
+            args: read ? [read.value] : [write!.args[0]!, write!.args[2]!],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };
@@ -10350,4 +10412,111 @@ function isAsyncGenerator(decl: GenericFnInfo["decl"]): boolean {
     decl.asteriskToken !== undefined &&
     decl.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
   );
+}
+
+/** Inserts the class's registration with the Node island runtime after its
+ * class statement in the module's %init (the class value exists there):
+ * `nodeIsland.classMethodsOf(value, builder, ctor)`, whose result is
+ * discarded — the call is the island's record of how to construct the class
+ * and answer its method tables. */
+function insertIslandClassRegistration(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  functions: readonly IrFunction[],
+  builder: IrExpr,
+  ctor: IrExpr,
+): boolean {
+  const decl = info.decl;
+  if (!decl) return false;
+  const sf = ts.getSourceFileOfNode(decl);
+  const initName = lowerer.initNameOf.get(sf);
+  if (initName === undefined) return false;
+  const init = functions.find((candidate) => candidate.name === initName);
+  if (!init) return false;
+  const loc = locOf(decl);
+  const call: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "nodeIsland.classMethodsOf",
+      args: [lowerer.coerceToExpected(classValueRef(lowerer, info, decl), DYN), builder, ctor],
+      type: DYN,
+      loc,
+    },
+    loc,
+  };
+  // The class's own statement sits in the statement list the module body was
+  // wrapped in (a CommonJS module's %init runs its body in a tryCatch that
+  // records a failed evaluation), so the registration goes right after the
+  // statement that holds the class: an island call later in the same body
+  // then constructs the class. The search stays in that list and never
+  // descends into a statement's own blocks: a user `try`/`catch` before the
+  // class would otherwise take the registration into its branch, where
+  // normal execution never runs it.
+  const anchor = classStatementAnchor(decl);
+  const body = moduleBodyOf(init.body);
+  body.splice(registrationIndexAfter(body, sf.fileName, anchor), 0, call);
+  return true;
+}
+
+/** The statement list the module's own statements run in: the body of the
+ * bookkeeping tryCatch that wraps a CommonJS module's %init (it records a
+ * failed evaluation around the module's statements), or %init's body itself.
+ * The class's own declaration-time statement can sit AFTER that wrapper in
+ * %init; the registration belongs where the module's statements run. */
+function moduleBodyOf(body: readonly IrStmt[]): IrStmt[] {
+  for (const statement of body) {
+    if (statement.kind !== "tryCatch") continue;
+    const first = statement.tryBody[0];
+    if (first !== undefined && moduleEnterStatement(first)) return statement.tryBody;
+  }
+  return body as IrStmt[];
+}
+
+/** Whether `statement` is the bookkeeping's `module.enter` call. */
+function moduleEnterStatement(statement: IrStmt): boolean {
+  return (
+    statement.kind === "exprStmt" &&
+    statement.expr.kind === "libCall" &&
+    statement.expr.fn === "module.enter"
+  );
+}
+
+/** The statement that declares the class value: the class declaration
+ * itself, or the statement a class expression initializes
+ * (`const A = class { ... };`). */
+function classStatementAnchor(decl: ts.ClassLikeDeclaration): ts.Node {
+  if (!ts.isClassExpression(decl)) return decl;
+  let anchor: ts.Node = decl;
+  while (
+    anchor.parent !== undefined &&
+    !ts.isSourceFile(anchor.parent) &&
+    !ts.isBlock(anchor.parent) &&
+    !ts.isModuleBlock(anchor.parent)
+  )
+    anchor = anchor.parent;
+  return anchor;
+}
+
+/** Where the registration goes in the module body's statement list: right
+ * after the statement that holds the class, else just before the first
+ * module statement that follows it (a statement the module lowering
+ * synthesised with a zero-width location does not count), else at the end. */
+function registrationIndexAfter(body: readonly IrStmt[], file: string, anchor: ts.Node): number {
+  const start = ts.tokenStartOfNode(anchor);
+  const end = anchor.end;
+  let containing = -1;
+  let firstAfter = -1;
+  for (let i = 0; i < body.length; i++) {
+    const statement = body[i]!;
+    if (statement.loc.file !== file) continue;
+    if (statement.loc.start <= start && start < statement.loc.end) {
+      containing = i;
+      continue;
+    }
+    if (firstAfter < 0 && statement.loc.start >= end) firstAfter = i;
+  }
+  if (containing >= 0) return containing + 1;
+  if (firstAfter >= 0) return firstAfter;
+  return body.length;
 }

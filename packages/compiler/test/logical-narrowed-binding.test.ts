@@ -84,3 +84,40 @@ console.log(missing && check());
   // is sound however the callback wrote it.
   expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
 });
+
+test("a member read narrowed past its declared type does not fold the pair", async () => {
+  const result = await compileSource(`
+type Gate = { open: "yes" | "" };
+const gate: Gate = { open: "yes" };
+function closeGate(): void {
+  gate.open = "";
+}
+function grant(): number {
+  console.log("grant ran");
+  return 1;
+}
+if (gate.open === "yes") {
+  closeGate();
+  console.log(gate.open && grant());
+}
+`);
+  // closeGate made the member "", so the pair's value is the left operand.
+  // The checker still types it from the "yes" it saw before the call; the
+  // build says so rather than always calling grant().
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
+});
+
+test("a member declared as the literal still folds", async () => {
+  const result = await compileSource(`
+const cfg: { readonly flag: true } = { flag: true };
+function check(): string {
+  console.log("check ran");
+  return "yes";
+}
+console.log(cfg.flag && check());
+`);
+  // The member's declared type is `true`, so no write inside the type can
+  // select the other operand.
+  expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+});

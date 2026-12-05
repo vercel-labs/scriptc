@@ -4084,12 +4084,14 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
   if (
     leftTruthy !== leftFalsy &&
     // A literal-only type can be the checker's flow narrowing of a mutable
-    // binding (`let ok = false`), and a closure the checker did not follow
-    // can have written the binding since that narrowing: the flow type is
-    // not the value's type there, and folding on it would drop the operand
-    // the binding actually selects. Only a binding nothing in its file
-    // writes (or a `const`) carries its literal type for its whole life.
-    !narrowedWritableBinding(lowerer, expr.left) &&
+    // binding (`let ok = false`) or of a member whose declared type is
+    // broader (`gate.open`), and a closure the checker did not follow can
+    // have written it since that narrowing: the flow type is not the value's
+    // type there, and folding on it would drop the operand the value
+    // actually selects. Only a value whose own type carries the literal
+    // (a `const`, a binding nothing writes, a member declared that narrow)
+    // is folded.
+    !flowTypeOnlyNarrows(lowerer, expr.left) &&
     // A union-typed left keeps the union lowering below, whose retag and
     // lift paths already carry a decided left; the fold covers the plain
     // operands that had no representation there.
@@ -4759,13 +4761,17 @@ function canBeNonUnitFalsy(type: ts.Type): boolean {
   return true;
 }
 
-/** Whether `node` is a binding whose literal-only checker type is only a
- * flow narrowing: a `let`, `var` or parameter that something in its file
- * writes. A closure can run between the narrowing and this use (the checker
- * keeps the narrowed type across calls), so the binding may hold another
- * value and the pair must evaluate it. A `const` is never written, and a
- * binding nothing writes keeps its initializer's type. */
-function narrowedWritableBinding(lowerer: Lowerer, node: ts.Expression): boolean {
+/** Whether the literal-only checker type of `node` is only a flow narrowing,
+ * not the value's own type. A `let`, `var` or parameter that something in its
+ * file writes may hold another value: a closure can run between the narrowing
+ * and this use (the checker keeps the narrowed type across calls). A member
+ * read is the same when its DECLARED type is broader — an object's `kind`
+ * narrowed to one arm can be written through another function first. In
+ * both, the pair must evaluate the operand. A `const` is never written, a
+ * binding nothing writes keeps its initializer's type, and a member whose
+ * declared type also has only truthy (or only falsy) values selects the same
+ * operand however it was written. */
+function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
   let expr = node;
   for (;;) {
     while (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr))
@@ -4776,6 +4782,19 @@ function narrowedWritableBinding(lowerer: Lowerer, node: ts.Expression): boolean
     }
     break;
   }
+  if (ts.isPropertyAccessExpression(expr)) {
+    // An optional read can be absent at run time whatever its type says.
+    if (expr.questionDotToken !== undefined) return true;
+    const symbol = lowerer.checker.getSymbolAtLocation(expr.name);
+    if (symbol === undefined) return true;
+    // Every value the property's declared type holds may still agree: then
+    // whichever value a closure wrote selects the same operand.
+    const declared = lowerer.checker.getTypeOfSymbol(symbol);
+    return !truthyValuesOnly(declared) && !falsyValuesOnly(declared);
+  }
+  // An element read's declared element type is not resolved here, so a
+  // narrowed literal it selected is not trusted.
+  if (ts.isElementAccessExpression(expr)) return true;
   if (!ts.isIdentifier(expr)) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(expr);
   const declaration = symbol?.valueDeclaration;

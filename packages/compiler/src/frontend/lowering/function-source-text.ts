@@ -217,23 +217,64 @@ function blanked(source: string, start: number, blanks: readonly Blank[]): strin
   return chars.slice(first).join("").trimEnd();
 }
 
+/** The keywords that expect an expression, so a `/` after one opens a
+ * regular expression literal rather than division. */
+const EXPRESSION_PREFIX_KEYWORDS = new Set([
+  "return",
+  "typeof",
+  "instanceof",
+  "in",
+  "of",
+  "new",
+  "delete",
+  "void",
+  "throw",
+  "case",
+  "do",
+  "else",
+  "yield",
+  "await",
+]);
+
+function isIdentifierStart(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 /* _ */ ||
+    code === 36 /* $ */ ||
+    code >= 128
+  );
+}
+
+function isIdentifierPart(code: number): boolean {
+  return isIdentifierStart(code) || (code >= 48 && code <= 57);
+}
+
 /** The `//` that starts a line comment between `lineStart` and `limit`, or
  * -1. The scan starts at `textStart`, the function's first character, so it
- * knows the string, template literal (its `${}` expressions included) or
- * block comment the line may begin inside: a `//` in any of them is text,
- * and a URL on a template literal's later line does not hide the colon an
- * annotation after it opens. */
+ * knows the string, template literal (its `${}` expressions included),
+ * regular expression literal or block comment the line may begin inside,
+ * and tells a regex's opening `/` from division by the token before it: a
+ * `//` in any of them is text, and neither a quote inside a regex nor a URL
+ * on a template literal's later line hides the colon an annotation after it
+ * opens. */
 function lineCommentStart(
   at: (offset: number) => number,
   textStart: number,
   lineStart: number,
   limit: number,
 ): number {
-  type Mode = "code" | "line" | "block" | "single" | "double" | "template";
+  type Mode = "code" | "line" | "block" | "single" | "double" | "template" | "regex";
   let mode: Mode = "code";
   /** One entry per open `${` expression: the braces open inside it. A `}`
    * at depth 0 closes the expression and returns to the template's text. */
   const expressions: number[] = [];
+  /** Whether the last significant token can end an expression, so a `/`
+   * after it is division. A regex literal, string, number or closing
+   * bracket ends one; an operator or opening bracket does not. */
+  let valueEnd = false;
+  /** A `/` inside a regex character class is literal. */
+  let regexClass = false;
   for (let j = textStart; j < limit; j++) {
     const c = at(j);
     if (mode === "line") {
@@ -249,20 +290,39 @@ function lineCommentStart(
     }
     if (mode === "single" || mode === "double") {
       if (c === 92 /* \ */) j++;
-      else if (c === (mode === "single" ? 39 : 34)) mode = "code";
+      else if (c === (mode === "single" ? 39 : 34)) {
+        mode = "code";
+        valueEnd = true;
+      }
       continue;
     }
     if (mode === "template") {
       if (c === 92 /* \ */) j++;
-      else if (c === 96 /* ` */) mode = "code";
-      else if (c === 36 /* $ */ && at(j + 1) === 123 /* { */) {
+      else if (c === 96 /* ` */) {
+        mode = "code";
+        valueEnd = true;
+      } else if (c === 36 /* $ */ && at(j + 1) === 123 /* { */) {
         expressions.push(0);
         mode = "code";
+        valueEnd = false;
         j++;
       }
       continue;
     }
+    if (mode === "regex") {
+      if (c === 92 /* \ */) j++;
+      else if (c === 91 /* [ */ && !regexClass) regexClass = true;
+      else if (c === 93 /* ] */ && regexClass) regexClass = false;
+      else if (c === 47 /* / */ && !regexClass) {
+        // The flags follow the closing slash.
+        while (j + 1 < limit && isIdentifierPart(at(j + 1))) j++;
+        mode = "code";
+        valueEnd = true;
+      }
+      continue;
+    }
     // Code, at the function's top level or inside a `${}` expression.
+    if (isSpace(c)) continue;
     if (c === 47 /* / */) {
       const next = at(j + 1);
       if (next === 47 /* / */) {
@@ -275,6 +335,14 @@ function lineCommentStart(
         j++;
         continue;
       }
+      // Division after a value, a regex literal's opening slash otherwise.
+      if (valueEnd) {
+        valueEnd = false;
+        continue;
+      }
+      mode = "regex";
+      regexClass = false;
+      continue;
     }
     if (c === 34 /* " */ || c === 39 /* ' */) {
       mode = c === 34 ? "double" : "single";
@@ -284,16 +352,56 @@ function lineCommentStart(
       mode = "template";
       continue;
     }
-    if (expressions.length > 0) {
-      const top = expressions.length - 1;
-      if (c === 123 /* { */) expressions[top] = expressions[top]! + 1;
-      else if (c === 125 /* } */) {
+    if (isIdentifierStart(c)) {
+      let end = j;
+      let word = String.fromCharCode(c);
+      while (end + 1 < limit && isIdentifierPart(at(end + 1))) {
+        end += 1;
+        word += String.fromCharCode(at(end));
+      }
+      j = end;
+      valueEnd = !EXPRESSION_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+    if (c >= 48 && c <= 57) {
+      valueEnd = true;
+      continue;
+    }
+    if (c === 41 /* ) */ || c === 93 /* ] */) {
+      valueEnd = true;
+      continue;
+    }
+    if (c === 125 /* } */) {
+      if (expressions.length > 0) {
+        const top = expressions.length - 1;
         if (expressions[top] === 0) {
           expressions.pop();
           mode = "template";
-        } else expressions[top] = expressions[top]! - 1;
+          continue;
+        }
+        expressions[top] = expressions[top]! - 1;
       }
+      valueEnd = true;
+      continue;
     }
+    if (c === 123 /* { */) {
+      if (expressions.length > 0) {
+        const top = expressions.length - 1;
+        expressions[top] = expressions[top]! + 1;
+      }
+      valueEnd = false;
+      continue;
+    }
+    // Postfix `++`/`--` ends an expression; the prefix form leaves the
+    // following value to set the state.
+    if ((c === 43 /* + */ || c === 45) /* - */ && at(j + 1) === c) {
+      j++;
+      valueEnd = true;
+      continue;
+    }
+    // Member access keeps the value; every other operator or bracket opens
+    // an expression.
+    if (c !== 46 /* . */) valueEnd = false;
   }
   return -1;
 }

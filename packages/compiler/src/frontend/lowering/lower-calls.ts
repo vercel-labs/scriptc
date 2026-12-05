@@ -421,6 +421,7 @@ import {
   checkedRestCallArgs,
   lowerSpreadArgsCall,
   completeArgs,
+  spreadCompletedArgTypes,
   omittedArgFor,
 } from "./call-arguments.js";
 import { isThisParameter, type ParamShape } from "./call-signatures.js";
@@ -15228,14 +15229,12 @@ function lowerUnionObjectMethodCall(
   // The interface method may declare parameters no arm names (every
   // implementation takes fewer). The call still evaluates and passes them;
   // the helper takes the call's own argument types and each arm ignores the
-  // slots it does not declare.
-  for (let i = shapes.length; i < call.arguments.nodes.length; i++) {
-    const argument = call.arguments.nodes[i]!;
-    if (ts.isSpreadElement(argument)) return null;
-    const type = lowerer.mapTypeOf(lowerer.typeOf(argument));
-    if (type === null) return null;
-    shapes.push({ type, mode: "required" });
-  }
+  // slots it does not declare. A fixed tuple spread names its slots at
+  // compile time, so it pads like positional arguments; a runtime-length
+  // spread has no slot to pad and keeps the checked dispatch.
+  const supplied = spreadCompletedArgTypes(lowerer, call.arguments.nodes, shapes.length);
+  if (supplied === null) return null;
+  for (const type of supplied) shapes.push({ type, mode: "required" });
   if (plans.some((plan) => isClassCallback(lowerer, plan.info, method))) {
     const loc = locOf(call);
     const local = lowerer.declareHiddenLocal("%unionMethodReceiver", DYN);

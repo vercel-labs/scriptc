@@ -147,6 +147,56 @@ export function dynArgumentPack(
   return { stmts, pack: ref };
 }
 
+/** The types of the argument slots beyond the `named` parameters the union
+ * arms already declare, with the flattening completeArgs performs: a fixed
+ * tuple spread contributes each field, an empty tuple contributes none, and
+ * a forwarded tuple contributes its values. A union-method helper uses it
+ * to pad the parameter list when every implementation declares fewer
+ * parameters than the interface method.
+ *
+ * Null when a spread's length is known only at run time and it begins after
+ * the named parameters: there is no compile-time slot to pad, so the call
+ * keeps its checked dispatch. */
+export function spreadCompletedArgTypes(
+  lowerer: Lowerer,
+  argNodes: readonly ts.Expression[],
+  named: number,
+): IrType[] | null {
+  const tail: IrType[] = [];
+  let slot = 0;
+  const add = (type: IrType | null): boolean => {
+    if (slot >= named) {
+      if (type === null) return false;
+      tail.push(type);
+    }
+    slot++;
+    return true;
+  };
+  for (const arg of argNodes) {
+    if (!ts.isSpreadElement(arg)) {
+      const type = slot >= named ? lowerer.mapTypeOf(lowerer.typeOf(arg)) : null;
+      if (!add(type)) return null;
+      continue;
+    }
+    if (emptyTupleSpread(lowerer, arg.expression)) continue;
+    const pure = pureForwardedValues(lowerer, arg.expression);
+    if (pure !== null) {
+      for (const value of pure) if (!add(value.type)) return null;
+      continue;
+    }
+    const tuple = fixedTupleSpreadInfo(lowerer, arg.expression);
+    if (tuple !== null) {
+      for (const field of tuple.fields) if (!add(field.type)) return null;
+      continue;
+    }
+    // A runtime-length spread fills the arm slots that remain; completeArgs
+    // packs it for them. After them it has no parameter to fill.
+    if (slot >= named) return null;
+    return tail;
+  }
+  return tail;
+}
+
 export function completeArgs(
   lowerer: Lowerer,
   argNodes: readonly ts.Expression[],

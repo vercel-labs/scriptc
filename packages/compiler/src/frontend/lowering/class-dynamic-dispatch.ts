@@ -9778,6 +9778,22 @@ export class ClassDynamicDispatch {
           type: BOOL,
           loc,
         });
+        // An own field the bag no longer holds was deleted: Node's [[Get]]
+        // then continues on the class prototype, which may hold a same-named
+        // method, accessor or data property. The stale native slot is not
+        // consulted.
+        const deletedAnswer: IrExpr = (() => {
+          const prototype = reflectClassPrototype(lowerer, info, loc, receiver);
+          if (prototype === null || info.prototypeReflectionRefusal !== undefined)
+            return dynUndefinedExpr(loc);
+          return {
+            kind: "libCall",
+            fn: "dyn.reflectGet",
+            args: [prototype, lowerer.coerceToExpected(key, DYN), instance],
+            type: DYN,
+            loc,
+          };
+        })();
         return [
           {
             kind: "if",
@@ -9798,10 +9814,7 @@ export class ClassDynamicDispatch {
                 loc,
               },
             ],
-            // The bag owns this field's presence: an entry it no longer
-            // holds was deleted, so Node reads the property as absent even
-            // though the native slot still carries the old value.
-            else_: [{ kind: "return", value: dynUndefinedExpr(loc), loc }],
+            else_: [{ kind: "return", value: deletedAnswer, loc }],
             loc,
           },
           { kind: "return", value: boxed, loc },

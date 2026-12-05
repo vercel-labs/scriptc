@@ -13024,13 +13024,48 @@ export function fieldInitStmts(lowerer: Lowerer, info: ClassInfo, thisLocal: IrL
         lowerer.countStatement(f.initializer, loc.file);
         value = lowerer.lowerExprExpecting(f.initializer, DYN);
       } else value = dynUndefinedExpr(loc);
+      // A class field is defined with [[DefineOwnProperty]], so an own
+      // configurable accessor a base constructor installed under the same
+      // name is replaced by the field's data property, not assigned through.
       out.push({
         kind: "exprStmt",
         expr: {
           kind: "libCall",
-          fn: "dyn.keySet",
-          args: [bag(), { kind: "strLit", value: f.name, type: STRING, loc }, value],
-          type: VOID,
+          fn: "dyn.defineProperty",
+          args: [
+            bag(),
+            lowerer.coerceToExpected({ kind: "strLit", value: f.name, type: STRING, loc }, DYN),
+            {
+              kind: "dynObjLit",
+              fields: [
+                { key: { kind: "strLit", value: "value", type: STRING, loc }, value },
+                {
+                  key: { kind: "strLit", value: "writable", type: STRING, loc },
+                  value: lowerer.coerceToExpected(
+                    { kind: "boolLit", value: true, type: BOOL, loc },
+                    DYN,
+                  ),
+                },
+                {
+                  key: { kind: "strLit", value: "enumerable", type: STRING, loc },
+                  value: lowerer.coerceToExpected(
+                    { kind: "boolLit", value: true, type: BOOL, loc },
+                    DYN,
+                  ),
+                },
+                {
+                  key: { kind: "strLit", value: "configurable", type: STRING, loc },
+                  value: lowerer.coerceToExpected(
+                    { kind: "boolLit", value: true, type: BOOL, loc },
+                    DYN,
+                  ),
+                },
+              ],
+              type: DYN,
+              loc,
+            },
+          ],
+          type: DYN,
           loc,
         },
         loc,

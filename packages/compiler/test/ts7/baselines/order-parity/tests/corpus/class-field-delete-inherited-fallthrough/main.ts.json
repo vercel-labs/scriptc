@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-field-delete-inherited-fallthrough/hidden.mjs",
+  "<repo>/tests/corpus/class-field-delete-inherited-fallthrough/main.ts"
+ ],
+ "diags": []
+}

@@ -74,3 +74,92 @@ try {
   );
   expect(stdout.trim()).toBe("Error getter failed");
 });
+
+// A getter can delete its own property, a sibling before or after it, or
+// several siblings, and can add properties. The conversion snapshots the
+// source's keys before running any accessor and re-reads each key from the
+// live object, skipping the ones gone by their turn, so no entry-table
+// pointer outlives program code. Each shape runs in its own program so the
+// check does not depend on another conversion's allocation history.
+test("getter deletion and addition shapes convert without reading freed entries", async () => {
+  const cases: Array<[string, string]> = [
+    ["getterThenSibling", '{"boom":"value-boom","after":"a"} boom,after'],
+    ["siblingThenGetter", '{"before":"b","boom":"value-boom"} before,boom'],
+    ["getterThenSeveralSiblings", '{"boom":"value-boom","s1":"1","s2":"2","s3":"3"} boom,s1,s2,s3'],
+    ["getterDeletesSibling", '{"boom":"value-boom","s1":"1","s2":"2"} boom,s2'],
+    ["getterAddsProperty", '{"boom":"value-boom","after":"a"} boom,after'],
+    ["mutualDeleters", '{"first":"1","second":"2","tail":"t"} first,tail'],
+  ];
+  for (const [name, expected] of cases) {
+    const stdout = await run(
+      `import { ${name} } from "./hidden.mjs";
+const rec: Record<string, string> = ${name}();
+console.log(JSON.stringify(rec), Object.keys(rec).join(","));`,
+      `function remove(o, key) {
+  delete o[key];
+}
+function selfDeleting(o, name = "boom") {
+  Object.defineProperty(o, name, {
+    get() { remove(o, name); return "value-" + name; },
+    enumerable: true,
+    configurable: true,
+  });
+  return o;
+}
+export function getterThenSibling() {
+  const o = {};
+  selfDeleting(o);
+  o.after = "a";
+  return o;
+}
+export function siblingThenGetter() {
+  const o = { before: "b" };
+  selfDeleting(o);
+  return o;
+}
+export function getterThenSeveralSiblings() {
+  const o = {};
+  selfDeleting(o);
+  o.s1 = "1"; o.s2 = "2"; o.s3 = "3";
+  return o;
+}
+export function getterDeletesSibling() {
+  const o = {};
+  Object.defineProperty(o, "boom", {
+    get() { remove(o, "s1"); return "value-boom"; },
+    enumerable: true,
+    configurable: true,
+  });
+  o.s1 = "1"; o.s2 = "2";
+  return o;
+}
+export function getterAddsProperty() {
+  const o = {};
+  Object.defineProperty(o, "boom", {
+    get() { o.added = "new"; return "value-boom"; },
+    enumerable: true,
+    configurable: true,
+  });
+  o.after = "a";
+  return o;
+}
+export function mutualDeleters() {
+  const o = {};
+  Object.defineProperty(o, "first", {
+    get() { remove(o, "second"); remove(o, "first"); return "1"; },
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(o, "second", {
+    get() { remove(o, "first"); return "2"; },
+    enumerable: true,
+    configurable: true,
+  });
+  o.tail = "t";
+  return o;
+}
+`,
+    );
+    expect(stdout.trim(), name).toBe(expected);
+  }
+});

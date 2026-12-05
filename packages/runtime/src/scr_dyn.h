@@ -2392,6 +2392,11 @@ bool scr_dyn_err_instanceof(const ScrDyn *d, double kind);
  * runtime Error instances inherit their exact builtin constructor token.
  * The result is owned. */
 ScrDyn *scr_dyn_obj_read(const ScrDyn *d, const char *key, size_t key_len);
+/* One key of an own-key snapshot read from the live object (the compiled
+ * dictionary conversion snapshots keys before running accessors): false in
+ * `found` when the property is gone; the value is owned (+1) or NULL with
+ * the getter's exception pending. */
+ScrDyn *scr_dyn_obj_own_read(const ScrDyn *d, const ScrStr *key, bool *found);
 /* The same read with an explicit receiver: an accessor found on `d` runs
  * with `receiver` as `this`. The keyed collection constructor reads the
  * class's adder off %<Class>.prototype% while the new collection is the

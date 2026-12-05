@@ -22522,6 +22522,29 @@ ScrDyn *scr_dyn_function_apply(void) {
   return scr_dyn_retain(scr_function_apply_value);
 }
 
+/* One key of an own-key snapshot, read from the live object. A dictionary
+ * conversion snapshots the source's keys first, because a getter may delete
+ * entries (its own or a later one's) and add new ones while the walk runs;
+ * it then reads each snapshot key afresh, skipping the ones gone by their
+ * turn, and never holds an entry pointer across program code. `found` is
+ * false when the property is gone. Returns the value owned (+1), or NULL
+ * with the exception pending when a getter threw. */
+ScrDyn *scr_dyn_obj_own_read(const ScrDyn *d, const ScrStr *key, bool *found) {
+  *found = false;
+  if (!d || !key || d->kind != SCR_DYN_OBJ) return NULL;
+  if (d->v.obj.layout) {
+    void **slot = scr_dyn_layout_slot(d, key->data, key->len);
+    if (!slot) return NULL;
+    *found = true;
+    return scr_dyn_slot_take(*slot);
+  }
+  const ScrDynEntry *entry = scr_dyn_find_entry(d, key->data, key->len);
+  if (!entry) return NULL;
+  *found = true;
+  if (!entry->accessor) return scr_dyn_retain(entry->value);
+  return scr_dyn_obj_read(d, key->data, key->len);
+}
+
 ScrDyn *scr_dyn_obj_read(const ScrDyn *d, const char *key, size_t key_len) {
   /* A native handle is a JavaScript object: its members are the class's
    * getters and methods, which the handle's ops answer. This is the read a

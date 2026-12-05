@@ -4377,13 +4377,42 @@ export class LlDyn {
             );
             B.line(`store i8 ${np}, ptr ${flagsp}`);
           }
-          const n = this.lenOf(B, src);
-          this.i64Loop(B, "dcv", n, (i, brNext) => {
-            const ent = this.entryAt(B, src, i);
+          host.declare(`declare ptr @scr_dyn_own_key_strs_all(ptr)`);
+          host.declare(`declare double @scr_arr_len(ptr)`);
+          host.declare(`declare ptr @scr_arr_get_ref(ptr, double)`);
+          host.declare(`declare void @scr_arr_release(ptr)`);
+          host.declare(`declare ptr @scr_dyn_obj_own_read(ptr, ptr, ptr)`);
+          host.declare(`declare void @scr_dyn_release(ptr)`);
+          // Node's own-key walk snapshots the source's keys first: a getter
+          // may delete entries (its own or a later one's) or add new ones
+          // while the walk runs, and a later step reads its key from the
+          // live object, skipping a key gone by its turn. Holding an entry
+          // pointer across program code would read a freed entry table.
+          const keys = B.tmp();
+          B.line(
+            `${keys} = call ptr @scr_dyn_own_key_strs_all(ptr ${src}) ; own-key snapshot (+1)`,
+          );
+          // The snapshot itself can only fail with an exception pending
+          // (out of memory traps); leave before the loop dereferences it.
+          this.pendingBail(
+            B,
+            "dcv.keys",
+            () => {
+              releaseR();
+              this.releaseIslandSource(B, src, srcOwned);
+            },
+            "ptr null",
+          );
+          const n = B.tmp();
+          B.line(`${n} = call double @scr_arr_len(ptr ${keys})`);
+          B.countedLoop(n, (i, brNext) => {
+            const k = B.tmp();
+            B.line(`${k} = call ptr @scr_arr_get_ref(ptr ${keys}, double ${i}) ; key (+1)`);
+            const { len: klen, data: kdata } = this.strParts(B, k);
             for (const f of shape.fields) {
-              const klen = Buffer.byteLength(f.name, "utf8");
+              const nameLen = Buffer.byteLength(f.name, "utf8");
               const lenEq = B.tmp();
-              B.line(`${lenEq} = icmp eq ${host.sizeType} ${ent.keyLen}, ${klen}`);
+              B.line(`${lenEq} = icmp eq ${host.sizeType} ${klen}, ${nameLen}`);
               const lCmp = B.newLabel("dcv.kc");
               const lNo = B.newLabel("dcv.kn");
               B.condBr(lenEq, lCmp, lNo);
@@ -4391,14 +4420,15 @@ export class LlDyn {
               const c = B.tmp();
               const same = B.tmp();
               B.line(
-                `${c} = call i32 @memcmp(ptr ${ent.key}, ptr ${host.cstr(f.name)}, ${host.sizeType} ${klen}) ; ${llvmCommentText(f.name)}`,
+                `${c} = call i32 @memcmp(ptr ${kdata}, ptr ${host.cstr(f.name)}, ${host.sizeType} ${nameLen}) ; ${llvmCommentText(f.name)}`,
               );
               B.line(`${same} = icmp eq i32 ${c}, 0`);
               const skip = B.newLabel("dcv.ks");
               const lNo2 = B.newLabel("dcv.kn");
               B.condBr(same, skip, lNo2);
               B.startBlock(skip);
-              brNext();
+              B.line(`call void @scr_str_release(ptr ${k})`);
+              B.br(brNext);
               B.startBlock(lNo2);
               B.br(lNo);
               B.startBlock(lNo);
@@ -4408,74 +4438,49 @@ export class LlDyn {
             // one. The source's property attributes stay beside the record
             // (scr_record_source_note below), so the surfaces Node filters
             // by enumerability (Object.keys, URLSearchParams) still skip it.
-            // An ACCESSOR member stores no data value (its entry reads
-            // undefined): its property Get runs the getter, as one read of
-            // the object does.
-            host.declare(`declare ptr @scr_dyn_undefined()`);
-            host.declare(`declare ptr @scr_dyn_obj_read(ptr, ptr, ${host.sizeType})`);
-            host.declare(`declare void @scr_dyn_release(ptr)`);
-            const undef = B.tmp();
-            B.line(`${undef} = call ptr @scr_dyn_undefined()`);
-            const storedUndef = B.tmp();
-            B.line(`${storedUndef} = icmp eq ptr ${ent.value}, ${undef}`);
-            // The entry's key bytes are borrowed from the source. The
-            // property Get below runs program code, which can delete this
-            // very property and free them, so copy the key while the
-            // source still owns it.
-            const ek = B.tmp();
-            B.line(`${ek} = call ptr @scr_str_new(ptr ${ent.key}, ${host.sizeType} ${ent.keyLen})`);
-            const lPre = B.currentLabel();
-            const lRead = B.newLabel("dcv.get");
-            const lHave = B.newLabel("dcv.val");
-            B.condBr(storedUndef, lRead, lHave);
-            B.startBlock(lRead);
-            const read = B.tmp();
+            const foundSlot = B.slot();
+            B.entryAllocas.push(`${foundSlot} = alloca i8`);
+            B.line(`store i8 0, ptr ${foundSlot}`);
+            const held = B.tmp();
             B.line(
-              `${read} = call ptr @scr_dyn_obj_read(ptr ${src}, ptr ${ent.key}, ${host.sizeType} ${ent.keyLen}) ; value (+1)`,
+              `${held} = call ptr @scr_dyn_obj_own_read(ptr ${src}, ptr ${k}, ptr ${foundSlot}) ; value (+1, NULL when gone)`,
             );
             // A getter that throws answers NULL with an exception pending:
-            // release what this entry owns and return it before the value
-            // checker sees the NULL.
+            // release what this step owns and return before the checker sees
+            // the NULL.
             this.pendingBail(
               B,
               "dcv.read",
               () => {
-                B.line(`call void @scr_str_release(ptr ${ek})`);
+                B.line(`call void @scr_str_release(ptr ${k})`);
+                B.line(`call void @scr_arr_release(ptr ${keys})`);
                 releaseR();
                 this.releaseIslandSource(B, src, srcOwned);
               },
               "ptr null",
             );
-            // The read may take a bail branch; the block that reaches
-            // `lHave` is whichever block pendingBail leaves current.
-            const lReadDone = B.currentLabel();
-            B.br(lHave);
+            const present = B.tmp();
+            B.line(`${present} = load i8, ptr ${foundSlot}`);
+            const here = B.tmp();
+            B.line(`${here} = icmp ne i8 ${present}, 0`);
+            const lHave = B.newLabel("dcv.val");
+            const lGone = B.newLabel("dcv.gone");
+            B.condBr(here, lHave, lGone);
+            B.startBlock(lGone);
+            B.line(`call void @scr_str_release(ptr ${k})`);
+            B.br(brNext);
             B.startBlock(lHave);
-            const held = B.tmp();
-            B.line(`${held} = phi ptr [ ${ent.value}, %${lPre} ], [ ${read}, %${lReadDone} ]`);
-            const owned = B.tmp();
-            B.line(`${owned} = phi ptr [ null, %${lPre} ], [ ${read}, %${lReadDone} ]`);
-            /** Releases the property-Get reference on every path out. */
-            const dropOwned = (): void => {
-              const lDrop = B.newLabel("dcv.drop");
-              const lDropped = B.newLabel("dcv.dropped");
-              const some = B.tmp();
-              B.line(`${some} = icmp ne ptr ${owned}, null`);
-              B.condBr(some, lDrop, lDropped);
-              B.startBlock(lDrop);
-              B.line(`call void @scr_dyn_release(ptr ${owned})`);
-              B.br(lDropped);
-              B.startBlock(lDropped);
-            };
             let ev: string;
             if (iv.kind === "dyn") {
-              ev = this.retainDyn(B, held);
+              // The map takes the owned value.
+              ev = held;
             } else {
-              setPathKeyPtr(ent.key);
+              setPathKeyPtr(kdata);
               if (sole)
                 this.soleOwnerGuard(B, iv, held, "1", pathSlot, "Map or Set", () => {
-                  B.line(`call void @scr_str_release(ptr ${ek})`);
-                  dropOwned();
+                  B.line(`call void @scr_dyn_release(ptr ${held})`);
+                  B.line(`call void @scr_str_release(ptr ${k})`);
+                  B.line(`call void @scr_arr_release(ptr ${keys})`);
                   releaseR();
                   this.releaseIslandSource(B, src, srcOwned);
                 });
@@ -4487,8 +4492,9 @@ export class LlDyn {
                 B,
                 "dcv",
                 () => {
-                  B.line(`call void @scr_str_release(ptr ${ek})`);
-                  dropOwned();
+                  B.line(`call void @scr_dyn_release(ptr ${held})`);
+                  B.line(`call void @scr_str_release(ptr ${k})`);
+                  B.line(`call void @scr_arr_release(ptr ${keys})`);
                   releaseR();
                   this.releaseIslandSource(B, src, srcOwned);
                 },
@@ -4497,6 +4503,8 @@ export class LlDyn {
                 ev,
               );
             }
+            const ek = B.tmp();
+            B.line(`${ek} = call ptr @scr_str_new(ptr ${kdata}, ${host.sizeType} ${klen})`);
             if (iv.kind === "f64") {
               host.declare(`declare void @scr_map_set_str_f64(ptr, ptr, double)`);
               B.line(`call void @scr_map_set_str_f64(ptr ${ovf}, ptr ${ek}, double ${ev})`);
@@ -4510,8 +4518,10 @@ export class LlDyn {
               );
             }
             B.line(`call void @scr_str_release(ptr ${ek})`);
-            dropOwned();
+            if (iv.kind !== "dyn") B.line(`call void @scr_dyn_release(ptr ${held})`);
+            B.line(`call void @scr_str_release(ptr ${k})`);
           });
+          B.line(`call void @scr_arr_release(ptr ${keys})`);
         }
         // A record built from a frozen object is frozen too, as the object it
         // copies (frozen-records.ts makes such shapes freezable).

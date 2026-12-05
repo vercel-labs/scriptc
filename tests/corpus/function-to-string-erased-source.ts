@@ -175,3 +175,13 @@ function urls(a: string = "http://example.com/b", b: number): string {
 }
 const urlsValue: any = urls;
 console.log(String(urlsValue));
+
+// A URL on a template literal's later line is template text, not a comment
+// start; the `${}` expression (and the template nested in it) is tracked so
+// the annotations after both templates still lose only their own syntax.
+function templateUrl(a = `see
+https://x.dev/a`, b: number, c = `x ${`see https://y.dev`} z`, d?: boolean): string {
+  return `${a}${b}${c}${d}`;
+}
+const templateUrlValue: any = templateUrl;
+console.log(String(templateUrlValue));

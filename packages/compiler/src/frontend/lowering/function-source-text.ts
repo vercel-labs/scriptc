@@ -194,7 +194,7 @@ function erasedFunctionText(node: ts.Node): string {
   const at = (offset: number): number =>
     offset >= start && offset < end ? source.charCodeAt(offset - start) : -1;
   const blanks: Blank[] = [];
-  eraseNode(node, at, blanks);
+  eraseNode(node, at, blanks, start);
   return blanked(source, start, blanks);
 }
 
@@ -218,34 +218,82 @@ function blanked(source: string, start: number, blanks: readonly Blank[]): strin
 }
 
 /** The `//` that starts a line comment between `lineStart` and `limit`, or
- * -1. A `//` inside a string or template literal, or inside a block comment,
- * is text: a URL in an earlier default argument does not hide the colon an
+ * -1. The scan starts at `textStart`, the function's first character, so it
+ * knows the string, template literal (its `${}` expressions included) or
+ * block comment the line may begin inside: a `//` in any of them is text,
+ * and a URL on a template literal's later line does not hide the colon an
  * annotation after it opens. */
 function lineCommentStart(
   at: (offset: number) => number,
+  textStart: number,
   lineStart: number,
   limit: number,
 ): number {
-  let quote = 0;
-  let escaped = false;
-  for (let j = lineStart; j < limit; j++) {
+  type Mode = "code" | "line" | "block" | "single" | "double" | "template";
+  let mode: Mode = "code";
+  /** One entry per open `${` expression: the braces open inside it. A `}`
+   * at depth 0 closes the expression and returns to the template's text. */
+  const expressions: number[] = [];
+  for (let j = textStart; j < limit; j++) {
     const c = at(j);
-    if (quote !== 0) {
-      if (escaped) escaped = false;
-      else if (c === 92 /* \ */) escaped = true;
-      else if (c === quote) quote = 0;
+    if (mode === "line") {
+      if (c === 10 || c === 13) mode = "code";
       continue;
     }
+    if (mode === "block") {
+      if (c === 42 /* * */ && at(j + 1) === 47 /* / */) {
+        mode = "code";
+        j++;
+      }
+      continue;
+    }
+    if (mode === "single" || mode === "double") {
+      if (c === 92 /* \ */) j++;
+      else if (c === (mode === "single" ? 39 : 34)) mode = "code";
+      continue;
+    }
+    if (mode === "template") {
+      if (c === 92 /* \ */) j++;
+      else if (c === 96 /* ` */) mode = "code";
+      else if (c === 36 /* $ */ && at(j + 1) === 123 /* { */) {
+        expressions.push(0);
+        mode = "code";
+        j++;
+      }
+      continue;
+    }
+    // Code, at the function's top level or inside a `${}` expression.
     if (c === 47 /* / */) {
       const next = at(j + 1);
-      if (next === 47 /* / */) return j;
+      if (next === 47 /* / */) {
+        if (j >= lineStart) return j;
+        mode = "line";
+        continue;
+      }
       if (next === 42 /* * */) {
-        j += 2;
-        while (j < limit && !(at(j) === 42 && at(j + 1) === 47)) j++;
+        mode = "block";
+        j++;
         continue;
       }
     }
-    if (c === 34 /* " */ || c === 39 /* ' */ || c === 96 /* ` */) quote = c;
+    if (c === 34 /* " */ || c === 39 /* ' */) {
+      mode = c === 34 ? "double" : "single";
+      continue;
+    }
+    if (c === 96 /* ` */) {
+      mode = "template";
+      continue;
+    }
+    if (expressions.length > 0) {
+      const top = expressions.length - 1;
+      if (c === 123 /* { */) expressions[top] = expressions[top]! + 1;
+      else if (c === 125 /* } */) {
+        if (expressions[top] === 0) {
+          expressions.pop();
+          mode = "template";
+        } else expressions[top] = expressions[top]! - 1;
+      }
+    }
   }
   return -1;
 }
@@ -253,7 +301,7 @@ function lineCommentStart(
 /** The ':' that opens the annotation whose type starts at `from`, or -1.
  * Whitespace, block comments and whole-line comments between the colon
  * and the type are trivia Node blanks along with the annotation. */
-function annotationColon(at: (offset: number) => number, from: number): number {
+function annotationColon(at: (offset: number) => number, textStart: number, from: number): number {
   let i = from - 1;
   for (;;) {
     while (i > 0 && isSpace(at(i))) i--;
@@ -269,7 +317,7 @@ function annotationColon(at: (offset: number) => number, from: number): number {
     // first // outside a string, template or block comment starts one.
     let lineStart = i;
     while (lineStart > 0 && at(lineStart - 1) !== 10 && at(lineStart - 1) !== 13) lineStart--;
-    const commentStart = lineCommentStart(at, lineStart, i);
+    const commentStart = lineCommentStart(at, textStart, lineStart, i);
     if (commentStart >= 0) {
       i = commentStart - 1;
       continue;
@@ -280,7 +328,12 @@ function annotationColon(at: (offset: number) => number, from: number): number {
 }
 
 /** The node's children with their TypeScript syntax blanked, in preorder. */
-function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[]): void {
+function eraseNode(
+  node: ts.Node,
+  at: (offset: number) => number,
+  blanks: Blank[],
+  textStart: number,
+): void {
   if (isTypeOnlyWhole(node)) {
     blanks.push({ start: tokenStartOfNode(node), end: node.end });
     return;
@@ -298,7 +351,7 @@ function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[
     blankAngleList(typed.typeArguments, at, blank);
   if (typed.type !== undefined) {
     // The annotation from its colon: `a?: string` and `): number` both.
-    const colon = annotationColon(at, tokenStartOfNode(typed.type));
+    const colon = annotationColon(at, textStart, tokenStartOfNode(typed.type));
     if (colon >= 0) blank(colon, typed.type.end);
   }
   // A conditional expression's `?` is its operator, not an optional marker,
@@ -323,7 +376,7 @@ function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[
     while (comma < node.end + 64 && isSpace(at(comma))) comma++;
     if (at(comma) === 44 /* , */) blank(node.end, comma + 1);
   }
-  ts.forEachChild(node, (child) => eraseNode(child, at, blanks));
+  ts.forEachChild(node, (child) => eraseNode(child, at, blanks, textStart));
 }
 
 /** Blanks `<`...`>` around a type parameter or argument list. */

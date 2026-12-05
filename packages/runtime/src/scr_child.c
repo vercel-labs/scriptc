@@ -54,9 +54,17 @@ static void scr_child_warn_shell_args(void);
  * lane, where the child is the SCR_DYNH_CHILD handle. The channel lives in
  * the diagnostics-channel unit, linked only by programs that import it; the
  * optional table is NULL otherwise and the handle resolves once. */
+/* A fork holds its child's two non-CLOEXEC IPC ends open until the parent
+ * drops its copies. A diagnostics subscriber runs inside the constructor and
+ * can spawn a child of its own; that nested child would inherit the ends. A
+ * fork publishes after its handles are closed (scr_fork), so this counter
+ * keeps the constructor's publish out of that window. */
+static SCR_TL int scr_child_dc_defer = 0;
+
 static void scr_child_dc_publish(ScrChild *c) {
   static SCR_TL int resolved = 0;
   static SCR_TL double handle = NAN;
+  if (scr_child_dc_defer > 0) return;
   if (scr_optional_dc == NULL) return;
   if (!resolved) {
     resolved = 1;
@@ -3469,10 +3477,12 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
   ScrArr *spawn_args = scr_fork_argv(
       target, (uintptr_t)child_read, (uintptr_t)child_write, args);
   ScrStr *command = scr_process_exec_path();
+  scr_child_dc_defer++;
   ScrChild *child = scr_win_spawn_opts(
       command, spawn_args, in_mode, out_mode, err_mode, 0, 0, false,
       false, has_env, env_pairs, cwd, (intptr_t)child_read,
       (intptr_t)child_write);
+  scr_child_dc_defer--;
   scr_str_release(command);
   scr_arr_release(spawn_args);
   CloseHandle(child_read);
@@ -3490,6 +3500,9 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
     CloseHandle(parent_read);
     CloseHandle(parent_write);
   }
+  /* The fork's own ends are closed: a subscriber's nested spawn now inherits
+   * nothing from this channel. */
+  scr_child_dc_publish(child);
   return child;
 }
 
@@ -7689,9 +7702,11 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
       target, (uintptr_t)parent_to_child[0],
       (uintptr_t)child_to_parent[1], args);
   ScrStr *command = scr_process_exec_path();
+  scr_child_dc_defer++;
   ScrChild *child = scr_spawn_opts(
       command, spawn_args, in_mode, out_mode, err_mode, 0, 0, false,
       false, has_env, env_pairs, cwd);
+  scr_child_dc_defer--;
   scr_str_release(command);
   scr_arr_release(spawn_args);
   close(parent_to_child[0]);
@@ -7717,6 +7732,9 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
     close(child_to_parent[0]);
     close(parent_to_child[1]);
   }
+  /* The fork's own ends are closed: a subscriber's nested spawn now inherits
+   * nothing from this channel. */
+  scr_child_dc_publish(child);
   return child;
 }
 

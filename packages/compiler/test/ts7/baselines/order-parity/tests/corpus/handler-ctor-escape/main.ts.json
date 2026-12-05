@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/handler-ctor-escape/main.ts"
+ ],
+ "diags": []
+}

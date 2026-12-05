@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/wildcard-spread-callback-revisit/main.js"
+ ],
+ "diags": []
+}

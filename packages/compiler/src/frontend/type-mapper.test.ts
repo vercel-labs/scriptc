@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   F64,
@@ -17,8 +20,11 @@ import {
   ShapeRegistry,
   UnionRegistry,
   withUndefinedArm,
+  writesOwnMember,
 } from "./type-mapper.js";
+import * as ts from "./ts7/adapter.js";
 import type { Type } from "./ts7/adapter.js";
+import { Ts7Host } from "./ts7/program-adapter.js";
 
 describe("union arm lookup", () => {
   test("indexes large unions while preserving exact equality for colliding function keys", () => {
@@ -499,4 +505,86 @@ describe("the shape journal", () => {
     expect(writing.get(id)!.declaredOrder).toEqual(["a", "b"]);
     expect(reading.get(id)!.declaredOrder).toEqual(["a", "b"]);
   });
+});
+
+test("a type that writes its own member has a member outside the standard library", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-own-member-"));
+  const host = new Ts7Host({ cwd: dir });
+  const std = join(dir, "std.d.ts");
+  const main = join(dir, "main.ts");
+  host.addVirtualFile(
+    std,
+    [
+      "interface Parsed { values: string; positionals: string[] }",
+      "declare function parse(): Parsed;",
+      "declare function merged(): void;",
+      "declare namespace merged { const values: string }",
+      "declare const literal: { values: string };",
+    ].join("\n"),
+  );
+  // The declarations the gate answers true for, then the ones it leaves to
+  // the checker.
+  const owned = [
+    "const literal0 = { a: 1, 'b': 2 };",
+    "const spreadThenOwn = { ...parse(), values: 1 };",
+    "declare const typeLiteral: { a: number; [key: string]: number };",
+    "interface Own extends Parsed { values: string }",
+    "declare const own: Own;",
+    "declare const functionType: () => void;",
+    "function declared() {}",
+    "declare const declaredValue: typeof declared;",
+    "const expando = () => 1;",
+    "expando.extra = 1;",
+    "declare const methods: { method(): void };",
+    "const method = methods.method;",
+  ];
+  const asked = [
+    "const ownThenSpread = { values: 1, ...parse() };",
+    "const computed = { ['val' + 'ues']: 1 };",
+    "const methodOnly = { method() {} };",
+    "declare const parsed: Parsed;",
+    "declare const fromStd: typeof literal;",
+    "declare const mergedValue: typeof merged;",
+    "declare const signatures: { (): void };",
+    "export {};",
+  ];
+  host.addVirtualFile(main, [...owned, ...asked].join("\n"));
+  try {
+    const program = host.createProgram([main, std], { strict: true, types: [] });
+    const checker = program.getTypeChecker();
+    const isStdlibFile = (file: ts.SourceFile): boolean => file.fileName.endsWith("/std.d.ts");
+    const answers: { name: string; writes: boolean; own: boolean }[] = [];
+    for (const statement of program.getSourceFile(main)!.statements.nodes) {
+      if (!ts.isVariableStatement(statement)) continue;
+      for (const declaration of statement.declarationList.declarations.nodes) {
+        const type = checker.getTypeAtLocation(declaration.name);
+        const members = checker.getPropertiesOfType(type);
+        answers.push({
+          name: (declaration.name as ts.Identifier).text,
+          writes: writesOwnMember(type, { isStdlibFile }),
+          // What the gate skips: a type with no members, or with one no
+          // standard library file declares, is no standard library record.
+          own:
+            members.length === 0 ||
+            members.some((member) =>
+              member.declarations.every((d) => !isStdlibFile(ts.getSourceFileOfNode(d))),
+            ),
+        });
+      }
+    }
+    expect(answers.filter((answer) => answer.writes && !answer.own)).toEqual([]);
+    expect(answers.filter((answer) => answer.writes).map((answer) => answer.name)).toEqual([
+      "literal0",
+      "spreadThenOwn",
+      "typeLiteral",
+      "own",
+      "functionType",
+      "declaredValue",
+      "expando",
+      "method",
+    ]);
+  } finally {
+    host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

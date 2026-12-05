@@ -2737,7 +2737,9 @@ export function lowerElementCompoundParts(
     const accessorTarget = elementAccessorFieldTarget(lowerer, target, checked);
     if (accessorTarget)
       return {
-        expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc, accessorTarget),
+        expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc, accessorTarget, () =>
+          lowerer.lowerExpr(target.argumentExpression),
+        ),
         stmts: null,
       };
   }
@@ -3310,10 +3312,25 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
     checkedReceiver?.type.kind === "classval" ||
     (checkedReceiver?.type.kind === "union" && hasClassPayload(lowerer, checkedReceiver.type))
   ) {
-    const accessorTarget = elementAccessorFieldTarget(lowerer, target, checkedReceiver);
+    const loc = locOf(expr);
+    const receiver = checkedReceiver ?? lowerer.lowerExpr(target.expression);
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, receiver);
     if (accessorTarget) {
+      /* The receiver, then the computed key (which may have effects, and
+       * names the accessor through its type alone), then the value. */
+      const held = lowerer.declareHiddenLocal("%accessorReceiver", receiver.type);
+      accessorTarget.obj = varRef(held.id, receiver.type, loc);
+      const key = lowerer.lowerExpr(target.argumentExpression);
       const value = lowerer.lowerExprExpecting(expr.right, accessorTarget.fieldType);
-      return lowerer.fieldSetStmt(accessorTarget, value, locOf(expr), target);
+      return {
+        kind: "block",
+        body: [
+          { kind: "varDecl", localId: held.id, init: receiver, loc },
+          { kind: "exprStmt", expr: key, loc },
+          lowerer.fieldSetStmt(accessorTarget, value, loc, target),
+        ],
+        loc,
+      };
     }
   }
   // A binding that kept its initializer's layout stores a different record

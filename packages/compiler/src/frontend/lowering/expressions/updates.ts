@@ -652,6 +652,16 @@ export function lowerIncDec(
     if (target && lowerer.dynConvertible(target.fieldType)) {
       checkDeferredMemberReceiver(lowerer, target, access);
       target.obj = save(target.obj, "%incrementReceiver");
+      /* The accessor's name comes from the key's type; the computed key
+       * itself may have effects, and runs after the receiver and before
+       * the getter. */
+      if (
+        ts.isElementAccessExpression(access) &&
+        (target.container === "accessor" ||
+          target.container === "unionMember" ||
+          target.container === "staticAccessor")
+      )
+        stmts.push({ kind: "exprStmt", expr: lowerer.lowerExpr(access.argumentExpression), loc });
       saveKeyedFieldKey(target, save);
       return finish(lowerer.fieldGetExpr(target, loc, access), (value) =>
         lowerer.fieldSetStmt(
@@ -1363,6 +1373,10 @@ export function lowerFieldCompoundValue(
   rhsNode: ts.Expression | null,
   loc: SrcLoc,
   providedTarget?: FieldTarget,
+  /** An element access's computed key, evaluated for its effects after the
+   * receiver and before the getter (the accessor names the property from
+   * the key's type, so the expression itself has no other reader). */
+  computedKey?: () => IrExpr,
 ): IrExpr {
   if (access.expression.kind === ts.SyntaxKind.SuperKeyword) {
     lowerer.unsupported(
@@ -1588,6 +1602,7 @@ export function lowerFieldCompoundValue(
     lowerer.unsupported("SC1090", access, "compound assignment to unsupported field targets");
   checkDeferredMemberReceiver(lowerer, target, access);
   target.obj = save(target.obj, "%compoundReceiver");
+  if (computedKey !== undefined) body.push({ kind: "exprStmt", expr: computedKey(), loc });
   saveKeyedFieldKey(target, save);
   // Accessors observe getter, RHS side effects, then setter, all through
   // the saved receiver.

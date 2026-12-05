@@ -24,11 +24,15 @@
 import { spawnSync } from "node:child_process";
 import {
   accessSync,
+  chmodSync,
   constants,
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   statSync,
 } from "node:fs";
 import { cpus, tmpdir } from "node:os";
@@ -54,7 +58,9 @@ const usage =
   "         --llvm <LLVM install> [--work <dir>] [--jobs N] [--thinlto]\n" +
   "With --llvm, lld links the given LLVM install's static libraries instead of\n" +
   "building LLVM from the source tree. With --libraries, lldELF/lldCommon and\n" +
-  "the lld headers are installed into that install for in-process linking.";
+  "the lld headers are installed into that install for in-process linking.\n" +
+  "--work must name a new or empty directory; the default is a private\n" +
+  "temporary directory.";
 if (
   values.help ||
   values.source === undefined ||
@@ -66,11 +72,26 @@ if (
 const source = resolve(values.source);
 const install = values.llvm === undefined ? undefined : resolve(values.llvm);
 const output = values.output === undefined ? undefined : resolve(values.output);
-const work = resolve(values.work ?? join(tmpdir(), "scriptc-static-lld"));
+// Build directories hold a CMake cache and build files that CMake and Ninja
+// execute; a fixed path under the system temporary directory could be planted
+// by another local user. Without --work the directory is private
+// (mkdtemp makes it 0700); a named one must be new or empty.
+const explicitWork = values.work === undefined ? undefined : resolve(values.work);
+const work = explicitWork ?? mkdtempSync(join(tmpdir(), "scriptc-static-lld-"));
+if (explicitWork !== undefined) {
+  if (existsSync(work)) {
+    if (!lstatSync(work).isDirectory()) throw new Error(`--work ${work} is not a directory`);
+    if (readdirSync(work).length > 0)
+      throw new Error(`--work ${work} is not empty; pass a new directory`);
+    chmodSync(work, 0o700);
+  } else {
+    mkdirSync(work, { recursive: true, mode: 0o700 });
+  }
+}
 const build = join(work, "build");
 if (!existsSync(join(source, "llvm", "CMakeLists.txt")))
   throw new Error(`${source} is not an llvm-project source tree`);
-mkdirSync(build, { recursive: true });
+mkdirSync(build, { recursive: true, mode: 0o700 });
 if (output !== undefined) mkdirSync(dirname(output), { recursive: true });
 
 function run(command, args) {

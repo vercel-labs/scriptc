@@ -17,7 +17,7 @@ export const LLVM_REPOSITORY = "https://github.com/llvm/llvm-project";
 export const LLVM_REVISION = "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1";
 /** The release of this repository that holds the distribution archives. A
  * new profile or LLVM version gets a new tag. */
-export const LLVM_DIST_TAG = "llvm-22.1.8-pgo.2";
+export const LLVM_DIST_TAG = "llvm-22.1.8-pgo.1";
 export const llvmProfile = fileURLToPath(new URL("./llvm.profdata.gz", import.meta.url));
 
 /** The archive name for a Linux architecture (`x64` or `arm64`). */
@@ -101,7 +101,9 @@ export function helperLlvmDistArgs(build) {
   else args.push("-DSCRIPTC_LLVM_PROFILE_GENERATE=OFF");
   // SCRIPTC_EMBED_LLD=1 links lld's ELF driver into the helper. The lld
   // libraries and headers are installed beside the LLVM install named by
-  // LLVM_DIR (scripts/build-static-lld.mjs --libraries).
+  // LLVM_DIR (scripts/build-static-lld.mjs --libraries). The option is a
+  // CMake cache value, so every configure names it: a build directory first
+  // configured with it on must not keep it on when the environment drops it.
   if (process.env.SCRIPTC_EMBED_LLD === "1") {
     const prefix = resolve(process.env.LLVM_DIR ?? "", "../../..");
     args.push(
@@ -109,6 +111,8 @@ export function helperLlvmDistArgs(build) {
       `-DSCRIPTC_LLD_INCLUDE_DIR=${join(prefix, "include")}`,
       `-DSCRIPTC_LLD_LIBS=${join(prefix, "lib", "liblldELF.a")};${join(prefix, "lib", "liblldCommon.a")}`,
     );
+  } else {
+    args.push("-DSCRIPTC_EMBED_LLD=OFF", "-DSCRIPTC_LLD_INCLUDE_DIR=", "-DSCRIPTC_LLD_LIBS=");
   }
   return args;
 }

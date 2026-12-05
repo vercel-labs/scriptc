@@ -1362,8 +1362,9 @@ static bool scr_tls_cipher_no_ciphers_available(void) {
  * ':'-separated tokens that do not begin TLS_, with OpenSSL's ' ' and ','
  * separators inside a token, '!'/'-' removing a suite or a class of suites,
  * '+' adding one, an addition keyword (DEFAULT/HIGH/ALL) or class adding
- * this engine's TLS 1.2 suites of that class, '@...' ordering ignored (it
- * ends the parse, as OpenSSL's does), and an unknown name skipped. An
+ * this engine's TLS 1.2 suites of that class, '@...' directives skipped
+ * (the tokens after one still apply, as OpenSSL applies them), and an
+ * unknown name skipped. An
  * exclusion of a recognized class this engine cannot apply refuses the
  * string rather than leaving the excluded suites listed. A non-empty list
  * that ends with no suite is Node's ERR_SSL_NO_CIPHER_MATCH; a tab, newline
@@ -1411,9 +1412,10 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
           return scr_tls_cipher_invalid_command();
         }
       }
-      /* OpenSSL also separates on ' ' and ','; an '@' directive ends it. */
-      bool stop = false;
-      for (size_t seg = 0; seg <= token_len && !stop;) {
+      /* OpenSSL also separates on ' ' and ','; an '@' directive is skipped
+       * and the tokens after it still apply (`DEFAULT:@SECLEVEL=0:!RC4`
+       * removes RC4). */
+      for (size_t seg = 0; seg <= token_len;) {
         size_t seg_end = seg;
         while (seg_end < token_len && token[seg_end] != ' ' && token[seg_end] != ',') seg_end++;
         size_t first = seg, last = seg_end;
@@ -1421,7 +1423,8 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
         if (first < last && (token[first] == '!' || token[first] == '-' || token[first] == '+'))
           op = token[first++];
         if (first < last && token[first] == '@') {
-          stop = true;
+          /* An ordering/security-level directive: no suite, no exclusion;
+           * the rest of the token still applies. */
         } else if (first < last && last - first < 96) {
           char text[96];
           for (size_t i = first; i < last; i++) text[i - first] = token[i];

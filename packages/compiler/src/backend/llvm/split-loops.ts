@@ -23,9 +23,9 @@ export interface IndexedSplitLoop {
 
 interface IndexedSplitMatch extends IndexedSplitLoop {
   stmt: IrStmt & { kind: "for" };
-  call: IrExpr & { kind: "call" };
-  condRef: IrExpr;
-  updateRef: IrExpr;
+  /** The loop body's dense read of `a[i]`. */
+  arrayRef: IrExpr;
+  indexRef: IrExpr;
 }
 
 export interface SplitStreams {
@@ -43,13 +43,28 @@ function isVarRef(value: IrExpr | null | undefined, localId: string): boolean {
   return value?.kind === "varRef" && value.localId === localId;
 }
 
-function isIndexedSplitCall(value: IrExpr, arrayLocalId: string, indexLocalId: string): boolean {
-  return (
+/** The body's dense read of the counter's element: either the checked
+ * `%arr.idxOr` helper or a direct `arrayGet` (the synthetic HOF helpers
+ * read a hole-guarded element that way). */
+function indexedSplitRead(
+  value: IrExpr,
+  arrayLocalId: string,
+  indexLocalId: string,
+): { arrayRef: IrExpr; indexRef: IrExpr } | null {
+  if (
     value.kind === "call" &&
     value.callee.startsWith("%arr.idxOr.") &&
     isVarRef(value.args[0], arrayLocalId) &&
     isVarRef(value.args[1], indexLocalId)
-  );
+  )
+    return { arrayRef: value.args[0]!, indexRef: value.args[1]! };
+  if (
+    value.kind === "arrayGet" &&
+    isVarRef(value.arr, arrayLocalId) &&
+    isVarRef(value.index, indexLocalId)
+  )
+    return { arrayRef: value.arr, indexRef: value.index };
+  return null;
 }
 
 /** The canonical `for (let i = 0; i < a.length; i++) { const x = a[i]; … }`
@@ -89,7 +104,8 @@ function matchIndexedSplitLoop(
   // binding would leave it unreleased.
   const body = stmt.body[0];
   if (body?.kind !== "varDecl" || !body.init) return null;
-  if (!isIndexedSplitCall(body.init, arrayLocalId, indexLocalId)) return null;
+  const read = indexedSplitRead(body.init, arrayLocalId, indexLocalId);
+  if (read === null) return null;
   // The piece local's representation must be the raw string pointer the
   // cursor yields. A union that the module represents as a tagged box (a
   // string-or-undefined key of a library's Map/Set, for example) would hold
@@ -102,9 +118,8 @@ function matchIndexedSplitLoop(
     pieceLocalId: body.localId,
     split,
     stmt,
-    call: body.init as IrExpr & { kind: "call" },
-    condRef: cond.left,
-    updateRef: update.value.left,
+    arrayRef: read.arrayRef,
+    indexRef: read.indexRef,
   };
 }
 
@@ -154,22 +169,24 @@ export function findSplitStreams(
   const captures = new Set<string>();
   const forOfConsumers = new Map<string, number>();
   const allowedArrayRefs = new Set<IrExpr>();
-  const allowedIndexRefs = new Map<string, Set<IrExpr>>();
-  const allowedWrites = new Set<IrStmt>();
-  for (const match of matched.values()) {
-    allowedArrayRefs.add(match.call.args[0]!);
-    let indexRefs = allowedIndexRefs.get(match.indexLocalId);
-    if (!indexRefs) allowedIndexRefs.set(match.indexLocalId, (indexRefs = new Set()));
-    indexRefs.add(match.condRef);
-    indexRefs.add(match.updateRef);
-    indexRefs.add(match.call.args[1]!);
-    allowedWrites.add(match.stmt.update!);
-  }
+  const indexLocals = new Set([...matched.values()].map((match) => match.indexLocalId));
+  const indexUpdates = new Set([...matched.values()].map((match) => match.stmt.update));
+  const badIndexWrites = new Set<string>();
+  for (const match of matched.values()) allowedArrayRefs.add(match.arrayRef);
   everyStmtList(fn.body, {
     expr: (value) => {
       if (value.kind === "closure" || value.kind === "classRef")
         for (const id of value.captures ?? []) captures.add(id);
       if (value.kind === "incDec" && candidates.has(value.localId)) writes.add(value.localId);
+      // Any write to the counter invalidates the loop: the cursor always
+      // yields the next piece, so a body that moves `i` would run iterations
+      // the original loop skips. Statement assigns are caught below; inc/dec
+      // and assignment expressions (`f(i++)`, `f(i = 3)`, `(i += 2)`) here.
+      if (
+        (value.kind === "incDec" || value.kind === "assignExpr") &&
+        indexLocals.has(value.localId)
+      )
+        badIndexWrites.add(value.localId);
       if (
         value.kind === "arrIntrinsic" &&
         value.method === "length" &&
@@ -197,31 +214,19 @@ export function findSplitStreams(
       return true;
     },
   });
-  // Every reference must be one the streaming form accounts for.
+  // Every array reference must be one the streaming form accounts for. The
+  // counter may be read anywhere in the loop (the synthetic forEach helper
+  // passes it to the callback), but only the loop's own update may write it.
   const escaping = new Set<string>();
-  const extraIndexRefs = new Set<string>();
   everyStmtList(fn.body, {
     expr: (value) => {
-      // Any write to the counter invalidates the loop: the cursor always
-      // yields the next piece, so a body that moves `i` would run iterations
-      // the original loop skips (or skip ones it runs). Statement assigns are
-      // rejected above; inc/dec and assignment expressions
-      // (`f(i++)`, `f(i = 3)`, `const q = (i += 2)`) are rejected here.
-      if (
-        (value.kind === "incDec" || value.kind === "assignExpr") &&
-        allowedIndexRefs.has(value.localId)
-      )
-        extraIndexRefs.add(value.localId);
-      if (value.kind !== "varRef") return true;
-      if (candidates.has(value.localId) && !allowedArrayRefs.has(value))
+      if (value.kind === "varRef" && candidates.has(value.localId) && !allowedArrayRefs.has(value))
         escaping.add(value.localId);
-      for (const [indexId, refs] of allowedIndexRefs)
-        if (value.localId === indexId && !refs.has(value)) extraIndexRefs.add(indexId);
       return true;
     },
     stmt: (stmt) => {
-      if (stmt.kind === "assign" && !allowedWrites.has(stmt) && allowedIndexRefs.has(stmt.localId))
-        extraIndexRefs.add(stmt.localId);
+      if (stmt.kind === "assign" && indexLocals.has(stmt.localId) && !indexUpdates.has(stmt))
+        badIndexWrites.add(stmt.localId);
       return true;
     },
   });
@@ -236,7 +241,7 @@ export function findSplitStreams(
         if (match.arrayLocalId !== id) continue;
         const index = fn.locals.find((local) => local.id === match.indexLocalId);
         if (
-          extraIndexRefs.has(match.indexLocalId) ||
+          badIndexWrites.has(match.indexLocalId) ||
           captures.has(match.indexLocalId) ||
           !index ||
           index.boxed ||

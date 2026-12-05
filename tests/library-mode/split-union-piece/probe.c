@@ -9,6 +9,9 @@ extern void ku_set_panic_sink(void (*fn)(void *, const uint8_t *, size_t, uint64
 extern void ku_collect(void);
 extern double ku_in_set(const uint8_t *p, size_t len);
 extern double ku_as_key(const uint8_t *p, size_t len);
+extern double ku_in_set_each(const uint8_t *p, size_t len);
+extern double ku_kept_each(const uint8_t *p, size_t len);
+extern double ku_kept_of(const uint8_t *p, size_t len);
 
 static void sink(void *ctx, const uint8_t *msg, size_t len, uint64_t addr) {
   (void)ctx; (void)addr;
@@ -20,6 +23,9 @@ int main(void) {
   ku_init();
   printf("set: %.0f\n", ku_in_set((const uint8_t *)"a b a", 5));
   printf("key: %.0f\n", ku_as_key((const uint8_t *)"x y x z", 7));
+  printf("each set: %.0f\n", ku_in_set_each((const uint8_t *)"a b a", 5));
+  printf("kept each: %.0f\n", ku_kept_each((const uint8_t *)"aa b ccc", 8));
+  printf("kept of: %.0f\n", ku_kept_of((const uint8_t *)"aa b ccc", 8));
   ku_collect();
   return 0;
 }

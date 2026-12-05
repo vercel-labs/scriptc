@@ -605,6 +605,61 @@ function lowerBuiltinNamespaceMemberRead(
   return builtinNamespaceMemberValue(lowerer, owner, expr.name.text, loc);
 }
 
+/** `.length` on a union receiver that includes an array or string arm: the
+ * read is the runtime value's own length (undefined when the value has
+ * none), which is what Node reads off a member a stale guard narrowed. The
+ * checked-dynamic keyed read answers by the stored value's kind; a record's
+ * number `length` maps to the number arm and the absent/unit answers to
+ * undefined. */
+function lowerUnionLengthRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.name.text !== "length" || expr.questionDotToken) return null;
+  // Only a read the checker narrowed to an array or string while the
+  // lowered value kept its signed union (a stale guard) needs this: other
+  // union receivers keep their own lowerings.
+  const checkerT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+  if (checkerT?.kind !== "array" && checkerT?.kind !== "string") return null;
+  // Only a narrowing the stability analysis calls stale needs this read: a
+  // fresh guard keeps its ordinary static length lowering.
+  if (
+    (!ts.isPropertyAccessExpression(expr.expression) &&
+      !ts.isElementAccessExpression(expr.expression)) ||
+    !lowerer.narrowing.untrusted(expr.expression, checkerT)
+  )
+    return null;
+  const probe = tryLowerExpression(lowerer, expr.expression);
+  if (probe?.type.kind !== "union") return null;
+  const def = lowerer.unions.get(probe.type.unionId);
+  if (!def) return null;
+  const resultT = lowerer.withUndefinedArm(F64);
+  if (resultT === null) return null;
+  const read = (receiver: IrExpr): IrExpr =>
+    lowerer.coerceToExpected(
+      {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(receiver, DYN),
+        key: { kind: "strLit", value: "length", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      resultT,
+    );
+  if (isSafeToRepeat(probe)) return read(probe);
+  // The receiver cannot be lowered twice (an effectful read): keep the one
+  // evaluation in the temporary and read its length, not the probe's.
+  const temp = lowerer.declareHiddenLocal("%lengthReceiver", probe.type);
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: temp.id, init: probe, loc }],
+    result: read({ kind: "varRef", localId: temp.id, type: probe.type, loc }),
+    type: resultT,
+    loc,
+  };
+}
+
 export function lowerPropertyAccessExpr(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
@@ -615,6 +670,10 @@ export function lowerPropertyAccessExpr(
   {
     const first = lowerCollectionIteratorFirstValue(lowerer, expr, loc);
     if (first !== null) return first;
+  }
+  {
+    const unionLength = lowerUnionLengthRead(lowerer, expr, loc);
+    if (unionLength !== null) return unionLength;
   }
   // A name the JavaScript module does not export, read through its
   // namespace object: undefined (only a named import is a link error).

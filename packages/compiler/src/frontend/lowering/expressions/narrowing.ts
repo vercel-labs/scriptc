@@ -685,6 +685,21 @@ export function isRuntimeOptionalHttp2StreamRead(lowerer: Lowerer, node: ts.Expr
   );
 }
 
+/** Whether `narrowed` names a strict part of `declared`'s arms: the checker
+ * narrowed the read below the type stored for it (a guard on an indexed
+ * member then a method call on the same expression). */
+function strictNarrowingOf(lowerer: Lowerer, narrowed: IrType | null, declared: IrType): boolean {
+  if (narrowed === null || typeEquals(narrowed, declared)) return false;
+  const arms = (type: IrType): readonly IrType[] =>
+    type.kind === "union" ? (lowerer.unions.get(type.unionId)?.arms ?? [type]) : [type];
+  const declaredArms = arms(declared);
+  const narrowedArms = arms(narrowed);
+  return (
+    narrowedArms.length > 0 &&
+    narrowedArms.every((arm) => declaredArms.some((own) => typeEquals(own, arm)))
+  );
+}
+
 /** A numeric read of a tuple-typed binding at a rest position (or of a rest
  * parameter): the checked-dynamic value can be absent, so it must not be
  * validated into the checker's element type. */
@@ -1161,8 +1176,22 @@ export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrEx
       lowerer.armTag(expr.type.unionId, UNDEFINED_T) >= 0 &&
       declared &&
       !(declared.kind === "union" && lowerer.armTag(declared.unionId, UNDEFINED_T) >= 0)
-    )
-      return expr;
+    ) {
+      // A guard on the read (`Array.isArray(sandbox.ports)`, typeof, in,
+      // instanceof, a discriminant test) narrows the checker's type for the
+      // member to one of the index value's arms. Keep the missing-key
+      // undefined arm only when the checker narrowed nothing, and keep the
+      // stored union when a call or a write since the narrowing may have
+      // replaced the member (TypeScript keeps property narrowing across
+      // calls): re-tagging a stale read would trap on the value the call
+      // stored.
+      const checkerNarrowed = lowerer.mapTypeOf(lowerer.typeOf(node));
+      if (!strictNarrowingOf(lowerer, checkerNarrowed, declared)) return expr;
+      // A call or write since the guard may have replaced the member: the
+      // checker's narrowing is stale, so the read keeps the signed union
+      // (its consumers answer by the value the record holds now).
+      if (lowerer.narrowing.untrusted(node, checkerNarrowed!)) return expr;
+    }
     // The same for a field holding a Date's toJSON() result, whose null
     // the declared string does not represent.
     if (

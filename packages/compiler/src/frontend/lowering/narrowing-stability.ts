@@ -169,6 +169,13 @@ export class NarrowingStability {
       if (declaredIr === null || typeEquals(declaredIr, narrowed)) return false;
       return !this.trusted(node);
     }
+    if (ts.isElementAccessExpression(node)) {
+      const declared = this.declaredElementType(node);
+      if (declared === null) return false;
+      const declaredIr = this.lowerer.mapTypeOf(declared);
+      if (declaredIr === null || typeEquals(declaredIr, narrowed)) return false;
+      return !this.trusted(node);
+    }
     if (ts.isIdentifier(node)) {
       const symbol = this.bindingOf(node);
       if (!symbol || !this.mayHoldStaleNarrowing(symbol)) return false;
@@ -595,8 +602,33 @@ export class NarrowingStability {
     const receiver = checker.getTypeAtLocation(node.expression);
     const property =
       checker.getPropertyOfType(receiver, node.name.text) ?? checker.getSymbolAtLocation(node.name);
-    if (!property) return null;
-    return checker.getTypeOfSymbol(property);
+    if (property) return checker.getTypeOfSymbol(property);
+    // A member read through an index signature declares no property of its
+    // own: its declared type is the signature's value type.
+    const indexes = checker.getIndexInfosOfType(receiver);
+    const index =
+      indexes.find((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0) ?? indexes[0];
+    return index ? index.type : null;
+  }
+
+  /** The declared type of an element read: a literal key's property when
+   * one is declared, otherwise the receiver's index-signature value. */
+  private declaredElementType(node: ts.ElementAccessExpression): ts.Type | null {
+    const checker = this.lowerer.checker;
+    const receiver = checker.getTypeAtLocation(node.expression);
+    const key = node.argumentExpression;
+    const literal =
+      ts.isStringLiteral(key) || ts.isNumericLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)
+        ? key.text
+        : null;
+    if (literal !== null) {
+      const property = checker.getPropertyOfType(receiver, literal);
+      if (property) return checker.getTypeOfSymbol(property);
+    }
+    const indexes = checker.getIndexInfosOfType(receiver);
+    const index =
+      indexes.find((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0) ?? indexes[0];
+    return index ? index.type : null;
   }
 
   private trusted(node: ts.Expression): boolean {
@@ -609,7 +641,17 @@ export class NarrowingStability {
 
   private computeTrusted(node: ts.Expression): boolean {
     const chain = referenceChain(node);
-    if (chain === null) return true;
+    if (chain === null) {
+      // A computed index whose key is not static (`o[key]`) has no reference
+      // key to match writes and reads against: only the absence of an effect
+      // or store between its guard and the use keeps the narrowing. Other
+      // expressions that do not name a reference (a member read off a call's
+      // result) keep their existing stance.
+      const e = withoutParenthesesTypeWrappers(node);
+      if (ts.isElementAccessExpression(e) && accessName(e) === null)
+        return this.dynamicElementTrusted(e);
+      return true;
+    }
     const program = this.program();
     // A getter answers a fresh value on every read: neither its own result
     // nor anything read through it keeps a narrowing.
@@ -713,6 +755,59 @@ export class NarrowingStability {
     return true;
   }
 
+  /** A computed index (`o[key]`) narrowed by an earlier evaluation of the
+   * same expression: trusted while no call or store between that guard and
+   * this use can replace the entry. Its key has no reference name for
+   * `currentSinceNarrowing` to match, so the earlier guard is found by the
+   * receiver and key spelling instead. */
+  private dynamicElementTrusted(node: ts.ElementAccessExpression): boolean {
+    const receiverKey = referenceKey(node.expression);
+    const key = withoutParenthesesTypeWrappers(node.argumentExpression);
+    if (receiverKey === null || !ts.isIdentifier(key)) return false;
+    const keySymbol = this.lowerer.resolveValueSymbol(key);
+    const boundary = flowBoundary(node);
+    const facts = this.functionFacts(boundary);
+    const useStart = ts.tokenStartOfNode(node);
+    let start = -1;
+    ts.walkPreorder(boundary, (candidate) => {
+      if (candidate !== boundary && isFlowBoundary(candidate)) return "skip";
+      if (candidate === node || !ts.isElementAccessExpression(candidate)) return undefined;
+      if (ts.tokenStartOfNode(candidate) >= useStart) return undefined;
+      // A store target is not a guard: its assignment does not narrow the
+      // entry the way a read in a condition does.
+      const owner = candidate.parent;
+      if (
+        ts.isBinaryExpression(owner) &&
+        owner.left === candidate &&
+        owner.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        owner.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      )
+        return undefined;
+      if (referenceKey(candidate.expression) !== receiverKey) return undefined;
+      const other = withoutParenthesesTypeWrappers(candidate.argumentExpression);
+      if (!ts.isIdentifier(other) || other.text !== key.text) return undefined;
+      if (this.lowerer.resolveValueSymbol(other) !== keySymbol) return undefined;
+      start = Math.max(start, candidate.end);
+      return undefined;
+    });
+    if (start < 0) return false;
+    let end = useStart;
+    for (const loop of facts.loops) {
+      const loopStart = ts.tokenStartOfNode(loop);
+      if (loopStart >= start && loopStart <= useStart && loop.end >= node.end)
+        end = Math.max(end, loop.end);
+    }
+    for (const { node: effect } of between(facts.effects, start, end)) {
+      if (this.isEffect(effect)) return false;
+    }
+    // Any member store or reassignment of the receiver can replace the
+    // entry the guard narrowed.
+    for (const { node: write } of between(facts.writes, start, end)) {
+      if (ts.isPropertyAccessExpression(write) || ts.isElementAccessExpression(write)) return false;
+    }
+    return true;
+  }
+
   private isPlainContainerWrite(write: ts.Expression): boolean {
     if (!ts.isElementAccessExpression(write)) return false;
     const cached = this.plainContainers.get(write);
@@ -726,7 +821,12 @@ export class NarrowingStability {
 
   private constructionOnly(name: string): boolean {
     const program = this.program();
-    return !program.wildcard && !program.mutable.has(name) && !program.accessors.has(name);
+    return (
+      !program.wildcard &&
+      !program.dictionaryStores &&
+      !program.mutable.has(name) &&
+      !program.accessors.has(name)
+    );
   }
 
   /** A binding whose narrowed reads may observe a narrowing that no longer
@@ -855,6 +955,7 @@ export class NarrowingStability {
       wildcard: false,
       conversion: false,
       iteration: false,
+      dictionaryStores: false,
     };
     this.programFacts = facts;
     for (const file of this.files) {
@@ -893,6 +994,17 @@ export class NarrowingStability {
         if (target) {
           forEachWriteTarget(target, (t) => {
             if (ts.isIdentifier(t)) return;
+            // A keyed store can replace any member of a dictionary, even
+            // when its key is a parameter the scan cannot resolve.
+            if (ts.isElementAccessExpression(t)) {
+              const receiver = this.lowerer.checker.getTypeAtLocation(t.expression);
+              if (
+                this.lowerer.checker
+                  .getIndexInfosOfType(receiver)
+                  .some((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0)
+              )
+                facts.dictionaryStores = true;
+            }
             const name = accessName(t);
             if (name === null) {
               if (!this.isPlainContainerWrite(t)) facts.wildcard = true;
@@ -1032,6 +1144,16 @@ export class NarrowingStability {
       if (!CONVERTING_OPERATORS.has(node.operatorToken.kind)) return false;
       return !this.isPrimitive(node.left) || !this.isPrimitive(node.right);
     }
+    if (ts.isElementAccessExpression(node)) {
+      // A literal-key element read is the bracket spelling of a property
+      // read: it runs no code unless the program declares an accessor for
+      // the name (or reflective stores can define one).
+      const name = accessName(node);
+      if (name !== null) {
+        const program = this.program();
+        return program.wildcard || program.accessors.has(name);
+      }
+    }
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const symbol = checker.getSymbolAtLocation(
         ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression,
@@ -1067,8 +1189,20 @@ export class NarrowingStability {
   private isInertLibraryCall(call: ts.CallExpression): boolean {
     if (call.expression.kind === ts.SyntaxKind.SuperKeyword) return false;
     if (call.expression.kind === ts.SyntaxKind.ImportKeyword) return false;
-    if (!this.inertArguments(call.arguments.nodes)) return false;
     const callee = withoutParenthesesTypeWrappers(call.expression);
+    // `Array.isArray(x)` only inspects the value's kind; a non-primitive
+    // argument is not a callback it could run.
+    if (ts.isPropertyAccessExpression(callee)) {
+      const receiver = withoutParenthesesTypeWrappers(callee.expression);
+      if (
+        callee.name.text === "isArray" &&
+        ts.isIdentifier(receiver) &&
+        receiver.text === "Array" &&
+        this.lowerer.isStdlibGlobal(receiver, "Array")
+      )
+        return true;
+    }
+    if (!this.inertArguments(call.arguments.nodes)) return false;
     if (ts.isIdentifier(callee)) {
       if (!INERT_GLOBAL_FUNCTIONS.has(callee.text)) return false;
       if (!this.lowerer.isStdlibGlobal(callee, callee.text)) return false;
@@ -1151,6 +1285,8 @@ interface ProgramFacts {
   conversion: boolean;
   /** The program defines generators or `Symbol.iterator` members. */
   iteration: boolean;
+  /** A keyed store can replace any member of an index-signature value. */
+  dictionaryStores: boolean;
 }
 
 /** A node and the source position at which its evaluation takes effect. */

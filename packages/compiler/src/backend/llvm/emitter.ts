@@ -1365,6 +1365,8 @@ export class LlEmitter {
    * for int32 loop bounds: the ones that keep their name and call the copy
    * and the fallback. Computed on first use. */
   int32Versioned: Set<string> | null = null;
+  /** The small closures the growth budget lets inline (emit-function.ts). */
+  inlineBudgetTargets: Set<string> | null = null;
   localArrayReads = new Map<string, LocalArrayRead>();
   loopArrayBorrows: ReadonlySet<IrStmt> = new Set();
   scalarStringSlices = new Map<string, IrExpr & { kind: "strIntrinsic" }>();

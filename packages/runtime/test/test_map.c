@@ -1118,6 +1118,94 @@ static void test_dense_clone(void) {
   scr_map_release(m);
 }
 
+/* A dense base must stay exactly representable as a double: keys near
+ * -2^53 would otherwise push lo - cushion past -2^53, where the int64
+ * rebuild and the double lookup disagree about a key's slot and clear() can
+ * release a value whose index entry is still reachable. Exercises clear,
+ * delete, iteration and reuse with string values under the RC audit. */
+static void test_dense_exact_base(void) {
+  const double k0 = -9007199254740992.0; /* -2^53 */
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_REF,
+                          ops_of(NULL, NULL, NULL, scr_str_retain_v, scr_str_release_v, NULL, NULL));
+  ScrStr *v0 = S("v0"), *v1 = S("v1"), *v2 = S("v2");
+  scr_map_set_f64_ref(m, k0, scr_str_retain(v0));
+  scr_map_set_f64_ref(m, k0 + 1, scr_str_retain(v1));
+  scr_map_set_f64_ref(m, k0 + 2, scr_str_retain(v2));
+  scr_map_delete_f64(m, k0 + 1);
+  ScrStr *got = scr_map_get_f64_ref(m, k0);
+  check(got == v0, "large negative keys stay readable");
+  scr_str_release(got);
+  got = scr_map_get_f64_ref(m, k0 + 2);
+  check(got == v2, "large negative window end readable");
+  scr_str_release(got);
+  check(!scr_map_has_f64(m, k0 + 1), "deleted large negative key absent");
+  size_t seen = 0;
+  for (double i = scr_map_iter_start(m); i < scr_map_iter_count(m); i = scr_map_iter_skip(m, i + 1)) {
+    if (scr_map_iter_live(m, i)) seen++;
+  }
+  check(seen == 2, "large negative window iteration");
+  scr_map_clear(m);
+  check(scr_map_size(m) == 0, "clear empties the large negative window");
+  check(!scr_map_has_f64(m, k0) && !scr_map_has_f64(m, k0 + 2),
+        "no stale slot survives clear at -2^53");
+  scr_map_set_f64_ref(m, k0, scr_str_retain(v0));
+  got = scr_map_get_f64_ref(m, k0);
+  check(got == v0, "reuse after clear at -2^53");
+  scr_str_release(got);
+  scr_map_release(m);
+
+  /* An odd cushion below -2^53 makes the stored base non-representable as
+   * a double: the integer rebuild and double lookup would pick different
+   * slots, and clear() would release a value whose index entry is still
+   * reachable. 131 keys give cushion 65. */
+  ScrStr *shared = S("shared");
+  ScrMap *w = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_REF,
+                          ops_of(NULL, NULL, NULL, scr_str_retain_v, scr_str_release_v, NULL, NULL));
+  for (int i = 0; i < 131; i++)
+    scr_map_set_f64_ref(w, k0 + (double)i, scr_str_retain(shared));
+  check(scr_map_size(w) == 131, "odd-cushion window size");
+  got = scr_map_get_f64_ref(w, k0);
+  check(got == shared, "odd-cushion window first key");
+  scr_str_release(got);
+  got = scr_map_get_f64_ref(w, k0 + 130);
+  check(got == shared, "odd-cushion window last key");
+  scr_str_release(got);
+  scr_map_clear(w);
+  bool none = scr_map_size(w) == 0;
+  for (int i = 0; i < 131; i++) none &= !scr_map_has_f64(w, k0 + (double)i);
+  check(none, "no stale slot survives clear past -2^53");
+  scr_map_release(w);
+  scr_str_release(shared);
+  scr_str_release(v0);
+  scr_str_release(v1);
+  scr_str_release(v2);
+}
+
+/* A spread wider than the table must be rejected before narrowing: on a
+ * 32-bit target a cast to size_t would truncate 2^53 to a small value and
+ * admit a table that cannot hold the keys. The map must stay correct (it
+ * keeps hashing) for widely separated 64-bit keys. */
+static void test_dense_wide_spread(void) {
+  const double far = 4503599627370496.0; /* 2^52 */
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (double k = -far; k <= far; k += far) scr_map_set_f64_f64(m, k, k / far);
+  check(scr_map_size(m) == 3, "wide spread size");
+  double out = 0;
+  check(scr_map_get_f64_f64(m, -far, &out) && out == -1, "wide spread negative key");
+  check(scr_map_get_f64_f64(m, 0, &out) && out == 0, "wide spread zero key");
+  check(scr_map_get_f64_f64(m, far, &out) && out == 1, "wide spread positive key");
+  check(scr_map_delete_f64(m, 0), "wide spread delete");
+  check(!scr_map_has_f64(m, 0), "wide spread deleted key absent");
+  size_t seen = 0;
+  for (double i = scr_map_iter_start(m); i < scr_map_iter_count(m); i = scr_map_iter_skip(m, i + 1)) {
+    if (scr_map_iter_live(m, i)) seen++;
+  }
+  check(seen == 2, "wide spread iteration");
+  scr_map_clear(m);
+  check(scr_map_size(m) == 0 && !scr_map_has_f64(m, far), "wide spread clear");
+  scr_map_release(m);
+}
+
 int main(void) {
   test_key_bytes();
   test_string_bucket_collisions();
@@ -1136,6 +1224,8 @@ int main(void) {
   test_live_iteration_indices();
   test_small_storage_transitions();
   test_dense_clone();
+  test_dense_exact_base();
+  test_dense_wide_spread();
   test_dense_window();
   test_identity_key_ownership();
   test_identity_scalar_values();

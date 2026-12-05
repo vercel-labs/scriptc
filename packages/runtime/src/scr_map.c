@@ -569,6 +569,11 @@ static ScrMapLookup scr_map_lookup_kind(const ScrMap *m) {
 /* Keys and offsets the direct index can address exactly: integers whose
  * value and distance to the base both fit an int64 (2^53 keeps both exact). */
 #define SCR_MAP_DENSE_EXACT ((double)9007199254740992.0)
+/* The same bound in the integer domain. The table's base is stored as an
+ * int64 and read back as a double by generated code, so a base beyond
+ * +/-2^53 would round and put a key in a different slot than the integer
+ * rebuild path (fill_dense) does. */
+#define SCR_MAP_DENSE_EXACT_INT ((int64_t)9007199254740992)
 
 /* The base key of the direct index: an int64 stored immediately before the
  * table's first slot. A table of n slots occupies n + 2 uint32_t slots. */
@@ -756,15 +761,32 @@ static size_t scr_map_dense_limit(size_t live) {
 /* Choose a table layout for `spread` live key values within `limit` slots:
  * a lower cushion of half the spread (at least one step) lets a window that
  * keeps extending below its minimum insert without rebasing on every key.
- * A spread at the limit leaves no cushion; one beyond it keeps hashing. */
+ * A spread at the limit leaves no cushion; one beyond it keeps hashing.
+ *
+ * The spread arrives as an int64 and is validated before it is narrowed: on
+ * 32-bit targets a cast first would truncate a 64-bit key spread into a
+ * small value and admit a table that cannot hold the keys. The base
+ * (`lo - cushion`) is likewise kept within +/-2^53, where an int64 base is
+ * exactly a double; past that the integer rebuild and the double lookup
+ * would disagree about a key's slot. */
 #define SCR_MAP_DENSE_CUSHION_MIN SCR_MAP_DENSE_STEP
-static bool scr_map_dense_layout(size_t spread, size_t limit, size_t *cushion, size_t *slots) {
-  if (spread >= limit) return false;
-  size_t c = spread / 2;
+static bool scr_map_dense_layout(int64_t spread, size_t limit, int64_t lo, size_t *cushion,
+                                 size_t *slots) {
+  if (spread < 0) return false;
+  if ((uint64_t)spread >= (uint64_t)limit) return false;
+  if ((uint64_t)spread >= (uint64_t)SIZE_MAX) return false;
+  size_t s = (size_t)spread;
+  size_t c = s / 2;
   if (c < SCR_MAP_DENSE_CUSHION_MIN) c = SCR_MAP_DENSE_CUSHION_MIN;
-  if (spread + c > limit) c = limit - spread;
+  if (s + c > limit) c = limit - s;
+  /* Keep base = lo - c within the exactly representable int64 range. */
+  if (lo < -SCR_MAP_DENSE_EXACT_INT) return false;
+  if (lo - (int64_t)c < -SCR_MAP_DENSE_EXACT_INT) {
+    int64_t room = lo + SCR_MAP_DENSE_EXACT_INT;
+    c = room >= 0 ? (size_t)room : 0;
+  }
   *cushion = c;
-  *slots = scr_map_dense_size(spread + c);
+  *slots = scr_map_dense_size(s + c);
   return true;
 }
 
@@ -792,8 +814,9 @@ static __attribute__((noinline)) void scr_map_enter_dense(ScrMap *m, double inco
     if (k < lo) lo = k;
     if (k > hi) hi = k;
   }
-  size_t spread = (size_t)(int64_t)(hi - lo), cushion, slots;
-  if (!scr_map_dense_layout(spread, limit, &cushion, &slots)) return;
+  int64_t spread = (int64_t)(hi - lo);
+  size_t cushion, slots;
+  if (!scr_map_dense_layout(spread, limit, (int64_t)lo, &cushion, &slots)) return;
   scr_mem_free(m->buckets);
   m->buckets = NULL;
   m->nbuckets = 0;
@@ -818,8 +841,9 @@ static __attribute__((noinline)) bool scr_map_rebase_dense(ScrMap *m, double inc
     if (k < lo) lo = k;
     if (k > hi) hi = k;
   }
-  size_t spread = (size_t)(int64_t)(hi - lo), cushion, slots;
-  if (!scr_map_dense_layout(spread, limit, &cushion, &slots)) return false;
+  int64_t spread = (int64_t)(hi - lo);
+  size_t cushion, slots;
+  if (!scr_map_dense_layout(spread, limit, (int64_t)lo, &cushion, &slots)) return false;
   scr_map_dense_alloc(m, slots);
   scr_map_dense_set_base(m, (int64_t)lo - (int64_t)cushion);
   scr_map_fill_dense(m);
@@ -866,8 +890,8 @@ static __attribute__((noinline)) void scr_map_leave_dense(ScrMap *m) {
  * the spread that admits them, so churn cannot flip modes). The append path
  * passes false: it holds a slot of the current direct index. */
 static void scr_map_compact(ScrMap *m, bool reindex) {
-  size_t w = 0, top = 0;
-  int64_t lo = INT64_MAX;
+  size_t w = 0;
+  int64_t top = 0, lo = INT64_MAX;
   uint64_t filter = 0;
   bool dense = m->ndense != 0;
   for (size_t r = 0; r < m->nentries; r++) {
@@ -875,7 +899,7 @@ static void scr_map_compact(ScrMap *m, bool reindex) {
     if (dense) {
       int64_t off = (int64_t)scr_map_slot_to_f64(scr_map_at(m, r)->key) -
                     scr_map_dense_base(m);
-      if (off > top) top = (size_t)off;
+      if (off > top) top = off;
       if (off < lo) lo = off;
     }
     filter |= scr_map_filter_bits(scr_map_hash_at(m, r));
@@ -903,12 +927,14 @@ static void scr_map_compact(ScrMap *m, bool reindex) {
       return;
     }
     size_t limit = scr_map_dense_limit(w);
-    size_t spread = top - (size_t)lo, cushion, slots;
-    if (!scr_map_dense_layout(spread, limit, &cushion, &slots)) {
+    int64_t spread = (int64_t)top - lo;
+    size_t cushion, slots;
+    int64_t new_lo = scr_map_dense_base(m) + lo;
+    if (!scr_map_dense_layout(spread, limit, new_lo, &cushion, &slots)) {
       scr_map_leave_dense(m);
       return;
     }
-    scr_map_dense_set_base(m, scr_map_dense_base(m) + lo - (int64_t)cushion);
+    scr_map_dense_set_base(m, new_lo - (int64_t)cushion);
     if (slots > m->ndense || m->ndense / 8 > slots) scr_map_dense_alloc(m, slots);
   }
   scr_map_fill_dense(m);

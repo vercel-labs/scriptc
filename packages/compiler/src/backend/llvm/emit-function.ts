@@ -125,6 +125,9 @@ function budgetedInlineTargets(emitter: LlEmitter): Set<string> {
     const calleeSites = new Map<string, Map<string, number>>();
     const valueTaken = new Set<string>();
     const callCallees = new Set<IrExpr>();
+    const localClosures = new Map<string, Map<string, string>>();
+    const localAliases = new Map<string, Map<string, string>>();
+    const closureSites = new Map<string, { owner: string; captures: string[] }[]>();
     let totalNodes = 0;
     const site = (caller: string, callee: string): void => {
       let edges = calleeSites.get(caller);
@@ -162,6 +165,9 @@ function budgetedInlineTargets(emitter: LlEmitter): Set<string> {
     for (const fn of emitter.mod.functions) {
       totalNodes += emitter.nodeIndex.nodeCount(fn) ?? 0;
       const localClosure = new Map<string, string>();
+      localClosures.set(fn.name, localClosure);
+      const localAlias = new Map<string, string>();
+      localAliases.set(fn.name, localAlias);
       eachNodeOfKinds(fn, scan, (node, isStatement) => {
         if (isStatement) {
           const stmt = node as IrStmt;
@@ -169,6 +175,9 @@ function budgetedInlineTargets(emitter: LlEmitter): Set<string> {
             const value = stmt.kind === "assign" ? stmt.value : stmt.init;
             if (value !== null && value !== undefined) {
               if (value.kind === "closure") localClosure.set(stmt.localId, value.fnName);
+              // Lowering copies a captured binding into a fresh local before calling through
+              // it; remember the copy so a call on it still names the capture's closure.
+              if (value.kind === "varRef") localAlias.set(stmt.localId, value.localId);
               const name = exprFunctionReference(value);
               if (name !== undefined) valueTaken.add(name);
             }
@@ -192,9 +201,117 @@ function budgetedInlineTargets(emitter: LlEmitter): Set<string> {
             }
           }
         } else {
+          if (expr.kind === "closure") {
+            const sites = closureSites.get(expr.fnName);
+            if (sites === undefined)
+              closureSites.set(expr.fnName, [{ owner: fn.name, captures: expr.captures }]);
+            else sites.push({ owner: fn.name, captures: expr.captures });
+          }
           const name = exprFunctionReference(expr);
           if (name !== undefined && !(expr.kind === "closure" && callCallees.has(expr)))
             valueTaken.add(name);
+        }
+      });
+    }
+    // A call through a captured binding names the lifted function's capture parameter, not a
+    // local of the calling function, so the local map above cannot see it even though the
+    // emitted call checks the closure's code pointer and calls the lifted function directly.
+    // Resolve each capture parameter to the closures the captured bindings hold at every site
+    // that creates the lifted function: a call through it reaches those closures, and the
+    // budget must charge it like any other site.
+    const captureTargets = new Map<string, Map<number, Set<string>>>();
+    const resolveCaptured = (owner: string, localId: string): readonly string[] => {
+      const direct = localClosures.get(owner)?.get(localId);
+      if (direct !== undefined) return [direct];
+      const ownerFn = byName.get(owner);
+      if (ownerFn?.captures !== undefined) {
+        const index = ownerFn.captures.findIndex((capture) => capture.localId === localId);
+        if (index >= 0) {
+          const known = captureTargets.get(owner)?.get(index);
+          if (known !== undefined) {
+            const names: string[] = [];
+            for (const name of known) names.push(name);
+            return names;
+          }
+        }
+      }
+      const none: string[] = [];
+      return none;
+    };
+    for (let round = 0; round < 8; round++) {
+      let changed = false;
+      for (const [lifted, sites] of closureSites) {
+        const captures = byName.get(lifted)?.captures;
+        if (captures === undefined) continue;
+        for (let i = 0; i < captures.length; i++) {
+          const targets = new Set<string>();
+          let resolvable = sites.length !== 0;
+          for (const site of sites) {
+            const captured = site.captures[i];
+            if (captured === undefined) {
+              resolvable = false;
+              break;
+            }
+            const found = resolveCaptured(site.owner, captured);
+            if (found.length === 0) {
+              resolvable = false;
+              break;
+            }
+            for (const name of found) targets.add(name);
+          }
+          if (!resolvable || targets.size === 0) continue;
+          let perFn = captureTargets.get(lifted);
+          const known = perFn?.get(i);
+          if (known !== undefined) {
+            let same = known.size === targets.size;
+            if (same)
+              for (const name of targets)
+                if (!known.has(name)) {
+                  same = false;
+                  break;
+                }
+            if (same) continue;
+          }
+          if (perFn === undefined) captureTargets.set(lifted, (perFn = new Map()));
+          perFn.set(i, targets);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    for (const fn of emitter.mod.functions) {
+      const captures = fn.captures;
+      if (captures === undefined) continue;
+      const localClosure = localClosures.get(fn.name)!;
+      const localAlias = localAliases.get(fn.name);
+      eachNodeOfKinds(fn, scan, (node, isStatement) => {
+        if (isStatement) return;
+        const expr = node as IrExpr;
+        if (expr.kind !== "callValue") return;
+        const callee = expr.callee;
+        if (callee.kind !== "varRef") return;
+        if (localClosure.get(callee.localId) !== undefined) return;
+        let id = callee.localId;
+        let index = -1;
+        for (let hop = 0; hop < 4; hop++) {
+          const aliased = localClosure.get(id);
+          if (aliased !== undefined) {
+            callSites.set(aliased, (callSites.get(aliased) ?? 0) + 1);
+            site(fn.name, aliased);
+            return;
+          }
+          index = captures.findIndex((capture) => capture.localId === id);
+          if (index >= 0) break;
+          const next = localAlias?.get(id);
+          if (next === undefined) return;
+          id = next;
+        }
+        if (index < 0) return;
+        const targets = captureTargets.get(fn.name)?.get(index);
+        if (targets === undefined) return;
+        for (const name of targets) {
+          callSites.set(name, (callSites.get(name) ?? 0) + 1);
+          site(fn.name, name);
         }
       });
     }

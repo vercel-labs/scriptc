@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/closure-chain-captured-bindings.ts"
+ ],
+ "diags": []
+}

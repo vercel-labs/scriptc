@@ -23648,8 +23648,9 @@ export class Lowerer {
     shapes: readonly ParamShape[],
     loc: SrcLoc,
     blame: ts.Node,
+    surplusPrelude?: IrStmt[],
   ): IrExpr[] {
-    return completeArgs(this, argNodes, shapes, loc, blame);
+    return completeArgs(this, argNodes, shapes, loc, blame, undefined, surplusPrelude);
   }
 
   wrappedUndefined(type: IrType, loc: SrcLoc): IrExpr | null {

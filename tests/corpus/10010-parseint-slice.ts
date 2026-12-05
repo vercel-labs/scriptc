@@ -26,3 +26,12 @@ console.log(parseInt("abc".substring(2, 0), 10));
 console.log(parseInt("", 10));
 console.log(p("value=99", 6));
 console.log(q("value=99", 0, 5));
+
+// A substring range that splits an astral pair still follows substring's
+// clamp-and-swap bounds; the fallback must not take slice semantics.
+const astral = "1\u{1f600}2";
+console.log(parseInt(astral.substring(-1, 2), 10));
+console.log(parseInt(astral.substring(2, 0), 10));
+console.log(parseInt(astral.substring(-5, 2), 10));
+console.log(parseInt(astral.substring(3, 1), 10));
+console.log(parseInt(astral.slice(-1, 2), 10));

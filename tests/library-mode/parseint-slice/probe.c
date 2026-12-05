@@ -7,6 +7,7 @@ extern void kp_set_panic_sink(void (*fn)(void *, const uint8_t *, size_t, uint64
 extern void kp_collect(void);
 extern double kp_total(const uint8_t *p, size_t len);
 extern double kp_wide(const uint8_t *p, size_t len);
+extern double kp_astral_split(void);
 
 static void sink(void *ctx, const uint8_t *msg, size_t len, uint64_t addr) {
   (void)ctx; (void)addr;
@@ -18,6 +19,7 @@ int main(void) {
   kp_init();
   printf("total: %.0f\n", kp_total((const uint8_t *)"1,2;3,4;5,6", 11));
   printf("wide: %.0f\n", kp_wide((const uint8_t *)"(42)", 4));
+  printf("astral: %.0f\n", kp_astral_split());
   kp_collect();
   return 0;
 }

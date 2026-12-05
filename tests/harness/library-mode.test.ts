@@ -278,7 +278,7 @@ describe.each(EMISSIONS)("library mode, %s emission", (emission) => {
 
   /* ── K18: parseInt over a slice range in a library ────────────────────── */
   test("K18: parseInt slices parse in place", async () => {
-    const expected = "total: 21\nwide: 42\n";
+    const expected = "total: 21\nwide: 42\nastral: 2\n";
     const plain = await buildLibrary("parseint-slice", emission);
     const plainProbe = buildProbe("parseint-slice", plain.archive, plain.outDir);
     const run = runProbe(plainProbe);

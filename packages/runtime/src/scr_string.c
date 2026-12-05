@@ -3824,7 +3824,10 @@ double scr_parse_int_slice(ScrStr *s, double start, double end, bool substring, 
     size_t to = scr_u16_to_byte_c(s, e, range.start + range.length, &last);
     if (!first && !last) return scr_parse_int_bytes(s->data + from, to - from, radix);
   }
-  ScrStr *piece = scr_str_slice(s, start, end);
+  /* A range that splits a surrogate pair keeps the original bounds only when
+   * they are the method's own: substring clamps negatives to 0 and swaps
+   * start/end, so materialize with the method's semantics, not slice's. */
+  ScrStr *piece = substring ? scr_str_substring(s, start, end) : scr_str_slice(s, start, end);
   double value = scr_parse_int_bytes(piece->data, piece->len, radix);
   scr_str_release(piece);
   return value;

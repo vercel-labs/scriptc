@@ -13,6 +13,7 @@
   },
   "exports": [
     { "export": "total", "symbol": "kp_total", "params": ["string"], "returns": "f64" },
-    { "export": "wide", "symbol": "kp_wide", "params": ["string"], "returns": "f64" }
+    { "export": "wide", "symbol": "kp_wide", "params": ["string"], "returns": "f64" },
+    { "export": "astralSplit", "symbol": "kp_astral_split", "params": [], "returns": "f64" }
   ]
 }

@@ -174,7 +174,7 @@ export function spreadCompletedArgTypes(
   };
   for (const arg of argNodes) {
     if (!ts.isSpreadElement(arg)) {
-      const type = slot >= named ? lowerer.mapTypeOf(lowerer.typeOf(arg)) : null;
+      const type = slot >= named ? (lowerer.mapTypeOf(lowerer.typeOf(arg)) ?? DYN) : null;
       if (!add(type)) return null;
       continue;
     }

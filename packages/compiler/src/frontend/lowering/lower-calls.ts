@@ -15115,24 +15115,60 @@ function lowerObjectMethodCallOn(
           return { type: p.type, mode: "omittable" };
         })
       : target.sig.params;
-  const args = lowerer.completeArgs(call.arguments.nodes, slotParams, locOf(call), call);
-  if (lowerer.overrideBelow(info, method)) {
+  // A call checked against a closed interface whose one implementing class
+  // declares fewer parameters: the class is the interface's storage, but the
+  // call site was checked against the interface's parameter list. Evaluate
+  // the extra arguments (JavaScript evaluates them, then the function
+  // ignores what it does not declare) and call the method with its own
+  // parameters.
+  const closedReceiver =
+    adapted === undefined ? lowerer.closedProtocolType(lowerer.typeOf(access.expression)) : null;
+  const extra =
+    closedReceiver?.kind === "object"
+      ? spreadCompletedArgTypes(lowerer, call.arguments.nodes, slotParams.length)
+      : null;
+  const callArgs =
+    extra !== null && extra.length > 0
+      ? [...slotParams, ...extra.map((type): ParamShape => ({ type, mode: "required" }))]
+      : slotParams;
+  const args = lowerer.completeArgs(call.arguments.nodes, callArgs, locOf(call), call);
+  const invoke = (recv: IrExpr, supplied: IrExpr[]): IrExpr => {
+    if (lowerer.overrideBelow(info, method)) {
+      return reconcileOverloadReturn(lowerer, call, {
+        kind: "virtualCall",
+        className: info.def.name,
+        method,
+        args: [lowerer.upcastTo(recv, info.def.name), ...supplied],
+        type: target.sig.ret,
+        loc: locOf(call),
+      });
+    }
     return reconcileOverloadReturn(lowerer, call, {
-      kind: "virtualCall",
-      className: info.def.name,
-      method,
-      args: [lowerer.upcastTo(receiver, info.def.name), ...args],
+      kind: "call",
+      callee: `%${target.declarer.def.name}.${method}`,
+      args: [lowerer.upcastTo(recv, target.declarer.def.name), ...supplied],
       type: target.sig.ret,
       loc: locOf(call),
     });
-  }
-  return reconcileOverloadReturn(lowerer, call, {
-    kind: "call",
-    callee: `%${target.declarer.def.name}.${method}`,
-    args: [lowerer.upcastTo(receiver, target.declarer.def.name), ...args],
-    type: target.sig.ret,
-    loc: locOf(call),
+  };
+  if (extra === null || extra.length === 0) return invoke(receiver, args);
+  // Evaluate the receiver and every argument exactly once, in source order,
+  // then pass only the parameters the method declares. The closure's hidden
+  // locals carry the resolved values across the argument side effects.
+  const loc = locOf(call);
+  const stmts: IrStmt[] = [];
+  const receiverLocal = lowerer.declareHiddenLocal("%callReceiver", receiver.type);
+  stmts.push({ kind: "varDecl", localId: receiverLocal.id, init: receiver, loc });
+  const saved = args.map((arg) => {
+    const local = lowerer.declareHiddenLocal("%callArg", arg.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: arg, loc: arg.loc });
+    return varRef(local.id, arg.type, arg.loc);
   });
+  const result = invoke(
+    varRef(receiverLocal.id, receiver.type, loc),
+    saved.slice(0, slotParams.length),
+  );
+  return { kind: "seqExpr", stmts, result, type: result.type, loc };
 }
 
 /** A direct call of an abstract method with no implementation below the

@@ -84,7 +84,6 @@ export function executableLinkFeatures(
     ...(assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
-    ...(features.assertInspect ? { assertInspect: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
     ...(features.moduleNamespaceDyn ? { moduleNamespaceDyn: true } : {}),
     ...(features.moduleClass ? { moduleClass: true } : {}),
@@ -121,6 +120,9 @@ export function executableLinkFeatures(
     ...(features.classTestPrototype ? { classTestPrototype: true } : {}),
     ...(features.recordSourceDelete ? { recordSourceDelete: true } : {}),
     ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
+    ...(features.rejectionEvents || features.processEvents || features.nodeIsland
+      ? { rejectionEvents: true }
+      : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),

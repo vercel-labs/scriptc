@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/sibling-declaration-namespace-read/deps/d1-slider.d.ts",
+  "<repo>/tests/corpus/sibling-declaration-namespace-read/main.ts"
+ ],
+ "diags": []
+}

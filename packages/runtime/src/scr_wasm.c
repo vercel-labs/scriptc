@@ -54,6 +54,20 @@
 #include "scr_runtime.h"
 #include "scr_wasm_abi.h"
 
+/* Detected before scr_wasm_jump_win.h: a sanitized Windows build selects the
+ * compiler's builtin jump pair, not the runtime's Win64 one, so the header
+ * must stay out of that build (it defines the same buffer type). */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SCR_WASM_ASAN 1
+#endif
+#endif
+#if !defined(SCR_WASM_ASAN) && defined(__SANITIZE_ADDRESS__)
+#define SCR_WASM_ASAN 1
+#endif
+
+#include "scr_wasm_jump_win.h"
+
 #include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -81,15 +95,6 @@
 #else
 #include <ucontext.h>
 #endif
-#endif
-
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define SCR_WASM_ASAN 1
-#endif
-#endif
-#if !defined(SCR_WASM_ASAN) && defined(__SANITIZE_ADDRESS__)
-#define SCR_WASM_ASAN 1
 #endif
 
 /* Entry points of translated code. */
@@ -358,14 +363,16 @@ typedef void *ScrWasmJmp[5];
 #define SCR_WASM_SETJMP(buf) __builtin_setjmp(buf)
 #define SCR_WASM_LONGJMP(buf) __builtin_longjmp(buf, 1)
 #elif defined(_WIN32)
-typedef jmp_buf ScrWasmJmp;
-#define SCR_WASM_SETJMP(buf) setjmp(buf)
-#define SCR_WASM_LONGJMP(buf) longjmp(buf, 1)
+/* The runtime's own jump pair, which saves and restores every Win64
+ * nonvolatile register (scr_wasm_jump_win.h). */
+#define SCR_WASM_SETJMP(buf) scr_wasm_setjmp_win(buf)
+#define SCR_WASM_LONGJMP(buf) scr_wasm_longjmp_win(buf)
 #else
 typedef sigjmp_buf ScrWasmJmp;
 #define SCR_WASM_SETJMP(buf) sigsetjmp(buf, 0)
 #define SCR_WASM_LONGJMP(buf) siglongjmp(buf, 1)
 #endif
+
 
 typedef struct ScrWasmEntry {
   ScrWasmJmp jmp;
@@ -434,10 +441,26 @@ static void scr_wasm_guard_fiber(uintptr_t frame);
  * (thread or async fiber), read at each outermost export call. */
 _Thread_local uint64_t scr_wasm_stack_limit;
 
+/* Windows knows the running stack's extent too (GetCurrentThreadStackLimits,
+ * in scr_context.c), so the check is armed there as well: without it a
+ * module that recurses past the stack faults on the guard page instead of
+ * trapping. The guard follows the running stack, so the limit is the one for
+ * the thread or fiber this export call runs on. The trap must fire while
+ * there is still room to build the RangeError and unwind to the export's
+ * frame, so the limit sits this much above the runtime's guard reserve. */
+#if defined(_WIN32)
+#define SCR_WASM_STACK_MARGIN ((uint64_t)1 << 20)
+#endif
+
 static void scr_wasm_set_stack_limit(void) {
-#if !defined(_WIN32) && !defined(__wasi__)
+#if !defined(__wasi__)
   if (!scr_stack_guard) scr_stack_guard_init();
+#if defined(_WIN32)
+  if (scr_stack_guard != 0)
+    scr_wasm_stack_limit = (uint64_t)scr_stack_guard + SCR_WASM_STACK_MARGIN;
+#else
   scr_wasm_stack_limit = scr_stack_guard;
+#endif
 #endif
 }
 

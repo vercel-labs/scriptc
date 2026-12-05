@@ -625,13 +625,56 @@ static void scr_rjh_owe(ScrPromise *const *entries, size_t count) {
   scr_rjh_owed_len = need;
 }
 
+/* The owed queue exists only for a program that can register a rejection
+ * listener: process.onRejectionHandled / process.onUnhandledRejection (or
+ * any process-event registration, or a Node island). The compiler emits
+ * scr_rjh_owed_install() from main, and the library initializer, for
+ * exactly those; every other program leaves the ops NULL, no section
+ * references this queue, and the linker drops it. A NULL ops table is
+ * unobservable: without a listener no notification can run, so no listener
+ * throw can owe events. */
+struct ScrRjhOwedOps {
+  bool (*drain)(void);
+  void (*owe)(ScrPromise *const *entries, size_t count);
+  void (*clear)(void);
+};
+
+static bool scr_rjh_owed_drain(void) {
+  while (scr_rjh_owed_head < scr_rjh_owed_len) {
+    ScrPromise *p = scr_rjh_owed[scr_rjh_owed_head++];
+    if (scr_rjh_notify_fn != NULL) scr_rjh_notify_fn(p);
+    scr_promise_release(p);
+    if (scr_exc_pending()) return false;
+  }
+  scr_rjh_owed_head = scr_rjh_owed_len = 0;
+  return true;
+}
+
+static void scr_rjh_owed_clear(void) {
+  for (size_t i = scr_rjh_owed_head; i < scr_rjh_owed_len; i++)
+    scr_promise_release(scr_rjh_owed[i]);
+  scr_rjh_owed_head = scr_rjh_owed_len = 0;
+}
+
+static const ScrRjhOwedOps scr_rjh_owed_impl = {scr_rjh_owed_drain, scr_rjh_owe,
+                                                scr_rjh_owed_clear};
+/* Every thread's entry, and the library initializer, install the hooks, so
+ * the pointer is written while other threads read it. Its value is one
+ * immutable address once installed, and the reads are relaxed atomics. */
+_Atomic(const ScrRjhOwedOps *) scr_rjh_owed_ops = NULL;
+void scr_rjh_owed_install(void) {
+  atomic_store_explicit(&scr_rjh_owed_ops, &scr_rjh_owed_impl, memory_order_relaxed);
+}
+static const ScrRjhOwedOps *scr_rjh_owed_ops_load(void) {
+  return atomic_load_explicit(&scr_rjh_owed_ops, memory_order_relaxed);
+}
+
 /* Drops what no checkpoint delivered (loop exit, context shutdown). */
 static void scr_rjh_clear(void) {
   for (size_t i = scr_rjh_head; i < scr_rjh_len; i++) scr_promise_release(scr_rjh_queue[i]);
   scr_rjh_head = scr_rjh_len = 0;
-  for (size_t i = scr_rjh_owed_head; i < scr_rjh_owed_len; i++)
-    scr_promise_release(scr_rjh_owed[i]);
-  scr_rjh_owed_head = scr_rjh_owed_len = 0;
+  const ScrRjhOwedOps *owed = scr_rjh_owed_ops_load();
+  if (owed) owed->clear();
 }
 
 /* Delivers what was queued since the previous checkpoint. A listener
@@ -642,22 +685,12 @@ static void scr_rjh_clear(void) {
  * overwriting a promise whose delivery is still due. Each entry's
  * reference moves with it into this batch, so a promise is released once. */
 static bool scr_drain_rejection_handled(void) {
-  if (!scr_rjh_pending() && scr_rjh_owed_head == scr_rjh_owed_len) return true;
-  bool ok = true;
   /* Events a recovered throw stopped earlier run first: Node resumes its
    * rejection queue where the handler left off, in the same order. */
-  while (scr_rjh_owed_head < scr_rjh_owed_len) {
-    ScrPromise *p = scr_rjh_owed[scr_rjh_owed_head++];
-    if (scr_rjh_notify_fn != NULL) scr_rjh_notify_fn(p);
-    scr_promise_release(p);
-    if (scr_exc_pending()) {
-      ok = false;
-      break;
-    }
-  }
-  if (scr_rjh_owed_head == scr_rjh_owed_len) scr_rjh_owed_head = scr_rjh_owed_len = 0;
-  if (!ok) return false;
+  const ScrRjhOwedOps *owed = scr_rjh_owed_ops_load();
+  if (owed && !owed->drain()) return false;
   if (!scr_rjh_pending()) return true;
+  bool ok = true;
   ScrPromise **batch = scr_rjh_queue;
   size_t head = scr_rjh_head, len = scr_rjh_len;
   scr_rjh_queue = NULL;
@@ -670,7 +703,8 @@ static bool scr_drain_rejection_handled(void) {
       /* A throwing listener stops delivery here and keeps the rest of the
        * batch for the next drain, so a handler that recovers still sees
        * every event. */
-      scr_rjh_owe(batch + i + 1, len - i - 1);
+      const ScrRjhOwedOps *owed_ops = scr_rjh_owed_ops_load();
+      if (owed_ops) owed_ops->owe(batch + i + 1, len - i - 1);
       ok = false;
       break;
     }
@@ -2804,6 +2838,9 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
    * fiber object — `from` has nothing to record. */
   (void)from;
   SwitchToFiber(*to);
+  /* Back on the stack that switched away: the guard follows the running
+   * stack the way the other platforms' save/restore below does. */
+  scr_stack_guard_follow_current_stack();
 #elif defined(__wasi__)
   (void)from;
   (void)to;
@@ -3498,6 +3535,11 @@ static void scr_trampoline(void) {
   __sanitizer_finish_switch_fiber(scr_current->fake_stack, &ob, &os);
 #endif
   ScrFiber *self = scr_current;
+#ifdef _WIN32
+  /* A fresh fiber runs on its own stack; the guard follows it before any
+   * compiled code checks it. */
+  scr_stack_guard_follow_current_stack();
+#endif
   self->entry(self, self->argpack);
   scr_fiber_finish(self);
   scr_als_prefix_end(self);
@@ -8370,36 +8412,219 @@ bool scr_loop_run(ScrPromise *top_level) {
 SCR_TL bool (*scr_urj_deliver_fn)(ScrPromise *p) = NULL;
 
 #ifdef SCR_PROMISE_REJECT_DYN
-/* Prints a checked-dynamic rejection reason for the default unhandled-
- * rejection report: a boxed native Error as "name: message" and the frames
- * it captured, a string as its text, and a number, boolean, null or
- * undefined by its name. Returns false for any other value, which the
- * report prints as "[object]". */
-static bool scr_unhandled_print_dyn(const ScrDyn *d) {
-  ScrError *error = scr_errdyn_err_of(d);
-  if (error != NULL) {
-    ScrStr *s = scr_error_to_string(error);
-    fwrite(s->data, 1, s->len, stderr);
-    scr_str_release(s);
-    scr_error_report_frames(error);
-    scr_error_release(error);
-    return true;
+/* The reason as Node's default report renders it: the same side-effect-free
+ * rendering the unhandledRejection listener's error carries. Copied here
+ * because the report lives in the promise unit, which the dyn-async unit is
+ * not linked with. */
+static bool scr_rejection_custom_to_string(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    ScrStr *key = scr_str_new("toString", 8);
+    bool found = scr_dyn_typed_ref_class_has(value, key);
+    scr_str_release(key);
+    return found;
   }
-  switch (d->kind) {
-  case SCR_DYN_STR: fwrite(d->v.str->data, 1, d->v.str->len, stderr); return true;
-  case SCR_DYN_NUM: {
-    char buf[32];
-    size_t len = scr_f64_to_str(d->v.num, buf);
-    fwrite(buf, 1, len, stderr);
-    return true;
+  for (const ScrDyn *p = value; p; p = p->prototype)
+    if (p->kind == SCR_DYN_OBJ && scr_dyn_obj_get(p, "toString", 8)) return true;
+  return false;
+}
+
+static ScrStr *scr_rejection_reason_text(const ScrDyn *reason, const ScrDyn *view) {
+  switch (view->kind) {
+  case SCR_DYN_UNDEF: return scr_str_new("undefined", 9);
+  case SCR_DYN_NULL: return scr_str_new("null", 4);
+  case SCR_DYN_SYMBOL: return reason->v.symbol.render(reason->v.symbol.value);
+  case SCR_DYN_ARR: return scr_str_new("[object Array]", 14);
+  case SCR_DYN_PROMISE: return scr_str_new("#<Promise>", 10);
+  case SCR_DYN_BYTES: {
+    const ScrBytes *bytes = reason->v.bytes;
+    const char *tag = bytes->is_data_view ? "DataView"
+                      : bytes->is_buffer   ? "Uint8Array"
+                                           : scr_bytes_elem_name(bytes->elem);
+    ScrStr *parts[3] = {
+      scr_str_new("[object ", 8),
+      scr_str_new(tag, strlen(tag)),
+      scr_str_new("]", 1),
+    };
+    ScrStr *text = scr_str_concat_parts(parts, 3);
+    for (size_t i = 0; i < 3; i++) scr_str_release(parts[i]);
+    return text;
   }
-  case SCR_DYN_BOOL: fputs(d->v.b ? "true" : "false", stderr); return true;
-  case SCR_DYN_NULL: fputs("null", stderr); return true;
-  case SCR_DYN_UNDEF: fputs("undefined", stderr); return true;
-  default: return false;
+  case SCR_DYN_HANDLE: {
+    const ScrDynHandleOps *ops = scr_dyn_handle_ops_of((const ScrDyn *)reason);
+    const char *cls = ops != NULL ? ops->cls : NULL;
+    if (cls == NULL) break;
+    bool tagged = strcmp(cls, "Date") == 0 || strcmp(cls, "RegExp") == 0;
+    ScrStr *parts[3] = {
+      scr_str_new(tagged ? "[object " : "#<", tagged ? 8 : 2),
+      scr_str_new(cls, strlen(cls)),
+      scr_str_new(tagged ? "]" : ">", 1),
+    };
+    ScrStr *text = scr_str_concat_parts(parts, 3);
+    for (size_t i = 0; i < 3; i++) scr_str_release(parts[i]);
+    return text;
+  }
+  case SCR_DYN_OBJ: {
+    if (scr_rejection_custom_to_string(reason) || scr_rejection_custom_to_string(view))
+      return scr_str_new("[object Object]", 15);
+    /* An object created with a NULL prototype has no constructor to name:
+     * Node prints the Object.prototype.toString form. An ordinary object's
+     * implicit prototype is also a NULL pointer here, which still names
+     * Object, so the explicit flag is the answer. */
+    if (reason->kind == SCR_DYN_OBJ && reason->null_proto)
+      return scr_str_new("[object Object]", 15);
+    const char *name = reason->kind == SCR_DYN_OBJ ? scr_dyn_class_name(reason) : NULL;
+    const ScrStr *typed = reason->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_class_name(reason) : NULL;
+    ScrStr *parts[3] = {
+      scr_str_new("#<", 2),
+      typed ? scr_str_new(typed->data, typed->len) : scr_str_new(name ? name : "Object", name ? strlen(name) : 6),
+      scr_str_new(">", 1),
+    };
+    ScrStr *text = scr_str_concat_parts(parts, 3);
+    for (size_t i = 0; i < 3; i++) scr_str_release(parts[i]);
+    return text;
+  }
+  default: return scr_dyn_to_string(view, NULL);
+  }
+}
+
+static ScrStr *scr_urj_reason_text(const ScrDyn *reason) {
+  ScrDyn *view = reason->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(reason)
+                                                   : scr_dyn_retain(reason);
+  if (view == NULL) return NULL;
+  ScrStr *text = scr_rejection_reason_text(reason, view);
+  scr_dyn_release(view);
+  return text;
+}
+
+#endif
+
+#ifndef SCR_PROMISE_REJECT_DYN
+/* A scalar cause as Node's inspect renders it, for the default build (the
+ * checked-dynamic build renders every kind through scr_urj_reason_text).
+ * +1, or NULL for a kind this does not render. */
+static ScrStr *scr_urj_scalar_cause_text(const ScrDyn *cause) {
+  switch (cause->kind) {
+  case SCR_DYN_NULL: return scr_str_new("null", 4);
+  case SCR_DYN_BOOL: return scr_str_new(cause->v.b ? "true" : "false", cause->v.b ? 4 : 5);
+  case SCR_DYN_NUM: return scr_f64_to_scrstr(cause->v.num);
+  default: return NULL;
   }
 }
 #endif
+
+/* The cause Node prints under an Error rejection, when the Error carries
+ * one: "[cause]: <reason>", the reason rendered like any other. */
+static void scr_urj_put_cause(ScrError *error, const char *indent) {
+  ScrDyn *cause = scr_error_cause(error);
+  if (cause == NULL || scr_exc_pending()) {
+    scr_dyn_release(cause);
+    return;
+  }
+  if (cause->kind != SCR_DYN_UNDEF) {
+    fputc('\n', stderr);
+    fputs(indent, stderr);
+    fputs("[cause]: ", stderr);
+    ScrError *inner = scr_errdyn_err_of(cause);
+    if (inner != NULL) {
+      ScrStr *s = scr_error_to_string(inner);
+      fwrite(s->data, 1, s->len, stderr);
+      scr_str_release(s);
+      scr_error_report_frames(inner);
+      scr_error_release(inner);
+    } else {
+#ifdef SCR_PROMISE_REJECT_DYN
+      ScrStr *text = scr_urj_reason_text(cause);
+      if (text != NULL) {
+        fwrite(text->data, 1, text->len, stderr);
+        scr_str_release(text);
+      } else {
+        fputs("#<Object>", stderr);
+      }
+#else
+      /* The default build has no dyn promise unit, but an Error can still
+       * carry a scalar cause: render it as Node's inspect does. */
+      ScrStr *text = scr_urj_scalar_cause_text(cause);
+      if (text != NULL) {
+        fwrite(text->data, 1, text->len, stderr);
+        scr_str_release(text);
+      } else {
+        fputs("#<Object>", stderr);
+      }
+#endif
+    }
+  }
+  scr_dyn_release(cause);
+}
+
+/* An Error rejection prints its own block, as Node does: "name: message",
+ * the frames it captured, and its cause. False when the reason is not an
+ * Error (the report wraps it in UnhandledPromiseRejection instead). */
+static bool scr_urj_puts_error_reason(const ScrPromise *p) {
+  ScrError *error = NULL;
+  bool dyn = false;
+  if (p->payload_kind == SCR_EXC_OBJ && p->payload != NULL && scr_error_is(p->payload))
+    error = p->payload;
+#ifdef SCR_PROMISE_REJECT_DYN
+  else if (scr_promise_payload_is_dyn(p)) {
+    ScrDyn *value = (ScrDyn *)scr_promise_payload_ref(p);
+    if (value != NULL) {
+      error = scr_errdyn_err_of(value);
+      scr_dyn_release(value);
+      dyn = error != NULL;
+    }
+  }
+#endif
+  if (error == NULL) return false;
+  ScrStr *s = scr_error_to_string(error);
+  fwrite(s->data, 1, s->len, stderr);
+  scr_str_release(s);
+  scr_error_report_frames(error);
+  scr_urj_put_cause(error, "  ");
+  if (dyn) scr_error_release(error);
+  fputc('\n', stderr);
+  return true;
+}
+
+/* The reason text of a rejection that is not an Error. Node renders it
+ * without running user code; a checked-dynamic reason goes through the
+ * same helper the unhandledRejection listener's error uses. */
+static void scr_urj_put_reason(const ScrPromise *p) {
+  switch (p->payload_kind) {
+  case SCR_EXC_F64: {
+    char buf[32];
+    size_t len = scr_f64_to_str(p->f64, buf);
+    fwrite(buf, 1, len, stderr);
+    return;
+  }
+  case SCR_EXC_BOOL: fputs(p->b ? "true" : "false", stderr); return;
+  case SCR_EXC_STR:
+    fwrite(((ScrStr *)p->payload)->data, 1, ((ScrStr *)p->payload)->len, stderr);
+    return;
+  default: break;
+  }
+#ifdef SCR_PROMISE_REJECT_DYN
+  if (scr_promise_payload_is_dyn(p)) {
+    ScrDyn *value = (ScrDyn *)scr_promise_payload_ref(p);
+    if (value != NULL) {
+      ScrStr *text = scr_urj_reason_text(value);
+      if (text != NULL) {
+        fwrite(text->data, 1, text->len, stderr);
+        scr_str_release(text);
+      } else {
+        fputs("#<Object>", stderr);
+      }
+      scr_dyn_release(value);
+      return;
+    }
+  }
+#endif
+  if (p->payload_kind == SCR_EXC_OBJ && p->payload == NULL) {
+    /* A rejection with no payload at all (`Promise.reject()`). */
+    fputs("undefined", stderr);
+    return;
+  }
+  fputs("#<Object>", stderr);
+}
 
 /* Unhandled rejections at a completed nextTick/microtask checkpoint:
  * Node prints an error and exits 1 when no listener handles the event.
@@ -8442,40 +8667,17 @@ bool scr_report_unhandled_rejections(void) {
 #endif
         scr_stdout_settle();
         fflush(stdout);
-        fputs("Unhandled promise rejection: ", stderr);
-        switch (p->payload_kind) {
-        case SCR_EXC_F64: {
-          char buf[32];
-          scr_f64_to_str(p->f64, buf);
-          fputs(buf, stderr);
-          break;
+        /* Node's observable format for a rejection nobody handled: an
+         * Error reason prints its own block (name, message, frames,
+         * cause); any other reason is wrapped in the
+         * UnhandledPromiseRejection error whose message names it, with the
+         * reason rendered without running user code. The frames are
+         * scriptc's own. */
+        if (!scr_urj_puts_error_reason(p)) {
+          fputs("UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"", stderr);
+          scr_urj_put_reason(p);
+          fputs("\".\n  code: 'ERR_UNHANDLED_REJECTION'\n", stderr);
         }
-        case SCR_EXC_BOOL: fputs(p->b ? "true" : "false", stderr); break;
-        case SCR_EXC_STR: fputs(((ScrStr *)p->payload)->data, stderr); break;
-        case SCR_EXC_OBJ:
-          /* Error rejections render "name: message" and the frames the
-           * error captured, like the uncaught path. */
-          if (scr_error_is(p->payload)) {
-            ScrStr *s = scr_error_to_string((ScrError *)p->payload);
-            fwrite(s->data, 1, s->len, stderr);
-            scr_str_release(s);
-            scr_error_report_frames((const ScrError *)p->payload);
-            break;
-          }
-          /* fall through */
-        default:
-#ifdef SCR_PROMISE_REJECT_DYN
-          /* A checked-dynamic reason renders like the uncaught path renders
-           * `throw reason`: a boxed native Error as "name: message", a
-           * primitive by its text. */
-          if (p->release_fn == scr_dyn_release_v && p->payload != NULL &&
-              scr_unhandled_print_dyn((const ScrDyn *)p->payload))
-            break;
-#endif
-          fputs("[object]", stderr);
-          break;
-        }
-        fputc('\n', stderr);
       }
     }
     scr_promise_release(p);

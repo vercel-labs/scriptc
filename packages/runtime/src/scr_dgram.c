@@ -2233,9 +2233,23 @@ static void scr_dgram_throw_buffer_size(int err, const char *syscall) {
   scr_str_release(msg);
   scr_str_release(e->name);
   e->name = scr_str_new("SystemError", 11);
+  /* The name is the error's own, as Node's SystemError reports it: a
+   * checked-dynamic view of a plain Error chains to Error.prototype
+   * (name "Error"), so a name that is not the class's marks itself. Node's
+   * SystemError.name is writable and configurable but NOT enumerable, so
+   * Object.keys and JSON.stringify leave it out (the iterator AbortError's
+   * name, by contrast, is enumerable). */
+  e->name_present = true;
+  e->name_enumerable = false;
   scr_error_set_code(e, "ERR_SOCKET_BUFFER_SIZE");
   e->system_errno = uv->value;
   e->system_call = scr_str_new(syscall, strlen(syscall));
+  /* Node's SystemError carries `info` ({ errno, code, message, syscall })
+   * and errno/syscall as own properties; the runtime builds both from the
+   * system fields, and their presence also gives the view Node's
+   * NodeError prototype (constructor.name answers NodeError). */
+  e->system_message = scr_str_new(uv->message, strlen(uv->message));
+  e->system_code = scr_str_new(uv->name, strlen(uv->name));
   scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
 }
 

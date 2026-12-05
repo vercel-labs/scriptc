@@ -1652,8 +1652,15 @@ static void scr_tls_crl_check_chain(ScrTlsSock *t) {
     } else {
       /* The top of the chain has no issuer of its own unless it is the
        * self-signed root, and OpenSSL still checks a root's CRL: a CRL the
-       * root issued may revoke the root itself. */
-      if (!scr_tls_cert_self_signed(cert)) break;
+       * root issued may revoke the root itself. A directly trusted
+       * intermediate is not the end of OpenSSL's walk: its issuer's CRL is
+       * required too, and without the issuer certificate no CRL can be
+       * verified, so the check reports the missing CRL instead of
+       * accepting the certificate. */
+      if (!scr_tls_cert_self_signed(cert)) {
+        missing = true;
+        break;
+      }
       issuer = cert;
     }
     /* OpenSSL's store keeps the first CRL for an issuer name that is
@@ -3227,6 +3234,15 @@ static ScrTlsCli *scr_tls_cli_for(ScrStr *host, bool reject_unauthorized, const 
  * the socket only for a request with the same verification settings and
  * servername, as Node's https getName keys them (a servername that is
  * empty or equal to the host keys like none). +1. */
+/* The ca arrives at the frozen signatures as a pointer and a length; the
+ * length's top bit marks the option as a string. Node's agent key appends
+ * the ca's text, so a string and a Buffer holding the same bytes key the
+ * same pooled socket. */
+static size_t scr_tls_ca_length(size_t tagged_len) {
+  const size_t tag = (size_t)1 << (sizeof(size_t) * 8 - 1);
+  return tagged_len & ~tag;
+}
+
 static ScrStr *scr_tls_pool_key(ScrStr *host, bool reject_unauthorized, const char *ca,
                                 size_t ca_len, ScrStr *servername) {
   uint64_t h = 1469598103934665603ull;
@@ -3242,6 +3258,122 @@ static ScrStr *scr_tls_pool_key(ScrStr *host, bool reject_unauthorized, const ch
     scr_jb_write(&b, servername->data, servername->len);
   }
   return scr_jb_finish(&b);
+}
+
+/* A connection-shape option value in the pool key: strings carry their text,
+ * buffers a hash of their bytes, and arrays each element the same way, so
+ * two requests that differ in one option never share a pooled socket (Node's
+ * getName serializes the same fields). */
+static void scr_tls_key_value(ScrJsonBuf *b, const ScrDyn *v) {
+  if (v == NULL || v->kind == SCR_DYN_UNDEF) return;
+  if (v->kind == SCR_DYN_ARR) {
+    scr_jb_putc(b, 'a');
+    scr_jb_put_number(b, (double)v->v.arr.len);
+    for (size_t i = 0; i < v->v.arr.len; i++) {
+      ScrDyn *item = scr_dyn_arr_at(v, (double)i);
+      scr_jb_putc(b, ':');
+      scr_tls_key_value(b, item);
+      scr_dyn_release(item);
+    }
+    return;
+  }
+  if (v->kind == SCR_DYN_BYTES) {
+    const ScrBytes *bytes = v->v.bytes;
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t *data = bytes->data != NULL ? bytes->data : (const uint8_t *)"";
+    for (size_t i = 0; i < bytes->len; i++) h = (h ^ data[i]) * 1099511628211ull;
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "v%zu:%016llx", bytes->len, (unsigned long long)h);
+    scr_jb_write(b, buf, (size_t)n);
+    return;
+  }
+  ScrStr *text = scr_dyn_string_coerce(v);
+  if (text == NULL) return; /* the exception is pending */
+  scr_jb_putc(b, 's');
+  scr_jb_put_number(b, (double)text->len);
+  scr_jb_putc(b, ':');
+  for (size_t i = 0; i < text->len; i++) scr_jb_putc(b, text->data[i]);
+  scr_str_release(text);
+}
+
+/* A value appended as Node's `name += value` does it: String(value). A
+ * typed reference answers the checked-dynamic value it materializes to. */
+static void scr_tls_key_text(ScrJsonBuf *b, const ScrDyn *v) {
+  ScrDyn *view = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
+  if (view != NULL) v = view;
+  ScrStr *text = scr_dyn_string_coerce(v);
+  if (text != NULL) {
+    scr_jb_write(b, text->data, text->len);
+    scr_str_release(text);
+  }
+  if (view) scr_dyn_release(view);
+}
+
+/* The https request connection-shape options that join the pool key. */
+static ScrStr *scr_tls_key_conn(ScrStr *key, const ScrDyn *rec) {
+  if (rec == NULL || rec->kind != SCR_DYN_OBJ) return key;
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  /* Node's getName keys minVersion/maxVersion and crl; ALPNProtocols is
+   * applied to the connection but is not part of the key, so two requests
+   * that differ only in ALPN share a pooled socket. */
+  static const char *const names[] = {"minVersion", "maxVersion", "crl", NULL};
+  static const char tags[] = {'m', 'x', 'c'};
+  for (size_t i = 0; names[i] != NULL; i++) {
+    const ScrDyn *v = scr_dyn_obj_get(rec, names[i], strlen(names[i]));
+    if (v == NULL || v->kind == SCR_DYN_UNDEF) continue;
+    scr_jb_putc(&b, ':');
+    scr_jb_putc(&b, tags[i]);
+    scr_tls_key_value(&b, v);
+  }
+  /* Node's getName appends the pfx option: String(pfx) for a single value,
+   * and for an array each entry's buf (or the entry) and passphrase (or the
+   * option's), each between colons, so requests whose pfx options differ
+   * never share a pooled socket. */
+  {
+    const ScrDyn *pfx = scr_dyn_obj_get(rec, "pfx", 3);
+    if (pfx != NULL && scr_tls_dyn_truthy(pfx)) {
+      const ScrDyn *pass = scr_dyn_obj_get(rec, "passphrase", 10);
+      ScrDyn *view = pfx->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(pfx) : NULL;
+      const ScrDyn *value = view != NULL ? view : pfx;
+      scr_jb_putc(&b, ':');
+      if (value->kind != SCR_DYN_ARR) {
+        scr_tls_key_text(&b, value);
+      } else {
+        size_t n = (size_t)scr_dyn_arr_len(value);
+        for (size_t i = 0; i < n; i++) {
+          ScrDyn *item = scr_dyn_arr_at(value, (double)i);
+          ScrDyn *itemView =
+              item != NULL && item->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(item) : NULL;
+          const ScrDyn *entry = itemView != NULL ? itemView : item;
+          const ScrDyn *raw = entry;
+          const ScrDyn *pair = pass;
+          if (entry != NULL && entry->kind == SCR_DYN_OBJ) {
+            const ScrDyn *buf = scr_dyn_obj_get(entry, "buf", 3);
+            const ScrDyn *own = scr_dyn_obj_get(entry, "passphrase", 10);
+            if (buf != NULL && scr_tls_dyn_truthy(buf)) raw = buf;
+            if (own != NULL && scr_tls_dyn_truthy(own)) pair = own;
+          }
+          scr_jb_putc(&b, ':');
+          scr_tls_key_text(&b, raw);
+          scr_jb_putc(&b, ':');
+          scr_tls_key_text(&b, pair != NULL ? pair : scr_dyn_undefined());
+          if (itemView) scr_dyn_release(itemView);
+          scr_dyn_release(item);
+        }
+      }
+      if (view) scr_dyn_release(view);
+    }
+  }
+  ScrStr *suffix = scr_jb_finish(&b);
+  if (suffix->len == 0) {
+    scr_str_release(suffix);
+    return key;
+  }
+  ScrStr *joined = scr_str_concat(key, suffix);
+  scr_str_release(suffix);
+  scr_str_release(key);
+  return joined;
 }
 
 /* ── the fetch tunnel through an https:// proxy ───────────────────────
@@ -3518,8 +3650,10 @@ ScrHttpClientReq *scr_https_request(ScrStr *host /*borrowed*/, double port,
                                      ScrStr *path /*borrowed*/, ScrStr *method /*borrowed*/,
                                      double timeout_ms, ScrArr *header_pairs /*borrowed*/,
                                      bool auto_end, bool reject_unauthorized,
-                                     const char *ca /*borrowed, NULL = none*/, size_t ca_len,
+                                     const char *ca /*borrowed, NULL = none*/,
+                                     size_t ca_len_tagged,
                                      ScrClosure *cb /*moves, nullable*/, ScrHttpRespFn fn) {
+  size_t ca_len = scr_tls_ca_length(ca_len_tagged);
   ScrStr *servername = scr_https_take_servername();
   ScrTlsCli *cli = scr_tls_cli_for(host, reject_unauthorized, ca, ca_len, servername);
   ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername);
@@ -3561,9 +3695,11 @@ ScrHttpClientReq *scr_https_request_agent(ScrStr *host /*borrowed*/, double port
                                            ScrStr *path /*borrowed*/, ScrStr *method /*borrowed*/,
                                            double timeout_ms, ScrArr *header_pairs /*borrowed*/,
                                            bool auto_end, bool reject_unauthorized,
-                                           const char *ca /*borrowed, NULL = none*/, size_t ca_len,
+                                           const char *ca /*borrowed, NULL = none*/,
+                                           size_t ca_len_tagged,
                                            const ScrDyn *agent /*borrowed*/,
                                            ScrClosure *cb /*moves, nullable*/, ScrHttpRespFn fn) {
+  size_t ca_len = scr_tls_ca_length(ca_len_tagged);
   ScrStr *servername = scr_https_take_servername();
   ScrTlsCli *cli = scr_tls_cli_for(host, reject_unauthorized, ca, ca_len, servername);
   ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername);
@@ -3804,10 +3940,52 @@ static bool scr_tls_crl_valid(const ScrBytes *crl) {
  * servername) and a client certificate (cert and key). Other tls.connect
  * options fence when they carry a value. */
 static const char *const SCR_HTTPS_REQ_FENCED_OPTIONS[] = {
-  "ALPNProtocols", "checkServerIdentity", "ciphers", "crl", "dhparam", "ecdhCurve",
-  "honorCipherOrder", "maxVersion", "minVersion", "passphrase", "pfx", "secureContext",
-  "secureOptions", "secureProtocol", "session", "sessionIdContext", "sigalgs", NULL,
+  "checkServerIdentity", "ciphers", "ecdhCurve", "passphrase", "pfx", "secureContext",
+  "secureOptions", "secureProtocol", "session", "sigalgs", NULL,
 };
+
+/* Client options OpenSSL ignores on the client side of a request. Node
+ * accepts them and they take part in the agent's pool key (getName), but
+ * they change nothing on the wire: lowering them is accepting the value
+ * and keying it. */
+static const char *const SCR_HTTPS_REQ_INERT_OPTIONS[] = {
+  "dhparam", "honorCipherOrder", "sessionIdContext", NULL,
+};
+
+/* Client-inert options take part in the pool key (Node's getName carries
+ * them even though the client side ignores them): each present one is
+ * appended length-prefixed, so two requests that differ only in one of
+ * them never share a socket. */
+static ScrStr *scr_tls_key_inert(ScrStr *key, const ScrDyn *rec) {
+  if (rec == NULL || rec->kind != SCR_DYN_OBJ) return key;
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  for (size_t i = 0; SCR_HTTPS_REQ_INERT_OPTIONS[i] != NULL; i++) {
+    const char *name = SCR_HTTPS_REQ_INERT_OPTIONS[i];
+    const ScrDyn *v = scr_dyn_obj_get(rec, name, strlen(name));
+    if (v == NULL) continue;
+    const bool present = strcmp(name, "honorCipherOrder") == 0
+                             ? v->kind != SCR_DYN_UNDEF
+                             : scr_tls_dyn_truthy(v);
+    if (!present) continue;
+    ScrStr *text = scr_dyn_string_coerce(v);
+    if (text == NULL) return key; /* the exception is pending */
+    scr_jb_putc(&b, ':');
+    scr_jb_put_number(&b, (double)text->len);
+    scr_jb_putc(&b, ':');
+    for (size_t k = 0; k < text->len; k++) scr_jb_putc(&b, text->data[k]);
+    scr_str_release(text);
+  }
+  ScrStr *suffix = scr_jb_finish(&b);
+  if (suffix->len == 0) {
+    scr_str_release(suffix);
+    return key;
+  }
+  ScrStr *joined = scr_str_concat(key, suffix);
+  scr_str_release(suffix);
+  scr_str_release(key);
+  return joined;
+}
 
 ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool auto_end,
                                         ScrClosure *cb /*moves, nullable*/, ScrHttpRespFn fn,
@@ -3874,8 +4052,89 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   }
   const char *ca_data = scr_tls_ca_data(ca);
   size_t ca_len = ca ? ca->len : 0;
-  ScrTlsCli *cli = scr_tls_cli_for(o.host, reject, ca_data, ca_len, servername);
-  ScrStr *key = scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername);
+  /* Node's client applies ALPNProtocols, minVersion/maxVersion and crl to
+   * the request's connection; the helpers tls.connect uses read and
+   * validate them with the same errors. */
+  int min_version = 12, max_version = 13;
+  if (!scr_tls_versions_dyn(rec, &min_version, &max_version, "https.request")) {
+    if (ca) scr_bytes_release(ca);
+    scr_bytes_release(own_cert);
+    scr_bytes_release(own_key);
+    if (servername != NULL) scr_str_release(servername);
+    scr_http_req_opts_free(&o);
+    if (cb) scr_closure_release(cb);
+    return NULL;
+  }
+  char **alpn = NULL;
+  const ScrDyn *alpn_opt =
+      rec != NULL && rec->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(rec, "ALPNProtocols", 13) : NULL;
+  if (alpn_opt != NULL && alpn_opt->kind != SCR_DYN_UNDEF && !scr_tls_alpn_dyn(alpn_opt, &alpn)) {
+    if (ca) scr_bytes_release(ca);
+    scr_bytes_release(own_cert);
+    scr_bytes_release(own_key);
+    if (servername != NULL) scr_str_release(servername);
+    scr_http_req_opts_free(&o);
+    if (cb) scr_closure_release(cb);
+    return NULL;
+  }
+  ScrBytes *crl = NULL;
+  const ScrDyn *crl_opt =
+      rec != NULL && rec->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(rec, "crl", 3) : NULL;
+  /* null reads as absent, as it does to Node (a falsy crl adds none). An
+   * EMPTY ARRAY is no list at all and is accepted (only arrays of entries
+   * are parsed), exactly as on the tls.connect path. */
+  bool crl_empty_list = false;
+  if (crl_opt != NULL && crl_opt->kind != SCR_DYN_UNDEF && crl_opt->kind != SCR_DYN_NULL) {
+    ScrDyn *crl_plain =
+        crl_opt->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(crl_opt) : NULL;
+    if (crl_opt->kind != SCR_DYN_TYPED_REF || crl_plain != NULL) {
+      const ScrDyn *cv = crl_plain != NULL ? crl_plain : crl_opt;
+      crl_empty_list = cv->kind == SCR_DYN_ARR && cv->v.arr.len == 0;
+      if (!crl_empty_list)
+        crl = cv->kind == SCR_DYN_STR && cv->v.str->len == 0
+                  ? NULL
+                  : scr_tls_pem_dyn(cv, "a https.request 'crl' option", true);
+    }
+    scr_dyn_release(crl_plain);
+    if (!crl_empty_list && (crl == NULL || !scr_tls_crl_valid(crl))) {
+      static const char msg[] = "Failed to parse CRL";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_CRYPTO_OPERATION_FAILED");
+      scr_bytes_release(crl);
+      scr_tls_alpn_free(alpn);
+      if (ca) scr_bytes_release(ca);
+      scr_bytes_release(own_cert);
+      scr_bytes_release(own_key);
+      if (servername != NULL) scr_str_release(servername);
+      scr_http_req_opts_free(&o);
+      if (cb) scr_closure_release(cb);
+      return NULL;
+    }
+  }
+  ScrTlsCli *cli =
+      scr_tls_cli_new2(o.host, reject, ca_data, ca_len, scr_tls_crl_data(crl),
+                       crl != NULL ? crl->len : 0, false);
+  scr_bytes_release(crl);
+  if (servername != NULL) scr_tls_cli_set_servername(cli, servername);
+  if (alpn != NULL) {
+    cli->alpn = alpn; /* moves */
+    alpn = NULL;
+    mbedtls_ssl_conf_alpn_protocols(&cli->conf, (const char **)cli->alpn);
+  }
+  if (!scr_tls_conf_versions(&cli->conf, min_version, max_version)) {
+    scr_tls_opt_fence("https.request", "maxVersion",
+                      "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering");
+    scr_tls_cli_free(cli);
+    if (ca) scr_bytes_release(ca);
+    scr_bytes_release(own_cert);
+    scr_bytes_release(own_key);
+    if (servername != NULL) scr_str_release(servername);
+    scr_http_req_opts_free(&o);
+    if (cb) scr_closure_release(cb);
+    return NULL;
+  }
+  ScrStr *key = scr_tls_key_conn(
+      scr_tls_key_inert(scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername), rec),
+      rec);
   if (own_cert != NULL) {
     /* Node's agent keys pooled sockets by the client certificate too */
     scr_tls_cli_set_own(cli, own_cert, own_key);
@@ -5267,12 +5526,24 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
       }
       if (strcmp(e.key, "crl") == 0) {
         /* Node parses the option whatever its shape: an empty string or
-         * Buffer is a parse failure, not "no CRL". */
+         * Buffer is a parse failure, not "no CRL". An EMPTY ARRAY is no
+         * list at all and is accepted (only arrays of entries are parsed). */
         scr_bytes_release(crl);
-        crl = v->kind == SCR_DYN_STR && v->v.str->len == 0
-                  ? NULL
-                  : scr_tls_pem_dyn(v, "a tls.connect 'crl' option", true);
-        if (crl == NULL || !scr_tls_crl_valid(crl)) {
+        crl = NULL;
+        ScrDyn *plain = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
+        bool empty_list = false;
+        if (v->kind == SCR_DYN_TYPED_REF && plain == NULL) {
+          ok = false;
+        } else {
+          const ScrDyn *cv = plain != NULL ? plain : v;
+          empty_list = cv->kind == SCR_DYN_ARR && cv->v.arr.len == 0;
+          if (!empty_list)
+            crl = cv->kind == SCR_DYN_STR && cv->v.str->len == 0
+                      ? NULL
+                      : scr_tls_pem_dyn(cv, "a tls.connect 'crl' option", true);
+        }
+        scr_dyn_release(plain);
+        if (!empty_list && (crl == NULL || !scr_tls_crl_valid(crl))) {
           static const char msg[] = "Failed to parse CRL";
           scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1,
                                    "ERR_CRYPTO_OPERATION_FAILED");

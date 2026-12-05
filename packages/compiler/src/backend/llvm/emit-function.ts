@@ -7,8 +7,18 @@ import {
   boxSlotCount,
   mentionsSuspension,
 } from "./emitter.js";
-import { type IrFunction, type IrModule, type IrType, isRefCounted, typeKey } from "../../ir/ir.js";
+import {
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrStmt,
+  type IrType,
+  isRefCounted,
+  typeKey,
+} from "../../ir/ir.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
+import { eachNodeOfKinds } from "../../ir/node-index.js";
+import { exprFunctionReference, FUNCTION_REFERENCE_KINDS } from "../../ir/function-references.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { jsImmediates } from "./jsval.js";
 import { textOfPart } from "../../text-parts.js";
@@ -90,6 +100,134 @@ function versionedNames(mod: IrModule): Set<string> {
     if (at > 0) names.add(fn.name.slice(0, at));
   }
   return names;
+}
+
+/** The small closures that may inline under a module-wide growth budget.
+ *
+ * alwaysinline ignores the cost model, so a chain of closure bodies could
+ * duplicate without bound. This pays for each candidate's
+ * copies (call sites, less one when inlining can drop the body) and marks
+ * the cheapest until the module's inlining growth reaches 0.4% of its
+ * nodes. Bodies called only through values whose address is kept are
+ * charged for every site; a body whose only use is the call itself is
+ * free, since inlining moves it rather than copying it. */
+function budgetedInlineTargets(emitter: LlEmitter): Set<string> {
+  let chosen = emitter.inlineBudgetTargets;
+  if (chosen === null) {
+    const scan = emitter.nodeIndex.scan([
+      ...FUNCTION_REFERENCE_KINDS,
+      "call",
+      "callValue",
+      "assign",
+      "varDecl",
+    ]);
+    const callSites = new Map<string, number>();
+    const calleeSites = new Map<string, Map<string, number>>();
+    const valueTaken = new Set<string>();
+    const callCallees = new Set<IrExpr>();
+    let totalNodes = 0;
+    const site = (caller: string, callee: string): void => {
+      let edges = calleeSites.get(caller);
+      if (edges === undefined) calleeSites.set(caller, (edges = new Map()));
+      edges.set(callee, (edges.get(callee) ?? 0) + 1);
+    };
+    const byName = new Map(emitter.mod.functions.map((fn) => [fn.name, fn]));
+    const smallClosure = (name: string): boolean => {
+      const fn = byName.get(name);
+      return (
+        fn !== undefined &&
+        fn.captures !== undefined &&
+        !fn.async &&
+        !fn.generator &&
+        (emitter.nodeIndex.nodeCount(fn) ?? Infinity) <= 120
+      );
+    };
+    const expandedMemo = new Map<string, number>();
+    const expanded = (name: string, visiting: Set<string>): number => {
+      const known = expandedMemo.get(name);
+      if (known !== undefined) return known;
+      if (visiting.has(name)) return 0;
+      // A chain this deep is charged in full rather than followed.
+      if (visiting.size > 64) return 1 << 20;
+      visiting.add(name);
+      const self = byName.get(name);
+      let nodes = self === undefined ? 0 : (emitter.nodeIndex.nodeCount(self) ?? 0);
+      for (const [callee, count] of calleeSites.get(name) ?? [])
+        if (smallClosure(callee)) nodes += count * expanded(callee, visiting);
+      visiting.delete(name);
+      const bounded = Math.min(nodes, 1 << 20);
+      expandedMemo.set(name, bounded);
+      return bounded;
+    };
+    for (const fn of emitter.mod.functions) {
+      totalNodes += emitter.nodeIndex.nodeCount(fn) ?? 0;
+      const localClosure = new Map<string, string>();
+      eachNodeOfKinds(fn, scan, (node, isStatement) => {
+        if (isStatement) {
+          const stmt = node as IrStmt;
+          if (stmt.kind === "assign" || stmt.kind === "varDecl") {
+            const value = stmt.kind === "assign" ? stmt.value : stmt.init;
+            if (value !== null && value !== undefined) {
+              if (value.kind === "closure") localClosure.set(stmt.localId, value.fnName);
+              const name = exprFunctionReference(value);
+              if (name !== undefined) valueTaken.add(name);
+            }
+          }
+          return;
+        }
+        const expr = node as IrExpr;
+        if (expr.kind === "call") {
+          callSites.set(expr.callee, (callSites.get(expr.callee) ?? 0) + 1);
+        } else if (expr.kind === "callValue") {
+          const callee = expr.callee;
+          if (callee.kind === "closure") {
+            callCallees.add(callee);
+            callSites.set(callee.fnName, (callSites.get(callee.fnName) ?? 0) + 1);
+            site(fn.name, callee.fnName);
+          } else if (callee.kind === "varRef") {
+            const name = localClosure.get(callee.localId);
+            if (name !== undefined) {
+              callSites.set(name, (callSites.get(name) ?? 0) + 1);
+              site(fn.name, name);
+            }
+          }
+        } else {
+          const name = exprFunctionReference(expr);
+          if (name !== undefined && !(expr.kind === "closure" && callCallees.has(expr)))
+            valueTaken.add(name);
+        }
+      });
+    }
+    const candidates: { name: string; cost: number }[] = [];
+    for (const fn of emitter.mod.functions) {
+      const nodes = emitter.nodeIndex.nodeCount(fn);
+      if (
+        nodes === undefined ||
+        nodes > 120 ||
+        fn.captures === undefined ||
+        fn.async ||
+        fn.generator
+      )
+        continue;
+      const sites = callSites.get(fn.name) ?? 0;
+      const copies = sites - (valueTaken.has(fn.name) ? 0 : 1);
+      if (copies > 0 && sites > 0)
+        candidates.push({ name: fn.name, cost: copies * expanded(fn.name, new Set()) });
+    }
+    candidates.sort((a, b) => a.cost - b.cost || (a.name < b.name ? -1 : 1));
+    // Small programs keep room for a few closures; large ones scale with the
+    // module so growth stays under half a percent of its nodes.
+    const budget = Math.max(60, Math.floor(totalNodes * 0.004));
+    chosen = new Set();
+    let spent = 0;
+    for (const candidate of candidates) {
+      if (spent + candidate.cost > budget) continue;
+      chosen.add(candidate.name);
+      spent += candidate.cost;
+    }
+    emitter.inlineBudgetTargets = chosen;
+  }
+  return chosen;
 }
 
 /** The names the module's versions split, computed once. */
@@ -912,7 +1050,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     fn.captures !== undefined &&
     !fn.async &&
     !fn.generator &&
-    (emitter.nodeIndex.nodeCount(fn) ?? Infinity) <= 120
+    (emitter.nodeIndex.nodeCount(fn) ?? Infinity) <= 120 &&
+    budgetedInlineTargets(emitter).has(fn.name)
   )
     attrs = `alwaysinline ${attrs}`;
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;

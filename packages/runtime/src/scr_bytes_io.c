@@ -4323,11 +4323,13 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
       /* stringToFlags over options.flag (a falsy value is the 'w' default),
        * then parseFileMode over options.mode — Node's openSync order. */
       ScrDyn *flag = scr_fs_cb_option(object, "flag");
-      bool ok = scr_fs_cb_open_bits(flag && scr_dyn_truthy(flag) ? flag : NULL, "w", &bits);
+      bool ok = !scr_exc_pending() &&
+                scr_fs_cb_open_bits(flag && scr_dyn_truthy(flag) ? flag : NULL, "w", &bits);
       scr_dyn_release(flag);
       if (ok) {
         ScrDyn *mode_value = scr_fs_cb_option(object, "mode");
-        ok = scr_fs_parse_file_mode(mode_value, "mode", true, 0666, &mode);
+        ok = !scr_exc_pending() &&
+             scr_fs_parse_file_mode(mode_value, "mode", true, 0666, &mode);
         scr_dyn_release(mode_value);
       }
       if (!ok) {
@@ -4340,12 +4342,24 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
   }
   ScrDyn *encoding = options->kind == SCR_DYN_STR ? scr_dyn_retain((ScrDyn *)options)
                                                   : scr_fs_cb_option(options, "encoding");
-  ScrStr *codec = encoding && encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str)
-                                                            : scr_str_new("utf8", 4);
+  if (encoding == NULL) {
+    /* The encoding member's read threw: no open, so the path is untouched. */
+    if (path) scr_str_release(path);
+    return NULL;
+  }
+  ScrStr *codec = encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str)
+                                                : scr_str_new("utf8", 4);
   ScrBytes *bytes = scr_fs_write_data_bytes(data, encoding, codec);
   scr_str_release(codec);
   scr_dyn_release(encoding);
   if (!bytes) {
+    if (path) scr_str_release(path);
+    return NULL;
+  }
+  if (!descriptor && scr_exc_pending()) {
+    /* An option member read above threw: the call fails before the open
+     * truncates the file. */
+    scr_bytes_release(bytes);
     if (path) scr_str_release(path);
     return NULL;
   }

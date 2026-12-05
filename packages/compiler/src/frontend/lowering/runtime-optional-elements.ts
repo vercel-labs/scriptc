@@ -54,6 +54,11 @@ export interface ElementStateHost {
    * RegExpMatchArray: a match result whose non-participating capture
    * groups read as undefined. */
   regexMatchArray?(node: ts.Expression): boolean;
+  /** The parameter symbol `node` names, when it is a parameter reference. */
+  parameterOf?(node: ts.Expression): ts.Symbol | null;
+  /** The callee's parameter symbol filled by argument `index`, when the
+   * call has a known signature and that is not a rest parameter. */
+  parameterAt?(call: ts.CallExpression | ts.NewExpression, index: number): ts.Symbol | null;
   /** `node` is a dynamic value (`any`, `unknown`, `unknown[]`): when it is
    * a live view of a native array, a store through it writes that array's
    * storage. */
@@ -151,6 +156,10 @@ export class ArrayElementStates {
   /** Facts of arrays owned by one storage slot. */
   private readonly undefinedOwners = new Set<ts.Symbol>();
   private readonly holeyOwners = new Set<ts.Symbol>();
+  /** What a call passed into one of a callee's parameters: reads through
+   * the parameter see the arguments' undefined values and holes, without
+   * making the fact a property of every array with that element ABI. */
+  private readonly parameterContents = new Map<ts.Symbol, Contents>();
 
   /** Generic arrays whose elements the arrays of an owning slot were built
    * from (`const ys = xs.slice()` in a generic function), by what the slot's
@@ -507,6 +516,11 @@ export class ArrayElementStates {
           const fromInitializer = this.contents(source, visited);
           if (fromInitializer !== null) contents = orContents(contents, fromInitializer);
         }
+      }
+      const parameter = this.host.parameterOf?.(e) ?? null;
+      if (parameter !== null) {
+        const fact = this.parameterContents.get(parameter);
+        if (fact !== undefined) contents = orContents(contents, fact);
       }
     }
     return contents;
@@ -991,6 +1005,31 @@ export class ArrayElementStates {
           this.addUndefined(this.host.restKeys(node))
         )
           changed = true;
+    // A call passes an array value into a parameter: reads through that
+    // parameter can see the argument's undefined elements and holes. The
+    // fact belongs to the parameter, not to its element ABI, so a regex
+    // match array reaches the callee's checked reads without widening every
+    // array of the same element type.
+    if (this.host.parameterAt !== undefined) {
+      const arguments_ = node.arguments?.nodes ?? [];
+      for (let i = 0; i < arguments_.length; i++) {
+        const arg = arguments_[i]!;
+        if (ts.isSpreadElement(arg)) continue;
+        const passed = this.contents(arg);
+        if (passed === null || (!passed.undefined && !passed.holes)) continue;
+        const parameter = this.host.parameterAt(node, i);
+        if (parameter === null) continue;
+        const known = this.parameterContents.get(parameter) ?? NOTHING;
+        if ((passed.undefined && !known.undefined) || (passed.holes && !known.holes)) {
+          this.parameterContents.set(parameter, {
+            undefined: known.undefined || passed.undefined,
+            holes: known.holes || passed.holes,
+          });
+          changed = true;
+          this.host.changed?.(parameter);
+        }
+      }
+    }
     if (this.record(node)) changed = true;
     if (this.scanGenericCall(node)) changed = true;
     const callee = withoutParenthesesTypeWrappers(node.expression);

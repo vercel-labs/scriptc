@@ -14580,6 +14580,11 @@ export class Lowerer {
     // array. Both are fixed facts of the node, so each query is remembered.
     const constInitializers = new WeakMap<ts.Node, ts.Expression | null>();
     const regexMatchArrays = new WeakMap<ts.Node, boolean>();
+    const parameterSymbols = new WeakMap<ts.Node, ts.Symbol | null>();
+    const callParameters = new WeakMap<
+      ts.CallExpression | ts.NewExpression,
+      readonly ts.Symbol[] | null
+    >();
     const elementStates = new ArrayElementStates({
       isDynamicArray: (node) => {
         const type = typeOrNull(node);
@@ -14621,6 +14626,34 @@ export class Lowerer {
         }
         regexMatchArrays.set(node, match);
         return match;
+      },
+      parameterOf: (node) => {
+        if (!ts.isIdentifier(node)) return null;
+        if (parameterSymbols.has(node)) return parameterSymbols.get(node) ?? null;
+        const symbol = panicSafe(() => this.checker.getSymbolAtLocation(node), undefined);
+        const declaration = symbol?.valueDeclaration;
+        const parameter =
+          symbol !== undefined && declaration !== undefined && ts.isParameter(declaration)
+            ? symbol
+            : null;
+        parameterSymbols.set(node, parameter);
+        return parameter;
+      },
+      parameterAt: (call, index) => {
+        let parameters = callParameters.get(call);
+        if (parameters === undefined) {
+          const signature = panicSafe(() => this.checker.getResolvedSignature(call), undefined);
+          parameters = signature === undefined ? null : signature.getParameters();
+          callParameters.set(call, parameters);
+        }
+        if (parameters === null || index >= parameters.length) return null;
+        const parameter = parameters[index]!;
+        const declaration = parameter.valueDeclaration;
+        return declaration !== undefined &&
+          ts.isParameter(declaration) &&
+          !declaration.dotDotDotToken
+          ? parameter
+          : null;
       },
       arrayKeys: arrayKeysOf,
       instanceTyped: (node) => {

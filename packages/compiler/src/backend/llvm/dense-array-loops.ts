@@ -45,7 +45,7 @@ import { everyExpr, everyExprChild, everyStmtChild, everyStmtList } from "../../
 import type { IntegerCountedForLoop, IntegerPairedForLoop } from "../../ir/integer-loops.js";
 import type { LlvmEmitterContext } from "./expr-context.js";
 import { loadArrCount, SCR_ARR_FIELD } from "./common.js";
-import { emitCountedLoopLimit, emitStartIntegerTest } from "./counted-loops.js";
+import { emitCountedLoopLimitChecked, emitStartIntegerTest } from "./counted-loops.js";
 
 export const INT32_MAX = 2147483647;
 
@@ -501,10 +501,9 @@ export function matchDenseArrayLoop(
     shape.limit === undefined
       ? { declared: new Set<string>(), guarded: new Set<string>() }
       : counterCursors(loop, shape.limit, locals);
-  const cursors = new Set<string>([
-    ...cursorFacts.declared,
-    ...(shape.start === undefined ? [] : cursorFacts.guarded),
-  ]);
+  const cursors = new Set<string>();
+  for (const id of cursorFacts.declared) cursors.add(id);
+  if (shape.start !== undefined) for (const id of cursorFacts.guarded) cursors.add(id);
   const cursorGuards = new Set<string>();
   const cursorIndexes = new Set<string>();
   /** A counter access on a double-slot array: the fast copy's counter can
@@ -680,11 +679,15 @@ export function matchDenseArrayLoop(
   // A shape the ordinary lowering does not version (a guarded counted loop,
   // or an unproven start) earns its copy only by removing element checks.
   // Reference and boolean slots keep the base emission untouched.
-  if (
-    (shape.fromFallback === true || shape.start !== undefined) &&
-    ![...arrays.keys()].some((id) => doubleSlots(id))
-  )
-    return null;
+  if (shape.fromFallback === true || shape.start !== undefined) {
+    let doubleCovered = false;
+    for (const id of arrays.keys())
+      if (doubleSlots(id)) {
+        doubleCovered = true;
+        break;
+      }
+    if (!doubleCovered) return null;
+  }
   // Each guarded store's read must be one the fast copy proves present.
   for (const { arr, index } of guards)
     if (
@@ -704,7 +707,11 @@ export function matchDenseArrayLoop(
     range: { min: shape.range.min, max: Math.min(shape.range.max, INT32_MAX - 1) },
     pair: shape.pair ?? null,
     provenIndexes,
-    numericMax: new Map([...numericMax].filter(([id]) => arrays.has(id))),
+    numericMax: (() => {
+      const covered = new Map<string, number>();
+      for (const [id, max] of numericMax) if (arrays.has(id)) covered.set(id, max);
+      return covered;
+    })(),
     ranges: provenRanges,
     start: shape.start ?? null,
     cursorGuards,
@@ -752,10 +759,13 @@ export function emitDenseLoopGuard(host: LlvmEmitterContext, loop: DenseArrayLoo
   }
   if (loop.length === null) {
     // A limit at or below the start runs no pass, and passes the test.
-    const limit = emitCountedLoopLimit(host, loop.limit!);
+    const converted = emitCountedLoopLimitChecked(host, loop.limit!);
+    const limit = converted.limit;
     const small = B.tmp();
     B.line(`${small} = icmp sle i64 ${limit}, ${INT32_MAX}`);
-    let valid = small;
+    const finite = B.tmp();
+    B.line(`${finite} = and i1 ${small}, ${converted.ok}`);
+    let valid = finite;
     let startInteger: string | null = null;
     if (loop.start !== null) {
       // An unproven start holds any double: require an exact int32 that is

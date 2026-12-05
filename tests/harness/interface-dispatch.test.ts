@@ -71,18 +71,19 @@ describe("interface method dispatch", () => {
   test("calls through an interface reach the implementing methods with typed values", async () => {
     const llvm = await emittedLlvm("direct", shapes(""));
     const run = bodies(llvm, "sc_bf_run");
-    expect(run).toMatch(/(?:call|invoke) double @sc_bf__x25_dyn_class_protocol_\d+/);
+    expect(run).toMatch(/(?:call|invoke) double @sc_bf__x25_union_call_/);
     expect(run).not.toContain("@scr_dyn_call");
     expect(run).not.toContain("@sc_bf__x25_dyn_class_property_");
-    const dispatch = llvm.slice(llvm.indexOf("; %dyn.class.protocol.0"));
+    // No untyped source: the interface's values are exactly the two
+    // compiled classes, so its storage is their native union and the call
+    // dispatches on the tag with no checked fallback.
+    const dispatch = llvm.slice(llvm.indexOf("; %union.call."));
     expect(dispatch).toMatch(
       /call double @sc_bf__x25_Circle_scale(?:\.\w+)?\(ptr [^,]+, (?:double|i32)/,
     );
     expect(dispatch).toMatch(
       /call double @sc_bf__x25_Rect_scale(?:\.\w+)?\(ptr [^,]+, (?:double|i32)/,
     );
-    // No untyped source: the program proves the checked fallback unreachable,
-    // so the dispatch has no fallback function at all.
     expect(llvm).not.toMatch(/@sc_bf__x25_dyn_class_protocol_fallback_0/);
   });
 
@@ -97,7 +98,7 @@ describe("interface method dispatch", () => {
 console.log(sum([circle, new Rect(1)]));`),
     );
     const sum = bodies(llvm, "sc_bf_sum");
-    expect(sum).toMatch(/(?:call|invoke) double @sc_bf__x25_dyn_class_protocol_\d+/);
+    expect(sum).toMatch(/(?:call|invoke) double @sc_bf__x25_union_call_/);
     expect(sum).not.toContain("@scr_dyn_iterator");
     expect(sum).not.toContain("@sc_bf__x25_dyn_class_computed_");
   });
@@ -152,7 +153,7 @@ console.log(run(untyped, 5));`),
 }
 console.log(sum([circle, new Rect(1)]));`),
     );
-    expect(bodies(lent, "sc_bf_sum")).not.toContain("@scr_dyn_retain_v");
+    expect(bodies(lent, "sc_bf_sum")).not.toMatch(/@sc_(?:dyn_retain_v|cretain)/);
     // A method that can empty the array keeps the owned element read.
     const owned = await emittedLlvm(
       "owned",
@@ -171,7 +172,8 @@ function sum(list: Shape[]): number {
 }
 console.log(sum(kept));`),
     );
-    expect(bodies(owned, "sc_bf_sum")).toContain("@scr_dyn_retain_v");
+    expect(bodies(owned, "sc_bf_sum")).toMatch(/@sc_cretain\./);
+    expect(bodies(owned, "sc_bf_sum")).not.toContain("@scr_dyn_retain_v");
   });
 
   test("a method an instance can replace keeps the checked dynamic call", async () => {
@@ -212,4 +214,53 @@ console.log(run(method, 3), run(callback, 3));
   // checked fallback must stay or the callback call becomes a TypeError.
   expect(llvm).toMatch(/@sc_bf__x25_dyn_class_protocol_fallback_0/);
   expect(bodies(llvm, "sc_bf_run")).toMatch(/dyn_class_protocol/);
+});
+
+test("a single-implementation interface stores its class without a union", async () => {
+  const llvm = await emittedLlvm(
+    "single-implementation",
+    `interface Single {
+  next(n: number): number;
+}
+class Only implements Single {
+  next(n: number): number {
+    return n + 1;
+  }
+}
+function go(s: Single): number {
+  return s.next(1);
+}
+console.log(go(new Only()));
+`,
+  );
+  const go = bodies(llvm, "sc_bf_go");
+  expect(go).toContain("@sc_bf__x25_Only_next");
+  expect(go).not.toMatch(/union_call|dyn_class_protocol/);
+});
+
+test("an interface-typed callback handed to an untyped callee keeps the checked view", async () => {
+  const llvm = await emittedLlvm(
+    "callback-escape",
+    `interface Op {
+  run(): number;
+}
+class A implements Op {
+  run(): number {
+    return 1;
+  }
+}
+function handler(op: Op): number {
+  return op.run();
+}
+function anyApi(cb: (x: any) => void): void {
+  void cb;
+}
+anyApi(handler);
+console.log(handler(new A()));
+`,
+  );
+  // The callee can invoke handler with a value this program never checks,
+  // so Op cannot be stored as the native class union.
+  expect(llvm).toMatch(/dyn_class_protocol/);
+  expect(bodies(llvm, "sc_bf_handler")).toMatch(/dyn_class_protocol/);
 });

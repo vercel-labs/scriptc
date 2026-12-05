@@ -2392,6 +2392,11 @@ export interface TypeMapperCtx {
   /** Live class protocols retain identity and receiver dispatch rather than
    * copying an instance into an unrelated record layout. */
   classImplementedProtocol?: (type: ts.Type) => boolean;
+  /** A closed class protocol's native storage: the union of the program
+   * classes every value of the interface can be. Null when the interface is
+   * not closed (a value outside those classes may reach it), so the live
+   * checked-dynamic view is kept. */
+  closedProtocol?: (type: ts.Type) => IrType | null;
   /** The implementation's class declaration for a class the checker declares
    * in a project declaration that has a runtime sibling (`lib.d.ts` beside
    * `lib.js`): the lowering compiles that JavaScript class, so its instance
@@ -12690,7 +12695,13 @@ function mapRecordTypeInner(
   const computed = widened.isIntersectionType() || isMappedShape(widened);
   {
     const props = checker.getPropertiesOfType(widened);
-    if (!declaredLayout && ctx.classImplementedProtocol?.(widened)) return DYN;
+    if (!declaredLayout && ctx.classImplementedProtocol?.(widened)) {
+      // A closed interface's values are exactly instances of a known set of
+      // program classes: store them as that native union instead of a
+      // checked-dynamic view. Other class protocols keep the live view.
+      const closed = ctx.closedProtocol?.(widened);
+      return closed ?? DYN;
+    }
     // Symbol-keyed records use the checked object's descriptor table. A
     // checker-internal __@ name is not a string field in a native struct.
     if (props.some((property) => ts.symbolName(property).startsWith("__@"))) return DYN;

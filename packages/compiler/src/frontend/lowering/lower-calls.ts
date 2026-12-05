@@ -15215,7 +15215,14 @@ function lowerUnionObjectMethodCall(
     if (found.sig.abstract === true && !lowerer.overrideBelow(info, method)) return null;
     plans.push({ arm, info, found });
   }
-  const shapes = plans[0]!.found.sig.params;
+  // The widest arm's parameters name the helper's argument slots. An arm
+  // may take fewer (JavaScript ignores the extra arguments the call site
+  // evaluated); its own parameters must match the prefix.
+  const shapes = plans.reduce(
+    (widest, plan) =>
+      plan.found.sig.params.length > widest.length ? plan.found.sig.params : widest,
+    plans[0]!.found.sig.params,
+  );
   if (plans.some((plan) => isClassCallback(lowerer, plan.info, method))) {
     const loc = locOf(call);
     const local = lowerer.declareHiddenLocal("%unionMethodReceiver", DYN);
@@ -15262,7 +15269,7 @@ function lowerUnionObjectMethodCall(
       loc,
     };
   }
-  if (!plans.every((plan) => paramAbisEqual(shapes, plan.found.sig.params))) return null;
+  if (!plans.every((plan) => paramsArePrefix(shapes, plan.found.sig.params))) return null;
   const resultT = lowerer.mapTypeOf(lowerer.typeOf(call));
   if (!resultT || isUnitType(resultT)) return null;
   const loc = locOf(call);
@@ -15285,19 +15292,24 @@ function lowerUnionObjectMethodCall(
   return { kind: "call", callee: helper, args: [receiver, ...args], type: resultT, loc };
 }
 
-function paramAbisEqual(left: readonly ParamShape[], right: readonly ParamShape[]): boolean {
+function paramAbiEqual(shape: ParamShape, other: ParamShape): boolean {
   return (
-    left.length === right.length &&
-    left.every((shape, i) => {
-      const other = right[i];
-      return (
-        other !== undefined &&
-        typeEquals(shape.type, other.type) &&
-        (shape.mode === other.mode ||
-          (shape.type.kind === "dyn" &&
-            (shape.mode === "required" || shape.mode === "omittable") &&
-            (other.mode === "required" || other.mode === "omittable")))
-      );
+    typeEquals(shape.type, other.type) &&
+    (shape.mode === other.mode ||
+      (shape.type.kind === "dyn" &&
+        (shape.mode === "required" || shape.mode === "omittable") &&
+        (other.mode === "required" || other.mode === "omittable")))
+  );
+}
+
+/** Whether `short` is the leading parameter list of `long`: an arm that
+ * declares fewer parameters ignores the call's extra arguments. */
+function paramsArePrefix(long: readonly ParamShape[], short: readonly ParamShape[]): boolean {
+  return (
+    short.length <= long.length &&
+    short.every((shape, i) => {
+      const other = long[i];
+      return other !== undefined && paramAbiEqual(other, shape);
     })
   );
 }
@@ -15479,6 +15491,9 @@ function unionObjectMethodFunction(
       type: plan.arm,
       loc,
     };
+    // An arm that declares fewer parameters ignores the extra arguments the
+    // call site already evaluated.
+    const armArgs = argRefs.slice(0, plan.found.sig.params.length);
     let invoke: IrExpr;
     if (plan.found.declarer.builtinError) {
       invoke = errorToStringCall(lowerer, concrete);
@@ -15488,7 +15503,7 @@ function unionObjectMethodFunction(
         kind: "virtualCall",
         className: plan.info.def.name,
         method,
-        args: [lowerer.upcastTo(concrete, plan.info.def.name), ...argRefs],
+        args: [lowerer.upcastTo(concrete, plan.info.def.name), ...armArgs],
         type: plan.found.sig.ret,
         loc,
       };
@@ -15497,7 +15512,7 @@ function unionObjectMethodFunction(
       invoke = {
         kind: "call",
         callee: `%${plan.found.declarer.def.name}.${method}`,
-        args: [lowerer.upcastTo(concrete, plan.found.declarer.def.name), ...argRefs],
+        args: [lowerer.upcastTo(concrete, plan.found.declarer.def.name), ...armArgs],
         type: plan.found.sig.ret,
         loc,
       };

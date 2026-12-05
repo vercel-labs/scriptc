@@ -4499,6 +4499,10 @@ ScrDyn *(*scr_dyn_invoke_fn)(ScrDyn *recv, const char *method, ScrDyn *const *ar
 ScrDyn *(*scr_js_wrapper_primitive_proto_hook)(double kind) = NULL;
 ScrDyn *(*scr_dyn_collection_proto_hook)(ScrDyn *value) = NULL;
 ScrDyn *(*scr_dyn_function_proto_hook)(void) = NULL;
+/* scr_dyn_builtin_methods.c fills Function.prototype's reserved slot; a
+ * dynamic function-member read calls this first, so `fn.apply` read before
+ * the first static Function.prototype value still answers the interned one. */
+void (*scr_dyn_function_members_hook)(void) = NULL;
 ScrDyn *(*scr_dyn_date_proto_hook)(void) = NULL;
 ScrDyn *(*scr_dyn_array_buffer_proto_hook)(void) = NULL;
 /* The per-kind prototype of a primitive the program has no wrapper unit
@@ -10435,17 +10439,60 @@ static ScrDyn *scr_dyn_bound_call(ScrClosure *closure, ScrDyn *const *args, size
   return result;
 }
 
+/* The `name` and `length` Function.prototype.bind takes from its target:
+ * ECMA-262 20.2.3.2 reads both as ordinary properties, so a Proxy runs its
+ * traps and a callable whose value is not a native closure (an island
+ * function, a native handle) answers its own members. A value that is not
+ * a string name, or not a number length, falls back the way the
+ * specification says. `*length` is the unbound length. BoundFunctionCreate
+ * reads `length` before `name` (20.2.3.2 steps 3-4), so a Proxy's traps see
+ * that order and a throwing first read leaves the second unasked. */
+static void scr_dyn_bound_members(ScrDyn *target, ScrStr **name_out, uint32_t *length_out) {
+  double length = 0;
+  ScrDyn *length_value = scr_dyn_obj_read(target, "length", 6);
+  if (length_value != NULL && length_value->kind == SCR_DYN_NUM && length_value->v.num > 0) {
+    length = length_value->v.num;
+    if (length > 4294967295.0) length = 4294967295.0;
+  }
+  scr_dyn_release(length_value);
+  if (!scr_exc_pending()) {
+    ScrDyn *name_value = scr_dyn_obj_read(target, "name", 4);
+    if (name_value != NULL && name_value->kind == SCR_DYN_STR) {
+      *name_out = scr_str_new(name_value->v.str->data, name_value->v.str->len);
+    }
+    scr_dyn_release(name_value);
+  }
+  *length_out = (uint32_t)length;
+}
+
 ScrDyn *scr_dyn_bind(ScrDyn *target, ScrDyn *const *args, size_t argc) {
+  if (!scr_dyn_is_callable(target)) {
+    static const char message[] = "Bind must be called on a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return NULL;
+  }
   ScrDyn *bound = scr_dyn_new_arr();
   for (size_t i = 1; i < argc; i++) scr_dyn_arr_push(bound, scr_dyn_retain(args[i]));
+  /* A callable Proxy is not a native function closure: reading its
+   * v.fn fields would reinterpret the proxy, so name and length come from
+   * the ordinary properties and only a native function's identity supplies
+   * the call kind. */
+  ScrStr *original = NULL;
+  uint32_t target_arity = 0;
+  scr_dyn_bound_members(target, &original, &target_arity);
+  if (scr_exc_pending()) {
+    scr_dyn_release(bound);
+    scr_str_release(original);
+    return NULL;
+  }
   ScrStr *prefix = scr_str_new("bound ", 6);
-  const char *original = target->v.fn.name ? target->v.fn.name : "";
-  ScrStr *suffix = scr_str_new(original, strlen(original));
+  ScrStr *suffix = original != NULL ? original : scr_str_new("", 0);
   ScrStr *name = scr_str_concat(prefix, suffix);
   scr_str_release(prefix);
   scr_str_release(suffix);
   ScrClosure *closure = scr_closure_new(NULL, 4);
-  closure->function_kind = scr_closure_identity(target->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_CALL_MASK;
+  closure->function_kind =
+      (uint16_t)(scr_dyn_function_kind(target) & SCR_CLOSURE_KIND_CALL_MASK);
   for (size_t i = 0; i < 3; i++) closure->caps[i] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
   closure->caps[3] = scr_box_new(SCR_BOX_STR);
   scr_box_set_ref(closure->caps[0], scr_dyn_retain(target));
@@ -10453,7 +10500,8 @@ ScrDyn *scr_dyn_bind(ScrDyn *target, ScrDyn *const *args, size_t argc) {
   scr_box_set_ref(closure->caps[2], bound);
   scr_box_set_ref(closure->caps[3], name);
   size_t bound_count = argc ? argc - 1 : 0;
-  uint32_t arity = bound_count < target->v.fn.arity ? target->v.fn.arity - (uint32_t)bound_count : 0;
+  uint32_t arity =
+      bound_count < target_arity ? target_arity - (uint32_t)bound_count : 0;
   return scr_dyn_new_func(closure, &scr_dyn_bound_call, arity, "%bound", name->data);
 }
 
@@ -21567,6 +21615,39 @@ ScrDyn *scr_dyn_fn_get(const ScrDyn *d, const char *key, size_t key_len) {
   if (key_len == 6 && memcmp(key, "length", 6) == 0) {
     return scr_dyn_new_num((double)d->v.fn.arity);
   }
+  /* Function.prototype's call, apply, bind and toString: the unit that
+   * interns them keeps them in the function prototype closure's reserved
+   * capture slot (an internal side table; scr_dyn_builtin_methods.c), so
+   * the dynamic read answers the very object the program's
+   * `Function.prototype.<name>` read answers — `fn.call ===
+   * Function.prototype.call` as in Node — with no property reflection and
+   * no export symbol. Without that unit (or before it has stored them) the
+   * names keep the lowerings below. */
+  if (
+      scr_dyn_function_proto_hook &&
+      ((key_len == 4 && (!memcmp(key, "call", 4) || !memcmp(key, "bind", 4))) ||
+       (key_len == 5 && !memcmp(key, "apply", 5)) ||
+       (key_len == 8 && !memcmp(key, "toString", 8)))) {
+    /* The read may come before the program's first static
+     * Function.prototype value, the point the defining unit fills the slot
+     * at; ask it to fill the slot now so both reads answer one object. */
+    if (scr_dyn_function_members_hook) scr_dyn_function_members_hook();
+    ScrDyn *prototype = scr_dyn_function_proto_hook(); /* +1 */
+    ScrDyn *method = NULL;
+    if (prototype->kind == SCR_DYN_FUNC) {
+      ScrClosure *owner = scr_closure_identity(prototype->v.fn.clo);
+      if (owner->ncaps > 0 && owner->caps[0]) {
+        ScrDyn *table = scr_box_get_ref(owner->caps[0]); /* +1 */
+        if (table) {
+          ScrDyn *found = scr_dyn_obj_get(table, key, key_len); /* borrowed */
+          if (found) method = scr_dyn_retain(found);
+          scr_dyn_release(table);
+        }
+      }
+    }
+    scr_dyn_release(prototype);
+    if (method || scr_exc_pending()) return method;
+  }
   if (key_len == 5 && memcmp(key, "apply", 5) == 0) return scr_dyn_function_apply();
 #ifdef SCR_FN_MEMBER_PROPS
   /* No own property of this name: the member Function.prototype gives every
@@ -23297,7 +23378,35 @@ ScrDyn *scr_dyn_get_own_property_names(const ScrDyn *value) {
     ScrDyn *table = scr_dyn_fn_properties(value);
     ScrDyn *out = scr_dyn_get_own_property_names(table);
     scr_dyn_release(table);
-    return out;
+    if (!out || !scr_dyn_function_proto_hook) return out;
+    /* Function.prototype's own members are inherited data the builtin
+     * methods unit keeps in an internal slot, not entries of its property
+     * table; Node lists them as own property names. Answer Node's list, in
+     * Node's order, then any property the program added. */
+    ScrDyn *prototype = scr_dyn_function_proto_hook(); /* +1 */
+    bool is_function_prototype =
+        prototype->kind == SCR_DYN_FUNC &&
+        scr_closure_identity_equal(value->v.fn.clo, prototype->v.fn.clo);
+    scr_dyn_release(prototype);
+    if (!is_function_prototype) return out;
+    static const char *const members[] = {
+      "length", "name", "arguments", "caller", "constructor", "apply", "bind", "call", "toString",
+    };
+    ScrDyn *all = scr_dyn_new_arr();
+    for (size_t i = 0; i < sizeof members / sizeof members[0]; i++)
+      scr_dyn_arr_push(all, scr_dyn_objwalk_key(members[i], strlen(members[i])));
+    for (size_t i = 0; i < out->v.arr.len; i++) {
+      const ScrStr *key = out->v.arr.items[i]->v.str;
+      bool builtin = false;
+      for (size_t j = 0; j < sizeof members / sizeof members[0]; j++)
+        if (key->len == strlen(members[j]) && memcmp(key->data, members[j], key->len) == 0) {
+          builtin = true;
+          break;
+        }
+      if (!builtin) scr_dyn_arr_push(all, scr_dyn_retain(out->v.arr.items[i]));
+    }
+    scr_dyn_release(out);
+    return all;
   }
   if (value->kind == SCR_DYN_OBJ) {
     ScrDyn *keys = scr_dyn_obj_own_keys(value);
@@ -23421,6 +23530,17 @@ ScrDyn *scr_dyn_get_own_property_symbols(const ScrDyn *value) {
     }
   }
   scr_dyn_release(receiver);
+  /* Function.prototype owns Symbol.hasInstance; the runtime models the
+   * member through the symbol the program creates, so list it as Node does
+   * when it exists (its value is Function.prototype's own builtin). */
+  if (value->kind == SCR_DYN_FUNC && scr_has_instance_symbol && scr_dyn_function_proto_hook) {
+    ScrDyn *prototype = scr_dyn_function_proto_hook(); /* +1 */
+    bool is_function_prototype =
+        prototype->kind == SCR_DYN_FUNC &&
+        scr_closure_identity_equal(value->v.fn.clo, prototype->v.fn.clo);
+    scr_dyn_release(prototype);
+    if (is_function_prototype) scr_dyn_arr_push(out, scr_dyn_retain(scr_has_instance_symbol));
+  }
   return out;
 }
 
@@ -24102,6 +24222,23 @@ ScrDyn *scr_dyn_for_in_keys(const ScrDyn *v) {
       scr_dyn_release(own);
     }
     scr_dyn_release(seen);
+    return keys;
+  }
+  case SCR_DYN_FUNC: {
+    /* Node's for-in over a function walks its own enumerable data
+     * properties (length and name are non-enumerable), then the builtin
+     * prototype chain, which defines no enumerable names. */
+    ScrDyn *keys = scr_dyn_new_arr();
+    ScrDyn *table = scr_dyn_fn_properties(v); /* +1 */
+    ScrDyn *own = scr_dyn_obj_own_keys(table);
+    for (size_t i = 0; i < own->v.arr.len; i++) {
+      ScrDyn *key = own->v.arr.items[i];
+      const ScrStr *name = key->v.str;
+      if (scr_dyn_obj_enumerable(table, name->data, name->len))
+        scr_dyn_arr_push(keys, scr_dyn_retain(key));
+    }
+    scr_dyn_release(own);
+    scr_dyn_release(table);
     return keys;
   }
   case SCR_DYN_ARR:

@@ -43,6 +43,11 @@ import { isDynIteratorValue } from "./iterator-prototype.js";
 import type { FunctionCensus } from "./function-census.js";
 
 const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
+  // Function.prototype's methods are read as values by libraries that
+  // inspect or forward calls (`const functionToString =
+  // Function.prototype.toString`, then `functionToString.call(fn)`), so
+  // call, apply, bind and toString have interned values of their own.
+  Function: ["call", "apply", "bind", "toString"],
   Date: ["getTime", "valueOf", "toISOString", "toJSON"],
   Map: ["get", "set", "has", "delete", "clear", "keys", "values", "entries", "forEach"],
   Set: ["add", "has", "delete", "clear", "keys", "values", "entries", "forEach"],

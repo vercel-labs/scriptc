@@ -515,6 +515,12 @@ static ScrDyn *uc_callbackified_call(ScrClosure *closure, ScrDyn *const *args, s
   ScrDyn *receiver = scr_dyn_this_get();
   ScrDyn *bind_args[1] = {receiver};
   ScrDyn *cb = scr_dyn_bind(maybe_cb, bind_args, 1);
+  if (cb == NULL) {
+    /* A name/length accessor on the callback threw: bind raises and leaves
+     * the error pending; the call has no callback to wrap. */
+    scr_dyn_release(receiver);
+    return NULL;
+  }
   ScrDyn *original = uc_cap(closure, 0);
   ScrDyn *returned = uc_apply(original, receiver, args, argc ? argc - 1 : 0);
   scr_dyn_release(original);

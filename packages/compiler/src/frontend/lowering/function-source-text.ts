@@ -22,7 +22,7 @@
 import * as ts from "../ts7/adapter.js";
 import { sourceTextRange, tokenStartOfNode } from "../ts7/node-functions.js";
 import { isThisParameter } from "./call-signatures.js";
-import type { IrFunction, IrLibFn, SrcLoc } from "../../ir/ir.js";
+import type { IrExpr, IrFunction, IrLibFn, SrcLoc } from "../../ir/ir.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
@@ -35,6 +35,10 @@ const TEXT_CONVERSIONS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.stringConstructor",
   "dyn.toString",
   "dyn.toStringCoerce",
+  // A builtin prototype method value may be Function.prototype.toString,
+  // which prints a program function's own source text; a module that reads
+  // one keeps the text of the functions it can box.
+  "dyn.builtinMethodValue",
 ]);
 
 /** The modifiers the printed text drops: the keyword is blanked and the
@@ -128,6 +132,23 @@ export function finalizeFunctionSourceText(
   }
 }
 
+/** Whether a builtin method value is Function.prototype.toString, the one
+ * that prints a program function's own source text. The other owners'
+ * values never print a function. */
+function isFunctionToStringValue(e: {
+  readonly fn: IrLibFn;
+  readonly args: readonly IrExpr[];
+}): boolean {
+  if (e.fn !== "dyn.builtinMethodValue" || e.args.length < 2) return false;
+  const [owner, member] = e.args;
+  return (
+    owner?.kind === "strLit" &&
+    owner.value === "Function" &&
+    member?.kind === "strLit" &&
+    member.value === "toString"
+  );
+}
+
 /** The key a span is looked up by. */
 function spanKey(loc: SrcLoc): string {
   return `${loc.file}:${loc.start}:${loc.end}`;
@@ -146,7 +167,12 @@ function boxedFunctionNames(functions: readonly IrFunction[]): Set<string> | nul
       expr: (e) => {
         if (e.kind === "closure") names.add(e.fnName);
         else if (e.kind === "toString" && e.operand.type.kind === "dyn") toText = true;
-        else if (e.kind === "libCall" && TEXT_CONVERSIONS.has(e.fn)) toText = true;
+        else if (
+          e.kind === "libCall" &&
+          TEXT_CONVERSIONS.has(e.fn) &&
+          (e.fn !== "dyn.builtinMethodValue" || isFunctionToStringValue(e))
+        )
+          toText = true;
         // `values.join(sep)` over checked-dynamic elements converts each
         // element to text through the same runtime display a coercion uses.
         else if (e.kind === "dynInvoke" && e.method === "join") toText = true;
@@ -168,7 +194,7 @@ function erasedFunctionText(node: ts.Node): string {
   const at = (offset: number): number =>
     offset >= start && offset < end ? source.charCodeAt(offset - start) : -1;
   const blanks: Blank[] = [];
-  eraseNode(node, at, blanks);
+  eraseNode(node, at, blanks, start);
   return blanked(source, start, blanks);
 }
 
@@ -191,8 +217,231 @@ function blanked(source: string, start: number, blanks: readonly Blank[]): strin
   return chars.slice(first).join("").trimEnd();
 }
 
+/** The keywords that expect an expression, so a `/` after one opens a
+ * regular expression literal rather than division. */
+const EXPRESSION_PREFIX_KEYWORDS = new Set([
+  "return",
+  "typeof",
+  "instanceof",
+  "in",
+  "of",
+  "new",
+  "delete",
+  "void",
+  "throw",
+  "case",
+  "do",
+  "else",
+  "yield",
+  "await",
+]);
+
+function isIdentifierStart(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 /* _ */ ||
+    code === 36 /* $ */ ||
+    code >= 128
+  );
+}
+
+function isIdentifierPart(code: number): boolean {
+  return isIdentifierStart(code) || (code >= 48 && code <= 57);
+}
+
+/** The `//` that starts a line comment between `lineStart` and `limit`, or
+ * -1. The scan starts at `textStart`, the function's first character, so it
+ * knows the string, template literal (its `${}` expressions included),
+ * regular expression literal or block comment the line may begin inside,
+ * and tells a regex's opening `/` from division by the token before it: a
+ * `//` in any of them is text, and neither a quote inside a regex nor a URL
+ * on a template literal's later line hides the colon an annotation after it
+ * opens. */
+function lineCommentStart(
+  at: (offset: number) => number,
+  textStart: number,
+  lineStart: number,
+  limit: number,
+): number {
+  type Mode = "code" | "line" | "block" | "single" | "double" | "template" | "regex";
+  let mode: Mode = "code";
+  /** One entry per open `${` expression: the braces open inside it. A `}`
+   * at depth 0 closes the expression and returns to the template's text. */
+  const expressions: number[] = [];
+  /** Whether the last significant token can end an expression, so a `/`
+   * after it is division. A regex literal, string, number or closing
+   * bracket ends one; an operator or opening bracket does not. */
+  let valueEnd = false;
+  /** A `/` inside a regex character class is literal. */
+  let regexClass = false;
+  for (let j = textStart; j < limit; j++) {
+    const c = at(j);
+    if (mode === "line") {
+      if (c === 10 || c === 13) mode = "code";
+      continue;
+    }
+    if (mode === "block") {
+      if (c === 42 /* * */ && at(j + 1) === 47 /* / */) {
+        mode = "code";
+        j++;
+      }
+      continue;
+    }
+    if (mode === "single" || mode === "double") {
+      if (c === 92 /* \ */) j++;
+      else if (c === (mode === "single" ? 39 : 34)) {
+        mode = "code";
+        valueEnd = true;
+      }
+      continue;
+    }
+    if (mode === "template") {
+      if (c === 92 /* \ */) j++;
+      else if (c === 96 /* ` */) {
+        mode = "code";
+        valueEnd = true;
+      } else if (c === 36 /* $ */ && at(j + 1) === 123 /* { */) {
+        expressions.push(0);
+        mode = "code";
+        valueEnd = false;
+        j++;
+      }
+      continue;
+    }
+    if (mode === "regex") {
+      if (c === 92 /* \ */) j++;
+      else if (c === 91 /* [ */ && !regexClass) regexClass = true;
+      else if (c === 93 /* ] */ && regexClass) regexClass = false;
+      else if (c === 47 /* / */ && !regexClass) {
+        // The flags follow the closing slash.
+        while (j + 1 < limit && isIdentifierPart(at(j + 1))) j++;
+        mode = "code";
+        valueEnd = true;
+      }
+      continue;
+    }
+    // Code, at the function's top level or inside a `${}` expression.
+    if (isSpace(c)) continue;
+    if (c === 47 /* / */) {
+      const next = at(j + 1);
+      if (next === 47 /* / */) {
+        if (j >= lineStart) return j;
+        mode = "line";
+        continue;
+      }
+      if (next === 42 /* * */) {
+        mode = "block";
+        j++;
+        continue;
+      }
+      // Division after a value, a regex literal's opening slash otherwise.
+      if (valueEnd) {
+        valueEnd = false;
+        continue;
+      }
+      mode = "regex";
+      regexClass = false;
+      continue;
+    }
+    if (c === 34 /* " */ || c === 39 /* ' */) {
+      mode = c === 34 ? "double" : "single";
+      continue;
+    }
+    if (c === 96 /* ` */) {
+      mode = "template";
+      continue;
+    }
+    if (isIdentifierStart(c)) {
+      let end = j;
+      let word = String.fromCharCode(c);
+      while (end + 1 < limit && isIdentifierPart(at(end + 1))) {
+        end += 1;
+        word += String.fromCharCode(at(end));
+      }
+      j = end;
+      valueEnd = !EXPRESSION_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+    if (c >= 48 && c <= 57) {
+      valueEnd = true;
+      continue;
+    }
+    if (c === 41 /* ) */ || c === 93 /* ] */) {
+      valueEnd = true;
+      continue;
+    }
+    if (c === 125 /* } */) {
+      if (expressions.length > 0) {
+        const top = expressions.length - 1;
+        if (expressions[top] === 0) {
+          expressions.pop();
+          mode = "template";
+          continue;
+        }
+        expressions[top] = expressions[top]! - 1;
+      }
+      valueEnd = true;
+      continue;
+    }
+    if (c === 123 /* { */) {
+      if (expressions.length > 0) {
+        const top = expressions.length - 1;
+        expressions[top] = expressions[top]! + 1;
+      }
+      valueEnd = false;
+      continue;
+    }
+    // Postfix `++`/`--` ends an expression; the prefix form leaves the
+    // following value to set the state.
+    if ((c === 43 /* + */ || c === 45) /* - */ && at(j + 1) === c) {
+      j++;
+      valueEnd = true;
+      continue;
+    }
+    // Member access keeps the value; every other operator or bracket opens
+    // an expression.
+    if (c !== 46 /* . */) valueEnd = false;
+  }
+  return -1;
+}
+
+/** The ':' that opens the annotation whose type starts at `from`, or -1.
+ * Whitespace, block comments and whole-line comments between the colon
+ * and the type are trivia Node blanks along with the annotation. */
+function annotationColon(at: (offset: number) => number, textStart: number, from: number): number {
+  let i = from - 1;
+  for (;;) {
+    while (i > 0 && isSpace(at(i))) i--;
+    if (at(i) === 47 /* / */ && at(i - 1) === 42 /* * */) {
+      // The end of a block comment: skip back to and over its '/'.
+      i -= 2;
+      while (i > 0 && !(at(i) === 47 && at(i + 1) === 42)) i--;
+      i--;
+      continue;
+    }
+    // A // comment on the line the type follows is trivia too: its text
+    // lies before the newline the space skip already crossed. Only the
+    // first // outside a string, template or block comment starts one.
+    let lineStart = i;
+    while (lineStart > 0 && at(lineStart - 1) !== 10 && at(lineStart - 1) !== 13) lineStart--;
+    const commentStart = lineCommentStart(at, textStart, lineStart, i);
+    if (commentStart >= 0) {
+      i = commentStart - 1;
+      continue;
+    }
+    break;
+  }
+  return at(i) === 58 /* : */ ? i : -1;
+}
+
 /** The node's children with their TypeScript syntax blanked, in preorder. */
-function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[]): void {
+function eraseNode(
+  node: ts.Node,
+  at: (offset: number) => number,
+  blanks: Blank[],
+  textStart: number,
+): void {
   if (isTypeOnlyWhole(node)) {
     blanks.push({ start: tokenStartOfNode(node), end: node.end });
     return;
@@ -210,10 +459,8 @@ function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[
     blankAngleList(typed.typeArguments, at, blank);
   if (typed.type !== undefined) {
     // The annotation from its colon: `a?: string` and `): number` both.
-    const from = tokenStartOfNode(typed.type);
-    let colon = from - 1;
-    while (colon > 0 && isSpace(at(colon))) colon--;
-    if (at(colon) === 58 /* : */) blank(colon, typed.type.end);
+    const colon = annotationColon(at, textStart, tokenStartOfNode(typed.type));
+    if (colon >= 0) blank(colon, typed.type.end);
   }
   // A conditional expression's `?` is its operator, not an optional marker,
   // so a ternary keeps its text.
@@ -237,7 +484,7 @@ function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[
     while (comma < node.end + 64 && isSpace(at(comma))) comma++;
     if (at(comma) === 44 /* , */) blank(node.end, comma + 1);
   }
-  ts.forEachChild(node, (child) => eraseNode(child, at, blanks));
+  ts.forEachChild(node, (child) => eraseNode(child, at, blanks, textStart));
 }
 
 /** Blanks `<`...`>` around a type parameter or argument list. */

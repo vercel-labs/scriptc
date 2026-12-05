@@ -8894,7 +8894,19 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     // implementation's variadic ABI through the declaration-file arm below
     // and the call-signature shapes; only the packed-array value type stays
     // unmapped.
-    if (rest && decl !== undefined && isJsSourceFile(ts.getSourceFileOfNode(decl))) return null;
+    // A JavaScript rest parameter on an ERASED generic signature maps: the
+    // erased instance is a compiled function whose parameters are the
+    // implementation's (a hidden checked-dynamic array for a JS rest,
+    // call-signatures.ts), so the value's own signature can spell it. An
+    // ordinary JavaScript function value keeps the checked-dynamic type it
+    // has always had.
+    if (
+      rest &&
+      decl !== undefined &&
+      isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      ctx.erasingSignature !== sig
+    )
+      return null;
     // A fixed-tuple rest (`...args: [A, B]`, `...args: Parameters<F>` over
     // a bound F) flattens to its positional parameters. Pattern rests keep
     // their packed-record ABI and stay unmapped as values.
@@ -9134,6 +9146,11 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     functionCanReturnUndefined(sigDecl)
   )
     ret = withUndefinedArm(ret, ctx.unions) ?? ret;
+  // An erased signature's result crosses the checked-value boundary, so a
+  // result type the mapping does not reach (a JavaScript function value
+  // with a rest parameter, a live object) is the checked-dynamic value the
+  // call converts, as the erased instance's own result already is.
+  if (!ret && ctx.erasingSignature === sig) ret = DYN;
   if (!ret) return null;
   return typedRest
     ? { kind: "func", params, ret, rest: true, restAbi: "typed" }
@@ -11756,10 +11773,12 @@ function erasedGenericSignatureType(
   if (!sigs.some((sig) => sig.getTypeParameters().length > 0)) return false;
   if (ctx.erasingSignature !== undefined && sigs.includes(ctx.erasingSignature)) return false;
   const { checker } = ctx;
+  // Data properties do not prevent the erasure: a callable carrying data is
+  // the callable-table hybrid (a declared member reads and writes the
+  // closure's own-property table, callable-properties.ts), so the erased
+  // signature maps to that func and the members stay table data.
   return (
-    checker.getConstructSignatures(t).length === 0 &&
-    checker.getPropertiesOfType(t).length === 0 &&
-    checker.getIndexInfosOfType(t).length === 0
+    checker.getConstructSignatures(t).length === 0 && checker.getIndexInfosOfType(t).length === 0
   );
 }
 

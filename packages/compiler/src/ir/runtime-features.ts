@@ -1822,6 +1822,14 @@ function functionShadowsMember(fn: IrFunction): boolean {
   everyStmtList(fn.body, {
     expr: (node) => {
       if (found) return false;
+      // `Object.assign(fn, sources)` copies keys the IR cannot spell (a
+      // package's exports object). A reserved name among them is an own
+      // property Node stores on the function, so a target that can be a
+      // function selects the build that admits it.
+      if (node.kind === "libCall" && node.fn === "dyn.assignAll" && mayHoldCallable(node.args[0])) {
+        found = true;
+        return false;
+      }
       const op = ownMemberOp(node);
       if (op === undefined) return true;
       const name = op.key === undefined ? undefined : spelledMemberName(op.key, definitions);

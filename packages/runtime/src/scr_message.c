@@ -879,6 +879,9 @@ ScrMessage *scr_message_encode_transfer(const ScrDyn *value, const ScrDyn *trans
     for (size_t i = 0; i < transfer->v.arr.len; i++) {
       const ScrDyn *item = transfer->v.arr.items[i];
       if (!item || !scr_array_buffer_is(item)) continue;
+      /* A borrowed mapping (a WebAssembly.Memory buffer) has no allocation
+       * of ours to hand over or free. */
+      if (((const ScrBytes *)item->v.handle.ptr)->external) continue;
       ScrDyn *moved = buffer_ops->transfer((ScrBytes *)item->v.handle.ptr, false, 0, false);
       scr_dyn_release(moved);
     }

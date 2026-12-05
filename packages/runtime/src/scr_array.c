@@ -5532,7 +5532,10 @@ void scr_bytes_sort_compare(ScrBytes *b, ScrClosure *f, uint32_t arity) {
   scr_dyn_this_push_dyn(NULL);
   bool sorted = scr_bytes_merge_sort(work2, 0, n, work1, &c);
   scr_dyn_this_pop();
-  if (sorted) {
+  /* A comparator can transfer the receiver's buffer. Node stops writing
+   * then (the detached view reports no elements), so a completed sort does
+   * not touch the storage once the view is no longer live. */
+  if (sorted && scr_bytes_view_usable(b)) {
     for (size_t i = 0; i < n; i++) scr_bytes_sort_store(b, i, scr_slot_to_f64(work1[i]));
   }
   free(work1);

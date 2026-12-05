@@ -667,6 +667,17 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
           scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
           return NULL;
         }
+        /* One buffer listed twice is a duplicate, as a MessagePort is:
+         * Node rejects the list before it detaches or sends anything. */
+        for (size_t j = 0; j < i; j++) {
+          const ScrDyn *earlier = value->v.arr.items[j];
+          if (earlier && scr_array_buffer_is(earlier) &&
+              earlier->v.handle.ptr == item->v.handle.ptr) {
+            scr_dyn_release(own);
+            scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
+            return NULL;
+          }
+        }
         continue;
       }
 #else

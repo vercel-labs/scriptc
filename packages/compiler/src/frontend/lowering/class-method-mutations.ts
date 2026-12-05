@@ -2,7 +2,7 @@ import { isErrorPrototypeValue } from "./class-prototypes.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesAssertionsNonNull } from "../outer-expressions.js";
 import { literalValues } from "../literal-values.js";
-import { isJsSourceFile, locOf } from "../program.js";
+import { isJsSourceFile } from "../program.js";
 import { npmPackageNameOf } from "../workspace-registry.js";
 import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import { mockMethodTarget } from "./mock-callsites.js";
@@ -212,25 +212,166 @@ export function collectClassMethodMutations(
   // An untyped package's slot (`this.tokens.links`) is `any`, yet the program
   // writes it once, from `Object.create(null)`: every value the slot holds is
   // a fresh dictionary, so no class instance can flow to a write through it.
-  // The census records per written property path whether every write it saw
-  // stores a fresh allocation.
-  const slotFreshness = new Map<string, boolean>();
-  const slotPath = (value: ts.Expression): string | null => {
-    if (!ts.isPropertyAccessExpression(value)) return null;
-    const file = ts.getSourceFileOfNode(value);
-    if (!file) return null;
-    const loc = locOf(value);
-    return file.text.slice(loc.start, loc.end);
+  // The proof is keyed by the bindings a receiver reads through (the variable
+  // or property members the checker resolves), never by the property path's
+  // text: an alias of the owner resolves to the same member, and a path the
+  // checker cannot name gets no exemption. A slot stays fresh only while
+  // every write to it stores a fresh allocation (or reads another fresh
+  // binding); a non-fresh write drops it, and aliasing a binding in the
+  // chain drops it, because an alias can rebind the member through a second
+  // view whose symbol the census does not see.
+  type SlotBinding = ts.Symbol | ts.Node;
+  const slotWrites: {
+    chain: SlotBinding[];
+    value: ts.Expression;
+    plain: boolean;
+    /** A declaration's initializer, which creates the binding rather than
+     * rebinding an existing one. */
+    declaration: boolean;
+  }[] = [];
+  /** Chains an assignment rebinds; a slot read through a longer chain stops
+   * being fresh when a shorter prefix is reassigned. */
+  const slotRebindings: SlotBinding[][] = [];
+  /** Bases of computed-key assignments (`owner[key] = …`): the key can name
+   * any member of the base, so every slot under it stops being fresh. */
+  const unknownSlotWrites: SlotBinding[][] = [];
+  /** A binding a write reads its value from: an alias of that binding. */
+  const aliasedBindings = new Set<SlotBinding>();
+  const enclosingClassOfThis = (value: ts.Expression): ts.Node | null => {
+    let member: ts.Node = value;
+    while (
+      member.parent &&
+      !ts.isClassDeclaration(member.parent) &&
+      !ts.isClassExpression(member.parent)
+    ) {
+      if (ts.isFunctionDeclaration(member) || ts.isFunctionExpression(member)) return null;
+      member = member.parent;
+    }
+    const cls = member.parent;
+    return cls && (ts.isClassDeclaration(cls) || ts.isClassExpression(cls)) ? cls : null;
   };
-  const noteSlotWrite = (target: ts.Expression, fresh: boolean): void => {
-    const path = slotPath(withoutParenthesesAssertionsNonNull(target));
-    if (path === null) return;
-    const seen = slotFreshness.get(path);
-    slotFreshness.set(path, (seen ?? true) && fresh);
+  const slotBindingOf = (value: ts.Expression): SlotBinding | null => {
+    value = withoutParenthesesAssertionsNonNull(value);
+    if (ts.isIdentifier(value))
+      return escapeQuery(() => lowerer.checker.getSymbolAtLocation(value)) ?? null;
+    if (ts.isPropertyAccessExpression(value))
+      return escapeQuery(() => lowerer.checker.getSymbolAtLocation(value.name)) ?? null;
+    if (ts.isElementAccessExpression(value)) {
+      const key = withoutParenthesesAssertionsNonNull(value.argumentExpression);
+      if (!ts.isStringLiteralLike(key) && !ts.isNumericLiteral(key)) return null;
+      const name = ts.isNumericLiteral(key) ? String(Number(key.text)) : key.text;
+      return (
+        escapeQuery(() =>
+          lowerer.checker.getPropertyOfType(
+            lowerer.checker.getTypeAtLocation(value.expression),
+            name,
+          ),
+        ) ?? null
+      );
+    }
+    return null;
+  };
+  const slotChainOf = (value: ts.Expression): SlotBinding[] | null => {
+    value = withoutParenthesesAssertionsNonNull(value);
+    if (value.kind === ts.SyntaxKind.ThisKeyword) {
+      const cls = enclosingClassOfThis(value);
+      return cls === null ? null : [cls];
+    }
+    if (ts.isIdentifier(value)) {
+      const binding = slotBindingOf(value);
+      return binding === null ? null : [binding];
+    }
+    if (ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)) {
+      const base = slotChainOf(value.expression);
+      if (base === null) return null;
+      const own = slotBindingOf(value);
+      return own === null ? null : [...base, own];
+    }
+    return null;
+  };
+  const noteSlotWrite = (
+    target: ts.Expression,
+    value: ts.Expression,
+    plain: boolean,
+    declaration = false,
+  ): void => {
+    const chain = slotChainOf(target);
+    if (chain === null) {
+      // A computed key on a named base can name any of its members. Every
+      // slot read through that base stops being fresh: the key may rebind one
+      // of them to a class instance.
+      const unwrapped = withoutParenthesesAssertionsNonNull(target);
+      if (!declaration && ts.isElementAccessExpression(unwrapped)) {
+        const key = withoutParenthesesAssertionsNonNull(unwrapped.argumentExpression);
+        if (!ts.isStringLiteralLike(key) && !ts.isNumericLiteral(key)) {
+          const base = slotChainOf(unwrapped.expression);
+          if (base !== null) unknownSlotWrites.push(base);
+        }
+      }
+      return;
+    }
+    slotWrites.push({ chain, value, plain, declaration });
+    if (!declaration) slotRebindings.push(chain);
+    // The value's binding is an alias of this slot; the alias can rebind the
+    // member through a view whose symbol the member symbol does not share.
+    const source = slotChainOf(value);
+    if (source !== null) aliasedBindings.add(source[source.length - 1]!);
+  };
+  /** A value the census can see is a fresh allocation without reading it from
+   * another binding; that part is the fixed point below. */
+  const freshAllocation = (value: ts.Expression | undefined): boolean => {
+    if (value === undefined) return false;
+    const expr = withoutParenthesesAssertionsNonNull(value);
+    if (ts.isObjectLiteralExpression(expr) || ts.isArrayLiteralExpression(expr)) return true;
+    return (
+      ts.isCallExpression(expr) &&
+      ts.isPropertyAccessExpression(expr.expression) &&
+      lowerer.stdlibGlobalMember(expr.expression, "Object") === "create"
+    );
+  };
+  /** Every binding's writes, and whether all of them store fresh values. A
+   * write that reads another binding is fresh while that source is, so the
+   * verdict is a fixed point over the writes. */
+  let slotFreshness: Map<SlotBinding, boolean> | undefined;
+  const freshSlotBindings = (): Map<SlotBinding, boolean> => {
+    const verdict = new Map<SlotBinding, boolean>();
+    const writesOf = new Map<SlotBinding, typeof slotWrites>();
+    for (const write of slotWrites) {
+      const leaf = write.chain[write.chain.length - 1]!;
+      const list = writesOf.get(leaf);
+      if (list === undefined) writesOf.set(leaf, [write]);
+      else list.push(write);
+    }
+    for (const leaf of writesOf.keys()) verdict.set(leaf, true);
+    for (let round = 0; round <= writesOf.size; round++) {
+      let changed = false;
+      for (const [leaf, writes] of writesOf) {
+        const fresh = writes.every((write) => {
+          if (!write.plain) return false;
+          if (freshAllocation(write.value)) return true;
+          const source = slotChainOf(write.value);
+          return source !== null && verdict.get(source[source.length - 1]!) === true;
+        });
+        if (fresh !== verdict.get(leaf)) {
+          verdict.set(leaf, fresh);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    return verdict;
   };
   const freshSlotReceiver = (value: ts.Expression): boolean => {
-    const path = slotPath(withoutParenthesesAssertionsNonNull(value));
-    return path !== null && slotFreshness.get(path) === true;
+    const chain = slotChainOf(value);
+    if (chain === null) return false;
+    if (chain.some((binding) => aliasedBindings.has(binding))) return false;
+    // A reassignment of a container or a computed-key write to it can replace
+    // a slot the receiver reads through.
+    const reboundUnder = (prefix: SlotBinding[]): boolean =>
+      prefix.length < chain.length && prefix.every((binding, at) => binding === chain[at]);
+    if (slotRebindings.some(reboundUnder) || unknownSlotWrites.some(reboundUnder)) return false;
+    slotFreshness ??= freshSlotBindings();
+    return slotFreshness.get(chain[chain.length - 1]!) === true;
   };
   // A class whose instance the program hands to an any/unknown-typed position
   // (a call parameter, a return, a binding or property) can reach a
@@ -362,23 +503,7 @@ export function collectClassMethodMutations(
   /** The values a function value can answer: code that receives a callback
    * can call it and keep what it returns. A function value the scan cannot
    * open may answer any value. */
-  const noteFunctionReturns = (value: ts.Expression): void => {
-    let expr = value;
-    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
-    let body: ts.ConciseBody | undefined;
-    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) body = expr.body;
-    else if (ts.isIdentifier(expr)) {
-      const symbol = escapeQuery(() => lowerer.checker.getSymbolAtLocation(expr));
-      const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
-      if (declaration !== undefined) {
-        if (
-          ts.isFunctionDeclaration(declaration) ||
-          ts.isFunctionExpression(declaration) ||
-          ts.isArrowFunction(declaration)
-        )
-          body = declaration.body;
-      }
-    }
+  const noteBodyReturns = (body: ts.ConciseBody | undefined): void => {
     if (body === undefined) {
       escapeUnjudged = true;
       return;
@@ -398,6 +523,25 @@ export function collectClassMethodMutations(
       });
     };
     walk(body);
+  };
+  const noteFunctionReturns = (value: ts.Expression): void => {
+    let expr = value;
+    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    let body: ts.ConciseBody | undefined;
+    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) body = expr.body;
+    else if (ts.isIdentifier(expr)) {
+      const symbol = escapeQuery(() => lowerer.checker.getSymbolAtLocation(expr));
+      const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      if (declaration !== undefined) {
+        if (
+          ts.isFunctionDeclaration(declaration) ||
+          ts.isFunctionExpression(declaration) ||
+          ts.isArrowFunction(declaration)
+        )
+          body = declaration.body;
+      }
+    }
+    noteBodyReturns(body);
   };
   /** The values `value` can hand to untyped code: a spread's elements, an
    * array or object literal's contents, or the value's own type. */
@@ -422,7 +566,17 @@ export function collectClassMethodMutations(
     }
     if (ts.isObjectLiteralExpression(expr)) {
       for (const property of expr.properties.nodes) {
-        if (ts.isPropertyAssignment(property)) noteEscape(property.initializer, returns);
+        if (ts.isPropertyAssignment(property)) {
+          // A function-valued property is a method to the code the literal
+          // escapes to: a caller can invoke it and keep what it answers.
+          const initializer = withoutParenthesesAssertionsNonNull(property.initializer);
+          if (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))
+            noteBodyReturns(initializer.body);
+          else noteEscape(property.initializer, returns);
+        } else if (ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property))
+          // An inline method or getter the literal hands to untyped code is
+          // an escape site: the callee can invoke it and keep its return.
+          noteBodyReturns(property.body);
         else if (ts.isShorthandPropertyAssignment(property) && ts.isIdentifier(property.name))
           noteEscape(property.name, returns);
         else if (ts.isSpreadAssignment(property))
@@ -456,6 +610,20 @@ export function collectClassMethodMutations(
       return elements.some((element) => holdsUntyped(element, depth + 1));
     }
     return false;
+  };
+  /** The implicit receiver of a method call is `this` inside the callee.
+   * Code in another package (an inherited method) or an untyped callee runs
+   * with that receiver, so the receiver's instance reaches it and its writes
+   * can replace the receiver's methods. */
+  const noteImplicitReceiver = (call: ts.CallExpression | ts.NewExpression): void => {
+    const callee = withoutParenthesesAssertionsNonNull(call.expression);
+    if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return;
+    const receiver = withoutParenthesesAssertionsNonNull(callee.expression);
+    // `super.m()` runs with the derived `this`; the enclosing call's own
+    // receiver carries it, so the SuperKeyword itself is not a value.
+    if (receiver.kind === ts.SyntaxKind.SuperKeyword) return;
+    lowerer.checker.prefetchRoots([receiver]);
+    noteEscape(receiver);
   };
   const noteEscapeArgument = (call: ts.CallExpression | ts.NewExpression): void => {
     const args = call.arguments?.nodes ?? [];
@@ -513,12 +681,14 @@ export function collectClassMethodMutations(
     if (calleeFile !== undefined && npmPackageNameOf(calleeFile.fileName) !== null) {
       noteAll();
       noteCallbackReturns();
+      noteImplicitReceiver(call);
       return;
     }
     const calleeType = escapeQuery(() => lowerer.checker.getTypeAtLocation(call.expression));
     if (calleeType === undefined || isAnyOrUnknown(calleeType)) {
       noteAll();
       noteCallbackReturns();
+      noteImplicitReceiver(call);
       return;
     }
     // A spread makes the argument positions unreliable: any argument can land
@@ -809,11 +979,28 @@ export function collectClassMethodMutations(
   for (const file of files)
     ts.walkPreorder(file, (node) => {
       if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) allClasses.push(node);
+      // A declaration's initializer is a write like an assignment. Only the
+      // fresh and read-through forms are recorded: a binding with no fresh
+      // write is simply never exempt, which is the conservative answer.
+      if (
+        (ts.isVariableDeclaration(node) ||
+          ts.isPropertyDeclaration(node) ||
+          ts.isPropertyAssignment(node)) &&
+        node.initializer !== undefined &&
+        (ts.isIdentifier(node.name) ||
+          ts.isStringLiteralLike(node.name) ||
+          ts.isNumericLiteral(node.name))
+      ) {
+        const initializer = withoutParenthesesAssertionsNonNull(node.initializer);
+        if (
+          freshAllocation(initializer) ||
+          ts.isIdentifier(initializer) ||
+          ts.isPropertyAccessExpression(initializer)
+        )
+          noteSlotWrite(node.name as ts.Expression, node.initializer, true, true);
+      }
       if (ts.isBinaryExpression(node) && ASSIGNMENT_OPERATORS.has(node.operatorToken.kind))
-        noteSlotWrite(
-          node.left,
-          node.operatorToken.kind === ts.SyntaxKind.EqualsToken && freshReceiver(node.right),
-        );
+        noteSlotWrite(node.left, node.right, node.operatorToken.kind === ts.SyntaxKind.EqualsToken);
       // Only the program's own code hands values to untyped code; a package's
       // internal any-typed values are the package's own and never a reason to
       // mark an application class.

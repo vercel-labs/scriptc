@@ -194,7 +194,7 @@ function erasedFunctionText(node: ts.Node): string {
   const at = (offset: number): number =>
     offset >= start && offset < end ? source.charCodeAt(offset - start) : -1;
   const blanks: Blank[] = [];
-  eraseNode(node, at, blanks, start);
+  eraseNode(node, at, blanks);
   return blanked(source, start, blanks);
 }
 
@@ -217,302 +217,19 @@ function blanked(source: string, start: number, blanks: readonly Blank[]): strin
   return chars.slice(first).join("").trimEnd();
 }
 
-/** The keywords that expect an expression, so a `/` after one opens a
- * regular expression literal rather than division. */
-const EXPRESSION_PREFIX_KEYWORDS = new Set([
-  "return",
-  "typeof",
-  "instanceof",
-  "in",
-  "of",
-  "new",
-  "delete",
-  "void",
-  "throw",
-  "case",
-  "do",
-  "else",
-  "yield",
-  "await",
-]);
-
-/** The keywords whose parenthesized header can be followed directly by a
- * statement: an unbraced body may open with a regex literal
- * (`if (x) /re/.test(s)`), so the `)` returns to expression-start state
- * rather than to the value a call's `)` leaves. */
-const CONTROL_HEADER_KEYWORDS = new Set(["if", "while", "for", "with"]);
-
-function isIdentifierStart(code: number): boolean {
-  return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 /* _ */ ||
-    code === 36 /* $ */ ||
-    code >= 128
-  );
-}
-
-function isIdentifierPart(code: number): boolean {
-  return isIdentifierStart(code) || (code >= 48 && code <= 57);
-}
-
-/** The `//` that starts a line comment between `lineStart` and `limit`, or
- * -1. The scan starts at `textStart`, the function's first character, so it
- * knows the string, template literal (its `${}` expressions included),
- * regular expression literal or block comment the line may begin inside,
- * and tells a regex's opening `/` from division by the token before it: a
- * `//` in any of them is text, and neither a quote inside a regex nor a URL
- * on a template literal's later line hides the colon an annotation after it
- * opens. */
-function lineCommentStart(
-  at: (offset: number) => number,
-  textStart: number,
-  lineStart: number,
-  limit: number,
-): number {
-  type Mode = "code" | "line" | "block" | "single" | "double" | "template" | "regex";
-  let mode: Mode = "code";
-  /** One entry per open `${` expression: the braces open inside it. A `}`
-   * at depth 0 closes the expression and returns to the template's text. */
-  const expressions: number[] = [];
-  /** Whether the last significant token can end an expression, so a `/`
-   * after it is division. A regex literal, string, number or closing
-   * bracket ends one; an operator or opening bracket does not. */
-  let valueEnd = false;
-  /** A `/` inside a regex character class is literal. */
-  let regexClass = false;
-  /** One entry per open `(`: the control-flow keyword it belongs to, or
-   * null for a call, a grouping or any other parenthesis. */
-  const parenHeaders: (string | null)[] = [];
-  /** The identifier just read, and whether a `.` preceded it (a member
-   * name is a value, never a control keyword). */
-  let lastWord = "";
-  let lastWordIsMember = false;
-  let afterMemberDot = false;
-  for (let j = textStart; j < limit; j++) {
-    const c = at(j);
-    if (mode === "line") {
-      if (c === 10 || c === 13) mode = "code";
-      continue;
-    }
-    if (mode === "block") {
-      if (c === 42 /* * */ && at(j + 1) === 47 /* / */) {
-        mode = "code";
-        j++;
-      }
-      continue;
-    }
-    if (mode === "single" || mode === "double") {
-      if (c === 92 /* \ */) j++;
-      else if (c === (mode === "single" ? 39 : 34)) {
-        mode = "code";
-        valueEnd = true;
-        lastWord = "";
-        lastWordIsMember = false;
-      }
-      continue;
-    }
-    if (mode === "template") {
-      if (c === 92 /* \ */) j++;
-      else if (c === 96 /* ` */) {
-        mode = "code";
-        valueEnd = true;
-        lastWord = "";
-        lastWordIsMember = false;
-      } else if (c === 36 /* $ */ && at(j + 1) === 123 /* { */) {
-        expressions.push(0);
-        mode = "code";
-        valueEnd = false;
-        lastWord = "";
-        lastWordIsMember = false;
-        j++;
-      }
-      continue;
-    }
-    if (mode === "regex") {
-      if (c === 92 /* \ */) j++;
-      else if (c === 91 /* [ */ && !regexClass) regexClass = true;
-      else if (c === 93 /* ] */ && regexClass) regexClass = false;
-      else if (c === 47 /* / */ && !regexClass) {
-        // The flags follow the closing slash.
-        while (j + 1 < limit && isIdentifierPart(at(j + 1))) j++;
-        mode = "code";
-        valueEnd = true;
-        lastWord = "";
-        lastWordIsMember = false;
-      }
-      continue;
-    }
-    // Code, at the function's top level or inside a `${}` expression.
-    if (isSpace(c)) continue;
-    if (c === 47 /* / */) {
-      const next = at(j + 1);
-      if (next === 47 /* / */) {
-        if (j >= lineStart) return j;
-        mode = "line";
-        continue;
-      }
-      if (next === 42 /* * */) {
-        mode = "block";
-        j++;
-        continue;
-      }
-      // Division after a value, a regex literal's opening slash otherwise.
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      if (valueEnd) {
-        valueEnd = false;
-        continue;
-      }
-      mode = "regex";
-      regexClass = false;
-      continue;
-    }
-    if (c === 34 /* " */ || c === 39 /* ' */) {
-      mode = c === 34 ? "double" : "single";
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      continue;
-    }
-    if (c === 96 /* ` */) {
-      mode = "template";
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      continue;
-    }
-    if (isIdentifierStart(c)) {
-      let end = j;
-      let word = String.fromCharCode(c);
-      while (end + 1 < limit && isIdentifierPart(at(end + 1))) {
-        end += 1;
-        word += String.fromCharCode(at(end));
-      }
-      j = end;
-      lastWordIsMember = afterMemberDot;
-      lastWord = afterMemberDot ? "" : word;
-      afterMemberDot = false;
-      valueEnd = lastWordIsMember || !EXPRESSION_PREFIX_KEYWORDS.has(word);
-      continue;
-    }
-    if (c >= 48 && c <= 57) {
-      valueEnd = true;
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      continue;
-    }
-    if (c === 40 /* ( */) {
-      parenHeaders.push(lastWord !== "" && CONTROL_HEADER_KEYWORDS.has(lastWord) ? lastWord : null);
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      valueEnd = false;
-      continue;
-    }
-    if (c === 41 /* ) */) {
-      // A call's `)` ends an expression; a control-flow header's opens the
-      // statement that follows, where a `/` starts a regex literal.
-      const header = parenHeaders.pop() ?? null;
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      valueEnd = header === null;
-      continue;
-    }
-    if (c === 93 /* ] */) {
-      valueEnd = true;
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      continue;
-    }
-    if (c === 125 /* } */) {
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      if (expressions.length > 0) {
-        const top = expressions.length - 1;
-        if (expressions[top] === 0) {
-          expressions.pop();
-          mode = "template";
-          continue;
-        }
-        expressions[top] = expressions[top]! - 1;
-      }
-      valueEnd = true;
-      continue;
-    }
-    if (c === 123 /* { */) {
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      if (expressions.length > 0) {
-        const top = expressions.length - 1;
-        expressions[top] = expressions[top]! + 1;
-      }
-      valueEnd = false;
-      continue;
-    }
-    // Postfix `++`/`--` ends an expression; the prefix form leaves the
-    // following value to set the state.
-    if ((c === 43 /* + */ || c === 45) /* - */ && at(j + 1) === c) {
-      j++;
-      valueEnd = true;
-      lastWord = "";
-      lastWordIsMember = false;
-      afterMemberDot = false;
-      continue;
-    }
-    // Member access keeps the value; every other operator or bracket opens
-    // an expression. The word before an operator is spent, so `obj.if(` is
-    // a call rather than a control-flow header.
-    lastWord = "";
-    lastWordIsMember = false;
-    afterMemberDot = c === 46; /* . */
-    if (c !== 46 /* . */) valueEnd = false;
-  }
-  return -1;
-}
-
-/** The ':' that opens the annotation whose type starts at `from`, or -1.
- * Whitespace, block comments and whole-line comments between the colon
- * and the type are trivia Node blanks along with the annotation. */
-function annotationColon(at: (offset: number) => number, textStart: number, from: number): number {
-  let i = from - 1;
-  for (;;) {
-    while (i > 0 && isSpace(at(i))) i--;
-    if (at(i) === 47 /* / */ && at(i - 1) === 42 /* * */) {
-      // The end of a block comment: skip back to and over its '/'.
-      i -= 2;
-      while (i > 0 && !(at(i) === 47 && at(i + 1) === 42)) i--;
-      i--;
-      continue;
-    }
-    // A // comment on the line the type follows is trivia too: its text
-    // lies before the newline the space skip already crossed. Only the
-    // first // outside a string, template or block comment starts one.
-    let lineStart = i;
-    while (lineStart > 0 && at(lineStart - 1) !== 10 && at(lineStart - 1) !== 13) lineStart--;
-    const commentStart = lineCommentStart(at, textStart, lineStart, i);
-    if (commentStart >= 0) {
-      i = commentStart - 1;
-      continue;
-    }
-    break;
-  }
-  return at(i) === 58 /* : */ ? i : -1;
+/** The ':' that opens the annotation on `type`, or -1. The parsed node's
+ * `pos` is the end of the token before it, which for an annotation is the
+ * colon: the source's own tokenization settles where the colon is, so a
+ * comment, string, template literal or regular expression between the
+ * colon and the type cannot hide it, and a `type` field that no colon
+ * introduces (a type parameter's `extends` constraint) answers -1. */
+function annotationColon(at: (offset: number) => number, type: ts.Node): number {
+  const colon = type.pos - 1;
+  return at(colon) === 58 /* : */ ? colon : -1;
 }
 
 /** The node's children with their TypeScript syntax blanked, in preorder. */
-function eraseNode(
-  node: ts.Node,
-  at: (offset: number) => number,
-  blanks: Blank[],
-  textStart: number,
-): void {
+function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[]): void {
   if (isTypeOnlyWhole(node)) {
     blanks.push({ start: tokenStartOfNode(node), end: node.end });
     return;
@@ -530,7 +247,7 @@ function eraseNode(
     blankAngleList(typed.typeArguments, at, blank);
   if (typed.type !== undefined) {
     // The annotation from its colon: `a?: string` and `): number` both.
-    const colon = annotationColon(at, textStart, tokenStartOfNode(typed.type));
+    const colon = annotationColon(at, typed.type);
     if (colon >= 0) blank(colon, typed.type.end);
   }
   // A conditional expression's `?` is its operator, not an optional marker,
@@ -555,7 +272,7 @@ function eraseNode(
     while (comma < node.end + 64 && isSpace(at(comma))) comma++;
     if (at(comma) === 44 /* , */) blank(node.end, comma + 1);
   }
-  ts.forEachChild(node, (child) => eraseNode(child, at, blanks, textStart));
+  ts.forEachChild(node, (child) => eraseNode(child, at, blanks));
 }
 
 /** Blanks `<`...`>` around a type parameter or argument list. */

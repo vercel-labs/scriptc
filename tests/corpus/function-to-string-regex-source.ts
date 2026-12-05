@@ -84,3 +84,19 @@ function afterDo(text: string): string {
 }
 const afterDoValue: any = afterDo;
 console.log(String(afterDoValue));
+
+// A regex statement can follow a block's closing brace: the `/` after
+// `if (flag) { }` and after a function declaration opens a regex literal,
+// so its quotes stay regex text and the annotation after a comment line is
+// still erased from its colon.
+function afterBlock(flag: boolean, text: string): string {
+  if (flag) { } /"/.test(text);
+  function inner(): void {}
+  /'/.test(text);
+  const later:
+    // the annotation follows a comment line
+    number = 1;
+  return `${later}`;
+}
+const afterBlockValue: any = afterBlock;
+console.log(String(afterBlockValue));

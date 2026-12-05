@@ -4414,6 +4414,10 @@ ScrDyn *(*scr_dyn_invoke_fn)(ScrDyn *recv, const char *method, ScrDyn *const *ar
 ScrDyn *(*scr_js_wrapper_primitive_proto_hook)(double kind) = NULL;
 ScrDyn *(*scr_dyn_collection_proto_hook)(ScrDyn *value) = NULL;
 ScrDyn *(*scr_dyn_function_proto_hook)(void) = NULL;
+/* scr_dyn_builtin_methods.c fills Function.prototype's reserved slot; a
+ * dynamic function-member read calls this first, so `fn.apply` read before
+ * the first static Function.prototype value still answers the interned one. */
+void (*scr_dyn_function_members_hook)(void) = NULL;
 ScrDyn *(*scr_dyn_date_proto_hook)(void) = NULL;
 ScrDyn *(*scr_dyn_array_buffer_proto_hook)(void) = NULL;
 /* The per-kind prototype of a primitive the program has no wrapper unit
@@ -10300,21 +10304,23 @@ static ScrDyn *scr_dyn_bound_call(ScrClosure *closure, ScrDyn *const *args, size
  * traps and a callable whose value is not a native closure (an island
  * function, a native handle) answers its own members. A value that is not
  * a string name, or not a number length, falls back the way the
- * specification says. `*length` is the unbound length. */
+ * specification says. `*length` is the unbound length. BoundFunctionCreate
+ * reads `length` before `name` (20.2.3.2 steps 3-4), so a Proxy's traps see
+ * that order and a throwing first read leaves the second unasked. */
 static void scr_dyn_bound_members(ScrDyn *target, ScrStr **name_out, uint32_t *length_out) {
-  ScrDyn *name_value = scr_dyn_obj_read(target, "name", 4);
-  if (name_value != NULL && name_value->kind == SCR_DYN_STR) {
-    *name_out = scr_str_new(name_value->v.str->data, name_value->v.str->len);
-  }
-  scr_dyn_release(name_value);
   double length = 0;
+  ScrDyn *length_value = scr_dyn_obj_read(target, "length", 6);
+  if (length_value != NULL && length_value->kind == SCR_DYN_NUM && length_value->v.num > 0) {
+    length = length_value->v.num;
+    if (length > 4294967295.0) length = 4294967295.0;
+  }
+  scr_dyn_release(length_value);
   if (!scr_exc_pending()) {
-    ScrDyn *length_value = scr_dyn_obj_read(target, "length", 6);
-    if (length_value != NULL && length_value->kind == SCR_DYN_NUM && length_value->v.num > 0) {
-      length = length_value->v.num;
-      if (length > 4294967295.0) length = 4294967295.0;
+    ScrDyn *name_value = scr_dyn_obj_read(target, "name", 4);
+    if (name_value != NULL && name_value->kind == SCR_DYN_STR) {
+      *name_out = scr_str_new(name_value->v.str->data, name_value->v.str->len);
     }
-    scr_dyn_release(length_value);
+    scr_dyn_release(name_value);
   }
   *length_out = (uint32_t)length;
 }
@@ -21395,6 +21401,10 @@ ScrDyn *scr_dyn_fn_get(const ScrDyn *d, const char *key, size_t key_len) {
       ((key_len == 4 && (!memcmp(key, "call", 4) || !memcmp(key, "bind", 4))) ||
        (key_len == 5 && !memcmp(key, "apply", 5)) ||
        (key_len == 8 && !memcmp(key, "toString", 8)))) {
+    /* The read may come before the program's first static
+     * Function.prototype value, the point the defining unit fills the slot
+     * at; ask it to fill the slot now so both reads answer one object. */
+    if (scr_dyn_function_members_hook) scr_dyn_function_members_hook();
     ScrDyn *prototype = scr_dyn_function_proto_hook(); /* +1 */
     ScrDyn *method = NULL;
     if (prototype->kind == SCR_DYN_FUNC) {

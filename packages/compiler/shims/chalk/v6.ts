@@ -746,11 +746,18 @@ function joinCallArguments(args: unknown[]): string {
   return out;
 }
 
+/** `'' + value`, the conversion chalk's single-argument call runs: an
+ * object's Symbol.toPrimitive or valueOf comes before its toString (the
+ * default hint), unlike String(value)'s string hint, and a Symbol throws. */
+function implicitString(value: unknown): string {
+  return "" + (value as any);
+}
+
 /** A STYLE builder's call: one argument is string-concatenated (implicit
  * coercion), two arguments are joined with `?? ''`, and more are joined
  * with a space. */
 function builderCallString(args: unknown[]): string {
-  if (args.length === 1) return concatString(args[0]);
+  if (args.length === 1) return implicitString(args[0]);
   if (args.length === 2) {
     const first = args[0];
     const second = args[1];

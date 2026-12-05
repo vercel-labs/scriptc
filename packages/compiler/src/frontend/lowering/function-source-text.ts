@@ -217,6 +217,39 @@ function blanked(source: string, start: number, blanks: readonly Blank[]): strin
   return chars.slice(first).join("").trimEnd();
 }
 
+/** The `//` that starts a line comment between `lineStart` and `limit`, or
+ * -1. A `//` inside a string or template literal, or inside a block comment,
+ * is text: a URL in an earlier default argument does not hide the colon an
+ * annotation after it opens. */
+function lineCommentStart(
+  at: (offset: number) => number,
+  lineStart: number,
+  limit: number,
+): number {
+  let quote = 0;
+  let escaped = false;
+  for (let j = lineStart; j < limit; j++) {
+    const c = at(j);
+    if (quote !== 0) {
+      if (escaped) escaped = false;
+      else if (c === 92 /* \ */) escaped = true;
+      else if (c === quote) quote = 0;
+      continue;
+    }
+    if (c === 47 /* / */) {
+      const next = at(j + 1);
+      if (next === 47 /* / */) return j;
+      if (next === 42 /* * */) {
+        j += 2;
+        while (j < limit && !(at(j) === 42 && at(j + 1) === 47)) j++;
+        continue;
+      }
+    }
+    if (c === 34 /* " */ || c === 39 /* ' */ || c === 96 /* ` */) quote = c;
+  }
+  return -1;
+}
+
 /** The ':' that opens the annotation whose type starts at `from`, or -1.
  * Whitespace, block comments and whole-line comments between the colon
  * and the type are trivia Node blanks along with the annotation. */
@@ -232,12 +265,11 @@ function annotationColon(at: (offset: number) => number, from: number): number {
       continue;
     }
     // A // comment on the line the type follows is trivia too: its text
-    // lies before the newline the space skip already crossed. The last //
-    // on the line starts it (a URL inside an earlier string does not).
+    // lies before the newline the space skip already crossed. Only the
+    // first // outside a string, template or block comment starts one.
     let lineStart = i;
     while (lineStart > 0 && at(lineStart - 1) !== 10 && at(lineStart - 1) !== 13) lineStart--;
-    let commentStart = -1;
-    for (let j = lineStart; j + 1 <= i; j++) if (at(j) === 47 && at(j + 1) === 47) commentStart = j;
+    const commentStart = lineCommentStart(at, lineStart, i);
     if (commentStart >= 0) {
       i = commentStart - 1;
       continue;

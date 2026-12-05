@@ -23,3 +23,24 @@ const forged = new Proxy(function nope() {}, {
 });
 const b2 = Function.prototype.bind.call(forged, null, 1, 2, 3);
 console.log(b2.name, b2.length);
+
+// BoundFunctionCreate reads length before name, so a get trap whose name
+// read changes what length answers sees Node's order and Node's bound
+// length.
+const reads = [];
+let touched = false;
+const ordered = new Proxy(function ordered(a, b) {
+  return a + b;
+}, {
+  get(t, key, receiver) {
+    reads.push(String(key));
+    if (key === "name") {
+      touched = true;
+      return "renamed";
+    }
+    if (key === "length") return touched ? 9 : 2;
+    return Reflect.get(t, key, receiver);
+  },
+});
+const b3 = Function.prototype.bind.call(ordered, null);
+console.log(reads.join(","), b3.name, b3.length);

@@ -53,9 +53,11 @@
  * also stores the Function.prototype members in the function prototype
  * closure's reserved capture slot (an internal side table; see
  * scr_dyn_invoke.c), which the core function-member read consults
- * (scr_json.c's scr_dyn_fn_get). A dynamic `fn.toString` then answers the
- * same object as `Function.prototype.toString`, as in Node, and no
- * property reflection or export symbol reveals the storage. */
+ * (scr_json.c's scr_dyn_fn_get). That read calls this unit's install hook
+ * before it looks in the slot, so a dynamic `fn.toString` read before the
+ * program's first static Function.prototype read answers the same object as
+ * `Function.prototype.toString`, as in Node, and no property reflection or
+ * export symbol reveals the storage. */
 #include "scr_runtime.h"
 #include "scr_dyn_methods.h"
 
@@ -375,9 +377,10 @@ ScrDyn *scr_dyn_builtin_method_value(const ScrStr *owner, const ScrStr *member) 
  * enumerates. The core's dynamic function-member read reads the slot, so a
  * dynamic `fn.call` and the static `Function.prototype.call` answer one
  * object, as in Node, with no export symbol and no visible property. The
- * invoke unit's constructor installs the prototype hook this unit asks for;
- * the first interned value (which is the program's static
- * `Function.prototype.<name>` read) does the store. */
+ * invoke unit's constructor installs the prototype hook this unit asks for.
+ * The store runs at the first interned value (the program's static
+ * `Function.prototype.<name>` read) or at the first dynamic function-member
+ * read of one of the four names, whichever comes first. */
 static void bm_install_prototype_members(void) {
   if (bm_prototype_members_installed || !scr_dyn_function_proto_hook) return;
   bm_installing_prototype_members = true;
@@ -405,5 +408,13 @@ static void bm_install_prototype_members(void) {
   }
   scr_dyn_release(prototype);
   bm_installing_prototype_members = false;
+}
+
+/* The core function-member read calls this before it looks for one of the
+ * four Function.prototype members, so a dynamic `fn.apply` read that
+ * precedes the program's first static Function.prototype value still
+ * answers the object that value read interns. */
+__attribute__((constructor)) static void bm_install_function_members_hook(void) {
+  scr_dyn_function_members_hook = bm_install_prototype_members;
 }
 

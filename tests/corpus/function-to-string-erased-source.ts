@@ -166,3 +166,12 @@ console.log(String(nestedTernaryValue));
 
 const list: any[] = [arrowValue, genericValue, defaultsValue];
 console.log(list.join(" | "));
+
+// A `//` inside an earlier string literal on the annotation's line is text,
+// not a comment start: the parameter after it still loses its annotation
+// from its own colon, and the URL keeps its characters.
+function urls(a: string = "http://example.com/b", b: number): string {
+  return `${a}${b}`;
+}
+const urlsValue: any = urls;
+console.log(String(urlsValue));

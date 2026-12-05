@@ -893,19 +893,6 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   // the function had before the version existed.
   else if (versionedFunctions(emitter).has(fn.name)) attrs = `noinline ${attrs}`;
   if (fn.name.startsWith(RESULT_ENTRY_PREFIX)) attrs = `inlinehint ${attrs}`;
-  // A small closure body is inlined at every direct sibling call: the
-  // address the factory stores keeps the partitioner from following it
-  // otherwise, and the call is the only dispatch a known callee pays.
-  if (
-    !unoptimized &&
-    emitter.debug === null &&
-    !attrs.includes("noinline") &&
-    fn.captures !== undefined &&
-    !fn.async &&
-    !fn.generator &&
-    (emitter.nodeIndex.nodeCount(fn) ?? Infinity) <= 120
-  )
-    attrs = `alwaysinline ${attrs}`;
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;
   const debug = emitter.debugScope === null ? "" : ` !dbg ${emitter.debugScope}`;
   const symbol = borrowed ? mangleBorrowedFunction(fn.name) : mangleFunction(fn.name);

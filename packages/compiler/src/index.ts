@@ -742,7 +742,12 @@ function executableNativeFeatures(
   const features = {
     backend,
     ...optimizationField(optimization),
-    ...executableLinkFeatures(mod, largePages, carriesDebugSources(optimization, strip)),
+    ...executableLinkFeatures(
+      mod,
+      largePages,
+      carriesDebugSources(optimization, strip),
+      nativeCodegenTarget()?.objectFormat === "coff",
+    ),
   };
   // The executable cache record spells every boolean key (BOOLEAN_NATIVE_KEYS
   // in executable-cache.ts), and mutableBuffers is optional in the link

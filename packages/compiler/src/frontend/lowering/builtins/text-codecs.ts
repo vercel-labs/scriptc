@@ -635,6 +635,7 @@ function lowerStoredTextCodecCall(
   // it evaluates with the other arguments (below), and only its ToBoolean
   // conversion waits for the call.
   let literalStreamRaw: IrExpr | null = null;
+  let literalStreamNode: ts.Expression | null = null;
   let optionsNode: ts.Expression | null = null;
   if (cls === "TextDecoder" && call.arguments.nodes[1]) {
     const options = withoutParenthesesTypeWrappers(call.arguments.nodes[1]);
@@ -648,10 +649,8 @@ function lowerStoredTextCodecCall(
         property.name.text !== "stream"
       )
         lowerer.noLowering("unknown TextDecoder.decode option", property);
-      literalStreamRaw = lowerer.lowerExprExpecting(
-        ts.isPropertyAssignment(property) ? property.initializer : property.name,
-        DYN,
-      );
+      literalStreamNode = ts.isPropertyAssignment(property) ? property.initializer : property.name;
+      literalStreamRaw = lowerer.lowerExpr(literalStreamNode);
     }
   }
   const receiver = lowerer.lowerExpr(access.expression);
@@ -686,16 +685,17 @@ function lowerStoredTextCodecCall(
   // outside literal is read there (Node's dictionary conversion), a literal
   // member only takes its unobservable ToBoolean.
   const streamValue: IrExpr | null = optionsRaw ?? literalStreamRaw;
-  const streamArg = (value: IrExpr | null): IrExpr =>
-    value === null
-      ? { kind: "boolLit", value: false, type: BOOL, loc }
-      : {
-          kind: "libCall",
-          fn: optionsRaw !== null ? "text.decodeStreamOption" : "dyn.truthy",
-          args: [value],
-          type: BOOL,
-          loc,
-        };
+  const streamArg = (value: IrExpr | null): IrExpr => {
+    if (value === null) return { kind: "boolLit", value: false, type: BOOL, loc };
+    // A dictionary outside an object literal is read at run time; a literal
+    // member's ToBoolean is static (only its unobservable conversion waits).
+    if (optionsRaw !== null)
+      return { kind: "libCall", fn: "text.decodeStreamOption", args: [value], type: BOOL, loc };
+    return lowerer.ensureBool(
+      value,
+      literalStreamNode ?? (call.arguments.nodes[1] as ts.Expression),
+    );
+  };
   const key = `textCodec.${cls}.${receiver.type.shapeId}${dynInput ? ".dyn" : ""}`;
   let name = lowerer.valueHelpers.get(key);
   if (!name) {

@@ -1982,20 +1982,21 @@ static void scr_weak_disposed(void *key);
  *
  * The filter and everything that decides its clearing are one object:
  * `noted` counts the bits set since the last clear
- * (SCR_DISPOSE_FILTER_STALE), and the three tables keep their entry counts
- * here (each table's own name for its count is defined below). So the
- * clear reads nothing of a table the program does not link, and a program
- * that links one observer carries no symbol of the others. */
+ * (SCR_DISPOSE_FILTER_STALE), and the tables that do keep keys keep their
+ * entry counts here (each table's own name for its count is defined
+ * below). So the clear reads nothing of a table the program does not link,
+ * and a program that links one observer carries no symbol of the others. */
 #define SCR_DISPOSE_FILTER_BITS ((size_t)1 << 16)
 static SCR_TL struct {
   uint64_t bits[SCR_DISPOSE_FILTER_BITS / 64];
   size_t noted;
-  size_t weak_keys, record_sources, record_links, instance_protos;
+  size_t weak_keys, record_sources, record_links, instance_protos, deleted_keys;
 } scr_dispose_filter;
 #define scr_weak_keys_used (scr_dispose_filter.weak_keys)
 #define scr_record_source_count (scr_dispose_filter.record_sources)
 #define scr_record_link_count (scr_dispose_filter.record_links)
 #define scr_instance_proto_count (scr_dispose_filter.instance_protos)
+#define scr_deleted_key_count (scr_dispose_filter.deleted_keys)
 static inline size_t scr_dispose_filter_bit(const void *obj) {
   return ((uintptr_t)obj >> 4) & (SCR_DISPOSE_FILTER_BITS - 1);
 }
@@ -2034,7 +2035,7 @@ static inline void scr_dispose_note(const void *obj) {
 static inline void scr_dispose_filter_emptied(void) {
   if (scr_dispose_filter.noted < SCR_DISPOSE_FILTER_STALE) return;
   if (scr_weak_keys_used || scr_record_source_count || scr_record_link_count ||
-      scr_instance_proto_count)
+      scr_instance_proto_count || scr_deleted_key_count)
     return;
   memset(scr_dispose_filter.bits, 0, sizeof scr_dispose_filter.bits);
   scr_dispose_filter.noted = 0;
@@ -4421,6 +4422,9 @@ static bool scr_errdyn_view_prototype_unchanged(const ScrDyn *object);
 static const ScrDynTypedRecordOps *scr_typed_ref_plain_record(const ScrDyn *d);
 static bool scr_typed_ref_plain_array(const ScrDyn *d);
 static const ScrDynTypedRecordOps *scr_typed_ref_record_ops(const ScrDyn *d);
+/* The record ops table itself, whether or not the capsule has a cached
+ * view or deleted fields: the tombstone helpers read the layout from it. */
+static const ScrDynTypedRecordOps *scr_typed_ref_record_table(const ScrDyn *d);
 
 /* The prototype a record capsule's native record owns (ops->proto_get), or
  * NULL when it has none. Answers +1 for a found prototype. */
@@ -6253,6 +6257,195 @@ static void scr_dispose_observers(void *object) {
   if (scr_dispose_maybe_observed(object)) scr_dispose_observed(object);
 }
 
+/* ── Deleted required fields of a record's cached view ─────────────────
+ * A record's declared field has a native slot, and a required one has no
+ * absent state: the commit that writes a checked view back into the record
+ * cannot represent its deletion, and Node's plain object simply loses the
+ * property. The delete removes the key from the capsule's cached view (the
+ * object the program observes) and remembers it here, keyed by the native
+ * record like the kept-source table, so every view of the one object agrees
+ * and every later refresh reapplies the deletion. A write through a view
+ * that puts the key back drops the entry (scr_deleted_key_reconcile), and a
+ * commit fills the remembered keys in from the native record only for the
+ * conversion to pass, then removes them again. A typed native read of the
+ * field still answers the layout's value; the checked-dynamic view answers
+ * absent, as Node does. */
+typedef struct {
+  char *key;
+  size_t len;
+} ScrDeletedField;
+typedef struct {
+  void *rec;
+  ScrDeletedField *fields;
+  size_t len, cap;
+} ScrDeletedKey;
+#define SCR_DELETED_KEY_MARK ((void *)1)
+static SCR_TL ScrDeletedKey *scr_deleted_keys;
+static SCR_TL size_t scr_deleted_key_capacity, scr_deleted_key_freed;
+
+static size_t scr_deleted_key_bucket(const void *rec) {
+  uint64_t key = ((uint64_t)(uintptr_t)rec >> 4) * UINT64_C(0x9E3779B97F4A7C15);
+  return (size_t)(key >> 32) & (scr_deleted_key_capacity - 1);
+}
+
+static ScrDeletedKey *scr_deleted_key_slot(const void *rec) {
+  if (!scr_deleted_key_count) return NULL;
+  size_t mask = scr_deleted_key_capacity - 1;
+  for (size_t slot = scr_deleted_key_bucket(rec); scr_deleted_keys[slot].rec;
+       slot = (slot + 1) & mask) {
+    if (scr_deleted_keys[slot].rec == rec) return &scr_deleted_keys[slot];
+  }
+  return NULL;
+}
+
+static void scr_deleted_key_drop(ScrDeletedKey *found) {
+  for (size_t i = 0; i < found->len; i++) free(found->fields[i].key);
+  free(found->fields);
+  *found = (ScrDeletedKey){ .rec = SCR_DELETED_KEY_MARK };
+  scr_deleted_key_count--;
+  scr_deleted_key_freed++;
+  if (!scr_deleted_key_count) scr_dispose_filter_emptied();
+}
+
+static void scr_deleted_key_teardown(void) {
+  ScrDeletedKey *table = scr_deleted_keys;
+  size_t capacity = scr_deleted_key_capacity;
+  scr_deleted_keys = NULL;
+  scr_deleted_key_capacity = scr_deleted_key_count = scr_deleted_key_freed = 0;
+  for (size_t i = 0; i < capacity; i++) {
+    if (!table[i].rec || table[i].rec == SCR_DELETED_KEY_MARK) continue;
+    for (size_t k = 0; k < table[i].len; k++) free(table[i].fields[k].key);
+    free(table[i].fields);
+  }
+  free(table);
+}
+
+static void scr_deleted_key_disposed(void *rec) {
+  ScrDeletedKey *found = scr_deleted_key_slot(rec);
+  if (found) scr_deleted_key_drop(found);
+}
+
+/* Keeps live entries plus deleted markers at most half the table. */
+static void scr_deleted_key_reserve(void) {
+  if (scr_deleted_key_capacity &&
+      scr_deleted_key_count + scr_deleted_key_freed < scr_deleted_key_capacity / 2)
+    return;
+  size_t old_capacity = scr_deleted_key_capacity;
+  ScrDeletedKey *old = scr_deleted_keys;
+  scr_deleted_key_capacity =
+      !old_capacity                                    ? 16
+      : scr_deleted_key_count >= old_capacity / 4      ? old_capacity * 2
+                                                       : old_capacity;
+  scr_deleted_keys = calloc(scr_deleted_key_capacity, sizeof *scr_deleted_keys);
+  if (!scr_deleted_keys) scr_json_oom();
+  for (size_t i = 0; i < old_capacity; i++) {
+    if (!old[i].rec || old[i].rec == SCR_DELETED_KEY_MARK) continue;
+    size_t slot = scr_deleted_key_bucket(old[i].rec);
+    while (scr_deleted_keys[slot].rec)
+      slot = (slot + 1) & (scr_deleted_key_capacity - 1);
+    scr_deleted_keys[slot] = old[i];
+  }
+  scr_deleted_key_freed = 0;
+  free(old);
+}
+
+static bool scr_deleted_key_matches(const ScrDeletedKey *entry, const char *key,
+                                    size_t len) {
+  for (size_t i = 0; i < entry->len; i++)
+    if (entry->fields[i].len == len && memcmp(entry->fields[i].key, key, len) == 0)
+      return true;
+  return false;
+}
+
+/* Remembers that `key`, a declared field `rec`'s layout cannot omit, is
+ * deleted. Idempotent. */
+static void scr_deleted_key_add(void *rec, const ScrStr *key) {
+  ScrDeletedKey *entry = scr_deleted_key_slot(rec);
+  if (entry && scr_deleted_key_matches(entry, key->data, key->len)) return;
+  if (!entry) {
+    if (!scr_deleted_keys) scr_atexit(scr_deleted_key_teardown);
+    scr_deleted_key_reserve();
+    size_t slot = scr_deleted_key_bucket(rec);
+    while (scr_deleted_keys[slot].rec)
+      slot = (slot + 1) & (scr_deleted_key_capacity - 1);
+    if (scr_deleted_keys[slot].rec == SCR_DELETED_KEY_MARK) scr_deleted_key_freed--;
+    entry = &scr_deleted_keys[slot];
+    *entry = (ScrDeletedKey){ .rec = rec };
+    scr_deleted_key_count++;
+    scr_dispose_note(rec);
+    scr_weak_dispose_hook = &scr_dispose_observers;
+  }
+  if (entry->len == entry->cap) {
+    size_t cap = entry->cap ? entry->cap * 2 : 4;
+    ScrDeletedField *grown = realloc(entry->fields, cap * sizeof *grown);
+    if (!grown) scr_json_oom();
+    entry->fields = grown;
+    entry->cap = cap;
+  }
+  char *copy = malloc(key->len ? key->len : 1);
+  if (!copy) scr_json_oom();
+  memcpy(copy, key->data, key->len);
+  entry->fields[entry->len++] = (ScrDeletedField){ copy, key->len };
+}
+
+/* Whether the record declares `key` as a field at all. */
+static bool scr_deleted_key_declares(const ScrDyn *d, const ScrStr *key);
+
+/* Removes every remembered key from `view`, the record's cached view. */
+static void scr_deleted_key_apply(void *rec, ScrDyn *view) {
+  ScrDeletedKey *entry = scr_deleted_key_slot(rec);
+  if (!entry || !view || view->kind != SCR_DYN_OBJ) return;
+  for (size_t i = 0; i < entry->len; i++) {
+    ScrStr *name = scr_str_new(entry->fields[i].key, entry->fields[i].len);
+    scr_dyn_obj_delete_field(view, name);
+    scr_str_release(name);
+  }
+}
+
+/* Drops the remembered keys `view` holds again, which a write through the
+ * view put back; Node's object has them and the delete no longer applies. */
+static void scr_deleted_key_reconcile(void *rec, const ScrDyn *view) {
+  ScrDeletedKey *entry = scr_deleted_key_slot(rec);
+  if (!entry || !view || view->kind != SCR_DYN_OBJ) return;
+  size_t kept = 0;
+  for (size_t i = 0; i < entry->len; i++) {
+    ScrDeletedField field = entry->fields[i];
+    if (scr_dyn_obj_get(view, field.key, field.len)) {
+      free(field.key);
+      continue;
+    }
+    entry->fields[kept++] = field;
+  }
+  entry->len = kept;
+  if (!kept) scr_deleted_key_drop(entry);
+}
+
+/* Fills the remembered keys the view lacks from the native record, so the
+ * commit's conversion sees the complete layout it requires; the caller
+ * removes them again after the commit. */
+static void scr_deleted_key_fill(ScrDyn *capsule, ScrDyn *view) {
+  ScrDeletedKey *entry = scr_deleted_key_slot(capsule->v.typed_ref.ptr);
+  if (!entry || !view || view->kind != SCR_DYN_OBJ) return;
+  const ScrDynTypedRecordOps *ops = scr_typed_ref_record_table(capsule);
+  if (!ops) return;
+  for (size_t i = 0; i < entry->len; i++) {
+    ScrDeletedField *field = &entry->fields[i];
+    if (scr_dyn_obj_get(view, field->key, field->len)) continue;
+    size_t index = ops->count;
+    for (size_t k = 0; k < ops->count; k++) {
+      const ScrStr *name = ops->names[k];
+      if (name->len == field->len && memcmp(name->data, field->key, field->len) == 0) {
+        index = k;
+        break;
+      }
+    }
+    if (index == ops->count) continue;
+    if (!ops->fixed && !ops->has(capsule->v.typed_ref.ptr, index)) continue;
+    ScrDyn *value = ops->get(capsule->v.typed_ref.ptr, index);
+    if (value) scr_dyn_obj_set(view, field->key, field->len, value);
+  }
+}
+
 /* Out of line, not cold: a program that keeps a source for every record it
  * checks comes here for every record it frees.
  *
@@ -6271,6 +6464,7 @@ static __attribute__((noinline)) void scr_dispose_observed(void *object) {
 #endif
   if (scr_weak_maybe_key(object)) scr_weak_disposed(object);
   if (scr_record_source_count) scr_record_source_disposed(object);
+  if (scr_deleted_key_count) scr_deleted_key_disposed(object);
   if (scr_record_link_count) scr_record_link_disposed(object);
   if (scr_instance_proto_count) scr_instance_proto_disposed(object);
 }
@@ -7428,6 +7622,8 @@ ScrDyn *scr_dyn_typed_ref_materialize(const ScrDyn *d) {
   scr_instance_proto_apply(capsule, capsule->v.typed_ref.materialized);
   scr_dyn_array_proto_apply(capsule, capsule->v.typed_ref.materialized);
   if (scr_dyn_typed_ref_frozen(capsule)) scr_dyn_record_view_freeze(capsule->v.typed_ref.materialized);
+  if (scr_deleted_key_count)
+    scr_deleted_key_apply(capsule->v.typed_ref.ptr, capsule->v.typed_ref.materialized);
   return scr_dyn_retain(capsule->v.typed_ref.materialized);
 }
 
@@ -7452,8 +7648,19 @@ void scr_dyn_typed_ref_commit(ScrDyn *d) {
   /* A frozen record's or array's view cannot have changed its contents. */
   if (d && d->kind == SCR_DYN_TYPED_REF && d->v.typed_ref.commit &&
       d->v.typed_ref.materialized && !scr_dyn_typed_ref_frozen(d)) {
+    bool record = d->v.typed_ref.record != 0;
+    if (record && scr_deleted_key_count) {
+      /* A key the program wrote back is Node's property again. The keys
+       * still deleted have no native absent state, so the conversion fills
+       * them from the record for its own check and the deletions return
+       * after the swap. */
+      scr_deleted_key_reconcile(d->v.typed_ref.ptr, d->v.typed_ref.materialized);
+      scr_deleted_key_fill(d, d->v.typed_ref.materialized);
+    }
     d->v.typed_ref.commit(d->v.typed_ref.ptr,
                           d->v.typed_ref.materialized);
+    if (record && scr_deleted_key_count)
+      scr_deleted_key_apply(d->v.typed_ref.ptr, d->v.typed_ref.materialized);
   }
 }
 
@@ -7653,14 +7860,34 @@ ScrDyn *scr_dyn_typed_ref_own_member(const ScrDyn *d, const char *key, size_t ke
   return scr_dyn_retain(own->value);
 }
 
+static const ScrDynTypedRecordOps *scr_typed_ref_record_table(const ScrDyn *d) {
+  if (d->kind != SCR_DYN_TYPED_REF || !d->v.typed_ref.record) return NULL;
+  const ScrDynTypedRecordOps *ops = (const ScrDynTypedRecordOps *)(const void *)d->v.typed_ref.array;
+  return ops && ops->select ? ops->select(d->v.typed_ref.ptr) : ops;
+}
+
+/* Whether `key` is a field the record's layout declares. */
+static bool scr_deleted_key_declares(const ScrDyn *d, const ScrStr *key) {
+  const ScrDynTypedRecordOps *ops = scr_typed_ref_record_table(d);
+  if (!ops) return false;
+  for (size_t i = 0; i < ops->count; i++) {
+    const ScrStr *name = ops->names[i];
+    if (name == key || (name->len == key->len && memcmp(name->data, key->data, key->len) == 0))
+      return true;
+  }
+  return false;
+}
+
 static const ScrDynTypedRecordOps *scr_typed_ref_record_ops(const ScrDyn *d) {
   if (!d->v.typed_ref.record || d->v.typed_ref.materialized) return NULL;
+  /* A record with a deleted required field answers from its view: the
+   * layout still has the field, the one object Node has does not. */
+  if (scr_deleted_key_count && scr_deleted_key_slot(d->v.typed_ref.ptr)) return NULL;
   /* A partial record view's writes added properties the record's shape does
    * not name, so the compiled field walk cannot answer for it: reflection
    * takes the record's copy, which holds them after its own fields. */
   if (scr_record_view_has_extras(d->v.typed_ref.ptr)) return NULL;
-  const ScrDynTypedRecordOps *ops = (const ScrDynTypedRecordOps *)(const void *)d->v.typed_ref.array;
-  return ops && ops->select ? ops->select(d->v.typed_ref.ptr) : ops;
+  return scr_typed_ref_record_table(d);
 }
 
 /* A record capsule of a copy linked to its source (scr_record_link), whether
@@ -15495,9 +15722,17 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
    * its view keeps the shape the constructor read below expects, so
    * `error.constructor` still answers NodeError rather than the Error
    * prototype's constructor. */
+  /* An error whose inherited name differs from its class's (a WebAssembly
+   * CompileError/LinkError/RuntimeError keeps the name as an inherited slot)
+   * cannot chain to the class prototype: that prototype answers "Error". It
+   * gets the per-instance prototype below, which carries its own name. */
+  const char *prototype_name =
+      kind == SCR_ERR_ERROR ? "Error" : scr_error_prototype_class_name(kind);
   bool standard =
-      !domex && e->system_message == NULL &&
-      (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+      !domex && e->system_message == NULL && prototype_name != NULL &&
+      (e->name_present ||
+       (e->name != NULL && e->name->len == strlen(prototype_name) &&
+        memcmp(e->name->data, prototype_name, e->name->len) == 0));
   if (e->system_message != NULL) {
     /* A SystemError is Node's internal NodeError: its view chains to
      * NodeError.prototype, so reflection and the inherited constructor
@@ -20198,13 +20433,22 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
     bool deleted = own && !scr_exc_pending();
     if (!scr_exc_pending()) {
       scr_dyn_typed_ref_commit(recv);
+      /* The native layout requires this field, so the commit rejected the
+       * view before storing anything new. Node's object simply lost the
+       * property, so keep the deletion on the cached view and run the
+       * commit again, which fills the field from the record for its own
+       * conversion. */
+      if (deleted && scr_exc_pending() && scr_deleted_key_declares(recv, key)) {
+        scr_exc_clear();
+        scr_deleted_key_add(recv->v.typed_ref.ptr, key);
+        scr_dyn_typed_ref_commit(recv);
+      }
       scr_error_sync_slots(recv, materialized, key);
     }
     scr_dyn_release(materialized);
     if (deleted && scr_exc_pending()) {
-      /* The native layout requires this field, so the commit rejected the
-       * view before storing anything new. Restore the view from the native
-       * value and refuse the delete like a non-configurable property. */
+      /* Refresh from the native value and refuse the delete like a
+       * non-configurable property. */
       scr_exc_clear();
       scr_dyn_release(scr_dyn_typed_ref_materialize(recv));
       if (strict && !scr_exc_pending()) {
@@ -22529,6 +22773,18 @@ static bool scr_dyn_handle_same_class(const ScrDyn *target, const ScrDyn *receiv
 }
 
 static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_t key_len, const ScrDyn *receiver) {
+  /* An error island code threw answers `constructor` with the class V8 made
+   * it with. The view of a standard error kind can chain to a shared
+   * prototype whose `constructor` is the intrinsic class, and a program
+   * class that keeps the inherited name (or a DOMException, whose name is
+   * its code) is not distinguishable from the view alone, so the island
+   * answers before the chain does. */
+  if (key_len == 11 && memcmp(key, "constructor", 11) == 0 && d->kind == SCR_DYN_OBJ &&
+      scr_ni_dyn_ops != NULL && scr_errdyn_view_prototype_unchanged(d) &&
+      scr_dyn_obj_get(d, key, key_len) == NULL) {
+    ScrDyn *island = NULL;
+    if (scr_ni_dyn_ops->error_get(d, key, key_len, &island)) return island;
+  }
   for (const ScrDyn *current = d; current; current = scr_dyn_proto_next(current)) {
     if (current == scr_builtin_object_prototype) {
       scr_dyn_class_reflection_fence(current);

@@ -1,4 +1,9 @@
 import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.js";
+import {
+  declInitializerIsReceiverFree,
+  recordBindingIsRewritten,
+  withoutInitializerWrappers,
+} from "./receiver-reads.js";
 import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
@@ -4487,6 +4492,37 @@ export function collectGlobals(
     registerCjsRuntimeWholeExportValueGlobals(lowerer, sf, tag);
     registerCjsConditionalAliasGlobals(lowerer, sf, tag);
     registerNestedCjsExportMembers(lowerer, sf, tag, topStmts);
+  }
+  // A use may lower before the declaration that binds it: record here, from
+  // the declaration's AST, which module bindings hold receiver-free function
+  // values, so a signature adapter of such a value keeps a static receiver.
+  for (const stmt of topStmts) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations.nodes) {
+      if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue;
+      const g = lowerer.globalOf(decl.name);
+      if (g === null) continue;
+      if (declInitializerIsReceiverFree(lowerer, decl.initializer)) {
+        lowerer.receiverFreeGlobalBindings.add(g.id);
+        continue;
+      }
+      const literal = withoutInitializerWrappers(decl.initializer);
+      if (!ts.isObjectLiteralExpression(literal) || recordBindingIsRewritten(lowerer, decl))
+        continue;
+      const fields: string[] = [];
+      for (const property of literal.properties.nodes) {
+        if (!ts.isPropertyAssignment(property)) continue;
+        const name = ts.isIdentifier(property.name)
+          ? property.name.text
+          : ts.isStringLiteral(property.name)
+            ? property.name.text
+            : undefined;
+        if (name !== undefined && declInitializerIsReceiverFree(lowerer, property.initializer))
+          fields.push(name);
+      }
+      if (fields.length > 0)
+        lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify(fields.sort()));
+    }
   }
 }
 

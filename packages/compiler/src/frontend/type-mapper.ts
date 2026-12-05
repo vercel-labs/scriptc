@@ -6406,6 +6406,27 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return PROCSTREAM_T;
   }
+  // tty.ReadStream (process.stdin) as a first-class value: the same fd
+  // scalar `NodeJS.WriteStream` maps to, with 0 as its descriptor. The
+  // fallback declarations name the stdin shape `StdinStream` (they ship
+  // only when the project has no @types/node).
+  if (
+    (psym !== undefined &&
+      psymName === "ReadStream" &&
+      psym.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+          (isDeclaredInAmbientModule(d, "tty") || isDeclaredInAmbientNamespace(d, "NodeJS")),
+      )) ||
+    (psym !== undefined &&
+      psymName === "StdinStream" &&
+      psym.declarations.some(
+        (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      ))
+  ) {
+    return PROCSTREAM_T;
+  }
   // A piped child stdin writer. The fallback declarations give it the
   // dedicated ChildStdin name; @types/node spells the same value as
   // stream.Writable. As with stream.Readable below, unsupported producers

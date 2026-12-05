@@ -166,14 +166,13 @@ async function runBinary(
 
 function comparableStderr(stderr: Buffer): Buffer {
   if (!sanitize) return stderr;
-  const lines = stderr.toString("utf8").split("\n");
-  const kept = lines.filter(
-    (l) =>
-      !l.startsWith("scriptc RC audit skipped:") &&
-      // Linux ASan's once-per-process fiber-swapcontext warning (see
-      // differential.test.ts's comparableStderr).
-      !/^==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext/.test(l),
-  );
+  // Linux ASan's once-per-process fiber-swapcontext warning (see
+  // differential.test.ts's comparableStderr) can follow program output on
+  // the same line, so it is removed anywhere, not only at a line's start.
+  const text = stderr
+    .toString("utf8")
+    .replace(/==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext[^\n]*\n?/g, "");
+  const kept = text.split("\n").filter((l) => !l.startsWith("scriptc RC audit skipped:"));
   return Buffer.from(kept.join("\n"), "utf8");
 }
 

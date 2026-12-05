@@ -1,5 +1,6 @@
 /* instanceof and in, including private-name and runtime-key in. */
 import { withoutParentheses } from "../../outer-expressions.js";
+import { processStreamHasMethod, processStreamMemberOf } from "../builtins/process.js";
 import { classSymbolKeyOf } from "../symbol-fields.js";
 import { literalRegistrySlot } from "../symbol-methods.js";
 import { reprototypedGuard, reprototypedReceiver } from "../reprototyped-reads.js";
@@ -2881,6 +2882,15 @@ export function lowerInExpression(
   if (isConsoleExpression(lowerer, expr.right)) {
     const has = consoleHasKey(lowerer, expr.left, loc);
     if (has) return has;
+  }
+  // `'ref' in stream` for a process stream value (a `const` alias included,
+  // however its annotation widens it): the stream model always answers its
+  // unconditional methods, so the check is a static true.
+  {
+    const member = processStreamMemberOf(lowerer, expr.right);
+    const key = lowerer.foldedStringKeyOf(expr.left);
+    if (member !== null && key !== null && processStreamHasMethod(member, key))
+      return { kind: "boolLit", value: true, type: BOOL, loc };
   }
   // `#name in obj` — the ergonomic brand check (ES2022) — resolves
   // before any string-key machinery: the left operand is a private

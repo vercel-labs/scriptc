@@ -553,7 +553,9 @@ export const DYNAMIC_WORKLOADS = new Set([
   "bench/regex-tokenizer",
   "bench/untyped-handoff",
   "bench/request-context",
-  "bench/inspect-getters",
+  // Promise.all over a typed promise array routes through the checked
+  // combinator, which links the dynamic tier.
+  "bench/async-pipeline",
 ]);
 
 /** Names of the functions (text and weak symbols) in `nm` output. Mach-O

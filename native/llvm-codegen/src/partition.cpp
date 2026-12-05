@@ -829,14 +829,6 @@ std::optional<ProgramPartitions> partitionProgramText(StringRef Text,
              (S.Kind == SymbolKind::Function
                   ? std::binary_search(S.Calls.begin(), S.Calls.end(), Ref)
                   : S.Constant));
-      } else if (S.Kind == SymbolKind::Function && Symbols[Ref].Kind == SymbolKind::Function &&
-                 Symbols[Ref].Header.contains("alwaysinline") &&
-                 std::binary_search(S.Calls.begin(), S.Calls.end(), Ref)) {
-        // A later caller's direct call makes an always-inlined definition a
-        // candidate of the partition it already follows: a factory takes the
-        // closure body's address, and the sibling closure that calls it is
-        // the one that can inline it.
-        MayFollow[Ref] = 1;
       } else {
         Referrer[Ref] = Shared;
       }

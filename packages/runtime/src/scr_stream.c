@@ -8909,6 +8909,8 @@ ScrError *scr_stream_errored(ScrStream *s) {
   return s->st->errored ? scr_error_retain(s->st->errored) : NULL;
 }
 
+bool scr_stream_is_destroyed(const ScrStream *s) { return s->st->destroyed; }
+
 /* ── properties ───────────────────────────────────────────────────────── */
 
 /* readableEncoding: NULL (null) without a decoder, else the `encoding`

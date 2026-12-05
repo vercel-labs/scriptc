@@ -74,7 +74,7 @@ All notable changes to scriptc will be documented in this file.
 - **TypeScript:** `AbortSignal`, `fetch`, and cipher values stay static under `--strict`.
 - **TypeScript:** a receiver-free closure adapter and a primitive record key stay static.
 - **TypeScript:** a `NoThrow` function can call a module const arrow declared before any statement that runs code.
-- **diagnostics:** SC6101 names the function and construct, and a strict diagnostic names the class crossing.
+- **diagnostics:** SC6101's diagnostic names the function and construct, and a strict diagnostic names the class crossing.
 
 ### Fixes
 

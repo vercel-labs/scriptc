@@ -137,6 +137,15 @@ import {
 } from "./lower-stream.js";
 import { deletedPropertyNames, fixedFieldFamily } from "./js-class-fields.js";
 
+/** A receiver for a `%dyn.class.property` helper, whose parameter is DYN. A
+ * process stream's fd scalar boxes to the stream object Node hands the
+ * dynamic operation; every other value already has the representation the
+ * helper takes, and boxing it would mark class instances and records as
+ * crossing into untyped code. */
+function dynamicReceiver(value: IrExpr, loc: SrcLoc): IrExpr {
+  return value.type.kind === "procStream" ? { kind: "dynFrom", value, type: DYN, loc } : value;
+}
+
 /** The receiver local of a call rewritten for a getter-only name. */
 const GETTER_RECEIVER = "%dispatch.getter.receiver.";
 
@@ -5110,7 +5119,10 @@ export class ClassDynamicDispatch {
             args: reflect
               ? (reflectRead ?? reflectWrite)!.args
               : computedRead
-                ? [computedRead.value, indexKey ? indexKey.operand : computedRead.key]
+                ? [
+                    dynamicReceiver(computedRead.value, expr.loc),
+                    indexKey ? indexKey.operand : computedRead.key,
+                  ]
                 : (computedWrite ?? computedProbe)!.args,
             type: dispatch.fn.returnType,
             loc: expr.loc,
@@ -5316,7 +5328,9 @@ export class ClassDynamicDispatch {
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [read.value] : [write!.args[0]!, write!.args[2]!],
+            args: read
+              ? [dynamicReceiver(read.value, expr.loc)]
+              : [dynamicReceiver(write!.args[0]!, expr.loc), write!.args[2]!],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };

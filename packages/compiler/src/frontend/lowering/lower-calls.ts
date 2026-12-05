@@ -15218,11 +15218,24 @@ function lowerUnionObjectMethodCall(
   // The widest arm's parameters name the helper's argument slots. An arm
   // may take fewer (JavaScript ignores the extra arguments the call site
   // evaluated); its own parameters must match the prefix.
-  const shapes = plans.reduce(
-    (widest, plan) =>
-      plan.found.sig.params.length > widest.length ? plan.found.sig.params : widest,
-    plans[0]!.found.sig.params,
-  );
+  const shapes = [
+    ...plans.reduce(
+      (widest, plan) =>
+        plan.found.sig.params.length > widest.length ? plan.found.sig.params : widest,
+      plans[0]!.found.sig.params,
+    ),
+  ];
+  // The interface method may declare parameters no arm names (every
+  // implementation takes fewer). The call still evaluates and passes them;
+  // the helper takes the call's own argument types and each arm ignores the
+  // slots it does not declare.
+  for (let i = shapes.length; i < call.arguments.nodes.length; i++) {
+    const argument = call.arguments.nodes[i]!;
+    if (ts.isSpreadElement(argument)) return null;
+    const type = lowerer.mapTypeOf(lowerer.typeOf(argument));
+    if (type === null) return null;
+    shapes.push({ type, mode: "required" });
+  }
   if (plans.some((plan) => isClassCallback(lowerer, plan.info, method))) {
     const loc = locOf(call);
     const local = lowerer.declareHiddenLocal("%unionMethodReceiver", DYN);

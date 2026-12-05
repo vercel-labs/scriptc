@@ -264,3 +264,74 @@ console.log(handler(new A()));
   expect(llvm).toMatch(/dyn_class_protocol/);
   expect(bodies(llvm, "sc_bf_handler")).toMatch(/dyn_class_protocol/);
 });
+
+test("a union whose arms all declare fewer parameters still dispatches", async () => {
+  const llvm = await emittedLlvm(
+    "all-fewer",
+    `interface Runner {
+  run(packet: number): number;
+}
+class Zero implements Runner {
+  run(): number {
+    return 1;
+  }
+}
+class AlsoZero implements Runner {
+  run(): number {
+    return 2;
+  }
+}
+function go(r: Runner): number {
+  return r.run(7);
+}
+console.log(go(new Zero()), go(new AlsoZero()));
+`,
+  );
+  expect(bodies(llvm, "sc_bf_go")).not.toContain("dyn_class_protocol");
+  expect(bodies(llvm, "sc_bf_go")).toMatch(/union_call/);
+});
+
+test("an inferred array of structural implementations keeps the checked view", async () => {
+  const llvm = await emittedLlvm(
+    "structural-array",
+    `interface Op {
+  run(): number;
+}
+class Impl implements Op {
+  run(): number {
+    return 1;
+  }
+}
+function sum(ops: Op[]): number {
+  let total = 0;
+  for (const op of ops) total += op.run();
+  return total;
+}
+const structural = [{ run: (): number => 2 }];
+console.log(sum([new Impl()]), sum(structural));
+`,
+  );
+  expect(llvm).toMatch(/dyn_class_protocol/);
+});
+
+test("an any/unknown assertion to a method-only interface keeps the checked view", async () => {
+  const llvm = await emittedLlvm(
+    "asserted-structural",
+    `interface Op {
+  run(): number;
+}
+class Impl implements Op {
+  run(): number {
+    return 1;
+  }
+}
+function go(op: Op): number {
+  return op.run();
+}
+const untyped: any = { run: (): number => 2 };
+const asserted = untyped as Op;
+console.log(go(new Impl()), go(asserted));
+`,
+  );
+  expect(llvm).toMatch(/dyn_class_protocol/);
+});

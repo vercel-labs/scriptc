@@ -82,6 +82,13 @@ export class ClassProtocols {
   /** Every program class declaration, in source order (collected by the
    * index walk): the candidate native arms of a closed interface. */
   private readonly programClasses: ts.ClassDeclaration[] = [];
+  /** Every program object literal: one whose type is assignable to a
+   * method-only interface is a structural implementation and opens it. */
+  private readonly programLiterals: ts.ObjectLiteralExpression[] = [];
+  /** Interfaces (or types holding one) that an `any`/`unknown` value was
+   * asserted to: the assertion bypasses the flow checks, so the interface
+   * cannot be closed. */
+  private readonly untypedAssertionTargets = new Set<ts.Symbol>();
   /** The class arm set of each closed interface, or null when some value of
    * the interface is not one of those class instances. Filled once by
    * markIdentityFlows. */
@@ -243,6 +250,7 @@ export class ClassProtocols {
         // checked once the walk ends, when the accessor-name index above is
         // complete (see markMemberKindViews).
         literals.push(node);
+        this.programLiterals.push(node);
       }
       ts.forEachChild(node, visit);
     };
@@ -1578,12 +1586,16 @@ export class ClassProtocols {
         this.methods.size > 0
       ) {
         const target = attempt(site.target);
-        if (target !== undefined)
+        if (target !== undefined) {
+          const targetSymbols = new Set<ts.Symbol>();
+          this.collectSymbols(target, targetSymbols, 0);
+          for (const symbol of targetSymbols) this.untypedAssertionTargets.add(symbol);
           for (const { classType, view } of attempt(() => this.methodViewSources(target)) ?? []) {
             pending.push({ sourceType: classType, target: () => view, call: undefined });
             const symbol = view.getSymbol();
             if (symbol !== undefined) methodViews.add(symbol);
           }
+        }
         continue;
       }
       pending.push(
@@ -1730,6 +1742,7 @@ export class ClassProtocols {
     }
     for (const symbol of [...candidates.keys()]) {
       if (
+        this.untypedAssertionTargets.has(symbol) ||
         facts.observed.has(symbol) ||
         facts.written.has(symbol) ||
         this.reachesUntypedParameter(symbol, facts)
@@ -1897,6 +1910,16 @@ export class ClassProtocols {
       (attempt(() => this.checker.getConstructSignatures(type))?.length ?? 0) > 0
     )
       return null;
+    // A structural implementation is never a native class arm, however it
+    // reaches an interface slot (an inferred array, a variable, a call).
+    for (const literal of this.programLiterals) {
+      const literalType = attempt(() => this.checker.getTypeAtLocation(literal));
+      if (
+        literalType !== undefined &&
+        attempt(() => this.checker.isTypeAssignableTo(literalType, type))
+      )
+        return null;
+    }
     const arms: ts.ClassDeclaration[] = [];
     for (const declaration of this.programClasses) {
       const source = declaration.getSourceFile();

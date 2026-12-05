@@ -110,10 +110,10 @@ function lastUseIn(
   };
   const expr = (e: IrExpr): boolean => {
     if (!state.ok) return false;
-    // A tag or identity test reads the value without consuming its
-    // reference: it may appear beside the statement's one value read.
-    if (e.kind === "unionIsTag" && isRead(e.value)) return true;
-    if (e.kind === "unionEq" && (isRead(e.left) || isRead(e.right))) return true;
+    // Every read counts, tests included: a move clears the binding's slot,
+    // and a later tag or identity test in the same statement would reload
+    // the cleared slot (evaluating record fields in order, for example).
+    // The consuming read must be the binding's last read on every path.
     if (isRead(e)) {
       if (state.read !== null) state.ok = false;
       else state.read = e;

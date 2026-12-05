@@ -122,7 +122,7 @@ test("a store through an identity union retype keeps the read countable", () => 
   expect(storedLastUseRead(stmts, 0, "row")).toBe(read);
 });
 
-test("tag tests read without consuming; a second value read still blocks", () => {
+test("a tag test beside the consuming read blocks the move", () => {
   const isTag = (value: IrExpr): IrExpr => ({
     kind: "unionIsTag",
     unionId: "u",
@@ -142,9 +142,38 @@ test("tag tests read without consuming; a second value read still blocks", () =>
     loc,
   });
   const once = [decl("row", fresh), push("out", ternary(fresh))];
-  expect(lastUseRead(once, 0, "row")).toBe(then);
+  // The condition's tag test and the arm's value read are two reads: the
+  // test would reload the slot a move had cleared on some evaluation
+  // orders, so no move is allowed.
+  expect(lastUseRead(once, 0, "row")).toBeNull();
   const twice = [decl("row", fresh), push("out", ternary(ref("row")))];
   expect(lastUseRead(twice, 0, "row")).toBeNull();
+});
+
+test("a later field's tag test blocks the store move", () => {
+  // `{ first: row, same: row === null }`: storing the first field moves the
+  // reference, then the second field's test would reload the cleared slot.
+  const isTag = (value: IrExpr): IrExpr => ({
+    kind: "unionIsTag",
+    unionId: "u",
+    tag: 1,
+    negated: false,
+    value,
+    type: BOOL,
+    loc,
+  });
+  const lit: IrExpr = {
+    kind: "recordLit",
+    fields: [
+      { name: "first", value: wrapped(ref("row")) },
+      { name: "same", value: isTag(ref("row", union)) },
+    ],
+    type: cell,
+    loc,
+  };
+  const stmts = [decl("row", fresh), use(lit)];
+  expect(lastUseRead(stmts, 0, "row")).toBeNull();
+  expect(storedLastUseRead(stmts, 0, "row")).toBeNull();
 });
 
 test("parameters count rebound locals as derived only when asked", () => {

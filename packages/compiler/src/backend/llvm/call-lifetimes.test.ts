@@ -826,6 +826,37 @@ test("a parameter stored through a union wrap takes the owned convention", () =>
   expect(analyze(fn).borrowed.get(fn.name)).toEqual(new Set([0]));
 });
 
+test("a stored parameter tested by a later field stays borrowed", () => {
+  const pair: IrType = { kind: "record", shapeId: "pair" };
+  const fn = helper("build");
+  fn.returnType = pair;
+  fn.body = [
+    ret({
+      kind: "recordLit",
+      fields: [
+        {
+          name: "first",
+          value: {
+            kind: "unionWrap",
+            unionId: "optional",
+            tag: 0,
+            value: ref("value", record),
+            type: optional,
+            loc,
+          },
+        },
+        { name: "same", value: tag("value") },
+      ],
+      type: pair,
+      loc,
+    }),
+  ];
+  // The first field would move the reference; the second field's tag test
+  // then reloads the cleared slot. Both reads count, so the parameter keeps
+  // the borrowed convention.
+  expect(analyze(fn).borrowed.get(fn.name)).toEqual(new Set([0]));
+});
+
 test("a wrap into a pointer union forwards the wrapped binding to the callee's parameter", () => {
   const wrap = (id: string): IrExpr => ({
     kind: "unionWrap",

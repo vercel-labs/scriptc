@@ -1867,6 +1867,10 @@ ScrMap *scr_map_clone(const ScrMap *source, bool keys_only, const ScrMapOps *ops
   out->entries = scr_mem_alloc(count * entry_size);
   if (!out->entries) scr_map_oom();
   out->ecap = (uint32_t)count;
+  /* A copy of a directly indexed map reuses the source's base: offsets are
+   * relative to it, and a fresh table without it would index from zero (or
+   * from uninitialized bytes) and can write past its allocation. */
+  int64_t base = source->ndense ? scr_map_dense_base(source) : 0;
   size_t top = 0;
   /* A key-only copy of a SCR_MAP_VAL_CREF map has the 24-byte layout: its
    * entries are copied field by field. */
@@ -1875,8 +1879,8 @@ ScrMap *scr_map_clone(const ScrMap *source, bool keys_only, const ScrMapOps *ops
     if (!scr_map_live_at(source, i)) continue;
     const ScrMapEntry *entry = scr_map_at(source, i);
     if (source->ndense) {
-      size_t k = (size_t)scr_map_slot_to_f64(entry->key);
-      if (k > top) top = k;
+      int64_t off = (int64_t)scr_map_slot_to_f64(entry->key) - base;
+      if (off > (int64_t)top) top = (size_t)off;
     }
     size_t e = out->nentries++;
     ScrMapEntry *copy = scr_map_at(out, e);
@@ -1893,6 +1897,7 @@ ScrMap *scr_map_clone(const ScrMap *source, bool keys_only, const ScrMapOps *ops
    * peak; keys that are sparse for their count hash instead. */
   if (source->ndense && top / 2 < scr_map_dense_limit(count)) {
     scr_map_dense_alloc(out, scr_map_dense_size(top));
+    scr_map_dense_set_base(out, base);
     scr_map_fill_dense(out);
     return out;
   }

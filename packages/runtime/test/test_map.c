@@ -1079,6 +1079,45 @@ static void test_dense_window(void) {
 
 }
 
+/* Cloning a directly indexed map carries the source's base and cushion:
+ * without them the copy indexes from zero or uninitialized bytes and can
+ * write outside its table. Covers small keys (0 and 1), a large window and
+ * a source with tombstones, for both whole and key-only clones. */
+static void test_dense_clone(void) {
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (int i = 0; i < 3; i++)
+    scr_map_set_f64_f64(m, 4503599627370496.0 + (double)i, (double)(i + 1));
+  double out = 0;
+  check(m->ndense > 0, "large-key map uses the direct index");
+  ScrMap *c = scr_map_clone(m, false, NULL);
+  check(c->ndense > 0 && c->nbuckets == 0, "clone keeps the direct index");
+  check(c->ndense < 4096, "clone sizes the index from the copied keys, not their absolute value");
+  check(scr_map_size(c) == 3, "clone size");
+  check(scr_map_get_f64_f64(c, 4503599627370496.0, &out) && out == 1, "clone first key");
+  check(scr_map_get_f64_f64(c, 4503599627370498.0, &out) && out == 3, "clone last key");
+  scr_map_set_f64_f64(c, 4503599627370496.0, 9);
+  check(scr_map_get_f64_f64(c, 4503599627370496.0, &out) && out == 9, "clone stores its own value");
+  check(scr_map_get_f64_f64(m, 4503599627370496.0, &out) && out == 1, "source is unchanged");
+  ScrMap *keys = scr_map_clone(m, true, NULL);
+  check(keys->ndense > 0 && keys->ndense < 4096, "key-only clone keeps a window-sized index");
+  check(scr_map_size(keys) == 3 && scr_map_has_f64(keys, 4503599627370497.0), "key-only clone contents");
+  scr_map_release(c);
+
+  /* Small keys 0 and 1 (the review case) and a source with a tombstone. */
+  scr_map_set_f64_f64(m, 0.0, 10);
+  scr_map_set_f64_f64(m, 1.0, 11);
+  scr_map_delete_f64(m, 4503599627370497.0);
+  ScrMap *d = scr_map_clone(m, false, NULL);
+  check(scr_map_size(d) == 4 && scr_map_get_f64_f64(d, 0.0, &out) && out == 10,
+        "clone of a mixed-key dense map");
+  check(scr_map_get_f64_f64(d, 1.0, &out) && out == 11, "small key readable in clone");
+  check(!scr_map_has_f64(d, 4503599627370497.0), "deleted key stays absent in clone");
+  check(d->ndense < 4096, "clone keeps a bounded index after deletes");
+  scr_map_release(d);
+  scr_map_release(keys);
+  scr_map_release(m);
+}
+
 int main(void) {
   test_key_bytes();
   test_string_bucket_collisions();
@@ -1096,6 +1135,7 @@ int main(void) {
   test_churn_stays_bounded();
   test_live_iteration_indices();
   test_small_storage_transitions();
+  test_dense_clone();
   test_dense_window();
   test_identity_key_ownership();
   test_identity_scalar_values();

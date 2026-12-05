@@ -74,7 +74,12 @@ test("a stack deeper than the cap stops at the cap", () => {
 });
 
 type Claim = [string, number, string];
-const claimant = (name: string, local: boolean, claims: Claim[]) => ({ name, local, claims });
+const claimant = (name: string, local: boolean, claims: Claim[], trusted = true) => ({
+  name,
+  local,
+  trusted,
+  claims,
+});
 
 test("a foreign PR title embedding the local branch string cannot make a collision ours", () => {
   const here = "this branch (ctate/feature)";
@@ -94,7 +99,7 @@ test("a foreign PR title embedding the local branch string cannot make a collisi
 test("a collision involving the local checkout still fails --check", () => {
   const sources = [
     claimant("local branch", true, [["dyn handle tag", 9000, "TAG"]]),
-    claimant("#3: foreign change", false, [["dyn handle tag", 9000, "OTHER"]]),
+    claimant("#3: another same-repository change", false, [["dyn handle tag", 9000, "OTHER"]]),
   ];
   const result = claimCollisions(sources, {
     check: true,
@@ -103,6 +108,20 @@ test("a collision involving the local checkout still fails --check", () => {
   });
   expect(result.failures).toBe(1);
   expect(result.lines[0]).toBe("COLLISION  dyn handle tag 9000");
+});
+
+test("an untrusted fork's claim cannot fail --check", () => {
+  const sources = [
+    claimant("local branch", true, [["dyn handle tag", 9000, "TAG"]]),
+    claimant("#9: fork change", false, [["dyn handle tag", 9000, "OTHER"]], false),
+  ];
+  const result = claimCollisions(sources, {
+    check: true,
+    BASE: "origin/canary",
+    baseTags: new Map(),
+  });
+  expect(result.failures).toBe(0);
+  expect(result.lines).toEqual([]);
 });
 
 test("without --check every collision is reported, local or not", () => {

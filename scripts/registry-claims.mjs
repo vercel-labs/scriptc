@@ -145,7 +145,8 @@ const byHead = new Map(prs.map((pr) => [branchKey(pr, "head", repository), pr]))
 const stackOf = (pr) => stackHead(prs, pr, repository).key;
 const stacks = new Map();
 const claimant = (key) =>
-  stacks.get(key) ?? stacks.set(key, { names: [], claims: [], local: false }).get(key);
+  stacks.get(key) ??
+  stacks.set(key, { names: [], claims: [], local: false, trusted: true }).get(key);
 
 const queue = [...prs];
 // Pull requests whose diff could not be read: their claims are missing.
@@ -205,6 +206,9 @@ await Promise.all(
     for (let pr = queue.shift(); pr; pr = queue.shift()) {
       const diff = await diffOf(pr);
       const stack = claimant(stackOf(pr));
+      // A same-repository branch is a maintainer's; a fork's claim is shown
+      // but cannot fail another checkout's gate.
+      stack.trusted = stack.trusted && pr.headRepository?.nameWithOwner === repository;
       stack.names.push({ number: pr.number, title: pr.title });
       if (diff !== null) stack.claims.push(...claimsOf(diff));
     }
@@ -217,6 +221,7 @@ mine.names.push({ number: Infinity, title: here });
 // Ownership is this flag, never a substring of the display name: PR titles are
 // untrusted and a foreign title can embed another checkout's branch string.
 mine.local = true;
+mine.trusted = true;
 // Committed and uncommitted changes since the branch left the base branch, and
 // untracked files as wholly added. A merge queue group's synthetic head has
 // no history of its own in the shallow checkout; the pull request it came
@@ -245,7 +250,7 @@ mine.claims.push(
     .flat(),
 );
 // A stack reads "#1 #2 #3: <the first PR's title>".
-const sources = [...stacks.values()].map(({ names, claims, local }) => {
+const sources = [...stacks.values()].map(({ names, claims, local, trusted }) => {
   names.sort((a, b) => a.number - b.number);
   const prs = names.filter((n) => n.number !== Infinity).map((n) => `#${n.number}`);
   const title = names[0].title;
@@ -253,6 +258,7 @@ const sources = [...stacks.values()].map(({ names, claims, local }) => {
   return {
     name: local && prs.length > 0 ? `${name} (${here})` : name,
     local,
+    trusted,
     claims,
   };
 });

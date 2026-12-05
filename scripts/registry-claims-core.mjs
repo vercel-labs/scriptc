@@ -1,9 +1,12 @@
 /* Collision aggregation for scripts/registry-claims.mjs, kept pure so its
  * trust rules are unit-tested without gh.
  *
- * A source is one claimant: { name, local, claims: [registry, number, label] }.
- * `name` is display only and may contain untrusted pull request titles, so
- * ownership is the structured `local` flag, never a substring of `name`. */
+ * A source is one claimant: { name, local, trusted, claims: [registry, number,
+ * label] }. `name` is display only and may contain untrusted pull request
+ * titles, so ownership is the structured `local` flag, never a substring of
+ * `name`. Only `trusted` claimants (same-repository branches, and this
+ * checkout) can make a collision fail the gate: an open fork's claim must
+ * never redden another contributor's required check. */
 
 /** registry → number → label → claimants, then the printed lines for every
  * collision (all of them, or with `check` only those involving the local
@@ -12,7 +15,7 @@
  * claims can never fail an unrelated checkout. */
 export function claimCollisions(sources, { check, BASE, baseTags }) {
   const table = new Map();
-  for (const { name, local, claims } of sources) {
+  for (const { name, local, trusted, claims } of sources) {
     const labelOf = new Map();
     for (const [registry, number, label] of claims) {
       const key = `${registry}\0${number}`;
@@ -26,6 +29,7 @@ export function claimCollisions(sources, { check, BASE, baseTags }) {
       (labels.get(label) ?? labels.set(label, []).get(label)).push({
         name,
         local: local === true,
+        trusted: trusted !== false,
       });
     }
   }
@@ -35,7 +39,16 @@ export function claimCollisions(sources, { check, BASE, baseTags }) {
   for (const [registry, numbers] of [...table].sort()) {
     for (const [number, labels] of [...numbers].sort(([a], [b]) => (a < b ? -1 : 1))) {
       const onMain = registry === "dyn handle tag" ? baseTags.get(number) : undefined;
-      const clash = labels.size > 1 || (onMain !== undefined && !labels.has(onMain));
+      // Collisions are judged among trusted claimants only; fork claims are
+      // still listed below so a developer sees them, but they cannot fail.
+      const trustedLabels = [...labels].filter(([, who]) =>
+        who.some((claimant) => claimant.trusted),
+      );
+      const clash =
+        trustedLabels.length > 1 ||
+        (onMain !== undefined &&
+          trustedLabels.length > 0 &&
+          !trustedLabels.some(([label]) => label === onMain));
       const ours = [...labels.values()].some((who) => who.some((claimant) => claimant.local));
       if (check && !(clash && ours)) continue;
       if (clash) failures++;

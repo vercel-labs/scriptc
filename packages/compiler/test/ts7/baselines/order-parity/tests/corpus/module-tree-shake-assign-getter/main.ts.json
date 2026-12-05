@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-tree-shake-assign-getter/main.ts"
+ ],
+ "diags": []
+}

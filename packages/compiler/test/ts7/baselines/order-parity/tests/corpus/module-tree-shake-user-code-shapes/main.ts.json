@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-tree-shake-user-code-shapes/main.ts"
+ ],
+ "diags": []
+}

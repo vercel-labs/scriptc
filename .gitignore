@@ -89,3 +89,6 @@ tmp-*/
 # Vercel CI bootstrapping toolchain and turbo cache
 .ci/
 .turbo/
+
+# Compiled corpus programs the differential harness writes next to their sources
+tests/corpus/*/main

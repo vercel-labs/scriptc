@@ -12705,11 +12705,23 @@ export function lowerExprStatement(
               (viewTargetOf(lowerer, lowerer.typeOf(expr.left.expression)) !== null
                 ? lowerDeclaredMemberLiteral(lowerer, expr.right)
                 : null) ?? lowerer.lowerExprExpecting(expr.right, DYN);
+            // A write of `.length` on a TypeScript value whose declared type is an array applies the
+            // runtime's array-length rules to an array, where the value at run time is one:
+            // `dyn.arrayLengthSet`. The property-bag analysis (int32-slots.ts provenArrayValue)
+            // reads the call as an array-only store only where the receiver is proven a real array,
+            // so a value that reached an array-typed slot through `any` keeps the class's bag; the
+            // feature scan (runtime-features.ts writeArgs) still sees a spelled large length. A
+            // JavaScript source's inferred array type does not keep the value an array, so it keeps
+            // the generic write.
+            const arrayLength =
+              expr.left.name.text === "length" &&
+              !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+              lowerer.checker.isArrayType(lowerer.typeOf(expr.left.expression));
             return {
               kind: "exprStmt",
               expr: {
                 kind: "libCall",
-                fn: "dyn.keySet",
+                fn: arrayLength ? "dyn.arrayLengthSet" : "dyn.keySet",
                 args: [recv, key, value],
                 type: VOID,
                 loc,

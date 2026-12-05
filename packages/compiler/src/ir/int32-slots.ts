@@ -729,6 +729,54 @@ const DYN_CALLS_ARGUMENT = new Map<IrLibFn, number>([
   ["als.run", 2],
   ["als.exitRun", 1],
 ]);
+
+/** Whether a checked-dynamic expression is proven, from the store sites the module shows, to hold a
+ * real array at run time: a fresh array literal, a native array converted into a dynamic value, a
+ * local assigned once from such a value, or a class field every store to which is such a value.
+ * Anything else — a parameter, a field some store fills from an unknown value — may hold a class
+ * instance that arrived through `any`, whose `.length` write is an ordinary property write and so
+ * needs the class's property bag. */
+function provenArrayValue(
+  expr: IrExpr,
+  fieldStores: ReadonlyMap<string, readonly IrExpr[]>,
+  localDefs: ReadonlyMap<string, readonly IrExpr[]>,
+  seen: Set<string>,
+): boolean {
+  switch (expr.kind) {
+    case "dynArrLit":
+      return true;
+    case "dynFrom":
+      // A native array kept its array storage across the conversion.
+      return (
+        expr.value.type.kind === "array" ||
+        provenArrayValue(expr.value, fieldStores, localDefs, seen)
+      );
+    case "downcast":
+    case "unionNarrow":
+      return provenArrayValue(expr.value, fieldStores, localDefs, seen);
+    case "varRef": {
+      // A parameter has no definition in the body, and a local written twice could
+      // hold the other value at the store.
+      const defs = localDefs.get(expr.localId);
+      if (defs === undefined || defs.length !== 1 || seen.has(expr.localId)) return false;
+      seen.add(expr.localId);
+      const proven = provenArrayValue(defs[0]!, fieldStores, localDefs, seen);
+      seen.delete(expr.localId);
+      return proven;
+    }
+    case "fieldGet": {
+      const key = `${expr.className}\0${expr.field}`;
+      const stores = fieldStores.get(key);
+      if (stores === undefined || stores.length === 0 || seen.has(key)) return false;
+      seen.add(key);
+      const proven = stores.every((value) => provenArrayValue(value, fieldStores, localDefs, seen));
+      seen.delete(key);
+      return proven;
+    }
+    default:
+      return false;
+  }
+}
 /** Whether a callee handed to a runtime helper is a function of this module
  * boxed where it is written. An adapter closure holds a boxed function of
  * unknown origin, and any other expression can hold a built-in or a
@@ -853,6 +901,28 @@ export function dynamicFieldStores(
     dynTypes.set(type, result);
     return result;
   };
+  // The stores that decide whether a value is a real array: every class field's stored
+  // values and every local's one definition, used by `provenArrayValue`.
+  const fieldStores = new Map<string, IrExpr[]>();
+  const localDefs = new Map<string, IrExpr[]>();
+  const addDef = (localId: string, value: IrExpr): void => {
+    const defs = localDefs.get(localId);
+    if (defs === undefined) localDefs.set(localId, [value]);
+    else defs.push(value);
+  };
+  for (const fn of mod.functions)
+    walkFunction(fn, undefined, {
+      stmt: (s) => {
+        if (s.kind === "fieldSet") {
+          const key = `${s.className}\0${s.field}`;
+          const stores = fieldStores.get(key);
+          if (stores === undefined) fieldStores.set(key, [s.value]);
+          else stores.push(s.value);
+        } else if (s.kind === "varDecl" && s.init !== null) addDef(s.localId, s.init);
+        else if (s.kind === "assign") addDef(s.localId, s.value);
+        return true;
+      },
+    });
   const dynWritten = new Set<string>();
   let dynWritesAll = false;
   // A store whose key is not a literal names every field: later stores add
@@ -869,6 +939,13 @@ export function dynamicFieldStores(
           !compiledCallee(e.args[DYN_CALLS_ARGUMENT.get(e.fn) ?? -1]) &&
           e.args.some((a) => dynish(a.type))
         ) {
+          if (e.fn === "dyn.arrayLengthSet") {
+            // The store is array-only where the receiver is proven a real array; for any other
+            // receiver it writes the instance's own `length` property, the same as `dyn.keySet`.
+            if (!provenArrayValue(e.args[0]!, fieldStores, localDefs, new Set()))
+              dynWritten.add("length");
+            return;
+          }
           const key = e.args[1];
           if ((e.fn === "dyn.keySet" || e.fn === "dyn.keyDelete") && key?.kind === "strLit")
             dynWritten.add(key.value);

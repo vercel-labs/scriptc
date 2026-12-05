@@ -81,7 +81,9 @@ import { globalSlotAlias } from "./bytes-alias.js";
 import type { BytesHeaderScope } from "./bytes-headers.js";
 import type { IntegerCountedForLoop, IntegerPairedForLoop } from "../../ir/integer-loops.js";
 import {
+  loadSplitSnapshot,
   materializeSplitPiece,
+  type IndexedSplitLoop,
   type SplitSpan,
   type StoredSplitSnapshot,
   type StringSplit,
@@ -2247,6 +2249,16 @@ export class LlEmitter {
   }[] = [];
   currentLocals = new Map<string, IrLocal>();
   privateSplitLocals = new Map<string, StringSplit>();
+  /** Canonical indexed loops over a streamed split (split-loops.ts). */
+  indexedSplitLoops = new Map<IrStmt & { kind: "for" }, IndexedSplitLoop>();
+  /** Locals initialized from `a[i]` in one of those loops: they take the
+   * iteration's piece (or keep it as a byte span when deferred). */
+  indexedSplitPieces = new Set<string>();
+  /** The piece the enclosing indexed split loop is serving, owned by the
+   * iteration's local scope. */
+  currentSplitPiece: string | null = null;
+  /** Lazily computed `.length` of each streamed split, by local. */
+  readonly splitLengthSlots = new Map<string, string>();
   readonly splitSpans = new Map<string, SplitSpan>();
   storedSplits = new Map<string, StoredSplitSnapshot>();
   streamingSplitsEnabled = false;
@@ -10433,6 +10445,45 @@ export class LlEmitter {
 
   emitArrIntrinsic(e: IrExpr & { kind: "arrIntrinsic" }): LlValue {
     return emitArrIntrinsic(this, e);
+  }
+
+  /** The `.length` of a split whose array is never built: the runtime
+   * counts the pieces of the source snapshot with the same rules as the
+   * eager split, allocating nothing. Null when `localId` is not a streamed
+   * split. */
+  splitStreamLength(localId: string): string | null {
+    if (!this.privateSplitLocals.has(localId)) return null;
+    const stored = this.storedSplits.get(localId);
+    if (!stored) return null;
+    const snapshot = loadSplitSnapshot(this, stored);
+    this.declare("declare double @scr_str_split_count(ptr, ptr, i32)");
+    const B = this.B;
+    const cache = this.splitLengthSlots.get(localId);
+    const emitCount = (): string => {
+      const count = B.tmp();
+      B.line(
+        `${count} = call double @scr_str_split_count(ptr ${snapshot.source}, ptr ${snapshot.separator}, i32 ${snapshot.limit})`,
+      );
+      return count;
+    };
+    if (cache === undefined) return emitCount();
+    // The count is a fact about the immutable snapshots: compute it once
+    // even when the loop reads `.length` on every iteration.
+    const cached = B.tmp(),
+      missing = B.tmp();
+    B.line(`${cached} = load double, ptr ${cache}`);
+    B.line(`${missing} = fcmp uno double ${cached}, ${cached}`);
+    const compute = B.newLabel("split.len.compute"),
+      ready = B.newLabel("split.len.ready");
+    B.condBr(missing, compute, ready);
+    B.startBlock(compute);
+    const count = emitCount();
+    B.line(`store double ${count}, ptr ${cache}`);
+    B.br(ready);
+    B.startBlock(ready);
+    const value = B.tmp();
+    B.line(`${value} = load double, ptr ${cache}`);
+    return value;
   }
 
   wrapNullable(

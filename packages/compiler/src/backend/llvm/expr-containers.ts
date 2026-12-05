@@ -674,6 +674,12 @@ export function emitArrIntrinsic(
   into?: { box: string; tag: string; payload: string },
 ): LlValue {
   const B = host.B;
+  // A split whose array is never built has no header to read: its length is
+  // the number of pieces the source holds.
+  if (e.method === "length" && e.receiver.kind === "varRef") {
+    const streamed = host.splitStreamLength(e.receiver.localId);
+    if (streamed !== null) return { name: streamed, type: e.type };
+  }
   // The length of an inline array field, read from the instance.
   if (e.method === "length" && e.receiver.kind === "fieldGet") {
     const tail = inlineFieldTail(host, e.receiver.className, e.receiver.field);

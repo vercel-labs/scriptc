@@ -3178,6 +3178,31 @@ ScrArr *scr_str_split(ScrStr *s, ScrStr *sep) {
   return scr_str_split_limit(s, sep, 4294967295.0);
 }
 
+/* The number of pieces scr_str_split_limit would produce, without building
+ * the array (the compiler streams an indexed loop over a split whose array
+ * never escapes and asks only for its length). Same limit conversion and
+ * same boundary rules as the split traversal above. */
+double scr_str_split_count(ScrStr *s, ScrStr *sep, uint32_t limit_num) {
+  if (limit_num == 0) return 0.0;
+  if (sep->len == 0) {
+    size_t pieces = s->ascii ? s->len : scr_sidx_len(s, scr_sidx(s));
+    if (pieces > limit_num) pieces = limit_num;
+    return (double)pieces;
+  }
+  size_t pieces = 0;
+  size_t offset = 0;
+  for (;;) {
+    if (pieces == limit_num) break;
+    pieces++;
+    if (offset > s->len) break;
+    const char *found = scr_byte_find(s->data + offset, s->len - offset,
+                                      sep->data, sep->len);
+    if (!found) break;
+    offset = (size_t)(found - s->data) + sep->len;
+  }
+  return (double)pieces;
+}
+
 /* ── replace / replaceAll with a string search value ──────────────────
  * One forward scan over the subject bytes. A nonempty needle is canonical
  * WTF-8, so every byte match starts on a character boundary and is a

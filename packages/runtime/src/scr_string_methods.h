@@ -253,6 +253,10 @@ ScrStr *scr_regexp_escape(ScrStr *s);
  * longest digit prefix, exact value correctly rounded (overflow →
  * ±Infinity). The frontend completes an omitted radix to 0. Borrows s. */
 double scr_parse_int(ScrStr *s, double radix);
+/* parseInt over a slice range, read from the receiver without copying it:
+ * the parseInt(slice(...)) form (bounds and the substring flag as the
+ * string method takes them). */
+double scr_parse_int_slice(ScrStr *s, double start, double end, bool substring, double radix);
 /* parseInt over a borrowed UTF-8 byte span. */
 double scr_parse_int_bytes(const char *p, size_t n, double radix);
 /* parseInt(p, 10) when p is 1..15 ASCII digits and nothing else: exact in

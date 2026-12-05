@@ -15712,6 +15712,27 @@ export function lowerStaticNumberGlobal(
       lowered !== null
         ? lowerer.coerceInto(args[0]!, lowered, STRING)
         : lowerer.lowerExprExpecting(args[0]!, STRING);
+    // parseInt(text.slice(start, end), radix) parses the range in place:
+    // the runtime maps the UTF-16 bounds and reads the digits without
+    // materializing the slice (the common id/value parse in line loops).
+    if (
+      s.kind === "strIntrinsic" &&
+      (s.method === "slice" || s.method === "substring") &&
+      s.receiver.type.kind === "string"
+    )
+      return {
+        kind: "libCall",
+        fn: "num.parseIntSlice",
+        args: [
+          s.receiver,
+          s.args[0] ?? { kind: "numLit", value: 0, type: F64, loc },
+          s.args[1] ?? { kind: "numLit", value: Infinity, type: F64, loc },
+          { kind: "boolLit", value: s.method === "substring", type: BOOL, loc },
+          radix,
+        ],
+        type: F64,
+        loc,
+      };
     return { kind: "libCall", fn: "num.parseInt", args: [s, radix], type: F64, loc };
   }
   // parseFloat takes one argument; Node ignores the rest after evaluating

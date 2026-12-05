@@ -22,3 +22,29 @@ export function asKey(text: string): number {
   }
   return counts.size;
 }
+
+export function inSetEach(text: string): number {
+  const seen = new Set<string | undefined>();
+  text.split(" ").forEach((piece) => {
+    seen.add(piece);
+  });
+  return seen.size;
+}
+
+// Escaping pieces: the callback keeps every piece in an array.
+export function keptEach(text: string): number {
+  const kept: string[] = [];
+  text.split(" ").forEach((piece) => {
+    kept.push(piece);
+  });
+  return kept.join("|").length;
+}
+
+export function keptOf(text: string): number {
+  const parts = text.split(" ");
+  const kept: string[] = [];
+  for (const piece of parts) {
+    kept.push(piece);
+  }
+  return kept.join("|").length;
+}

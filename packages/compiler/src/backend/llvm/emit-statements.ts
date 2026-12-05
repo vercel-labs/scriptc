@@ -145,6 +145,12 @@ function emitIndexedSplitLoop(
     lu = B.newLabel("isplit.u"),
     le = B.newLabel("isplit.e");
   const workerBudget = emitter.workerLoopBudget(s);
+  // The counter is a real local: the loop body may read it (the synthetic
+  // forEach helper passes it to the callback). Its initializer runs once in
+  // a scope that wraps the whole loop, and only the loop's own update may
+  // write it.
+  emitter.scopes.push([]);
+  if (s.init) emitter.emitStmt(s.init);
   B.br(lc);
   B.startBlock(lc);
   const piece = emitSplitNext(emitter, snapshot, cursor, scratch);
@@ -175,9 +181,12 @@ function emitIndexedSplitLoop(
   emitter.jumpTargets.pop();
   B.br(lu);
   B.startBlock(lu);
+  if (s.update) emitter.emitStmt(s.update);
   emitter.emitWorkerLoopCheck(workerBudget);
   B.br(lc);
   B.startBlock(le);
+  const initScope = emitter.scopes.pop()!;
+  emitter.releaseScope(initScope);
 }
 
 export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {

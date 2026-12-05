@@ -4467,6 +4467,12 @@ export class LlDyn {
             const lGone = B.newLabel("dcv.gone");
             B.condBr(here, lHave, lGone);
             B.startBlock(lGone);
+            // The conversion's own key snapshot named this key, but a
+            // getter deleted it before its turn: drop the stale placeholder
+            // the kept-source view captured at conversion entry, so typed
+            // JSON and a dynamic view agree with the record's own map.
+            host.declare(`declare void @scr_record_source_forget(ptr, ptr)`);
+            B.line(`call void @scr_record_source_forget(ptr %r0, ptr ${k})`);
             B.line(`call void @scr_str_release(ptr ${k})`);
             B.br(brNext);
             B.startBlock(lHave);

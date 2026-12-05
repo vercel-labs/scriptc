@@ -79,22 +79,55 @@ try {
 // several siblings, and can add properties. The conversion snapshots the
 // source's keys before running any accessor and re-reads each key from the
 // live object, skipping the ones gone by their turn, so no entry-table
-// pointer outlives program code. Each shape runs in its own program so the
-// check does not depend on another conversion's allocation history.
+// pointer outlives program code and a key an earlier getter deleted never
+// reappears through the kept-source view that typed JSON and dynamic views
+// read. Each shape runs in its own program so the check does not depend on
+// another conversion's allocation history.
 test("getter deletion and addition shapes convert without reading freed entries", async () => {
   const cases: Array<[string, string]> = [
-    ["getterThenSibling", '{"boom":"value-boom","after":"a"} boom,after'],
-    ["siblingThenGetter", '{"before":"b","boom":"value-boom"} before,boom'],
-    ["getterThenSeveralSiblings", '{"boom":"value-boom","s1":"1","s2":"2","s3":"3"} boom,s1,s2,s3'],
-    ["getterDeletesSibling", '{"boom":"value-boom","s1":"1","s2":"2"} boom,s2'],
-    ["getterAddsProperty", '{"boom":"value-boom","after":"a"} boom,after'],
-    ["mutualDeleters", '{"first":"1","second":"2","tail":"t"} first,tail'],
+    [
+      "getterThenSibling",
+      ['{"boom":"value-boom","after":"a"}', "boom,after", "boom,after undefined undefined"].join(
+        "\n",
+      ),
+    ],
+    [
+      "siblingThenGetter",
+      ['{"before":"b","boom":"value-boom"}', "before,boom", "before,boom undefined undefined"].join(
+        "\n",
+      ),
+    ],
+    [
+      "getterThenSeveralSiblings",
+      [
+        '{"boom":"value-boom","s1":"1","s2":"2","s3":"3"}',
+        "boom,s1,s2,s3",
+        "boom,s1,s2,s3 1 undefined",
+      ].join("\n"),
+    ],
+    [
+      "getterDeletesSibling",
+      ['{"boom":"value-boom","s2":"2"}', "boom,s2", "boom,s2 undefined undefined"].join("\n"),
+    ],
+    [
+      "getterAddsProperty",
+      ['{"boom":"value-boom","after":"a"}', "boom,after", "boom,after undefined undefined"].join(
+        "\n",
+      ),
+    ],
+    [
+      "mutualDeleters",
+      ['{"first":"1","tail":"t"}', "first,tail", "first,tail undefined undefined"].join("\n"),
+    ],
   ];
   for (const [name, expected] of cases) {
     const stdout = await run(
       `import { ${name} } from "./hidden.mjs";
 const rec: Record<string, string> = ${name}();
-console.log(JSON.stringify(rec), Object.keys(rec).join(","));`,
+console.log(JSON.stringify(rec));
+console.log(Object.keys(rec).join(","));
+const view: any = rec;
+console.log(Object.keys(view).join(","), String(view.s1), String(view.added));`,
       `function remove(o, key) {
   delete o[key];
 }

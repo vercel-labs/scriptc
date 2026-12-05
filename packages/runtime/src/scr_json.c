@@ -10295,17 +10295,58 @@ static ScrDyn *scr_dyn_bound_call(ScrClosure *closure, ScrDyn *const *args, size
   return result;
 }
 
+/* The `name` and `length` Function.prototype.bind takes from its target:
+ * ECMA-262 20.2.3.2 reads both as ordinary properties, so a Proxy runs its
+ * traps and a callable whose value is not a native closure (an island
+ * function, a native handle) answers its own members. A value that is not
+ * a string name, or not a number length, falls back the way the
+ * specification says. `*length` is the unbound length. */
+static void scr_dyn_bound_members(ScrDyn *target, ScrStr **name_out, uint32_t *length_out) {
+  ScrDyn *name_value = scr_dyn_obj_read(target, "name", 4);
+  if (name_value != NULL && name_value->kind == SCR_DYN_STR) {
+    *name_out = scr_str_new(name_value->v.str->data, name_value->v.str->len);
+  }
+  scr_dyn_release(name_value);
+  double length = 0;
+  if (!scr_exc_pending()) {
+    ScrDyn *length_value = scr_dyn_obj_read(target, "length", 6);
+    if (length_value != NULL && length_value->kind == SCR_DYN_NUM && length_value->v.num > 0) {
+      length = length_value->v.num;
+      if (length > 4294967295.0) length = 4294967295.0;
+    }
+    scr_dyn_release(length_value);
+  }
+  *length_out = (uint32_t)length;
+}
+
 ScrDyn *scr_dyn_bind(ScrDyn *target, ScrDyn *const *args, size_t argc) {
+  if (!scr_dyn_is_callable(target)) {
+    static const char message[] = "Bind must be called on a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return NULL;
+  }
   ScrDyn *bound = scr_dyn_new_arr();
   for (size_t i = 1; i < argc; i++) scr_dyn_arr_push(bound, scr_dyn_retain(args[i]));
+  /* A callable Proxy is not a native function closure: reading its
+   * v.fn fields would reinterpret the proxy, so name and length come from
+   * the ordinary properties and only a native function's identity supplies
+   * the call kind. */
+  ScrStr *original = NULL;
+  uint32_t target_arity = 0;
+  scr_dyn_bound_members(target, &original, &target_arity);
+  if (scr_exc_pending()) {
+    scr_dyn_release(bound);
+    scr_str_release(original);
+    return NULL;
+  }
   ScrStr *prefix = scr_str_new("bound ", 6);
-  const char *original = target->v.fn.name ? target->v.fn.name : "";
-  ScrStr *suffix = scr_str_new(original, strlen(original));
+  ScrStr *suffix = original != NULL ? original : scr_str_new("", 0);
   ScrStr *name = scr_str_concat(prefix, suffix);
   scr_str_release(prefix);
   scr_str_release(suffix);
   ScrClosure *closure = scr_closure_new(NULL, 4);
-  closure->function_kind = scr_closure_identity(target->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_CALL_MASK;
+  closure->function_kind =
+      (uint16_t)(scr_dyn_function_kind(target) & SCR_CLOSURE_KIND_CALL_MASK);
   for (size_t i = 0; i < 3; i++) closure->caps[i] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
   closure->caps[3] = scr_box_new(SCR_BOX_STR);
   scr_box_set_ref(closure->caps[0], scr_dyn_retain(target));
@@ -10313,7 +10354,8 @@ ScrDyn *scr_dyn_bind(ScrDyn *target, ScrDyn *const *args, size_t argc) {
   scr_box_set_ref(closure->caps[2], bound);
   scr_box_set_ref(closure->caps[3], name);
   size_t bound_count = argc ? argc - 1 : 0;
-  uint32_t arity = bound_count < target->v.fn.arity ? target->v.fn.arity - (uint32_t)bound_count : 0;
+  uint32_t arity =
+      bound_count < target_arity ? target_arity - (uint32_t)bound_count : 0;
   return scr_dyn_new_func(closure, &scr_dyn_bound_call, arity, "%bound", name->data);
 }
 

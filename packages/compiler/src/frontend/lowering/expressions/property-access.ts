@@ -184,6 +184,7 @@ import {
   findGenericMethodOn,
   lowerStaticFieldRead,
   lowerStaticSuperRead,
+  staticAccessorRead,
   type ClassInfo,
 } from "../lower-classes.js";
 import { checkRefusedMemberUse } from "../class-member-refusals.js";
@@ -7104,6 +7105,77 @@ export function fieldGetExpr(
       key: { kind: "strLit", value: target.field, type: STRING, loc },
       value: target.obj,
       type: DYN,
+      loc,
+    };
+  }
+  if (target.container === "staticAccessor") {
+    const info = lowerer.classes.get(target.className);
+    const read = info ? staticAccessorRead(lowerer, info, target.field, blame, loc) : null;
+    if (!read) {
+      lowerer.unsupported(
+        "SC1090",
+        blame,
+        `reading the static accessor '${target.field}' of '${target.className}'`,
+      );
+    }
+    return read;
+  }
+  if (target.container === "unionMember") {
+    const receiverNode =
+      ts.isPropertyAccessExpression(blame) || ts.isElementAccessExpression(blame)
+        ? blame.expression
+        : undefined;
+    if (receiverNode === undefined) {
+      lowerer.unsupported("SC1090", blame, `reading the union member '${target.field}'`);
+    }
+    const recvType = target.obj.type;
+    const recv = lowerer.declareHiddenLocal("%unionMember", recvType);
+    const recvRef = (): IrExpr => varRef(recv.id, recvType, loc);
+    let result: IrExpr | null = null;
+    for (const arm of target.arms) {
+      const narrowed: IrExpr = {
+        kind: "unionNarrow",
+        unionId: target.unionId,
+        tag: arm.tag,
+        value: recvRef(),
+        type: arm.type,
+        loc,
+      };
+      const armTarget = classFieldTarget(lowerer, receiverNode, arm.type, target.field, narrowed);
+      if (!armTarget) {
+        lowerer.unsupported("SC1090", blame, `reading the union member '${target.field}'`);
+      }
+      const read = lowerer.coerceInto(
+        blame,
+        fieldGetExpr(lowerer, armTarget, loc, blame),
+        target.fieldType,
+      );
+      result =
+        result === null
+          ? read
+          : {
+              kind: "ternary",
+              cond: {
+                kind: "unionIsTag",
+                unionId: target.unionId,
+                tag: arm.tag,
+                value: recvRef(),
+                negated: false,
+                type: BOOL,
+                loc,
+              },
+              then: read,
+              else_: result,
+              type: target.fieldType,
+              loc,
+            };
+    }
+    if (result === null) lowerer.unsupported("SC1090", blame, `reading '${target.field}'`);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: recv.id, init: target.obj, loc }],
+      result,
+      type: target.fieldType,
       loc,
     };
   }

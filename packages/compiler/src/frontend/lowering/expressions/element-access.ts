@@ -148,6 +148,7 @@ import {
 } from "../class-prototypes.js";
 import { isClassCallback } from "../class-callbacks.js";
 import {
+  elementAccessorFieldTarget,
   isKeyedFieldAccess,
   keyedFieldRead,
   keyedFieldWrite,
@@ -2777,6 +2778,18 @@ export function lowerElementCompoundParts(
   if (isKeyedFieldAccess(lowerer, target))
     return { expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc), stmts: null };
   const checked = lowerer.lowerExpr(target.expression);
+  // `n["x"] op= v` on an accessor property: the bracket spelling of the
+  // dot compound — the accessor's getter, then RHS, then setter.
+  {
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, checked);
+    if (accessorTarget)
+      return {
+        expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc, accessorTarget, () =>
+          lowerer.lowerExpr(target.argumentExpression),
+        ),
+        stmts: null,
+      };
+  }
   // A typed callable's element is its own-property table entry: the same
   // read-modify-write the checked-dynamic receiver takes, through the
   // identity-preserving box (`fn[k] += 1`, `fn[k] -= 1`).
@@ -3337,6 +3350,33 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
         kind: "exprStmt",
         expr: lowerDynMemberAssignment(lowerer, expr, receiver),
         loc: locOf(expr),
+      };
+    }
+  }
+  // `C["x"] = v` on a static accessor: the bracket spelling of the dot
+  // write — the setter runs with the class as `this`.
+  if (
+    checkedReceiver?.type.kind === "classval" ||
+    (checkedReceiver?.type.kind === "union" && hasClassPayload(lowerer, checkedReceiver.type))
+  ) {
+    const loc = locOf(expr);
+    const receiver = checkedReceiver ?? lowerer.lowerExpr(target.expression);
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, receiver);
+    if (accessorTarget) {
+      /* The receiver, then the computed key (which may have effects, and
+       * names the accessor through its type alone), then the value. */
+      const held = lowerer.declareHiddenLocal("%accessorReceiver", receiver.type);
+      accessorTarget.obj = varRef(held.id, receiver.type, loc);
+      const key = lowerer.lowerExpr(target.argumentExpression);
+      const value = lowerer.lowerExprExpecting(expr.right, accessorTarget.fieldType);
+      return {
+        kind: "block",
+        body: [
+          { kind: "varDecl", localId: held.id, init: receiver, loc },
+          { kind: "exprStmt", expr: key, loc },
+          lowerer.fieldSetStmt(accessorTarget, value, loc, target),
+        ],
+        loc,
       };
     }
   }

@@ -254,6 +254,31 @@ export type FieldTarget =
       missNaN?: true;
     }
   | { container: "accessor"; obj: IrExpr; className: string; field: string; fieldType: IrType }
+  // A STATIC accessor named through its own class (`C.x`, or `this.x` in a
+  // static member; staticAccessorFieldTarget): reads call the getter and
+  // writes the setter with that class as the receiver — fieldType is the
+  // setter's parameter type, the type an in-place update stores. `obj` is a
+  // placeholder for the target-saving paths (there is no receiver value).
+  | {
+      container: "staticAccessor";
+      obj: IrExpr;
+      className: string;
+      field: string;
+      fieldType: IrType;
+    }
+  // A class member of a UNION receiver (`A | B` where every arm declares the
+  // member as a field or an accessor): the write dispatches on the union's
+  // tag and each arm's own field or setter takes the value, as Node's
+  // [[Set]] walks the receiver it has. `fieldType` is the one type the arms
+  // agree on; `arms` carries each arm's narrowed type for the dispatch.
+  | {
+      container: "unionMember";
+      obj: IrExpr;
+      unionId: string;
+      field: string;
+      fieldType: IrType;
+      arms: readonly { tag: number; type: IrType & { kind: "object" } }[];
+    }
   // A RECORD accessor property (an object-literal `get x()`/`set x(v)` —
   // the shape carries %get:/%set: closure slots): reads call the getter
   // closure, writes the setter; fieldType is the property's one value type
@@ -4684,6 +4709,10 @@ export function representedClassFieldTarget(
   const objectArms = arms as (IrType & { kind: "object" })[];
   const objectType = objectArms.length === 1 ? objectArms[0]! : null;
   if (objectType) return classFieldTarget(lowerer, receiverNode, objectType, fieldName, value);
+  if (value.type.kind === "union") {
+    const member = unionClassMemberTarget(lowerer, fieldName, value);
+    if (member) return member;
+  }
   // Several class arms: every arm's instance holds its nearest common
   // base's layout, so a field that base declares is one slot in all of
   // them. Write through the value upcast to the base (classFieldTarget's
@@ -4704,6 +4733,50 @@ export function representedClassFieldTarget(
       );
   }
   return null;
+}
+
+/** A member every non-unit class arm of a union declares as a data field or
+ * a get/set accessor, all with one type: the write dispatches on the
+ * union's tag and the arm's own slot or setter takes the value, and a read
+ * answers that arm's slot or getter. Null when an arm lacks the member as a
+ * writable slot or accessor, or the arms disagree on its type. */
+function unionClassMemberTarget(
+  lowerer: Lowerer,
+  fieldName: string,
+  value: IrExpr,
+): FieldTarget | null {
+  if (value.type.kind !== "union") return null;
+  const unionId = value.type.unionId;
+  const def = lowerer.unions.get(unionId);
+  if (!def || def.arms.length < 2) return null;
+  const arms: { tag: number; type: IrType & { kind: "object" } }[] = [];
+  let common: IrType | null = null;
+  let anyAccessor = false;
+  for (let tag = 0; tag < def.arms.length; tag++) {
+    const arm = def.arms[tag]!;
+    if (arm.kind !== "object") return null;
+    const info = lowerer.classes.get(arm.className) ?? lowerer.flushDeferredClass(arm.className);
+    if (!info) return null;
+    const slot = info.fields.get(fieldName);
+    const setter = slot === undefined ? lowerer.findMethodOn(info, `set:${fieldName}`) : undefined;
+    const fieldType = slot ?? setter?.sig.params[0]?.type;
+    if (fieldType === undefined || fieldType.kind === "void" || isUnitType(fieldType)) return null;
+    if (setter) anyAccessor = true;
+    if (common !== null && !typeEquals(common, fieldType)) return null;
+    common = fieldType;
+    arms.push({ tag, type: arm });
+  }
+  // Field-only unions keep their common-base slot lowering (identical IR);
+  // a union that answers through an accessor needs the per-arm dispatch.
+  if (common === null || !anyAccessor) return null;
+  return {
+    container: "unionMember",
+    obj: value,
+    unionId,
+    field: fieldName,
+    fieldType: common,
+    arms,
+  };
 }
 
 /** A STATICALLY-RESOLVABLE unique-symbol key: an identifier whose value

@@ -12,7 +12,6 @@ import {
   type IrExpr,
   type IrFunction,
   type IrStmt,
-  type IrType,
   type SrcLoc,
 } from "../../ir/ir.js";
 import { locOf } from "../program.js";

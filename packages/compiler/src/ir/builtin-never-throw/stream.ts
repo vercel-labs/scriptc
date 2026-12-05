@@ -2,6 +2,10 @@ import type { IrLibFn } from "../builtin-signatures.js";
 
 /** The builtins in the stream module decided never to throw. */
 export const streamNeverThrow: readonly IrLibFn[] = [
+  // An own hook's presence and its delete: the machinery's slots, no getter
+  // and no program code (the emitter arm runs no pending check either).
+  "stream.hookHas",
+  "stream.hookDelete",
   // Duplex.fromWeb's pair constructs the Duplexify and stores the flag.
   "stream.duplexifyPairHalf",
   // stream.getDefaultHighWaterMark reads the runtime's default for the mode:

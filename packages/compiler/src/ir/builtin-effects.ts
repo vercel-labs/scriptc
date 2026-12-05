@@ -1083,6 +1083,12 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "dyn.bitwise",
   "dyn.proxyNew",
   "dyn.classBasePrototype",
+  // A class's materialized prototype: a non-constructor value throws the
+  // type error, and a prototype its class statement never made throws.
+  "dyn.classPrototypeData",
+  // Reading a stream hook answers an own or option hook and delivers the
+  // runtime's pending error (the emitter arm calls emitPendingCheck).
+  "stream.hookGetOr",
   "dyn.classInherit",
   "dyn.classSuper",
   // Promise.<s>.call(C, …) validates its `this` and runs C's constructor and

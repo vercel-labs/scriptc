@@ -1345,6 +1345,39 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           locOf(expr),
         );
       }
+      // A stored string | undefined receiver whose read the bounds proof
+      // covers: the guard that proved the index is in bounds also read the
+      // receiver's length, so a read that is reached has the string arm and
+      // names a code unit. Read it directly: no union wrapper, bounds test,
+      // integrality test or unit-arm throw remains in the loop.
+      if (
+        index.type.kind === "f64" &&
+        recv.type.kind === "union" &&
+        lowerer.stringIndexBounds.inBounds(expr)
+      ) {
+        const tag = lowerer.armTag(recv.type.unionId, STRING);
+        const present = lowerer.unions
+          .get(recv.type.unionId)
+          ?.arms.filter((arm) => !isUnitType(arm));
+        if (tag >= 0 && present?.length === 1 && present[0]?.kind === "string") {
+          const text: IrExpr = {
+            kind: "unionNarrow",
+            unionId: recv.type.unionId,
+            tag,
+            value: recv,
+            type: STRING,
+            loc: locOf(expr.expression),
+          };
+          return {
+            kind: "strIntrinsic",
+            method: "charAt",
+            receiver: text,
+            args: [index],
+            type: STRING,
+            loc: locOf(expr),
+          };
+        }
+      }
       // The checker narrowed the receiver to string, but its stored value
       // is still the union (an array-derived binding, a typeof guard).
       if (index.type.kind === "f64") {

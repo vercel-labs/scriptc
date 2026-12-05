@@ -856,32 +856,43 @@ function lowerStdinValueCallBody(
     if (args.length !== 1 || args.some(ts.isSpreadElement)) return null;
     if (!statementPosition()) return null;
     const mode = lowerer.lowerExprExpecting(args[0]!, BOOL);
+    const modeLoc = locOf(args[0]!);
+    const held = lowerer.declareHiddenLocal("%rawMode", BOOL);
     // Node's stdin is a Socket without setRawMode on a pipe, so the call
     // throws a TypeError naming the CALLEE the program wrote (an alias's
     // text differs from process.stdin's); a terminal runs the mode switch.
+    // A plain call evaluates the callee and then its arguments before the
+    // callable test fails, so the mode is held first: its effects run on a
+    // pipe too, and its own exception replaces the TypeError.
     return {
-      kind: "ternary",
-      cond: { kind: "libCall", fn: "process.isTTY", args: [numLit(0, loc)], type: BOOL, loc },
-      then: {
-        kind: "seqExpr",
-        stmts: [
-          {
-            kind: "exprStmt",
-            expr: {
-              kind: "libCall",
-              fn: "process.stdinSetRawMode",
-              args: [mode],
-              type: VOID,
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: held.id, init: mode, loc: modeLoc }],
+      result: {
+        kind: "ternary",
+        cond: { kind: "libCall", fn: "process.isTTY", args: [numLit(0, loc)], type: BOOL, loc },
+        then: {
+          kind: "seqExpr",
+          stmts: [
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "libCall",
+                fn: "process.stdinSetRawMode",
+                args: [varRef(held.id, BOOL, modeLoc)],
+                type: VOID,
+                loc,
+              },
               loc,
             },
-            loc,
-          },
-        ],
-        result: boolLit(true, loc),
+          ],
+          result: boolLit(true, loc),
+          type: BOOL,
+          loc,
+        },
+        else_: nodeThrowExpr(1, "", `${ts.getTextOfNode(access)} is not a function`, BOOL, loc),
         type: BOOL,
         loc,
       },
-      else_: nodeThrowExpr(1, "", `${ts.getTextOfNode(access)} is not a function`, BOOL, loc),
       type: BOOL,
       loc,
     };

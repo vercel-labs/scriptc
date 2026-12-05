@@ -964,7 +964,7 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
       B.line(`${raw} = call ptr @${getter}(ptr ${args[0]!.name})`);
       // The dynamic key's ToString (or a key object's toString) can throw;
       // the generic path's post-call check cannot see this hand-emitted call.
-      if (isEnvDyn) host.emitPendingCheck();
+      if (e.fn === "process.envGetDyn") host.emitPendingCheck();
       B.line(`${present} = icmp ne ptr ${raw}, null`);
     } else if (isRaw) {
       host.declare(`declare double @scr_process_stdin_is_raw()`);

@@ -776,16 +776,30 @@ function lowerStoredTextCodecCall(
   /* The receiver, the input and the options expressions evaluate, then the
    * arguments the call ignores (Node evaluates them and drops them), then
    * the conversions and the call. */
+  // A literal member's ToBoolean is unobservable, so the boolean answer is
+  // bound where Node evaluates the argument; that also keeps a void-typed
+  // literal (a call that only throws) out of the local, which has no storage.
+  // A dictionary outside an object literal is read at the call, so its raw
+  // value is what the local holds.
+  const literalStreamArg =
+    optionsRaw === null && streamValue !== null ? streamArg(streamValue) : null;
   const recvLocal = lowerer.declareHiddenLocal("%codecReceiver", receiver.type);
   const argLocal = lowerer.declareHiddenLocal("%codecInput", rawArg.type);
   const streamLocal =
-    streamValue !== null ? lowerer.declareHiddenLocal("%codecStream", streamValue.type) : null;
+    streamValue !== null
+      ? lowerer.declareHiddenLocal("%codecStream", literalStreamArg?.type ?? streamValue.type)
+      : null;
   const stmts: IrStmt[] = [
     { kind: "varDecl", localId: recvLocal.id, init: receiver, loc },
     { kind: "varDecl", localId: argLocal.id, init: rawArg, loc },
   ];
   if (streamLocal !== null && streamValue !== null)
-    stmts.push({ kind: "varDecl", localId: streamLocal.id, init: streamValue, loc });
+    stmts.push({
+      kind: "varDecl",
+      localId: streamLocal.id,
+      init: literalStreamArg ?? streamValue,
+      loc,
+    });
   for (const extra of extraArgs) {
     const value = lowerer.lowerExpr(extra);
     if (value.kind !== "unitLit") stmts.push({ kind: "exprStmt", expr: value, loc: value.loc });

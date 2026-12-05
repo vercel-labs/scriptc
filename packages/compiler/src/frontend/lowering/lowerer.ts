@@ -3727,6 +3727,9 @@ export class Lowerer {
   /** Per-symbol result of the never-reassigned file scan
    * (bindingNeverReassigned — object-literal generic-method receivers). */
   readonly neverReassignedCache = new Map<ts.Symbol, boolean>();
+  /** Per file, the bindings something writes or whose members something
+   * writes (recordBindingIsRewritten in receiver-reads.ts). */
+  readonly rewrittenBindingSymbolsByFile = new Map<ts.SourceFile, Set<ts.Symbol>>();
   /** Typed-array element reads whose every consumer treats undefined like
    * NaN, which lower to plain doubles (see nan-coded-reads.ts). Settled by
    * analyzeRuntimeOptionalArrayReads before any body lowers. */
@@ -6800,6 +6803,7 @@ export class Lowerer {
       checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
       checkedTable("neverReassignedCache", () => this.neverReassignedCache.size),
+      checkedTable("rewrittenBindingSymbolsByFile", () => this.rewrittenBindingSymbolsByFile.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
       checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
       checkedTable("rebindableFunctions", () => this.rebindableFunctions.size),
@@ -21689,15 +21693,18 @@ export class Lowerer {
    * local of the function being lowered holding exactly that closure, or a
    * module binding whose declaration proved it. */
   callReceiverFreeValue(expr: IrExpr): boolean {
+    // A width-lift plan can be applied outside a body (the unit tests call
+    // it directly), where only module bindings answer.
+    const ctx = this.fnStack[this.fnStack.length - 1];
     if (expr.kind === "varRef") {
       if (this.receiverFreeGlobalBindings.has(expr.localId)) return true;
-      if (this.ctx.receiverFreeLocals.has(expr.localId)) return true;
+      if (ctx !== undefined && ctx.receiverFreeLocals.has(expr.localId)) return true;
     }
     const fnName =
       expr.kind === "closure"
         ? expr.fnName
         : expr.kind === "varRef"
-          ? this.ctx.localClosureFunctions.get(expr.localId)
+          ? ctx?.localClosureFunctions.get(expr.localId)
           : undefined;
     return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
   }
@@ -21709,7 +21716,8 @@ export class Lowerer {
    * call receiver. */
   receiverFreeRecordFields(expr: IrExpr): ReadonlySet<string> | undefined {
     if (expr.kind === "varRef") {
-      const local = this.ctx.localReceiverFreeFields.get(expr.localId);
+      const ctx = this.fnStack[this.fnStack.length - 1];
+      const local = ctx?.localReceiverFreeFields.get(expr.localId);
       if (local !== undefined) return local;
       const encoded = this.receiverFreeGlobalRecordFields.get(expr.localId);
       return encoded === undefined ? undefined : new Set(JSON.parse(encoded) as string[]);

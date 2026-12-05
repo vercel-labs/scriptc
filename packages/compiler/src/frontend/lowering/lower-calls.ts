@@ -91,7 +91,7 @@ import {
   lowerFsStreamMethodCall,
 } from "./builtins/fs-streams.js";
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses } from "../outer-expressions.js";
+import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import {
   isZlibStreamMember,
   lowerPromisifiedZlibCall,
@@ -3804,16 +3804,11 @@ function errorTestOf(
   lowerer: Lowerer,
   condition: ts.Expression,
 ): { target: ts.Expression; negated: boolean } | null {
-  let cond: ts.Expression = condition;
-  const strip = (): void => {
-    while (ts.isParenthesizedExpression(cond)) cond = cond.expression;
-  };
-  strip();
+  let cond: ts.Expression = withoutParentheses(condition);
   let negated = false;
   if (ts.isPrefixUnaryExpression(cond) && cond.operator === ts.SyntaxKind.ExclamationToken) {
     negated = true;
-    cond = cond.operand;
-    strip();
+    cond = withoutParentheses(cond.operand);
   }
   if (!ts.isBinaryExpression(cond) || cond.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword)
     return null;
@@ -3826,18 +3821,8 @@ function sameExpressionReference(
   left: ts.Expression,
   right: ts.Expression,
 ): boolean {
-  const strip = (e: ts.Expression): ts.Expression => {
-    while (
-      ts.isParenthesizedExpression(e) ||
-      ts.isAsExpression(e) ||
-      ts.isTypeAssertion(e) ||
-      ts.isNonNullExpression(e)
-    )
-      e = e.expression;
-    return e;
-  };
-  const a = strip(left);
-  const b = strip(right);
+  const a = withoutParenthesesTypeWrappers(left);
+  const b = withoutParenthesesTypeWrappers(right);
   // Only a binding is provably the same value at both sites; a property read
   // can run a getter twice and answer something else.
   return (

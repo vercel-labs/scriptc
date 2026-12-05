@@ -1,25 +1,13 @@
 import * as ts from "../ts7/adapter.js";
+import { withoutParenthesesAsSatisfiesNonNull } from "../outer-expressions.js";
 import { isJsSourceFile } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
-
-/** Strip the type-world wrappers a declaration's initializer may carry. */
-export function withoutInitializerWrappers(expr: ts.Expression): ts.Expression {
-  let value = expr;
-  while (
-    ts.isParenthesizedExpression(value) ||
-    ts.isAsExpression(value) ||
-    ts.isNonNullExpression(value) ||
-    ts.isSatisfiesExpression(value)
-  )
-    value = value.expression;
-  return value;
-}
 
 /** Whether the expression is a function value that never reads `this`: an
  * arrow (a lexical one), or a function expression or a top-level function
  * declaration whose body ignores its receiver. */
 export function declInitializerIsReceiverFree(lowerer: Lowerer, expr: ts.Expression): boolean {
-  const value = withoutInitializerWrappers(expr);
+  const value = withoutParenthesesAsSatisfiesNonNull(expr);
   if (ts.isArrowFunction(value)) return true;
   if (ts.isFunctionExpression(value)) return !functionReadsOwnReceiver(value);
   if (ts.isIdentifier(value)) {
@@ -43,7 +31,7 @@ export function callReturnsReceiverFreeRecord(
   lowerer: Lowerer,
   call: ts.CallExpression,
 ): ReadonlySet<string> | null {
-  const callee = withoutInitializerWrappers(call.expression);
+  const callee = withoutParenthesesAsSatisfiesNonNull(call.expression);
   if (!ts.isIdentifier(callee)) return null;
   const declaration = lowerer.resolveValueSymbol(callee)?.valueDeclaration;
   if (
@@ -67,7 +55,7 @@ export function callReturnsReceiverFreeRecord(
         refused = true;
         return;
       }
-      const value = withoutInitializerWrappers(node.expression);
+      const value = withoutParenthesesAsSatisfiesNonNull(node.expression);
       let literal: ts.ObjectLiteralExpression | null = null;
       let binding: ts.VariableDeclaration | null = null;
       if (ts.isObjectLiteralExpression(value)) {
@@ -80,7 +68,7 @@ export function callReturnsReceiverFreeRecord(
           local.initializer !== undefined &&
           (ts.getCombinedNodeFlags(local) & ts.NodeFlags.Const) !== 0
         ) {
-          const init = withoutInitializerWrappers(local.initializer);
+          const init = withoutParenthesesAsSatisfiesNonNull(local.initializer);
           if (ts.isObjectLiteralExpression(init)) {
             literal = init;
             binding = local;
@@ -136,11 +124,10 @@ export function callReturnsReceiverFreeRecord(
  * per file. A record width copy's receiver-free field provenance describes
  * the value the initializer stored; a binding something can rewrite before
  * the copy no longer answers for the value read there. Aliasing through
- * another binding is not chased. */
-const rewrittenBindings = new WeakMap<ts.SourceFile, Set<ts.Symbol>>();
-
+ * another binding is not chased. Cached on the lowerer, which owns the
+ * program's lifetime. */
 function rewrittenBindingSymbols(lowerer: Lowerer, sf: ts.SourceFile): Set<ts.Symbol> {
-  const cached = rewrittenBindings.get(sf);
+  const cached = lowerer.rewrittenBindingSymbolsByFile.get(sf);
   if (cached !== undefined) return cached;
   const written = new Set<ts.Symbol>();
   const bindingOf = (node: ts.Expression): ts.Symbol | undefined => {
@@ -182,7 +169,7 @@ function rewrittenBindingSymbols(lowerer: Lowerer, sf: ts.SourceFile): Set<ts.Sy
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  rewrittenBindings.set(sf, written);
+  lowerer.rewrittenBindingSymbolsByFile.set(sf, written);
   return written;
 }
 

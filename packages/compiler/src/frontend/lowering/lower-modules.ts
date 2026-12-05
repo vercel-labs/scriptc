@@ -1,9 +1,5 @@
 import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.js";
-import {
-  declInitializerIsReceiverFree,
-  recordBindingIsRewritten,
-  withoutInitializerWrappers,
-} from "./receiver-reads.js";
+import { declInitializerIsReceiverFree, recordBindingIsRewritten } from "./receiver-reads.js";
 import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
@@ -22,7 +18,11 @@ import { InternalCompilerError } from "../../errors.js";
  * seeds), npm/JSON import collection, per-file %init functions, %main, and
  * the module artifacts (globals, embedded npm tables) the IR module carries. */
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesAsSatisfiesNonNull,
+  withoutParenthesesTypeWrappers,
+} from "../outer-expressions.js";
 import { isVoidLiteralCast } from "../js-void-initializers.js";
 import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-functions.js";
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
@@ -4506,7 +4506,7 @@ export function collectGlobals(
         lowerer.receiverFreeGlobalBindings.add(g.id);
         continue;
       }
-      const literal = withoutInitializerWrappers(decl.initializer);
+      const literal = withoutParenthesesAsSatisfiesNonNull(decl.initializer);
       if (!ts.isObjectLiteralExpression(literal) || recordBindingIsRewritten(lowerer, decl))
         continue;
       const fields: string[] = [];

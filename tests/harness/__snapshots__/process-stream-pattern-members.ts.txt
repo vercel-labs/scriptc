@@ -14,14 +14,14 @@ process-stream-pattern-members.ts:5:19 - error SC2009: values of type '{ writabl
 
   hint: the outer shape is supported — the named component is the blocker; restate it inside the compilable set (number, string, boolean, arrays, Maps, Sets, RegExp, functions, classes, records, unions of those, and 'unknown')
 
-process-stream-pattern-members.ts:6:9 - error SC1031: destructuring 'write' from a process stream (isTTY, columns, rows, fd, isRaw, writableLength, writableHighWaterMark, writableNeedDrain, destroyed are the members a stream value answers; call methods through the stream) is not supported yet
+process-stream-pattern-members.ts:6:9 - error SC1031: destructuring 'write' from a process stream (isTTY, columns, rows, fd, isRaw, readableLength, writableLength, writableHighWaterMark, writableNeedDrain, destroyed are the members a stream value answers; call methods through the stream) is not supported yet
 
   5 | const { isTTY, ...others } = process.stdout;
   6 | const { write } = process.stderr;
     |         ^~~~~
   7 | const { writable } = process.stdout;
 
-process-stream-pattern-members.ts:7:9 - error SC1031: destructuring 'writable' from a process stream (isTTY, columns, rows, fd, isRaw, writableLength, writableHighWaterMark, writableNeedDrain, destroyed are the members a stream value answers; call methods through the stream) is not supported yet
+process-stream-pattern-members.ts:7:9 - error SC1031: destructuring 'writable' from a process stream (isTTY, columns, rows, fd, isRaw, readableLength, writableLength, writableHighWaterMark, writableNeedDrain, destroyed are the members a stream value answers; call methods through the stream) is not supported yet
 
   6 | const { write } = process.stderr;
   7 | const { writable } = process.stdout;

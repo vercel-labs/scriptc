@@ -1067,15 +1067,18 @@ export function lowerProcStreamMethodCall(
   // A binding that kept the descriptor of a stream under a record
   // annotation (`const sink: Sink = process.stdout`) still names that
   // stream: its `write` member is the stream's own method. A `const` alias
-  // of a stream member (even one widened to `unknown`) names it too.
+  // of a stream member (even one widened to `unknown`) names it too, but a
+  // widened or record-typed binding does not hold the descriptor scalar:
+  // its members keep the lowering their value type names (the dynamic call,
+  // or the record's own function member), so only stdin's value calls are
+  // answered from the model the alias still names.
   const streamAlias = processStreamMemberOf(lowerer, access.expression);
   const nativeReceiver = declared?.kind === "procStream" || stored?.kind === "procStream";
-  if (!nativeReceiver && streamAlias === null) return null;
   const name = access.name.text;
   const stdinAlias =
     !nativeReceiver && streamAlias === "stdin" && !isJsSourceFile(ts.getSourceFileOfNode(call));
-  if (!nativeReceiver && !stdinAlias && !lowerer.isStdlibMember(access) && name !== "write")
-    return null;
+  if (!nativeReceiver && !stdinAlias) return null;
+  if (nativeReceiver && !lowerer.isStdlibMember(access) && name !== "write") return null;
   if (stdinAlias) {
     const stdinCall = lowerStdinValueCall(lowerer, call, access);
     if (stdinCall !== null) return stdinCall;

@@ -59,6 +59,7 @@ import {
 import { moduleLibAsyncSurface, moduleLibNondeterministicSurface } from "./ir-policy.js";
 import { validateModule } from "../ir/validate.js";
 import { checkContracts } from "../contracts/check.js";
+import { convertInt32MemberStores } from "../ir/int32-members.js";
 
 /** The marshalling-class fit over IR types (design §4.2 + the ratified
  * integer plumbing classes): number is every f64-backed class, bool/string
@@ -663,7 +664,7 @@ export function prepareLibrary(
     fe.dispose();
     frontendDisposed();
   }
-  const mod = lowered.module!;
+  let mod = lowered.module!;
   timing("frontend-dispose");
 
   const fail = (diagnostics: ScrDiagnostic[]): CompileFailure => ({
@@ -694,6 +695,10 @@ export function prepareLibrary(
   if (fenced.length > 0) return fail(fenced);
   mod.lib = resolved.lib;
   if (lowered.contracts) {
+    // Int32 object-type members: every store converts with ToInt32, so the
+    // member holds an int32 by construction.
+    if (lowered.contracts.int32Members.length > 0)
+      mod = convertInt32MemberStores(mod, lowered.contracts.int32Members);
     const checked = checkContracts(mod, lowered.contracts, sourceTexts);
     timing("contracts");
     if (checked.diagnostics.length > 0) return fail(checked.diagnostics);
@@ -729,7 +734,7 @@ export function prepareLibrary(
       profile.profileBytes,
       modules,
     );
-    mod.lib.identity = {
+    mod.lib!.identity = {
       buildIdSymbol: profile.sidecar.buildIdSymbol,
       abiVersionSymbol: profile.sidecar.abiVersionSymbol,
       buildId,

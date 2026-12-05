@@ -100,6 +100,9 @@ export interface ContractAnnotations {
   inlineArrays: Map<string, ContractNote>;
   /** Single-owner classes (`implements SingleOwner`) by class key. */
   singleOwner: Map<string, ContractNote>;
+  /** Int32 object-type members (`s:<shapeId>\0<field>`): the lowering
+   * converts every store to them with ToInt32. */
+  int32Members: string[];
   diagnostics: ScrDiagnostic[];
   /** Number of annotations found (for timing and tests). */
   count: number;
@@ -430,6 +433,7 @@ export function collectContractAnnotations(
     classes: new Map(),
     inlineArrays: new Map(),
     singleOwner: new Map(),
+    int32Members: [],
     diagnostics: [],
     count: 0,
   };
@@ -465,7 +469,7 @@ export function collectContractAnnotations(
         else if (marker === "ProgramLifetime" || marker === SINGLE_OWNER_MARKER)
           unsupported(out, node, marker);
         else if (marker === INLINE_ARRAY_MARKER) placeInlineArray(out, node);
-        else place(out, checker, node, marker);
+        else place(out, checker, node, marker, resolveUnit);
       },
       kinds,
     );
@@ -644,11 +648,40 @@ function placeAcyclicAlias(
   });
 }
 
+/** The value of an integer literal expression (`5`, `-2`, `(0x20)`), or
+ * null for anything else. */
+function integerLiteralValue(node: ts.Expression): number | null {
+  let e: ts.Expression = node;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isTypeAssertion(e) ||
+      ts.isSatisfiesExpression(e)
+    ) {
+      e = e.expression;
+      continue;
+    }
+    break;
+  }
+  if (
+    ts.isPrefixUnaryExpression(e) &&
+    (e.operator === ts.SyntaxKind.MinusToken || e.operator === ts.SyntaxKind.PlusToken)
+  ) {
+    const inner = integerLiteralValue(e.operand);
+    return inner === null ? null : e.operator === ts.SyntaxKind.MinusToken ? -inner : inner;
+  }
+  if (!ts.isNumericLiteral(e)) return null;
+  const value = Number(e.text);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
 function place(
   out: ContractAnnotations,
   checker: ts.TypeChecker,
   ref: ts.TypeReferenceNode,
   marker: ContractMarker,
+  resolveUnit: ContractUnitResolver,
 ): void {
   let node: ts.Node = ref;
   let parent = ref.parent;
@@ -709,6 +742,53 @@ function place(
     ts.isIdentifier(parent.name)
   ) {
     out.bindings.set(contractLocKey(locOf(parent.name)), note(parent.name.text));
+    return;
+  }
+  // `as Int32` / `<Int32>x` on an integer literal: the assertion is
+  // accepted when the literal is an int32; outside the range the asserted
+  // fact is false, so the program is refused instead of silently wrapping.
+  if (
+    (ts.isAsExpression(parent) || ts.isTypeAssertion(parent)) &&
+    parent.type === node &&
+    marker === "Int32"
+  ) {
+    const literal = integerLiteralValue(parent.expression);
+    if (literal !== null) {
+      if (literal >= -2147483648 && literal <= 2147483647) return;
+      out.diagnostics.push(
+        contractDiag(
+          "SC7002",
+          locOf(parent),
+          "the integer literal asserted as Int32 is outside the 32-bit signed range",
+          "write the conversion explicitly with '| 0' when wrapping is intended",
+        ),
+      );
+      return;
+    }
+    out.diagnostics.push(
+      contractDiag(
+        "SC7002",
+        locOf(parent),
+        "the value asserted as Int32 is not an integer literal",
+        "assert an integer literal, or make the conversion explicit with '| 0'",
+      ),
+    );
+    return;
+  }
+  // An Int32 member of an object type (`interface S { id: Int32 }`,
+  // `type S = { id: Int32 }`): every store to the member converts with
+  // ToInt32, so the annotation is checked by construction.
+  if (
+    marker === "Int32" &&
+    ts.isPropertySignature(parent) &&
+    parent.type === node &&
+    ts.isIdentifier(parent.name) &&
+    parent.parent !== undefined
+  ) {
+    const unit = resolveUnit(checker.getTypeAtLocation(parent.parent));
+    if (unit !== null && unit.startsWith("record:"))
+      out.int32Members.push(`s:${unit.slice("record:".length)}\0${parent.name.text}`);
+    else unsupported(out, ref, marker);
     return;
   }
   if (ts.isPropertyDeclaration(parent) && parent.type === node) {

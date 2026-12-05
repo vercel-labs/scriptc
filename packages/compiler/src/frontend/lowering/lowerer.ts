@@ -322,6 +322,8 @@ import {
   boxClassInstancesExactly,
   trackClassFieldCreation,
 } from "./class-dynamic-dispatch.js";
+import { pruneClassStringHelpers } from "./class-to-primitive.js";
+import { retireStaticProtocolFallbacks } from "./static-protocol-fallbacks.js";
 import { settleClassIdentityHelpers } from "./class-instance-constructor.js";
 import { addUntypedIntegrityWords, guardClassAttributeWrites } from "./class-attributes.js";
 import { inferredCollectionType } from "./js-collection-types.js";
@@ -6293,6 +6295,15 @@ export class Lowerer {
    * the scr_js_buffers views registry in %main. */
   buffersMutable = false;
   readonly liftedFns: IrFunction[] = [];
+  /** The classes whose instances the program makes dynamic values, once the
+   * class-dynamic-dispatch pass has settled them; null until then. The
+   * dynamic String(instance) registration only serves a class an untyped
+   * conversion can actually receive, so %main registers only these
+   * (class-to-primitive.ts, classToStringRegistrations). */
+  classStringBoxed: ReadonlySet<string> | null = null;
+  /** The dynamic String(instance) helper generated per class, by class name
+   * (pruned for classes the program never boxes). */
+  readonly classStringHelpers = new Map<string, string>();
   /** The export keys each builtin namespace box serves, by module id (the
    * box's getter is lifted once per module; its key list comes from
    * module-namespace-elements.ts). */
@@ -7068,6 +7079,11 @@ export class Lowerer {
    * unwinds before the unit ends, and state that applying the unit's events
    * rebuilds. */
   static readonly unjournaled: readonly string[] = [
+    // The classes whose instances the program makes dynamic, settled by the
+    // final class-dynamic-dispatch pass, and the String(instance) helper
+    // names it generated: final-assembly state, not a unit's lowering.
+    "classStringBoxed",
+    "classStringHelpers",
     // What the class-identity helpers were last built as: rebuilt from the
     // class graph whenever an entry is missing.
     "classIdentityBuilt",
@@ -17660,6 +17676,14 @@ export class Lowerer {
       this.restoreGenericClassInstanceOrder(clsInstLowered);
     }
     classDispatch.finalize(this);
+    // A library's exported values reach callers this compilation cannot see,
+    // so their inits keep every conversion a dynamic caller may run; only an
+    // executable, which contains the whole program, proves the unused ones
+    // away.
+    if (extraRoots === undefined) {
+      this.classStringBoxed = new Set(classDispatch.boxedClasses());
+      pruneClassStringHelpers(this);
+    }
     this.emitPhase("class-dynamic-dispatch", performance.now() - classDynamicDispatchMs);
     // The adapters finalize built are looked through as well; this adds
     // adapters and boxing helpers only, which no other worklist reads.
@@ -17756,6 +17780,11 @@ export class Lowerer {
       ...byName(this.implicitFns),
     ];
     for (const fn of runtimeClassConstructs(this, functions)) functions.push(fn);
+    // A program with no untyped source proves each class-backed protocol's
+    // checked fallback unreachable; retiring it keeps its dispatch static
+    // (static-protocol-fallbacks.ts). A library's callers are outside the
+    // program, so its fallbacks stay.
+    if (extraRoots === undefined) retireStaticProtocolFallbacks(functions, this);
     if (this.regexGroupResults) for (const fn of functions) foldRegexSpanReads(this, fn);
     // The worklist can leave a virtual site with a single implementation.
     // Devirtualize after construction/override reachability has settled.

@@ -9783,6 +9783,11 @@ export class ClassDynamicDispatch {
         // method, accessor or data property. The stale native slot is not
         // consulted.
         const deletedAnswer: IrExpr = (() => {
+          // A class without a declaration (a builtin, or a minimal test
+          // record) has no prototype view to reflect; the read keeps the
+          // absent answer. A chain the runtime owns cannot be reflected
+          // either, as the accessor read above allows.
+          if (!info.decl || !prototypeViewable(info)) return dynUndefinedExpr(loc);
           const prototype = reflectClassPrototype(lowerer, info, loc, receiver);
           if (prototype === null || info.prototypeReflectionRefusal !== undefined)
             return dynUndefinedExpr(loc);

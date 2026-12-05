@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-value-alias-cycle.js"
+ ],
+ "diags": []
+}

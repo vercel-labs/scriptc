@@ -25777,6 +25777,7 @@ export class Lowerer {
     return {
       neverReassignedCache: this.neverReassignedCache,
       resolveValueSymbol: (ident: ts.Identifier) => this.resolveValueSymbol(ident),
+      sourceFiles: () => this.moduleOrder,
     };
   }
 
@@ -25793,6 +25794,7 @@ export class Lowerer {
       checker: this.checker,
       neverReassignedCache: this.neverReassignedCache,
       resolveValueSymbol: (ident: ts.Identifier) => this.resolveValueSymbol(ident),
+      sourceFiles: () => this.moduleOrder,
     };
   }
 

@@ -3,6 +3,7 @@ import {
   iteratorPrototypeExpr,
   lowerIteratorNew,
 } from "./iterator-prototype.js";
+import { bindingNeverReassigned, writtenOutsideFile } from "../binding-writes.js";
 import { lowerWrapperNew } from "./primitive-wrappers.js";
 import {
   lowerAsyncLocalStorageOptions,
@@ -9746,9 +9747,21 @@ function heritageWithEffects(decl: ts.ClassLikeDeclaration): ts.Expression | und
  * hit the declaring class's storage exactly (the shadowing hazards of
  * general class values don't arise). Null for everything else. */
 export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): ClassInfo | null {
+  return exactClassOfReceiverFrom(lowerer, expr, new Set());
+}
+
+/** The walk itself, with the bindings it has already followed. A cyclic
+ * alias chain (`var A = B; var B = A`, both annotated as the class in a JS
+ * file) never reaches a class value; without the set the walk would recurse
+ * forever and overflow the compiler's stack. */
+function exactClassOfReceiverFrom(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  seen: Set<ts.Symbol>,
+): ClassInfo | null {
   if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) {
     const member = nsMemberIdentOf(lowerer, expr);
-    if (member) return exactClassOfReceiver(lowerer, member);
+    if (member) return exactClassOfReceiverFrom(lowerer, member, seen);
   }
   // A class-valued lexical this is introduced only for an exact static
   // receiver specialization; ordinary instance this remains an object.
@@ -9761,6 +9774,8 @@ export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): Cla
   if (!ts.isIdentifier(expr)) return null;
   const symbol = lowerer.resolveValueSymbol(expr);
   if (!symbol) return null;
+  if (seen.has(symbol)) return null;
+  seen.add(symbol);
   const direct = lowerer.classBySymbol.get(symbol);
   // A rebindable decorated name is NOT exactly its class — the binding
   // may hold a replacing decorator's result (a subclass value), where a
@@ -9772,8 +9787,16 @@ export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): Cla
     !decl ||
     !ts.isVariableDeclaration(decl) ||
     decl.initializer === undefined ||
-    !ts.isVariableDeclarationList(decl.parent) ||
-    (decl.parent.flags & ts.NodeFlags.Const) === 0
+    !ts.isVariableDeclarationList(decl.parent)
+  ) {
+    return null;
+  }
+  // A `const` holds its initializer forever; a `let`/`var` holds it too
+  // when the file never writes the binding (`var C = class C {…}` in a
+  // bundle, then `C.staticMember(...)` through the binding).
+  if (
+    (decl.parent.flags & ts.NodeFlags.Const) === 0 &&
+    !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
   ) {
     return null;
   }
@@ -9784,9 +9807,13 @@ export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): Cla
   if (ts.isIdentifier(init)) {
     const initSym = lowerer.resolveValueSymbol(init);
     const aliased = initSym ? (lowerer.classBySymbol.get(initSym) ?? null) : null;
-    // `const X = C` over a rebindable decorated name: X holds the
-    // decoration result — not exactly C (see the direct case above).
-    return aliased?.classDecorators?.valueGlobalId !== undefined ? null : aliased;
+    if (aliased !== null)
+      // `const X = C` over a rebindable decorated name: X holds the
+      // decoration result — not exactly C (see the direct case above).
+      return aliased.classDecorators?.valueGlobalId !== undefined ? null : aliased;
+    // `let X = C` where C is itself a never-reassigned binding of the class
+    // (`var C = class C {…}`): follow the chain to the class value.
+    return exactClassOfReceiverFrom(lowerer, init, seen);
   }
   return null;
 }
@@ -9922,9 +9949,43 @@ export function lowerStaticMethodCall(
     const member = nsMemberIdentOf(lowerer, access.expression);
     const symbol = member ? lowerer.resolveValueSymbol(member) : null;
     const info = symbol ? lowerer.classBySymbol.get(symbol) : undefined;
-    if (info && info.classDecorators?.valueGlobalId === undefined) {
-      if (symbol) fenceEarlyNsMemberRef(lowerer, access.expression, symbol);
-      return staticCallOn(lowerer, call, access, info, false);
+    if (info && symbol && info.classDecorators?.valueGlobalId === undefined) {
+      const homeDecl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+      const home = homeDecl ? ts.getSourceFileOfNode(homeDecl) : ts.getSourceFileOfNode(access);
+      if (!writtenOutsideFile(lowerer.bindingScope(), symbol, home, access.expression.name.text)) {
+        fenceEarlyNsMemberRef(lowerer, access.expression, symbol);
+        return staticCallOn(lowerer, call, access, info, false);
+      }
+      // Another module may have replaced the export. Read the namespace
+      // object's property at run time and call through that value, as
+      // JavaScript does; the compile-time class is only the initializer.
+      const nsValue = lowerer.lowerExpr(access.expression.expression);
+      if (nsValue.type.kind === "dyn" || lowerer.dynConvertible(nsValue.type)) {
+        const recv = nsValue.type.kind === "dyn" ? nsValue : lowerer.coerceToExpected(nsValue, DYN);
+        const member: IrExpr = {
+          kind: "dynKeyGet",
+          value: recv,
+          key: {
+            kind: "strLit",
+            value: access.expression.name.text,
+            type: STRING,
+            loc: locOf(access),
+          },
+          type: DYN,
+          loc: locOf(access),
+        };
+        const invoked: IrExpr = {
+          kind: "dynInvoke",
+          recv: member,
+          method: access.name.text,
+          calleeName: ts.getTextOfNode(access),
+          args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
+          type: DYN,
+          loc: locOf(call),
+        };
+        const resultType = lowerer.irTypeOf(call);
+        return resultType.kind === "void" ? invoked : lowerer.coerceInto(call, invoked, resultType);
+      }
     }
   }
   // `module.exports.describe()` in a module whose whole export IS a
@@ -10082,7 +10143,11 @@ function staticCallOn(
     // through-a-VALUE shadowing fence as plain statics.
     const gfound = findGenericStaticOn(lowerer, info, access.name.text);
     if (!gfound) return classConstructorCall(lowerer, call, access, info);
-    if (throughValue && staticShadowBelow(info, access.name.text)) {
+    if (
+      throughValue &&
+      staticShadowBelow(info, access.name.text) &&
+      !classValueIsExactlyOwn(lowerer, access.expression, info)
+    ) {
       lowerer.unsupported(
         "SC1090",
         call,
@@ -10097,7 +10162,11 @@ function staticCallOn(
     const args = lowerer.completeArgs(call.arguments.nodes, instance.params, loc, call);
     return { kind: "call", callee: instance.name, args, type: instance.returnType, loc };
   }
-  if (throughValue && staticShadowBelow(info, access.name.text)) {
+  if (
+    throughValue &&
+    staticShadowBelow(info, access.name.text) &&
+    !classValueIsExactlyOwn(lowerer, access.expression, info)
+  ) {
     lowerer.unsupported(
       "SC1090",
       call,

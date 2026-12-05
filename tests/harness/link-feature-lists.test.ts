@@ -70,8 +70,6 @@ const LISTS: Readonly<Record<string, string>> = {
     "maps each IR fact to its link feature: five names differ, some features are computed from several facts or from the module, and its key order is the one cache keys carry",
   "index.ts#compileExecutableNative":
     "copies the link features onto the options of the build that compiles the runtime from source",
-  "index.ts#libraryNativeFeatures":
-    "the early library cache's feature snapshot: EarlyLibraryNativeFeatures is its own type (backend plus optional keys absent when off), mapped from the module's IR facts under names that differ from the link features (legacyTextDecoder -> textDecoderLegacy), so it cannot spread noLinkFeatures()",
   "backend/runtime-pack-core.ts#effectiveRuntimeFeatures":
     "turns absent optional keys into false for the pack's predicates and adds the computed features",
   "ir/runtime-features.ts#RUNTIME_FEATURE_RULES":

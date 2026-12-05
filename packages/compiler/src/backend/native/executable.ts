@@ -261,7 +261,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
       : [],
   ),
   unit((u) => u.opts.assert || u.regex || u.opts.symbol || u.opts.workers, "scr_assert.c"),
-  unit((u) => u.opts.inspect, "scr_inspect.c", "scr_console_native.c"),
+  unit((u) => u.opts.inspect || u.opts.assertIfErrorDyn === true, "scr_inspect.c"),
+  unit((u) => u.opts.inspect, "scr_console_native.c"),
   unit(
     (u) => u.opts.dynInvoke || u.opts.workers || u.nativeFetch || u.opts.nodeIsland === true,
     "scr_dyn_invoke.c",
@@ -439,8 +440,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.parseArgs && u.opts.symbol, "scr_util_compare.c"),
   // The inspect unit reads inspect.colors from the style unit's table, so
   // any program that renders a colored value links it; styleText itself
-  // sets the inspect fact too.
-  unit((u) => u.opts.inspect, "scr_util_style.c"),
+  // sets the inspect fact too. assert.ifError's assert-ops build of the
+  // inspect unit carries the same reference.
+  unit((u) => u.opts.inspect || u.opts.assertIfErrorDyn === true, "scr_util_style.c"),
   unit(
     (u) => u.opts.parseArgs && u.opts.inspect && u.opts.dynAsync && u.opts.dynInvoke && u.regex,
     "scr_util_callable.c",
@@ -710,9 +712,10 @@ const RUNTIME_DEFINES: readonly {
   // reaches the stream unit. The source build must name the build
   // runtime-pack-matrix.mjs selects for the same fact.
   { define: "SCR_HTTP_BODY_ITER", when: (opts) => opts.httpBodyIter },
-  // scr_inspect.c's constructor installs scr_insp_dyn for assert.ifError:
-  // only that feature keeps the dyn renderer (and the dyn tier) alive.
-  { define: "SCR_ASSERT_INSPECT_OPS", when: (opts) => opts.assertIfErrorDyn },
+  // scr_inspect.c's install table exists only in this build for
+  // assert.ifError: main() and the library initializer call
+  // scr_inspect_install() for it, and only this build links the dyn renderer.
+  { define: "SCR_ASSERT_INSPECT_OPS", when: (opts) => opts.assertIfErrorDyn === true },
   { define: "SCR_FS_FLAGS", when: (opts) => opts.fsFlags },
   // scr_map.c's checked-dynamic key of a boxed promise: the identity cell
   // its adapters share, in the programs that link the unit that makes them.

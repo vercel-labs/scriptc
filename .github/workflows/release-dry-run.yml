@@ -41,6 +41,7 @@ on:
       - "packages/cli-*/package.json"
       - "packages/cli-*/scripts/**"
       - "native/**"
+      - "scripts/build-native-cli.mts"
       - "scripts/sync-versions.mjs"
       - "scripts/verify-native-cli.mjs"
       - "scripts/package-native-cli.mjs"

@@ -233,7 +233,7 @@ static ScrStream *bcs_need(ScrDyn *self, const char *reading) {
 
 /* ── completion callbacks ───────────────────────────────────────────── */
 
-enum { BCS_DONE_WRITE, BCS_DONE_FINAL, BCS_DONE_DESTROY, BCS_DONE_TRANSFORM, BCS_DONE_FLUSH, BCS_DONE_CONSTRUCT };
+enum { BCS_DONE_WRITE, BCS_DONE_FINAL, BCS_DONE_DESTROY, BCS_DONE_TRANSFORM, BCS_DONE_FLUSH, BCS_DONE_CONSTRUCT, BCS_DONE_FINAL_FLUSH };
 
 static void bcs_run_destroy_cbs(ScrStream *s, ScrError *err) {
   BcsRec *rec = bcs_rec(s);
@@ -257,6 +257,12 @@ static void bcs_run_destroy_cbs(ScrStream *s, ScrError *err) {
   scr_dyn_release(arg);
 }
 
+static bool bcs_is_function(ScrDyn *object, const char *name, bool *failed);
+static ScrDyn *bcs_done(ScrStream *s, int which);
+static ScrError *bcs_take_error(void);
+static ScrDyn *bcs_get(ScrDyn *object, const char *name);
+static ScrDyn *bcs_apply(ScrDyn *fn, ScrDyn *self, ScrDyn *const *args, size_t argc, const char *what);
+
 static ScrDyn *bcs_done_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   ScrStream *s = scr_box_get_ref(closure->caps[0]);
   int which = (int)scr_box_get_f64(closure->caps[1]);
@@ -268,6 +274,41 @@ static ScrDyn *bcs_done_call(ScrClosure *closure, ScrDyn *const *args, size_t ar
   case BCS_DONE_FINAL:
     scr_stream_final_done(s, err);
     break;
+  case BCS_DONE_FINAL_FLUSH: {
+    /* Node's callFinal for a Transform: the receiver's _final(cb) runs
+     * first; a _flush then starts alongside the writable side's
+     * completion, so 'prefinish' and 'finish' do not wait for an
+     * asynchronous flush, and a stream destroyed before _final answers
+     * never reaches _flush. An error from either ends the flush with it. */
+    ScrDyn *object = closure->caps[2] != NULL ? scr_box_get_ref(closure->caps[2]) : NULL;
+    bool failed = false;
+    bool destroyed = scr_stream_prop(s, "destroyed") != 0;
+    bool flush = object != NULL && err == NULL && !destroyed &&
+                 bcs_is_function(object, "_flush", &failed) && !failed;
+    if (err != NULL || destroyed || !flush) {
+      if (object != NULL) scr_dyn_release(object);
+      scr_stream_flush_done(s, err, NULL, NULL);
+      break;
+    }
+    ScrDyn *fn = bcs_get(object, "_flush");
+    ScrDyn *callback = bcs_done(s, BCS_DONE_FLUSH);
+    ScrDyn *result = bcs_apply(fn, object, &callback, 1, "_flush");
+    scr_dyn_release(callback);
+    scr_dyn_release(fn);
+    if (result) {
+      scr_dyn_release(result);
+    } else if (scr_exc_pending()) {
+      ScrError *raised = bcs_take_error();
+      scr_dyn_release(object);
+      scr_stream_flush_done(s, raised, NULL, NULL);
+      break;
+    }
+    /* The writable side completes here; _flush's own completion ends the
+     * readable side. */
+    scr_stream_final_done(s, NULL);
+    scr_dyn_release(object);
+    break;
+  }
   case BCS_DONE_CONSTRUCT:
     scr_stream_construct_done(s, err);
     break;
@@ -313,6 +354,18 @@ static ScrClosure *bcs_hook(ScrDyn *object, void *inv) {
   ScrClosure *closure = scr_closure_new(inv, 1);
   closure->caps[0] = bcs_box(scr_dyn_retain(object));
   return closure;
+}
+
+/* The onFinish callback of a Transform's _final: it carries the receiver so
+ * the completion can run _flush next. */
+static ScrDyn *bcs_done_final_flush(ScrStream *s, ScrDyn *object) {
+  ScrClosure *closure = scr_closure_new((void *)bcs_done_call, 3);
+  closure->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
+  scr_box_set_ref(closure->caps[0], scr_stream_retain(s));
+  closure->caps[1] = scr_box_new(SCR_BOX_F64);
+  scr_box_set_f64(closure->caps[1], BCS_DONE_FINAL_FLUSH);
+  closure->caps[2] = bcs_box(scr_dyn_retain(object));
+  return scr_dyn_new_func(closure, bcs_done_call, 1, "native:stream", "");
 }
 
 /* receiver[method](...args) with the receiver as `this`: +1 or NULL. */
@@ -448,15 +501,29 @@ static void bcs_final_inv(ScrClosure *cb, ScrStream *s) {
 static void bcs_flush_inv(ScrClosure *cb, ScrStream *s) {
   ScrDyn *object = scr_box_get_ref(cb->caps[0]);
   bool failed = false;
-  bool present = bcs_is_function(object, "_flush", &failed);
-  if (!failed && bcs_is_function(object, "_final", &failed)) {
-    bcs_unsupported("_final on a constructor-function Transform is not supported yet");
-    failed = true;
+  bool final_present = bcs_is_function(object, "_final", &failed);
+  bool flush_present = !failed && bcs_is_function(object, "_flush", &failed);
+  if (failed) {
+    scr_dyn_release(object);
+    return;
   }
-  scr_dyn_release(object);
-  if (failed) return;
-  if (present) bcs_plain_call(cb, s, "_flush", BCS_DONE_FLUSH);
+  if (final_present) {
+    /* Node's callFinal: _final(onFinish), and a Transform's _flush runs
+     * inside the same step, before 'finish'. */
+    ScrDyn *callback = bcs_done_final_flush(s, object);
+    ScrDyn *result = bcs_invoke(object, "_final", &callback, 1);
+    scr_dyn_release(callback);
+    if (result) scr_dyn_release(result);
+    else if (scr_exc_pending()) {
+      ScrError *err = bcs_take_error();
+      scr_stream_flush_done(s, err, NULL, NULL);
+    }
+    scr_dyn_release(object);
+    return;
+  }
+  if (flush_present) bcs_plain_call(cb, s, "_flush", BCS_DONE_FLUSH);
   else scr_stream_flush_done(s, NULL, NULL, NULL);
+  scr_dyn_release(object);
 }
 
 static ScrDyn *bcs_default_method(int kind, const char *name);
@@ -986,10 +1053,6 @@ static ScrDyn *bcs_construct(int kind, ScrDyn *self, ScrDyn *const *args, size_t
      * chunk on) and _flush when the writable side finishes. */
     scr_stream_set_transform(s, bcs_hook(self, (void *)bcs_transform_inv), bcs_transform_inv);
     scr_stream_set_flush(s, bcs_hook(self, (void *)bcs_flush_inv), bcs_flush_inv);
-    if (!failed && bcs_is_function(self, "_final", &failed)) {
-      bcs_unsupported("_final on a constructor-function Transform is not supported yet");
-      failed = true;
-    }
   }
   scr_stream_set_destroy(s, bcs_hook(self, (void *)bcs_destroy_inv), bcs_destroy_inv);
   if (has_writev) scr_stream_set_writev(s, bcs_hook(self, (void *)bcs_writev_inv), bcs_writev_inv);

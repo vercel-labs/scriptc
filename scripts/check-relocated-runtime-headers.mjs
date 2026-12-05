@@ -35,6 +35,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { unitVendorIncludes } from "../packages/runtime-pack-common/scripts/unit-includes.mjs";
+import { checkedRuntimeSources } from "./runtime-header-check-core.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const runtimeRoot = join(repoRoot, "packages/runtime");
@@ -266,11 +267,11 @@ async function main() {
   ];
   const vendoredHeaders = vendoredHeaderPaths(includeRoots);
   const systemRoots = await systemIncludeDirs(compiler);
-  // Say so when scr_intl.c is skipped: a cache path that stops matching the
-  // fetcher's layout must not silently reduce the check to the other sources.
+  // Say so when the ICU units are skipped: a cache path that stops matching
+  // the fetcher's layout must not silently reduce the check to the others.
   if (icu === null)
     console.log(
-      "relocated runtime headers: no ICU source cache or installed pack headers found; scr_intl.c is not checked",
+      "relocated runtime headers: no ICU source cache or installed pack headers found; the ICU units are not checked",
     );
   const scratch = mkdtempSync(join(tmpdir(), "scriptc-relocated-headers-"));
   try {
@@ -287,10 +288,10 @@ async function main() {
     const sources = readdirSync(relocatedSrc)
       .filter((name) => name.endsWith(".c") && !name.endsWith(".test.c"))
       .sort();
-    // scr_intl.c is compiled only by builds that ship ICU (the linux-x64-gnu
-    // pack and an executable built with the Intl option). Without its headers
-    // there is no include list to check it against.
-    const checked = sources.filter((name) => icu !== null || name !== "scr_intl.c");
+    // The ICU units are compiled only by builds that ship ICU (the
+    // linux-x64-gnu pack and an executable built with the Intl option).
+    // Without ICU headers there is no include list to check them against.
+    const checked = checkedRuntimeSources(sources, icu);
     const allSources = checked.map((name) => join(relocatedSrc, name));
     const union = unionIncludes(icu);
     const groups = [

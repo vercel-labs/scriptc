@@ -24,7 +24,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { branchKey, stackHead } from "./registry-stacks.mjs";
-import { claimCollisions } from "./registry-claims-core.mjs";
+import { claimCollisions, claimSources } from "./registry-claims-core.mjs";
 
 const run = promisify(execFile);
 const check = process.argv.includes("--check");
@@ -145,8 +145,7 @@ const byHead = new Map(prs.map((pr) => [branchKey(pr, "head", repository), pr]))
 const stackOf = (pr) => stackHead(prs, pr, repository).key;
 const stacks = new Map();
 const claimant = (key) =>
-  stacks.get(key) ??
-  stacks.set(key, { names: [], claims: [], local: false, trusted: true }).get(key);
+  stacks.get(key) ?? stacks.set(key, { names: [], claims: [], local: false }).get(key);
 
 const queue = [...prs];
 // Pull requests whose diff could not be read: their claims are missing.
@@ -207,10 +206,12 @@ await Promise.all(
       const diff = await diffOf(pr);
       const stack = claimant(stackOf(pr));
       // A same-repository branch is a maintainer's; a fork's claim is shown
-      // but cannot fail another checkout's gate.
-      stack.trusted = stack.trusted && pr.headRepository?.nameWithOwner === repository;
+      // but cannot fail another checkout's gate. The flag rides on each claim,
+      // so a fork PR based on a maintainer branch leaves the maintainer's
+      // claims in the same stack trusted.
+      const trusted = pr.headRepository?.nameWithOwner === repository;
       stack.names.push({ number: pr.number, title: pr.title });
-      if (diff !== null) stack.claims.push(...claimsOf(diff));
+      if (diff !== null) stack.claims.push(...claimsOf(diff).map((claim) => ({ claim, trusted })));
     }
   }),
 );
@@ -221,7 +222,6 @@ mine.names.push({ number: Infinity, title: here });
 // Ownership is this flag, never a substring of the display name: PR titles are
 // untrusted and a foreign title can embed another checkout's branch string.
 mine.local = true;
-mine.trusted = true;
 // Committed and uncommitted changes since the branch left the base branch, and
 // untracked files as wholly added. A merge queue group's synthetic head has
 // no history of its own in the shallow checkout; the pull request it came
@@ -244,24 +244,16 @@ const untracked = git("ls-files", "--others", "--exclude-standard", "-z")
   .split("\0")
   .filter(Boolean);
 mine.claims.push(
-  ...claimsOf(git("diff", branchBase)),
-  ...untracked
-    .map((file) => claimsOf(`+++ b/${file}\n` + readFileSync(file, "utf8").replace(/^/gm, "+")))
-    .flat(),
+  ...[
+    ...claimsOf(git("diff", branchBase)),
+    ...untracked
+      .map((file) => claimsOf(`+++ b/${file}\n` + readFileSync(file, "utf8").replace(/^/gm, "+")))
+      .flat(),
+  ].map((claim) => ({ claim, trusted: true })),
 );
-// A stack reads "#1 #2 #3: <the first PR's title>".
-const sources = [...stacks.values()].map(({ names, claims, local, trusted }) => {
-  names.sort((a, b) => a.number - b.number);
-  const prs = names.filter((n) => n.number !== Infinity).map((n) => `#${n.number}`);
-  const title = names[0].title;
-  const name = prs.length === 0 ? title : `${prs.join(" ")}: ${title}`;
-  return {
-    name: local && prs.length > 0 ? `${name} (${here})` : name,
-    local,
-    trusted,
-    claims,
-  };
-});
+// A stack reads "#1 #2 #3: <the first PR's title>"; a stack whose PRs carry
+// different trust yields one source per trust (claimSources).
+const sources = claimSources(stacks.values(), here);
 
 const { lines, failures } = claimCollisions(sources, { check, BASE, baseTags });
 for (const line of lines) console.log(line);

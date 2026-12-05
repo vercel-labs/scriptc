@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { branchKey, MAX_STACK_DEPTH, stackHead } from "../../scripts/registry-stacks.mjs";
-import { claimCollisions } from "../../scripts/registry-claims-core.mjs";
+import { claimCollisions, claimSources } from "../../scripts/registry-claims-core.mjs";
 
 type Pr = {
   number: number;
@@ -101,6 +101,51 @@ test("a collision involving the local checkout still fails --check", () => {
     claimant("local branch", true, [["dyn handle tag", 9000, "TAG"]]),
     claimant("#3: another same-repository change", false, [["dyn handle tag", 9000, "OTHER"]]),
   ];
+  const result = claimCollisions(sources, {
+    check: true,
+    BASE: "origin/canary",
+    baseTags: new Map(),
+  });
+  expect(result.failures).toBe(1);
+  expect(result.lines[0]).toBe("COLLISION  dyn handle tag 9000");
+});
+
+test("a fork sharing a maintainer's stack keeps the maintainer's claims trusted", () => {
+  // GitHub lets a fork open a PR against a same-repository PR branch, so the
+  // fork joins that stack. Its own claim is untrusted; the maintainer's
+  // claim in the same stack must still collide with this checkout.
+  const stack = {
+    names: [
+      { number: 1, title: "maintainer change" },
+      { number: 9, title: "fork change" },
+    ],
+    claims: [
+      { claim: ["dyn handle tag" as const, 9000, "TAG"], trusted: true },
+      { claim: ["dyn handle tag" as const, 9000, "OTHER"], trusted: false },
+    ],
+    local: false,
+  };
+  const here = "this branch (ctate/feature)";
+  const local = claimant("local branch", true, [["dyn handle tag", 9000, "OTHER"]]);
+  // The old stack-level trust marked the merged claimant untrusted and
+  // suppressed the maintainer's collision.
+  const merged = claimant(
+    "#1 #9: maintainer change",
+    false,
+    [
+      ["dyn handle tag", 9000, "TAG"],
+      ["dyn handle tag", 9000, "OTHER"],
+    ],
+    false,
+  );
+  expect(
+    claimCollisions([merged, local], { check: true, BASE: "origin/canary", baseTags: new Map() })
+      .failures,
+  ).toBe(0);
+  const sources = [...claimSources(new Map([["stack", stack]]).values(), here), local];
+  expect(sources).toHaveLength(3);
+  expect(sources[0]).toMatchObject({ trusted: true, claims: [["dyn handle tag", 9000, "TAG"]] });
+  expect(sources[1]).toMatchObject({ trusted: false, claims: [["dyn handle tag", 9000, "OTHER"]] });
   const result = claimCollisions(sources, {
     check: true,
     BASE: "origin/canary",

@@ -6,7 +6,36 @@
  * titles, so ownership is the structured `local` flag, never a substring of
  * `name`. Only `trusted` claimants (same-repository branches, and this
  * checkout) can make a collision fail the gate: an open fork's claim must
- * never redden another contributor's required check. */
+ * never redden another contributor's required check. Trust is per claim:
+ * a fork PR based on a maintainer's branch joins that stack, and the
+ * maintainer's claims in it stay trusted. */
+
+/** The claim sources of a registry run. `stacks` maps a stack key to
+ * { names: [{ number, title }], claims: [{ claim: [registry, number, label],
+ * trusted }], local }. A stack whose PRs carry different trust yields one
+ * source per trust, so a fork's claim is untrusted without downgrading the
+ * same-repository claims it shares a stack with. */
+export function claimSources(stacks, here) {
+  const sources = [];
+  for (const { names, claims, local } of stacks) {
+    names.sort((a, b) => a.number - b.number);
+    const prs = names.filter((n) => n.number !== Infinity).map((n) => `#${n.number}`);
+    const title = names[0].title;
+    const name = prs.length === 0 ? title : `${prs.join(" ")}: ${title}`;
+    const display = local === true && prs.length > 0 ? `${name} (${here})` : name;
+    for (const trusted of [true, false]) {
+      const picked = claims.filter((entry) => (entry.trusted !== false) === trusted);
+      if (picked.length === 0) continue;
+      sources.push({
+        name: display,
+        local: local === true,
+        trusted,
+        claims: picked.map((entry) => entry.claim),
+      });
+    }
+  }
+  return sources;
+}
 
 /** registry → number → label → claimants, then the printed lines for every
  * collision (all of them, or with `check` only those involving the local

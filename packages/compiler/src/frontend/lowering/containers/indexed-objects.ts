@@ -19,6 +19,7 @@ import {
   type IrRecordShape,
   type IrStmt,
   type IrType,
+  KEY_ORDER_FIELD,
   STRING,
   type SrcLoc,
   UNDEFINED_T,
@@ -962,6 +963,10 @@ export function recordOvfCapturePlan(
     const inits: RecordOvfFieldInit[] = [];
     const consumed = new Set<string>();
     for (const tf of to.fields) {
+      // The hidden key-order slot is the witness pass's: a copy literal
+      // records its source's order, so the plan neither requires nor
+      // writes it.
+      if (tf.name === KEY_ORDER_FIELD) continue;
       const sf = from.fields.find((f) => f.name === tf.name);
       const directLift = sf ? lowerer.widthLiftPlan(sf.type, tf.type) : null;
       if (sf && directLift) {

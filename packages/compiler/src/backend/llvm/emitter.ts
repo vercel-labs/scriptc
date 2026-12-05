@@ -27,6 +27,7 @@ import {
 import { youngNurseryRequested } from "../young-nursery.js";
 import { llvmBytes as llBytes, wtf8Bytes } from "../literals.js";
 import { InternalCompilerError } from "../../errors.js";
+import { emittedSourcePath, type SourcePathMap } from "../../source-path-map.js";
 import { serializeModuleParts } from "../../ir/serialize.js";
 import { createHash } from "node:crypto";
 import {
@@ -465,13 +466,8 @@ import { classUnionHeaders, emitClassUnionHelpers } from "./class-unions.js";
 export const DYN_ABSENT = "@sc_dyn_absent";
 import { emitNullablePresent, emitUnionPeek, emitUnionTag } from "./union-repr.js";
 import {
-  emitConcatAddCheck,
-  emitConcatCheck,
   emitConcatInputs,
-  emitMixedConcatCall,
-  emitMixedConcatCheck,
-  emitMixedConcatInputs,
-  type MixedConcatSlots,
+  emitMixedConcat,
   numberPart,
   stringParts,
 } from "./string-construction.js";
@@ -486,6 +482,7 @@ import {
   expandedForcedArrayKinds,
   prototypeShapeIds,
   emitInlineRcHelpers,
+  emitNullableReleaseWrappers,
   emitNullableRetainWrappers,
   emitShapeUnionHelpers,
   FN_ATTRS,
@@ -659,7 +656,7 @@ export interface LlvmTargetOptions {
   /** The name a source location EMITS as (a library profile's
    * `file_prefix_map`): debug info, stack frames and conversion traces use
    * it, while diagnostics keep the path scriptc read. */
-  sourcePathMap?: (file: string) => string;
+  sourcePathMap?: SourcePathMap;
   /** Exact frontend sources for release-build stack positions (line and
    * column constants): the sources stay in the compiler, only the numbers
    * reach the executable. */
@@ -2578,16 +2575,13 @@ export class LlEmitter {
    * reports the failure when the program is run with
    * SCRIPTC_CONVERSION_TRACE (conversionTraceAt). */
   readonly conversionTrace: boolean;
-  /** The profile's emitted-name mapping for source locations (sourcePathMap). */
-  private readonly sourcePathMap: ((file: string) => string) | undefined;
+  /** The profile's emitted-name mapping for source locations (sourcePathMap).
+   * A plain record, not a callback: a function-typed field made the emitter
+   * a dynamic value in the compiler's own build. */
+  private readonly sourcePathMap: SourcePathMap | undefined;
   /** The name a source file EMITS as (sourcePathMap), or the path read. */
   emittedSourceFile(file: string): string {
-    // Called through a local: a function-valued member called as a method
-    // (`this.sourcePathMap(file)`) hands the emitter to the callee as its
-    // receiver, which makes the emitter a dynamic value in the compiler's own
-    // build (self-compile budget, neverDynamicClasses).
-    const map = this.sourcePathMap;
-    return map === undefined ? file : map(file);
+    return this.sourcePathMap === undefined ? file : emittedSourcePath(this.sourcePathMap, file);
   }
   /** The frame name of the function being emitted (frameNameOf). */
   currentFrameName: string | undefined = undefined;
@@ -3801,9 +3795,16 @@ export class LlEmitter {
       if (inner.startsWith("@scr_") && !flushedDecls.has(decl) && !late.includes(decl))
         late.push(decl);
     }
+    // The same for the `void *`-shaped release wrappers a box requests.
+    for (const inner of this.nullableUnions.releaseWrappers.values()) {
+      const decl = `declare void ${inner}(ptr)`;
+      if (inner.startsWith("@scr_") && !flushedDecls.has(decl) && !late.includes(decl))
+        late.push(decl);
+    }
     return [
       ...late,
       ...emitNullableRetainWrappers(this.shapeHost),
+      ...emitNullableReleaseWrappers(this.shapeHost),
       ...emitShapeUnionHelpers(this.shapeHost),
       ...emitClassUnionHelpers(this.shapeHost, this.classMeta),
       ...emitInlineRcHelpers(this.shapeHost),
@@ -4286,16 +4287,15 @@ export class LlEmitter {
     if (!this.conversionTrace || debug === null) return undefined;
     const name = this.currentFrameName;
     const pos = debug.position(loc);
-    const emitPath = this.sourcePathMap;
+    const sourcePathMap = this.sourcePathMap;
+    const emitPath = (file: string): string =>
+      sourcePathMap === undefined ? file : emittedSourcePath(sourcePathMap, file);
     const text =
       pos !== null
-        ? positionedFrameText(
-            name,
-            emitPath === undefined ? pos : { ...pos, file: emitPath(pos.file) },
-          )
+        ? positionedFrameText(name, { ...pos, file: emitPath(pos.file) })
         : name === undefined
-          ? `    at ${emitPath === undefined ? loc.file : emitPath(loc.file)}`
-          : frameText(name, emitPath === undefined ? loc.file : emitPath(loc.file));
+          ? `    at ${emitPath(loc.file)}`
+          : frameText(name, emitPath(loc.file));
     return () => {
       this.declare("declare void @scr_conversion_trace(ptr)");
       this.B.line(`call void @scr_conversion_trace(ptr ${this.cstr(text)})`);
@@ -4317,12 +4317,14 @@ export class LlEmitter {
     if (this.frameCaptures.constructors.has(fn.name)) return null;
     const name = this.frameNameOf(fn);
     if (name === undefined && !fn.name.startsWith("%init.")) return null;
-    const emitPath = this.sourcePathMap;
+    const sourcePathMap = this.sourcePathMap;
     return new FramePositions(
       name,
       (loc) => {
         const pos = debug.position(loc);
-        return pos === null || emitPath === undefined ? pos : { ...pos, file: emitPath(pos.file) };
+        return pos === null || sourcePathMap === undefined
+          ? pos
+          : { ...pos, file: emittedSourcePath(sourcePathMap, pos.file) };
       },
       (text) => {
         // The slot's address is computed at each store: unoptimized code
@@ -7907,6 +7909,9 @@ export class LlEmitter {
       case "retainWrapper":
         addEntry(this.nullableUnions.retainWrappers, key, value as string);
         return;
+      case "releaseWrapper":
+        addEntry(this.nullableUnions.releaseWrappers, key, value as string);
+        return;
       case "unit": {
         let own = this.unitInstances.get(key);
         if (own === undefined) {
@@ -8935,49 +8940,33 @@ export class LlEmitter {
     const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
     const inputs = mixed ? emitConcatInputs(this, parts) : [];
     const right = mixed ? null : this.emitExpr(suffix);
+    if (s.kind === "fieldSet") this.emitStoreGuard(obj.name, s);
+    else if (this.publishedTypes?.recordGuarded(s.shapeId) === true)
+      this.emitPublishedFieldGuard(obj.name, null, s.field);
     const { ptr } =
       s.kind === "fieldSet"
         ? this.classFieldPtr(obj.name, s.className, s.field)
         : this.recordFieldPtr(obj.name, s.shapeId, s.field);
-    // Node evaluates the right-hand side before the assignment's write check,
-    // so the length check runs before the field's write guard: a result past
-    // the maximum string length throws its RangeError, not the write's
-    // TypeError. The unlink below is what lets the concat write in place, so
-    // it follows both. Nothing between the unlink and the store can throw.
-    const owned = this.ownsSnapshot(snapshot.name);
-    let slots: MixedConcatSlots | null = null;
-    if (right === null) {
-      slots = emitMixedConcatInputs(this, inputs);
-      emitMixedConcatCheck(this, snapshot.name, slots);
-    } else {
-      emitConcatCheck(this, snapshot.name, right.name);
-    }
-    if (s.kind === "fieldSet") this.emitStoreGuard(obj.name, s);
-    else if (this.publishedTypes?.recordGuarded(s.shapeId) === true)
-      this.emitPublishedFieldGuard(obj.name, null, s.field);
     // Unlink, then release: nothing between here and the store below can
-    // run user code or observe the field. Only an owned snapshot may
-    // survive the field's release.
+    // run user code or observe the field (the concat only traps on OOM).
+    // Only an owned snapshot may survive the field's release.
+    const owned = this.ownsSnapshot(snapshot.name);
     if (owned) {
       const old = this.loadField(ptr, fieldType, false);
       this.storeField(ptr, fieldType, "null", false);
       this.releaseHeap(old, fieldType);
     }
     let raw: string;
-    if (slots !== null) {
-      raw = emitMixedConcatCall(this, snapshot.name, slots);
+    if (right === null) {
+      raw = emitMixedConcat(this, snapshot.name, inputs);
     } else {
       this.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right!.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
     }
     // The +1 result moves straight into the (now empty) field.
     if (owned) this.storeField(ptr, fieldType, raw, false);
     else this.replaceField(ptr, fieldType, false, this.own({ name: raw, type: fieldType }));
-    // The mixed concat is the only form that can leave an exception pending:
-    // poll once the field owns the result, so an unwind releases a reference
-    // the runtime has not already taken.
-    if (slots !== null) this.emitPendingCheck();
     return true;
   }
 
@@ -9019,18 +9008,6 @@ export class LlEmitter {
     const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
     const inputs = mixed ? emitConcatInputs(this, parts) : [];
     const right = mixed ? null : this.emitExpr(value.right);
-    // Node evaluates the right-hand side before the assignment's write check,
-    // so the length check runs before the frozen or published array guard: a
-    // result past the maximum string length throws its RangeError, not the
-    // write's TypeError. The unlink below is what lets the concat write in
-    // place, so it follows both.
-    let slots: MixedConcatSlots | null = null;
-    if (right === null) {
-      slots = emitMixedConcatInputs(this, inputs);
-      emitMixedConcatCheck(this, snapshot.name, slots);
-    } else {
-      emitConcatCheck(this, snapshot.name, right.name);
-    }
     this.emitPublishedArrayGuard(arr.name, s.arr.type, 0, idx.name);
     if (this.ownsSnapshot(snapshot.name))
       emitDenseSlotUnlink(
@@ -9043,16 +9020,14 @@ export class LlEmitter {
         elem,
       );
     let raw: string;
-    if (slots !== null) {
-      raw = emitMixedConcatCall(this, snapshot.name, slots);
+    if (right === null) {
+      raw = emitMixedConcat(this, snapshot.name, inputs);
     } else {
       this.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right!.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
     }
     emitDenseArraySet(this, arr.name, idx, s.index, "ref", elem, raw);
-    // As in the field self-append: poll after the slot owns the result.
-    if (slots !== null) this.emitPendingCheck();
     return true;
   }
 
@@ -9090,18 +9065,6 @@ export class LlEmitter {
     const B = this.B;
     const head = B.tmp();
     B.line(`${head} = load ptr, ptr ${b.slot}`);
-    // The length check runs before the reference moves into the concat: a
-    // result past Node's maximum string length throws its RangeError with
-    // the binding unchanged.
-    let slots: MixedConcatSlots | null = null;
-    if (charCode !== null) {
-      emitConcatAddCheck(this, head);
-    } else if (right === null) {
-      slots = emitMixedConcatInputs(this, inputs);
-      emitMixedConcatCheck(this, head, slots);
-    } else {
-      emitConcatCheck(this, head, right.name);
-    }
     let raw: string;
     if (charCode !== null) {
       this.declare(`declare ptr @scr_str_concat_move_char_code(ptr, double)`);
@@ -9109,17 +9072,14 @@ export class LlEmitter {
       B.line(
         `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${head}, double ${charCode.name})`,
       );
-    } else if (slots !== null) {
-      raw = emitMixedConcatCall(this, head, slots, true);
+    } else if (right === null) {
+      raw = emitMixedConcat(this, head, inputs, true);
     } else {
       this.declare(`declare ptr @scr_str_concat_move(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right!.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right.name})`);
     }
     B.line(`store ptr ${raw}, ptr ${b.slot}`);
-    // The moved mixed concat may leave an exception pending; the binding owns
-    // the result before the poll runs.
-    if (slots !== null) this.emitPendingCheck();
     return { name: raw, type: left.type }; // moved into the binding
   }
 

@@ -1,0 +1,1 @@
+{ "name": "island-ecdh", "private": true, "type": "module", "scriptc": { "packages": { "ecdhkit": "node" } } }

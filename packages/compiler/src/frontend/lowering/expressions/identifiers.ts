@@ -5,6 +5,7 @@ import {
   NODE_GLOBALS_WITHOUT_NATIVE,
   hostGlobalCallTarget,
   hostGlobalNameOfIdentifier,
+  hostGlobalNewTarget,
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
 import { predeclareForwardClass } from "../lower-stmts.js";
@@ -351,7 +352,11 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
   {
     const hostGlobal = hostGlobalNameOfIdentifier(lowerer, expr);
     if (hostGlobal !== null) {
-      if (hostGlobalCallTarget(expr)) lowerer.hostGlobalFence(hostGlobal, expr);
+      /* `new WebSocket(url)` is the native client's: its lowering runs on
+       * the new-expression before this fence (a plain call stays a fence,
+       * Node throws for one). Every other use of a listed global refuses. */
+      const nativeNew = hostGlobal === "WebSocket" && hostGlobalNewTarget(expr);
+      if (hostGlobalCallTarget(expr) && !nativeNew) lowerer.hostGlobalFence(hostGlobal, expr);
       return hostGlobalValue(lowerer, hostGlobal, expr);
     }
   }

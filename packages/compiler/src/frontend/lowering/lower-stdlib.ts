@@ -1,4 +1,11 @@
-import { dynUndefinedExpr, nodeThrowExpr, numLit, strLit, varRef } from "../../ir/build.js";
+import {
+  boolLit,
+  dynUndefinedExpr,
+  nodeThrowExpr,
+  numLit,
+  strLit,
+  varRef,
+} from "../../ir/build.js";
 import { InternalCompilerError } from "../../errors.js";
 import { resolve } from "node:path";
 
@@ -621,6 +628,172 @@ function fenceRequestInitValue(lowerer: Lowerer, value: ts.Expression): void {
   fenceRequestInitValueInner(lowerer, value, new Set());
 }
 
+/** The RequestInit members the typed literal lowering carries at their
+ * declared types. Other members keep the checked-dynamic literal path (and
+ * its fences). */
+const REQUEST_INIT_STRING_FIELDS: ReadonlySet<string> = new Set([
+  "method",
+  "redirect",
+  "cache",
+  "credentials",
+  "duplex",
+]);
+const REQUEST_INIT_DYN_FIELDS: ReadonlySet<string> = new Set(["body", "signal"]);
+const REQUEST_INIT_MEMBERS: ReadonlySet<string> = new Set([
+  ...REQUEST_INIT_STRING_FIELDS,
+  ...REQUEST_INIT_DYN_FIELDS,
+  "headers",
+]);
+
+/** A static object/array HeadersInit literal: build the native Headers the
+ * constructor would build, appending the literal's pairs through the
+ * handle's own conversion, without a checked-dynamic object. Null when the
+ * literal is not the plain record/array of string pairs the lowering
+ * carries. */
+export function lowerStaticHeadersInit(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression | ts.ArrayLiteralExpression,
+): IrExpr | null {
+  const pairs: { name: IrExpr; value: IrExpr }[] = [];
+  const loc = locOf(literal);
+  const box = (value: IrExpr): IrExpr => lowerer.coerceInto(literal, value, DYN);
+  if (ts.isObjectLiteralExpression(literal)) {
+    const seen = new Set<string>();
+    for (const property of literal.properties.nodes) {
+      if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property))
+        return null;
+      const key = requestInitLiteralKey(lowerer, property);
+      if (key === null || seen.has(key)) return null;
+      seen.add(key);
+      const valueNode = (
+        ts.isPropertyAssignment(property) ? property.initializer : property.name
+      ) as ts.Expression;
+      if (lowerer.irTypeOf(valueNode).kind !== "string") return null;
+      pairs.push({
+        name: box({ kind: "strLit", value: key, type: STRING, loc }),
+        value: lowerer.lowerExprExpecting(valueNode, DYN),
+      });
+    }
+  } else {
+    for (const element of literal.elements.nodes) {
+      if (!ts.isArrayLiteralExpression(element) || element.elements.nodes.length !== 2) return null;
+      const nameNode = element.elements.nodes[0];
+      const valueNode = element.elements.nodes[1];
+      if (nameNode === undefined || valueNode === undefined) return null;
+      if (ts.isOmittedExpression(nameNode) || ts.isOmittedExpression(valueNode)) return null;
+      if (
+        lowerer.irTypeOf(nameNode).kind !== "string" ||
+        lowerer.irTypeOf(valueNode).kind !== "string"
+      ) {
+        return null;
+      }
+      pairs.push({
+        name: lowerer.lowerExprExpecting(nameNode, DYN),
+        value: lowerer.lowerExprExpecting(valueNode, DYN),
+      });
+    }
+  }
+  const builder = lowerer.declareHiddenLocal("%headersInit", DYN);
+  const builderRef = varRef(builder.id, DYN, loc);
+  const stmts: IrStmt[] = [
+    {
+      kind: "varDecl",
+      localId: builder.id,
+      init: { kind: "libCall", fn: "fetch.headersBuilderNew", args: [], type: DYN, loc },
+      loc,
+    },
+    ...pairs.map((pair): IrStmt => ({
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "fetch.headersBuilderAdd",
+        args: [builderRef, pair.name, pair.value],
+        type: VOID,
+        loc,
+      },
+      loc,
+    })),
+  ];
+  return { kind: "seqExpr", stmts, result: builderRef, type: DYN, loc };
+}
+
+/** A static RequestInit literal: the fields it names evaluate in source
+ * order into hidden locals, then a typed native entry builds the same
+ * dictionary the checked-dynamic literal would, so the fetch/Request call
+ * stays in the static tier. Null when the literal is not the plain
+ * supported subset (a spread, accessor, duplicate key, unsupported member,
+ * or a value outside its declared type). */
+export function lowerStaticRequestInit(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+): IrExpr | null {
+  const loc = locOf(literal);
+  const seen = new Set<string>();
+  for (const property of literal.properties.nodes) {
+    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) {
+      return null;
+    }
+    const key = requestInitLiteralKey(lowerer, property);
+    if (key === null || !REQUEST_INIT_MEMBERS.has(key) || seen.has(key)) return null;
+    seen.add(key);
+  }
+  const stmts: IrStmt[] = [];
+  const values = new Map<string, IrExpr>();
+  for (const property of literal.properties.nodes) {
+    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) {
+      return null;
+    }
+    const key = requestInitLiteralKey(lowerer, property)!;
+    const valueNode = (
+      ts.isPropertyAssignment(property) ? property.initializer : property.name
+    ) as ts.Expression;
+    let value: IrExpr | null;
+    if (REQUEST_INIT_STRING_FIELDS.has(key)) {
+      if (lowerer.irTypeOf(valueNode).kind !== "string") return null;
+      value = lowerer.lowerExprExpecting(valueNode, STRING);
+    } else if (key === "headers") {
+      value =
+        ts.isObjectLiteralExpression(valueNode) || ts.isArrayLiteralExpression(valueNode)
+          ? lowerStaticHeadersInit(lowerer, valueNode)
+          : lowerer.irTypeOf(valueNode).kind === "dyn"
+            ? lowerer.lowerExprExpecting(valueNode, DYN)
+            : null;
+      if (value === null) return null;
+    } else {
+      value = lowerer.lowerExprExpecting(valueNode, DYN);
+    }
+    const local = lowerer.declareHiddenLocal(`%requestInit.${key}`, value.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
+    values.set(key, varRef(local.id, value.type, loc));
+  }
+  const field = (key: string): IrExpr[] =>
+    REQUEST_INIT_STRING_FIELDS.has(key)
+      ? [boolLit(values.has(key), loc), values.get(key) ?? strLit("", loc)]
+      : [boolLit(values.has(key), loc), values.get(key) ?? dynUndefinedExpr(loc)];
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: {
+      kind: "libCall",
+      fn: "fetch.requestInit",
+      args: [
+        ...field("method"),
+        ...field("headers"),
+        ...field("body"),
+        ...field("signal"),
+        ...field("redirect"),
+        ...field("cache"),
+        ...field("credentials"),
+        ...field("duplex"),
+      ],
+      type: DYN,
+      loc,
+    },
+    type: DYN,
+    loc,
+  };
+}
+
 export function lowerFetchCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
   // `fetch(…)`, and the same function named through the global object
   // (`globalThis.fetch(…)`). The spelling decides first: most calls are
@@ -647,7 +820,7 @@ export function lowerFetchCall(lowerer: Lowerer, call: ts.CallExpression): IrExp
     if (initNode === undefined) {
       init = dynUndefinedExpr(loc);
     } else if (ts.isObjectLiteralExpression(initNode)) {
-      init = lowerDynObjectLiteral(lowerer, initNode);
+      init = lowerStaticRequestInit(lowerer, initNode) ?? lowerDynObjectLiteral(lowerer, initNode);
     } else {
       init = lowerer.lowerExprExpecting(initNode, DYN);
     }
@@ -754,7 +927,7 @@ export function lowerStaticResponseCall(lowerer: Lowerer, call: ts.CallExpressio
   if (
     access.questionDotToken ||
     member === null ||
-    !RESPONSE_BODY_MEMBERS.has(member) ||
+    (!RESPONSE_BODY_MEMBERS.has(member) && member !== "clone") ||
     call.arguments.nodes.length !== 0
   ) {
     return null;
@@ -770,33 +943,151 @@ export function lowerStaticResponseCall(lowerer: Lowerer, call: ts.CallExpressio
   const recv = lowerer.lowerExpr(access.expression);
   if (recv.type.kind !== "dyn") return null;
   return lowerStaticFixedFetchMethodCall(lowerer, call, access, member, recv, [], (receiver) =>
-    member === "text" || member === "bytes"
+    member === "clone"
       ? {
           kind: "libCall",
-          fn: member === "text" ? "fetch.responseText" : "fetch.responseBytes",
+          fn: "fetch.responseClone",
           args: [receiver],
-          type: {
-            kind: "promise",
-            inner: member === "text" ? STRING : BYTES_U8,
-          },
+          type: DYN,
           loc: locOf(call),
         }
-      : {
-          kind: "libCall",
-          fn:
-            member === "arrayBuffer"
-              ? "fetch.responseArrayBuffer"
-              : member === "blob"
-                ? "fetch.responseBlob"
-                : "fetch.responseJson",
-          args: [receiver],
-          type: { kind: "promise", inner: DYN },
-          loc: locOf(call),
-        },
+      : member === "text" || member === "bytes"
+        ? {
+            kind: "libCall",
+            fn: member === "text" ? "fetch.responseText" : "fetch.responseBytes",
+            args: [receiver],
+            type: {
+              kind: "promise",
+              inner: member === "text" ? STRING : BYTES_U8,
+            },
+            loc: locOf(call),
+          }
+        : {
+            kind: "libCall",
+            fn:
+              member === "arrayBuffer"
+                ? "fetch.responseArrayBuffer"
+                : member === "blob"
+                  ? "fetch.responseBlob"
+                  : "fetch.responseJson",
+            args: [receiver],
+            type: { kind: "promise", inner: DYN },
+            loc: locOf(call),
+          },
   );
 }
 
 type StaticResponseAccess = ts.PropertyAccessExpression | ts.ElementAccessExpression;
+
+/** The typed accessor each Response property read lowers to. The value's
+ * static type is the one the interface declares, so the runtime entry
+ * answers it unboxed. */
+const RESPONSE_READ_ACCESSORS: ReadonlyMap<string, { fn: string; type: IrType }> = new Map([
+  ["status", { fn: "fetch.responseStatus", type: F64 }],
+  ["ok", { fn: "fetch.responseOk", type: BOOL }],
+  ["statusText", { fn: "fetch.responseStatusText", type: STRING }],
+  ["url", { fn: "fetch.responseUrl", type: STRING }],
+  ["redirected", { fn: "fetch.responseRedirected", type: BOOL }],
+  ["type", { fn: "fetch.responseType", type: STRING }],
+  ["bodyUsed", { fn: "fetch.responseBodyUsed", type: BOOL }],
+  ["headers", { fn: "fetch.responseHeaders", type: DYN }],
+  ["body", { fn: "fetch.responseBody", type: DYN }],
+]);
+
+/** A Response prototype property read on a typed Response: read it through
+ * the native handle's typed accessor, so the read stays in the static tier
+ * instead of lowering to the class-dispatch helper (dyn.class.property),
+ * whose dynamic operation makes the whole function dynamic. A program that
+ * can add the property to a handle keeps the fully dynamic path, which
+ * reads the own-property table at the call. A bracket read is lowered only
+ * for a string-literal key, whose runtime value is the static one. */
+export function lowerStaticResponseRead(
+  lowerer: Lowerer,
+  access: StaticResponseAccess,
+): IrExpr | null {
+  if (access.questionDotToken) return null;
+  if (ts.isElementAccessExpression(access) && !ts.isStringLiteralLike(access.argumentExpression))
+    return null;
+  const member = staticResponseMemberName(lowerer, access);
+  if (member === null) return null;
+  const accessor = RESPONSE_READ_ACCESSORS.get(member);
+  if (accessor === undefined) return null;
+  if (fetchMemberMayBeOwn(lowerer, member)) return null;
+  const recvType = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(access.expression));
+  const sym = recvType.getAliasSymbol() ?? recvType.getSymbol();
+  if (!sym || ts.symbolName(sym) !== "Response" || !lowerer.isStdlibSymbol(sym)) return null;
+  const recv = lowerer.lowerExpr(access.expression);
+  if (recv.type.kind !== "dyn") return null;
+  return {
+    kind: "libCall",
+    fn: accessor.fn,
+    args: [recv],
+    type: accessor.type,
+    loc: locOf(access),
+  };
+}
+
+/** A `Headers.get/has/forEach` call on a typed Headers: call the handle's
+ * own implementation at a fixed method name through a typed native entry,
+ * so the call stays in the static tier instead of lowering to dynInvoke.
+ * `get` answers `string | null`; the checked-dynamic result converts to the
+ * declared union at the boundary. A bracket call is lowered only for a
+ * string-literal key. */
+export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
+  if (
+    call.questionDotToken ||
+    (!ts.isPropertyAccessExpression(call.expression) &&
+      !ts.isElementAccessExpression(call.expression))
+  ) {
+    return null;
+  }
+  const access = call.expression;
+  if (access.questionDotToken) return null;
+  if (ts.isElementAccessExpression(access) && !ts.isStringLiteralLike(access.argumentExpression))
+    return null;
+  const member = staticResponseMemberName(lowerer, access);
+  if (member !== "get" && member !== "has" && member !== "forEach") return null;
+  const args = call.arguments.nodes;
+  if (args.some(ts.isSpreadElement)) return null;
+  if ((member === "get" || member === "has") && args.length !== 1) return null;
+  if (member === "forEach" && (args.length < 1 || args.length > 2)) return null;
+  if (fetchMemberMayBeOwn(lowerer, member)) return null;
+  const recvType = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(access.expression));
+  const sym = recvType.getAliasSymbol() ?? recvType.getSymbol();
+  if (!sym || ts.symbolName(sym) !== "Headers" || !lowerer.isStdlibSymbol(sym)) return null;
+  const recv = lowerer.lowerExpr(access.expression);
+  if (recv.type.kind !== "dyn") return null;
+  const loc = locOf(call);
+  if (member === "get") {
+    const raw: IrExpr = {
+      kind: "libCall",
+      fn: "fetch.headersGet",
+      args: [recv, lowerer.lowerExprExpecting(args[0]!, DYN)],
+      type: DYN,
+      loc,
+    };
+    return lowerer.coerceInto(call, raw, lowerer.irTypeOf(call));
+  }
+  if (member === "has") {
+    return {
+      kind: "libCall",
+      fn: "fetch.headersHas",
+      args: [recv, lowerer.lowerExprExpecting(args[0]!, DYN)],
+      type: BOOL,
+      loc,
+    };
+  }
+  const callback = lowerer.lowerExprExpecting(args[0]!, DYN);
+  const thisArg =
+    args[1] === undefined ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(args[1], DYN);
+  return {
+    kind: "libCall",
+    fn: "fetch.headersForEach",
+    args: [recv, callback, thisArg],
+    type: VOID,
+    loc,
+  };
+}
 
 function staticResponseMemberName(lowerer: Lowerer, access: StaticResponseAccess): string | null {
   if (ts.isPropertyAccessExpression(access)) return access.name.text;
@@ -2210,11 +2501,21 @@ export function lowerFetchWebNew(lowerer: Lowerer, expr: ts.NewExpression): IrEx
   const loc = locOf(expr);
 
   if (name === "Request" && args[1]) fenceRequestInitValue(lowerer, args[1]);
-  const lowered = args.map((arg) =>
-    ts.isObjectLiteralExpression(arg)
+  const lowered = args.map((arg, index) => {
+    if (name === "Request" && index === 1 && ts.isObjectLiteralExpression(arg)) {
+      return lowerStaticRequestInit(lowerer, arg) ?? lowerDynObjectLiteral(lowerer, arg);
+    }
+    if (
+      name === "Headers" &&
+      index === 0 &&
+      (ts.isObjectLiteralExpression(arg) || ts.isArrayLiteralExpression(arg))
+    ) {
+      return lowerStaticHeadersInit(lowerer, arg) ?? lowerLiveWebValue(lowerer, arg);
+    }
+    return ts.isObjectLiteralExpression(arg)
       ? lowerDynObjectLiteral(lowerer, arg)
-      : lowerLiveWebValue(lowerer, arg),
-  );
+      : lowerLiveWebValue(lowerer, arg);
+  });
   return {
     kind: "libCall",
     fn: name === "Request" ? "fetch.requestNew" : "fetch.headersNew",

@@ -5,6 +5,7 @@ import { keptLayoutTypeOf, refuseCopiedStore } from "../structural-instances.js"
 import { constituentTypes } from "../../ts7/checker.js";
 import { withoutParenthesesAssertionsSatisfies } from "../../outer-expressions.js";
 import * as ts from "../../ts7/adapter.js";
+import { declaredTupleRestStart } from "../tuple-rest.js";
 import {
   lowerOptionalIndex,
   splitUndefinedIndex,
@@ -342,6 +343,10 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   lowerer.fenceStaticResponseMember(expr, "read");
   lowerer.fenceStaticHeadersMember(expr, "read");
   lowerer.fenceStaticReadableStreamMember(expr, "read");
+  {
+    const staticResponse = lowerer.lowerStaticResponseRead(expr);
+    if (staticResponse !== null) return staticResponse;
+  }
   // Computed global reads share the stored global object's custom
   // properties. Symbol keys retain their identity-indexed store.
   // `globalThis["WebSocket"]` is the same read as `globalThis.WebSocket`
@@ -1963,7 +1968,9 @@ export function lowerRecordKeyRead(
     // a missing key. The ordinary read narrows to the checker's declared
     // index value (and therefore validates it); ===/!==, ||, and ?? need
     // to observe the missing value instead of throwing during that check.
-    return includeUndefined ? read : lowerer.maybeNarrow(read, expr);
+    return includeUndefined || dynTupleRestReadMayBeAbsent(lowerer, expr)
+      ? read
+      : lowerer.maybeNarrow(read, expr);
   }
   if (litKey !== null) {
     const nominal = representedClassFieldTarget(lowerer, expr.expression, litKey, obj);
@@ -2263,18 +2270,52 @@ function isCalledAccess(node: ts.Expression): boolean {
   return ts.isCallExpression(child.parent) && child.parent.expression === child;
 }
 
+/** A numeric read from a tuple-typed binding at a rest position (or from a
+ * rest parameter) can be absent even when the checker types the element:
+ * the checked-dynamic read must keep undefined instead of validating it
+ * into the declared element type. The checker's semantic tuple carries no
+ * element flags, so the annotation's rest marker decides. */
+function dynTupleRestReadMayBeAbsent(lowerer: Lowerer, expr: ts.ElementAccessExpression): boolean {
+  const key = expr.argumentExpression;
+  if (!ts.isNumericLiteral(key)) return false;
+  let receiver = expr.expression;
+  while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+  if (!ts.isIdentifier(receiver)) return false;
+  const decl = lowerer.checker.getSymbolAtLocation(receiver)?.valueDeclaration;
+  if (decl === undefined || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl)))
+    return false;
+  if (ts.isParameter(decl) && decl.dotDotDotToken !== undefined) return true;
+  const rest = declaredTupleRestStart(lowerer, receiver);
+  return rest !== null && Number(key.text) >= rest;
+}
+
 /** ToPropertyKey for represented record keys. Missing array-derived string
  * values remain real undefined values, whose JavaScript property spelling
  * is the string "undefined". */
 function lowerRecordPropertyKey(lowerer: Lowerer, key: IrExpr, node: ts.Expression): IrExpr {
   if (key.type.kind === "union" && lowerer.dynConvertible(key.type)) {
-    return {
-      kind: "libCall",
-      fn: "dyn.toStringCoerce",
-      args: [lowerer.coerceInto(node, key, DYN)],
-      type: STRING,
-      loc: key.loc,
-    };
+    // A key whose arms all have a static ToString (a runtime-optional
+    // string gains an undefined arm, an array element read gains one too)
+    // converts through the per-union formatter instead of the dynamic
+    // tier. Object/array arms still need the runtime's ToPropertyKey.
+    const arms = lowerer.unions.get(key.type.unionId)?.arms ?? [];
+    const staticArms = arms.every(
+      (arm) =>
+        arm.kind === "string" ||
+        arm.kind === "f64" ||
+        arm.kind === "bool" ||
+        arm.kind === "bigint" ||
+        isUnitType(arm),
+    );
+    if (!staticArms)
+      return {
+        kind: "libCall",
+        fn: "dyn.toStringCoerce",
+        args: [lowerer.coerceInto(node, key, DYN)],
+        type: STRING,
+        loc: key.loc,
+      };
+    return lowerer.ensureString(key, node);
   }
   if (
     key.type.kind === "f64" ||

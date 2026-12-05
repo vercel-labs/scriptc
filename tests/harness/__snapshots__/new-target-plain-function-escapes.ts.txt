@@ -1,0 +1,43 @@
+new-target-plain-function-escapes.ts:7:10 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  6 | export function exported(): boolean {
+  7 |   return new.target === undefined;
+    |          ^~~~~~~~~~
+  8 | }
+
+new-target-plain-function-escapes.ts:12:10 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  11 | function handedOn(): boolean {
+  12 |   return new.target === undefined;
+     |          ^~~~~~~~~~
+  13 | }
+
+new-target-plain-function-escapes.ts:18:10 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  17 | function constructed(): boolean {
+  18 |   return new.target === undefined;
+     |          ^~~~~~~~~~
+  19 | }
+
+new-target-plain-function-escapes.ts:26:10 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  25 | function withPrototype(): boolean {
+  26 |   return new.target === undefined;
+     |          ^~~~~~~~~~
+  27 | }
+
+new-target-plain-function-escapes.ts:28:22 - error SC2020: '() => boolean.prototype' is part of the standard library types but has no scriptc lowering yet
+
+  27 | }
+  28 | const viaPrototype = withPrototype.prototype.constructor;
+     |                      ^~~~~~~~~~~~~~~~~~~~~~~
+  29 | 
+
+  hint: prototype objects are not values here (method lookup is static) — call the method on an instance instead
+
+new-target-plain-function-escapes.ts:34:12 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  33 |   method: function inner(): boolean {
+  34 |     return new.target === undefined;
+     |            ^~~~~~~~~~
+  35 |   },

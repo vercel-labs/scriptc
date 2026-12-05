@@ -13078,12 +13078,72 @@ static bool scr_http_dynh_req_set(void *h, const char *key, size_t key_len, cons
  * scr_http_res_write_head_pairs (repeats append — array values expand to
  * consecutive same-name pairs). Numbers format through String(n). NULL =
  * a value this surface cannot honestly carry (exception pending). */
+/* A pair name carrying the lowering's array marker (a leading NUL): the
+ * request store merges adjacent pairs with the same marked name into one
+ * array-valued entry, so the head writer emits one line per element. */
+static ScrStr *scr_http_pairs_marked_name(const char *key, size_t len) {
+  char *buf = malloc(len + 1);
+  if (!buf) scr_http_oom();
+  buf[0] = '\0';
+  if (len > 0) memcpy(buf + 1, key, len);
+  ScrStr *s = scr_str_new(buf, len + 1);
+  free(buf);
+  return s;
+}
+
 static ScrArr *scr_http_dynh_pairs(const ScrDyn *headers) {
   ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, scr_dyn_obj_count(headers) * 2);
   for (size_t i = 0; i < scr_dyn_obj_count(headers); i++) {
     ScrDynProp e = scr_dyn_obj_prop_at(headers, i);
     const ScrDyn *v = e.value;
-    size_t reps = v->kind == SCR_DYN_ARR ? v->v.arr.len : 1;
+    /* a typed record's member crosses as a typed reference: its ordinary
+     * view is what the walk reads (an array value especially) */
+    ScrDyn *materialized = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
+    if (materialized != NULL) v = materialized;
+    if (v->kind == SCR_DYN_ARR) {
+      /* An array value is one line per element: the marked-pair form keeps
+       * every element (the store merges them into one array-valued entry,
+       * Node's setHeader value), and an empty array keeps its entry with
+       * the lone-NUL value marker so getHeader answers []. */
+      if (v->v.arr.len == 0) {
+        scr_arr_push_ref(pairs, scr_http_pairs_marked_name(e.key, e.key_len));
+        scr_arr_push_ref(pairs, scr_str_new("\0", 1));
+        scr_dyn_release(materialized);
+        continue;
+      }
+      for (size_t k = 0; k < v->v.arr.len && !scr_exc_pending(); k++) {
+        const ScrDyn *one = v->v.arr.items[k];
+        ScrStr *vs;
+        if (one->kind == SCR_DYN_STR) {
+          vs = scr_str_retain(one->v.str);
+        } else if (one->kind == SCR_DYN_NUM) {
+          vs = scr_f64_to_scrstr(one->v.num);
+        } else {
+          ScrJsonBuf b;
+          scr_jb_init(&b);
+          scr_jb_puts(&b, "Invalid value \"");
+          scr_jb_puts(&b, one->kind == SCR_DYN_UNDEF ? "undefined" : "object");
+          scr_jb_puts(&b, "\" for header \"");
+          for (size_t c = 0; c < e.key_len; c++) scr_jb_putc(&b, e.key[c]);
+          scr_jb_putc(&b, '"');
+          ScrStr *msg = scr_jb_finish(&b);
+          scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_HTTP_INVALID_HEADER_VALUE");
+          scr_str_release(msg);
+          scr_arr_release(pairs);
+          return NULL;
+        }
+        scr_arr_push_ref(pairs, scr_http_pairs_marked_name(e.key, e.key_len));
+        scr_arr_push_ref(pairs, vs);
+      }
+      if (scr_exc_pending()) {
+        scr_dyn_release(materialized);
+        scr_arr_release(pairs);
+        return NULL;
+      }
+      scr_dyn_release(materialized);
+      continue;
+    }
+    size_t reps = 1;
     for (size_t k = 0; k < reps; k++) {
       const ScrDyn *one = v->kind == SCR_DYN_ARR ? v->v.arr.items[k] : v;
       ScrStr *vs;
@@ -13108,6 +13168,7 @@ static ScrArr *scr_http_dynh_pairs(const ScrDyn *headers) {
       scr_arr_push_ref(pairs, scr_str_new(e.key, e.key_len));
       scr_arr_push_ref(pairs, vs);
     }
+    scr_dyn_release(materialized);
   }
   return pairs;
 }

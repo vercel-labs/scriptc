@@ -8214,6 +8214,12 @@ static void scr_http_client_settle(struct ScrHttpClientReq *c) {
   scr_net_ls_drop(&c->upgrade_ls);
   scr_net_ls_drop(&c->connect_ls);
   scr_http_client_unregister(c);
+  /* A settled request never dispatches another listener: the snapshot
+   * captured at construction is dropped with the listeners (the same cycle
+   * as the socket's settle — a Set holding the request, stored in a store
+   * reached through the request's own snapshot). */
+  scr_als_ctx_release(c->als);
+  c->als = NULL;
 }
 
 static void scr_http_client_queue_close(ScrHttpClientReq *c) {

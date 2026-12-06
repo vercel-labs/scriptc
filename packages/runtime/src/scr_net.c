@@ -5726,6 +5726,90 @@ void scr_net_server_address_check(ScrNetServer *s) {
   scr_throw_error_msg(SCR_ERR_ERROR, msg, sizeof msg - 1);
 }
 
+#ifndef _WIN32
+/* A private 0700 staging directory beside the socket path. readableAll/
+ * writableAll bind the socket inside it and apply the mode through its
+ * descriptor, so a writer in the target's directory can neither replace the
+ * entry between the bind and the chmod nor plant a link the chmod follows,
+ * and nothing process-wide (the umask) is changed. Returns the directory's
+ * descriptor, or -1 with errno set. */
+static int scr_net_stage_unix_socket(const ScrStr *path, char *temp_dir, size_t cap) {
+  size_t slash = 0;
+  for (size_t i = path->len; i > 0; i--) {
+    if (path->data[i - 1] == '/') {
+      slash = i;
+      break;
+    }
+  }
+  if ((slash == 0 ? 0 : slash) + 20 > cap) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  if (slash == 0) (void)snprintf(temp_dir, cap, ".scriptc-sock-XXXXXX");
+  else {
+    memcpy(temp_dir, path->data, slash);
+    (void)snprintf(temp_dir + slash, cap - slash, ".scriptc-sock-XXXXXX");
+  }
+  if (mkdtemp(temp_dir) == NULL) return -1;
+  // mkdtemp's 0700 is filtered by the process umask; the stage must be
+  // private whatever it is, and the descriptor pins the directory the name
+  // resolved to even if the name is later replaced.
+  int dirfd = open(temp_dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dirfd < 0) {
+    int e = errno;
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  if (fchmod(dirfd, (mode_t)0700) != 0) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  return dirfd;
+}
+
+/* Drops an unpublished stage: the bound socket (if still there) and the
+ * directory. */
+static void scr_net_drop_unix_stage(int dirfd, const char *temp_dir) {
+  (void)unlinkat(dirfd, "sock", 0);
+  close(dirfd);
+  (void)rmdir(temp_dir);
+}
+
+/* Publishes the staged socket at `path` without replacing an existing entry,
+ * so a concurrent bind keeps Node's EADDRINUSE. */
+static int scr_net_publish_unix_socket(int dirfd, const char *staged, const char *path) {
+#if defined(__linux__)
+#ifndef __NR_renameat2
+#define __NR_renameat2 316
+#endif
+  if (syscall(__NR_renameat2, dirfd, "sock", AT_FDCWD, path, 1 /* RENAME_NOREPLACE */) == 0)
+    return 0;
+  if (errno != ENOSYS && errno != EINVAL) return -1;
+#endif
+  // Hard links publish without replacing an existing entry (link(2) fails
+  // with EEXIST), and they work on socket files.
+  if (linkat(dirfd, "sock", AT_FDCWD, path, 0) == 0) {
+    (void)unlinkat(dirfd, "sock", 0);
+    return 0;
+  }
+  if (errno != EPERM && errno != EACCES && errno != EOPNOTSUPP) return -1;
+  // Last resort for a filesystem that supports neither: check, then rename.
+  struct stat st;
+  if (lstat(path, &st) == 0) {
+    errno = EEXIST;
+    return -1;
+  }
+  if (rename(staged, path) != 0) return -1;
+  (void)unlinkat(dirfd, "sock", 0);
+  return 0;
+}
+
+#endif
+
 /* server.listen(path[, cb]): binds a Unix socket now; a failure is the
  * deferred 'error', success the deferred 'listening', as for a port. */
 static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
@@ -5761,31 +5845,92 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
       abort();
     }
     scr_net_nonblock(fd);
-    /* The requested mode is applied AROUND bind, not to the path afterwards:
-     * bind(2) creates the socket inode, so the umask it runs under decides
-     * the file's mode at creation. A later chmod(path) is racy — a directory
-     * writer can replace the entry, and chmod follows a link planted there —
-     * so the socket's mode is tied to the bind that created it instead. The
-     * process's umask is restored before anything else can throw. */
-    mode_t previous_umask = 0;
-    bool set_mode = mode != 0;
-    if (set_mode) previous_umask = umask((mode_t)(0777u & ~(unsigned)mode));
-    int bound = bind(fd, (struct sockaddr *)&sa, sizeof sa);
-    int bind_error = errno;
-    if (set_mode) umask(previous_umask);
-    errno = bind_error;
-    if (bound == 0 && listen(fd, backlog > 0 ? backlog : 511) == 0) {
-      s->fd = fd;
-      s->listening = true;
-      s->emit_listening = true;
-      scr_str_release(s->unix_path);
-      s->unix_path = scr_str_retain(path);
-      scr_net_watch_read(fd, s, true);
-      scr_net_server_register(s);
-      return;
+    /* readableAll/writableAll set the socket file's mode exactly. The mode
+     * is applied to the socket bind(2) created, not to a path looked up
+     * later: the socket is bound inside a private 0700 directory beside the
+     * target, chmodded through that directory's descriptor, and published at
+     * the target path without replacing an existing entry. A plain listen
+     * asks for no mode (bind's umask-derived 0777) and binds at the path
+     * directly. No process-wide state (the umask) is touched. */
+    char temp_dir[PATH_MAX];
+    char staged[PATH_MAX];
+    int dirfd = -1;
+    int stage_error = 0;
+    struct sockaddr_un bind_sa = sa;
+    bool staged_bind = false;
+    bool wants_mode = mode != 0 && sa.sun_path[0] != '\0';
+    if (wants_mode) {
+      dirfd = scr_net_stage_unix_socket(path, temp_dir, sizeof temp_dir);
+      if (dirfd < 0) stage_error = errno;
+#if defined(__linux__)
+      else {
+        // The directory's own descriptor names the stage: the bind lands in
+        // the inode opened above even if the name was replaced since.
+        int n = snprintf(staged, sizeof staged, "/proc/self/fd/%d/sock", dirfd);
+        if (n > 0 && (size_t)n < sizeof staged && (size_t)n < sizeof bind_sa.sun_path) {
+          memset(&bind_sa, 0, sizeof bind_sa);
+          bind_sa.sun_family = AF_UNIX;
+          memcpy(bind_sa.sun_path, staged, (size_t)n);
+          staged_bind = true;
+        } else {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+          stage_error = ENAMETOOLONG;
+        }
+      }
+#else
+      else {
+        int n = snprintf(staged, sizeof staged, "%s/sock", temp_dir);
+        if (n > 0 && (size_t)n < sizeof staged && (size_t)n < sizeof bind_sa.sun_path) {
+          memset(&bind_sa, 0, sizeof bind_sa);
+          bind_sa.sun_family = AF_UNIX;
+          memcpy(bind_sa.sun_path, staged, (size_t)n);
+          staged_bind = true;
+        } else {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+          stage_error = ENAMETOOLONG;
+        }
+      }
+#endif
     }
-    err = errno;
-    close(fd);
+    if (wants_mode && !staged_bind) {
+      // No private stage, no mode: report the failure rather than bind a
+      // socket whose requested mode was silently ignored.
+      err = stage_error == 0 ? ENAMETOOLONG : stage_error;
+      close(fd);
+    } else {
+      int bound = bind(fd, (struct sockaddr *)&bind_sa, sizeof bind_sa);
+      if (bound == 0 && listen(fd, backlog > 0 ? backlog : 511) == 0) {
+        int mode_error = 0;
+        if (wants_mode) {
+          if (fchmodat(dirfd, "sock", (mode_t)mode, 0) != 0) mode_error = errno;
+          else if (scr_net_publish_unix_socket(dirfd, staged, sa.sun_path) != 0)
+            mode_error = errno;
+        }
+        if (staged_bind) {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+        }
+        if (mode_error == 0) {
+          s->fd = fd;
+          s->listening = true;
+          s->emit_listening = true;
+          scr_str_release(s->unix_path);
+          s->unix_path = scr_str_retain(path);
+          scr_net_watch_read(fd, s, true);
+          scr_net_server_register(s);
+          return;
+        }
+        err = mode_error == EEXIST ? EADDRINUSE : mode_error;
+        close(fd);
+      } else {
+        err = errno;
+        if (staged_bind) scr_net_drop_unix_stage(dirfd, temp_dir);
+        if (bound == 0) (void)unlink(sa.sun_path);
+        close(fd);
+      }
+    }
   } else {
     err = errno;
   }

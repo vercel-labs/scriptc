@@ -6081,17 +6081,67 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
   return out;
 }
 
+bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn *receiver);
+bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value);
+static void scr_dyn_throw_property(const ScrDyn *object, const char *key, size_t key_len, bool deleting);
+
 static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "set");
   if (scr_exc_pending()) return;
   if (!trap) {
-    if (proxy->v.proxy.target->kind == SCR_DYN_TYPED_REF) {
-      scr_dyn_key_set(proxy->v.proxy.target, key, value);
-      return;
+    /* OrdinarySet with no trap: the target's own [[Set]] decides, with the
+     * PROXY as Receiver, so a final [[DefineOwnProperty]] reaches the
+     * Proxy's defineProperty trap and an inherited setter runs with `this`
+     * as the Proxy. A false answer refuses the assignment; strict code
+     * throws Node's TypeError and sloppy code ignores it. */
+    ScrDyn *target = proxy->v.proxy.target;
+    ScrDyn *keyValue = scr_dyn_new_str(key);
+    bool ok = scr_dyn_reflect_set(target, keyValue, value, proxy);
+    scr_dyn_release(keyValue);
+    if (ok) return;
+    if (!scr_exc_pending()) {
+      ScrDyn *defineTrap = scr_dyn_obj_read(proxy->v.proxy.handler, "defineProperty", 14);
+      bool hasDefineTrap =
+        defineTrap && defineTrap->kind != SCR_DYN_UNDEF && defineTrap->kind != SCR_DYN_NULL;
+      scr_dyn_release(defineTrap);
+      if (hasDefineTrap) {
+        ScrJsonBuf message;
+        scr_jb_init(&message);
+        scr_jb_puts(&message, "'defineProperty' on proxy: trap returned falsish for property '");
+        scr_jb_write(&message, key->data, key->len);
+        scr_jb_puts(&message, "'");
+        scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+      } else {
+        ScrDynEntry *entry = NULL;
+        for (const ScrDyn *current = target; current; current = scr_dyn_proto_next(current)) {
+          if (current->kind == SCR_DYN_OBJ) entry = scr_dyn_entry((ScrDyn *)current, key);
+          else if (current->kind == SCR_DYN_ARR && current->v.arr.properties)
+            entry = scr_dyn_entry(current->v.arr.properties, key);
+          if (entry) break;
+        }
+        if (entry && entry->accessor && !entry->setter) {
+          ScrJsonBuf message;
+          scr_jb_init(&message);
+          scr_jb_puts(&message, "Cannot set property ");
+          scr_jb_write(&message, key->data, key->len);
+          scr_jb_puts(&message, " of ");
+          scr_jb_puts(&message, scr_dyn_class_name(target));
+          scr_jb_puts(&message, " which has only a getter");
+          scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+        } else if (target->kind == SCR_DYN_OBJ && !scr_dyn_is_extensible(target) &&
+                   !scr_dyn_entry(target, key)) {
+          ScrJsonBuf message;
+          scr_jb_init(&message);
+          scr_jb_puts(&message, "Cannot define property ");
+          scr_jb_write(&message, key->data, key->len);
+          scr_jb_puts(&message, ", object is not extensible");
+          scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+        } else {
+          scr_dyn_throw_property(target, key->data, key->len, false);
+        }
+      }
+      scr_dyn_assign_failure_note();
     }
-    /* OrdinarySet uses the Proxy receiver's [[GetOwnProperty]] and
-     * [[DefineOwnProperty]]. Keep that boundary explicit for now. */
-    scr_dyn_proxy_unsupported("assignment without a set trap");
     return;
   }
   ScrDyn *property = scr_dyn_new_str(key);
@@ -6099,10 +6149,18 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
   ScrDyn *result = scr_dyn_proxy_call(proxy, trap, args, 4);
   scr_dyn_release(property);
   if (result && !scr_dyn_truthy(result)) {
-    /* The keyed-write ABI does not carry lexical strictness yet. A
-     * falsish trap is an ignored write in sloppy code and a TypeError
-     * in strict code; retain an explicit boundary instead of guessing. */
-    scr_dyn_proxy_unsupported("falsish set traps");
+    /* A falsish set trap fails the assignment: strict code throws Node's
+     * TypeError, sloppy code ignores the write. The sloppy entry points
+     * (scr_dyn_key_set_sloppy) drop exactly this payload. */
+    ScrJsonBuf message;
+    scr_jb_init(&message);
+    scr_jb_puts(&message, "'set' on proxy: trap returned falsish for property '");
+    scr_jb_write(&message, key->data, key->len);
+    scr_jb_puts(&message, "'");
+    scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+    scr_dyn_assign_failure_note();
+    scr_dyn_release(result);
+    return;
   }
   ScrDynEntry *entry = scr_dyn_entry(proxy->v.proxy.target, key);
   if (!scr_exc_pending() && entry && !entry->configurable &&
@@ -8871,8 +8929,17 @@ static int scr_dyn_global_constructor_instanceof(const ScrDyn *value, const ScrD
  * defines none, or 0 with the exception pending. Functions without a table
  * use the ordinary prototype test. */
 int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
-  if (!scr_has_instance_symbol || callee->kind != SCR_DYN_FUNC || !scr_closure_identity(callee->v.fn.clo)->props)
+  if (!scr_has_instance_symbol) return -1;
+  /* Functions without an own-property table answer -1 quickly. Any other
+   * object may carry Symbol.hasInstance (`{ [Symbol.hasInstance](v) {…} }`),
+   * which instanceof consults before requiring the right-hand side to be
+   * callable. */
+  if (callee->kind == SCR_DYN_FUNC) {
+    if (!scr_closure_identity(callee->v.fn.clo)->props) return -1;
+  } else if (callee->kind != SCR_DYN_OBJ && callee->kind != SCR_DYN_ARR &&
+             callee->kind != SCR_DYN_PROXY && callee->kind != SCR_DYN_TYPED_REF) {
     return -1;
+  }
   ScrDyn *hook = scr_dyn_symbol_key_get(callee, scr_has_instance_symbol, true);
   if (scr_exc_pending()) {
     scr_dyn_release(hook);
@@ -9044,17 +9111,23 @@ static bool scr_dyn_instanceof_function(const ScrDyn *value) {
 
 bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const ScrStr *refusal) {
   if (scr_ni_dyn_handle(callee)) return scr_ni_dyn_ops->instance_of((ScrDyn *)value, (ScrDyn *)callee) == 1;
-  if (!callee || callee->kind != SCR_DYN_FUNC) {
+  if (!callee) {
     static const char message[] = "Right-hand side of 'instanceof' is not callable";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return false;
   }
   /* OrdinaryHasInstance asks the right-hand value's @@hasInstance method
-   * first, and a bound function can carry its own predicate; only without
-   * one does a bound function's [[HasInstance]] follow its target (the bound
-   * function has no prototype property of its own). */
+   * first — on functions and plain objects alike — and a bound function can
+   * carry its own predicate; only without one does a bound function's
+   * [[HasInstance]] follow its target (the bound function has no prototype
+   * property of its own). */
   int hooked = scr_dyn_has_instance_hook(value, callee);
   if (hooked >= 0) return hooked == 1;
+  if (callee->kind != SCR_DYN_FUNC) {
+    static const char message[] = "Right-hand side of 'instanceof' is not callable";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return false;
+  }
   if (callee->v.fn.sig && strcmp(callee->v.fn.sig, "%bound") == 0) {
     ScrDyn *target = scr_box_get_ref(callee->v.fn.clo->caps[0]);
     bool found = scr_bytes_instanceof_at(value, target, refusal);
@@ -23251,7 +23324,55 @@ bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value) {
     if (ok) scr_dyn_typed_ref_commit(receiver);
     scr_dyn_release(view);
   } else if (receiver->kind == SCR_DYN_PROXY) {
-    scr_dyn_proxy_unsupported("Reflect.set receiver definition");
+    /* The Proxy's [[DefineOwnProperty]]: its defineProperty trap when the
+     * handler has one, otherwise the target's own define. */
+    ScrDyn *trap = scr_dyn_proxy_trap(receiver, "defineProperty");
+    if (scr_exc_pending()) {
+      /* the trap lookup already raised */
+    } else if (!trap) {
+      ok = scr_dyn_reflect_define(receiver->v.proxy.target, key, value);
+    } else {
+      ScrDynEntry *own = NULL;
+      if (key->kind == SCR_DYN_STR) {
+        own = scr_dyn_entry(receiver->v.proxy.target, key->v.str);
+      } else if (key->kind == SCR_DYN_SYMBOL) {
+        ScrDyn *symbols = scr_dyn_symbol_receiver(receiver->v.proxy.target);
+        own = symbols ? scr_dyn_symbol_entry(symbols, key, false) : NULL;
+        scr_dyn_release(symbols);
+      }
+      ScrDyn *descriptor = scr_dyn_new_obj();
+      scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_retain(value));
+      /* An existing own data property is redefined with the value alone
+       * (OrdinarySet keeps its attributes); a new one takes the standard
+       * writable/enumerable/configurable data descriptor. */
+      if (!(own && !own->accessor)) {
+        scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(true));
+        scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
+        scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+      }
+      ScrDyn *args[] = { receiver->v.proxy.target, key, descriptor };
+      ScrDyn *result = scr_dyn_proxy_call(receiver, trap, args, 3);
+      ok = result && scr_dyn_truthy(result);
+      /* The trap may add properties and GROW the target's dictionary, so
+       * `own` is stale once it returns: look the descriptor up again for
+       * the invariant check, and never hold an entry pointer across a
+       * user callback. */
+      ScrDynEntry *current = NULL;
+      if (key->kind == SCR_DYN_STR) {
+        current = scr_dyn_entry(receiver->v.proxy.target, key->v.str);
+      } else if (key->kind == SCR_DYN_SYMBOL) {
+        ScrDyn *symbols = scr_dyn_symbol_receiver(receiver->v.proxy.target);
+        current = symbols ? scr_dyn_symbol_entry(symbols, key, false) : NULL;
+        scr_dyn_release(symbols);
+      }
+      if (!scr_exc_pending() && ok && current && !current->configurable &&
+          ((current->accessor && !current->setter) ||
+           (!current->accessor && !current->writable &&
+            !scr_dyn_property_same_value(current->value, value))))
+        scr_dyn_proxy_invariant();
+      scr_dyn_release(result);
+      scr_dyn_release(descriptor);
+    }
   } else if (receiver->kind == SCR_DYN_FUNC) {
     ScrDyn *table = scr_dyn_fn_properties(receiver);
     ok = scr_dyn_reflect_define(table, key, value);

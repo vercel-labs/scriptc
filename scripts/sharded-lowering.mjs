@@ -13,10 +13,13 @@
  * --stride and --offset sample the corpus entries in name order. An --entry
  * (repeatable) is compiled beside the corpus ones, so a checkout outside the
  * repository (a large project) runs with --entry <file.ts>. Needs a built
- * compiler (pnpm build). Writes <out>/results.json, prints the programs whose
- * texts differ or that build in one mode only, and exits with status 1 then. */
+ * compiler (pnpm build). Without --out it writes into a private per-run
+ * directory under the system temp dir; results.json is created exclusively,
+ * so an existing file (or a symlink) is refused rather than written through.
+ * Prints the programs whose texts differ or that build in one mode only, and
+ * exits with status 1 then. */
 import { spawn } from "node:child_process";
-import { globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -58,7 +61,7 @@ async function main() {
       limit: { type: "string", default: "100000" },
       jobs: { type: "string", default: String(Math.max(1, Math.floor(cpus().length / 2))) },
       entry: { type: "string", multiple: true, default: [] },
-      out: { type: "string", default: join(tmpdir(), "scriptc-sharded-lowering") },
+      out: { type: "string" },
     },
   });
   const shardCounts = values.shards.split(",").map((text) => {
@@ -67,7 +70,12 @@ async function main() {
       throw new Error(`--shards takes shard counts from 2 to 64, not ${JSON.stringify(text)}`);
     return count;
   });
-  const out = resolve(values.out);
+  // A private directory per run when no --out is given: a fixed shared path
+  // under the temp dir is something another local user can create first.
+  const out =
+    values.out === undefined
+      ? mkdtempSync(join(tmpdir(), "scriptc-sharded-"))
+      : resolve(values.out);
   mkdirSync(out, { recursive: true });
   const corpus = join(root, "tests/corpus");
   const sampled =
@@ -121,11 +129,16 @@ async function main() {
         .replace(/[\\/]+/g, "__")
         .replace(/\.(?:ts|js|mjs|cjs)$/, "");
       const paths = new Map([["1", join(out, `${name}.plain.ir.json`)]]);
+      // Unlink a path a previous run (or another user) left before the
+      // compiler writes it: unlinking removes a symlink rather than
+      // following it.
+      rmSync(paths.get("1"), { force: true });
       const plain = await child(entry, paths.get("1"), "1");
       const runs = [];
       for (const count of shardCounts) {
         const path = join(out, `${name}.shards-${count}.ir.json`);
         paths.set(String(count), path);
+        rmSync(path, { force: true });
         runs.push({ count, result: await child(entry, path, String(count)) });
       }
       const result = {
@@ -154,7 +167,15 @@ async function main() {
   };
   await Promise.all(Array.from({ length: Number(values.jobs) }, work));
   results.sort((a, b) => (a.entry < b.entry ? -1 : a.entry > b.entry ? 1 : 0));
-  writeFileSync(join(out, "results.json"), JSON.stringify(results, null, 2));
+  const resultsPath = join(out, "results.json");
+  try {
+    writeFileSync(resultsPath, JSON.stringify(results, null, 2), { flag: "wx" });
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    console.error(`refusing to overwrite ${resultsPath}; pass a new --out directory`);
+    process.exitCode = 1;
+    return;
+  }
 
   const built = results.filter(
     (result) => result.plain && shardCounts.every((count) => result.shards[String(count)]),
@@ -171,9 +192,11 @@ async function main() {
       const entry = stats[String(count)];
       if (entry === null || entry === undefined) continue;
       totals.units += entry.units;
+      const perShard = entry.perShard ?? [];
+      if (perShard.length === 0) continue;
       const counts = (totals.perShard[String(count)] ??= Array.from({ length: count }, () => 0));
-      entry.perShard.forEach((size, index) => (counts[index] += size));
-      const empty = entry.perShard.filter((size) => size === 0).length;
+      perShard.forEach((size, index) => (counts[index] += size));
+      const empty = perShard.filter((size) => size === 0).length;
       totals.empty[String(count)] = (totals.empty[String(count)] ?? 0) + empty;
     }
   console.log(
@@ -188,6 +211,6 @@ async function main() {
   }
   for (const result of differ) console.log(`differs: ${result.entry}`);
   for (const result of oneMode) console.log(`builds in one mode only: ${result.entry}`);
-  console.log(`results: ${join(out, "results.json")}`);
+  console.log(`results: ${resultsPath}`);
   if (differ.length > 0 || oneMode.length > 0) process.exitCode = 1;
 }

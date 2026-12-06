@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile } from "../src/index.js";
+import { dynamicFieldStores } from "../src/ir/int32-slots.js";
 
 async function layoutsOf(source: string): Promise<string[]> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-property-bag-"));
@@ -135,4 +136,56 @@ test("a length write through an array-typed field a dynamic store filled keeps t
   return Object.keys(x).join(",");`);
   expect(types).toHaveLength(2);
   for (const type of types) expect(type).toContain("%dynProperties");
+});
+
+async function dynamicStoresOf(source: string): Promise<string[]> {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dynamic-stores-"));
+  try {
+    const entry = join(dir, "main.ts");
+    await writeFile(entry, source);
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath: join(dir, "main.ir.json"),
+      outputKind: "ir",
+    });
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+    const ir = JSON.parse(await readFile(join(dir, "main.ir.json"), "utf8"));
+    return [...dynamicFieldStores(ir).names].sort();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a length write on a local a value-position assignment replaced is a dynamic field store", async () => {
+  const names = await dynamicStoresOf(`
+class Gadget {
+  length = 1.5;
+}
+const gadget: any = new Gadget();
+function run(): void {
+  let items: unknown[] = [];
+  const set = (): void => { const held = (items = gadget); };
+  set();
+  items.length = 3;
+  console.log((items as any).length);
+}
+run();`);
+  expect(names).toContain("length");
+});
+
+test("a length write through a base-typed field a subclass store filled is a dynamic field store", async () => {
+  const names = await dynamicStoresOf(`
+class Gadget {
+  length = 1.5;
+}
+class Base {
+  items: unknown[] = [];
+}
+class Sub extends Base {}
+const gadget: any = new Gadget();
+const sub = new Sub();
+sub.items = gadget;
+(sub as Base).items.length = 3;
+console.log((sub as Base).items.length);`);
+  expect(names).toContain("length");
 });

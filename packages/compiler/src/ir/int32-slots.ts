@@ -731,46 +731,52 @@ const DYN_CALLS_ARGUMENT = new Map<IrLibFn, number>([
 ]);
 
 /** Whether a checked-dynamic expression is proven, from the store sites the module shows, to hold a
- * real array at run time: a fresh array literal, a native array converted into a dynamic value, a
- * local assigned once from such a value, or a class field every store to which is such a value.
- * Anything else — a parameter, a field some store fills from an unknown value — may hold a class
- * instance that arrived through `any`, whose `.length` write is an ordinary property write and so
- * needs the class's property bag. */
+ * real array at run time: a fresh array literal, a local assigned once from such a value, or a
+ * class field every static and dynamic store to which is such a value. A declared or asserted
+ * array type is not evidence of a runtime array — such a value can hold a class instance that
+ * arrived through `any`, whose `.length` write is an ordinary property write and so needs the
+ * class's property bag. */
 function provenArrayValue(
   expr: IrExpr,
   fieldStores: ReadonlyMap<string, readonly IrExpr[]>,
   localDefs: ReadonlyMap<string, readonly IrExpr[]>,
+  dynamicallyWritten: ReadonlySet<string> | null,
   seen: Set<string>,
 ): boolean {
   switch (expr.kind) {
     case "dynArrLit":
+    case "arrayLit":
       return true;
     case "dynFrom":
-      // A native array kept its array storage across the conversion.
-      return (
-        expr.value.type.kind === "array" ||
-        provenArrayValue(expr.value, fieldStores, localDefs, seen)
-      );
+      // A conversion alone does not prove the value is an array: follow the converted
+      // expression to a construction site.
+      return provenArrayValue(expr.value, fieldStores, localDefs, dynamicallyWritten, seen);
     case "downcast":
     case "unionNarrow":
-      return provenArrayValue(expr.value, fieldStores, localDefs, seen);
+      // These keep the value's identity; whether that value is an array is decided below.
+      return provenArrayValue(expr.value, fieldStores, localDefs, dynamicallyWritten, seen);
     case "varRef": {
       // A parameter has no definition in the body, and a local written twice could
       // hold the other value at the store.
       const defs = localDefs.get(expr.localId);
       if (defs === undefined || defs.length !== 1 || seen.has(expr.localId)) return false;
       seen.add(expr.localId);
-      const proven = provenArrayValue(defs[0]!, fieldStores, localDefs, seen);
+      const proven = provenArrayValue(defs[0]!, fieldStores, localDefs, dynamicallyWritten, seen);
       seen.delete(expr.localId);
       return proven;
     }
     case "fieldGet": {
-      const key = `${expr.className}\0${expr.field}`;
-      const stores = fieldStores.get(key);
-      if (stores === undefined || stores.length === 0 || seen.has(key)) return false;
-      seen.add(key);
-      const proven = stores.every((value) => provenArrayValue(value, fieldStores, localDefs, seen));
-      seen.delete(key);
+      // A dynamic store can replace the field regardless of its declared type, and a
+      // store naming that field from any class reaches the same member through a base
+      // or subclass view: merge the stores of the name across the module.
+      if (dynamicallyWritten === null || dynamicallyWritten.has(expr.field)) return false;
+      const stores = fieldStores.get(expr.field);
+      if (stores === undefined || stores.length === 0 || seen.has(expr.field)) return false;
+      seen.add(expr.field);
+      const proven = stores.every((value) =>
+        provenArrayValue(value, fieldStores, localDefs, dynamicallyWritten, seen),
+      );
+      seen.delete(expr.field);
       return proven;
     }
     default:
@@ -902,7 +908,9 @@ export function dynamicFieldStores(
     return result;
   };
   // The stores that decide whether a value is a real array: every class field's stored
-  // values and every local's one definition, used by `provenArrayValue`.
+  // values and every local's one definition, used by `provenArrayValue`. A field is
+  // keyed by its name alone: a store through a base or subclass view reaches the same
+  // member, and a value position assignment is a write like a statement one.
   const fieldStores = new Map<string, IrExpr[]>();
   const localDefs = new Map<string, IrExpr[]>();
   const addDef = (localId: string, value: IrExpr): void => {
@@ -914,16 +922,19 @@ export function dynamicFieldStores(
     walkFunction(fn, undefined, {
       stmt: (s) => {
         if (s.kind === "fieldSet") {
-          const key = `${s.className}\0${s.field}`;
-          const stores = fieldStores.get(key);
-          if (stores === undefined) fieldStores.set(key, [s.value]);
+          const stores = fieldStores.get(s.field);
+          if (stores === undefined) fieldStores.set(s.field, [s.value]);
           else stores.push(s.value);
         } else if (s.kind === "varDecl" && s.init !== null) addDef(s.localId, s.init);
         else if (s.kind === "assign") addDef(s.localId, s.value);
         return true;
       },
+      expr: (e) => {
+        if (e.kind === "assignExpr") addDef(e.localId, e.value);
+      },
     });
   const dynWritten = new Set<string>();
+  const arrayLengthStores: IrExpr[] = [];
   let dynWritesAll = false;
   // A store whose key is not a literal names every field: later stores add
   // nothing, so the walk stops there.
@@ -940,10 +951,9 @@ export function dynamicFieldStores(
           e.args.some((a) => dynish(a.type))
         ) {
           if (e.fn === "dyn.arrayLengthSet") {
-            // The store is array-only where the receiver is proven a real array; for any other
-            // receiver it writes the instance's own `length` property, the same as `dyn.keySet`.
-            if (!provenArrayValue(e.args[0]!, fieldStores, localDefs, new Set()))
-              dynWritten.add("length");
+            // Decided once every dynamic store is known (a field it reads may be
+            // replaced by one).
+            arrayLengthStores.push(e.args[0]!);
             return;
           }
           const key = e.args[1];
@@ -954,6 +964,12 @@ export function dynamicFieldStores(
       },
     });
   }
+  // The store is array-only where the receiver is proven a real array; for any other
+  // receiver it writes the instance's own `length` property, the same as `dyn.keySet`.
+  if (!dynWritesAll)
+    for (const receiver of arrayLengthStores)
+      if (!provenArrayValue(receiver, fieldStores, localDefs, dynWritten, new Set()))
+        dynWritten.add("length");
   return { all: dynWritesAll, names: dynWritten };
 }
 

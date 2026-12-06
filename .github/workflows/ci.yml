@@ -722,11 +722,11 @@ jobs:
   tests_macos:
     needs: [validation_scope, lanes, native_macos]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
-    name: test (macOS, ${{ matrix.flavor }}, ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin ' || '' }}${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '3' || '10' }})
+    name: test (macOS, ${{ matrix.flavor }}, ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin ' || '' }}${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '6' || '10' }})
     # arm64 macOS: same clang/libc the differential + number-formatting
     # oracles were verified against. Pull requests that change darwin code and
     # manual runs with macos_suite set to darwin run the darwin suite
-    # (scripts/ci-test-plan.mjs) in three slices; the post-merge lanes
+    # (scripts/ci-test-plan.mjs) in six slices; the post-merge lanes
     # (postmerge.yml, one run at a time on the newest green main commit) and
     # other manual runs run the complete suite in ten. The complete suite on
     # every push needed more macOS runners than the repository has.
@@ -735,15 +735,16 @@ jobs:
       fail-fast: false
       matrix:
         flavor: [plain, san]
-        shard: ${{ fromJSON((github.event_name != 'schedule' && inputs.macos_suite != 'full') && '[1, 2, 3]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}
+        shard: ${{ fromJSON((github.event_name != 'schedule' && inputs.macos_suite != 'full') && '[1, 2, 3, 4, 5, 6]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}
     # Longest green shard 2026-11-07..21: plain 44 minutes, sanitized 72
-    # (complete suite, ten slices); the darwin suite's three slices 38 and 60.
+    # (complete suite, ten slices); the darwin suite's former three slices 38
+    # and 60 become six, about half each.
     timeout-minutes: ${{ matrix.flavor == 'san' && 120 || 90 }}
     env:
       # See the Linux tests job for the worker cap and case partitioning.
       SCRIPTC_TEST_WORKERS: "4"
       SCRIPTC_SAN: ${{ matrix.flavor == 'san' && '1' || '' }}
-      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '3' || '10' }}
+      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '6' || '10' }}
       SCRIPTC_CI_SUITE: ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin' || 'full' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -1073,6 +1073,22 @@ ScrDyn *scr_dyn_define_props_hp(ScrDyn *target, ScrDyn *descs) {
   return ok ? scr_dyn_retain(target) : NULL;
 }
 
+/* The `then` of the thenable `scr_dyn_promise_resolve_hp` adopts: it calls
+ * the child's own `then` with the child as `this`, the call Node's
+ * thenable adoption makes. Function.prototype.bind made it a bound
+ * function, whose name and length reads Node never performs on this path;
+ * a throwing accessor there could also leave bind with no function. */
+static ScrDyn *hp_child_then_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  ScrDyn *then = scr_box_get_ref(closure->caps[0]);     /* +1 */
+  ScrDyn *receiver = scr_box_get_ref(closure->caps[1]); /* +1 */
+  scr_dyn_this_push_dyn(receiver);
+  ScrDyn *result = scr_dyn_call(then, args, argc, "then");
+  scr_dyn_this_pop();
+  scr_dyn_release(receiver);
+  scr_dyn_release(then);
+  return result;
+}
+
 /* PromiseResolve for `await`: a child with a callable `then` property is a
  * thenable, adopted through an object whose `then` calls it with the child
  * as `this`. */
@@ -1081,11 +1097,24 @@ ScrPromise *scr_dyn_promise_resolve_hp(ScrDyn *value, ScrDyn *reader) {
     ScrDyn *props = hp_find(value->v.handle.ptr);
     if (hp_has(props, "then", 4)) {
       ScrDyn *then = scr_dyn_obj_read(props, "then", 4);
-      if (!then) return scr_dyn_promise_resolve(value, reader);
+      if (!then) {
+        if (scr_exc_pending()) {
+          /* A `then` accessor threw: Node rejects the resolving promise. */
+          ScrPromise *rejected = scr_promise_new();
+          scr_promise_reject_pending(rejected);
+          return rejected;
+        }
+        return scr_dyn_promise_resolve(value, reader);
+      }
       if (then->kind == SCR_DYN_FUNC) {
-        ScrDyn *bound = scr_dyn_bind(then, &value, 1);
+        ScrClosure *adapter = scr_closure_new(NULL, 2);
+        adapter->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+        adapter->caps[1] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+        scr_box_set_ref(adapter->caps[0], scr_dyn_retain(then));
+        scr_box_set_ref(adapter->caps[1], scr_dyn_retain(value));
+        ScrDyn *call = scr_dyn_new_func(adapter, &hp_child_then_call, 1, "%childThen", "then");
         ScrDyn *thenable = scr_dyn_new_obj();
-        scr_dyn_obj_set(thenable, "then", 4, bound);
+        scr_dyn_obj_set(thenable, "then", 4, call); /* moves the +1 */
         ScrPromise *promise = scr_dyn_promise_resolve(thenable, reader);
         scr_dyn_release(thenable);
         scr_dyn_release(then);

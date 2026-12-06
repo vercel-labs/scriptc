@@ -862,9 +862,18 @@ export function paramShapes(
     if (!mapped || mapped.kind === "void")
       lowerer.badType(blameOf?.(declParam, i) ?? declParam.name, tsType);
     if (declParam.dotDotDotToken) {
-      if (mapped.kind !== "array")
-        lowerer.badType(blameOf?.(declParam, i) ?? declParam.name, tsType);
-      return { type: mapped, mode: "rest" };
+      if (mapped.kind === "array") return { type: mapped, mode: "rest" };
+      // A JavaScript rest parameter, and an `any[]`/`unknown[]` rest, ride
+      // the checked-dynamic variadic ABI the declaration path gives them
+      // (paramShape's dynRest rule): the instance packs the whole argument
+      // list into one dyn array, as the implementation body reads it.
+      if (
+        isJsSourceFile(ts.getSourceFileOfNode(declParam)) ||
+        isAnyArrayType(tsType, lowerer.checker) ||
+        mapped.kind === "dyn"
+      )
+        return { type: DYN, mode: "dynRest" };
+      lowerer.badType(blameOf?.(declParam, i) ?? declParam.name, tsType);
     }
     if (declParam.initializer) return defaultParameterShape(lowerer, declParam, mapped);
     // A checked-value slot holds undefined directly, so an omitted

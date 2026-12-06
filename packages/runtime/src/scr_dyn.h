@@ -1393,6 +1393,11 @@ bool scr_dyn_property_is_enumerable_computed(const ScrDyn *value, const ScrDyn *
 void scr_dyn_key_delete_computed(ScrDyn *value, const ScrDyn *key, bool strict);
 bool scr_dyn_reflect_delete_property(ScrDyn *target, const ScrDyn *key);
 ScrStr *scr_dyn_string_constructor(const ScrDyn *value);
+
+/* Publishes the consumer table (scr_dyn_ops.h). Call it before handing a
+ * checked-dynamic value to a unit that classifies it by comparing its
+ * retain/release function against the table. */
+void scr_dyn_publish_consumers(void);
 ScrDyn *scr_dyn_property_key_value(const ScrDyn *value);
 ScrDyn *scr_dyn_to_numeric(const ScrDyn *value);
 ScrDyn *scr_dyn_increment(const ScrDyn *value, bool increment);
@@ -2009,6 +2014,14 @@ extern ScrDyn *(*scr_dyn_collection_proto_hook)(ScrDyn *value);
  * (scr_dyn_invoke.c), which owns it; NULL when the program links no unit
  * that can hold a function prototype. */
 extern ScrDyn *(*scr_dyn_function_proto_hook)(void);
+/* Stores Function.prototype's call, apply, bind and toString in the function
+ * prototype closure's reserved capture slot; installed by
+ * scr_dyn_builtin_methods.c, which owns those values, so a program that
+ * links no such unit leaves it NULL. A dynamic function-member read calls it
+ * before reading the slot, so a `fn.apply` read that precedes the program's
+ * first Function.prototype value read still answers the one interned object
+ * the later read answers. */
+extern void (*scr_dyn_function_members_hook)(void);
 /* Date.prototype as a value (+1), installed by scr_dyn_stdlib_prototype.c,
  * which owns it; NULL when the program links no standard-library prototype
  * unit (it cannot name Date.prototype then). */
@@ -2130,6 +2143,14 @@ void scr_weak_dispose(void *object);
  * singleton for every other kind and past the end. scr_dyn_arr_at is +1. */
 double scr_dyn_arr_len(const ScrDyn *d);
 ScrDyn *scr_dyn_arr_at(const ScrDyn *d, double i);
+/* The dynamic arrays whose callback loop (forEach, map, ...) is running on
+ * this thread. A checked conversion of one of them to a typed array must not
+ * adopt it in place: the suspended loop reads the dynamic payload, which the
+ * adoption replaces. Enter and leave around the loop; active answers whether
+ * `arr` is one of them. */
+void scr_dyn_arr_iter_enter(ScrDyn *arr);
+void scr_dyn_arr_iter_leave(void);
+bool scr_dyn_arr_iter_active(const ScrDyn *arr);
 ScrDyn *scr_dyn_arr_named_get(const ScrDyn *d, const ScrStr *key);
 #ifdef SCR_JS_OBJECT_MODEL
 /* Writes canonical index `idx` past the array's dense prefix as an own

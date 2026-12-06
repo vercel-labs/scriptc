@@ -11182,6 +11182,12 @@ export function collectInheritedJsFieldWrites(
 export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.SourceFile[]): void {
   const families: [ts.MethodDeclaration, ts.MethodDeclaration][] = [];
   lowerer.speculativeTypeQueries(() => collectClassMethodMutations(lowerer, files));
+  // Every declaration these walks look for lives in a JavaScript source, so a
+  // program with none cannot have one: skip the per-base, per-member checker
+  // queries, which are O(classes x ancestors x members) on a deep chain. The
+  // whole program counts, not only the lowered files: a JavaScript package's
+  // type-included sources declare the bases a TypeScript class may override.
+  const hasJsSources = lowerer.program.getSourceFiles().some((sf) => isJsSourceFile(sf));
   const visit = (node: ts.Node): void => {
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
       const accessors = node.members.nodes.filter(
@@ -11193,6 +11199,7 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
           ),
       );
       if (
+        hasJsSources &&
         node.heritageClauses?.nodes.length &&
         accessors.length &&
         isJsSourceFile(ts.getSourceFileOfNode(node))
@@ -11239,7 +11246,7 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
             (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
           ),
       );
-      if (node.heritageClauses?.nodes.length && members.length > 0) {
+      if (hasJsSources && node.heritageClauses?.nodes.length && members.length > 0) {
         const symbol = lowerer.typeOf(node).getSymbol();
         const instance = symbol ? lowerer.checker.getDeclaredTypeOfSymbol(symbol) : null;
         const seen = new Set<ts.Type>();

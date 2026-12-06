@@ -5029,10 +5029,32 @@ export function lowerFileInit(
     }
     const islandActions = lowerer.islandImportActions.get(sf);
     const islandPlaced = new Set<ts.Statement>();
+    // Asynchronous island loads (an ES module importer of an island whose
+    // graph awaits at its top level): the load starts where the import
+    // stands, and the module global is assigned after every dependency of
+    // this module has settled — Node's module evaluator starts the whole
+    // dependency list in source order and runs the importer body last.
+    const islandAsyncStarts: { promiseId: string; globalId: string; loc: SrcLoc }[] = [];
+    const placeIslandAction = (action: IrStmt, into: IrStmt[]): void => {
+      if (action.kind !== "assign" || !lowerer.islandAsyncGlobals.has(action.localId)) {
+        into.push(action);
+        return;
+      }
+      if (!isAsync)
+        throw new Error(`an asynchronous island load in a synchronous module: ${sf.fileName}`);
+      const promiseT: IrType = { kind: "promise", inner: DYN };
+      const local = lowerer.declareHiddenLocal("%islandLoad", promiseT);
+      header.push({ kind: "varDecl", localId: local.id, init: action.value, loc: action.loc });
+      islandAsyncStarts.push({
+        promiseId: local.id,
+        globalId: action.localId,
+        loc: action.loc,
+      });
+    };
     for (const { stmt, dep } of orderedImportsOf(lowerer.program, sf)) {
       const island = islandActions?.get(stmt);
       if (island !== undefined) {
-        header.push(...island);
+        for (const action of island) placeIslandAction(action, header);
         islandPlaced.add(stmt);
       }
       const npm = lowerer.npmInitActions.get(sf)?.get(stmt);
@@ -5123,7 +5145,8 @@ export function lowerFileInit(
     // prelude's place.
     const islandUnplaced: IrStmt[] = [];
     for (const [stmt, actions] of islandActions ?? [])
-      if (!islandPlaced.has(stmt)) islandUnplaced.push(...actions);
+      if (!islandPlaced.has(stmt))
+        for (const action of actions) placeIslandAction(action, islandUnplaced);
     if (asyncDeps.length === 1) {
       const dep = asyncDeps[0]!;
       const promiseT: IrType = { kind: "promise", inner: VOID };
@@ -5167,6 +5190,24 @@ export function lowerFileInit(
           ? { kind: "intrinsic", name: "module.await", args: [all], type: VOID, loc }
           : { kind: "awaitExpr", value: all, type: VOID, loc },
         loc,
+      });
+    }
+    // The asynchronous island loads settle: assign each module global its
+    // namespace now, before the body, exactly as a binding initialized from
+    // an awaited import. The loads themselves all started above, in source
+    // order, so none is delayed by an earlier one.
+    for (const load of islandAsyncStarts) {
+      const promiseT: IrType = { kind: "promise", inner: DYN };
+      header.push({
+        kind: "assign",
+        localId: load.globalId,
+        value: {
+          kind: "awaitExpr",
+          value: { kind: "varRef", localId: load.promiseId, type: promiseT, loc: load.loc },
+          type: DYN,
+          loc: load.loc,
+        },
+        loc: load.loc,
       });
     }
     // Module-scope `var` hoisting: undefined-armed var globals hold the

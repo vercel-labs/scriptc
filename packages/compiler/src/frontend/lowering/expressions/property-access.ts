@@ -128,6 +128,7 @@ import {
   typeKey,
   unionContainerArmsOk,
   BYTES_ELEMENT_SIZE,
+  DYN_CLASS_PROPERTIES,
   DYN_HANDLE_KINDS,
 } from "../../../ir/ir.js";
 import { isWorkerThreadsClass, workerStdioSequence } from "../builtins/workers.js";
@@ -3434,8 +3435,8 @@ export function lowerIntrinsicProperty(
     // shared with the `''.trim` and `/a/.exec` spellings below.
     const trim = builtinPrototype === "String" ? stringTrimMethodName(expr.name.text) : null;
     if (trim) return builtinMethodValue("String", trim, locOf(expr));
-    if (builtinPrototype === "RegExp")
-      return builtinMethodValue("RegExp", expr.name.text, locOf(expr));
+    if (builtinPrototype === "RegExp" || builtinPrototype === "Function")
+      return builtinMethodValue(builtinPrototype, expr.name.text, locOf(expr));
     return {
       kind: "libCall",
       fn: "dyn.builtinMethod",
@@ -7437,6 +7438,120 @@ export function fieldGetExpr(
       type: target.fieldType,
       loc,
     };
+    /* An own field of a JavaScript class family that keeps no fixed layout
+     * can lose its property through an untyped delete. A statically typed
+     * read then answers the prototype value or undefined, as Node's [[Get]]
+     * does, not the stale slot; the read type admits undefined. A bag that
+     * does not exist yet has lost no entry, so the slot answers. */
+    const trackedInfo =
+      target.field.startsWith("#") || target.field.startsWith("%")
+        ? undefined
+        : lowerer.classes.get(target.className);
+    const widened =
+      trackedInfo !== undefined && trackedInfo.deferredInitFields?.has(target.field) !== true
+        ? target.fieldType.kind === "dyn"
+          ? DYN
+          : lowerer.withUndefinedArmOf(target.fieldType)
+        : null;
+    const trackedRead =
+      widened !== null &&
+      (widened.kind === "dyn" ||
+        (widened.kind === "union" && lowerer.armTag(widened.unionId, UNDEFINED_T) >= 0)) &&
+      lowerer.ownFieldBagReadable(trackedInfo!);
+    if (trackedRead) {
+      const readType = widened!;
+      const coerce = (value: IrExpr): IrExpr =>
+        readType.kind === "dyn" ? value : lowerer.coerceToExpected(value, readType);
+      const stable =
+        isSafeToRepeat(target.obj) || lowerer.fnStack.length === 0
+          ? null
+          : lowerer.declareHiddenLocal("%trackedReceiver", target.obj.type);
+      const receiver = (): IrExpr =>
+        stable === null ? target.obj : varRef(stable.id, target.obj.type, loc);
+      const key: IrExpr = { kind: "strLit", value: target.field, type: STRING, loc };
+      const bag: IrExpr = {
+        kind: "fieldGet",
+        obj: receiver(),
+        className: target.className,
+        field: DYN_CLASS_PROPERTIES,
+        type: DYN,
+        loc,
+      };
+      const view =
+        trackedInfo!.decl != null && prototypeViewable(trackedInfo!)
+          ? receiverPrototypeView(
+              lowerer,
+              trackedInfo!,
+              trackedInfo!,
+              lowerer.coerceToExpected(receiver(), DYN),
+              loc,
+            )
+          : null;
+      const absentUndefined: IrExpr =
+        readType.kind === "union"
+          ? {
+              kind: "unionWrap",
+              unionId: readType.unionId,
+              tag: lowerer.armTag(readType.unionId, UNDEFINED_T),
+              value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+              type: readType,
+              loc,
+            }
+          : dynUndefinedExpr(loc);
+      const absent: IrExpr =
+        view !== null && view.start.prototypeReflectionRefusal === undefined
+          ? coerce({
+              kind: "libCall",
+              fn: "dyn.reflectGet",
+              args: [
+                view.prototype,
+                lowerer.coerceToExpected(key, DYN),
+                lowerer.coerceToExpected(receiver(), DYN),
+              ],
+              type: DYN,
+              loc,
+            })
+          : absentUndefined;
+      const slot = (): IrExpr =>
+        coerce({
+          kind: "fieldGet",
+          obj: receiver(),
+          className: target.className,
+          field: target.field,
+          type: target.fieldType,
+          loc,
+        });
+      const tracked: IrExpr = {
+        kind: "ternary",
+        cond: { kind: "dynTest", test: "undefined", value: bag, type: BOOL, loc },
+        then: slot(),
+        else_: {
+          kind: "ternary",
+          cond: {
+            kind: "libCall",
+            fn: "dyn.hasOwn",
+            args: [bag, key],
+            type: BOOL,
+            loc,
+          },
+          then: slot(),
+          else_: absent,
+          type: readType,
+          loc,
+        },
+        type: readType,
+        loc,
+      };
+      lowerer.bagCheckedFieldReads.add(blame);
+      if (stable === null) return tracked;
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: stable.id, init: target.obj, loc }],
+        result: tracked,
+        type: readType,
+        loc,
+      };
+    }
     // DEFERRED-INIT fields (`stream!: T` assigned past the constructor's
     // top level — ClassInfo.deferredInitFields): the SLOT is the
     // undefined-armed union; the read CHECKED-extracts the declared type

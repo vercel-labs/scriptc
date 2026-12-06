@@ -14,7 +14,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { checkerBackend, tscTsExecutable, tscTsPlatformPackage } from "./checker-backend.js";
+import {
+  checkerBackend,
+  checkerContentIdentity,
+  tscTsExecutable,
+  tscTsPlatformPackage,
+} from "./checker-backend.js";
 
 // The copy's name comes from randomBytes; `fixedRandom` makes it known. `writes`
 // collects the mode of each file writeSync writes to. A directory in
@@ -214,4 +219,26 @@ test("each executable is checked once per process", () => {
   tscTsExecutable([root], "@tsc-ts/linux-x64-gnu", "linux");
   tscTsExecutable([root], "@tsc-ts/linux-x64-gnu", "linux");
   expect(state.reads.filter((path) => path === marker).length).toBe(1);
+});
+
+test("the cross-host checker identity depends on the checker version, not its path", () => {
+  const root = tempRoot();
+  const executable = (name: string, version: string): string => {
+    const directory = join(root, name);
+    mkdirSync(join(directory, "lib"), { recursive: true });
+    writeFileSync(
+      join(directory, "package.json"),
+      JSON.stringify({ name: "@tsc-ts/linux-x64-gnu", version }),
+    );
+    const path = join(directory, "lib", "tsc-ts");
+    writeFileSync(path, "");
+    return path;
+  };
+  const first = checkerContentIdentity({}, executable("first", "0.1.3"));
+  const second = checkerContentIdentity({}, executable("second", "0.1.3"));
+  const newer = checkerContentIdentity({}, executable("newer", "0.1.4"));
+  expect(first).toBe(second);
+  expect(first).not.toBe(newer);
+  expect(first).toContain("0.1.3");
+  expect(first).not.toContain(root);
 });

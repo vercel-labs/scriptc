@@ -173,8 +173,10 @@ jobs:
   # The merge preview's tree, recorded by a full-tier pull-request run. A push to main whose tree is this exact
   # tree attests that run instead of repeating every lane on identical content (scripts/ci-attest.mjs).
   tested_tree:
-    needs: [validation_scope]
-    if: ${{ github.event_name == 'pull_request' && needs.validation_scope.outputs.tier == 'full' }}
+    needs: [validation_scope, lanes]
+    # Only a run that executed every lane in full can vouch for the whole tree: a full-tier pull request that
+    # selected a subset of lanes, or sampled one Effect shard, records nothing.
+    if: ${{ github.event_name == 'pull_request' && needs.validation_scope.outputs.tier == 'full' && needs.lanes.outputs.complete == 'true' }}
     name: record tested tree
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -232,7 +234,8 @@ jobs:
   # pull request's base.
   lanes:
     needs: [validation_scope, attest]
-    if: ${{ needs.validation_scope.outputs.full == 'true' }}
+    # !cancelled() so a skipped attest (every event but a main push) does not skip lane selection itself.
+    if: ${{ !cancelled() && needs.validation_scope.outputs.full == 'true' }}
     name: Select CI lanes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -262,6 +265,8 @@ jobs:
       # lanes the queue leaves out. Every other event is a full run, as its lane outputs say.
       queue: ${{ steps.lanes.outputs.queue || 'false' }}
       post: ${{ steps.lanes.outputs.post || 'false' }}
+      # Every lane on and the Effect shards a full set: only such a run may record a tree (tested_tree).
+      complete: ${{ steps.complete.outputs.complete || 'false' }}
       # A push to main whose tree a full-tier pull-request run already passed: every lane stays off.
       attested: ${{ steps.lanes.outputs.attested || 'false' }}
     steps:
@@ -338,6 +343,24 @@ jobs:
             echo "The base commit has no scripts/ci-lanes.mjs: every lane"
             every
           fi
+
+      - id: complete
+        env:
+          LINUX: ${{ steps.lanes.outputs.linux }}
+          MACOS: ${{ steps.lanes.outputs.macos }}
+          EFFECTS: ${{ steps.lanes.outputs.effects }}
+          BOOTSTRAP: ${{ steps.lanes.outputs.bootstrap }}
+          PROFILE: ${{ steps.lanes.outputs.profile }}
+          ISLANDS: ${{ steps.lanes.outputs.islands }}
+          SELF_BUILD: ${{ steps.lanes.outputs.self_build }}
+          EFFECT_SHARDS: ${{ steps.lanes.outputs.effect_shards || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]' }}
+        run: |
+          node -e '
+            const lanes = ["LINUX", "MACOS", "EFFECTS", "BOOTSTRAP", "PROFILE", "ISLANDS", "SELF_BUILD"];
+            const every = lanes.every((name) => process.env[name] === "true");
+            const shards = JSON.parse(process.env.EFFECT_SHARDS);
+            const all = shards.length >= 16 && shards.every((shard, index) => shard === index + 1);
+            console.log(`complete=${every && all}`);' >> "$GITHUB_OUTPUT"
 
   # The tests a merge queue group runs, from scripts/ci/queue-tests.mjs. Today that is every plain shard, with no
   # separate smoke list; the script is the seam a later change uses to swap the full shard set for a selected

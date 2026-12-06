@@ -264,7 +264,7 @@ test("every CI job is gated and included in the required test check", () => {
     expect(job.if, name).toContain(full);
     expect(workflow.jobs.test!.needs, name).toContain(name);
   }
-  expect(workflow.jobs.lanes!.if).toBe(`\${{ ${full} }}`);
+  expect(workflow.jobs.lanes!.if).toBe(`\${{ !cancelled() && ${full} }}`);
   expect(workflow.jobs.queue_plan!.if).toBe(`\${{ ${full} }}`);
   expect(workflow.jobs.code_quality!.if).toBeUndefined();
   expect(workflow.jobs.test!.needs).toContain("validation_scope");
@@ -326,6 +326,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
   expect(Object.keys(outputs).sort()).toEqual([
     "attested",
     "bootstrap",
+    "complete",
     "effects",
     "fast",
     "islands",
@@ -338,7 +339,9 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "self_build",
   ]);
   for (const [lane, output] of Object.entries(outputs))
-    expect(output, lane).toBe(`\${{ steps.lanes.outputs.${lane} || 'false' }}`);
+    // `complete` comes from the following step, not the selector.
+    if (lane !== "complete")
+      expect(output, lane).toBe(`\${{ steps.lanes.outputs.${lane} || 'false' }}`);
 });
 
 // The jobs each tier requires. Everything else is skipped there, and a skip is not a failure unless the job is

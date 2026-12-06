@@ -501,3 +501,45 @@ test("a closure boxed into a function value gets a jsval body, and dynamic calls
   expect(invoke!.args.map((a) => a.type.kind)).toEqual(["jsval", "dyn"]);
   expect(validateModule(mod)).toEqual([]);
 });
+
+test("a static argument to a jsval parameter crosses as an immediate", () => {
+  // twice(o) { return o * 2 }: its parameter takes a jsval because the
+  // dynamic callers pass operator results or static numbers.
+  const twice = fn("twice", [
+    { kind: "return", value: op("dyn.arithmetic", ref("o"), num(2), "*"), loc },
+  ]);
+  const dynamicCaller = fn("dynamicCaller", [
+    {
+      kind: "exprStmt",
+      expr: call("twice", num(1)),
+      loc,
+    },
+    { kind: "return", value: op("dyn.add", num(1), num(2)), loc },
+  ]);
+  // A direct call from a dynamic function passing a typed local: the
+  // argument is a plain f64, not a dyn cell.
+  const typedCaller: IrFunction = {
+    name: "typedCaller",
+    params: [],
+    returnType: DYN,
+    locals: [{ id: "n", name: "n", type: F64, mutable: true }],
+    body: [
+      {
+        kind: "assign",
+        localId: "n",
+        value: { kind: "numLit", value: 3, type: F64, loc },
+        loc,
+      },
+      { kind: "exprStmt", expr: call("twice", ref("n", F64)), loc },
+      { kind: "return", value: op("dyn.add", num(1), num(2)), loc },
+    ],
+    loc,
+  };
+  const mod = moduleOf(twice, dynamicCaller, typedCaller);
+  promoteJsvals(mod);
+  expect(twice.params[0]!.type).toEqual(JSVAL);
+  const typedCall = JSON.stringify(typedCaller.body);
+  expect(typedCall).toContain('"fn":"js.fromF64"');
+  expect(typedCall).not.toContain('"fn":"js.fromDyn"');
+  expect(validateModule(mod)).toEqual([]);
+});

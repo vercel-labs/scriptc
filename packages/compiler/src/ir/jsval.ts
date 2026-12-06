@@ -911,6 +911,8 @@ function promoteFunction(
   /** A dyn-typed expression as a jsval. */
   const toJs = (e: IrExpr): IrExpr => {
     changed = true;
+    // Already a jsval (a promoted local or an operator result).
+    if (e.type.kind === "jsval") return e;
     if (e.kind === "call" && results.has(e.callee)) return { ...e, args: callArgs(e), type: JSVAL };
     if (e.kind === "libCall" && Object.hasOwn(PRODUCERS, e.fn)) {
       return libCall(
@@ -921,8 +923,17 @@ function promoteFunction(
     }
     if (isImmediateSource(e) && e.kind === "dynFrom") {
       const value = rewrite(e.value);
-      return libCall(STATIC_SOURCES[value.type.kind]!, [value], e);
+      // The read may have been promoted to a jsval local itself.
+      if (value.type.kind === "jsval") return value;
+      if (Object.hasOwn(STATIC_SOURCES, value.type.kind))
+        return libCall(STATIC_SOURCES[value.type.kind]!, [value], e);
+      return libCall("js.fromDyn", [value], e);
     }
+    // A static value in a jsval position (a typed capture read, or an
+    // argument a direct call passes unboxed) crosses as its immediate, not
+    // through a dyn cell.
+    if (Object.hasOwn(STATIC_SOURCES, e.type.kind))
+      return libCall(STATIC_SOURCES[e.type.kind]!, [rewrite(e)], e);
     if (e.kind === "varRef" && promoted.has(e.localId)) return { ...e, type: JSVAL };
     if (e.kind === "assignExpr" && promoted.has(e.localId))
       return { ...e, value: toJs(e.value), type: JSVAL };

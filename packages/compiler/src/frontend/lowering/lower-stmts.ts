@@ -8428,6 +8428,15 @@ export function lowerVarDecl(
       ? lowerer.globalsBySymbol.get(declSymbol)
       : undefined;
   if (g) {
+    // A name spelled both as a `var` and as a top-level `let`/`const` (only
+    // a `// @ts-nocheck` module can do that; Node refuses the file at
+    // parse) takes one checked-dynamic global, decided during collection.
+    // No declaration retypes it here, where hoisted bodies have already
+    // lowered against the collected type.
+    const mixed =
+      ts.isIdentifier(decl.name) &&
+      (lowerer.mixedRedeclaredModuleNames.get(ts.getSourceFileOfNode(decl))?.has(decl.name.text) ??
+        false);
     let promotedGlobal = lowerer.runtimeOptionalBindingType(decl.name, g.type);
     if (
       g.type.kind === "func" &&
@@ -8445,7 +8454,7 @@ export function lowerVarDecl(
         };
       }
     }
-    if (!typeEquals(promotedGlobal, g.type)) g.type = promotedGlobal;
+    if (!mixed && !typeEquals(promotedGlobal, g.type)) g.type = promotedGlobal;
     if (!decl.initializer) {
       // `let x: string | undefined;` at file scope: READABLE before any
       // assignment — JS gives undefined, so the slot must hold the

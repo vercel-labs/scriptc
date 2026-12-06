@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/multi-declarator-captured-lets/main.ts"
+ ],
+ "diags": []
+}

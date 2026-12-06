@@ -3736,6 +3736,9 @@ export class Lowerer {
   /** Per-symbol result of the never-reassigned file scan
    * (bindingNeverReassigned — object-literal generic-method receivers). */
   readonly neverReassignedCache = new Map<ts.Symbol, boolean>();
+  /** Per file, the bindings something writes or whose members something
+   * writes (recordBindingIsRewritten in receiver-reads.ts). */
+  readonly rewrittenBindingSymbolsByFile = new Map<ts.SourceFile, Set<ts.Symbol>>();
   /** Typed-array element reads whose every consumer treats undefined like
    * NaN, which lower to plain doubles (see nan-coded-reads.ts). Settled by
    * analyzeRuntimeOptionalArrayReads before any body lowers. */
@@ -5538,6 +5541,15 @@ export class Lowerer {
    * signature adapter may call such a value without a receiver, which keeps
    * the adapter static. */
   readonly callReceiverFreeFunctions = new Set<string>();
+  /** Module bindings, by global id, that hold a receiver-free function
+   * value (`localClosureFunctions` for function-scope bindings). Recorded
+   * from the declaration's AST in collectGlobals, so a use lowered before
+   * the declaration still knows it. */
+  readonly receiverFreeGlobalBindings = new Set<string>();
+  /** Which function fields of a module record binding hold receiver-free
+   * values (the global counterpart of `localReceiverFreeFields`), as a JSON
+   * array of field names so the unit journal can carry it. */
+  readonly receiverFreeGlobalRecordFields = new Map<string, string>();
   /** The method value adapters built for an island's method table with the
    * exact-return variant (`%method.value:…exact`). Their name carries a
    * `.exact` suffix, which a method the source names `exact` also produces
@@ -6750,6 +6762,8 @@ export class Lowerer {
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
       setTable("receiverReadingMethodValues", this.receiverReadingMethodValues),
       setTable("callReceiverFreeFunctions", this.callReceiverFreeFunctions),
+      setTable("receiverFreeGlobalBindings", this.receiverFreeGlobalBindings),
+      mapTable("receiverFreeGlobalRecordFields", this.receiverFreeGlobalRecordFields),
       setTable("exactReturnMethodValues", this.exactReturnMethodValues),
       setTable("freshClosureAdapters", this.freshClosureAdapters),
       setTable("islandResultLambdas", this.islandResultLambdas),
@@ -6820,6 +6834,7 @@ export class Lowerer {
       checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
       checkedTable("neverReassignedCache", () => this.neverReassignedCache.size),
+      checkedTable("rewrittenBindingSymbolsByFile", () => this.rewrittenBindingSymbolsByFile.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
       checkedTable("rebindableFunctions", () => this.rebindableFunctions.size),
       checkedTable("rebindableRequireDecls", () => this.rebindableRequireDecls.size),
@@ -21898,8 +21913,13 @@ export class Lowerer {
     return describeRecordWidthBlocker(this, fromId, toId);
   }
 
-  recordWidthHelper(fromId: string, toId: string, loc: SrcLoc): string | null {
-    return recordWidthHelper(this, fromId, toId, loc);
+  recordWidthHelper(
+    fromId: string,
+    toId: string,
+    loc: SrcLoc,
+    receiverFree?: ReadonlySet<string>,
+  ): string | null {
+    return recordWidthHelper(this, fromId, toId, loc, receiverFree);
   }
 
   tupleArrayWidthHelper(
@@ -21967,17 +21987,47 @@ export class Lowerer {
   }
 
   /** Whether the function value `expr` is known to ignore its call
-   * receiver: a closure whose lifted body never reads `this`, or an
-   * immutable local of the function being lowered holding exactly that
-   * closure. */
+   * receiver: a closure whose lifted body never reads `this`, an immutable
+   * local of the function being lowered holding exactly that closure, or a
+   * module binding whose declaration proved it. */
   callReceiverFreeValue(expr: IrExpr): boolean {
+    // A width-lift plan can be applied outside a body (the unit tests call
+    // it directly), where only module bindings answer.
+    const ctx = this.fnStack[this.fnStack.length - 1];
+    if (expr.kind === "varRef") {
+      if (this.receiverFreeGlobalBindings.has(expr.localId)) return true;
+      if (ctx !== undefined && ctx.receiverFreeLocals.has(expr.localId)) return true;
+    }
     const fnName =
       expr.kind === "closure"
         ? expr.fnName
         : expr.kind === "varRef"
-          ? this.ctx.localClosureFunctions.get(expr.localId)
+          ? ctx?.localClosureFunctions.get(expr.localId)
           : undefined;
     return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
+  }
+
+  /** The fields of the record value `expr` that are known to hold a
+   * receiver-free function: the fields of an object literal, or those a
+   * `const` binding's literal initializer recorded (localReceiverFreeFields).
+   * A record width copy adapts those fields' signatures without a dynamic
+   * call receiver. */
+  receiverFreeRecordFields(expr: IrExpr): ReadonlySet<string> | undefined {
+    if (expr.kind === "varRef") {
+      const ctx = this.fnStack[this.fnStack.length - 1];
+      const local = ctx?.localReceiverFreeFields.get(expr.localId);
+      if (local !== undefined) return local;
+      const encoded = this.receiverFreeGlobalRecordFields.get(expr.localId);
+      return encoded === undefined ? undefined : new Set(JSON.parse(encoded) as string[]);
+    }
+    if (expr.kind !== "recordLit") return undefined;
+    let receiverFree: Set<string> | undefined;
+    for (const field of expr.fields) {
+      if (!this.callReceiverFreeValue(field.value)) continue;
+      if (receiverFree === undefined) receiverFree = new Set<string>();
+      receiverFree.add(field.name);
+    }
+    return receiverFree;
   }
 
   namespacePromiseFnAdapter(

@@ -23,6 +23,7 @@ export function executableLinkFeatures(
   mod: IrModule,
   largePages = false,
   debugSources = false,
+  coff = false,
 ): NativeLinkFeatures {
   const features = moduleRuntimeFeatures(mod);
   // A Node island can hand its own AbortSignal to any native receiver of one,
@@ -50,7 +51,7 @@ export function executableLinkFeatures(
     (features.nodeIsland && features.eventTarget);
   // A feature that calls into another feature's units links those too
   // (LINK_FEATURE_REQUIREMENTS), whichever fact selected it.
-  return withRequiredLinkFeatures({
+  const linked = withRequiredLinkFeatures({
     ...(mod.workers ? { workers: true } : {}),
     ...(largePages ? { largePages: true } : {}),
     ...(debugSources && mod.lib === undefined ? { conversionTrace: true } : {}),
@@ -203,4 +204,11 @@ export function executableLinkFeatures(
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),
   });
+  // COFF keeps scr_event_target.c's scr_dyn_invoke reference from the
+  // retained events-helper functions (their COMDATs survive /OPT:REF), so a
+  // Windows program that links the event-target unit links the dyn-invoke
+  // unit too. ELF and Mach-O drop the unreachable caller and keep the
+  // pay-for-use floor. dynInvoke requires no other unit.
+  if (coff && linked.eventTarget) linked.dynInvoke = true;
+  return linked;
 }

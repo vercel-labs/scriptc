@@ -1,4 +1,5 @@
 import { defaultExportSymbolOf } from "./lower-modules.js";
+import { callReturnsReceiverFreeRecord, recordBindingIsRewritten } from "./receiver-reads.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
@@ -119,6 +120,7 @@ import { isVoidLiteralCast } from "../js-void-initializers.js";
 import { lowerOptionalIndex } from "./undefined-index.js";
 import {
   PROCESS_STREAM_VALUE_MEMBERS,
+  isStdinStreamValue,
   processDataMemberValue,
   processStreamValueMember,
   programReadsExitCode,
@@ -5712,6 +5714,11 @@ function lowerProcessStreamObjectPattern(
   isLet: boolean,
   out: IrStmt[],
 ): void {
+  // `const { isRaw } = process.stdin`: the read side's members are stdin's.
+  const sourceNode = ts.isVariableDeclaration(pattern.parent)
+    ? pattern.parent.initializer
+    : undefined;
+  const stdin = sourceNode !== undefined && isStdinStreamValue(lowerer, sourceNode);
   for (const el of pattern.elements.nodes) {
     if (el.name === undefined) continue;
     if (el.dotDotDotToken) {
@@ -5731,7 +5738,7 @@ function lowerProcessStreamObjectPattern(
         : null;
     const loc = locOf(el);
     let value =
-      propName === null ? null : processStreamValueMember(lowerer, propName, srcRef(), loc);
+      propName === null ? null : processStreamValueMember(lowerer, propName, srcRef(), loc, stdin);
     if (value === null) {
       lowerer.unsupported(
         "SC1031",
@@ -8655,6 +8662,27 @@ export function lowerVarDecl(
       lowerer.runtimeOptionalGlobals.add(g);
     }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);
+    // A module binding of a closure that never reads `this` is receiver-free
+    // wherever it is read, and a module record literal remembers which of its
+    // function fields are: adapters of those values call without a dynamic
+    // receiver and stay static under --strict.
+    if (init.kind === "closure" && lowerer.callReceiverFreeValue(init)) {
+      lowerer.receiverFreeGlobalBindings.add(g.id);
+    } else if (init.kind === "recordLit" && !recordBindingIsRewritten(lowerer, decl)) {
+      const receiverFree: string[] = [];
+      for (const field of init.fields)
+        if (lowerer.callReceiverFreeValue(field.value)) receiverFree.push(field.name);
+      if (receiverFree.length > 0)
+        lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify(receiverFree.sort()));
+    } else if (
+      init.type.kind === "record" &&
+      decl.initializer !== undefined &&
+      ts.isCallExpression(decl.initializer)
+    ) {
+      const fields = callReturnsReceiverFreeRecord(lowerer, decl.initializer);
+      if (fields !== null)
+        lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify([...fields].sort()));
+    }
     refuseAssertionViewWrite(lowerer, decl);
     return {
       kind: "assign",
@@ -9499,6 +9527,35 @@ export function lowerVarDecl(
   init = lowerer.coerceInto(decl.initializer, init, settledType);
   refuseAssertionViewWrite(lowerer, decl);
   const local = lowerer.declareLocal(decl.name, decl.name.text, settledType, isLet);
+  // A `const` bound to a closure that never reads `this` is receiver-free
+  // wherever the binding is read (as a nested function declaration already
+  // records); adapters may call it without a dynamic receiver.
+  if (!isLet && init.kind === "closure" && lowerer.callReceiverFreeValue(init)) {
+    lowerer.ctx.localClosureFunctions.set(local.id, init.fnName);
+  }
+  // A `const` holding an object literal remembers which of its function
+  // fields never read `this`, so a later record width copy of this value can
+  // adapt them without a dynamic call receiver (see recordWidthHelper).
+  if (!isLet && init.kind === "recordLit" && !recordBindingIsRewritten(lowerer, decl)) {
+    let receiverFree: Set<string> | undefined;
+    for (const field of init.fields) {
+      if (!lowerer.callReceiverFreeValue(field.value)) continue;
+      if (receiverFree === undefined) receiverFree = new Set<string>();
+      receiverFree.add(field.name);
+    }
+    if (receiverFree !== undefined) lowerer.ctx.localReceiverFreeFields.set(local.id, receiverFree);
+  }
+  // A call whose declared function returns the same receiver-free record
+  // literal answers those fields too (`const app = runApp(...)`).
+  if (
+    !isLet &&
+    init.type.kind === "record" &&
+    decl.initializer !== undefined &&
+    ts.isCallExpression(decl.initializer)
+  ) {
+    const fields = callReturnsReceiverFreeRecord(lowerer, decl.initializer);
+    if (fields !== null) lowerer.ctx.localReceiverFreeFields.set(local.id, fields);
+  }
   if (runtimeStringArithmetic && init.type.kind === "union") {
     lowerer.runtimeOptionalArithmeticLocals.add(lowerer.runtimeOptionalRootOf(local));
   }

@@ -2419,6 +2419,13 @@ export interface TypeMapperCtx {
    * and static types name the compiled class rather than a structural
    * copy. */
   classTwinDeclaration?: (decl: ts.ClassLikeDeclaration) => ts.ClassLikeDeclaration | null;
+  /** The compiled class a declaration-file class describes when the
+   * declaration has no runtime sibling of its own (a package whose runtime
+   * is bundled into another module and whose declarations are vendored
+   * separately, as a native build copies them): the UNIQUE program class of
+   * that declared name. Null when no class carries the name or more than
+   * one does. */
+  classTwinByName?: (decl: ts.ClassLikeDeclaration) => ts.ClassLikeDeclaration | null;
   /** MIXIN instance INTERSECTIONS (`Tagged.C & Derived` — values built
    * through a mixin result): resolved by chain structure to the unique
    * pinned instantiation they describe; null when ambiguous or when no
@@ -4250,7 +4257,7 @@ const CHILD_WRITER_MEMBERS: ReadonlySet<string> = new Set([
  * class value for its static side or its instance object type. Null for
  * every other type. */
 function mapTwinClassInstance(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
-  if (ctx.classTwinDeclaration === undefined) return null;
+  if (ctx.classTwinDeclaration === undefined && ctx.classTwinByName === undefined) return null;
   const symbol = type.getSymbol();
   const decl = symbol ? symbol.valueDeclaration : undefined;
   if (
@@ -4259,7 +4266,7 @@ function mapTwinClassInstance(type: ts.Type, ctx: TypeMapperCtx): IrType | null 
     !ts.getSourceFileOfNode(decl).isDeclarationFile
   )
     return null;
-  const implementation = ctx.classTwinDeclaration(decl);
+  const implementation = ctx.classTwinDeclaration?.(decl) ?? ctx.classTwinByName?.(decl) ?? null;
   if (implementation === null) return null;
   const file = ts.getSourceFileOfNode(implementation);
   if (!ctx.isProgramFile(file)) return null;

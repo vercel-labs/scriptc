@@ -23991,20 +23991,10 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   if (trap) {
     ScrDyn *args[] = { v->v.proxy.target };
     raw = scr_dyn_proxy_call(v, trap, "ownKeys", args, 1);
-  } else if (v->v.proxy.target->kind != SCR_DYN_OBJ) {
-    /* Native record and function targets list their own property names. */
-    raw = scr_dyn_get_own_property_names(v->v.proxy.target);
   } else {
-    /* [[OwnPropertyKeys]] includes non-enumerable properties too. Use
-     * the shared numeric/insertion ordering over a names-only table. */
-    ScrDyn *names = scr_dyn_new_obj();
-    for (size_t i = 0; i < v->v.proxy.target->v.obj.len; i++) {
-      const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v->v.proxy.target, i);
-      const ScrDynProp *entry = &entry_prop;
-      scr_dyn_obj_set(names, entry->key, entry->key_len, scr_dyn_retain(scr_dyn_undefined()));
-    }
-    raw = scr_dyn_obj_keys(names);
-    scr_dyn_release(names);
+    /* Forwarding keeps the target's complete [[OwnPropertyKeys]] list:
+     * string keys in their ordinary order followed by its symbol keys. */
+    raw = scr_dyn_own_keys(v->v.proxy.target);
   }
   if (!raw) return NULL;
   if (raw->kind == SCR_DYN_TYPED_REF && scr_dyn_ref_is_array(raw)) {

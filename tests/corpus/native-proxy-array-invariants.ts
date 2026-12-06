@@ -41,3 +41,9 @@ const keeping = new Proxy(target as unknown as object, {
 });
 const kept = Reflect.ownKeys(keeping);
 console.log(kept[0] === "0", kept[1] === "1", kept[2] === "length", typeof kept[3], kept[3] === mark);
+
+const untrappedTarget = [1, 2] as unknown as Record<PropertyKey, unknown>;
+untrappedTarget[mark] = true;
+const untrapped = new Proxy(untrappedTarget, {});
+const forwardedKeys = Reflect.ownKeys(untrapped);
+console.log(forwardedKeys.length, typeof forwardedKeys[3], forwardedKeys[3] === mark);

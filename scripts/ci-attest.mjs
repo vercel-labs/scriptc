@@ -11,12 +11,16 @@
 // then runs every lane as before. A fork can never vouch: the owning run must belong to this repository and
 // target main.
 import { execFileSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 /** The artifact a full-tier pull-request run uploads, named by the merge preview's tree sha. */
 export const attestationArtifactName = (tree) => `ci-tested-tree-${tree}`;
+
+/** The only workflow whose successful pull-request run may vouch: the repository's CI. */
+export const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
 
 /**
  * Whether `run` (the workflow run that owns an artifact named for a tree) can vouch for a push of that tree: a
@@ -27,8 +31,23 @@ export function eligibleAttestation({ run, repository }) {
   if (run.event !== "pull_request" || run.conclusion !== "success" || run.status !== "completed")
     return false;
   if (run.head_repository?.full_name !== repository) return false;
+  // Provenance: only ci.yml's own run may produce the artifact.
+  if (run.path !== CI_WORKFLOW_PATH) return false;
   const pull = (run.pull_requests ?? [])[0];
   return pull !== undefined && pull?.base?.ref === "main";
+}
+
+/**
+ * Whether the artifact's record ties it to this tree and this run: the artifact names the tree it recorded, the
+ * record names the run's head, and the recorded commit is GitHub's merge preview for the pull request, with that
+ * same tree. `merge` is `{commit, tree}` read from `refs/pull/<number>/merge`, or null when it could not be read.
+ */
+export function attestationMatches({ content, tree, head, merge }) {
+  if (content === undefined || content === null) return false;
+  if (content.tree !== tree) return false;
+  if (typeof content.head !== "string" || content.head !== head) return false;
+  if (typeof content.commit !== "string" || content.commit.length === 0) return false;
+  return merge !== null && merge.commit === content.commit && merge.tree === tree;
 }
 
 function main() {
@@ -51,10 +70,47 @@ function main() {
     if (artifact.expired || !artifact.workflow_run) continue;
     const run = JSON.parse(gh(`repos/${repo}/actions/runs/${artifact.workflow_run.id}`));
     if (!eligibleAttestation({ run, repository: repo })) continue;
+    const pull = run.pull_requests[0];
+    // The artifact's own record, and GitHub's merge preview for the pull request, must agree with the name and the
+    // run: a run cannot vouch for a tree it did not check out.
+    let merge = null;
+    try {
+      execFileSync(
+        "git",
+        ["fetch", "--depth=1", "origin", `refs/pull/${pull.number}/merge:refs/attest/merge`],
+        {
+          stdio: "ignore",
+        },
+      );
+      merge = {
+        commit: execFileSync("git", ["rev-parse", "refs/attest/merge"], {
+          encoding: "utf8",
+        }).trim(),
+        tree: execFileSync("git", ["rev-parse", "refs/attest/merge^{tree}"], {
+          encoding: "utf8",
+        }).trim(),
+      };
+    } catch {
+      merge = null;
+    }
+    let content;
+    try {
+      const zip = join(process.env["RUNNER_TEMP"] ?? ".", `attest-${artifact.id}.zip`);
+      writeFileSync(
+        zip,
+        execFileSync("gh", ["api", `repos/${repo}/actions/artifacts/${artifact.id}/zip`], {
+          maxBuffer: 16 * 1024 * 1024,
+        }),
+      );
+      content = JSON.parse(execFileSync("unzip", ["-p", zip], { encoding: "utf8" }));
+    } catch {
+      content = undefined;
+    }
+    if (!attestationMatches({ content, tree, head: run.head_sha, merge })) continue;
     output({ attested: "true", attested_run: String(run.id), attested_sha: run.head_sha, tree });
     console.log(
       `::notice title=Attested by a full-tier pull request run::Tree ${tree} passed every lane in ` +
-        `run ${run.id} (${run.head_sha}); the push run does not repeat them.`,
+        `run ${run.id} (${run.head_sha}, merge preview ${merge.commit}); the push run does not repeat them.`,
     );
     return;
   }

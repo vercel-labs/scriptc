@@ -3968,7 +3968,9 @@ ScrDyn *scr_ah_create(ScrDyn *options) {
       for (size_t j = 0; j < i; j++) scr_dyn_release(values[j]);
       return NULL; /* a getter threw */
     }
-    values[i] = scr_dyn_retain(value); /* absent member reads as no callback */
+    /* absent member reads as no callback; scr_dyn_retain does not accept
+     * NULL, and a non-inline callbacks object leaves omitted slots NULL */
+    values[i] = value != NULL ? scr_dyn_retain(value) : NULL;
   }
   ScrDyn *hook = scr_ah_parts(values[0], values[1], values[2], values[3], values[4]);
   for (size_t i = 0; i < 5; i++) scr_dyn_release(values[i]);

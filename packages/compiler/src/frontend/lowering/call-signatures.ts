@@ -479,6 +479,39 @@ export function returnsCheckedDynamicParameter(
  *   one stranded case, unreachable from the else-branch by construction).
  * - `...xs: T[]`: the ABI type is the array; call sites pack the surplus.
  */
+/** Whether `widened` is `base` with runtime-optional arms added, at the
+ * top level or through a function's parameters and result. A callback
+ * parameter's missing-element widening is such a supertype: the callback
+ * accepts the element type and `undefined`. A recorded type for another
+ * generic instantiation is not one: `() => number` does not widen to
+ * `() => string`. */
+function isOptionalWideningOf(lowerer: Lowerer, widened: IrType, base: IrType): boolean {
+  if (typeEquals(widened, base)) return true;
+  if (widened.kind === "union") {
+    const arms = lowerer.unions.get(widened.unionId)?.arms ?? [];
+    const present = arms.filter((arm) => arm.kind !== "undefinedT");
+    if (present.length === 1) return isOptionalWideningOf(lowerer, present[0]!, base);
+    if (base.kind !== "union") return false;
+    const baseArms = (lowerer.unions.get(base.unionId)?.arms ?? []).filter(
+      (arm) => arm.kind !== "undefinedT",
+    );
+    return (
+      present.length === baseArms.length &&
+      baseArms.every((baseArm) =>
+        present.some((arm) => isOptionalWideningOf(lowerer, arm, baseArm)),
+      )
+    );
+  }
+  if (widened.kind === "func" && base.kind === "func") {
+    if (widened.params.length !== base.params.length) return false;
+    return (
+      widened.params.every((param, i) => isOptionalWideningOf(lowerer, param, base.params[i]!)) &&
+      isOptionalWideningOf(lowerer, widened.ret, base.ret)
+    );
+  }
+  return false;
+}
+
 export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): ParamShape {
   const stage = lowerer.stageSourceType(param.name);
   if (stage) return { type: stage, mode: "required" };
@@ -697,7 +730,28 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     }
     return defaultParameterShape(lowerer, param, raw);
   }
-  let type = lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name));
+  const rawType = lowerer.irTypeOf(param.name);
+  const paramSymbol = lowerer.checker.getSymbolAtLocation(param.name);
+  const knownOptional = paramSymbol
+    ? lowerer.runtimeOptionalBindingTypes.get(paramSymbol)
+    : undefined;
+  let type = lowerer.runtimeOptionalBindingType(param.name, rawType);
+  // A generic class instantiation shares one parameter AST and symbol with
+  // every other instantiation, but the widened type recorded for one
+  // instantiation describes its own type arguments (the second
+  // `Lazy<string>` constructor otherwise inherits `Lazy<number>`'s
+  // `() => number` slot). Under instantiation bindings, a recorded type
+  // that is not a runtime-optional widening of this instantiation's mapped
+  // parameter type is re-derived from the parameter below. A callback's
+  // missing-element widening (its parameter accepts `undefined`) is such a
+  // widening and stays.
+  if (
+    lowerer.typeParamBindings !== undefined &&
+    knownOptional !== undefined &&
+    knownOptional.kind !== "dyn" &&
+    !isOptionalWideningOf(lowerer, knownOptional, rawType)
+  )
+    type = rawType;
   const body = param.parent?.body;
   if (isJsSourceFile(ts.getSourceFileOfNode(param)) && body && type.kind !== "dyn") {
     const symbol = lowerer.checker.getSymbolAtLocation(param.name);

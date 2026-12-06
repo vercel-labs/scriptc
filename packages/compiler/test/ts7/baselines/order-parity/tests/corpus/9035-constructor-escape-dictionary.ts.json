@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/9035-constructor-escape-dictionary.ts"
+ ],
+ "diags": []
+}

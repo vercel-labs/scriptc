@@ -470,6 +470,7 @@ import {
   canDynCheckTo,
   canConvertToDyn,
   DYN,
+  DYN_CLASS_PROPERTIES,
   DYN_HANDLE_KINDS,
   F64,
   isDynTypedRefType,
@@ -8914,6 +8915,79 @@ export class Lowerer {
     const fixed = fixedFieldFamily(root, this.familyDeletedNames);
     this.fixedFieldFamilies.set(root, fixed);
     return fixed;
+  }
+
+  /** The family roots whose statically typed field reads consult the
+   * instance's own-field bag (ownFieldBagReadable). When the class dispatch
+   * pass creates a bag for one, it must record field presence for the whole
+   * family (ClassDynamicDispatch). */
+  readonly ownFieldBagFamilies = new Set<ClassInfo>();
+
+  /** The member reads whose value already admits the undefined arm the
+   * checker's narrowed type lacks (fieldGetExpr's own-field bag read):
+   * maybeNarrow must leave them alone, exactly as it leaves a
+   * runtime-optional assigned class field alone. */
+  readonly bagCheckedFieldReads = new Set<ts.Node>();
+
+  /** The family roots familyIsJavaScriptSource answered false for. The
+   * answer is recomputed while it holds (subclasses are still collected),
+   * and cached once it fails: a later JavaScript subclass cannot make an
+   * already mixed family JavaScript. */
+  private readonly mixedFieldFamilies = new Set<ClassInfo>();
+
+  /** Whether every class in `root`'s family is JavaScript source. The class
+   * dispatch pass tracks a family's own fields when the class it boxes is
+   * JavaScript source, so only such a family's bag holds field presence for
+   * its slots. */
+  private familyIsJavaScriptSource(root: ClassInfo): boolean {
+    if (this.mixedFieldFamilies.has(root)) return false;
+    let source = true;
+    const walk = (info: ClassInfo): void => {
+      if (!source) return;
+      if (info.decl === null || !isJsSourceFile(ts.getSourceFileOfNode(info.decl))) {
+        source = false;
+        return;
+      }
+      info.subclasses.forEach(walk);
+    };
+    walk(root);
+    if (!source) this.mixedFieldFamilies.add(root);
+    return source;
+  }
+
+  /** Adds the hidden own-field bag field to `root`'s family layout unless
+   * it is there already, the same field and position
+   * ClassDynamicDispatch.ensurePropertyBag uses. */
+  ensureOwnFieldBag(root: ClassInfo): void {
+    if (root.fields.has(DYN_CLASS_PROPERTIES)) return;
+    const index = root.def.fields.length;
+    const add = (current: ClassInfo): void => {
+      if (!current.fields.has(DYN_CLASS_PROPERTIES)) {
+        current.fields.set(DYN_CLASS_PROPERTIES, DYN);
+        current.def.fields.splice(index, 0, { name: DYN_CLASS_PROPERTIES, type: DYN });
+      }
+      current.subclasses.forEach(add);
+    };
+    add(root);
+  }
+
+  /** Whether a statically typed read of one of `info`'s own fields must
+   * consult the instance's own-field bag: the family keeps no fixed layout
+   * (js-class-fields' fixedFieldFamily), so an untyped delete can remove one
+   * of its fields, and Node's [[Get]] then answers the prototype value or
+   * undefined instead of the stale slot. Records the family, so a bag the
+   * class dispatch pass creates for it records field presence, and gives the
+   * family the hidden bag field. A bag that does not exist yet has lost no
+   * entry, so the slot still answers. */
+  ownFieldBagReadable(info: ClassInfo): boolean {
+    let root = info;
+    while (root.base && !root.base.def.runtime) root = root.base;
+    if (root.def.runtime || root.base?.def.runtime) return false;
+    if (!this.familyIsJavaScriptSource(root)) return false;
+    if (this.familyFieldLayoutFixed(root)) return false;
+    this.ownFieldBagFamilies.add(root);
+    this.ensureOwnFieldBag(root);
+    return true;
   }
 
   /** familyAnswersFromInstance answers, by family root. */
@@ -23740,6 +23814,11 @@ export class Lowerer {
   }
 
   maybeNarrow(expr: IrExpr, node: ts.Node): IrExpr {
+    // A statically typed read of a field an untyped delete can remove
+    // answers the prototype value or undefined (fieldGetExpr): the
+    // checker's narrowed type cannot hold that undefined, so the read
+    // passes through unvalidated instead of trapping at the narrowing.
+    if (this.bagCheckedFieldReads.has(node)) return expr;
     return maybeNarrow(this, expr, node);
   }
 

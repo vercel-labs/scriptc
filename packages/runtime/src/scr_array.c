@@ -1,4 +1,5 @@
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -319,7 +320,7 @@ static void scr_arr_release_state_slot(const ScrArr *a, uint64_t slot, uint8_t s
   if (state == SCR_ARR_VALUE) {
     if (scr_elem_is_ref(a->elem)) scr_elem_release(a, slot);
   } else if (state == SCR_ARR_FOREIGN) {
-    scr_dyn_release(scr_slot_to_ptr(slot));
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(slot));
   }
 }
 
@@ -1917,7 +1918,7 @@ static void scr_arr_release_foreign(ScrArr *a) {
     uint64_t old = a->data[i];
     *scr_arr_state_in(states, i) = SCR_ARR_HOLE;
     a->data[i] = 0;
-    scr_dyn_release(scr_slot_to_ptr(old));
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(old));
   }
   ScrArrExt *x = scr_arr_ext_of(a);
   for (size_t i = 0; i < x->sparse_len; i++) {
@@ -1925,7 +1926,7 @@ static void scr_arr_release_foreign(ScrArr *a) {
     uint64_t old = x->sparse[i].slot;
     x->sparse[i].state = SCR_ARR_HOLE;
     x->sparse[i].slot = 0;
-    scr_dyn_release(scr_slot_to_ptr(old));
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(old));
   }
   x->foreign = false;
 }
@@ -1933,9 +1934,9 @@ static void scr_arr_release_foreign(ScrArr *a) {
 /* Releases an array's elements and ext contents (destroy's first half). */
 static void scr_arr_release_contents(ScrArr *a) {
   if (scr_arr_ext_of(a)) {
-    scr_dyn_release(scr_arr_ext_of(a)->metadata);
+    scr_dyn_consumer_ops_acquire()->release(scr_arr_ext_of(a)->metadata);
     scr_arr_ext_of(a)->metadata = NULL;
-    scr_dyn_release(scr_arr_ext_of(a)->prototype);
+    scr_dyn_consumer_ops_acquire()->release(scr_arr_ext_of(a)->prototype);
     scr_arr_ext_of(a)->prototype = NULL;
     if (scr_arr_ext_of(a)->foreign) scr_arr_release_foreign(a);
   }
@@ -2169,7 +2170,7 @@ static void scr_arr_retype_empty(ScrArr *a, uint8_t elem, const ScrArrOps *ops) 
       if (states[i] == SCR_ARR_VALUE)
         scr_elem_release_with(old_elem, old_ops, payloads[i]);
       else if (states[i] == SCR_ARR_FOREIGN)
-        scr_dyn_release(scr_slot_to_ptr(payloads[i]));
+        scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(payloads[i]));
     }
     for (size_t i = 0; i < x->prop_len; i++) free(x->props[i].key);
     scr_arr_sparse_free(x->sparse);
@@ -2231,10 +2232,10 @@ static bool scr_arr_species_is_class(ScrArr *recv, const ScrArrClass *cls) {
       break;
     }
     ScrDyn *next = scr_dyn_get_prototype(cur);
-    scr_dyn_release(cur);
+    scr_dyn_consumer_ops_acquire()->release(cur);
     cur = next;
   }
-  if (cur != NULL) scr_dyn_release(cur);
+  if (cur != NULL) scr_dyn_consumer_ops_acquire()->release(cur);
   /* A replaced prototype whose chain does not name this class as its
    * constructor makes Node's species the Array constructor; the result must
    * not inherit the replaced prototype. */
@@ -3008,7 +3009,7 @@ static double *scr_arr_coerced_numbers(const ScrArr *a, size_t *count) {
       out[i] = scr_arr_foreign_conversions()->to_number(held[i]);
       failed = scr_exc_pending();
     }
-    scr_dyn_release(held[i]);
+    scr_dyn_consumer_ops_acquire()->release(held[i]);
   }
   free(held);
   if (failed) {
@@ -3209,7 +3210,7 @@ double scr_arr_get_number(const ScrArr *a, double i) {
     /* The conversion can call user code that removes the element. */
     ScrDyn *value = scr_dyn_retain(scr_slot_to_ptr(slot));
     double number = scr_arr_foreign_conversions()->to_number(value);
-    scr_dyn_release(value);
+    scr_dyn_consumer_ops_acquire()->release(value);
     return number;
   }
   return state == SCR_ARR_VALUE ? scr_slot_to_f64(slot) : NAN;
@@ -3346,12 +3347,12 @@ ScrDyn *scr_arr_get_foreign(const ScrArr *a, double i) {
 void scr_arr_foreign_throw(const ScrArr *a, double i, const ScrStr *want) {
   ScrDyn *value = scr_arr_get_foreign(a, i);
   scr_dyn_check_fail(NULL, want->data, value ? value : scr_dyn_undefined());
-  scr_dyn_release(value);
+  scr_dyn_consumer_ops_acquire()->release(value);
 }
 
 void scr_dyn_foreign_throw(ScrDyn *value, const char *want) {
   scr_dyn_check_fail(NULL, want, value);
-  scr_dyn_release(value);
+  scr_dyn_consumer_ops_acquire()->release(value);
 }
 
 bool scr_arr_delete(ScrArr *a, double i) {
@@ -4067,7 +4068,8 @@ ScrArr *scr_arr_flat_copy(const ScrArr *a, ScrArr *out, bool flatten) {
 static bool scr_arr_ref_eq(const ScrArr *a, uint64_t slot, void *v) {
   void *p = scr_slot_to_ptr(slot);
   if (a->elem == SCR_ELEM_STR) return scr_str_eq((ScrStr *)p, (ScrStr *)v);
-  if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_dyn_retain_v) {
+  if (a->elem == SCR_ELEM_REF && scr_dyn_consumer_ops_acquire() != NULL &&
+      scr_arr_ops(a)->retain == scr_dyn_consumer_ops_acquire()->retain_v) {
     return scr_dyn_strict_eq((ScrDyn *)p, (ScrDyn *)v);
   }
   if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_closure_retain_v)
@@ -4130,7 +4132,8 @@ bool scr_arr_includes_bool(ScrArr *a, bool v) {
 }
 
 bool scr_arr_includes_ref(ScrArr *a, void *v) {
-  if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_dyn_retain_v) {
+  if (a->elem == SCR_ELEM_REF && scr_dyn_consumer_ops_acquire() != NULL &&
+      scr_arr_ops(a)->retain == scr_dyn_consumer_ops_acquire()->retain_v) {
     const ScrDyn *needle = (const ScrDyn *)v;
     if (needle->kind == SCR_DYN_NUM && needle->v.num != needle->v.num) {
       const uint8_t *states = scr_arr_scan_states(a);
@@ -6377,7 +6380,7 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
       if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) continue;
       scr_dyn_retain(value);
       ScrStr *text = scr_arr_foreign_conversions()->to_string(value);
-      scr_dyn_release(value);
+      scr_dyn_consumer_ops_acquire()->release(value);
       if (!text) break;
       scr_join_append(&out, text->data, text->len);
       scr_str_release(text);
@@ -6495,7 +6498,7 @@ void scr_arr_set_prototype_override(ScrArr *a, ScrDyn *prototype) {
   ScrDyn *held = prototype ? scr_dyn_retain(prototype) : scr_dyn_new_null();
   ScrDyn *old = x->prototype;
   x->prototype = held;
-  scr_dyn_release(old);
+  scr_dyn_consumer_ops_acquire()->release(old);
 }
 
 void scr_arr_copy_metadata(ScrArr *a, ScrDyn *target) {
@@ -6509,7 +6512,7 @@ void scr_arr_copy_metadata(ScrArr *a, ScrDyn *target) {
     if (fields) {
       for (size_t i = 0; i < scr_dyn_obj_count(fields); i++)
         scr_dyn_copy_prop_at(target, fields, i);
-      scr_dyn_release(fields);
+      scr_dyn_consumer_ops_acquire()->release(fields);
     }
     return;
   }
@@ -6537,7 +6540,7 @@ ScrArr *scr_arr_named_keys(ScrArr *a) {
       ScrDynProp entry = scr_dyn_obj_prop_at(fields, i);
       if (entry.enumerable) scr_arr_push_ref(keys, scr_str_new(entry.key, entry.key_len));
     }
-    scr_dyn_release(fields);
+    scr_dyn_consumer_ops_acquire()->release(fields);
     return keys;
   }
   const ScrDyn *metadata = x->metadata;
@@ -6561,7 +6564,7 @@ bool scr_arr_has_named_key(ScrArr *a, ScrStr *key) {
     /* An Array subclass's declared fields are own properties of the
      * instance, whether or not a view has copied them. */
     bool found = scr_dyn_obj_get(fields, key->data, key->len) != NULL;
-    scr_dyn_release(fields);
+    scr_dyn_consumer_ops_acquire()->release(fields);
     if (found) return true;
   }
   const ScrArrExt *x = scr_arr_ext_of(a);
@@ -6593,7 +6596,7 @@ void scr_arr_adopt_view_properties(ScrArr *a, ScrDyn *view, ScrArr *target) {
     ScrDyn *old = x->prototype;
     x->prototype = from->prototype;
     from->prototype = NULL;
-    scr_dyn_release(old);
+    scr_dyn_consumer_ops_acquire()->release(old);
   }
   /* An Array subclass instance's class is in its out-of-line storage, which
    * the commit gives to `a`: the class moves to `a`'s, and so stays with the
@@ -6652,6 +6655,6 @@ void scr_arr_adopt_view_properties(ScrArr *a, ScrDyn *view, ScrArr *target) {
   ScrArrExt *x = scr_arr_ext(a);
   ScrDyn *old = x->metadata;
   x->metadata = scr_dyn_obj_count(named) ? named : NULL;
-  if (!x->metadata) scr_dyn_release(named);
-  scr_dyn_release(old);
+  if (!x->metadata) scr_dyn_consumer_ops_acquire()->release(named);
+  scr_dyn_consumer_ops_acquire()->release(old);
 }

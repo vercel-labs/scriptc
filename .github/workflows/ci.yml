@@ -2464,7 +2464,8 @@ jobs:
                   fi
                   ;;
                 full)
-                  require queue_plan "${{ needs.queue_plan.result }}"
+                  # A fast-tier pull request does not use the queue plan; a full run does.
+                  lane queue_plan "${{ needs.queue_plan.result }}" "${{ needs.lanes.outputs.fast }}"
                   lane fast_tests "${{ needs.fast_tests.result }}" "${{ needs.lanes.outputs.fast }}"
                   lane native_macos "${{ needs.native_macos.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane tests "${{ needs.tests.result }}" "${{ needs.lanes.outputs.linux }}"

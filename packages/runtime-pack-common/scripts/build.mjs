@@ -33,6 +33,7 @@ import {
 } from "./icu-data.mjs";
 import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
+import { keepsUnwindTable, objectKeepsUnwindTable } from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
 
 const run = promisify(execFile);
@@ -464,15 +465,22 @@ async function build() {
     ];
     for (const [flavor, flavorSpec] of flavorPlan) {
       process.stdout.write(`building ${packageManifest.name} ${flavor} runtime\n`);
-      // Release and speed ELF runtime objects carry no asynchronous unwind
-      // tables: an Error's backtrace shows the program's own frames, which
-      // the program object describes, and the runtime frames below them are
-      // internal. Dropping the runtime FDEs removes .eh_frame and
+      // Release and speed x86-64 ELF runtime objects carry no asynchronous
+      // unwind tables: an Error's backtrace shows the program's own frames,
+      // which the program object describes, and the runtime frames below
+      // them are internal. Dropping the runtime FDEs removes .eh_frame and
       // .eh_frame_hdr from every executable. Dev and library flavors keep
       // the tables: a debugger and an app linking the archive may unwind
-      // through them.
+      // through them. So does the exception ABI's own unwinder and the Node
+      // island diagnostic report's backtrace (unwind-units.mjs), on every
+      // flavor. Other Linux architectures keep the tables because their
+      // unwinder (libgcc's forced unwind) needs an FDE on every frame
+      // between a throw and its handler; the x86-64 custom unwinder walks
+      // past a frame without one.
       const dropUnwindTables =
-        (flavor === "release" || flavor === "speed") && matrix.target.object_format === "elf";
+        (flavor === "release" || flavor === "speed") &&
+        matrix.target.object_format === "elf" &&
+        matrix.target.architecture === "x64";
       const unwindTables = !dropUnwindTables;
       // Zig emits DWARF by default, including descriptions of functions
       // removed by section GC. Release packs must opt out explicitly.
@@ -483,7 +491,6 @@ async function build() {
         flavor.endsWith("release") || flavor === "speed"
           ? [
               "-g0",
-              ...(unwindTables ? [] : ["-fno-asynchronous-unwind-tables"]),
               ...(flavor === "speed" ? speedRuntimeAlignment : []),
               ...(config.platform === "linux" ? ["-fomit-frame-pointer"] : []),
             ]
@@ -502,6 +509,12 @@ async function build() {
                 ...baseVariant.defines,
               ],
             };
+            // The exception ABI's unwinder and the island diagnostic
+            // report's backtrace keep their tables; every other runtime
+            // unit drops them in the release and speed flavors.
+            const unitKeepsUnwind = keepsUnwindTable(unit.source);
+            const unitUnwindTables = unwindTables || unitKeepsUnwind;
+            const unitDropUnwindTables = dropUnwindTables && !unitKeepsUnwind;
             const output = join(
               stagedOutputRoot,
               flavor,
@@ -581,7 +594,7 @@ async function build() {
                   run(compiler, [
                     ...compilerArgs,
                     ...sourcePathFlags,
-                    ...(unwindTables ? unwindTailFlags : []),
+                    ...(unitUnwindTables ? unwindTailFlags : []),
                     ...unitFlags,
                     "-g0",
                     ...(speedProfile === null ? [] : ["-Xclang", "-disable-llvm-passes"]),
@@ -604,13 +617,13 @@ async function build() {
                   ),
               }))
             ) {
-              if (unwindTables) await endUnwindTable(output);
+              if (unitUnwindTables) await endUnwindTable(output);
               else await stripUnwindTables(output);
               if (unitBuild.profile !== undefined) profileMatches.push(unitBuild.profile);
               for (const name of unitBuild.functions ?? []) profiledFunctions.add(name);
             } else {
-              await compile(join(runtimeSrc, unit.source), output, unitFlags, unwindTables);
-              if (dropUnwindTables) await stripUnwindTables(output);
+              await compile(join(runtimeSrc, unit.source), output, unitFlags, unitUnwindTables);
+              if (unitDropUnwindTables) await stripUnwindTables(output);
             }
             const built = {
               id: variant.id,
@@ -878,8 +891,14 @@ async function build() {
     );
     if (unwindTailFlags.length > 0) {
       for (const [flavor] of flavorPlan) {
-        if (flavor === "release" || flavor === "speed") continue;
-        await assertUnwindTails(join(stagedOutputRoot, flavor));
+        // Release and speed drop the table everywhere except the units that
+        // unwind on purpose (unwind-units.mjs); dev and library keep it on
+        // every object.
+        const shouldCheck =
+          flavor === "release" || flavor === "speed"
+            ? (rel) => objectKeepsUnwindTable(rel)
+            : () => true;
+        await assertUnwindTails(join(stagedOutputRoot, flavor), shouldCheck);
       }
     }
     const archiveSpecs = new Map(matrix.archives.map((entry) => [entry.id, entry]));

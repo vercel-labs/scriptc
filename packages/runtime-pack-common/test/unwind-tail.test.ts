@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, expect, test } from "vitest";
+import { objectKeepsUnwindTable } from "../unwind-units.mjs";
 import {
   UNWIND_TAIL_SECTION,
   archiveMembers,
@@ -296,14 +297,18 @@ test.skipIf(elfPacks.length === 0)(
         if (!existsSync(runtime)) continue;
         for (const object of objectFiles(runtime)) {
           const rel = relative(artifacts, object).replaceAll("\\", "/");
-          expect(describeUnwindTable(readFileSync(object)), `${root}/${rel}`).toBeNull();
+          // The exception ABI's unwinder and the island diagnostic report
+          // keep their tables; every other release/speed unit drops one.
+          const keeps = objectKeepsUnwindTable(rel);
+          expect(describeUnwindTable(readFileSync(object)) === null, `${root}/${rel}`).toBe(!keeps);
         }
       }
       // Dev and library flavors keep the tables, and every object that has
       // one ends it with the unwind tail function.
-      const problems = (await unwindTailProblemsUnder(artifacts)).filter(
-        (problem) => !/^(release|speed)\//.test(problem),
-      );
+      const problems = (await unwindTailProblemsUnder(artifacts)).filter((problem) => {
+        const rel = problem.slice(0, problem.indexOf(":"));
+        return !/^(release|speed)\//.test(rel) || objectKeepsUnwindTable(rel);
+      });
       expect(problems.slice(0, 20), `${root}: ${problems.length} objects`).toEqual([]);
     }
   },

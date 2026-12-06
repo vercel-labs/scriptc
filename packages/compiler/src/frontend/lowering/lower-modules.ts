@@ -4427,8 +4427,20 @@ export function collectGlobals(
           // one symbol) register exactly one global; later declarations
           // are plain assignments.
           if (!symbol || lowerer.globalsBySymbol.has(symbol)) continue;
+          const id = `%g.${tag}${nsPrefix}${nameNode.text}`;
+          // A second spelling of one module name with its own symbol (`var
+          // x = window.x;` then `let x = 0;`, which only a `// @ts-nocheck`
+          // module can spell; Node refuses the file at parse) shares the
+          // first spelling's storage. The declarations can disagree on the
+          // type, so the shared slot is checked-dynamic.
+          const existing = lowerer.globalsList.find((g) => g.id === id);
+          if (existing !== undefined) {
+            existing.type = DYN;
+            lowerer.globalsBySymbol.set(symbol, existing);
+            continue;
+          }
           const g: IrGlobal = {
-            id: `%g.${tag}${nsPrefix}${nameNode.text}`,
+            id,
             name: nameNode.text,
             type,
             mutable: isLet,

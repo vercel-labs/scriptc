@@ -8115,6 +8115,33 @@ function stdlibDeclaredCall(lowerer: Lowerer, call: ts.CallExpression): boolean 
   return declaration !== undefined && lowerer.isStdlibFile(ts.getSourceFileOfNode(declaration));
 }
 
+/** Whether the global's registered declaration is another node than this
+ * one: a duplicate spelling of the same name (the checker can answer one
+ * symbol for both, and its `declarations` then lists one). */
+function anotherDeclarationRegisteredGlobal(g: IrGlobal, decl: ts.VariableDeclaration): boolean {
+  if (g.source === undefined) return false;
+  const here = locOf(decl.name);
+  return g.source.loc.file !== here.file || g.source.loc.start !== here.start;
+}
+
+/** Whether another variable declaration of the same symbol in this file
+ * shares its module global. Only a `// @ts-nocheck` module can spell such a
+ * duplicate (`var x = window.x;` then `let x = 0;`); Node refuses the file
+ * at parse, but a generated page wrapper relies on the compiler taking one
+ * coherent storage for both. */
+function redeclaresModuleGlobal(
+  decl: ts.VariableDeclaration,
+  symbol: ts.Symbol | undefined,
+): boolean {
+  if (symbol === undefined) return false;
+  const file = ts.getSourceFileOfNode(decl);
+  for (const other of symbol.declarations) {
+    if (other === decl || !ts.isVariableDeclaration(other)) continue;
+    if (ts.getSourceFileOfNode(other) === file) return true;
+  }
+  return false;
+}
+
 /** The expression a binding whose storage is checked-dynamic lowers: the
  * Object.create call behind a prototype-made binding (`const made =
  * Object.create(C.prototype) as C`), whose cast the checked-dynamic storage
@@ -8428,6 +8455,14 @@ export function lowerVarDecl(
       ? lowerer.globalsBySymbol.get(declSymbol)
       : undefined;
   if (g) {
+    // A name declared twice in one module (`var` and `let`, which only a
+    // `// @ts-nocheck` module can spell; Node refuses the file at parse)
+    // binds one global: the declaration that registered it owns the type,
+    // and every other declaration boxes its initializer into that storage
+    // instead of retyping the slot under the assignment already lowered.
+    const redeclared =
+      anotherDeclarationRegisteredGlobal(g, decl) || redeclaresModuleGlobal(decl, declSymbol);
+    if (redeclared) g.type = DYN;
     let promotedGlobal = lowerer.runtimeOptionalBindingType(decl.name, g.type);
     if (
       g.type.kind === "func" &&
@@ -8445,7 +8480,7 @@ export function lowerVarDecl(
         };
       }
     }
-    if (!typeEquals(promotedGlobal, g.type)) g.type = promotedGlobal;
+    if (!redeclared && !typeEquals(promotedGlobal, g.type)) g.type = promotedGlobal;
     if (!decl.initializer) {
       // `let x: string | undefined;` at file scope: READABLE before any
       // assignment — JS gives undefined, so the slot must hold the

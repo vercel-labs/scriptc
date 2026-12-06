@@ -325,7 +325,9 @@ test("a lane the base revision's selector does not name leaves its job off", () 
   expect(effectShards).toBeDefined();
   // Not a lane: the denominator the effects job runs its shards with.
   expect(effectShardsTotal).toContain("steps.effects.outputs.total");
-  expect(Object.keys(outputs).sort()).toEqual([
+  // E1 and Stage 4 add outputs when this lands on top of them; accept them when present.
+  const optional = ["attested", "complete", "urgent"].filter((key) => key in outputs);
+  const expected = [
     "bootstrap",
     "effects",
     "fast",
@@ -337,9 +339,13 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "profile",
     "queue",
     "self_build",
-  ]);
+    ...optional,
+  ];
+  expect(Object.keys(outputs).sort()).toEqual(expected.sort());
   for (const [lane, output] of Object.entries(outputs))
-    expect(output, lane).toBe(`\${{ steps.lanes.outputs.${lane} || 'false' }}`);
+    // `complete` comes from the following step, not the selector.
+    if (lane !== "complete")
+      expect(output, lane).toBe(`\${{ steps.lanes.outputs.${lane} || 'false' }}`);
 });
 
 // The jobs each tier requires. Everything else is skipped there, and a skip is not a failure unless the job is

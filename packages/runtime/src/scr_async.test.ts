@@ -91,6 +91,21 @@ test("AsyncResource bindings own their payload and release it", async () => {
   expect(withoutContextWarning(result.stderr)).toBe("");
 });
 
+test("a dynamic emitDestroy emits the destroy", async () => {
+  const result = await execFileAsync(bin, ["dynemit"]);
+  expect(result.stdout).toBe("a dynamic emitDestroy emits the destroy\n");
+});
+
+test("a reclaimed promise emits destroy", async () => {
+  const result = await execFileAsync(bin, ["promdestroy"]);
+  expect(result.stdout).toBe("a reclaimed promise emits destroy\n");
+});
+
+test("a disabled async hook releases its callbacks", async () => {
+  const result = await execFileAsync(bin, ["hookcollect"]);
+  expect(result.stdout).toBe("a disabled async hook releases its callbacks\n");
+});
+
 test("a promiseResolve hook may drop the settling promise's owner", async () => {
   const result = await execFileAsync(bin, ["settlehook"]);
   expect(result.stdout).toBe("a promiseResolve hook may drop the settling promise's owner\n");

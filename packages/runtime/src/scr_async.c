@@ -1357,10 +1357,56 @@ static void scr_async_prom_scope_leave(ScrAsyncPromScope scope) {
   scr_async_exec_leave(scope.prev);
 }
 
+/* Destroy events a reclaimed promise emits. Node emits them from its GC
+ * callback; this runtime reclaims at the last reference, and the callbacks
+ * run from a tick so the release path finishes first (the shape the
+ * AsyncResource destroy queue uses). */
+static SCR_TL double *scr_async_prom_destroys = NULL;
+static SCR_TL size_t scr_async_prom_destroy_len = 0, scr_async_prom_destroy_cap = 0;
+static SCR_TL bool scr_async_prom_destroy_scheduled = false;
+
+static void scr_async_prom_destroy_teardown(void) {
+  free(scr_async_prom_destroys);
+  scr_async_prom_destroys = NULL;
+  scr_async_prom_destroy_len = scr_async_prom_destroy_cap = 0;
+}
+
+static void scr_async_prom_flush_destroy(void) {
+  scr_async_prom_destroy_scheduled = false;
+  size_t n = scr_async_prom_destroy_len;
+  double *ids = scr_async_prom_destroys;
+  scr_async_prom_destroys = NULL;
+  scr_async_prom_destroy_len = scr_async_prom_destroy_cap = 0;
+  const ScrAsyncHookOps *ops = scr_async_hook_ops;
+  if (ops != NULL && ops->destroy != NULL)
+    for (size_t i = 0; i < n; i++) ops->destroy(ids[i]);
+  free(ids);
+}
+
+static void scr_async_prom_queue_destroy(double id) {
+  if (scr_async_prom_destroy_len == scr_async_prom_destroy_cap) {
+    size_t cap = scr_async_prom_destroy_cap ? scr_async_prom_destroy_cap * 2 : 4;
+    double *grown = realloc(scr_async_prom_destroys, cap * sizeof *grown);
+    if (!grown) scr_oom();
+    scr_async_prom_destroys = grown;
+    scr_async_prom_destroy_cap = cap;
+    if (scr_async_prom_destroy_len == 0) scr_atexit(scr_async_prom_destroy_teardown);
+  }
+  scr_async_prom_destroys[scr_async_prom_destroy_len++] = id;
+  if (!scr_async_prom_destroy_scheduled) {
+    scr_async_prom_destroy_scheduled = true;
+    scr_next_tick_raw(scr_async_prom_flush_destroy);
+  }
+}
+
 static void scr_async_prom_dropped(ScrPromise *p) {
-  if (scr_async_hook_ops == NULL) return;
+  const ScrAsyncHookOps *ops = scr_async_hook_ops;
+  if (ops == NULL) return;
   ScrAsyncPromEntry *e = scr_async_prom_find(p);
   if (e == NULL) return;
+  /* The id leaves the table with the promise, so a destroy callback has to
+   * see it now: queue the event Node's GC destroy would emit. */
+  if (ops->destroy_wanted != NULL && ops->destroy_wanted()) scr_async_prom_queue_destroy(e->id);
   e->key = SCR_PROM_TOMBSTONE;
   if (scr_async_proms_len > 0) scr_async_proms_len--;
 }

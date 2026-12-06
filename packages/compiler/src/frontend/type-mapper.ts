@@ -5327,8 +5327,9 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return F64;
   }
-  // async_hooks.AsyncHook: a 1-based f64 handle into the runtime's hook
-  // registry (the AsyncLocalStorage story).
+  // async_hooks.AsyncHook: a checked-dynamic handle whose payload owns the
+  // hook's callbacks, so a hook the program disables and drops is reclaimed
+  // with everything its callbacks captured.
   if (
     psym !== undefined &&
     psymName === "AsyncHook" &&
@@ -5339,7 +5340,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         isDeclaredInAmbientModule(d, "async_hooks"),
     )
   ) {
-    return F64;
+    return DYN;
   }
   // async_hooks.AsyncResource: a checked-dynamic handle whose payload lives
   // exactly as long as the value does, so a resource the program drops is

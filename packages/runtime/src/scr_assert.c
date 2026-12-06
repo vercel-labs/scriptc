@@ -1556,7 +1556,11 @@ static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
 static void scr_assert_cf_entry(ScrAssertBuf *b, const ScrDyn *owner, ScrDynProp ent, size_t indent,
                                 size_t depth) {
   if (!ent.accessor) {
+    /* The render runs getters in nested values, and one of them can drop the
+     * last reference this entry's value has. Hold the value for the render. */
+    ScrDyn *held = scr_dyn_retain((ScrDyn *)ent.value);
     scr_assert_cf_value(b, ent.value, indent, depth);
+    scr_dyn_release(held);
     return;
   }
   if (!ent.getter) {
@@ -1598,9 +1602,12 @@ static void scr_assert_cf_entry(ScrAssertBuf *b, const ScrDyn *owner, ScrDynProp
 }
 
 /* A plain or class-instance object: `Cls {`, the null-prototype prefix,
- * or `{`, then its entries. */
+ * or `{`, then its entries. The renderer holds the object for its whole
+ * run: a getter it invokes can drop the last reference the program had, and
+ * the loop that follows still reads the object's property table. */
 static void scr_assert_cf_object(ScrAssertBuf *b, const ScrDyn *d, size_t indent, size_t depth,
                                  const char *cls) {
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
   /* The message shows the enumerable own properties, the ones the
    * comparison reads. */
   size_t shown = 0;
@@ -1609,9 +1616,11 @@ static void scr_assert_cf_object(ScrAssertBuf *b, const ScrDyn *d, size_t indent
     if (cls) {
       ab_cstr(b, cls);
       ab_cstr(b, " {}");
+      scr_dyn_release(held);
       return;
     }
     ab_cstr(b, d->null_proto ? "[Object: null prototype] {}" : "{}");
+    scr_dyn_release(held);
     return;
   }
   if (depth == 0) {
@@ -1619,9 +1628,11 @@ static void scr_assert_cf_object(ScrAssertBuf *b, const ScrDyn *d, size_t indent
       ab_cstr(b, "[");
       ab_cstr(b, cls);
       ab_cstr(b, "]");
+      scr_dyn_release(held);
       return;
     }
     ab_cstr(b, d->null_proto ? "[Object: null prototype]" : "[Object]");
+    scr_dyn_release(held);
     return;
   }
   if (cls) {
@@ -1655,6 +1666,7 @@ static void scr_assert_cf_object(ScrAssertBuf *b, const ScrDyn *d, size_t indent
   ab_char(b, '\n');
   scr_assert_cf_pad(b, indent);
   ab_char(b, '}');
+  scr_dyn_release(held);
 }
 
 static const char *scr_assert_cf_bytes_class(ScrBytesElem elem) {
@@ -1702,6 +1714,7 @@ static bool scr_assert_cf_error_shown(ScrDynProp ent) {
  * drops the stacks when both sides are errors), then any other
  * enumerable own properties in a `{ ... }` block. */
 static void scr_assert_cf_error(ScrAssertBuf *b, const ScrDyn *d, size_t indent, size_t depth) {
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
   const ScrDyn *name = scr_assert_loose_error_prop(d, "name", 4);
   const ScrDyn *message = scr_assert_loose_error_prop(d, "message", 7);
   ab_char(b, '[');
@@ -1717,8 +1730,14 @@ static void scr_assert_cf_error(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
     ScrDynProp ent = scr_dyn_obj_prop_at(d, i);
     if (scr_assert_cf_error_shown(ent)) extra++;
   }
-  if (extra == 0) return;
-  if (depth == 0) return;
+  if (extra == 0) {
+    scr_dyn_release(held);
+    return;
+  }
+  if (depth == 0) {
+    scr_dyn_release(held);
+    return;
+  }
   ScrCfEntries ents = {0};
   size_t n = 0;
   for (size_t i = 0; i < scr_dyn_obj_count(d); i++) {
@@ -1759,6 +1778,7 @@ static void scr_assert_cf_error(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
   ab_char(b, '\n');
   scr_assert_cf_pad(b, indent);
   ab_char(b, '}');
+  scr_dyn_release(held);
 }
 
 /* A Set or Map handle: `Set(n) {` / `Map(n) {` with one entry per line
@@ -1942,13 +1962,22 @@ static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
         ab_cstr(b, "[Array]");
         return;
       }
+      /* A getter in an element can rewrite the array: snapshot its elements
+       * and hold each one for the render, as Node's inspect takes a copy of
+       * the values it prints. */
+      size_t n = d->v.arr.len;
+      ScrDyn **items = malloc(n * sizeof *items);
+      if (!items) scr_assert_oom();
+      for (size_t i = 0; i < n; i++) items[i] = scr_dyn_retain(d->v.arr.items[i]);
       ab_char(b, '[');
-      for (size_t i = 0; i < d->v.arr.len; i++) {
+      for (size_t i = 0; i < n; i++) {
         ab_char(b, '\n');
         scr_assert_cf_pad(b, indent + 2);
-        scr_assert_cf_value(b, d->v.arr.items[i], indent + 2, depth - 1);
-        if (i + 1 < d->v.arr.len) ab_char(b, ',');
+        scr_assert_cf_value(b, items[i], indent + 2, depth - 1);
+        if (i + 1 < n) ab_char(b, ',');
       }
+      for (size_t i = 0; i < n; i++) scr_dyn_release(items[i]);
+      free(items);
       ab_char(b, '\n');
       scr_assert_cf_pad(b, indent);
       ab_char(b, ']');
@@ -1966,9 +1995,12 @@ static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
       scr_dyn_release(materialized);
       return;
     }
-    case SCR_DYN_PROXY:
-      scr_assert_cf_value(b, d->v.proxy.target, indent, depth);
+    case SCR_DYN_PROXY: {
+      ScrDyn *target = scr_dyn_retain(d->v.proxy.target);
+      scr_assert_cf_value(b, target, indent, depth);
+      scr_dyn_release(target);
       return;
+    }
     case SCR_DYN_OBJ: {
       if (scr_dyn_obj_get(d, "%error", 6) != NULL) {
         scr_assert_cf_error(b, d, indent, depth);

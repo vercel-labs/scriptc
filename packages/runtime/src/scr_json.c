@@ -10577,6 +10577,9 @@ const ScrDynHandleOps *scr_dyn_handle_ops_of(const ScrDyn *d) {
  * beside the dyn core (not the gated handle unit) because the always-
  * linked argument validators (bytes, fs) render through it too. */
 static const char *scr_dyn_specific_type_impl(const ScrDyn *cb, char *detail, size_t cap, size_t *len) {
+  /* DetermineSpecificType reads @@toStringTag, a program getter: hold the
+   * value it describes across the lookup and the kind switches around it. */
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)cb);
   const char *d = detail;
   size_t exact = 0;
   bool have_exact = false;
@@ -10708,6 +10711,7 @@ static const char *scr_dyn_specific_type_impl(const ScrDyn *cb, char *detail, si
   default: d = "an instance of Object"; break;
   }
   if (len != NULL) *len = have_exact ? exact : (d == detail ? strlen(detail) : strlen(d));
+  scr_dyn_release(held);
   return d;
 }
 
@@ -14705,7 +14709,7 @@ static ScrStr *scr_dyn_string_tag(const ScrDyn *d) {
   return NULL;
 }
 
-ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
+static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
   /* An island object answers from Node, which reads its builtin tag and
    * its @@toStringTag: an island array is "[object Array]". Only a program
    * that links the island units, which install the table, can hold one. */
@@ -14846,6 +14850,18 @@ ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
   }
   }
   return scr_str_new(tag, strlen(tag));
+}
+
+/* The value is held for the whole lookup: reading @@toStringTag runs a
+ * program getter, and a getter that drops the object's last reference would
+ * otherwise free it before the kind reads below look at it again. The
+ * retain is released before the caller sees the answer, so an object that
+ * really was on its last reference is reclaimed then. */
+ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
+  ScrStr *tag = scr_dyn_object_tag_body(d);
+  scr_dyn_release(held);
+  return tag;
 }
 
 /* V8's side-effect-free string of a value: the text Node quotes in an

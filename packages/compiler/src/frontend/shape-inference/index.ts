@@ -349,8 +349,7 @@ let overlayCache = new Map<string, OverlayCacheEntry>();
 
 function programTextKey(program: ts.Program): string {
   const hash = createHash("sha256");
-  for (const sf of program.getSourceFiles()) {
-    if (sf.isDeclarationFile) continue;
+  for (const sf of program.getImplementationSourceFiles()) {
     hash.update(sf.fileName).update("\0").update(sf.text).update("\0");
   }
   return hash.digest("hex");

@@ -642,15 +642,17 @@ export class NarrowingStability {
   private computeTrusted(node: ts.Expression): boolean {
     const chain = referenceChain(node);
     if (chain === null) {
-      // A computed index whose key is not static (`o[key]`) has no reference
-      // key to match writes and reads against: only the absence of an effect
-      // or store between its guard and the use keeps the narrowing. Other
-      // expressions that do not name a reference (a member read off a call's
-      // result) keep their existing stance.
+      // An expression whose receiver chain this analysis cannot name — a
+      // member read off a call's result, or a constant-index chain through
+      // one — has no reference key to match writes and reads against, so
+      // control flow between its guard and its use may have replaced the
+      // value. Only a computed index whose receiver and key are both named
+      // keeps the narrowing, and only while nothing between the two touches
+      // it.
       const e = withoutParenthesesTypeWrappers(node);
       if (ts.isElementAccessExpression(e) && accessName(e) === null)
         return this.dynamicElementTrusted(e);
-      return true;
+      return false;
     }
     const program = this.program();
     // A getter answers a fresh value on every read: neither its own result
@@ -814,7 +816,13 @@ export class NarrowingStability {
     if (cached !== undefined) return cached;
     const checker = this.lowerer.checker;
     const type = checker.getTypeAtLocation(write.expression);
-    const plain = isPlainContainerType(checker, type);
+    // A computed key can alias any entry of an index-signature container, so
+    // a store through it may replace the member a narrowing holds.
+    const computed = accessName(write) === null;
+    const plain =
+      computed && hasStringIndexSignature(checker, type)
+        ? false
+        : isPlainContainerType(checker, type);
     this.plainContainers.set(write, plain);
     return plain;
   }
@@ -994,15 +1002,12 @@ export class NarrowingStability {
         if (target) {
           forEachWriteTarget(target, (t) => {
             if (ts.isIdentifier(t)) return;
-            // A keyed store can replace any member of a dictionary, even
-            // when its key is a parameter the scan cannot resolve.
-            if (ts.isElementAccessExpression(t)) {
+            // A computed key can replace any member of a dictionary, even
+            // when the scan cannot resolve which: the narrowing of a named
+            // member is no more stable than through a call.
+            if (ts.isElementAccessExpression(t) && accessName(t) === null) {
               const receiver = this.lowerer.checker.getTypeAtLocation(t.expression);
-              if (
-                this.lowerer.checker
-                  .getIndexInfosOfType(receiver)
-                  .some((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0)
-              )
+              if (hasStringIndexSignature(this.lowerer.checker, receiver))
                 facts.dictionaryStores = true;
             }
             const name = accessName(t);
@@ -1767,6 +1772,17 @@ function reflectiveStore(call: ts.CallExpression): boolean {
   const target = call.arguments.nodes[0];
   return (
     target === undefined || !ts.isObjectLiteralExpression(withoutParenthesesTypeWrappers(target))
+  );
+}
+
+/** Whether any arm of the type declares a string index signature: a
+ * computed key into such a container can name any member it holds. */
+function hasStringIndexSignature(checker: ts.TypeChecker, type: ts.Type): boolean {
+  const parts = type.isUnionType() ? ts.constituentTypes(type) : [type];
+  return parts.some((part) =>
+    checker
+      .getIndexInfosOfType(part)
+      .some((info) => (info.keyType.flags & ts.TypeFlags.StringLike) !== 0),
   );
 }
 

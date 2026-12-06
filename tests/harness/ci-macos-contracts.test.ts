@@ -13,6 +13,7 @@ test("the packed installation smoke runs beside the macOS contracts, not inside 
   expect(contracts.steps.map((step) => step.name)).not.toContain("Packed npm installation smoke");
   expect(smoke.steps.map((step) => step.name)).toContain("Packed npm installation smoke");
   // Both run every branch check the macOS lane selects, and both are required by the verdict.
-  for (const job of [contracts, smoke]) expect(String(job["if"])).toContain("needs.lanes.outputs.macos");
+  for (const job of [contracts, smoke])
+    expect(String(job["if"])).toContain("needs.lanes.outputs.macos");
   expect(jobs["test"]!.steps.length).toBeGreaterThan(0);
 });

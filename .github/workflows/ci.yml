@@ -1909,6 +1909,12 @@ jobs:
       # SC8005 without it.
       - uses: ./.github/actions/libnode
       # Node island tests fail rather than skip on macOS CI without the pack.
+      - name: Pack the LLVM helper
+        # The packed installation installs @scriptc/llvm-darwin-arm64 from this tarball; without it npm install
+        # fails with ENOENT. The contracts job packed it inline before the smoke moved into this job.
+        run: |
+          TARBALL=$(pnpm --dir packages/llvm-darwin-arm64 pack --pack-destination "$RUNNER_TEMP" --silent)
+          node scripts/verify-llvm-package.mjs "$RUNNER_TEMP/$(basename "$TARBALL")"
       - name: Packed npm installation smoke
         env:
           # Release optimization is covered by the compiler bootstrap jobs.

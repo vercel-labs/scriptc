@@ -3,7 +3,7 @@ import { isKeyObjectValue } from "./key-object.js";
 import { voidizedCallback } from "../lower-server.js";
 import { lowerCreateEcdh } from "./ecdh.js";
 import { lowerCreateDiffieHellman, lowerGetDiffieHellman } from "./dh.js";
-import { boolLit, dynUndefinedExpr, nodeThrowExpr, varRef } from "../../../ir/build.js";
+import { boolLit, dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer, own } from "../lowerer.js";
 import { locOf } from "../../program.js";
@@ -1306,17 +1306,66 @@ export function v8CalleeText(node: ts.Expression): string {
   return ts.getTextOfNode(node);
 }
 
-/** Calls on native Cipheriv/Decipheriv handles dispatch through the
- * handle's methods with checked-dynamic arguments. The stream.Transform
- * members the classes inherit lower over the cipher's Transform
- * (lowerHashStreamCall, which runs first); other members are refused. */
+/** The typed entry and maximum argument count of each cipher method. */
+const CIPHER_METHOD_ENTRIES: ReadonlyMap<string, { fn: string; arity: number }> = new Map([
+  ["update", { fn: "crypto.cipherUpdate", arity: 3 }],
+  ["final", { fn: "crypto.cipherFinal", arity: 1 }],
+  ["setAAD", { fn: "crypto.cipherSetAAD", arity: 2 }],
+  ["setAutoPadding", { fn: "crypto.cipherSetAutoPadding", arity: 2 }],
+  ["getAuthTag", { fn: "crypto.cipherGetAuthTag", arity: 0 }],
+  ["setAuthTag", { fn: "crypto.cipherSetAuthTag", arity: 2 }],
+]);
+
+/** Whether the checker type names a decryption class. */
+function cipherDecrypts(lowerer: Lowerer, type: ts.Type): boolean {
+  const symbol = type.getAliasSymbol() ?? type.getSymbol();
+  return (
+    symbol !== undefined &&
+    ts.symbolName(symbol).startsWith("Decipher") &&
+    symbol.declarations.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)))
+  );
+}
+
+/** Node's output type for update()/final(): the output-encoding argument
+ * decides. Absent (or undefined/null) answers a Buffer, the special
+ * "buffer" spelling answers a Buffer, another string answers a string, and
+ * any other value throws before answering. An `any` argument keeps the
+ * checked-dynamic value — Node's runtime spelling may be either Buffer or
+ * string, and the use site decides. A declared string (BufferEncoding
+ * excludes "buffer") keeps the declared string answer, like @types/node. */
+function cipherOutputType(lowerer: Lowerer, node: ts.Expression | undefined): IrType {
+  if (node === undefined) return BYTES_U8;
+  const type = lowerer.typeOf(node);
+  const flags = type.flags;
+  if ((flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0) return BYTES_U8;
+  if (type.isStringLiteralType())
+    return type.value === "buffer" || type.value === "" ? BYTES_U8 : STRING;
+  if ((flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return DYN;
+  if (type.isUnionType()) {
+    const arms = ts.constituentTypes(type);
+    if (arms.every((arm) => arm.isStringLiteralType() && arm.value !== "buffer")) return STRING;
+    return DYN;
+  }
+  if ((flags & ts.TypeFlags.StringLike) !== 0) return STRING;
+  return DYN;
+}
+
+/** Calls on native Cipheriv/Decipheriv handles call the handle's own method
+ * through a typed native entry, so the call stays in the static tier
+ * instead of lowering to dynInvoke. Arguments cross as checked-dynamic
+ * values (the runtime applies Node's conversions and state checks); the
+ * result converts to the call's declared type at the boundary. The
+ * stream.Transform members the classes inherit lower over the cipher's
+ * Transform (lowerHashStreamCall, which runs first); other members are
+ * refused. */
 export function lowerCipherMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
   if (call.questionDotToken || access.questionDotToken) return null;
-  if (!isCipherType(lowerer, lowerer.typeOf(access.expression))) return null;
+  const recvType = lowerer.typeOf(access.expression);
+  if (!isCipherType(lowerer, recvType)) return null;
   const name = access.name.text;
   if (!CIPHER_METHODS.has(name)) {
     lowerer.noLowering(
@@ -1328,15 +1377,55 @@ export function lowerCipherMethodCall(
   if (call.arguments.nodes.some(ts.isSpreadElement))
     lowerer.noLowering(`Cipheriv/Decipheriv.${name} with spread arguments`, call);
   const loc = locOf(call);
-  return {
-    kind: "dynInvoke",
-    recv: lowerer.lowerExprExpecting(access.expression, DYN),
-    method: name,
-    calleeName: v8CalleeText(access),
-    args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
-    type: DYN,
-    loc,
-  };
+  // Node's prototypes keep the authentication-tag methods to one direction:
+  // a Cipher has no setAuthTag and a Decipher no getAuthTag. The property
+  // reads undefined, so the call throws V8's "X is not a function" after
+  // the receiver and arguments evaluate.
+  const wrongDirection =
+    (name === "setAuthTag" && !cipherDecrypts(lowerer, recvType)) ||
+    (name === "getAuthTag" && cipherDecrypts(lowerer, recvType));
+  if (wrongDirection) {
+    const evaluated = [access.expression, ...call.arguments.nodes].map((node): IrStmt => ({
+      kind: "exprStmt",
+      expr: lowerer.lowerExpr(node),
+      loc,
+    }));
+    return {
+      kind: "seqExpr",
+      stmts: evaluated,
+      result: nodeThrowExpr(1, "", `${v8CalleeText(access)} is not a function`, DYN, loc),
+      type: DYN,
+      loc,
+    };
+  }
+  const entry = CIPHER_METHOD_ENTRIES.get(name)!;
+  // A surplus argument is legal JavaScript but not in this signature; the
+  // checked-dynamic call keeps Node's evaluation of it.
+  if (call.arguments.nodes.length > entry.arity) return null;
+  const recv = lowerer.lowerExprExpecting(access.expression, DYN);
+  const args = call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+  while (args.length < entry.arity) args.push(dynUndefinedExpr(loc));
+  const irArgs: IrExpr[] =
+    name === "setAutoPadding"
+      ? [recv, args[0]!, args[1]!, numLit(call.arguments.nodes.length, loc)]
+      : [recv, ...args];
+  const raw: IrExpr = { kind: "libCall", fn: entry.fn, args: irArgs, type: DYN, loc };
+  // setAAD, setAutoPadding and setAuthTag answer the receiver.
+  if (name === "setAAD" || name === "setAutoPadding" || name === "setAuthTag") return raw;
+  const desired =
+    name === "final"
+      ? cipherOutputType(lowerer, call.arguments.nodes[0])
+      : name === "update"
+        ? cipherOutputType(lowerer, call.arguments.nodes[2])
+        : lowerer.irTypeOf(call);
+  const checker = lowerer.irTypeOf(call);
+  // A JavaScript call can type the call through an intersection the checker
+  // later reads members on (5255's `update(input, encoding).toString()`).
+  // Forcing a Buffer there would make that member read unlowerable, so keep
+  // the checker's representation when it is not a Buffer already; the
+  // encoding rule only has to correct a declared string (final(any)).
+  const result = desired.kind === "bytes" && checker.kind !== "bytes" ? checker : desired;
+  return lowerer.coerceInto(call, raw, result);
 }
 
 /** Calls on native crypto.Hash/Hmac handles. The handle survives locals,

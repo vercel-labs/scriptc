@@ -785,7 +785,16 @@ export function isIdentityCollectionKey(t: IrType): boolean {
     // terminal event, so a held child cannot cycle through the
     // collection for longer than the child lives (the same stance as a
     // Map value).
-    t.kind === "child"
+    t.kind === "child" ||
+    // The net Socket and http ClientRequest handles are one object each
+    // for their whole life (a pool's Set of sockets/requests): pointer
+    // identity is JS identity, and scr_net_sock_retain/release_v and
+    // scr_http_client_retain/release_v serve the ref slot. Each handle
+    // drops its listener closures at its terminal event (Socket close,
+    // ClientRequest settle), so a held handle cannot cycle through the
+    // collection past that event — the child stance.
+    t.kind === "netSocket" ||
+    t.kind === "httpClientReq"
   );
 }
 
@@ -2877,9 +2886,6 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
-  // Array.prototype.join raises Node's RangeError for a result past the
-  // maximum string length.
-  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw
@@ -3157,9 +3163,6 @@ export type IrBytesIntrinsicMethod =
  * may-throw analyses seed on these exactly like MAY_THROW_LIB_FNS. */
 export const MAY_THROW_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new Set([
   "sortCompare",
-  // Buffer#toString raises ERR_STRING_TOO_LONG for a result past the
-  // maximum string length, whichever encoding form.
-  "toString",
   "toStringVar",
   "with",
   "setFrom",

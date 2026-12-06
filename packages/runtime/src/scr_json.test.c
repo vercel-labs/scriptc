@@ -1949,11 +1949,27 @@ static void leak_scan_record_names_nodes(void) {
 }
 
 
+/* determineSpecificType also serves error paths that describe a value with
+ * a zero-initialised stack ScrDyn (net's port validators, dns setServers).
+ * Its hold must leave such a value alone: retaining and releasing it would
+ * write through or free stack memory. */
+static void stack_value_is_not_held_as_heap(void) {
+  ScrDyn value;
+  memset(&value, 0, sizeof value);
+  value.kind = SCR_DYN_NUM;
+  value.v.num = -1;
+  char detail[64];
+  const char *text = scr_dyn_specific_type(&value, detail, sizeof detail);
+  assert(strcmp(text, "type number (-1)") == 0);
+  assert(value.rc == 0);
+}
+
 int main(void) {
   json_string_boundaries();
   record_frozen_bit();
   json_indent_ownership();
   scr_init();
+  stack_value_is_not_held_as_heap();
   class_value_slots();
   leak_scan_record_names_nodes();
   checked_storage();

@@ -35,6 +35,7 @@ const programs = [
   "tests/corpus/tls-session-resumption.ts",
   "tests/corpus/tls-session-resumption-checks.ts",
   "tests/corpus/tls-session-verdict-at-secure-connect.ts",
+  "tests/harness/leak-programs/tls-adopt-failure-leak.mjs",
 ];
 
 describe.skipIf(!sanitize || process.platform !== "linux")(
@@ -63,7 +64,7 @@ describe.skipIf(!sanitize || process.platform !== "linux")(
         );
       }
       const run = await execFileAsync(result.binaryPath, [], {
-        env: { ...process.env, ASAN_OPTIONS: "detect_leaks=1" },
+        env: { ...process.env, ASAN_OPTIONS: "detect_leaks=1", SCRIPTC_DEFERRED_REPORT: "0" },
         maxBuffer: 16 * 1024 * 1024,
       }).catch((error: { code?: number; stdout?: string; stderr?: string }) => error);
       expect(run.stderr).toBe("");

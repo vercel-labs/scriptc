@@ -120,6 +120,9 @@ export function executableLinkFeatures(
     ...(features.classTestPrototype ? { classTestPrototype: true } : {}),
     ...(features.recordSourceDelete ? { recordSourceDelete: true } : {}),
     ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
+    ...(features.rejectionEvents || features.processEvents || features.nodeIsland
+      ? { rejectionEvents: true }
+      : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
@@ -196,6 +199,7 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),
   });

@@ -1960,3 +1960,97 @@ static ScrDynHandleOps sc_ops_cipher = {"Cipheriv", sc_retain, sc_release, sc_in
                                        .transform = &sc_transform_ops};
 static ScrDynHandleOps sc_ops_decipher = {"Decipheriv", sc_retain, sc_release, sc_invoke, sc_get, sc_set, NULL, NULL, NULL,
                                          .transform = &sc_transform_ops};
+
+/* ── the typed Cipheriv/Decipheriv methods ──────────────────────────── */
+
+/* lowerCipherMethodCall's entries: the handle's own method implementation
+ * called at a fixed method name, without the method-name dispatch. A
+ * receiver that is not a Cipheriv/Decipheriv handle answers Node's
+ * "Illegal invocation" TypeError. All arguments are borrowed; a result is
+ * +1. */
+static ScCipher *sc_typed_receiver(ScrDyn *handle) {
+  if (!handle || handle->kind != SCR_DYN_HANDLE ||
+      (handle->v.handle.tag != SCR_DYNH_CIPHER && handle->v.handle.tag != SCR_DYNH_DECIPHER)) {
+    scr_throw_error_msg(SCR_ERR_TYPE, "Illegal invocation", 19);
+    return NULL;
+  }
+  return handle->v.handle.ptr;
+}
+
+static ScrDyn *sc_typed_unbox(ScrDyn *const *raw, size_t count, ScrDyn **unboxed) {
+  for (size_t i = 0; i < count; i++)
+    if (!(unboxed[i] = sc_unbox(raw[i]))) {
+      for (size_t j = 0; j < i; j++) scr_dyn_release(unboxed[j]);
+      return NULL;
+    }
+  return (ScrDyn *)raw;
+}
+
+ScrDyn *scr_crypto_cipher_update(ScrDyn *handle, ScrDyn *data, ScrDyn *input_encoding,
+                                 ScrDyn *output_encoding) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[3] = {data, input_encoding, output_encoding};
+  ScrDyn *u[3] = {NULL, NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 3, u)) return NULL;
+  result = sc_update(c, u[0], u[1], u[2]);
+  for (size_t i = 0; i < 3; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_cipher_final(ScrDyn *handle, ScrDyn *output_encoding) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[1] = {output_encoding};
+  ScrDyn *u[1] = {NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 1, u)) return NULL;
+  result = sc_final(c, u[0]);
+  scr_dyn_release(u[0]);
+  return result;
+}
+
+ScrDyn *scr_crypto_cipher_set_aad(ScrDyn *handle, ScrDyn *buffer, ScrDyn *options) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[2] = {buffer, options};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 2, u)) return NULL;
+  result = sc_set_aad(c, handle, u[0], u[1]);
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_cipher_set_auto_padding(ScrDyn *handle, ScrDyn *padding,
+                                           ScrDyn *encoding, double argc) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[2] = {padding, encoding};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 2, u)) return NULL;
+  size_t count = argc < 0 ? 0 : argc > 2 ? 2 : (size_t)argc;
+  result = sc_set_auto_padding(c, handle, u, count);
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_cipher_get_auth_tag(ScrDyn *handle) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  return sc_get_auth_tag(c);
+}
+
+ScrDyn *scr_crypto_cipher_set_auth_tag(ScrDyn *handle, ScrDyn *tag, ScrDyn *encoding) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[2] = {tag, encoding};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 2, u)) return NULL;
+  result = sc_set_auth_tag(c, handle, u[0], u[1]);
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}

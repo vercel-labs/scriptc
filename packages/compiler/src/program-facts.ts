@@ -777,6 +777,12 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
   scan(
+    "frontend/program.ts#voidCallResultReadDiags7",
+    1,
+    "discovery",
+    "every program source, walked for a read of a void-typed call's result; each site the walk finds is refused by name on its own",
+  ),
+  scan(
     "frontend/lowering/held-constructors.ts#programHoldsConstructorValue",
     1,
     "fact",
@@ -984,6 +990,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "prefilter",
     "a require of a JSON file spells `.json`",
+  ),
+  scan(
+    "frontend/lowering/lower-classes.ts#collectVirtualJsMethods",
+    1,
+    "prefilter",
+    "only JavaScript declares a method a class overrides, so a program without a JavaScript file skips the override census",
   ),
   decides("frontend/lowering/lower-classes.ts#memberAssigned", 2, "member-assigned"),
   scan(

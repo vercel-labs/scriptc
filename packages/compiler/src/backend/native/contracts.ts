@@ -81,6 +81,8 @@ export interface CcOptions {
    * target the socket units reach: hosts, linux cross, win32 cross.
    * Fetch-free builds keep their exact link line. */
   fetch?: boolean;
+  /** The URLPattern global (scr_urlpattern.c). */
+  urlPattern?: boolean;
   /** The WebSocket client (scr_websocket.c): the global WebSocket class. */
   webSocket?: boolean;
   /** The program uses zlib (index.ts detects zlib.* libCalls on the IR):
@@ -329,8 +331,9 @@ export interface CcOptions {
    * unit's only code that reaches the stream unit (a program that can reach
    * a message's Symbol.asyncIterator). */
   httpBodyIter?: boolean;
-  /** SCR_ASSERT_INSPECT_OPS: scr_inspect.c installs scr_insp_dyn for
-   * assert.ifError (the unit's constructor keeps the dyn renderer alive). */
+  /** SCR_ASSERT_INSPECT_OPS: scr_inspect.c carries the scr_insp_dyn table for
+   * assert.ifError, installed by scr_inspect_install() from main() (the
+   * table keeps the dyn renderer alive). */
   assertIfErrorDyn?: boolean;
   /** SCR_FS_STREAM_SIGNAL: fs.ReadStream and fs.WriteStream apply their
    * options' `signal` (a program whose stream options can hold one). */
@@ -524,11 +527,22 @@ export interface CcOptions {
   onArtifactReady?: (artifact: ValidatedNativeArtifact) => Promise<void>;
 }
 
+/** Whether a link applied the symbol ordering file the program needed. A
+ * local link that could not select lld drops the order and warns; CI treats
+ * that drop as an error, so a cache entry that records it must not answer a
+ * CI build. */
+export interface NativeSymbolOrderState {
+  required: boolean;
+  applied: boolean;
+}
+
 /** Native dependency proof attached to an executable frontend-cache entry.
  * compileC produces this only after its strict local/CAS validation succeeds;
  * the early reader replays it before restoring the final executable. */
 export interface ValidatedNativeArtifact {
   dependencies: NativeArtifactDependency[];
+  /** Set when the link had a symbol ordering file to apply. */
+  symbolOrder?: NativeSymbolOrderState;
 }
 
 export interface LibArchiveOptions {
@@ -602,6 +616,9 @@ export interface LibArchiveOptions {
   regex?: boolean;
   assert?: boolean;
   inspect?: boolean;
+  /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
+   * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
+  assertIfErrorDyn?: boolean;
   consoleOptions?: boolean;
   symbol?: boolean;
   bigint?: boolean;
@@ -626,6 +643,12 @@ export interface LibArchiveOptions {
    * exported function that defines one of its own call/apply/bind members
    * runs the write the way the executable lane does. */
   fnMemberProps?: boolean;
+  /** See CcOptions.declAdopt: a checked cast of a dynamic value adopts the
+   * object instead of copying it, and the archive carries scr_decl_adopt.c. */
+  declAdopt?: boolean;
+  /** See CcOptions.classTestPrototype: an instanceof on an untyped value
+   * reads its prototype, and the archive carries scr_dyn_class_test.c. */
+  classTestPrototype?: boolean;
 }
 
 export interface NativeArtifactDependency {

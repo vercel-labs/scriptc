@@ -32,6 +32,7 @@ import {
   emitSplitScratch,
   emitSplitSnapshot,
   emitSplitSpanNext,
+  type IndexedSplitLoop,
   loadSplitSnapshot,
   storeSplitSnapshot,
   stringSplit,
@@ -105,13 +106,8 @@ import {
   speculativeWriteTarget,
 } from "./speculative-integers.js";
 import {
-  emitConcatAddCheck,
-  emitConcatCheck,
   emitConcatInputs,
-  emitMixedConcatCall,
-  emitMixedConcatCheck,
-  emitMixedConcatInputs,
-  type MixedConcatSlots,
+  emitMixedConcat,
   numberPart,
   stringParts,
 } from "./string-construction.js";
@@ -126,6 +122,73 @@ import { emitFusedRecordSet } from "./record-entry-fusion.js";
 /** A callback loop version copies the loop; keep the copies small. */
 const MAX_CALLBACK_VERSION_COST = 400;
 
+/** `for (let i = 0; i < a.length; i++) { const x = a[i]; … }` over a split
+ * result whose array is never built (findSplitStreams): the cursor yields
+ * one piece per iteration, and the `a[i]` local owns it. The iteration's
+ * scope releases it, so every exit path balances the count and the split's
+ * scratch slot can reuse the allocation on the next iteration. The counter
+ * is not emitted: every use of it is one this form accounts for. */
+function emitIndexedSplitLoop(
+  emitter: LlEmitter,
+  s: IrStmt & { kind: "for" },
+  loop: IndexedSplitLoop,
+): void {
+  const B = emitter.B;
+  const stored = emitter.storedSplits.get(loop.arrayLocalId);
+  if (!stored)
+    throw new InternalCompilerError("llvm emitter bug: indexed split loop without a snapshot");
+  const snapshot = loadSplitSnapshot(emitter, stored);
+  const cursor = emitSplitCursor(emitter, snapshot);
+  const scratch = emitSplitScratch(emitter);
+  const lc = B.newLabel("isplit.c"),
+    lb = B.newLabel("isplit.b"),
+    lu = B.newLabel("isplit.u"),
+    le = B.newLabel("isplit.e");
+  const workerBudget = emitter.workerLoopBudget(s);
+  // The counter is a real local: the loop body may read it (the synthetic
+  // forEach helper passes it to the callback). Its initializer runs once in
+  // a scope that wraps the whole loop, and only the loop's own update may
+  // write it.
+  emitter.scopes.push([]);
+  if (s.init) emitter.emitStmt(s.init);
+  B.br(lc);
+  B.startBlock(lc);
+  const piece = emitSplitNext(emitter, snapshot, cursor, scratch);
+  const more = B.tmp();
+  B.line(`${more} = icmp ne ptr ${piece}, null`);
+  B.condBr(more, lb, le);
+  B.startBlock(lb);
+  emitter.jumpTargets.push({
+    kind: "loop",
+    brkLabel: le,
+    contLabel: lu,
+    labels: s.labels,
+    frameDepth: emitter.frames.length,
+    scopeDepth: emitter.scopes.length,
+    finallyDepth: emitter.finallyStack.length,
+  });
+  emitter.scopes.push([]);
+  const previous = emitter.currentSplitPiece;
+  emitter.currentSplitPiece = piece;
+  try {
+    emitter.emitStmts(s.body);
+  } finally {
+    emitter.currentSplitPiece = previous;
+  }
+  const endedWithJump = endsWithJump(s.body);
+  const scope = emitter.scopes.pop()!;
+  if (!endedWithJump) emitter.releaseScope(scope);
+  emitter.jumpTargets.pop();
+  B.br(lu);
+  B.startBlock(lu);
+  if (s.update) emitter.emitStmt(s.update);
+  emitter.emitWorkerLoopCheck(workerBudget);
+  B.br(lc);
+  B.startBlock(le);
+  const initScope = emitter.scopes.pop()!;
+  emitter.releaseScope(initScope);
+}
+
 export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
   const B = emitter.B;
   emitter.frames.push([]);
@@ -139,6 +202,19 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         break;
       }
       const b = emitter.binding(s.localId);
+      // A piece of a streamed split's indexed loop: the cursor's +1 moves
+      // into this local, which the iteration's scope releases.
+      if (s.init && emitter.indexedSplitPieces.has(s.localId)) {
+        const piece = emitter.currentSplitPiece;
+        if (piece === null || b.kind !== "local")
+          throw new InternalCompilerError("llvm emitter bug: split piece outside its loop");
+        B.line(`store ptr ${piece}, ptr ${b.slot}`);
+        if (isRefCounted(b.type)) {
+          emitter.scopes[emitter.scopes.length - 1]!.push({ slot: b.slot, type: b.type });
+          emitter.noteLastUseMove(s, b);
+        }
+        break;
+      }
       // A binding whose captures copy its value (value-captures.ts) owns
       // that value like the box it replaces did: closures created later
       // read the slot, so it takes none of the borrowed forms below.
@@ -189,6 +265,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (split) {
         const snapshot = storeSplitSnapshot(emitter, emitSplitSnapshot(emitter, split));
         emitter.storedSplits.set(s.localId, snapshot);
+        // `.length` is the piece count of the immutable snapshots; compute
+        // it at most once per declaration.
+        const lengthSlot = B.slot();
+        B.entryAllocas.push(`${lengthSlot} = alloca double`);
+        B.line(`store double 0x7FF8000000000000, ptr ${lengthSlot}`);
+        emitter.splitLengthSlots.set(s.localId, lengthSlot);
         emitter.scopes[emitter.scopes.length - 1]!.push(
           { slot: snapshot.sourceSlot, type: STRING },
           { slot: snapshot.separatorSlot, type: STRING },
@@ -1276,6 +1358,11 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       const callbacks = callbackVersionBindings(emitter, s);
       if (callbacks) {
         emitCallbackVersionedLoop(emitter, s, callbacks);
+        break;
+      }
+      const indexedSplit = emitter.indexedSplitLoops.get(s);
+      if (indexedSplit) {
+        emitIndexedSplitLoop(emitter, s, indexedSplit);
         break;
       }
       // The init's scope wraps the whole loop (break/continue must NOT
@@ -3626,18 +3713,6 @@ export function emitStringSelfConcatAssign(
   const right = mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix])[0]!;
   const b = emitter.binding(localId);
   const B = emitter.B;
-  // The length check runs before the binding's reference goes (the unlink
-  // below is what lets the concat write in place): a result past Node's
-  // maximum string length throws its RangeError with the binding unchanged.
-  let slots: MixedConcatSlots | null = null;
-  if (charCode !== null) {
-    emitConcatAddCheck(emitter, snapshot.name);
-  } else if (right === null) {
-    slots = emitMixedConcatInputs(emitter, inputs);
-    emitMixedConcatCheck(emitter, snapshot.name, slots);
-  } else {
-    emitConcatCheck(emitter, snapshot.name, right.name);
-  }
   if (b.kind === "boxed") {
     // set_ref(NULL) unlinks then releases the binding's post-suffix value.
     emitter.boxSet(emitter.loadBox(b.slot), b.type, "null");
@@ -3658,7 +3733,7 @@ export function emitStringSelfConcatAssign(
       `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${snapshot.name}, double ${charCode.name})`,
     );
   } else if (right === null) {
-    raw = emitMixedConcatCall(emitter, snapshot.name, slots!);
+    raw = emitMixedConcat(emitter, snapshot.name, inputs);
   } else {
     emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
     raw = B.tmp();
@@ -3678,8 +3753,6 @@ export function emitStringSelfConcatAssign(
     if (b.kind === "boxed") emitter.boxSet(emitter.loadBox(b.slot), b.type, result.name);
     else B.line(`store ptr ${result.name}, ptr ${b.slot}`);
   }
-  // The binding owns the result before the mixed concat's pending check runs.
-  if (slots !== null) emitter.emitPendingCheck();
   return result;
 }
 

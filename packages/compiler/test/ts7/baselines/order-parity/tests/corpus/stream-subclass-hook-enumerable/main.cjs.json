@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-subclass-hook-enumerable/main.cjs"
+ ],
+ "diags": []
+}

@@ -254,6 +254,31 @@ export type FieldTarget =
       missNaN?: true;
     }
   | { container: "accessor"; obj: IrExpr; className: string; field: string; fieldType: IrType }
+  // A STATIC accessor named through its own class (`C.x`, or `this.x` in a
+  // static member; staticAccessorFieldTarget): reads call the getter and
+  // writes the setter with that class as the receiver — fieldType is the
+  // setter's parameter type, the type an in-place update stores. `obj` is a
+  // placeholder for the target-saving paths (there is no receiver value).
+  | {
+      container: "staticAccessor";
+      obj: IrExpr;
+      className: string;
+      field: string;
+      fieldType: IrType;
+    }
+  // A class member of a UNION receiver (`A | B` where every arm declares the
+  // member as a field or an accessor): the write dispatches on the union's
+  // tag and each arm's own field or setter takes the value, as Node's
+  // [[Set]] walks the receiver it has. `fieldType` is the one type the arms
+  // agree on; `arms` carries each arm's narrowed type for the dispatch.
+  | {
+      container: "unionMember";
+      obj: IrExpr;
+      unionId: string;
+      field: string;
+      fieldType: IrType;
+      arms: readonly { tag: number; type: IrType & { kind: "object" } }[];
+    }
   // A RECORD accessor property (an object-literal `get x()`/`set x(v)` —
   // the shape carries %get:/%set: closure slots): reads call the getter
   // closure, writes the setter; fieldType is the property's one value type
@@ -4342,6 +4367,113 @@ export function namedCaptureGroupsOfPattern(
   return groups;
 }
 
+/** The folded length past which a pattern is left to run time: the fold only
+ * pays for itself on the small patterns a program actually spells, and a
+ * huge folded string makes the compiler do the engine's work for nothing. */
+const MAX_FOLDED_STRING_LENGTH = 1 << 16;
+
+/** The most nodes one fold may visit. Repeated const references multiply the
+ * same subexpression, so a short source could otherwise ask for exponential
+ * work; past the budget the pattern is left to run time like any other. */
+const MAX_FOLD_VISITS = 1 << 14;
+
+/** Per-lowering memo of folded const initializers: the same binding is
+ * re-expanded at every reference, and a doubling chain would otherwise
+ * refold its whole prefix each time. Successful folds only — a null can be a
+ * budget answer from one call site, while the string itself is intrinsic.
+ * It lives on the Lowerer so that typing a map by the class does not make
+ * the class a dynamic value in the compiler's own build. */
+function staticStringMemoOf(lowerer: Lowerer): Map<ts.Node, string> {
+  return lowerer.staticStringMemos;
+}
+
+interface FoldBudget {
+  visits: number;
+}
+
+/** The string an expression evaluates to, when the compiler can fold it: a
+ * string literal, a template (cooked, or raw under `String.raw`), a `+`
+ * concatenation, or a const binding of one of those. Null otherwise. The
+ * fold follows const initializers one hop at a time, with a depth bound so a
+ * cycle of consts answers null instead of recursing, a memo so a shared
+ * binding unfolds once, and a length cap so a pattern too large to be worth
+ * folding falls back to the runtime RegExp. */
+export function staticStringOf(
+  lowerer: Lowerer,
+  e: ts.Expression,
+  depth = 0,
+  budget: FoldBudget = { visits: 0 },
+): string | null {
+  if (depth > 12) return null;
+  if (++budget.visits > MAX_FOLD_VISITS) return null;
+  let expr = e;
+  for (;;) {
+    if (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)) {
+      expr = expr.expression;
+      continue;
+    }
+    break;
+  }
+  const next = (child: ts.Expression): string | null =>
+    staticStringOf(lowerer, child, depth + 1, budget);
+  const capped = (value: string): string | null =>
+    value.length > MAX_FOLDED_STRING_LENGTH ? null : value;
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr))
+    return capped(expr.text);
+  if (ts.isTemplateExpression(expr)) {
+    let out = expr.head.text;
+    for (const span of expr.templateSpans.nodes) {
+      const value = next(span.expression);
+      if (value === null) return null;
+      out += value + span.literal.text;
+      if (out.length > MAX_FOLDED_STRING_LENGTH) return null;
+    }
+    return out;
+  }
+  if (ts.isTaggedTemplateExpression(expr)) {
+    const tag = expr.tag;
+    if (
+      ts.isPropertyAccessExpression(tag) &&
+      ts.isIdentifier(tag.expression) &&
+      tag.expression.text === "String" &&
+      lowerer.isStdlibGlobal(tag.expression, "String") &&
+      tag.name.text === "raw"
+    ) {
+      const template = expr.template;
+      if (ts.isNoSubstitutionTemplateLiteral(template)) return capped(templateRawTextOf(template));
+      if (ts.isTemplateExpression(template)) {
+        let out = templateRawTextOf(template.head);
+        for (const span of template.templateSpans.nodes) {
+          const value = next(span.expression);
+          if (value === null) return null;
+          out += value + templateRawTextOf(span.literal);
+          if (out.length > MAX_FOLDED_STRING_LENGTH) return null;
+        }
+        return out;
+      }
+    }
+    return null;
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = next(expr.left);
+    if (left === null) return null;
+    const right = next(expr.right);
+    if (right === null) return null;
+    return capped(left + right);
+  }
+  if (ts.isIdentifier(expr)) {
+    const init = constInitializerOf(lowerer, expr);
+    if (init === null) return null;
+    const memo = staticStringMemoOf(lowerer);
+    const cached = memo.get(init);
+    if (cached !== undefined) return cached;
+    const folded = next(init);
+    if (folded !== null) memo.set(init, folded);
+    return folded;
+  }
+  return null;
+}
+
 /** The statically-known regex PATTERN behind an expression: a regex
  * literal, a const local initialized with one (the crypto.js
  * `const regexp = /(?<m>\d+)/` shape), or `new RegExp("...")` over a
@@ -4366,11 +4498,9 @@ export function staticRegexPatternOf(lowerer: Lowerer, e: ts.Expression): string
     expr.expression.text === "RegExp" &&
     lowerer.isStdlibGlobal(expr.expression, "RegExp") &&
     expr.arguments !== undefined &&
-    expr.arguments.nodes.length >= 1 &&
-    (ts.isStringLiteral(expr.arguments.nodes[0]!) ||
-      ts.isNoSubstitutionTemplateLiteral(expr.arguments.nodes[0]!))
+    expr.arguments.nodes.length >= 1
   ) {
-    return (expr.arguments.nodes[0] as ts.StringLiteral | ts.NoSubstitutionTemplateLiteral).text;
+    return staticStringOf(lowerer, expr.arguments.nodes[0]!);
   }
   if (ts.isIdentifier(expr)) {
     const init = constInitializerOf(lowerer, expr);
@@ -4579,6 +4709,10 @@ export function representedClassFieldTarget(
   const objectArms = arms as (IrType & { kind: "object" })[];
   const objectType = objectArms.length === 1 ? objectArms[0]! : null;
   if (objectType) return classFieldTarget(lowerer, receiverNode, objectType, fieldName, value);
+  if (value.type.kind === "union") {
+    const member = unionClassMemberTarget(lowerer, fieldName, value);
+    if (member) return member;
+  }
   // Several class arms: every arm's instance holds its nearest common
   // base's layout, so a field that base declares is one slot in all of
   // them. Write through the value upcast to the base (classFieldTarget's
@@ -4599,6 +4733,50 @@ export function representedClassFieldTarget(
       );
   }
   return null;
+}
+
+/** A member every non-unit class arm of a union declares as a data field or
+ * a get/set accessor, all with one type: the write dispatches on the
+ * union's tag and the arm's own slot or setter takes the value, and a read
+ * answers that arm's slot or getter. Null when an arm lacks the member as a
+ * writable slot or accessor, or the arms disagree on its type. */
+function unionClassMemberTarget(
+  lowerer: Lowerer,
+  fieldName: string,
+  value: IrExpr,
+): FieldTarget | null {
+  if (value.type.kind !== "union") return null;
+  const unionId = value.type.unionId;
+  const def = lowerer.unions.get(unionId);
+  if (!def || def.arms.length < 2) return null;
+  const arms: { tag: number; type: IrType & { kind: "object" } }[] = [];
+  let common: IrType | null = null;
+  let anyAccessor = false;
+  for (let tag = 0; tag < def.arms.length; tag++) {
+    const arm = def.arms[tag]!;
+    if (arm.kind !== "object") return null;
+    const info = lowerer.classes.get(arm.className) ?? lowerer.flushDeferredClass(arm.className);
+    if (!info) return null;
+    const slot = info.fields.get(fieldName);
+    const setter = slot === undefined ? lowerer.findMethodOn(info, `set:${fieldName}`) : undefined;
+    const fieldType = slot ?? setter?.sig.params[0]?.type;
+    if (fieldType === undefined || fieldType.kind === "void" || isUnitType(fieldType)) return null;
+    if (setter) anyAccessor = true;
+    if (common !== null && !typeEquals(common, fieldType)) return null;
+    common = fieldType;
+    arms.push({ tag, type: arm });
+  }
+  // Field-only unions keep their common-base slot lowering (identical IR);
+  // a union that answers through an accessor needs the per-arm dispatch.
+  if (common === null || !anyAccessor) return null;
+  return {
+    container: "unionMember",
+    obj: value,
+    unionId,
+    field: fieldName,
+    fieldType: common,
+    arms,
+  };
 }
 
 /** A STATICALLY-RESOLVABLE unique-symbol key: an identifier whose value

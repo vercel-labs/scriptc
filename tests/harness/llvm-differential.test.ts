@@ -120,7 +120,7 @@ function requiresIcu(file: string): boolean {
  * does not finish on macOS (it aborts while exiting), so there is no
  * reference output for the LLVM-built program to match. */
 function skipsDarwin(file: string): boolean {
-  return directiveHead(file).some((l) => /^\/\/ @skip-darwin\s*$/.test(l));
+  return directiveHead(file).some((l) => /^\/\/ @skip-darwin\b/.test(l));
 }
 
 async function runBinary(

@@ -653,7 +653,38 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
         }
         continue;
       }
+#ifdef SCR_JS_OBJECT_MODEL
+      /* A listed buffer: Node refuses a shared one as invalid and a
+       * detached one as untransferable. */
+      if (scr_shared_array_buffer_is(item)) {
+        scr_dyn_release(own);
+        scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
+        return NULL;
+      }
+      if (item && scr_array_buffer_is(item)) {
+        if (!scr_bytes_view_usable((const ScrBytes *)item->v.handle.ptr)) {
+          scr_dyn_release(own);
+          scr_throw_domex("DataCloneError", "Cannot transfer object of unsupported type.");
+          return NULL;
+        }
+        /* One buffer listed twice is a duplicate, as a MessagePort is:
+         * Node rejects the list before it detaches or sends anything. */
+        for (size_t j = 0; j < i; j++) {
+          const ScrDyn *earlier = value->v.arr.items[j];
+          if (earlier && scr_array_buffer_is(earlier) &&
+              earlier->v.handle.ptr == item->v.handle.ptr) {
+            scr_dyn_release(own);
+            scr_throw_domex("DataCloneError", "Transfer list contains duplicate ArrayBuffer");
+            return NULL;
+          }
+        }
+        continue;
+      }
+#else
+      /* Without the buffer unit a listed buffer cannot be detached; the
+       * encoder refuses the list by name, as before this change. */
       if (scr_array_buffer_is(item) || scr_shared_array_buffer_is(item)) continue;
+#endif
       scr_dyn_release(own);
       scr_throw_domex("DataCloneError", "Found invalid value in transferList.");
       return NULL;

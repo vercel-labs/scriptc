@@ -52,10 +52,12 @@ function context() {
     shareHelper: () => {},
     subclassLinks: 0,
     constructedClassCount: () => -1,
+    hasNodeIslands: () => false,
     diags: [],
     prototypeMethodAccesses: new Map(),
     protocolDispatches: new Map(),
     classMethodValueSelections: new Map(),
+    ownFieldBagFamilies: new Set(),
     isSubclassOf: () => false,
     nodeAtLoc: () => null,
   } as unknown as Lowerer;

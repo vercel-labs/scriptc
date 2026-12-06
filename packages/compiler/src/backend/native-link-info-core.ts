@@ -34,6 +34,8 @@ export interface NativeLinkFeatures {
   /** fs.Utf8Stream: scr_fs_utf8_stream.c, the buffered file writer. */
   fsUtf8Stream?: boolean;
   fetch: boolean;
+  /** The URLPattern global: scr_urlpattern.c. */
+  urlPattern?: boolean;
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
   webSocket?: boolean;
   eventTarget?: boolean;
@@ -113,10 +115,11 @@ export interface NativeLinkFeatures {
    * message keeps the default scr_http.o and does not link the stream. */
   httpBodyIter?: boolean;
   /** assert.ifError needs the inspect unit's scr_insp_dyn entry: links the
-   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose constructor
-   * installs it. Absent for every other program, so a program that only
-   * logs records keeps the default inspect object, whose constructor-free
-   * build drops the dyn renderer and the dyn tier with it. */
+   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, which main() installs by
+   * calling scr_inspect_install(). Absent for every other program, so a
+   * program that only logs records keeps the default inspect object, whose
+   * build without the table drops the dyn renderer and the dyn tier with
+   * it. */
   assertIfErrorDyn?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
@@ -216,6 +219,10 @@ export interface NativeLinkFeatures {
   /** A partial record assertion to a type whose values may be frozen
    * compiles scr_record_view_frozen.c; absent (false) otherwise. */
   recordViewFrozen?: boolean;
+  /** A program that can register a rejection listener: the compiler emits
+   * scr_rjh_owed_install() so the owed queue is linked. Absent (false)
+   * otherwise. */
+  rejectionEvents?: boolean;
   /** A generator that binds its parameters at the call: scr_gen_bind.c.
    * Absent (false) for programs without one. */
   genBind?: boolean;
@@ -530,6 +537,9 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // fetch's HTTP/1 client and its body streams ride the same IncomingMessage
   // bridge as http's, so fetch links http (and, through it, stream).
   { feature: "fetch", requires: ["emitter", "symbol", "http"] },
+  // scr_urlpattern.c compiles each component pattern through the regex
+  // engine (scr_regex.c) at construction, as the standard requires.
+  { feature: "urlPattern", requires: ["regex"] },
   // scr_websocket.c dials through scr_net.c and sc_http.c's client, wraps
   // wss connections with scr_tls.c, and dispatches its events through
   // scr_event_target.c (with the emitter and symbol units that unit needs).
@@ -576,6 +586,13 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // would select them, so the requirement is stated here.
   { feature: "webStreams", requires: ["dynAsync", "dynInvoke"] },
   { feature: "fsOpenAsBlob", requires: ["fileHandle", "dynAsync"] },
+  // scr_cipher.c and scr_ecdh.c format their argument and encoding errors
+  // through scr_crypto_args.h's ca_throw_formatted, which renders numbers and
+  // values with the inspect unit. The typed ECDH methods also fall back to
+  // the checked dispatch for an island-backed value, which lives in the
+  // dyn-invoke unit.
+  { feature: "cipher", requires: ["inspect"] },
+  { feature: "ecdh", requires: ["inspect", "dynInvoke"] },
 ];
 
 /** Turns on, in `features`, every feature that one of its features

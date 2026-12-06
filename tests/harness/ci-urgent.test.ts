@@ -64,3 +64,11 @@ test("the urgent gate samples two shards and runs the twenty darwin contracts", 
   expect(plan.corpus.args).toEqual(["test", "--passWithNoTests", ...darwinFiles]);
   expect(plan.side).toEqual([]);
 });
+
+test("removing the label reruns CI, and a stale urgent verdict fails", () => {
+  const text = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  expect(text).toContain("types: [opened, synchronize, reopened, labeled, unlabeled]");
+  const verdict = jobs["test"]!.steps!.find((step) => step.run?.includes("MODE=urgent"))!.run!;
+  expect(verdict).toContain("/labels");
+  expect(verdict).toContain("release:urgent is no longer set");
+});

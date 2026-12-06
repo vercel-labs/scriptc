@@ -11,7 +11,7 @@ on:
   # request starts a run for the new tier, and the next push keeps it while the label stays. Pull requests target
   # canary during development and main for a release; stacked layers target their lower pull request's branch.
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   # A merge queue group: the tree that would become main or canary, tested before it does. It runs the fast gate:
   # the plain shards, code quality and the TypeScript baselines. The global lanes run on the push to the branch.
   merge_group:
@@ -2360,6 +2360,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: All lanes green
         id: lanes
@@ -2378,6 +2381,13 @@ jobs:
               if [ "${{ needs.validation_scope.outputs.tier }}" = urgent ]; then MODE=urgent; fi
               if [ "${{ needs.lanes.outputs.queue }}" = true ]; then MODE=queue; fi
               if [ "${{ needs.lanes.outputs.post }}" = true ]; then MODE=post; fi
+              if [ "$MODE" = urgent ] && [ "${SCRIPTC_URGENT_LABEL_CHECK:-1}" = 1 ]; then
+                # Removing release:urgent starts a new, full run; a stale urgent run must not keep the required
+                # check green after the label is gone. Tests set SCRIPTC_URGENT_LABEL_CHECK=0 to skip the lookup.
+                gh api "repos/$GITHUB_REPOSITORY/issues/${{ github.event.pull_request.number }}/labels" \
+                  --jq '.[].name' | grep -qx 'release:urgent' || {
+                  echo "release:urgent is no longer set; this urgent verdict is stale"; exit 1; }
+              fi
               case "$MODE" in
                 canary)
                   # Canary's lighter tier: the fast PR jobs plus the compiler source-rule and snapshot tests. The

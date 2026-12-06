@@ -435,9 +435,14 @@ function runGate(
         field === "result"
           ? needs[name]!.result
           : (needs[name]!.outputs as Record<string, string>)[field.slice("outputs.".length)]!,
-    );
+    )
+    .replace(/\$\{\{ github\.event\.pull_request\.number \}\}/g, "1");
   expect(script).not.toContain("${{");
-  return spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], { encoding: "utf8" });
+  return spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    encoding: "utf8",
+    // The urgent verdict's label freshness lookup is exercised in production; here it would call GitHub.
+    env: { ...process.env, SCRIPTC_URGENT_LABEL_CHECK: "0" },
+  });
 }
 
 test("the fast tier needs no gate on the default branch, and other events never take it", () => {

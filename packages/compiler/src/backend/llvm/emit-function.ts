@@ -672,8 +672,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const positions = emitter.framePositionsOf(fn);
   // A module's top-level code (its `%init.<n>`) keeps a frame when its
   // positions are recorded: Node prints that frame for a stack captured at
-  // module scope.
-  const initFrame = emitter.stackPositions && fn.name.startsWith("%init.");
+  // module scope. A generated init chunk keeps no frame of its own: it is
+  // not a JavaScript call, so the initializer's frame names the chunk call
+  // instead of adding a nonexistent frame to captured stacks.
+  const initFrame =
+    emitter.stackPositions && fn.name.startsWith("%init.") && !fn.name.includes("%chunk");
   if (
     emitter.stackTraces &&
     !emitter.wasi &&

@@ -4309,12 +4309,15 @@ export class LlEmitter {
    * cover what has no source name: class members, and a module's top-level
    * code (its `%init.<n>`), which prints no function name. Generated
    * helpers stay without a frame, so their statements leave the position
-   * of the statement that was lowered through them. */
+   * of the statement that was lowered through them. Module-init chunks are
+   * such helpers: their caller's module frame is the only frame a capture
+   * may show for them. */
   framePositionsOf(fn: IrFunction): FramePositions | null {
     const debug = this.debug;
     if (!this.positionedFrames || debug === null) return null;
     if (this.frameAnchors.has(fn.name)) return null;
     if (this.frameCaptures.constructors.has(fn.name)) return null;
+    if (fn.name.startsWith("%init.") && fn.name.includes("%chunk")) return null;
     const name = this.frameNameOf(fn);
     if (name === undefined && !fn.name.startsWith("%init.")) return null;
     const sourcePathMap = this.sourcePathMap;

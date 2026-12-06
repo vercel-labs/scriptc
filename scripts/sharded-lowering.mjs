@@ -13,11 +13,14 @@
  * --stride and --offset sample the corpus entries in name order. An --entry
  * (repeatable) is compiled beside the corpus ones, so a checkout outside the
  * repository (a large project) runs with --entry <file.ts>. Needs a built
- * compiler (pnpm build). Without --out it writes into a private per-run
- * directory under the system temp dir; results.json is created exclusively,
- * so an existing file (or a symlink) is refused rather than written through.
- * Prints the programs whose texts differ or that build in one mode only, and
- * exits with status 1 then. */
+ * compiler (pnpm build). Every path the compiler opens belongs to a private
+ * per-run directory created with mkdtemp (inside --out when given, else under
+ * the system temp dir); a shared or pre-created --out has no path this run
+ * opens, so another local user cannot replace one with a symlink while a
+ * compile runs. results.json is created exclusively, so an existing file (or
+ * a symlink) is refused rather than written through. Prints the programs
+ * whose texts differ or that build in one mode only, and exits with status 1
+ * then. */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -33,7 +36,10 @@ if (process.argv[2] === "--child") {
   const [, , , entry, outPath, shards] = process.argv;
   if (shards !== "1") process.env["SCRIPTC_LOWER_SHARDS"] = shards;
   const { compile } = await import(pathToFileURL(join(dist, "index.js")).href);
-  const outDir = join(tmpdir(), `scriptc-sharded-lowering-${process.pid}`);
+  // A private intermediate directory, like the run's output directory: a
+  // predictable name under the shared temp dir is something another local
+  // user can create first.
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-sharded-lowering-"));
   try {
     const result = await compile(entry, {
       outDir,
@@ -71,13 +77,12 @@ async function main() {
       throw new Error(`--shards takes shard counts from 2 to 64, not ${JSON.stringify(text)}`);
     return count;
   });
-  // A private directory per run when no --out is given: a fixed shared path
-  // under the temp dir is something another local user can create first.
-  const out =
-    values.out === undefined
-      ? mkdtempSync(join(tmpdir(), "scriptc-sharded-"))
-      : resolve(values.out);
-  mkdirSync(out, { recursive: true });
+  // Every compiler-written path lives in a private directory created for this
+  // run: mkdtemp makes it unpredictable and 0700, whether it is under the
+  // system temp dir or inside a shared --out directory.
+  const base = values.out === undefined ? tmpdir() : resolve(values.out);
+  mkdirSync(base, { recursive: true });
+  const out = mkdtempSync(join(base, "scriptc-sharded-"));
   const corpus = join(root, "tests/corpus");
   const sampled =
     values.entry.length > 0
@@ -130,17 +135,14 @@ async function main() {
       // files, so concurrent jobs overwrote each other's IR.
       const relative = entry.startsWith(corpus + "/") ? entry.slice(corpus.length + 1) : entry;
       const name = `${relative.replace(/[\\/]+/g, "__").replace(/[^A-Za-z0-9._-]/g, "_")}-${createHash("sha256").update(relative).digest("hex").slice(0, 12)}`;
+      // The paths are inside this run's private directory, so no local user
+      // can create them (or a symlink) before the compiler opens them.
       const paths = new Map([["1", join(out, `${name}.plain.ir.json`)]]);
-      // Unlink a path a previous run (or another user) left before the
-      // compiler writes it: unlinking removes a symlink rather than
-      // following it.
-      rmSync(paths.get("1"), { force: true });
       const plain = await child(entry, paths.get("1"), "1");
       const runs = [];
       for (const count of shardCounts) {
         const path = join(out, `${name}.shards-${count}.ir.json`);
         paths.set(String(count), path);
-        rmSync(path, { force: true });
         runs.push({ count, result: await child(entry, path, String(count)) });
       }
       const result = {

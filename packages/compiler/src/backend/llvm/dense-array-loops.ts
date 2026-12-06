@@ -301,50 +301,95 @@ function missingArmStore(
 }
 
 /** Whether a limit-bounded loop can only keep or extend the hole-free
- * prefixes it indexes: element reads and stores and `length`/`getNumber`
- * are allowed, but no length or slot deletion, no array method, indirect
- * call or constructor may run, and no undefined store may land. A checked
- * store at an uncovered index may grow an array, but the indices the entry
- * test covers stay present, and the loop's bound is a stable value rather
- * than any array's length. */
+ * prefixes it indexes. This is an allowlist: only expressions and statements
+ * proven to run no user code are accepted. Element reads and stores and
+ * `length`/`getNumber` are allowed; any other operation — a method, indirect
+ * or virtual call, constructor, field write, length or slot deletion, or an
+ * IR kind this list does not know — invalidates the proof, so a later kind
+ * cannot slip through. A checked store at an uncovered index may grow an
+ * array, but the indices the entry test covers stay present, and the loop's
+ * bound is a stable value rather than any array's length. */
 function preservesPrefixStability(nodes: readonly (IrExpr | IrStmt)[]): boolean {
   const expr = (e: IrExpr): boolean => {
     switch (e.kind) {
+      case "numLit":
+      case "strLit":
+      case "boolLit":
+      case "unitLit":
+      case "varRef":
+      case "closure":
+      case "incDec":
+        return true;
+      case "assignExpr":
+        return expr(e.value);
+      case "fieldGet":
+        // A getter is a call into user code; only a data field is a read.
+        return !e.field.startsWith("%get:") && expr(e.obj);
+      case "recordGet":
+        return expr(e.obj);
       case "arrayGet":
       case "arrayState":
       case "arrayHas":
-        // A read of any array, including another name for this one, only
-        // observes the prefix.
-        return expr(e.index);
+        return expr(e.arr) && expr(e.index);
       case "arrIntrinsic":
-        if (e.method === "length" || e.method === "getNumber") return e.args.every(expr);
-        // Any other method may resize, move or clear storage, run a callback,
-        // or reach the guarded array through an alias this proof cannot
-        // follow. The ordinary copy keeps every check.
-        return false;
+        return (
+          (e.method === "length" || e.method === "getNumber") &&
+          expr(e.receiver) &&
+          e.args.every(expr)
+        );
+      case "bytesIntrinsic":
+        return (
+          (e.method === "get" || e.method === "length" || e.method === "byteLength") &&
+          expr(e.receiver) &&
+          e.args.every(expr)
+        );
       case "call":
         if (e.callee.startsWith("%union.narrow.")) return e.args.every(expr);
         return e.callee.startsWith("%arr.idxOr.") && e.args.length === 2 && e.args.every(expr);
-      case "dynCall":
-      case "callValue":
-      case "virtualCall":
-      // An indirect or virtual call, an FFI call or a constructor may run
-      // arbitrary user code, including a callback that shrinks an array it
-      // was handed or reaches through a global.
-      case "ffiCall":
-      case "new":
-      case "newValue":
-      case "newPromise":
-        return false;
       case "libCall":
         if (e.fn === "error.nodeThrow" || isBorrowSafeMath(e.fn)) return e.args.every(expr);
         return false;
-      default:
+      case "bin":
+      case "unary":
+      case "toBool":
+      case "logical":
+      case "ternary":
+      case "nullish":
+      case "strEq":
+      case "strCmp":
+      case "strConcat":
+      case "unionNarrow":
+      case "unionIsTag":
+      case "unionDisc":
+      case "unionWrap":
+      case "upcast":
+      case "downcast":
+      case "instanceOf":
+      case "seqExpr":
         return everyExprChild(e, expr, stmt);
+      default:
+        // dynInvoke, dynCall, callValue, virtualCall, ffiCall, constructors,
+        // generic intrinsics, toString and every future kind: an effect.
+        return false;
     }
   };
   const stmt = (s: IrStmt): boolean => {
     switch (s.kind) {
+      case "varDecl":
+        return s.init === null || expr(s.init);
+      case "assign":
+        return expr(s.value);
+      case "exprStmt":
+        return expr(s.expr);
+      case "block":
+      case "if":
+      case "for":
+      case "while":
+      case "doWhile":
+      case "break":
+      case "continue":
+      case "return":
+        return everyStmtChild(s, expr, stmt);
       case "arraySet":
         // A defined value never removes a present element; if another name
         // for this array receives it, it can only keep or extend the prefix.
@@ -355,18 +400,9 @@ function preservesPrefixStability(nodes: readonly (IrExpr | IrStmt)[]): boolean 
         // Live undefined stores disqualify their array (mayStoreUndefined);
         // one that reaches here is the dead missing arm of a proven read.
         return expr(s.index);
-      case "arraySetLength":
-      case "arrayDelete":
-        // Any length write or slot deletion can shrink the hole-free prefix,
-        // including one through another binding; the entry-time proof no
-        // longer holds.
-        return false;
-      case "assign":
-        return expr(s.value);
-      case "varDecl":
-        return s.init === null || expr(s.init);
       default:
-        return everyStmtChild(s, expr, stmt);
+        // arraySetLength, arrayDelete, field writes and every unknown kind.
+        return false;
     }
   };
   return nodes.every((node) => ("type" in node ? expr(node as IrExpr) : stmt(node as IrStmt)));

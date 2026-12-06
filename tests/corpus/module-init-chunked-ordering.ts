@@ -1,3 +1,5 @@
+import { getCallSites } from "node:util";
+
 // A module initializer large enough to split into chunk functions
 // (more than 1024 IR statements in its statement region). The
 // accumulation order and the closures' reads of module bindings
@@ -1213,4 +1215,6 @@ for (let i = 1; i < order.length; i++) {
   if (order[i]! < order[i - 1]!) throw new Error("chunk order violated at " + i);
 }
 if (order.length !== 600) throw new Error("lost statements: " + order.length);
+const moduleSite = getCallSites(1)[0]!;
+console.log("module-site", moduleSite.lineNumber, moduleSite.column, moduleSite.functionName === "");
 console.log(acc, order[order.length - 1], closure0(), closure240(), closure480());

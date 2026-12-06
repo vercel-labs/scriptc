@@ -12,6 +12,13 @@ import type { IrStmt, SrcLoc } from "../../ir/ir.js";
 import { everyStmtChild } from "../../ir/traverse.js";
 import type { SourcePosition } from "../source-locations.js";
 
+/** Whether `name` is a generated module-initializer chunk. Chunks are
+ * transparent helpers: they push no frame of their own, and their position
+ * stores update the initializer frame that called them. */
+export function isModuleInitChunk(name: string): boolean {
+  return name.startsWith("%init.") && name.includes("%chunk");
+}
+
 /** The frame line of a function that stores no positions. */
 export function frameText(sourceName: string, file: string): string {
   return `    at ${sourceName} (${file})`;

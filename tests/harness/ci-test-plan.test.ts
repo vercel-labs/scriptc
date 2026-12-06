@@ -436,7 +436,7 @@ test("CI reports failures after running every scheduled suite", async () => {
   expect(seen.sort()).toEqual([plan.corpus, ...plan.side].map((task) => task.name).sort());
 });
 
-test.for([1, 2, 3])("the darwin suite retains every darwin file with %i shards", (count) => {
+test.for([1, 2, 3, 6])("the darwin suite retains every darwin file with %i shards", (count) => {
   for (const flavor of ["plain", "san"]) {
     const plans = Array.from({ length: count }, (_, index) =>
       ciTestPlan({ shard: `${index + 1}/${count}`, flavor, suite: "darwin" }),
@@ -591,7 +591,7 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
   expect(macos["runs-on"]).toBe("macos-15");
   expect(macos.needs).toContain("native_macos");
   // Pull requests and manual runs with macos_suite set to darwin run the darwin
-  // suite in three slices; the nightly sweep and other manual runs run the
+  // suite in six slices; the nightly sweep and other manual runs run the
   // complete suite in ten.
   for (const [event, macosSuite, full] of [
     ["pull_request", null, false],
@@ -602,10 +602,10 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
     const context = { event, macosSuite };
     const label = `${event} ${macosSuite}`;
     expect(expand(String(macos.strategy.matrix.shard), context), label).toEqual(
-      full ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] : [1, 2, 3],
+      full ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] : [1, 2, 3, 4, 5, 6],
     );
     expect(expand(macos.env["SCRIPTC_TEST_SHARD"]!, context), label).toBe(
-      full ? "{shard}/10" : "{shard}/3",
+      full ? "{shard}/10" : "{shard}/6",
     );
     expect(expand(macos.env["SCRIPTC_CI_SUITE"]!, context), label).toBe(full ? "full" : "darwin");
   }

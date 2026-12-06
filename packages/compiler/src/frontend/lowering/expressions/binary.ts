@@ -4783,14 +4783,12 @@ function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
     break;
   }
   if (ts.isPropertyAccessExpression(expr)) {
-    // An optional read can be absent at run time whatever its type says.
-    if (expr.questionDotToken !== undefined) return true;
-    const symbol = lowerer.checker.getSymbolAtLocation(expr.name);
-    if (symbol === undefined) return true;
-    // Every value the property's declared type holds may still agree: then
-    // whichever value a closure wrote selects the same operand.
-    const declared = lowerer.checker.getTypeOfSymbol(symbol);
-    return !truthyValuesOnly(declared) && !falsyValuesOnly(declared);
+    // A member's declared type is not a guarantee: the program can write it
+    // through an untyped or `any`-typed alias, a callback, or a Proxy the
+    // checker does not follow, so a literal-only flow type is only the
+    // checker's narrowing. Only a binding that is a const or provably never
+    // written folds (an optional read can be absent at run time anyway).
+    return true;
   }
   // An element read's declared element type is not resolved here, so a
   // narrowed literal it selected is not trusted.
@@ -4798,19 +4796,21 @@ function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
   if (!ts.isIdentifier(expr)) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(expr);
   const declaration = symbol?.valueDeclaration;
-  if (symbol === undefined || declaration === undefined) return false;
-  if (ts.isVariableDeclaration(declaration)) {
-    const list = declaration.parent;
-    if (ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0) return false;
-  }
+  if (symbol === undefined || declaration === undefined) return true;
+  // A parameter's value comes from the caller, and an import's from another
+  // module: a file-local write scan cannot prove either away, and a caller
+  // can pass an out-of-type value through `any`. Only a variable the file
+  // itself initializes is a candidate.
+  if (!ts.isVariableDeclaration(declaration)) return true;
+  const list = declaration.parent;
+  if (ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0) return false;
   // A binding nothing writes keeps its initializer's type.
   if (bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration)) return false;
-  // Every value the DECLARED type holds may still agree (`let x: null |
-  // undefined`): then whichever value a closure wrote selects the same
-  // operand, and the flow's literal needs no trusting. A declared type with
-  // both truthy and falsy values (`boolean`, `number`) does not decide.
-  const declared = lowerer.checker.getTypeOfSymbol(symbol);
-  return !truthyValuesOnly(declared) && !falsyValuesOnly(declared);
+  // A mutable binding's DECLARED type is not a guarantee either: JavaScript
+  // can write it through an untyped alias the checker does not follow
+  // (`(x as any) = "v"`), so a literal-only flow type is only its current
+  // narrowing. Only consts and bindings nothing writes fold.
+  return true;
 }
 
 /** Whether EVERY value the checker gives `type` is truthy: `true`, a

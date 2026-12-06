@@ -65,7 +65,7 @@ console.log(zero && check());
   expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
 });
 
-test("a declared all-falsy type folds even when written later", async () => {
+test("a declared all-falsy type lowers through its union", async () => {
   const result = await compileSource(`
 let missing: null | undefined = null;
 const state = {
@@ -80,8 +80,8 @@ function check(): string {
 state.clear();
 console.log(missing && check());
 `);
-  // Both values the declared type holds select the left operand, so folding
-  // is sound however the callback wrote it.
+  // The operand is union-typed, so it takes the ordinary union lowering
+  // rather than the literal fold, and its runtime value decides the pair.
   expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
 });
 
@@ -108,7 +108,7 @@ if (gate.open === "yes") {
   expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
 });
 
-test("a member declared as the literal still folds", async () => {
+test("a member read does not fold on its literal flow type", async () => {
   const result = await compileSource(`
 const cfg: { readonly flag: true } = { flag: true };
 function check(): string {
@@ -117,7 +117,28 @@ function check(): string {
 }
 console.log(cfg.flag && check());
 `);
-  // The member's declared type is `true`, so no write inside the type can
-  // select the other operand.
-  expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+  // The declared type is `true`, but a callback can still write the member
+  // through an untyped or `any`-typed alias, so the flow type is not the
+  // value's type.
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
+});
+
+test("a member written through an any-cast does not fold the pair", async () => {
+  const result = await compileSource(`
+const gate: { readonly open: true } = { open: true };
+const close = (): void => {
+  (gate as { open: boolean }).open = false;
+};
+function audit(): { ok: true } {
+  console.log("audit ran");
+  return { ok: true };
+}
+close();
+console.log(gate.open && audit());
+`);
+  // close made the member false, so the program's value is the left
+  // operand. Folding on the declared/flow `true` would always call audit.
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
 });

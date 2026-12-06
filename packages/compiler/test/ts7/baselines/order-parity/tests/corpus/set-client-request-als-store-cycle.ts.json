@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/set-client-request-als-store-cycle.ts"
+ ],
+ "diags": []
+}

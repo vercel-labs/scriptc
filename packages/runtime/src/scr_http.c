@@ -4221,6 +4221,10 @@ typedef struct {
   struct ScrHttpClientReq *c; /* +1 */
   ScrClosure *listener;       /* +1 */
   bool destroyed;             /* ERR_STREAM_DESTROYED instead of WRITE_AFTER_END */
+  /* The AsyncLocalStorage context active when the write was queued (+1): the
+   * request's own snapshot is dropped at settle, but a callback queued from a
+   * 'close' listener must still run in the dispatching store. */
+  ScrAlsCtx *als;
 } ScrHttpWaeCb;
 
 static SCR_TL ScrHttpEmit *scr_http_emits = NULL;
@@ -4296,6 +4300,7 @@ static void scr_http_emit_release(ScrHttpEmit *e) {
   case SCR_HTTP_EMIT_CLIENT_WAE_CB: {
     ScrHttpWaeCb *p = (ScrHttpWaeCb *)e->h;
     scr_closure_release(p->listener);
+    scr_als_ctx_release(p->als);
     scr_http_client_release_internal(p->c);
     free(p);
     break;
@@ -4520,7 +4525,7 @@ static ScrAlsCtx *scr_http_emit_ctx(const ScrHttpEmit *e) {
   case SCR_HTTP_EMIT_REQ_ABORTED:
   case SCR_HTTP_EMIT_REQ_DESTROY_ERROR: return ((ScrHttpReq *)e->h)->als;
   case SCR_HTTP_EMIT_CLIENT_ERROR: return ((ScrHttpClientErr *)e->h)->als;
-  case SCR_HTTP_EMIT_CLIENT_WAE_CB: return scr_http_client_ctx(((ScrHttpWaeCb *)e->h)->c);
+  case SCR_HTTP_EMIT_CLIENT_WAE_CB: return ((ScrHttpWaeCb *)e->h)->als;
   default: return scr_http_client_ctx((struct ScrHttpClientReq *)e->h);
   }
 }
@@ -8214,6 +8219,20 @@ static void scr_http_client_settle(struct ScrHttpClientReq *c) {
   scr_net_ls_drop(&c->upgrade_ls);
   scr_net_ls_drop(&c->connect_ls);
   scr_http_client_unregister(c);
+  /* The settled request no longer needs to hold the response object: the
+   * user's own handle and any queued response emit keep it alive. Releasing
+   * it here breaks the Set -> request -> response -> snapshot -> store ->
+   * Set cycle the collector cannot see. */
+  if (c->res != NULL) {
+    scr_http_req_release(c->res);
+    c->res = NULL;
+  }
+  /* A settled request never dispatches another listener: the snapshot
+   * captured at construction is dropped with the listeners (the same cycle
+   * as the socket's settle — a Set holding the request, stored in a store
+   * reached through the request's own snapshot). */
+  scr_als_ctx_release(c->als);
+  c->als = NULL;
 }
 
 static void scr_http_client_queue_close(ScrHttpClientReq *c) {
@@ -12693,6 +12712,7 @@ static void scr_http_client_queue_late_write_cb(ScrHttpClientReq *c, const ScrDy
   p->c = scr_http_client_retain(c);
   p->listener = scr_dyn_listener_closure_err(callback);
   p->destroyed = false;
+  p->als = scr_als_capture();
   scr_http_emit_push(SCR_HTTP_EMIT_CLIENT_WAE_CB, p);
 }
 
@@ -12711,6 +12731,7 @@ bool scr_http_client_write_args(ScrHttpClientReq *c, const ScrDyn *chunk, const 
       p->c = scr_http_client_retain(c);
       p->listener = scr_dyn_listener_closure_err(callback);
       p->destroyed = true;
+      p->als = scr_als_capture();
       scr_http_emit_push(SCR_HTTP_EMIT_CLIENT_WAE_CB, p);
     } else {
       /* destroyed but not closed yet: settle answers it after 'close' */

@@ -8499,22 +8499,35 @@ export function lowerVarDecl(
         loc: locOf(decl),
       };
     }
+    // An OBJECT-LITERAL module binding a `new Proxy(binding, …)` uses as
+    // its target is the Proxy's own property table, not a typed record
+    // capsule. A function target keeps its closure type.
+    let proxyTargetLiteral: ts.ObjectLiteralExpression | null = null;
+    if (declSymbol !== undefined && lowerer.isNativeProxyTargetSymbol(declSymbol)) {
+      let source: ts.Expression = decl.initializer;
+      while (ts.isParenthesizedExpression(source)) source = source.expression;
+      if (ts.isObjectLiteralExpression(source)) proxyTargetLiteral = source;
+    }
+    const proxyTargetGlobal = proxyTargetLiteral !== null;
+    if (proxyTargetGlobal) g.type = DYN;
     const guardedRead = isGuardedRecordRead(lowerer, decl)
       ? lowerAbsenceProbe(lowerer, decl.initializer)
       : null;
     const raw =
       guardedRead ??
-      lowerVariableInitializer(
-        lowerer,
-        decl.initializer,
-        g.type.kind === "dyn" &&
-          (isNativeBuiltinValueInitializer(lowerer, decl.initializer) ||
-            ts.isArrayLiteralExpression(decl.initializer) ||
-            ts.isObjectLiteralExpression(decl.initializer))
-          ? DYN
-          : undefined,
-        g.type,
-      );
+      (proxyTargetLiteral !== null
+        ? lowerDynObjectLiteral(lowerer, proxyTargetLiteral)
+        : lowerVariableInitializer(
+            lowerer,
+            decl.initializer,
+            g.type.kind === "dyn" &&
+              (isNativeBuiltinValueInitializer(lowerer, decl.initializer) ||
+                ts.isArrayLiteralExpression(decl.initializer) ||
+                ts.isObjectLiteralExpression(decl.initializer))
+              ? DYN
+              : undefined,
+            g.type,
+          ));
     // After the initializer lowers, so every type this check maps is one the
     // program's own lowering has already mapped, in its order.
     if (guardedRead === null) refuseStoredLiteralCopy(lowerer, decl);
@@ -8800,10 +8813,29 @@ export function lowerVarDecl(
     while (ts.isParenthesizedExpression(source)) source = source.expression;
     holdsCjsModuleValue = ts.isIdentifier(source) && lowerer.cjsLocalModuleBindingOf(source);
   }
+  // An OBJECT-LITERAL binding a `new Proxy(binding, …)` uses as its target
+  // is the Proxy's own property table: build it as the checked-dynamic
+  // object the traps read and write, not as a typed record capsule. A
+  // function target keeps its closure type (a function is a valid target).
+  let proxyTargetLiteral: ts.ObjectLiteralExpression | null = null;
+  if (
+    declSymbol !== undefined &&
+    decl.initializer !== undefined &&
+    lowerer.isNativeProxyTargetSymbol(declSymbol)
+  ) {
+    let source: ts.Expression = decl.initializer;
+    while (ts.isParenthesizedExpression(source)) source = source.expression;
+    if (ts.isObjectLiteralExpression(source)) proxyTargetLiteral = source;
+  }
+  const proxyTargetBinding = proxyTargetLiteral !== null;
+  let proxyTargetInit: IrExpr | null = null;
+  if (proxyTargetLiteral !== null)
+    proxyTargetInit = lowerDynObjectLiteral(lowerer, proxyTargetLiteral);
   let init: IrExpr;
   try {
     init =
-      holdsCjsModuleValue ||
+      proxyTargetInit ??
+      (holdsCjsModuleValue ||
       expandsObject ||
       (isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
         !decl.type &&
@@ -8826,7 +8858,7 @@ export function lowerVarDecl(
                     ? DYN
                     : undefined,
                 bindingSlot(lowerer, decl),
-              );
+              ));
   } catch (e) {
     if (e instanceof PoisonError) {
       const salvaged = lowerer.mapTypeOf(lowerer.typeOf(decl.name));
@@ -8853,6 +8885,9 @@ export function lowerVarDecl(
     staticImportNamespaceType(lowerer, decl.initializer) ??
     (init.type.kind === "moduleNs" ? init.type : null) ??
     (init.type.kind === "dyn" ? DYN : null);
+  // A Proxy target's storage is the Proxy's own checked-dynamic property
+  // table, whatever the checker infers for the literal.
+  if (proxyTargetBinding) type = DYN;
   // `const made = new V()` where V is a mixin RESULT binding: the checker
   // types the value by the class expression the mixin body returns, but the
   // constructed value is that call site's INSTANTIATION. The binding keeps

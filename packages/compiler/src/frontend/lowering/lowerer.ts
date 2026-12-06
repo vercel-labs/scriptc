@@ -4429,6 +4429,9 @@ export class Lowerer {
    * TypeScript bindings that take the values of an open spread value's
    * enumeration as they are (analyzeOpenEnumerations). */
   readonly jsWidenedBindings = new Set<ts.Symbol>();
+  /** Bindings a `new Proxy(binding, …)` names as its target (lazy, see
+   * isNativeProxyTargetSymbol). */
+  private nativeProxyTargetSymbolsCache: Set<ts.Symbol> | null = null;
   /** JavaScript functions that return a binding a for-in head writes a key
    * into (analyzeJsForInKeyBindings). The checker types the return from the
    * binding's declaration, so the function's returned value would be
@@ -8726,6 +8729,42 @@ export class Lowerer {
     return this.verifyProtocol("usesCheckedIdentity", type, (protocols) =>
       protocols.usesCheckedIdentity(type),
     );
+  }
+
+  /** Whether `symbol` names a binding a `new Proxy(binding, …)` uses as its
+   * TARGET. The target is the Proxy's own property table: a typed record
+   * would reach the runtime as a capsule the traps cannot enter, so the
+   * binding is built and stored as a checked-dynamic object instead. */
+  isNativeProxyTargetSymbol(symbol: ts.Symbol): boolean {
+    if (this.nativeProxyTargetSymbolsCache === null) {
+      const targets = new Set<ts.Symbol>();
+      for (const sf of this.program.getSourceFiles()) {
+        if (sf.isDeclarationFile) continue;
+        const visit = (node: ts.Node): void => {
+          if (
+            ts.isNewExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === "Proxy" &&
+            this.isStdlibGlobal(node.expression, "Proxy")
+          ) {
+            const target = node.arguments?.nodes[0];
+            if (target !== undefined && ts.isIdentifier(target)) {
+              let symbolAt: ts.Symbol | undefined;
+              try {
+                symbolAt = this.checker.getSymbolAtLocation(target);
+              } catch {
+                symbolAt = undefined;
+              }
+              if (symbolAt !== undefined) targets.add(symbolAt);
+            }
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(sf);
+      }
+      this.nativeProxyTargetSymbolsCache = targets;
+    }
+    return this.nativeProxyTargetSymbolsCache.has(symbol);
   }
 
   /** The native storage of a closed class protocol: the union of the

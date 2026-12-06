@@ -6085,13 +6085,25 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "set");
   if (scr_exc_pending()) return;
   if (!trap) {
-    if (proxy->v.proxy.target->kind == SCR_DYN_TYPED_REF) {
-      scr_dyn_key_set(proxy->v.proxy.target, key, value);
+    /* OrdinarySet with no trap: the target's own [[Set]] decides (a
+     * writable data property updates, a getter-only or frozen target
+     * refuses). The refusal path notes its TypeError as an assignment
+     * failure, so the sloppy entry points drop it and strict code throws
+     * it, as Node does. */
+    ScrDyn *target = proxy->v.proxy.target;
+    /* Node's Proxy report names the DEFINE of the missing key. */
+    if (target->kind == SCR_DYN_OBJ && !scr_dyn_is_extensible(target) &&
+        !scr_dyn_entry(target, key)) {
+      ScrJsonBuf message;
+      scr_jb_init(&message);
+      scr_jb_puts(&message, "Cannot define property ");
+      scr_jb_write(&message, key->data, key->len);
+      scr_jb_puts(&message, ", object is not extensible");
+      scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+      scr_dyn_assign_failure_note();
       return;
     }
-    /* OrdinarySet uses the Proxy receiver's [[GetOwnProperty]] and
-     * [[DefineOwnProperty]]. Keep that boundary explicit for now. */
-    scr_dyn_proxy_unsupported("assignment without a set trap");
+    scr_dyn_key_set(target, key, value);
     return;
   }
   ScrDyn *property = scr_dyn_new_str(key);
@@ -6099,10 +6111,18 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
   ScrDyn *result = scr_dyn_proxy_call(proxy, trap, args, 4);
   scr_dyn_release(property);
   if (result && !scr_dyn_truthy(result)) {
-    /* The keyed-write ABI does not carry lexical strictness yet. A
-     * falsish trap is an ignored write in sloppy code and a TypeError
-     * in strict code; retain an explicit boundary instead of guessing. */
-    scr_dyn_proxy_unsupported("falsish set traps");
+    /* A falsish set trap fails the assignment: strict code throws Node's
+     * TypeError, sloppy code ignores the write. The sloppy entry points
+     * (scr_dyn_key_set_sloppy) drop exactly this payload. */
+    ScrJsonBuf message;
+    scr_jb_init(&message);
+    scr_jb_puts(&message, "'set' on proxy: trap returned falsish for property '");
+    scr_jb_write(&message, key->data, key->len);
+    scr_jb_puts(&message, "'");
+    scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+    scr_dyn_assign_failure_note();
+    scr_dyn_release(result);
+    return;
   }
   ScrDynEntry *entry = scr_dyn_entry(proxy->v.proxy.target, key);
   if (!scr_exc_pending() && entry && !entry->configurable &&
@@ -8871,8 +8891,17 @@ static int scr_dyn_global_constructor_instanceof(const ScrDyn *value, const ScrD
  * defines none, or 0 with the exception pending. Functions without a table
  * use the ordinary prototype test. */
 int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
-  if (!scr_has_instance_symbol || callee->kind != SCR_DYN_FUNC || !scr_closure_identity(callee->v.fn.clo)->props)
+  if (!scr_has_instance_symbol) return -1;
+  /* Functions without an own-property table answer -1 quickly. Any other
+   * object may carry Symbol.hasInstance (`{ [Symbol.hasInstance](v) {…} }`),
+   * which instanceof consults before requiring the right-hand side to be
+   * callable. */
+  if (callee->kind == SCR_DYN_FUNC) {
+    if (!scr_closure_identity(callee->v.fn.clo)->props) return -1;
+  } else if (callee->kind != SCR_DYN_OBJ && callee->kind != SCR_DYN_ARR &&
+             callee->kind != SCR_DYN_PROXY && callee->kind != SCR_DYN_TYPED_REF) {
     return -1;
+  }
   ScrDyn *hook = scr_dyn_symbol_key_get(callee, scr_has_instance_symbol, true);
   if (scr_exc_pending()) {
     scr_dyn_release(hook);
@@ -9044,17 +9073,23 @@ static bool scr_dyn_instanceof_function(const ScrDyn *value) {
 
 bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const ScrStr *refusal) {
   if (scr_ni_dyn_handle(callee)) return scr_ni_dyn_ops->instance_of((ScrDyn *)value, (ScrDyn *)callee) == 1;
-  if (!callee || callee->kind != SCR_DYN_FUNC) {
+  if (!callee) {
     static const char message[] = "Right-hand side of 'instanceof' is not callable";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return false;
   }
   /* OrdinaryHasInstance asks the right-hand value's @@hasInstance method
-   * first, and a bound function can carry its own predicate; only without
-   * one does a bound function's [[HasInstance]] follow its target (the bound
-   * function has no prototype property of its own). */
+   * first — on functions and plain objects alike — and a bound function can
+   * carry its own predicate; only without one does a bound function's
+   * [[HasInstance]] follow its target (the bound function has no prototype
+   * property of its own). */
   int hooked = scr_dyn_has_instance_hook(value, callee);
   if (hooked >= 0) return hooked == 1;
+  if (callee->kind != SCR_DYN_FUNC) {
+    static const char message[] = "Right-hand side of 'instanceof' is not callable";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return false;
+  }
   if (callee->v.fn.sig && strcmp(callee->v.fn.sig, "%bound") == 0) {
     ScrDyn *target = scr_box_get_ref(callee->v.fn.clo->caps[0]);
     bool found = scr_bytes_instanceof_at(value, target, refusal);

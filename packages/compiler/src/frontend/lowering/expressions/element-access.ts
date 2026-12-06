@@ -209,6 +209,19 @@ function classKeyedReadResult(
   return optional ? lowerer.coerceInto(expr, read, optional) : lowerer.maybeNarrow(read, expr);
 }
 
+/** The value type of the receiver's checker-type index signature(s), if it
+ * declares one. A checked-dynamic receiver built from such a type (a
+ * Proxy-backed interface, say) answers a missing key with undefined, so the
+ * read keeps the value type armed with undefined instead of forcing the
+ * checker's present-key type (which would throw for a missing index). */
+function receiverIndexValueType(lowerer: Lowerer, receiver: ts.Expression): IrType | null {
+  const infos = lowerer.checker.getIndexInfosOfType(lowerer.typeOf(receiver));
+  const info = infos.find(
+    (entry) => (entry.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.String)) !== 0,
+  );
+  return info === undefined ? null : lowerer.mapTypeOf(info.type);
+}
+
 /** The well-known symbols `Symbol[name]` answers. */
 const SYMBOL_WELL_KNOWN_NAMES = [
   "asyncIterator",
@@ -1173,8 +1186,14 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           type: DYN,
           loc: locOf(expr),
         };
-        return obj.type.kind === "object"
-          ? classKeyedReadResult(lowerer, expr, read)
+        if (obj.type.kind === "object") return classKeyedReadResult(lowerer, expr, read);
+        // An interface with an index signature answers a missing key with
+        // undefined; keep the value type armed with undefined, as a class
+        // instance's checked-dynamic view does.
+        const indexValue = receiverIndexValueType(lowerer, expr.expression);
+        const optional = indexValue !== null ? lowerer.withUndefinedArmOf(indexValue) : null;
+        return optional !== null
+          ? lowerer.coerceInto(expr, read, optional)
           : lowerer.maybeNarrow(read, expr);
       }
     }

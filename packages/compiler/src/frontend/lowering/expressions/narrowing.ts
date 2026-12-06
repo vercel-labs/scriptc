@@ -8,6 +8,7 @@ import {
   typeInvolvesWebStream,
 } from "../builtins/web-streams-dyn.js";
 import * as ts from "../../ts7/adapter.js";
+import { declaredTupleRestStart } from "../tuple-rest.js";
 import { type Lowerer, dynFallbackType } from "../lowerer.js";
 import {
   BOOL,
@@ -684,7 +685,32 @@ export function isRuntimeOptionalHttp2StreamRead(lowerer: Lowerer, node: ts.Expr
   );
 }
 
+/** A numeric read of a tuple-typed binding at a rest position (or of a rest
+ * parameter): the checked-dynamic value can be absent, so it must not be
+ * validated into the checker's element type. */
+function dynTupleRestRead(lowerer: Lowerer, node: ts.ElementAccessExpression): boolean {
+  const key = node.argumentExpression;
+  if (!ts.isNumericLiteral(key)) return false;
+  let receiver = node.expression;
+  while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+  if (!ts.isIdentifier(receiver)) return false;
+  const decl = lowerer.checker.getSymbolAtLocation(receiver)?.valueDeclaration;
+  if (decl === undefined || (!ts.isVariableDeclaration(decl) && !ts.isParameter(decl)))
+    return false;
+  if (ts.isParameter(decl) && decl.dotDotDotToken !== undefined) return true;
+  const rest = declaredTupleRestStart(lowerer, receiver);
+  return rest !== null && Number(key.text) >= rest;
+}
+
 export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrExpr {
+  // A checked-dynamic tuple binding read at a rest slot answers whatever
+  // the array holds there (undefined when shorter than this position).
+  if (
+    expr.type.kind === "dyn" &&
+    ts.isElementAccessExpression(node) &&
+    dynTupleRestRead(lowerer, node)
+  )
+    return expr;
   if (
     (expr.type.kind === "union" || expr.type.kind === "dyn") &&
     isJsSourceFile(ts.getSourceFileOfNode(node)) &&

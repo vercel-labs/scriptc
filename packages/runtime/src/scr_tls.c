@@ -1652,8 +1652,15 @@ static void scr_tls_crl_check_chain(ScrTlsSock *t) {
     } else {
       /* The top of the chain has no issuer of its own unless it is the
        * self-signed root, and OpenSSL still checks a root's CRL: a CRL the
-       * root issued may revoke the root itself. */
-      if (!scr_tls_cert_self_signed(cert)) break;
+       * root issued may revoke the root itself. A directly trusted
+       * intermediate is not the end of OpenSSL's walk: its issuer's CRL is
+       * required too, and without the issuer certificate no CRL can be
+       * verified, so the check reports the missing CRL instead of
+       * accepting the certificate. */
+      if (!scr_tls_cert_self_signed(cert)) {
+        missing = true;
+        break;
+      }
       issuer = cert;
     }
     /* OpenSSL's store keeps the first CRL for an issuer name that is
@@ -2736,6 +2743,10 @@ static bool scr_tls_run_check_identity(ScrTlsSock *t) {
   return true;
 }
 
+/* Reports a resumed handshake whose offered session was captured without
+ * verification (defined with the client surface below). */
+static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict);
+
 static int scr_tls_handshake(void *tctx) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
   t->handshake_started = true;
@@ -2772,6 +2783,14 @@ static int scr_tls_handshake(void *tctx) {
    * connection that established it): a pinning callback would otherwise be
    * handed an empty certificate and reject a valid resumption. */
   bool resumed = t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed;
+  /* A resumed handshake verified nothing: the verdict the offered session
+   * recorded stands, as Node/OpenSSL reports it. A server that declined
+   * resumption ran a full handshake, and that fresh verification is the
+   * one that counts. */
+  if (r == 0 && resumed && t->cli != NULL && t->cli->reject && t->cli->resume_verify != 0) {
+    scr_tls_resume_refused(t->sock, t->cli->resume_verify);
+    return -1;
+  }
   if (r == 0 && t->cli != NULL && t->cli->check_identity != NULL && !resumed) {
     t->handshake_done = true; /* the peer certificate is readable now */
     if (!scr_tls_run_check_identity(t)) return -1;
@@ -3158,19 +3177,38 @@ ScrNetServer *scr_https_create_server_sni(const char *cert, size_t cert_len, con
 
 /* ── the client surface (https.request) ──────────────────────────────── */
 
+/* Node/OpenSSL refuses to carry a session captured before its peer verified
+ * into a resumption that now verifies: a resumed handshake verifies nothing,
+ * so it fails with the verdict the session recorded. The error is the
+ * session's own verification result, with Node's openssl text and hint. */
+static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict) {
+  static const char hint[] =
+      "; if the root CA is installed locally, try running Node.js with --use-system-ca";
+  const char *code = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+  char text[160];
+  if (verdict & MBEDTLS_X509_BADCERT_EXPIRED) {
+    code = "CERT_HAS_EXPIRED";
+    snprintf(text, sizeof text, "certificate has expired");
+  } else if (verdict & MBEDTLS_X509_BADCERT_FUTURE) {
+    code = "CERT_NOT_YET_VALID";
+    snprintf(text, sizeof text, "certificate is not yet valid");
+  } else {
+    snprintf(text, sizeof text, "unable to verify the first certificate%s", hint);
+  }
+  scr_net_sock_transport_error_code(sock, text, code);
+}
+
 static void scr_tls_cli_wrap(ScrNetSocket *sock, void *ctx) {
   ScrTlsCli *cli = (ScrTlsCli *)ctx;
   ScrTlsSock *t = calloc(1, sizeof *t);
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
-  /* the session option: offered for resumption from the first handshake. A
-   * session captured before its peer verified is not offered under settings
-   * that now verify: the full handshake re-checks the chain and fails the way
-   * the original verification did (Node/OpenSSL does not carry an unverified
-   * session into a verifying connection). */
-  if (cli->has_resume && !(cli->reject && cli->resume_verify != 0))
-    (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
+  /* The session option: offered for resumption. A session captured before
+   * its peer verified carries that verdict if the server resumes it, and the
+   * handshake step reports it then; a server that declines resumption runs
+   * a fresh, verified handshake. */
+  if (cli->has_resume) (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
   t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
   /* NULL sends no SNI and skips mbedTLS's name check; the verify callback
@@ -3228,22 +3266,21 @@ static ScrTlsCli *scr_tls_cli_for(ScrStr *host, bool reject_unauthorized, const 
  * servername, as Node's https getName keys them (a servername that is
  * empty or equal to the host keys like none). +1. */
 /* The ca arrives at the frozen signatures as a pointer and a length; the
- * length's top bit says the option was a STRING, which Node's agent key
- * serializes differently from a Buffer with the same bytes. */
-static size_t scr_tls_ca_length(size_t tagged_len, bool *is_string) {
+ * length's top bit marks the option as a string. Node's agent key appends
+ * the ca's text, so a string and a Buffer holding the same bytes key the
+ * same pooled socket. */
+static size_t scr_tls_ca_length(size_t tagged_len) {
   const size_t tag = (size_t)1 << (sizeof(size_t) * 8 - 1);
-  *is_string = (tagged_len & tag) != 0;
   return tagged_len & ~tag;
 }
 
 static ScrStr *scr_tls_pool_key(ScrStr *host, bool reject_unauthorized, const char *ca,
-                                size_t ca_len, ScrStr *servername, bool ca_is_string) {
+                                size_t ca_len, ScrStr *servername) {
   uint64_t h = 1469598103934665603ull;
   for (size_t i = 0; i < ca_len; i++) h = (h ^ (unsigned char)ca[i]) * 1099511628211ull;
   char buf[64];
-  int n = snprintf(buf, sizeof buf, "%d:%s%c%zu:%016llx:", reject_unauthorized ? 1 : 0,
-                   ca != NULL ? "" : "-", ca_is_string ? 's' : 'v', ca_len,
-                   (unsigned long long)h);
+  int n = snprintf(buf, sizeof buf, "%d:%s%zu:%016llx:", reject_unauthorized ? 1 : 0,
+                   ca != NULL ? "" : "-", ca_len, (unsigned long long)h);
   ScrJsonBuf b;
   scr_jb_init(&b);
   scr_jb_write(&b, buf, (size_t)n);
@@ -3290,19 +3327,74 @@ static void scr_tls_key_value(ScrJsonBuf *b, const ScrDyn *v) {
   scr_str_release(text);
 }
 
+/* A value appended as Node's `name += value` does it: String(value). A
+ * typed reference answers the checked-dynamic value it materializes to. */
+static void scr_tls_key_text(ScrJsonBuf *b, const ScrDyn *v) {
+  ScrDyn *view = v->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(v) : NULL;
+  if (view != NULL) v = view;
+  ScrStr *text = scr_dyn_string_coerce(v);
+  if (text != NULL) {
+    scr_jb_write(b, text->data, text->len);
+    scr_str_release(text);
+  }
+  if (view) scr_dyn_release(view);
+}
+
 /* The https request connection-shape options that join the pool key. */
 static ScrStr *scr_tls_key_conn(ScrStr *key, const ScrDyn *rec) {
   if (rec == NULL || rec->kind != SCR_DYN_OBJ) return key;
   ScrJsonBuf b;
   scr_jb_init(&b);
-  static const char *const names[] = {"minVersion", "maxVersion", "ALPNProtocols", "crl", NULL};
-  static const char tags[] = {'m', 'x', 'a', 'c'};
+  /* Node's getName keys minVersion/maxVersion and crl; ALPNProtocols is
+   * applied to the connection but is not part of the key, so two requests
+   * that differ only in ALPN share a pooled socket. */
+  static const char *const names[] = {"minVersion", "maxVersion", "crl", NULL};
+  static const char tags[] = {'m', 'x', 'c'};
   for (size_t i = 0; names[i] != NULL; i++) {
     const ScrDyn *v = scr_dyn_obj_get(rec, names[i], strlen(names[i]));
     if (v == NULL || v->kind == SCR_DYN_UNDEF) continue;
     scr_jb_putc(&b, ':');
     scr_jb_putc(&b, tags[i]);
     scr_tls_key_value(&b, v);
+  }
+  /* Node's getName appends the pfx option: String(pfx) for a single value,
+   * and for an array each entry's buf (or the entry) and passphrase (or the
+   * option's), each between colons, so requests whose pfx options differ
+   * never share a pooled socket. */
+  {
+    const ScrDyn *pfx = scr_dyn_obj_get(rec, "pfx", 3);
+    if (pfx != NULL && scr_tls_dyn_truthy(pfx)) {
+      const ScrDyn *pass = scr_dyn_obj_get(rec, "passphrase", 10);
+      ScrDyn *view = pfx->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(pfx) : NULL;
+      const ScrDyn *value = view != NULL ? view : pfx;
+      scr_jb_putc(&b, ':');
+      if (value->kind != SCR_DYN_ARR) {
+        scr_tls_key_text(&b, value);
+      } else {
+        size_t n = (size_t)scr_dyn_arr_len(value);
+        for (size_t i = 0; i < n; i++) {
+          ScrDyn *item = scr_dyn_arr_at(value, (double)i);
+          ScrDyn *itemView =
+              item != NULL && item->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(item) : NULL;
+          const ScrDyn *entry = itemView != NULL ? itemView : item;
+          const ScrDyn *raw = entry;
+          const ScrDyn *pair = pass;
+          if (entry != NULL && entry->kind == SCR_DYN_OBJ) {
+            const ScrDyn *buf = scr_dyn_obj_get(entry, "buf", 3);
+            const ScrDyn *own = scr_dyn_obj_get(entry, "passphrase", 10);
+            if (buf != NULL && scr_tls_dyn_truthy(buf)) raw = buf;
+            if (own != NULL && scr_tls_dyn_truthy(own)) pair = own;
+          }
+          scr_jb_putc(&b, ':');
+          scr_tls_key_text(&b, raw);
+          scr_jb_putc(&b, ':');
+          scr_tls_key_text(&b, pair != NULL ? pair : scr_dyn_undefined());
+          if (itemView) scr_dyn_release(itemView);
+          scr_dyn_release(item);
+        }
+      }
+      if (view) scr_dyn_release(view);
+    }
   }
   ScrStr *suffix = scr_jb_finish(&b);
   if (suffix->len == 0) {
@@ -3341,13 +3433,11 @@ static ScrTlsSock *scr_tls_cli_sock(ScrNetSocket *sock, ScrTlsCli *cli) {
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
-  /* the session option: offered for resumption from the first handshake. A
-   * session captured before its peer verified is not offered under settings
-   * that now verify: the full handshake re-checks the chain and fails the way
-   * the original verification did (Node/OpenSSL does not carry an unverified
-   * session into a verifying connection). */
-  if (cli->has_resume && !(cli->reject && cli->resume_verify != 0))
-    (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
+  /* The session option: offered for resumption. A session captured before
+   * its peer verified carries that verdict if the server resumes it, and the
+   * handshake step reports it then; a server that declines resumption runs
+   * a fresh, verified handshake. */
+  if (cli->has_resume) (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
   t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
   (void)mbedtls_ssl_set_hostname(&t->ssl, cli->hostname);
@@ -3592,11 +3682,10 @@ ScrHttpClientReq *scr_https_request(ScrStr *host /*borrowed*/, double port,
                                      const char *ca /*borrowed, NULL = none*/,
                                      size_t ca_len_tagged,
                                      ScrClosure *cb /*moves, nullable*/, ScrHttpRespFn fn) {
-  bool ca_is_string = false;
-  size_t ca_len = scr_tls_ca_length(ca_len_tagged, &ca_is_string);
+  size_t ca_len = scr_tls_ca_length(ca_len_tagged);
   ScrStr *servername = scr_https_take_servername();
   ScrTlsCli *cli = scr_tls_cli_for(host, reject_unauthorized, ca, ca_len, servername);
-  ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername, ca_is_string);
+  ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername);
   scr_str_release(servername);
   ScrHttpClientReq *c = scr_http_request_agent_ex(host, port, path, method, timeout_ms, header_pairs,
                                                   auto_end, NULL, cb, fn, 443, &scr_tls_cli_wrap,
@@ -3639,11 +3728,10 @@ ScrHttpClientReq *scr_https_request_agent(ScrStr *host /*borrowed*/, double port
                                            size_t ca_len_tagged,
                                            const ScrDyn *agent /*borrowed*/,
                                            ScrClosure *cb /*moves, nullable*/, ScrHttpRespFn fn) {
-  bool ca_is_string = false;
-  size_t ca_len = scr_tls_ca_length(ca_len_tagged, &ca_is_string);
+  size_t ca_len = scr_tls_ca_length(ca_len_tagged);
   ScrStr *servername = scr_https_take_servername();
   ScrTlsCli *cli = scr_tls_cli_for(host, reject_unauthorized, ca, ca_len, servername);
-  ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername, ca_is_string);
+  ScrStr *key = scr_tls_pool_key(host, reject_unauthorized, ca, ca_len, servername);
   scr_str_release(servername);
   ScrHttpClientReq *c = scr_http_request_agent_ex(host, port, path, method, timeout_ms, header_pairs,
                                                   auto_end, agent, cb, fn, 443, &scr_tls_cli_wrap,
@@ -3993,13 +4081,6 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
   }
   const char *ca_data = scr_tls_ca_data(ca);
   size_t ca_len = ca ? ca->len : 0;
-  /* Node's key serializes a string ca differently from a Buffer of the
-   * same bytes; the record says which one the option was. */
-  bool ca_is_string = false;
-  if (rec != NULL && rec->kind == SCR_DYN_OBJ) {
-    const ScrDyn *ca_opt = scr_dyn_obj_get(rec, "ca", 2);
-    ca_is_string = ca_opt != NULL && ca_opt->kind == SCR_DYN_STR;
-  }
   /* Node's client applies ALPNProtocols, minVersion/maxVersion and crl to
    * the request's connection; the helpers tls.connect uses read and
    * validate them with the same errors. */
@@ -4081,8 +4162,7 @@ ScrHttpClientReq *scr_https_request_dyn(const ScrDyn *opts /*borrowed*/, bool au
     return NULL;
   }
   ScrStr *key = scr_tls_key_conn(
-      scr_tls_key_inert(scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername, ca_is_string),
-                        rec),
+      scr_tls_key_inert(scr_tls_pool_key(o.host, reject, ca_data, ca_len, servername), rec),
       rec);
   if (own_cert != NULL) {
     /* Node's agent keys pooled sockets by the client certificate too */
@@ -5615,10 +5695,14 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   if (wrap != NULL) {
     s = scr_net_sock_adopt(wrap);
     if (s == NULL) {
+      /* the failed adoption releases every owned option reference it took:
+       * the custom verifier and the CRL list included */
       scr_tls_alpn_free(alpn);
       scr_bytes_release(ca);
+      scr_bytes_release(crl);
       scr_bytes_release(own_cert);
       scr_bytes_release(own_key);
+      scr_dyn_release(check_identity);
       scr_bytes_release(session_opt);
       scr_closure_release(cb);
       scr_str_release(localhost_fallback);
@@ -7025,9 +7109,9 @@ static bool scr_tls_dynh_get(ScrNetSocket *s, const char *key, ScrDyn **out) {
   ScrTlsSock *t = scr_tls_sock_of(s);
   if (t == NULL) return false; /* a plain socket: the net dispatch answers */
   if (strcmp(key, "authorized") == 0) {
-    bool a = t->established && t->cli != NULL && t->cli->verify_recorded &&
-             mbedtls_ssl_get_verify_result(&t->ssl) == 0;
-    *out = scr_dyn_new_bool(a);
+    /* the same answer the static member gives: a server socket's
+     * client-certificate verdict is a verdict too */
+    *out = scr_dyn_new_bool(scr_tls_sock_authorized(s));
     return true;
   }
   if (strcmp(key, "alpnProtocol") == 0) {
@@ -7035,15 +7119,13 @@ static bool scr_tls_dynh_get(ScrNetSocket *s, const char *key, ScrDyn **out) {
     return true;
   }
   if (strcmp(key, "authorizationError") == 0) {
-    if (!t->established || t->cli == NULL || !t->cli->verify_recorded ||
-        mbedtls_ssl_get_verify_result(&t->ssl) == 0) {
+    ScrStr *error = scr_tls_sock_auth_error(s);
+    if (error == NULL) {
       *out = scr_dyn_new_null();
       return true;
     }
-    const char *code = scr_tls_auth_code(t);
-    ScrStr *str = scr_str_new(code, strlen(code));
-    *out = scr_dyn_new_str(str);
-    scr_str_release(str);
+    *out = scr_dyn_new_str(error);
+    scr_str_release(error);
     return true;
   }
   return false;

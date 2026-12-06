@@ -777,6 +777,12 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
   scan(
+    "frontend/program.ts#voidCallResultReadDiags7",
+    1,
+    "discovery",
+    "every program source, walked for a read of a void-typed call's result; each site the walk finds is refused by name on its own",
+  ),
+  scan(
     "frontend/lowering/held-constructors.ts#programHoldsConstructorValue",
     1,
     "fact",

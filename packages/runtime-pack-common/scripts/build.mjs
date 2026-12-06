@@ -31,7 +31,9 @@ import {
   ensureIcuSources,
   icuSourceList,
 } from "./icu-data.mjs";
+import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
+import { assertPackIcu } from "./pack-icu-check.mjs";
 
 const run = promisify(execFile);
 
@@ -489,39 +491,38 @@ async function build() {
               variant.id,
               unit.source.replace(/\.c$/, ".o"),
             );
-            const includeFlags = [
-              ...(unit.source === "scr_regex.c" ? ["-I", quickjs] : []),
-              ...(unit.source === "scr_tls.c" ||
-              unit.source === "scr_cipher.c" ||
-              unit.source === "scr_ecdh.c" ||
-              unit.source === "scr_dh.c" ||
-              unit.source === "scr_pki.c" ||
-              unit.source === "scr_webcrypto_aes.c"
-                ? ["-I", join(mbedtls, "include")]
-                : []),
-              ...(unit.source === "scr_zlib.c" ||
-              unit.source === "scr_fetch.c" ||
-              unit.source === "scr_webstream_compress.c"
-                ? ["-I", zlib]
-                : []),
-              ...(unit.source === "scr_brotli.c" ? ["-I", join(brotli, "include")] : []),
-              ...(unit.source === "scr_zstd.c" ? ["-I", zstd] : []),
-              ...(unit.source === "scr_sqlite.c" ? ["-I", sqlite] : []),
-              // The Intl units include ICU's C API headers straight from the
-              // fetched release: the core ones in source/common/unicode/*.h,
-              // and the format ones (udat.h, unumberformatter.h) in
-              // source/i18n/unicode/*.h. scr_intl_icu_system.c includes the
-              // same seam header, and on macOS the header itself turns
-              // renaming off to match the system library's plain names.
-              ...(unit.source === "scr_intl.c" || unit.source === "scr_intl_icu_system.c"
-                ? [
-                    "-I",
-                    join(await icuSourceRoot(), "source", "common"),
-                    "-I",
-                    join(await icuSourceRoot(), "source", "i18n"),
-                  ]
-                : []),
-            ];
+            // The vendor include roots each unit compiles against, from the
+            // table the relocated-header check reads too.
+            const includeFlags = [];
+            for (const key of unitVendorIncludes(unit.source)) {
+              const dirs =
+                key === "quickjs"
+                  ? [quickjs]
+                  : key === "mbedtls"
+                    ? [join(mbedtls, "include")]
+                    : key === "zlib"
+                      ? [zlib]
+                      : key === "brotli"
+                        ? [join(brotli, "include")]
+                        : key === "zstd"
+                          ? [zstd]
+                          : key === "sqlite"
+                            ? [sqlite]
+                            : key === "icu"
+                              ? [
+                                  // ICU's C API headers come straight from
+                                  // the fetched release: the core ones in
+                                  // source/common/unicode/*.h, the format
+                                  // ones (udat.h, unumberformatter.h) in
+                                  // source/i18n/unicode/*.h.
+                                  join(await icuSourceRoot(), "source", "common"),
+                                  join(await icuSourceRoot(), "source", "i18n"),
+                                ]
+                              : (() => {
+                                  throw new Error(`unknown vendor include root ${key}`);
+                                })();
+              for (const dir of dirs) includeFlags.push("-I", dir);
+            }
             // Worker variants link only into executables, whose own TLS block
             // holds every runtime thread-local: on ELF the initial-exec model
             // makes each access one %fs-relative load, where the default
@@ -706,6 +707,10 @@ async function build() {
                     ...matrix.executable_section_elimination.compile_flags,
                     "-std=c11",
                     "-Os",
+                    // scriptc's lre_check_timeout always answers 0, so the
+                    // per-opcode poll in lre_exec only costs a decrement.
+                    // The standalone harnesses keep it for their deadlines.
+                    "-DSCR_LRE_NO_TIMEOUT=1",
                     "-I",
                     quickjs,
                   ]),
@@ -934,6 +939,13 @@ async function build() {
       system_libraries: matrix.system_libraries,
       licenses: licensed.map(([, path, license]) => ({ path, license })),
     };
+    assertPackIcu(packageManifest.name, {
+      config,
+      flavors,
+      archives: manifest.archives,
+      data: manifest.data ?? [],
+      systemOnlyData,
+    });
     await writeFile(stagedManifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     const suffix = `${process.pid}-${Math.random().toString(36).slice(2)}`;
     await installRuntimePack({

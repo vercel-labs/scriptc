@@ -83,7 +83,6 @@ import {
   splitRequireBindingOf,
   splitRequireBindingOfIdent,
   wholeExportSymbolOfModule,
-  cjsDynamicExportStorage,
 } from "./cjs-inline-require.js";
 import {
   isCjsExportsIdentifier,
@@ -729,6 +728,7 @@ export function collectProgram(lowerer: Lowerer, parts: FileParts[]): void {
   }
   markCycleEarlyBindings(lowerer);
   markRequireEarlyBindings(lowerer);
+  relaxPreCallModuleConstants(lowerer);
   lowerer.globalsCollected = true;
 }
 
@@ -4422,16 +4422,6 @@ export function collectGlobals(
               "initialize let or const TextEncoder/TextDecoder bindings at their declaration",
             );
           }
-          // A JS binding that copies a CommonJS member the exporter holds as
-          // a checked-dynamic value takes that same value: its own writes
-          // must land on the exporter's object.
-          if (
-            isJsSourceFile(sf) &&
-            decl.initializer !== undefined &&
-            ts.isPropertyAccessExpression(decl.initializer) &&
-            cjsDynamicExportStorage(lowerer, decl.initializer, true) !== null
-          )
-            type = DYN;
           const symbol = lowerer.checker.getSymbolAtLocation(nameNode);
           // Merged `var` redeclarations (`var y = 1; ...; var y = 2;` —
           // one symbol) register exactly one global; later declarations
@@ -5781,4 +5771,69 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...(isAsync ? { async: true as const } : {}),
     loc,
   };
+}
+
+/** A module-level `const`/`let` declared among the statements before the
+ * first one that can run code, initialized by a function literal or a
+ * literal, is initialized before any call into its module can observe it:
+ * imports finish before the body starts, nothing in the module runs earlier,
+ * and the import cycle machinery already keeps a check for a binding a cycle
+ * can reach (its `initFlag`). Such a binding needs no TDZ sentinel — no read
+ * can throw the ReferenceError — so a NoThrow function may read it. */
+function relaxPreCallModuleConstants(lowerer: Lowerer): void {
+  for (const sf of lowerer.programSourceFiles) {
+    let runsCode = false;
+    for (const stmt of sf.statements.nodes) {
+      if (runsCode) break;
+      const pure = pureModuleInitializerDeclarations(lowerer, stmt);
+      if (pure === null) {
+        runsCode = true;
+        continue;
+      }
+      for (const decl of pure) {
+        if (!ts.isIdentifier(decl.name)) continue;
+        const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
+        if (symbol === undefined) continue;
+        const global = lowerer.globalsBySymbol.get(symbol);
+        if (global === undefined || global.tdz === undefined || global.initFlag !== undefined)
+          continue;
+        delete (global as { tdz?: true }).tdz;
+      }
+    }
+  }
+}
+
+/** The declarations of a module statement that only create values, all of
+ * them from a function literal or a literal; null when the statement can run
+ * code (any other statement, or one declaration that calls out). */
+function pureModuleInitializerDeclarations(
+  lowerer: Lowerer,
+  stmt: ts.Statement,
+): readonly ts.VariableDeclaration[] | null {
+  if (
+    ts.isImportDeclaration(stmt) ||
+    ts.isFunctionDeclaration(stmt) ||
+    ts.isInterfaceDeclaration(stmt) ||
+    ts.isTypeAliasDeclaration(stmt)
+  )
+    return [];
+  if (!ts.isVariableStatement(stmt)) return null;
+  const out: ts.VariableDeclaration[] = [];
+  for (const decl of stmt.declarationList.declarations.nodes) {
+    if (decl.initializer === undefined) continue;
+    let e = decl.initializer;
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    const pure =
+      ts.isArrowFunction(e) ||
+      ts.isFunctionExpression(e) ||
+      ts.isStringLiteralLike(e) ||
+      ts.isNumericLiteral(e) ||
+      e.kind === ts.SyntaxKind.TrueKeyword ||
+      e.kind === ts.SyntaxKind.FalseKeyword ||
+      e.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(e) && stdlibGlobalNameOf(lowerer, e) === "undefined");
+    if (!pure) return null;
+    out.push(decl);
+  }
+  return out;
 }

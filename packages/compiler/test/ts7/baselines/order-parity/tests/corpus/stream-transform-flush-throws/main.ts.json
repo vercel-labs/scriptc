@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-transform-flush-throws/main.ts"
+ ],
+ "diags": []
+}

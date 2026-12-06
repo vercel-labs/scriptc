@@ -50,6 +50,31 @@ static ScrDyn *scr_dyn_handle_added_props(const ScrDyn *value) {
 
 static SCR_TL ScrDyn *scr_builtin_object_prototype;
 
+/* The dynamic arrays whose callback loop (forEach, map, filter, some,
+ * every, find, findLast, flatMap) is running on this thread. A checked
+ * conversion of one of them to a typed array must not adopt it in place:
+ * the suspended loop reads the dynamic payload (`v.arr.items`), which the
+ * adoption replaces with a typed capsule. A conversion there keeps the
+ * copy instead. */
+#define SCR_DYN_ARR_ITER_STACK 64
+static SCR_TL ScrDyn *scr_dyn_arr_iter_stack[SCR_DYN_ARR_ITER_STACK];
+static SCR_TL size_t scr_dyn_arr_iter_depth;
+
+void scr_dyn_arr_iter_enter(ScrDyn *arr) {
+  if (arr->kind != SCR_DYN_ARR || scr_dyn_arr_iter_depth >= SCR_DYN_ARR_ITER_STACK) return;
+  scr_dyn_arr_iter_stack[scr_dyn_arr_iter_depth++] = arr;
+}
+
+void scr_dyn_arr_iter_leave(void) {
+  if (scr_dyn_arr_iter_depth > 0) scr_dyn_arr_iter_depth--;
+}
+
+bool scr_dyn_arr_iter_active(const ScrDyn *arr) {
+  for (size_t i = 0; i < scr_dyn_arr_iter_depth; i++)
+    if (scr_dyn_arr_iter_stack[i] == arr) return true;
+  return false;
+}
+
 const ScrDateClassHooks *scr_date_class_hooks = NULL;
 
 /* The checked-dynamic Error.prototype (scr_dyn_error_prototype) is not the
@@ -94,6 +119,10 @@ static bool scr_dyn_class_reflection_fence(const ScrDyn *value) {
 
 /* Set by scr_node_island_handle.c in programs that link the island units. */
 const ScrNiDynOps *scr_ni_dyn_ops = NULL;
+/* Set by scr_node_island_export.c in programs that link the island units:
+ * whether a class value has crossed into an island. NULL in a program
+ * without islands, where nothing can replace a Symbol.hasInstance hook. */
+bool (*scr_ni_class_crossed_hook)(const ScrDyn *cls) = NULL;
 /* Set by the perf histogram unit the first time a thread builds a bucket
  * map: frees that thread's view as a worker thread exits (scr_worker.c reads
  * it). Defined here, in the unit every program links, so a program using
@@ -424,35 +453,10 @@ void scr_jb_init(ScrJsonBuf *b) {
   b->seen_cap = 0;
 }
 
-/* The growth policy: doubling below 64 MiB (the small documents every
- * stringify loop builds), then fixed 64 MiB steps, so one append of a large
- * text asks for the run it needs instead of doubling a multi-hundred-
- * megabyte block into a request no run serves. */
-#ifndef SCR_JB_GEOMETRIC_MAX
-#define SCR_JB_GEOMETRIC_MAX ((size_t)64 << 20)
-#endif
-#ifndef SCR_JB_STEP
-#define SCR_JB_STEP ((size_t)64 << 20)
-#endif
-
 static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
-  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom(); /* no span is this long */
+  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom();
   size_t required = b->len + need;
   if (required <= b->cap) return;
-  if (__builtin_expect(required > SCR_STR_MAX_CAP, 0)) {
-    /* Past the capacity field's 31 bits, so past Node's maximum string
-     * length whatever the text (a UTF-16 unit costs at most three UTF-8
-     * bytes, and 2^31 - 1 bytes can only hold more than 2^29 - 24 units).
-     * The document is abandoned with Node's RangeError, and the write that
-     * asked for the room starts a fresh prefix in the block the buffer
-     * already holds, so the builder stays memory-safe while the pending
-     * check unwinds its caller. */
-    if (need > SCR_STR_MAX_CAP) scr_json_oom(); /* the same unreachable bound */
-    b->len = 0;
-    required = need;
-    scr_str_throw_too_long();
-    if (required <= b->cap) return;
-  }
   if (!b->data) { /* first allocation: len == 0 */
     size_t cap = scr_jb_hint >= need ? scr_jb_hint : need;
     ScrStr *s = scr_str_alloc_raw(0, cap);
@@ -461,18 +465,13 @@ static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
     return;
   }
   size_t cap = b->cap;
-  if (cap < SCR_JB_GEOMETRIC_MAX) {
-    do cap *= 2;
-    while (cap < required && cap < SCR_JB_GEOMETRIC_MAX);
-    if (cap < required) cap = required;
-  } else {
-    cap += (required - cap + SCR_JB_STEP - 1) / SCR_JB_STEP * SCR_JB_STEP;
-    if (cap < required) cap = required;
+  while (cap < required) {
+    if (cap > (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
+      cap = required;
+      break;
+    }
+    cap *= 2;
   }
-  /* Never ask scr_str_regrow for a capacity the layout cannot hold: the
-   * reset above keeps `required` inside it, and a step that would cross it
-   * takes the exact length instead. */
-  if (cap > SCR_STR_MAX_CAP) cap = required;
   ScrStr *s = scr_str_regrow(SCR_JB_STR(b), cap);
   b->data = s->data;
   b->cap = cap;
@@ -725,17 +724,6 @@ ScrStr *scr_jb_finish(ScrJsonBuf *b) {
   ScrStr *s = SCR_JB_STR(b);
   s->len = b->len;
   s->data[b->len] = '\0';
-  /* A document past Node's maximum length throws its RangeError; the
-   * buffer goes back before the pending exception unwinds the caller, so
-   * the exception leaves nothing allocated. The byte length bounds the
-   * unit count, so only a document past it is counted. */
-  if (__builtin_expect(b->len > SCR_STR_MAX_UNITS, 0) &&
-      !scr_str_units_fit(s->ascii ? s->len : (size_t)scr_str_utf16_len(s))) {
-    scr_jb_init(b);
-    scr_str_release(s);
-    scr_str_throw_too_long();
-    return scr_str_empty_value();
-  }
   /* Remember the size class for the next buffer (bounded so one giant
    * document cannot pin big allocations forever). */
   scr_jb_init(b);
@@ -1100,8 +1088,21 @@ static SCR_TL size_t scr_layout_key_bytes;
 static SCR_TL size_t scr_layout_array_bytes;
 static SCR_TL bool scr_layout_registered;
 
-const ScrLayout *scr_layout_root(void) { return &scr_layout_empty; }
+static void scr_layout_exit_register(void);
 
+const ScrLayout *scr_layout_root(void) {
+  /* Registering here keeps the reset after an island stop handler that is
+   * registered next: the exit stack runs newest first. */
+  scr_layout_exit_register();
+  return &scr_layout_empty;
+}
+
+/* Registered on the exit stack when the first layout is created. An island
+ * program may create its first layout while Node is already running (a class
+ * instance crossing lazily), which would put this ahead of the island's stop
+ * handler on the newest-first exit stack and free the layouts Node's exit
+ * listeners still read. A shared module or island start registers it early
+ * through scr_layout_root, as it does for the island's export release. */
 static void scr_layout_reset(void) {
   while (scr_layout_all) {
     ScrLayout *layout = scr_layout_all;
@@ -1122,6 +1123,15 @@ static void scr_layout_reset(void) {
   scr_layout_key_bytes = 0;
   scr_layout_array_bytes = 0;
   scr_layout_registered = false;
+}
+
+/* Registers the exit reset once, early enough to run after the island's
+ * stop handler (the exit stack is newest-first). scr_layout_root's callers
+ * are the registration point: the island start reads the empty root before
+ * its stop handler is registered. */
+static void scr_layout_exit_register(void) {
+  if (scr_layout_registered) return;
+  if (scr_atexit(scr_layout_reset) == 0) scr_layout_registered = true;
 }
 
 #ifdef SCR_RC_AUDIT
@@ -1228,10 +1238,7 @@ const ScrLayout *scr_layout_add(const ScrLayout *layout, const char *key, size_t
   store->items[store->used++] = (ScrLayoutKey){scr_dyn_key_copy(key, key_len), (uint32_t)key_len, hash};
   *child = (ScrLayout){store->items, count, 0, NULL, parent, NULL, store, scr_layout_all, owns};
   scr_layout_all = child;
-  if (!scr_layout_registered) {
-    scr_layout_registered = true;
-    scr_atexit(scr_layout_reset);
-  }
+  scr_layout_exit_register();
   scr_layout_insert(child);
   scr_layout_count++;
   scr_layout_key_bytes += key_len;
@@ -3599,6 +3606,19 @@ static ScrDyn *scr_error_ctor_call(ScrClosure *closure, ScrDyn *const *args, siz
   return NULL;
 }
 
+/* SystemError's internal NodeError class as a value and its prototype:
+ * Node's class for uv errors, not constructible from a program, but its
+ * `constructor.name`, identity and prototype chain are observable. */
+static ScrDyn *scr_node_error_constructor_value(void) {
+  if (!scr_node_error_ctor) {
+    scr_node_error_ctor = scr_dyn_new_func(scr_closure_new((void *)"NodeError", 0),
+                                           scr_error_ctor_call, 1, "native:constructor",
+                                           "NodeError");
+    scr_atexit(scr_node_error_ctor_cleanup);
+  }
+  return scr_dyn_retain(scr_node_error_ctor);
+}
+
 ScrDyn *scr_dyn_error_constructor(const char *name) {
   for (size_t i = 0; i < SCR_ERROR_CTORS; i++) {
     /* The first byte rules out most names without a call. */
@@ -3617,7 +3637,15 @@ ScrDyn *scr_dyn_error_constructor(const char *name) {
           scr_dyn_new_func(scr_closure_new((void *)scr_error_ctor_names[i], 0), scr_error_ctor_call, length,
                            "native:constructor", scr_error_ctor_names[i]);
       /* Error.prototype is modeled; the other error prototypes are not. */
-      if (i == 0) scr_dyn_fn_seed_prototype(scr_error_ctor_values[i], scr_dyn_error_prototype());
+      if (i == 0) {
+        scr_dyn_fn_seed_prototype(scr_error_ctor_values[i], scr_dyn_error_prototype());
+      } else {
+        /* Every standard error subclass extends Error, so its constructor
+         * inherits from the Error constructor (Object.getPrototypeOf). */
+        ScrDyn *error_ctor = scr_dyn_error_constructor("Error"); /* +1 */
+        scr_dyn_release(scr_dyn_set_prototype(scr_error_ctor_values[i], error_ctor));
+        scr_dyn_release(error_ctor);
+      }
     }
     return scr_dyn_retain(scr_error_ctor_values[i]);
   }
@@ -3663,13 +3691,16 @@ ScrDyn *scr_dyn_array_prototype_base(void) {
 /* Error.prototype as a checked-dynamic object, for JavaScript constructor
  * functions that inherit from it (`F.prototype =
  * Object.create(Error.prototype)`): non-enumerable `constructor`, `name`
- * ("Error"), `message` ("") and `toString`, on Object.prototype. The Error
- * constructor has no checked-dynamic value, so `constructor` is a function
- * named Error that throws when called. */
+ * ("Error"), `message` ("") and `toString`, on Object.prototype. The
+ * constructor is the interned Error value `new Error().constructor` and the
+ * global `Error` both answer, so the identity holds as in Node. */
 static const ScrDyn *scr_dyn_proto_next(const ScrDyn *object);
 static void scr_builtin_error_prototype_cleanup(void) {
   ScrDyn *prototype = scr_builtin_error_prototype;
   scr_builtin_error_prototype = NULL;
+  /* Break the prototype <-> Error constructor cycle (the constructor's
+   * seeded `prototype` property and this object's `constructor`). */
+  scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_undefined());
   scr_dyn_release(prototype);
 }
 static ScrDyn *scr_error_prototype_to_string(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
@@ -3697,12 +3728,6 @@ static ScrDyn *scr_error_prototype_to_string(ScrClosure *closure, ScrDyn *const 
   scr_dyn_release(self);
   return result;
 }
-static ScrDyn *scr_error_prototype_constructor(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
-  (void)closure; (void)args; (void)argc;
-  static const char message[] = "calling Error.prototype.constructor is not supported yet";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  return NULL;
-}
 static void scr_error_prototype_hide(ScrDyn *object, const char *key, size_t key_len) {
   ScrDynEntry *entry = scr_dyn_find_entry(object, key, key_len);
   entry->enumerable = false;
@@ -3710,9 +3735,10 @@ static void scr_error_prototype_hide(ScrDyn *object, const char *key, size_t key
 ScrDyn *scr_dyn_error_prototype(void) {
   if (!scr_builtin_error_prototype) {
     ScrDyn *prototype = scr_dyn_alloc(SCR_DYN_OBJ);
-    scr_dyn_obj_set(prototype, "constructor", 11,
-        scr_dyn_new_func(scr_closure_new(NULL, 0), scr_error_prototype_constructor, 1, "native:Error", "Error"));
-    scr_error_prototype_hide(prototype, "constructor", 11);
+    /* Publish the object before its constructor is interned: the interned
+     * Error constructor seeds its own `prototype` property through this
+     * getter. */
+    scr_builtin_error_prototype = prototype;
     ScrStr *name = scr_str_new("Error", 5);
     scr_dyn_obj_set(prototype, "name", 4, scr_dyn_new_str(name));
     scr_str_release(name);
@@ -3724,10 +3750,94 @@ ScrDyn *scr_dyn_error_prototype(void) {
     scr_dyn_obj_set(prototype, "toString", 8,
         scr_dyn_new_func(scr_closure_new(NULL, 0), scr_error_prototype_to_string, 0, "native:Error", "toString"));
     scr_error_prototype_hide(prototype, "toString", 8);
-    scr_builtin_error_prototype = prototype;
+    scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_error_constructor("Error"));
+    scr_error_prototype_hide(prototype, "constructor", 11);
     scr_atexit(scr_builtin_error_prototype_cleanup);
   }
   return scr_dyn_retain(scr_builtin_error_prototype);
+}
+
+/* Node's internal error classes for uv errors: SystemError extends Error,
+ * NodeError extends SystemError. Neither constructor is a program global,
+ * but their names, identity and prototype chain are observable through a
+ * SystemError. Error.prototype -> SystemError.prototype -> NodeError.prototype
+ * is the chain every SystemError view follows. */
+static SCR_TL ScrDyn *scr_system_error_ctor_value;
+static SCR_TL ScrDyn *scr_system_error_prototype_value;
+static SCR_TL ScrDyn *scr_node_error_prototype_value;
+
+static void scr_system_error_ctor_cleanup(void) {
+  ScrDyn *ctor = scr_system_error_ctor_value;
+  scr_system_error_ctor_value = NULL;
+  if (ctor) scr_dyn_release(ctor);
+}
+static ScrDyn *scr_system_error_constructor_value(void) {
+  if (!scr_system_error_ctor_value) {
+    scr_system_error_ctor_value =
+        scr_dyn_new_func(scr_closure_new((void *)"SystemError", 0), scr_error_ctor_call, 1,
+                         "native:constructor", "SystemError");
+    scr_atexit(scr_system_error_ctor_cleanup);
+  }
+  return scr_dyn_retain(scr_system_error_ctor_value);
+}
+static void scr_system_error_prototype_cleanup(void) {
+  ScrDyn *prototype = scr_system_error_prototype_value;
+  if (!prototype) return;
+  scr_system_error_prototype_value = NULL;
+  scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_undefined());
+  scr_dyn_release(prototype);
+}
+static ScrDyn *scr_system_error_prototype(void) {
+  if (!scr_system_error_prototype_value) {
+    ScrDyn *parent = scr_dyn_error_prototype(); /* +1 */
+    ScrDyn *prototype = scr_dyn_obj_create(parent);
+    scr_dyn_release(parent);
+    ScrDyn *ctor = scr_system_error_constructor_value(); /* +1, moved below */
+    scr_dyn_obj_set(prototype, "constructor", 11, ctor);
+    scr_error_prototype_hide(prototype, "constructor", 11);
+    /* The constructor value answers this object as its `prototype`, and
+     * SystemError extends Error, so the value inherits from Error's
+     * constructor as the program's class graph does. */
+    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    ScrDyn *error_ctor = scr_dyn_error_constructor("Error"); /* +1 */
+    scr_dyn_release(scr_dyn_set_prototype(ctor, error_ctor));
+    scr_dyn_release(error_ctor);
+    ScrDyn *to_string =
+        scr_dyn_new_func(scr_closure_new(NULL, 0), scr_error_prototype_to_string, 0,
+                         "native:SystemError", "toString");
+    scr_dyn_obj_set(prototype, "toString", 8, to_string);
+    scr_error_prototype_hide(prototype, "toString", 8);
+    scr_system_error_prototype_value = prototype;
+    scr_atexit(scr_system_error_prototype_cleanup);
+  }
+  return scr_dyn_retain(scr_system_error_prototype_value);
+}
+static void scr_node_error_prototype_cleanup(void) {
+  ScrDyn *prototype = scr_node_error_prototype_value;
+  if (!prototype) return;
+  scr_node_error_prototype_value = NULL;
+  scr_dyn_obj_set(prototype, "constructor", 11, scr_dyn_undefined());
+  scr_dyn_release(prototype);
+}
+static ScrDyn *scr_node_error_prototype(void) {
+  if (!scr_node_error_prototype_value) {
+    ScrDyn *parent = scr_system_error_prototype(); /* +1 */
+    ScrDyn *prototype = scr_dyn_obj_create(parent);
+    scr_dyn_release(parent);
+    ScrDyn *ctor = scr_node_error_constructor_value(); /* +1, moved below */
+    scr_dyn_obj_set(prototype, "constructor", 11, ctor);
+    scr_error_prototype_hide(prototype, "constructor", 11);
+    scr_node_error_prototype_value = prototype;
+    /* The constructor value answers this object as its `prototype`, and
+     * NodeError extends SystemError, so the value inherits from
+     * SystemError's constructor as the program's class graph does. */
+    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    ScrDyn *system_ctor = scr_system_error_constructor_value(); /* +1 */
+    scr_dyn_release(scr_dyn_set_prototype(ctor, system_ctor));
+    scr_dyn_release(system_ctor);
+    scr_atexit(scr_node_error_prototype_cleanup);
+  }
+  return scr_dyn_retain(scr_node_error_prototype_value);
 }
 
 /* The standard error subclasses' prototype objects, indexed by the SCR_ERR_*
@@ -4459,6 +4569,13 @@ ScrDyn *scr_dyn_primitive_prototype(double kind) {
   return scr_dyn_retain(scr_dyn_primitive_protos[k]);
 }
 
+/* The prototype of a builtin kind the runtime does not model. The answer is
+ * a named refusal, never a plain object Node's chain would disagree with. */
+static void scr_dyn_get_prototype_unsupported(void) {
+  static const char message[] = "Object.getPrototypeOf on this value is not supported yet";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+}
+
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object == scr_builtin_object_prototype) return scr_dyn_new_null();
   if (object->kind == SCR_DYN_OBJ && scr_errdyn_view_prototype_unchanged(object)) {
@@ -4568,7 +4685,13 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
     /* Any other capsule reflects through the view it shows, whose own
      * prototype is the class's or the value's. */
     ScrDyn *view = scr_dyn_typed_ref_materialize(object);
-    if (!view) return NULL;
+    if (!view) {
+      if (scr_exc_pending()) return NULL;
+      /* A capsule no ordinary view of the kind exists for (a generator
+       * object): Node's prototype of it has no value here. */
+      scr_dyn_get_prototype_unsupported();
+      return NULL;
+    }
     ScrDyn *result = scr_dyn_get_prototype(view);
     scr_dyn_release(view);
     return result;
@@ -4636,26 +4759,12 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
       ScrDyn *collection = scr_dyn_collection_proto_hook(object);
       if (collection) return collection;
     }
-    /* A handle whose class the program does not link (and Buffer views and
-     * typed arrays): the kind's own ordinary object, so the plain-object
-     * test answers false as Node does and kinds stay distinct. */
-    {
-      int tag = (int)object->v.handle.tag;
-      if (tag < 0 || tag >= SCR_DYNH_CAPACITY) tag = 0;
-      if (!scr_dyn_handle_protos[tag]) {
-        bool first = true;
-        for (int i = 0; i < SCR_DYNH_CAPACITY; i++)
-          if (scr_dyn_handle_protos[i]) {
-            first = false;
-            break;
-          }
-        ScrDyn *prototype = scr_dyn_new_obj();
-        prototype->prototype = scr_dyn_object_prototype();
-        scr_dyn_handle_protos[tag] = prototype;
-        if (first) scr_atexit(scr_dyn_primitive_protos_cleanup);
-      }
-      return scr_dyn_retain(scr_dyn_handle_protos[tag]);
-    }
+    /* A handle whose class the program does not link (Buffer views, typed
+     * arrays, and the host classes without a modeled prototype): neither
+     * its class's prototype nor a plain object matches Node's chain, so the
+     * edge keeps the named refusal instead of answering a stand-in. */
+    scr_dyn_get_prototype_unsupported();
+    return NULL;
   }
   if (object == scr_builtin_array_prototype) return scr_dyn_object_prototype();
   if (object->kind == SCR_DYN_NULL || object->kind == SCR_DYN_UNDEF) {
@@ -4670,9 +4779,10 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object->kind == SCR_DYN_BOOL) return scr_dyn_primitive_prototype(2);
   if (object->kind == SCR_DYN_BIGINT) return scr_dyn_primitive_prototype(3);
   if (object->kind == SCR_DYN_SYMBOL) return scr_dyn_primitive_prototype(4);
-  /* A promise and any other checked-dynamic value: an object, so the edge
-   * never refuses a value Node answers for. */
-  return scr_dyn_primitive_prototype(5);
+  /* A promise, a byte view and every other checked-dynamic value whose
+   * prototype this runtime does not model: the named refusal. */
+  scr_dyn_get_prototype_unsupported();
+  return NULL;
 }
 
 /* scr_dyn_get_prototype for a walk that compares each prototype with a
@@ -7944,7 +8054,7 @@ static bool scr_typed_ref_plain_array(const ScrDyn *d) {
   return !x || (x->prop_len == 0 && !x->metadata && !x->cls);
 }
 
-ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL };
+ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 
 /* Whether capsule `d`, which has a snapshot adapter, holds a native stream
  * that answers member questions without its view: the adapter is the stream
@@ -8754,6 +8864,46 @@ int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
   bool truthy = scr_dyn_truthy(result);
   scr_dyn_release(result);
   return truthy ? 1 : 0;
+}
+
+static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *key, bool own);
+
+/* A function's own-property table when it already exists (+1), or NULL. The
+ * presence probe must not create one: a name/length-only table marks the
+ * class's static_data, and reflection then answers from an empty table
+ * instead of refusing. */
+static ScrDyn *scr_dyn_fn_properties_if_present(const ScrDyn *function) {
+  ScrClosure *owner = scr_closure_identity(function->v.fn.clo);
+  const ScrBox *box = owner->props != NULL ? owner->props
+                     : function->v.fn.class_obj && function->v.fn.class_obj->static_data
+                         ? function->v.fn.class_obj->static_data
+                         : NULL;
+  return box != NULL ? (ScrDyn *)scr_box_get_ref(box) : NULL;
+}
+
+/* Whether `callee` defines Symbol.hasInstance anywhere on its static
+ * chain, without calling it. The entry decides, not a read: an accessor is
+ * a hook a read cannot see (it may answer undefined while the class
+ * registers and a function later), so it counts without being called. A
+ * data entry counts when its value is not undefined. Every function reads
+ * the intrinsic Function.prototype[Symbol.hasInstance] through that chain,
+ * and this runtime models no default hook, so only a class that defines
+ * one — itself, or through a class it extends — answers here. 0 when the
+ * runtime was never told the symbol. */
+int scr_dyn_has_instance_property(const ScrDyn *callee) {
+  if (!scr_has_instance_symbol || callee->kind != SCR_DYN_FUNC) return 0;
+  ScrDyn *table = scr_dyn_fn_properties_if_present(callee);
+  if (table == NULL) return 0;
+  if (scr_exc_pending()) {
+    scr_dyn_release(table);
+    return 0;
+  }
+  ScrDynEntry *entry = scr_dyn_symbol_entry(table, scr_has_instance_symbol, false);
+  /* Read the entry before the table is released: it is the table's storage. */
+  bool has = entry != NULL &&
+             (entry->accessor || (entry->value != NULL && entry->value->kind != SCR_DYN_UNDEF));
+  scr_dyn_release(table);
+  return has;
 }
 
 /* `value instanceof Object`: whether Object.prototype is on the value's
@@ -10224,6 +10374,21 @@ ScrDyn *scr_dyn_class_prototype(ScrDyn *value, ScrDyn *base) {
   return scr_box_get_ref(cls->prototype_data);
 }
 
+ScrDyn *scr_dyn_class_prototype_data(ScrDyn *value) {
+  if (value->kind != SCR_DYN_FUNC || !value->v.fn.class_obj) {
+    static const char message[] = "Native class prototype requires a class constructor";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return NULL;
+  }
+  ScrClassObj *cls = value->v.fn.class_obj;
+  if (!cls->prototype_data) {
+    static const char message[] = "Native class prototype has not been materialized";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+    return NULL;
+  }
+  return scr_box_get_ref(cls->prototype_data);
+}
+
 /* Calling a dyn value: kind check (Node's "<what> is not a function"
  * TypeError, catchable), then the boxed thunk — per-argument validation
  * into the closure's declared parameter types lives THERE (the thunk is
@@ -10771,7 +10936,15 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_SQLITE_SESSION ||
       tag == SCR_DYNH_CIPHER || tag == SCR_DYNH_DECIPHER || tag == SCR_DYNH_SIGN ||
       tag == SCR_DYNH_VERIFY || tag == SCR_DYNH_FETCH_REQUEST ||
+      /* The http request and response are collector nodes (scr_http.c): a
+       * value a program hangs off one can point back at it. */
+      tag == SCR_DYNH_HTTP_REQ || tag == SCR_DYNH_HTTP_RES ||
       tag == SCR_DYNH_FETCH_RESPONSE || tag == SCR_DYNH_FETCH_HEADERS ||
+      /* WeakMap/WeakSet keys: a formatter key's entry can name the key
+       * itself, which only the weak-key analysis can reclaim when the key
+       * carries a collector header. */
+      tag == SCR_DYNH_INTL_NUMBER_FORMAT || tag == SCR_DYNH_INTL_DATE_TIME_FORMAT ||
+      tag == SCR_DYNH_INTL_LIST_FORMAT ||
       tag == SCR_DYNH_X509_CERT ||
       ((tag == SCR_DYNH_SET || tag == SCR_DYNH_MAP) &&
        ((ScrMap *)h)->traced != 0);
@@ -13683,8 +13856,32 @@ void scr_dyn_symbol_field_set(ScrDyn *obj, ScrDyn *key, ScrDyn *value) {
     obj->symbol_properties->non_extensible = table ? table_non_extensible : non_extensible;
 }
 
+/* Whether `key` is the well-known Symbol.hasInstance the runtime was told. */
+static bool scr_dyn_is_has_instance_key(const ScrDyn *key) {
+  if (scr_has_instance_symbol == NULL) return false;
+  ScrStr *name = scr_dyn_symbol_storage_key(key);
+  ScrStr *wanted = scr_dyn_symbol_storage_key(scr_has_instance_symbol);
+  bool same = name != NULL && wanted != NULL && name->len == wanted->len &&
+              memcmp(name->data, wanted->data, name->len) == 0;
+  scr_str_release(name);
+  scr_str_release(wanted);
+  return same;
+}
+
 static ScrDyn *scr_dyn_define_symbol(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor) {
   if (target->kind == SCR_DYN_BYTES && !scr_bytes_symbol_write(target, key, false)) return NULL;
+  /* A class that crossed into a Node island answers `instanceof` through
+   * the island representative, which carries the hierarchy check; a
+   * Symbol.hasInstance hook added to it now would be silently replaced
+   * (the compiler refuses a hook declared on the class itself). */
+  if (scr_has_instance_symbol != NULL && target->kind == SCR_DYN_FUNC &&
+      scr_ni_class_crossed_hook != NULL && scr_ni_class_crossed_hook(target) &&
+      scr_dyn_is_has_instance_key(key)) {
+    static const char message[] =
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
+    return NULL;
+  }
   ScrDyn *receiver = scr_dyn_symbol_receiver(target);
   if (!receiver) {
     if (!scr_exc_pending()) {
@@ -13703,6 +13900,17 @@ static ScrDyn *scr_dyn_define_symbol(ScrDyn *target, ScrDyn *key, ScrDyn *descri
   scr_dyn_release(encoded);
   scr_str_release(name);
   scr_dyn_release(receiver);
+  /* A crossing that published its mark while this definition ran: the hook
+   * completed concurrently with it, and it is refused too rather than
+   * admitted into a class the island already answers for. */
+  if (!scr_exc_pending() && scr_has_instance_symbol != NULL && target->kind == SCR_DYN_FUNC &&
+      scr_ni_class_crossed_hook != NULL && scr_ni_class_crossed_hook(target) &&
+      scr_dyn_is_has_instance_key(key)) {
+    static const char message[] =
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
+    return NULL;
+  }
   return scr_exc_pending() ? NULL : scr_dyn_retain(target);
 }
 
@@ -13951,6 +14159,15 @@ ScrDyn *scr_dyn_define_property(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor)
     }
   }
   if (target->kind == SCR_DYN_TYPED_REF) {
+    /* A stream hook is the stream machinery's own property: Node's
+     * machinery reads it when it calls the hook. A plain stream capsule
+     * answers member reads from the stream state itself; a compiler-emitted
+     * subclass capsule answers them from its class view, so the define must
+     * land there too (the fall-through below). */
+    if (key->kind == SCR_DYN_STR && scr_stream_ref_hooks.define &&
+        scr_stream_ref_hooks.define(target, key->v.str, descriptor) &&
+        scr_typed_ref_adapted_stream(target))
+      return scr_dyn_retain(target);
     ScrDyn *view = scr_dyn_typed_ref_materialize(target);
     ScrDyn *defined = scr_exc_pending() ? NULL : scr_dyn_define_property(view, key, descriptor);
     if (!scr_exc_pending()) scr_dyn_typed_ref_commit(target);
@@ -15371,8 +15588,21 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
   scr_error_dyn_add_stack(d);
   bool domex = e->vt == &scr_error_vts[SCR_ERR_DOMEX];
   int kind = scr_error_kind_of_vt(e->vt);
-  bool standard = !domex && (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
-  if (standard) {
+  /* A SystemError is Node's internal NodeError class, not a plain Error:
+   * its view keeps the shape the constructor read below expects, so
+   * `error.constructor` still answers NodeError rather than the Error
+   * prototype's constructor. */
+  bool standard =
+      !domex && e->system_message == NULL &&
+      (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+  if (e->system_message != NULL) {
+    /* A SystemError is Node's internal NodeError: its view chains to
+     * NodeError.prototype, so reflection and the inherited constructor
+     * agree, while the constructor read below answers NodeError. */
+    ScrDyn *prototype = scr_node_error_prototype(); /* +1 */
+    scr_dyn_release(scr_dyn_set_prototype(d, prototype));
+    scr_dyn_release(prototype);
+  } else if (standard) {
     /* A standard error class's prototype is the shared object the class
      * answers: the view chains to it, so a write the program makes to
      * TypeError.prototype reaches the instance, and getPrototypeOf agrees
@@ -15439,12 +15669,24 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
       scr_dyn_obj_dict_entries(d)[d->v.obj.len - 1].enumerable = e->message_enumerable;
     }
     ScrDyn *info = scr_dyn_new_obj();
-    scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
-    if (e->system_path) scr_dyn_obj_set(info, "path", 4, scr_dyn_new_str(e->system_path));
-    if (e->system_dest) scr_dyn_obj_set(info, "dest", 4, scr_dyn_new_str(e->system_dest));
-    if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
-    scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
-    if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+    if (e->system_path != NULL || e->system_dest != NULL) {
+      /* A filesystem SystemError carries its context in the order its
+       * producer wrote it (fs.cp: message, path, syscall, errno, code). */
+      scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
+      if (e->system_path) scr_dyn_obj_set(info, "path", 4, scr_dyn_new_str(e->system_path));
+      if (e->system_dest) scr_dyn_obj_set(info, "dest", 4, scr_dyn_new_str(e->system_dest));
+      if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
+      scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
+      if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+    } else {
+      /* Node's SystemError class (dgram's buffer size, os.setPriority):
+       * errno, code, message, syscall — the insertion order JSON.stringify
+       * and Object.keys see. */
+      scr_dyn_obj_set(info, "errno", 5, scr_dyn_new_num(e->system_errno));
+      if (e->system_code) scr_dyn_obj_set(info, "code", 4, scr_dyn_new_str(e->system_code));
+      scr_dyn_obj_set(info, "message", 7, scr_dyn_new_str(e->system_message));
+      if (e->system_call) scr_dyn_obj_set(info, "syscall", 7, scr_dyn_new_str(e->system_call));
+    }
     scr_dyn_obj_set(d, "info", 4, info);
     scr_dyn_obj_dict_entries(d)[d->v.obj.len - 1].writable = false;
     scr_dyn_obj_set(d, "errno", 5, scr_dyn_new_num(e->system_errno));
@@ -17658,6 +17900,9 @@ void scr_dyn_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
   if (recv->kind == SCR_DYN_TYPED_REF) {
     if (scr_typed_ref_array_set(recv, key, value)) return;
     if (scr_typed_ref_record_set(recv, key, value)) return;
+    if (scr_stream_ref_hooks.set && scr_stream_ref_hooks.set(recv, key, value) &&
+        scr_typed_ref_adapted_stream(recv))
+      return;
     if (scr_event_ref_hooks && scr_event_ref_hooks->set(recv, key, value)) return;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
     scr_dyn_key_set(materialized, key, value);
@@ -20039,6 +20284,13 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
     return;
   }
   if (scr_dyn_class_reflection_fence(recv) || scr_dyn_error_prototype_fence(recv)) return;
+  /* A hook a checked-dynamic write put on a live stream's capsule
+   * (`stream._flush = fn`) is an own property Node removes whole. A
+   * subclass capsule keeps that property in its class view, which the
+   * ordinary delete below removes. */
+  if (recv->kind == SCR_DYN_TYPED_REF && scr_stream_ref_hooks.delete_key &&
+      scr_stream_ref_hooks.delete_key(recv, key) && scr_typed_ref_adapted_stream(recv))
+    return;
 #ifdef SCR_JS_OBJECT_MODEL
   if (SCR_HP(recv) && scr_dyn_handle_props_hooks->delete_key(recv, key, strict)) return;
 #endif
@@ -22027,6 +22279,18 @@ static void scr_sc_backing_record(const ScrBytes *source, ScrBytes *copy) {
   scr_sc_backings.count++;
 }
 
+/* The fresh owner a SharedArrayBuffer clone gets: with the buffer registry
+ * armed, the ops table's shared clone, which answers the source's CURRENT
+ * byte length and carries a growable source's capacity and growable flag;
+ * without it, a plain wrap of the store, whose length is fixed. */
+static ScrBytes *scr_sc_shared_clone_owner(const ScrBytes *source) {
+#ifdef SCR_JS_OBJECT_MODEL
+  if (scr_js_buffer_ops != NULL && scr_js_buffer_ops->shared_clone != NULL)
+    return scr_js_buffer_ops->shared_clone(source);
+#endif
+  return source->shared != NULL ? scr_shared_wrap(source->shared) : NULL;
+}
+
 /* The clone is a document tagged like a parse result (ScrDynRegion); a
  * leaf the region may not hold clears it. A value the input holds twice
  * answers one copy (the alias table above); a cycle still throws, since the
@@ -22085,7 +22349,36 @@ static ScrDyn *scr_sc_clone(const ScrDyn *v, const ScrScParent *up, ScrDynRegion
     region->intact = false;
     ScrBytes *src = v->v.bytes;
     ScrDyn *result;
-    if (src->backing && !src->shared) {
+    if (src->shared != NULL) {
+      /* A view of a SharedArrayBuffer shares the buffer's memory: one fresh
+       * owner over the store, keyed by the buffer object so the buffer and
+       * every view of it answer views of that one owner. Two buffers over
+       * the same store stay distinct objects, as Node's serializer keeps
+       * them. The owner is taken from the buffer the view reads, so a
+       * growable buffer that has grown gives its full current length. */
+      const ScrBytes *owner = src->backing != NULL ? src->backing : src;
+      ScrBytes *storage = scr_sc_backing_find(owner);
+      if (storage == NULL) {
+        storage = scr_sc_shared_clone_owner(owner);
+        scr_sc_backing_record(owner, storage);
+      }
+      /* A view built without an explicit length tracks its buffer, which
+       * stays growable: the clone's view does too. */
+      bool tracks = false;
+#ifdef SCR_JS_OBJECT_MODEL
+      if (src->backing != NULL && scr_js_buffer_ops != NULL && scr_js_buffer_ops->view_tracks != NULL)
+        tracks = scr_js_buffer_ops->view_tracks(src);
+#endif
+      ScrBytes *copy = src->is_data_view
+                           ? scr_dataview_new(storage, scr_bytes_byte_offset(src), !tracks,
+                                              scr_bytes_byte_len(src))
+                           : scr_bytes_buffer_view(storage, src->elem, scr_bytes_byte_offset(src),
+                                                   !tracks, (double)src->len);
+      scr_bytes_release(storage);
+      if (copy == NULL) return NULL;
+      result = scr_dyn_new_bytes(copy);
+      scr_bytes_release(copy);
+    } else if (src->backing && !src->shared) {
       ScrBytes *storage = scr_sc_backing_find(src->backing);
       if (storage == NULL) {
         storage = scr_bytes_copy(src->backing);
@@ -22523,13 +22816,7 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
      * from a program, but its `constructor.name` is observable. */
     if (vt == &scr_error_vts[SCR_ERR_ERROR] && hit != SIZE_MAX &&
         scr_errdyn_cache[hit].err->system_message != NULL) {
-      if (!scr_node_error_ctor) {
-        scr_node_error_ctor = scr_dyn_new_func(scr_closure_new((void *)"NodeError", 0),
-                                               scr_error_ctor_call, 1, "native:constructor",
-                                               "NodeError");
-        scr_atexit(scr_node_error_ctor_cleanup);
-      }
-      return scr_dyn_retain(scr_node_error_ctor);
+      return scr_node_error_constructor_value();
     }
     /* Every other error's constructor: the interned function value its
      * global reads as (scr_dyn_error_constructor). */
@@ -25038,9 +25325,15 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
       size_t field;
       return scr_typed_ref_record_field(record, key, &field) && record->has(v->v.typed_ref.ptr, field);
     }
-    if (scr_dyn_typed_ref_array_ops(v) &&
-        (scr_typed_ref_is_length(key) || scr_typed_ref_canonical_index(key->data, key->len, &index)))
-      return scr_typed_ref_array_has_own(v, key);
+    if (scr_dyn_typed_ref_array_ops(v)) {
+      if (scr_typed_ref_is_length(key) ||
+          scr_typed_ref_canonical_index(key->data, key->len, &index))
+        return scr_typed_ref_array_has_own(v, key);
+      /* A named member (a class field, a property added to the instance)
+       * lives in the live array's own tables: ask those directly. Rebuilding
+       * the whole view for every method read costs one copy of the array. */
+      return scr_arr_has_named_key(v->v.typed_ref.ptr, (ScrStr *)key);
+    }
     /* The capsule's view is rebuilt from its native source on every check:
      * a property added, deleted or redefined there since the last check has
      * to answer exactly as Node's one object would. */
@@ -25101,6 +25394,14 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
     return has;
   }
   if (v->kind == SCR_DYN_HANDLE) {
+    /* The global object's own-property checks are not modeled: answer the
+     * named refusal 0.4.17 raised instead of a silent false (the handle has
+     * no own-property table, while Node reports every global as own). */
+    if (v->v.handle.tag == SCR_DYNH_GLOBAL) {
+      const char *m = "Own-property checks on this checked-dynamic kind are not supported yet";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, m, strlen(m), "SC1090");
+      return false;
+    }
     ScrDyn *props = scr_dyn_handle_added_props(v);
     if (props != NULL) return scr_dyn_has_own(props, key);
 #ifdef SCR_JS_OBJECT_MODEL
@@ -25705,6 +26006,30 @@ static ScrDyn *scr_array_buffer_clone(void *ptr) {
   return out;
 }
 
+/* structuredClone of a SharedArrayBuffer: Node's serializer shares the
+ * memory, so the clone is a fresh owner over the same store, at the buffer's
+ * current byte length and, when it is growable, with its maxByteLength and
+ * growable flag. The backing table keys the copy on the BUFFER OBJECT, so a
+ * typed array or DataView over the buffer answers a view of that one owner
+ * while two distinct buffers over one store clone to two objects that share
+ * the memory, as Node keeps them. */
+static ScrDyn *scr_shared_array_buffer_clone(void *ptr) {
+  ScrBytes *source = ptr;
+  ScrSharedBytes *store = source->shared;
+  ScrBytes *storage = store != NULL ? scr_sc_backing_find(source) : NULL;
+  if (storage == NULL) {
+    if (store != NULL) {
+      storage = scr_sc_shared_clone_owner(source);
+      scr_sc_backing_record(source, storage);
+    } else {
+      storage = scr_bytes_copy(source);
+    }
+  }
+  ScrDyn *out = scr_dyn_new_handle(storage, SCR_DYNH_SHARED_ARRAY_BUFFER);
+  scr_bytes_release(storage);
+  return out;
+}
+
 ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view) {
   static const ScrDynHandleOps ops = {
     "ArrayBuffer", &scr_bytes_retain_v, &scr_bytes_release_v,
@@ -25723,6 +26048,7 @@ ScrDyn *scr_array_buffer_from_bytes(ScrBytes *view) {
 #ifdef SCR_JS_OBJECT_MODEL
     .methods = scr_shared_array_buffer_methods,
 #endif
+    .clone = scr_shared_array_buffer_clone,
     .json_empty_object = true,
   };
   ScrDynHandleTag tag = view->shared ? SCR_DYNH_SHARED_ARRAY_BUFFER : SCR_DYNH_ARRAY_BUFFER;
@@ -26478,6 +26804,8 @@ static int scr_weak_key(const ScrDyn *key, void **ptr, unsigned *kind) {
         key->v.handle.tag != SCR_DYNH_FETCH_REQUEST && key->v.handle.tag != SCR_DYNH_FETCH_RESPONSE &&
         key->v.handle.tag != SCR_DYNH_WEB_STREAM &&
         key->v.handle.tag != SCR_DYNH_MAP && key->v.handle.tag != SCR_DYNH_SET &&
+        key->v.handle.tag != SCR_DYNH_INTL_NUMBER_FORMAT && key->v.handle.tag != SCR_DYNH_INTL_DATE_TIME_FORMAT &&
+        key->v.handle.tag != SCR_DYNH_INTL_LIST_FORMAT &&
         key->v.handle.tag != SCR_DYNH_NET_SOCKET && key->v.handle.tag != SCR_DYNH_NET_SERVER) return -1;
     *ptr = key->v.handle.ptr; *kind = 4 + key->v.handle.tag; return 1;
   case SCR_DYN_TYPED_REF:

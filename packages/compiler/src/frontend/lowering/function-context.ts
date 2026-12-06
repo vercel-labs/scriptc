@@ -34,6 +34,11 @@ export interface FnCtx {
   superInitialized?: IrLocal;
   superCall?: (call: ts.CallExpression) => unknown;
   localCounters: Map<string, number>;
+  /** Local IDs are unique only within this function: which of its bindings
+   * hold a named closure that never reads its call receiver. Scoped per
+   * function so a same-numbered local in another function cannot make an
+   * unrelated value look receiver-free. */
+  localClosureFunctions: Map<string, string>;
   /** Bindings belong to this lowering of the body. Generic specializations
    * share checker symbols and AST declarations, but never local storage. */
   hoistedVars: Map<ts.Symbol, IrLocal>;
@@ -112,6 +117,7 @@ export function newFnCtx(
     scopes: [new Map()],
     thisLocal: null,
     localCounters: new Map(),
+    localClosureFunctions: new Map(),
     hoistedVars: new Map(),
     hoistedFnDecls: new Set(),
     tdzPredeclared: new Map(),

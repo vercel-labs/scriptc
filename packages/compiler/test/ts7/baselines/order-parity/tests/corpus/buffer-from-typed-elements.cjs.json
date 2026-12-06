@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/buffer-from-typed-elements.cjs"
+ ],
+ "diags": []
+}

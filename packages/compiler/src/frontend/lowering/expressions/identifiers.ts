@@ -5,6 +5,7 @@ import {
   NODE_GLOBALS_WITHOUT_NATIVE,
   hostGlobalCallTarget,
   hostGlobalNameOfIdentifier,
+  hostGlobalNewTarget,
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
 import { predeclareForwardClass } from "../lower-stmts.js";
@@ -351,7 +352,11 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
   {
     const hostGlobal = hostGlobalNameOfIdentifier(lowerer, expr);
     if (hostGlobal !== null) {
-      if (hostGlobalCallTarget(expr)) lowerer.hostGlobalFence(hostGlobal, expr);
+      /* `new WebSocket(url)` is the native client's: its lowering runs on
+       * the new-expression before this fence (a plain call stays a fence,
+       * Node throws for one). Every other use of a listed global refuses. */
+      const nativeNew = hostGlobal === "WebSocket" && hostGlobalNewTarget(expr);
+      if (hostGlobalCallTarget(expr) && !nativeNew) lowerer.hostGlobalFence(hostGlobal, expr);
       return hostGlobalValue(lowerer, hostGlobal, expr);
     }
   }
@@ -743,10 +748,18 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       return ref;
     return lowerer.maybeNarrow(ref, expr);
   }
-  // `undefined` — tsc's intrinsic global (a local shadowing the name
-  // resolved above): a unit literal, exactly like the `null` keyword.
-  if (expr.text === "undefined" && lowerer.typeOf(expr).flags & ts.TypeFlags.Undefined) {
-    return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
+  // `undefined` — tsc's intrinsic global (a local, import or module-level
+  // function shadowing the name resolves above or falls through to the
+  // closure read below): a unit literal, exactly like the `null` keyword.
+  // The checker types the intrinsic global without a declaration, and a
+  // program binding of the same name is a declaration in this program, so
+  // the symbol's declarations tell the intrinsic apart from a shadow. Its
+  // checker type is not reliable in every position this read can take (an
+  // optional chain receiver, an argument coercion), so the symbol decides.
+  if (expr.text === "undefined") {
+    const symbol = lowerer.resolveValueSymbol(expr);
+    if (symbol === null || symbol.declarations.length === 0 || lowerer.isStdlibSymbol(symbol))
+      return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
   }
   // `__dirname` / `__filename` — the CommonJS module globals: per-
   // MODULE compile-time constants, the containing file's location
@@ -1346,7 +1359,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
           "Proxy constructor values have no native lowering; use a direct new Proxy with checked-native plain objects",
         Reflect:
           "reflective property access has no static lowering — read and call members directly",
-        Intl: "native Intl supports Intl.NumberFormat and Intl.DateTimeFormat objects with format() (the default locale or a string locale tag, negotiated as Node does), the toLocaleString() forms that construct them, and Intl.Segmenter with grapheme or word granularity; locale lists and the other Intl constructors remain unsupported",
+        Intl: "native Intl supports Intl.NumberFormat and Intl.DateTimeFormat objects with format(), Intl.NumberFormat's resolvedOptions() (the default locale or a string locale tag, negotiated as Node does), the toLocaleString() forms that construct them, and Intl.Segmenter with grapheme or word granularity; locale lists, DateTimeFormat/ListFormat resolvedOptions, and the other Intl constructors remain unsupported",
         SharedArrayBuffer: "use direct new SharedArrayBuffer(length) for fixed shared storage",
         ArrayBuffer:
           "ArrayBuffer constructor values have no native lowering; use new ArrayBuffer(length) for fixed-length shared storage",

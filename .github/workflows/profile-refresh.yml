@@ -1,25 +1,28 @@
 name: Profile refresh
 
-# The native compiler profile goes stale as compiler code moves: a build
-# matches a smaller share of the functions it describes every day, and a stale
-# profile leaves the compiler's cold code inline (11 MB more text at 85.4%
-# than with a fresh one). The release workflow collects a fresh profile on the
-# release commit; this job collects one on canary every night, builds the native
-# compiler with it to report its match, and opens a pull request into canary
-# that replaces packages/compiler/native/cli.profdata.gz.
+# The native compiler's function layout and the profile collected with it both
+# go stale as compiler code moves: a build matches a smaller share of the
+# functions the profile describes every day, and a stale profile leaves the
+# compiler's cold code inline (11 MB more text at 85.4% than with a fresh one).
+# The release workflow collects a fresh layout and then a profile with it on
+# the release commit; this job does the same on canary every night, builds the
+# native compiler with them to report the match, and opens a pull request into
+# canary that replaces packages/compiler/native/cli.layout.gz and
+# packages/compiler/native/cli.profdata.gz.
 #
-# The profile is collected with the committed layout, the one builds on canary
-# lay the compiler out with (scripts/refresh-cli-layout.mjs). A profile
-# collected with a fresh layout would describe functions partitioned unlike
-# the committed layout's and match fewer of the functions builds on canary
-# compile, so refreshing the layout is a separate change.
+# The layout is collected first (scripts/refresh-cli-layout.mjs), and the
+# profile is collected with it (scripts/refresh-cli-profile.mjs): a profile
+# describes functions partitioned as the layout in its own build puts them, so
+# a profile collected with a different layout matches fewer of the functions
+# builds on canary compile.
 #
 # The repository accepts only signed commits on every branch, and a commit
 # made with git on the runner has no signature: the push was refused (GH013)
 # on every run from the day this job was added. The commit is therefore made
 # through GitHub's API, which signs it: on a scratch branch at the commit the
-# profile was collected on, and the pull request's branch is then pointed at
-# it, so the branch is always that commit plus the profile.
+# layout and profile were collected on, and the pull request's branch is then
+# pointed at it, so the branch is always that commit plus the layout and the
+# profile.
 #
 # Changes made with the repository's default token do not start workflows, so
 # a push to the pull request's branch with it carries no CI run. After it
@@ -50,9 +53,10 @@ jobs:
     name: Refresh the native compiler profile
     if: github.repository == 'vercel-labs/scriptc'
     runs-on: ubuntu-24.04
-    # Two instrumented compiler builds and the training runs take about 20
-    # minutes on a runner's 4 cores, and the compiler build with the refreshed
-    # profile (below) about as long as the CI profile check's.
+    # The layout collection's instrumented build and the profile collection's
+    # (with its context-sensitive phase) take about 30 minutes on a runner's 4
+    # cores, and the compiler build with the refreshed pair (below) about as
+    # long as the CI profile check's.
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -78,14 +82,26 @@ jobs:
           git clone --quiet --depth 1 https://github.com/vercel-labs/tsc-ts "$RUNNER_TEMP/tsc-ts"
           echo "tsc-ts $(git -C "$RUNNER_TEMP/tsc-ts" rev-parse HEAD)"
           npm ci --prefix "$RUNNER_TEMP/tsc-ts"
-      # No SCRIPTC_NATIVE_LAYOUT: the instrumented build keeps the committed
-      # layout, and so do the builds the profile is for.
+      # The layout this job commits first. Its instrumented build deliberately
+      # has no layout of its own: this collection defines the one later builds
+      # use.
+      - name: Collect the layout
+        run: >-
+          node scripts/refresh-cli-layout.mjs --jobs 4
+          --output "$RUNNER_TEMP/cli-profile/cli.layout.gz" --work "$RUNNER_TEMP/cli-layout-work"
+      # The instrumented compiler the profile is collected with uses the layout
+      # collected above, so the profile describes the functions as canary's
+      # builds lay them out.
       - name: Collect the profile
+        env:
+          SCRIPTC_NATIVE_LAYOUT: ${{ runner.temp }}/cli-profile/cli.layout.gz
         run: >-
           node scripts/refresh-cli-profile.mjs --tsc-ts "$RUNNER_TEMP/tsc-ts" --jobs 4 --context-sensitive
           --output "$RUNNER_TEMP/cli-profile/cli.profdata.gz" --work "$RUNNER_TEMP/cli-profile-work"
-      - name: Replace the committed profile
-        run: cp "$RUNNER_TEMP/cli-profile/cli.profdata.gz" packages/compiler/native/cli.profdata.gz
+      - name: Replace the committed layout and profile
+        run: |
+          cp "$RUNNER_TEMP/cli-profile/cli.layout.gz" packages/compiler/native/cli.layout.gz
+          cp "$RUNNER_TEMP/cli-profile/cli.profdata.gz" packages/compiler/native/cli.profdata.gz
       # A profile that does not build or does not read fails here, on the
       # refresh that produced it, rather than in the pull request or in canary's
       # CI. The build also prints the match the pull request describes. `tee`
@@ -107,17 +123,19 @@ jobs:
         run: |
           set -euo pipefail
           record=packages/compiler/native/cli.profdata.json
-          # Nothing to commit when neither the profile nor its record moved. The
-          # build writes the record to $RUNNER_TEMP, so it is compared to the
-          # committed one rather than to the working tree (today's profile has
-          # no record, and `cmp` then reports a difference as it should).
-          if git diff --quiet -- packages/compiler/native/cli.profdata.gz && cmp -s "$RUNNER_TEMP/cli.profdata.json" "$record"; then
-            echo "the committed profile and its record are unchanged"
+          # Nothing to commit when neither the layout, the profile nor its record
+          # moved. The build writes the record to $RUNNER_TEMP, so it is compared
+          # to the committed one rather than to the working tree (today's profile
+          # has no record, and `cmp` then reports a difference as it should).
+          if git diff --quiet -- packages/compiler/native/cli.layout.gz packages/compiler/native/cli.profdata.gz \
+            && cmp -s "$RUNNER_TEMP/cli.profdata.json" "$record"; then
+            echo "the committed layout, profile and record are unchanged"
             exit 0
           fi
           summary=$(grep -m1 '^native compiler profile: ' "$RUNNER_TEMP/profile-check.log" || true)
           test -n "$summary" || { echo "the build printed no profile summary"; exit 1; }
           branch=refresh-native-profile
+          layout=packages/compiler/native/cli.layout.gz
           profile=packages/compiler/native/cli.profdata.gz
           refs="repos/$GITHUB_REPOSITORY/git/refs"
           # One branch by its exact name. A read of "$refs/heads/<name>"
@@ -125,23 +143,27 @@ jobs:
           # has it, and the scratch branch starts with the branch's name.
           ref="repos/$GITHUB_REPOSITORY/git/ref"
           head=$(git rev-parse HEAD)
-          # The commit: the checked-out commit of canary plus the profile, made
-          # by GitHub on a scratch branch that this step removes again.
+          # The commit: the checked-out commit of canary plus the layout, the
+          # profile and the record, made by GitHub on a scratch branch that this
+          # step removes again.
           scratch="$branch-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh api --method POST "$refs" -f ref="refs/heads/$scratch" -f sha="$head" > /dev/null
           trap 'gh api --method DELETE "$refs/heads/$scratch" > /dev/null || true' EXIT
+          base64 -w0 "$layout" > "$RUNNER_TEMP/layout.b64"
           base64 -w0 "$profile" > "$RUNNER_TEMP/profile.b64"
           base64 -w0 "$RUNNER_TEMP/cli.profdata.json" > "$RUNNER_TEMP/record.b64"
-          jq -n --rawfile contents "$RUNNER_TEMP/profile.b64" \
+          jq -n --rawfile layoutContents "$RUNNER_TEMP/layout.b64" \
+            --rawfile contents "$RUNNER_TEMP/profile.b64" \
             --rawfile recordContents "$RUNNER_TEMP/record.b64" \
             --arg repository "$GITHUB_REPOSITORY" --arg branch "$scratch" --arg head "$head" \
-            --arg path "$profile" --arg record "$record" '{
+            --arg layout "$layout" --arg path "$profile" --arg record "$record" '{
               query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
               variables: { input: {
                 branch: { repositoryNameWithOwner: $repository, branchName: $branch },
                 expectedHeadOid: $head,
-                message: { headline: "Refresh the native compiler profile" },
+                message: { headline: "Refresh the native compiler layout and profile" },
                 fileChanges: { additions: [
+                  { path: $layout, contents: $layoutContents },
                   { path: $path, contents: $contents },
                   { path: $record, contents: $recordContents }
                 ] }
@@ -173,11 +195,13 @@ jobs:
             echo "updated the open pull request"
           else
             {
-              echo "Refreshes \`packages/compiler/native/cli.profdata.gz\` on canary with"
+              echo "Refreshes \`packages/compiler/native/cli.layout.gz\` and"
+              echo "\`packages/compiler/native/cli.profdata.gz\` on canary with"
+              echo '`node scripts/refresh-cli-layout.mjs` followed by'
               echo '`node scripts/refresh-cli-profile.mjs --tsc-ts <tsc-ts checkout> --context-sensitive`,'
-              echo "using the committed layout."
+              echo "collecting the profile with the layout collected in the same run."
               echo
-              echo "A build of this commit with the refreshed profile reports:"
+              echo "A build of this commit with the refreshed layout and profile reports:"
               echo
               echo '```'
               echo "$summary"
@@ -187,7 +211,7 @@ jobs:
               echo "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             } > "$RUNNER_TEMP/pr-body.md"
             gh pr create --base canary --head "$branch" \
-              --title "Refresh the native compiler profile" \
+              --title "Refresh the native compiler layout and profile" \
               --body-file "$RUNNER_TEMP/pr-body.md"
             PR=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')
           fi

@@ -29,6 +29,7 @@ import {
   BUILTIN_MODULE_CONSTS,
   builtinModuleFnOf,
   builtinModuleFns,
+  FS_SYNC_VALUE_LENGTHS,
   OBJECT_CALLABLE_VALUES,
   builtinConstLit,
   builtinModuleConstOf,
@@ -192,6 +193,14 @@ export function isNativeBuiltinValueInitializer(
     isJsSourceFile(ts.getSourceFileOfNode(expr))
   )
     return true;
+  // fs's synchronous functions read as values answer the checked-dynamic
+  // callable the runtime validates each argument of (the fs.callbackValue
+  // entry), or the lifted adapter for the stream factories and existsSync.
+  // npm code binds them at file scope (`var origStatSync = fs.statSync`) and
+  // calls the binding from separately declared functions; the shared slot
+  // keeps that call on the dispatcher instead of cascading to a per-reference
+  // fence.
+  if (builtin?.module === "fs" && FS_SYNC_VALUE_LENGTHS[builtin.member] !== undefined) return true;
   // JS global snapshots may use an opaque builtin identity rather than
   // the ambient constructor's callable ABI. Store that actual value in
   // the checked representation, including optional capability probes.

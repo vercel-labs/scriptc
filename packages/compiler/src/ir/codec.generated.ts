@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "79019926da7e195d";
+export const IR_CODEC_LAYOUT = "a9c58ffc08eb3a7d";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -118,7 +118,7 @@ const KEYS90: readonly string[] = ["kind","obj","shapeId","key","value","overflo
 const KEYS91: readonly string[] = ["kind","obj","shapeId","field","value","loc"];
 const KEYS92: readonly string[] = ["kind","localId","loc"];
 const KEYS93: readonly string[] = ["kind","value","awaited","loc"];
-const KEYS94: readonly string[] = ["kind","code","message","guarded","loc"];
+const KEYS94: readonly string[] = ["kind","code","message","guarded","errorClass","loc"];
 const KEYS95: readonly string[] = ["kind","disc","cases","labels","loc"];
 const KEYS96: readonly string[] = ["kind","value","loc"];
 const KEYS97: readonly string[] = ["kind","tryBody","catchBody","catchLocalId","dropFinallyErrors","finallyBody","suppressFinallyErrors","loc"];
@@ -2305,6 +2305,11 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
         w.byte(1);
         w.bool(v.guarded);
       }
+      if (v.errorClass === undefined) w.byte(0);
+      else {
+        w.byte(1);
+        w.str(v.errorClass);
+      }
       encSrcLoc(w, v.loc);
       return;
     }
@@ -2558,8 +2563,9 @@ function decIrStmt(r: IrReader): IrStmt {
       const f0 = r.str();
       const f1 = r.str();
       const f2 = r.tag(2, "IrFunction.body[]<runtimeFence>.guarded") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrStmt, { kind: "runtimeFence" }>["guarded"]>);
-      const f3 = decSrcLoc(r);
-      const o: Extract<IrStmt, { kind: "runtimeFence" }> = { kind: "runtimeFence", code: f0, message: f1, ...(f2 !== undefined ? { guarded: f2 } : {}), loc: f3 };
+      const f3 = r.tag(2, "IrFunction.body[]<runtimeFence>.errorClass") === 0 ? undefined : (r.str() as NonNullable<Extract<IrStmt, { kind: "runtimeFence" }>["errorClass"]>);
+      const f4 = decSrcLoc(r);
+      const o: Extract<IrStmt, { kind: "runtimeFence" }> = { kind: "runtimeFence", code: f0, message: f1, ...(f2 !== undefined ? { guarded: f2 } : {}), ...(f3 !== undefined ? { errorClass: f3 } : {}), loc: f4 };
       return o;
     }
     case 22: {

@@ -2742,7 +2742,17 @@ export type IrStmt =
    * `try` block of a `try`/`catch` of the same function, in the source: the
    * program has its own handler for the statement, so the build names the
    * site (SC6012) and the run reports it only when asked to. */
-  | { kind: "runtimeFence"; code: string; message: string; guarded?: true; loc: SrcLoc }
+  | {
+      kind: "runtimeFence";
+      code: string;
+      message: string;
+      guarded?: true;
+      /** A parameter boundary the compiler guards Node's way: throws a
+       * TypeError (a value outside the declared parameter type) rather
+       * than the generic Error a deferred compiler fence throws. */
+      errorClass?: "type";
+      loc: SrcLoc;
+    }
   /** Rethrow of a catch binding (`throw e` where e is the binding):
    * re-raises the SAVED exception exactly — kind and payload preserved,
    * payload retained (the binding stays live until its scope exits).
@@ -2867,9 +2877,6 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
-  // Array.prototype.join raises Node's RangeError for a result past the
-  // maximum string length.
-  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw
@@ -3147,9 +3154,6 @@ export type IrBytesIntrinsicMethod =
  * may-throw analyses seed on these exactly like MAY_THROW_LIB_FNS. */
 export const MAY_THROW_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new Set([
   "sortCompare",
-  // Buffer#toString raises ERR_STRING_TOO_LONG for a result past the
-  // maximum string length, whichever encoding form.
-  "toString",
   "toStringVar",
   "with",
   "setFrom",

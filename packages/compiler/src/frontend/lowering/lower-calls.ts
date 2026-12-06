@@ -25,6 +25,11 @@ import { refuseWrittenParamCopy, structuralCallInstance } from "./structural-ins
 import { classViewOf } from "./class-views.js";
 import { checkedPrivateMethodReceiver, privateNameClass } from "./private-brands.js";
 import { lowerStaticPrivateCall } from "./private-statics.js";
+import {
+  chainTailInner,
+  hasOptionalChainGuard,
+  runChainTail,
+} from "./expressions/optional-chains.js";
 import { assertFunctionAliasOf } from "./lower-assert.js";
 import { keyedHelperName } from "./stable-names.js";
 import { perKeyOrder } from "./key-order-witness.js";
@@ -423,6 +428,7 @@ import {
   checkedRestCallArgs,
   lowerSpreadArgsCall,
   completeArgs,
+  spreadCompletedArgTypes,
   omittedArgFor,
 } from "./call-arguments.js";
 import { isThisParameter, type ParamShape } from "./call-signatures.js";
@@ -2524,6 +2530,15 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     }
   }
   if (ts.isPropertyAccessExpression(expr.expression)) {
+    // A method call on the TAIL of an optional chain whose guard sits
+    // behind an optional call (`getDate?.().getTime()`): JavaScript
+    // short-circuits the WHOLE tail, so the chain lowering owns the call
+    // before any receiver-typed dispatch below reads a member off the
+    // short-circuit answer.
+    {
+      const chainTail = lowerChainTailMethodCall(lowerer, expr, expr.expression);
+      if (chainTail) return chainTail;
+    }
     const intrinsic =
       // Checked-dynamic stream slots dispatch per value (dyn-streams.ts).
       lowerDynStreamMemberCall(lowerer, expr, expr.expression) ??
@@ -2861,6 +2876,12 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     {
       const unionSearch = lowerUnionSearchMethodCall(lowerer, expr, expr.expression);
       if (unionSearch) return unionSearch;
+    }
+    // A mutating array method on a union of an array and a unit before the
+    // lib fence, which has no union form of the member.
+    {
+      const unionMutation = lowerUnionArrayMutationCall(lowerer, expr, expr.expression);
+      if (unionMutation) return unionMutation;
     }
     // The lib fence's METHOD-CALL chokepoint: a stdlib-declared member
     // that every lowering above declined — an unlowered member
@@ -4550,6 +4571,41 @@ function lowerObjectOwnCall(
     if (!isSafeToDiscard(effect)) stmts.push({ kind: "exprStmt", expr: effect, loc: locOf(extra) });
   }
   let key: IrExpr | null = keyRef;
+  /* A stream subclass instance's own hook is the stream state's property,
+   * not a class-view copy: answer the own-property and enumerability probes
+   * from there (the latter from the descriptor's enumerable flag). */
+  if (
+    receiverRef.type.kind === "object" &&
+    keyRef?.kind === "strLit" &&
+    (keyRef.value === "_flush" ||
+      keyRef.value === "_final" ||
+      keyRef.value === "_transform" ||
+      keyRef.value === "_write" ||
+      keyRef.value === "_writev")
+  ) {
+    const info = lowerer.classes.get(receiverRef.type.className);
+    if (
+      info !== undefined &&
+      info.def.runtime !== true &&
+      !info.fields.has(keyRef.value) &&
+      lowerer.findMethodOn(info, `get:${keyRef.value}`) === null &&
+      streamSidesOf(lowerer, info) !== null
+    ) {
+      return {
+        kind: "seqExpr",
+        stmts,
+        result: {
+          kind: "libCall",
+          fn: enumerable ? "stream.hookEnumerable" : "stream.hookHas",
+          args: [receiverRef, keyRef],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
+    }
+  }
   if (
     lowerer.dynConvertible(receiverRef.type) &&
     keyRef &&
@@ -5481,6 +5537,160 @@ function isFreshCallResult(node: ts.Expression): boolean {
  *
  * Null for anything else, leaving the method-call fence in place. */
 
+/** A mutating array method on a union of an array (or checked-dynamic
+ * array) and a unit: `xs.at(-1).push(v)` is `T[] | undefined` in
+ * JavaScript. Node reads the member before the argument list evaluates: the
+ * unit arm throws its member-read TypeError and the call's arguments never
+ * run, while the array arm mutates. Each arm keeps its own lowering (the array
+ * arm re-lowers under the tag that proved it, a checked-dynamic arm rides
+ * the dynamic call). */
+function lowerUnionArrayMutationCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (access.questionDotToken || call.questionDotToken) return null;
+  if (call.arguments.nodes.some(ts.isSpreadElement)) return null;
+  if (!UNION_MUTATING_METHODS.has(access.name.text)) return null;
+  const value = tryLowerExpression(lowerer, access.expression);
+  if (value?.type.kind !== "union") return null;
+  const union = lowerer.unions.get(value.type.unionId);
+  if (!union || !lowerer.dynConvertible(value.type)) return null;
+  const loc = locOf(call);
+  const dynCall = (receiver: IrExpr): IrExpr => {
+    const member: IrExpr = {
+      kind: "dynKeyGet",
+      value: receiver,
+      key: { kind: "strLit", value: access.name.text, type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+    return {
+      kind: "dynCall",
+      callee: member,
+      receiver,
+      calleeName: v8CalleeText(access),
+      args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
+      type: DYN,
+      loc,
+    };
+  };
+  const unitArms = union.arms.filter(isUnitType);
+  if (unitArms.length > 0) {
+    const presentArms = union.arms.filter((arm) => !isUnitType(arm));
+    if (
+      presentArms.length > 0 &&
+      presentArms.every(
+        (arm) =>
+          arm.kind === "array" ||
+          arm.kind === "dyn" ||
+          arm.kind === "object" ||
+          arm.kind === "record",
+      ) &&
+      UNION_MUTATING_METHODS.has(access.name.text)
+    ) {
+      const resultType = lowerer.irTypeOf(call);
+      const unionType = value.type;
+      const source = lowerer.declareHiddenLocal("%unionReceiver", unionType);
+      const sourceRef = (): IrExpr => ({
+        kind: "varRef",
+        localId: source.id,
+        type: unionType,
+        loc,
+      });
+      // The checker's arm each IR arm came from, for the static lowering
+      // the array arm re-enters under its tag.
+      const receiverTs = lowerer.typeOf(access.expression);
+      const parts = receiverTs.isUnionType() ? ts.constituentTypes(receiverTs) : [receiverTs];
+      const declaredArm = (arm: IrType): ts.Type | null => {
+        const key = typeKey(arm);
+        for (const part of parts) {
+          const mapped = lowerer.mapTypeOf(part);
+          if (mapped !== null && typeKey(mapped) === key) return part;
+        }
+        return null;
+      };
+      const armValue = (arm: IrType, tag: number): IrExpr => {
+        const narrowed: IrExpr = {
+          kind: "unionNarrow",
+          unionId: unionType.unionId,
+          tag,
+          value: sourceRef(),
+          type: arm,
+          loc,
+        };
+        if (arm.kind === "array") {
+          const declared = declaredArm(arm);
+          const previous =
+            declared === null ? undefined : lowerer.chainNarrowedType.get(access.expression);
+          if (declared !== null) lowerer.chainNarrowedType.set(access.expression, declared);
+          try {
+            const lowered = lowerer.withExpressionOverride(access.expression, narrowed, () =>
+              lowerer.lowerExpr(call),
+            );
+            // The branch answers the call's own result type: an `any` result
+            // (a checked-dynamic arm's member makes the checker type any)
+            // still takes the array's unboxed value, so it is boxed here.
+            return lowerer.coerceToExpected(lowered, resultType);
+          } finally {
+            if (declared !== null) {
+              if (previous === undefined) lowerer.chainNarrowedType.delete(access.expression);
+              else lowerer.chainNarrowedType.set(access.expression, previous);
+            }
+          }
+        }
+        // A checked-dynamic, object or record arm: the dynamic call keeps
+        // the member lookup and the call checked, and answers its result
+        // through the checked conversion.
+        const called = dynCall(lowerer.coerceToExpected(narrowed, DYN));
+        return resultType.kind === "dyn" ? called : lowerer.coerceToExpected(called, resultType);
+      };
+      let result: IrExpr | null = null;
+      for (let tag = union.arms.length - 1; tag >= 0; tag--) {
+        const arm = union.arms[tag]!;
+        // GetValue of the member reference runs before the argument list,
+        // so a unit arm throws the member-read TypeError and the call's
+        // arguments never evaluate, exactly Node's order.
+        const branch: IrExpr = isUnitType(arm)
+          ? nullishReadTypeError(
+              arm.kind === "nullT" ? "null" : "undefined",
+              access.name.text,
+              resultType,
+              loc,
+            )
+          : armValue(arm, tag);
+        result =
+          result === null
+            ? branch
+            : {
+                kind: "ternary",
+                cond: {
+                  kind: "unionIsTag",
+                  unionId: unionType.unionId,
+                  tag,
+                  negated: false,
+                  value: sourceRef(),
+                  type: BOOL,
+                  loc,
+                },
+                then: branch,
+                else_: result,
+                type: resultType,
+                loc,
+              };
+      }
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: source.id, init: value, loc }],
+        result: result!,
+        type: resultType,
+        loc,
+      };
+    }
+  }
+  return null;
+}
+
 /** `x.m(...)` where `m` is an OPTIONAL function member (`F | undefined`) on a
  * statically-typed receiver, or a name the receiver's type does not declare at
  * all in a JavaScript file. Node reads the member and calls it with the
@@ -5506,6 +5716,14 @@ function lowerOptionalMemberCall(
     if (lowerer.checker.getCallSignatures(nonNullable).length === 0) return null;
     if (nonNullable.id === member.id) return null; /* not optional */
   } else if (!isJsSourceFile(ts.getSourceFileOfNode(call))) {
+    return null;
+  } else if (lowerer.mapTypeOf(lowerer.typeOf(access.expression)) == null) {
+    // A receiver the type mapper cannot place — an untyped read in package
+    // JavaScript, say — keeps the method-call fence. The package body lowers
+    // a second time with its reads typed by the record at the call, which is
+    // where a member's kind (a number's toFixed, a Date's toISOString)
+    // becomes a static call. Admitting the checked-dynamic read here would
+    // lose that kind and call a non-function on the boxed value.
     return null;
   }
   // A UNION receiver keeps the existing dispatch fence: a primitive method
@@ -5719,6 +5937,77 @@ function lowerUnionReceiverMethodCall(
  * Null when the receiver is typed by the checker, is already bound (the
  * dispatch this function started, or an optional chain), or has no nullish
  * arm beside a present one. */
+/** A METHOD call on the TAIL of an optional chain the chain lowering cannot
+ * enter — the guard sits behind a `f?.()` step (`x?.m?.().getTime()`):
+ * JavaScript short-circuits the whole tail with that guard, so a nullish
+ * chain answer yields `undefined` without evaluating the call or its
+ * arguments, and a present answer runs the method on it. The receiver
+ * lowers once; the call lowers inside the guard on the chain's present arm,
+ * which `chainRecv` binds. The result keeps the checker's undefined-armed
+ * type. */
+function lowerChainTailMethodCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (access.questionDotToken || call.questionDotToken) return null;
+  if (lowerer.chainRecvByNode.has(access.expression)) return null;
+  if (!hasOptionalChainGuard(access.expression, lowerer)) return null;
+  // A tail whose guard sits behind an optional CALL (`x?.m?.(...).p()`,
+  // `getDate?.().getTime()`, `f?.().p().getTime()`): the chain lowering
+  // binds holder and callee exactly once, guards on the CALLEE, and runs
+  // this WHOLE call inside that guard on the saved call's result. Every
+  // later link — including computed keys and further calls — then
+  // short-circuits with an absent callee, and a present callee's nullish
+  // result reaches the required member and throws Node's TypeError. A guard
+  // on the chain's own call (a member token in its callee spine) keeps the
+  // result-guard fallback below.
+  {
+    const inner = chainTailInner(call);
+    if (inner !== null && inner !== call) {
+      const lowered = runChainTail(lowerer, inner, call);
+      if (lowered !== null) return lowered;
+      // The guard folded away: the callee is never nullish, so the chain
+      // cannot short-circuit and the tail is the plain call on its result.
+      return null;
+    }
+  }
+  const value = tryLowerExpression(lowerer, access.expression);
+  if (value?.type.kind !== "union") return null;
+  const unionId = value.type.unionId;
+  const def = lowerer.unions.get(unionId);
+  if (!def) return null;
+  const rest = def.arms.filter((arm) => !isUnitType(arm));
+  if (rest.length === 0 || rest.length === def.arms.length) return null;
+  // The tail's checker type already carries the undefined arm; a type
+  // without one is not a chain result and keeps the fence.
+  const resultType = lowerer.irTypeOf(call);
+  if (resultType.kind !== "union" || lowerer.armTag(resultType.unionId, UNDEFINED_T) < 0)
+    return null;
+  const loc = locOf(call);
+  const id = lowerer.closureName(loc, "", "chain");
+  const present: IrType =
+    rest.length === 1 ? rest[0]! : { kind: "union", unionId: lowerer.unions.transform(def, rest) };
+  const recvRef: IrExpr = { kind: "chainRecv", id, type: present, loc };
+  const receiver =
+    rest.length === 1 ? recvRef : lowerer.coerceInto(access.expression, recvRef, present);
+  // Inside the guard the receiver is typed by its non-nullish arm, so the
+  // member dispatch downstream sees the real receiver kind.
+  const narrowedTs = lowerer.checker.getNonNullableType(
+    lowerer.checker.getTypeAtLocation(access.expression),
+  );
+  lowerer.chainNarrowedType.set(access.expression, narrowedTs);
+  let body: IrExpr;
+  try {
+    body = lowerer.withExpressionOverride(access.expression, receiver, () =>
+      lowerer.lowerExpr(call),
+    );
+  } finally {
+    lowerer.chainNarrowedType.delete(access.expression);
+  }
+  return lowerer.finishOptionalChain(call, id, value, body, loc);
+}
+
 function lowerPresentArmReceiverMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -5807,6 +6096,21 @@ function lowerPresentArmReceiverMethodCall(
     loc: locOf(call),
   };
 }
+
+/** Array methods that change their receiver. A union of an array and a
+ * unit (`T[] | undefined`) may call them under JavaScript's own rule: the
+ * unit arm throws the member-read TypeError, the array arm mutates. */
+const UNION_MUTATING_METHODS = new Set([
+  "push",
+  "unshift",
+  "pop",
+  "shift",
+  "splice",
+  "sort",
+  "reverse",
+  "fill",
+  "copyWithin",
+]);
 
 /** Primitive arms a union receiver may carry next to its object/record
  * arms (commander's `string | Command`): the dynamic value holds each one
@@ -10778,6 +11082,16 @@ export function isPlainDescriptorMap(
   );
 }
 
+/** The five instance hooks Node's stream machinery reads as ordinary own
+ * properties when it calls them. */
+const STREAM_HOOK_KEYS: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
+
 /** The receiver of Object.defineProperty, Object.defineProperties and
  * Object.getOwnPropertyDescriptor, lowered. An untyped value whose declared
  * type is a class instance is that instance, so the class lowerings see it. */
@@ -11629,6 +11943,38 @@ function lowerObjectStaticCall(
     if (member === "defineProperty") fenceDatePrototypeWriteCall(lowerer, targetNode);
     let target = lowerDefineReceiver(lowerer, targetNode);
     if (target && member === "defineProperty") {
+      // A defined stream hook is the stream machinery's own property, read
+      // at call time whether the receiver is a plain constructor stream or
+      // a compiler-emitted subclass. Define it on the stream hook state
+      // (the descriptor's value or accessor), not on a class field.
+      const hookKeyNode = call.arguments.nodes[1]!;
+      const hookName = ts.isStringLiteral(hookKeyNode) ? hookKeyNode.text : null;
+      const hookInfo =
+        hookName !== null && target.type.kind === "object"
+          ? lowerer.classes.get(target.type.className)
+          : undefined;
+      if (
+        hookName !== null &&
+        STREAM_HOOK_KEYS.has(hookName) &&
+        hookInfo !== undefined &&
+        streamSidesOf(lowerer, hookInfo) !== null &&
+        !hookInfo.fields.has(hookName) &&
+        lowerer.findMethodOn(hookInfo, `get:${hookName}`) === null
+      ) {
+        const key = lowerer.lowerExprExpecting(hookKeyNode, DYN);
+        const descriptor = lowerer.lowerExprExpecting(call.arguments.nodes[2]!, DYN);
+        if (key.type.kind === "dyn" && descriptor.type.kind === "dyn") {
+          return {
+            kind: "libCall",
+            fn: isPlainObjectLiteral(descriptor)
+              ? "dyn.defineProperty"
+              : "dyn.definePropertyShapes",
+            args: [lowerer.coerceToExpected(target, DYN), key, descriptor],
+            type: DYN,
+            loc: locOf(call),
+          };
+        }
+      }
       const field = lowerClassFieldDefine(lowerer, call, target);
       if (field) return field;
       const native = lowerClassDataDescriptor(lowerer, call, member, target);
@@ -12762,20 +13108,12 @@ function lowerObjectEnumerationOverRecord(
             : null;
         }
         if (valueT.kind === "union" && vt.kind !== "union") {
+          const lift = lowerer.widthLiftPlan(vt, valueT);
+          if (lift) return lowerer.applyWidthLift(lift, value, valueT, loc);
           const tag = lowerer.armTag(valueT.unionId, vt);
           if (tag >= 0) {
             return { kind: "unionWrap", unionId: valueT.unionId, tag, value, type: valueT, loc };
           }
-          // A field value the element union has no arm for, but which
-          // WIDTH-LIFTS into one: a concrete record field enumerated
-          // against a checker-typed element that is a shared record's
-          // union of layouts (a table of metric definitions whose value
-          // type is the declared `counter | histogram` shape, a settings
-          // map whose declared value type is the option record). The
-          // lift picks the arm and copies the value into it — the same
-          // conversion coerceToExpected applies at a union slot.
-          const lift = lowerer.widthLiftPlan(vt, valueT);
-          if (lift) return lowerer.applyWidthLift(lift, value, valueT, loc);
         }
         return null;
       };
@@ -15025,24 +15363,60 @@ function lowerObjectMethodCallOn(
           return { type: p.type, mode: "omittable" };
         })
       : target.sig.params;
-  const args = lowerer.completeArgs(call.arguments.nodes, slotParams, locOf(call), call);
-  if (lowerer.overrideBelow(info, method)) {
+  // A call checked against a closed interface whose one implementing class
+  // declares fewer parameters: the class is the interface's storage, but the
+  // call site was checked against the interface's parameter list. Evaluate
+  // the extra arguments (JavaScript evaluates them, then the function
+  // ignores what it does not declare) and call the method with its own
+  // parameters.
+  const closedReceiver =
+    adapted === undefined ? lowerer.closedProtocolType(lowerer.typeOf(access.expression)) : null;
+  const extra =
+    closedReceiver?.kind === "object"
+      ? spreadCompletedArgTypes(lowerer, call.arguments.nodes, slotParams.length)
+      : null;
+  const callArgs =
+    extra !== null && extra.length > 0
+      ? [...slotParams, ...extra.map((type): ParamShape => ({ type, mode: "required" }))]
+      : slotParams;
+  const args = lowerer.completeArgs(call.arguments.nodes, callArgs, locOf(call), call);
+  const invoke = (recv: IrExpr, supplied: IrExpr[]): IrExpr => {
+    if (lowerer.overrideBelow(info, method)) {
+      return reconcileOverloadReturn(lowerer, call, {
+        kind: "virtualCall",
+        className: info.def.name,
+        method,
+        args: [lowerer.upcastTo(recv, info.def.name), ...supplied],
+        type: target.sig.ret,
+        loc: locOf(call),
+      });
+    }
     return reconcileOverloadReturn(lowerer, call, {
-      kind: "virtualCall",
-      className: info.def.name,
-      method,
-      args: [lowerer.upcastTo(receiver, info.def.name), ...args],
+      kind: "call",
+      callee: `%${target.declarer.def.name}.${method}`,
+      args: [lowerer.upcastTo(recv, target.declarer.def.name), ...supplied],
       type: target.sig.ret,
       loc: locOf(call),
     });
-  }
-  return reconcileOverloadReturn(lowerer, call, {
-    kind: "call",
-    callee: `%${target.declarer.def.name}.${method}`,
-    args: [lowerer.upcastTo(receiver, target.declarer.def.name), ...args],
-    type: target.sig.ret,
-    loc: locOf(call),
+  };
+  if (extra === null || extra.length === 0) return invoke(receiver, args);
+  // Evaluate the receiver and every argument exactly once, in source order,
+  // then pass only the parameters the method declares. The closure's hidden
+  // locals carry the resolved values across the argument side effects.
+  const loc = locOf(call);
+  const stmts: IrStmt[] = [];
+  const receiverLocal = lowerer.declareHiddenLocal("%callReceiver", receiver.type);
+  stmts.push({ kind: "varDecl", localId: receiverLocal.id, init: receiver, loc });
+  const saved = args.map((arg) => {
+    const local = lowerer.declareHiddenLocal("%callArg", arg.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: arg, loc: arg.loc });
+    return varRef(local.id, arg.type, arg.loc);
   });
+  const result = invoke(
+    varRef(receiverLocal.id, receiver.type, loc),
+    saved.slice(0, slotParams.length),
+  );
+  return { kind: "seqExpr", stmts, result, type: result.type, loc };
 }
 
 /** A direct call of an abstract method with no implementation below the
@@ -15126,7 +15500,25 @@ function lowerUnionObjectMethodCall(
     if (found.sig.abstract === true && !lowerer.overrideBelow(info, method)) return null;
     plans.push({ arm, info, found });
   }
-  const shapes = plans[0]!.found.sig.params;
+  // The widest arm's parameters name the helper's argument slots. An arm
+  // may take fewer (JavaScript ignores the extra arguments the call site
+  // evaluated); its own parameters must match the prefix.
+  const shapes = [
+    ...plans.reduce(
+      (widest, plan) =>
+        plan.found.sig.params.length > widest.length ? plan.found.sig.params : widest,
+      plans[0]!.found.sig.params,
+    ),
+  ];
+  // The interface method may declare parameters no arm names (every
+  // implementation takes fewer). The call still evaluates and passes them;
+  // the helper takes the call's own argument types and each arm ignores the
+  // slots it does not declare. A fixed tuple spread names its slots at
+  // compile time, so it pads like positional arguments; a runtime-length
+  // spread has no slot to pad and keeps the checked dispatch.
+  const supplied = spreadCompletedArgTypes(lowerer, call.arguments.nodes, shapes.length);
+  if (supplied === null) return null;
+  for (const type of supplied) shapes.push({ type, mode: "required" });
   if (plans.some((plan) => isClassCallback(lowerer, plan.info, method))) {
     const loc = locOf(call);
     const local = lowerer.declareHiddenLocal("%unionMethodReceiver", DYN);
@@ -15173,7 +15565,7 @@ function lowerUnionObjectMethodCall(
       loc,
     };
   }
-  if (!plans.every((plan) => paramAbisEqual(shapes, plan.found.sig.params))) return null;
+  if (!plans.every((plan) => paramsArePrefix(shapes, plan.found.sig.params))) return null;
   const resultT = lowerer.mapTypeOf(lowerer.typeOf(call));
   if (!resultT || isUnitType(resultT)) return null;
   const loc = locOf(call);
@@ -15196,19 +15588,24 @@ function lowerUnionObjectMethodCall(
   return { kind: "call", callee: helper, args: [receiver, ...args], type: resultT, loc };
 }
 
-function paramAbisEqual(left: readonly ParamShape[], right: readonly ParamShape[]): boolean {
+function paramAbiEqual(shape: ParamShape, other: ParamShape): boolean {
   return (
-    left.length === right.length &&
-    left.every((shape, i) => {
-      const other = right[i];
-      return (
-        other !== undefined &&
-        typeEquals(shape.type, other.type) &&
-        (shape.mode === other.mode ||
-          (shape.type.kind === "dyn" &&
-            (shape.mode === "required" || shape.mode === "omittable") &&
-            (other.mode === "required" || other.mode === "omittable")))
-      );
+    typeEquals(shape.type, other.type) &&
+    (shape.mode === other.mode ||
+      (shape.type.kind === "dyn" &&
+        (shape.mode === "required" || shape.mode === "omittable") &&
+        (other.mode === "required" || other.mode === "omittable")))
+  );
+}
+
+/** Whether `short` is the leading parameter list of `long`: an arm that
+ * declares fewer parameters ignores the call's extra arguments. */
+function paramsArePrefix(long: readonly ParamShape[], short: readonly ParamShape[]): boolean {
+  return (
+    short.length <= long.length &&
+    short.every((shape, i) => {
+      const other = long[i];
+      return other !== undefined && paramAbiEqual(other, shape);
     })
   );
 }
@@ -15390,6 +15787,9 @@ function unionObjectMethodFunction(
       type: plan.arm,
       loc,
     };
+    // An arm that declares fewer parameters ignores the extra arguments the
+    // call site already evaluated.
+    const armArgs = argRefs.slice(0, plan.found.sig.params.length);
     let invoke: IrExpr;
     if (plan.found.declarer.builtinError) {
       invoke = errorToStringCall(lowerer, concrete);
@@ -15399,7 +15799,7 @@ function unionObjectMethodFunction(
         kind: "virtualCall",
         className: plan.info.def.name,
         method,
-        args: [lowerer.upcastTo(concrete, plan.info.def.name), ...argRefs],
+        args: [lowerer.upcastTo(concrete, plan.info.def.name), ...armArgs],
         type: plan.found.sig.ret,
         loc,
       };
@@ -15408,7 +15808,7 @@ function unionObjectMethodFunction(
       invoke = {
         kind: "call",
         callee: `%${plan.found.declarer.def.name}.${method}`,
-        args: [lowerer.upcastTo(concrete, plan.found.declarer.def.name), ...argRefs],
+        args: [lowerer.upcastTo(concrete, plan.found.declarer.def.name), ...armArgs],
         type: plan.found.sig.ret,
         loc,
       };
@@ -15623,6 +16023,27 @@ export function lowerStaticNumberGlobal(
       lowered !== null
         ? lowerer.coerceInto(args[0]!, lowered, STRING)
         : lowerer.lowerExprExpecting(args[0]!, STRING);
+    // parseInt(text.slice(start, end), radix) parses the range in place:
+    // the runtime maps the UTF-16 bounds and reads the digits without
+    // materializing the slice (the common id/value parse in line loops).
+    if (
+      s.kind === "strIntrinsic" &&
+      (s.method === "slice" || s.method === "substring") &&
+      s.receiver.type.kind === "string"
+    )
+      return {
+        kind: "libCall",
+        fn: "num.parseIntSlice",
+        args: [
+          s.receiver,
+          s.args[0] ?? { kind: "numLit", value: 0, type: F64, loc },
+          s.args[1] ?? { kind: "numLit", value: Infinity, type: F64, loc },
+          { kind: "boolLit", value: s.method === "substring", type: BOOL, loc },
+          radix,
+        ],
+        type: F64,
+        loc,
+      };
     return { kind: "libCall", fn: "num.parseInt", args: [s, radix], type: F64, loc };
   }
   // parseFloat takes one argument; Node ignores the rest after evaluating

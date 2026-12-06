@@ -117,9 +117,31 @@ export const cryptoSignatures = defineLibFnSignatures({
    * cipher, key, iv and options arguments (scr_cipher.c): a native
    * Cipheriv/Decipheriv handle whose methods dispatch through dynInvoke. */
   "crypto.cipherNew": { argTypes: [BOOL, DYN, DYN, DYN, DYN], result: DYN },
+  /** The typed Cipheriv/Decipheriv methods (lowerCipherMethodCall): the
+   * handle's own update/final/setAAD/setAutoPadding/getAuthTag/setAuthTag
+   * at a fixed method name, with borrowed checked-dynamic arguments. Each
+   * answers a checked-dynamic value the frontend converts to the call's
+   * declared type. `argc` is the number of arguments the call spelled, so
+   * setAutoPadding sees absence as Node does. */
+  "crypto.cipherUpdate": { argTypes: [DYN, DYN, DYN, DYN], result: DYN },
+  "crypto.cipherFinal": { argTypes: [DYN, DYN], result: DYN },
+  "crypto.cipherSetAAD": { argTypes: [DYN, DYN, DYN], result: DYN },
+  "crypto.cipherSetAutoPadding": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
+  "crypto.cipherGetAuthTag": { argTypes: [DYN], result: DYN },
+  "crypto.cipherSetAuthTag": { argTypes: [DYN, DYN, DYN], result: DYN },
   /** createECDH(curveName) over a checked-dynamic curve (scr_ecdh.c): a
    * native ECDH handle whose methods dispatch through dynInvoke. */
   "crypto.ecdhNew": { argTypes: [DYN], result: DYN },
+  /** The typed ECDH methods (lowerEcdhCall): generateKeys/computeSecret/
+   * getPublicKey/getPrivateKey/setPrivateKey/setPublicKey at a fixed
+   * method name, with borrowed checked-dynamic arguments and the call's
+   * argument count where an absent argument is observably different. */
+  "crypto.ecdhGenerateKeys": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
+  "crypto.ecdhComputeSecret": { argTypes: [DYN, DYN, DYN, DYN], result: DYN },
+  "crypto.ecdhGetPublicKey": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
+  "crypto.ecdhGetPrivateKey": { argTypes: [DYN, DYN, F64], result: DYN },
+  "crypto.ecdhSetPrivateKey": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
+  "crypto.ecdhSetPublicKey": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
   /** ECDH.convertKey(key, curve, inputEncoding, outputEncoding, format):
    * the converted point as a Buffer or string. */
   "crypto.ecdhConvertKey": { argTypes: [DYN, DYN, DYN, DYN, DYN], result: DYN },

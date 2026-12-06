@@ -38,6 +38,9 @@ function conversionProtocolMethod(property: ts.ObjectLiteralElementLike): boolea
 export class ClassProtocols {
   private implemented: Set<ts.Symbol> | null = null;
   private readonly methods = new Map<string, ts.ClassLikeDeclaration[]>();
+  /** The method names each class's instance type carries, own and inherited
+   * (see instanceMethodNames). */
+  private readonly methodNames = new Map<ts.Symbol, ReadonlySet<string> | null>();
   private readonly answers = new Map<ts.Type, boolean>();
   /** The program classes each Pick or Omit view accepts (classesAcceptedBy). */
   private readonly accepted = new Map<ts.Type, ts.Symbol[]>();
@@ -183,21 +186,35 @@ export class ClassProtocols {
             for (const protocol of clause.types.nodes)
               add(this.checker.getTypeAtLocation(protocol));
         const symbol = node.name ? this.checker.getSymbolAtLocation(node.name) : undefined;
-        const instance = symbol ? this.checker.getDeclaredTypeOfSymbol(symbol) : undefined;
-        for (const property of instance ? this.checker.getPropertiesOfType(instance) : []) {
-          if (
-            !property.declarations.some(
-              (member) =>
-                ts.isMethodDeclaration(member) &&
-                !member.modifiers?.nodes.some(
-                  (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
-                ),
+        // The method names an instance type carries come from the class and
+        // its base classes. Reading them from the declarations avoids the
+        // checker's flattened member list, whose size is the whole inherited
+        // surface (O(classes x depth) on a deep chain). A member name the
+        // declarations cannot spell keeps the flattened list for that class.
+        const names = this.instanceMethodNames(symbol);
+        if (names === null) {
+          const instance = symbol ? this.checker.getDeclaredTypeOfSymbol(symbol) : undefined;
+          for (const property of instance ? this.checker.getPropertiesOfType(instance) : []) {
+            if (
+              !property.declarations.some(
+                (member) =>
+                  ts.isMethodDeclaration(member) &&
+                  !member.modifiers?.nodes.some(
+                    (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+                  ),
+              )
             )
-          )
-            continue;
-          const entries = this.methods.get(ts.symbolName(property)) ?? [];
-          entries.push(node);
-          this.methods.set(ts.symbolName(property), entries);
+              continue;
+            const entries = this.methods.get(ts.symbolName(property)) ?? [];
+            entries.push(node);
+            this.methods.set(ts.symbolName(property), entries);
+          }
+        } else {
+          for (const name of names) {
+            const entries = this.methods.get(name) ?? [];
+            entries.push(node);
+            this.methods.set(name, entries);
+          }
         }
       }
       if (ts.isObjectLiteralExpression(node)) {
@@ -260,6 +277,94 @@ export class ClassProtocols {
     if (islands !== null) this.markIslandSites(sites, islands, add);
     this.markIdentityFlows(protocols);
     return protocols;
+  }
+
+  /** The names of the methods a class's instance type carries: its own
+   * non-static method declarations and, recursively, those of every base
+   * class. A member that is not a method shadows the inherited method of its
+   * name, as it does in the checker's flattened list. Null when a member name
+   * is not a plain identifier, string or number, where only the checker's
+   * symbol name keys the map. */
+  private instanceMethodNames(symbol: ts.Symbol | undefined): ReadonlySet<string> | null {
+    if (symbol === undefined) return null;
+    if (this.methodNames.has(symbol)) return this.methodNames.get(symbol) ?? null;
+    this.methodNames.set(symbol, null);
+    const names = new Set<string>();
+    const shadows = new Set<string>();
+    let extendsBase = false;
+    for (const declaration of symbol.declarations) {
+      if (!ts.isClassLikeDeclaration(declaration)) continue;
+      for (const clause of declaration.heritageClauses?.nodes ?? [])
+        if (clause.token === ts.SyntaxKind.ExtendsKeyword) extendsBase = true;
+      for (const member of declaration.members.nodes) {
+        if (
+          !ts.isMethodDeclaration(member) &&
+          !ts.isPropertyDeclaration(member) &&
+          !ts.isGetAccessorDeclaration(member) &&
+          !ts.isSetAccessorDeclaration(member)
+        )
+          continue;
+        if (
+          member.modifiers?.nodes.some(
+            (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+          ) === true
+        )
+          continue;
+        const name = propertyNameText(member.name);
+        if (name === null) return null;
+        if (ts.isMethodDeclaration(member)) names.add(name);
+        else shadows.add(name);
+      }
+    }
+    // Only a class with an `extends` clause has inherited methods; asking the
+    // checker for a class's base types is a round trip, and most classes have
+    // none.
+    if (extendsBase) {
+      const declared = this.checker.getDeclaredTypeOfSymbol(symbol);
+      const target = declared.isTypeReference() ? declared.getTarget() : declared;
+      if (target?.isClassOrInterface()) {
+        for (const base of this.checker.getBaseTypes(target)) {
+          const inherited = this.instanceMethodNames(base.getSymbol());
+          if (inherited === null) return null;
+          for (const name of inherited) names.add(name);
+        }
+      }
+    }
+    for (const name of shadows) names.delete(name);
+    this.methodNames.set(symbol, names);
+    return names;
+  }
+
+  /** Whether a class's instance type carries a named member: the class or a
+   * base class declares one. An index signature is not a named member. */
+  private instanceHasMembers(symbol: ts.Symbol, depth: number): boolean {
+    if (depth > 64) return true;
+    for (const declaration of symbol.declarations) {
+      if (!ts.isClassLikeDeclaration(declaration)) continue;
+      for (const member of declaration.members.nodes) {
+        if (
+          !ts.isMethodDeclaration(member) &&
+          !ts.isPropertyDeclaration(member) &&
+          !ts.isGetAccessorDeclaration(member) &&
+          !ts.isSetAccessorDeclaration(member)
+        )
+          continue;
+        if (
+          member.modifiers?.nodes.some(
+            (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
+          ) !== true
+        )
+          return true;
+      }
+    }
+    const declared = this.checker.getDeclaredTypeOfSymbol(symbol);
+    const target = declared.isTypeReference() ? declared.getTarget() : declared;
+    if (!target?.isClassOrInterface()) return false;
+    for (const base of this.checker.getBaseTypes(target)) {
+      const baseSymbol = base.getSymbol();
+      if (baseSymbol !== undefined && this.instanceHasMembers(baseSymbol, depth + 1)) return true;
+    }
+    return false;
   }
 
   /** Marks the program interfaces that extend a builtin Error (`interface
@@ -2738,7 +2843,13 @@ export class ClassProtocols {
     if ((type.flags & ts.TypeFlags.Object) === 0) return undefined;
     if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) return undefined;
     if (this.checker.getCallSignatures(type).length > 0) return undefined;
-    if (this.checker.getPropertiesOfType(type).length > 0) return undefined;
+    // A class instance with a named member has properties. The flattened
+    // list the checker would return carries the whole inherited surface,
+    // which grows with the inheritance depth; the declarations answer the
+    // presence question in the class's own members.
+    const symbol = type.getSymbol();
+    const hasMember = symbol !== undefined && this.instanceHasMembers(symbol, 0);
+    if (!hasMember && this.checker.getPropertiesOfType(type).length > 0) return undefined;
     return this.checker
       .getIndexInfosOfType(type)
       .find((index) => (index.keyType.flags & ts.TypeFlags.String) !== 0)?.type;
@@ -3041,7 +3152,6 @@ export class ClassProtocols {
   private protocol(type: ts.Type): boolean {
     const protocols = this.index();
     const symbol = type.getSymbol();
-    const properties = this.checker.getPropertiesOfType(type);
     if (symbol && protocols.has(symbol)) return true;
     // A mapped view whose source cannot carry the marking was recorded
     // itself (index): the receiver-dependent literal typed as it needs the
@@ -3065,6 +3175,7 @@ export class ClassProtocols {
         ))
     )
       return false;
+    const properties = this.checker.getPropertiesOfType(type);
     for (const property of properties) {
       const memberType = this.checker.getTypeOfSymbol(property);
       if (this.checker.getCallSignatures(memberType).length === 0) continue;

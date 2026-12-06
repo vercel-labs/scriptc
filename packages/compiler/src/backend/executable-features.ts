@@ -38,6 +38,10 @@ export function executableLinkFeatures(
   // answers no message's Symbol.asyncIterator, so a dynamic for-await or a
   // dynamic member read links no bridge.
   const httpBodyIter = features.httpBodyIter;
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through a pointer
+  // the unit installs in this build only; without a call the dyn renderer
+  // and the whole dyn tier drop out of a program that only logs records.
+  const assertIfErrorDyn = features.assertIfErrorDyn;
   const abortSignal =
     features.abortSignal ||
     (features.httpSignal && features.http) ||
@@ -77,6 +81,7 @@ export function executableLinkFeatures(
     ...(features.consoleOptions ? { consoleOptions: true } : {}),
     ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
     ...(httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
     ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
@@ -115,6 +120,9 @@ export function executableLinkFeatures(
     ...(features.classTestPrototype ? { classTestPrototype: true } : {}),
     ...(features.recordSourceDelete ? { recordSourceDelete: true } : {}),
     ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
+    ...(features.rejectionEvents || features.processEvents || features.nodeIsland
+      ? { rejectionEvents: true }
+      : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
@@ -191,6 +199,7 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),
   });

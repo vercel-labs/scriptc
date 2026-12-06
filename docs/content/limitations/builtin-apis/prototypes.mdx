@@ -13,7 +13,8 @@
   Its `name`, comparisons with a class, `new (this.constructor as typeof C)(...)`, and statics read or called through `(this.constructor as typeof C).member` answer as in Node.
   The constructor of a generic class's instance answers its `name` only, and `constructor` is unsupported in a hierarchy that includes a function-local class extending another function-local class.
   Binding `this.constructor as typeof C` to a variable is unsupported when a subclass takes different constructor arguments, and so is `constructor` read through the static type of an array, Map, Set, function, or builtin error.
-  Static accessors of TypeScript classes compile, including inherited ones and `super` in a static member; compound assignment and `++` on a static accessor are unsupported.
+  Static accessors of TypeScript classes compile, including inherited ones and `super` in a static member.
+  Compound assignment and `++`/`--` on a static accessor call the getter once, then the setter once, and the bracket spelling (`C["x"]`) names the same property.
   `Object.prototype`'s own members read as values; its mutation and other reflection, such as `isPrototypeOf` and `__proto__`, are unsupported.
   In a JavaScript source, `Date.prototype` and `ArrayBuffer.prototype` read as the prototype objects the language defines — an ordinary object carrying the interface's members and constructor, with ArrayBuffer's `byteLength`, `maxByteLength`, `resizable` and `detached` as getters — so existence tests such as `Object.prototype.hasOwnProperty.call(ArrayBuffer.prototype, "detached")` answer as in Node, and a method called on the prototype object itself throws a TypeError.
   ArrayBuffer's prototype getters and methods brand-check an ArrayBuffer receiver, so one run on a SharedArrayBuffer or any other value throws the TypeError Node throws.

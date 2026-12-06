@@ -1507,7 +1507,10 @@ function emitAssertFailing(
 /** Runtime string functions that only read their string arguments and keep
  * no reference to them: their operands are lent (a comparator's
  * `a.name.localeCompare(b.name)` reads both fields without retaining). */
-const READ_ONLY_STRING_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>(["str.localeCompare"]);
+const READ_ONLY_STRING_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  "str.localeCompare",
+  "num.parseIntSlice",
+]);
 
 /** The most parameters scr_regex_replace_fn calls a replacer with
  * (SCR_REPLACER_MAX_ARITY), the first bit of its string-or-undefined
@@ -1598,6 +1601,9 @@ function emitTypedRegexReplace(host: LlvmEmitterContext, e: LibCallExpr): LlValu
 
 export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   if (USES_TIMERS_LIB_FNS.has(e.fn)) host.usesTimers = true;
+  /* A stream constructed in the main body completes its open on the loop
+   * and emits from there: the loop must run even with no other async work. */
+  if (e.fn === "fs.utf8StreamNew") host.needsLoop = true;
   // A Promise static with a foreign constructor creates promises whose
   // jobs and unhandled-rejection accounting need the event loop.
   if (e.fn === "promise.genericStatic") host.usesPromises = true;
@@ -1934,6 +1940,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return host.emitFilesystemLibCall(e);
     case "tls":
       return emitTlsLibCall(host, e);
+    case "urlpattern":
     case "websocket":
       return host.emitGenericLibCall(e);
     case "http2":

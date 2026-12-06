@@ -93,7 +93,6 @@ const KNOWN: Record<string, Known> = {
   // stops at the constructor of TracingChannel's collection members.
   "node24-diagnostics-tracing": { run: "SC2020" },
   "node24-esm-metadata": { island: true },
-  "node24-event-emitter": { run: "SC2020" },
   "node24-file-url-conversion": { island: true },
   "node24-fs-descriptors": { run: "SC2020" },
   // The exports identities, every parse line and the shape line (the class's
@@ -178,6 +177,7 @@ const TIMEOUTS: Record<string, number> = {
   undici7: 600_000,
   undici8: 600_000,
   "zod4-boundary": 900_000,
+  "zod4-to-json-schema": 900_000,
   "zod4-record": 900_000,
   zod3: 600_000,
   "zod3-adoption": 600_000,

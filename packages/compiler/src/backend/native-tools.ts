@@ -1,6 +1,6 @@
 /** Native tool invocation without a JavaScript host or shell command construction. */
 import type { NativeOptimization } from "./optimization.js";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import type { NativeHelperSpec, NativeTargetSpec } from "./targets.js";
 import { runOnCodegenServer } from "./codegen-server.js";
@@ -33,6 +33,34 @@ export function runNativeTool(
     maxBuffer: 64 * 1024 * 1024,
     cwd: cwd ?? process.cwd(),
     env: env ?? process.env,
+  });
+}
+
+/** runNativeTool as a promise, so independent tools run concurrently. */
+export function runNativeToolAsync(
+  executable: string,
+  args: string[],
+  cwd?: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      executable,
+      args,
+      {
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        cwd: cwd ?? process.cwd(),
+        env: env ?? process.env,
+      },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolve(stdout);
+          return;
+        }
+        reject(Object.assign(error, { stdout, stderr }));
+      },
+    );
   });
 }
 
@@ -136,7 +164,14 @@ export function emitNativeObject(options: {
     ...(options.partitionCache === undefined || outputs.length < 2
       ? []
       : ["--cache-dir", options.partitionCache]),
-    ...(options.dispatchOpt === undefined || !helperHasFeature(options, "dispatch-opt")
+    // The light dispatch pipeline is a native release build-time saving; on
+    // wasm it leaves the large helpers' edges unpruned, and the checked-dynamic
+    // units they reach stay linked (001-hello: 80 KiB at full -O2, 290 KiB
+    // light — past the compact-release-wasm ceiling). The wasm object is small,
+    // so it keeps the full pipeline.
+    ...(options.dispatchOpt === undefined ||
+    options.target.platform === "wasi" ||
+    !helperHasFeature(options, "dispatch-opt")
       ? []
       : ["--dispatch-opt", options.dispatchOpt]),
     ...nativeProfileHelperArgs(options.profile),
@@ -146,6 +181,45 @@ export function emitNativeObject(options: {
     outputs,
     profileMatch: options.profile?.use === undefined ? null : parseNativeProfileMatch(stdout),
   };
+}
+
+/** Divides one LLVM module into independently compilable text modules with
+ * the helper's text partitioner. Returns null when the helper predates the
+ * `partition` command; a module outside the partitioner's grammar throws its
+ * `partition_failed` diagnostic, which callers that treat partitioning as an
+ * optimization catch. */
+export function partitionNativeObject(options: {
+  executable: string;
+  packageRoot: string;
+  compilerVersion: string;
+  target: NativeTargetSpec;
+  helper: NativeHelperSpec;
+  server?: string | null;
+  inputPath: string;
+  outputPaths: readonly string[];
+  symbolsPath?: string;
+  verified?: NativeHelperVerification;
+}): number[] | null {
+  if (options.outputPaths.length < 2) return null;
+  verifyNativeHelper(options);
+  if (!helperHasFeature(options, "partition")) return null;
+  const stdout = runHelperTool(options.server ?? null, options.executable, [
+    "partition",
+    "--input",
+    options.inputPath,
+    ...options.outputPaths.flatMap((path) => ["--output", path]),
+    ...(options.symbolsPath === undefined ? [] : ["--symbols", options.symbolsPath]),
+  ]);
+  for (const output of options.outputPaths) requireNativeArtifact(output);
+  let response: { ok?: unknown; bytes?: unknown } = {};
+  try {
+    response = JSON.parse(stdout.trim()) as { ok?: unknown; bytes?: unknown };
+  } catch {
+    /* The artifacts are checked above; only the informational sizes are lost. */
+  }
+  return Array.isArray(response.bytes)
+    ? response.bytes.filter((value): value is number => typeof value === "number")
+    : [];
 }
 
 /** Merges raw or indexed IR profiles into one indexed profile. */

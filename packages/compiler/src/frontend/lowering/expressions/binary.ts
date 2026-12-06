@@ -1,4 +1,7 @@
+import { strictUndeclaredGlobalTarget } from "../strict-undeclared-writes.js";
+
 /* Binary operators: arithmetic, comparisons and equality, logical and nullish pairs, and string conversion for concatenation. */
+import { lowerSloppyGlobalReceiver } from "../lower-global-value.js";
 import { lowerCjsExportsObjectWrite } from "../cjs-exports-object-value.js";
 import {
   fenceConsoleMutation,
@@ -69,7 +72,7 @@ import { COMPOUND_ASSIGN_OPS, type CompoundOp, NARROW_FIRST } from "../surfaces.
 import { lowerElementCompoundParts } from "./element-access.js";
 import { isRuntimeOptionalHttp2StreamRead } from "./narrowing.js";
 import { InternalCompilerError } from "../../../errors.js";
-import { isJsSourceFile, locOf } from "../../program.js";
+import { isJsSourceFile, isJsWriteTarget7, isStrictCode, locOf } from "../../program.js";
 import { findStaticOn, storedClassValueType } from "../lower-classes.js";
 import { builtinClassKind } from "../builtins/builtin-class-dyn.js";
 import { hasRuntimeStatics, runtimeStaticDefines } from "../class-runtime-statics.js";
@@ -101,6 +104,7 @@ import { lowerUrlAssignment } from "../builtins/url.js";
 import { lowerClassPrototypeComputedAssignment } from "../class-prototypes.js";
 import { lowerShortCircuitAssignment } from "./nullish-assignment.js";
 import { lowerEventObjectPropertyWrite } from "../lower-event-target.js";
+import { lowerAbortHandlePropertyWrite } from "../builtins/abort-signal.js";
 import { lowerFieldCompoundValue } from "./updates.js";
 import { fenceReadonlyExpandoWrite } from "../lower-expando.js";
 import { nsWritableTarget } from "../lower-namespaces.js";
@@ -1859,6 +1863,130 @@ function unitYieldValue(lowerer: Lowerer, expr: ts.BinaryExpression, loc: SrcLoc
   return null;
 }
 
+/** A STRICT-mode write to a name nothing declares: Node evaluates the
+ * right-hand side and then throws the catchable ReferenceError at the
+ * assignment (PutValue on an unresolvable reference). `rhs` is null for a
+ * compound assignment, whose GetValue throws before its operand evaluates.
+ * A sloppy-mode write creates a global property instead, which keeps its
+ * SC1091 refusal. Null for every other target. */
+export function strictUndeclaredWriteExpr(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(name)) || !isJsWriteTarget7(name)) return null;
+  if (!isStrictCode(name) || lowerer.resolveValueSymbol(name) !== null) return null;
+  return {
+    kind: "libCall",
+    fn: "global.undefRead",
+    args: [{ kind: "strLit", value: name.text, type: STRING, loc }],
+    type: DYN,
+    loc,
+  };
+}
+
+/** A strict compound assignment (`x += v`) to a name nothing declares: the
+ * published global's old value reads first (an absent name throws Node's
+ * ReferenceError there, before the right side evaluates), then the operator
+ * runs on the checked-dynamic values and the property is written. */
+export function strictUndeclaredCompound(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  expr: ts.BinaryExpression,
+  compound: CompoundOp,
+  loc: SrcLoc,
+): IrExpr | null {
+  const target = strictUndeclaredGlobalTarget(lowerer, name, loc);
+  if (target === null) return null;
+  const old = lowerer.declareHiddenLocal("%globalOld", DYN);
+  const next = lowerer.declareHiddenLocal("%globalNew", DYN);
+  const rhs = lowerer.lowerExprExpecting(expr.right, DYN);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      target.guard,
+      { kind: "varDecl", localId: old.id, init: target.read, loc },
+      {
+        kind: "varDecl",
+        localId: next.id,
+        init: dynCompoundValue(compound, varRef(old.id, DYN, loc), rhs, loc),
+        loc,
+      },
+      target.write(varRef(next.id, DYN, loc)),
+    ],
+    result: varRef(next.id, DYN, loc),
+    type: DYN,
+    loc,
+  };
+}
+
+/** A strict-mode `=` on a name nothing declares: Node evaluates the
+ * right-hand side, then PutValue resolves the reference through the global
+ * object — updating the property when the program created one
+ * (`globalThis.x = 1; x = 2` stays valid in strict code) and throwing the
+ * ReferenceError only when the global object has none. The write goes
+ * through the existing checked-dynamic global-object property path
+ * (global.bindingHas + dyn.keySet on the global object), so no runtime
+ * entry point is added. */
+export function strictUndeclaredWriteValue(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  rhs: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(name)) || !isJsWriteTarget7(name)) return null;
+  if (!isStrictCode(name) || lowerer.resolveValueSymbol(name) !== null) return null;
+  const key = (): IrExpr => ({ kind: "strLit", value: name.text, type: STRING, loc });
+  const value = lowerer.lowerExprExpecting(rhs, DYN);
+  const tmp = lowerer.declareHiddenLocal("%globalWrite", DYN);
+  const has: IrExpr = { kind: "libCall", fn: "global.bindingHas", args: [key()], type: BOOL, loc };
+  const set: IrExpr = {
+    kind: "libCall",
+    fn: "dyn.keySet",
+    args: [
+      lowerSloppyGlobalReceiver(lowerer, name, loc),
+      key(),
+      { kind: "varRef", localId: tmp.id, type: DYN, loc },
+    ],
+    type: VOID,
+    loc,
+  };
+  const absent: IrExpr = {
+    kind: "libCall",
+    fn: "global.undefRead",
+    args: [key()],
+    type: VOID,
+    loc,
+  };
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: tmp.id, init: value, loc },
+      {
+        kind: "if",
+        cond: has,
+        then: [{ kind: "exprStmt", expr: set, loc }],
+        else_: [{ kind: "exprStmt", expr: absent, loc }],
+        loc,
+      },
+    ],
+    result: { kind: "varRef", localId: tmp.id, type: DYN, loc },
+    type: DYN,
+    loc,
+  };
+}
+
+function strictUndeclaredWrite(
+  lowerer: Lowerer,
+  name: ts.Identifier,
+  rhs: ts.Expression | null,
+  loc: SrcLoc,
+): IrExpr | null {
+  return rhs === null
+    ? strictUndeclaredWriteExpr(lowerer, name, loc)
+    : strictUndeclaredWriteValue(lowerer, name, rhs, loc);
+}
+
 export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr {
   fenceConsoleMutation(lowerer, expr);
   const loc = locOf(expr);
@@ -1902,6 +2030,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     // The writable Event accessors on Event subclass instances, in value
     // position (`const r = (event.returnValue = false)`).
     if (op === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(expr.left)) {
+      const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
+      if (abortWrite) return abortWrite;
       const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);
       if (eventWrite) return eventWrite;
     }
@@ -1917,6 +2047,8 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (op === ts.SyntaxKind.EqualsToken && ts.isIdentifier(expr.left)) {
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
+        const referenceError = strictUndeclaredWrite(lowerer, expr.left, expr.right, loc);
+        if (referenceError) return referenceError;
         lowerer.rejectUnresolved(
           expr.left,
           `assignment to '${expr.left.text}' (not a writable local or module global)`,
@@ -1938,6 +2070,16 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     if (indexedCompound !== undefined && ts.isIdentifier(expr.left)) {
       const target = lowerer.resolveWritable(expr.left);
       if (!target) {
+        const compoundWrite = strictUndeclaredCompound(
+          lowerer,
+          expr.left,
+          expr,
+          indexedCompound,
+          loc,
+        );
+        if (compoundWrite) return compoundWrite;
+        const referenceError = strictUndeclaredWrite(lowerer, expr.left, null, loc);
+        if (referenceError) return referenceError;
         lowerer.rejectUnresolved(expr.left, "assignment to an unresolved variable");
       }
       const value = lowerCompoundValueToTarget(lowerer, expr, indexedCompound, target);

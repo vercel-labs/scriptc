@@ -64,6 +64,12 @@ type Host = LlvmEmitterContext;
 /** Words of one ScrJsIc record. */
 export const JS_IC_WORDS = 21;
 
+/** The site's record address: the record itself, or in table mode its place
+ * in the per-thread table of the site's source file (emitter.jsIcPointer). */
+function sitePointer(host: Host): string {
+  return host.jsIcPointer(host.jsIcSite());
+}
+
 /** The cache site a call is, when it is emitted in a dynamic-tier function
  * of a 64-bit target. */
 export function jsIcSiteOf(host: Host, e: ExprOf<"call">): JsIcSite | null {
@@ -266,9 +272,39 @@ export function slotStore(host: Host, address: string, word: string): void {
   const heap = B.newLabel("sst.h");
   B.condBr(immediate, write, heap);
   B.startBlock(heap);
-  host.declare(`declare void @scr_js_slot_put(ptr, ptr)`);
-  B.line(`call void @scr_js_slot_put(ptr ${address}, ptr ${word})`);
-  B.br(done);
+  {
+    // A cell word (a string or object the program read) is the common heap
+    // store: retain it and store the word, as the runtime would, without the
+    // call. Only a string or bigint *word* still needs the runtime's boxing.
+    const heapTag = B.tmp();
+    const heapCell = B.tmp();
+    B.line(`${heapTag} = lshr i64 ${bits}, 48`);
+    B.line(`${heapCell} = icmp eq i64 ${heapTag}, ${JS_TAGS.cell}`);
+    const cellStore = B.newLabel("sst.c");
+    const boxed = B.newLabel("sst.b");
+    B.condBr(heapCell, cellStore, boxed);
+    B.startBlock(cellStore);
+    host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+    B.line(`call ptr @scr_dyn_retain_v(ptr ${cellOf(host, word)})`);
+    const held = B.tmp();
+    B.line(`${held} = load ptr, ptr ${address}`);
+    B.line(`store ptr ${word}, ptr ${address}`);
+    const heldBits = B.tmp();
+    const heldTag = B.tmp();
+    const heldCell = B.tmp();
+    B.line(`${heldBits} = ptrtoint ptr ${held} to i64`);
+    B.line(`${heldTag} = lshr i64 ${heldBits}, 48`);
+    B.line(`${heldCell} = icmp eq i64 ${heldTag}, ${JS_TAGS.cell}`);
+    const heldRelease = B.newLabel("sst.cr");
+    B.condBr(heldCell, heldRelease, done);
+    B.startBlock(heldRelease);
+    B.line(`call void @scr_dyn_release_v(ptr ${cellOf(host, held)})`);
+    B.br(done);
+    B.startBlock(boxed);
+    host.declare(`declare void @scr_js_slot_put(ptr, ptr)`);
+    B.line(`call void @scr_js_slot_put(ptr ${address}, ptr ${word})`);
+    B.br(done);
+  }
   B.startBlock(write);
   // Write first and release after: a release can run a cycle collection,
   // and a slot that still referenced the value being released would be a
@@ -1112,7 +1148,7 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const B = host.B;
   const receiver = emitBorrowedInput(host, e.args[0]!);
   const name = keyString(host, key, e);
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const object = B.newLabel("icg.obj");
   const probe = B.newLabel("icg.probe");
   const slow = B.newLabel("icg.slow");
@@ -1280,7 +1316,7 @@ function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const grouped = emitGroupedSet(host, e, callee, receiver, word, value);
   if (grouped !== null) return grouped;
   const name = keyString(host, key, e);
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const object = B.newLabel("ics.obj");
   const probe = B.newLabel("ics.probe");
   const slow = B.newLabel("ics.slow");
@@ -1551,7 +1587,7 @@ function emitKeyed(host: Host, e: ExprOf<"call">, callee: IrFunction): LlValue {
   const keyExpr = e.args[1]!;
   const numeric = numberKey(host, keyExpr);
   const key = numeric === null ? emitBorrowedInput(host, keyExpr) : null;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const array = B.newLabel("ick.arr");
   const number = B.newLabel("ick.num");
   const probe = B.newLabel("ick.probe");
@@ -1822,7 +1858,7 @@ function emitNamedSet(
  * scr_dyn_key_set. The key and value are borrowed. */
 export function emitJsIcLiteralMember(host: Host, obj: string, key: string, value: string): void {
   const B = host.B;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   host.declare(`declare zeroext i1 @${LITERAL_PROBE}(ptr, ptr, ptr, ptr)`);
   const done = B.tmp();
   B.line(
@@ -1844,7 +1880,7 @@ export function emitJsIcLiteralMember(host: Host, obj: string, key: string, valu
 export function emitJsIcMethod(host: Host, e: ExprOf<"dynInvoke">, receiver: string): string {
   const B = host.B;
   const method = e.method;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const name = keyString(host, method, e);
   host.declare(`declare ptr @scr_js_load_probe(ptr, ptr, ptr)`);
   const prepare =

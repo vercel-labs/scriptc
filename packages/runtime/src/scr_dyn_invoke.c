@@ -208,6 +208,18 @@ ScrStr *scr_dyn_display(const ScrDyn *d) {
   return scr_jb_finish(&b);
 }
 
+/* Whether `fn` is one of the Function.prototype call/apply values this
+ * runtime interns (their signature tag is "native:Function.prototype" and
+ * their name is the member). Invoking one of them with a non-callable
+ * `this` is V8's "<callee> is not a function" TypeError, whose text is the
+ * call site's callee spelling the compiler passes as `what`; bind and
+ * toString keep their own exact messages. */
+static bool dyn_function_proto_call_apply(const ScrDyn *fn) {
+  return fn->kind == SCR_DYN_FUNC && fn->v.fn.sig != NULL &&
+         strcmp(fn->v.fn.sig, "native:Function.prototype") == 0 && fn->v.fn.name != NULL &&
+         (strcmp(fn->v.fn.name, "call") == 0 || strcmp(fn->v.fn.name, "apply") == 0);
+}
+
 static void dyn_throw_not_fn(const char *what) {
   ScrJsonBuf b;
   scr_jb_init(&b);
@@ -1425,11 +1437,21 @@ static ScrDyn *scr_dyn_invoke_impl(
      * scr_dyn_prepare_method for a call site and by scr_dyn_invoke for a
      * caller that has none, so what follows is the inherited builtin. */
     if ((mid == DYN_M_apply)) {
-      return scr_dyn_apply_array_like(recv, argc ? args[0] : scr_dyn_undefined(),
-        argc > 1 ? args[1] : scr_dyn_undefined(), what);
+      ScrDyn *this_arg = argc ? args[0] : scr_dyn_undefined();
+      if (dyn_function_proto_call_apply(recv) && !scr_dyn_is_callable(this_arg)) {
+        dyn_throw_not_fn(what);
+        return NULL;
+      }
+      return scr_dyn_apply_array_like(recv, this_arg, argc > 1 ? args[1] : scr_dyn_undefined(),
+        what);
     }
     if ((mid == DYN_M_call)) {
-      scr_dyn_this_push_dyn(argc >= 1 ? args[0] : scr_dyn_undefined());
+      ScrDyn *this_arg = argc >= 1 ? args[0] : scr_dyn_undefined();
+      if (dyn_function_proto_call_apply(recv) && !scr_dyn_is_callable(this_arg)) {
+        dyn_throw_not_fn(what);
+        return NULL;
+      }
+      scr_dyn_this_push_dyn(this_arg);
       ScrDyn *r = scr_dyn_call(recv, argc > 1 ? args + 1 : NULL, argc > 1 ? argc - 1 : 0, what);
       scr_dyn_this_pop();
       return r;
@@ -1810,7 +1832,12 @@ static ScrDyn *scr_dyn_invoke_impl(
       /* Every callback runs with `this` bound to the thisArg, or undefined
        * when there is none. */
       scr_dyn_this_push_dyn(argc > 1 ? args[1] : scr_dyn_undefined());
+      /* While the native loop is suspended in a callback, a checked
+       * conversion of the receiver must not adopt it in place: the loop
+       * keeps reading the dynamic payload. */
+      scr_dyn_arr_iter_enter(recv);
       ScrDyn *result = dyn_arr_callback_method(recv, mid, args, argc, len, callback_recv);
+      scr_dyn_arr_iter_leave();
       scr_dyn_this_pop();
       return result;
     }
@@ -2230,7 +2257,12 @@ __attribute__((constructor)) static void scr_dyn_install_function_proto_hook(voi
 
 ScrDyn *scr_dyn_function_prototype(void) {
   if (!dyn_function_prototype_value) {
-    ScrClosure *closure = scr_closure_new(NULL, 0);
+    /* caps[0] is an internal side slot: scr_dyn_builtin_methods.c keeps
+     * Function.prototype's call/apply/bind/toString values there, where no
+     * property reflection reaches them. The prototype's thunk reads no
+     * captures. */
+    ScrClosure *closure = scr_closure_new(NULL, 1);
+    closure->caps[0] = NULL;
     dyn_function_prototype_value =
         scr_dyn_new_func(closure, dyn_function_prototype_call, 0, "()", "");
     scr_atexit(dyn_function_prototype_cleanup);

@@ -452,6 +452,62 @@ describe("package shims", () => {
     180_000,
   );
 
+  test("undici7: a socket teardown destroys a stalled upload's body", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-stalled-body-destroy.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe(
+      "body error:UND_ERR_SOCKET,close,rejected:UND_ERR_SOCKET destroyed true second 204\n",
+    );
+    // the same program under Node with the case's real undici package
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: a body whose async iterator throws rejects the request", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-throwing-iterator-body.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("rejected Error:iterator getter boom\nsurvived\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: an abort destroys a stalled upload's body with its AbortError", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-stalled-body-abort.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe(
+      "body error:AbortError:This operation was aborted,close,rejected:AbortError destroyed true second 204\n",
+    );
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: a generator body's failing return() does not kill the process", async () => {
+    const { dir, binary } = await buildInCase(
+      "undici7",
+      "undici-stalled-body-generator-finally.ts",
+    );
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("rejected UND_ERR_SOCKET\nsurvived\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: a throwing async iterator fails the request instead of crashing", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-throwing-async-iterator.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("rejected iter fail\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: a teardown mid-chunk closes a streamed upload's source", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-upload-teardown-cleanup.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("cleaned true pulls true\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
   test("undici5: a Host value with CR or LF throws before the request is written", async () => {
     const { dir, binary } = await buildInCase("undici5", "undici5-host.ts");
     // undici 5.29.0's output.

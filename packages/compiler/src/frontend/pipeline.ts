@@ -49,6 +49,8 @@ import {
   resolveWorkspaceSourceModule,
 } from "./resolve.js";
 import { isShimmedImport } from "./package-shims.js";
+import { trackedReadFile } from "./input-tracker.js";
+import { dirname, join } from "node:path";
 import {
   provenanceActive,
   provenanceEntryFor,
@@ -58,7 +60,11 @@ import {
   setPublishedImplementation,
 } from "./provenance-registry.js";
 import { isJsSourceFileName } from "./tsc-codes.js";
-import { isRelativeSpecifier, packageNameOfSpecifier } from "./workspace-registry.js";
+import {
+  isRelativeSpecifier,
+  npmPackageNameOf,
+  packageNameOfSpecifier,
+} from "./workspace-registry.js";
 import { lowerToIr, type LowerOptions, type LowerResult } from "./lowering/lowerer.js";
 import type { FrontendServices } from "./services.js";
 import type { Ladder, LadderRung } from "./npm-static-ladder.js";
@@ -345,6 +351,53 @@ function dynamicImportCompilesNatively(
   return nearestPackageType(js.typesFile) === "module";
 }
 
+/** The dependency names the package `pkg`, which owns `file`, declares:
+ * `dependencies` and `peerDependencies`, less anything it also marks
+ * `optionalDependencies` (an optional probe is not a dependency the build
+ * must compile). Null when no enclosing package.json names `pkg`. */
+function declaredDependencyNames(file: string, pkg: string): Set<string> | null {
+  for (let dir = dirname(file); ; dir = dirname(dir)) {
+    const manifest = trackedReadFile(join(dir, "package.json"));
+    if (manifest !== null) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(manifest);
+      } catch {
+        return null;
+      }
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const json = parsed as Record<string, unknown>;
+        if (json["name"] === pkg) {
+          const names = new Set<string>();
+          const optional = json["optionalDependencies"];
+          const optionalNames = new Set(
+            optional !== null && typeof optional === "object" && !Array.isArray(optional)
+              ? Object.keys(optional)
+              : [],
+          );
+          for (const field of ["dependencies", "peerDependencies"]) {
+            const deps = json[field];
+            if (deps === null || typeof deps !== "object" || Array.isArray(deps)) continue;
+            for (const name of Object.keys(deps)) if (!optionalNames.has(name)) names.add(name);
+          }
+          return names;
+        }
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+  }
+}
+
+/** `declaredDependencyNames` for the package that owns `file`, when the file
+ * belongs to an installed package. Null for a project file or a package
+ * whose package.json cannot be read. */
+function declaredDependencyNamesOfFile(file: string): Set<string> | null {
+  if (!isInstalledPackagePath(file)) return null;
+  const pkg = npmPackageNameOf(file);
+  return pkg === null ? null : declaredDependencyNames(file, pkg);
+}
+
 function detectAutoPackages(
   load: LoadResult,
   statuses: NpmStaticStatus[],
@@ -439,16 +492,21 @@ function detectAutoPackages(
         edges.push({ spec: arg.text, loc: locOf(call) });
       }
     }
-    // A program file's literal require() calls outside top-level require
-    // statements (inside functions, in expressions) name packages the
-    // program loads at run time too. They count only to refuse a package
-    // that ships no declarations, which then runs in a Node island; any
-    // other package keeps the top-level edge rule.
+    // A literal require() call outside a top-level require statement (inside
+    // a function, in an expression) names a package the program loads at run
+    // time too. In a program file it counts only to refuse a package that
+    // ships no declarations, which then runs in a Node island. In a COMPILED
+    // package's file it is a dependency of that package when the package.json
+    // declares the specifier: the module graph never holds that edge (the
+    // call runs later), so the dependency joins the selection here. React's
+    // react-reconciler calls require("scheduler") inside its exported
+    // factory, and an app's render calls that factory.
+    const installedFile = isInstalledPackagePath(sf.fileName);
+    const declaredForFile = installedFile ? declaredDependencyNamesOfFile(sf.fileName) : null;
     if (
       mode === "lib" &&
       !viaTransitive &&
-      owner === null &&
-      !isInstalledPackagePath(sf.fileName) &&
+      (!installedFile || declaredForFile !== null) &&
       // Any spelling of a call (`require (`, a comment before the paren):
       // the syntax scan below decides.
       sourceTextMatches(sf, /\brequire\b/)
@@ -463,6 +521,13 @@ function detectAutoPackages(
           call.expression.text !== "require"
         )
           continue;
+        // A compiled package's nested require counts only for a dependency
+        // its own package.json declares; anything else may be an optional
+        // probe the app never reaches.
+        if (declaredForFile !== null) {
+          const name = packageNameOfSpecifier(arg.text);
+          if (name === null || !declaredForFile.has(name)) continue;
+        }
         const loc = locOf(call);
         if (topLevel.has(`${arg.text}@${loc.start}`)) continue;
         edges.push({ spec: arg.text, loc, nested: true });
@@ -1445,6 +1510,7 @@ function loadFrontend(
           admittedOpinions: l.admittedOpinions,
           inlineRequireCycleCalls: l.inlineRequireCycleCalls,
           moduleEdges: l.moduleEdges,
+          unitOriginalTexts: l.elidedSources,
           dynamicImportRejections: l.dynamicImportRejections,
           projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
           dependencyJs: l.dependencyJs,

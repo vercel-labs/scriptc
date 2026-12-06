@@ -2889,6 +2889,25 @@ typedef union {
     } bp;
 } StackElem;
 
+/* scriptc: the backtrack stack of the most recent call on each thread is
+ * kept alive between calls. A typical pattern settles inside this buffer,
+ * so a loop that execs against many subjects allocates nothing for its
+ * stack; a deeper one grows into the heap for that call only. The static
+ * 32-slot buffer below covers a nested call, which the runtime never makes
+ * but keeps the context self-contained for embedders. */
+#if defined(_MSC_VER)
+#define LRE_TL __declspec(thread)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define LRE_TL _Thread_local
+#elif defined(__GNUC__) || defined(__clang__)
+#define LRE_TL __thread
+#else
+#define LRE_TL
+#endif
+#define LRE_SCRATCH_STACK_SIZE 512
+static LRE_TL StackElem lre_scratch_stack[LRE_SCRATCH_STACK_SIZE];
+static LRE_TL bool lre_scratch_stack_busy;
+
 typedef struct {
     const uint8_t *cbuf;
     const uint8_t *cbuf_end;
@@ -2902,9 +2921,20 @@ typedef struct {
 
     StackElem *stack_buf;
     size_t stack_size;
-    StackElem static_stack_buf[32]; /* static stack to avoid allocation in most cases */
+    bool stack_is_scratch; /* stack_buf is lre_scratch_stack (owned by the thread) */
+    StackElem static_stack_buf[32]; /* nested-call fallback */
 } REExecContext;
 
+#if defined(SCR_LRE_NO_TIMEOUT)
+/* scriptc's runtime defines this: its lre_check_timeout always answers 0,
+ * so the per-opcode poll only decremented a counter. The build that needs
+ * a timeout (the differential harness) leaves it undefined. */
+static int lre_poll_timeout(REExecContext *s)
+{
+    (void)s;
+    return 0;
+}
+#else
 static int lre_poll_timeout(REExecContext *s)
 {
     if (unlikely(--s->interrupt_counter <= 0)) {
@@ -2914,6 +2944,7 @@ static int lre_poll_timeout(REExecContext *s)
     }
     return 0;
 }
+#endif
 
 static no_inline int stack_realloc(REExecContext *s, size_t n)
 {
@@ -2922,7 +2953,7 @@ static no_inline int stack_realloc(REExecContext *s, size_t n)
     new_size = s->stack_size * 3 / 2;
     if (new_size < n)
         new_size = n;
-    if (s->stack_buf == s->static_stack_buf) {
+    if (s->stack_buf == s->static_stack_buf || s->stack_is_scratch) {
         new_stack = lre_realloc(s->opaque, NULL, new_size * sizeof(StackElem));
         if (!new_stack)
             return -1;
@@ -2935,6 +2966,10 @@ static no_inline int stack_realloc(REExecContext *s, size_t n)
     }
     s->stack_size = new_size;
     s->stack_buf = new_stack;
+    if (s->stack_is_scratch) {
+        s->stack_is_scratch = false;
+        lre_scratch_stack_busy = false;
+    }
     return 0;
 }
 
@@ -3544,8 +3579,16 @@ int lre_exec(uint8_t **capture,
     s->interrupt_counter = INTERRUPT_COUNTER_INIT;
     s->opaque = opaque;
 
-    s->stack_buf = s->static_stack_buf;
-    s->stack_size = countof(s->static_stack_buf);
+    if (!lre_scratch_stack_busy) {
+        lre_scratch_stack_busy = true;
+        s->stack_buf = lre_scratch_stack;
+        s->stack_size = countof(lre_scratch_stack);
+        s->stack_is_scratch = true;
+    } else {
+        s->stack_buf = s->static_stack_buf;
+        s->stack_size = countof(s->static_stack_buf);
+        s->stack_is_scratch = false;
+    }
 
     for(i = 0; i < s->capture_count * 2; i++)
         capture[i] = NULL;
@@ -3566,8 +3609,10 @@ int lre_exec(uint8_t **capture,
     else
         ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
 
-    if (s->stack_buf != s->static_stack_buf)
+    if (s->stack_buf != s->static_stack_buf && !s->stack_is_scratch)
         lre_realloc(s->opaque, s->stack_buf, 0);
+    if (s->stack_is_scratch)
+        lre_scratch_stack_busy = false;
     return ret;
 }
 

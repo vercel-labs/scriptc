@@ -237,8 +237,9 @@ jobs:
       (needs.check-release.outputs.reuse_artifacts == 'true' ||
       (needs.build-native-packages.result == 'success' && needs.build-libnode-packs.result == 'success'))
     runs-on: ubuntu-latest
-    # Two waits for npm availability of at most 50 minutes each: npm can take
-    # more than 25 minutes to serve the largest runtime packs.
+    # The step packs and uploads every package. The short advisory checks
+    # before the umbrella packages are bounded at five minutes each; the
+    # npm-available job is the one that waits for every package.
     timeout-minutes: 120
     environment: Release
     permissions:
@@ -447,14 +448,20 @@ jobs:
           publish_dir packages/libnode-linux-arm64-gnu
           # A native CLI package depends on its platform's LLVM helper and
           # runtime pack packages, and scriptc on the native CLI packages.
-          # Each group publishes only once the packages it depends on
-          # resolve, so an install never finds a package whose dependencies
-          # npm is still processing. A rerun skips accepted uploads and waits
-          # again.
+          # Publishing in dependency order keeps an install from finding a
+          # package before its dependencies exist, but npm accepts an upload
+          # before it serves it, and the largest runtime packs can take more
+          # than 25 minutes to propagate. Blocking on that made 0.5.0's publish
+          # job wait 50 minutes and then fail, and its rerun took 36 more. The
+          # umbrella tarballs do not embed the packs, so a short advisory wait
+          # is enough here; the npm-available job still waits for every package
+          # before registry-smoke and latest. A rerun skips accepted uploads
+          # and checks again.
           wait_available() {
             awk 'FILENAME == ARGV[1] { accepted[$1] = $2; next } { print $1, accepted[$1] }' \
               "$RUNNER_TEMP/npm-accepted-times.txt" "$RUNNER_TEMP/npm-release.txt" > "$RUNNER_TEMP/npm-wait.txt"
-            node scripts/wait-npm-available.mjs "$RUNNER_TEMP/npm-wait.txt" --interval 30 --timeout 3000
+            node scripts/wait-npm-available.mjs "$RUNNER_TEMP/npm-wait.txt" --interval 15 --timeout 300 ||
+              echo "::warning::Some accepted packages do not resolve on npm yet; publishing the umbrella packages anyway. The npm-available job waits for every package before latest moves."
           }
           wait_available
           for pkg in packages/cli-*; do publish_dir "$pkg"; done
@@ -547,6 +554,9 @@ jobs:
         with:
           sparse-checkout: |
             scripts/release-registry-smoke.mjs
+            scripts/install-zig.sh
+            scripts/toolchain.sha256
+            scripts/verify-toolchain.sh
             .github/actions/zig
           sparse-checkout-cone-mode: false
       - name: Setup Node.js

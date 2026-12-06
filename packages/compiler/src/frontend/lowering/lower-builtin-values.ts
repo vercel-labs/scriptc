@@ -29,6 +29,7 @@ import {
   BUILTIN_MODULE_CONSTS,
   builtinModuleFnOf,
   builtinModuleFns,
+  FS_SYNC_VALUE_LENGTHS,
   OBJECT_CALLABLE_VALUES,
   builtinConstLit,
   builtinModuleConstOf,
@@ -42,6 +43,11 @@ import { isDynIteratorValue } from "./iterator-prototype.js";
 import type { FunctionCensus } from "./function-census.js";
 
 const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
+  // Function.prototype's methods are read as values by libraries that
+  // inspect or forward calls (`const functionToString =
+  // Function.prototype.toString`, then `functionToString.call(fn)`), so
+  // call, apply, bind and toString have interned values of their own.
+  Function: ["call", "apply", "bind", "toString"],
   Date: ["getTime", "valueOf", "toISOString", "toJSON"],
   Map: ["get", "set", "has", "delete", "clear", "keys", "values", "entries", "forEach"],
   Set: ["add", "has", "delete", "clear", "keys", "values", "entries", "forEach"],
@@ -174,6 +180,27 @@ export function isNativeBuiltinValueInitializer(
     builtinModuleFnOf(lowerer, builtin.module, builtin.member)?.fn === "fs.callbackCall"
   )
     return true;
+  // fs.realpathSync and its .native read as values answer the runtime's
+  // validated realpath callable (fs.realpathValue, via
+  // lowerBuiltinCallableValue), whatever the ambient declaration's shape is.
+  // #4689 gave the member an overload set with a generic arm, which the type
+  // mapper cannot intern: without this the binding's declared type maps to
+  // null and the module's `var origRealpathSync = fs.realpathSync` is
+  // refused (and every read of it cascades as SC1030).
+  if (
+    builtin?.module === "fs" &&
+    (builtin.member === "realpathSync" || builtin.member === "realpathSync.native") &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr))
+  )
+    return true;
+  // fs's synchronous functions read as values answer the checked-dynamic
+  // callable the runtime validates each argument of (the fs.callbackValue
+  // entry), or the lifted adapter for the stream factories and existsSync.
+  // npm code binds them at file scope (`var origStatSync = fs.statSync`) and
+  // calls the binding from separately declared functions; the shared slot
+  // keeps that call on the dispatcher instead of cascading to a per-reference
+  // fence.
+  if (builtin?.module === "fs" && FS_SYNC_VALUE_LENGTHS[builtin.member] !== undefined) return true;
   // JS global snapshots may use an opaque builtin identity rather than
   // the ambient constructor's callable ABI. Store that actual value in
   // the checked representation, including optional capability probes.

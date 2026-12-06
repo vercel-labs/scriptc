@@ -1,4 +1,5 @@
 import * as ts from "../../ts7/adapter.js";
+import { strictUndeclaredGlobalTarget } from "../strict-undeclared-writes.js";
 import {
   BOOL,
   DYN,
@@ -23,7 +24,7 @@ import {
 } from "../array-values.js";
 import { fenceNodeModuleMutation } from "../lower-node-module.js";
 import { refuseCopiedStore } from "../structural-instances.js";
-import { staticFieldWriteTarget } from "../lower-classes.js";
+import { staticAccessorFieldTarget, staticFieldWriteTarget } from "../lower-classes.js";
 import { fenceCopiedKeyedWrite } from "./asserted-receiver.js";
 import { globalSymbolKey } from "./global-symbols.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
@@ -72,13 +73,28 @@ export function lowerShortCircuitAssignment(lowerer: Lowerer, expr: ts.BinaryExp
   let rhs: IrExpr | null = null;
   let write: (value: IrExpr) => IrStmt;
   let staticField: { id: string; type: IrType } | null = null;
+  let staticAccessorField: ReturnType<typeof staticAccessorFieldTarget> = null;
   if (ts.isIdentifier(target)) {
     const binding = lowerer.resolveWritable(target);
-    if (!binding)
-      lowerer.rejectUnresolved(target, "short-circuit assignment to a non-writable binding");
-    storage = binding.type;
-    read = varRef(binding.id, binding.type, locOf(target));
-    write = (value) => ({ kind: "assign", localId: binding.id, value, loc });
+    const undeclared =
+      binding === null ? strictUndeclaredGlobalTarget(lowerer, target, locOf(target)) : null;
+    if (undeclared !== null) {
+      // A strict short-circuit write to a name nothing declares: a published
+      // global answers its value here (the guard throws Node's ReferenceError
+      // for an absent one, before the right side evaluates), the read feeds
+      // the operator's own short-circuit, and the write goes back through the
+      // global object.
+      prefix.push(undeclared.guard);
+      storage = DYN;
+      read = undeclared.read;
+      write = undeclared.write;
+    } else {
+      if (!binding)
+        lowerer.rejectUnresolved(target, "short-circuit assignment to a non-writable binding");
+      storage = binding.type;
+      read = varRef(binding.id, binding.type, locOf(target));
+      write = (value) => ({ kind: "assign", localId: binding.id, value, loc });
+    }
   } else if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
     fenceNodeModuleMutation(lowerer, target, "assignment");
     if (ts.isElementAccessExpression(target)) fenceCopiedKeyedWrite(lowerer, target);
@@ -111,6 +127,16 @@ export function lowerShortCircuitAssignment(lowerer: Lowerer, expr: ts.BinaryExp
       storage = type;
       read = varRef(id, type, locOf(target));
       write = (value) => ({ kind: "assign", localId: id, value, loc });
+    } else if (
+      ts.isPropertyAccessExpression(target) &&
+      (staticAccessorField = staticAccessorFieldTarget(lowerer, target)) !== null
+    ) {
+      // `C.x ??= v` on a static accessor: the getter answers the test and
+      // the setter runs only when it selects the right side.
+      const field = staticAccessorField;
+      storage = field.fieldType;
+      read = lowerer.fieldGetExpr(field, locOf(target), target);
+      write = (value) => lowerer.fieldSetStmt(field, value, loc, target);
     } else if (ts.isPropertyAccessExpression(target) && isEventWritableAccessor(lowerer, target)) {
       // returnValue/cancelBubble on an Event subclass instance: the
       // accessors read and write the event.

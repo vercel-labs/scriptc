@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10009-split-foreach-streaming.ts"
+ ],
+ "diags": []
+}

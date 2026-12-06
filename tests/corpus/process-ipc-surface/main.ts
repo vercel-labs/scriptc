@@ -13,11 +13,10 @@ const child = fork(childPath, [], {
   stdio: ["ignore", "inherit", "inherit", "ipc"],
 });
 
-console.log("parent connected", child.connected);
-// The parent and the child share the inherited stdout, so a line printed from
-// a channel handler races the child's own send-callback lines. The handler
-// lines are buffered and printed when the child exits, after its last write;
-// which lines print, and their order, is unchanged.
+const connected = child.connected;
+// The parent and the child share the inherited stdout. Every parent line is
+// held until the child exits, after its last write, so the summary order does
+// not depend on how the two processes are scheduled.
 const pending: string[] = [];
 child.once("message", (message: { connected: boolean; echo: string }) => {
   pending.push(`reply ${message.echo} ${message.connected}`);
@@ -26,7 +25,14 @@ child.once("disconnect", () => {
   pending.push(`parent disconnect ${child.connected}`);
 });
 child.once("exit", (code) => {
-  for (const line of pending) console.log(line);
-  console.log("parent exit", code);
+  // 'exit' can run before a queued 'disconnect' from the closing IPC
+  // channel; one macrotask lets it land so the summary is the same either
+  // way.
+  setTimeout(() => {
+    console.log("parent connected", connected);
+    console.log("send", sent);
+    for (const line of pending) console.log(line);
+    console.log("parent exit", code);
+  }, 20);
 });
-console.log("send", child.send({ kind: "ping" }));
+const sent = child.send({ kind: "ping" });

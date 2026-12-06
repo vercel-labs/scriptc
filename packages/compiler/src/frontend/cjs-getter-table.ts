@@ -1,5 +1,6 @@
 import * as ts from "./ts7/syntax.js";
 import { exportCallOf } from "./npm-static-rewrite-syntax.js";
+import { withoutParentheses } from "./outer-expressions.js";
 
 /** A module whose whole export is an esbuild getter table:
  *
@@ -28,12 +29,6 @@ export interface CjsGetterTable {
   target: string;
 }
 
-function unparen(expr: ts.Expression): ts.Expression {
-  let e = expr;
-  while (ts.isParenthesizedExpression(e)) e = e.expression;
-  return e;
-}
-
 /** True for the `module.exports` property access. */
 function isModuleExportsAccess(expr: ts.Expression): boolean {
   return (
@@ -50,7 +45,7 @@ function isModuleExportsAccess(expr: ts.Expression): boolean {
  * identifier itself, or esbuild's `__toCommonJS(T)` (helper counter
  * suffixes included). Null for every other value. */
 function installTargetOf(rhs: ts.Expression): string | null {
-  const e = unparen(rhs);
+  const e = withoutParentheses(rhs);
   if (ts.isIdentifier(e)) return e.text;
   if (
     ts.isCallExpression(e) &&
@@ -58,7 +53,7 @@ function installTargetOf(rhs: ts.Expression): string | null {
     /^__toCommonJS\d*$/.test(e.expression.text) &&
     e.arguments.nodes.length === 1
   ) {
-    const target = unparen(e.arguments.nodes[0]!);
+    const target = withoutParentheses(e.arguments.nodes[0]!);
     if (ts.isIdentifier(target)) return target.text;
   }
   return null;

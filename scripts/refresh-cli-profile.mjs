@@ -17,7 +17,12 @@
  * The instrumented compiler is built with the committed function layout, or
  * the one SCRIPTC_NATIVE_LAYOUT names, and the profile matches builds that
  * use the same layout. When refreshing both, refresh the layout first
- * (scripts/refresh-cli-layout.mjs).
+ * (scripts/refresh-cli-layout.mjs). The compiler bundles the tree's native
+ * helper, so the run checks that
+ * packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen was built from
+ * native/llvm-codegen against the LLVM pin (LLVM_VERSION in
+ * native/llvm-codegen/llvm-dist.mjs) and stops rather than collect with
+ * another one.
  *
  * With --context-sensitive, a second phase follows: a compiler optimized by
  * the first profile and instrumented after inlining runs the same training,
@@ -50,6 +55,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { constants, gunzipSync, gzipSync } from "node:zlib";
+import { checkCollectHelper } from "../native/llvm-codegen/helper-check.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const { values } = parseArgs({
@@ -131,6 +137,23 @@ const log = join(work, "training.log");
 const profileFile = join(raw, "cli-%4m.profraw");
 // --instrumented reuses a compiler an earlier run built in <work>/cli.
 const cli = resolve(values.instrumented ?? join(work, "cli"));
+/** The native helper the instrumented compiler bundles. The profile describes every
+ * function of the compiler the check build produces, the helper's among them, so the
+ * collection must run the helper CI builds from native/llvm-codegen (helper-check.mjs
+ * decides that). Returns the checked path, which the build is then told to use. */
+function verifiedHelper() {
+  const helper = resolve(
+    process.env.SCRIPTC_LLVM_HELPER ??
+      join(root, "packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen"),
+  );
+  checkCollectHelper({
+    root,
+    helper,
+    published: join(tscTs, "node_modules/@scriptc/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen"),
+  });
+  return helper;
+}
+const helper = values.instrumented === undefined ? verifiedHelper() : undefined;
 if (values.instrumented === undefined) {
   console.log(`building the instrumented compiler in ${cli}`);
   const built = spawnSync(
@@ -147,6 +170,7 @@ if (values.instrumented === undefined) {
       stdio: "inherit",
       env: {
         ...process.env,
+        SCRIPTC_LLVM_HELPER: helper,
         SCRIPTC_NATIVE_PROFILE_GENERATE: profileFile,
         ...(baseProfile === undefined
           ? {}

@@ -349,6 +349,7 @@
         "packages/compiler/src/frontend/npm-static-bundled-cjs.ts",
         "packages/compiler/src/library/semantic-source.ts",
         "packages/compiler/src/node-islands/effect-gate.ts",
+        "packages/compiler/src/node-islands/tla-graph.ts",
       ],
       "rules": {
         "typescript/no-import-type-side-effects": "error",

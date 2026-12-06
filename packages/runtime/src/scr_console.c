@@ -529,6 +529,31 @@ static size_t scr_console_render(char *line, size_t n, const ScrLogArg *args, bo
  * it. */
 SCR_TL char *(*scr_console_indenter)(const char *line, size_t *used) = NULL;
 
+/* Submits one rendered line: group indentation, a patched write, or the
+ * stream. Takes over `line`: when `heap` it is freed here, and an indenter
+ * returns a different buffer that is freed instead. */
+static void scr_console_emit(int fd, char *line, size_t used, bool wide, bool heap, bool global,
+                             bool ignore_errors) {
+  if (global && scr_console_indenter) {
+    char *indented = scr_console_indenter(line, &used);
+    if (indented != line) {
+      if (heap) free(line);
+      line = indented;
+      heap = true;
+    }
+  }
+  if (scr_stdio_write_hook) {
+    /* A patched write receives the JavaScript string, lone surrogates kept. */
+    scr_stdio_write_hook(fd, line, used,
+                         (wide ? SCR_STDIO_HOOK_WIDE : 0) | (ignore_errors ? SCR_STDIO_HOOK_CONSOLE : 0));
+    if (ignore_errors && scr_exc_pending()) scr_exc_clear();
+  } else {
+    if (wide) scr_wtf8_to_utf8(line, used);
+    (void)scr_stdio_write_raw(fd, line, used);
+  }
+  if (heap) free(line);
+}
+
 /* Console methods submit one formatted chunk to their backing stream before
  * returning, as Node's console does: a caller observing a live child sees
  * this line before the next JS turn. With ignoreErrors (the global console,
@@ -560,22 +585,44 @@ static void scr_console_write(int fd, size_t n, const ScrLogArg *args, bool glob
   if (!line) scr_trap("scriptc: out of memory\n");
   bool wide = false;
   size_t used = scr_console_render(line, n, args, &wide);
-  if (global && scr_console_indenter) {
-    char *indented = scr_console_indenter(line, &used);
-    if (line != stack) free(line);
-    line = indented;
-  }
-  if (scr_stdio_write_hook) {
-    /* A patched write receives the JavaScript string, lone surrogates kept. */
-    scr_stdio_write_hook(fd, line, used,
-                         (wide ? SCR_STDIO_HOOK_WIDE : 0) | (ignore_errors ? SCR_STDIO_HOOK_CONSOLE : 0));
-    if (ignore_errors && scr_exc_pending()) scr_exc_clear();
-  } else {
-    if (wide) scr_wtf8_to_utf8(line, used);
-    (void)scr_stdio_write_raw(fd, line, used);
-  }
-  if (line != stack) free(line);
+  scr_console_emit(fd, line, used, wide, line != stack, global, ignore_errors);
 }
+
+/* console.log/console.error of one string argument, the common case. The
+ * line is the string and a newline, with the same indentation, patched
+ * write and lone-surrogate handling as the general renderer; a program
+ * whose console calls are all strings links neither that renderer nor the
+ * number formatting it alone reaches. */
+static void scr_console_write_text_line(int fd, const ScrStr *s, bool global, bool ignore_errors) {
+#if SCR_STDIO_DIRECT
+  /* The zero-copy path the general writer uses for one large string. */
+  if (!scr_stdio_write_hook && !scr_stdio_capture && !(global && scr_console_indenter) &&
+      s->len >= SCR_CONSOLE_STACK_LINE) {
+    char *owned;
+    const char *bytes = scr_str_utf8(s, &owned);
+    FILE *locked = scr_fd_stream_lock(fd);
+    scr_stdout_pending_flush();
+    struct iovec iov[2] = {{(void *)bytes, s->len}, {(void *)"\n", 1}};
+    (void)scr_fd_writev_all(fd, iov, 2);
+    scr_fd_stream_unlock(locked);
+    scr_str_utf8_end(owned);
+    return;
+  }
+#endif
+  size_t capacity = s->len + 2;
+  char stack[SCR_CONSOLE_STACK_LINE];
+  char *line = capacity <= sizeof stack ? stack : malloc(capacity);
+  if (!line) scr_trap("scriptc: out of memory\n");
+  bool wide = scr_wtf8_any() && !s->ascii;
+  if (s->len) memcpy(line, s->data, s->len);
+  size_t used = s->len;
+  line[used++] = '\n';
+  scr_console_emit(fd, line, used, wide, line != stack, global, ignore_errors);
+}
+
+void scr_console_log_str(ScrStr *s) { scr_console_write_text_line(1, s, true, true); }
+
+void scr_console_error_str(ScrStr *s) { scr_console_write_text_line(2, s, true, true); }
 
 void scr_console_log(size_t n, const ScrLogArg *args) {
   scr_console_write(1, n, args, true, true);

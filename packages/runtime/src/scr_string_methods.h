@@ -194,6 +194,9 @@ const char *scr_str_find_bytes(const char *hay, size_t hay_len, const char *need
                                size_t needle_len);
 struct ScrArr *scr_str_split(ScrStr *s, ScrStr *sep);
 struct ScrArr *scr_str_split_limit(ScrStr *s, ScrStr *sep, double limit);
+/* The piece count scr_str_split_limit would produce, without building the
+ * array: the length of a split whose result never escapes. */
+double scr_str_split_count(ScrStr *s, ScrStr *sep, uint32_t limit);
 /* Internal dense split traversal. The cursor borrows input strings, returns
  * one owned piece per step, and uses NULL only for exhaustion. Its layout
  * is shared with generated stack storage, including wasm32. */
@@ -250,6 +253,10 @@ ScrStr *scr_regexp_escape(ScrStr *s);
  * longest digit prefix, exact value correctly rounded (overflow →
  * ±Infinity). The frontend completes an omitted radix to 0. Borrows s. */
 double scr_parse_int(ScrStr *s, double radix);
+/* parseInt over a slice range, read from the receiver without copying it:
+ * the parseInt(slice(...)) form (bounds and the substring flag as the
+ * string method takes them). */
+double scr_parse_int_slice(ScrStr *s, double start, double end, bool substring, double radix);
 /* parseInt over a borrowed UTF-8 byte span. */
 double scr_parse_int_bytes(const char *p, size_t n, double radix);
 /* parseInt(p, 10) when p is 1..15 ASCII digits and nothing else: exact in

@@ -215,7 +215,7 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
       let code = 1;
       try {
         if (workerFailureRequested(range)) throw new Error("requested worker failure");
-        emitter.journal = new EmitJournal();
+        emitter.journal = new EmitJournal(() => emitter.currentFunctionFile);
         emitter.debug?.record();
         const texts: string[] = [];
         for (const fn of rangeFunctions(range)) {
@@ -768,6 +768,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // sc_release_globals tail). Only when the dispatch unit is even
   // linked (defineProps is the only writer).
   const runtimeFeatures = emitter.runtimeFeatures;
+  const usesAssertInspect = runtimeFeatures.assertIfErrorDyn === true;
   const fnValueProps = [...emitter.fnValues];
   if (fnValueProps.length > 0) emitter.declare(`declare void @scr_box_release(ptr)`);
   if (emitter.classObjs.size > 0)
@@ -837,6 +838,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   const usesDnsResolve = runtimeFeatures.dnsResolve;
   const usesHttp2 = runtimeFeatures.http2;
   const usesHttp = runtimeFeatures.http;
+  // The URLPattern global's handle ops: the registry is thread-local, so
+  // every execution context (main and each worker) installs them.
+  const usesUrlPattern = runtimeFeatures.urlPattern;
   // Fetch-referencing programs register native fetch before main.
   // Runtime selection compiles scr_fetch.c on the same predicate.
   const usesFetch = runtimeFeatures.fetch;
@@ -861,6 +865,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Programs that read Symbol.toPrimitive install ToNumber's
   // Symbol.toPrimitive step; the others do not link it.
   const usesToPrimitiveNumber = runtimeFeatures.toPrimitiveNumber;
+  // A program that can register a rejection listener keeps the owed queue
+  // linked; without one no notification runs, so the queue is unreachable.
+  const usesRejectionEvents =
+    runtimeFeatures.rejectionEvents === true ||
+    runtimeFeatures.processEvents === true ||
+    runtimeFeatures.nodeIsland === true;
   // A program that links the dynamic-invoke unit installs the handle
   // `.constructor` hooks from main(). They used to ride an .init_array
   // constructor, which kept Date, Map, Set and Weak* linked in every
@@ -940,6 +950,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (usesFsWatchFile) emitter.declare(`declare void @scr_watch_file_install()`);
   if (usesFsWatchEvents) emitter.declare(`declare void @scr_watch_events_install()`);
   if (usesNodeIsland) emitter.declare(`declare void @scr_node_island_install(ptr, ptr)`);
+  if (usesAssertInspect) emitter.declare(`declare void @scr_inspect_install()`);
   // Interned now: the C-string constants flush before main assembles.
   const nodeIslandConfig = usesNodeIsland
     ? [
@@ -961,12 +972,14 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (usesDnsResolve) emitter.declare(`declare void @scr_dns_resolve_install()`);
   if (usesHttp2) emitter.declare(`declare void @scr_http2_dyn_install()`);
   if (usesHttp) emitter.declare(`declare void @scr_http_dyn_install()`);
+  if (usesUrlPattern) emitter.declare(`declare void @scr_urlpattern_install()`);
   if (usesFetch) emitter.declare(`declare void @scr_fetch_install()`);
   if (usesAsyncHooks) emitter.declare(`declare void @scr_async_hooks_install()`);
   if (usesUrlIdna) emitter.declare(`declare void @scr_url_idna_install()`);
   if (usesDynBufferMembers) emitter.declare(`declare void @scr_bytes_buffer_members_install()`);
   if (usesSymbolFor) emitter.declare(`declare void @scr_sym_for_install()`);
   if (usesToPrimitiveNumber) emitter.declare(`declare void @scr_dyn_to_primitive_number_install()`);
+  if (usesRejectionEvents) emitter.declare(`declare void @scr_rjh_owed_install()`);
   if (usesDynConstructors) emitter.declare(`declare void @scr_dyn_global_constructor_install()`);
   if (usesDynCtorDate) emitter.declare(`declare void @scr_dyn_ctor_date_install()`);
   if (usesDynCtorCollections) emitter.declare(`declare void @scr_dyn_ctor_collections_install()`);
@@ -979,15 +992,22 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.declare(`declare void @scr_tls_ca_install()`);
   }
   // Inline exit listeners run when something they must beat exists:
-  // the refcounted-global releases, or the retained-FFI atexit ledger
+  // the refcounted-global releases, the retained-FFI atexit ledger
   // sweep (a listener may legitimately release or pump a registration,
   // and only the inline call orders ahead of every atexit handler —
-  // the runtime ABI’s runExitListeners stance). Plain event programs
-  // with neither keep the atexit path, so their listener timing is
-  // unchanged.
+  // the runtime ABI’s runExitListeners stance), or fs.Utf8Stream, whose
+  // unit registers its listener-edge teardown when the first stream is
+  // created — later than scr_events_install, so that atexit runs before
+  // the exit listeners and takes the listeners a synchronous write from
+  // one of them still needs. Plain event programs with none keep the
+  // atexit path, so their listener timing is unchanged.
   const hasRefGlobals = globals.some((g) => isRefCounted(g.type)) || fnValueProps.length > 0;
   const inlineExitListeners =
-    usesEvents && (emitter.mod.workers || hasRefGlobals || emitter.ffiHasRetainedCallback);
+    usesEvents &&
+    (emitter.mod.workers ||
+      hasRefGlobals ||
+      emitter.ffiHasRetainedCallback ||
+      runtimeFeatures.fsUtf8Stream);
   emitter.declare(`declare i32 @scr_exit_code_hint_get()`);
   if (inlineExitListeners) {
     emitter.declare(`declare void @scr_run_exit_listeners(double)`);
@@ -1029,6 +1049,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // fibers as abandoned, so the RC audit downgrades exactly like the
   // async loop-exhaustion story.
   const runsLoop =
+    emitter.needsLoop ||
     emitter.usesTimers ||
     emitter.usesPromises ||
     usesWebSocket ||
@@ -1132,6 +1153,26 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     }
     if (emitter.mod.lib.exports.some((e) => e.returns === "cstring")) {
       emitter.declare(`declare ptr @scr_library_cstr_out(ptr)`);
+    }
+  }
+  // The IC table allocator's out-of-memory path uses sc_oom, which the
+  // helper list defines only when the flag is set before it assembles. The
+  // libc entry points are declared through the declaration table (which
+  // dedupes): a program that already declares free() would otherwise emit a
+  // second declaration, which LLVM rejects.
+  if (emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0) {
+    emitter.needOom();
+    emitter.declare(`declare ptr @calloc(i64, i64)`);
+    // Windows registers the thread's IC release on the context's exit stack,
+    // after the pass that clears the cache records; the other platforms free
+    // a table through the pthread key destructor.
+    emitter.declare(`declare void @free(ptr)`);
+    if (emitter.targetWindows) {
+      emitter.declare(`declare i32 @scr_context_atexit(ptr)`);
+    } else {
+      emitter.declare(`declare i32 @pthread_key_create(ptr, ptr)`);
+      emitter.declare(`declare ptr @pthread_getspecific(${emitter.sizeType})`);
+      emitter.declare(`declare i32 @pthread_setspecific(${emitter.sizeType}, ptr)`);
     }
   }
   // Helpers assemble BEFORE the declaration table flushes (they add
@@ -1374,10 +1415,24 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       out.push(
         `@${site(`sc_dyn_read_ic_${n}`)} = internal ${tl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
       );
-    for (let n = 0; n < emitter.jsIcSiteCount; n++)
-      out.push(
-        `@${site(`sc_js_ic_${n}`)} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
-      );
+    for (let n = 0; n < emitter.jsIcSiteCount; n++) {
+      // Table mode: the site names its record's byte offset in its source
+      // file's table, which the entry allocates per thread on the heap. The
+      // global stays one symbol per site so nameSitesByOwner keeps each
+      // function's text stable.
+      if (emitter.jsIcTableMode) {
+        const offset = emitter.icSiteOffsets[n];
+        if (offset === undefined)
+          throw new InternalCompilerError(`llvm emitter bug: IC site ${n} has no table offset`);
+        out.push(`@${site(`sc_js_ic_${n}`)} = internal constant i64 ${offset}`);
+      } else
+        out.push(
+          `@${site(`sc_js_ic_${n}`)} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
+        );
+    }
+    if (emitter.jsIcTableMode)
+      for (const [group] of emitter.icFileSiteCounts)
+        out.push(`@${emitter.icFileSlot(group)} = internal thread_local global ptr null`);
     for (let n = 0; n < emitter.jsGroupCount; n++)
       out.push(
         `@${site(`sc_js_group_${n}`)} = internal ${tl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
@@ -1386,6 +1441,75 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       out.push(
         `${name} = internal constant [${keys.length} x ptr] [${keys.map((key) => `ptr ${key}`).join(", ")}]`,
       );
+  }
+  if (emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0) {
+    // Per-thread inline-cache tables (emitter.jsIcTableMode). A worker
+    // executable's IC records would otherwise all be static TLS, which the
+    // loader places at the top of every thread's stack: a large program's
+    // cache is megabytes, and the default 8 MiB stack could not hold it.
+    // Each source file's table is heap storage behind a thread_local
+    // pointer, allocated when a context thread starts and freed when the
+    // thread exits.
+    if (!emitter.targetWindows) out.push(`@sc_ic_key = internal global ${emitter.sizeType} 0`);
+    if (emitter.targetWindows)
+      // Windows has no pthread thread-exit destructors: each context thread
+      // links its blocks on one thread_local head, and the last step of the
+      // context's exit stack frees the list.
+      out.push(`@sc_ic_head = internal thread_local global ptr null`);
+    out.push(
+      `define internal void @sc_ic_free_blocks(ptr %head) {`,
+      `entry:`,
+      `  br label %loop`,
+      `loop:`,
+      `  %block = phi ptr [ %head, %entry ], [ %next, %body ]`,
+      `  %done = icmp eq ptr %block, null`,
+      `  br i1 %done, label %end, label %body`,
+      `body:`,
+      `  %next = load ptr, ptr %block`,
+      `  call void @free(ptr %block)`,
+      `  br label %loop`,
+      `end:`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+    if (emitter.targetWindows)
+      out.push(
+        `define internal void @sc_ic_release_thread() {`,
+        `entry:`,
+        `  %head = load ptr, ptr @sc_ic_head`,
+        `  store ptr null, ptr @sc_ic_head`,
+        `  call void @sc_ic_free_blocks(ptr %head)`,
+        `  ret void`,
+        `}`,
+        ``,
+      );
+    out.push(
+      `define internal ptr @sc_ic_new(i64 %bytes) {`,
+      `entry:`,
+      `  %total = add i64 %bytes, 16`,
+      `  %raw = call ptr @calloc(i64 1, i64 %total)`,
+      `  %none = icmp eq ptr %raw, null`,
+      `  br i1 %none, label %oom, label %ok`,
+      `oom:`,
+      `  call void @sc_oom()`,
+      `  unreachable`,
+      `ok:`,
+    );
+    if (!emitter.targetWindows)
+      out.push(
+        `  %key = load ${emitter.sizeType}, ptr @sc_ic_key`,
+        `  %head = call ptr @pthread_getspecific(${emitter.sizeType} %key)`,
+        `  store ptr %head, ptr %raw`,
+        `  call i32 @pthread_setspecific(${emitter.sizeType} %key, ptr %raw)`,
+      );
+    else
+      out.push(
+        `  %head = load ptr, ptr @sc_ic_head`,
+        `  store ptr %head, ptr %raw`,
+        `  store ptr %raw, ptr @sc_ic_head`,
+      );
+    out.push(`  %data = getelementptr inbounds i8, ptr %raw, i64 16`, `  ret ptr %data`, `}`, ``);
   }
   if (nodeIslandModulesCall !== null) out.push(...nodeIslandModulesCall.globals);
   for (const table of emitter.constantNumericTables.values()) {
@@ -1729,8 +1853,35 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     return out;
   }
   if (emitter.abortFrames) out.push(...abortFramesDefinition(FN_ATTRS));
+  // Each context's thread allocates the per-file inline-cache tables before
+  // the program's module initializers can read them (js-ic table mode).
+  const icTableInit: string[] = [];
+  let icTableIndex = 0;
+  if (emitter.jsIcTableMode) {
+    for (const [group, count] of emitter.icFileSiteCounts) {
+      const slot = `%ic_table.${icTableIndex++}`;
+      icTableInit.push(
+        `  ${slot} = call ptr @sc_ic_new(i64 ${count * JS_IC_WORDS * 8})`,
+        `  store ptr ${slot}, ptr @${emitter.icFileSlot(group)}`,
+      );
+    }
+    // Windows frees a thread's tables as its last exit-stack step: the cache
+    // records that point into them are cleared by an earlier one, and this
+    // registration runs before any record can join that stack.
+    if (emitter.targetWindows && emitter.icFileSiteCounts.size > 0)
+      icTableInit.push(`  %ic.release = call i32 @scr_context_atexit(ptr @sc_ic_release_thread)`);
+  }
   const entryStart = out.length;
-  out.push(
+  // A large module has one release line pair per refcounted global: spreading
+  // them (or the other epilogues' releases) into push() overflows the engine's
+  // argument limit on a big batch. Append an array element by element.
+  const pushAll = (...items: (string | readonly string[])[]): void => {
+    for (const item of items) {
+      if (typeof item === "string") out.push(item);
+      else for (const line of item) out.push(line);
+    }
+  };
+  pushAll(
     `define i32 @${emitter.mod.workers ? "sc_context_entry" : emitter.wasi ? "__main_argc_argv" : "main"}(i32 %argc, ptr %argv) ${FN_ATTRS} {`,
     `entry:`,
     ...(emitter.runtimeAbiMarker ? [`  call void @${RUNTIME_ABI_MARKER}()`] : []),
@@ -1748,11 +1899,15 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // Each context (the main thread, every worker) installs its stack
     // guard before running compiled code that checks it.
     ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+    ...icTableInit,
     ...stamps,
     // Event-surface programs (signal/exit listeners) fill the loop's
     // nullable event hooks before %main — scr_events.c links only when
     // this line is emitted (native/executable.ts gates on the same predicate).
     ...(usesEvents ? [`  call void @scr_events_install()`] : []),
+    // assert.ifError's inspect table: installed here, not from a constructor,
+    // so a program that only prints keeps the renderer out of its link.
+    ...(usesAssertInspect ? [`  call void @scr_inspect_install()`] : []),
     // The runtime prints a boxed function through the program's own source
     // rows, so a program with any installs its lookup before %main runs.
     ...(fnSources !== null
@@ -1791,6 +1946,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesDynBufferMembers ? [`  call void @scr_bytes_buffer_members_install()`] : []),
     ...(usesSymbolFor ? [`  call void @scr_sym_for_install()`] : []),
     ...(usesToPrimitiveNumber ? [`  call void @scr_dyn_to_primitive_number_install()`] : []),
+    ...(usesRejectionEvents ? [`  call void @scr_rjh_owed_install()`] : []),
     ...(usesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(usesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(usesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
@@ -1798,6 +1954,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
     ...(usesHttp ? [`  call void @scr_http_dyn_install()`] : []),
+    ...(usesUrlPattern ? [`  call void @scr_urlpattern_install()`] : []),
     ...(usesDgram ? [`  call void @scr_dgram_install()`] : []),
     ...(usesDnsResolve ? [`  call void @scr_dns_resolve_install()`] : []),
     ...(usesHttp2 ? [`  call void @scr_http2_dyn_install()`] : []),
@@ -1825,7 +1982,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `fatal:`,
           `  call void @scr_exc_print_uncaught()`,
           ...exitListenerLines("xu"),
-          ...uncaughtReleases,
+          uncaughtReleases,
           `  %failure_code_0 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_0`,
           `ok:`,
@@ -1846,7 +2003,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  call void @scr_exc_print_uncaught()`,
           ...(asyncEntry ? [`  call void @scr_promise_release(ptr %top)`] : []),
           ...exitListenerLines("xl"),
-          ...loopReleasesU,
+          loopReleasesU,
           `  %failure_code_1 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_1`,
           `lok:`,
@@ -1855,7 +2012,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  call void @scr_discard_unhandled_rejections()`,
           ...(asyncEntry ? [`  call void @scr_promise_release(ptr %top)`] : []),
           ...exitListenerLines("xq"),
-          ...loopReportedReleases,
+          loopReportedReleases,
           `  %failure_code_2 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_2`,
           `lclean:`,
@@ -1873,7 +2030,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
                 `  call void @scr_promise_release(ptr %top)`,
                 `  call void @scr_exc_print_uncaught()`,
                 ...exitListenerLines("xt"),
-                ...topRejectReleases,
+                topRejectReleases,
                 `  %failure_code_3 = call i32 @scr_exit_code_hint_get()`,
                 `  ret i32 %failure_code_3`,
                 `tla_not_rejected:`,
@@ -1884,7 +2041,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
           `  br i1 %rej, label %lrej, label %lrok`,
           `lrej:`,
           ...exitListenerLines("xr"),
-          ...loopReleasesR,
+          loopReleasesR,
           `  %failure_code_4 = call i32 @scr_exit_code_hint_get()`,
           `  ret i32 %failure_code_4`,
           `lrok:`,
@@ -1893,7 +2050,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
                 `  %tla_pending = icmp eq i32 %tla_status, 13`,
                 `  br i1 %tla_pending, label %tla_stuck, label %tla_ok`,
                 `tla_stuck:`,
-                ...topPendingExitLines(),
+                // A release pair per refcounted global; pass the array as one
+                // item (pushAll flattens it) rather than spreading it into
+                // this call, which overflows on a large module.
+                topPendingExitLines(),
                 `tla_ok:`,
               ]
             : []),
@@ -1907,7 +2067,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       ? [`  call void @scr_perf_loop_mark()`, `  call void @scr_perf_loop_end()`]
       : []),
     ...exitListenerLines("xn"),
-    ...globalReleases,
+    globalReleases,
     ...(usesNodeTest
       ? [`  %test_exit = call i32 @scr_test_exit_code()`, `  ret i32 %test_exit`]
       : [`  %native_exit = call i32 @scr_exit_code_hint_get()`, `  ret i32 %native_exit`]),
@@ -1938,6 +2098,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       `entry:`,
       // Worker threads enter at sc_worker_entry and read the level main set.
       ...(emitter.cpuDispatch ? [CPU_LEVEL_INIT_CALL] : []),
+      // One process-wide key; its destructor frees a thread's cache tables
+      // when that thread exits. Created here, before any worker thread can
+      // exist.
+      ...(emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0 && !emitter.targetWindows
+        ? [`  %ic.key = call i32 @pthread_key_create(ptr @sc_ic_key, ptr @sc_ic_free_blocks)`]
+        : []),
       `  %result = call i32 @sc_context_entry(i32 %argc, ptr %argv)`,
       `  call void @scr_context_cleanup()`,
       `  ret i32 %result`,
@@ -2266,6 +2432,21 @@ export function helperDefs(emitter: LlEmitter): string[] {
       ``,
     );
   };
+  for (const kind of emitter.traceStubs) {
+    // A message type is a collector node whose trace only hands the
+    // referent to the visit callback; the collector walks it through the
+    // descriptor the runtime registered for the type. Local linkage, so no
+    // runtime export is involved.
+    const name = kind === "httpReq" ? "__sc_trace_http_req" : "__sc_trace_http_res";
+    defs.push(
+      `define internal void @${name}(ptr %o, ptr %visit, ptr %ctx) ${FN_ATTRS} {`,
+      `entry:`,
+      `  call void %visit(ptr %o, ptr %ctx)`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+  }
   if (emitter.needsOom) msgHelper("sc_oom", "sc_oom_msg", "scriptc: out of memory\n");
   if (emitter.needsBadTag) {
     msgHelper("sc_bad_tag", "sc_bad_tag_msg", "scriptc: internal error: invalid union tag\n");
@@ -2834,9 +3015,17 @@ export function emitLibDefs(
     ...zeroStores,
     `  call void @scr_library_reset()`,
     ...stamps,
+    ...(emitter.runtimeFeatures.rejectionEvents === true ||
+    emitter.runtimeFeatures.processEvents === true ||
+    emitter.runtimeFeatures.nodeIsland === true
+      ? [`  call void @scr_rjh_owed_install()`]
+      : []),
     ...(libUsesDynConstructors ? [`  call void @scr_dyn_global_constructor_install()`] : []),
     ...(libUsesDynCtorDate ? [`  call void @scr_dyn_ctor_date_install()`] : []),
     ...(libUsesDynCtorCollections ? [`  call void @scr_dyn_ctor_collections_install()`] : []),
+    ...(emitter.runtimeFeatures.assertIfErrorDyn === true
+      ? [`  call void @scr_inspect_install()`]
+      : []),
     `  call void @${mangleFunction(emitter.mod.entry)}()`,
     `  call void @scr_library_check_exc()`,
     `  ret void`,

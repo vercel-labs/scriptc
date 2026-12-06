@@ -63,6 +63,19 @@ export function lowerStringReplacement(
       : lowerer.lowerExpr(node);
     if (callback && !plainSearch) lowerer.noteLongerCall(node, value.type, "a replacer", 3);
     if (value.type.kind === "dyn" || (callback && value.type.kind === "func")) return value;
+    // A `RegExp | string` search is static enough to typecheck but not to
+    // choose one protocol at build time. Box the union once; the dynamic
+    // path below tests the runtime value and dispatches between the native
+    // regex and string-search lowerings that already exist.
+    if (
+      !callback &&
+      value.type.kind === "union" &&
+      (lowerer.unions.get(value.type.unionId)?.arms ?? []).some((arm) => arm.kind === "regex") &&
+      (lowerer.unions.get(value.type.unionId)?.arms ?? []).every(
+        (arm) => arm.kind === "regex" || primitive(arm),
+      )
+    )
+      return lowerer.coerceInto(node, value, DYN);
     if (!primitive(value.type)) {
       lowerer.noLowering(
         `string .${method} with '${lowerer.fmt(value.type)}' ${callback ? "replacement" : "search"} values`,

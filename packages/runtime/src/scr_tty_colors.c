@@ -418,6 +418,31 @@ static ScrDyn *scr_tty_colors(bool has, ScrDyn *const *args, size_t argc) {
   return has ? scr_dyn_new_bool(count <= pow(2, depth)) : scr_dyn_new_num(depth);
 }
 
+/* The static lowerings of the two methods on a process-stream value
+ * (tty-color-methods): the same computation as the stream object's method
+ * functions, with typed results. `env` is the argument (undefined for the
+ * default environment), and hasColors carries the original argument count
+ * and both slots so Node's overload reading is reproduced exactly. A throw
+ * (count validation, a null environment, or the TERM refusal) leaves the
+ * exception pending and the answer is unused. */
+double scr_tty_color_depth_static(const ScrDyn *env) {
+  ScrDyn *args[1] = {(ScrDyn *)env};
+  ScrDyn *result = scr_tty_colors(false, args, 1);
+  if (!result) return 0;
+  double depth = result->v.num;
+  scr_dyn_release(result);
+  return depth;
+}
+
+bool scr_tty_has_colors_static(const ScrDyn *first, const ScrDyn *second, double argc) {
+  ScrDyn *args[2] = {(ScrDyn *)first, (ScrDyn *)second};
+  ScrDyn *result = scr_tty_colors(true, args, (size_t)argc);
+  if (!result) return false;
+  bool answer = result->v.b;
+  scr_dyn_release(result);
+  return answer;
+}
+
 static ScrDyn *scr_tty_get_color_depth(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
   (void)cb;
   return scr_tty_colors(false, args, argc);

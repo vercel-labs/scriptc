@@ -62,6 +62,7 @@
     "@scriptc/runtime-linux-x64-musl": "workspace:*",
     "@scriptc/runtime-linux-arm64-musl": "workspace:*",
     "@scriptc/runtime-win32-x64-msvc": "workspace:*",
+    "@scriptc/runtime-win32-arm64-msvc": "workspace:*",
     "@scriptc/runtime-wasm32-wasi": "workspace:*",
     "@scriptc/runtime-ios-arm64": "workspace:*",
     "@scriptc/runtime-ios-simulator-arm64": "workspace:*",

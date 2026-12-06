@@ -161,6 +161,18 @@ export async function stageRuntimePackArtifacts(selection: RuntimePackSelection)
   }
 }
 
+/** The directory of `target`'s installed runtime pack, or null when its
+ * package does not resolve (loadRuntimePack reports that). */
+export function installedRuntimePackRoot(target: NativeTargetSpec): string | null {
+  try {
+    return dirname(
+      createRequire(import.meta.url).resolve(`${target.runtimePackPackage}/package.json`),
+    );
+  } catch {
+    return null;
+  }
+}
+
 export async function loadRuntimePack(options: {
   target: NativeTargetSpec;
   features: NativeLinkFeatures;

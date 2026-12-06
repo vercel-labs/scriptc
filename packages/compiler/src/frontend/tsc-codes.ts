@@ -1995,6 +1995,21 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   [1533, LEGACY_REGEX_ESCAPE],
   [1534, LEGACY_REGEX_ESCAPE],
   [1536, LEGACY_REGEX_ESCAPE],
+  [
+    1539,
+    inCheckedJs(
+      at(
+        (node) =>
+          ts.isBigIntLiteral(node) &&
+          ts.isPropertyAssignment(node.parent) &&
+          node.parent.name === node,
+        WIDEN(
+          "JavaScript uses the decimal string as the key, but TypeScript omits it from the object type",
+          ["tests/corpus/js-bigint-property-names.js"],
+        ),
+      ),
+    ),
+  ],
   // implicit any (params, variables, elements, this, returns, rest,
   // construct signatures, index reads over shapes with no index signature —
   // typeof globalThis)
@@ -3237,7 +3252,13 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [1533, KEEP(KEEP_GRAMMAR)],
   [1534, KEEP(KEEP_GRAMMAR)],
   [1536, KEEP(KEEP_GRAMMAR)],
-  [1539, KEEP(KEEP_GRAMMAR)],
+  [
+    1539,
+    REFUSE(
+      "a bigint property name in this context",
+      'write the key as a decimal string, for example "16" for 0x10n',
+    ),
+  ],
   [2300, KEEP(KEEP_EARLY_ERROR)],
   [2335, KEEP(KEEP_GRAMMAR)],
   [2337, KEEP(KEEP_GRAMMAR)],

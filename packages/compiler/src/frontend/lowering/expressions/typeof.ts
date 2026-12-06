@@ -15,7 +15,11 @@ import {
 } from "../../../ir/ir.js";
 import { lowerWebAssemblyTypeof } from "../builtins/webassembly.js";
 import { isNavigatorGlobal } from "../builtins/navigator.js";
-import { processHasIpc } from "../builtins/process.js";
+import {
+  processHasIpc,
+  processStreamHasMethod,
+  processStreamMemberOf,
+} from "../builtins/process.js";
 import { lowerPerfHooksTypeof } from "../builtins/performance.js";
 import {
   isNodeModuleValue,
@@ -25,7 +29,13 @@ import {
 import { builtinClassRefOf } from "../builtins/class-values.js";
 import { builtinModuleMemberCensus } from "../builtin-module-members.js";
 import { reflectOverNamespaceExpr } from "../builtin-namespace-probe.js";
-import { STRING_INDEX_METHODS, builtinModuleConstOf, stdlibGlobalNameOf } from "../surfaces.js";
+import {
+  STRING_INDEX_METHODS,
+  builtinModuleConstOf,
+  identifierReadSymbol,
+  isStdlibSymbol,
+  stdlibGlobalNameOf,
+} from "../surfaces.js";
 import {
   constructorGlobalTypeof,
   deferredSlotOr,
@@ -58,6 +68,55 @@ import { erasedGlobalBindingOf, programMayWriteGlobalName } from "../global-obje
 import { staticTypeofAnswer } from "../static-typeof.js";
 import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { builtinNamespaceBoxServes } from "../module-namespace-elements.js";
+import {
+  builtinMemberKind,
+  builtinMemberMayBeWritten,
+  builtinObjectOf,
+} from "../builtin-member-writes.js";
+
+/** `typeof <builtin namespace>.<member>` where the member is a FUNCTION on
+ * the namespace object: Node answers "function" for the own data property,
+ * and no value lowering is needed, exactly as the typed path's static answer
+ * (a `.ts` `typeof Intl.ListFormat` compiles statically). Asked before the
+ * generic namespace-object build, which for a JavaScript source would
+ * materialize every member of the namespace as a function value and report
+ * one refusal per member. The general answer stays when the program may
+ * replace the namespace object or the member. */
+function builtinNamespaceMemberTypeof(
+  lowerer: Lowerer,
+  expr: ts.TypeOfExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  let operand = expr.expression;
+  while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+  if (!ts.isPropertyAccessExpression(operand) || operand.questionDotToken) return null;
+  if (ts.isPrivateIdentifier(operand.name)) return null;
+  const owner = builtinObjectOf(lowerer, operand.expression);
+  if (owner === null || owner.includes(".")) return null;
+  const member = operand.name.text;
+  if (builtinMemberKind(owner, member) !== "f") return null;
+  if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
+  if (builtinMemberMayBeWritten(lowerer, owner, member)) return null;
+  if (
+    ts.isIdentifier(operand.expression) &&
+    !isStdlibSymbol(lowerer, identifierReadSymbol(lowerer, operand.expression))
+  ) {
+    // A const/import alias (`const ns = JSON`): the read of the BINDING is
+    // part of Node's evaluation and throws while it is in its temporal dead
+    // zone (a closure the program calls before the declaration runs). Keep
+    // the folded answer, but evaluate that read first so the ReferenceError
+    // is not skipped.
+    const receiver = lowerer.lowerExpr(operand.expression);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+      result: { kind: "strLit", value: "function", type: STRING, loc },
+      type: STRING,
+      loc,
+    };
+  }
+  return { kind: "strLit", value: "function", type: STRING, loc };
+}
 
 export function lowerTypeofExpr(lowerer: Lowerer, expr: ts.TypeOfExpression, loc: SrcLoc): IrExpr {
   return withCycleBindingRead(lowerer, expr.expression, lowerTypeofAnswer(lowerer, expr, loc), loc);
@@ -128,6 +187,30 @@ function lowerTypeofAnswer(
   // answer "undefined".
   if (hostGlobalNameOfTypeofOperand(lowerer, expr.expression) !== null)
     return { kind: "strLit", value: "function", type: STRING, loc };
+  // A process stream value (or a `const` alias of one, however its
+  // annotation widens it) is the stream object; the stream model always
+  // answers its unconditional methods, so a typeof probe of one is a
+  // method.
+  {
+    let operand = expr.expression;
+    while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+    if (
+      ts.isPropertyAccessExpression(operand) &&
+      !operand.questionDotToken &&
+      ts.isIdentifier(operand.name) &&
+      processStreamMemberOf(lowerer, operand.expression) !== null
+    ) {
+      const member = processStreamMemberOf(lowerer, operand.expression)!;
+      if (processStreamHasMethod(member, operand.name.text))
+        return { kind: "strLit", value: "function", type: STRING, loc };
+    }
+    if (processStreamMemberOf(lowerer, operand) !== null)
+      return { kind: "strLit", value: "object", type: STRING, loc };
+  }
+  {
+    const builtinMember = builtinNamespaceMemberTypeof(lowerer, expr, loc);
+    if (builtinMember) return builtinMember;
+  }
   const webAssembly = lowerWebAssemblyTypeof(lowerer, expr.expression);
   if (webAssembly) return webAssembly;
   if (lowerer.isStdlibGlobal(expr.expression, "process"))
@@ -852,6 +935,25 @@ export function lowerDynTypeofTest(
     // Non-literal comparisons use the ordinary typeof string value,
     // preserving both operands' evaluation order without a narrowing test.
     if (!ts.isStringLiteral(b)) continue;
+    // A process stream value (a `const` alias widened to `unknown`
+    // included) is the stream object; the stream model always answers its
+    // unconditional methods. Both probes fold without reading the stream.
+    {
+      let operand = a.expression;
+      while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+      if (
+        ts.isPropertyAccessExpression(operand) &&
+        !operand.questionDotToken &&
+        ts.isIdentifier(operand.name)
+      ) {
+        const member = processStreamMemberOf(lowerer, operand.expression);
+        if (member !== null && processStreamHasMethod(member, operand.name.text)) {
+          return { kind: "boolLit", value: (b.text === "function") !== negated, type: BOOL, loc };
+        }
+      }
+      if (processStreamMemberOf(lowerer, operand) !== null)
+        return { kind: "boolLit", value: (b.text === "object") !== negated, type: BOOL, loc };
+    }
     // A Node value whose kind the pinned-Node census fixes (`typeof
     // performance === "object"`, `typeof crypto`, `typeof
     // performance.now === "function"`): typeof needs no value, and the

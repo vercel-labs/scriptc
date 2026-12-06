@@ -6,6 +6,112 @@ All notable changes to scriptc will be documented in this file.
 
 <!-- release:start -->
 
+## 0.5.1
+
+### Features
+
+- WebAssembly SIMD instructions are translated, and every SIMD memory access is bounds-checked.
+- Other languages can target scriptc through an experimental IR input in `@scriptc/experimental`.
+- **crypto:** DSA keys can be generated, imported, and used to sign and verify.
+- **Intl:** every locale's data ships on macOS.
+- **Intl:** the macOS x64 runtime pack ships ICU.
+- **Node islands:** a Windows x64 build uses the libnode pack.
+
+### Node.js and TypeScript parity
+
+- **crypto:** `X509Certificate.toString()` and `toJSON()` return PEM text.
+- **crypto:** `X509Certificate` values cross untyped and checked-dynamic values.
+- **crypto:** `crypto.subtle` reads as a value, and a call on a non-alias receiver evaluates that receiver before the native call.
+- **fetch:** `NO_PROXY` matching follows the installed undici version.
+- **http:** `Response` body reads settle in Node's order.
+- **http:** `ServerResponse.shouldKeepAlive` matches Node.
+- **http:** a framing header that is an empty array frames the body like Node.
+- **http2:** session limits are applied in `performServerHandshake`.
+- **http2:** a compatibility request supports `destroy()`.
+- **http2:** configured settings are applied in a socket handshake, and a header-block failure ends with `COMPRESSION_ERROR`.
+- **http2:** stream diagnostics channels are published.
+- **http2:** a session keeps its timeout through a graceful close, a server releases only its own sessions at peer EOF, and two timers that share a deadline emit the timeout once.
+- **https:** an Agent's TLS options are passed to connections, and agent sockets are named like Node's.
+- **websocket:** the socket error callback is owned after the upgrade.
+- **tls:** object `pfx` entries convert with `toString` like Node.
+- **net:** `net.connect(path)` works from JavaScript.
+- **net:** `net.createServer` reads options from an array options bag.
+- **streams:** `_final` is called on constructor-function Transforms.
+- **streams:** a throwing hook's error completes the stream like Node.
+- **streams:** a `TransformStream` body read settles before the writer's close.
+- **streams:** a destroyed stream's iterator reports premature close.
+- **streams:** stream and dgram errors carry their own name.
+- **streams:** async dispose on a stream reports `AbortError`.
+- **process:** stdin chunks are delivered as Buffers, and stdin listeners are removed and signals are typed like Node.
+- **process:** an unhandled rejection reports like Node.
+- **process:** a strict write to an undeclared name throws `ReferenceError`.
+- **module:** a project JavaScript module's exports are read the way Node reads them, including an undefined missing namespace member and a namespace re-export.
+- **module:** the JSON import attribute is required like Node.
+- **objects:** Error classes have Node's prototype chain.
+- **objects:** an interface-typed value reports its `Symbol.toStringTag`.
+- **objects:** `structuredClone` shares a `SharedArrayBuffer`'s memory, including growable and resizable buffers.
+- **Intl:** `Intl` members read from JavaScript, `NumberFormat.resolvedOptions` answers, and formatting and range gaps are filled.
+- **Atomics:** `Atomics.isLockFree` works.
+- **functions:** `bind`, `call`, and `apply` work on dynamic function values, and the `Function` interface works on them.
+- **islands:** tuples of copied values cross the island boundary.
+- **islands:** a program class can be constructed from Node island code.
+- **fs:** `fs.watch` listeners are typed and take an abort signal.
+- `undefined` optional options are treated as absent.
+- **TypeScript:** a method call on a union receiver resolves.
+- **TypeScript:** a `useRef` object stays stable when narrowed.
+- **TypeScript:** a method call through an optional chain on a possibly undefined value runs.
+- **TypeScript:** `https.Server` secure context methods are typed.
+- **TypeScript:** a package's declaration file beside its runtime file is used for types.
+- **TypeScript:** class members keyed by `Symbol.for` compile.
+- **TypeScript:** `Symbol` and `Array` members read through computed keys.
+- **TypeScript:** `any[]` rest parameters and spreads are accepted.
+- **TypeScript:** an unchecked JavaScript call to a JSDoc-typed parameter is admitted.
+- **TypeScript:** a JavaScript raw value that receives untyped data widens.
+- **TypeScript:** overlapping records route into a discriminated union by discriminant.
+- **TypeScript:** array mutations lower on an array-or-nullish receiver.
+- **TypeScript:** a `void` call's result is allowed in return and discard positions.
+- **TypeScript:** a checked dictionary read keeps its null arm, and widened array elements keep their elements.
+- **TypeScript:** `AbortSignal`, `fetch`, and cipher values stay static under `--strict`.
+- **TypeScript:** a receiver-free closure adapter and a primitive record key stay static.
+- **TypeScript:** a `NoThrow` function can call a module const arrow declared before any statement that runs code.
+- **diagnostics:** SC6101's diagnostic names the function and construct, and a strict diagnostic names the class crossing.
+
+### Fixes
+
+- **islands:** a throwing signal listener's error reaches `process.emit`.
+- **objects:** an expando that shadows an Array subclass method is stored on the instance.
+- **compiler:** emitting a large program no longer overflows the stack.
+- **compiler:** a call through an exported member is analyzed like the same call written directly.
+- **compiler:** a checked-dynamic object's own-key check sees a property added through its native source.
+- **compiler:** the parameter guard throws `TypeError` for a JavaScript caller.
+- **compiler:** an `undefined` value in an untyped `let` keeps `undefined` in its type, so a `--strict` build no longer throws where Node prints `undefined`.
+- **compiler:** an optional chain on a literal nullish receiver answers `undefined`.
+- **compiler:** a union value that crosses into a narrower union keeps the arm the destination accepts.
+- **runtime:** error constructors are restored on shared error prototypes.
+- **runtime:** a library archive links the runtime units its code uses.
+- **wasm:** a deep WebAssembly recursion trap is caught on Windows.
+- **tls:** a failed entry read in a `pfx` array throws instead of crashing.
+- **agent:** the host stays alive while `Agent.getName` converts its options.
+
+### Performance
+
+- Class ancestry lookups are cached.
+- A UTF-8 read stream frees its decoder state, and a finished `Utf8Stream` unlinks in constant time.
+- A function that only reads module constants declared before it stays in the static tier, and a `TextDecoder` construction stays in the static tier.
+- `Map` collection ingestion folds into one pass, and a static `RegExp` pattern is folded with its named groups traced through helpers.
+- A small closure called from a sibling closure is inlined.
+- An Array subclass method is read without copying the array.
+- Finished HTTP messages and their headers are freed.
+- Island bridge scratch is released after each emitted event.
+- The promise rejection queue is linked only where rejections are tracked, and the value renderer used by `assert.ifError` is linked only by programs that can call it.
+- Startup time and binary size are back to 0.5.0's levels.
+
+### Security
+
+- `repeat()`, `padStart()` and `padEnd()` throw Node's `RangeError` when the result passes the maximum string length, instead of producing a wrong or oversized string.
+- TLS checks a directly trusted intermediate certificate against its issuer's CRL.
+- An HTTP/2 client honors the peer's `maxConcurrentStreams`, and a server never opens a stream past its newest SETTINGS.
+
 ## 0.5.0
 
 ### Highlights

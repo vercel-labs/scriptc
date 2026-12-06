@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-import-unsupported-key-on-js/other.js",
+  "<repo>/tests/corpus/json-import-unsupported-key-on-js/main.mjs"
+ ],
+ "diags": []
+}

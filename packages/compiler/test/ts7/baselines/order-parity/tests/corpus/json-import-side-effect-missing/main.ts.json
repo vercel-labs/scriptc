@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-import-side-effect-missing/main.ts"
+ ],
+ "diags": []
+}

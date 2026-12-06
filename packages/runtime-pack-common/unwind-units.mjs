@@ -35,3 +35,17 @@ export function objectKeepsUnwindTable(relativePath) {
   const base = relativePath.slice(relativePath.lastIndexOf("/") + 1);
   return keepsUnwindTable(base.replace(/\.o$/, ".c"));
 }
+
+/** Whether a pack target drops release/speed runtime unwind tables. Only
+ * x86-64 ELF does: the custom unwinder there walks past a frame without an
+ * FDE, while libgcc's forced unwind on other architectures needs one on
+ * every frame between a throw and its handler. Mach-O and COFF keep their
+ * tables for their own unwinder formats. */
+export function packStripsUnwindTables(target) {
+  return (
+    target !== null &&
+    target !== undefined &&
+    target.object_format === "elf" &&
+    target.architecture === "x64"
+  );
+}

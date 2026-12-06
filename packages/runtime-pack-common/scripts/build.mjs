@@ -33,7 +33,11 @@ import {
 } from "./icu-data.mjs";
 import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
-import { keepsUnwindTable, objectKeepsUnwindTable } from "../unwind-units.mjs";
+import {
+  keepsUnwindTable,
+  objectKeepsUnwindTable,
+  packStripsUnwindTables,
+} from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
 
 const run = promisify(execFile);
@@ -478,9 +482,7 @@ async function build() {
       // between a throw and its handler; the x86-64 custom unwinder walks
       // past a frame without one.
       const dropUnwindTables =
-        (flavor === "release" || flavor === "speed") &&
-        matrix.target.object_format === "elf" &&
-        matrix.target.architecture === "x64";
+        (flavor === "release" || flavor === "speed") && packStripsUnwindTables(matrix.target);
       const unwindTables = !dropUnwindTables;
       // Zig emits DWARF by default, including descriptions of functions
       // removed by section GC. Release packs must opt out explicitly.

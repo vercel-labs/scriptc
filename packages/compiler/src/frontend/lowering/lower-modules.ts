@@ -2809,6 +2809,12 @@ export function collectGlobals(
   // "m<i>.<name>".
   const rawTag = lowerer.fileTag.get(sf) ?? "";
   const tag = rawTag === "" ? "e." : rawTag.replace(/^%/, "");
+  // A name spelled both as a `var` and as a top-level `let`/`const` (only a
+  // `// @ts-nocheck` module can do that; Node refuses the file at parse)
+  // takes one checked-dynamic global, decided here, before any body lowers:
+  // a later widening would leave hoisted functions holding the old type.
+  const mixed = mixedRedeclaredNames(sf);
+  lowerer.mixedRedeclaredModuleNames.set(sf, mixed);
   // Expando function members (`foo.bar = 12` anywhere in the file)
   // register their module globals first — reads inside function bodies
   // collected earlier in this pass must resolve them (lower-expando.ts).
@@ -4499,6 +4505,74 @@ export function collectGlobals(
     registerCjsRuntimeWholeExportValueGlobals(lowerer, sf, tag);
     registerCjsConditionalAliasGlobals(lowerer, sf, tag);
     registerNestedCjsExportMembers(lowerer, sf, tag, topStmts);
+  }
+  unifyMixedRedeclaredGlobals(lowerer, sf, tag, mixed);
+}
+
+/** The module names `sf` declares both as a `var` (anywhere; it hoists to
+ * the module) and as a top-level `let`/`const`. Repeated `var` declarations
+ * are valid and keep the binding's one type; only the mixed spelling needs
+ * checked-dynamic storage, because the declarations can disagree. */
+function mixedRedeclaredNames(sf: ts.SourceFile): Set<string> {
+  const vars = new Set<string>();
+  const lexical = new Set<string>();
+  const add = (decl: ts.VariableDeclaration, into: Set<string>): void => {
+    for (const id of boundIdentifiersOf(decl.name)) into.add(id.text);
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclarationList(node)) {
+      const blockScoped = (node.flags & ts.NodeFlags.BlockScoped) !== 0;
+      const topLevel =
+        node.parent !== undefined &&
+        ts.isVariableStatement(node.parent) &&
+        node.parent.parent !== undefined &&
+        ts.isSourceFile(node.parent.parent);
+      for (const decl of node.declarations.nodes) {
+        if (!blockScoped) add(decl, vars);
+        else if (topLevel) add(decl, lexical);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  const mixed = new Set<string>();
+  for (const name of lexical) if (vars.has(name)) mixed.add(name);
+  return mixed;
+}
+
+/** Replaces the globals registered for the mixed names above with one
+ * checked-dynamic global per name, mapped from every top-level declaration
+ * of that name, and drops the duplicate-id entries. Runs at the end of
+ * collection, before any body lowers. */
+function unifyMixedRedeclaredGlobals(
+  lowerer: Lowerer,
+  sf: ts.SourceFile,
+  tag: string,
+  names: ReadonlySet<string>,
+): void {
+  if (names.size === 0) return;
+  for (const name of names) {
+    const id = `%g.${tag}${name}`;
+    let unified = lowerer.globalsList.find((g) => g.id === id);
+    if (unified === undefined) {
+      unified = { id, name, type: DYN, mutable: true };
+      lowerer.globalsList.push(unified);
+    }
+    unified.type = DYN;
+    unified.mutable = true;
+    for (let i = lowerer.globalsList.length - 1; i >= 0; i--) {
+      const g = lowerer.globalsList[i]!;
+      if (g.id === id && g !== unified) lowerer.globalsList.splice(i, 1);
+    }
+    for (const stmt of sf.statements.nodes) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      for (const decl of stmt.declarationList.declarations.nodes) {
+        if (!ts.isIdentifier(decl.name) || decl.name.text !== name) continue;
+        const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
+        if (symbol !== undefined) lowerer.globalsBySymbol.set(symbol, unified);
+        lowerer.globalsByDeclNode.set(decl, unified);
+      }
+    }
   }
 }
 

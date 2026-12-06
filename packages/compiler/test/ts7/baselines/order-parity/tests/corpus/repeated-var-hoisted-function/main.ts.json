@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/repeated-var-hoisted-function/main.ts"
+ ],
+ "diags": []
+}

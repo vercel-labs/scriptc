@@ -2,12 +2,15 @@
 // directory beside the target. Another user who can write that directory can
 // swap the staging entry; the runtime verifies the directory it opened (and
 // never chmods through a link), so a planted link to another file cannot take
-// the mode. This worker plays the attacker: a same-uid stand-in for the
-// directory writer, so the rows show the victim file's mode unchanged.
+// the mode. The fixture keeps everything (sockets, victim, staged entries) in
+// its own mkdtemp directory and removes only that directory. This worker
+// plays the attacker: a same-uid stand-in for the directory writer, so the
+// row shows the victim file's mode unchanged.
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import * as http from "node:http";
 import {
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   renameSync,
   rmSync,
@@ -59,8 +62,8 @@ if (!isMainThread) {
   parentPort.postMessage(swaps);
 } else {
   process.umask(0o022);
-  const dir = tmpdir();
-  const base = `scriptc-race-${process.pid}`;
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-sock-"));
+  const base = "race";
   const victim = join(dir, `${base}-victim`);
   writeFileSync(victim, "x", { mode: 0o644 });
   const signal = new SharedArrayBuffer(4);
@@ -109,19 +112,7 @@ if (!isMainThread) {
   Atomics.store(flag, 0, 1);
   await swaps;
   console.log("victim mode", (statSync(victim).mode & 0o777).toString(8));
-  unlinkSync(victim);
-  let leftovers;
-  try {
-    leftovers = readdirSync(dir);
-  } catch {
-    leftovers = [];
-  }
-  for (const name of leftovers) {
-    if (!name.startsWith(base) && !name.startsWith(".scriptc-sock-")) continue;
-    try {
-      rmSync(join(dir, name), { recursive: true, force: true });
-    } catch {
-      /* raced with another cleanup */
-    }
-  }
+  // Only the fixture's own private directory: no shared temp name is read,
+  // matched or removed.
+  rmSync(dir, { recursive: true, force: true });
 }

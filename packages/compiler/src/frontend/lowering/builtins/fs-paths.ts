@@ -279,11 +279,34 @@ export function lowerFallibleFsUrlCall(
   if (!row) return null;
   const args = call.arguments.nodes;
   const urls = row.paths.filter((i) => isUrlArgument(lowerer, args[i]));
-  if (urls.length === 0 || lowerer.fallibleFsCalls.has(call)) return null;
+  // In a JavaScript source an untyped path joins the fallible conversion:
+  // its validation is the same string-or-error value the URL conversion
+  // answers, so an invalid value rejects the promise exactly like a URL
+  // that converts no file path. TypeScript sources keep the checked cast.
+  const dyns =
+    isJsSourceFile(ts.getSourceFileOfNode(call)) && bi.module === "fs/promises"
+      ? row.paths.filter((i) => {
+          const arg = args[i];
+          if (arg === undefined || urls.includes(i)) return false;
+          const type = lowerer.mapTypeOf(lowerer.typeOf(arg));
+          if (type?.kind === "string" || type?.kind === "url") return false;
+          return (
+            type === null ||
+            type === undefined ||
+            type.kind === "dyn" ||
+            type.kind === "undefinedT" ||
+            type.kind === "nullT" ||
+            type.kind === "void" ||
+            lowerer.dynConvertible(type)
+          );
+        })
+      : [];
+  const converts = [...urls, ...dyns].sort((a, b) => a - b);
+  if (converts.length === 0 || lowerer.fallibleFsCalls.has(call)) return null;
   const name = bi.module === "fs/promises" ? `fs.promises.${bi.member}` : bi.member;
   if (args.some(ts.isSpreadElement))
     lowerer.noLowering(`${name} with spread arguments and a URL path`, call);
-  const first = urls[0]!;
+  const first = converts[0]!;
   // A string path before the URL would be checked in the call itself,
   // after the conversion.
   if (row.paths.some((i) => i < first && args[i] !== undefined))
@@ -298,8 +321,18 @@ export function lowerFallibleFsUrlCall(
     stmts.push({ kind: "varDecl", localId: slot.id, init: value, loc: locOf(at) });
     return slot.id;
   };
-  values.set(first, save(lowerer.lowerExprExpecting(args[first]!, URL_T), "%fsUrl", args[first]!));
-  const staged = stagedAfter(lowerer, args, first, name, (_e, i) => urls.includes(i));
+  if (urls.includes(first)) {
+    values.set(
+      first,
+      save(lowerer.lowerExprExpecting(args[first]!, URL_T), "%fsUrl", args[first]!),
+    );
+  } else {
+    const raw = lowerer.lowerExpr(args[first]!);
+    const boxed: IrExpr =
+      raw.type.kind === "dyn" ? raw : { kind: "dynFrom", value: raw, type: DYN, loc: raw.loc };
+    values.set(first, save(boxed, "%fsDynPath", args[first]!));
+  }
+  const staged = stagedAfter(lowerer, args, first, name, (_e, i) => converts.includes(i));
   for (const e of staged) {
     // A call lowered again (an array-literal element) evaluates the
     // argument anew; the slot an earlier lowering saved it in is gone.
@@ -308,18 +341,39 @@ export function lowerFallibleFsUrlCall(
     const slot = save(value, "%fsArg", e);
     lowerer.stagedArguments.set(e, { localId: slot, type: value.type });
     const index = args.findIndex((arg) => withoutParenthesesTypeWrappers(arg) === e);
-    if (urls.includes(index)) values.set(index, slot);
+    if (converts.includes(index)) {
+      if (urls.includes(index)) {
+        values.set(index, slot);
+      } else {
+        const raw = varRef(slot, value.type, loc);
+        const boxed: IrExpr =
+          value.type.kind === "dyn" ? raw : { kind: "dynFrom", value: raw, type: DYN, loc };
+        const dynSlot = lowerer.declareHiddenLocal("%fsDynPath", DYN);
+        stmts.push({ kind: "varDecl", localId: dynSlot.id, init: boxed, loc });
+        values.set(index, dynSlot.id);
+      }
+    }
   }
   const results: string[] = [];
-  for (const i of urls) {
-    const url = varRef(values.get(i)!, URL_T, loc);
-    const converted: IrExpr = {
-      kind: "libCall",
-      fn: "url.fileURLToPathValue",
-      args: [url],
-      type: DYN,
-      loc,
-    };
+  for (const i of converts) {
+    const converted: IrExpr = urls.includes(i)
+      ? {
+          kind: "libCall",
+          fn: "url.fileURLToPathValue",
+          args: [varRef(values.get(i)!, URL_T, loc)],
+          type: DYN,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "dyn.validateFsPathValue",
+          args: [
+            varRef(values.get(i)!, DYN, loc),
+            strLit(row.names?.[row.paths.indexOf(i)] ?? "path", loc),
+          ],
+          type: DYN,
+          loc,
+        };
     const local = save(converted, "%fsPathValue", args[i]!);
     lowerer.fsPathPlans.set(withoutParentheses(args[i]!), { kind: "value", local });
     results.push(local);

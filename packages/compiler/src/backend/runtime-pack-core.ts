@@ -133,6 +133,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   utilTraceSigInt: boolean;
   dynBuffer: boolean;
   fsPathValue: boolean;
+  fsPathValueOf: boolean;
   builtinValues: boolean;
   /** A standard library prototype object read as a value in a JavaScript
    * source (scr_dyn_stdlib_prototype.c). */
@@ -440,6 +441,7 @@ export function effectiveRuntimeFeatures(
     utilTraceSigInt: features.utilTraceSigInt === true,
     dynBuffer: features.dynBuffer === true,
     fsPathValue: features.fsPathValue === true,
+    fsPathValueOf: features.fsPathValueOf === true,
     builtinValues: features.builtinValues === true,
     stdlibPrototypeValue: features.stdlibPrototypeValue === true,
     dataViewPrototypeValue: features.dataViewPrototypeValue === true,

@@ -165,6 +165,7 @@ export interface EarlyExecutableNativeFeatures {
   utilTraceSigInt?: boolean;
   dynBuffer?: boolean;
   fsPathValue?: boolean;
+  fsPathValueOf?: boolean;
   builtinValues?: boolean;
   computedRequire?: boolean;
   events: boolean;

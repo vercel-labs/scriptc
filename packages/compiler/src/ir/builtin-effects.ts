@@ -241,6 +241,7 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "dyn.validateString",
   "dyn.validateStrings",
   "dyn.validateFsPath",
+  "dyn.validateFsPathValue",
   "path.resolveValue",
   "path.parseValue",
   "path.formatValue",

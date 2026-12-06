@@ -34,6 +34,8 @@ const ungated = [
   "test",
   "shape_overlay_native",
   "shape_overlay",
+  // E1's tree recorder: a cheap job of its own, not a lane job.
+  "tested_tree",
 ];
 
 test("every expensive CI job waits on code_quality", () => {

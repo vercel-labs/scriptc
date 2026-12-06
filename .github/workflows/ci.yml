@@ -874,11 +874,6 @@ jobs:
     # 15 minutes of compile on a hosted runner, the budget's heap probe, and
     # the view-cast fixture; the checker server and the 8 GiB heap fit.
     timeout-minutes: 90
-    # A stale committed profile is refreshed after a canary merge by the
-    # profile-refresh workflow (below), which needs to dispatch it.
-    permissions:
-      contents: read
-      actions: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -913,24 +908,11 @@ jobs:
       - name: Build the native compiler from its own source, within the self-compile budget
         # A pull request reports a profile that moved past its record instead
         # of failing; canary, main and the release build keep the strict check.
-        # The log is kept for the refresh step below.
-        run: |
-          set -o pipefail
-          node scripts/self-compile-budget.mjs --native-build 2>&1 | tee "$RUNNER_TEMP/profile-check.log"
+        # A stale canary profile is refreshed by profile-refresh-dispatch.yml.
+        run: node scripts/self-compile-budget.mjs --native-build
         env:
           SCRIPTC_NATIVE_PROFILE_CHECK: "1"
           SCRIPTC_NATIVE_PROFILE_STRICT: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr != '')) && '0' || '1' }}
-      # A stale committed profile is a post-merge fact, not a pull request's
-      # failure: a canary push that trips the strict check queues the nightly
-      # refresh job, which publishes its usual bot pull request.
-      - name: Queue a profile refresh when canary's profile is stale
-        if: failure() && github.ref == 'refs/heads/canary'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if grep -q 'refresh packages/compiler/native/cli.profdata.gz' "$RUNNER_TEMP/profile-check.log"; then
-            gh workflow run profile-refresh.yml --ref canary
-          fi
       # A view-cast program the width-copies pass rewrites: the pass's probe
       # of every expression is an identity lookup, and an asserted subtype
       # there is a checked conversion that throws only in the native compiler.

@@ -154,19 +154,64 @@ test("CI checks the committed profile in a build that keeps the committed layout
     SCRIPTC_NATIVE_PROFILE_STRICT:
       "${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr != '')) && '0' || '1' }}",
   });
-  // The build logs the profile verdict for the refresh step.
-  expect(build.run).toContain("set -o pipefail");
-  expect(build.run).toContain('tee "$RUNNER_TEMP/profile-check.log"');
-  // A canary push whose strict check trips queues the refresh workflow, which
-  // publishes the bot pull request; the dispatch permission is why the job
-  // asks for actions: write.
-  expect(job.permissions).toEqual({ contents: "read", actions: "write" });
-  const refresh = job.steps.find((step) => step.name?.includes("profile refresh"))!;
-  expect(refresh).toBeDefined();
-  expect(refresh.if).toContain("failure()");
-  expect(refresh.if).toContain("refs/heads/canary");
-  expect(refresh.run).toContain("grep -q 'refresh packages/compiler/native/cli.profdata.gz'");
-  expect(refresh.run).toContain("gh workflow run profile-refresh.yml --ref canary");
+  // The build step is unchanged otherwise: one build, no extra log copy.
+  expect(build.run).toBe("node scripts/self-compile-budget.mjs --native-build");
+  // CI is called by postmerge.yml with an actions: read ceiling; a job asking
+  // for more would make every such call invalid, so the dispatch lives in
+  // profile-refresh-dispatch.yml, outside the called graph.
+  expect(job.permissions).toBeUndefined();
+});
+
+test("the canary dispatch workflow asks for actions: write outside the called CI graph", () => {
+  const workflow = load(
+    readFileSync(
+      new URL("../../.github/workflows/profile-refresh-dispatch.yml", import.meta.url),
+      "utf8",
+    ),
+  ) as {
+    on: { push?: { branches?: string[] }; workflow_dispatch?: unknown };
+    permissions?: Record<string, string>;
+    concurrency?: { group: string; "cancel-in-progress": unknown };
+    jobs: Record<
+      string,
+      {
+        permissions?: Record<string, string>;
+        "timeout-minutes"?: number;
+        steps: {
+          uses?: string;
+          with?: Record<string, unknown>;
+          run?: string;
+          env?: Record<string, string>;
+        }[];
+      }
+    >;
+  };
+  // A push to canary, never a called workflow: postmerge and the other callers
+  // keep their read ceilings.
+  expect(workflow.on.push?.branches).toEqual(["canary"]);
+  expect("workflow_dispatch" in workflow.on).toBe(true);
+  expect(workflow.permissions).toEqual({ contents: "read", actions: "write" });
+  expect(workflow.concurrency).toEqual({
+    group: "profile-refresh-dispatch",
+    "cancel-in-progress": true,
+  });
+  const job = workflow.jobs.dispatch!;
+  expect(job["timeout-minutes"]).toBe(5);
+  const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"))!;
+  expect(checkout.with?.fetchdepth ?? checkout.with?.["fetch-depth"]).toBe(0);
+  const dispatch = job.steps.find((step) =>
+    step.run?.includes("gh workflow run profile-refresh.yml"),
+  )!;
+  expect(dispatch).toBeDefined();
+  expect(dispatch.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
+  // Only a push whose compiler sources moved past the profile's commit
+  // queues a refresh, and an unfinished collection is not restarted.
+  expect(dispatch.run).toContain(
+    "git log -1 --format=%H -- packages/compiler/native/cli.profdata.gz",
+  );
+  expect(dispatch.run).toContain("git diff --quiet");
+  expect(dispatch.run).toContain("--json status");
+  expect(dispatch.run).toContain("gh workflow run profile-refresh.yml --ref canary");
 });
 
 test("the nightly profile refresh collects a layout and a profile on canary and opens a pull request", () => {

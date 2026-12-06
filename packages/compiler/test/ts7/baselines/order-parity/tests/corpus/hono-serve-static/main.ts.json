@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/packages/compiler/shims/hono-node-server/serve-static.ts",
+  "<repo>/tests/corpus/hono-serve-static/main.ts"
+ ],
+ "diags": []
+}

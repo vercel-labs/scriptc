@@ -1522,6 +1522,10 @@ static ScrDyn *scr_wasm_memory_buffer(ScrWasmMemory *m) {
     m->buffer_exposed = true;
     m->buffer_size = m->size;
     ScrBytes *bytes = scr_bytes_from_external(m->base, (size_t)m->size);
+    /* The storage is the engine's mapped memory, not a malloc block this
+     * runtime owns: a transfer cannot detach or free it, and Node refuses
+     * the transfer too (its buffer is untransferable). */
+    bytes->untransferable = true;
     /* Earlier buffers JavaScript no longer holds need no tracking. */
     size_t kept = 0;
     for (size_t i = 0; i < m->exposed_count; i++) {

@@ -50,4 +50,13 @@ std::optional<ProgramPartitions> partitionProgramText(llvm::StringRef Text,
 // program's function bytes.
 bool dominatedPartitions(llvm::ArrayRef<uint64_t> FunctionBytes);
 
+// `partition --input <file> --output <file>... [--symbols <file>] [--jobs
+// <n>]`: divides the LLVM module in --input into one independently compilable
+// textual module per --output, so a caller that needs another compiler (a
+// sanitizer driver, for one) can compile the partitions concurrently and link
+// them. With --symbols, writes the definitions that were externally visible
+// before partitioning, one per line and sorted. Writes the helper's JSON
+// response to standard output.
+int partitionOnly(int Argc, char **Argv);
+
 } // namespace scriptc

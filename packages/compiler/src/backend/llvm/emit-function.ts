@@ -403,6 +403,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.currentAsyncGenerator = fn.async === true && fn.generator !== undefined;
   emitter.currentBorrowedReturn = emitter.borrowedReturns.has(fn.name);
   emitter.lastUseMoves.clear();
+  emitter.movedSlotBlock.clear();
   emitter.varRefCounts = null;
   emitter.currentFunctionBody = fn.body;
   emitter.inConstructor = emitter.constructorFunctions.has(fn.name);

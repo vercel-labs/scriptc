@@ -266,8 +266,12 @@ describe("--node-island on a package named like a file", () => {
 
   test("--native takes the name as a package, and contradicts a mark on a subpath of it", () => {
     const dir = packageProgram();
-    expect(scriptc(dir, "coverage", ["--native=widget.js"]).text).toContain(
-      "SC8003  npm package 'widget.js' is marked native but is outside the native subset",
+    // The package's code generation from strings compiles natively and warns
+    // with SC6010 where it runs, so the native mark agrees with the compiler:
+    // the name reads as the package, not the ./widget.js module beside it.
+    expect(scriptc(dir, "coverage", ["--native=widget.js"]).text).toContain("widget.js  static");
+    expect(scriptc(dir, "build", ["--native=widget.js"]).text).toContain(
+      "warning SC6010: code generation from strings in npm package 'widget.js'",
     );
     const run = scriptc(dir, "build", ["--native=widget.js", "--node-island=widget.js/index.js"]);
     expect(run.text).toContain(

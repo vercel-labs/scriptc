@@ -3951,16 +3951,23 @@ export class ClassDynamicDispatch {
           }
         }
       }
+      let root = info;
+      while (root.base && !root.base.def.runtime) root = root.base;
+      const track = (current: ClassInfo): void => {
+        current.def.tracksOwnFields = true;
+        current.subclasses.forEach(track);
+      };
+      // A statically typed read of one of the family's fields consults the
+      // bag (Lowerer.ownFieldBagReadable): the bag must record field
+      // presence whatever class this plan names, or the read would answer
+      // the prototype for a field that is still there. Asked before the
+      // bagClasses early return, since the read may lower in a later round.
+      if (!root.def.runtime && !root.base?.def.runtime && lowerer.ownFieldBagFamilies.has(root))
+        track(root);
       if (this.bagClasses.has(plan.key)) continue;
       this.bagClasses.add(plan.key);
       this.ensurePropertyBag(info);
       if (info.decl && isJsSourceFile(ts.getSourceFileOfNode(info.decl))) {
-        let root = info;
-        while (root.base && !root.base.def.runtime) root = root.base;
-        const track = (current: ClassInfo): void => {
-          current.def.tracksOwnFields = true;
-          current.subclasses.forEach(track);
-        };
         // Runtime-owned roots keep their dedicated property contracts. A
         // family whose fields all exist from construction and are never
         // deleted keeps a fixed layout, as TypeScript classes do.

@@ -284,7 +284,7 @@ export function completeArgs(
     args[0] = { kind: "seqExpr", stmts, result: args[0]!, type: args[0]!.type, loc };
     return args;
   }
-  type ArgSource = ts.Expression | { ir: IrExpr };
+  type ArgSource = ts.Expression | { ir: IrExpr; node?: ts.Expression | undefined };
   const isIr = (s: ArgSource | undefined): s is { ir: IrExpr } =>
     s !== undefined && !(s instanceof AstNode);
   const sources: ArgSource[] = leading?.map((ir) => ({ ir })) ?? [];
@@ -327,6 +327,9 @@ export function completeArgs(
       type: tuple.type,
       loc: spreadLoc,
     });
+    const literal = ts.isArrayLiteralExpression(withoutParenthesesTypeWrappers(arg.expression))
+      ? (withoutParenthesesTypeWrappers(arg.expression) as ts.ArrayLiteralExpression)
+      : undefined;
     tuple.fields.forEach((field, i) => {
       const read: IrExpr = {
         kind: "recordGet",
@@ -337,6 +340,7 @@ export function completeArgs(
         loc: spreadLoc,
       };
       sources.push({
+        node: literal?.elements.nodes[i] as ts.Expression | undefined,
         ir:
           i === 0
             ? {
@@ -399,7 +403,7 @@ export function completeArgs(
           stmts.push(...ir.stmts);
           ir = ir.result;
         }
-        value = lowerer.coerceInto(blame, ir, slotType);
+        value = lowerer.coerceInto(source.node ?? blame, ir, slotType);
       } else value = lowerer.lowerExprExpecting(source, slotType);
       const saved = lowerer.declareHiddenLocal("%callArg", slotType);
       stmts.push({ kind: "varDecl", localId: saved.id, init: value, loc: value.loc });
@@ -422,7 +426,7 @@ export function completeArgs(
   }
   const out: IrExpr[] = positional.map((shape, i) => {
     const src = sources[i];
-    if (isIr(src)) return lowerer.coerceInto(blame, src.ir, shape.type);
+    if (isIr(src)) return lowerer.coerceInto(src.node ?? blame, src.ir, shape.type);
     const arg = src;
     if (arg && ts.isSpreadElement(arg)) {
       // A spread landing on FIXED parameter positions would need the
@@ -466,7 +470,7 @@ export function completeArgs(
     // convert through the dyn boundary into one fresh dyn array —
     // exactly what the boxed call thunk builds for indirect calls.
     const elems = sources.slice(restAt).map((a): IrExpr => {
-      if (isIr(a)) return lowerer.coerceInto(blame, a.ir, DYN);
+      if (isIr(a)) return lowerer.coerceInto(a.node ?? blame, a.ir, DYN);
       if (ts.isSpreadElement(a)) {
         lowerer.unsupported("SC1090", a, "spread arguments into a dynamic rest parameter");
       }
@@ -500,7 +504,7 @@ export function completeArgs(
             return {
               name: f.name,
               value: isIr(a)
-                ? lowerer.coerceInto(blame, a.ir, f.type)
+                ? lowerer.coerceInto(a.node ?? blame, a.ir, f.type)
                 : lowerer.lowerExprExpecting(a, f.type),
             };
           }),
@@ -561,7 +565,7 @@ export function completeArgs(
     // order, sources untouched).
     const spreads: number[] = [];
     const elems = sources.slice(restAt).map((a, i) => {
-      if (isIr(a)) return lowerer.coerceInto(blame, a.ir, restType.elem);
+      if (isIr(a)) return lowerer.coerceInto(a.node ?? blame, a.ir, restType.elem);
       if (ts.isSpreadElement(a)) {
         let src = lowerSpread(a);
         // A `T[]` into a `(T | undefined)[]` rest: read every element as JS

@@ -70,7 +70,10 @@ function binDirectories(packageRoot) {
 
 /** Replaces a pnpm shim that runs the launcher with one that runs the native
  * command, keeping the `# cmd-shim-target=` marker pnpm uses to recognise and
- * later replace its own shim. */
+ * later replace its own shim. The replacement reaches the compiler relative
+ * to the shim's own directory, as pnpm's shims do, so the installed project
+ * can be moved or copied; if the compiler is not where it was recorded, it
+ * falls back to the package's launcher, which can set the compiler up again. */
 function relinkShim(entry, launcher, command) {
   let content;
   try {
@@ -82,13 +85,20 @@ function relinkShim(entry, launcher, command) {
   if (marker === undefined) return false;
   // pnpm writes the marker relative to the shim's own directory (it may also
   // be absolute); resolve it the same way before judging it ours.
-  const declared = isAbsolute(marker) ? marker : resolve(dirname(entry), marker);
+  const shimDirectory = resolve(dirname(entry));
+  const declared = isAbsolute(marker) ? marker : resolve(shimDirectory, marker);
   if (!sameFile(declared, launcher)) return false;
+  const compiler = relative(shimDirectory, resolve(command));
+  const fallback = relative(shimDirectory, resolve(launcher));
   const staged = `${entry}.link-${process.pid}`;
   try {
     writeFileSync(
       staged,
-      `#!/bin/sh\n# cmd-shim-target=${marker}\nexec ${shellQuote(command)} "$@"\n`,
+      `#!/bin/sh\n# cmd-shim-target=${marker}\n` +
+        `basedir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n` +
+        `compiler="$basedir"/${shellQuote(compiler)}\n` +
+        `if [ -x "$compiler" ]; then exec "$compiler" "$@"; fi\n` +
+        `exec node "$basedir"/${shellQuote(fallback)} "$@"\n`,
       { mode: 0o755 },
     );
     renameSync(staged, entry);

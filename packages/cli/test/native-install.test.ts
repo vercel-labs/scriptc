@@ -1,6 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
@@ -144,7 +145,10 @@ test.skipIf(process.platform === "win32")("relinks a pnpm shim that runs the lau
   expect(linkNativeBin(f.directory, command)).toBe(true);
   const shim = readFileSync(join(bin, "scriptc"), "utf8");
   expect(shim).toContain("# cmd-shim-target=../installation/launcher.mjs");
-  expect(shim).toContain(`exec '${command}' "$@"`);
+  // The shim reaches both the compiler and the launcher relative to itself.
+  expect(shim).toContain(`compiler="$basedir"/'../installation/bin/scriptc.exe'`);
+  expect(shim).toContain(`exec node "$basedir"/'../installation/launcher.mjs' "$@"`);
+  expect(shim).not.toContain(f.directory);
 });
 
 test.each(["hoisted", "pnpm"])(
@@ -376,6 +380,61 @@ test.skipIf(process.platform === "win32")(
     expect(running).toBe(false);
   },
   20_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a relinked pnpm shim keeps working after the project moves",
+  () => {
+    const f = fixture(hostNativePackage());
+    writeFileSync(f.binary, "#!/bin/sh\necho native compiler\n", { mode: 0o755 });
+    const project = join(f.root, "project");
+    const packageRoot = join(project, "node_modules", "scriptc");
+    mkdirSync(join(project, "node_modules"), { recursive: true });
+    cpSync(f.directory, packageRoot, { recursive: true });
+    const scripts = join(packageRoot, "scripts");
+    mkdirSync(scripts);
+    for (const script of ["install-native.mjs", "link-native-bin.mjs"]) {
+      copyFileSync(join(import.meta.dirname, "../scripts", script), join(scripts, script));
+    }
+    writeFileSync(
+      join(packageRoot, "package.json"),
+      JSON.stringify({
+        name: "scriptc",
+        version: "1.2.3",
+        type: "module",
+        bin: { scriptc: "launcher.mjs" },
+        files: ["bin", "launcher.mjs", "scripts"],
+      }),
+    );
+    prepareNativeCommand(packageRoot);
+    const bin = join(project, "node_modules", ".bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(
+      join(bin, "scriptc"),
+      "#!/bin/sh\n# cmd-shim-target=../scriptc/launcher.mjs\n" +
+        `basedir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n` +
+        `exec node "$basedir"/'../scriptc/launcher.mjs' "$@"\n`,
+      { mode: 0o755 },
+    );
+    const shim = join(bin, "scriptc");
+    const run = (directory: string): string =>
+      execFileSync(join(directory, "node_modules", ".bin", "scriptc"), ["native compiler"], {
+        cwd: directory,
+        encoding: "utf8",
+      }).trim();
+    expect(run(project)).toBe("native compiler");
+    const rewritten = readFileSync(shim, "utf8");
+    expect(rewritten).toContain(`compiler="$basedir"/'../scriptc/bin/scriptc.exe'`);
+    expect(rewritten).not.toContain(project);
+    // Moving the installed project leaves the relative shim intact.
+    const moved = join(f.root, "moved-project");
+    renameSync(project, moved);
+    expect(run(moved)).toBe("native compiler");
+    // A missing compiler falls back to the launcher, which sets it up again.
+    rmSync(join(moved, "node_modules", "scriptc", "bin", "scriptc.exe"));
+    expect(run(moved)).toBe("native compiler");
+  },
+  60_000,
 );
 
 test("a missing native package fails with the package to install", () => {

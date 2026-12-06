@@ -23465,7 +23465,31 @@ bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn 
         scr_dyn_release(setter);
         ok = !scr_exc_pending();
       }
-    } else if (!entry || entry->writable) ok = scr_dyn_reflect_define(receiver, key, value);
+    } else if (!entry || entry->writable) {
+      /* OrdinarySetWithOwnDescriptor: before defining the value on the
+       * RECEIVER, its own descriptor can refuse the write — a non-writable
+       * data property or an accessor answers false. When the receiver is a
+       * Proxy that is its getOwnPropertyDescriptor trap, which may also
+       * throw; the throw propagates. */
+      bool allowed = true;
+      if (key->kind == SCR_DYN_STR && scr_dyn_to_primitive_result_is_object(receiver)) {
+        ScrDyn *existing = scr_dyn_own_descriptor(receiver, key->v.str);
+        if (existing == NULL) allowed = false;
+        else {
+          if (existing->kind == SCR_DYN_OBJ) {
+            ScrDyn *getter = scr_dyn_obj_get(existing, "get", 3);
+            ScrDyn *setter = scr_dyn_obj_get(existing, "set", 3);
+            ScrDyn *writable = scr_dyn_obj_get(existing, "writable", 8);
+            /* An accessor or a non-writable own descriptor on the receiver
+             * refuses the write (Node refuses these; its non-configurable
+             * check completes to false too). */
+            if (getter || setter || !(writable && scr_dyn_truthy(writable))) allowed = false;
+          }
+          scr_dyn_release(existing);
+        }
+      }
+      if (allowed) ok = scr_dyn_reflect_define(receiver, key, value);
+    }
     scr_dyn_release(symbols);
   }
   scr_dyn_release(key);

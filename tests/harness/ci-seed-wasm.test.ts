@@ -7,8 +7,9 @@ test("the bootstrap seeds do not build a wasm32-wasi pack they never use", () =>
     readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
   ) as { jobs: Record<string, { steps: { uses?: string; with?: { target?: string } }[] }> };
   const targets = (name: string) =>
-    jobs[name]!.steps.filter((step) => step.uses === "./.github/actions/native-packages")
-      .map((step) => step.with?.target);
+    jobs[name]!.steps.filter((step) => step.uses === "./.github/actions/native-packages").map(
+      (step) => step.with?.target,
+    );
   // build-native-cli.mts and native-cli-assets.mts never read packages/runtime-wasm32-wasi.
   for (const seed of ["bootstrap_seed_plain", "bootstrap_seed_san"])
     expect(targets(seed), seed).not.toContain("wasm32-wasi");

@@ -1,12 +1,5 @@
 import { expect, test } from "vitest";
-import {
-  F64,
-  VOID,
-  funcOf,
-  type IrFunction,
-  type IrModule,
-  type IrStmt,
-} from "../../ir/ir.js";
+import { F64, VOID, funcOf, type IrFunction, type IrModule, type IrStmt } from "../../ir/ir.js";
 import { assignLegacyTiers } from "../../ir/tiers.js";
 import { emitLlvmModule } from "./emitter.js";
 

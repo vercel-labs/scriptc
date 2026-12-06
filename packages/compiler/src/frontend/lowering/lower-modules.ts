@@ -5018,7 +5018,10 @@ function chunkModuleInitBody(
   chunks.push({ start: chunkStart, end: segStarts.length });
   if (chunks.length < 2) return;
   // Exact per-chunk containment: scan chunk by chunk, requiring every used
-  // frame local to be defined inside the same chunk.
+  // frame local to be defined inside the same chunk. Keep the ids each chunk
+  // touches too: copying the initializer's whole locals table into every
+  // chunk would make the LLVM output quadratic in the number of chunks.
+  const chunkLocals: ReadonlySet<string>[] = [];
   for (const c of chunks) {
     const defs = new Set<string>();
     const uses = new Set<string>();
@@ -5028,20 +5031,22 @@ function chunkModuleInitBody(
     for (const id of uses) {
       if (!defs.has(id)) return;
     }
+    chunkLocals.push(new Set([...defs, ...uses]));
   }
-  // Emit the chunks and splice their calls in place of the region. Chunk
-  // functions share the initializer's locals table: ids are unique across
-  // it, and a chunk only ever touches the ones its own segments reference.
+  // Emit the chunks and splice their calls in place of the region. A chunk
+  // declares only the frame locals its own segments touch; ids are unique
+  // across the initializer, so the meaning of each kept local is unchanged.
   const calls: IrStmt[] = [];
   chunks.forEach((c, ci) => {
     const startPos = segStarts[c.start]!;
     const endPos = c.end < segStarts.length ? segStarts[c.end]! : body.length;
     const chunkName = `${name}%chunk${ci}`;
+    const touched = chunkLocals[ci]!;
     lowerer.initChunks.push({
       name: chunkName,
       params: [],
       returnType: VOID,
-      locals: lowerer.ctx.locals,
+      locals: lowerer.ctx.locals.filter((local) => touched.has(local.id)),
       body: body.slice(startPos, endPos),
       loc,
     });

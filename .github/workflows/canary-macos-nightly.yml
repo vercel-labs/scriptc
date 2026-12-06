@@ -38,7 +38,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Test canary explicitly: this workflow may load from the default branch (main) once released there, and
+          # schedule/workflow_dispatch only fire from that branch, so the checkout and the suite must name canary.
           sha=$(git rev-parse HEAD)
+          canary=$(git ls-remote --heads origin refs/heads/canary | cut -f1)
+          if [ "$sha" != "$canary" ]; then
+            echo "::error::checked out $sha, but canary is $canary"
+            exit 1
+          fi
           if [ "${{ github.event_name }}" = workflow_dispatch ]; then
             echo "sha=$sha" >> "$GITHUB_OUTPUT"
             exit 0
@@ -60,7 +67,8 @@ jobs:
     if: ${{ needs.select.outputs.sha != '' }}
     # The complete macOS suite on that commit: every lane is off except macos, and the suite is the full one
     # (ten slices per flavor), exactly as postmerge.yml runs it on main.
-    uses: ./.github/workflows/ci.yml
+    # canary's ci.yml, not the default branch's copy the scheduled workflow itself loads from.
+    uses: vercel-labs/scriptc/.github/workflows/ci.yml@canary
     with:
       ref: ${{ needs.select.outputs.sha }}
       only_lane: macos

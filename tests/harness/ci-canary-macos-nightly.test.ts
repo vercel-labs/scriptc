@@ -37,7 +37,7 @@ test("the canary nightly runs the complete macOS suite once a night, cancellable
     "pull-requests": "read",
   });
   const macos = workflow.jobs["macos"]!;
-  expect(macos.uses).toBe("./.github/workflows/ci.yml");
+  expect(macos.uses).toBe("vercel-labs/scriptc/.github/workflows/ci.yml@canary");
   expect(macos.with).toEqual({
     ref: "${{ needs.select.outputs.sha }}",
     only_lane: "macos",

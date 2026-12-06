@@ -724,6 +724,16 @@ declare var process: {
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
+  /* Event-listener introspection over the process events this runtime
+   * registers: the signal family, 'exit', 'beforeExit',
+   * 'uncaughtException'/'uncaughtExceptionMonitor', 'unhandledRejection',
+   * 'rejectionHandled', 'multipleResolves' and 'warning'. A once
+   * registration answers its original listener (Node unwraps the once
+   * wrapper), an unknown event name answers [] / 0, and removing a
+   * signal's last listener restores its default disposition. */
+  listeners(event: string | symbol): Function[];
+  listenerCount(event: string | symbol): number;
+  removeAllListeners(event?: string | symbol): this;
   /* emitWarning — Node's full grammar (string or Error warning; type/
    * ctor/options second; code/ctor third). */
   emitWarning(warning: string | Error, ...args: any[]): void;

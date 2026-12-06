@@ -4211,3 +4211,152 @@ ScrDyn *scr_te_get_enabled_categories(void) {
   scr_str_release(text);
   return result;
 }
+
+/* ── process listener introspection: the rejection, exception and warning
+ * families ─────────────────────────────────────────────────────────────
+ * The public process.listeners/listenerCount/removeAllListeners entry
+ * points at the end of this file compose these families with scr_events.c's
+ * signal and exit registries; every introspection program links both units.
+ * Only the program's own registrations are reported: Node's built-in
+ * warning reporter is not one of this unit's listeners, and scriptc models
+ * it as the emission default instead. */
+
+static bool scr_pd_name(const ScrStr *name, const char *literal) {
+  size_t len = strlen(literal);
+  return name->len == len && memcmp(name->data, literal, len) == 0;
+}
+
+/* The uncaughtException (0) and uncaughtExceptionMonitor (1) registries. */
+static bool scr_pd_uncaught(const ScrStr *name, size_t *registry) {
+  if (scr_pd_name(name, "uncaughtException")) {
+    *registry = 0;
+    return true;
+  }
+  if (scr_pd_name(name, "uncaughtExceptionMonitor")) {
+    *registry = 1;
+    return true;
+  }
+  return false;
+}
+
+bool scr_process_dyn_family(ScrStr *name) {
+  size_t registry;
+  return scr_pd_uncaught(name, &registry) || scr_pd_name(name, "unhandledRejection") ||
+         scr_pd_name(name, "rejectionHandled") || scr_pd_name(name, "multipleResolves") ||
+         scr_pd_name(name, "warning");
+}
+
+static void scr_pd_clear_rejections(ScrRejListener **list, size_t *n) {
+  for (size_t i = 0; i < *n; i++) scr_rej_release(&(*list)[i]);
+  *n = 0;
+}
+
+static ScrDyn *scr_pd_rejection_array(const ScrRejListener *list, size_t n) {
+  ScrDyn *out = scr_dyn_new_arr();
+  for (size_t i = 0; i < n; i++) scr_dyn_arr_push(out, scr_dyn_retain(list[i].fn));
+  return out;
+}
+
+static double scr_pd_rejection_count(ScrStr *name) {
+  if (scr_pd_name(name, "unhandledRejection")) return (double)scr_nurj;
+  if (scr_pd_name(name, "rejectionHandled")) return (double)scr_nrjh;
+  if (scr_pd_name(name, "multipleResolves")) return (double)scr_nmr;
+  return 0;
+}
+
+ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
+  size_t registry;
+  if (scr_pd_uncaught(name, &registry))
+    return scr_pd_rejection_array(scr_uncaught_ls[registry], scr_uncaught_n[registry]);
+  if (scr_pd_name(name, "unhandledRejection"))
+    return scr_pd_rejection_array(scr_urj_listeners, scr_nurj);
+  if (scr_pd_name(name, "rejectionHandled"))
+    return scr_pd_rejection_array(scr_rjh_listeners, scr_nrjh);
+  if (scr_pd_name(name, "multipleResolves"))
+    return scr_pd_rejection_array(scr_mr_listeners, scr_nmr);
+  ScrDyn *out = scr_dyn_new_arr();
+  if (scr_pd_name(name, "warning"))
+    for (size_t i = 0; i < scr_nwarn; i++)
+      scr_dyn_arr_push(out, scr_dyn_retain(scr_warn_listeners[i]));
+  return out;
+}
+
+double scr_process_dyn_listener_count(ScrStr *name) {
+  size_t registry;
+  if (scr_pd_uncaught(name, &registry)) return (double)scr_uncaught_n[registry];
+  if (scr_pd_name(name, "warning")) return (double)scr_nwarn;
+  return scr_pd_rejection_count(name);
+}
+
+void scr_process_dyn_remove_all(ScrStr *name) {
+  size_t registry;
+  if (scr_pd_uncaught(name, &registry)) {
+    scr_pd_clear_rejections(&scr_uncaught_ls[registry], &scr_uncaught_n[registry]);
+    scr_uncaught_sync_hook();
+    return;
+  }
+  if (scr_pd_name(name, "unhandledRejection")) {
+    scr_pd_clear_rejections(&scr_urj_listeners, &scr_nurj);
+    scr_urj_sync_hook();
+    return;
+  }
+  if (scr_pd_name(name, "rejectionHandled")) {
+    scr_pd_clear_rejections(&scr_rjh_listeners, &scr_nrjh);
+    scr_rjh_sync_hook();
+    return;
+  }
+  if (scr_pd_name(name, "multipleResolves")) {
+    scr_pd_clear_rejections(&scr_mr_listeners, &scr_nmr);
+    scr_multiple_resolves_fn = NULL;
+    return;
+  }
+  if (scr_pd_name(name, "warning")) {
+    for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
+    scr_nwarn = 0;
+  }
+}
+
+void scr_process_dyn_remove_everything(void) {
+  for (size_t k = 0; k < 2; k++) {
+    scr_pd_clear_rejections(&scr_uncaught_ls[k], &scr_uncaught_n[k]);
+    scr_uncaught_sync_hook();
+  }
+  scr_pd_clear_rejections(&scr_urj_listeners, &scr_nurj);
+  scr_urj_sync_hook();
+  scr_pd_clear_rejections(&scr_rjh_listeners, &scr_nrjh);
+  scr_rjh_sync_hook();
+  scr_pd_clear_rejections(&scr_mr_listeners, &scr_nmr);
+  scr_multiple_resolves_fn = NULL;
+  for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
+  scr_nwarn = 0;
+}
+
+/* ── process listeners/listenerCount/removeAllListeners ────────────────
+ * The public entry points the emitter calls. The signal, 'exit' and
+ * 'beforeExit' registries are scr_events.c's (strong: a program that uses
+ * an introspection member links that unit); the rejection, exception and
+ * warning families are the accessors above. */
+double scr_process_listener_count(ScrStr *name) {
+  if (name == NULL) return 0;
+  if (scr_process_dyn_family(name)) return scr_process_dyn_listener_count(name);
+  return scr_process_events_listener_count(name);
+}
+
+ScrDyn *scr_process_listeners(ScrStr *name) {
+  if (name != NULL && scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
+  return scr_process_events_listeners(name);
+}
+
+void scr_process_remove_all_listeners(ScrStr *name) {
+  if (name == NULL) return;
+  if (scr_process_dyn_family(name)) {
+    scr_process_dyn_remove_all(name);
+    return;
+  }
+  scr_process_events_remove_all(name);
+}
+
+void scr_process_remove_all_listener_events(void) {
+  scr_process_events_remove_everything();
+  scr_process_dyn_remove_everything();
+}

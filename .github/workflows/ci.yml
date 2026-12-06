@@ -1823,13 +1823,11 @@ jobs:
     # 12 minutes, which used to run in front of shard 1's differential slice
     # and took that job to 45-50 minutes. The Node island harness (7 to 10
     # minutes) runs here for the same reason: in front of shard 1's slice it
-    # kept that job at 43-50 minutes, against the slices' 50-minute limit.
-    # Its native CLI build, the first thing the packed npm installation smoke
-    # runs, is the long pole: a scheduled full run measures 31 minutes for the
-    # build and 41 for the job, and a run of the job was cancelled inside that
-    # smoke at the 50-minute limit. Keep a quarter hour of slack so a busy
-    # runner finishes the contracts rather than timing out in them.
-    timeout-minutes: 70
+    # kept that job at 43-50 minutes, against the slices' 50-minute limit. The
+    # packed npm installation smoke, whose native CLI build swapped for more
+    # than 56 minutes, runs in its own job beside this one; the contracts keep
+    # a quarter hour of slack for a busy runner.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1870,6 +1868,47 @@ jobs:
         run: |
           TARBALL=$(pnpm --dir packages/llvm-darwin-arm64 pack --pack-destination "$RUNNER_TEMP" --silent)
           node scripts/verify-llvm-package.mjs "$RUNNER_TEMP/$(basename "$TARBALL")"
+      - name: Keep the failure report
+        if: failure()
+        uses: ./.github/actions/failure-report
+        with:
+          name: failure-report-llvm-macos-contracts
+
+  # The packed npm installation smoke builds the native CLI from the tree, the contracts job's long pole: it
+  # swapped for 56+ minutes on a 7 GB runner and once took the whole job past its limit. It runs here, beside the
+  # contracts, which then finish in about twelve minutes.
+  llvm_artifacts_macos_arm64_native_smoke:
+    needs: [validation_scope, lanes, native_macos]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
+    name: test (macOS arm64 native CLI smoke, no clang)
+    runs-on: macos-15
+    # The native build is the long pole and swaps on this runner: give the smoke its own budget rather than
+    # sharing the contracts' 70 minutes.
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ci-native-darwin-arm64
+          path: ${{ runner.temp }}
+      - run: tar -xzf "$RUNNER_TEMP/native-darwin-arm64.tar.gz"
+      - run: pnpm build
+      # The packed installation smoke below also installs the host's libnode
+      # pack, so the opt-in Node island story is exercised from an npm
+      # installation: the same build succeeds with the pack and fails with
+      # SC8005 without it.
+      - uses: ./.github/actions/libnode
+      # Node island tests fail rather than skip on macOS CI without the pack.
       - name: Packed npm installation smoke
         env:
           # Release optimization is covered by the compiler bootstrap jobs.
@@ -1917,7 +1956,7 @@ jobs:
         if: failure()
         uses: ./.github/actions/failure-report
         with:
-          name: failure-report-llvm-macos-contracts
+          name: failure-report-llvm-macos-native-smoke
 
   llvm_artifacts_macos_x64:
     needs: [validation_scope, lanes, code_quality]
@@ -2227,6 +2266,7 @@ jobs:
         llvm_artifacts_linux_x64_wasi,
         llvm_artifacts_macos_arm64,
         llvm_artifacts_macos_arm64_contracts,
+        llvm_artifacts_macos_arm64_native_smoke,
         llvm_artifacts_macos_x64,
         windows_cli,
         llvm_artifacts_windows_x64,
@@ -2322,6 +2362,7 @@ jobs:
                   lane llvm_artifacts_linux_x64_wasi "${{ needs.llvm_artifacts_linux_x64_wasi.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane llvm_artifacts_macos_arm64 "${{ needs.llvm_artifacts_macos_arm64.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane llvm_artifacts_macos_arm64_contracts "${{ needs.llvm_artifacts_macos_arm64_contracts.result }}" "${{ needs.lanes.outputs.macos }}"
+                  lane llvm_artifacts_macos_arm64_native_smoke "${{ needs.llvm_artifacts_macos_arm64_native_smoke.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane llvm_artifacts_macos_x64 "${{ needs.llvm_artifacts_macos_x64.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane windows_cli "${{ needs.windows_cli.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane llvm_artifacts_windows_x64 "${{ needs.llvm_artifacts_windows_x64.result }}" "${{ needs.lanes.outputs.linux }}"

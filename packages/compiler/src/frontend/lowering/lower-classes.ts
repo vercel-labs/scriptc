@@ -1131,6 +1131,9 @@ export interface ClassInfo {
      * spells a private name (`static ["#x"]`) is a different member. */
     declaration?: ts.PropertyDeclaration;
   }[];
+  /** Whether a write somewhere in the program mutates one entry of this
+   * class's static Symbol key table, cached by entry name. */
+  staticTableEntryWrites?: Map<string, boolean>;
   /** The names of the static members this class declares in its own body,
    * whether or not they collect below (an accessor whose type has no
    * mapping, a field without an initializer and a member named by a string

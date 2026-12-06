@@ -1074,9 +1074,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   decides("frontend/lowering/primitive-wrappers.ts#programCreatesWrappers", 1, "creates-wrappers"),
   scan(
     "frontend/lowering/symbol-fields.ts#tablePropertyWritten",
-    2,
+    3,
     "closed-world",
-    "whether one property of one export table is written",
+    "whether one property of one key table is written",
   ),
   decides(
     "frontend/lowering/thenables.ts#programMayDefineThenables",

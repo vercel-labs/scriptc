@@ -5,6 +5,7 @@ import {
   isCjsExportTableLiteral,
   isModuleExportsAccess,
 } from "../program.js";
+import { withoutParentheses } from "../outer-expressions.js";
 import type { Lowerer } from "./lowerer.js";
 import type { ClassInfo } from "./lower-classes.js";
 import { positionTag } from "./structural-positions.js";
@@ -278,6 +279,27 @@ function staticTableInfoOf(lowerer: Lowerer, expr: ts.Expression): ClassInfo | n
   return null;
 }
 
+/** Whether one entry of the owner's static key table is written anywhere
+ * in the program. The table is an ordinary mutable object, so a resolved
+ * entry is a stable key only while no write can replace it. */
+function staticTableEntryWritten(lowerer: Lowerer, owner: ClassInfo, keyName: string): boolean {
+  let writes = owner.staticTableEntryWrites;
+  if (writes === undefined) writes = owner.staticTableEntryWrites = new Map();
+  const cached = writes.get(keyName);
+  if (cached !== undefined) return cached;
+  const written =
+    owner.decl !== null &&
+    tablePropertyWritten(
+      lowerer,
+      new Set(),
+      keyName,
+      ts.getSourceFileOfNode(owner.decl),
+      owner.decl,
+    );
+  writes.set(keyName, written);
+  return written;
+}
+
 /** `C.Symbol.Key` through a class static key table, resolved from the
  * table's syntax rather than the checker's property symbol. Bundled
  * JavaScript often types the Object.assign-built table as any; the table
@@ -312,8 +334,10 @@ function staticTableAccessKeyOf(
     const table = owner.staticFields.find(
       (field) => field.name === "Symbol" && field.initializer !== undefined,
     );
-    if (table !== undefined)
+    if (table !== undefined) {
+      if (staticTableEntryWritten(lowerer, owner, keyName)) return null;
       return staticTableEntryKeyOf(lowerer, table.initializer, keyName, seen);
+    }
     // Reflected JavaScript classes keep public statics in the constructor's
     // property table rather than module storage. The member was omitted
     // from staticFields for that representation, but its initializer is
@@ -329,8 +353,10 @@ function staticTableAccessKeyOf(
       runtimeTable !== undefined &&
       ts.isPropertyDeclaration(runtimeTable) &&
       runtimeTable.initializer !== undefined
-    )
+    ) {
+      if (staticTableEntryWritten(lowerer, owner, keyName)) return null;
       return staticTableEntryKeyOf(lowerer, runtimeTable.initializer, keyName, seen);
+    }
   }
   return null;
 }
@@ -566,6 +592,120 @@ function symbolKeyOf(
   };
 }
 
+/** The receiver of a `.<name>` or `["<name>"]` access, or null. */
+function staticMemberReceiverOf(expr: ts.Expression, name: string): ts.Expression | null {
+  expr = withoutParentheses(expr);
+  if (
+    ts.isPropertyAccessExpression(expr) &&
+    !expr.questionDotToken &&
+    ts.isIdentifier(expr.name) &&
+    expr.name.text === name
+  )
+    return expr.expression;
+  if (
+    ts.isElementAccessExpression(expr) &&
+    !expr.questionDotToken &&
+    ts.isStringLiteralLike(expr.argumentExpression) &&
+    expr.argumentExpression.text === name
+  )
+    return expr.expression;
+  return null;
+}
+
+/** Whether the expression names this class, following const-like aliases
+ * conservatively. Class expressions in bundled JavaScript often bind through
+ * `var C = class ...`; a reassigned alias still counts as a possible class
+ * reference because the scan's job is to reject unstable keys, not to prove
+ * which assignment executed. */
+function expressionNamesClass(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  classNode: ts.ClassLikeDeclaration,
+  seen = new Set<ts.Symbol>(),
+): boolean {
+  expr = withoutParentheses(expr);
+  if (!ts.isIdentifier(expr)) return false;
+  let sym = lowerer.resolveValueSymbol(expr);
+  if (sym !== null && (sym.flags & ts.SymbolFlags.Alias) !== 0)
+    sym = lowerer.checker.getAliasedSymbol(sym);
+  if (sym === null || seen.has(sym)) return false;
+  seen.add(sym);
+  if (sym.declarations?.includes(classNode)) return true;
+  const declaration = sym.valueDeclaration;
+  if (
+    declaration === undefined ||
+    !ts.isVariableDeclaration(declaration) ||
+    declaration.initializer === undefined
+  )
+    return false;
+  return (
+    declaration.initializer === classNode ||
+    expressionNamesClass(lowerer, declaration.initializer, classNode, seen)
+  );
+}
+
+/** Whether the expression names the class's static `Symbol` table, following
+ * local table aliases (`const S = C.Symbol`) through their initializers. */
+function expressionNamesStaticTable(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  classNode: ts.ClassLikeDeclaration,
+  seen = new Set<ts.Symbol>(),
+): boolean {
+  expr = withoutParentheses(expr);
+  const receiver = staticMemberReceiverOf(expr, "Symbol");
+  if (receiver !== null && expressionNamesClass(lowerer, receiver, classNode)) return true;
+  if (!ts.isIdentifier(expr)) return false;
+  let sym = lowerer.resolveValueSymbol(expr);
+  if (sym !== null && (sym.flags & ts.SymbolFlags.Alias) !== 0)
+    sym = lowerer.checker.getAliasedSymbol(sym);
+  if (sym === null || seen.has(sym)) return false;
+  seen.add(sym);
+  const declaration = sym.valueDeclaration;
+  if (
+    declaration === undefined ||
+    !ts.isVariableDeclaration(declaration) ||
+    declaration.initializer === undefined
+  )
+    return false;
+  return expressionNamesStaticTable(lowerer, declaration.initializer, classNode, seen);
+}
+
+/** Whether a write target mutates this class's static key table, either by
+ * replacing the whole table or by assigning one entry through the table or a
+ * local alias of it. */
+function staticTableMutationTarget(
+  lowerer: Lowerer,
+  target: ts.Node,
+  classNode: ts.ClassLikeDeclaration,
+  name: string,
+): boolean {
+  if (!ts.isExpression(target)) return false;
+  const expression: ts.Expression = withoutParentheses(target);
+  const tableReceiver = staticMemberReceiverOf(expression, "Symbol");
+  if (tableReceiver !== null && expressionNamesClass(lowerer, tableReceiver, classNode))
+    return true;
+  if (
+    ts.isPropertyAccessExpression(expression) &&
+    !expression.questionDotToken &&
+    ts.isIdentifier(expression.name) &&
+    expression.name.text === name
+  )
+    return expressionNamesStaticTable(lowerer, expression.expression, classNode);
+  if (
+    !ts.isElementAccessExpression(expression) ||
+    expression.questionDotToken ||
+    !expressionNamesStaticTable(lowerer, expression.expression, classNode)
+  )
+    return false;
+  // A computed table write can replace any entry; only a different string
+  // literal is known not to replace this one.
+  return (
+    !ts.isStringLiteralLike(expression.argumentExpression) ||
+    expression.argumentExpression.text === name
+  );
+}
+
 /** A symbol-valued member of a class static key table (`static Symbol = {
  * Columns: TableColumns }`). Bundled libraries use these tables to namespace
  * their stable module symbols; the table object is conventionally immutable.
@@ -605,7 +745,20 @@ function staticSymbolTableKeyOf(
     !ts.getModifiers(field)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
   )
     return null;
-  if (!ts.isIdentifier(decl.name)) return null;
+  if (!ts.isIdentifier(decl.name) || !ts.isClassLikeDeclaration(field.parent)) return null;
+  const tableSymbols = new Set([sym]);
+  const canonical = lowerer.checker.getSymbolAtLocation(decl.name);
+  if (canonical !== undefined) tableSymbols.add(canonical);
+  if (
+    tablePropertyWritten(
+      lowerer,
+      tableSymbols,
+      decl.name.text,
+      ts.getSourceFileOfNode(decl),
+      field.parent,
+    )
+  )
+    return null;
   const target = ts.isPropertyAssignment(decl)
     ? classSymbolKeyOf(lowerer, decl.initializer)
     : (() => {
@@ -721,9 +874,12 @@ function tablePropertyWritten(
   symbols: ReadonlySet<ts.Symbol>,
   name: string,
   home: ts.SourceFile,
+  classTable?: ts.ClassLikeDeclaration,
 ): boolean {
   let written = false;
   const targets = (node: ts.Node): boolean => {
+    if (classTable !== undefined && staticTableMutationTarget(lowerer, node, classTable, name))
+      return true;
     if (ts.isPropertyAccessExpression(node)) {
       if (node.name.text !== name) return false;
       const recv = node.expression;
@@ -745,7 +901,11 @@ function tablePropertyWritten(
   };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (written) break;
-    if (!ts.sourceTextIncludes(sf, name)) continue;
+    if (
+      !ts.sourceTextIncludes(sf, name) &&
+      (classTable === undefined || !ts.sourceTextIncludes(sf, "Symbol"))
+    )
+      continue;
     ts.walkPreorder(sf, (node) => {
       if (written) return "stop";
       let target: ts.Node | undefined;

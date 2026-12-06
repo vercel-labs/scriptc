@@ -213,3 +213,27 @@ test("a typed alias reference keeps its family", () => {
   });
   expect(featureReachability(mod([fn("%main", [call])]), PROBES).net).toBe("dynamic");
 });
+
+test("an aliased constructor reaches its family", () => {
+  const classRef: IrExpr = { loc, kind: "classRef", className: "%%m1.WebSocket", type: DYN };
+  const construct: IrStmt = exprStmt({
+    loc,
+    kind: "newValue",
+    callee: classRef,
+    args: [],
+    type: DYN,
+  });
+  expect(featureReachability(mod([fn("%main", [construct])]), PROBES).net).toBe("reached");
+});
+
+test("a virtual method call reaches its family", () => {
+  const call: IrStmt = exprStmt({
+    loc,
+    kind: "virtualCall",
+    className: "%%m1.HTMLCanvasElement",
+    method: "getContext",
+    args: [],
+    type: DYN,
+  });
+  expect(featureReachability(mod([fn("%main", [call])]), PROBES).canvas).toBe("dynamic");
+});

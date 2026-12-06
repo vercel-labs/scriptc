@@ -119,7 +119,14 @@ export function featureReachability(
           reached(expr.localId, false);
           break;
         case "new":
+        case "classRef":
+          // A direct construction, and a constructor held as a value (an
+          // alias that newValue may call).
           reached(expr.className, false);
+          break;
+        case "virtualCall":
+          // A virtual method dispatch names the method it may run.
+          reached(expr.method, true);
           break;
         case "closure":
           // A function value taken by name (`const f = fetch`, a callback

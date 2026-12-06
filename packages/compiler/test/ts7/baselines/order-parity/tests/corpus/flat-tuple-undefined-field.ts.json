@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/flat-tuple-undefined-field.ts"
+ ],
+ "diags": []
+}

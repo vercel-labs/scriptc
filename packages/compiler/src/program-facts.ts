@@ -837,6 +837,18 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "closed-world",
     "whether one binding is never read",
   ),
+  scan(
+    "frontend/binding-writes.ts#bindingNeverReassigned",
+    1,
+    "prefilter",
+    "a file that never spells the binding's name cannot write it through a namespace object; the symbol-resolving walk behind it decides each same-named candidate",
+  ),
+  scan(
+    "frontend/binding-writes.ts#writtenOutsideFile",
+    1,
+    "prefilter",
+    "a file that never spells the exported member's name cannot write the binding through a namespace object; the walk behind it decides each candidate by symbol",
+  ),
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),
   scan(
@@ -1211,6 +1223,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     7,
     "discovery",
     "the module graph, the evaluation order and the dynamic imports it covers",
+  ),
+  scan(
+    "frontend/specifier-bounds.ts#specifierBoundContextOf",
+    1,
+    "discovery",
+    "the program's source files, which the pre-lowering bounder scans for namespace-object writes another module makes to a binding a computed module load depends on",
   ),
   decides("frontend/tsc-codes.ts#methodNameWritten", 2, "void-method-written"),
   scan(

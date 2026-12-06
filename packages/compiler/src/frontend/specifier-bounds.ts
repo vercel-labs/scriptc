@@ -91,6 +91,7 @@ export function specifierBoundContextOf(program: ts.Program): SpecifierBoundCont
     program,
     checker,
     neverReassignedCache: new Map<ts.Symbol, boolean>(),
+    sourceFiles: () => program.getSourceFiles(),
     resolveValueSymbol(ident: ts.Identifier): ts.Symbol | null {
       const symbol = checker.getSymbolAtLocation(ident);
       const parent = ident.parent;

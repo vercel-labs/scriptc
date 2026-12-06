@@ -190,6 +190,7 @@ const laneNames = [
   "profile",
   "islands",
   "macos_smoke",
+  "macos_network",
   "fast",
 ];
 const laneOf = (name: string) => {
@@ -326,6 +327,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "islands",
     "linux",
     "macos",
+    "macos_network",
     "macos_smoke",
     "post",
     "profile",

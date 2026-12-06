@@ -1403,7 +1403,7 @@ export function emitCallExpr(
         host.declare(`declare ptr @scr_classobj_new(ptr, ${host.sizeType})`);
         const value = B.tmp();
         B.line(
-          `${value} = call ptr @scr_classobj_new(ptr @${sym}, ${host.sizeType} ${e.captures.length})`,
+          `${value} = call ptr @scr_classobj_new(ptr ${sym}, ${host.sizeType} ${e.captures.length})`,
         );
         e.captures.forEach((id, index) => {
           const box = host.captureBox(id);
@@ -1416,7 +1416,7 @@ export function emitCallExpr(
         });
         return host.own({ name: value, type: e.type });
       }
-      return host.own({ name: host.retainFrame(`@${sym}`, e.type), type: e.type });
+      return host.own({ name: host.retainFrame(sym, e.type), type: e.type });
     }
     case "newValue": {
       // Construction through a class VALUE: call the class object's

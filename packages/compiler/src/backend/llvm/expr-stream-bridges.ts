@@ -769,8 +769,12 @@ function symbolKeyLines(
   symbol: NonNullable<IrClassDef["symbolFields"]>[number],
   name: string,
 ): { load: string[]; release: string[] } {
-  if ("globalId" in symbol)
-    return { load: [`  %${name} = load ptr, ptr @${mangleGlobal(symbol.globalId)}`], release: [] };
+  if ("globalId" in symbol) {
+    const slot = host.moduleContext
+      ? host.moduleSlot(symbol.globalId)
+      : `@${mangleGlobal(symbol.globalId)}`;
+    return { load: [`  %${name} = load ptr, ptr ${slot}`], release: [] };
+  }
   if ("registry" in symbol) {
     host.declare("declare ptr @scr_sym_for(ptr)");
     host.declare("declare void @scr_sym_release(ptr)");

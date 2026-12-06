@@ -777,8 +777,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     const lines: string[] = [];
     globals.forEach((g, i) => {
       if (!isRefCounted(g.type)) return;
+      const raw = emitter.rawGlobalSlot(`grel${prefix}${i}`, g.id);
       lines.push(
-        `  %${prefix}${i} = load ptr, ptr @${mangleGlobal(g.id)}`,
+        ...raw.pre,
+        `  %${prefix}${i} = load ptr, ptr ${raw.slot}`,
         `  call void ${releaseSym(emitter.shapeHost, g.type)}(ptr %${prefix}${i}) ; ${g.name}`,
       );
     });
@@ -791,8 +793,13 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         `  store ptr null, ptr getelementptr inbounds (%ScrClosure, ptr @${mangleFnClosure(name)}, i64 0, i32 3)`,
       );
     });
-    for (const name of emitter.classObjs.keys())
-      lines.push(`  call void @scr_classobj_clear_properties(ptr @${mangleClassObj(name)})`);
+    let classIndex = 0;
+    for (const name of emitter.classObjs.keys()) {
+      if (emitter.moduleContext) {
+        const raw = emitter.rawModuleField(`ccls${prefix}${classIndex++}`, `cls:${name}`);
+        lines.push(...raw.pre, `  call void @scr_classobj_clear_properties(ptr ${raw.slot})`);
+      } else lines.push(`  call void @scr_classobj_clear_properties(ptr @${mangleClassObj(name)})`);
+    }
     return lines;
   };
   // Exit listeners can read MODULE GLOBALS directly, so they must run
@@ -1343,6 +1350,14 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   ];
   for (const line of shapes.typeDefs) out.push(line);
   for (const line of classShapes.typeDefs) out.push(line);
+  if (emitter.moduleContext) {
+    // Every per-instance module binding, in one block the isolate owns
+    // (backend/module-context.ts). An empty field list still needs one
+    // sized field so the type has a nonzero size.
+    const fields =
+      emitter.moduleFieldTypes.length === 0 ? "i8" : emitter.moduleFieldTypes.join(", ");
+    out.push(`%ScrModule = type { ${fields} }`);
+  }
   if (emitter.needsDynAbsent) {
     // The ABSENT marker of an optional checked-dynamic record field slot:
     // an immortal ScrDyn (rc == SIZE_MAX, so RC and the collector skip it)
@@ -1368,9 +1383,63 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
       ? "thread_local "
       : "";
+  // The context allocator's OOM path calls the shared abort helper, and the
+  // isolate block is ordinary heap storage like an IC table's: allocated
+  // before the runtime's initializer, freed with the context's exit stack,
+  // outside the JS heap. Declared through the emitter so the intrinsic and
+  // libc declarations are never repeated.
+  if (emitter.moduleContext) {
+    emitter.declare(`declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull)`);
+    emitter.declare(`declare ptr @calloc(${emitter.sizeType}, ${emitter.sizeType})`);
+    emitter.declare(`declare void @free(ptr)`);
+  }
+  // The static main context starts with every IR global zeroed and each
+  // regex template fully initialized (its lazy-compile slots empty); a
+  // worker's block gets the regex parts at entry, after calloc zeroes it.
+  const moduleRegexValue = (key: string): string => {
+    const at = key.indexOf("/");
+    const flags = key.slice(0, at);
+    const pattern = key.slice(at + 1);
+    const re = emitter.regexInstances.get(key);
+    const src = re?.src ?? emitter.internLiteral(pattern);
+    const fl = re?.fl ?? emitter.internLiteral(flags);
+    const matcher = regexMatchers.has(key) ? `@${re!.sym}_match` : "null";
+    return `%ScrRegex { ${emitter.sizeType} -1, ptr ${src}, ptr ${fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null }`;
+  };
+  // The fields that start non-zero: regex templates are written directly,
+  // class objects copy their immutable shared template. Every context
+  // (main and each worker) runs this before its module initializers.
+  const moduleFieldInitLines = emitter.moduleFieldKeys.flatMap((key, index) => {
+    const slot = `%fin${index}`;
+    if (key.startsWith("re:"))
+      return [
+        `  ${slot} = getelementptr inbounds %ScrModule, ptr %block, i32 0, i32 ${index}`,
+        `  store ${moduleRegexValue(key.slice(3))}, ptr ${slot}`,
+      ];
+    if (key.startsWith("cls:")) {
+      // A classRef only in unreachable code never registers a template;
+      // its field stays zero and no emitted code reads it.
+      if (!emitter.classObjs.has(key.slice(4))) return [];
+      const value = `%fval${index}`;
+      return [
+        `  ${slot} = getelementptr inbounds %ScrModule, ptr %block, i32 0, i32 ${index}`,
+        `  ${value} = load %ScrClassObj, ptr @${mangleClassObj(key.slice(4))}`,
+        `  store %ScrClassObj ${value}, ptr ${slot}`,
+      ];
+    }
+    return [];
+  });
   out.push(
     ``,
     `@scr_error_vts = external ${tl}global [${RUNTIME_ERROR_CLASSES.size} x %ScrVt]`,
+    ...(emitter.moduleContext
+      ? [
+          // The static main context every thread uses until it installs a
+          // worker context, and the pointer a worker overwrites.
+          `@scr_module_main = internal global %ScrModule zeroinitializer`,
+          `@scr_module_ctx = internal thread_local global ptr null`,
+        ]
+      : []),
     `declare void @scr_init()`,
     ...(emitter.compactRegion ? [`declare void @scr_plr_init()`] : []),
     // A compact field holding an array, a map, a set or a heap instance
@@ -1642,9 +1711,11 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // slots start null (lazy compile, cached by the runtime) — a mutable
     // global, not constant. The last slot is the build-time matcher.
     const matcher = regexMatchers.has(key) ? `@${re.sym}_match` : "null";
-    out.push(
-      `@${re.sym} = internal ${tl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${key.replace(/\n/g, "\\n")}`,
-    );
+    // A module-context build keeps the mutable template in %ScrModule.
+    if (!emitter.moduleContext)
+      out.push(
+        `@${re.sym} = internal ${tl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${key.replace(/\n/g, "\\n")}`,
+      );
   }
   if (emitter.regexInstances.size > 0) out.push(``);
   for (const code of regexMatchers.values()) out.push(...code.lines, ``);
@@ -1708,14 +1779,17 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
 
   for (const line of ffiCallbacks.globals) out.push(line);
   if (ffiCallbacks.globals.length > 0) out.push(``);
-  for (const g of globals) {
-    const ty = emitter.llType(g.type);
-    const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
-    const debug = emitter.debug?.global(g);
-    out.push(
-      `@${mangleGlobal(g.id)} = internal ${tl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${g.name}`,
-    );
-  }
+  // A module-context build holds each binding in %ScrModule instead, with
+  // the static main block as its storage (module-context.ts).
+  if (!emitter.moduleContext)
+    for (const g of globals) {
+      const ty = emitter.llType(g.type);
+      const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
+      const debug = emitter.debug?.global(g);
+      out.push(
+        `@${mangleGlobal(g.id)} = internal ${tl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${g.name}`,
+      );
+    }
   if (globals.length > 0) out.push(``);
   const startupSymbols = writeDefinitions(
     out,
@@ -1880,6 +1954,18 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   pushAll(
     `define i32 @${emitter.mod.workers ? "sc_context_entry" : emitter.wasi ? "__main_argc_argv" : "main"}(i32 %argc, ptr %argv) ${FN_ATTRS} {`,
     `entry:`,
+    // The isolate's %ScrModule: main's static block, or the worker's heap
+    // block its entry installed. Class objects and regex templates start
+    // from their shared image before the module initializers run.
+    ...(emitter.moduleContext
+      ? [
+          `  %cmc.tl = call ptr @llvm.threadlocal.address.p0(ptr @scr_module_ctx)`,
+          `  %cmc.v = load ptr, ptr %cmc.tl`,
+          `  %cmc.n = icmp eq ptr %cmc.v, null`,
+          `  %cmc.ctx = select i1 %cmc.n, ptr @scr_module_main, ptr %cmc.v`,
+          `  call void @sc_module_context_fields_init(ptr %cmc.ctx)`,
+        ]
+      : []),
     ...(emitter.runtimeAbiMarker ? [`  call void @${RUNTIME_ABI_MARKER}()`] : []),
     ...(emitter.cpuDispatch && !emitter.mod.workers ? [CPU_LEVEL_INIT_CALL] : []),
     ...(lanePlansEnabled(emitter) ? [LANE_INIT_CALL] : []),
@@ -2082,8 +2168,50 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       `declare void @scr_context_cleanup()`,
       `declare i32 @scr_worker_argc()`,
       `declare ptr @scr_worker_argv()`,
+      ...(emitter.moduleContext
+        ? [
+            `declare i32 @scr_context_atexit(ptr)`,
+            // A worker thread allocates its isolate's %ScrModule before its
+            // module initializers run; the block is freed from the context's
+            // exit stack, after the module's own release steps.
+            `define internal void @sc_module_context_enter() ${FN_ATTRS} {`,
+            `entry:`,
+            `  %tl = call ptr @llvm.threadlocal.address.p0(ptr @scr_module_ctx)`,
+            `  %end = getelementptr %ScrModule, ptr null, i32 1`,
+            `  %size = ptrtoint ptr %end to ${emitter.sizeType}`,
+            `  %block = call ptr @calloc(${emitter.sizeType} 1, ${emitter.sizeType} %size)`,
+            `  %none = icmp eq ptr %block, null`,
+            `  br i1 %none, label %oom, label %ok`,
+            `oom:`,
+            `  call void @sc_oom()`,
+            `  unreachable`,
+            `ok:`,
+            `  store ptr %block, ptr %tl`,
+            `  ret void`,
+            `}`,
+            `define internal void @sc_module_context_fields_init(ptr %block) ${FN_ATTRS} {`,
+            `entry:`,
+            ...moduleFieldInitLines,
+            `  ret void`,
+            `}`,
+            `define internal void @sc_module_context_exit() ${FN_ATTRS} {`,
+            `entry:`,
+            `  %tl = call ptr @llvm.threadlocal.address.p0(ptr @scr_module_ctx)`,
+            `  %block = load ptr, ptr %tl`,
+            `  store ptr null, ptr %tl`,
+            `  call void @free(ptr %block)`,
+            `  ret void`,
+            `}`,
+          ]
+        : []),
       `define i32 @sc_worker_entry(i32 %root) ${FN_ATTRS} {`,
       `entry:`,
+      ...(emitter.moduleContext
+        ? [
+            `  call void @sc_module_context_enter()`,
+            `  %mc.exit = call i32 @scr_context_atexit(ptr @sc_module_context_exit)`,
+          ]
+        : []),
       `  %argc = call i32 @scr_worker_argc()`,
       `  %argv = call ptr @scr_worker_argv()`,
       `  %result = call i32 @sc_context_entry(i32 %argc, ptr %argv)`,

@@ -105,6 +105,7 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const B = new BlockBuilder();
   emitter.B = B;
+  emitter.resetModuleContextTemps();
   emitter.currentFunctionName = fn.name;
   emitter.currentFunctionFile = fn.loc.file;
   emitter.currentUnwindAbi = emitter.unwindAbi.has(fn.name);
@@ -495,7 +496,10 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   for (const global of initializerBindings) {
     if (!emitter.integerViews.has(global.id)) continue;
     const value = B.tmp();
-    B.line(`${value} = load double, ptr @${mangleGlobal(global.id)}`);
+    const slot = emitter.moduleContext
+      ? emitter.moduleSlot(global.id)
+      : `@${mangleGlobal(global.id)}`;
+    B.line(`${value} = load double, ptr ${slot}`);
     emitter.storeIntegerView(global.id, { name: value, type: global.type });
   }
   // A number global only its guarded, synchronous initializer reads or
@@ -517,7 +521,10 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       const slot = B.slot();
       const value = B.tmp();
       B.entryAllocas.push(`${slot} = alloca double ; module binding ${global.name}`);
-      B.line(`${value} = load double, ptr @${mangleGlobal(global.id)}`);
+      const source = emitter.moduleContext
+        ? emitter.moduleSlot(global.id)
+        : `@${mangleGlobal(global.id)}`;
+      B.line(`${value} = load double, ptr ${source}`);
       B.line(`store double ${value}, ptr ${slot}`);
       emitter.privateGlobalSlots.set(global.id, slot);
     }
@@ -1267,14 +1274,21 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
     for (const line of tr) out.push(line);
 
     // Spawn wrapper: pack the args (+1 moves in), spawn the fiber.
-    const cache = fn.asyncCacheGlobal !== undefined ? mangleGlobal(fn.asyncCacheGlobal) : null;
-    const cycleCache =
-      fn.asyncCycleCacheGlobal !== undefined ? mangleGlobal(fn.asyncCycleCacheGlobal) : null;
-    if (cache !== null || cycleCache !== null) {
+    const cacheSlot =
+      fn.asyncCacheGlobal !== undefined
+        ? emitter.rawGlobalSlot("ascache", fn.asyncCacheGlobal)
+        : null;
+    const cycleSlot =
+      fn.asyncCycleCacheGlobal !== undefined
+        ? emitter.rawGlobalSlot("ascycle", fn.asyncCycleCacheGlobal)
+        : null;
+    const cache = cacheSlot !== null;
+    const cycleCache = cycleSlot !== null;
+    if (cache || cycleCache) {
       emitter.declare(`declare ptr @scr_promise_retain_v(ptr)`);
       emitter.declare(`declare void @scr_promise_release(ptr)`);
     }
-    if (cache !== null) {
+    if (cache) {
       emitter.declare(`declare void @scr_promise_mark_handled(ptr)`);
     }
     if (fn.captures !== undefined) {
@@ -1283,9 +1297,10 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
     const sp: string[] = [
       `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; spawn ${fn.name}`,
       `entry:`,
-      ...(cache !== null
+      ...(cacheSlot !== null
         ? [
-            `  %cached = load ptr, ptr @${cache}`,
+            ...cacheSlot.pre,
+            `  %cached = load ptr, ptr ${cacheSlot.slot}`,
             `  %cache_hit = icmp ne ptr %cached, null`,
             `  br i1 %cache_hit, label %cached_return, label %cache_miss`,
             `cached_return:`,
@@ -1307,27 +1322,28 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
             `  call void @scr_promise_mark_handled(ptr %p)`,
           ]
         : []),
-      ...(cache !== null
+      ...(cacheSlot !== null
         ? [
             `  %cache_owned = call ptr @scr_promise_retain_v(ptr %p)`,
             // The eager spawn may have re-entered this guarded module
             // through an admitted async cycle and installed a temporary
             // cache entry. Drop that owned slot before replacing it
             // with the outer evaluation promise.
-            `  %replaced_cache = load ptr, ptr @${cache}`,
+            `  %replaced_cache = load ptr, ptr ${cacheSlot.slot}`,
             `  call void @scr_promise_release(ptr %replaced_cache)`,
-            `  store ptr %cache_owned, ptr @${cache}`,
+            `  store ptr %cache_owned, ptr ${cacheSlot.slot}`,
           ]
         : []),
-      ...(cycleCache !== null
+      ...(cycleSlot !== null
         ? [
             // Eager recursive spawns publish from the inside out. The
             // runtime-requested outermost member writes last and is the
             // SCC's actual evaluation root.
+            ...cycleSlot.pre,
             `  %cycle_cache_owned = call ptr @scr_promise_retain_v(ptr %p)`,
-            `  %replaced_cycle_cache = load ptr, ptr @${cycleCache}`,
+            `  %replaced_cycle_cache = load ptr, ptr ${cycleSlot.slot}`,
             `  call void @scr_promise_release(ptr %replaced_cycle_cache)`,
-            `  store ptr %cycle_cache_owned, ptr @${cycleCache}`,
+            `  store ptr %cycle_cache_owned, ptr ${cycleSlot.slot}`,
           ]
         : []),
       `  ret ptr %p`,

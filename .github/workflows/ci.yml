@@ -403,6 +403,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          parts: tools
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
       # A merge queue batch is a fresh ref (`gh-readonly-queue/canary/pr-...`), which cannot read the
@@ -672,6 +674,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          parts: tools
       - run: pnpm install --frozen-lockfile
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -1149,6 +1153,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          parts: tools
       - run: pnpm install --frozen-lockfile
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -1684,6 +1690,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          parts: tools
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -1737,6 +1745,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          parts: tools
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

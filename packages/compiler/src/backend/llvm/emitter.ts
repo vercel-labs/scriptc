@@ -3647,7 +3647,8 @@ export class LlEmitter {
     B.entryAllocas.push(
       `${slot} = getelementptr inbounds %ScrModule, ptr ${this.moduleContextPointer()}, i32 0, i32 ${index}`,
     );
-    (this.moduleSlotTemps ??= new Map()).set(key, slot);
+    if (this.moduleSlotTemps === null) this.moduleSlotTemps = new Map();
+    this.moduleSlotTemps.set(key, slot);
     return slot;
   }
 

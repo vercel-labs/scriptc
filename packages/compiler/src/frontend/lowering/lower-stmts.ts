@@ -454,6 +454,7 @@ import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
 import { sharedInitFlagStores } from "./lower-shared-modules.js";
 import { declaredTupleRestStart } from "./tuple-rest.js";
+import { guessedOverloadValue } from "./overload-choice.js";
 
 interface UsingRegistration {
   acquire: IrStmt[];
@@ -8819,7 +8820,11 @@ export function lowerVarDecl(
                   (lowerer.typeOf(decl.name).flags & ts.TypeFlags.Never) === 0 &&
                   !annotatedKeepsLayoutTarget(decl)
                   ? annotatedInitializerTarget(lowerer, decl.name)
-                  : undefined,
+                  : !decl.type &&
+                      !hasJsTypeAnnotation(decl) &&
+                      guessedOverloadValue(lowerer, decl.initializer)
+                    ? DYN
+                    : undefined,
                 bindingSlot(lowerer, decl),
               );
   } catch (e) {

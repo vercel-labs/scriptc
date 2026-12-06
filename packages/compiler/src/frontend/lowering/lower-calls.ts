@@ -323,7 +323,7 @@ import {
 } from "./handle-properties.js";
 import { classObjectTag, classToNumberConversion } from "./class-to-primitive.js";
 import { hasRuntimeStatics } from "./class-runtime-statics.js";
-import { structuralReadType } from "./class-unions.js";
+import { narrowClassUnion, structuralReadType } from "./class-unions.js";
 import {
   httpClientFnBindingOf,
   httpClientFnRefOf,
@@ -8556,6 +8556,23 @@ function implicitReceiverOverloadReturn(
   if ((effective.flags & ts.TypeFlags.Any) !== 0) return null;
   const member = lowerer.checker.getPropertyOfType(effective, access.name.text);
   if (!member) return null;
+  // The checker's own resolution answers when it names a signature with a
+  // mappable result, whatever the receiver's declared `any`: prefer it
+  // over the arity fallback below. A resolution through `any` answers a
+  // checked-dynamic result, which says nothing about the instance's real
+  // member and leaves the fallback to decide.
+  const resolved = lowerer.checker.getResolvedSignature(expr);
+  // A checked-dynamic argument leaves that resolution a guess (it picks the
+  // first overload the argument satisfies), so only a resolution over
+  // statically typed arguments names the instance's real result.
+  const untypedArgument = expr.arguments.nodes.some((arg) => {
+    const type = lowerer.checker.getTypeAtLocation(arg);
+    return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  });
+  if (resolved && !untypedArgument) {
+    const mapped = lowerer.mapTypeOf(lowerer.checker.getReturnTypeOfSignature(resolved));
+    if (mapped && mapped.kind !== "void" && mapped.kind !== "dyn") return mapped;
+  }
   const signatures = lowerer.checker.getCallSignatures(lowerer.checker.getTypeOfSymbol(member));
   const matches = signatures.filter((signature) => {
     const decl = signature.declaration;
@@ -8683,6 +8700,17 @@ function reconcileOverloadReturn(
     lowerer.isSubclassOf(rt.className, call.type.className)
   ) {
     const checked = checkedClassAssertion(lowerer, call, rt, call.loc);
+    if (checked) return checked;
+  }
+  // An overload whose return is a UNION of classes over an implementation
+  // that answers their base (`create<K extends keyof M>(tag: K):
+  // M[K]` called with a union of literals over a `Base` implementation):
+  // the value is one of the arm classes when the implementation made one,
+  // which the call checks by membership and wraps as the union. A value
+  // of no arm has no layout to read, so the call throws the assertion's
+  // TypeError. The plain conversion has no layout mapping for base→union.
+  if (call.type.kind === "object" && rt.kind === "union") {
+    const checked = narrowClassUnion(lowerer, call, rt);
     if (checked) return checked;
   }
   return lowerer.coerceInto(expr, call, rt);

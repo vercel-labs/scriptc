@@ -1462,7 +1462,14 @@ function literalIndex(expr: IrExpr): number | undefined {
 function writeArgs(node: IrExpr): [IrExpr | undefined, IrExpr | undefined, IrExpr | undefined] {
   const none: [undefined, undefined, undefined] = [undefined, undefined, undefined];
   if (node.kind === "libCall") {
-    if (node.fn !== "dyn.keySet" && node.fn !== "dyn.keySetComputed") return none;
+    // An array-length store is keyed like any other dynamic write: a large
+    // spelled length is the sparse growth this scan looks for.
+    if (
+      node.fn !== "dyn.keySet" &&
+      node.fn !== "dyn.keySetComputed" &&
+      node.fn !== "dyn.arrayLengthSet"
+    )
+      return none;
     return [node.args[0], node.args[1], node.args[2]];
   }
   if (

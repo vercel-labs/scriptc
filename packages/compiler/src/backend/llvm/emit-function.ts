@@ -1313,7 +1313,7 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
     ];
     sp.push(
       `  %p = call ptr @${spawn}(ptr @${mangleTrampoline(fn.name)}, ptr %ap)`,
-      ...(cache !== null
+      ...(cacheSlot !== null
         ? [
             // The module loader owns this evaluation promise
             // immediately. A later sibling can throw before the

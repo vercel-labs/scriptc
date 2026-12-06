@@ -165,15 +165,20 @@ async function main() {
       !built.includes(result) &&
       (result.plain || shardCounts.some((count) => result.shards[String(count)])),
   );
-  const totals = { units: 0, perShard: {}, empty: {} };
+  const totals = { units: 0, perShard: {}, empty: {}, fallback: {} };
   for (const { stats } of results)
     for (const count of shardCounts) {
       const entry = stats[String(count)];
       if (entry === null || entry === undefined) continue;
       totals.units += entry.units;
       const counts = (totals.perShard[String(count)] ??= Array.from({ length: count }, () => 0));
-      entry.perShard.forEach((size, index) => (counts[index] += size));
-      const empty = entry.perShard.filter((size) => size === 0).length;
+      const perShard = entry.perShard ?? [];
+      perShard.forEach((size, index) => {
+        counts[index] = (counts[index] ?? 0) + size;
+      });
+      const empty = perShard.filter((size) => size === 0).length;
+      if (entry.fallback !== undefined)
+        totals.fallback[entry.fallback] = (totals.fallback[entry.fallback] ?? 0) + 1;
       totals.empty[String(count)] = (totals.empty[String(count)] ?? 0) + empty;
     }
   console.log(
@@ -186,6 +191,8 @@ async function main() {
       `shards=${count}: ${sizes === undefined ? 0 : sizes.reduce((sum, size) => sum + size, 0)} units retained, ${empty} empty shard slots`,
     );
   }
+  for (const [reason, count] of Object.entries(totals.fallback))
+    console.log(`fallback ${reason}: ${count}`);
   for (const result of differ) console.log(`differs: ${result.entry}`);
   for (const result of oneMode) console.log(`builds in one mode only: ${result.entry}`);
   console.log(`results: ${join(out, "results.json")}`);

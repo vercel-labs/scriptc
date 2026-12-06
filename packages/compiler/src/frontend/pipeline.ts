@@ -66,6 +66,7 @@ import {
   packageNameOfSpecifier,
 } from "./workspace-registry.js";
 import { lowerToIr, type LowerOptions, type LowerResult } from "./lowering/lowerer.js";
+import { lowerSharded } from "./lowering/sharded-build.js";
 import type { FrontendServices } from "./services.js";
 import type { Ladder, LadderRung } from "./npm-static-ladder.js";
 import {
@@ -1500,26 +1501,33 @@ function loadFrontend(
         }
         return kept;
       };
+      const lowerOptionsFor = (l: typeof finalLoad): LowerOptions => ({
+        ...opts,
+        define: options.define,
+        frontendServices: l.services,
+        startupCrash: l.startupCrash ?? null,
+        admittedOpinions: l.admittedOpinions,
+        inlineRequireCycleCalls: l.inlineRequireCycleCalls,
+        moduleEdges: l.moduleEdges,
+        unitOriginalTexts: l.elidedSources,
+        dynamicImportRejections: l.dynamicImportRejections,
+        projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
+        dependencyJs: l.dependencyJs,
+        parameterPropertiesFirst: l.parameterPropertiesFirst,
+        legacyDecoratorFiles: l.typeWorld?.legacyDecoratorFiles,
+        decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
+        externalTypes: l.externalTypes,
+        externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
+      });
       const lowerLoad = (l: typeof finalLoad): LowerResult => {
-        if (l.shapeOverlayState !== undefined) restoreShapeOverlayState(l.shapeOverlayState);
-        return lowerToIr(l.program, l.entry, lowerOrder(l), {
-          ...opts,
-          define: options.define,
-          frontendServices: l.services,
-          startupCrash: l.startupCrash ?? null,
-          admittedOpinions: l.admittedOpinions,
-          inlineRequireCycleCalls: l.inlineRequireCycleCalls,
-          moduleEdges: l.moduleEdges,
-          unitOriginalTexts: l.elidedSources,
-          dynamicImportRejections: l.dynamicImportRejections,
-          projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
-          dependencyJs: l.dependencyJs,
-          parameterPropertiesFirst: l.parameterPropertiesFirst,
-          legacyDecoratorFiles: l.typeWorld?.legacyDecoratorFiles,
-          decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
-          externalTypes: l.externalTypes,
-          externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
-        });
+        const overlay = l.shapeOverlayState;
+        if (overlay !== undefined) restoreShapeOverlayState(overlay);
+        // A sharded build runs several lowerings of the same program
+        // (sharded-build.ts); each starts from the overlay state the load
+        // handed this build.
+        const beforeBuild =
+          overlay === undefined ? undefined : () => restoreShapeOverlayState(overlay);
+        return lowerSharded(l.program, l.entry, lowerOrder(l), lowerOptionsFor(l), beforeBuild);
       };
       const lowerOnce = (): LowerResult => lowerLoad(finalLoad);
       let lowered = lowerOnce();

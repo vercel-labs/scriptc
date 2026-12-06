@@ -11,6 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { writeTextPartsSync } from "./text-file.js";
 import type {
@@ -27,8 +28,10 @@ import { executableLinkInputs, systemLibraryLinkerArgs } from "../backend/link-p
 import { formatNativeLinkInfo } from "../backend/native-link-info-core.js";
 import {
   emitNativeObject,
+  partitionNativeObject,
   requireNativeArtifact,
   runNativeTool,
+  runNativeToolAsync,
   verifyNativeHelper,
   type NativeHelperVerification,
 } from "../backend/native-tools.js";
@@ -501,9 +504,121 @@ export class NativeCompiler {
     return { paths: [output] };
   }
 
-  compile(entry: string, options: CompileRequestOptions): CompileRequestResult {
+  /** The program objects of a sanitized build. One clang on a large module
+   * idles the host's other cores (and, on the self-host lane, swaps the whole
+   * 348 MB translation unit); the helper's text partitioner divides the
+   * module into independently compilable partitions, which up to four clangs
+   * compile at once. Each object is keyed by its own partition text, so a
+   * small compiler edit recompiles only the partitions it changed. */
+  private async sanitizedProgramObjects(
+    input: string,
+    single: string,
+    optimization: NativeOptimization,
+    stage: string,
+  ): Promise<string[]> {
+    const toolchain = this.toolchain;
+    const driver = sanitizerDriver(toolchain);
+    const flags = sanitizerFlags(toolchain, optimization);
+    const compileSingle = async (): Promise<string[]> => {
+      await runNativeToolAsync(driver, [...flags, "-c", input, "-o", single]);
+      requireNativeArtifact(single);
+      return [single];
+    };
+    const partitions = nativeProgramPartitions(statSync(input).size, optimization === "dev");
+    if (partitions < 2) return compileSingle();
+    const directory = join(stage, "sanitize-partitions");
+    mkdirSync(directory, { recursive: true });
+    const stem = (index: number) => `partition-${index.toString().padStart(3, "0")}`;
+    const shards = Array.from({ length: partitions }, (_, index) =>
+      join(directory, stem(index) + ".ll"),
+    );
+    const objects = Array.from({ length: partitions }, (_, index) =>
+      join(directory, stem(index) + toolchain.target.outputSuffixes.obj),
+    );
+    let sizes: number[] | null;
+    try {
+      sizes = partitionNativeObject({
+        executable: toolchain.helperExecutable,
+        packageRoot: toolchain.helperPackageRoot,
+        compilerVersion: toolchain.compilerVersion,
+        target: toolchain.target,
+        helper: toolchain.helper,
+        server: this.codegenServer,
+        inputPath: input,
+        outputPaths: shards,
+        ...this.helperVerification(),
+      });
+    } catch {
+      // Partitioning is an optimization: a helper that cannot divide this
+      // module leaves the single translation unit the build used before.
+      return compileSingle();
+    }
+    if (sizes === null) return compileSingle();
+    let driverIdentity: string;
+    try {
+      driverIdentity = runNativeTool(driver, ["--version"]);
+    } catch {
+      driverIdentity = driver;
+    }
+    // Everything besides a partition's own bytes that decides its object.
+    const salt = contentDigest(
+      JSON.stringify({
+        schema: 1,
+        driver,
+        driverIdentity,
+        target: toolchain.target,
+        optimization,
+        flags,
+        // What can change the driver's result without changing its --version;
+        // the runner image's own variables stay out so the cache survives an
+        // ordinary push.
+        environment: [
+          "PATH",
+          "SDKROOT",
+          "MACOSX_DEPLOYMENT_TARGET",
+          "CPATH",
+          "C_INCLUDE_PATH",
+          "CPLUS_INCLUDE_PATH",
+          "LIBRARY_PATH",
+          "CFLAGS",
+          "CXXFLAGS",
+          "LDFLAGS",
+        ].map((name) => [name, process.env[name] ?? null]),
+      }),
+    );
+    const cache = this.cache;
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = next++;
+        if (index >= shards.length) return;
+        const shard = shards[index]!;
+        const object = objects[index]!;
+        const key = contentDigest(
+          JSON.stringify({ salt, partition: contentDigest(readFileSync(shard)) }),
+        );
+        const cached = cache?.read("sanitizer-object", key) ?? null;
+        if (cached !== null && cached !== undefined) {
+          writeFileSync(object, cached);
+          continue;
+        }
+        await runNativeToolAsync(driver, [...flags, "-c", shard, "-o", object]);
+        requireNativeArtifact(object);
+        try {
+          cache?.write("sanitizer-object", key, readFileSync(object));
+        } catch {
+          /* An unavailable cache only prevents reuse. */
+        }
+      }
+    };
+    const workers = Math.min(4, availableParallelism(), shards.length);
+    await Promise.all(Array.from({ length: workers }, worker));
+    return objects;
+  }
+
+  async compile(entry: string, options: CompileRequestOptions): Promise<CompileRequestResult> {
     const sink: NativeCompileSink = { warnings: [], sources: new Map() };
-    const result = this.compileWithWarnings(entry, options, sink);
+    const result = await this.compileWithWarnings(entry, options, sink);
     // Divergence warnings and the islands the build ran ride a successful
     // result (never a failure).
     if (!result.ok) return result;
@@ -513,11 +628,11 @@ export class NativeCompiler {
     return { ...result, ...islands, warnings: sink.warnings, sourceTexts: sink.sources };
   }
 
-  private compileWithWarnings(
+  private async compileWithWarnings(
     entry: string,
     options: CompileRequestOptions,
     sink: NativeCompileSink,
-  ): CompileRequestResult {
+  ): Promise<CompileRequestResult> {
     const timing = compilationTiming();
     const toolchain = this.toolchain;
     const target = toolchain.target;
@@ -702,14 +817,12 @@ export class NativeCompiler {
         if (outputKind === "exe") selectPack();
         let programObjects = [object];
         if (options.sanitize) {
-          runNativeTool(sanitizerDriver(toolchain), [
-            ...sanitizerFlags(toolchain, optimization),
-            "-c",
+          programObjects = await this.sanitizedProgramObjects(
             llvmInput,
-            "-o",
             object,
-          ]);
-          requireNativeArtifact(object);
+            optimization,
+            stage,
+          );
         } else if (outputKind === "exe") {
           const objects = this.emitProgramObject(
             llvmInput,
@@ -777,7 +890,7 @@ export class NativeCompiler {
         timing("runtime-stage");
         const plan = executableLinkInputs({
           target,
-          programObject: object,
+          programObject: programObjects[0] ?? object,
           programPartitions: programObjects.slice(1),
           ffiLibraries: ffi?.libraries ?? [],
           ffiSystemLibraries: ffi?.systemLibraries ?? [],

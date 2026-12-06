@@ -644,17 +644,20 @@ function expressionNamesClass(
   );
 }
 
-/** Whether the expression names the class's static `Symbol` table, following
- * local table aliases (`const S = C.Symbol`) through their initializers. */
-function expressionNamesStaticTable(
+/** Whether the expression names this class or one of its subclasses. Static
+ * entry writes through a subclass reach the base's inherited table object. */
+function expressionNamesClassOrSubclass(
   lowerer: Lowerer,
   expr: ts.Expression,
   classNode: ts.ClassLikeDeclaration,
   seen = new Set<ts.Symbol>(),
 ): boolean {
+  if (expressionNamesClass(lowerer, expr, classNode)) return true;
   expr = withoutParentheses(expr);
-  const receiver = staticMemberReceiverOf(expr, "Symbol");
-  if (receiver !== null && expressionNamesClass(lowerer, receiver, classNode)) return true;
+  const info = staticTableInfoOf(lowerer, expr);
+  for (let current: ClassInfo | null = info; current !== null; current = current.base) {
+    if (current.decl === classNode) return true;
+  }
   if (!ts.isIdentifier(expr)) return false;
   let sym = lowerer.resolveValueSymbol(expr);
   if (sym !== null && (sym.flags & ts.SymbolFlags.Alias) !== 0)
@@ -668,7 +671,49 @@ function expressionNamesStaticTable(
     declaration.initializer === undefined
   )
     return false;
-  return expressionNamesStaticTable(lowerer, declaration.initializer, classNode, seen);
+  return expressionNamesClassOrSubclass(lowerer, declaration.initializer, classNode, seen);
+}
+
+/** Whether the expression names the class's static `Symbol` table, following
+ * local table aliases (`const S = C.Symbol`) through their initializers.
+ * `includeSubclasses` is for operations on the table object itself: reading
+ * the inherited static through a subclass yields the same object, while a
+ * whole-table write through that subclass would shadow it instead. */
+function expressionNamesStaticTable(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  classNode: ts.ClassLikeDeclaration,
+  includeSubclasses = false,
+  seen = new Set<ts.Symbol>(),
+): boolean {
+  expr = withoutParentheses(expr);
+  const receiver = staticMemberReceiverOf(expr, "Symbol");
+  if (
+    receiver !== null &&
+    (expressionNamesClass(lowerer, receiver, classNode) ||
+      (includeSubclasses && expressionNamesClassOrSubclass(lowerer, receiver, classNode)))
+  )
+    return true;
+  if (!ts.isIdentifier(expr)) return false;
+  let sym = lowerer.resolveValueSymbol(expr);
+  if (sym !== null && (sym.flags & ts.SymbolFlags.Alias) !== 0)
+    sym = lowerer.checker.getAliasedSymbol(sym);
+  if (sym === null || seen.has(sym)) return false;
+  seen.add(sym);
+  const declaration = sym.valueDeclaration;
+  if (
+    declaration === undefined ||
+    !ts.isVariableDeclaration(declaration) ||
+    declaration.initializer === undefined
+  )
+    return false;
+  return expressionNamesStaticTable(
+    lowerer,
+    declaration.initializer,
+    classNode,
+    includeSubclasses,
+    seen,
+  );
 }
 
 /** Whether a write target mutates this class's static key table, either by
@@ -691,11 +736,11 @@ function staticTableMutationTarget(
     ts.isIdentifier(expression.name) &&
     expression.name.text === name
   )
-    return expressionNamesStaticTable(lowerer, expression.expression, classNode);
+    return expressionNamesStaticTable(lowerer, expression.expression, classNode, true);
   if (
     !ts.isElementAccessExpression(expression) ||
     expression.questionDotToken ||
-    !expressionNamesStaticTable(lowerer, expression.expression, classNode)
+    !expressionNamesStaticTable(lowerer, expression.expression, classNode, true)
   )
     return false;
   // A computed table write can replace any entry; only a different string
@@ -704,6 +749,45 @@ function staticTableMutationTarget(
     !ts.isStringLiteralLike(expression.argumentExpression) ||
     expression.argumentExpression.text === name
   );
+}
+
+/** Whether one Object.assign source can copy this entry name into its target.
+ * A literal without the entry cannot; any opaque or spread source can. */
+function objectAssignSourceMayWriteEntry(source: ts.Expression, name: string): boolean {
+  source = withoutParentheses(source);
+  if (!ts.isObjectLiteralExpression(source)) return true;
+  for (const property of source.properties.nodes) {
+    if (ts.isSpreadAssignment(property) || property.name === undefined) return true;
+    const propName = property.name;
+    if (ts.isComputedPropertyName(propName)) return true;
+    if ((ts.isIdentifier(propName) || ts.isStringLiteralLike(propName)) && propName.text === name)
+      return true;
+  }
+  return false;
+}
+
+/** Whether a call is `Object.assign` into this class's static key table and
+ * one of its sources can replace this entry. */
+function objectAssignMutatesStaticTable(
+  lowerer: Lowerer,
+  node: ts.CallExpression,
+  classNode: ts.ClassLikeDeclaration,
+  name: string,
+): boolean {
+  const callee = withoutParentheses(node.expression);
+  if (
+    !ts.isPropertyAccessExpression(callee) ||
+    callee.questionDotToken ||
+    !ts.isIdentifier(callee.expression) ||
+    callee.expression.text !== "Object" ||
+    !ts.isIdentifier(callee.name) ||
+    callee.name.text !== "assign"
+  )
+    return false;
+  const args = node.arguments.nodes;
+  if (args.length < 2) return false;
+  if (!expressionNamesStaticTable(lowerer, args[0]!, classNode, true)) return false;
+  return args.slice(1).some((source) => objectAssignSourceMayWriteEntry(source, name));
 }
 
 /** A symbol-valued member of a class static key table (`static Symbol = {
@@ -908,6 +992,14 @@ function tablePropertyWritten(
       continue;
     ts.walkPreorder(sf, (node) => {
       if (written) return "stop";
+      if (
+        classTable !== undefined &&
+        ts.isCallExpression(node) &&
+        objectAssignMutatesStaticTable(lowerer, node, classTable, name)
+      ) {
+        written = true;
+        return "stop";
+      }
       let target: ts.Node | undefined;
       if (
         ts.isBinaryExpression(node) &&

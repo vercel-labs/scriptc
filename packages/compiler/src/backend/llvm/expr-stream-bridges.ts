@@ -26,7 +26,6 @@ import {
 } from "../../ir/ir.js";
 import {
   mangleFunction,
-  mangleGlobal,
   mangleRecordProtoGet,
   mangleRecordProtoSet,
   mangleRecordStruct,
@@ -761,16 +760,22 @@ export function liveDynUnionRefAdapter(
 }
 
 /** The raw ScrSym of a class's symbol field key into `%name`: a module
- * key is borrowed from its global, a well-known one comes from the
- * runtime's registry (+1, released by the `release` lines once the key
- * value holds it). */
+ * key is borrowed from its global (loaded through the adapter's own module
+ * context preamble, since the lines may be emitted into another function),
+ * a well-known one comes from the runtime's registry (+1, released by the
+ * `release` lines once the key value holds it). */
 function symbolKeyLines(
   host: LlvmEmitterContext,
   symbol: NonNullable<IrClassDef["symbolFields"]>[number],
   name: string,
 ): { load: string[]; release: string[] } {
-  if ("globalId" in symbol)
-    return { load: [`  %${name} = load ptr, ptr @${mangleGlobal(symbol.globalId)}`], release: [] };
+  if ("globalId" in symbol) {
+    // These lines are emitted into a separate adapter function, so the
+    // module context and slot must be re-loaded in that function's own
+    // preamble: a caller's SSA slot is not in scope here.
+    const raw = host.rawGlobalSlot(name, symbol.globalId);
+    return { load: [...raw.pre, `  %${name} = load ptr, ptr ${raw.slot}`], release: [] };
+  }
   if ("registry" in symbol) {
     host.declare("declare ptr @scr_sym_for(ptr)");
     host.declare("declare void @scr_sym_release(ptr)");

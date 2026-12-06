@@ -114,6 +114,12 @@ export interface ShapeHost {
   /** Byte offset from an object pointer back to ScrCycHdr.buf. */
   readonly cycleBufOffset: number;
   declare(decl: string): void;
+  /** Per-isolate module context (LlvmTargetOptions.moduleContext): the
+   * module bindings live in %ScrModule fields behind @scr_module_ctx. */
+  readonly moduleContext?: boolean;
+  /** A module binding's slot for a raw function body: the preamble lines
+   * and the slot name (LlEmitter.rawGlobalSlot). */
+  rawGlobalSlot?(prefix: string, id: string): { pre: string[]; slot: string };
   /** The kinds whose per-module trace stubs this module must define
    * (traceAdapter records a kind the first time it is named). */
   readonly traceStubs?: Set<string>;

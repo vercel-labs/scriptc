@@ -2028,8 +2028,13 @@ export function emitClassObjDefs(
     const params = ctor.params.slice(valueCtor.firstArg);
     const paramDecls = params.map((p, i) => `${llType(p.type)} %a${i}`).join(", ");
     const ctorArgs = params.map((p, i) => `${llType(p.type)} %a${i}`);
+    // A module-context build copies this template into the isolate's
+    // %ScrModule (module-context.ts), so the shared image stays immutable.
+    const classObjStorage = host.moduleContext
+      ? "constant"
+      : `${threadLocal ? "thread_local " : ""}global`;
     const classObj =
-      `@${mangleClassObj(className)} = internal ${threadLocal ? "thread_local " : ""}global %ScrClassObj ` +
+      `@${mangleClassObj(className)} = internal ${classObjStorage} %ScrClassObj ` +
       `{ ${host.sizeType} -1, ${host.sizeType} ${intervalMeta.pre}, ${host.sizeType} ${intervalMeta.post}, ptr @${mangleCtorThunk(className)}, ptr ${nameSym}, ${host.sizeType} 0, ${host.sizeType} ${meta.def.jsLength ?? (meta.def.runtime ? 1 : 0)}, ptr null, ptr null, ptr ${baseNameSym ?? "null"}, ${host.sizeType} ${meta.def.ownStaticFields ? 1 : 0} } ; class ${className}`;
     if (meta.def.runtime) {
       // A runtime-provided class: %C.construct allocates through the
@@ -2064,8 +2069,13 @@ export function emitClassObjDefs(
       const base = localOwner.base;
       if (localOwner.def.baseValueGlobal !== undefined) {
         host.declare(`declare ptr @scr_classobj_retain_v(ptr)`);
+        const raw = host.rawGlobalSlot?.(`base${id}mc`, localOwner.def.baseValueGlobal) ?? {
+          pre: [],
+          slot: `@${mangleGlobal(localOwner.def.baseValueGlobal)}`,
+        };
         localBaseInits.push(
-          `  %base.raw${id} = load ptr, ptr @${mangleGlobal(localOwner.def.baseValueGlobal)}`,
+          ...raw.pre,
+          `  %base.raw${id} = load ptr, ptr ${raw.slot}`,
           `  %base.value${id} = call ptr @scr_classobj_retain_v(ptr %base.raw${id})`,
         );
       } else

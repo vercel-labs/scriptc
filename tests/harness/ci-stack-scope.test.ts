@@ -21,7 +21,7 @@ const scopeScript = scopeJob.steps!.find((step) => step.id === "scope")!.run!;
 // required check (the shape overlay over the real-package suites).
 const nightlyJobs = ["shape_overlay_native", "shape_overlay"];
 // Jobs that a full run may legitimately skip: E1's tree recorder (pull requests only).
-const optionalJobs = ["tested_tree"];
+const optionalJobs = ["tested_tree", "tests_macos_contracts"];
 const heavyJobs = Object.keys(workflow.jobs).filter(
   (name) =>
     !["validation_scope", "code_quality", "test", ...nightlyJobs, ...optionalJobs].includes(name),
@@ -186,6 +186,7 @@ test("scope selection treats branch metadata as data, without executing it", () 
 
 const full = "needs.validation_scope.outputs.full == 'true'";
 const laneNames = [
+  "urgent",
   "linux",
   "macos",
   "effects",
@@ -336,6 +337,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "profile",
     "queue",
     "self_build",
+    "urgent",
   ]);
   for (const [lane, output] of Object.entries(outputs))
     // `complete` comes from the following step, not the selector.
@@ -413,7 +415,9 @@ function runGate(
             ? !queueJobs.has(name)
             : mode === "post"
               ? !postJobs.has(name)
-              : lane !== undefined && lanes[lane] === "false";
+              : name === "native_macos"
+                ? lanes["macos"] === "false" && lanes["urgent"] !== "true"
+                : lane !== undefined && lanes[lane] === "false";
       return [
         name,
         {
@@ -431,9 +435,14 @@ function runGate(
         field === "result"
           ? needs[name]!.result
           : (needs[name]!.outputs as Record<string, string>)[field.slice("outputs.".length)]!,
-    );
+    )
+    .replace(/\$\{\{ github\.event\.pull_request\.number \}\}/g, "1");
   expect(script).not.toContain("${{");
-  return spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], { encoding: "utf8" });
+  return spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    encoding: "utf8",
+    // The urgent verdict's label freshness lookup is exercised in production; here it would call GitHub.
+    env: { ...process.env, SCRIPTC_URGENT_LABEL_CHECK: "0" },
+  });
 }
 
 test("the fast tier needs no gate on the default branch, and other events never take it", () => {
@@ -571,4 +580,20 @@ test("both scopes require successful planning and code quality", () => {
       for (const result of ["failure", "cancelled", "skipped"])
         expect(runGate(full, { [job]: result }).status, `${full}: ${job}: ${result}`).toBe(1);
   for (const full of ["", "unknown"]) expect(runGate(full).status).toBe(1);
+});
+
+test("the urgent tier requires only the urgent gate's jobs", () => {
+  const urgent = {
+    linux: "true",
+    macos: "false",
+    effects: "false",
+    bootstrap: "false",
+    macos_smoke: "true",
+    fast: "true",
+    self_build: "true",
+    urgent: "true",
+  };
+  expect(runGate("true", {}, urgent, "urgent").status).toBe(0);
+  expect(runGate("true", { tests_macos_smoke: "failure" }, urgent, "urgent").status).toBe(1);
+  expect(runGate("true", { tests_macos_contracts: "failure" }, urgent, "urgent").status).toBe(1);
 });

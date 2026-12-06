@@ -1201,18 +1201,25 @@ function lowerTupleSpreadLiteral(
 }
 
 /** A spread source whose static type is wider than the iterable it holds
- * at run time: a union of ONE iterable arm with unit arms (`string |
- * undefined` from an indexed read under indexed-access strictness, an
- * optional array local). The literal cannot copy elements off it
- * statically; the runtime value still spreads like Node's. */
+ * at run time: a union of iterable arms (`string | undefined` from an
+ * indexed read under indexed-access strictness, an optional array local,
+ * or a `M.get(k) ?? []` whose arms are a Set and an array). The literal
+ * cannot copy elements off it statically; the runtime value still spreads
+ * like Node's. Strings, generators and byte views keep the one-iterable-
+ * arm rule: they drain through the same checked walk, while several array
+ * or Set arms drain to their elements the same way whichever one the value
+ * is. */
 export function widenedIterableType(lowerer: Lowerer, t: IrType): boolean {
-  const iterable = (x: IrType): boolean =>
-    x.kind === "array" || x.kind === "string" || x.kind === "generator" || x.kind === "bytes";
+  const collection = (x: IrType): boolean => x.kind === "array" || x.kind === "set";
+  const sequence = (x: IrType): boolean =>
+    x.kind === "string" || x.kind === "generator" || x.kind === "bytes";
   if (t.kind !== "union") return false;
   const arms = lowerer.unions.get(t.unionId)?.arms ?? [];
+  if (arms.every((arm) => collection(arm) || isUnitType(arm)))
+    return arms.some((arm) => collection(arm));
   return (
-    arms.filter((arm) => iterable(arm)).length === 1 &&
-    arms.every((arm) => iterable(arm) || isUnitType(arm))
+    arms.filter((arm) => collection(arm) || sequence(arm)).length === 1 &&
+    arms.every((arm) => collection(arm) || sequence(arm) || isUnitType(arm))
   );
 }
 

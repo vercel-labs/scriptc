@@ -259,7 +259,12 @@ export function ciTestPlan({
     throw new Error("invalid CI shard");
   if (flavor !== "plain" && flavor !== "san") throw new Error("invalid CI flavor");
   if (!Number.isInteger(workers) || workers < 1) throw new Error("invalid CI worker budget");
-  if (suite !== "full" && suite !== "darwin" && suite !== "darwin-smoke" && suite !== "darwin-contracts")
+  if (
+    suite !== "full" &&
+    suite !== "darwin" &&
+    suite !== "darwin-smoke" &&
+    suite !== "darwin-contracts"
+  )
     throw new Error("invalid CI suite");
   const index = Number(match[1]),
     count = Number(match[2]);

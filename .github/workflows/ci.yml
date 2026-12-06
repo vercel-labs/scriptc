@@ -831,6 +831,8 @@ jobs:
     env:
       SCRIPTC_TEST_WORKERS: "4"
       SCRIPTC_CI_SUITE: darwin-contracts
+      # ciTestPlan parses a shard spec before it selects the suite; the contracts plan ignores its value.
+      SCRIPTC_TEST_SHARD: 1/1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

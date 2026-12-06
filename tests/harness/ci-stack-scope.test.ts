@@ -420,8 +420,8 @@ function runGate(
             : mode === "post"
               ? !postJobs.has(name)
               : name === "native_macos"
-            ? lanes["macos"] === "false" && lanes["urgent"] !== "true"
-            : lane !== undefined && lanes[lane] === "false";
+                ? lanes["macos"] === "false" && lanes["urgent"] !== "true"
+                : lane !== undefined && lanes[lane] === "false";
       return [
         name,
         {

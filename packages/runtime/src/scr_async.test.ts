@@ -96,6 +96,16 @@ test("a dynamic emitDestroy emits the destroy", async () => {
   expect(result.stdout).toBe("a dynamic emitDestroy emits the destroy\n");
 });
 
+test("a self-disabling destroy hook does not hide the next hook", async () => {
+  const result = await execFileAsync(bin, ["dispatchorder"]);
+  expect(result.stdout).toBe("a self-disabling destroy hook does not hide the next hook\n");
+});
+
+test("promise destroy batches register one exit entry", async () => {
+  const result = await execFileAsync(bin, ["prombatches"]);
+  expect(result.stdout).toBe("promise destroy batches register one exit entry\n");
+});
+
 test("a reclaimed promise emits destroy", async () => {
   const result = await execFileAsync(bin, ["promdestroy"]);
   expect(result.stdout).toBe("a reclaimed promise emits destroy\n");

@@ -468,6 +468,9 @@ typedef struct {
 ScrAsyncExecState scr_async_exec_enter(double id, double trigger);
 void scr_async_exec_leave(ScrAsyncExecState prev);
 double scr_async_next_id(void);
+/* Test-only: the number of exit-stack entries the promise destroy queue
+ * registered (must be one for the life of the thread). */
+size_t scr_async_prom_destroy_registration_count(void);
 
 /* createHook and the table's installation (scr_async_dyn.c). createHook
  * validates its five callbacks with Node's ERR_ASYNC_CALLBACK and answers an

@@ -3826,13 +3826,37 @@ static void scr_ah_call(ScrDyn *fn, ScrDyn *const *args, size_t argc) {
 
 static ScrDyn *scr_ah_num(double v) { return scr_dyn_new_num(v); }
 
-/* Iterating the registry holds each hook for its call: a callback can
- * disable its own hook (or the one after it) while it runs. */
+/* One event's enabled hooks, in order. The callbacks run program code, and
+ * a callback may disable its own hook (or another): the enabled list can
+ * change under the loop. A snapshot keeps every hook that was enabled when
+ * the event arrived, and holds each one for the call, so a removal cannot
+ * shift a hook behind the cursor and make it miss the event. */
+typedef struct {
+  ScrAsyncHook **items;
+  size_t count;
+} ScrAhSnapshot;
+
+static ScrAhSnapshot scr_ah_snapshot(ScrAsyncHook **local, size_t local_cap) {
+  ScrAhSnapshot snap = {local, scr_ah_active_count};
+  if (snap.count > local_cap) {
+    snap.items = malloc(snap.count * sizeof *snap.items);
+    if (snap.items == NULL) scr_ad_oom();
+  }
+  for (size_t i = 0; i < snap.count; i++) snap.items[i] = scr_ahk_retain(scr_ah_active[i]);
+  return snap;
+}
+
+static void scr_ah_snapshot_release(ScrAhSnapshot *snap, ScrAsyncHook **local) {
+  for (size_t i = 0; i < snap->count; i++) scr_ahk_release(snap->items[i]);
+  if (snap->items != local) free(snap->items);
+}
+
 static void scr_ah_dispatch_init(double id, const char *type, size_t type_len, double trigger,
                                  ScrDyn *resource) {
-  for (size_t i = 0; i < scr_ah_active_count; i++) {
-    ScrAsyncHook *h = scr_ah_active[i];
-    scr_ahk_retain(h);
+  ScrAsyncHook *local[8];
+  ScrAhSnapshot snap = scr_ah_snapshot(local, 8);
+  for (size_t i = 0; i < snap.count; i++) {
+    ScrAsyncHook *h = snap.items[i];
     if (h->init != NULL) {
       ScrDyn *fn = scr_dyn_retain(h->init);
       ScrStr *name = scr_str_new(type, type_len);
@@ -3843,14 +3867,15 @@ static void scr_ah_dispatch_init(double id, const char *type, size_t type_len, d
       for (size_t a = 0; a < 4; a++) scr_dyn_release(args[a]);
       scr_dyn_release(fn);
     }
-    scr_ahk_release(h);
   }
+  scr_ah_snapshot_release(&snap, local);
 }
 
 static void scr_ah_dispatch_id(double id, int which) {
-  for (size_t i = 0; i < scr_ah_active_count; i++) {
-    ScrAsyncHook *h = scr_ah_active[i];
-    scr_ahk_retain(h);
+  ScrAsyncHook *local[8];
+  ScrAhSnapshot snap = scr_ah_snapshot(local, 8);
+  for (size_t i = 0; i < snap.count; i++) {
+    ScrAsyncHook *h = snap.items[i];
     ScrDyn *fn = which == 0   ? h->before
                  : which == 1 ? h->after
                  : which == 2 ? h->destroy
@@ -3862,8 +3887,8 @@ static void scr_ah_dispatch_id(double id, int which) {
       scr_dyn_release(args[0]);
       scr_dyn_release(fn);
     }
-    scr_ahk_release(h);
   }
+  scr_ah_snapshot_release(&snap, local);
 }
 
 /* Whether any enabled hook registers the callback: 0 init, 1 before,

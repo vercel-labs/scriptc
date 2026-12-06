@@ -740,6 +740,76 @@ static void async_resource_dynamic_emit_destroy_emits(void) {
   printf("a dynamic emitDestroy emits the destroy\n");
 }
 
+static ScrDyn *test_self_disable_hook;
+static int test_self_destroy_calls, test_next_destroy_calls;
+
+static ScrDyn *ar_test_self_destroy(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  (void)args;
+  (void)argc;
+  test_self_destroy_calls++;
+  scr_dyn_release(scr_ah_disable(test_self_disable_hook));
+  return scr_dyn_undefined();
+}
+
+static ScrDyn *ar_test_next_destroy(ScrClosure *self, ScrDyn *const *args, size_t argc) {
+  (void)self;
+  (void)args;
+  (void)argc;
+  test_next_destroy_calls++;
+  return scr_dyn_undefined();
+}
+
+/* A destroy callback that disables its own hook removes the first enabled
+ * entry while the event is being dispatched. The next hook must still see
+ * the event: the dispatch runs the hooks that were enabled when it started. */
+static void dispatch_survives_a_callback_disabling_itself(void) {
+  scr_async_hooks_install();
+  test_self_destroy_calls = test_next_destroy_calls = 0;
+  ScrDyn *first = scr_dyn_new_func(scr_closure_new(NULL, 0), ar_test_self_destroy, 1, "(asyncId)",
+                                   "first");
+  ScrDyn *second = scr_dyn_new_func(scr_closure_new(NULL, 0), ar_test_next_destroy, 1, "(asyncId)",
+                                    "second");
+  ScrDyn *a = scr_ah_parts(NULL, NULL, NULL, first, NULL);
+  ScrDyn *b = scr_ah_parts(NULL, NULL, NULL, second, NULL);
+  assert(a != NULL && b != NULL);
+  scr_dyn_release(first);
+  scr_dyn_release(second);
+  scr_dyn_release(scr_ah_enable(a));
+  scr_dyn_release(scr_ah_enable(b));
+  test_self_disable_hook = a;
+  scr_async_hook_ops->destroy(7);
+  assert(test_self_destroy_calls == 1);
+  assert(test_next_destroy_calls == 1);
+  test_self_disable_hook = NULL;
+  scr_dyn_release(scr_ah_disable(b));
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+  printf("a self-disabling destroy hook does not hide the next hook\n");
+}
+
+/* Each drained promise-destroy batch must not add another exit-stack entry:
+ * a program that creates and drops promises per request would grow the exit
+ * stack for the life of the process. */
+static void destroy_batches_register_one_exit_entry(void) {
+  scr_async_hooks_install();
+  ScrDyn *destroy =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), ar_test_destroy, 1, "(asyncId)", "destroy");
+  ScrDyn *hook = scr_ah_parts(NULL, NULL, NULL, destroy, NULL);
+  assert(hook != NULL);
+  scr_dyn_release(destroy);
+  scr_dyn_release(scr_ah_enable(hook));
+  for (int batch = 0; batch < 4; batch++) {
+    ScrPromise *p = scr_promise_new();
+    scr_promise_release(p);
+    assert(!scr_loop_run(NULL));
+  }
+  assert(scr_async_prom_destroy_registration_count() == 1);
+  scr_dyn_release(scr_ah_disable(hook));
+  scr_dyn_release(hook);
+  printf("promise destroy batches register one exit entry\n");
+}
+
 /* A reclaimed promise emits the destroy Node's GC callback emits, from a
  * later tick than the release that reclaimed it. */
 static void promise_reclaim_emits_destroy(void) {
@@ -940,6 +1010,14 @@ int main(int argc, char **argv) {
   }
   if (argc > 1 && strcmp(argv[1], "dynemit") == 0) {
     async_resource_dynamic_emit_destroy_emits();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "dispatchorder") == 0) {
+    dispatch_survives_a_callback_disabling_itself();
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "prombatches") == 0) {
+    destroy_batches_register_one_exit_entry();
     return 0;
   }
   if (argc > 1 && strcmp(argv[1], "promdestroy") == 0) {

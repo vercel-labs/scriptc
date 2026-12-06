@@ -1364,6 +1364,14 @@ static void scr_async_prom_scope_leave(ScrAsyncPromScope scope) {
 static SCR_TL double *scr_async_prom_destroys = NULL;
 static SCR_TL size_t scr_async_prom_destroy_len = 0, scr_async_prom_destroy_cap = 0;
 static SCR_TL bool scr_async_prom_destroy_scheduled = false;
+static SCR_TL bool scr_async_prom_destroy_teardown_registered = false;
+/* Test-only: how many exit-stack entries the destroy queue registered. The
+ * registration must happen once, not once per drained batch. */
+static SCR_TL size_t scr_async_prom_destroy_registrations = 0;
+
+size_t scr_async_prom_destroy_registration_count(void) {
+  return scr_async_prom_destroy_registrations;
+}
 
 static void scr_async_prom_destroy_teardown(void) {
   free(scr_async_prom_destroys);
@@ -1390,7 +1398,11 @@ static void scr_async_prom_queue_destroy(double id) {
     if (!grown) scr_oom();
     scr_async_prom_destroys = grown;
     scr_async_prom_destroy_cap = cap;
-    if (scr_async_prom_destroy_len == 0) scr_atexit(scr_async_prom_destroy_teardown);
+    if (!scr_async_prom_destroy_teardown_registered) {
+      scr_async_prom_destroy_teardown_registered = true;
+      scr_async_prom_destroy_registrations++;
+      scr_atexit(scr_async_prom_destroy_teardown);
+    }
   }
   scr_async_prom_destroys[scr_async_prom_destroy_len++] = id;
   if (!scr_async_prom_destroy_scheduled) {

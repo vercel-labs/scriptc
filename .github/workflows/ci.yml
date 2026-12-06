@@ -2384,8 +2384,8 @@ jobs:
               if [ "$MODE" = urgent ] && [ "${SCRIPTC_URGENT_LABEL_CHECK:-1}" = 1 ]; then
                 # Removing release:urgent starts a new, full run; a stale urgent run must not keep the required
                 # check green after the label is gone. Tests set SCRIPTC_URGENT_LABEL_CHECK=0 to skip the lookup.
-                gh api "repos/$GITHUB_REPOSITORY/issues/${{ github.event.pull_request.number }}/labels" \
-                  --jq '.[].name' | grep -qx 'release:urgent' || {
+                gh api "repos/$GITHUB_REPOSITORY/pulls/${{ github.event.pull_request.number }}" \
+                  --jq '.labels[].name' | grep -qx 'release:urgent' || {
                   echo "release:urgent is no longer set; this urgent verdict is stale"; exit 1; }
               fi
               case "$MODE" in

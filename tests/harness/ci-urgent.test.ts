@@ -69,6 +69,8 @@ test("removing the label reruns CI, and a stale urgent verdict fails", () => {
   const text = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
   expect(text).toContain("types: [opened, synchronize, reopened, labeled, unlabeled]");
   const verdict = jobs["test"]!.steps!.find((step) => step.run?.includes("MODE=urgent"))!.run!;
-  expect(verdict).toContain("/labels");
+  // The pull request endpoint is covered by pull-requests: read; the issues endpoint would need issues: read.
+  expect(verdict).toContain("/pulls/");
+  expect(verdict).not.toContain("/issues/");
   expect(verdict).toContain("release:urgent is no longer set");
 });

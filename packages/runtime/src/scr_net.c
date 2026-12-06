@@ -5726,51 +5726,14 @@ void scr_net_server_address_check(ScrNetServer *s) {
   scr_throw_error_msg(SCR_ERR_ERROR, msg, sizeof msg - 1);
 }
 
-/* The readableAll/writableAll mode of a bound Unix socket. The path stays
- * writable by the directory's owner after bind(2), so it can be replaced
- * before the mode is applied; a plain chmod(path) would then follow a link to
- * another file. Apply the mode to the inode this call bound instead: Linux
- * opens the path without following a link and changes that descriptor's
- * inode through /proc, and Apple changes the link itself with lchmod(2). A
- * path that is no longer a socket when the mode is applied is left alone;
- * the listen itself still succeeds, as Node's does. */
-#ifndef _WIN32
-static void scr_net_chmod_bound_socket(const char *path, unsigned mode) {
-#if defined(__linux__)
-  int fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) return;
-  struct stat st;
-  if (fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
-    /* fchmodat2 changes the inode of an O_PATH descriptor directly; kernels
-     * before 6.6 answer ENOSYS, and /proc reaches the same inode everywhere
-     * else. */
-#ifndef __NR_fchmodat2
-#define __NR_fchmodat2 452
-#endif
-    if (syscall(__NR_fchmodat2, fd, "", (mode_t)mode, AT_EMPTY_PATH) != 0) {
-      char target[64];
-      int n = snprintf(target, sizeof target, "/proc/self/fd/%d", fd);
-      if (n > 0 && (size_t)n < sizeof target) (void)chmod(target, (mode_t)mode);
-    }
-  }
-  close(fd);
-#elif defined(__APPLE__)
-  struct stat st;
-  if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)) (void)lchmod(path, (mode_t)mode);
-#else
-  (void)path;
-  (void)mode;
-#endif
-}
-#endif
-
 /* server.listen(path[, cb]): binds a Unix socket now; a failure is the
  * deferred 'error', success the deferred 'listening', as for a port. */
 static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
                                      unsigned mode, ScrClosure *cb /*moves, nullable*/) {
-  /* Node's pipe mode: with `readableAll`/`writableAll` libuv chmods the
-   * bound path with exactly that mode (not filtered through the umask); a
-   * plain listen passes no mode and keeps the bind's umask-derived 0777. */
+  /* Node's pipe mode: `readableAll`/`writableAll` decide the socket file's
+   * mode exactly (0444, 0222 or 0666, not filtered through the caller's
+   * umask), and a plain listen asks for no mode and keeps the bind's
+   * umask-derived 0777. */
   /* Node's isPipeName: a string that reads as a non-negative number is a port */
   double port = scr_string_to_number(path);
   if (port >= 0) {
@@ -5798,9 +5761,20 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
       abort();
     }
     scr_net_nonblock(fd);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) == 0 &&
-        listen(fd, backlog > 0 ? backlog : 511) == 0) {
-      if (mode != 0 && sa.sun_path[0] != '\0') scr_net_chmod_bound_socket(sa.sun_path, mode);
+    /* The requested mode is applied AROUND bind, not to the path afterwards:
+     * bind(2) creates the socket inode, so the umask it runs under decides
+     * the file's mode at creation. A later chmod(path) is racy — a directory
+     * writer can replace the entry, and chmod follows a link planted there —
+     * so the socket's mode is tied to the bind that created it instead. The
+     * process's umask is restored before anything else can throw. */
+    mode_t previous_umask = 0;
+    bool set_mode = mode != 0;
+    if (set_mode) previous_umask = umask((mode_t)(0777u & ~(unsigned)mode));
+    int bound = bind(fd, (struct sockaddr *)&sa, sizeof sa);
+    int bind_error = errno;
+    if (set_mode) umask(previous_umask);
+    errno = bind_error;
+    if (bound == 0 && listen(fd, backlog > 0 ? backlog : 511) == 0) {
       s->fd = fd;
       s->listening = true;
       s->emit_listening = true;

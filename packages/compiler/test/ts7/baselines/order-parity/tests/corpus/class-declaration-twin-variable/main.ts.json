@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-declaration-twin-variable/api.d.ts",
+  "<repo>/tests/corpus/class-declaration-twin-variable/unrelated.js",
+  "<repo>/tests/corpus/class-declaration-twin-variable/main.ts"
+ ],
+ "diags": []
+}

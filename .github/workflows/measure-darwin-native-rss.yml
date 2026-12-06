@@ -1,5 +1,10 @@
 name: Measure darwin native CLI build memory
 
+# Its own group, not cancel-in-progress: a synchronize or a rerun never kills a measurement in progress.
+concurrency:
+  group: measure-darwin-native-${{ github.event.pull_request.number || inputs.ref }}
+  cancel-in-progress: false
+
 # Throwaway instrument for #4903: build only @scriptc/cli-darwin-arm64's native binary on a 7 GB macOS runner and
 # report peak RSS and swap, to prove whether running the packed-installation smoke in its own job stops the swap.
 # Needs to exist on the default branch to be dispatchable; dispatch with ref = the PR head to measure.
@@ -20,8 +25,9 @@ permissions:
 
 jobs:
   measure:
-    # The runner under test: a standard 7 GB arm64 macOS runner.
-    runs-on: macos-14
+    # The runner under test: the same standard 7 GB arm64 macOS runner class the repository's lanes use. The
+    # repository has no macos-14 label; macos-14 jobs are cancelled before a runner is assigned, twice observed.
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

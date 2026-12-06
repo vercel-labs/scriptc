@@ -22,7 +22,7 @@ import {
   sidePlan,
   testCosts,
 } from "../../scripts/ci-test-plan.mjs";
-import { runCiTestPlan } from "../../scripts/ci-test.mjs";
+import { isWorkerRpcTimeout, runCiTestPlan } from "../../scripts/ci-test.mjs";
 import { parseShardLoads, parseShardSpec, skipUnownedTest } from "./shard.js";
 
 test.for([1, 3, 5, 10, 20, 30])(
@@ -418,6 +418,39 @@ test.for([2, 4, 8])(
     expect(started.toSorted()).toEqual([plan.corpus, ...plan.side].map((task) => task.name).sort());
   },
 );
+
+test("only a worker's RPC deadline with every test green retries a task", () => {
+  const deadline = {
+    tests: [],
+    other: ['unhandled error: [vitest-worker]: Timeout calling "onTaskUpdate"'],
+  };
+  expect(isWorkerRpcTimeout({ code: 1, signal: null, report: deadline })).toBe(true);
+  // A killed process, a missing report, a failed test, or any other unhandled error still fails the task.
+  expect(isWorkerRpcTimeout({ code: null, signal: "SIGKILL", report: deadline })).toBe(false);
+  expect(isWorkerRpcTimeout({ code: 1, signal: null, report: undefined })).toBe(false);
+  expect(
+    isWorkerRpcTimeout({
+      code: 1,
+      signal: null,
+      report: { tests: [{ file: "a.test.ts", name: "x" }], other: [] },
+    }),
+  ).toBe(false);
+  expect(
+    isWorkerRpcTimeout({
+      code: 1,
+      signal: null,
+      report: { tests: [], other: ["unhandled error: boom"] },
+    }),
+  ).toBe(false);
+  // A run with the deadline and another error is not the known flake either.
+  expect(
+    isWorkerRpcTimeout({
+      code: 1,
+      signal: null,
+      report: { tests: [], other: [...deadline.other, "unhandled error: boom"] },
+    }),
+  ).toBe(false);
+});
 
 test("CI reports failures after running every scheduled suite", async () => {
   const plan = ciTestPlan({ shard: "1/10", flavor: "plain" });

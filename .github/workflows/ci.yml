@@ -263,7 +263,8 @@ jobs:
       # Exercise the attestation path on every pull request: it lists the Actions artifacts (the permission a push
       # to main needs) and never attests anything.
       - name: Attestation dry run
-        if: ${{ github.event_name == 'pull_request' }}
+        # A pull request whose base predates scripts/ci-attest.mjs has no script in its merge ref; skip it there.
+        if: ${{ github.event_name == 'pull_request' && hashFiles('scripts/ci-attest.mjs') != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/ci-attest.mjs --dry-run

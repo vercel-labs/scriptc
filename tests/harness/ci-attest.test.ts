@@ -81,6 +81,8 @@ test("a full-tier pull request records its tree and a main push consumes it", ()
   const dryRun = lanes.steps?.find((step) => step.run?.includes("--dry-run"));
   expect(dryRun?.run).toContain("ci-attest.mjs --dry-run");
   expect(String(dryRun?.["if"])).toContain("github.event_name == 'pull_request'");
+  // A base that predates the script has nothing to run.
+  expect(String(dryRun?.["if"])).toContain("hashFiles('scripts/ci-attest.mjs')");
   const attestStep = lanes.steps?.find((step) => step.id === "attest");
   expect(attestStep?.run).toBe("node scripts/ci-attest.mjs");
   expect(String(attestStep?.["if"])).toContain("github.ref == 'refs/heads/main'");

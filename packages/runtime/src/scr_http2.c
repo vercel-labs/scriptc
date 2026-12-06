@@ -3702,8 +3702,9 @@ static void scr_h2_close_fd(int fd);
  * the descriptors until the job is destroyed. */
 typedef struct ScrH2FifoWait {
   ScrH2Stream *st; /* +1 */
-  int fd;          /* borrowed while the job lives */
+  int fd;          /* borrowed while the job lives; a private dup for a borrowed source */
   int ino_fd;      /* borrowed likewise, 0 when unavailable */
+  bool fd_owned_by_wait; /* the wait opened or duplicated fd and closes it */
   int close_fd;    /* a cancelled stream hands its descriptor over here */
   int close_ino;
   _Atomic int cancel;
@@ -3764,6 +3765,7 @@ static void scr_h2_fifo_wait_after(void *p) {
 
 static void scr_h2_fifo_wait_destroy(void *p) {
   ScrH2FifoWait *w = p;
+  if (w->fd_owned_by_wait && w->fd >= 0) scr_h2_close_fd(w->fd);
   if (w->close_fd >= 0) scr_h2_close_fd(w->close_fd);
   if (w->close_ino > 2) scr_h2_close_fd(w->close_ino);
   if (w->st != NULL) scr_http2_stream_release(w->st);
@@ -3824,6 +3826,16 @@ static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
   ScrH2FifoWait *w = calloc(1, sizeof *w);
   if (!w) scr_h2_oom();
   w->fd = st->file_fd;
+  /* The descriptor form borrows the caller's fd: poll a private duplicate so
+   * a cancelled or settled stream never leaves the worker on a descriptor
+   * the program can close and reuse. */
+  if (!st->file_owns_fd && w->fd >= 0) {
+    int copy = dup(w->fd);
+    if (copy >= 0) {
+      w->fd = copy;
+      w->fd_owned_by_wait = true;
+    }
+  }
   w->close_fd = -1;
   w->close_ino = -1;
   if (st->fifo_path != NULL && st->fifo_ino_fd <= 2) {
@@ -3857,7 +3869,10 @@ static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) {
     return;
   }
   atomic_store_explicit(&w->cancel, 1, memory_order_relaxed);
-  if (st->file_fd >= 0) {
+  /* Only a descriptor the stream opened is handed to the job's destroy. The
+   * descriptor form's fd belongs to the caller: the job polls its own
+   * duplicate, and file_close leaves the borrowed number alone. */
+  if (st->file_fd >= 0 && st->file_owns_fd) {
     w->close_fd = st->file_fd;
     st->file_fd = -1;
   }
@@ -3895,6 +3910,23 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
        * window-blocked body and retries instead of ending the response. */
       size_t chunk = (size_t)window;
       if (chunk > max_frame) chunk = max_frame;
+      if ((scr_h2_file_off)chunk > st->file_remaining) chunk = (size_t)st->file_remaining;
+#ifndef _WIN32
+      /* Readiness before the read: a borrowed descriptor can be blocking
+       * (respondWithFD's caller opened the FIFO), and a read with no data
+       * would park the event loop. Polling reports readiness without
+       * changing a shared descriptor's status flags; with no data the pump
+       * parks like a window-blocked body. */
+      struct pollfd ready_pfd;
+      ready_pfd.fd = st->file_fd;
+      ready_pfd.events = POLLIN;
+      ready_pfd.revents = 0;
+      if (poll(&ready_pfd, 1, 0) == 0) {
+        if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
+        scr_h2_file_schedule_retry(st);
+        return false;
+      }
+#endif
       char *buf = malloc(chunk);
       if (!buf) scr_h2_oom();
 #ifndef _WIN32
@@ -3956,6 +3988,8 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
       scr_h2_send_frame(s, SCR_H2_F_DATA, 0, st->id, buf, (size_t)got);
       scr_h2_stream_touch_timeout(st);
       free(buf);
+      if ((scr_h2_file_off)got >= st->file_remaining) st->file_remaining = 0;
+      else st->file_remaining -= got;
       st->send_window -= got;
       s->send_window -= got;
       continue;
@@ -4212,10 +4246,15 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   bool is_file = S_ISREG(info.st_mode);
   scr_h2_file_off size = (scr_h2_file_off)info.st_size;
   scr_h2_file_off start = c->offset > 0 ? (scr_h2_file_off)c->offset : 0;
+  /* An explicit nonnegative length is the byte budget for every source; a
+   * non-regular source's stat size says nothing about its contents, so the
+   * regular-file clamps below do not apply to it. */
   scr_h2_file_off want = c->length >= 0 ? (scr_h2_file_off)c->length : size - start;
-  if (start > size) { start = size; want = 0; }
+  if (is_file) {
+    if (start > size) { start = size; want = 0; }
+    if (start + want > size) want = size - start;
+  }
   if (want < 0) want = 0;
-  if (start + want > size) want = size - start;
   /* Node's statCheck: (stat, headers); an explicit false cancels the
    * response, leaving the stream for the program to answer itself. The
    * record it receives is the one that answers, so a callback that edits
@@ -4300,7 +4339,6 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   }
   scr_http2_stream_respond_wait(st, pairs, false, c->wait_trailers);
   if (owned_pairs != NULL) scr_arr_release(owned_pairs);
-  scr_str_utf8_end(owned);
   if (st->respond_sent && !st->destroyed && !st->close_queued) {
     st->file_fd = fd;
     st->file_owns_fd = owns;
@@ -4331,10 +4369,19 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
 #endif
     st->file_saw_writer = false;
     st->file_off = start;
-    st->file_remaining = !is_file ? (scr_h2_file_off)INT64_MAX : want;
+    /* A non-regular source with an explicit length keeps it as its budget;
+     * without one it streams until EOF. */
+    st->file_remaining =
+      is_file ? want : (c->length >= 0 ? want : (scr_h2_file_off)INT64_MAX);
+    /* cpath may point into the conversion buffer: the watch and path copy
+     * above are its last use. */
+    scr_str_utf8_end(owned);
     scr_h2_stream_flush(st);
   } else if (owns) {
+    scr_str_utf8_end(owned);
     scr_h2_close_fd(fd);
+  } else {
+    scr_str_utf8_end(owned);
   }
   scr_h2_file_call_cleanup(c);
 }

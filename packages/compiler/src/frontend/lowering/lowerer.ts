@@ -7064,6 +7064,12 @@ export class Lowerer {
       checkedTable("retryDegraded", () => this.retryDegraded.length),
       checkedTable("declOrigins", () => this.declOrigins.length),
       checkedTable("declOriginIds", () => this.declOriginIds.size),
+      // The class-field presence tracking a deleted-field read relies on:
+      // the families whose reads consult the bag, the member reads kept at
+      // their undefined arm, and the mixed-family memo.
+      checkedTable("ownFieldBagFamilies", () => this.ownFieldBagFamilies.size),
+      checkedTable("bagCheckedFieldReads", () => this.bagCheckedFieldReads.size),
+      checkedTable("mixedFieldFamilies", () => this.mixedFieldFamilies.size),
       this.shapes.journalTable(),
       sizes("shapes.recIds", () => this.shapes.recursiveSizes()),
       sizes("shapes.derivedDeclaredOrderFinalizers", () => this.shapes.finalizerCount()),

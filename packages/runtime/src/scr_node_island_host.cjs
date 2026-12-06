@@ -679,6 +679,20 @@ const islandHelpers = {
     else if (mode === 4) process.prependOnceListener(event, listener);
     else process.removeListener(event, listener);
   },
+  // process.listeners/listenerCount/removeAllListeners after the hand-off:
+  // Node's process object is the one registry, so the native introspection
+  // entry points ask it rather than the emptied runtime lists
+  // (scr_node_island_events.c). `event` is undefined for removeAllListeners().
+  processListeners(event) {
+    return process.listeners(event);
+  },
+  processListenerCount(event) {
+    return process.listenerCount(event);
+  },
+  processRemoveAllListeners(event) {
+    if (event === undefined) process.removeAllListeners();
+    else process.removeAllListeners(event);
+  },
   // An error native code let escape, as Node handles one of its own: the
   // monitors, then the capture callback or the listeners. false: nobody
   // handled it and the runtime reports it; a throw is the listener's own

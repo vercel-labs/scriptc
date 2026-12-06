@@ -2826,14 +2826,20 @@ static ScrDyn *scr_ev_exit_value(ScrClosure *cb) {
 static size_t scr_ev_exit_count(void) {
   size_t count = 0;
   for (size_t i = 0; i < scr_exit_n; i++)
-    if (scr_exit_ls[i].cb != NULL && scr_exit_ls[i].cb != scr_fin_exit_cb) count++;
+    if (scr_exit_ls[i].cb != scr_fin_exit_cb) count++;
   return count;
 }
 
 static ScrDyn *scr_ev_exit_listeners(void) {
   ScrDyn *out = scr_dyn_new_arr();
   for (size_t i = 0; i < scr_exit_n; i++) {
-    if (scr_exit_ls[i].cb == NULL || scr_exit_ls[i].cb == scr_fin_exit_cb) continue;
+    if (scr_exit_ls[i].cb == scr_fin_exit_cb) continue;
+    // An island listener keeps only its id here; the dispatcher fills this
+    // placeholder from Node's own list (scr_process_fill_island_listeners).
+    if (scr_exit_ls[i].cb == NULL) {
+      scr_dyn_arr_push(out, scr_dyn_retain(scr_dyn_undefined()));
+      continue;
+    }
     ScrDyn *value = scr_ev_exit_value(scr_exit_ls[i].cb);
     if (value != NULL) scr_dyn_arr_push(out, value);
   }

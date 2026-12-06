@@ -4335,20 +4335,86 @@ void scr_process_dyn_remove_everything(void) {
  * The public entry points the emitter calls. The signal, 'exit' and
  * 'beforeExit' registries are scr_events.c's (strong: a program that uses
  * an introspection member links that unit); the rejection, exception and
- * warning families are the accessors above. */
+ * warning families are the accessors above.
+ *
+ * A program with a Node island has one registry once Node loads:
+ * scr_process_events_to_node moves the families Node raises itself onto
+ * Node's `process`, and Node owns every later registration. The signal,
+ * 'exit' and 'beforeExit' registries stay native (they own the signal
+ * dispositions and the exit sequence; island listeners sit in them as ids),
+ * so those names keep the runtime path and the id slots are filled from
+ * Node's own listener list. Every other name — and every name at all for
+ * the no-argument removal — is answered by Node after the hand-off. */
+#ifdef SCR_NODE_ISLANDS
+static bool scr_process_native_event(const ScrStr *name) {
+  if (name->len >= 3 && memcmp(name->data, "SIG", 3) == 0) return true;
+  if (name->len == 4 && memcmp(name->data, "exit", 4) == 0) return true;
+  return name->len == 10 && memcmp(name->data, "beforeExit", 10) == 0;
+}
+
+/* Signals and 'exit' keep id-only island entries in the native registry.
+ * Node's process object holds those listener functions in the same relative
+ * order; replace each id slot with its Node function. */
+static void scr_process_fill_island_listeners(ScrStr *name, ScrDyn *list) {
+  if (list == NULL || list->kind != SCR_DYN_ARR) return;
+  ScrDyn *island = NULL;
+  size_t at = 0;
+  for (size_t i = 0; i < list->v.arr.len; i++) {
+    ScrDyn *slot = list->v.arr.items[i];
+    if (slot == NULL || slot->kind != SCR_DYN_UNDEF) continue;
+    if (island == NULL) island = scr_ni_process_listeners(name);
+    if (island == NULL || island->kind != SCR_DYN_ARR) break;
+    while (at < island->v.arr.len &&
+           (island->v.arr.items[at] == NULL ||
+            island->v.arr.items[at]->kind == SCR_DYN_UNDEF))
+      at++;
+    if (at >= island->v.arr.len) break;
+    ScrDyn *fn = island->v.arr.items[at++];
+    if (fn == NULL) break;
+    scr_dyn_release(slot);
+    list->v.arr.items[i] = scr_dyn_retain(fn);
+  }
+  scr_dyn_release(island);
+}
+#endif
+
 double scr_process_listener_count(ScrStr *name) {
   if (name == NULL) return 0;
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node && !scr_process_native_event(name))
+    return scr_ni_process_listener_count(name);
+#endif
   if (scr_process_dyn_family(name)) return scr_process_dyn_listener_count(name);
   return scr_process_events_listener_count(name);
 }
 
 ScrDyn *scr_process_listeners(ScrStr *name) {
-  if (name != NULL && scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
-  return scr_process_events_listeners(name);
+  if (name == NULL) return scr_dyn_new_arr();
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node && !scr_process_native_event(name))
+    return scr_ni_process_listeners(name);
+#endif
+  if (scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
+  ScrDyn *list = scr_process_events_listeners(name);
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node) scr_process_fill_island_listeners(name, list);
+#endif
+  return list;
 }
 
 void scr_process_remove_all_listeners(ScrStr *name) {
   if (name == NULL) return;
+#ifdef SCR_NODE_ISLANDS
+  // The events Node already owns: removing them there is the whole job.
+  if (scr_pe_node && !scr_process_native_event(name)) {
+    scr_ni_process_remove_all_listeners(name);
+    return;
+  }
+  // A native registry also knows island entries, whose functions live in
+  // Node: clear Node's side first (its removals drop the native ids), then
+  // the program's own native listeners.
+  if (scr_pe_node) scr_ni_process_remove_all_listeners(name);
+#endif
   if (scr_process_dyn_family(name)) {
     scr_process_dyn_remove_all(name);
     return;
@@ -4357,6 +4423,9 @@ void scr_process_remove_all_listeners(ScrStr *name) {
 }
 
 void scr_process_remove_all_listener_events(void) {
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node) scr_ni_process_remove_all_listeners(NULL);
+#endif
   scr_process_events_remove_everything();
   scr_process_dyn_remove_everything();
 }

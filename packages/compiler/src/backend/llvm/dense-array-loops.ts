@@ -327,8 +327,11 @@ function preservesPrefixStability(nodes: readonly (IrExpr | IrStmt)[]): boolean 
         return e.callee.startsWith("%arr.idxOr.") && e.args.length === 2 && e.args.every(expr);
       case "dynCall":
       case "callValue":
-      // An indirect call or a constructor may run arbitrary user code,
-      // including a callback that shrinks an array it was handed.
+      case "virtualCall":
+      // An indirect or virtual call, an FFI call or a constructor may run
+      // arbitrary user code, including a callback that shrinks an array it
+      // was handed or reaches through a global.
+      case "ffiCall":
       case "new":
       case "newValue":
       case "newPromise":

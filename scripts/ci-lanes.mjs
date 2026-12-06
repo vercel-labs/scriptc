@@ -95,8 +95,8 @@ const darwinLine =
 const effectPath = /^tests\/(harness\/effect|fixtures\/effect)/;
 // What compiles and runs the Effect fixtures: compiler and runtime sources and the LLVM helper.
 const effectSamplePath = /^packages\/(compiler|runtime)\/src\/|^native\//;
-// The Effect job's shards (SCRIPTC_TEST_SHARD i/16 in .github/workflows/ci.yml).
-export const effectShardCount = 16;
+// The Effect job's shards (SCRIPTC_TEST_SHARD i/32 in .github/workflows/ci.yml).
+export const effectShardCount = 32;
 const bootstrapPath =
   /^scripts\/(bootstrap-seed|ci-native-bootstrap|build-native-cli)|^packages\/cli-[^/]+\/|^tests\/harness\/(self-hosting|bootstrap-seed|ci-native-bootstrap|native-cli-packaging)/;
 // The native compiler's own functions: its sources, the code generation they

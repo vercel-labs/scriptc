@@ -15,7 +15,7 @@ import {
   VOID,
   typeEquals,
 } from "../../../ir/ir.js";
-import { forOfVarTarget, lowerDestructuringAssign } from "../lower-stmts.js";
+import { forOfVarTarget, loopTargetWrites } from "../lower-stmts.js";
 import { locOf } from "../../program.js";
 import { arrayValueRead, arrayValueType } from "../array-values.js";
 
@@ -64,20 +64,14 @@ export function lowerForOfSearchParams(
   const loc = locOf(stmt);
   const SP: IrType = iterable.type;
   const yieldsPair = proj === undefined || proj === "entries";
-  if (!ts.isVariableDeclarationList(stmt.initializer)) {
-    lowerer.unsupported(
-      "SC1090",
-      stmt.initializer,
-      "for-of over a pre-declared variable (declare the loop variable in the loop: for (const x of ...))",
-    );
-  }
-  const list = stmt.initializer;
-  if ((list.flags & ts.NodeFlags.Using) !== 0) {
+  const list = ts.isVariableDeclarationList(stmt.initializer) ? stmt.initializer : null;
+  const exprHead = list === null ? (stmt.initializer as ts.Expression) : null;
+  if (list && (list.flags & ts.NodeFlags.Using) !== 0) {
     lowerer.unsupported("SC1090", list, "'using' declarations (dispose-at-scope-exit semantics)");
   }
-  const isVar = (list.flags & ts.NodeFlags.BlockScoped) === 0;
-  const isLet = (list.flags & ts.NodeFlags.Let) !== 0 || isVar;
-  const decl = list.declarations.nodes[0]!; // the grammar allows exactly one
+  const isVar = list !== null && (list.flags & ts.NodeFlags.BlockScoped) === 0;
+  const isLet = list !== null && ((list.flags & ts.NodeFlags.Let) !== 0 || isVar);
+  const decl = list ? list.declarations.nodes[0]! : null; // the grammar allows exactly one
   lowerer.scopes.push(new Map());
   try {
     const sp = lowerer.declareHiddenLocal("%spof", SP);
@@ -105,6 +99,7 @@ export function lowerForOfSearchParams(
       !el.initializer &&
       !el.dotDotDotToken;
     if (
+      decl !== null &&
       yieldsPair &&
       !isVar && // var pattern names assign hoisted slots — the generic desugar below owns them
       ts.isArrayBindingPattern(decl.name) &&
@@ -123,11 +118,48 @@ export function lowerForOfSearchParams(
         const vLocal = lowerer.declareLocal(els[1].name, els[1].name.text, STRING, isLet);
         binds.push({ kind: "varDecl", localId: vLocal.id, init: valRead(), loc });
       }
+    } else if (exprHead !== null) {
+      // A pre-declared head: the element lands in a hidden per-iteration
+      // local, then a binding assign, a destructuring assignment, or a
+      // member write runs once per pass.
+      const writes = loopTargetWrites(lowerer, exprHead);
+      if (writes === null)
+        lowerer.unsupported(
+          "SC1090",
+          exprHead,
+          "for-of over this assignment target (declare the loop variable in the loop, or assign a writable variable or member)",
+        );
+      const elemT: IrType = yieldsPair
+        ? {
+            kind: "record",
+            shapeId: lowerer.shapes.intern(
+              [
+                { name: "0", type: STRING },
+                { name: "1", type: STRING },
+              ],
+              true,
+            ),
+          }
+        : STRING;
+      const elemInit: IrExpr = yieldsPair
+        ? {
+            kind: "recordLit",
+            fields: [
+              { name: "0", value: keyRead() },
+              { name: "1", value: valRead() },
+            ],
+            type: elemT,
+            loc,
+          }
+        : singleRead();
+      const tmp = lowerer.declareHiddenLocal("%vof", elemT);
+      binds.push({ kind: "varDecl", localId: tmp.id, init: elemInit, loc });
+      binds.push(...writes(varRef(tmp.id, elemT, loc)));
     } else {
       // Identifier heads and the remaining patterns bind through the
       // checker's own element type — [string, string] for pair yields,
       // string otherwise — the Map desugar's exact shape.
-      const elemT = lowerer.mapTypeOf(lowerer.checker.getTypeAtLocation(decl.name));
+      const elemT = lowerer.mapTypeOf(lowerer.checker.getTypeAtLocation(decl!.name));
       if (yieldsPair) {
         const shape = elemT?.kind === "record" ? lowerer.shapes.get(elemT.shapeId) : null;
         if (
@@ -136,10 +168,10 @@ export function lowerForOfSearchParams(
           shape.fields.length !== 2 ||
           shape.fields.some((f) => f.type.kind !== "string")
         ) {
-          lowerer.badType(decl.name, lowerer.checker.getTypeAtLocation(decl.name)); // defensive: the lib declares [string, string]
+          lowerer.badType(decl!.name, lowerer.checker.getTypeAtLocation(decl!.name)); // defensive: the lib declares [string, string]
         }
       } else if (elemT?.kind !== "string") {
-        lowerer.badType(decl.name, lowerer.checker.getTypeAtLocation(decl.name)); // defensive: the lib declares string
+        lowerer.badType(decl!.name, lowerer.checker.getTypeAtLocation(decl!.name)); // defensive: the lib declares string
       }
       const elemInit: IrExpr = yieldsPair
         ? {
@@ -152,8 +184,8 @@ export function lowerForOfSearchParams(
             loc,
           }
         : singleRead();
-      if (ts.isIdentifier(decl.name)) {
-        const varTarget = forOfVarTarget(lowerer, decl, elemT!);
+      if (ts.isIdentifier(decl!.name)) {
+        const varTarget = forOfVarTarget(lowerer, decl!, elemT!);
         if (varTarget) {
           // `for (var x of ...)`: one function-scoped binding, assigned
           // per pass — closures made in the loop share it, and the value
@@ -164,21 +196,21 @@ export function lowerForOfSearchParams(
             kind: "assign",
             localId: varTarget.id,
             value: lowerer.coerceInto(
-              decl.name,
+              decl!.name,
               { kind: "varRef", localId: tmp.id, type: elemT!, loc },
               varTarget.type,
             ),
             loc,
           });
         } else {
-          const local = lowerer.declareLocal(decl.name, decl.name.text, elemT!, isLet);
+          const local = lowerer.declareLocal(decl!.name, decl!.name.text, elemT!, isLet);
           binds.push({ kind: "varDecl", localId: local.id, init: elemInit, loc });
         }
       } else {
         const tmp = lowerer.declareHiddenLocal("%destr", elemT!);
         binds.push({ kind: "varDecl", localId: tmp.id, init: elemInit, loc });
         lowerer.lowerBindingPattern(
-          decl.name,
+          decl!.name,
           () => ({ kind: "varRef", localId: tmp.id, type: elemT!, loc }),
           elemT!,
           isLet,
@@ -615,11 +647,17 @@ function lowerForOfMapOrSet(
     const binds: IrStmt[] = [];
     if (exprHead) {
       // A PRE-DECLARED head: the element (the [K, V] pair or the single
-      // value) lands in a hidden per-iteration local, then either the
-      // plain assignment or the destructuring-assignment machinery
-      // writes the existing bindings — the array for-of's exact rule.
-      let target = exprHead as ts.Expression;
-      while (ts.isParenthesizedExpression(target)) target = target.expression;
+      // value) lands in a hidden per-iteration local, then a binding assign,
+      // a destructuring assignment, or a member write runs once per pass —
+      // the array for-of's exact rule.
+      const target = exprHead as ts.Expression;
+      const writes = loopTargetWrites(lowerer, target);
+      if (writes === null)
+        lowerer.unsupported(
+          "SC1090",
+          target,
+          "for-of over this assignment target (declare the loop variable in the loop, or assign a writable variable or member)",
+        );
       const elemT: IrType = yieldsPair
         ? {
             kind: "record",
@@ -646,28 +684,7 @@ function lowerForOfMapOrSet(
       const tmp = lowerer.declareHiddenLocal("%vof", elemT);
       binds.push({ kind: "varDecl", localId: tmp.id, init: elemInit, loc });
       const elemRef: IrExpr = { kind: "varRef", localId: tmp.id, type: elemT, loc };
-      if (ts.isIdentifier(target)) {
-        const w = lowerer.resolveWritable(target);
-        if (!w)
-          lowerer.rejectUnresolved(
-            target,
-            `assignment to '${target.text}' (not a writable local or module global)`,
-          );
-        binds.push({
-          kind: "assign",
-          localId: w.id,
-          value: lowerer.coerceInto(target, elemRef, w.type),
-          loc,
-        });
-      } else if (ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target)) {
-        binds.push(lowerDestructuringAssign(lowerer, target, elemRef, target, loc));
-      } else {
-        lowerer.unsupported(
-          "SC1090",
-          exprHead,
-          "for-of heads assigning member expressions (assign a variable, then write the member out)",
-        );
-      }
+      binds.push(...writes(elemRef));
     } else {
       const isPlainIdent = (
         el: ts.ArrayBindingElement,

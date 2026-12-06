@@ -124,7 +124,7 @@ scriptc recognizes a contract where it is written as the annotation of a declara
   <dt><code>NoThrow&lt;T&gt;</code></dt>
   <dd>The written return type of a function, method or arrow function. <code>NoThrow&lt;Int32&gt;</code> and <code>NoThrow&lt;Immutable&lt;T&gt;&gt;</code> combine the result contracts.</dd>
   <dt><code>Int32</code></dt>
-  <dd>Parameters, variables, class instance fields and function results whose type is a plain <code>number</code>.</dd>
+  <dd>Parameters, variables, class instance fields, object-type members and function results whose type is a plain <code>number</code>. A parameter accepts any number and converts it with ToInt32 (<code>| 0</code> semantics) at the call; an object-type member converts every stored number the same way. <code>value as Int32</code> is accepted on an integer literal.</dd>
   <dt><code>Int32[]</code></dt>
   <dd>Parameters, variables, class instance fields and function results whose type is a plain <code>number[]</code>, written <code>Int32[]</code>, <code>readonly Int32[]</code>, <code>Array&lt;Int32&gt;</code> or <code>ReadonlyArray&lt;Int32&gt;</code>.</dd>
   <dt><code>Immutable&lt;T&gt;</code></dt>
@@ -135,7 +135,7 @@ scriptc recognizes a contract where it is written as the annotation of a declara
   <dd>The <code>implements</code> clause of a class declaration: <code>class Node implements ProgramLifetime</code>.</dd>
 </dl>
 
-A contract anywhere else (a type alias, an interface member, a nested array or other type argument such as `Int32[][]` or `Map<string, Int32[]>`, a function type) would promise something scriptc does not check, so the build reports it with SC7006.
+A contract anywhere else (a type alias, a nested array or other type argument such as `Int32[][]` or `Map<string, Int32[]>`, a function type) would promise something scriptc does not check, so the build reports it with SC7006. `Int32` is the exception on an interface or object-type member, where scriptc converts every store.
 
 ## NoThrow
 
@@ -174,14 +174,20 @@ The `catch` and `finally` bodies are checked like any other code: a rethrow, a t
 
 ## Int32
 
-Each value stored into an `Int32` slot (initializers, assignments, compound assignments, `++` and `--`, arguments and returns) must be an int32 in Node.js semantics, so storing it as a 32-bit integer cannot change it:
+An `Int32` variable, class field or function result stores only int32 values: each value written to it (initializers, assignments, compound assignments, `++` and `--`, returns) must be an int32 in Node.js semantics, so storing it as a 32-bit integer cannot change it:
 
 - an integer literal in range;
 - the result of `|`, `&`, `^`, `~`, `<<`, `>>` or `Math.imul`;
 - another `Int32` value;
 - arithmetic whose range scriptc can bound, such as `i + 1` under a loop condition `i < text.length`.
 
-`x >>> 0` is a uint32 and is not accepted. Anything else needs an explicit `| 0`, which makes Node.js compute the same 32-bit value. Reads keep JavaScript semantics: `a + b` of two `Int32` values is an ordinary number that may exceed the int32 range.
+`x >>> 0` is a uint32 and is not accepted. Anything else needs an explicit `| 0`, which makes Node.js compute the same 32-bit value.
+
+Three positions convert instead of refusing:
+
+- **A parameter** accepts any number. The call converts the argument with ToInt32, exactly as `x | 0` does: fractions truncate toward zero, `2 ** 31` wraps to `-2147483648`, and `NaN`, `Infinity` and `-0` become `0`. Inside the function the parameter is that int32, so the body cannot observe the unconverted value. A value that is already provably an int32 is passed without a conversion.
+- **An object-type member** (`interface S { id: Int32 }`, `type S = { id: Int32 }`) converts every store with ToInt32, including object literals and assignments. The store conversion is the contract; there is no separate check to satisfy.
+- **`value as Int32`** is accepted when `value` is an integer literal (`5`, `-3`, `0x20`). Any other value asserted as `Int32` is refused: convert it explicitly with `| 0`. Reads keep JavaScript semantics: `a + b` of two `Int32` values is an ordinary number that may exceed the int32 range.
 
 scriptc refuses an `Int32` slot whose writes it cannot all see (SC7003): a parameter of a function used as a value, or a field of a class whose instances are stored in `any` or `unknown` values.
 

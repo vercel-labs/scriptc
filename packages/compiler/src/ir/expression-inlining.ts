@@ -1,8 +1,21 @@
-import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
+import { F64, type IrExpr, type IrFunction, type IrModule, type IrStmt } from "./ir.js";
 import { type IrNodeIndex, type IrNodeKind, lacksNode } from "./node-index.js";
 import { everyExprChild, everyStmtChild, mapExprChildren, transformStmtList } from "./traverse.js";
 
 const CALL_KINDS: readonly IrNodeKind[] = ["call"];
+
+/** `x | 0`: the ToInt32 conversion an Int32 contract applies at its
+ * boundary, kept when an inlined body reads the parameter. */
+function toInt32(value: IrExpr, loc: IrExpr["loc"]): IrExpr {
+  return {
+    kind: "bin",
+    op: "|",
+    left: value,
+    right: { kind: "numLit", value: 0, type: F64, loc },
+    type: F64,
+    loc,
+  };
+}
 
 /** Callee bodies above this many nodes keep their call. */
 const MAX_EXPRESSION_NODES = 32;
@@ -159,15 +172,32 @@ export function inlineExpressionFunctions(mod: IrModule, nodes?: IrNodeIndex): I
       expr: (e) => {
         if (e.kind !== "call" || !inLoops.has(e) || !inlinable(e)) return e;
         const target = expressions.get(e.callee)!;
-        const args = new Map(target.fn.params.map((param, i) => [param.localId, e.args[i]!]));
+        // A contracted Int32 parameter takes the call boundary's ToInt32
+        // conversion; inlining the body keeps it.
+        const int32Params = new Set(
+          (mod.contracts?.int32Params ?? [])
+            .filter((key) => key.startsWith(`${target.fn.name}\0`))
+            .map((key) => key.slice(target.fn.name.length + 1)),
+        );
+        const args = new Map(
+          target.fn.params.map((param, i) => [
+            param.localId,
+            {
+              value: e.args[i]!,
+              toInt32: int32Params.has(param.localId),
+            },
+          ]),
+        );
         inlined = true;
         return copy(target.value, (ref) => {
-          const arg = args.get(ref.localId);
-          if (arg?.kind === "numLit")
+          const entry = args.get(ref.localId);
+          if (entry === undefined) return ref;
+          const arg = entry.toInt32 ? toInt32(entry.value, ref.loc) : entry.value;
+          if (arg.kind === "numLit")
             return { kind: "numLit", value: arg.value, type: arg.type, loc: ref.loc };
-          if (arg?.kind === "varRef")
+          if (arg.kind === "varRef")
             return { kind: "varRef", localId: arg.localId, type: arg.type, loc: ref.loc };
-          return ref;
+          return arg;
         });
       },
     });

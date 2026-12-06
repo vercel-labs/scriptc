@@ -105,13 +105,18 @@ static void scr_watch_file_release(ScrWatchFiler *p) {
 
 static void scr_watch_file_release_v(void *p) { scr_watch_file_release((ScrWatchFiler *)p); }
 
-/* path.resolve over the one argument: the poller's key AND the stat target,
+/* path.resolve over the one argument (path.win32.resolve on Windows, so a
+ * drive-letter path stays absolute): the poller's key AND the stat target,
  * so `./x` and `/abs/x` share one poller, exactly like Node's
  * resolve-and-match. */
 static ScrStr *scr_watch_file_resolve(ScrStr *path) {
   ScrArr *parts = scr_arr_new(SCR_ELEM_STR, 1);
   scr_arr_push_ref(parts, scr_str_retain(path));
+#ifdef _WIN32
+  ScrStr *resolved = scr_path_win32_resolve(parts);
+#else
   ScrStr *resolved = scr_path_resolve(parts);
+#endif
   scr_arr_release(parts);
   return resolved;
 }

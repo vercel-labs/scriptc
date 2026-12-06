@@ -157,6 +157,16 @@ test("CI checks the committed profile in a build that keeps the committed layout
   // The build logs the profile verdict for the refresh step.
   expect(build.run).toContain("set -o pipefail");
   expect(build.run).toContain('tee "$RUNNER_TEMP/profile-check.log"');
+  // A canary push whose strict check trips queues the refresh workflow, which
+  // publishes the bot pull request; the dispatch permission is why the job
+  // asks for actions: write.
+  expect(job.permissions).toEqual({ contents: "read", actions: "write" });
+  const refresh = job.steps.find((step) => step.name?.includes("profile refresh"))!;
+  expect(refresh).toBeDefined();
+  expect(refresh.if).toContain("failure()");
+  expect(refresh.if).toContain("refs/heads/canary");
+  expect(refresh.run).toContain("grep -q 'refresh packages/compiler/native/cli.profdata.gz'");
+  expect(refresh.run).toContain("gh workflow run profile-refresh.yml --ref canary");
 });
 
 test("the nightly profile refresh collects a layout and a profile on canary and opens a pull request", () => {

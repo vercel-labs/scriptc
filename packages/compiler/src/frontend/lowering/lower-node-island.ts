@@ -22,7 +22,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import * as ts from "../ts7/adapter.js";
 import { fileWritesBinding } from "../binding-writes.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
-import { isJsSourceFile, locOf } from "../program.js";
+import { isJsSourceFile, isNodeEsmFile, locOf } from "../program.js";
 import { extendsElementOf } from "../heritage-elements.js";
 import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
@@ -53,6 +53,7 @@ import { claimKey } from "./type-claims.js";
 import { classMethodValue } from "./class-method-values.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import { resolveBareModule } from "../resolve.js";
+import { islandGraphNeedsImport, type IslandSourceParser } from "../../node-islands/tla-graph.js";
 import {
   nativeSubclassOfIslandDiag,
   nodeIslandBoundaryDiag,
@@ -487,6 +488,46 @@ function islandStatementActions(lowerer: Lowerer, sf: ts.SourceFile, stmt: ts.St
   return actions;
 }
 
+/** Whether a static import of the island module at `path` from `sf` needs
+ * the asynchronous `import()` load. Node's require(esm) refuses a graph
+ * that awaits at its top level (ERR_REQUIRE_ASYNC_MODULE), and answers an
+ * export named `'module.exports'` in place of the namespace, so a default
+ * import would read undefined. An ES module importer links and evaluates
+ * that graph with the ES module loader: the load is asynchronous and the
+ * importer's body starts only after it. Only an ES module importer can
+ * express that wait; a CommonJS importer keeps the synchronous load, where
+ * Node's own require(esm) semantics apply. */
+function islandLoadsAsynchronously(lowerer: Lowerer, sf: ts.SourceFile, path: string): boolean {
+  if (!isNodeEsmFile(sf, lowerer.program)) return false;
+  return (
+    islandGraphNeedsImport(path, lowerer.islandTlaMemo, islandFrontendParser(lowerer)) !== null
+  );
+}
+
+/** The frontend's syntax parser, when the lowering has one: the same parser
+ * the npm-static passes use, so the scan reads no package of its own. */
+export function islandFrontendParser(lowerer: Lowerer): IslandSourceParser | undefined {
+  const services = lowerer.frontendServices;
+  return services === undefined
+    ? undefined
+    : (file, source, kind) => services.parse(file, source, kind);
+}
+
+/** The load of an asynchronous island module: `nodeIsland.import(path)`, a
+ * promise of the module's namespace. lowerFileInit starts it where the
+ * import stands and assigns the module global after every dependency of the
+ * importing module has settled (an `await` that only a module marked
+ * asyncInitFiles can carry). */
+function asyncIslandModule(lowerer: Lowerer, path: string, loc: SrcLoc): IrExpr {
+  return {
+    kind: "libCall",
+    fn: "nodeIsland.import",
+    args: [islandLoadPath(lowerer, path, loc)],
+    type: { kind: "promise", inner: DYN },
+    loc,
+  };
+}
+
 /** A static import (or re-export) of an island package: loads the module
  * in the importer's %init header, in the statement's place among the
  * dependencies' %init calls, as Node evaluates it in source order. Returns
@@ -518,10 +559,17 @@ export function collectIslandImport(
     const exportLoc = locOf(stmt);
     const exported = islandModuleGlobal(lowerer, path);
     const initActions = islandStatementActions(lowerer, sf, stmt);
+    const asyncExport = islandLoadsAsynchronously(lowerer, sf, path);
+    if (asyncExport) {
+      lowerer.asyncInitFiles.add(sf);
+      lowerer.islandAsyncGlobals.add(exported.global.id);
+    }
     initActions.push({
       kind: "assign",
       localId: exported.global.id,
-      value: deferIslandModule(lowerer, path, exportLoc),
+      value: asyncExport
+        ? asyncIslandModule(lowerer, path, exportLoc)
+        : deferIslandModule(lowerer, path, exportLoc),
       loc: exportLoc,
     });
     for (const el of clause.elements.nodes) {
@@ -545,10 +593,17 @@ export function collectIslandImport(
   const loc = locOf(stmt);
   const binding = islandModuleGlobal(lowerer, path);
   const actions = islandStatementActions(lowerer, sf, stmt);
+  const asyncImport = islandLoadsAsynchronously(lowerer, sf, path);
+  if (asyncImport) {
+    lowerer.asyncInitFiles.add(sf);
+    lowerer.islandAsyncGlobals.add(binding.global.id);
+  }
   actions.push({
     kind: "assign",
     localId: binding.global.id,
-    value: deferIslandModule(lowerer, path, loc),
+    value: asyncImport
+      ? asyncIslandModule(lowerer, path, loc)
+      : deferIslandModule(lowerer, path, loc),
     loc,
   });
   // CommonJS named imports: Node's namespace snapshots them once the
@@ -1877,6 +1932,13 @@ function handleUseOk(lowerer: Lowerer, node: ts.Expression): boolean {
   }
   if (ts.isVariableDeclaration(p) && p.initializer === n && ts.isIdentifier(p.name))
     return islandHandleBinding(lowerer, p.name);
+  // An array pattern reads its elements from the value, which is how an
+  // island tuple (`const [state, setState] = useState(...)`) reaches the
+  // program: the elements keep island operations (a state array, a dispatch
+  // function), and copying the tuple would copy a member that has no native
+  // form.
+  if (ts.isVariableDeclaration(p) && p.initializer === n && ts.isArrayBindingPattern(p.name))
+    return true;
   if (ts.isBinaryExpression(p) && isIslandIdentityTest(lowerer, p)) return true;
   return ts.isExpressionStatement(p) || ts.isVoidExpression(p);
 }

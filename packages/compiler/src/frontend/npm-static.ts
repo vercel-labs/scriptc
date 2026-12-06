@@ -2,7 +2,7 @@
  * shadow hides declaration-only entry points so lowering sees runtime source;
  * safe declaration contracts are projected onto that source before inference.
  * Eligibility failures and package preflight errors become explicit refusals. */
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import type { FrontendServices } from "./services.js";
 import { isBundledShimForwarder } from "./package-shims.js";
 import type {
@@ -127,6 +127,19 @@ export function setNpmStaticDeclarationOverloads(
   declarationOverloads = overloads;
   declarationProperties = properties;
   rewriteCache.clear();
+}
+
+/** The declaration file beside a package JavaScript file (`x.js` →
+ * `x.d.ts`), when the package ships one. */
+function siblingDeclarationOf(path: string): { path: string; text: string } | null {
+  const base = path.replace(/\.[cm]?js$/, "");
+  if (base === path) return null;
+  for (const extension of [".d.ts", ".d.mts", ".d.cts"]) {
+    const candidate = `${base}${extension}`;
+    const text = trackedReadFile(candidate);
+    if (text !== null) return { path: candidate, text };
+  }
+  return null;
 }
 
 export function npmStaticActive(): boolean {
@@ -634,16 +647,30 @@ export function npmStaticFsShadow(services: FrontendServices): NpmStaticFsShadow
           if (original !== null) {
             const namepaths = services.jsDocNamepaths(path, original);
             const source = namepaths ?? original;
-            const classFields = services.nullableClassFields(path, source);
-            const findWidened = services.findReturnWidening(path, classFields?.text ?? source);
+            // The declarations' return types, when a same-name sibling
+            // declaration file states one (npm-static-declaration-syntax.ts).
+            const declaration = siblingDeclarationOf(path);
+            const declaredReturns =
+              declaration === null
+                ? null
+                : services.declaredReturns(
+                    path,
+                    source,
+                    declaration.path,
+                    declaration.text,
+                    `./${basename(path)}`,
+                  );
+            const typed = declaredReturns?.text ?? source;
+            const classFields = services.nullableClassFields(path, typed);
+            const findWidened = services.findReturnWidening(path, classFields?.text ?? typed);
             const propertyProjected = services.declarationProperties(
               path,
-              findWidened?.text ?? classFields?.text ?? source,
+              findWidened?.text ?? classFields?.text ?? typed,
               declarationProperties.get(path.split("\\").join("/")) ?? new Map(),
             );
             const projected = services.declarationOverloads(
               path,
-              propertyProjected?.text ?? findWidened?.text ?? classFields?.text ?? source,
+              propertyProjected?.text ?? findWidened?.text ?? classFields?.text ?? typed,
               declarationOverloads.get(path.split("\\").join("/")) ?? new Map(),
             );
             const answer = services.rewriteCjs(
@@ -651,7 +678,7 @@ export function npmStaticFsShadow(services: FrontendServices): NpmStaticFsShadow
                 propertyProjected?.text ??
                 findWidened?.text ??
                 classFields?.text ??
-                source,
+                typed,
               path,
               (live) => liveExportFiles.add(live.split("\\").join("/")),
               (file, names) => lexerNames.set(file.split("\\").join("/"), names),
@@ -665,6 +692,7 @@ export function npmStaticFsShadow(services: FrontendServices): NpmStaticFsShadow
                 propertyProjected?.text ??
                 findWidened?.text ??
                 classFields?.text ??
+                declaredReturns?.text ??
                 namepaths ??
                 (respelled ? original : null);
             }

@@ -7188,6 +7188,10 @@ export class Lowerer {
     "programSourceFiles",
     "classHierarchyCache",
     "nanCodedReads",
+    // Which bindings a `new Proxy(binding, …)` uses as its target: a pure
+    // scan of the program's modules, computed on first ask and recomputed
+    // by a replay that asks again; never part of a unit's emission.
+    "nativeProxyTargetSymbolsCache",
     // The folded static-string memo: a per-lowering cache of fold results,
     // recomputed when asked; a replay folds what its units need again.
     "staticStringMemos",

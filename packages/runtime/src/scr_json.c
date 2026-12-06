@@ -23353,10 +23353,22 @@ bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value) {
       ScrDyn *args[] = { receiver->v.proxy.target, key, descriptor };
       ScrDyn *result = scr_dyn_proxy_call(receiver, trap, args, 3);
       ok = result && scr_dyn_truthy(result);
-      if (!scr_exc_pending() && ok && own && !own->configurable &&
-          ((own->accessor && !own->setter) ||
-           (!own->accessor && !own->writable &&
-            !scr_dyn_property_same_value(own->value, value))))
+      /* The trap may add properties and GROW the target's dictionary, so
+       * `own` is stale once it returns: look the descriptor up again for
+       * the invariant check, and never hold an entry pointer across a
+       * user callback. */
+      ScrDynEntry *current = NULL;
+      if (key->kind == SCR_DYN_STR) {
+        current = scr_dyn_entry(receiver->v.proxy.target, key->v.str);
+      } else if (key->kind == SCR_DYN_SYMBOL) {
+        ScrDyn *symbols = scr_dyn_symbol_receiver(receiver->v.proxy.target);
+        current = symbols ? scr_dyn_symbol_entry(symbols, key, false) : NULL;
+        scr_dyn_release(symbols);
+      }
+      if (!scr_exc_pending() && ok && current && !current->configurable &&
+          ((current->accessor && !current->setter) ||
+           (!current->accessor && !current->writable &&
+            !scr_dyn_property_same_value(current->value, value))))
         scr_dyn_proxy_invariant();
       scr_dyn_release(result);
       scr_dyn_release(descriptor);

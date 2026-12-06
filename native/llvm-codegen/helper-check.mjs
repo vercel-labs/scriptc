@@ -20,7 +20,18 @@ const BUILD_IT =
 function newestEditedSource(root) {
   const status = spawnSync(
     "git",
-    ["-C", root, "status", "--porcelain", "-z", "--", "native/llvm-codegen"],
+    // --untracked-files=all: a new directory is listed as the directory alone,
+    // which the source filter below would skip, hiding its edited sources.
+    [
+      "-C",
+      root,
+      "status",
+      "--porcelain",
+      "-z",
+      "--untracked-files=all",
+      "--",
+      "native/llvm-codegen",
+    ],
     {
       encoding: "utf8",
     },

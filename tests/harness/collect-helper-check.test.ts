@@ -92,6 +92,19 @@ test("a helper older than an uncommitted source edit is rejected", () => {
   );
 });
 
+test("sources added in a new untracked directory are checked", () => {
+  // git status names the new directory alone, not the files inside it.
+  const root = committedSources();
+  const helper = helperStub(tempDir("collect-helper-bin-"));
+  const added = join(root, "native/llvm-codegen/src/added/extra.cpp");
+  mkdirSync(join(root, "native/llvm-codegen/src/added"), { recursive: true });
+  writeFileSync(added, "int extra() { return 1; }\n");
+  writtenAt(added, Date.now() + 60_000);
+  expect(collectHelperProblem({ root, helper })).toMatch(
+    /predates uncommitted native\/llvm-codegen edits/,
+  );
+});
+
 test("deleted helper sources leave the helper unverifiable", () => {
   const root = committedSources();
   const helper = helperStub(tempDir("collect-helper-bin-"));

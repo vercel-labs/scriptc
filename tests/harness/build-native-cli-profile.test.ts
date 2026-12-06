@@ -93,18 +93,49 @@ test("a profile's record sits beside it with a .json name", () => {
   expect(profileRecordPath("cli.profdata")).toBe("cli.profdata.json");
 });
 
+test("a pull request warns instead of failing when the profile moved past its record", () => {
+  const recorded = { annotated: 990, mismatched: 10 };
+  const verdict = judgeProfileMatch(match(984, 16), { recorded, strict: false });
+  expect(verdict.failure).toBeUndefined();
+  expect(verdict.warning).toContain("describes 16 of the compiler's functions as changed");
+  expect(verdict.warning).toContain("a pull request warns here instead of failing");
+  // The same build on canary or main still fails.
+  expect(judgeProfileMatch(match(984, 16), { recorded }).failure).toBeDefined();
+});
+
+test("a ~1% compiler change warns on a pull request and fails on canary", () => {
+  // The record describes 1000 functions and mismatched 10. Ten functions
+  // (1%) moved, so the build mismatches 20 against 5 allowed by the 0.5%
+  // growth share. Both postures report 98% of functions still matching, so
+  // only the record guard differs.
+  const recorded = { annotated: 990, mismatched: 10 };
+  const moved = match(980, 20);
+  const pullRequest = judgeProfileMatch(moved, { recorded, strict: false });
+  expect(pullRequest.failure).toBeUndefined();
+  expect(pullRequest.warning).toContain("pull request");
+  const canary = judgeProfileMatch(moved, { recorded });
+  expect(canary.failure).toContain("more than 0.5% of what it describes has moved");
+});
+
 test("CI checks the committed profile in a build that keeps the committed layout", () => {
   const workflow = load(
     readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
   ) as {
-    jobs: Record<string, { if?: string; steps: { run?: string; env?: Record<string, string> }[] }>;
+    jobs: Record<
+      string,
+      {
+        if?: string;
+        permissions?: Record<string, string>;
+        steps: { name?: string; if?: string; run?: string; env?: Record<string, string> }[];
+      }
+    >;
   };
   const job = workflow.jobs.native_compiler!;
   expect(job.if).toContain("needs.lanes.outputs.profile == 'true'");
   // The build runs through the self-compile budget, which runs the script
   // `pnpm build:native-compiler` runs and judges the build's own cost.
-  const build = job.steps.find(
-    (step) => step.run === "node scripts/self-compile-budget.mjs --native-build",
+  const build = job.steps.find((step) =>
+    step.run?.includes("node scripts/self-compile-budget.mjs --native-build"),
   )!;
   expect(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).toContain(
     '"build:native-compiler": "node --max-old-space-size=8192 --import tsx scripts/build-native-cli.mts"',
@@ -116,7 +147,26 @@ test("CI checks the committed profile in a build that keeps the committed layout
   // judged. The committed layout must stay in use: the profile was collected
   // with it, and a build without it matches fewer functions however fresh the
   // profile is.
-  expect(build.env).toEqual({ SCRIPTC_NATIVE_PROFILE_CHECK: "1" });
+  expect(build.env).toEqual({
+    SCRIPTC_NATIVE_PROFILE_CHECK: "1",
+    // A pull request, including its dispatched full tier, warns; every other
+    // event keeps the strict check.
+    SCRIPTC_NATIVE_PROFILE_STRICT:
+      "${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr != '')) && '0' || '1' }}",
+  });
+  // The build logs the profile verdict for the refresh step.
+  expect(build.run).toContain("set -o pipefail");
+  expect(build.run).toContain('tee "$RUNNER_TEMP/profile-check.log"');
+  // A canary push whose strict check trips queues the refresh workflow, which
+  // publishes the bot pull request; the dispatch permission is why the job
+  // asks for actions: write.
+  expect(job.permissions).toEqual({ contents: "read", actions: "write" });
+  const refresh = job.steps.find((step) => step.name?.includes("profile refresh"))!;
+  expect(refresh).toBeDefined();
+  expect(refresh.if).toContain("failure()");
+  expect(refresh.if).toContain("refs/heads/canary");
+  expect(refresh.run).toContain("grep -q 'refresh packages/compiler/native/cli.profdata.gz'");
+  expect(refresh.run).toContain("gh workflow run profile-refresh.yml --ref canary");
 });
 
 test("the nightly profile refresh collects a layout and a profile on canary and opens a pull request", () => {

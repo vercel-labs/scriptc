@@ -4750,8 +4750,27 @@ export function collectClassShapeInner(
             if (shape.bodyType) shape.bodyType = DYN;
           }
           ft.params = shapes.map((shape) => shape.type);
-          if (ft.ret.kind !== "void" || lowerer.checkedVirtualJsValueReturns.has(member))
+          if (ft.ret.kind !== "void" || lowerer.checkedVirtualJsValueReturns.has(member)) {
+            // An async member's body lowering derives the fiber's inner
+            // type from the signature's promise, so the body itself must
+            // keep the promise shape: it lowers as the adapter's own
+            // function promising dyn, and the family slot — uniformly dyn
+            // across the chain, sync members and async ones alike — boxes
+            // the promise by reference as its dyn result. A sync override
+            // of an async base answers the plain value where the chain
+            // expects no particular shape, exactly as Node dispatches it.
+            const asyncFamilyMember =
+              member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true;
+            if (asyncFamilyMember) {
+              const ownRet: IrType = { kind: "promise", inner: DYN };
+              returnAdapters.set(mName, {
+                params: shapes.map((shape) => ({ ...shape })),
+                ret: ownRet,
+                async: true,
+              });
+            }
             ft.ret = DYN;
+          }
         }
         // JS inference may retain only a symbol sentinel while a method
         // also returns values from an untyped mutable field or local.
@@ -5134,7 +5153,6 @@ export function collectClassShapeInner(
           !returnAdapters.has(mName) &&
           !refusedMembers.has(mName) &&
           (asyncMember || overridden.sig.async === true) &&
-          !isJsSourceFile(ts.getSourceFileOfNode(member)) &&
           !perEvaluationClass(decl) &&
           member.asteriskToken === undefined &&
           overridden.sig.gen === undefined &&
@@ -5153,6 +5171,7 @@ export function collectClassShapeInner(
         if (
           overridden &&
           !returnAdapters.has(mName) &&
+          !lowerer.checkedVirtualJsMethods.has(member) &&
           (asyncMember || overridden.sig.async === true)
         ) {
           const message = `overriding ${overridden.sig.async === true ? "the async method" : "a method with an async method"} '${mName}' (async methods dispatch statically — the vtable slot machinery has no fiber-spawn story)`;
@@ -5185,11 +5204,22 @@ export function collectClassShapeInner(
             ...(asyncMember ? { async: true as const } : {}),
           });
         } else {
+          // An async method answers a promise whatever the inference
+          // precision: unchecked JavaScript (npm packages) leaves the
+          // checker's return checked-dynamic without the promise framing,
+          // and the slot must still answer the promise the body settles.
+          const methodRet =
+            asyncMember &&
+            !returnAdapters.has(mName) &&
+            ft.ret.kind !== "promise" &&
+            ft.ret.kind !== "generator"
+              ? ({ kind: "promise", inner: ft.ret } as IrType)
+              : ft.ret;
           methods.set(
             mName,
             asyncMember && !returnAdapters.has(mName) && !refusedMembers.has(mName)
-              ? { params: shapes, ret: ft.ret, async: true as const }
-              : { params: shapes, ret: ft.ret },
+              ? { params: shapes, ret: methodRet, async: true as const }
+              : { params: shapes, ret: methodRet },
           );
         }
         // Overrides keep the inherited ABI exactly, so only non-override
@@ -11191,7 +11221,6 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
                     isJsSourceFile(ts.getSourceFileOfNode(member)) &&
                     !member.typeParameters?.nodes &&
                     !member.asteriskToken &&
-                    !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) &&
                     !bodyReadsArguments(member) &&
                     member.parameters.nodes.every((p) => !p.dotDotDotToken)
                   ) {
@@ -11205,9 +11234,6 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
                     const checked =
                       !declaration.typeParameters?.nodes &&
                       !declaration.asteriskToken &&
-                      !declaration.modifiers?.nodes.some(
-                        (m) => m.kind === ts.SyntaxKind.AsyncKeyword,
-                      ) &&
                       !bodyReadsArguments(declaration) &&
                       [...member.parameters.nodes, ...declaration.parameters.nodes].every(
                         (p) => !p.dotDotDotToken,

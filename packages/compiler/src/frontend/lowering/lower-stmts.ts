@@ -4989,6 +4989,15 @@ export function lowerBindingPattern(
             loc,
             el,
           );
+          // A read of a field an untyped delete can remove runs a prototype
+          // getter when the field is absent: the default's ternary mentions
+          // its operand twice (test + present arm), so evaluate it once, as
+          // JS's GetValue does.
+          if (el.initializer && !isSafeToRepeat(value)) {
+            const got = lowerer.declareHiddenLocal("%dget", value.type);
+            out.push({ kind: "varDecl", localId: got.id, init: value, loc });
+            value = { kind: "varRef", localId: got.id, type: value.type, loc };
+          }
         } else if (getF || setF) {
           value = lowerer.fieldGetExpr(
             {
@@ -8629,6 +8638,20 @@ export function lowerVarDecl(
           : isNodeModuleHandle(lowerer, decl.name))
       )
         g.type = DYN;
+    }
+    // An inferred module binding that stores a read of a field an untyped
+    // delete can remove holds the read's undefined arm, as an unannotated
+    // local does (a JavaScript file's unchecked binding took the
+    // checked-dynamic storage the widened-binding analysis gave it).
+    if (
+      !decl.type &&
+      !hasJsTypeAnnotation(decl) &&
+      raw.type.kind === "union" &&
+      lowerer.armTag(raw.type.unionId, UNDEFINED_T) >= 0 &&
+      typeEquals(lowerer.stripUndefinedArm(raw.type), g.type)
+    ) {
+      g.type = raw.type;
+      lowerer.runtimeOptionalGlobals.add(g);
     }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);
     refuseAssertionViewWrite(lowerer, decl);
@@ -14514,6 +14537,15 @@ function destructuringAssignInto(
               propLoc,
               prop,
             );
+            // A read of a field an untyped delete can remove runs a
+            // prototype getter when the field is absent: the default's
+            // ternary mentions its operand twice (test + present arm), so
+            // evaluate it once, as JS's GetValue does.
+            if (dflt && targetT && !isSafeToRepeat(v)) {
+              const got = lowerer.declareHiddenLocal("%dget", v.type);
+              out.push({ kind: "varDecl", localId: got.id, init: v, loc: propLoc });
+              v = { kind: "varRef", localId: got.id, type: v.type, loc: propLoc };
+            }
           } else if (getF || setF) {
             v = lowerer.fieldGetExpr(
               {

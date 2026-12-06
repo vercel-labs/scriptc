@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-field-delete-inferred-binding-ts/hidden.mjs",
+  "<repo>/tests/corpus/class-field-delete-inferred-binding-ts/main.ts"
+ ],
+ "diags": []
+}

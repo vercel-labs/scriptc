@@ -2185,6 +2185,19 @@ static SCR_TL ScrDyn *scr_warn_default = NULL;
 
 static bool scr_warnings_silenced(void);
 static void scr_warning_report(const ScrDyn *w);
+static void scr_warn_teardown(void);
+
+/* The warning registry owns `scr_warn_default` as soon as introspection or a
+ * program listener asks for it, not only once a listener is registered:
+ * arm its release here so a program that only inspects the default listener
+ * still passes the exit-time RC audit. */
+static SCR_TL bool scr_warn_cleanup_armed = false;
+
+static void scr_warn_arm_cleanup(void) {
+  if (scr_warn_cleanup_armed) return;
+  scr_warn_cleanup_armed = true;
+  scr_atexit(scr_warn_teardown);
+}
 
 static ScrDyn *scr_warning_default_thunk(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
   (void)clo;
@@ -2201,6 +2214,7 @@ static ScrDyn *scr_warning_default_listener(void) {
     ScrClosure *clo = scr_closure_new((void *)scr_warning_default_thunk, 0);
     scr_warn_default =
         scr_dyn_new_func(clo, scr_warning_default_thunk, 1, "(warning)", "onWarning");
+    scr_warn_arm_cleanup();
   }
   return scr_dyn_retain(scr_warn_default);
 }
@@ -2237,7 +2251,7 @@ void scr_process_on_warning(ScrDyn *fn) {
       abort();
     }
   }
-  if (scr_nwarn == 0) scr_atexit(scr_warn_teardown);
+  scr_warn_arm_cleanup();
   scr_warn_listeners[scr_nwarn++] = scr_dyn_retain(fn);
 }
 
@@ -4422,27 +4436,51 @@ static bool scr_process_native_event(const ScrStr *name) {
   return name->len == 10 && memcmp(name->data, "beforeExit", 10) == 0;
 }
 
+/* The length of Node's listener array. The bridge returns it as an island
+ * array handle, not a native dyn array; a helper that copied the elements
+ * natively (if one is ever added) answers SCR_DYN_ARR and is accepted too. */
+static size_t scr_process_island_length(ScrDyn *island) {
+  if (island->kind == SCR_DYN_ARR) return island->v.arr.len;
+  ScrDyn *length = scr_ni_get_str(island, "length", 6);
+  size_t count = 0;
+  if (length != NULL && length->kind == SCR_DYN_NUM && length->v.num > 0)
+    count = (size_t)length->v.num;
+  scr_dyn_release(length);
+  return count;
+}
+
+/* Element `at` of Node's listener array as a native value (+1), or NULL
+ * (with any exception pending). */
+static ScrDyn *scr_process_island_at(ScrDyn *island, size_t at) {
+  if (island->kind == SCR_DYN_ARR)
+    return at < island->v.arr.len ? scr_dyn_retain(island->v.arr.items[at]) : NULL;
+  ScrDyn *index = scr_dyn_new_num((double)at);
+  ScrDyn *value = scr_ni_get(island, index);
+  scr_dyn_release(index);
+  return value;
+}
+
 /* Signals and 'exit' keep id-only island entries in the native registry.
  * Node's process object holds those listener functions in the same relative
  * order; replace each id slot with its Node function. */
 static void scr_process_fill_island_listeners(ScrStr *name, ScrDyn *list) {
   if (list == NULL || list->kind != SCR_DYN_ARR) return;
   ScrDyn *island = NULL;
+  size_t length = 0;
   size_t at = 0;
   for (size_t i = 0; i < list->v.arr.len; i++) {
     ScrDyn *slot = list->v.arr.items[i];
     if (slot == NULL || slot->kind != SCR_DYN_UNDEF) continue;
-    if (island == NULL) island = scr_ni_process_listeners(name);
-    if (island == NULL || island->kind != SCR_DYN_ARR) break;
-    while (at < island->v.arr.len &&
-           (island->v.arr.items[at] == NULL ||
-            island->v.arr.items[at]->kind == SCR_DYN_UNDEF))
-      at++;
-    if (at >= island->v.arr.len) break;
-    ScrDyn *fn = island->v.arr.items[at++];
+    if (island == NULL) {
+      island = scr_ni_process_listeners(name);
+      if (island == NULL) break;
+      length = scr_process_island_length(island);
+    }
+    if (at >= length) break;
+    ScrDyn *fn = scr_process_island_at(island, at++);
     if (fn == NULL) break;
     scr_dyn_release(slot);
-    list->v.arr.items[i] = scr_dyn_retain(fn);
+    list->v.arr.items[i] = fn; /* the +1 moves into the array */
   }
   scr_dyn_release(island);
 }

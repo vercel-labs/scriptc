@@ -2823,17 +2823,25 @@ static ScrDyn *scr_ev_exit_value(ScrClosure *cb) {
   return scr_dyn_new_func(scr_closure_retain(cb), scr_ev_exit_value_call, 0, "()", NULL);
 }
 
+/* The finalization registry's own 'exit' listener, which the introspection
+ * members hide. An island listener also has a NULL callback, and the
+ * finalization callback is NULL until that registry registers; the island id
+ * is the sentinel that tells them apart. */
+static bool scr_ev_exit_internal(size_t i) {
+  return scr_exit_ls[i].island == 0 && scr_exit_ls[i].cb == scr_fin_exit_cb;
+}
+
 static size_t scr_ev_exit_count(void) {
   size_t count = 0;
   for (size_t i = 0; i < scr_exit_n; i++)
-    if (scr_exit_ls[i].cb != scr_fin_exit_cb) count++;
+    if (!scr_ev_exit_internal(i)) count++;
   return count;
 }
 
 static ScrDyn *scr_ev_exit_listeners(void) {
   ScrDyn *out = scr_dyn_new_arr();
   for (size_t i = 0; i < scr_exit_n; i++) {
-    if (scr_exit_ls[i].cb == scr_fin_exit_cb) continue;
+    if (scr_ev_exit_internal(i)) continue;
     // An island listener keeps only its id here; the dispatcher fills this
     // placeholder from Node's own list (scr_process_fill_island_listeners).
     if (scr_exit_ls[i].cb == NULL) {
@@ -2868,8 +2876,8 @@ static ScrDyn *scr_ev_bx_listeners(void) {
  * here would leave its owner holding a dangling pointer. */
 static void scr_ev_exit_remove_all(void) {
   for (size_t i = scr_exit_n; i-- > 0;) {
-    if (scr_exit_ls[i].cb == NULL || scr_exit_ls[i].cb == scr_fin_exit_cb) continue;
-    scr_closure_release(scr_exit_ls[i].cb);
+    if (scr_ev_exit_internal(i)) continue;
+    scr_closure_release(scr_exit_ls[i].cb); /* NULL-tolerant: an island entry */
     memmove(scr_exit_ls + i, scr_exit_ls + i + 1, (scr_exit_n - i - 1) * sizeof *scr_exit_ls);
     scr_exit_n--;
   }

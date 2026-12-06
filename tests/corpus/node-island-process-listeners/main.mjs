@@ -49,3 +49,14 @@ console.log(
   process.listenerCount("SIGUSR2"),
   process.listeners("SIGUSR2").length,
 );
+
+// A no-argument removal also clears the bridge's own tracking hooks. An
+// island listener added afterwards must still reach the native registry;
+// an 'exit' listener proves it without Node's own signal-after-removeAll
+// quirk. The island entry has a NULL callback and the finalization callback
+// is unset, so this also pins the distinct sentinel: it must be counted,
+// listed, and run at exit.
+process.removeAllListeners();
+island("listenExit", "island-exit");
+const exits = process.listeners("exit");
+console.log("exit", process.listenerCount("exit"), exits.length, typeof exits[0]);

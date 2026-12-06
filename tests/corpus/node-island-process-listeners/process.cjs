@@ -20,3 +20,7 @@ exports.unlisten = (signal, label) => {
 };
 
 exports.listener = (label) => listener(label);
+
+exports.listenExit = (label) => {
+  process.on("exit", () => console.log(`island exit ${label}`));
+};

@@ -4777,8 +4777,22 @@ function canBeNonUnitFalsy(type: ts.Type): boolean {
 function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
   let expr = node;
   for (;;) {
-    while (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr))
+    if (
+      ts.isParenthesizedExpression(expr) ||
+      ts.isNonNullExpression(expr) ||
+      ts.isAsExpression(expr) ||
+      ts.isTypeAssertion(expr) ||
+      ts.isSatisfiesExpression(expr)
+    ) {
       expr = expr.expression;
+      continue;
+    }
+    // A comma expression's value is its RIGHT operand; the left runs for its
+    // effects only, so the binding the folded value comes from is the right.
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      expr = expr.right;
+      continue;
+    }
     if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
       expr = expr.operand;
       continue;

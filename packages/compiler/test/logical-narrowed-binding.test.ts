@@ -65,6 +65,31 @@ console.log(zero && check());
   expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
 });
 
+test("a comma expression does not hide a writable binding's literal", async () => {
+  const result = await compileSource(`
+let ok = false;
+const state = {
+  arm(): number {
+    ok = true;
+    return 0;
+  },
+};
+function side(): number {
+  return 1;
+}
+function check(): string {
+  console.log("check ran");
+  return "yes";
+}
+state.arm();
+console.log((side(), ok) && check());
+`);
+  // The comma's value is `ok`, whose flow type is the checker's stale
+  // `false`; the callback made it true, so the pair must not fold.
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
+});
+
 test("a declared all-falsy type lowers through its union", async () => {
   const result = await compileSource(`
 let missing: null | undefined = null;

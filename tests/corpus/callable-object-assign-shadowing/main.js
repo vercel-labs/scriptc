@@ -1,0 +1,13 @@
+const toolkit = (value) => value;
+const helpers = { bind(target) { return `bound:${typeof target}`; }, throttle(value) { return value * 2; } };
+Object.assign(toolkit, helpers);
+const view = /** @type {any} */ (toolkit);
+console.log(typeof view, view(3));
+console.log(Object.getOwnPropertyNames(view).join(","));
+console.log(Object.keys(view).join(","));
+console.log(view.throttle(4));
+const forwarder = (value) => value;
+Object.assign(forwarder, { call(receiver) { return `own call ${receiver}`; }, apply: 7, bind: "data" });
+const fview = /** @type {any} */ (forwarder);
+console.log(Object.getOwnPropertyNames(fview).join(","));
+console.log(fview(5));

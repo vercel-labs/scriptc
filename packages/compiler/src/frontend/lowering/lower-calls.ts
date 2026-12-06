@@ -64,7 +64,14 @@ import { lowerUnionSearchMethodCall } from "./union-receiver-methods.js";
 /** Dispatch source calls, builtin members and receiver-specific operations.
  * Signature collection, argument completion and function bodies have their
  * own owners; this module selects the applicable call path. */
-import { dynUndefinedExpr, nodeThrowExpr, countedFor, numLit, varRef } from "../../ir/build.js";
+import {
+  dynUndefinedExpr,
+  nodeThrowExpr,
+  countedFor,
+  numLit,
+  strLit,
+  varRef,
+} from "../../ir/build.js";
 import { noLoweringDiag } from "../../diagnostics/diagnostic.js";
 import { lowerBuiltinCall } from "./builtin-calls.js";
 import { threadsImportOf } from "../threads-import.js";
@@ -874,6 +881,140 @@ const REFLECT_BUILTIN_MEMBERS: ReadonlySet<string> = new Set([
   "set",
   "setPrototypeOf",
 ]);
+
+/** `obj[key](args)` where `obj` is an instance of a compiler-owned class
+ * with a `%call` field (the chalk shim's style chains): Node reads the
+ * member, then calls it with `obj` as the receiver. The member read runs
+ * through the class's checked-dynamic key table, so a STYLE property
+ * answers another instance of the class — callable through its `%call`
+ * field. Any other member value (a method value, for example) falls back
+ * to the checked-dynamic call, which is what it lowered to before. The
+ * arguments evaluate once, after the read and before the callable test,
+ * matching Node's CallExpression order. */
+function lowerComputedCallableClassMemberCall(
+  lowerer: Lowerer,
+  expr: ts.CallExpression,
+  access: ts.ElementAccessExpression,
+  receiver: IrExpr,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (receiver.type.kind !== "object") return null;
+  const objectType = receiver.type;
+  const stmts: IrStmt[] = [];
+  const savedReceiver = lowerer.declareHiddenLocal("%callableReceiver", DYN);
+  stmts.push({
+    kind: "varDecl",
+    localId: savedReceiver.id,
+    init: lowerer.coerceToExpected(receiver, DYN),
+    loc,
+  });
+  const key = lowerer.lowerExprExpecting(access.argumentExpression, DYN);
+  const savedMember = lowerer.declareHiddenLocal("%callableMember", DYN);
+  stmts.push({
+    kind: "varDecl",
+    localId: savedMember.id,
+    init: {
+      kind: "dynKeyGet",
+      value: varRef(savedReceiver.id, DYN, loc),
+      key,
+      type: DYN,
+      loc,
+    },
+    loc,
+  });
+  const argumentLocals: IrExpr[] = [];
+  for (const argument of expr.arguments.nodes) {
+    if (ts.isSpreadElement(argument)) return null;
+    const value = lowerer.lowerExpr(argument);
+    const saved = lowerer.declareHiddenLocal("%callableArg", value.type);
+    stmts.push({ kind: "varDecl", localId: saved.id, init: value, loc });
+    argumentLocals.push(varRef(saved.id, value.type, loc));
+  }
+  const member = varRef(savedMember.id, DYN, loc);
+  const boxedArguments = (): IrExpr[] =>
+    argumentLocals.map((argument) => lowerer.coerceToExpected(argument, DYN));
+  const dynamicCall: IrExpr = {
+    kind: "dynCall",
+    callee: member,
+    // A method value answers through its receiver (`this`), as the source
+    // call spells it: `chalk[name](...)` runs the member with chalk as
+    // `this`.
+    receiver: varRef(savedReceiver.id, DYN, loc),
+    calleeName: v8CalleeText(access),
+    args: boxedArguments(),
+    type: DYN,
+    loc,
+  };
+  // The receiver's class and its bases with a `%call` field: a style
+  // getter answers the class its signature names (the shim's
+  // ChalkInstance) even when the instance is a subclass (`new Chalk()`),
+  // so the capsule test walks the hierarchy.
+  const callableClasses: string[] = [];
+  for (
+    let info: ClassInfo | null | undefined = lowerer.classes.get(objectType.className);
+    info;
+    info = info.base
+  ) {
+    if (info.fields.get("%call")?.kind === "func") callableClasses.push(info.def.name);
+  }
+  let result: IrExpr = dynamicCall;
+  for (const className of callableClasses) {
+    const classType: IrType = { kind: "object", className };
+    const checked = lowerer.coerceToExpected(member, classType);
+    const callField = lowerer.hybridCallUnwrap(checked);
+    const callType = callField.type.kind === "func" ? callField.type.ret : DYN;
+    const memberCall: IrExpr = {
+      kind: "callValue",
+      callee: callField,
+      args: [{ kind: "dynArrLit", elems: boxedArguments(), type: DYN, loc }],
+      type: callType,
+      loc,
+    };
+    result = {
+      kind: "ternary",
+      cond: {
+        kind: "libCall",
+        fn: "dyn.typedRefIs",
+        args: [member, strLit(typeKey(classType), loc)],
+        type: BOOL,
+        loc,
+      },
+      then: lowerer.coerceToExpected(memberCall, DYN),
+      else_: result,
+      type: DYN,
+      loc,
+    };
+  }
+  return { kind: "seqExpr", stmts, result, type: DYN, loc };
+}
+
+/** The `%call` closure of a function-with-properties hybrid value: an
+ * object with a `%call` field (a callable class instance) or the RECORD
+ * `mapCallableIntersection` interns for `F & { prop }`. Null for every
+ * other value. */
+function callableHybridClosure(lowerer: Lowerer, value: IrExpr): IrExpr | null {
+  if (value.type.kind === "object") {
+    const closure = lowerer.hybridCallUnwrap(value);
+    return closure === value ? null : closure;
+  }
+  if (value.type.kind === "record") {
+    const shape = lowerer.shapes.get(value.type.shapeId);
+    const call = shape?.fields.find(
+      (field) => field.name === "%call" && field.type.kind === "func",
+    );
+    if (call) {
+      return {
+        kind: "recordGet",
+        obj: value,
+        shapeId: value.type.shapeId,
+        field: "%call",
+        type: call.type,
+        loc: value.loc,
+      };
+    }
+  }
+  return null;
+}
 
 function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   refuseOwnCallPrototype(lowerer, expr);
@@ -1763,6 +1904,17 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     lowerer.fenceStaticHeadersMember(access, "call");
     lowerer.fenceStaticReadableStreamMember(access, "call");
     const source = tryLowerExpression(lowerer, access.expression);
+    const keyNode = access.argumentExpression;
+    if (
+      source?.type.kind === "object" &&
+      lowerer.mapTypeOf(lowerer.typeOf(keyNode))?.kind !== "symbol"
+    ) {
+      const info = lowerer.classes.get(source.type.className);
+      if (info?.fields.get("%call")?.kind === "func") {
+        const callable = lowerComputedCallableClassMemberCall(lowerer, expr, access, source, loc);
+        if (callable !== null) return callable;
+      }
+    }
     if (
       source &&
       (source.type.kind === "dyn" ||
@@ -2651,6 +2803,25 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           type: DYN,
           loc: locOf(expr),
         };
+      }
+    }
+    // A class field holding a function-with-properties hybrid
+    // (`this.throttledLog = throttle(...)`): the stored record is callable
+    // through its `%call` slot.
+    {
+      const field = lowerer.fieldTarget(expr.expression);
+      if (field !== null && field.container !== "accessor") {
+        const value = lowerer.fieldGetExpr(field, locOf(expr.expression), expr.expression);
+        const closure = callableHybridClosure(lowerer, value);
+        if (closure !== null) return lowerCallThroughValue(lowerer, expr, closure, locOf(expr));
+        if (
+          value.type.kind === "func" ||
+          value.type.kind === "dyn" ||
+          (value.type.kind === "union" &&
+            (lowerer.unions.get(value.type.unionId)?.arms ?? []).some((arm) => arm.kind === "func"))
+        ) {
+          return lowerCallThroughValue(lowerer, expr, value, locOf(expr));
+        }
       }
     }
     // A method call rooted at an initializer-less ambient `declare

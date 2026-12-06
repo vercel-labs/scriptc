@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, expect, test } from "vitest";
 import {
@@ -287,12 +287,35 @@ const elfPacks = readdirSync(join(repoRoot, "packages"))
   .filter((root) => existsSync(join(root, "runtime-pack.json")));
 
 test.skipIf(elfPacks.length === 0)(
-  "every object of the built ELF runtime packs ends its unwind table with the tail function",
+  "release and speed ELF runtime objects hold no unwind table, and every other object ends its table with the tail function",
   async () => {
     for (const root of elfPacks) {
-      const problems = await unwindTailProblemsUnder(join(root, "artifacts"));
+      const artifacts = join(root, "artifacts");
+      for (const flavor of ["release", "speed"]) {
+        const runtime = join(artifacts, flavor, "runtime");
+        if (!existsSync(runtime)) continue;
+        for (const object of objectFiles(runtime)) {
+          const rel = relative(artifacts, object).replaceAll("\\", "/");
+          expect(describeUnwindTable(readFileSync(object)), `${root}/${rel}`).toBeNull();
+        }
+      }
+      // Dev and library flavors keep the tables, and every object that has
+      // one ends it with the unwind tail function.
+      const problems = (await unwindTailProblemsUnder(artifacts)).filter(
+        (problem) => !/^(release|speed)\//.test(problem),
+      );
       expect(problems.slice(0, 20), `${root}: ${problems.length} objects`).toEqual([]);
     }
   },
   120_000,
 );
+
+function objectFiles(directory: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) out.push(...objectFiles(path));
+    else if (entry.name.endsWith(".o")) out.push(path);
+  }
+  return out;
+}

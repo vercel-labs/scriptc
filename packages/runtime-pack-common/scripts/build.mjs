@@ -95,6 +95,13 @@ async function build() {
   const compilerArgs = config.compilerArgs ?? [];
   const archiver = process.env.AR ?? config.archiver ?? "ar";
   const archiverArgs = config.archiverArgs ?? [];
+  const objcopy = process.env.OBJCOPY ?? config.objcopy ?? "llvm-objcopy";
+  // Zig's C driver emits .eh_frame even with -fno-asynchronous-unwind-tables
+  // (it keeps the CIE and FDEs for its own use), so release and speed ELF
+  // objects drop the table after the compile instead.
+  const stripUnwindTables = async (object) => {
+    await run(objcopy, ["--remove-section=.eh_frame", "--remove-section=.eh_frame_hdr", object]);
+  };
   // Optional hardening flags follow what this compiler accepts.
   const hardeningSupport = await probeHardeningSupport({
     compiler,
@@ -162,7 +169,7 @@ async function build() {
     const bytes = await readFile(object);
     if (moveUnwindTailLast(bytes)) await writeFile(object, bytes);
   };
-  const compile = async (source, output, flags) => {
+  const compile = async (source, output, flags, unwindTail = true) => {
     await mkdir(dirname(output), { recursive: true });
     // Zig emits DWARF by default even for optimized C. Packaged runtime
     // objects omit source debug payload, matching clang's default; the
@@ -170,7 +177,7 @@ async function build() {
     await run(compiler, [
       ...compilerArgs,
       ...sourcePathFlags,
-      ...unwindTailFlags,
+      ...(unwindTail ? unwindTailFlags : []),
       ...flags,
       "-g0",
       "-c",
@@ -178,7 +185,7 @@ async function build() {
       "-o",
       output,
     ]);
-    await endUnwindTable(output);
+    if (unwindTail) await endUnwindTable(output);
   };
   // Speed-flavor executable units are emitted through the host LLVM helper
   // (runtime-unit.mjs), which promotes their local symbols and applies the
@@ -457,15 +464,26 @@ async function build() {
     ];
     for (const [flavor, flavorSpec] of flavorPlan) {
       process.stdout.write(`building ${packageManifest.name} ${flavor} runtime\n`);
+      // Release and speed ELF runtime objects carry no asynchronous unwind
+      // tables: an Error's backtrace shows the program's own frames, which
+      // the program object describes, and the runtime frames below them are
+      // internal. Dropping the runtime FDEs removes .eh_frame and
+      // .eh_frame_hdr from every executable. Dev and library flavors keep
+      // the tables: a debugger and an app linking the archive may unwind
+      // through them.
+      const dropUnwindTables =
+        (flavor === "release" || flavor === "speed") && matrix.target.object_format === "elf";
+      const unwindTables = !dropUnwindTables;
       // Zig emits DWARF by default, including descriptions of functions
       // removed by section GC. Release packs must opt out explicitly.
       // Zig keeps frame pointers by default; Linux release (and speed) units
-      // drop them (unwinding still uses .eh_frame), which measurably speeds
-      // the small hot runtime leaves. Dev flavors keep them.
+      // drop them, which measurably speeds the small hot runtime leaves.
+      // Dev flavors keep frame pointers.
       const debugFlags =
         flavor.endsWith("release") || flavor === "speed"
           ? [
               "-g0",
+              ...(unwindTables ? [] : ["-fno-asynchronous-unwind-tables"]),
               ...(flavor === "speed" ? speedRuntimeAlignment : []),
               ...(config.platform === "linux" ? ["-fomit-frame-pointer"] : []),
             ]
@@ -563,7 +581,7 @@ async function build() {
                   run(compiler, [
                     ...compilerArgs,
                     ...sourcePathFlags,
-                    ...unwindTailFlags,
+                    ...(unwindTables ? unwindTailFlags : []),
                     ...unitFlags,
                     "-g0",
                     ...(speedProfile === null ? [] : ["-Xclang", "-disable-llvm-passes"]),
@@ -586,11 +604,13 @@ async function build() {
                   ),
               }))
             ) {
-              await endUnwindTable(output);
+              if (unwindTables) await endUnwindTable(output);
+              else await stripUnwindTables(output);
               if (unitBuild.profile !== undefined) profileMatches.push(unitBuild.profile);
               for (const name of unitBuild.functions ?? []) profiledFunctions.add(name);
             } else {
-              await compile(join(runtimeSrc, unit.source), output, unitFlags);
+              await compile(join(runtimeSrc, unit.source), output, unitFlags, unwindTables);
+              if (dropUnwindTables) await stripUnwindTables(output);
             }
             const built = {
               id: variant.id,
@@ -856,7 +876,12 @@ async function build() {
       stagedOutputRoot,
       runtimeForbiddenStrings(config.forbiddenArtifactStrings),
     );
-    if (unwindTailFlags.length > 0) await assertUnwindTails(stagedOutputRoot);
+    if (unwindTailFlags.length > 0) {
+      for (const [flavor] of flavorPlan) {
+        if (flavor === "release" || flavor === "speed") continue;
+        await assertUnwindTails(join(stagedOutputRoot, flavor));
+      }
+    }
     const archiveSpecs = new Map(matrix.archives.map((entry) => [entry.id, entry]));
     const licensed = [
       [join(runtimeRoot, "LICENSE"), "artifacts/licenses/scriptc-runtime.txt", "Apache-2.0"],

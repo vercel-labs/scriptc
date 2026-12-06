@@ -5072,7 +5072,8 @@ export function collectClassShapeInner(
                       (id) => lowerer.unions.get(id),
                     ))))
           ) {
-            returnAdapters.set(mName, { params: [...shapes], ret: ft.ret, async: ownAsync });
+            if (!returnAdapters.has(mName))
+              returnAdapters.set(mName, { params: [...shapes], ret: ft.ret, async: ownAsync });
             shapes.splice(0, shapes.length, ...overridden.sig.params);
             ft.ret = overridden.sig.ret;
             if (overridden.sig.async === true) thunkAsyncSlot(overridden, mName);
@@ -11256,6 +11257,8 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
   };
   for (const file of files) ts.walkPreorder(file, visit);
   for (const member of lowerer.checkedVirtualJsMethods) {
+    if (member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true)
+      lowerer.checkedVirtualJsValueReturns.add(member);
     const scan = (node: ts.Node): void => {
       if (node !== member && ts.isFunctionLike(node)) return;
       if (ts.isReturnStatement(node) && node.expression)

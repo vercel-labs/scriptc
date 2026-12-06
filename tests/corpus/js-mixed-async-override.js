@@ -17,6 +17,12 @@ class SyncSub extends Base {
     return "sync-sub";
   }
 }
+class VoidBase {
+  execute() {}
+}
+class AsyncVoidSub extends VoidBase {
+  async execute() {}
+}
 async function main() {
   const asyncInst = new AsyncSub();
   const asyncResult = asyncInst.execute();
@@ -30,5 +36,11 @@ async function main() {
   console.log(await poly.execute());
   const polySync = true ? new SyncSub() : new Base();
   console.log(polySync.execute());
+  const asyncVoidResult = new AsyncVoidSub().execute();
+  console.log(asyncVoidResult instanceof Promise);
+  await asyncVoidResult;
+  console.log("async-void-settled");
+  const polyVoid = true ? new AsyncVoidSub() : new VoidBase();
+  console.log(polyVoid.execute() instanceof Promise);
 }
 main();

@@ -485,8 +485,19 @@ test.for([
   ["const value = alias; export function read() { return value; }", null],
   ["class Box { static value = first; } export function read() { return 1; }", null],
   ["class Box { [alias] = 1; } export function read() { return 1; }", null],
+  // A namespace member read lowers to the exporter's live binding, so the
+  // exact initialization rule admits it and the lowering checks the read
+  // (Node's TDZ ReferenceError) like any other cycle reference.
   [
     'import * as whole from "./main.ts"; const value = whole.first; export function read() { return value; }',
+    null,
+  ],
+  [
+    'import * as whole from "./main.ts"; const value = whole; export function read() { return value; }',
+    "the namespace import 'whole'",
+  ],
+  [
+    'import * as whole from "./main.ts"; const value = whole["first"]; export function read() { return value; }',
     "the namespace import 'whole'",
   ],
   ["export default first + 1; export function read() { return 1; }", "default export expression"],

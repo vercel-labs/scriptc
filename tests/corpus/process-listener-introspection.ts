@@ -37,6 +37,27 @@ console.log(
 process.removeAllListeners("unhandledRejection");
 console.log("rejection after", process.listenerCount("unhandledRejection"));
 
+// Node's default 'warning' listener: present at startup, first in the list,
+// removable by identity, and not restored by a later registration.
+const warningDefaults = process.listeners("warning");
+console.log(
+  "warning default",
+  process.listenerCount("warning"),
+  warningDefaults.length,
+  typeof warningDefaults[0],
+);
+process.removeListener("warning", warningDefaults[0] as (warning: Error) => void);
+console.log("warning removed", process.listenerCount("warning"), process.listeners("warning").length);
+const onWarning = (): void => {};
+process.on("warning", onWarning);
+console.log(
+  "warning readded",
+  process.listenerCount("warning"),
+  process.listeners("warning")[0] === onWarning,
+);
+process.removeAllListeners("warning");
+console.log("warning all", process.listenerCount("warning"));
+
 console.log("unknown", process.listenerCount("nope"), process.listeners("nope").length);
 process.removeAllListeners();
 console.log("all", process.listenerCount("warning"));

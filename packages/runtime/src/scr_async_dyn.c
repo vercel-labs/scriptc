@@ -2173,6 +2173,38 @@ static SCR_TL size_t scr_nwarn = 0, scr_warn_cap = 0;
 
 static void scr_emit_leak_warning(ScrDyn *type, double count, ScrDyn *emitter, ScrStr *message);
 
+/* Node installs one default 'warning' listener at startup (onWarning): it
+ * prints the report, listeners('warning') answers it, and removing it
+ * silences the default output for the rest of the process. Model it as an
+ * implicit first entry, so a program that never touches warnings pays for
+ * no listener object; NODE_NO_WARNINGS=1 leaves it out, as Node does.
+ * `scr_warn_default` is the one function value listeners() answers (+1
+ * held), so identity comparisons and off() behave like Node's. */
+static SCR_TL bool scr_warn_default_removed = false;
+static SCR_TL ScrDyn *scr_warn_default = NULL;
+
+static bool scr_warnings_silenced(void);
+static void scr_warning_report(const ScrDyn *w);
+
+static ScrDyn *scr_warning_default_thunk(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  if (argc > 0 && args[0] != NULL) scr_warning_report(args[0]);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static bool scr_warning_default_present(void) {
+  return !scr_warn_default_removed && !scr_warnings_silenced();
+}
+
+static ScrDyn *scr_warning_default_listener(void) {
+  if (scr_warn_default == NULL) {
+    ScrClosure *clo = scr_closure_new((void *)scr_warning_default_thunk, 0);
+    scr_warn_default =
+        scr_dyn_new_func(clo, scr_warning_default_thunk, 1, "(warning)", "onWarning");
+  }
+  return scr_dyn_retain(scr_warn_default);
+}
+
 #ifdef SCR_WARNING_REPLACE
 /* The program's process.emitWarning replacement, or NULL while the
  * property holds Node's own function (defined below). */
@@ -2184,6 +2216,8 @@ static void scr_warn_teardown(void) {
   free(scr_warn_listeners);
   scr_warn_listeners = NULL;
   scr_nwarn = scr_warn_cap = 0;
+  scr_dyn_release(scr_warn_default);
+  scr_warn_default = NULL;
 }
 
 void scr_process_on_warning(ScrDyn *fn) {
@@ -2209,6 +2243,17 @@ void scr_process_on_warning(ScrDyn *fn) {
 
 void scr_process_off_warning(ScrDyn *fn) {
   if (scr_pe_listen(3, "warning", fn)) return;
+  if (scr_warning_default_present()) {
+    ScrDyn *def = scr_warning_default_listener();
+    bool same = scr_dyn_strict_eq(def, fn);
+    scr_dyn_release(def);
+    if (same) {
+      // Node's onWarning is gone for good: no later registration brings it
+      // back (a fresh process.on('warning') adds the program's listener only).
+      scr_warn_default_removed = true;
+      return;
+    }
+  }
   for (size_t i = 0; i < scr_nwarn; i++) {
     ScrDyn *l = scr_warn_listeners[i];
     bool same = l == fn || (l->kind == SCR_DYN_FUNC && fn->kind == SCR_DYN_FUNC &&
@@ -2323,36 +2368,14 @@ static bool scr_warning_is_deprecation(const ScrDyn *w) {
  * assignment at run time changes nothing here, as in Node. */
 static bool scr_warnings_silenced(void) { return scr_env_no_warnings(); }
 
-/* The default stderr report + dispatch over a built warning dyn node.
- * Borrowed. A listener throw propagates (the dc publish stance). */
-static void scr_warning_dispatch(ScrDyn *w) {
-#ifdef SCR_NODE_ISLANDS
-  /* Node's `process` holds the listeners, Node's own report first among
-   * them: it prints what the report below prints, under the same rule for
-   * deprecations (process.noDeprecation, which the emit carries over). */
-  if (scr_pe_node) {
-    /* The V8 error the warning crosses as holds its name, message and
-     * stack; the report also prints its code and its detail. */
-    ScrDyn *code = scr_warning_field(w, "code", 4);
-    ScrDyn *detail = scr_exc_pending() ? NULL : scr_warning_field(w, "detail", 6);
-    if (!scr_exc_pending())
-      (void)scr_ni_warning(w, code, detail,
-                           scr_warning_is_deprecation(w) && scr_process_deprecation_flag_on(0),
-                           scr_process_deprecation_flag_on(3) != 0,
-                           scr_process_deprecation_flag_on(2) != 0);
-    scr_dyn_release(code);
-    scr_dyn_release(detail);
-    return;
-  }
-#endif
-  /* "(node:pid) [CODE] Name: message" + "\n<detail>" — Node's
-   * onWarning report, written as ONE console.error line (so the global
-   * console's group indentation applies to each of its lines). Node
-   * registers that listener at startup, so it runs before the program's,
-   * and skips deprecations while process.noDeprecation is set. */
+/* The body of Node's startup 'warning' listener: "(node:pid) [CODE] Name:
+ * message" + "\n<detail>", written as ONE console.error line (so the global
+ * console's group indentation applies to each of its lines), with Node's
+ * one-time trace hint. Deprecations are skipped while process.noDeprecation
+ * is set. */
+static void scr_warning_report(const ScrDyn *w) {
   bool deprecation = scr_warning_is_deprecation(w);
-  if (deprecation && scr_process_deprecation_flag_on(0)) goto listeners;
-  if (scr_warnings_silenced()) goto listeners;
+  if (deprecation && scr_process_deprecation_flag_on(0)) return;
   ScrStr *name = scr_warning_name(w);
   /* process.traceProcessWarnings / process.traceDeprecation: the report
    * prints the warning's own stack instead of the one-line heading (Node's
@@ -2414,6 +2437,37 @@ static void scr_warning_dispatch(ScrDyn *w) {
   line.v.s = scr_jb_finish(&report);
   scr_console_error(1, &line);
   scr_str_release(line.v.s);
+}
+
+/* Dispatch over a built warning dyn node: Node's startup report first (its
+ * default listener), then the program's listeners. Borrowed. A listener
+ * throw propagates (the dc publish stance). */
+static void scr_warning_dispatch(ScrDyn *w) {
+#ifdef SCR_NODE_ISLANDS
+  /* Node's `process` holds the listeners, Node's own report first among
+   * them: it prints what the report below prints, under the same rule for
+   * deprecations (process.noDeprecation, which the emit carries over). */
+  if (scr_pe_node) {
+    /* The V8 error the warning crosses as holds its name, message and
+     * stack; the report also prints its code and its detail. */
+    ScrDyn *code = scr_warning_field(w, "code", 4);
+    ScrDyn *detail = scr_exc_pending() ? NULL : scr_warning_field(w, "detail", 6);
+    if (!scr_exc_pending())
+      (void)scr_ni_warning(w, code, detail,
+                           scr_warning_is_deprecation(w) && scr_process_deprecation_flag_on(0),
+                           scr_process_deprecation_flag_on(3) != 0,
+                           scr_process_deprecation_flag_on(2) != 0);
+    scr_dyn_release(code);
+    scr_dyn_release(detail);
+    return;
+  }
+#endif
+  /* Node's startup listener runs before the program's, and is skipped once
+   * removed; NODE_NO_WARNINGS leaves it out entirely. */
+  if (scr_warning_default_present()) {
+    scr_warning_report(w);
+    if (scr_exc_pending()) return;
+  }
 listeners:
   SCR_PE_ENTER();
   for (size_t i = 0; i < scr_nwarn; i++) {
@@ -2463,6 +2517,15 @@ static void scr_pe_move_all(void) {
   scr_pe_move(&scr_urj_listeners, &scr_nurj, &scr_urj_cap, "unhandledRejection", front);
   scr_pe_move(&scr_rjh_listeners, &scr_nrjh, &scr_rjh_cap, "rejectionHandled", front);
   scr_pe_move(&scr_mr_listeners, &scr_nmr, &scr_mr_cap, "multipleResolves", front);
+  /* Node brings its own startup 'warning' listener. A program that removed
+   * the runtime's default, or runs with warnings silenced, does not get it
+   * back when Node loads; remove Node's before the program's listeners move
+   * onto it. */
+  if (scr_warn_default_removed || scr_warnings_silenced()) {
+    ScrStr *warning = scr_str_new("warning", 7);
+    scr_ni_process_remove_all_listeners(warning);
+    scr_str_release(warning);
+  }
   ScrDyn **warn = scr_warn_listeners;
   size_t nwarn = scr_nwarn;
   scr_warn_listeners = NULL;
@@ -4275,16 +4338,20 @@ ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
   if (scr_pd_name(name, "multipleResolves"))
     return scr_pd_rejection_array(scr_mr_listeners, scr_nmr);
   ScrDyn *out = scr_dyn_new_arr();
-  if (scr_pd_name(name, "warning"))
+  if (scr_pd_name(name, "warning")) {
+    // Node's startup listener is first, before the program's.
+    if (scr_warning_default_present()) scr_dyn_arr_push(out, scr_warning_default_listener());
     for (size_t i = 0; i < scr_nwarn; i++)
       scr_dyn_arr_push(out, scr_dyn_retain(scr_warn_listeners[i]));
+  }
   return out;
 }
 
 double scr_process_dyn_listener_count(ScrStr *name) {
   size_t registry;
   if (scr_pd_uncaught(name, &registry)) return (double)scr_uncaught_n[registry];
-  if (scr_pd_name(name, "warning")) return (double)scr_nwarn;
+  if (scr_pd_name(name, "warning"))
+    return (double)scr_nwarn + (scr_warning_default_present() ? 1 : 0);
   return scr_pd_rejection_count(name);
 }
 
@@ -4313,6 +4380,8 @@ void scr_process_dyn_remove_all(ScrStr *name) {
   if (scr_pd_name(name, "warning")) {
     for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
     scr_nwarn = 0;
+    // Removing every listener removes Node's startup one for good.
+    scr_warn_default_removed = true;
   }
 }
 
@@ -4329,6 +4398,7 @@ void scr_process_dyn_remove_everything(void) {
   scr_multiple_resolves_fn = NULL;
   for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
   scr_nwarn = 0;
+  scr_warn_default_removed = true;
 }
 
 /* ── process listeners/listenerCount/removeAllListeners ────────────────

@@ -44,6 +44,13 @@ export function collectClassMethodMutations(
   files: readonly ts.SourceFile[],
 ): void {
   const methods = new Set<string>();
+  /** Method names declared by classes of unchecked JavaScript files: a write
+   * of a function to one of them can shadow that class's method, so the
+   * write paths classify it as a method write. They do not join `methods`:
+   * these files are outside the native-call proof, and promoting every name
+   * they declare would make unrelated typed reads and unknown-key writes
+   * observe them program-wide. */
+  const shadowableNames = new Set<string>();
   const arrowFields = new Set<string>();
   const receiverFields = new Set<string>();
   const computedWrites: {
@@ -340,7 +347,13 @@ export function collectClassMethodMutations(
     receiver?: ts.Expression,
     target?: ts.ElementAccessExpression,
   ): void => {
-    if (receiver && target && methods.has(name) && name !== "prototype" && name !== "__proto__") {
+    if (
+      receiver &&
+      target &&
+      (methods.has(name) || shadowableNames.has(name)) &&
+      name !== "prototype" &&
+      name !== "__proto__"
+    ) {
       receiverFields.add(name);
       keyedWrites.push({ name, receiver, target, site });
     } else markName(name, site);
@@ -379,7 +392,11 @@ export function collectClassMethodMutations(
       const name = target.name.text;
       // A named write to a method name is judged by the written property's
       // type once types are prefetched (see propertyWrites below).
-      if (methods.has(name) && name !== "prototype" && name !== "__proto__") {
+      if (
+        (methods.has(name) || shadowableNames.has(name)) &&
+        name !== "prototype" &&
+        name !== "__proto__"
+      ) {
         if (!arrow) receiverFields.add(name);
         propertyWrites.push({ target, site });
       } else markName(name, site, arrow);
@@ -413,15 +430,13 @@ export function collectClassMethodMutations(
       // native-call proof does not cover the file.
       if (
         untypedFile &&
-        (ts.isMethodDeclaration(node) ||
-          ts.isGetAccessorDeclaration(node) ||
-          ts.isSetAccessorDeclaration(node)) &&
+        ts.isMethodDeclaration(node) &&
         (ts.isClassDeclaration(node.parent) || ts.isClassExpression(node.parent)) &&
         (ts.isIdentifier(node.name) ||
           ts.isStringLiteralLike(node.name) ||
           ts.isNumericLiteral(node.name))
       )
-        methods.add(node.name.text);
+        shadowableNames.add(node.name.text);
       if (
         (ts.isPropertyDeclaration(node) ||
           ts.isPropertyAssignment(node) ||
@@ -692,19 +707,13 @@ export function collectClassMethodMutations(
     }
     return undefined;
   };
-  /** The method-like names the class declares itself. */
+  /** The method names the class declares itself. Accessors and data fields
+   * are not methods: a write to their name replaces a property, not a
+   * method, so they must not pull a class's method table into the census. */
   const declaredMethodNames = (cls: ClassNode): string[] => {
     const names: string[] = [];
     for (const member of cls.members.nodes) {
-      if (
-        !(
-          ts.isMethodDeclaration(member) ||
-          ts.isGetAccessorDeclaration(member) ||
-          ts.isSetAccessorDeclaration(member) ||
-          ts.isPropertyDeclaration(member)
-        )
-      )
-        continue;
+      if (!ts.isMethodDeclaration(member)) continue;
       if (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name))
         names.push(member.name.text);
     }
@@ -894,6 +903,11 @@ export function collectClassMethodMutations(
   );
   for (const { target, site } of propertyWrites) {
     const name = target.name.text;
+    // A delete removes an own property; it cannot install a function, so it
+    // must not make an unchecked JavaScript class's method an observed slot
+    // (the delete would turn the class's dispatch dynamic and its class view
+    // keep the removed hook's value). The method stays on the prototype.
+    if (!methods.has(name) && shadowableNames.has(name) && ts.isDeleteExpression(site)) continue;
     if (
       !dictionaryView(target.expression) &&
       (functionFree(lowerer.typeOf(target)) || !methodOwnerCanInhabit(target.expression, name))

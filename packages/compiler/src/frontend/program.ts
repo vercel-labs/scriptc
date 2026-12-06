@@ -5282,11 +5282,7 @@ function selfImportTdzFences7(
  * or a use whose only question is whether the object exists. */
 function nsUseIsBare7(node: ts.Identifier): boolean {
   const parent = node.parent;
-  return (
-    parent !== undefined &&
-    ts.isExpressionStatement(parent) &&
-    parent.expression === node
-  );
+  return parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === node;
 }
 
 /** True when every reference to the namespace-import binding `nsName`

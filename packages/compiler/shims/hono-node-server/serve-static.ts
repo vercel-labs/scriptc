@@ -155,6 +155,12 @@ function createStreamBody(stream: ReadStream): ReadableStream {
     },
     cancel(): void {
       settle();
+      // An open that is still in flight may fail after this cancel (an
+      // unreadable file): keep an error listener until the stream closes,
+      // as the package does, so the late error is not uncaught.
+      const ignoreError = (): void => {};
+      stream.on("error", ignoreError);
+      stream.once("close", () => stream.off("error", ignoreError));
       stream.destroy();
     },
   });
@@ -233,11 +239,9 @@ export const serveStatic = <E = unknown>(
     } else {
       try {
         filename = tryDecodeURI(c.req.path);
-        if (
-          c.req.path.includes("%") &&
-          (!options.allowPercentInPath || filename !== c.req.path.replace(/%25/g, "%"))
-        )
-          throw new Error();
+        // A percent in the routed path is allowed only for an encoded
+        // filename the middleware decodes to the file it names.
+        if (c.req.path.includes("%") && options.allowPercentInPath !== true) throw new Error();
         if (/(?:^|[/\\])\.{1,2}(?:$|[/\\])|[/\\]{2,}|\\/.test(filename)) throw new Error();
       } catch {
         if (options.onNotFound !== undefined) await options.onNotFound(c.req.path, c);

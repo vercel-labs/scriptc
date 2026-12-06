@@ -8,7 +8,7 @@ import {
   type ServeStaticContext,
   type ServeStaticHandler,
 } from "@hono/node-server/serve-static";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -77,9 +77,33 @@ async function request(
   return `${method} ${path} ${code} next=${nextCalled} ${shown} body=${JSON.stringify(text)}`;
 }
 
+/** Runs the middleware and returns the body stream it answered without
+ * reading it, so the caller can cancel while the file is still opening. */
+async function openStream(
+  handler: ServeStaticHandler,
+  method: string,
+  path: string,
+): Promise<ReadableStream | null> {
+  let pending: ReadableStream | null = null;
+  const context: ServeStaticContext = {
+    finalized: false,
+    req: { method, path, header: () => undefined },
+    header: () => {},
+    status: () => {},
+    body(body, status = 200): Response {
+      pending = body;
+      return new Response(null, { status });
+    },
+  };
+  await handler(context, async () => {});
+  return pending;
+}
+
 const root = mkdtempSync(join(tmpdir(), "scriptc-serve-static-"));
 writeFileSync(join(root, "index.html"), "<h1>hello</h1>");
 writeFileSync(join(root, "data.txt"), "0123456789");
+writeFileSync(join(root, "unreadable.txt"), "secret");
+chmodSync(join(root, "unreadable.txt"), 0o000);
 try {
   const middleware = serveStatic({ root });
   const lines = [
@@ -94,6 +118,13 @@ try {
     await request(middleware, "GET", "/../secret.txt"),
   ];
   for (const line of lines) console.log(line);
+  // A client that aborts while an unreadable file is still opening must not
+  // take the process down: the late open error stays handled until close,
+  // and the next request still works.
+  const aborted = await openStream(middleware, "GET", "/unreadable.txt");
+  if (aborted !== null) await aborted.cancel();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  console.log("after abort", await request(middleware, "GET", "/data.txt"));
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

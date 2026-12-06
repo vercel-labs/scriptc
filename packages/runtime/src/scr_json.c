@@ -23,6 +23,29 @@
  */
 #include "scr_runtime.h"
 #include "scr_message.h" /* the message format's wrapper hook */
+#include "scr_dyn_ops.h"
+
+/* The consumer entry points, for units that hold a checked-dynamic value in
+ * a typed container. This unit's constructor publishes the table before
+ * main; a program without a dyn value never links the unit and leaves the
+ * pointer NULL, and its container paths are unreachable. */
+static const ScrDynConsumerOps scr_dyn_consumer_ops_table = {
+    .release = scr_dyn_release,
+    .release_v = scr_dyn_release_v,
+    .retain_v = scr_dyn_retain_v,
+};
+
+/* Publishes the real table before this unit hands out any value, including
+ * the static primitives below that do not allocate. A consumer that classifies
+ * a held value by comparing its retain/release against the table needs the
+ * real entry points as soon as one exists. */
+static void scr_dyn_publish_slow(void) {
+  scr_dyn_consumer_ops = &scr_dyn_consumer_ops_table;
+}
+void scr_dyn_publish_consumers(void) {
+  if (scr_dyn_consumer_ops != &scr_dyn_consumer_ops_table) scr_dyn_publish_slow();
+}
+
 #include "scr_key.h"
 #include "scr_jsval_bits.h" /* layout slots hold jsval words */
 #include "scr_record_source_private.h"
@@ -1891,6 +1914,10 @@ bool scr_lsan_dyns_has(const void *node) {
 #endif
 
 static ScrDyn *scr_dyn_alloc(ScrDynKind kind) {
+  /* The first dyn value this unit makes publishes the consumer table. A
+   * program with no dyn value never links this unit, so scr_context.c's
+   * no-op table stays and its container dyn paths are unreachable. */
+  scr_dyn_publish_consumers();
 #ifndef SCR_RC_AUDIT
   ScrDyn **list = kind == SCR_DYN_ARR   ? &scr_dyn_free_arr
                   : kind == SCR_DYN_OBJ ? &scr_dyn_free_obj
@@ -14560,6 +14587,11 @@ bool scr_dyn_is_object(const ScrDyn *d) {
 }
 
 void scr_dyn_throw(ScrDyn *d) {
+  /* A throw is where a consumer classifies a value by comparing its
+   * retain/release against this table (a caught checked-dynamic null must
+   * stringify as null, not as an object), so publish before handing the
+   * value over. */
+  scr_dyn_publish_consumers();
   /* Only actual boxed Errors qualify: a user object's name or properties
    * cannot manufacture an Error instance. The cache preserves identity
    * when a caught native Error is boxed again. */

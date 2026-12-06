@@ -15,6 +15,7 @@
  * keep the lean 1-word header and never touch the collector.
  */
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 #include "scr_key.h"
 
 #include <stdio.h>
@@ -1798,7 +1799,7 @@ ScrMap *scr_map_clone_dyn(const ScrMap *source, bool keys_only) {
     ScrDyn *key = scr_map_dyn_key(source, (double)i);
     uint64_t value = keys_only ? 0 : scr_map_slot_from_ptr(scr_map_dyn_value(source, (double)i));
     scr_map_set(out, scr_map_hash_dyn(key), scr_map_slot_from_ptr(key), value);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops->release(key);
   }
   return out;
 }
@@ -1809,7 +1810,7 @@ void scr_map_values_into(ScrMap *set, const ScrMap *source, bool checked) {
     uint64_t value = checked ? scr_map_slot_from_ptr(scr_map_dyn_value(source, (double)i)) : scr_map_val_at(source, i);
     if (set->key_kind == SCR_MAP_KEY_F64) value = scr_map_f64_bits(scr_map_slot_to_f64(value));
     scr_map_set(set, scr_map_hash_key(set, value), value, 0);
-    if (checked) scr_dyn_release(scr_map_slot_to_ptr(value));
+    if (checked) scr_dyn_consumer_ops->release(scr_map_slot_to_ptr(value));
   }
 }
 

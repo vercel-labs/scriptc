@@ -34,10 +34,8 @@ const ungated = [
   "test",
   "shape_overlay_native",
   "shape_overlay",
-  // E1's tree recorder and attester: cheap, not lane jobs, and they must run on their own unless their event
-  // says otherwise.
+  // E1's tree recorder: a cheap job of its own, not a lane job.
   "tested_tree",
-  "attest",
 ];
 
 test("every expensive CI job waits on code_quality", () => {
@@ -81,7 +79,7 @@ test("pnpm preflight runs the code_quality job's checks", () => {
 test("the coverage report runs once per run, its corpus sweep across the plain shards", () => {
   const job = jobs.coverage!;
   expect(job.if).toBe(
-    "${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' && needs.validation_scope.outputs.tier != 'urgent' }}",
+    "${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}",
   );
   expect(needsOf("coverage")).toEqual(
     expect.arrayContaining(["validation_scope", "lanes", "code_quality"]),

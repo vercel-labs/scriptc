@@ -10,13 +10,6 @@ on:
         description: Publish only when the CI run on this commit succeeded
         type: boolean
         default: true
-      collect_profile:
-        description: >-
-          Collect the native compiler profile and layout on this commit (two jobs, about 45 and 100 minutes) and
-          build the native CLIs with them. Turn it off for an urgent release, which builds with the committed
-          profile and layout.
-        type: boolean
-        default: true
 
 # No workflow-wide concurrency group. One used to serialize every run, so a run
 # left waiting for the Release environment's approval blocked every later run
@@ -186,10 +179,8 @@ jobs:
     with:
       # Collects the native compiler's profile and layout on this commit, so
       # every platform's CLI build optimizes and lays out the code it
-      # compiles (release-build.yml's cli-profile job). A dispatched urgent
-      # release turns it off and builds with the committed profile and
-      # layout, the same inputs release-dry-run.yml verifies.
-      collect-profile: ${{ github.event_name != 'workflow_dispatch' || inputs.collect_profile }}
+      # compiles (release-build.yml's cli-profile job).
+      collect-profile: true
 
 
   # The four @scriptc/libnode-<platform> packs ship with the release as

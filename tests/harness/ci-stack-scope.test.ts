@@ -20,9 +20,8 @@ const scopeScript = scopeJob.steps!.find((step) => step.id === "scope")!.run!;
 // Validation jobs that run only nightly and on manual runs, outside the
 // required check (the shape overlay over the real-package suites).
 const nightlyJobs = ["shape_overlay_native", "shape_overlay"];
-// Jobs that a full run may legitimately skip: E1's tree recorder (pull requests only), its attester (pushes to main
-// only), and the urgent gate's darwin contracts (release:urgent only). Their own tests cover them.
-const optionalJobs = ["tested_tree", "attest", "tests_macos_contracts"];
+// Jobs that a full run may legitimately skip: E1's tree recorder (pull requests only).
+const optionalJobs = ["tested_tree"];
 const heavyJobs = Object.keys(workflow.jobs).filter(
   (name) =>
     !["validation_scope", "code_quality", "test", ...nightlyJobs, ...optionalJobs].includes(name),
@@ -187,7 +186,6 @@ test("scope selection treats branch metadata as data, without executing it", () 
 
 const full = "needs.validation_scope.outputs.full == 'true'";
 const laneNames = [
-  "urgent",
   "linux",
   "macos",
   "effects",
@@ -265,7 +263,7 @@ test("every CI job is gated and included in the required test check", () => {
     expect(job.if, name).toContain(full);
     expect(workflow.jobs.test!.needs, name).toContain(name);
   }
-  expect(workflow.jobs.lanes!.if).toBe(`\${{ !cancelled() && ${full} }}`);
+  expect(workflow.jobs.lanes!.if).toBe(`\${{ ${full} }}`);
   expect(workflow.jobs.queue_plan!.if).toBe(`\${{ ${full} }}`);
   expect(workflow.jobs.code_quality!.if).toBeUndefined();
   expect(workflow.jobs.test!.needs).toContain("validation_scope");
@@ -324,8 +322,8 @@ test("a lane the base revision's selector does not name leaves its job off", () 
   // every shard when the selector says nothing (ci-lanes.test.ts).
   const { effect_shards: effectShards, ...outputs } = workflow.jobs.lanes!.outputs!;
   expect(effectShards).toBeDefined();
-  // E1 adds `attested`; Stage 4 adds `urgent`. Accept both.
-  const expected = [
+  expect(Object.keys(outputs).sort()).toEqual([
+    "attested",
     "bootstrap",
     "complete",
     "effects",
@@ -338,10 +336,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "profile",
     "queue",
     "self_build",
-    "urgent",
-  ];
-  if ("attested" in outputs) expected.push("attested");
-  expect(Object.keys(outputs).sort()).toEqual(expected.sort());
+  ]);
   for (const [lane, output] of Object.entries(outputs))
     // `complete` comes from the following step, not the selector.
     if (lane !== "complete")
@@ -398,7 +393,6 @@ function runGate(
     macos_smoke: "true",
     fast: "true",
     self_build: "true",
-    urgent: "false",
   },
   tier = "full",
   mode: "full" | "queue" | "post" = "full",
@@ -419,9 +413,7 @@ function runGate(
             ? !queueJobs.has(name)
             : mode === "post"
               ? !postJobs.has(name)
-              : name === "native_macos"
-                ? lanes["macos"] === "false" && lanes["urgent"] !== "true"
-                : lane !== undefined && lanes[lane] === "false";
+              : lane !== undefined && lanes[lane] === "false";
       return [
         name,
         {
@@ -579,20 +571,4 @@ test("both scopes require successful planning and code quality", () => {
       for (const result of ["failure", "cancelled", "skipped"])
         expect(runGate(full, { [job]: result }).status, `${full}: ${job}: ${result}`).toBe(1);
   for (const full of ["", "unknown"]) expect(runGate(full).status).toBe(1);
-});
-
-test("the urgent tier requires only the urgent gate's jobs", () => {
-  const urgent = {
-    linux: "true",
-    macos: "false",
-    effects: "false",
-    bootstrap: "false",
-    macos_smoke: "true",
-    fast: "true",
-    self_build: "true",
-    urgent: "true",
-  };
-  expect(runGate("true", {}, urgent, "urgent").status).toBe(0);
-  expect(runGate("true", { tests_macos_smoke: "failure" }, urgent, "urgent").status).toBe(1);
-  expect(runGate("true", { tests_macos_contracts: "failure" }, urgent, "urgent").status).toBe(1);
 });

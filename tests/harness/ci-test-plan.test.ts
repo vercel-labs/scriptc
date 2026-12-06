@@ -194,7 +194,7 @@ test("the sanitized native frontend builds run in a dedicated required job", () 
   expect(job["runs-on"]).toBe("ubuntu-24.04");
   // The queue leaves the sanitized shards to the push to main, which runs this job.
   expect(job.if).toBe(
-    "${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' && needs.validation_scope.outputs.tier != 'urgent' }}",
+    "${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}",
   );
   expect(job.needs).toEqual(expect.arrayContaining(["validation_scope", "lanes", "native_linux"]));
   expect(job["timeout-minutes"]).toBeGreaterThanOrEqual(30);
@@ -591,7 +591,6 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
       const expression = single![1]!
         .replaceAll("needs.lanes.outputs.queue", JSON.stringify(queue))
         .replaceAll("needs.lanes.outputs.post", JSON.stringify(post))
-        .replaceAll("needs.lanes.outputs.urgent", JSON.stringify("false"))
         .replaceAll("needs.queue_plan.outputs.plain_shards", plan)
         .replaceAll("fromJSON", "JSON.parse");
       return new Function(`return (${expression});`)();

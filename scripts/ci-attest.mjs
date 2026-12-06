@@ -38,16 +38,26 @@ export function eligibleAttestation({ run, repository }) {
 }
 
 /**
- * Whether the artifact's record ties it to this tree and this run: the artifact names the tree it recorded, the
- * record names the run's head, and the recorded commit is GitHub's merge preview for the pull request, with that
- * same tree. `merge` is `{commit, tree}` read from `refs/pull/<number>/merge`, or null when it could not be read.
+ * Whether the artifact's record ties it to this tree and this run: the artifact names the tree it recorded and the
+ * record names the run's head.
  */
-export function attestationMatches({ content, tree, head, merge }) {
+export function attestationMatches({ content, tree, head }) {
   if (content === undefined || content === null) return false;
-  if (content.tree !== tree) return false;
-  if (typeof content.head !== "string" || content.head !== head) return false;
-  if (typeof content.commit !== "string" || content.commit.length === 0) return false;
-  return merge !== null && merge.commit === content.commit && merge.tree === tree;
+  return content.tree === tree && typeof content.head === "string" && content.head === head;
+}
+
+/**
+ * Whether merged pull request `pr` is this push: it is merged, its head is the run's head, and its merge commit is
+ * the commit being pushed. Read from the API, so it survives the deletion of refs/pull/<n>/merge after a merge.
+ */
+export function mergedPullRequestMatches({ pr, head, push }) {
+  if (pr === undefined || pr === null) return false;
+  return (
+    pr.merged === true &&
+    pr.head?.sha === head &&
+    typeof pr.merge_commit_sha === "string" &&
+    pr.merge_commit_sha === push
+  );
 }
 
 function main() {
@@ -71,28 +81,6 @@ function main() {
     const run = JSON.parse(gh(`repos/${repo}/actions/runs/${artifact.workflow_run.id}`));
     if (!eligibleAttestation({ run, repository: repo })) continue;
     const pull = run.pull_requests[0];
-    // The artifact's own record, and GitHub's merge preview for the pull request, must agree with the name and the
-    // run: a run cannot vouch for a tree it did not check out.
-    let merge = null;
-    try {
-      execFileSync(
-        "git",
-        ["fetch", "--depth=1", "origin", `refs/pull/${pull.number}/merge:refs/attest/merge`],
-        {
-          stdio: "ignore",
-        },
-      );
-      merge = {
-        commit: execFileSync("git", ["rev-parse", "refs/attest/merge"], {
-          encoding: "utf8",
-        }).trim(),
-        tree: execFileSync("git", ["rev-parse", "refs/attest/merge^{tree}"], {
-          encoding: "utf8",
-        }).trim(),
-      };
-    } catch {
-      merge = null;
-    }
     let content;
     try {
       const zip = join(process.env["RUNNER_TEMP"] ?? ".", `attest-${artifact.id}.zip`);
@@ -106,11 +94,16 @@ function main() {
     } catch {
       content = undefined;
     }
-    if (!attestationMatches({ content, tree, head: run.head_sha, merge })) continue;
+    // The artifact belongs to this run's head and this tree; the pull request it names is merged into this push.
+    if (!attestationMatches({ content, tree, head: run.head_sha })) continue;
+    const pr = JSON.parse(gh(`repos/${repo}/pulls/${pull.number}`));
+    if (!mergedPullRequestMatches({ pr, head: run.head_sha, push: process.env.GITHUB_SHA }))
+      continue;
+
     output({ attested: "true", attested_run: String(run.id), attested_sha: run.head_sha, tree });
     console.log(
       `::notice title=Attested by a full-tier pull request run::Tree ${tree} passed every lane in ` +
-        `run ${run.id} (${run.head_sha}, merge preview ${merge.commit}); the push run does not repeat them.`,
+        `run ${run.id} (${run.head_sha}); the push run does not repeat them.`,
     );
     return;
   }

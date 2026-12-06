@@ -259,29 +259,12 @@ export function ciTestPlan({
     throw new Error("invalid CI shard");
   if (flavor !== "plain" && flavor !== "san") throw new Error("invalid CI flavor");
   if (!Number.isInteger(workers) || workers < 1) throw new Error("invalid CI worker budget");
-  if (
-    suite !== "full" &&
-    suite !== "darwin" &&
-    suite !== "darwin-smoke" &&
-    suite !== "darwin-contracts"
-  )
+  if (suite !== "full" && suite !== "darwin" && suite !== "darwin-smoke")
     throw new Error("invalid CI suite");
   const index = Number(match[1]),
     count = Number(match[2]);
   const sideWorkers = workers === 1 ? 0 : 1;
   const env = { SCRIPTC_TEST_SHARD: shard, SCRIPTC_SAN: flavor === "san" ? "1" : "" };
-  if (suite === "darwin-contracts") {
-    // The twenty darwin contract files alone: the urgent gate's macOS half, without the corpus.
-    return {
-      sideWorkers: 0,
-      corpus: {
-        name: "darwin contracts",
-        args: ["test", "--passWithNoTests", ...darwinFiles],
-        env: { ...env, SCRIPTC_TEST_WORKERS: String(workers) },
-      },
-      side: [],
-    };
-  }
   if (suite === "darwin" || suite === "darwin-smoke") {
     // vitest runs one file's cases in sequence, so the shard's corpus cases
     // run as two halves in separate processes: case shards 2i-1 and 2i of

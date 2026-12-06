@@ -16,7 +16,7 @@
 //
 // Prints one GitHub error annotation per problem and exits with 1 when there
 // is any.
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -70,39 +70,6 @@ export function promoteAction(latest, version) {
   for (let i = 0; i < 3; i++) if (from[i] !== to[i]) return from[i] > to[i] ? "newer" : "move";
   // The same release number with a prerelease suffix on one side: the release wins.
   return latest.includes("-") ? "move" : "newer";
-}
-
-/** Whether semver `a` is below `b`. */
-function semverBelow(a, b) {
-  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
-  return false;
-}
-
-/**
- * The green-main ratchet: before a release publishes, the previous released tag must be an ancestor of green-main,
- * the tag that moves only when the complete post-merge verification of a main push passed. A release whose
- * post-merge full suite is red (or never ran) therefore hard-blocks the next normal release until it is fixed.
- * `tags` are the repository's tag names; `isAncestor(a, b)` answers whether `a` is an ancestor of `b`. A first
- * release has nothing to check.
- */
-export function greenMainProblems({ version, tags, isAncestor }) {
-  const parse = (name) => {
-    const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(name);
-    return match === null ? null : match.slice(1).map(Number);
-  };
-  const target = parse(`v${version}`);
-  if (target === null) return [];
-  const older = tags
-    .map((name) => ({ name, semver: parse(name) }))
-    .filter(({ semver }) => semver !== null && semverBelow(semver, target))
-    .sort((a, b) => (semverBelow(a.semver, b.semver) ? 1 : -1));
-  if (older.length === 0) return [];
-  const previous = older[0].name;
-  if (isAncestor(previous, "green-main")) return [];
-  return [
-    `the previous release ${previous} is not an ancestor of green-main, so its complete post-merge CI is red or ` +
-      `never ran; the next release waits until full CI on ${previous} passes (RELEASING.md)`,
-  ];
 }
 
 /** Whether npm has name@version: `npm view` prints it, or fails with E404. Other failures throw. */
@@ -161,40 +128,6 @@ export function publishedNames(root) {
   );
 }
 
-/** The green-main ratchet read from the checkout: the tags, and whether green-main exists and contains them. */
-export function greenMainProblemsFromGit(root, version) {
-  const git = (...args) =>
-    execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-  let tags;
-  try {
-    tags = git("tag", "--list", "v*").split("\n").filter(Boolean);
-  } catch {
-    return ["git could not list the release tags, so the green-main ratchet cannot be checked"];
-  }
-  let green = true;
-  try {
-    git("rev-parse", "--verify", "green-main^{commit}");
-  } catch {
-    green = false;
-  }
-  const isAncestor = (ancestor, descendant) => {
-    if (!green) return false;
-    try {
-      git("merge-base", "--is-ancestor", ancestor, descendant);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const problems = greenMainProblems({ version, tags, isAncestor });
-  if (!green && problems.length > 0)
-    return [
-      ...problems,
-      "the green-main tag does not exist in this checkout; fetch tags (actions/checkout fetch-depth: 0)",
-    ];
-  return problems;
-}
-
 const main = import.meta.url === pathToFileURL(process.argv[1] ?? "").href;
 if (main && process.argv.includes("--promote")) {
   // usage: release-preflight.mjs --promote <latest> <version> — prints move, current or newer (the promote job).
@@ -207,7 +140,6 @@ if (main && process.argv.includes("--promote")) {
 } else if (main) {
   const root = process.argv.slice(2).find((arg) => !arg.startsWith("--")) ?? process.cwd();
   const { version, problems } = preflight(root);
-  for (const problem of greenMainProblemsFromGit(root, version)) problems.push(problem);
   if (process.argv.includes("--npm")) {
     const published = await npmPreflight(root);
     if (published !== null) problems.push(published);

@@ -402,6 +402,9 @@ function exactObjectMember(
   }
   if (object !== "process") return null;
   if (member === "debugPort") return numLit(9229, loc);
+  // `type` is Electron's process kind; Node has no such member, so the
+  // read is undefined in every process a compiled binary can be.
+  if (member === "type") return dynUndefinedExpr(loc);
   if (member === "sourceMapsEnabled") return boolLit(false, loc);
   // `env` is a snapshot typed by its binding and has none here.
   return member === "env" ? null : processDataMemberValue(lowerer, member, node, loc);
@@ -641,6 +644,9 @@ function exactProcessMember(
   loc: SrcLoc,
 ): IrExpr | null {
   if (member === "debugPort") return numLit(9229, loc);
+  // `type` is Electron's process kind; Node has no such member, so the
+  // read is undefined in every process a compiled binary can be.
+  if (member === "type") return dynUndefinedExpr(loc);
   if (member === "sourceMapsEnabled") return boolLit(false, loc);
   if (processMemberNeedsIpc(member)) {
     const display = `process.${member}`;

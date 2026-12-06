@@ -421,6 +421,7 @@ import {
   checkedRestCallArgs,
   lowerSpreadArgsCall,
   completeArgs,
+  spreadCompletedArgTypes,
   omittedArgFor,
 } from "./call-arguments.js";
 import { isThisParameter, type ParamShape } from "./call-signatures.js";
@@ -4399,6 +4400,41 @@ function lowerObjectOwnCall(
     if (!isSafeToDiscard(effect)) stmts.push({ kind: "exprStmt", expr: effect, loc: locOf(extra) });
   }
   let key: IrExpr | null = keyRef;
+  /* A stream subclass instance's own hook is the stream state's property,
+   * not a class-view copy: answer the own-property and enumerability probes
+   * from there (the latter from the descriptor's enumerable flag). */
+  if (
+    receiverRef.type.kind === "object" &&
+    keyRef?.kind === "strLit" &&
+    (keyRef.value === "_flush" ||
+      keyRef.value === "_final" ||
+      keyRef.value === "_transform" ||
+      keyRef.value === "_write" ||
+      keyRef.value === "_writev")
+  ) {
+    const info = lowerer.classes.get(receiverRef.type.className);
+    if (
+      info !== undefined &&
+      info.def.runtime !== true &&
+      !info.fields.has(keyRef.value) &&
+      lowerer.findMethodOn(info, `get:${keyRef.value}`) === null &&
+      streamSidesOf(lowerer, info) !== null
+    ) {
+      return {
+        kind: "seqExpr",
+        stmts,
+        result: {
+          kind: "libCall",
+          fn: enumerable ? "stream.hookEnumerable" : "stream.hookHas",
+          args: [receiverRef, keyRef],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
+    }
+  }
   if (
     lowerer.dynConvertible(receiverRef.type) &&
     keyRef &&
@@ -10875,6 +10911,16 @@ export function isPlainDescriptorMap(
   );
 }
 
+/** The five instance hooks Node's stream machinery reads as ordinary own
+ * properties when it calls them. */
+const STREAM_HOOK_KEYS: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
+
 /** The receiver of Object.defineProperty, Object.defineProperties and
  * Object.getOwnPropertyDescriptor, lowered. An untyped value whose declared
  * type is a class instance is that instance, so the class lowerings see it. */
@@ -11726,6 +11772,38 @@ function lowerObjectStaticCall(
     if (member === "defineProperty") fenceDatePrototypeWriteCall(lowerer, targetNode);
     let target = lowerDefineReceiver(lowerer, targetNode);
     if (target && member === "defineProperty") {
+      // A defined stream hook is the stream machinery's own property, read
+      // at call time whether the receiver is a plain constructor stream or
+      // a compiler-emitted subclass. Define it on the stream hook state
+      // (the descriptor's value or accessor), not on a class field.
+      const hookKeyNode = call.arguments.nodes[1]!;
+      const hookName = ts.isStringLiteral(hookKeyNode) ? hookKeyNode.text : null;
+      const hookInfo =
+        hookName !== null && target.type.kind === "object"
+          ? lowerer.classes.get(target.type.className)
+          : undefined;
+      if (
+        hookName !== null &&
+        STREAM_HOOK_KEYS.has(hookName) &&
+        hookInfo !== undefined &&
+        streamSidesOf(lowerer, hookInfo) !== null &&
+        !hookInfo.fields.has(hookName) &&
+        lowerer.findMethodOn(hookInfo, `get:${hookName}`) === null
+      ) {
+        const key = lowerer.lowerExprExpecting(hookKeyNode, DYN);
+        const descriptor = lowerer.lowerExprExpecting(call.arguments.nodes[2]!, DYN);
+        if (key.type.kind === "dyn" && descriptor.type.kind === "dyn") {
+          return {
+            kind: "libCall",
+            fn: isPlainObjectLiteral(descriptor)
+              ? "dyn.defineProperty"
+              : "dyn.definePropertyShapes",
+            args: [lowerer.coerceToExpected(target, DYN), key, descriptor],
+            type: DYN,
+            loc: locOf(call),
+          };
+        }
+      }
       const field = lowerClassFieldDefine(lowerer, call, target);
       if (field) return field;
       const native = lowerClassDataDescriptor(lowerer, call, member, target);
@@ -15114,24 +15192,60 @@ function lowerObjectMethodCallOn(
           return { type: p.type, mode: "omittable" };
         })
       : target.sig.params;
-  const args = lowerer.completeArgs(call.arguments.nodes, slotParams, locOf(call), call);
-  if (lowerer.overrideBelow(info, method)) {
+  // A call checked against a closed interface whose one implementing class
+  // declares fewer parameters: the class is the interface's storage, but the
+  // call site was checked against the interface's parameter list. Evaluate
+  // the extra arguments (JavaScript evaluates them, then the function
+  // ignores what it does not declare) and call the method with its own
+  // parameters.
+  const closedReceiver =
+    adapted === undefined ? lowerer.closedProtocolType(lowerer.typeOf(access.expression)) : null;
+  const extra =
+    closedReceiver?.kind === "object"
+      ? spreadCompletedArgTypes(lowerer, call.arguments.nodes, slotParams.length)
+      : null;
+  const callArgs =
+    extra !== null && extra.length > 0
+      ? [...slotParams, ...extra.map((type): ParamShape => ({ type, mode: "required" }))]
+      : slotParams;
+  const args = lowerer.completeArgs(call.arguments.nodes, callArgs, locOf(call), call);
+  const invoke = (recv: IrExpr, supplied: IrExpr[]): IrExpr => {
+    if (lowerer.overrideBelow(info, method)) {
+      return reconcileOverloadReturn(lowerer, call, {
+        kind: "virtualCall",
+        className: info.def.name,
+        method,
+        args: [lowerer.upcastTo(recv, info.def.name), ...supplied],
+        type: target.sig.ret,
+        loc: locOf(call),
+      });
+    }
     return reconcileOverloadReturn(lowerer, call, {
-      kind: "virtualCall",
-      className: info.def.name,
-      method,
-      args: [lowerer.upcastTo(receiver, info.def.name), ...args],
+      kind: "call",
+      callee: `%${target.declarer.def.name}.${method}`,
+      args: [lowerer.upcastTo(recv, target.declarer.def.name), ...supplied],
       type: target.sig.ret,
       loc: locOf(call),
     });
-  }
-  return reconcileOverloadReturn(lowerer, call, {
-    kind: "call",
-    callee: `%${target.declarer.def.name}.${method}`,
-    args: [lowerer.upcastTo(receiver, target.declarer.def.name), ...args],
-    type: target.sig.ret,
-    loc: locOf(call),
+  };
+  if (extra === null || extra.length === 0) return invoke(receiver, args);
+  // Evaluate the receiver and every argument exactly once, in source order,
+  // then pass only the parameters the method declares. The closure's hidden
+  // locals carry the resolved values across the argument side effects.
+  const loc = locOf(call);
+  const stmts: IrStmt[] = [];
+  const receiverLocal = lowerer.declareHiddenLocal("%callReceiver", receiver.type);
+  stmts.push({ kind: "varDecl", localId: receiverLocal.id, init: receiver, loc });
+  const saved = args.map((arg) => {
+    const local = lowerer.declareHiddenLocal("%callArg", arg.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: arg, loc: arg.loc });
+    return varRef(local.id, arg.type, arg.loc);
   });
+  const result = invoke(
+    varRef(receiverLocal.id, receiver.type, loc),
+    saved.slice(0, slotParams.length),
+  );
+  return { kind: "seqExpr", stmts, result, type: result.type, loc };
 }
 
 /** A direct call of an abstract method with no implementation below the
@@ -15215,7 +15329,25 @@ function lowerUnionObjectMethodCall(
     if (found.sig.abstract === true && !lowerer.overrideBelow(info, method)) return null;
     plans.push({ arm, info, found });
   }
-  const shapes = plans[0]!.found.sig.params;
+  // The widest arm's parameters name the helper's argument slots. An arm
+  // may take fewer (JavaScript ignores the extra arguments the call site
+  // evaluated); its own parameters must match the prefix.
+  const shapes = [
+    ...plans.reduce(
+      (widest, plan) =>
+        plan.found.sig.params.length > widest.length ? plan.found.sig.params : widest,
+      plans[0]!.found.sig.params,
+    ),
+  ];
+  // The interface method may declare parameters no arm names (every
+  // implementation takes fewer). The call still evaluates and passes them;
+  // the helper takes the call's own argument types and each arm ignores the
+  // slots it does not declare. A fixed tuple spread names its slots at
+  // compile time, so it pads like positional arguments; a runtime-length
+  // spread has no slot to pad and keeps the checked dispatch.
+  const supplied = spreadCompletedArgTypes(lowerer, call.arguments.nodes, shapes.length);
+  if (supplied === null) return null;
+  for (const type of supplied) shapes.push({ type, mode: "required" });
   if (plans.some((plan) => isClassCallback(lowerer, plan.info, method))) {
     const loc = locOf(call);
     const local = lowerer.declareHiddenLocal("%unionMethodReceiver", DYN);
@@ -15262,7 +15394,7 @@ function lowerUnionObjectMethodCall(
       loc,
     };
   }
-  if (!plans.every((plan) => paramAbisEqual(shapes, plan.found.sig.params))) return null;
+  if (!plans.every((plan) => paramsArePrefix(shapes, plan.found.sig.params))) return null;
   const resultT = lowerer.mapTypeOf(lowerer.typeOf(call));
   if (!resultT || isUnitType(resultT)) return null;
   const loc = locOf(call);
@@ -15285,19 +15417,24 @@ function lowerUnionObjectMethodCall(
   return { kind: "call", callee: helper, args: [receiver, ...args], type: resultT, loc };
 }
 
-function paramAbisEqual(left: readonly ParamShape[], right: readonly ParamShape[]): boolean {
+function paramAbiEqual(shape: ParamShape, other: ParamShape): boolean {
   return (
-    left.length === right.length &&
-    left.every((shape, i) => {
-      const other = right[i];
-      return (
-        other !== undefined &&
-        typeEquals(shape.type, other.type) &&
-        (shape.mode === other.mode ||
-          (shape.type.kind === "dyn" &&
-            (shape.mode === "required" || shape.mode === "omittable") &&
-            (other.mode === "required" || other.mode === "omittable")))
-      );
+    typeEquals(shape.type, other.type) &&
+    (shape.mode === other.mode ||
+      (shape.type.kind === "dyn" &&
+        (shape.mode === "required" || shape.mode === "omittable") &&
+        (other.mode === "required" || other.mode === "omittable")))
+  );
+}
+
+/** Whether `short` is the leading parameter list of `long`: an arm that
+ * declares fewer parameters ignores the call's extra arguments. */
+function paramsArePrefix(long: readonly ParamShape[], short: readonly ParamShape[]): boolean {
+  return (
+    short.length <= long.length &&
+    short.every((shape, i) => {
+      const other = long[i];
+      return other !== undefined && paramAbiEqual(other, shape);
     })
   );
 }
@@ -15479,6 +15616,9 @@ function unionObjectMethodFunction(
       type: plan.arm,
       loc,
     };
+    // An arm that declares fewer parameters ignores the extra arguments the
+    // call site already evaluated.
+    const armArgs = argRefs.slice(0, plan.found.sig.params.length);
     let invoke: IrExpr;
     if (plan.found.declarer.builtinError) {
       invoke = errorToStringCall(lowerer, concrete);
@@ -15488,7 +15628,7 @@ function unionObjectMethodFunction(
         kind: "virtualCall",
         className: plan.info.def.name,
         method,
-        args: [lowerer.upcastTo(concrete, plan.info.def.name), ...argRefs],
+        args: [lowerer.upcastTo(concrete, plan.info.def.name), ...armArgs],
         type: plan.found.sig.ret,
         loc,
       };
@@ -15497,7 +15637,7 @@ function unionObjectMethodFunction(
       invoke = {
         kind: "call",
         callee: `%${plan.found.declarer.def.name}.${method}`,
-        args: [lowerer.upcastTo(concrete, plan.found.declarer.def.name), ...argRefs],
+        args: [lowerer.upcastTo(concrete, plan.found.declarer.def.name), ...armArgs],
         type: plan.found.sig.ret,
         loc,
       };
@@ -15712,6 +15852,27 @@ export function lowerStaticNumberGlobal(
       lowered !== null
         ? lowerer.coerceInto(args[0]!, lowered, STRING)
         : lowerer.lowerExprExpecting(args[0]!, STRING);
+    // parseInt(text.slice(start, end), radix) parses the range in place:
+    // the runtime maps the UTF-16 bounds and reads the digits without
+    // materializing the slice (the common id/value parse in line loops).
+    if (
+      s.kind === "strIntrinsic" &&
+      (s.method === "slice" || s.method === "substring") &&
+      s.receiver.type.kind === "string"
+    )
+      return {
+        kind: "libCall",
+        fn: "num.parseIntSlice",
+        args: [
+          s.receiver,
+          s.args[0] ?? { kind: "numLit", value: 0, type: F64, loc },
+          s.args[1] ?? { kind: "numLit", value: Infinity, type: F64, loc },
+          { kind: "boolLit", value: s.method === "substring", type: BOOL, loc },
+          radix,
+        ],
+        type: F64,
+        loc,
+      };
     return { kind: "libCall", fn: "num.parseInt", args: [s, radix], type: F64, loc };
   }
   // parseFloat takes one argument; Node ignores the rest after evaluating

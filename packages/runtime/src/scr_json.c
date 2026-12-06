@@ -50,6 +50,31 @@ static ScrDyn *scr_dyn_handle_added_props(const ScrDyn *value) {
 
 static SCR_TL ScrDyn *scr_builtin_object_prototype;
 
+/* The dynamic arrays whose callback loop (forEach, map, filter, some,
+ * every, find, findLast, flatMap) is running on this thread. A checked
+ * conversion of one of them to a typed array must not adopt it in place:
+ * the suspended loop reads the dynamic payload (`v.arr.items`), which the
+ * adoption replaces with a typed capsule. A conversion there keeps the
+ * copy instead. */
+#define SCR_DYN_ARR_ITER_STACK 64
+static SCR_TL ScrDyn *scr_dyn_arr_iter_stack[SCR_DYN_ARR_ITER_STACK];
+static SCR_TL size_t scr_dyn_arr_iter_depth;
+
+void scr_dyn_arr_iter_enter(ScrDyn *arr) {
+  if (arr->kind != SCR_DYN_ARR || scr_dyn_arr_iter_depth >= SCR_DYN_ARR_ITER_STACK) return;
+  scr_dyn_arr_iter_stack[scr_dyn_arr_iter_depth++] = arr;
+}
+
+void scr_dyn_arr_iter_leave(void) {
+  if (scr_dyn_arr_iter_depth > 0) scr_dyn_arr_iter_depth--;
+}
+
+bool scr_dyn_arr_iter_active(const ScrDyn *arr) {
+  for (size_t i = 0; i < scr_dyn_arr_iter_depth; i++)
+    if (scr_dyn_arr_iter_stack[i] == arr) return true;
+  return false;
+}
+
 const ScrDateClassHooks *scr_date_class_hooks = NULL;
 
 /* The checked-dynamic Error.prototype (scr_dyn_error_prototype) is not the
@@ -8025,7 +8050,7 @@ static bool scr_typed_ref_plain_array(const ScrDyn *d) {
   return !x || (x->prop_len == 0 && !x->metadata && !x->cls);
 }
 
-ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL };
+ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 
 /* Whether capsule `d`, which has a snapshot adapter, holds a native stream
  * that answers member questions without its view: the adapter is the stream
@@ -10341,6 +10366,21 @@ ScrDyn *scr_dyn_class_prototype(ScrDyn *value, ScrDyn *base) {
     scr_dyn_obj_dict_entries(data)[data->v.obj.len - 1].enumerable = false;
     cls->prototype_data = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
     scr_box_set_ref(cls->prototype_data, data);
+  }
+  return scr_box_get_ref(cls->prototype_data);
+}
+
+ScrDyn *scr_dyn_class_prototype_data(ScrDyn *value) {
+  if (value->kind != SCR_DYN_FUNC || !value->v.fn.class_obj) {
+    static const char message[] = "Native class prototype requires a class constructor";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return NULL;
+  }
+  ScrClassObj *cls = value->v.fn.class_obj;
+  if (!cls->prototype_data) {
+    static const char message[] = "Native class prototype has not been materialized";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+    return NULL;
   }
   return scr_box_get_ref(cls->prototype_data);
 }
@@ -14071,6 +14111,15 @@ ScrDyn *scr_dyn_define_property(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor)
     }
   }
   if (target->kind == SCR_DYN_TYPED_REF) {
+    /* A stream hook is the stream machinery's own property: Node's
+     * machinery reads it when it calls the hook. A plain stream capsule
+     * answers member reads from the stream state itself; a compiler-emitted
+     * subclass capsule answers them from its class view, so the define must
+     * land there too (the fall-through below). */
+    if (key->kind == SCR_DYN_STR && scr_stream_ref_hooks.define &&
+        scr_stream_ref_hooks.define(target, key->v.str, descriptor) &&
+        scr_typed_ref_adapted_stream(target))
+      return scr_dyn_retain(target);
     ScrDyn *view = scr_dyn_typed_ref_materialize(target);
     ScrDyn *defined = scr_exc_pending() ? NULL : scr_dyn_define_property(view, key, descriptor);
     if (!scr_exc_pending()) scr_dyn_typed_ref_commit(target);
@@ -17803,6 +17852,9 @@ void scr_dyn_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value) {
   if (recv->kind == SCR_DYN_TYPED_REF) {
     if (scr_typed_ref_array_set(recv, key, value)) return;
     if (scr_typed_ref_record_set(recv, key, value)) return;
+    if (scr_stream_ref_hooks.set && scr_stream_ref_hooks.set(recv, key, value) &&
+        scr_typed_ref_adapted_stream(recv))
+      return;
     if (scr_event_ref_hooks && scr_event_ref_hooks->set(recv, key, value)) return;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(recv);
     scr_dyn_key_set(materialized, key, value);
@@ -20184,6 +20236,13 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
     return;
   }
   if (scr_dyn_class_reflection_fence(recv) || scr_dyn_error_prototype_fence(recv)) return;
+  /* A hook a checked-dynamic write put on a live stream's capsule
+   * (`stream._flush = fn`) is an own property Node removes whole. A
+   * subclass capsule keeps that property in its class view, which the
+   * ordinary delete below removes. */
+  if (recv->kind == SCR_DYN_TYPED_REF && scr_stream_ref_hooks.delete_key &&
+      scr_stream_ref_hooks.delete_key(recv, key) && scr_typed_ref_adapted_stream(recv))
+    return;
 #ifdef SCR_JS_OBJECT_MODEL
   if (SCR_HP(recv) && scr_dyn_handle_props_hooks->delete_key(recv, key, strict)) return;
 #endif

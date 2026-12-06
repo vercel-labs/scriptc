@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/performance-measure-bind-import-this-arg.ts"
+ ],
+ "diags": []
+}

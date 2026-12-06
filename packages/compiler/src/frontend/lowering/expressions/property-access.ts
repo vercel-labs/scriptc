@@ -184,6 +184,7 @@ import {
   findGenericMethodOn,
   lowerStaticFieldRead,
   lowerStaticSuperRead,
+  staticAccessorRead,
   type ClassInfo,
 } from "../lower-classes.js";
 import { checkRefusedMemberUse } from "../class-member-refusals.js";
@@ -1034,6 +1035,40 @@ export function lowerPropertyAccessExpr(
         loc,
       };
   }
+  // `F.prototype` on a constructor FUNCTION that is not a class: the live
+  // prototype object the function owns, held checked-dynamically. A
+  // defineProperty, defineProperties or setPrototypeOf on it mutates the
+  // object every `new F()` instance inherits, exactly as in Node. Classes
+  // keep the static prototype lowering above, and a standard library
+  // global's prototype keeps its own path (Date.prototype's read surface)
+  // or its fence, never this dynamic one. A JavaScript source already
+  // reaches the function's own property through the untyped value; this is
+  // the typed read TypeScript's checker gives the instance type.
+  // A value whose checker type is a standard library constructor (the Date
+  // constructor reached through an alias, `const D = Date`) keeps the
+  // standard library member fence; only a program's own constructor
+  // function gets the dynamic prototype read here.
+  const receiverTypeSymbol = lowerer.typeOf(expr.expression).getSymbol();
+  const stdlibConstructorValue =
+    receiverTypeSymbol !== undefined && lowerer.isStdlibSymbol(receiverTypeSymbol);
+  if (
+    expr.name.text === "prototype" &&
+    !expr.questionDotToken &&
+    !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    stdlibGlobalNameOf(lowerer, expr.expression) === null &&
+    !stdlibConstructorValue &&
+    builtinConstructorNames(lowerer, expr.expression) === null &&
+    lowerer.mapTypeOf(lowerer.typeOf(expr.expression))?.kind === "func"
+  ) {
+    const receiver = lowerer.lowerExpr(expr.expression);
+    return {
+      kind: "dynKeyGet",
+      value: lowerer.coerceToExpected(receiver, DYN),
+      key: { kind: "strLit", value: "prototype", type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+  }
   // `super.x`: the base chain's GETTER, called directly (super
   // dispatch is static in JS — never through the dynamic class).
   // super.method() calls are routed at the call site; a bare super
@@ -1700,7 +1735,7 @@ export function lowerPropertyAccessExpr(
   // the declared type does not describe (node-value-reads.ts): answered
   // before the typed lowerings and never narrowed to the declared type.
   if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
-    const untyped = untypedNodeMemberRead(lowerer, expr, loc);
+    const untyped = lowerStreamHookRead(lowerer, expr) ?? untypedNodeMemberRead(lowerer, expr, loc);
     if (untyped !== null) return untyped;
   }
   const handled =
@@ -1740,6 +1775,10 @@ export function lowerPropertyAccessExpr(
     // asserts) — checked before the generic stream property surface:
     // the inner access maps no type of its own.
     lowerStreamStateProperty(lowerer, expr) ??
+    // The five hooks answer from the stream hook state before the generic
+    // stream property surface, which has no lowering for them on a plain
+    // constructor stream.
+    lowerStreamHookRead(lowerer, expr) ??
     lowerStreamObjectProperty(lowerer, expr) ??
     lowerAbortHandleProperty(lowerer, expr) ??
     lowerEventObjectProperty(lowerer, expr) ??
@@ -3103,6 +3142,23 @@ function datePrototypeDepth(lowerer: Lowerer, node: ts.Expression): number | nul
   }
 }
 
+/** Whether a typed `Date.prototype` read is used AS A VALUE (bound, passed,
+ * compared, `typeof`ed, inspected) rather than as the base of a member read
+ * (`Date.prototype.getTime`). The prototype object is not a Date, but a
+ * typed source's checker gives the read the Date type, so binding the value
+ * would convert the object to a Date and trap at run time; a value use keeps
+ * a named refusal instead. Member reads through the prototype lower as
+ * before. */
+function datePrototypeValueUse(expr: ts.Expression): boolean {
+  let cur: ts.Node = expr;
+  while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+  const parent = cur.parent;
+  return !(
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === cur
+  );
+}
+
 /** The prototype object and its members are a read surface: a write that
  * replaces a member, or a key of the prototype itself, keeps the SC1090
  * refusal it reached before the prototype had a value, because a typed Date
@@ -3461,8 +3517,16 @@ export function lowerIntrinsicProperty(
   // interface's methods), not a Date. `Date.prototype.hasOwnProperty("x")`
   // and `Date.prototype.getTime` are reads of that object; a Date method
   // CALLED on it is a TypeError, which the checked-dynamic method dispatch
-  // answers because the receiver is not a Date handle.
+  // answers because the receiver is not a Date handle. A typed source that
+  // BINDS the read has no value form for the object (its checker type is
+  // Date), so a value use keeps a named refusal instead of a run-time trap.
   if (lowerer.stdlibGlobalMember(expr, "Date") === "prototype") {
+    if (!isJsSourceFile(ts.getSourceFileOfNode(expr)) && datePrototypeValueUse(expr))
+      lowerer.noLowering(
+        "Date.prototype bound as a value",
+        expr,
+        "read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date",
+      );
     return {
       kind: "libCall",
       fn: "dyn.stdlibPrototype",
@@ -7107,6 +7171,77 @@ export function fieldGetExpr(
       loc,
     };
   }
+  if (target.container === "staticAccessor") {
+    const info = lowerer.classes.get(target.className);
+    const read = info ? staticAccessorRead(lowerer, info, target.field, blame, loc) : null;
+    if (!read) {
+      lowerer.unsupported(
+        "SC1090",
+        blame,
+        `reading the static accessor '${target.field}' of '${target.className}'`,
+      );
+    }
+    return read;
+  }
+  if (target.container === "unionMember") {
+    const receiverNode =
+      ts.isPropertyAccessExpression(blame) || ts.isElementAccessExpression(blame)
+        ? blame.expression
+        : undefined;
+    if (receiverNode === undefined) {
+      lowerer.unsupported("SC1090", blame, `reading the union member '${target.field}'`);
+    }
+    const recvType = target.obj.type;
+    const recv = lowerer.declareHiddenLocal("%unionMember", recvType);
+    const recvRef = (): IrExpr => varRef(recv.id, recvType, loc);
+    let result: IrExpr | null = null;
+    for (const arm of target.arms) {
+      const narrowed: IrExpr = {
+        kind: "unionNarrow",
+        unionId: target.unionId,
+        tag: arm.tag,
+        value: recvRef(),
+        type: arm.type,
+        loc,
+      };
+      const armTarget = classFieldTarget(lowerer, receiverNode, arm.type, target.field, narrowed);
+      if (!armTarget) {
+        lowerer.unsupported("SC1090", blame, `reading the union member '${target.field}'`);
+      }
+      const read = lowerer.coerceInto(
+        blame,
+        fieldGetExpr(lowerer, armTarget, loc, blame),
+        target.fieldType,
+      );
+      result =
+        result === null
+          ? read
+          : {
+              kind: "ternary",
+              cond: {
+                kind: "unionIsTag",
+                unionId: target.unionId,
+                tag: arm.tag,
+                value: recvRef(),
+                negated: false,
+                type: BOOL,
+                loc,
+              },
+              then: read,
+              else_: result,
+              type: target.fieldType,
+              loc,
+            };
+    }
+    if (result === null) lowerer.unsupported("SC1090", blame, `reading '${target.field}'`);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: recv.id, init: target.obj, loc }],
+      result,
+      type: target.fieldType,
+      loc,
+    };
+  }
   if (target.container === "accessor") {
     const getF = lowerer.findMethodOn(
       lowerer.classes.get(target.className) ?? null,
@@ -7379,6 +7514,85 @@ export function fieldGetExpr(
     shapeId: target.shapeId,
     field: target.field,
     type: target.fieldType,
+    loc,
+  };
+}
+
+/** The five underscore methods Node's stream machinery reads as ordinary
+ * instance properties when it calls them. */
+const STREAM_HOOK_NAMES: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
+
+/** A read of one of the five hooks on a stream-rooted class instance: the
+ * instance's own hook (assigned, defined, or a constructor option) when it
+ * has one, else the class's prototype method (or undefined). Node's
+ * machinery reads the instance property at call time; answering from the
+ * same stream state keeps the read and the call in agreement. Null off the
+ * stream hierarchy, for a name the class stores as a field or accessor, and
+ * for every other member. */
+function lowerStreamHookRead(lowerer: Lowerer, expr: ts.PropertyAccessExpression): IrExpr | null {
+  if (expr.questionDotToken) return null;
+  const name = expr.name.text;
+  if (!STREAM_HOOK_NAMES.has(name)) return null;
+  const recvT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+  if (recvT?.kind !== "object") return null;
+  const info = lowerer.classes.get(recvT.className);
+  if (!info || streamSidesOf(lowerer, info) === null) return null;
+  if (info.fields.has(name) || lowerer.findMethodOn(info, `get:${name}`)) return null;
+  const loc = locOf(expr);
+  const recv = lowerer.lowerExpr(expr.expression);
+  if (info.def.runtime) {
+    // A plain constructor stream holds a defined or assigned hook in its
+    // stream state; there is no compiler prototype value to fall back to
+    // here, and no own hook answers undefined.
+    return {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    };
+  }
+  const method = lowerer.findMethodOn(info, name);
+  if (method === null)
+    return {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    };
+  /* The prototype fallback lowers the receiver a second time: only a
+   * repeatable receiver keeps one evaluation, Node's. */
+  if (!isSafeToRepeat(recv)) return null;
+  const methodValue = lowerClassMethodValue(lowerer, expr, info);
+  if (methodValue === null) return null;
+  /* Read the own hook only when the instance has one; the prototype value
+   * is evaluated just when it does not, as Node's read of the property
+   * does. */
+  return {
+    kind: "ternary",
+    cond: {
+      kind: "libCall",
+      fn: "stream.hookHas",
+      args: [recv, strLit(name, loc)],
+      type: BOOL,
+      loc,
+    },
+    then: {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    },
+    else_: methodValue,
+    type: DYN,
     loc,
   };
 }

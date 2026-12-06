@@ -30657,6 +30657,7 @@
           "tests/corpus/2160-dc-tracing-channel.cjs",
           "tests/corpus/2211-dc-trace-promise.cjs",
           "tests/corpus/2214-dc-bind-store.cjs",
+          "tests/corpus/child-process-diagnostics-channel.cjs",
           "tests/corpus/diagnostics-channel-audit.cjs",
           "tests/corpus/diagnostics-channel-console-instance.cjs",
           "tests/corpus/diagnostics-channel-console.cjs",
@@ -32197,8 +32198,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "partial",
+        "evidence": "compiler-feature:diagnostics_channel.'child_process'",
+        "tests": [
+          "tests/corpus/child-process-diagnostics-channel.cjs"
+        ]
       },
       "anchorSource": "exact"
     },

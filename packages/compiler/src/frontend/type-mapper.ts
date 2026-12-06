@@ -298,6 +298,22 @@ export const FETCH_AMBIENT_TYPES = [
   "FileOptions",
 ] as const;
 
+/** The DOM interfaces a page's runtime hands to a listener or callback: an
+ * input, key or pointer event, or an element a callback parameter names,
+ * belongs to the platform, not to the program, so a value of one is a
+ * checked-dynamic handle exactly like the fetch ambient types above.
+ * Reading the members lib.dom declares (`data`, `inputType`, `isComposing`,
+ * UIEvent's `detail`, an element's `value`) lowers as a checked dynamic
+ * read. Event, CustomEvent, MessageEvent and CloseEvent are in
+ * FETCH_AMBIENT_TYPES; these are the specialised kinds a page annotates. */
+export const DOM_CHECKED_DYN_TYPES = [
+  "UIEvent",
+  "InputEvent",
+  "KeyboardEvent",
+  "MouseEvent",
+  "HTMLInputElement",
+] as const;
+
 /** node:crypto's Cipheriv and Decipheriv names in @types/node. */
 export const CIPHER_TYPE_NAMES: ReadonlySet<string> = new Set([
   "Cipheriv",
@@ -2392,6 +2408,11 @@ export interface TypeMapperCtx {
   /** Live class protocols retain identity and receiver dispatch rather than
    * copying an instance into an unrelated record layout. */
   classImplementedProtocol?: (type: ts.Type) => boolean;
+  /** A closed class protocol's native storage: the union of the program
+   * classes every value of the interface can be. Null when the interface is
+   * not closed (a value outside those classes may reach it), so the live
+   * checked-dynamic view is kept. */
+  closedProtocol?: (type: ts.Type) => IrType | null;
   /** The implementation's class declaration for a class the checker declares
    * in a project declaration that has a runtime sibling (`lib.d.ts` beside
    * `lib.js`): the lowering compiles that JavaScript class, so its instance
@@ -5730,7 +5751,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   }
   if (
     psym &&
-    (FETCH_AMBIENT_TYPES as readonly string[]).includes(psymName) &&
+    ((FETCH_AMBIENT_TYPES as readonly string[]).includes(psymName) ||
+      (DOM_CHECKED_DYN_TYPES as readonly string[]).includes(psymName)) &&
     !(
       (psymName === "ReadableStream" || psymName === "WritableStream") &&
       psym.declarations.some(
@@ -12690,7 +12712,13 @@ function mapRecordTypeInner(
   const computed = widened.isIntersectionType() || isMappedShape(widened);
   {
     const props = checker.getPropertiesOfType(widened);
-    if (!declaredLayout && ctx.classImplementedProtocol?.(widened)) return DYN;
+    if (!declaredLayout && ctx.classImplementedProtocol?.(widened)) {
+      // A closed interface's values are exactly instances of a known set of
+      // program classes: store them as that native union instead of a
+      // checked-dynamic view. Other class protocols keep the live view.
+      const closed = ctx.closedProtocol?.(widened);
+      return closed ?? DYN;
+    }
     // Symbol-keyed records use the checked object's descriptor table. A
     // checker-internal __@ name is not a string field in a native struct.
     if (props.some((property) => ts.symbolName(property).startsWith("__@"))) return DYN;

@@ -157,13 +157,13 @@
  },
  {
   "file": "scr_bytes_io.c",
-  "function": "scr_fs_cb_readdir",
+  "function": "scr_fs_readdir_list",
   "message": "fs.readdir with withFileTypes and a non-utf8 encoding has no native lowering",
   "code": "SC2020"
  },
  {
   "file": "scr_bytes_io.c",
-  "function": "scr_fs_cb_readdir",
+  "function": "scr_fs_readdir_list",
   "message": "fs.readdir with recursive and a non-utf8 encoding has no native lowering",
   "code": "SC2020"
  },
@@ -433,12 +433,6 @@
  },
  {
   "file": "scr_dyn_builtin_stream.c",
-  "function": "bcs_flush_inv",
-  "message": "_final on a constructor-function Transform is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_dyn_builtin_stream.c",
   "function": "bcs_event_name",
   "message": "symbol event names on a constructor-function stream are not supported yet",
   "code": "SC2020"
@@ -477,12 +471,6 @@
   "file": "scr_dyn_builtin_stream.c",
   "function": "bcs_construct",
   "message": "%s.call() on a receiver that already has stream state is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_dyn_builtin_stream.c",
-  "function": "bcs_construct",
-  "message": "_final on a constructor-function Transform is not supported yet",
   "code": "SC2020"
  },
  {
@@ -1081,12 +1069,6 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_error_prototype_constructor",
-  "message": "calling Error.prototype.constructor is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_json.c",
   "function": "scr_dyn_prototype_unsupported",
   "message": " with this value is not supported yet",
   "code": "SC2020"
@@ -1215,6 +1197,12 @@
   "file": "scr_json.c",
   "function": "scr_iterator_read",
   "message": "Reading this native iterator result has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
+  "function": "scr_dyn_define_symbol",
+  "message": "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
   "code": "SC2020"
  },
  {
@@ -1389,6 +1377,12 @@
   "file": "scr_json.c",
   "function": "scr_dyn_assign_prototype",
   "message": "Replacing compiled class prototype members has no native lowering [SC1090]",
+  "code": "SC1090"
+ },
+ {
+  "file": "scr_json.c",
+  "function": "scr_dyn_has_own",
+  "message": "Own-property checks on this checked-dynamic kind are not supported yet",
   "code": "SC1090"
  },
  {
@@ -1648,6 +1642,12 @@
   "function": "ni_async_main_thread",
   "message": "asynchronous island calls from a worker thread are not supported; call the island synchronously (@scriptc/node callSync) from the worker [SC8012]",
   "code": "SC8012"
+ },
+ {
+  "file": "scr_node_island_export.c",
+  "function": "scr_node_island_class_methods_of",
+  "message": "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+  "code": "SC2020"
  },
  {
   "file": "scr_node_island_export.c",
@@ -2292,6 +2292,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_bytes_io.c",
+  "function": "scr_fs_sync_invoke",
+  "message": "this filesystem function has no native value lowering",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_child.c",
   "function": "scr_child_bridge_readable",
   "message": "ChildProcess standard streams require the native stream surface",
@@ -2428,6 +2434,12 @@
   "function": "scr_bytes_instanceof_at",
   "message": "Function has non-object prototype 'undefined' in instanceof check",
   "code": "SC1090"
+ },
+ {
+  "file": "scr_json.c",
+  "function": "scr_dyn_class_prototype_data",
+  "message": "Native class prototype has not been materialized",
+  "code": "SC2020"
  },
  {
   "file": "scr_json.c",

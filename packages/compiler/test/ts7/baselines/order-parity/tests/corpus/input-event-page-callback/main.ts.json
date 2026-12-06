@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/input-event-page-callback/fw.d.ts",
+  "<repo>/tests/corpus/input-event-page-callback/main.ts"
+ ],
+ "diags": []
+}

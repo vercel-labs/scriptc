@@ -397,6 +397,7 @@ export const dynSignatures = defineLibFnSignatures({
    * unit in scr_data_view_proto.c. */
   "dyn.dataViewPrototype": { argTypes: [DYN], result: DYN },
   "dyn.classPrototype": { argTypes: [DYN, DYN], result: DYN },
+  "dyn.classPrototypeData": { argTypes: [DYN], result: DYN },
   "dyn.classBasePrototype": { argTypes: [DYN], result: DYN },
   "dyn.classInherit": { argTypes: [DYN, DYN], result: DYN },
   /** EventEmitter (0), Stream (1), Readable (2), Writable (3), Duplex (4),

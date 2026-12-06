@@ -1810,7 +1810,12 @@ static ScrDyn *scr_dyn_invoke_impl(
       /* Every callback runs with `this` bound to the thisArg, or undefined
        * when there is none. */
       scr_dyn_this_push_dyn(argc > 1 ? args[1] : scr_dyn_undefined());
+      /* While the native loop is suspended in a callback, a checked
+       * conversion of the receiver must not adopt it in place: the loop
+       * keeps reading the dynamic payload. */
+      scr_dyn_arr_iter_enter(recv);
       ScrDyn *result = dyn_arr_callback_method(recv, mid, args, argc, len, callback_recv);
+      scr_dyn_arr_iter_leave();
       scr_dyn_this_pop();
       return result;
     }

@@ -69,12 +69,3 @@ console-fences.ts:23:23 - error SC2020: 'console.assert with a first message arg
   24 | 
 
   hint: Node prefixes string messages and inserts a separate prefix otherwise — narrow the message type
-
-console-fences.ts:25:17 - error SC2020: 'console.profile with a '{ label: string }' argument' is part of the standard library types but has no scriptc lowering yet
-
-  24 | 
-  25 | console.profile({ label: "object" } as unknown as string);
-     |                 ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  26 | 
-
-  hint: pass a string label

@@ -45,8 +45,15 @@ test("the canary nightly runs the complete macOS suite once a night, cancellable
   });
   expect(macos.needs).toContain("select");
   // A head that already passed is skipped; a red head is retried because success is required in the comparison.
-  const select = workflow.jobs["select"]! as { outputs?: Record<string, string> };
+  const select = workflow.jobs["select"]! as {
+    outputs?: Record<string, string>;
+    steps?: { run?: string }[];
+  };
   expect(select.outputs?.sha).toContain("steps.select.outputs.sha");
+  // The current, in-progress run is already in the history; only completed runs count.
+  expect(select.steps?.find((step) => step.run?.includes("gh api"))?.run).toContain(
+    "status=completed",
+  );
   // The run reports on itself without being a required check.
   expect(workflow.jobs["summary"]!.if).toContain("always()");
 });

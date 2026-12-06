@@ -44,7 +44,9 @@ jobs:
             exit 0
           fi
           # A failed night retries the same head; only a green run of this exact commit skips it.
-          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/canary-macos-nightly.yml/runs?per_page=1" \
+          # Completed runs only: this run is already listed while it executes, and matching it would make every
+          # night rerun an unchanged, already-green head.
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/canary-macos-nightly.yml/runs?status=completed&per_page=1" \
             --jq '.workflow_runs[0] | "\(.head_sha) \(.conclusion)"' 2>/dev/null || true)
           if [ "$last" = "$sha success" ]; then
             echo "::notice::canary $sha already passed the complete macOS suite; nothing to run"

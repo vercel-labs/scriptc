@@ -13,6 +13,7 @@ import {
   CAUGHT,
   F64,
   type IrExpr,
+  type IrLocal,
   type IrStmt,
   STRING,
   isRefCounted,
@@ -74,6 +75,7 @@ import {
 } from "../../ir/integer-loops.js";
 import { emitByteWindowGuard, matchByteWindow } from "./byte-windows.js";
 import {
+  type DenseLoopShape,
   countedDenseShape,
   emitDenseLoopGuard,
   matchDenseArrayLoop,
@@ -187,6 +189,26 @@ function emitIndexedSplitLoop(
   B.startBlock(le);
   const initScope = emitter.scopes.pop()!;
   emitter.releaseScope(initScope);
+}
+
+/** Mark a shape that came from the guarded counted-loop fallback rather than
+ * the loop the ordinary lowering already versions. */
+function withDenseFallback(
+  shape: DenseLoopShape | null,
+  fromFallback: boolean,
+): DenseLoopShape | null {
+  return shape === null ? null : { ...shape, fromFallback };
+}
+
+/** A binding visible to a dense loop: the function's numeric locals and the
+ * module's globals, which are not function locals. Field hoisting adds
+ * locals while the function is emitted, so this is built per query rather
+ * than cached. */
+function denseLocalsFor(emitter: LlEmitter): ReadonlyMap<string, IrLocal> {
+  const map = new Map<string, IrLocal>(emitter.numericLocals);
+  for (const global of emitter.mod.globals ?? [])
+    if (!map.has(global.id)) map.set(global.id, global);
+  return map;
 }
 
 export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
@@ -1381,6 +1403,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
               emitter.numericLocals,
               emitter.integerRanges,
               LOOPS.of(emitter).unaliasedArrays,
+              // A dense fast copy's entry test already proves the counter's
+              // range, so a double-slot element access at it justifies the
+              // integer form.
+              LOOPS.of(emitter).denseLoop?.numericCounter === true,
             )
           : null;
       // Two counters closing in on each other (`lo++, hi--`) take the same
@@ -1401,6 +1427,20 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
               LOOPS.of(emitter).byteWindowEntries.get(s) ?? new Set(),
             )
           : null;
+      // A loop that needs no integer counter of its own can still feed a
+      // dense fast copy: the guard proves the counter's range, which is all
+      // the copy's element accesses need.
+      const denseCounted =
+        countedLoop ??
+        (LOOPS.of(emitter).countedLoopsEnabled
+          ? matchIntegerCountedForLoop(
+              s,
+              emitter.numericLocals,
+              emitter.integerRanges,
+              LOOPS.of(emitter).unaliasedArrays,
+              true,
+            )
+          : null);
       const denseShape = !LOOPS.of(emitter).denseLoopsEnabled
         ? null
         : integerArrayLoop
@@ -1409,19 +1449,23 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
               length: integerArrayLoop.limitReceiver as IrExpr & { kind: "varRef" },
               range: { min: 0, max: 4294967294 },
             }
-          : countedLoop && !countedLoop.guarded && countedLoop.followers.length === 0
-            ? countedDenseShape(s, countedLoop)
+          : denseCounted && denseCounted.followers.length === 0
+            ? withDenseFallback(countedDenseShape(s, denseCounted), countedLoop === null)
             : pairedLoop
               ? pairedDenseShape(pairedLoop)
               : null;
+      // A module-level array is a global binding, not one of the function's
+      // locals, but the dense proof treats its storage the same way.
+      const denseLocals = denseLocalsFor(emitter);
       const dense =
         denseShape && !window
           ? matchDenseArrayLoop(
               s,
               denseShape,
-              emitter.numericLocals,
+              denseLocals,
               LOOPS.of(emitter).unaliasedArrays,
               LOOPS.of(emitter).denseLoopEntries.get(s) ?? new Set(),
+              emitter.integerRanges,
             )
           : null;
       if (dense) {
@@ -1431,15 +1475,19 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           done = B.newLabel("dense.loop.done");
         B.condBr(valid, fast, slow);
         LOOPS.of(emitter).denseLoopsEnabled = false;
+        const originalDenseRanges = emitter.integerRanges;
         try {
           B.startBlock(slow);
           emitSlowCopy(emitter, s);
           B.br(done);
           B.startBlock(fast);
           LOOPS.of(emitter).denseLoop = dense;
+          if (dense.ranges.size > 0)
+            emitter.integerRanges = new Map([...originalDenseRanges, ...dense.ranges]);
           emitter.emitStmt(s);
           B.br(done);
         } finally {
+          emitter.integerRanges = originalDenseRanges;
           LOOPS.of(emitter).denseLoop = null;
           LOOPS.of(emitter).denseLoopsEnabled = true;
         }

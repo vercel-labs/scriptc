@@ -166,6 +166,10 @@ export interface ArrayLengthLoop {
    * (`for (let i = lo, j = hi; i < j; i++, j--)`), whose values stay
    * between the low counter's start and its own. */
   inRangeHigh?: string | null;
+  /** Further bindings that hold a value below the array's length wherever
+   * the loop reads them: cursors started at the counter's start that the
+   * loop only increments once per pass (the dense loop's proven indexes). */
+  inRangeExtra?: ReadonlySet<string> | null;
 }
 
 /** Whether running `nodes` (a loop's condition, body and update) can never
@@ -197,7 +201,8 @@ export function preservesArrayLength(
     (e.kind === "varRef" && e.localId === loop.receiver) || expr(e);
   const inRange = (id: string): boolean =>
     (loop.inRange !== null && id === loop.inRange) ||
-    (loop.inRangeHigh != null && id === loop.inRangeHigh);
+    (loop.inRangeHigh != null && id === loop.inRangeHigh) ||
+    loop.inRangeExtra?.has(id) === true;
   const written = (id: string): boolean => id === loop.receiver || inRange(id);
   const expr = (e: IrExpr): boolean => {
     switch (e.kind) {

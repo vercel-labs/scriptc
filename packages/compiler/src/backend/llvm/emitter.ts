@@ -1672,10 +1672,10 @@ export class LlEmitter {
   }
 
   /** Whether an element access at `index` of `arr` lies in the hole-free
-   * prefix: a counter of a dense array loop's fast copy indexing one of the
-   * arrays its entry test covered, or an index proven in range of a parameter
-   * whose every call passes an array of that many present elements
-   * (IrParam.constLength). */
+   * prefix: a counter or a proven non-counter index of a dense array loop's
+   * fast copy indexing one of the arrays its entry test covered, or an index
+   * proven in range of a parameter whose every call passes an array of that
+   * many present elements (IrParam.constLength). */
   provenDenseIndex(arr: IrExpr, index: IrExpr): boolean {
     if (arr.kind === "varRef") {
       const length = this.constLengthParams.get(arr.localId);
@@ -1697,9 +1697,10 @@ export class LlEmitter {
       loop !== null &&
       arr.kind === "varRef" &&
       loop.arrays.has(arr.localId) &&
-      index.kind === "varRef" &&
-      (index.localId === loop.counter || index.localId === loop.pair?.high) &&
-      this.integerLoopBindings.has(index.localId)
+      ((index.kind === "varRef" &&
+        (index.localId === loop.counter || index.localId === loop.pair?.high) &&
+        (this.integerLoopBindings.has(index.localId) || loop.ranges.has(index))) ||
+        loop.provenIndexes.has(index))
     );
   }
 

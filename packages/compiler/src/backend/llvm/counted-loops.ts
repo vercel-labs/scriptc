@@ -73,6 +73,74 @@ export function emitCountedLoopLimit(
   return limit;
 }
 
+export function emitCountedLoopLimitChecked(
+  host: LlvmEmitterContext,
+  loop: IntegerCountedForLoop,
+): { limit: string; ok: string } {
+  const ascending = loop.step > 0;
+  if (loop.limit.kind === "numLit") {
+    const value = ascending
+      ? Math.max(-(2 ** 53), loop.limit.value)
+      : Math.min(2 ** 53, loop.limit.value);
+    return {
+      limit: String(
+        ascending
+          ? loop.inclusive
+            ? Math.floor(value) + 1
+            : Math.ceil(value)
+          : loop.inclusive
+            ? Math.ceil(value) - 1
+            : Math.floor(value),
+      ),
+      ok: "true",
+    };
+  }
+  const B = host.B;
+  const value = host.emitExpr(loop.limit);
+  const exact = exactInteger(host, value, loop.limit);
+  if (exact) {
+    // An i32 literal may be the unsigned bit pattern of a negative int32
+    // (a ToUint32 view): read it back with the integer's signedness.
+    const integer = /^-?\d+$/.test(exact.name)
+      ? String(
+          exact.type === "i64"
+            ? Number(exact.name)
+            : exact.signed
+              ? Number(exact.name) | 0
+              : Number(exact.name) >>> 0,
+        )
+      : widenInteger(host, exact);
+    if (!loop.inclusive) return { limit: integer, ok: "true" };
+    const limit = B.tmp();
+    B.line(`${limit} = add nsw i64 ${integer}, ${ascending ? 1 : -1}`);
+    return { limit, ok: "true" };
+  }
+  const upper = B.tmp(),
+    lower = B.tmp(),
+    ordered = B.tmp(),
+    inRange = B.tmp(),
+    ok = B.tmp(),
+    bounded = B.tmp(),
+    rounded = B.tmp(),
+    integer = B.tmp();
+  B.line(`${upper} = fcmp ole double ${value.name}, 0x4340000000000000`);
+  B.line(`${lower} = fcmp oge double ${value.name}, 0xC340000000000000`);
+  B.line(`${ordered} = fcmp ord double ${value.name}, ${value.name}`);
+  B.line(`${inRange} = and i1 ${upper}, ${lower}`);
+  B.line(`${ok} = and i1 ${inRange}, ${ordered}`);
+  // Any value outside the range takes 0 so the conversion below never sees
+  // NaN or an infinity, whichever arm select chooses.
+  B.line(`${bounded} = select i1 ${ok}, double ${value.name}, double 0x0000000000000000`);
+  const rounding = ascending === loop.inclusive ? "floor" : "ceil";
+  host.declare(`declare double @llvm.${rounding}.f64(double)`);
+  B.line(`${rounded} = call double @llvm.${rounding}.f64(double ${bounded})`);
+  B.line(`${integer} = fptosi double ${rounded} to i64`);
+  if (!loop.inclusive) return { limit: integer, ok };
+  const limit = B.tmp();
+  B.line(`${limit} = add nsw i64 ${integer}, ${ascending ? 1 : -1}`);
+  return { limit, ok };
+}
+
 /** The run-time test of a guarded counted loop: an unproven limit is within
  * the integer form's finite range and an unproven start is an exact integer
  * within the loop's start bound. Returns `true` when nothing needs testing. */

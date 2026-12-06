@@ -33,7 +33,11 @@ test("the checker identity job runs each mode in four shards", () => {
   ) as {
     jobs: Record<
       string,
-      { name: string; strategy: { matrix: { optimization: string[]; shard: number[] } }; steps: { run?: string }[] }
+      {
+        name: string;
+        strategy: { matrix: { optimization: string[]; shard: number[] } };
+        steps: { run?: string }[];
+      }
     >;
   };
   const job = jobs["checker_identity"]!;

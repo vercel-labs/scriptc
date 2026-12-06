@@ -991,6 +991,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "prefilter",
     "a require of a JSON file spells `.json`",
   ),
+  scan(
+    "frontend/lowering/lower-classes.ts#collectVirtualJsMethods",
+    1,
+    "prefilter",
+    "only JavaScript declares a method a class overrides, so a program without a JavaScript file skips the override census",
+  ),
   decides("frontend/lowering/lower-classes.ts#memberAssigned", 2, "member-assigned"),
   scan(
     "frontend/lowering/lower-classes.ts#localSubclassesOf",

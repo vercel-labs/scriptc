@@ -5277,6 +5277,18 @@ function selfImportTdzFences7(
   }
 }
 
+/** A namespace-import binding's use that neither materializes the
+ * namespace object nor reads it: a bare expression statement's expression,
+ * or a use whose only question is whether the object exists. */
+function nsUseIsBare7(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  return (
+    parent !== undefined &&
+    ts.isExpressionStatement(parent) &&
+    parent.expression === node
+  );
+}
+
 /** True when every reference to the namespace-import binding `nsName`
  * (outside its own declaration) is exactly a bare expression statement's
  * expression — the shape whose lowering is Node's no-op. A self-import's
@@ -5298,23 +5310,57 @@ function nsBindingUsesAreBareStatements7(
       ts.isIdentifier(node) &&
       node !== nsName &&
       node.text === nsName.text &&
+      checker.getSymbolAtLocation(node) === bindingSym &&
+      !nsUseIsBare7(node)
+    ) {
+      bareOnly = false;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return bareOnly;
+}
+
+/** True when every reference to the namespace-import binding `nsName`
+ * (outside its own declaration) is a static member read `ns.name` or a
+ * bare use. The lowering answers a member read from the exporter's own
+ * live binding (nsMemberIdentOf), so the namespace object itself is never
+ * materialized; a cycle's initialization checks cover the member exactly
+ * as they cover a named import. */
+function nsBindingUsesAreMemberReads7(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  nsName: ts.Identifier,
+): boolean {
+  const checker = program.getTypeChecker();
+  const bindingSym = checker.getSymbolAtLocation(nsName);
+  if (bindingSym === undefined) return false;
+  checker.prefetchSymbolNodesExact(identifierOccurrences7(sf, nsName.text));
+  let memberReads = true;
+  const visit = (node: ts.Node): void => {
+    if (!memberReads) return;
+    if (
+      ts.isIdentifier(node) &&
+      node !== nsName &&
+      node.text === nsName.text &&
       checker.getSymbolAtLocation(node) === bindingSym
     ) {
-      if (
-        !(
-          node.parent !== undefined &&
-          ts.isExpressionStatement(node.parent) &&
-          node.parent.expression === node
-        )
-      ) {
-        bareOnly = false;
+      const parent = node.parent;
+      const memberRead =
+        parent !== undefined &&
+        ts.isPropertyAccessExpression(parent) &&
+        parent.expression === node &&
+        ts.isIdentifier(parent.name);
+      if (!memberRead && !nsUseIsBare7(node)) {
+        memberReads = false;
         return;
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return bareOnly;
+  return memberReads;
 }
 
 /* ── benign-cycle admission ──────────────────────────────────────────────
@@ -6845,7 +6891,8 @@ function exactCycleRefusal7(
         if (
           dep !== null &&
           members.has(dep) &&
-          !nsBindingUsesAreBareStatements7(program, m, nsName)
+          !nsBindingUsesAreBareStatements7(program, m, nsName) &&
+          !nsBindingUsesAreMemberReads7(program, m, nsName)
         ) {
           return `the namespace import '${nsName.text}' at ${lineOf(stmt)} names a module of the cycle`;
         }

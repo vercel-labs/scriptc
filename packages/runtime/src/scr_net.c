@@ -1189,6 +1189,7 @@ static const char *scr_net_uv_reason(int err) {
   switch (err) {
   case EACCES: return "permission denied";
   case EADDRINUSE: return "address already in use";
+  case EPERM: return "operation not permitted";
   case EADDRNOTAVAIL: return "address not available";
   case ENOSPC: return "no space left on device";
   case EPIPE: return "broken pipe";
@@ -5727,6 +5728,16 @@ void scr_net_server_address_check(ScrNetServer *s) {
 }
 
 #ifndef _WIN32
+/* SCRIPTC_NET_STAGE_DELAY_MS: a test-only window between creating the
+ * staging directory and opening it, so a race test can replace the entry the
+ * way another user sharing the directory could. No effect when unset. */
+static void scr_net_stage_delay(void) {
+  const char *value = getenv("SCRIPTC_NET_STAGE_DELAY_MS");
+  if (value == NULL) return;
+  int ms = atoi(value);
+  if (ms > 0) (void)usleep((useconds_t)ms * 1000);
+}
+
 /* A private 0700 staging directory beside the socket path. readableAll/
  * writableAll bind the socket inside it and apply the mode through its
  * descriptor, so a writer in the target's directory can neither replace the
@@ -5751,9 +5762,14 @@ static int scr_net_stage_unix_socket(const ScrStr *path, char *temp_dir, size_t 
     (void)snprintf(temp_dir + slash, cap - slash, ".scriptc-sock-XXXXXX");
   }
   if (mkdtemp(temp_dir) == NULL) return -1;
-  // mkdtemp's 0700 is filtered by the process umask; the stage must be
-  // private whatever it is, and the descriptor pins the directory the name
-  // resolved to even if the name is later replaced.
+  scr_net_stage_delay();
+  // The name can be swapped between mkdtemp and the open in a directory
+  // other users can write. O_NOFOLLOW refuses a link; the descriptor then
+  // pins whatever the name resolved to, so verify it is the private
+  // directory this process created before anything runs through it. A
+  // directory another user owns is refused (chmod 0700 does not revoke an
+  // owner), and so is anything that is not a directory; every later step
+  // uses this descriptor, never the name again.
   int dirfd = open(temp_dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (dirfd < 0) {
     int e = errno;
@@ -5761,11 +5777,34 @@ static int scr_net_stage_unix_socket(const ScrStr *path, char *temp_dir, size_t 
     errno = e;
     return -1;
   }
+  struct stat st;
+  if (fstat(dirfd, &st) != 0) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = EPERM;
+    return -1;
+  }
+  // mkdtemp's 0700 is filtered by the process umask; the stage must be
+  // private whatever it is.
   if (fchmod(dirfd, (mode_t)0700) != 0) {
     int e = errno;
     close(dirfd);
     (void)rmdir(temp_dir);
     errno = e;
+    return -1;
+  }
+  if (fstat(dirfd, &st) != 0 || (st.st_mode & 07777) != 0700) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e == 0 ? EPERM : e;
     return -1;
   }
   return dirfd;
@@ -5777,6 +5816,27 @@ static void scr_net_drop_unix_stage(int dirfd, const char *temp_dir) {
   (void)unlinkat(dirfd, "sock", 0);
   close(dirfd);
   (void)rmdir(temp_dir);
+}
+
+/* Applies the mode to the staged socket, never through a link (defense in
+ * depth: the staging directory is private and verified, so no other user can
+ * put a name in it). Linux has fchmodat2 with AT_SYMLINK_NOFOLLOW; older
+ * kernels fall back to checking the name is a socket first. */
+static int scr_net_chmod_staged_socket(int dirfd, mode_t mode) {
+#if defined(__linux__)
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
+  if (syscall(__NR_fchmodat2, dirfd, "sock", mode, AT_SYMLINK_NOFOLLOW) == 0) return 0;
+  if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return -1;
+  struct stat st;
+  if (fstatat(dirfd, "sock", &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+  if (!S_ISSOCK(st.st_mode)) {
+    errno = EINVAL;
+    return -1;
+  }
+#endif
+  return fchmodat(dirfd, "sock", mode, 0);
 }
 
 /* Publishes the staged socket at `path` without replacing an existing entry,
@@ -5904,7 +5964,8 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
       if (bound == 0 && listen(fd, backlog > 0 ? backlog : 511) == 0) {
         int mode_error = 0;
         if (wants_mode) {
-          if (fchmodat(dirfd, "sock", (mode_t)mode, 0) != 0) mode_error = errno;
+          scr_net_stage_delay();
+          if (scr_net_chmod_staged_socket(dirfd, (mode_t)mode) != 0) mode_error = errno;
           else if (scr_net_publish_unix_socket(dirfd, staged, sa.sun_path) != 0)
             mode_error = errno;
         }

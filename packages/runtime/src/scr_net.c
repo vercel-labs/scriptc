@@ -5679,13 +5679,18 @@ static const char *scr_net_unix_reason(int err) {
 }
 
 /* Fills a sockaddr_un for `path`; false (with errno set) when it does not
- * fit, which libuv reports as ENAMETOOLONG too. */
+ * fit or carries an embedded NUL. Node (libuv) accepts a path that fills
+ * sun_path exactly — no NUL terminator — and reports anything longer, and an
+ * embedded NUL, as EINVAL for both listen and connect. */
 #ifndef _WIN32
 static bool scr_net_unix_addr(const ScrStr *path, struct sockaddr_un *sa) {
   memset(sa, 0, sizeof *sa);
+#if defined(__APPLE__)
+  sa->sun_len = (unsigned char)sizeof *sa;
+#endif
   sa->sun_family = AF_UNIX;
-  if (path->len >= sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
-    errno = ENAMETOOLONG;
+  if (path->len > sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
+    errno = EINVAL;
     return false;
   }
   memcpy(sa->sun_path, path->data, path->len);

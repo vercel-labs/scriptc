@@ -20,8 +20,12 @@ const scopeScript = scopeJob.steps!.find((step) => step.id === "scope")!.run!;
 // Validation jobs that run only nightly and on manual runs, outside the
 // required check (the shape overlay over the real-package suites).
 const nightlyJobs = ["shape_overlay_native", "shape_overlay"];
+// Jobs that a full run may legitimately skip: E1's tree recorder (pull requests only) and its attester (pushes to
+// main only). Their own tests cover them.
+const optionalJobs = ["tested_tree", "attest"];
 const heavyJobs = Object.keys(workflow.jobs).filter(
-  (name) => !["validation_scope", "code_quality", "test", ...nightlyJobs].includes(name),
+  (name) =>
+    !["validation_scope", "code_quality", "test", ...nightlyJobs, ...optionalJobs].includes(name),
 );
 
 const repository = "vercel-labs/scriptc";
@@ -320,6 +324,7 @@ test("a lane the base revision's selector does not name leaves its job off", () 
   const { effect_shards: effectShards, ...outputs } = workflow.jobs.lanes!.outputs!;
   expect(effectShards).toBeDefined();
   expect(Object.keys(outputs).sort()).toEqual([
+    "attested",
     "bootstrap",
     "effects",
     "fast",

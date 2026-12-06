@@ -170,6 +170,56 @@ jobs:
             : 'Run full CI');
           NODE
 
+  # The merge preview's tree, recorded by a full-tier pull-request run. A push to main whose tree is this exact
+  # tree attests that run instead of repeating every lane on identical content (scripts/ci-attest.mjs).
+  tested_tree:
+    needs: [validation_scope]
+    if: ${{ github.event_name == 'pull_request' && needs.validation_scope.outputs.tier == 'full' }}
+    name: record tested tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - id: tree
+        run: |
+          tree=$(git rev-parse "HEAD^{tree}")
+          mkdir -p "$RUNNER_TEMP/tested-tree"
+          printf '%s\n' "$tree" > "$RUNNER_TEMP/tested-tree/tree"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-tested-tree-${{ steps.tree.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree
+          retention-days: 30
+
+  # A push to main looks for a completed full-tier pull-request run on the same tree and, when it finds one,
+  # attests its result instead of rerunning every lane. The lookup is content-addressed and same-repository only.
+  attest:
+    needs: [validation_scope]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.validation_scope.outputs.full == 'true' }}
+    name: attest a full-tier pull request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      attested: ${{ steps.attest.outputs.attested || 'false' }}
+      tree: ${{ steps.attest.outputs.tree }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - id: attest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-attest.mjs
+
   # Which expensive lanes a pull request needs (scripts/ci-lanes.mjs, run from the base commit against the pull
   # request's diff, so a pull request cannot change its own selection). Pushes to main run every global lane, and a
   # merge queue group runs the fast gate: the plain shards, the TypeScript 7 baselines and the checks above them.
@@ -181,7 +231,7 @@ jobs:
   # tier turns every lane off; its ci:full run and its dispatched full tier select lanes the same way against the
   # pull request's base.
   lanes:
-    needs: validation_scope
+    needs: [validation_scope, attest]
     if: ${{ needs.validation_scope.outputs.full == 'true' }}
     name: Select CI lanes
     runs-on: ubuntu-24.04
@@ -212,6 +262,8 @@ jobs:
       # lanes the queue leaves out. Every other event is a full run, as its lane outputs say.
       queue: ${{ steps.lanes.outputs.queue || 'false' }}
       post: ${{ steps.lanes.outputs.post || 'false' }}
+      # A push to main whose tree a full-tier pull-request run already passed: every lane stays off.
+      attested: ${{ steps.lanes.outputs.attested || 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: github.event_name == 'pull_request' || inputs.pr != ''
@@ -268,8 +320,15 @@ jobs:
             queued
             printf 'queue=true\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = push ]; then
-            queued
-            printf 'queue=false\npost=true\n' | tee -a "$GITHUB_OUTPUT"
+            if [ "${{ needs.attest.outputs.attested }}" = true ]; then
+              # The push tree passed every lane in a full-tier pull-request run (scripts/ci-attest.mjs); the run
+              # attests that result instead of repeating it. code_quality still runs, and the verdict requires
+              # the attestation and it.
+              printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nqueue=false\npost=true\nattested=true\n' | tee -a "$GITHUB_OUTPUT"
+            else
+              queued
+              printf 'queue=false\npost=true\nattested=false\n' | tee -a "$GITHUB_OUTPUT"
+            fi
           elif [ "$EVENT" != pull_request ]; then
             every
           elif base && git show "$BASE:scripts/ci-lanes.mjs" > "$RUNNER_TEMP/ci-lanes.mjs" 2> /dev/null; then
@@ -2208,6 +2267,7 @@ jobs:
         tests,
         tests_macos,
         tests_macos_smoke,
+        attest,
         native_linux,
         native_compiler,
         effects,
@@ -2270,30 +2330,37 @@ jobs:
                   require tests "${{ needs.tests.result }}"
                   ;;
                 post)
-                  # A push to main runs the global lanes the queue leaves out: the sanitized shards and everything
-                  # below, but no plain shard, which the queue ran on the tree it landed.
-                  require native_linux "${{ needs.native_linux.result }}"
-                  require tests "${{ needs.tests.result }}"
-                  require native_compiler "${{ needs.native_compiler.result }}"
-                  require effects "${{ needs.effects.result }}"
-                  require island_conformance "${{ needs.island_conformance.result }}"
-                  require three_nodes_san "${{ needs.three_nodes_san.result }}"
-                  require coverage "${{ needs.coverage.result }}"
-                  require native_frontend_san "${{ needs.native_frontend_san.result }}"
-                  require bootstrap_seed_plain "${{ needs.bootstrap_seed_plain.result }}"
-                  require bootstrap_seed_san "${{ needs.bootstrap_seed_san.result }}"
-                  require bootstrap_plain "${{ needs.bootstrap_plain.result }}"
-                  require bootstrap_san "${{ needs.bootstrap_san.result }}"
-                  require linux_host_clang "${{ needs.linux_host_clang.result }}"
-                  require ts7_parity "${{ needs.ts7_parity.result }}"
-                  require checker_identity "${{ needs.checker_identity.result }}"
-                  require llvm_artifacts_linux_x64 "${{ needs.llvm_artifacts_linux_x64.result }}"
-                  require llvm_artifacts_linux_x64_musl "${{ needs.llvm_artifacts_linux_x64_musl.result }}"
-                  require llvm_artifacts_linux_x64_wasi "${{ needs.llvm_artifacts_linux_x64_wasi.result }}"
-                  require tests_macos_smoke "${{ needs.tests_macos_smoke.result }}"
-                  require windows_cli "${{ needs.windows_cli.result }}"
-                  require llvm_artifacts_windows_x64 "${{ needs.llvm_artifacts_windows_x64.result }}"
-                  require mobile_runtime_packs "${{ needs.mobile_runtime_packs.result }}"
+                  if [ "${{ needs.lanes.outputs.attested }}" = true ]; then
+                    # The push tree passed every lane in a full-tier pull-request run on identical content
+                    # (scripts/ci-attest.mjs); the attestation job and code_quality are what this run contributes.
+                    require attest "${{ needs.attest.result }}"
+                    require code_quality "${{ needs.code_quality.result }}"
+                  else
+                    # A push to main runs the global lanes the queue leaves out: the sanitized shards and everything
+                    # below, but no plain shard, which the queue ran on the tree it landed.
+                    require native_linux "${{ needs.native_linux.result }}"
+                    require tests "${{ needs.tests.result }}"
+                    require native_compiler "${{ needs.native_compiler.result }}"
+                    require effects "${{ needs.effects.result }}"
+                    require island_conformance "${{ needs.island_conformance.result }}"
+                    require three_nodes_san "${{ needs.three_nodes_san.result }}"
+                    require coverage "${{ needs.coverage.result }}"
+                    require native_frontend_san "${{ needs.native_frontend_san.result }}"
+                    require bootstrap_seed_plain "${{ needs.bootstrap_seed_plain.result }}"
+                    require bootstrap_seed_san "${{ needs.bootstrap_seed_san.result }}"
+                    require bootstrap_plain "${{ needs.bootstrap_plain.result }}"
+                    require bootstrap_san "${{ needs.bootstrap_san.result }}"
+                    require linux_host_clang "${{ needs.linux_host_clang.result }}"
+                    require ts7_parity "${{ needs.ts7_parity.result }}"
+                    require checker_identity "${{ needs.checker_identity.result }}"
+                    require llvm_artifacts_linux_x64 "${{ needs.llvm_artifacts_linux_x64.result }}"
+                    require llvm_artifacts_linux_x64_musl "${{ needs.llvm_artifacts_linux_x64_musl.result }}"
+                    require llvm_artifacts_linux_x64_wasi "${{ needs.llvm_artifacts_linux_x64_wasi.result }}"
+                    require tests_macos_smoke "${{ needs.tests_macos_smoke.result }}"
+                    require windows_cli "${{ needs.windows_cli.result }}"
+                    require llvm_artifacts_windows_x64 "${{ needs.llvm_artifacts_windows_x64.result }}"
+                    require mobile_runtime_packs "${{ needs.mobile_runtime_packs.result }}"
+                  fi
                   ;;
                 full)
                   require queue_plan "${{ needs.queue_plan.result }}"

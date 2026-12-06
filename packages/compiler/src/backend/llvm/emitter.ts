@@ -258,7 +258,7 @@ import { emitBorrowedFieldSequence, guardedValue } from "./borrowed-receivers.js
 import { emitBorrowedInputs } from "./borrowed-inputs.js";
 import { findWalkBorrows, type WalkBorrowHost } from "./walk-borrows.js";
 import { eachNodeOfKinds, IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
-import { lastUseRead } from "./local-extents.js";
+import { lastUseRead, returnMoveReads } from "./local-extents.js";
 import { findReboundParameters } from "./rebound-parameters.js";
 import { ReferenceEffects } from "./reference-effects.js";
 import { ReferenceWrites, type Writes } from "./reference-writes.js";
@@ -5222,6 +5222,7 @@ export class LlEmitter {
     for (const v of frame) {
       if (v.arena !== undefined) continue;
       if (v.slot) {
+        if (this.movedSlotBlock.get(v.name) === this.B.currentLabel()) continue;
         const t = this.B.tmp();
         this.B.line(`${t} = load ptr, ptr ${v.name}`);
         if (v.boxed) {
@@ -5257,6 +5258,8 @@ export class LlEmitter {
   releaseScope(scope: LlScopeEntry[]): void {
     for (const e of scope) {
       if (e.arena === true) continue;
+      // A last-use move in this very block left the slot NULL.
+      if (this.movedSlotBlock.get(e.slot) === this.B.currentLabel()) continue;
       const t = this.B.tmp();
       this.B.line(`${t} = load ptr, ptr ${e.slot}`);
       if (e.boxed && e.lazy) {
@@ -8378,6 +8381,9 @@ export class LlEmitter {
   /** Owned-binding reads that take over the binding's reference, by read
    * node (the binding's slot). */
   readonly lastUseMoves = new Map<IrExpr, string>();
+  /** Slots a last-use move cleared in this block: a release in the same
+   * block has nothing to do. */
+  readonly movedSlotBlock = new Map<string, string>();
   /** How often each varRef node object occurs in the current function:
    * lowering may share one node between several reads, and a move keyed by
    * node identity must fire for exactly one of them. */
@@ -8478,6 +8484,9 @@ export class LlEmitter {
       return;
     const read = lastUseRead(fn.body, -1, localId, true);
     if (read !== null && this.varRefCount(read) === 1) this.lastUseMoves.set(read, slot);
+    for (const returned of returnMoveReads(fn.body, localId))
+      if (this.varRefCount(returned) === 1 && this.lastUseMoves.get(returned) !== slot)
+        this.lastUseMoves.set(returned, slot);
   }
 
   /** Emits the move of a noted last read: the slot is cleared, so scope
@@ -8491,11 +8500,13 @@ export class LlEmitter {
       // which retainCall refuses.
       if (this.treeMoves?.delete(e) !== true) return false;
       this.B.line(`store ptr null, ptr ${slot}`);
+      this.movedSlotBlock.set(slot, this.B.currentLabel());
       return true;
     }
     if (this.lastUseMoves.get(e) !== slot || !typeEquals(type, e.type)) return false;
     this.lastUseMoves.delete(e);
     this.B.line(`store ptr null, ptr ${slot}`);
+    this.movedSlotBlock.set(slot, this.B.currentLabel());
     return true;
   }
 

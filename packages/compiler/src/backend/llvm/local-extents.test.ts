@@ -1,6 +1,12 @@
 import { expect, test } from "vitest";
 import { BOOL, F64, arrayOf, type IrExpr, type IrStmt, type IrType } from "../../ir/ir.js";
-import { lastUseRead, storedLastUseRead } from "./local-extents.js";
+import {
+  lastUseRead,
+  movedLastUseRead,
+  movedReturnRead,
+  returnMoveReads,
+  storedLastUseRead,
+} from "./local-extents.js";
 
 const loc = { file: "extents.ts", start: 0, end: 0 };
 const cell: IrType = { kind: "object", className: "Cell" };
@@ -174,6 +180,41 @@ test("a later field's tag test blocks the store move", () => {
   const stmts = [decl("row", fresh), use(lit)];
   expect(lastUseRead(stmts, 0, "row")).toBeNull();
   expect(storedLastUseRead(stmts, 0, "row")).toBeNull();
+});
+
+test("a return through an identity union retype moves the binding", () => {
+  const read = ref("row", union);
+  const retyped: IrExpr = {
+    kind: "unionRetype",
+    fromId: "u",
+    unionId: "v",
+    tags: [0, 1],
+    value: read,
+    type: union,
+    loc,
+  };
+  const stmts = [decl("row", fresh), { kind: "return" as const, value: retyped, loc }];
+  expect(movedReturnRead(stmts, 0, "row")).toBe(read);
+  expect(movedLastUseRead(stmts, 0, "row")).toBe(read);
+});
+
+test("a return inside a try keeps the binding for its finally", () => {
+  const read = ref("row", union);
+  const stmts = [
+    decl("row", fresh),
+    {
+      kind: "tryCatch" as const,
+      tryBody: [{ kind: "return" as const, value: read, loc }],
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: [use(ref("row"))],
+      loc,
+    },
+  ];
+  // The finally runs after the return value is evaluated and can read the
+  // binding, so a return inside a try is never a move.
+  expect(returnMoveReads(stmts, "row")).toEqual([]);
+  expect(movedLastUseRead(stmts, 0, "row")).toBeNull();
 });
 
 test("parameters count rebound locals as derived only when asked", () => {

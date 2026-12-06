@@ -1851,7 +1851,11 @@ export function lowerPropertyAccessExpr(
   // value that refuses when it is called; any other value is refused by
   // name. Without this the member would be read off whatever the object
   // itself lowers to as a value, and the object has none.
-  if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+  // The questionDot exclusion the non-optional form needs does not apply
+  // here: an object nodeGlobalObjectOf resolves is a global Node always
+  // has, never nullish, so the chain's short-circuit cannot trigger and
+  // `obj?.member` is `obj.member` exactly.
+  if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     if (object !== null) {
       // The Crypto object's subtle member is the module's SubtleCrypto

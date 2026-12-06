@@ -3,7 +3,7 @@
 // Uint8Array reads the file it names, and any other value rejects the
 // promise with Node's ERR_INVALID_ARG_TYPE — nothing throws synchronously,
 // and a later argument's effects still run before the validation.
-import { copyFile, readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, readFile, writeFile, mkdtemp, opendir, rm } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -37,6 +37,14 @@ await attempt("number", () => readFile(asUntyped(123), "utf8"));
 await attempt("null", () => readFile(asUntyped(null), "utf8"));
 await attempt("undefined", () => readFile(asUntyped(undefined), "utf8"));
 await attempt("object", () => readFile(asUntyped({}), "utf8"));
+
+// A path-first call with an effectful options object keeps the ordinary
+// lowering it had before untyped paths joined the conversion plan: the
+// option initializer runs and a valid string path opens the directory.
+let optionReads = 0;
+const opened = await opendir(asUntyped(dir), { bufferSize: (optionReads++, 32) });
+await opened.close();
+console.log("effectful-options", optionReads, "closed");
 
 // A non-file: URL rejects with the conversion's error rather than the type
 // error, because a URL is a valid path type whose conversion fails.

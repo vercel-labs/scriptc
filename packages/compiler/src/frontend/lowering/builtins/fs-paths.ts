@@ -161,6 +161,27 @@ function dynPathOptionsPrevalidated(
   return args.every((arg, i) => row.paths.includes(i) || i === data || preValidatedLiteral(arg));
 }
 
+/** Whether staging the arguments after `first` would reach the object- or
+ * array-literal refusal in stagedAfter. The untyped-path compatibility path
+ * is optional: when staging cannot represent the call, leave it to the
+ * ordinary lowering it had before rather than adding a URL-only refusal. */
+function stagingHitsLiteral(
+  args: readonly ts.Expression[],
+  first: number,
+  force: (i: number) => boolean,
+): boolean {
+  let last = first;
+  for (let i = first + 1; i < args.length; i++) {
+    const e = withoutParenthesesTypeWrappers(args[i]!);
+    if (!sideEffectFreeOptionValue(e) || force(i)) last = i;
+  }
+  for (let i = first + 1; i <= last; i++) {
+    const e = withoutParenthesesTypeWrappers(args[i]!);
+    if (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e)) return true;
+  }
+  return false;
+}
+
 /** SC2020 for an argument Node validates before the paths that is neither
  * absent nor a literal passing that validation, other than a string
  * readFileSync encoding (returned: it is checked before the conversion).
@@ -316,6 +337,11 @@ export function lowerFallibleFsUrlCall(
       : [];
   const converts = [...urls, ...dyns].sort((a, b) => a - b);
   if (converts.length === 0 || lowerer.fallibleFsCalls.has(call)) return null;
+  // With no URL in the call, the dyn path itself is the only reason this
+  // plan exists. If its arguments cannot be staged as one value each, the
+  // call keeps its previous lowering instead of gaining SC2020.
+  if (urls.length === 0 && stagingHitsLiteral(args, converts[0]!, (i) => converts.includes(i)))
+    return null;
   const name = bi.module === "fs/promises" ? `fs.promises.${bi.member}` : bi.member;
   if (args.some(ts.isSpreadElement))
     lowerer.noLowering(`${name} with spread arguments and a URL path`, call);

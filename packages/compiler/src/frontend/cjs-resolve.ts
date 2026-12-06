@@ -24,6 +24,7 @@ import {
   trackedReadFile,
   trackedRealpath,
 } from "./input-tracker.js";
+import { parsePackageJson } from "./resolve.js";
 import type { RuntimeResolveError, RuntimeResolveResult } from "./runtime-resolve.js";
 
 interface PackageConfig {
@@ -195,16 +196,14 @@ class CjsResolver {
       this.packages.set(path, null);
       return null;
     }
-    let value: unknown;
+    let data: Record<string, unknown> | null;
     try {
-      value = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+      data = parsePackageJson(text);
     } catch {
-      fail("ERR_INVALID_PACKAGE_CONFIG", `Invalid package config ${toNamespacedPath(path)}.`);
+      data = null;
     }
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    if (data === null)
       fail("ERR_INVALID_PACKAGE_CONFIG", `Invalid package config ${toNamespacedPath(path)}.`);
-    }
-    const data = value as Record<string, unknown>;
     // Node's package reader only exposes non-null string/object map fields.
     for (const field of ["exports", "imports"]) {
       const entry = data[field];

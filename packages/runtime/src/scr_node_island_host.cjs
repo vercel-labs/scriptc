@@ -759,6 +759,11 @@ const islandHelpers = {
 let sharedModules = null;
 
 function load(path, esm) {
+  // ABI-21 packs pass a boolean (true = import()); ABI-22 packs pass an
+  // int (0 = require, 1 = import(), 2 = the ES module's namespace).
+  // Normalize so both pack generations answer the same way.
+  if (esm === true) esm = 1;
+  else if (esm === false) esm = 0;
   if (path === "scriptc:toPrimitive") return toPrimitive;
   if (path === "scriptc:spread") return (value) => [...value];
   if (path === "scriptc:clone") return (value) => structuredClone(value);

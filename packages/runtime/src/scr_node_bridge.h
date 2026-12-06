@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SCR_NODE_BRIDGE_ABI 22u
+#define SCR_NODE_BRIDGE_ABI 23u
 
 /* The load check: a bridge built against another ABI revision is refused
  * before any of its entries is called (a runtime and a bridge from
@@ -482,7 +482,9 @@ typedef struct ScrNodeBridge {
   /* ── object handles (NI-4). Each operation answers 0 (returned: *out is
    * the result) or 1 (threw: *out is the thrown value). ── */
   /* Loads a module by absolute path: require(path) (esm=0, the exports),
-   * or import(path) (esm=1, a promise of the namespace). */
+   * import(path) (esm=1, a promise of the namespace), or the ES module's
+   * namespace, synchronously (esm=2, for a static import whose module
+   * exports 'module.exports' by name). */
   int (*load)(const char *path, int esm, ScrNodeValue *out);
   /* Property access on handle h; key goes through ToPropertyKey. */
   int (*get)(uint32_t h, const ScrNodeValue *key, ScrNodeValue *out);

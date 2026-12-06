@@ -181,7 +181,7 @@ export function evaluationOrder(mod: IrModule, calls: DeferCall[]): DeferCall[] 
   const conditional: IrExpr[] = [];
   /** Evaluates what the walk follows of `e`; true when it awaits. */
   function evaluate(e: IrExpr): boolean {
-    if (e.kind === "libCall" && e.fn === "nodeIsland.defer") {
+    if (e.kind === "libCall" && (e.fn === "nodeIsland.defer" || e.fn === "nodeIsland.deferEsm")) {
       if (!reached.has(e)) {
         reached.add(e);
         ordered.push(e);

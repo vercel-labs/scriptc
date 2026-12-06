@@ -996,6 +996,27 @@ describe("the order deferred loads are probed in", () => {
     expect(paths(mod, [b, a, c])).toEqual(["a", "b", "c"]);
   });
 
+  test("an ES module's deferred import keeps its place beside a CommonJS load", () => {
+    // main.ts: import esm from "esm-pkg"; import cjs from "cjs-pkg". The
+    // ES module's load is `nodeIsland.deferEsm`; the walk orders it like
+    // any other deferred load, so the probe evaluates it where the program
+    // does — not after every CommonJS load in IR order.
+    const esm = {
+      kind: "libCall",
+      fn: "nodeIsland.deferEsm",
+      args: [
+        { kind: "strLit", value: "esm-pkg" },
+        { kind: "strLit", value: "" },
+      ],
+    };
+    const cjs = defer("cjs-pkg");
+    const mod = {
+      entry: "%main",
+      functions: [{ name: "%main", body: [load(esm), load(cjs)] }],
+    };
+    expect(paths(mod, [cjs, esm])).toEqual(["esm-pkg", "cjs-pkg"]);
+  });
+
   test("an inline require() is walked through the sequence it lowers to", () => {
     // A top-level `require("./dep")` lowers to seqExpr([%init.1 call], read):
     // the loads inside the required module come where the require is written,

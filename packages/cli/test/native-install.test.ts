@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -136,13 +136,14 @@ test.skipIf(process.platform === "win32")("relinks a pnpm shim that runs the lau
   );
   const bin = join(f.root, ".bin");
   mkdirSync(bin, { recursive: true });
+  // pnpm writes the marker relative to the shim's own directory.
   writeFileSync(
     join(bin, "scriptc"),
-    `#!/bin/sh\n# cmd-shim-target=${launcher}\nexec node "$basedir"/'../installation/launcher.mjs' "$@"\n`,
+    `#!/bin/sh\n# cmd-shim-target=../installation/launcher.mjs\nexec node "$basedir"/'../installation/launcher.mjs' "$@"\n`,
   );
   expect(linkNativeBin(f.directory, command)).toBe(true);
   const shim = readFileSync(join(bin, "scriptc"), "utf8");
-  expect(shim).toContain(`# cmd-shim-target=${launcher}`);
+  expect(shim).toContain("# cmd-shim-target=../installation/launcher.mjs");
   expect(shim).toContain(`exec '${command}' "$@"`);
 });
 
@@ -227,7 +228,7 @@ test("missing and mismatched packages fail without replacing an installed comman
   expect(readFileSync(command, "utf8")).toBe("native compiler payload");
 });
 
-test("npm links the launcher's native executable, with or without install scripts", () => {
+test("npm links the launcher's native executable on first use", () => {
   const f = fixture(hostNativePackage());
   // Keep the package payload small while exercising npm's native shim.
   // Production command coverage builds the real compiler in the bootstrap gate.
@@ -248,10 +249,6 @@ test("npm links the launcher's native executable, with or without install script
   for (const script of ["install-native.mjs", "link-native-bin.mjs"]) {
     copyFileSync(join(import.meta.dirname, "../scripts", script), join(scripts, script));
   }
-  writeFileSync(
-    join(scripts, "fixture-install.mjs"),
-    `import { installNativeCli } from './install-native.mjs'; installNativeCli(process.cwd(), ${JSON.stringify(f.packageName)});\n`,
-  );
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
   const npmEnv = {
     ...process.env,
@@ -277,7 +274,6 @@ test("npm links the launcher's native executable, with or without install script
       type: "module",
       bin: { [packageName]: "launcher.mjs" },
       files: ["bin", "launcher.mjs", "scripts"],
-      scripts: { postinstall: "node scripts/fixture-install.mjs" },
       optionalDependencies: { [f.packageName]: "file:" + platformTarball },
     }),
   );
@@ -320,15 +316,67 @@ test("npm links the launcher's native executable, with or without install script
         }).trim(),
       ).toBe("native helper");
     }
-    // postinstall pointed the bin entry at the compiler, skipping Node.
+    // The first run pointed the bin entry at the compiler, skipping Node.
     expect(realpathSync(join(installed, "node_modules/.bin", packageName))).toBe(
       realpathSync(join(bin, "scriptc.exe")),
     );
   }
-  // npm 12, pnpm and bun block dependency install scripts by default. The
-  // launcher installs the same compiler on first use instead of failing.
+  // The package declares no install scripts (npm 12, pnpm and bun block
+  // them by default); the launcher installs the compiler on first use.
   install("npm-ignore-scripts", ["--ignore-scripts"]);
 }, 60_000);
+
+test.skipIf(process.platform === "win32")(
+  "the launcher forwards a termination signal and exits by it",
+  async () => {
+    const f = fixture(hostNativePackage());
+    const pidFile = join(f.root, "compiler.pid");
+    // A compiler that records its pid and keeps running, so a signal that
+    // reaches only Node leaves an orphan.
+    writeFileSync(f.binary, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`, {
+      mode: 0o755,
+    });
+    const scripts = join(f.directory, "scripts");
+    mkdirSync(scripts);
+    for (const script of ["install-native.mjs", "link-native-bin.mjs"]) {
+      copyFileSync(join(import.meta.dirname, "../scripts", script), join(scripts, script));
+    }
+    writeFileSync(
+      join(f.directory, "package.json"),
+      JSON.stringify({
+        name: "scriptc-launcher-signal-test",
+        version: "1.2.3",
+        type: "module",
+        bin: { scriptc: "launcher.mjs" },
+        files: ["bin", "launcher.mjs", "scripts"],
+      }),
+    );
+    prepareNativeCommand(f.directory);
+    const launcher = spawn(process.execPath, [join(f.directory, "launcher.mjs")], {
+      stdio: "ignore",
+    });
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+      launcher.on("exit", (code, signal) => resolve({ code, signal })),
+    );
+    for (let i = 0; i < 250 && !existsSync(pidFile); i++)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(existsSync(pidFile)).toBe(true);
+    const compilerPid = Number(readFileSync(pidFile, "utf8").trim());
+    launcher.kill("SIGTERM");
+    expect((await exited).signal).toBe("SIGTERM");
+    let running = true;
+    for (let i = 0; i < 100 && running; i++) {
+      try {
+        process.kill(compilerPid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } catch {
+        running = false;
+      }
+    }
+    expect(running).toBe(false);
+  },
+  20_000,
+);
 
 test("a missing native package fails with the package to install", () => {
   const f = fixture();

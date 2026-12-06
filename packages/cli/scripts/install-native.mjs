@@ -13,7 +13,6 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { linkNativeBin } from "./link-native-bin.mjs";
 
 export function nativeCliPackage(platform, architecture, libc) {
@@ -172,20 +171,4 @@ export function installNativeCli(
   }
   linkNativeBin(directory, destination);
   return destination;
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    const directory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-    const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-    // A source checkout builds the native distribution separately. pnpm pack
-    // replaces workspace ranges with release versions before publication.
-    const workspace = Object.values(manifest.optionalDependencies ?? {}).some((value) =>
-      String(value).startsWith("workspace:"),
-    );
-    if (!workspace) installNativeCli(directory);
-  } catch (error) {
-    process.stderr.write(`scriptc: ${error instanceof Error ? error.message : String(error)}\n`);
-    process.exitCode = 1;
-  }
 }

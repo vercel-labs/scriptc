@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -102,13 +103,15 @@ try {
     ["install", "--offline", "--no-audit", "--no-fund", tarball, ...dependencyTarballs],
     project,
   );
-  const executable = join(project, "node_modules/scriptc/bin/scriptc.exe");
-  assert.equal(
-    command(executable, ["--version"], project, { ...env, PATH: "" }).trim(),
-    identity.version,
+  // The package declares no install scripts: the first use of the command
+  // materializes the compiler from the platform package.
+  const commandPath = join(
+    project,
+    "node_modules/.bin/scriptc" + (process.platform === "win32" ? ".cmd" : ""),
   );
-  // npm 12, pnpm and bun block dependency install scripts by default. The
-  // command must install the compiler on its first use instead of failing.
+  assert.equal(command(commandPath, ["--version"], project, env).trim(), identity.version);
+  const executable = join(project, "node_modules/scriptc/bin/scriptc.exe");
+  assert.ok(existsSync(executable), "the first run materialized the compiler");
   const blocked = join(root, "project-ignore-scripts");
   mkdirSync(blocked);
   command(

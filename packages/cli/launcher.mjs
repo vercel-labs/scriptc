@@ -4,12 +4,10 @@
  * The `scriptc` command.
  *
  * Runs the native compiler from this package's bin/ directory. On the first
- * run it materializes that compiler from the installed platform package, so
- * the command works when the package manager did not run install scripts:
- * npm 12, pnpm and bun block dependency install scripts by default. The
- * postinstall script performs the same install, and points the package
- * manager's bin entry at the native compiler, when scripts are allowed; this
- * launcher is the path that always works.
+ * run it materializes that compiler from the installed platform package and
+ * points the package manager's bin entry at it, so later runs skip Node.
+ * The package declares no install scripts: npm 12, pnpm and bun block
+ * dependency install scripts by default, so first use is the install.
  */
 
 import { spawn } from "node:child_process";
@@ -59,12 +57,30 @@ try {
 
 if (command !== undefined) {
   const child = spawn(command, process.argv.slice(2), { stdio: "inherit" });
+  // A signal sent to this Node process (kill <launcher pid>, a service
+  // manager, a job control signal) must reach the compiler too. Without
+  // forwarding, Node dies and leaves the native compiler running.
+  const forwarded =
+    process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+  const forward = (signal) => {
+    try {
+      child.kill(signal);
+    } catch {
+      // The child already exited; its exit event reports the result.
+    }
+  };
+  for (const signal of forwarded) process.on(signal, forward);
   child.on("error", (error) => {
     process.stderr.write(`scriptc: cannot run ${command}: ${error.message}\n`);
     process.exitCode = 1;
   });
   child.on("exit", (code, signal) => {
-    if (signal !== null) process.kill(process.pid, signal);
-    else process.exitCode = code ?? 0;
+    for (const signalName of forwarded) process.removeListener(signalName, forward);
+    if (signal !== null) {
+      // Reproduce the child's signal death, as an exec would have.
+      process.kill(process.pid, signal);
+    } else {
+      process.exitCode = code ?? 0;
+    }
   });
 }

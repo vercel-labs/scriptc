@@ -1,8 +1,7 @@
 /** Points a package manager's local bin entry at the installed native command,
  * so later invocations skip the Node launcher and reach the compiler directly.
  *
- * Runs from postinstall when install scripts are allowed, and from the
- * launcher on its first run when they are not. Best effort: a read-only store,
+ * Runs from the launcher on its first run. Best effort: a read-only store,
  * an entry this package does not own, and a global install all keep using the
  * launcher, which stays correct.
  *
@@ -21,7 +20,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 const LAUNCHER = "launcher.mjs";
 
@@ -79,13 +78,17 @@ function relinkShim(entry, launcher, command) {
   } catch {
     return false;
   }
-  const declared = content.match(/^# cmd-shim-target=(.+)$/m)?.[1];
-  if (declared === undefined || !sameFile(declared, launcher)) return false;
+  const marker = content.match(/^# cmd-shim-target=(.+)$/m)?.[1];
+  if (marker === undefined) return false;
+  // pnpm writes the marker relative to the shim's own directory (it may also
+  // be absolute); resolve it the same way before judging it ours.
+  const declared = isAbsolute(marker) ? marker : resolve(dirname(entry), marker);
+  if (!sameFile(declared, launcher)) return false;
   const staged = `${entry}.link-${process.pid}`;
   try {
     writeFileSync(
       staged,
-      `#!/bin/sh\n# cmd-shim-target=${declared}\nexec ${shellQuote(command)} "$@"\n`,
+      `#!/bin/sh\n# cmd-shim-target=${marker}\nexec ${shellQuote(command)} "$@"\n`,
       { mode: 0o755 },
     );
     renameSync(staged, entry);

@@ -689,6 +689,75 @@ function scanCalls(
   return { calls, escaped };
 }
 
+/** The call a method-name identifier is the callee of through its property
+ * access (`this.entry()`), or null when the method is used as a value. */
+function directPropertyCallee(node: ts.Identifier): ts.CallExpression | null {
+  const access = node.parent;
+  if (
+    access === undefined ||
+    !ts.isPropertyAccessExpression(access) ||
+    access.name !== node ||
+    access.questionDotToken !== undefined
+  )
+    return null;
+  let callee: ts.Node = access;
+  let parent = callee.parent;
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    callee = parent;
+    parent = callee.parent;
+  }
+  if (parent === undefined || !ts.isCallExpression(parent) || parent.questionDotToken !== undefined)
+    return null;
+  return parent.expression === callee ? parent : null;
+}
+
+/** The values a TypeScript-private, zero-parameter class method returns.
+ * Privacy keeps every reference inside the declaring class body, so scanning
+ * that body proves the method never escapes as a value. Public methods do
+ * not get this proof: even a module-local class's instances can cross a
+ * module boundary and have their methods called there. Zero parameters keep
+ * this slice independent of the function-call parameter analysis, which is
+ * keyed to a module-local function binding rather than a method. */
+function boundPrivateMethodReturns(
+  ctx: SpecifierBoundContext,
+  callee: ts.PropertyAccessExpression,
+  inProgress: InProgress,
+): SpecifierBound | null {
+  if (!ts.isIdentifier(callee.name)) return null;
+  const sym = ctx.resolveValueSymbol(callee.name) ?? ctx.checker.getSymbolAtLocation(callee.name);
+  if (sym === undefined) return null;
+  const decl = sym.valueDeclaration ?? sym.declarations?.[0];
+  if (
+    decl === undefined ||
+    !ts.isMethodDeclaration(decl) ||
+    decl.body === undefined ||
+    decl.parent === undefined ||
+    !ts.isClassLikeDeclaration(decl.parent) ||
+    decl.parameters.nodes.length !== 0 ||
+    (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Private) === 0
+  )
+    return null;
+  const name = decl.name;
+  if (!ts.isIdentifier(name)) return null;
+  if ((sym.declarations?.length ?? 0) > 1) return null;
+  if (inProgress.has(decl)) return top(callee, `'${name.text}', which is recursive`);
+  let escaped: ts.Node | null = null;
+  ts.walkPreorder(decl.parent, (node) => {
+    if (escaped !== null) return "stop";
+    if (!ts.isIdentifier(node) || node === name || ts.isTypeNode(node)) return;
+    const target = ctx.resolveValueSymbol(node) ?? ctx.checker.getSymbolAtLocation(node);
+    if (target !== sym) return;
+    if (directPropertyCallee(node) === null) escaped = node;
+    return;
+  });
+  if (escaped !== null)
+    return top(
+      escaped,
+      `the method value '${name.text}', which is used other than as a direct call`,
+    );
+  return returnedValues(ctx, decl, inProgress);
+}
+
 /** The values a call of a module-local function returns
  * (`defaultWorkerUrl()`): every call of it in its file must be direct, the
  * module must not export it, and every path through its body must return a
@@ -703,7 +772,10 @@ function boundReturns(
     return null;
   let callee: ts.Expression = call.expression;
   while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
-  if (!ts.isIdentifier(callee)) return null;
+  if (!ts.isIdentifier(callee)) {
+    if (!ts.isPropertyAccessExpression(callee)) return null;
+    return boundPrivateMethodReturns(ctx, callee, inProgress);
+  }
   const sym = ctx.resolveValueSymbol(callee) ?? ctx.checker.getSymbolAtLocation(callee);
   if (sym === undefined) return null;
   const fn = localFunctionOf(sym);

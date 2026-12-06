@@ -235,6 +235,70 @@ export const nested = new Worker(entryUrl(entryName(flag)));
   ).toEqual([]);
 });
 
+test("a computed Worker entry bounds through private zero-parameter method returns", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+class Pool {
+  private getWorkerPath(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.getWorkerPath());
+  }
+}
+
+class StaticPool {
+  private static getWorkerPath(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  static start(): Worker {
+    return new Worker(StaticPool.getWorkerPath());
+  }
+}
+
+export const worker = new Pool().start();
+export const staticWorker = StaticPool.start();
+`),
+  ).toEqual([]);
+});
+
+test("an escaped or unbounded private method return keeps the Worker refusal", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+class Escaped {
+  private getWorkerPath(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    const entry = this.getWorkerPath;
+    void entry;
+    return new Worker(this.getWorkerPath());
+  }
+}
+
+class Unbounded {
+  private getWorkerPath(): URL {
+    return new URL(process.argv[2]!, import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.getWorkerPath());
+  }
+}
+
+export const escaped = new Escaped().start();
+export const unbounded = new Unbounded().start();
+`).length,
+  ).toBe(2);
+});
+
 test("a return value that depends on itself keeps the refusal", () => {
   expect(
     workerRefusals(`

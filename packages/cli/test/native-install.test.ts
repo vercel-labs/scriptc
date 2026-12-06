@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -14,7 +15,13 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { installNativeCli, nativeCliPackage } from "../scripts/install-native.mjs";
+import {
+  hostNativePackage,
+  installNativeCli,
+  installedNativeCli,
+  nativeCliPackage,
+} from "../scripts/install-native.mjs";
+import { linkNativeBin } from "../scripts/link-native-bin.mjs";
 import { prepareNativeCommand } from "../scripts/prepare-native.mjs";
 
 const roots: string[] = [];
@@ -22,7 +29,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(packageName = "@scriptc/cli-darwin-arm64") {
   // installNativeCli resolves the installation directory, and on macOS /tmp
   // is a link to /private/tmp, so the fixture's paths start resolved.
   const root = realpathSync(
@@ -30,7 +37,6 @@ function fixture() {
   );
   roots.push(root);
   const directory = join(root, "installation");
-  const packageName = "@scriptc/cli-darwin-arm64";
   const platform = join(directory, "node_modules", packageName);
   const bin = join(platform, "dist/bin");
   mkdirSync(bin, { recursive: true });
@@ -105,6 +111,39 @@ test("installs a direct executable and relocatable references to platform assets
   );
   expect(manifest.linker).toBe("clang");
   expect(JSON.stringify(manifest)).not.toContain(f.directory);
+});
+
+test("reports an installed command only while it matches this package's version", () => {
+  const f = fixture();
+  expect(installedNativeCli(f.directory)).toBeNull();
+  const command = installNativeCli(f.directory, f.packageName);
+  expect(installedNativeCli(f.directory)).toBe(command);
+  writeFileSync(
+    join(f.directory, "package.json"),
+    JSON.stringify({ name: "scriptc", version: "1.2.4" }),
+  );
+  expect(installedNativeCli(f.directory)).toBeNull();
+});
+
+test.skipIf(process.platform === "win32")("relinks a pnpm shim that runs the launcher", () => {
+  const f = fixture();
+  const command = installNativeCli(f.directory, f.packageName);
+  const launcher = join(f.directory, "launcher.mjs");
+  writeFileSync(launcher, "#!/usr/bin/env node\n");
+  writeFileSync(
+    join(f.directory, "package.json"),
+    JSON.stringify({ name: "scriptc", version: "1.2.3", bin: { scriptc: "launcher.mjs" } }),
+  );
+  const bin = join(f.root, ".bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, "scriptc"),
+    `#!/bin/sh\n# cmd-shim-target=${launcher}\nexec node "$basedir"/'../installation/launcher.mjs' "$@"\n`,
+  );
+  expect(linkNativeBin(f.directory, command)).toBe(true);
+  const shim = readFileSync(join(bin, "scriptc"), "utf8");
+  expect(shim).toContain(`# cmd-shim-target=${launcher}`);
+  expect(shim).toContain(`exec '${command}' "$@"`);
 });
 
 test.each(["hoisted", "pnpm"])(
@@ -188,8 +227,8 @@ test("missing and mismatched packages fail without replacing an installed comman
   expect(readFileSync(command, "utf8")).toBe("native compiler payload");
 });
 
-test("npm links the installed native executable without an interpreter", () => {
-  const f = fixture();
+test("npm links the launcher's native executable, with or without install scripts", () => {
+  const f = fixture(hostNativePackage());
   // Keep the package payload small while exercising npm's native shim.
   // Production command coverage builds the real compiler in the bootstrap gate.
   const windows = process.platform === "win32";
@@ -206,10 +245,9 @@ test("npm links the installed native executable without an interpreter", () => {
   const packageName = "scriptc-native-install-test";
   const scripts = join(f.directory, "scripts");
   mkdirSync(scripts);
-  copyFileSync(
-    join(import.meta.dirname, "../scripts/install-native.mjs"),
-    join(scripts, "install-native.mjs"),
-  );
+  for (const script of ["install-native.mjs", "link-native-bin.mjs"]) {
+    copyFileSync(join(import.meta.dirname, "../scripts", script), join(scripts, script));
+  }
   writeFileSync(
     join(scripts, "fixture-install.mjs"),
     `import { installNativeCli } from './install-native.mjs'; installNativeCli(process.cwd(), ${JSON.stringify(f.packageName)});\n`,
@@ -237,34 +275,37 @@ test("npm links the installed native executable without an interpreter", () => {
       name: packageName,
       version: "1.2.3",
       type: "module",
-      bin: { [packageName]: "bin/scriptc.exe" },
-      files: ["bin", "scripts"],
+      bin: { [packageName]: "launcher.mjs" },
+      files: ["bin", "launcher.mjs", "scripts"],
       scripts: { postinstall: "node scripts/fixture-install.mjs" },
       optionalDependencies: { [f.packageName]: "file:" + platformTarball },
     }),
   );
   prepareNativeCommand(f.directory);
   const tarball = pack(f.directory);
-  const installed = join(f.root, "npm-install");
-  mkdirSync(installed);
-  execFileSync(npm, ["install", "--offline", "--no-audit", "--no-fund", tarball], {
-    cwd: installed,
-    env: npmEnv,
-    shell: process.platform === "win32",
-    stdio: "pipe",
-  });
-  const command = join(
-    installed,
-    "node_modules/.bin",
-    packageName + (process.platform === "win32" ? ".cmd" : ""),
-  );
-  const result = execFileSync(command, windows ? ["--version"] : ["native compiler"], {
-    env: { ...process.env, PATH: "" },
-    encoding: "utf8",
-    shell: process.platform === "win32",
-  });
-  expect(result.trim()).toBe(windows ? process.version : "native compiler");
-  if (process.platform !== "win32") {
+  const install = (name: string, extra: string[]): string => {
+    const directory = join(f.root, name);
+    mkdirSync(directory);
+    execFileSync(npm, ["install", "--offline", "--no-audit", "--no-fund", ...extra, tarball], {
+      cwd: directory,
+      env: npmEnv,
+      shell: windows,
+      stdio: "pipe",
+    });
+    const command = join(directory, "node_modules/.bin", packageName + (windows ? ".cmd" : ""));
+    const result = execFileSync(command, windows ? ["--version"] : ["native compiler"], {
+      env: { ...process.env, NODE_PATH: "" },
+      encoding: "utf8",
+      shell: windows,
+    });
+    expect(result.trim()).toBe(windows ? process.version : "native compiler");
+    expect(existsSync(join(directory, "node_modules", packageName, "bin", "scriptc.exe"))).toBe(
+      true,
+    );
+    return directory;
+  };
+  const installed = install("npm-install", []);
+  if (!windows) {
     const bin = join(installed, "node_modules", packageName, "bin");
     const manifest = JSON.parse(readFileSync(join(bin, "scriptc.exe.json"), "utf8"));
     for (const helper of [
@@ -279,32 +320,44 @@ test("npm links the installed native executable without an interpreter", () => {
         }).trim(),
       ).toBe("native helper");
     }
+    // postinstall pointed the bin entry at the compiler, skipping Node.
+    expect(realpathSync(join(installed, "node_modules/.bin", packageName))).toBe(
+      realpathSync(join(bin, "scriptc.exe")),
+    );
   }
+  // npm 12, pnpm and bun block dependency install scripts by default. The
+  // launcher installs the same compiler on first use instead of failing.
+  install("npm-ignore-scripts", ["--ignore-scripts"]);
 }, 60_000);
 
-test.skipIf(process.platform === "win32")(
-  "the staged command names the pnpm setting that blocked install scripts",
-  () => {
-    const f = fixture();
-    prepareNativeCommand(f.directory);
-    // npm links bin/scriptc.exe before it runs postinstall. When install
-    // scripts are blocked, this placeholder is what the user runs, so it
-    // names the fix instead of failing with a missing file. pnpm 10 and
-    // later block dependency build scripts unless the project allows them.
-    // The placeholder is a shell script with no shebang (a shebang would
-    // pin npm's Windows shim to an interpreter, prepare-native.mjs), so it
-    // runs through a shell's ENOEXEC fallback: bash and zsh from a prompt,
-    // and nothing at all from a direct exec on macOS, whose posix_spawn has
-    // no such fallback. Run it the way the user's shell does.
-    const result = spawnSync("/bin/sh", [join(f.directory, "bin", "scriptc.exe")], {
-      encoding: "utf8",
-    });
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("native installation is incomplete");
-    expect(result.stderr).toContain("pnpm approve-builds");
-    expect(result.stderr).toContain("pnpm.onlyBuiltDependencies");
-    expect(result.stderr).toContain("allowBuilds");
-    expect(result.stderr).toContain("pnpm-workspace.yaml");
-    expect(result.stderr).toContain("pnpm rebuild scriptc");
-  },
-);
+test("a missing native package fails with the package to install", () => {
+  const f = fixture();
+  // Nothing resolves for this host: the optional platform package is absent
+  // even though this fixture's own (darwin) platform package exists.
+  rmSync(f.platform, { recursive: true, force: true });
+  const packageName = "scriptc-native-install-missing";
+  const scripts = join(f.directory, "scripts");
+  mkdirSync(scripts);
+  for (const script of ["install-native.mjs", "link-native-bin.mjs"]) {
+    copyFileSync(join(import.meta.dirname, "../scripts", script), join(scripts, script));
+  }
+  writeFileSync(
+    join(f.directory, "package.json"),
+    JSON.stringify({
+      name: packageName,
+      version: "1.2.3",
+      type: "module",
+      bin: { [packageName]: "launcher.mjs" },
+      files: ["launcher.mjs", "scripts"],
+    }),
+  );
+  prepareNativeCommand(f.directory);
+  const result = spawnSync(process.execPath, [join(f.directory, "launcher.mjs")], {
+    env: { ...process.env, NODE_PATH: "" },
+    encoding: "utf8",
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("optional dependencies enabled");
+  expect(result.stderr).toContain("Fix: npm install -D @scriptc/cli-");
+  expect(result.stderr).toContain("1.2.3");
+});

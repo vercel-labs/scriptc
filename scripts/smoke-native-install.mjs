@@ -107,6 +107,28 @@ try {
     command(executable, ["--version"], project, { ...env, PATH: "" }).trim(),
     identity.version,
   );
+  // npm 12, pnpm and bun block dependency install scripts by default. The
+  // command must install the compiler on its first use instead of failing.
+  const blocked = join(root, "project-ignore-scripts");
+  mkdirSync(blocked);
+  command(
+    npm,
+    [
+      "install",
+      "--offline",
+      "--no-audit",
+      "--no-fund",
+      "--ignore-scripts",
+      tarball,
+      ...dependencyTarballs,
+    ],
+    blocked,
+  );
+  const blockedCommand = join(
+    blocked,
+    "node_modules/.bin/scriptc" + (process.platform === "win32" ? ".cmd" : ""),
+  );
+  assert.equal(command(blockedCommand, ["--version"], blocked, env).trim(), identity.version);
   const entry = join(project, "hello.ts");
   writeFileSync(entry, 'console.log("Hello, world!");\n');
   const binary = join(project, process.platform === "win32" ? "hello.exe" : "hello");
@@ -116,6 +138,12 @@ try {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Hello, world!\n");
   assert.equal(result.stderr, "");
+  const blockedBinary = join(blocked, process.platform === "win32" ? "hello.exe" : "hello");
+  command(blockedCommand, ["build", entry, "-o", blockedBinary], blocked, {
+    ...env,
+    SCRIPTC_CACHE_DIR: join(root, "blocked-build-cache"),
+  });
+  assert.equal(command(blockedBinary, [], blocked, { PATH: "" }), "Hello, world!\n");
   const helloBytes = statSync(binary).size;
   writeFileSync(
     entry,

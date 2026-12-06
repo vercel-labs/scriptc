@@ -1,0 +1,135 @@
+/** Points a package manager's local bin entry at the installed native command,
+ * so later invocations skip the Node launcher and reach the compiler directly.
+ *
+ * Runs from postinstall when install scripts are allowed, and from the
+ * launcher on its first run when they are not. Best effort: a read-only store,
+ * an entry this package does not own, and a global install all keep using the
+ * launcher, which stays correct.
+ *
+ * The native command lives inside this package's bin/, which npm removes on
+ * uninstall. Only an entry that provably runs this package's launcher is
+ * replaced. pnpm keeps the package in its content-addressed store and links it
+ * from the project, so the project's bin directory is found by walking up from
+ * the working directory as well as from the package itself. */
+
+import {
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+
+const LAUNCHER = "launcher.mjs";
+
+/** The bin entry names this package's launcher answers to. */
+function launcherEntries(packageRoot) {
+  try {
+    const bin = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).bin ?? {};
+    return Object.entries(bin)
+      .filter(([, target]) => target === LAUNCHER)
+      .map(([name]) => name);
+  } catch {
+    return [];
+  }
+}
+
+function sameFile(a, b) {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
+function shellQuote(value) {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/** The directories that may hold this package's bin entries: beside the
+ * package (npm's layout), and in the project and every parent (pnpm links the
+ * package from its store, so the invoked path is not the project's). */
+function binDirectories(packageRoot) {
+  const directories = [join(dirname(packageRoot), ".bin")];
+  let directory;
+  try {
+    directory = realpathSync(process.cwd());
+  } catch {
+    return directories;
+  }
+  while (true) {
+    directories.push(join(directory, "node_modules", ".bin"));
+    const parent = dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+  return directories;
+}
+
+/** Replaces a pnpm shim that runs the launcher with one that runs the native
+ * command, keeping the `# cmd-shim-target=` marker pnpm uses to recognise and
+ * later replace its own shim. */
+function relinkShim(entry, launcher, command) {
+  let content;
+  try {
+    content = readFileSync(entry, "utf8");
+  } catch {
+    return false;
+  }
+  const declared = content.match(/^# cmd-shim-target=(.+)$/m)?.[1];
+  if (declared === undefined || !sameFile(declared, launcher)) return false;
+  const staged = `${entry}.link-${process.pid}`;
+  try {
+    writeFileSync(
+      staged,
+      `#!/bin/sh\n# cmd-shim-target=${declared}\nexec ${shellQuote(command)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    renameSync(staged, entry);
+    return true;
+  } catch {
+    rmSync(staged, { force: true });
+    return false;
+  }
+}
+
+function relinkEntry(entry, launcher, command) {
+  try {
+    if (lstatSync(entry).isSymbolicLink()) {
+      if (!sameFile(entry, launcher)) return false;
+      const staged = `${entry}.link-${process.pid}`;
+      try {
+        symlinkSync(relative(resolve(dirname(entry)), command), staged);
+        renameSync(staged, entry);
+        return true;
+      } catch {
+        rmSync(staged, { force: true });
+        return false;
+      }
+    }
+    return relinkShim(entry, launcher, command);
+  } catch {
+    // Missing or unreadable entry: nothing to relink.
+    return false;
+  }
+}
+
+export function linkNativeBin(packageRoot, command) {
+  // Windows shims are .cmd/.ps1 files that run Node; they are the package
+  // manager's layout to own, and the launcher works through them.
+  if (process.platform === "win32") return false;
+  const launcher = join(packageRoot, LAUNCHER);
+  const target = resolve(command);
+  let changed = false;
+  const seen = new Set();
+  for (const bin of binDirectories(packageRoot)) {
+    if (seen.has(bin)) continue;
+    seen.add(bin);
+    for (const name of launcherEntries(packageRoot))
+      changed = relinkEntry(join(bin, name), launcher, target) || changed;
+  }
+  return changed;
+}

@@ -11,10 +11,11 @@
   },
   "type": "module",
   "bin": {
-    "scriptc": "bin/scriptc.exe"
+    "scriptc": "launcher.mjs"
   },
   "files": [
     "bin",
+    "launcher.mjs",
     "scripts"
   ],
   "engines": {

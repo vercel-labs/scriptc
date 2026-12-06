@@ -1,4 +1,4 @@
-import type { IrExpr, IrStmt } from "../../ir/ir.js";
+import { isRefCounted, type IrExpr, type IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
 /** The only read of an owned binding in the last statement of its extent,
@@ -60,6 +60,31 @@ function lastUseIn(
     ok: true,
   };
   const isRead = (e: IrExpr): boolean => e.kind === "varRef" && e.localId === localId;
+  /** The value a store keeps, through casts and conversions that pass a
+   * reference along instead of copying it: a union wrap moves a refcounted
+   * payload into the union (for a nullable-pointer union the payload
+   * pointer IS the union value), an up/down cast retypes it in place, and
+   * a union retype hands the operand's reference to the result. A read the
+   * store makes through one of these is still a stored read, so the
+   * binding can move its reference into the destination. */
+  const storedSource = (v: IrExpr): IrExpr => {
+    let at = v;
+    for (;;) {
+      if (at.kind === "unionWrap") {
+        at = at.value;
+        continue;
+      }
+      if (at.kind === "unionRetype" && isRefCounted(at.value.type)) {
+        at = at.value;
+        continue;
+      }
+      if ((at.kind === "upcast" || at.kind === "downcast") && isRefCounted(at.value.type)) {
+        at = at.value;
+        continue;
+      }
+      return at;
+    }
+  };
   const stmt = (s: IrStmt): boolean => {
     if (!state.ok) return false;
     if ((s.kind === "varDecl" || s.kind === "assign") && derived.has(s.localId)) {
@@ -78,13 +103,17 @@ function lastUseIn(
     }
     if (
       (s.kind === "fieldSet" || s.kind === "recordSet" || s.kind === "arraySet") &&
-      isRead(s.value)
+      isRead(storedSource(s.value))
     )
       state.stored = true;
     return everyStmtChild(s, expr, stmt);
   };
   const expr = (e: IrExpr): boolean => {
     if (!state.ok) return false;
+    // Every read counts, tests included: a move clears the binding's slot,
+    // and a later tag or identity test in the same statement would reload
+    // the cleared slot (evaluating record fields in order, for example).
+    // The consuming read must be the binding's last read on every path.
     if (isRead(e)) {
       if (state.read !== null) state.ok = false;
       else state.read = e;
@@ -95,9 +124,9 @@ function lastUseIn(
     } else if (e.kind === "closure" || e.kind === "classRef") {
       for (const id of e.captures ?? []) if (derived.has(id)) state.ok = false;
     } else if (e.kind === "recordLit") {
-      if (e.fields.some((f) => isRead(f.value))) state.stored = true;
+      if (e.fields.some((f) => isRead(storedSource(f.value)))) state.stored = true;
     } else if (e.kind === "arrIntrinsic" && e.method === "push") {
-      if (e.args.some(isRead)) state.stored = true;
+      if (e.args.some((a) => isRead(storedSource(a)))) state.stored = true;
     }
     if (!state.ok) return false;
     return everyExprChild(e, expr, stmt);

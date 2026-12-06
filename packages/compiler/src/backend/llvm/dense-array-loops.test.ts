@@ -194,7 +194,9 @@ test("a loop to another invariant limit covers each array whose length it keeps"
     { kind: "exprStmt" as const, expr: method("b", "getNumber", [ref("i")]), loc },
     { kind: "exprStmt" as const, expr: method("b", "push", [num(1)]), loc },
   ];
-  expect([...matchLimited(resizing, new Set(["b"]))!.arrays.keys()]).toEqual(["a"]);
+  // Any non-reading method, callback or constructor may reach the array or
+  // run code that shrinks it, so the ordinary copy stays.
+  expect(matchLimited(resizing, new Set(["b"]))).toBeNull();
   expect(matchLimited(resizing)).toBeNull();
 });
 

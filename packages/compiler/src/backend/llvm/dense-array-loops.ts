@@ -300,18 +300,14 @@ function missingArmStore(
   return narrowed.type.kind === "f64" ? { stmt: store, read } : null;
 }
 
-/** Whether a limit-bounded loop can only keep or extend `receiver`'s
- * hole-free prefix: the binding is read solely as the receiver of element
- * reads, element stores and `length`/`getNumber`, never escapes to another
- * binding or a call, and no length-changing method or undefined store runs.
- * A checked store at an uncovered index may grow the array, but the indices
- * the entry test covers stay present, and the loop's bound is a stable
- * value rather than the array's length. */
-function preservesPrefixStability(
-  nodes: readonly (IrExpr | IrStmt)[],
-  receiver: string,
-  unaliased: ReadonlySet<string>,
-): boolean {
+/** Whether a limit-bounded loop can only keep or extend the hole-free
+ * prefixes it indexes: element reads and stores and `length`/`getNumber`
+ * are allowed, but no length or slot deletion, no array method, indirect
+ * call or constructor may run, and no undefined store may land. A checked
+ * store at an uncovered index may grow an array, but the indices the entry
+ * test covers stay present, and the loop's bound is a stable value rather
+ * than any array's length. */
+function preservesPrefixStability(nodes: readonly (IrExpr | IrStmt)[]): boolean {
   const expr = (e: IrExpr): boolean => {
     switch (e.kind) {
       case "arrayGet":
@@ -322,21 +318,20 @@ function preservesPrefixStability(
         return expr(e.index);
       case "arrIntrinsic":
         if (e.method === "length" || e.method === "getNumber") return e.args.every(expr);
-        // Any other method may resize, move or clear storage. It is harmless
-        // only on a binding no other name can hold, and never on the guarded
-        // array itself.
-        return (
-          e.receiver.kind === "varRef" &&
-          e.receiver.localId !== receiver &&
-          unaliased.has(e.receiver.localId) &&
-          e.args.every(expr)
-        );
+        // Any other method may resize, move or clear storage, run a callback,
+        // or reach the guarded array through an alias this proof cannot
+        // follow. The ordinary copy keeps every check.
+        return false;
       case "call":
         if (e.callee.startsWith("%union.narrow.")) return e.args.every(expr);
         return e.callee.startsWith("%arr.idxOr.") && e.args.length === 2 && e.args.every(expr);
       case "dynCall":
-        // A dynamic call may run arbitrary user code, including a method
-        // that resizes an array it was handed.
+      case "callValue":
+      // An indirect call or a constructor may run arbitrary user code,
+      // including a callback that shrinks an array it was handed.
+      case "new":
+      case "newValue":
+      case "newPromise":
         return false;
       case "libCall":
         if (e.fn === "error.nodeThrow" || isBorrowSafeMath(e.fn)) return e.args.every(expr);
@@ -610,6 +605,7 @@ export function matchDenseArrayLoop(
     return null;
   }
   const nodesOfLoop = [loop.cond, ...loop.body];
+  const prefixStable = length === null ? preservesPrefixStability(nodesOfLoop) : true;
   if (
     length !== null &&
     !preservesArrayLength(
@@ -646,7 +642,7 @@ export function matchDenseArrayLoop(
     // Without a bounding array the entry test reads each array's `filled`
     // once. The loop's bound is a stable value, so a store may only keep or
     // grow that prefix; the binding must not escape or change length.
-    if (length === null && !preservesPrefixStability(nodesOfLoop, id, unaliased)) {
+    if (!prefixStable) {
       continue;
     }
     arrays.set(id, ref);

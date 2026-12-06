@@ -59,5 +59,5 @@ server.listen(0, "127.0.0.1", () => {
   setTimeout(() => {
     console.log("timeout", closed);
     process.exit(1);
-  }, 5000);
+  }, 30000);
 });

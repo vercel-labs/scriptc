@@ -295,7 +295,8 @@ typedef enum {
   Y(WEAK_REF) /* WeakRef (scr_json.c) */ \
   Y(WEBSOCKET) /* the global WebSocket client (scr_websocket.c) */ \
   Y(WS_COMPRESSION) /* CompressionStream (scr_webstream_compress.c) */ \
-  Y(WS_DECOMPRESSION) /* DecompressionStream (scr_webstream_compress.c) */
+  Y(WS_DECOMPRESSION) /* DecompressionStream (scr_webstream_compress.c) */ \
+  Y(X509_CERT) /* node:crypto X509Certificate in dynamic slots (scr_x509.c) */
 
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */
@@ -1392,6 +1393,11 @@ bool scr_dyn_property_is_enumerable_computed(const ScrDyn *value, const ScrDyn *
 void scr_dyn_key_delete_computed(ScrDyn *value, const ScrDyn *key, bool strict);
 bool scr_dyn_reflect_delete_property(ScrDyn *target, const ScrDyn *key);
 ScrStr *scr_dyn_string_constructor(const ScrDyn *value);
+
+/* Publishes the consumer table (scr_dyn_ops.h). Call it before handing a
+ * checked-dynamic value to a unit that classifies it by comparing its
+ * retain/release function against the table. */
+void scr_dyn_publish_consumers(void);
 ScrDyn *scr_dyn_property_key_value(const ScrDyn *value);
 ScrDyn *scr_dyn_to_numeric(const ScrDyn *value);
 ScrDyn *scr_dyn_increment(const ScrDyn *value, bool increment);
@@ -1876,6 +1882,16 @@ typedef struct ScrStreamRefHooks {
    * address is in the unit's set only while the stream is allocated). */
   ScrDyn *(*_Atomic symbol)(void *stream, const ScrDyn *key);
   bool (*_Atomic is_stream)(const void *ptr);
+  /* A checked-dynamic member write on a live stream's capsule
+   * (`stream._flush = fn` after construction): true when the unit stored
+   * the value for the hook it names. */
+  bool (*_Atomic set)(ScrDyn *capsule, const ScrStr *key, const ScrDyn *value);
+  /* A checked-dynamic `delete stream._flush`: true when the unit removed
+   * the hook it names, as Node's own property delete does. */
+  bool (*_Atomic delete_key)(ScrDyn *capsule, const ScrStr *key);
+  /* Object.defineProperty on a live stream's capsule for a hook name: true
+   * when the unit stored the descriptor's value or accessor getter. */
+  bool (*_Atomic define)(ScrDyn *capsule, const ScrStr *key, const ScrDyn *descriptor);
 } ScrStreamRefHooks;
 extern ScrStreamRefHooks scr_stream_ref_hooks;
 /* ScrStreamRefHooks.get: what the view of live stream capsule `capsule`
@@ -1998,6 +2014,14 @@ extern ScrDyn *(*scr_dyn_collection_proto_hook)(ScrDyn *value);
  * (scr_dyn_invoke.c), which owns it; NULL when the program links no unit
  * that can hold a function prototype. */
 extern ScrDyn *(*scr_dyn_function_proto_hook)(void);
+/* Stores Function.prototype's call, apply, bind and toString in the function
+ * prototype closure's reserved capture slot; installed by
+ * scr_dyn_builtin_methods.c, which owns those values, so a program that
+ * links no such unit leaves it NULL. A dynamic function-member read calls it
+ * before reading the slot, so a `fn.apply` read that precedes the program's
+ * first Function.prototype value read still answers the one interned object
+ * the later read answers. */
+extern void (*scr_dyn_function_members_hook)(void);
 /* Date.prototype as a value (+1), installed by scr_dyn_stdlib_prototype.c,
  * which owns it; NULL when the program links no standard-library prototype
  * unit (it cannot name Date.prototype then). */
@@ -2119,6 +2143,14 @@ void scr_weak_dispose(void *object);
  * singleton for every other kind and past the end. scr_dyn_arr_at is +1. */
 double scr_dyn_arr_len(const ScrDyn *d);
 ScrDyn *scr_dyn_arr_at(const ScrDyn *d, double i);
+/* The dynamic arrays whose callback loop (forEach, map, ...) is running on
+ * this thread. A checked conversion of one of them to a typed array must not
+ * adopt it in place: the suspended loop reads the dynamic payload, which the
+ * adoption replaces. Enter and leave around the loop; active answers whether
+ * `arr` is one of them. */
+void scr_dyn_arr_iter_enter(ScrDyn *arr);
+void scr_dyn_arr_iter_leave(void);
+bool scr_dyn_arr_iter_active(const ScrDyn *arr);
 ScrDyn *scr_dyn_arr_named_get(const ScrDyn *d, const ScrStr *key);
 #ifdef SCR_JS_OBJECT_MODEL
 /* Writes canonical index `idx` past the array's dense prefix as an own
@@ -2338,6 +2370,9 @@ ScrDyn *scr_dyn_object_prototype(void);
  * reads answer. +1, one function per thread. */
 ScrDyn *scr_dyn_function_prototype(void);
 ScrDyn *scr_dyn_error_prototype(void);
+/* The prototype object of the standard error class `kind` (SCR_ERR_*), or
+ * Error.prototype for kinds without a modelled standard class. +1. */
+ScrDyn *scr_dyn_error_prototype_for_kind(int kind);
 bool scr_dyn_inherits_error_prototype(const ScrDyn *value);
 ScrDyn *scr_dyn_error_capture_stack_trace_function(void);
 ScrDyn *scr_dyn_function_apply(void);
@@ -2533,6 +2568,10 @@ double scr_dyn_math_fold(const ScrDyn *src, bool max, const ScrStr *what);
  * pending when a conversion throws. */
 double scr_dyn_math_fold_many(const ScrDyn *pack, double mode);
 int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee);
+/* Whether `callee` defines Symbol.hasInstance anywhere on its static chain,
+ * without calling it (an island class crossing asks before it registers a
+ * representative that would replace the hook). */
+int scr_dyn_has_instance_property(const ScrDyn *callee);
 /* JS String() over a dyn value (arrays join, [object Object], the error
  * encoding renders "name: message"); borrowed, result +1, never throws. */
 ScrStr *scr_dyn_display(const ScrDyn *d);
@@ -2991,6 +3030,11 @@ typedef struct ScrDynHandleOps {
    * database's Object.keys and for-in keep working). NULL hook = the
    * own_names list, all of whose properties are enumerable. */
   ScrDyn *(*own_enumerable_names)(void *h);
+  /* A JSON value for the class (+1) whose serialization is a primitive or
+   * a value of another kind — the X509Certificate's PEM string, which its
+   * toJSON() gives: JSON.stringify writes this value in place of the
+   * handle. NULL hook = the own-property walk above answers. */
+  ScrDyn *(*json_value)(void *h);
   /* Object.defineProperty and Reflect.defineProperty on the class's own
    * properties, `descriptor` read as any descriptor object: the class
    * applies the definition (an added property, or a class accessor's

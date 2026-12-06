@@ -452,35 +452,61 @@ describe("package shims", () => {
     180_000,
   );
 
-  for (const major of [7, 8]) {
-    test(`undici${major}: EnvHttpProxyAgent NO_PROXY routes as the real package does`, async () => {
-      const { dir, binary } = await buildInCase(`undici${major}`, "undici-env-proxy-no-proxy.ts");
-      const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
-      const out = await run(binary, [], dir);
-      // undici 7 folds every entry to a bare hostname (`*.a.test` exempts the
-      // apex, `*` counts only as the whole value); 8 keeps `*.a.test` to the
-      // subdomains and treats a bare `*` entry anywhere as a wildcard.
-      const eight = major === 8;
-      expect(out).toBe(
-        [
-          "bare-apex direct ENOTFOUND",
-          "bare-sub direct ENOTFOUND",
-          "bare-other proxy 204",
-          "dot-apex direct ENOTFOUND",
-          "dot-sub direct ENOTFOUND",
-          eight ? "wild-apex proxy 204" : "wild-apex direct ENOTFOUND",
-          "wild-sub direct ENOTFOUND",
-          "star direct ENOTFOUND",
-          eight ? "star-in-list direct ENOTFOUND" : "star-in-list proxy 204",
-          "space-separated direct ENOTFOUND",
-          "port-hit direct ENOTFOUND",
-          "port-miss proxy 204",
-          "",
-        ].join("\n"),
-      );
-      expect(expected).toBe(out);
-    }, 180_000);
-  }
+  test("undici7: a socket teardown destroys a stalled upload's body", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-stalled-body-destroy.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe(
+      "body error:UND_ERR_SOCKET,close,rejected:UND_ERR_SOCKET destroyed true second 204\n",
+    );
+    // the same program under Node with the case's real undici package
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: a body whose async iterator throws rejects the request", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-throwing-iterator-body.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("rejected Error:iterator getter boom\nsurvived\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: an abort destroys a stalled upload's body with its AbortError", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-stalled-body-abort.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe(
+      "body error:AbortError:This operation was aborted,close,rejected:AbortError destroyed true second 204\n",
+    );
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: a generator body's failing return() does not kill the process", async () => {
+    const { dir, binary } = await buildInCase(
+      "undici7",
+      "undici-stalled-body-generator-finally.ts",
+    );
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("rejected UND_ERR_SOCKET\nsurvived\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: a throwing async iterator fails the request instead of crashing", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-throwing-async-iterator.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("rejected iter fail\n");
+    expect(expected).toBe(out);
+  }, 180_000);
+
+  test("undici7: a teardown mid-chunk closes a streamed upload's source", async () => {
+    const { dir, binary } = await buildInCase("undici7", "undici-upload-teardown-cleanup.ts");
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    const out = await run(binary, [], dir);
+    expect(out).toBe("cleaned true pulls true\n");
+    expect(expected).toBe(out);
+  }, 180_000);
 
   test("undici5: a Host value with CR or LF throws before the request is written", async () => {
     const { dir, binary } = await buildInCase("undici5", "undici5-host.ts");

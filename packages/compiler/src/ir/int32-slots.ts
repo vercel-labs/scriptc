@@ -98,6 +98,14 @@ export function int32ElementSlot(
  * are never
  * restricted: every reader (static code, dyn views, JSON, inspect) widens
  * the i32 exactly. */
+/** Each analysis's per-class field-name sets, beside the instance rather
+ * than on it: the sets are a lookup cache the analysis's transfer encoding
+ * does not need, so they stay out of the encoded and compared state. The
+ * IR's class defs hold every inherited field, so a chain of N classes
+ * repeats O(N^2) field names; the sets let a family lookup test membership
+ * in constant time instead of scanning the flattened list at every step. */
+const fieldNameSets = new WeakMap<Int32Slots, Map<string, ReadonlySet<string>>>();
+
 export class Int32Slots {
   /** Field families (topmost declaring class and field) stored as i32. */
   private readonly fields = new Set<string>();
@@ -139,23 +147,51 @@ export class Int32Slots {
 
   constructor(private readonly classes: ReadonlyMap<string, IrClassDef> = new Map()) {}
 
+  /** The names of every field the class def holds (own and inherited). */
+  private fieldNames(className: string): ReadonlySet<string> {
+    let cache = fieldNameSets.get(this);
+    if (cache === undefined) fieldNameSets.set(this, (cache = new Map()));
+    let names = cache.get(className);
+    if (names === undefined) {
+      const cls = this.classes.get(className);
+      names = new Set(cls?.fields.map((f) => f.name) ?? []);
+      cache.set(className, names);
+    }
+    return names;
+  }
+
   /** The family key of a class field: the topmost class in the base chain
    * that declares a field of that name (all subclasses share its slot). */
   family(className: string, field: string): string | null {
-    const key = `${className}\0${field}`;
-    const cached = this.familyOf.get(key);
+    const cached = this.familyOf.get(`${className}\0${field}`);
     if (cached !== undefined) return cached;
-    let owner: IrClassDef | undefined = this.classes.get(className);
-    let result: string | null = null;
-    if (owner?.fields.some((f) => f.name === field)) {
-      for (;;) {
-        const base: IrClassDef | undefined = owner.base ? this.classes.get(owner.base) : undefined;
-        if (!base?.fields.some((f) => f.name === field)) break;
-        owner = base;
-      }
-      result = `${owner.name}\0${field}`;
+    const first = this.classes.get(className);
+    if (first === undefined || !this.fieldNames(className).has(field)) {
+      this.familyOf.set(`${className}\0${field}`, null);
+      return null;
     }
-    this.familyOf.set(key, result);
+    // Walk up while each base still holds the field, recording the path:
+    // every class on the path answers this same family, and its answer is
+    // memoized once instead of walking the chain again for every field of
+    // every subclass (the IR's class defs hold every inherited field).
+    const path = [className];
+    let owner = first;
+    let result: string | null = null;
+    for (;;) {
+      const base = owner.base ? this.classes.get(owner.base) : undefined;
+      if (base === undefined || !this.fieldNames(base.name).has(field)) {
+        result = `${owner.name}\0${field}`;
+        break;
+      }
+      const known = this.familyOf.get(`${base.name}\0${field}`);
+      if (known !== undefined) {
+        result = known;
+        break;
+      }
+      path.push(base.name);
+      owner = base;
+    }
+    for (const name of path) this.familyOf.set(`${name}\0${field}`, result);
     return result;
   }
 
@@ -1264,12 +1300,19 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
    * family does not, and the fields the erased family declares are one
    * family shared by every instantiation, whose writes the fixpoint checks
    * across all of them. */
+  const plainClassMemo = new Map<string, boolean>();
   const plainClass = (cls: IrClassDef): boolean => {
+    const memo = plainClassMemo.get(cls.name);
+    if (memo !== undefined) return memo;
+    let plain = true;
     for (let c: IrClassDef | undefined = cls; c; c = c.base ? classes.get(c.base) : undefined) {
-      if (c.runtime) return false;
-      if (c.base && !classes.has(c.base)) return false;
+      if (c.runtime || (c.base && !classes.has(c.base))) {
+        plain = false;
+        break;
+      }
     }
-    return true;
+    plainClassMemo.set(cls.name, plain);
+    return plain;
   };
   const dropFamily = (family: string, why: string): void => {
     reason(`field:${family}`, why);

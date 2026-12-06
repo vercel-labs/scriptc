@@ -29,6 +29,7 @@ const ALLOWED_TYPESCRIPT5_IMPORTS = new Set([
   "packages/compiler/src/frontend/ts7/world-check.ts",
   "packages/compiler/src/frontend/ts7/source-parser.test.ts",
   "packages/compiler/src/node-islands/effect-gate.ts",
+  "packages/compiler/src/node-islands/tla-graph.ts",
   "packages/compiler/src/library/semantic-source.ts",
   "packages/compiler/test/import-elision.test.ts",
   "packages/compiler/test/ts7/harness.ts",
@@ -65,15 +66,23 @@ if (missing.length > 0 || unexpected.length > 0) {
   process.exit(1);
 }
 
+// The TypeScript 7 toolchain is the build's compiler. A package may run the
+// repository's @types/node materializer first (it undoes a store link that
+// tsc-ts would otherwise resolve beside the store file); nothing else may
+// precede or replace tsc-ts.
+const TSC_TS_BUILD = "node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json";
+const MATERIALIZE_NODE_TYPES = "node ../../scripts/materialize-node-types.mjs";
+const buildsWithTypeScript7 = (build) =>
+  build === TSC_TS_BUILD || build === `${MATERIALIZE_NODE_TYPES} && ${TSC_TS_BUILD}`;
 const compilerPackage = JSON.parse(
   readFileSync(resolve(repoRoot, "packages/compiler/package.json"), "utf8"),
 );
-if (compilerPackage.scripts?.build !== "node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json") {
+if (!buildsWithTypeScript7(compilerPackage.scripts?.build)) {
   console.error("@scriptc/compiler must build with the TypeScript 7 toolchain");
   process.exit(1);
 }
 const cliPackage = JSON.parse(readFileSync(resolve(repoRoot, "packages/cli/package.json"), "utf8"));
-if (cliPackage.scripts?.build !== "node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json") {
+if (!buildsWithTypeScript7(cliPackage.scripts?.build)) {
   console.error("scriptc must build with the TypeScript 7 toolchain");
   process.exit(1);
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   applyNpmStaticDeclarationProperties,
+  applyNpmStaticDeclaredReturns,
   applyNpmStaticDeclarationOverloads,
   applyNpmStaticFindReturnWidening,
   applyNpmStaticJsDocNamepaths,
@@ -527,5 +528,61 @@ module.exports = { Chainy };
     expect(rewritten!.text).toContain("@returns {boolean} */ active()");
     expect(rewritten!.text).not.toContain("@returns {bigint}");
     expect(rewritten!.text).toContain("/** @returns {number} */\n        documented()");
+  });
+});
+
+describe("declared return types", () => {
+  const declarations = `
+export interface Context { seen: Map<string, { value: number }>; count: number }
+interface Private { value: number }
+export declare function makeContext(): Context;
+export declare function makePrivate(): Private;
+export declare function makeBox(): Map<string, number>;
+export declare function typed(): string;
+`;
+
+  test("projects an exported interface return type onto the implementation", () => {
+    const source = `export function makeContext() {
+  return { seen: new Map(), count: 0 };
+}
+export function makePrivate() {
+  return { value: 1 };
+}
+export function makeBox() {
+  return new Map();
+}
+export function typed() {
+  return "x";
+}`;
+    const rewritten = applyNpmStaticDeclaredReturns(
+      "index.js",
+      source,
+      "index.d.ts",
+      declarations,
+      "./index.js",
+    );
+    expect(rewritten).not.toBeNull();
+    expect(rewritten!.text).toContain(
+      "export function makeContext() {\n  return { seen: new Map(), count: 0 };\n}",
+    );
+    expect(rewritten!.text).toContain(
+      '/** @returns {import("./index.js").Context} */\nexport function makeContext()',
+    );
+    // A private interface, a generic container and a keyword type stay as
+    // inference has them.
+    expect(rewritten!.text).not.toContain('import("./index.js").Private');
+    expect(rewritten!.text).not.toContain("Map<string, number>");
+    expect(rewritten!.text).not.toContain('import("./index.js").string');
+    expect(rewritten!.insertions).toHaveLength(1);
+  });
+
+  test("keeps an implementation's own return contract", () => {
+    const source = `/** @returns {{ seen: Map<any, any>; count: number }} */
+export function makeContext() {
+  return { seen: new Map(), count: 0 };
+}`;
+    expect(
+      applyNpmStaticDeclaredReturns("index.js", source, "index.d.ts", declarations, "./index.js"),
+    ).toBeNull();
   });
 });

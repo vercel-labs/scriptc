@@ -3,13 +3,17 @@ import { fileURLToPath } from "node:url";
 process.env.SCRIPTC_RUNTIME_PACK_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 process.env.SCRIPTC_RUNTIME_PACK_CONFIG = JSON.stringify({
   platform: "wasi",
-  // AbortSignal is portable here and dispatches through the EventTarget unit.
-  extraRuntimeSources: ["scr_abort.c", "scr_event_target.c"],
+  // AbortSignal is portable here: scr_abort.c and scr_event_target.c are
+  // ordinary optional units of the matrix (their predicates select them for
+  // a program that reads an abort signal or an event target). They must not
+  // be force-included: the event-target unit installs the optional tables
+  // (scr_optional.h) from a constructor, and a constructor is a linker root,
+  // so an always-linked copy drags the unit and everything it reaches into
+  // every wasm program (001-hello: 69 KiB by feature, 290 KiB force-included,
+  // past the compact-release-wasm ceiling).
   runtimeDefines: ["_GNU_SOURCE", "_WASI_EMULATED_SIGNAL", "_WASI_EMULATED_PROCESS_CLOCKS"],
   omitRuntimeSources: ["scr_child.c"],
   omitOptionalSources: [
-    "scr_abort.c",
-    "scr_event_target.c",
     "scr_loop_kqueue.c",
     "scr_loop_epoll.c",
     "scr_loop_wsapoll.c",

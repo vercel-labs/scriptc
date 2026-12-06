@@ -27,6 +27,8 @@ import {
 import { youngNurseryRequested } from "../young-nursery.js";
 import { llvmBytes as llBytes, wtf8Bytes } from "../literals.js";
 import { InternalCompilerError } from "../../errors.js";
+import { emittedSourcePath, type SourcePathMap } from "../../source-path-map.js";
+import { JS_IC_WORDS } from "./js-ic.js";
 import { serializeModuleParts } from "../../ir/serialize.js";
 import { createHash } from "node:crypto";
 import {
@@ -80,7 +82,9 @@ import { globalSlotAlias } from "./bytes-alias.js";
 import type { BytesHeaderScope } from "./bytes-headers.js";
 import type { IntegerCountedForLoop, IntegerPairedForLoop } from "../../ir/integer-loops.js";
 import {
+  loadSplitSnapshot,
   materializeSplitPiece,
+  type IndexedSplitLoop,
   type SplitSpan,
   type StoredSplitSnapshot,
   type StringSplit,
@@ -254,7 +258,7 @@ import { emitBorrowedFieldSequence, guardedValue } from "./borrowed-receivers.js
 import { emitBorrowedInputs } from "./borrowed-inputs.js";
 import { findWalkBorrows, type WalkBorrowHost } from "./walk-borrows.js";
 import { eachNodeOfKinds, IrNodeIndex, type IrNodeKind } from "../../ir/node-index.js";
-import { lastUseRead } from "./local-extents.js";
+import { lastUseRead, returnMoveReads } from "./local-extents.js";
 import { findReboundParameters } from "./rebound-parameters.js";
 import { ReferenceEffects } from "./reference-effects.js";
 import { ReferenceWrites, type Writes } from "./reference-writes.js";
@@ -465,13 +469,8 @@ import { classUnionHeaders, emitClassUnionHelpers } from "./class-unions.js";
 export const DYN_ABSENT = "@sc_dyn_absent";
 import { emitNullablePresent, emitUnionPeek, emitUnionTag } from "./union-repr.js";
 import {
-  emitConcatAddCheck,
-  emitConcatCheck,
   emitConcatInputs,
-  emitMixedConcatCall,
-  emitMixedConcatCheck,
-  emitMixedConcatInputs,
-  type MixedConcatSlots,
+  emitMixedConcat,
   numberPart,
   stringParts,
 } from "./string-construction.js";
@@ -486,6 +485,7 @@ import {
   expandedForcedArrayKinds,
   prototypeShapeIds,
   emitInlineRcHelpers,
+  emitNullableReleaseWrappers,
   emitNullableRetainWrappers,
   emitShapeUnionHelpers,
   FN_ATTRS,
@@ -659,7 +659,7 @@ export interface LlvmTargetOptions {
   /** The name a source location EMITS as (a library profile's
    * `file_prefix_map`): debug info, stack frames and conversion traces use
    * it, while diagnostics keep the path scriptc read. */
-  sourcePathMap?: (file: string) => string;
+  sourcePathMap?: SourcePathMap;
   /** Exact frontend sources for release-build stack positions (line and
    * column constants): the sources stay in the compiler, only the numbers
    * reach the executable. */
@@ -2129,6 +2129,9 @@ export class LlEmitter {
   readonly recordCloneShapes = new Set<string>();
   readonly tracedShapes: Set<string>;
   readonly tracedUnions: Set<string>;
+  /** Message types whose per-module trace stubs this module must define
+   * (shapes.ts traceAdapter records the kind; emit-module defines them). */
+  readonly traceStubs = new Set<string>();
   /** The array element kinds the program gives a prototype
    * (IrModule.prototypeOverrideArrayKinds): emit-module stamps them before
    * %main, so arrays of them always carry the collector header and their
@@ -2145,6 +2148,15 @@ export class LlEmitter {
   /** Inline-cache sites of dynamic-tier functions (js-ic.ts): one
    * zero-initialized ScrJsIc per site (scr_js.h). */
   jsIcSiteCount = 0;
+  /** Bytes of one ScrJsIc record. */
+  static readonly JS_IC_RECORD_BYTES = JS_IC_WORDS * 8;
+  /** IC sites of each emitted source file, in emission order: the size of
+   * that file's per-thread inline-cache table (js-ic table mode). */
+  readonly icFileSiteCounts = new Map<string, number>();
+  /** The byte offset of each site in its file's table, by site number. */
+  readonly icSiteOffsets: number[] = [];
+  /** The file whose table a site belongs to, by site symbol. */
+  private readonly icSiteGroups = new Map<string, string>();
   private jsIcSitesMemo: JsIcSites | undefined;
   /** Guard-group records of dynamic-tier functions (js-groups.ts): one
    * zero-initialized ScrJsGroup per group, and the key arrays the probes
@@ -2247,6 +2259,16 @@ export class LlEmitter {
   }[] = [];
   currentLocals = new Map<string, IrLocal>();
   privateSplitLocals = new Map<string, StringSplit>();
+  /** Canonical indexed loops over a streamed split (split-loops.ts). */
+  indexedSplitLoops = new Map<IrStmt & { kind: "for" }, IndexedSplitLoop>();
+  /** Locals initialized from `a[i]` in one of those loops: they take the
+   * iteration's piece (or keep it as a byte span when deferred). */
+  indexedSplitPieces = new Set<string>();
+  /** The piece the enclosing indexed split loop is serving, owned by the
+   * iteration's local scope. */
+  currentSplitPiece: string | null = null;
+  /** Lazily computed `.length` of each streamed split, by local. */
+  readonly splitLengthSlots = new Map<string, string>();
   readonly splitSpans = new Map<string, SplitSpan>();
   storedSplits = new Map<string, StoredSplitSnapshot>();
   streamingSplitsEnabled = false;
@@ -2283,6 +2305,8 @@ export class LlEmitter {
   readonly cloneReferences: CloneReferences | undefined;
   /** The IR function being emitted. */
   currentFunctionName = "";
+  /** The source file of the IR function being emitted (its IC file). */
+  currentFunctionFile = "";
 
   integerParamRange(fnName: string, localId: string): IntegerRange | null {
     return this.int32Slots.facts(fnName).params?.get(localId) ?? null;
@@ -2575,11 +2599,13 @@ export class LlEmitter {
    * reports the failure when the program is run with
    * SCRIPTC_CONVERSION_TRACE (conversionTraceAt). */
   readonly conversionTrace: boolean;
-  /** The profile's emitted-name mapping for source locations (sourcePathMap). */
-  private readonly sourcePathMap: ((file: string) => string) | undefined;
+  /** The profile's emitted-name mapping for source locations (sourcePathMap).
+   * A plain record, not a callback: a function-typed field made the emitter
+   * a dynamic value in the compiler's own build. */
+  private readonly sourcePathMap: SourcePathMap | undefined;
   /** The name a source file EMITS as (sourcePathMap), or the path read. */
   emittedSourceFile(file: string): string {
-    return this.sourcePathMap === undefined ? file : this.sourcePathMap(file);
+    return this.sourcePathMap === undefined ? file : emittedSourcePath(this.sourcePathMap, file);
   }
   /** The frame name of the function being emitted (frameNameOf). */
   currentFrameName: string | undefined = undefined;
@@ -3079,6 +3105,7 @@ export class LlEmitter {
       cycleBufOffset: this.cycleBufOffset,
       tracedShapes: this.tracedShapes,
       tracedUnions: this.tracedUnions,
+      traceStubs: this.traceStubs,
       forcedCyclicArrayKinds: this.forcedCyclicArrayKinds,
       prototypeOverrideShapes: this.prototypeOverrideShapes,
       ...(cyclic !== null
@@ -3137,9 +3164,10 @@ export class LlEmitter {
       checkedCollectionNew: (type) => checkedCollectionNewCall(this, type),
       liveDynUnionRefAdapter: (type) => this.liveDynUnionRefAdapter(type),
       declBoundary: () => this.mod.declBoundary === true,
-      // A library's archive carries a fixed runtime selection without the
-      // adoption unit (libraryArchiveFeatures): its conversions keep the copy.
-      declAdopt: () => this.runtimeFeatures.declAdopt && this.mod.lib === undefined,
+      // A library's archive carries the adoption unit too
+      // (libraryArchiveFeatures): a checked cast must keep the object Node
+      // shares instead of copying it.
+      declAdopt: () => this.runtimeFeatures.declAdopt,
       dynPromiseAdapter: (type) => this.dynPromiseAdapter(type),
       isErrorClass: (name) => this.classMeta.get(name)?.root.def.name === "%Error",
       classRootOf: (name) => this.classMeta.get(name)?.root.def.name,
@@ -3791,9 +3819,16 @@ export class LlEmitter {
       if (inner.startsWith("@scr_") && !flushedDecls.has(decl) && !late.includes(decl))
         late.push(decl);
     }
+    // The same for the `void *`-shaped release wrappers a box requests.
+    for (const inner of this.nullableUnions.releaseWrappers.values()) {
+      const decl = `declare void ${inner}(ptr)`;
+      if (inner.startsWith("@scr_") && !flushedDecls.has(decl) && !late.includes(decl))
+        late.push(decl);
+    }
     return [
       ...late,
       ...emitNullableRetainWrappers(this.shapeHost),
+      ...emitNullableReleaseWrappers(this.shapeHost),
       ...emitShapeUnionHelpers(this.shapeHost),
       ...emitClassUnionHelpers(this.shapeHost, this.classMeta),
       ...emitInlineRcHelpers(this.shapeHost),
@@ -4276,16 +4311,15 @@ export class LlEmitter {
     if (!this.conversionTrace || debug === null) return undefined;
     const name = this.currentFrameName;
     const pos = debug.position(loc);
-    const emitPath = this.sourcePathMap;
+    const sourcePathMap = this.sourcePathMap;
+    const emitPath = (file: string): string =>
+      sourcePathMap === undefined ? file : emittedSourcePath(sourcePathMap, file);
     const text =
       pos !== null
-        ? positionedFrameText(
-            name,
-            emitPath === undefined ? pos : { ...pos, file: emitPath(pos.file) },
-          )
+        ? positionedFrameText(name, { ...pos, file: emitPath(pos.file) })
         : name === undefined
-          ? `    at ${emitPath === undefined ? loc.file : emitPath(loc.file)}`
-          : frameText(name, emitPath === undefined ? loc.file : emitPath(loc.file));
+          ? `    at ${emitPath(loc.file)}`
+          : frameText(name, emitPath(loc.file));
     return () => {
       this.declare("declare void @scr_conversion_trace(ptr)");
       this.B.line(`call void @scr_conversion_trace(ptr ${this.cstr(text)})`);
@@ -4307,12 +4341,14 @@ export class LlEmitter {
     if (this.frameCaptures.constructors.has(fn.name)) return null;
     const name = this.frameNameOf(fn);
     if (name === undefined && !fn.name.startsWith("%init.")) return null;
-    const emitPath = this.sourcePathMap;
+    const sourcePathMap = this.sourcePathMap;
     return new FramePositions(
       name,
       (loc) => {
         const pos = debug.position(loc);
-        return pos === null || emitPath === undefined ? pos : { ...pos, file: emitPath(pos.file) };
+        return pos === null || sourcePathMap === undefined
+          ? pos
+          : { ...pos, file: emittedSourcePath(sourcePathMap, pos.file) };
       },
       (text) => {
         // The slot's address is computed at each store: unoptimized code
@@ -5186,6 +5222,7 @@ export class LlEmitter {
     for (const v of frame) {
       if (v.arena !== undefined) continue;
       if (v.slot) {
+        if (this.movedSlotBlock.get(v.name) === this.B.currentLabel()) continue;
         const t = this.B.tmp();
         this.B.line(`${t} = load ptr, ptr ${v.name}`);
         if (v.boxed) {
@@ -5221,6 +5258,8 @@ export class LlEmitter {
   releaseScope(scope: LlScopeEntry[]): void {
     for (const e of scope) {
       if (e.arena === true) continue;
+      // A last-use move in this very block left the slot NULL.
+      if (this.movedSlotBlock.get(e.slot) === this.B.currentLabel()) continue;
       const t = this.B.tmp();
       this.B.line(`${t} = load ptr, ptr ${e.slot}`);
       if (e.boxed && e.lazy) {
@@ -7897,6 +7936,9 @@ export class LlEmitter {
       case "retainWrapper":
         addEntry(this.nullableUnions.retainWrappers, key, value as string);
         return;
+      case "releaseWrapper":
+        addEntry(this.nullableUnions.releaseWrappers, key, value as string);
+        return;
       case "unit": {
         let own = this.unitInstances.get(key);
         if (own === undefined) {
@@ -7952,10 +7994,14 @@ export class LlEmitter {
   /** An emitter for a range of this module's functions: the same facts,
    * empty module-level tables, and a journal of what the range adds. */
   chunkEmitter(): LlEmitter {
-    const chunk = new LlEmitter(
+    let chunk: LlEmitter | null = null;
+    chunk = new LlEmitter(
       this.mod,
       { ...this.targetOptions, functionChunks: 1 },
-      new EmitJournal(),
+      // The journal records the chunk's own source file for each entry: its
+      // inline-cache table globals belong to the chunk that references them,
+      // not to whatever the parent emitter happened to be lowering.
+      new EmitJournal(() => chunk?.currentFunctionFile ?? ""),
       null,
       this.nodeIndex,
     );
@@ -8335,6 +8381,9 @@ export class LlEmitter {
   /** Owned-binding reads that take over the binding's reference, by read
    * node (the binding's slot). */
   readonly lastUseMoves = new Map<IrExpr, string>();
+  /** Slots a last-use move cleared in this block: a release in the same
+   * block has nothing to do. */
+  readonly movedSlotBlock = new Map<string, string>();
   /** How often each varRef node object occurs in the current function:
    * lowering may share one node between several reads, and a move keyed by
    * node identity must fire for exactly one of them. */
@@ -8435,6 +8484,9 @@ export class LlEmitter {
       return;
     const read = lastUseRead(fn.body, -1, localId, true);
     if (read !== null && this.varRefCount(read) === 1) this.lastUseMoves.set(read, slot);
+    for (const returned of returnMoveReads(fn.body, localId))
+      if (this.varRefCount(returned) === 1 && this.lastUseMoves.get(returned) !== slot)
+        this.lastUseMoves.set(returned, slot);
   }
 
   /** Emits the move of a noted last read: the slot is cleared, so scope
@@ -8448,11 +8500,13 @@ export class LlEmitter {
       // which retainCall refuses.
       if (this.treeMoves?.delete(e) !== true) return false;
       this.B.line(`store ptr null, ptr ${slot}`);
+      this.movedSlotBlock.set(slot, this.B.currentLabel());
       return true;
     }
     if (this.lastUseMoves.get(e) !== slot || !typeEquals(type, e.type)) return false;
     this.lastUseMoves.delete(e);
     this.B.line(`store ptr null, ptr ${slot}`);
+    this.movedSlotBlock.set(slot, this.B.currentLabel());
     return true;
   }
 
@@ -8925,49 +8979,33 @@ export class LlEmitter {
     const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
     const inputs = mixed ? emitConcatInputs(this, parts) : [];
     const right = mixed ? null : this.emitExpr(suffix);
+    if (s.kind === "fieldSet") this.emitStoreGuard(obj.name, s);
+    else if (this.publishedTypes?.recordGuarded(s.shapeId) === true)
+      this.emitPublishedFieldGuard(obj.name, null, s.field);
     const { ptr } =
       s.kind === "fieldSet"
         ? this.classFieldPtr(obj.name, s.className, s.field)
         : this.recordFieldPtr(obj.name, s.shapeId, s.field);
-    // Node evaluates the right-hand side before the assignment's write check,
-    // so the length check runs before the field's write guard: a result past
-    // the maximum string length throws its RangeError, not the write's
-    // TypeError. The unlink below is what lets the concat write in place, so
-    // it follows both. Nothing between the unlink and the store can throw.
-    const owned = this.ownsSnapshot(snapshot.name);
-    let slots: MixedConcatSlots | null = null;
-    if (right === null) {
-      slots = emitMixedConcatInputs(this, inputs);
-      emitMixedConcatCheck(this, snapshot.name, slots);
-    } else {
-      emitConcatCheck(this, snapshot.name, right.name);
-    }
-    if (s.kind === "fieldSet") this.emitStoreGuard(obj.name, s);
-    else if (this.publishedTypes?.recordGuarded(s.shapeId) === true)
-      this.emitPublishedFieldGuard(obj.name, null, s.field);
     // Unlink, then release: nothing between here and the store below can
-    // run user code or observe the field. Only an owned snapshot may
-    // survive the field's release.
+    // run user code or observe the field (the concat only traps on OOM).
+    // Only an owned snapshot may survive the field's release.
+    const owned = this.ownsSnapshot(snapshot.name);
     if (owned) {
       const old = this.loadField(ptr, fieldType, false);
       this.storeField(ptr, fieldType, "null", false);
       this.releaseHeap(old, fieldType);
     }
     let raw: string;
-    if (slots !== null) {
-      raw = emitMixedConcatCall(this, snapshot.name, slots);
+    if (right === null) {
+      raw = emitMixedConcat(this, snapshot.name, inputs);
     } else {
       this.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right!.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
     }
     // The +1 result moves straight into the (now empty) field.
     if (owned) this.storeField(ptr, fieldType, raw, false);
     else this.replaceField(ptr, fieldType, false, this.own({ name: raw, type: fieldType }));
-    // The mixed concat is the only form that can leave an exception pending:
-    // poll once the field owns the result, so an unwind releases a reference
-    // the runtime has not already taken.
-    if (slots !== null) this.emitPendingCheck();
     return true;
   }
 
@@ -9009,18 +9047,6 @@ export class LlEmitter {
     const mixed = parts.length > 1 || numberPart(parts[0]!) !== null;
     const inputs = mixed ? emitConcatInputs(this, parts) : [];
     const right = mixed ? null : this.emitExpr(value.right);
-    // Node evaluates the right-hand side before the assignment's write check,
-    // so the length check runs before the frozen or published array guard: a
-    // result past the maximum string length throws its RangeError, not the
-    // write's TypeError. The unlink below is what lets the concat write in
-    // place, so it follows both.
-    let slots: MixedConcatSlots | null = null;
-    if (right === null) {
-      slots = emitMixedConcatInputs(this, inputs);
-      emitMixedConcatCheck(this, snapshot.name, slots);
-    } else {
-      emitConcatCheck(this, snapshot.name, right.name);
-    }
     this.emitPublishedArrayGuard(arr.name, s.arr.type, 0, idx.name);
     if (this.ownsSnapshot(snapshot.name))
       emitDenseSlotUnlink(
@@ -9033,16 +9059,14 @@ export class LlEmitter {
         elem,
       );
     let raw: string;
-    if (slots !== null) {
-      raw = emitMixedConcatCall(this, snapshot.name, slots);
+    if (right === null) {
+      raw = emitMixedConcat(this, snapshot.name, inputs);
     } else {
       this.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right!.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
     }
     emitDenseArraySet(this, arr.name, idx, s.index, "ref", elem, raw);
-    // As in the field self-append: poll after the slot owns the result.
-    if (slots !== null) this.emitPendingCheck();
     return true;
   }
 
@@ -9080,18 +9104,6 @@ export class LlEmitter {
     const B = this.B;
     const head = B.tmp();
     B.line(`${head} = load ptr, ptr ${b.slot}`);
-    // The length check runs before the reference moves into the concat: a
-    // result past Node's maximum string length throws its RangeError with
-    // the binding unchanged.
-    let slots: MixedConcatSlots | null = null;
-    if (charCode !== null) {
-      emitConcatAddCheck(this, head);
-    } else if (right === null) {
-      slots = emitMixedConcatInputs(this, inputs);
-      emitMixedConcatCheck(this, head, slots);
-    } else {
-      emitConcatCheck(this, head, right.name);
-    }
     let raw: string;
     if (charCode !== null) {
       this.declare(`declare ptr @scr_str_concat_move_char_code(ptr, double)`);
@@ -9099,17 +9111,14 @@ export class LlEmitter {
       B.line(
         `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${head}, double ${charCode.name})`,
       );
-    } else if (slots !== null) {
-      raw = emitMixedConcatCall(this, head, slots, true);
+    } else if (right === null) {
+      raw = emitMixedConcat(this, head, inputs, true);
     } else {
       this.declare(`declare ptr @scr_str_concat_move(ptr, ptr)`);
       raw = B.tmp();
-      B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right!.name})`);
+      B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right.name})`);
     }
     B.line(`store ptr ${raw}, ptr ${b.slot}`);
-    // The moved mixed concat may leave an exception pending; the binding owns
-    // the result before the poll runs.
-    if (slots !== null) this.emitPendingCheck();
     return { name: raw, type: left.type }; // moved into the binding
   }
 
@@ -10259,9 +10268,65 @@ export class LlEmitter {
   }
 
   jsIcSite(): string {
-    const name = `@sc_js_ic_${this.jsIcSiteCount++}`;
+    const n = this.jsIcSiteCount++;
+    const name = `@sc_js_ic_${n}`;
     this.journal?.site(name, "jsIcSite");
+    if (this.jsIcTableMode) {
+      // The site's offset in its source file's table. Kept per file so an
+      // edit renumbers only that file's sites: the site's own symbol keeps
+      // a function partition byte-identical (nameSitesByOwner).
+      const group = this.emittedSourceFile(this.currentFunctionFile);
+      this.icSiteGroups.set(name, group);
+      const at = this.icFileSiteCounts.get(group) ?? 0;
+      this.icFileSiteCounts.set(group, at + 1);
+      this.icSiteOffsets[n] = at * LlEmitter.JS_IC_RECORD_BYTES;
+    }
     return name;
+  }
+
+  /** A site's address: the site symbol itself, or in table mode its record
+   * in the per-thread table of the site's source file. */
+  jsIcPointer(site: string): string {
+    if (!this.jsIcTableMode) return site;
+    const group = this.icSiteGroups.get(site);
+    if (group === undefined)
+      throw new InternalCompilerError(`llvm emitter bug: no IC table file for site ${site}`);
+    const B = this.B;
+    const base = B.tmp();
+    B.line(`${base} = load ptr, ptr @${this.icFileSlot(group)}`);
+    const offset = B.tmp();
+    B.line(`${offset} = load i64, ptr ${site}`);
+    const record = B.tmp();
+    B.line(`${record} = getelementptr inbounds i8, ptr ${base}, i64 ${offset}`);
+    return record;
+  }
+
+  /** Whether IC records live in per-thread heap tables. A worker executable
+   * emits its IC globals thread_local, and one record per site would reserve
+   * the whole cache as static TLS, which the loader places at the top of
+   * every thread's stack (a large program then cannot start at the default
+   * stack limit). */
+  get jsIcTableMode(): boolean {
+    return this.mod.workers === true && this.mod.lib === undefined;
+  }
+
+  /** The thread-local pointer to one source file's IC table. Cached by
+   * group: contentSymbol hashes its text alone, so a second request for the
+   * same text would answer a collision-retry name. */
+  icFileSlot(group: string): string {
+    let symbol = this.icFileSlotSymbols.get(group);
+    if (symbol === undefined) {
+      symbol = this.contentSymbol("sc_ic_tbl_", `inline-cache-table\0${group}`);
+      this.icFileSlotSymbols.set(group, symbol);
+    }
+    return symbol;
+  }
+  private readonly icFileSlotSymbols = new Map<string, string>();
+
+  /** The target is a Windows ABI (no pthread thread-exit destructors). */
+  get targetWindows(): boolean {
+    const triple = (this.targetTriple ?? "").toLowerCase();
+    return triple === "" ? process.platform === "win32" : triple.includes("windows");
   }
 
   /** A fresh guard-group record (js-groups.ts). */
@@ -10463,6 +10528,45 @@ export class LlEmitter {
 
   emitArrIntrinsic(e: IrExpr & { kind: "arrIntrinsic" }): LlValue {
     return emitArrIntrinsic(this, e);
+  }
+
+  /** The `.length` of a split whose array is never built: the runtime
+   * counts the pieces of the source snapshot with the same rules as the
+   * eager split, allocating nothing. Null when `localId` is not a streamed
+   * split. */
+  splitStreamLength(localId: string): string | null {
+    if (!this.privateSplitLocals.has(localId)) return null;
+    const stored = this.storedSplits.get(localId);
+    if (!stored) return null;
+    const snapshot = loadSplitSnapshot(this, stored);
+    this.declare("declare double @scr_str_split_count(ptr, ptr, i32)");
+    const B = this.B;
+    const cache = this.splitLengthSlots.get(localId);
+    const emitCount = (): string => {
+      const count = B.tmp();
+      B.line(
+        `${count} = call double @scr_str_split_count(ptr ${snapshot.source}, ptr ${snapshot.separator}, i32 ${snapshot.limit})`,
+      );
+      return count;
+    };
+    if (cache === undefined) return emitCount();
+    // The count is a fact about the immutable snapshots: compute it once
+    // even when the loop reads `.length` on every iteration.
+    const cached = B.tmp(),
+      missing = B.tmp();
+    B.line(`${cached} = load double, ptr ${cache}`);
+    B.line(`${missing} = fcmp uno double ${cached}, ${cached}`);
+    const compute = B.newLabel("split.len.compute"),
+      ready = B.newLabel("split.len.ready");
+    B.condBr(missing, compute, ready);
+    B.startBlock(compute);
+    const count = emitCount();
+    B.line(`store double ${count}, ptr ${cache}`);
+    B.br(ready);
+    B.startBlock(ready);
+    const value = B.tmp();
+    B.line(`${value} = load double, ptr ${cache}`);
+    return value;
   }
 
   wrapNullable(

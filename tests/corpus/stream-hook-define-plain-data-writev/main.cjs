@@ -1,0 +1,24 @@
+const { Transform, Writable } = require("node:stream");
+const t = new Writable({ write(c, e, cb) { console.log("option write ran"); cb(); } });
+const fn = function (chunks, cb) { console.log("defined writev ran", chunks.length); cb(); };
+Object.defineProperty(t, "_writev", { value: fn, configurable: true });
+console.log("read", typeof t._writev, Object.prototype.hasOwnProperty.call(t, "_writev"));
+t.cork();
+t.write("1");
+t.write("2");
+t.uncork();
+t.end();
+t.on("finish", () => {
+  console.log("finish");
+  delete t._writev;
+  console.log("after", Object.prototype.hasOwnProperty.call(t, "_writev"));
+  const u = new Writable({ write(c, e, cb) { console.log("option write ran"); cb(); } });
+  Object.defineProperty(u, "_writev", { value: fn, configurable: true });
+  delete u._writev;
+  u.cork();
+  u.write("3");
+  u.write("4");
+  u.uncork();
+  u.end();
+  u.on("finish", () => { console.log("clean finish"); setTimeout(() => console.log("done"), 100); });
+});

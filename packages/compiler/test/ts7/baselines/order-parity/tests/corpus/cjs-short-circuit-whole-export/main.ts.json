@@ -1,0 +1,10 @@
+{
+ "order": [
+  "<repo>/tests/corpus/cjs-short-circuit-whole-export/cond-true.cjs",
+  "<repo>/tests/corpus/cjs-short-circuit-whole-export/cond-false.cjs",
+  "<repo>/tests/corpus/cjs-short-circuit-whole-export/cond-or.cjs",
+  "<repo>/tests/corpus/cjs-short-circuit-whole-export/cond-order.cjs",
+  "<repo>/tests/corpus/cjs-short-circuit-whole-export/main.ts"
+ ],
+ "diags": []
+}

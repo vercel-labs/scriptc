@@ -98,6 +98,7 @@ import {
 } from "./builtin-member-writes.js";
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
+import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
@@ -150,6 +151,7 @@ import {
   cjsRuntimeWholeExportValueWritesOf,
   cjsTableExportNamesInOrder,
   cjsTableMethodEntry,
+  conditionalWholeExportWriteOf,
   inlineProgramRequireOf,
   requireNestedPatternsOf,
   requireRestElementsOf,
@@ -315,7 +317,7 @@ import {
   nullishExprUnitOf,
   nullishGenericBindingUnitOf,
 } from "./binding-analysis.js";
-import { hasExplicitJsDocReturn } from "./function-returns.js";
+import { hasExplicitJsDocReturn, returnsOpenJsBinding } from "./function-returns.js";
 import { recordKeysArrayCall } from "./lower-calls.js";
 import { registerOverloadedCallableAlias } from "./call-signatures.js";
 import {
@@ -341,6 +343,7 @@ import {
   genericIfaceBindingKeepsClass,
   lowerClassStaticRead,
   fenceStaticAccessorUpdate,
+  staticAccessorFieldTarget,
   staticAccessorWrite,
   staticReceiverClass,
   superConditionLead,
@@ -414,6 +417,7 @@ import {
   unitEffectStatements,
 } from "./lower-exprs.js";
 import { keptIdentityAssertion } from "./assertion-identity.js";
+import { jsArrayHoldsRawValue } from "./expressions/array-literals.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { lowerUnionFieldDelete, lowerUnionFieldWrite } from "./expressions/union-fields.js";
@@ -449,6 +453,8 @@ import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
 import { refuseDefinedEnvWrite } from "./builtins/environment.js";
 import { sharedInitFlagStores } from "./lower-shared-modules.js";
+import { declaredTupleRestStart } from "./tuple-rest.js";
+import { guessedOverloadValue } from "./overload-choice.js";
 
 interface UsingRegistration {
   acquire: IrStmt[];
@@ -1171,7 +1177,7 @@ export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): Ir
         // the statement never runs (Node parity: the construct never
         // executed) or it reports exactly what the compile fence would
         // have said.
-        if (deferFences && lowerer.diagSink === null) {
+        if (deferFences && lowerer.diagSink === null && !lowerer.hardFenceStmts.has(stmt)) {
           const fence = lowerer.deferToRuntimeFence(diagsBefore, stmt, {
             kind: "statement",
             fallback: {
@@ -1704,6 +1710,41 @@ function jsBindingKeepsCheckedObject(
   );
 }
 
+/** Whether a binding name belongs to a JavaScript declaration with no type
+ * annotation (a JSDoc annotation included): its checker type is inference,
+ * not a promise about the values the program stores. */
+function unannotatedJsBinding(nameNode: ts.Identifier): boolean {
+  const host = hostVariableDeclarationOf(nameNode);
+  return (
+    host !== null &&
+    !host.type &&
+    !hasJsTypeAnnotation(host) &&
+    isJsSourceFile(ts.getSourceFileOfNode(nameNode))
+  );
+}
+
+/** Whether an inferred slot type describes a primitive (or a union of units
+ * and primitives): the slots a JavaScript binding keeps a checked-dynamic
+ * value in. An object, record, array, collection, class or callable slot
+ * keeps its conversion instead — that conversion materializes the value the
+ * static code reads (a stream, a class instance, an array), which a raw
+ * checked-dynamic snapshot does not provide. */
+function jsInferredSlotKeepsDynamic(lowerer: Lowerer, type: IrType): boolean {
+  const arms = type.kind === "union" ? (lowerer.unions.get(type.unionId)?.arms ?? []) : [type];
+  return (
+    arms.length > 0 &&
+    arms.every(
+      (arm) =>
+        isUnitType(arm) ||
+        arm.kind === "f64" ||
+        arm.kind === "string" ||
+        arm.kind === "bool" ||
+        arm.kind === "bigint" ||
+        arm.kind === "symbol",
+    )
+  );
+}
+
 /** Whether `node` mentions the binding `symbol` anywhere, nested functions
  * included. */
 function mentionsSymbol(lowerer: Lowerer, node: ts.Node, symbol: ts.Symbol): boolean {
@@ -1741,16 +1782,18 @@ function existingValueForm(node: ts.Expression, armOfConditional = false): boole
   );
 }
 
-/** JavaScript `var x = e` whose binding could hold an existing
- * checked-dynamic object (jsBindingKeepsCheckedObject): lowers `e` BEFORE
- * minting the hoisted slot, as a block-scoped declaration does, so a
- * checked-dynamic value gets a checked-dynamic slot instead of a converted
- * copy. Other values coerce into the planned slot exactly as
- * lowerExprExpecting would. Null when the declaration does not qualify:
- * the slot already exists, the initializer is fresh construction whose
- * layout the slot type directs (existingValueForm; a literal holding an
- * existing checked-dynamic object qualifies), or it refers to the binding
- * itself (hoist-before-init resolves that reference). */
+/** JavaScript `var x = e` whose initializer is an existing value: lowers `e`
+ * BEFORE minting the hoisted slot, as a block-scoped declaration does. An
+ * unannotated JavaScript binding whose initializer answers a
+ * checked-dynamic value takes a checked-dynamic slot (the checker's
+ * inferred type is not a promise about the value, and a static slot would
+ * check a value Node stores), and an existing checked-dynamic object keeps
+ * its identity instead of a converted copy. Other values coerce into the
+ * planned slot exactly as lowerExprExpecting would. Null when the
+ * declaration does not qualify: the slot already exists, the initializer is
+ * fresh construction whose layout the slot type directs (existingValueForm;
+ * a literal holding an existing checked-dynamic object qualifies), or it
+ * refers to the binding itself (hoist-before-init resolves that reference). */
 function lowerJsVarFromExisting(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -1771,7 +1814,14 @@ function lowerJsVarFromExisting(
     jsHoldsDynObject(lowerer, node);
   if (!holdsChecked && !existingValueForm(node)) return null;
   const planned = varBindingType(lowerer, decl.name);
-  if (!planned || !jsBindingKeepsCheckedObject(lowerer, decl.name, planned)) return null;
+  if (
+    !planned ||
+    !(
+      jsBindingKeepsCheckedObject(lowerer, decl.name, planned) ||
+      (unannotatedJsBinding(decl.name) && jsInferredSlotKeepsDynamic(lowerer, planned))
+    )
+  )
+    return null;
   if (mentionsSymbol(lowerer, node, symbol)) return null;
   const value = lowerer.lowerExpr(node);
   const local = hoistVarBinding(
@@ -1838,6 +1888,20 @@ function jsDeclarationExpandsObject(
               ts.isArrowFunction(property.initializer))),
       ))
   );
+}
+
+/** Whether a JavaScript binding's initializer is a fresh array literal that
+ * holds a raw value (jsArrayHoldsRawValue: a jsval or checked-dynamic
+ * binding). The array keeps the dynamic value, so the binding does too
+ * instead of converting the element to the literal's inferred element type. */
+function jsArrayInitializerHoldsStoredDyn(
+  lowerer: Lowerer,
+  initializer: ts.Expression | undefined,
+): boolean {
+  if (initializer === undefined) return false;
+  let e = initializer;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  return ts.isArrayLiteralExpression(e) && jsArrayHoldsRawValue(lowerer, e);
 }
 
 /** The `var` symbol's function-scoped binding TYPE — the declared type at
@@ -1911,7 +1975,9 @@ function varBindingType(lowerer: Lowerer, nameNode: ts.Identifier): IrType | nul
     nameNode.parent.name === nameNode &&
     isJsSourceFile(ts.getSourceFileOfNode(nameNode)) &&
     (jsBindingHasOpenWrites(lowerer, nameNode.parent) ||
-      jsDeclarationExpandsObject(lowerer, nameNode.parent, type))
+      jsDeclarationExpandsObject(lowerer, nameNode.parent, type) ||
+      (!hasJsTypeAnnotation(nameNode.parent) &&
+        jsArrayInitializerHoldsStoredDyn(lowerer, nameNode.parent.initializer)))
   )
     return DYN;
   // A binding readable before its first store holds undefined until then.
@@ -2224,14 +2290,23 @@ function hoistVarBinding(
     return bound;
   }
   let type = varBindingType(lowerer, nameNode);
-  // The first value stored is an existing checked-dynamic object: keep it
-  // (jsBindingKeepsCheckedObject). A checked-dynamic slot holds undefined
-  // natively, so no runtime-optional widening applies.
+  // The first value stored is checked-dynamic: an unannotated JavaScript
+  // primitive slot keeps it (the checker's inferred type is not a promise
+  // about the value), and an existing checked-dynamic object keeps its
+  // identity (jsBindingKeepsCheckedObject). A checked-dynamic slot holds
+  // undefined natively, so no runtime-optional widening applies.
   const keepsChecked =
     valueType?.kind === "dyn" &&
     type !== null &&
-    jsBindingKeepsCheckedObject(lowerer, nameNode, type);
-  if (keepsChecked) type = DYN;
+    ((unannotatedJsBinding(nameNode) && jsInferredSlotKeepsDynamic(lowerer, type)) ||
+      jsBindingKeepsCheckedObject(lowerer, nameNode, type));
+  if (keepsChecked) {
+    type = DYN;
+    // Reads answer the stored value instead of narrowing it to the
+    // checker's inferred type (isJsWidenedBinding in identifiers.ts).
+    lowerer.jsWidenedBindings.add(symbol);
+    lowerer.runtimeOptionalBindingTypes.set(symbol, DYN);
+  }
   if (!type) lowerer.badType(nameNode, lowerer.typeOf(nameNode));
   const root = lowerer.activeStmtLists.find((e) => e.ctx === lowerer.ctx);
   if (!root)
@@ -3293,6 +3368,31 @@ function nestedRequireRebindPosition(decl: ts.VariableDeclaration): boolean {
     if (ts.isSourceFile(node)) return false;
   }
   return false;
+}
+
+/** Whether `init` is a call whose callee's declared result is a raw JS
+ * value (`var out = process(u)` where `process` returns an array literal
+ * holding a reused binding): the binding takes checked-dynamic storage, as
+ * the checker's inferred union describes only the callee's spelling. */
+export function rawCallAnswer(lowerer: Lowerer, init: ts.Expression): boolean {
+  let call: ts.Expression = init;
+  while (ts.isParenthesizedExpression(call)) call = call.expression;
+  if (!ts.isCallExpression(call)) return false;
+  let callee: ts.Expression = call.expression;
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  if (!ts.isIdentifier(callee)) return false;
+  const symbol = lowerer.resolveValueSymbol(callee);
+  const decl = symbol?.valueDeclaration;
+  if (decl === undefined || !ts.isSignatureDeclaration(decl)) return false;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(decl))) return false;
+  const answer = lowerer.declaredReturnType(decl, decl);
+  if (answer.kind !== "dyn" && answer.kind !== "jsval") return false;
+  // Only a callee whose body ANSWERS an open JavaScript binding (a bare
+  // reference, or an array/object literal holding one) has a result the
+  // checker's spelling undercounts. A checked-dynamic object answer with no
+  // such return (the closure of `makeCounter`, a record) converts into the
+  // checker's callable or record type faithfully and keeps its static slot.
+  return returnsOpenJsBinding(lowerer, decl);
 }
 
 function lowerVarDeclarator(
@@ -4890,6 +4990,15 @@ export function lowerBindingPattern(
             loc,
             el,
           );
+          // A read of a field an untyped delete can remove runs a prototype
+          // getter when the field is absent: the default's ternary mentions
+          // its operand twice (test + present arm), so evaluate it once, as
+          // JS's GetValue does.
+          if (el.initializer && !isSafeToRepeat(value)) {
+            const got = lowerer.declareHiddenLocal("%dget", value.type);
+            out.push({ kind: "varDecl", localId: got.id, init: value, loc });
+            value = { kind: "varRef", localId: got.id, type: value.type, loc };
+          }
         } else if (getF || setF) {
           value = lowerer.fieldGetExpr(
             {
@@ -7767,6 +7876,68 @@ function evolvingArrayHolderType(lowerer: Lowerer, decl: ts.VariableDeclaration)
   return evolvingArrayHold(lowerer, decl.initializer) === null ? null : DYN;
 }
 
+/** Whether evaluating `expr` can answer `undefined` from an indexed read the
+ * checker types as its element type: an array's missing element, a string
+ * index past the end, or an absent record key. The lowering of every such
+ * read widens its result with `undefined`, so a value derived from one can
+ * hold it even when the checker's type does not. Nested functions and class
+ * bodies are skipped: their element reads do not run as part of this value. */
+function expressionMayReadAbsentElement(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let found = false;
+  ts.walkPreorder(expr, (node) => {
+    if (found) return "stop";
+    if (ts.isFunctionLike(node) || ts.isClassLikeDeclaration(node)) return "skip";
+    if (ts.isElementAccessExpression(node)) {
+      const receiver = lowerer.typeOf(node.expression);
+      if (lowerer.checker.isTupleType(receiver) && ts.isNumericLiteral(node.argumentExpression)) {
+        // A rest binding's array length is caller-controlled: even a
+        // tuple-typed rest parameter (`...xs: [string, ...string[]]`) can
+        // receive fewer arguments through a cast or a JavaScript caller.
+        let restReceiver: ts.Expression = node.expression;
+        while (ts.isParenthesizedExpression(restReceiver)) restReceiver = restReceiver.expression;
+        if (ts.isIdentifier(restReceiver)) {
+          const decl = lowerer.checker.getSymbolAtLocation(restReceiver)?.valueDeclaration;
+          if (decl !== undefined && ts.isParameter(decl) && decl.dotDotDotToken !== undefined) {
+            found = true;
+            return "stop";
+          }
+        }
+        const ref = receiver as ts.TypeReference;
+        const flags = (ref.elementFlags as ts.ElementFlags[] | undefined) ?? [];
+        const elements = lowerer.checker.getTypeArguments(ref);
+        const index = Number(node.argumentExpression.text);
+        // A rest/variadic slot can be absent at every position from the
+        // rest onward (`[string, ...string[]]` -> 1, 2, ...), and a
+        // homogeneous rest tuple (`[...string[]]`) starts at 0. Without
+        // element flags, the rest slot is the array-typed element.
+        const restFlag = ts.ElementFlags.Rest | ts.ElementFlags.Variadic;
+        const declaredRest = declaredTupleRestStart(lowerer, node.expression);
+        const restIndex =
+          declaredRest ??
+          (flags.length > 0
+            ? flags.findIndex((flag) => (flag & restFlag) !== 0)
+            : elements.findIndex((element) => lowerer.checker.isArrayType(element)));
+        if (index >= 0) {
+          if (restIndex >= 0 && index >= restIndex) {
+            // Rest slot: absent-capable.
+          } else if (flags.length > 0) {
+            // Only a REQUIRED position before the rest is present; an
+            // optional or past-the-end position keeps the absent arm.
+            if (index < flags.length && (flags[index]! & ts.ElementFlags.Required) !== 0)
+              return undefined;
+          } else if (index < elements.length) {
+            return undefined;
+          }
+        }
+      }
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
+}
+
 /** A single static type for an initializer-less `let` without an
  * annotation whose later plain writes all agree. An evolving local reads as
  * `undefined` until control flow proves a write, so a scalar slot is sound
@@ -7822,7 +7993,7 @@ export function inferredEvolvingLetType(
     return captured;
   };
 
-  const writes: IrType[] = [];
+  const writes: { type: IrType; mayReadAbsentElement: boolean }[] = [];
   const reads: ts.Identifier[] = [];
   let invalid = false;
   let captured = false;
@@ -7855,20 +8026,19 @@ export function inferredEvolvingLetType(
           invalid = true;
           return "stop";
         }
-        // An index read's checker type omits the undefined a read past the
-        // end (or of an absent key) answers.
-        let right = node.right;
-        while (ts.isParenthesizedExpression(right)) right = right.expression;
-        if (ts.isElementAccessExpression(right)) {
-          invalid = true;
-          return "stop";
-        }
         const mapped = lowerer.mapTypeOf(lowerer.typeOf(node.right));
         if (!mapped || mapped.kind === "dyn" || mapped.kind === "void") {
           invalid = true;
           return "stop";
         }
-        writes.push(mapped);
+        // An indexed read lowers with an undefined arm even though the
+        // checker types it as the element type (a regex capture that did not
+        // participate, a hole, a key past the end). The binding's storage
+        // must hold that arm.
+        writes.push({
+          type: mapped,
+          mayReadAbsentElement: expressionMayReadAbsentElement(lowerer, node.right),
+        });
       }
     }
     if (
@@ -7899,10 +8069,12 @@ export function inferredEvolvingLetType(
   const valueArms: IrType[] = [];
   const unitArms: IrType[] = [];
   for (const write of writes) {
-    for (const arm of armsOf(write)) {
+    for (const arm of armsOf(write.type)) {
       const seen = isUnitType(arm) ? unitArms : valueArms;
       if (!seen.some((other) => typeEquals(other, arm))) seen.push(arm);
     }
+    if (write.mayReadAbsentElement && !unitArms.some((other) => typeEquals(other, UNDEFINED_T)))
+      unitArms.push(UNDEFINED_T);
   }
   const value = valueArms[0];
   if (invalid || value === undefined || valueArms.length > 1) return null;
@@ -7917,6 +8089,12 @@ export function inferredEvolvingLetType(
   }
   const storage: IrType =
     arms.length === 1 ? value : { kind: "union", unionId: lowerer.unions.intern(arms) };
+  // The binding's storage carries an absent arm the checker's narrowed
+  // reads drop; presence tests and consumers must observe the stored value.
+  if (storage.kind === "union" && lowerer.armTag(storage.unionId, UNDEFINED_T) >= 0) {
+    lowerer.runtimeOptionalBindingTypes.set(symbol, storage);
+    lowerer.runtimeOptionalAssignedSymbols.add(symbol);
+  }
   // A narrowed read sees an arm, or a sub-union of arms, of the storage.
   if (
     !reads.every((read) => {
@@ -8462,6 +8640,20 @@ export function lowerVarDecl(
       )
         g.type = DYN;
     }
+    // An inferred module binding that stores a read of a field an untyped
+    // delete can remove holds the read's undefined arm, as an unannotated
+    // local does (a JavaScript file's unchecked binding took the
+    // checked-dynamic storage the widened-binding analysis gave it).
+    if (
+      !decl.type &&
+      !hasJsTypeAnnotation(decl) &&
+      raw.type.kind === "union" &&
+      lowerer.armTag(raw.type.unionId, UNDEFINED_T) >= 0 &&
+      typeEquals(lowerer.stripUndefinedArm(raw.type), g.type)
+    ) {
+      g.type = raw.type;
+      lowerer.runtimeOptionalGlobals.add(g);
+    }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);
     refuseAssertionViewWrite(lowerer, decl);
     return {
@@ -8496,7 +8688,19 @@ export function lowerVarDecl(
   if (isVarDeclared(decl) && declSymbol) {
     const fromExisting = lowerJsVarFromExisting(lowerer, decl, declSymbol);
     if (fromExisting) return fromExisting;
-    const local = hoistVarBinding(lowerer, declSymbol, decl.name);
+    // A JavaScript `var` whose initializer is an array holding a raw JS
+    // value (a jsval local, or a checked-dynamic one the checker still
+    // types narrowly) stores the checked-dynamic array: the checker's
+    // inferred element type would convert the value on the way in and
+    // throw where Node stores it (`var lane = u.lane & -1; lane = u.cb;
+    // var arr = [lane]`).
+    const rawElements =
+      decl.type === undefined &&
+      isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      !lowerer.checkedJsFile(ts.getSourceFileOfNode(decl)) &&
+      decl.initializer !== undefined &&
+      jsArrayHoldsRawValue(lowerer, decl.initializer);
+    const local = hoistVarBinding(lowerer, declSymbol, decl.name, rawElements ? DYN : undefined);
     if (!decl.initializer) return null;
     const init = lowerer.lowerExprExpecting(decl.initializer, local.type);
     return { kind: "assign", localId: local.id, value: init, loc: locOf(decl) };
@@ -8616,7 +8820,11 @@ export function lowerVarDecl(
                   (lowerer.typeOf(decl.name).flags & ts.TypeFlags.Never) === 0 &&
                   !annotatedKeepsLayoutTarget(decl)
                   ? annotatedInitializerTarget(lowerer, decl.name)
-                  : undefined,
+                  : !decl.type &&
+                      !hasJsTypeAnnotation(decl) &&
+                      guessedOverloadValue(lowerer, decl.initializer)
+                    ? DYN
+                    : undefined,
                 bindingSlot(lowerer, decl),
               );
   } catch (e) {
@@ -9249,6 +9457,42 @@ export function lowerVarDecl(
       (moduleView || isNodeModuleHandle(lowerer, decl.name))
     )
       settledType = DYN;
+  }
+  // A checked conversion of a checked-dynamic value into a JavaScript
+  // primitive slot: an unannotated JavaScript binding's type is inference,
+  // not a promise about the value (`const dispatcher = SharedInternals.A` —
+  // `null` to the checker, a fiber at run time), so the binding keeps the
+  // value the initializer answered, as Node does, instead of the check. An
+  // object, record, array or class slot keeps its conversion, which
+  // materializes the value the static code reads (a stream, a class
+  // instance); a raw checked-dynamic snapshot does not provide its members.
+  if (
+    settledType.kind !== "dyn" &&
+    jsInferredSlotKeepsDynamic(lowerer, settledType) &&
+    !decl.type &&
+    !hasJsTypeAnnotation(decl) &&
+    isJsSourceFile(ts.getSourceFileOfNode(decl))
+  ) {
+    // The initializer's sequence statements run in order (a comma can hold
+    // an effect before the value); only the FINAL checked conversion is
+    // dropped. Unwrap the last value in place and keep every statement.
+    const finalValue = (expr: IrExpr): IrExpr =>
+      expr.kind === "seqExpr" ? finalValue(expr.result) : expr;
+    const unwrapFinal = (expr: IrExpr, replacement: IrExpr): IrExpr =>
+      expr.kind === "seqExpr"
+        ? { ...expr, result: unwrapFinal(expr.result, replacement), type: replacement.type }
+        : replacement;
+    const value = finalValue(init);
+    if (value.kind === "dynCheck" && value.value.type.kind === "dyn") {
+      settledType = DYN;
+      init = unwrapFinal(init, value.value);
+      if (declSymbol !== undefined) {
+        // Reads answer the stored value instead of narrowing it to the
+        // checker's inferred type (isJsWidenedBinding in identifiers.ts).
+        lowerer.jsWidenedBindings.add(declSymbol);
+        lowerer.runtimeOptionalBindingTypes.set(declSymbol, DYN);
+      }
+    }
   }
   // Slot coercion: `const r: A | B = bValue;` wraps implicitly; width
   // subtyping (`const p: {a: number} = wider;`) is rejected, not coerced.
@@ -9961,6 +10205,14 @@ export function hasShapeOverlayType(decl: ts.VariableDeclaration): boolean {
   return text !== null && /\/\*\*[^*]*@type\b[^*]*@scriptcShape\b/.test(text);
 }
 
+/** The `for (x of <source>)` head sources each owner writes into a name,
+ * collected by the same single walk as jsBindingWrites (a pure index over
+ * the source, so it needs no unit-journal entry). */
+const jsForOfHeadSources = new WeakMap<
+  ts.Node,
+  Map<string, { target: ts.Identifier; source: ts.Expression }[]>
+>();
+
 /** The assignments to a declaration's binding in its function (or file),
  * `=` and compound alike. Null when the name has no symbol. */
 function jsBindingWrites(
@@ -9975,7 +10227,19 @@ function jsBindingWrites(
   let writes = lowerer.jsBindingWritesByOwner.get(owner);
   if (!writes) {
     const indexed = new Map<string, ts.BinaryExpression[]>();
+    const loopHeads = new Map<string, { target: ts.Identifier; source: ts.Expression }[]>();
     ts.walkPreorder(owner, (node) => {
+      if (ts.isForOfStatement(node) && !ts.isVariableDeclarationList(node.initializer)) {
+        let target: ts.Node = node.initializer;
+        while (ts.isParenthesizedExpression(target)) target = target.expression;
+        if (ts.isIdentifier(target)) {
+          const entry = { target, source: node.expression };
+          const entries = loopHeads.get(target.text);
+          if (entries) entries.push(entry);
+          else loopHeads.set(target.text, [entry]);
+        }
+        return;
+      }
       if (
         !ts.isBinaryExpression(node) ||
         node.operatorToken.kind < ts.SyntaxKind.FirstAssignment ||
@@ -9989,10 +10253,31 @@ function jsBindingWrites(
     });
     writes = indexed;
     lowerer.jsBindingWritesByOwner.set(owner, writes);
+    jsForOfHeadSources.set(owner, loopHeads);
   }
   return (writes.get(name.text) ?? []).filter(
     (node) => lowerer.resolveValueSymbol(node.left as ts.Identifier) === symbol,
   );
+}
+
+/** Whether an UNTYPED `for (x of …)` head without a declaration writes
+ * elements of an untyped iterable into `x` (the analyseJsWidenedBindings
+ * rule): those writes store whatever the iterable answered, so a binding
+ * they reach has no static type to convert back to. */
+function jsBindingForOfHeadIsOpen(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+  name: ts.Identifier,
+): boolean {
+  const symbol = lowerer.resolveValueSymbol(name);
+  if (!symbol) return false;
+  let owner: ts.Node = decl;
+  while (owner.parent && !ts.isFunctionLike(owner) && !ts.isSourceFile(owner)) owner = owner.parent;
+  return (jsForOfHeadSources.get(owner)?.get(name.text) ?? []).some(({ target, source }) => {
+    if (lowerer.resolveValueSymbol(target) !== symbol) return false;
+    const type = lowerer.typeOf(ts.isParenthesizedExpression(source) ? source.expression : source);
+    return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  });
 }
 
 /** Whether a JavaScript binding always holds a string: the checker types it
@@ -10020,6 +10305,9 @@ export function jsBindingHasOpenWrites(lowerer: Lowerer, decl: ts.VariableDeclar
     return false;
   const candidates = jsBindingWrites(lowerer, decl, decl.name);
   if (candidates === null) return false;
+  // A `for (x of u.list)` head without a declaration is a write too, which
+  // the assignment scan above does not see.
+  if (jsBindingForOfHeadIsOpen(lowerer, decl, decl.name)) return true;
   if (
     candidates.some(
       (node) =>
@@ -10715,6 +11003,38 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
     }
     if (accessor && errorBase) return { kind: "exprStmt", expr: obj, loc };
   }
+  // A stream instance's hook is an ordinary own property in Node
+  // (`delete t._write`): remove it from the same stream hook state the
+  // machinery reads, before the class-callback property bag below claims
+  // the name, so the class's prototype hook stays the fallback.
+  {
+    const hookKey = constantDeleteKey(lowerer, target);
+    const info = obj.type.kind === "object" ? lowerer.classes.get(obj.type.className) : undefined;
+    if (
+      info !== undefined &&
+      hookKey !== null &&
+      (hookKey === "_flush" ||
+        hookKey === "_final" ||
+        hookKey === "_transform" ||
+        hookKey === "_write" ||
+        hookKey === "_writev") &&
+      !info.fields.has(hookKey) &&
+      lowerer.findMethodOn(info, `get:${hookKey}`) === null &&
+      streamSidesOf(lowerer, info) !== null
+    ) {
+      const hookDelete: IrExpr = {
+        kind: "libCall",
+        fn: "stream.hookDelete",
+        args: [obj, strLit(hookKey, loc)],
+        type: BOOL,
+        loc,
+      };
+      // The class-view copy the define wrote (a compiler-emitted
+      // subclass's, not a plain capsule's) is removed by the runtime along
+      // with the hook state, so reads fall back to the prototype hook.
+      return { kind: "exprStmt", expr: hookDelete, loc };
+    }
+  }
   if (isJsSourceFile(ts.getSourceFileOfNode(expr)) && obj.type.kind === "object") {
     const info = lowerer.classes.get(obj.type.className);
     const keyType = ts.isElementAccessExpression(target)
@@ -11201,6 +11521,15 @@ function lowerCjsExportStatement(
       if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
       root = lowerer.globalsByDeclNode.get(whole.expr);
     }
+    // A module whose whole export a run-time write chooses (a UMD wrapper, or
+    // a bundler's `cond && (module.exports = value)`): `module.exports.md = v`
+    // mutates the value that write stored, which the module's checked-dynamic
+    // export slot holds. The observable object write and the export global's
+    // snapshot both come from that slot value.
+    if (root === undefined) {
+      const slot = lowerer.cjsRuntimeWholeExportValueSlotOf(sf);
+      if (slot !== null) root = slot;
+    }
     // A CHAIN `exports.a = exports.b = value`: Node evaluates the value
     // once, assigns the innermost member first, and every member holds
     // the same value. Each member is its own export global
@@ -11595,6 +11924,93 @@ function lowerCjsRuntimeWholeExportValueStatement(
     localId: slot.id,
     value: lowerer.lowerExprExpecting(expr.right, DYN),
     loc: locOf(expr),
+  };
+}
+
+/** `module.exports.name = value` as the export statement it would be on its
+ * own, for the comma-list elements a conditional whole export runs beside the
+ * write: the export global's snapshot and the observable write on the export
+ * value both come from the same value, as at the module's top level. Null for
+ * every other expression (an `exports.name =` write lands on the wrapper's
+ * original exports object, which the generic expression lowering already
+ * does). */
+function moduleExportsMemberWriteOf(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+): NonNullable<ReturnType<typeof cjsExportAssignmentOf>> | null {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
+  const left = e.left;
+  if (!ts.isPropertyAccessExpression(left) || left.questionDotToken) return null;
+  const receiver = left.expression;
+  if (!ts.isPropertyAccessExpression(receiver) || !isCjsModuleExports(lowerer, receiver))
+    return null;
+  return { kind: "member", name: left.name, value: e.right, expr: e };
+}
+
+/** The statement form of a conditional whole-export write
+ * (`cond && (module.exports = value)`, or `cond || (...)`): evaluate the
+ * condition once, then store the value in the module's checked-dynamic export
+ * slot when Node's short-circuit evaluation reaches the right operand. A
+ * bundler emits this shape for an environment-dependent export (React 19's
+ * development bundles). Null when the module has no export slot or the
+ * classifier did not accept the write. */
+function lowerCjsConditionalWholeExportValueStatement(
+  lowerer: Lowerer,
+  expr: ts.Expression,
+  loc: SrcLoc,
+): IrStmt | null {
+  const conditional = conditionalWholeExportWriteOf(expr);
+  if (conditional === null) return null;
+  const sf = ts.getSourceFileOfNode(expr);
+  const slot = lowerer.cjsRuntimeWholeExportValueSlotOf(sf);
+  if (slot === null) return null;
+  const writes = cjsRuntimeWholeExportValueWritesOf(lowerer, sf);
+  if (writes === null || !writes.includes(conditional.write)) return null;
+  const condition = lowerer.declareHiddenLocal("%cjsExportCondition", DYN);
+  const store: IrStmt = {
+    kind: "assign",
+    localId: slot.id,
+    value: lowerer.lowerExprExpecting(conditional.write.right, DYN),
+    loc,
+  };
+  // Every other element of the comma list runs where Node evaluates it, in
+  // source order; the write's position is the slot store. A member attached
+  // through `module.exports` is an export statement of its own: it publishes
+  // the export global and writes the property on the export value.
+  const branch: IrStmt[] = conditional.elements.map((element, index) => {
+    if (index === conditional.writeIndex) return store;
+    const exportMember = moduleExportsMemberWriteOf(lowerer, element);
+    return exportMember !== null
+      ? lowerCjsExportStatement(lowerer, exportMember)
+      : lowerExprStatement(lowerer, element);
+  });
+  const test: IrExpr = {
+    kind: "libCall",
+    fn: "dyn.truthy",
+    args: [varRef(condition.id, DYN, loc)],
+    type: BOOL,
+    loc,
+  };
+  return {
+    kind: "block",
+    body: [
+      {
+        kind: "varDecl",
+        localId: condition.id,
+        init: lowerer.lowerExprExpecting(conditional.condition, DYN),
+        loc,
+      },
+      {
+        kind: "if",
+        cond: test,
+        then: conditional.op === "&&" ? branch : [],
+        else_: conditional.op === "&&" ? null : branch,
+        loc,
+      },
+    ],
+    loc,
   };
 }
 
@@ -12106,6 +12522,17 @@ export function lowerExprStatement(
     );
   }
   if (topLevelJs && ts.isExpressionStatement(stmtNode)) {
+    // `cond && (module.exports = value)` (React 19's development bundles):
+    // the write runs when the short circuit reaches it, so the statement
+    // stores the value in the module's export slot under the same condition.
+    {
+      const conditional = lowerCjsConditionalWholeExportValueStatement(
+        lowerer,
+        stmtNode.expression,
+        locOf(stmtNode),
+      );
+      if (conditional !== null) return conditional;
+    }
     if (isFreshExportsReset(lowerer, stmtNode)) {
       const fresh = cjsPartialExportsReplaceStmt(
         lowerer,
@@ -12232,6 +12659,11 @@ export function lowerExprStatement(
       }
       if (ts.isPropertyAccessExpression(expr.left)) {
         fenceNodeModuleMutation(lowerer, expr.left, "assignment");
+        // `signal.onabort = handler` on a typed AbortSignal.
+        {
+          const abortWrite = lowerAbortHandlePropertyWrite(lowerer, expr.left, expr.right);
+          if (abortWrite) return { kind: "exprStmt", expr: abortWrite, loc: locOf(expr) };
+        }
         // The writable Event accessors on Event subclass instances.
         {
           const eventWrite = lowerEventObjectPropertyWrite(lowerer, expr.left, expr.right);
@@ -13313,7 +13745,10 @@ export function lowerExprStatement(
         // members (`foo.count += 1`) are callable-member table data.
         if (!expr.left.questionDotToken) {
           fenceReadonlyExpandoWrite(lowerer, expr.left);
-          fenceStaticAccessorUpdate(lowerer, expr.left);
+          // A static accessor whose getter/setter pair can lower takes the
+          // field-compound path below; anything else keeps the named fence.
+          if (staticAccessorFieldTarget(lowerer, expr.left) === null)
+            fenceStaticAccessorUpdate(lowerer, expr.left);
           const nsT = nsWritableTarget(lowerer, expr.left);
           if (nsT) return lowerCompoundToTarget(lowerer, expr, compound, nsT);
         }
@@ -14107,6 +14542,15 @@ function destructuringAssignInto(
               propLoc,
               prop,
             );
+            // A read of a field an untyped delete can remove runs a
+            // prototype getter when the field is absent: the default's
+            // ternary mentions its operand twice (test + present arm), so
+            // evaluate it once, as JS's GetValue does.
+            if (dflt && targetT && !isSafeToRepeat(v)) {
+              const got = lowerer.declareHiddenLocal("%dget", v.type);
+              out.push({ kind: "varDecl", localId: got.id, init: v, loc: propLoc });
+              v = { kind: "varRef", localId: got.id, type: v.type, loc: propLoc };
+            }
           } else if (getF || setF) {
             v = lowerer.fieldGetExpr(
               {

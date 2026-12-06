@@ -296,6 +296,9 @@ const assets = stageNativeCliAssets({
   compilerVersion,
   strip,
   platformPackages,
+  // A profile collection checks the helper it will train with and names it here,
+  // so the compiler bundles that helper rather than the package's copy.
+  helper: process.env.SCRIPTC_LLVM_HELPER,
 });
 // A cross-libc seed may use Zig on the build host. The installed compiler
 // selects the destination platform's ordinary linker and SDK.

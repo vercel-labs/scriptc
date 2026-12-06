@@ -212,6 +212,19 @@ export const streamSignatures = defineLibFnSignatures({
    * consumer prevents an unhandled-error crash. */
   "stream.iteratorClose": { argTypes: [null], result: VOID },
   "stream.prop": { argTypes: [null, STRING], result: VOID },
+  /** Compiler-emitted instance-hook access: the own hook value Node's
+   * machinery would read (`t._flush`; the class's prototype value is the
+   * eager fallback), and `delete t._flush`. */
+  "stream.hookGetOr": { argTypes: [null, STRING, DYN], result: DYN },
+  "stream.hookHas": { argTypes: [null, STRING], result: BOOL },
+  "stream.hookEnumerable": { argTypes: [null, STRING], result: BOOL },
+  "stream.hookDelete": { argTypes: [null, STRING], result: BOOL },
+  /** Store a statically lowered constructor option's callable hook as the
+   * instance's own property (the value stays with the caller). */
+  "stream.setHookValue": { argTypes: [null, STRING, DYN], result: VOID },
+  /** Store a method-shorthand option's function value as the instance's own
+   * callable property; dispatch keeps the typed callback. */
+  "stream.setHookShadow": { argTypes: [null, STRING, DYN], result: VOID },
   "stream.errored": { argTypes: [null], result: VOID },
   /** stream.isDestroyed, isErrored, isDisturbed, isReadable, isWritable
    * (the selector, 0 to 4): a boolean, or null where Node answers null.

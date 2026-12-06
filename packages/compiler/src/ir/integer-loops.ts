@@ -221,6 +221,11 @@ export function matchIntegerCountedForLoop(
   locals: ReadonlyMap<string, IrLocal>,
   ranges: IntegerRanges = new Map(),
   unaliased: ReadonlySet<string> | null = null,
+  /** Count an element access at the counter as a use of the integer form
+   * even in a guarded loop. A dense loop's own entry test proves the
+   * counter's range, so its fast copy reads the slot with the integer it
+   * already holds. */
+  arrayUse = false,
 ): IntegerCountedForLoop | null {
   const cond = stmt.cond;
   if (cond?.kind !== "bin") return null;
@@ -502,16 +507,24 @@ export function matchIntegerCountedForLoop(
     // So does an array element read; only a loop that needs no versioned
     // copy takes the integer counter for it.
     if (
-      !guarded &&
-      ((e.kind === "arrayGet" && counter(e.index)) ||
-        (e.kind === "arrIntrinsic" && e.method === "getNumber" && e.args[0] && counter(e.args[0])))
+      ((!guarded || arrayUse) &&
+        ((e.kind === "arrayGet" && counter(e.index)) ||
+          (e.kind === "arrIntrinsic" &&
+            e.method === "getNumber" &&
+            e.args[0] !== undefined &&
+            counter(e.args[0])))) ||
+      (arrayUse &&
+        e.kind === "call" &&
+        e.callee.startsWith("%arr.idxOr.") &&
+        e.args[1] !== undefined &&
+        counter(e.args[1]))
     )
       useful = true;
     return (!guarded || ++cost <= 80) && everyExprChild(e, expr, bodyStmt);
   };
   const bodyStmt = (s: IrStmt): boolean => {
     if (s.kind === "bytesSet" && counter(s.index)) useful = true;
-    if (!guarded && s.kind === "arraySet" && counter(s.index)) useful = true;
+    if ((!guarded || arrayUse) && s.kind === "arraySet" && counter(s.index)) useful = true;
     // A guarded loop's copy duplicates nested loops too, so only a body
     // whose counter products the bound proves exact may hold a nested
     // `for` loop; the node budget counts its body.

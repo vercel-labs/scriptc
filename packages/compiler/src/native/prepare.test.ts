@@ -1,6 +1,7 @@
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -18,13 +19,15 @@ import {
   WASM32_WASI_TARGET,
 } from "../backend/targets.js";
 import { runFrontend, type FrontendFactory } from "../frontend/pipeline.js";
+import { processFork, type ProcessFork } from "../frontend/process-fork.js";
 import { loadProgram, loadProgramWithServices } from "../frontend/program-node.js";
 import { FrontendServices } from "../frontend/services.js";
 import { Ts7Api, ts7Executable } from "../frontend/ts7/rpc-api.js";
 import { deserializeModule } from "../ir/serialize.js";
+import { loadLibraryProfile } from "../library/library-profile.js";
 import { publishedLibnodePackPackage } from "../node-islands/libnode-pack.js";
 import { NativeCache, partsDigest } from "./cache.js";
-import { prepareNativeExecutable } from "./prepare.js";
+import { prepareNativeExecutable, prepareNativeLibrary } from "./prepare.js";
 import type { NativeToolchain } from "./toolchain.js";
 
 /** A prepared input with its LLVM parts joined: a cache hit reads the text
@@ -1207,5 +1210,78 @@ test("an observation whose cache root failed admission reports without storing",
     );
   } finally {
     stderr.mockRestore();
+  }
+});
+
+test("a library's cache entry is written by a forked process, which the build waits for", () => {
+  const f = fixture();
+  writeFileSync(
+    join(f.root, "lib.ts"),
+    "export function twice(n: number): number { return n * 2; }\n",
+  );
+  const profilePath = join(f.root, "profile.json");
+  writeFileSync(
+    profilePath,
+    JSON.stringify({
+      profile_format: 1,
+      name: "forked-cache",
+      entry: "lib.ts",
+      emission: "llvm",
+      abi: {
+        prefix: "fc_",
+        init_symbol: "fc_init",
+        sink_register_symbol: "fc_set_panic_sink",
+        collect_symbol: "fc_collect",
+        result_reset_symbol: null,
+      },
+      exports: [{ export: "twice", symbol: "fc_twice", params: ["f64"], returns: "f64" }],
+    }),
+  );
+  const loaded = loadLibraryProfile(profilePath);
+  if (!loaded.ok) throw new Error(JSON.stringify(loaded.diagnostics));
+  const calls: string[] = [];
+  const frontendEntries = join(f.cache.root, "frontend");
+  const entries = () =>
+    existsSync(frontendEntries)
+      ? readdirSync(frontendEntries).filter((name) => /^[0-9a-f]{64}$/.test(name))
+      : [];
+  const prepare = (forked: number) => {
+    processFork.primitives = {
+      fork: () => (calls.push("fork"), forked),
+      exit: (code) => void calls.push(`exit ${code}`),
+      wait: (pid) => (calls.push(`wait ${pid}`), 0),
+      exited: () => -1,
+    } as ProcessFork;
+    rmSync(frontendEntries, { recursive: true, force: true });
+    calls.length = 0;
+    const archive = join(f.root, ".scriptc", "lib.lib.a");
+    const options = { profilePath, outDir: join(f.root, ".scriptc") };
+    return prepareNativeLibrary(
+      loaded.profile,
+      options,
+      archive,
+      fixtureToolchain(),
+      (path, npmStatic, externalTypes) => runFrontend(path, loadProgram, npmStatic, externalTypes),
+      f.cache,
+    );
+  };
+  try {
+    // The parent writes nothing and waits for its child when asked.
+    const parent = prepare(4242);
+    if (!parent.ok) throw new Error(JSON.stringify(parent.diagnostics));
+    expect(entries()).toEqual([]);
+    parent.cacheWritten();
+    expect(calls).toEqual(["fork", "wait 4242"]);
+    // The child writes the entry and exits.
+    expect(prepare(0).ok).toBe(true);
+    expect(entries()).toHaveLength(1);
+    expect(calls).toEqual(["fork", "exit 0"]);
+    // Where the fork fails, the entry is written here.
+    const unforked = prepare(-1);
+    expect(unforked.ok && entries()).toHaveLength(1);
+    if (unforked.ok) unforked.cacheWritten();
+    expect(calls).toEqual(["fork"]);
+  } finally {
+    processFork.primitives = null;
   }
 });

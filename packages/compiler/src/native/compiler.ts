@@ -972,6 +972,7 @@ export class NativeCompiler {
     const toolchain = this.toolchain;
     let sourceTexts = new Map<string, string>();
     let stage: string | null = null;
+    let cacheWritten = (): void => {};
     try {
       const loaded = loadLibraryProfile(resolve(options.profilePath));
       if (!loaded.ok) return { ok: false, diagnostics: loaded.diagnostics, sourceTexts };
@@ -987,7 +988,7 @@ export class NativeCompiler {
         options.outPath ?? join(options.outDir, `${stem}${wasm ? ".wasm" : ".lib.a"}`),
       );
       const llvmPath = join(options.outDir, `${stem}.lib.ll`);
-      const prepared = prepareNativeLibrary(
+      const library = prepareNativeLibrary(
         profile,
         options,
         archivePath,
@@ -996,7 +997,9 @@ export class NativeCompiler {
         this.cache,
         timing,
       );
-      if (!prepared.ok) return prepared;
+      if (!library.ok) return library;
+      const prepared = library.input;
+      cacheWritten = library.cacheWritten;
       sourceTexts = new Map(prepared.sources);
       if (archivePath === profile.entry)
         throw new Error("output path must differ from the entry source");
@@ -1070,7 +1073,13 @@ export class NativeCompiler {
         });
       }
       timing("native-archive");
-      writeTextPartsSync(llvmPath, llvm);
+      // The helper's IR moves out of the stage; a rename fails when outDir
+      // is on another device than the archive's folder, so it is written.
+      try {
+        renameSync(llvmInput, llvmPath);
+      } catch {
+        writeTextPartsSync(llvmPath, llvm);
+      }
       let irPath: string | undefined;
       if (options.emitIr) {
         irPath = join(options.outDir, `${stem}.lib.ir.json`);
@@ -1126,6 +1135,7 @@ export class NativeCompiler {
       return failure(error, options.profilePath, sourceTexts);
     } finally {
       if (stage !== null) removeStagingDir(stage);
+      cacheWritten();
       this.cache?.prune();
       timing("complete");
     }

@@ -1784,7 +1784,7 @@ export function lowerPropertyAccessExpr(
   }
   // `globalThis.crypto` is the WebCrypto object the bare `crypto` answers.
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     stdlibGlobalNameOf(lowerer, expr) === "crypto"
   ) {
@@ -1800,7 +1800,7 @@ export function lowerPropertyAccessExpr(
   // the global object (one the declarations type and Node 24 lacks, the
   // CommonJS module bindings) is not concerned: its member read answers
   // undefined where its bare name throws.
-  if (!expr.questionDotToken && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+  if (!lowerer.chainBlocked(expr) && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const member = globalObjectMemberName(lowerer, expr);
     if (
       member !== null &&
@@ -1823,7 +1823,7 @@ export function lowerPropertyAccessExpr(
   // and one Node 24 does not define reads undefined. TypeScript sources
   // keep the SC2020 member fence below, like the bare form.
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     isJsSourceFile(ts.getSourceFileOfNode(expr))
   ) {

@@ -5186,10 +5186,17 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     }
     return ts.symbolName(resolved) === "global" ? "globalThis" : ts.symbolName(resolved);
   }
-  if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) {
+  if (
+    ts.isPropertyAccessExpression(expr) &&
+    (!expr.questionDotToken || stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis")
+  ) {
+    // An optional chain off the global object (`globalThis?.crypto`) reads
+    // the same member as the plain access: the global object is never
+    // nullish, so the `?.` never short-circuits. Any other receiver keeps
+    // the guard — the chain's value depends on it.
     // The buffer module's Buffer (`require("buffer").Buffer`, `buffer_1.Buffer`)
     // is the global constructor.
-    if (bufferNamespaceMember(lowerer, expr)) return "Buffer";
+    if (!expr.questionDotToken && bufferNamespaceMember(lowerer, expr)) return "Buffer";
     // A cast of the global object (`(globalThis as { Buffer?: B }).Buffer`,
     // `(globalThis as any).Buffer`) changes only its static type: the
     // member is the global object's own.

@@ -857,6 +857,13 @@ static __attribute__((noinline)) void scr_map_enter_dense(ScrMap *m, double inco
  * the key's new slot. */
 static __attribute__((noinline)) bool scr_map_rebase_dense(ScrMap *m, double incoming,
                                                            size_t *out) {
+  /* A rebase rescans every entry, tombstones included. While an iteration
+   * pins them (no compaction may move an entry), a queue that deletes before
+   * enqueueing leaves one tombstone per insert, so rescanning that growing
+   * tail on every rebase is quadratic. Hash instead: the caller leaves the
+   * direct index and the bucket table is amortized; iteration only reads the
+   * entries array, which does not move. */
+  if (m->iter_depth > 0 && m->nentries > m->nlive) return false;
   size_t limit = scr_map_dense_limit(m->nlive + 1);
   if (!scr_map_dense_key_ok(incoming)) return false;
   double lo = incoming, hi = incoming;

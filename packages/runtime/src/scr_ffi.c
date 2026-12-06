@@ -9,6 +9,43 @@
 static SCR_TL ScrFfiTable *scr_ffi_tables;
 static SCR_TL bool scr_ffi_exit_registered;
 
+/* ── the compiled-callback boundary ──────────────────────────────────────
+ * The depth of script-initiated FFI calls on this thread (the emitted
+ * imports bracket their native call with enter/leave). A compiled callback
+ * that returns with an exception pending must not hand its dummy result to
+ * native code without anyone raising the flag: inside one of those calls
+ * the pending flag is the import call site's to raise (emitPendingCheck
+ * right after the call runs the releases and the catch), so the boundary
+ * leaves it alone. Outside one — a host invoking a callback it holds, from
+ * its own event loop — no compiled frame is left above the callback to
+ * raise it: the boundary settles it exactly as the event loop settles an
+ * escaped throw after a hosted job (uncaughtException handlers first, then
+ * the uncaught report and the process exit; a library routes it through
+ * the host's trap sink instead). */
+static SCR_TL unsigned scr_ffi_call_depth;
+
+void scr_ffi_call_enter(void) { scr_ffi_call_depth++; }
+
+void scr_ffi_call_leave(void) {
+  if (scr_ffi_call_depth > 0) scr_ffi_call_depth--;
+}
+
+/* After a compiled callback returned to native code: true when it left an
+ * exception pending at a host callback boundary, so the adapter hands back
+ * its native dummy instead of the callback's (null) script result. */
+bool scr_ffi_callback_settle(void) {
+  if (scr_ffi_call_depth != 0 || !scr_exc_pending()) return false;
+#ifdef SCR_LIB
+  /* The host contract: a declared entry does not throw, so an escape is the
+   * trap funnel's (SC4013, the trapping entry's symbol). It does not
+   * return while an exception is pending. */
+  scr_library_check_exc();
+  return true;
+#else
+  return scr_exc_settle_hosted();
+#endif
+}
+
 static void scr_ffi_oom(void) { scr_trap("scriptc: out of memory\n"); }
 
 void scr_ffi_link(ScrFfiTable *table) {

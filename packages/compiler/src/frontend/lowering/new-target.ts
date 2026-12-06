@@ -232,6 +232,131 @@ function select(
   return result;
 }
 
+/** Whether returning the function from its enclosing function counts as an
+ * escape for the new.target scan. Coordinator decision d-1b8b15: a return
+ * into the program's own statically typed native code is a native use, not an
+ * escape (the gateway shape returns its provider function); exports and the
+ * other escapes still refuse. */
+const RETURN_COUNTS_AS_ESCAPE = false;
+
+/** The function-like node whose `new.target` this is (the nearest
+ * non-arrow function or the module). */
+function enclosingPlainFunction(node: ts.Node): ts.FunctionLikeDeclaration | null {
+  for (let p = node.parent; p !== undefined; p = p.parent) {
+    if (ts.isArrowFunction(p)) continue;
+    if (ts.isConstructorDeclaration(p)) return null;
+    if (ts.isFunctionLike(p) && !ts.isArrowFunction(p)) return p as ts.FunctionLikeDeclaration;
+    if (ts.isSourceFile(p)) return null;
+  }
+  return null;
+}
+
+/** The symbols that name `fn` from outside: its declaration name, a named
+ * function expression's own name, and the variable binding it initializes. */
+function functionNameSymbols(lowerer: Lowerer, fn: ts.FunctionLikeDeclaration): ts.Symbol[] {
+  const symbols: ts.Symbol[] = [];
+  const add = (node: ts.Node | undefined): void => {
+    if (node === undefined) return;
+    const symbol = lowerer.checker.getSymbolAtLocation(node);
+    if (symbol !== undefined && !symbols.includes(symbol)) symbols.push(symbol);
+  };
+  if (fn.name !== undefined && ts.isIdentifier(fn.name)) add(fn.name);
+  const parent = fn.parent;
+  if (parent !== undefined && ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name))
+    add(parent.name);
+  return symbols;
+}
+
+/** Whether every use of `fn` in the program keeps it a local, directly called
+ * value: a call callee, a member access base, a typeof operand, or its own
+ * declaration. Returns the refusing reason for anything else. */
+function escapeOfFunction(
+  lowerer: Lowerer,
+  fn: ts.FunctionLikeDeclaration,
+  symbols: readonly ts.Symbol[],
+): string | null {
+  const wanted = new Set(symbols);
+  for (const sf of lowerer.moduleOrder) {
+    let reason: string | null = null;
+    ts.walkPreorder(sf, (node) => {
+      if (reason !== null || !ts.isIdentifier(node)) return;
+      const symbol = lowerer.resolveValueSymbol(node);
+      if (symbol === null || !wanted.has(symbol)) return;
+      const parent = node.parent;
+      if (parent === undefined) return;
+      // The `target` name of a `new.target` meta-property is not a reference.
+      if (ts.isMetaProperty(parent)) return;
+      // The declaration itself, or the initializer that names the function.
+      if (ts.isFunctionDeclaration(parent) && parent.name === node) return;
+      if (ts.isVariableDeclaration(parent) && parent.name === node) return;
+      if (ts.isFunctionExpression(parent) && parent.name === node) return;
+      if (ts.isTypeOfExpression(parent)) return;
+      if (ts.isCallExpression(parent) && parent.expression === node) return;
+      // `f.x`, `f.x = v`: members on the function value, not the value itself.
+      // `.prototype` is the exception: its `constructor` is the function
+      // again, so `f.prototype.constructor` could be constructed with new.
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+        if (parent.name.text === "prototype") reason = "its prototype exposes its constructor";
+        return;
+      }
+      if (ts.isNewExpression(parent) && parent.expression === node) {
+        reason = "a 'new' site names it";
+        return;
+      }
+      if (ts.isExportSpecifier(parent)) {
+        reason = "it is exported";
+        return;
+      }
+      if (ts.isReturnStatement(parent)) {
+        if (RETURN_COUNTS_AS_ESCAPE) reason = "it is returned from its enclosing function";
+        return;
+      }
+      if (
+        ts.isBinaryExpression(parent) &&
+        parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      ) {
+        reason = "it is assigned to another value";
+        return;
+      }
+      reason = `it is handed on ('${parent.getText().slice(0, 40)}')`;
+    });
+    if (reason !== null) return reason;
+  }
+  return null;
+}
+
+/** Whether the plain function whose body contains `expr` provably cannot be
+ * constructed or reached by an unknown caller: no `new` site names it, it is
+ * not exported, not stored or handed on, and it does not escape. */
+function plainFunctionNeverConstructed(lowerer: Lowerer, expr: ts.MetaProperty): boolean {
+  const fn = enclosingPlainFunction(expr);
+  if (fn === null) return false;
+  // Only a function declaration, or a function expression that IS the
+  // initializer of a named variable, is followed through its binding. An
+  // expression stored in a property, an argument, an array or a return value
+  // is reachable through that container, which the scan cannot follow: such a
+  // value could be constructed by whoever holds the container.
+  if (!ts.isFunctionDeclaration(fn)) {
+    const parent = fn.parent;
+    if (parent === undefined || !ts.isVariableDeclaration(parent) || parent.initializer !== fn)
+      return false;
+  }
+  // `export function f`, `export default function f`: an export by modifier.
+  const exported = (node: ts.Node | undefined): boolean => {
+    const modifiers = (
+      node as (ts.Node & { modifiers?: { nodes?: readonly ts.Node[] } }) | undefined
+    )?.modifiers?.nodes;
+    return modifiers !== undefined && modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+  };
+  if (exported(fn)) return false;
+  if (fn.parent !== undefined && ts.isVariableDeclarationList(fn.parent)) {
+    if (exported(fn.parent.parent)) return false;
+  }
+  const symbols = functionNameSymbols(lowerer, fn);
+  if (symbols.length === 0) return false;
+  return escapeOfFunction(lowerer, fn, symbols) === null;
+}
+
 function refuseFunction(lowerer: Lowerer, expr: ts.MetaProperty): never {
   return lowerer.unsupported(
     "SC1090",
@@ -250,6 +375,10 @@ export function lowerNewTarget(lowerer: Lowerer, expr: ts.MetaProperty): IrExpr 
     // keeps its refusal. The checker types the meta-property `any` there, and
     // the value is the dynamic undefined Node reads.
     if (lowerer.opinionAt(expr, 17013)) return dynUndefinedExpr(loc);
+    // A plain function the program never constructs and never hands to an
+    // unknown caller: Node reads `new.target` as undefined inside every call
+    // such a program can make.
+    if (plainFunctionNeverConstructed(lowerer, expr)) return dynUndefinedExpr(loc);
     refuseFunction(lowerer, expr);
   }
   const dispatch = dispatchOf(lowerer, expr)!;

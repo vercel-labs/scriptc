@@ -33,6 +33,14 @@ const output = resolve(process.argv[2] ?? join(root, ".scriptc/native-cli"));
 const platformPackages = process.argv.includes("--platform-packages");
 const optimization = process.env["SCRIPTC_NATIVE_OPTIMIZATION"] === "dev" ? "dev" : "release";
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
+// The TS-to-IR lowering is the same work on every platform of one host
+// family, and on a small runner it is the phase that drives the build into
+// swap. SCRIPTC_NATIVE_LOWERED_OUT writes the lowered program and stops;
+// SCRIPTC_NATIVE_LOWERED_IN starts a platform build from that file instead of
+// lowering again. The options the manifest records differ only where a path
+// or the FFI manifest's object paths differ, which the release build accepts.
+const loweredOut = process.env["SCRIPTC_NATIVE_LOWERED_OUT"] || undefined;
+const loweredIn = process.env["SCRIPTC_NATIVE_LOWERED_IN"] || undefined;
 // SCRIPTC_NATIVE_PROFILE_GENERATE=<pattern> builds a compiler that writes a
 // raw profile per run (scripts/refresh-cli-profile.mjs). With it, a
 // SCRIPTC_NATIVE_PROFILE_USE profile optimizes the build too and the
@@ -150,6 +158,39 @@ const bin = join(output, "bin");
 const lib = join(output, "lib");
 const seed = join(dirname(output), ".scriptc", basename(output) + "-seed");
 for (const dir of [bin, lib, seed]) mkdirSync(dir, { recursive: true });
+if (loweredOut !== undefined) {
+  // Lower only. The FFI function list decides what the frontend emits; the
+  // object paths the platform build fills in are not needed to lower.
+  const nativeSources = join(root, "packages/compiler/native");
+  const functions = ["ts7-process", "codegen-process", "host"].flatMap((name) => {
+    const manifest = JSON.parse(readFileSync(join(nativeSources, name + ".ffi.json"), "utf8")) as {
+      functions: unknown[];
+    };
+    return manifest.functions;
+  });
+  const ffi = join(seed, "compiler.ffi.json");
+  writeFileSync(ffi, JSON.stringify({ ffi_format: 6, functions, libraries: [] }, null, 2) + "\n");
+  const lowered = await compile(join(root, "packages/compiler/src/native/cli.ts"), {
+    outDir: seed,
+    outPath: join(seed, "cli.ir.json"),
+    outputKind: "ir",
+    backend: "llvm",
+    optimization,
+    ffiProfilePath: ffi,
+    sanitize,
+    emitLowered: loweredOut,
+  });
+  if (!lowered.ok)
+    throw new Error(
+      lowered.diagnostics
+        .map(
+          (item) =>
+            `${item.loc ? `${item.loc.file}:${item.loc.start}: ` : ""}${item.code}: ${item.message}`,
+        )
+        .join("\n"),
+    );
+  process.exit(0);
+}
 let profileUse: string | undefined;
 if (useProfile) {
   profileUse = profileInUse;
@@ -221,6 +262,12 @@ const result = await compile(join(root, "packages/compiler/src/native/cli.ts"), 
   ...(profileGenerate === undefined ? {} : { profileGenerate }),
   ...(profileUse === undefined ? {} : { profileUse }),
   ...(functionLayout === undefined ? {} : { functionLayout }),
+  // Built from a lowering another job did: only paths, the FFI manifest's
+  // object names and the host environment differ, and this job's checkout is
+  // the same commit the lowering job read.
+  ...(loweredIn === undefined
+    ? {}
+    : { fromLowered: loweredIn, fromLoweredAccept: ["options", "inputs"] as const }),
   // Most of the compiler's runs are short (an unchanged rebuild takes tens of
   // milliseconds), and a run maps every 2 MiB text window it touches whole. Text
   // on 4 KiB pages keeps an unchanged rebuild at about a third of the peak RSS,

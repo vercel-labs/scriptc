@@ -99,6 +99,30 @@ export function checkerCacheIdentity(env: NodeJS.ProcessEnv = process.env): stri
   });
 }
 
+/** The checker's identity as a value that agrees between hosts: the tsc-ts
+ * platform package's version, never the executable's path or inode. A lowered
+ * program written on one runner is therefore accepted on another at the same
+ * commit, while a checker version change still invalidates it. */
+export function checkerContentIdentity(
+  env: NodeJS.ProcessEnv = process.env,
+  executable?: string,
+): string | undefined {
+  if (checkerBackend(env) === "tsgo") return undefined;
+  const path = executable ?? hostTscTsExecutable();
+  let version = "unreadable";
+  try {
+    const manifest = JSON.parse(
+      readFileSync(join(dirname(dirname(path)), "package.json"), "utf8"),
+    ) as {
+      version?: unknown;
+    };
+    if (typeof manifest.version === "string") version = manifest.version;
+  } catch {
+    // An unreadable package cannot share another host's identity either.
+  }
+  return JSON.stringify({ backend: "tsc-ts", version });
+}
+
 /** The Node host's tsc-ts executable: that of the `tsc-ts` package installed
  * with this compiler, or else for the working directory. */
 export function hostTscTsExecutable(): string {

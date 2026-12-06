@@ -157,7 +157,11 @@ const ITERATES: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
 
 /** Library calls that store their third argument into a member of their
  * first, keyed by their second. */
-const KEYED_WRITES: ReadonlySet<IrLibFn> = new Set<IrLibFn>(["dyn.keySet", "dyn.keyDelete"]);
+const KEYED_WRITES: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  "dyn.keySet",
+  "dyn.arrayLengthSet",
+  "dyn.keyDelete",
+]);
 
 /** The callee name of the iterator protocol's calls the lowering makes for
  * `for...of`, spreads and `yield*` over a dynamic iterable: the iterator's

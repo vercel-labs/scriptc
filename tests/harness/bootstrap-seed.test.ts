@@ -160,6 +160,11 @@ test("the seed identity covers the compiler, runtime and toolchain sources, not 
     "scripts/toolchain.sha256",
     ".node-version",
     "pnpm-lock.yaml",
+    // The compiler build's TypeScript settings are inputs too.
+    "tsconfig.base.json",
+    "packages/compiler/tsconfig.json",
+    "packages/cli/tsconfig.json",
+    "pnpm-workspace.yaml",
   ])
     expect(Object.keys(inputs), path).toContain(path);
   // Build products are not inputs: the key is computed before they exist.
@@ -192,7 +197,12 @@ test("a stale seed is rejected loudly when any compiler or runtime source differ
     }
     expect(() => verifyBootstrapSeed(directory, false)).not.toThrow();
     // One changed compiler byte makes the recorded seed stale.
-    for (const path of ["packages/compiler/src/native/cli.ts", "packages/runtime/src/scr_lib.c"]) {
+    for (const path of [
+      "packages/compiler/src/native/cli.ts",
+      "packages/runtime/src/scr_lib.c",
+      "packages/compiler/tsconfig.json",
+      "tsconfig.base.json",
+    ]) {
       writeFileSync(
         join(directory, "bootstrap-seed.json"),
         JSON.stringify({ ...metadata, inputs: { ...inputs, [path]: "0".repeat(64) } }),

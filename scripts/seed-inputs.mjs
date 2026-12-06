@@ -46,6 +46,13 @@ export const seedInputNamedFiles = [
   "scripts/toolchain.sha256",
   ".node-version",
   "pnpm-lock.yaml",
+  // The workspace and the TypeScript settings the compiler build is emitted
+  // with: a stale tsconfig changes the built compiler without changing any
+  // source file the walk above covers.
+  "pnpm-workspace.yaml",
+  "tsconfig.base.json",
+  "packages/compiler/tsconfig.json",
+  "packages/cli/tsconfig.json",
 ];
 
 /** Directory names a tree walk does not descend into: build products and

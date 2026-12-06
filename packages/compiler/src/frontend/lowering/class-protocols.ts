@@ -328,16 +328,13 @@ export class ClassProtocols {
       if (target?.isClassOrInterface()) {
         for (const base of this.checker.getBaseTypes(target)) {
           const baseSymbol = base.getSymbol();
-          // An interface-only base type (a class extending a constructor typed
-          // to an interface) carries the class methods its interfaces inherit,
-          // whose declarations this walk cannot see: answer that class from
-          // the flattened list, which holds them.
+          // A base type that no class declaration describes (an interface, a
+          // Pick, a mapped or literal type) carries members this walk cannot
+          // see, such as the class methods an interface or a Pick inherits:
+          // answer that class from the flattened list, which holds them.
           if (
-            baseSymbol !== undefined &&
-            !baseSymbol.declarations.some((declaration) =>
-              ts.isClassLikeDeclaration(declaration),
-            ) &&
-            baseSymbol.declarations.some((declaration) => ts.isInterfaceDeclaration(declaration))
+            baseSymbol === undefined ||
+            !baseSymbol.declarations.some((declaration) => ts.isClassLikeDeclaration(declaration))
           )
             return null;
           const inherited = this.instanceMethodNames(baseSymbol);

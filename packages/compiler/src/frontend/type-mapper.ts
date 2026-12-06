@@ -265,6 +265,7 @@ export const FETCH_AMBIENT_TYPES = [
   "CustomEventInit",
   "AbortController",
   "AbortSignal",
+  "URLPattern",
   "WebSocket",
   "PerformanceObserver",
   "PerformanceObserverEntryList",
@@ -4555,9 +4556,23 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     // ReturnType and instantiated conditional types can erase the alias.
     // Require every member to retain the util declaration provenance so
     // unrelated records with similar property names keep their own layout.
-    const members = checker.getPropertiesOfType(widened);
-    if (members.length > 0 && members.every((member) => member.declarations.some(belongs)))
-      return DYN;
+    // A program class instance cannot carry that provenance: its members are
+    // its own and its base classes', never an interface's, and a class is
+    // never declared in the util module the family lives in. Ruling those
+    // out first avoids transferring the flattened member list, which grows
+    // with the inheritance depth.
+    const classSymbol = widened.getSymbol();
+    const programClass =
+      classSymbol !== undefined &&
+      (classSymbol.flags & ts.SymbolFlags.Class) !== 0 &&
+      classSymbol.declarations.every(
+        (declaration) => !ctx.isStdlibFile(ts.getSourceFileOfNode(declaration)),
+      );
+    if (!programClass) {
+      const members = checker.getPropertiesOfType(widened);
+      if (members.length > 0 && members.every((member) => member.declarations.some(belongs)))
+        return DYN;
+    }
   }
   // The lib's BOXED wrapper interfaces used as TYPES (`const n: Number =
   // 5`): every value such a slot can hold IS the primitive — `new

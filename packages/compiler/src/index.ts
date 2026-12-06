@@ -37,7 +37,7 @@ import {
   libraryWasmRefusal,
 } from "./library/prepare.js";
 import { analyzeWithFrontend } from "./frontend/analysis.js";
-import { checkerCacheIdentity } from "./frontend/ts7/checker-backend.js";
+import { checkerCacheIdentity, checkerContentIdentity } from "./frontend/ts7/checker-backend.js";
 import { setLibDiagnosticsStore } from "./frontend/ts7/lib-diagnostics.js";
 import { analyzeWithVerdictCache, fileVerdictStore } from "./coverage/verdict-cache.js";
 import { coverageCompilerIdentity } from "./coverage/verdict-startup.js";
@@ -93,7 +93,7 @@ import { InternalCompilerError } from "./errors.js";
 import { frontendProcessExecArgv } from "./frontend-process-args.js";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -171,6 +171,7 @@ import {
   splitLlvmProgram,
   splitLlvmProgramFile,
 } from "./backend/llvm/split.js";
+import { splitSanitizedProgramFile } from "./backend/llvm/partition.js";
 import {
   emitLibraryIdentityLines,
   replaceLibraryIdentity,
@@ -565,6 +566,14 @@ function checkerField(): { checker?: string } {
   return checker === undefined ? {} : { checker };
 }
 
+/** The checker's part of a lowered program's compiler identity: the checker
+ * version alone, so a file written on one runner is accepted on another at
+ * the same commit. The executable cache above stays per host. */
+function checkerContentField(): { checker?: string } {
+  const checker = checkerContentIdentity();
+  return checker === undefined ? {} : { checker };
+}
+
 /** The whole pipeline: load → preflight → lower → validate → emit LLVM → link. */
 function clearCompileSessionCaches(): void {
   clearResolveCaches();
@@ -859,11 +868,31 @@ async function compileExecutableNative(
     });
     return;
   }
-  const effectiveProgramSplit =
-    programSplit ??
-    (!programIsObject && features.optimization === "dev" && features.backend === "llvm"
-      ? splitLlvmProgramFile(llvmPath)
-      : null);
+  let partitionDirectory: string | null = null;
+  let effectiveProgramSplit = programSplit;
+  if (
+    effectiveProgramSplit === null &&
+    !programIsObject &&
+    features.optimization === "dev" &&
+    features.backend === "llvm"
+  ) {
+    if (sanitize) {
+      // The helper's text partitioner emits only the declarations each
+      // partition references, so a large debug module becomes partitions
+      // instead of several copies of every declaration. Sharding is an
+      // optimization: an installation without the helper keeps the
+      // in-process splitter below.
+      const partitioned = await splitSanitizedProgramFile(llvmPath).catch((error: unknown) => {
+        if (error instanceof NativeCodegenError && error.diagnosticCode === "SC3003") return null;
+        throw error;
+      });
+      if (partitioned !== null) {
+        effectiveProgramSplit = partitioned;
+        partitionDirectory = partitioned.directory;
+      }
+    }
+    effectiveProgramSplit ??= splitLlvmProgramFile(llvmPath);
+  }
   if (programIsObject)
     throw new InternalCompilerError("program objects must link against a precompiled runtime pack");
   if (staticLink)
@@ -1023,6 +1052,7 @@ async function compileExecutableNative(
     x509: features.x509,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(onArtifactReady === undefined ? {} : { onArtifactReady }),
     ...(ffi === null
@@ -1032,6 +1062,14 @@ async function compileExecutableNative(
           systemLibraries: ffi.systemLibraries,
           frameworks: ffi.frameworks,
         }),
+  }).finally(() => {
+    if (partitionDirectory === null) return;
+    try {
+      rmSync(partitionDirectory, { recursive: true, force: true });
+    } catch {
+      // The artifact is written; a leftover private directory must not fail a
+      // build whose result is already decided.
+    }
   });
   if (intlPack !== null) await installRuntimeDataFiles(intlPack, outPath);
 }
@@ -1332,9 +1370,13 @@ async function prepareExecutableInput(
     ? createHash("sha256")
         .update(
           JSON.stringify({
-            implementation: (await compilerImplementationIdentity(false)).digest,
+            implementation: (
+              await compilerImplementationIdentity(false, undefined, {
+                ignoreInstalledPackages: true,
+              })
+            ).digest,
             node: process.version,
-            ...checkerField(),
+            ...checkerContentField(),
           }),
         )
         .digest("hex")

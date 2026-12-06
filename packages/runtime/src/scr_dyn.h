@@ -122,7 +122,8 @@ typedef enum {
  * links byte-identical objects. Raising the capacity is a program-wide
  * layout change; do it in a change of its own, measured as neutral, and
  * only when the tags outgrow it. 160: the tags added since the last pin (the
- * WebSocket client's and the compression streams' among them) took the list
+ * URLPattern class's, the WebSocket client's and the compression streams'
+ * among them) took the list
  * past 128. The tables are thread-local pointer rows, so the capacity
  * changes no per-value representation. */
 #define SCR_DYNH_CAPACITY 160
@@ -292,6 +293,7 @@ typedef enum {
   Y(SQLITE_STATEMENT) /* node:sqlite StatementSync (scr_sqlite.c) */ \
   Y(SQLITE_TAG_STORE) /* node:sqlite SQLTagStore (scr_sqlite.c) */ \
   Y(TRACING) /* trace_events.Tracing (scr_async_dyn.c) */ \
+  Y(URL_PATTERN) /* the global URLPattern class (scr_urlpattern.c) */ \
   Y(UTF8_STREAM) /* fs.Utf8Stream (scr_fs_utf8_stream.c) */ \
   Y(WEAK_REF) /* WeakRef (scr_json.c) */ \
   Y(WEBSOCKET) /* the global WebSocket client (scr_websocket.c) */ \
@@ -1394,6 +1396,11 @@ bool scr_dyn_property_is_enumerable_computed(const ScrDyn *value, const ScrDyn *
 void scr_dyn_key_delete_computed(ScrDyn *value, const ScrDyn *key, bool strict);
 bool scr_dyn_reflect_delete_property(ScrDyn *target, const ScrDyn *key);
 ScrStr *scr_dyn_string_constructor(const ScrDyn *value);
+
+/* Publishes the consumer table (scr_dyn_ops.h). Call it before handing a
+ * checked-dynamic value to a unit that classifies it by comparing its
+ * retain/release function against the table. */
+void scr_dyn_publish_consumers(void);
 ScrDyn *scr_dyn_property_key_value(const ScrDyn *value);
 ScrDyn *scr_dyn_to_numeric(const ScrDyn *value);
 ScrDyn *scr_dyn_increment(const ScrDyn *value, bool increment);

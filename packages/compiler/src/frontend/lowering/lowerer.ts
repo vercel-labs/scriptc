@@ -698,7 +698,11 @@ import {
   collectSignatureInner,
   lambdaSignature,
 } from "./call-signatures.js";
-import { dynamicOverloadChoice, guessedOverloadIdentifier } from "./overload-choice.js";
+import {
+  dynamicOverloadChoice,
+  guessedOverloadIdentifier,
+  overloadImplementationReturnsDynamic,
+} from "./overload-choice.js";
 import {
   implicitAnyParamSymbolsOf,
   implicitLocalFnNodeOf,
@@ -6007,6 +6011,15 @@ export class Lowerer {
   };
   /** `instanceof` expressions the island lowering already handles. */
   readonly islandInstanceofHandled = new Set<ts.Node>();
+  /** Island module globals a static import assigns from an asynchronous
+   * `nodeIsland.import` load (an island whose graph awaits at its top
+   * level): lowerFileInit starts the load at its import's position and
+   * assigns the global once every dependency has settled, as Node's module
+   * evaluator does. */
+  readonly islandAsyncGlobals = new Set<string>();
+  /** Per-build memo of island module graphs' top-level-await members
+   * (node-islands/tla-graph.ts), by entry file. */
+  readonly islandTlaMemo = new Map<string, string | null>();
   /** Module-level constants and statements the island evaluates
    * (closed-island-init.ts): what each top-level `const`, expression
    * statement or `for…of` is to it (null: not closed), and each file's. */
@@ -6793,6 +6806,7 @@ export class Lowerer {
       // module globals (with each CommonJS named import's snapshot global)
       // are created by the first load: a unit that adds either lowers again.
       checkedTable("islandModules", () => this.islandModules.size),
+      checkedTable("islandAsyncGlobals", () => this.islandAsyncGlobals.size),
       checkedTable("nodeIslandLoads", () => this.nodeIslandLoads.length),
       checkedTable("fnSigsBySymbol", () => this.fnSigsBySymbol.size),
       checkedTable("cjsExportsAssignments", () => this.cjsExportsAssignments.size),
@@ -7111,6 +7125,11 @@ export class Lowerer {
     // What the class-identity helpers were last built as: rebuilt from the
     // class graph whenever an entry is missing.
     "classIdentityBuilt",
+    // A memo of each island module graph's top-level-await member
+    // (node-islands/tla-graph.ts): a pure answer about files that ship
+    // beside the program, recomputed when asked and never part of a unit's
+    // emission.
+    "islandTlaMemo",
     // settings
     "frontendServices",
     "nodeIslands",
@@ -19826,14 +19845,10 @@ export class Lowerer {
     // initialized with that result hold whatever it was.
     if (
       (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
-      dynamicOverloadChoice(this, node)
+      (dynamicOverloadChoice(this, node) || overloadImplementationReturnsDynamic(this, node))
     )
       return this.checker.getAnyType();
-    if (
-      ts.isIdentifier(node) &&
-      isJsSourceFile(ts.getSourceFileOfNode(node)) &&
-      guessedOverloadIdentifier(this, node)
-    )
+    if (ts.isIdentifier(node) && guessedOverloadIdentifier(this, node))
       return this.checker.getAnyType();
     if (ts.isPropertyAccessExpression(node) && isJsSourceFile(ts.getSourceFileOfNode(node))) {
       const receiver =

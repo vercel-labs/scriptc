@@ -17,6 +17,12 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.keySet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.fnOwnSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.keySetComputed": { argTypes: [DYN, DYN, DYN], result: VOID },
+  /** A write of an array's `length` through a checked-dynamic value whose
+   * static type is an array (a `T[]` that reaches checked-dynamic code as
+   * itself): the runtime applies the array-length rules of `dyn.keySet` on
+   * "length". The receiver is an array, so no class instance's property bag
+   * can be written by this store. */
+  "dyn.arrayLengthSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   /** Delete an ordinary checked-native object's own key. Borrows both
    * arguments; other receiver representations retain a runtime refusal. */
   "dyn.keyDelete": { argTypes: [DYN, STRING, BOOL], result: VOID },

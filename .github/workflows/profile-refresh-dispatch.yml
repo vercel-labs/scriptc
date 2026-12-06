@@ -1,0 +1,58 @@
+name: Profile refresh dispatch
+
+# The native compiler profile describes the compiler sources at the commit
+# that collected it. A canary push whose compiler sources have moved since
+# then can have moved the functions it describes, so this job queues the
+# nightly profile-refresh workflow, which recollects the layout and profile
+# and republishes its bot pull request.
+#
+# This lives outside ci.yml because postmerge.yml calls ci.yml with an
+# actions: read ceiling: GitHub validates every job of a called workflow
+# against the caller's permissions, so a dispatching job inside ci.yml would
+# make the post-merge lanes' calls invalid. Keeping the write here leaves
+# every called workflow read-only.
+on:
+  push:
+    branches: [canary]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: profile-refresh-dispatch
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    name: Dispatch the profile refresh
+    if: github.repository == 'vercel-labs/scriptc'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The profile's commit is found in the whole history.
+          fetch-depth: 0
+      - name: Dispatch when the compiler sources moved past the profile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          profile=$(git log -1 --format=%H -- packages/compiler/native/cli.profdata.gz)
+          test -n "$profile" || { echo "the committed profile has no commit"; exit 1; }
+          if git diff --quiet "$profile" HEAD -- packages/compiler/src packages/compiler/native; then
+            echo "the committed profile already describes the current compiler sources"
+            exit 0
+          fi
+          # A collection takes about two hours and the refresher restarts rather
+          # than queueing when another run starts, so do not interrupt one that
+          # is already collecting this branch.
+          active=$(gh run list --workflow profile-refresh.yml --limit 20 \
+            --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | length')
+          if [ "$active" -gt 0 ]; then
+            echo "a profile refresh is already queued or collecting"
+            exit 0
+          fi
+          gh workflow run profile-refresh.yml --ref canary

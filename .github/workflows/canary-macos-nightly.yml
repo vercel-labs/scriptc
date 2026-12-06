@@ -67,8 +67,9 @@ jobs:
     if: ${{ needs.select.outputs.sha != '' }}
     # The complete macOS suite on that commit: every lane is off except macos, and the suite is the full one
     # (ten slices per flavor), exactly as postmerge.yml runs it on main.
-    # canary's ci.yml, not the default branch's copy the scheduled workflow itself loads from.
-    uses: vercel-labs/scriptc/.github/workflows/ci.yml@canary
+    # The local workflow, as the supply-chain policy requires (a nonlocal `uses` needs a commit pin); the job's
+    # `ref` input makes every checkout canary's head, which the select job verified above.
+    uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.select.outputs.sha }}
       only_lane: macos

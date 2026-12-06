@@ -76,6 +76,15 @@ function main() {
   const artifacts = JSON.parse(
     gh(`repos/${repo}/actions/artifacts?name=${attestationArtifactName(tree)}&per_page=100`),
   ).artifacts;
+  if (process.argv.includes("--dry-run")) {
+    // Runs on every pull request to exercise the artifact lookup (and its actions: read permission) without
+    // attesting anything.
+    output({ attested: "false", tree });
+    console.log(
+      `Attestation dry run: tree ${tree} has ${(artifacts ?? []).length} matching artifact(s); nothing attested.`,
+    );
+    return;
+  }
   for (const artifact of artifacts ?? []) {
     if (artifact.expired || !artifact.workflow_run) continue;
     const run = JSON.parse(gh(`repos/${repo}/actions/runs/${artifact.workflow_run.id}`));

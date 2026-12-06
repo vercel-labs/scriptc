@@ -1,0 +1,10 @@
+{
+  "name": "package-export-conditions",
+  "private": true,
+  "type": "module",
+  "scriptc": {
+    "packages": {
+      "observable-kit": { "run": "native", "conditions": ["es2015"] }
+    }
+  }
+}

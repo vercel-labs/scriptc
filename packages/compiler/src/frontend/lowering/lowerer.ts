@@ -697,7 +697,11 @@ import {
   collectSignatureInner,
   lambdaSignature,
 } from "./call-signatures.js";
-import { dynamicOverloadChoice, guessedOverloadIdentifier } from "./overload-choice.js";
+import {
+  dynamicOverloadChoice,
+  guessedOverloadIdentifier,
+  overloadImplementationReturnsDynamic,
+} from "./overload-choice.js";
 import {
   implicitAnyParamSymbolsOf,
   implicitLocalFnNodeOf,
@@ -19670,14 +19674,10 @@ export class Lowerer {
     // initialized with that result hold whatever it was.
     if (
       (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
-      dynamicOverloadChoice(this, node)
+      (dynamicOverloadChoice(this, node) || overloadImplementationReturnsDynamic(this, node))
     )
       return this.checker.getAnyType();
-    if (
-      ts.isIdentifier(node) &&
-      isJsSourceFile(ts.getSourceFileOfNode(node)) &&
-      guessedOverloadIdentifier(this, node)
-    )
+    if (ts.isIdentifier(node) && guessedOverloadIdentifier(this, node))
       return this.checker.getAnyType();
     if (ts.isPropertyAccessExpression(node) && isJsSourceFile(ts.getSourceFileOfNode(node))) {
       const receiver =

@@ -62,6 +62,7 @@ export class NarrowingStability {
   private readonly identifierWrites = new Map<ts.SourceFile, Map<string, ts.Identifier[]>>();
   private readonly widened = new Map<ts.Node, ts.Type | null>();
   private readonly plainContainers = new Map<ts.Node, boolean>();
+  private readonly constructorEscapes = new Map<ts.Node, boolean>();
 
   constructor(private readonly lowerer: Lowerer) {}
 
@@ -827,6 +828,20 @@ export class NarrowingStability {
     return plain;
   }
 
+  /** A `this.p = ...` write in a constructor is invisible to a narrowing
+   * only while the constructor keeps the instance to itself: one that hands
+   * `this` to an observer (or returns or stores it) can be observed between
+   * its writes, so its stores count as ordinary mutations. */
+  private constructorStoreIsIsolated(target: ts.Expression): boolean {
+    if (!isConstructorThisStore(target)) return false;
+    const ctor = flowBoundary(target);
+    const cached = this.constructorEscapes.get(ctor);
+    if (cached !== undefined) return !cached;
+    const escapes = constructorLeaksThis(ctor);
+    this.constructorEscapes.set(ctor, escapes);
+    return !escapes;
+  }
+
   private constructionOnly(name: string): boolean {
     const program = this.program();
     return (
@@ -1015,7 +1030,7 @@ export class NarrowingStability {
               if (!this.isPlainContainerWrite(t)) facts.wildcard = true;
               return;
             }
-            if (isConstructorThisStore(t)) return;
+            if (this.constructorStoreIsIsolated(t)) return;
             facts.mutable.add(name);
           });
         }
@@ -1739,6 +1754,63 @@ function forEachWriteTarget(target: ts.Node, visit: (target: ts.Expression) => v
     // A destructuring default: `[a = 1] = xs`.
     forEachWriteTarget(e.left, visit);
   }
+}
+
+/** Whether the constructor body hands `this` to code that outlives the
+ * write: an argument of a call or constructor, a return value, or the value
+ * stored anywhere other than a member of `this`. Receivers (`this.x`,
+ * `this["x"]`, `this.f()`) keep the instance inside the constructor. */
+function constructorLeaksThis(ctor: ts.Node): boolean {
+  let leaks = false;
+  ts.walkPreorder(ctor, (node) => {
+    if (leaks) return "skip";
+    if (node.kind !== ts.SyntaxKind.ThisKeyword) return undefined;
+    // A nested function that captures `this` can observe the instance
+    // through a callback handed to the constructor's callers.
+    let owner = node.parent;
+    while (
+      owner !== undefined &&
+      !ts.isArrowFunction(owner) &&
+      !ts.isFunctionExpression(owner) &&
+      !ts.isFunctionDeclaration(owner) &&
+      !ts.isMethodDeclaration(owner) &&
+      !ts.isGetAccessorDeclaration(owner) &&
+      !ts.isSetAccessorDeclaration(owner) &&
+      !ts.isConstructorDeclaration(owner)
+    )
+      owner = owner.parent;
+    if (owner !== ctor) {
+      leaks = true;
+      return "skip";
+    }
+    let child: ts.Node = node;
+    let parent = node.parent;
+    while (
+      parent !== undefined &&
+      (ts.isParenthesizedExpression(parent) ||
+        ts.isAsExpression(parent) ||
+        ts.isTypeAssertion(parent) ||
+        ts.isSatisfiesExpression(parent) ||
+        ts.isNonNullExpression(parent))
+    ) {
+      child = parent;
+      parent = parent.parent;
+    }
+    if (parent === undefined) {
+      leaks = true;
+      return "skip";
+    }
+    // The receiver of a member read/write or of a method call stays here.
+    if (
+      (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+      parent.expression === child
+    )
+      return undefined;
+    if (ts.isCallExpression(parent) && parent.expression === child) return undefined;
+    leaks = true;
+    return "skip";
+  });
+  return leaks;
 }
 
 /** `this.p = ...` directly in a constructor body, before the object can

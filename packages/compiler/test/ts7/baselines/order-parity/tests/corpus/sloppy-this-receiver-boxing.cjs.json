@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/sloppy-this-receiver-boxing.cjs"
+ ],
+ "diags": []
+}

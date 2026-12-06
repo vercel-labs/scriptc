@@ -381,3 +381,50 @@ test("a cursor declared before the loop takes an entry test and a range fact", (
   expect(dense!.provenIndexes.has(k)).toBe(true);
   expect(dense!.ranges.get(k)).toEqual({ min: 0, max: 2147483646 });
 });
+
+test("a length write or delete inside the loop keeps the ordinary copy", () => {
+  for (const stmt of [
+    { kind: "arraySetLength" as const, arr: arr("a"), length: num(1), loc },
+    { kind: "arrayDelete" as const, arr: arr("a"), index: ref("i"), loc },
+  ]) {
+    const body: IrStmt[] = [{ kind: "exprStmt", expr: read("a"), loc }, stmt];
+    expect(match(body)).toBeNull();
+  }
+});
+
+test("a cursor incremented twice per pass is not proven", () => {
+  const k = ref("k");
+  const bump = (): IrStmt => ({
+    kind: "exprStmt",
+    expr: { kind: "incDec", op: "+", prefix: false, localId: "k", type: F64, loc },
+    loc,
+  });
+  const body: IrStmt[] = [
+    { kind: "exprStmt", expr: read("a"), loc },
+    write("a", num(1), k),
+    bump(),
+    bump(),
+  ];
+  const guardedShape: DenseLoopShape = {
+    counter: "i",
+    length: null,
+    limit: counted({
+      start: ref("lo"),
+      limit: ref("hi"),
+      step: 1,
+      inclusive: false,
+      range: { min: -Number.MAX_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER },
+    }),
+    start: ref("lo"),
+    range: { min: 0, max: 2147483646 },
+  };
+  const withK = new Map([
+    ...locals,
+    ["k", { id: "k", name: "k", type: F64, mutable: true }],
+    ["lo", { id: "lo", name: "lo", type: F64, mutable: false }],
+    ["hi", { id: "hi", name: "hi", type: F64, mutable: false }],
+  ]);
+  const dense = matchDenseArrayLoop(loop(body), guardedShape, withK, new Set(), new Set(["a"]));
+  expect(dense!.cursorGuards.size).toBe(0);
+  expect(dense!.provenIndexes.has(k)).toBe(false);
+});

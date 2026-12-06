@@ -41,6 +41,7 @@
 import type { IrExpr, IrLocal, IrStmt } from "../../ir/ir.js";
 import type { IntegerRange, IntegerRanges } from "../../ir/integer-ranges.js";
 import { preservesArrayLength } from "../../ir/array-length-stability.js";
+import { isBorrowSafeMath } from "../../ir/analysis.js";
 import { everyExpr, everyExprChild, everyStmtChild, everyStmtList } from "../../ir/traverse.js";
 import type { IntegerCountedForLoop, IntegerPairedForLoop } from "../../ir/integer-loops.js";
 import type { LlvmEmitterContext } from "./expr-context.js";
@@ -321,8 +322,9 @@ function preservesPrefixStability(
         return expr(e.index);
       case "arrIntrinsic":
         if (e.method === "length" || e.method === "getNumber") return e.args.every(expr);
-        // Any other method may resize or move storage. It is harmless only
-        // on a binding no other name can hold, and never on this one.
+        // Any other method may resize, move or clear storage. It is harmless
+        // only on a binding no other name can hold, and never on the guarded
+        // array itself.
         return (
           e.receiver.kind === "varRef" &&
           e.receiver.localId !== receiver &&
@@ -335,6 +337,9 @@ function preservesPrefixStability(
       case "dynCall":
         // A dynamic call may run arbitrary user code, including a method
         // that resizes an array it was handed.
+        return false;
+      case "libCall":
+        if (e.fn === "error.nodeThrow" || isBorrowSafeMath(e.fn)) return e.args.every(expr);
         return false;
       default:
         return everyExprChild(e, expr, stmt);
@@ -352,6 +357,12 @@ function preservesPrefixStability(
         // Live undefined stores disqualify their array (mayStoreUndefined);
         // one that reaches here is the dead missing arm of a proven read.
         return expr(s.index);
+      case "arraySetLength":
+      case "arrayDelete":
+        // Any length write or slot deletion can shrink the hole-free prefix,
+        // including one through another binding; the entry-time proof no
+        // longer holds.
+        return false;
       case "assign":
         return expr(s.value);
       case "varDecl":
@@ -363,29 +374,20 @@ function preservesPrefixStability(
   return nodes.every((node) => ("type" in node ? expr(node as IrExpr) : stmt(node as IrStmt)));
 }
 
-/** Cursors an ascending counted loop keeps at or below its counter: locals
- * it only increments by one. A cursor declared inside the loop must start
- * from the counter's start (or an int32 literal, or another such cursor), so
- * it stays at most the counter. One declared before the loop (a partition
- * loop's `i`) carries a runtime entry test instead: an exact integer in
- * `[0, start]`. Either way it lies below `limit` on every pass, so an
- * element access at it lies below `filled`. */
-interface CursorFacts {
-  /** Cursors whose declared start proves they stay at or below the counter. */
-  declared: ReadonlySet<string>;
-  /** Cursors declared outside the loop, used when the entry test runs. */
-  guarded: ReadonlySet<string>;
-}
-
+/** Cursors an ascending counted loop keeps at or below its counter: a local
+ * declared before the loop that the loop only increments by one. The entry
+ * test proves its entry value is an exact integer in `[0, start]`, and one
+ * increment per pass keeps it at most the counter's exclusive bound, so an
+ * element access at it lies below `filled`. A cursor declared inside the
+ * loop, written in any other way, or incremented more than once per pass is
+ * not a cursor at all. */
 function counterCursors(
   loop: IrStmt & { kind: "for" },
   counted: IntegerCountedForLoop,
   locals: ReadonlyMap<string, IrLocal>,
-): CursorFacts {
-  const startLocal = counted.start.kind === "varRef" ? counted.start.localId : null;
+): ReadonlySet<string> {
   interface Writes {
     declarations: number;
-    init: IrExpr | null;
     increments: number;
     onlyIncrements: boolean;
   }
@@ -393,7 +395,7 @@ function counterCursors(
   const entry = (id: string): Writes => {
     let value = writes.get(id);
     if (value === undefined) {
-      value = { declarations: 0, init: null, increments: 0, onlyIncrements: true };
+      value = { declarations: 0, increments: 0, onlyIncrements: true };
       writes.set(id, value);
     }
     return value;
@@ -413,11 +415,8 @@ function counterCursors(
       value.left.value === 1);
   const visitor = {
     stmt: (s: IrStmt): boolean => {
-      if (s.kind === "varDecl") {
-        const w = entry(s.localId);
-        w.declarations++;
-        w.init = s.init;
-      } else if (s.kind === "assign") {
+      if (s.kind === "varDecl") entry(s.localId).declarations++;
+      else if (s.kind === "assign") {
         const w = entry(s.localId);
         if (stepOne(s.value, s.localId)) w.increments++;
         else w.onlyIncrements = false;
@@ -441,45 +440,24 @@ function counterCursors(
   everyStmtList(loop.body, visitor);
   if (loop.update) everyStmtList([loop.update], visitor);
   if (loop.cond) everyExpr(loop.cond, visitor);
-  const usable = (id: string): boolean => {
+  const cursors = new Set<string>();
+  for (const [id, w] of writes) {
     const local = locals.get(id);
-    return (
-      id !== counted.localId &&
-      local !== undefined &&
-      local.type.kind === "f64" &&
-      local.mutable &&
-      !local.boxed &&
-      !local.tdz
-    );
-  };
-  const declared = new Set<string>();
-  const guarded = new Set<string>();
-  const accepts = (value: IrExpr): boolean =>
-    (value.kind === "numLit" &&
-      Number.isSafeInteger(value.value) &&
-      value.value >= 0 &&
-      value.value <= INT32_MAX - 1) ||
-    (value.kind === "varRef" &&
-      (value.localId === counted.localId ||
-        value.localId === startLocal ||
-        declared.has(value.localId) ||
-        guarded.has(value.localId)));
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const [id, w] of writes) {
-      if (declared.has(id) || guarded.has(id) || !w.onlyIncrements || !usable(id)) continue;
-      if (w.declarations === 1 && w.init !== null && w.increments <= 1 && accepts(w.init)) {
-        declared.add(id);
-        changed = true;
-      } else if (w.declarations === 0 && w.increments === 1) {
-        // Tested at the loop entry: `0 <= i <= start`. Without an entry
-        // start test (`shape.start`) there is nothing to compare against.
-        guarded.add(id);
-        changed = true;
-      }
-    }
+    if (
+      id === counted.localId ||
+      local === undefined ||
+      local.type.kind !== "f64" ||
+      !local.mutable ||
+      local.boxed ||
+      local.tdz ||
+      w.declarations !== 0 ||
+      w.increments !== 1 ||
+      !w.onlyIncrements
+    )
+      continue;
+    cursors.add(id);
   }
-  return { declared, guarded };
+  return cursors;
 }
 
 /** Match the fast copy of a loop of the given shape. `initialized` holds the
@@ -498,12 +476,10 @@ export function matchDenseArrayLoop(
   const isCounter = (id: string): boolean => id === counter || id === high;
   if (shape.range.min < 0 || !loop.cond) return null;
   const cursorFacts =
-    shape.limit === undefined
-      ? { declared: new Set<string>(), guarded: new Set<string>() }
-      : counterCursors(loop, shape.limit, locals);
+    shape.limit === undefined ? new Set<string>() : counterCursors(loop, shape.limit, locals);
+  // Every cursor needs the entry test's start integer to bound it.
   const cursors = new Set<string>();
-  for (const id of cursorFacts.declared) cursors.add(id);
-  if (shape.start !== undefined) for (const id of cursorFacts.guarded) cursors.add(id);
+  if (shape.start !== undefined) for (const id of cursorFacts) cursors.add(id);
   const cursorGuards = new Set<string>();
   const cursorIndexes = new Set<string>();
   /** A counter access on a double-slot array: the fast copy's counter can
@@ -555,7 +531,7 @@ export function matchDenseArrayLoop(
       provenIndexes.add(index);
       provenRanges.set(index, { min: 0, max: INT32_MAX - 1 });
       cursorIndexes.add(index.localId);
-      if (cursorFacts.guarded.has(index.localId)) cursorGuards.add(index.localId);
+      cursorGuards.add(index.localId);
       return;
     }
     const max = numericIndex(index);

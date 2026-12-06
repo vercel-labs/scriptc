@@ -46,6 +46,29 @@ const STACK_READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "util.getCallSites",
 ]);
 
+/** Lib calls that touch the Error stack formatter: reading or assigning
+ * Error.prepareStackTrace, setting Error.stackTraceLimit, or capturing a
+ * stack with Error.captureStackTrace. A program that does any of these owns
+ * the formatter even when it never reads a `stack`, so the default build of
+ * the exception unit (which answers the getter and keeps the setter) is
+ * required. */
+const STACK_APIS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  ...STACK_READS,
+  "error.prepareStackTraceGet",
+  "error.prepareStackTraceSet",
+  "error.stackLimitGet",
+  "error.stackLimitSet",
+  "error.captureStackTrace",
+]);
+
+/** The property names above, for a read that reaches one through a
+ * checked-dynamic key. */
+const STACK_API_KEYS: ReadonlySet<string> = new Set([
+  "prepareStackTrace",
+  "stackTraceLimit",
+  "captureStackTrace",
+]);
+
 /** Intrinsics that read a captured stack trace: console.trace prints the
  * frames the call captured. */
 const STACK_READ_INTRINSICS: ReadonlySet<string> = new Set(["console.trace"]);
@@ -180,9 +203,10 @@ class StackKeys {
  * reach an error's own `stack` accessor: one whose key can be "stack"
  * (StackKeys). */
 function readsStack(fn: IrFunction, expr: IrExpr, keys: StackKeys): boolean {
-  if (expr.kind === "libCall") return STACK_READS.has(expr.fn);
+  if (expr.kind === "libCall") return STACK_APIS.has(expr.fn);
   if (expr.kind === "intrinsic") return STACK_READ_INTRINSICS.has(expr.name);
   if (expr.kind !== "dynKeyGet") return false;
+  if (expr.key.kind === "strLit" && STACK_API_KEYS.has(expr.key.value)) return true;
   return keys.mayBeStack(fn, expr.key);
 }
 
@@ -220,10 +244,7 @@ function nativeThrownType(
     case "object": {
       /* Builtin classes carry the IR's "%" prefix ("%Error"). */
       const name = t.className.startsWith("%") ? t.className.slice(1) : t.className;
-      return (
-        NATIVE_THROWN_CLASSES.has(name) ||
-        classes.get(name)?.errorNameAfter !== undefined
-      );
+      return NATIVE_THROWN_CLASSES.has(name) || classes.get(name)?.errorNameAfter !== undefined;
     }
     case "union": {
       if (seen.has(t.unionId)) return false;

@@ -61,7 +61,10 @@ export function sourceImportsDiagnosticsChannel(file: ts.SourceFile): boolean {
 }
 
 export function programImportsDiagnosticsChannel(program: ts.Program): boolean {
-  if (program.getSourceFiles().some(sourceImportsDiagnosticsChannel)) return true;
+  // Implementation files only: a declaration file's import is a type
+  // reference and subscribes to nothing, and the narrower call never fetches
+  // a declaration's syntax tree.
+  if (program.getImplementationSourceFiles().some(sourceImportsDiagnosticsChannel)) return true;
   // A module imported through the CJS linker that is not in the source
   // files (an npm package's require) cannot subscribe: the compiler treats
   // such a module as its own body, whose own sources are in the program.

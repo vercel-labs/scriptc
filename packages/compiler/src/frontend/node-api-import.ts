@@ -68,12 +68,12 @@ export function nodeApiCalleeOf(program: ts.Program, callee: ts.Expression): Nod
  * or anything reached from one). The lowerer keeps the answer
  * (Lowerer.importsNodeApi). */
 export function programImportsNodeApi(program: ts.Program): boolean {
+  // Implementation files only: a declaration file writes no import, and the
+  // narrower call never fetches a declaration's syntax tree.
   return program
-    .getSourceFiles()
-    .some(
-      (sf) =>
-        !sf.isDeclarationFile &&
-        sf.statements.nodes.some((stmt) => moduleSpecifierText(stmt) === NODE_API_MODULE),
+    .getImplementationSourceFiles()
+    .some((sf) =>
+      sf.statements.nodes.some((stmt) => moduleSpecifierText(stmt) === NODE_API_MODULE),
     );
 }
 

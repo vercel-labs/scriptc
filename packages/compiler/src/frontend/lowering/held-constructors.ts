@@ -64,11 +64,16 @@ const PRIMITIVE_CONSTRUCTOR_NAMES: ReadonlySet<string> = new Set([
  * makes every touch mark exact: the "made before the program's first
  * constructor value" catch-all is no longer needed (RELEASE-PLAN H-1). */
 export function programHoldsConstructorValue(lowerer: Lowerer): boolean {
-  for (const sf of lowerer.program.getSourceFiles()) {
+  // The names answer the declaration question, so a declaration file's syntax
+  // tree is never fetched: materializing every file here transferred the
+  // whole default lib on every load.
+  for (const name of lowerer.program.getSourceFileNames()) {
     // A type declaration writes no value. The standard library's
     // `interface String` names the constructor without holding it, and a
     // scan of declaration files would make every program hold one.
-    if (sf.isDeclarationFile) continue;
+    if (/\.d\.(?:ts|mts|cts)$/.test(name.split("\\").join("/"))) continue;
+    const sf = lowerer.program.getSourceFile(name);
+    if (sf === undefined || sf.isDeclarationFile) continue;
     let found = false;
     ts.walkPreorder(sf, (node) => {
       if (found || !ts.isIdentifier(node)) return;

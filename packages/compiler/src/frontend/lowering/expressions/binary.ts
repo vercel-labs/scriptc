@@ -4777,7 +4777,7 @@ function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
   // copied — at any depth of const copies — so any value that flows through
   // one is not literal and the pair keeps the ordinary lowering (SC1042 when
   // no operand representation fits).
-  return !literalValueAt(lowerer, node, new Set());
+  return !literalValueAt(lowerer, node, new Set(), new Map());
 }
 
 /** A literal expression whose runtime value the source fixes here. */
@@ -4800,7 +4800,12 @@ function isLiteralAtSource(expr: ts.Expression): boolean {
  * trusted to hold that initializer; a parameter or import has no such
  * initializer, and a call, an await or any other expression is not a
  * literal. */
-function literalValueAt(lowerer: Lowerer, node: ts.Expression, seen: Set<ts.Symbol>): boolean {
+function literalValueAt(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  seen: Set<ts.Symbol>,
+  memo: Map<ts.Symbol, boolean>,
+): boolean {
   let expr = node;
   for (;;) {
     if (
@@ -4833,7 +4838,7 @@ function literalValueAt(lowerer: Lowerer, node: ts.Expression, seen: Set<ts.Symb
   )
     return true;
   if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken)
-    return literalValueAt(lowerer, expr.operand, seen);
+    return literalValueAt(lowerer, expr.operand, seen, memo);
   // A value the source produces HERE as a reference (a call's result, `new`,
   // an object/array/function literal) is always truthy and cannot have been
   // narrowed earlier; its contents may change, its truthiness cannot.
@@ -4848,29 +4853,42 @@ function literalValueAt(lowerer: Lowerer, node: ts.Expression, seen: Set<ts.Symb
       expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
   )
     return (
-      literalValueAt(lowerer, expr.left, new Set(seen)) &&
-      literalValueAt(lowerer, expr.right, new Set(seen))
+      literalValueAt(lowerer, expr.left, new Set(seen), memo) &&
+      literalValueAt(lowerer, expr.right, new Set(seen), memo)
     );
   if (!ts.isIdentifier(expr)) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(expr);
   const declaration = symbol?.valueDeclaration;
   if (symbol === undefined || declaration === undefined) return false;
-  // A parameter's value comes from the caller and an import's from another
-  // module: neither has a literal initializer here.
-  if (!ts.isVariableDeclaration(declaration)) return false;
+  // A const referenced more than once (a chain where each step uses the
+  // previous one twice) must not expand again per reference: one answer per
+  // declaration keeps the analysis linear in the program's size. The `seen`
+  // set is the in-progress path, so a cycle answers false instead of
+  // recursing.
+  const cached = memo.get(symbol);
+  if (cached !== undefined) return cached;
   if (seen.has(symbol)) return false;
   seen.add(symbol);
-  const list = declaration.parent;
-  const isConst = ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
-  // A binding the file writes can hold another value by the time the copy
-  // runs, whatever its initializer says.
-  if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration))
-    return false;
-  if (declaration.initializer === undefined) return false;
-  return (
-    literalValueAt(lowerer, declaration.initializer, seen) ||
-    producesReferenceValue(lowerer, declaration.initializer)
-  );
+  let result: boolean;
+  // A parameter's value comes from the caller and an import's from another
+  // module: neither has a literal initializer here.
+  if (!ts.isVariableDeclaration(declaration)) result = false;
+  else {
+    const list = declaration.parent;
+    const isConst = ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+    // A binding the file writes can hold another value by the time the copy
+    // runs, whatever its initializer says.
+    if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration))
+      result = false;
+    else if (declaration.initializer === undefined) result = false;
+    else
+      result =
+        literalValueAt(lowerer, declaration.initializer, seen, memo) ||
+        producesReferenceValue(lowerer, declaration.initializer);
+  }
+  seen.delete(symbol);
+  memo.set(symbol, result);
+  return result;
 }
 
 /** Whether `expr` produces a reference value (object, array, function, map,

@@ -15,7 +15,11 @@ import {
 } from "../../../ir/ir.js";
 import { lowerWebAssemblyTypeof } from "../builtins/webassembly.js";
 import { isNavigatorGlobal } from "../builtins/navigator.js";
-import { processHasIpc } from "../builtins/process.js";
+import {
+  processHasIpc,
+  processStreamHasMethod,
+  processStreamMemberOf,
+} from "../builtins/process.js";
 import { lowerPerfHooksTypeof } from "../builtins/performance.js";
 import {
   isNodeModuleValue,
@@ -183,6 +187,26 @@ function lowerTypeofAnswer(
   // answer "undefined".
   if (hostGlobalNameOfTypeofOperand(lowerer, expr.expression) !== null)
     return { kind: "strLit", value: "function", type: STRING, loc };
+  // A process stream value (or a `const` alias of one, however its
+  // annotation widens it) is the stream object; the stream model always
+  // answers its unconditional methods, so a typeof probe of one is a
+  // method.
+  {
+    let operand = expr.expression;
+    while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+    if (
+      ts.isPropertyAccessExpression(operand) &&
+      !operand.questionDotToken &&
+      ts.isIdentifier(operand.name) &&
+      processStreamMemberOf(lowerer, operand.expression) !== null
+    ) {
+      const member = processStreamMemberOf(lowerer, operand.expression)!;
+      if (processStreamHasMethod(member, operand.name.text))
+        return { kind: "strLit", value: "function", type: STRING, loc };
+    }
+    if (processStreamMemberOf(lowerer, operand) !== null)
+      return { kind: "strLit", value: "object", type: STRING, loc };
+  }
   {
     const builtinMember = builtinNamespaceMemberTypeof(lowerer, expr, loc);
     if (builtinMember) return builtinMember;
@@ -911,6 +935,25 @@ export function lowerDynTypeofTest(
     // Non-literal comparisons use the ordinary typeof string value,
     // preserving both operands' evaluation order without a narrowing test.
     if (!ts.isStringLiteral(b)) continue;
+    // A process stream value (a `const` alias widened to `unknown`
+    // included) is the stream object; the stream model always answers its
+    // unconditional methods. Both probes fold without reading the stream.
+    {
+      let operand = a.expression;
+      while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+      if (
+        ts.isPropertyAccessExpression(operand) &&
+        !operand.questionDotToken &&
+        ts.isIdentifier(operand.name)
+      ) {
+        const member = processStreamMemberOf(lowerer, operand.expression);
+        if (member !== null && processStreamHasMethod(member, operand.name.text)) {
+          return { kind: "boolLit", value: (b.text === "function") !== negated, type: BOOL, loc };
+        }
+      }
+      if (processStreamMemberOf(lowerer, operand) !== null)
+        return { kind: "boolLit", value: (b.text === "object") !== negated, type: BOOL, loc };
+    }
     // A Node value whose kind the pinned-Node census fixes (`typeof
     // performance === "object"`, `typeof crypto`, `typeof
     // performance.now === "function"`): typeof needs no value, and the

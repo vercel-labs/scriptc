@@ -14,6 +14,7 @@ import { lowerStaticPrivateAssignment } from "../private-statics.js";
 import { keyedHelperName } from "../stable-names.js";
 import * as ts from "../../ts7/adapter.js";
 import { withoutParentheses } from "../../outer-expressions.js";
+import { processStreamMemberOf } from "../builtins/process.js";
 import { stdlibGlobalNameOf } from "../surfaces.js";
 import {
   lowerOptionalIndex,
@@ -1331,6 +1332,12 @@ export function ensureString(
     const boxed: IrExpr = { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
     return { kind: "toString", operand: boxed, type: STRING, loc: e.loc };
   }
+  if (e.type.kind === "procStream") {
+    // String(stream) / `${stream}`: the stream object's Object.prototype
+    // toString ("[object Object]"), through the boxed handle.
+    const boxed: IrExpr = { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
+    return { kind: "toString", operand: boxed, type: STRING, loc: e.loc };
+  }
 
   if (e.type.kind === "object") {
     // String(err) / `${err}` uses the same dispatch as err.toString().
@@ -2595,6 +2602,22 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     // whose arms all answer alike): a binding an import cycle can reach
     // before its declaration ran keeps its checked read.
     if (test) return withTypeofTestCycleRead(lowerer, expr, test, loc);
+  }
+  // A process stream value (a `const` alias widened to `unknown` included)
+  // is the stream object, never null: `stream === null` folds.
+  if (
+    op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+    op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+  ) {
+    const negated = op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+    for (const [side, other] of [
+      [expr.left, expr.right],
+      [expr.right, expr.left],
+    ] as const) {
+      if (!ts.isNullLiteral(withoutParentheses(other))) continue;
+      if (processStreamMemberOf(lowerer, side) === null) continue;
+      return { kind: "boolLit", value: negated, type: BOOL, loc };
+    }
   }
   // `Object.getPrototypeOf(value) === Object.prototype`: the plain-object
   // test, answered from the value's kind (a primitive, a Date, an array or a

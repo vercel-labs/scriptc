@@ -717,6 +717,7 @@ export function prepareNativeExecutable(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
     conversionTrace,
+    toolchain.target.objectFormat === "coff",
   );
   const input: NativeExecutableInput = {
     ok: true,
@@ -851,7 +852,12 @@ export function prepareNativeLibrary(
       ? batchTextParts(serializeModuleParts(prepared.mod, compilerOwnedFileRoots()))
       : null,
     sidecarJson: prepared.sidecarJson,
-    features: executableLinkFeatures(prepared.mod),
+    features: executableLinkFeatures(
+      prepared.mod,
+      false,
+      false,
+      toolchain.target.objectFormat === "coff",
+    ),
     sources: [...prepared.sourceTexts],
   };
   timing("link-features");

@@ -41,6 +41,9 @@ export class ClassProtocols {
   /** The method names each class's instance type carries, own and inherited
    * (see instanceMethodNames). */
   private readonly methodNames = new Map<ts.Symbol, ReadonlySet<string> | null>();
+  /** Whether a class's instance type carries a named member, own and
+   * inherited (see instanceHasMembers). */
+  private readonly memberPresence = new Map<ts.Symbol, boolean>();
   private readonly answers = new Map<ts.Type, boolean>();
   /** The program classes each Pick or Omit view accepts (classesAcceptedBy). */
   private readonly accepted = new Map<ts.Type, ts.Symbol[]>();
@@ -324,7 +327,20 @@ export class ClassProtocols {
       const target = declared.isTypeReference() ? declared.getTarget() : declared;
       if (target?.isClassOrInterface()) {
         for (const base of this.checker.getBaseTypes(target)) {
-          const inherited = this.instanceMethodNames(base.getSymbol());
+          const baseSymbol = base.getSymbol();
+          // An interface-only base type (a class extending a constructor typed
+          // to an interface) carries the class methods its interfaces inherit,
+          // whose declarations this walk cannot see: answer that class from
+          // the flattened list, which holds them.
+          if (
+            baseSymbol !== undefined &&
+            !baseSymbol.declarations.some((declaration) =>
+              ts.isClassLikeDeclaration(declaration),
+            ) &&
+            baseSymbol.declarations.some((declaration) => ts.isInterfaceDeclaration(declaration))
+          )
+            return null;
+          const inherited = this.instanceMethodNames(baseSymbol);
           if (inherited === null) return null;
           for (const name of inherited) names.add(name);
         }
@@ -336,9 +352,15 @@ export class ClassProtocols {
   }
 
   /** Whether a class's instance type carries a named member: the class or a
-   * base class declares one. An index signature is not a named member. */
-  private instanceHasMembers(symbol: ts.Symbol, depth: number): boolean {
-    if (depth > 64) return true;
+   * base class declares one. An index signature is not a named member. The
+   * base graph shares nodes between paths (an interface DAG), so the answer
+   * is remembered per symbol; a symbol being visited answers false, which is
+   * what a cycle the checker has already reported must answer. */
+  private instanceHasMembers(symbol: ts.Symbol): boolean {
+    const known = this.memberPresence.get(symbol);
+    if (known !== undefined) return known;
+    this.memberPresence.set(symbol, false);
+    let found = false;
     for (const declaration of symbol.declarations) {
       if (!ts.isClassLikeDeclaration(declaration)) continue;
       for (const member of declaration.members.nodes) {
@@ -353,18 +375,28 @@ export class ClassProtocols {
           member.modifiers?.nodes.some(
             (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
           ) !== true
-        )
-          return true;
+        ) {
+          found = true;
+          break;
+        }
+      }
+      if (found) break;
+    }
+    if (!found) {
+      const declared = this.checker.getDeclaredTypeOfSymbol(symbol);
+      const target = declared.isTypeReference() ? declared.getTarget() : declared;
+      if (target?.isClassOrInterface()) {
+        for (const base of this.checker.getBaseTypes(target)) {
+          const baseSymbol = base.getSymbol();
+          if (baseSymbol !== undefined && this.instanceHasMembers(baseSymbol)) {
+            found = true;
+            break;
+          }
+        }
       }
     }
-    const declared = this.checker.getDeclaredTypeOfSymbol(symbol);
-    const target = declared.isTypeReference() ? declared.getTarget() : declared;
-    if (!target?.isClassOrInterface()) return false;
-    for (const base of this.checker.getBaseTypes(target)) {
-      const baseSymbol = base.getSymbol();
-      if (baseSymbol !== undefined && this.instanceHasMembers(baseSymbol, depth + 1)) return true;
-    }
-    return false;
+    this.memberPresence.set(symbol, found);
+    return found;
   }
 
   /** Marks the program interfaces that extend a builtin Error (`interface
@@ -2843,13 +2875,12 @@ export class ClassProtocols {
     if ((type.flags & ts.TypeFlags.Object) === 0) return undefined;
     if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) return undefined;
     if (this.checker.getCallSignatures(type).length > 0) return undefined;
-    // A class instance with a named member has properties. The flattened
-    // list the checker would return carries the whole inherited surface,
-    // which grows with the inheritance depth; the declarations answer the
-    // presence question in the class's own members.
+    // A type with a named member is not a dictionary. A class instance's
+    // own and base declarations answer that without the checker's flattened
+    // list, which carries the whole inherited surface.
     const symbol = type.getSymbol();
-    const hasMember = symbol !== undefined && this.instanceHasMembers(symbol, 0);
-    if (!hasMember && this.checker.getPropertiesOfType(type).length > 0) return undefined;
+    if (symbol !== undefined && this.instanceHasMembers(symbol)) return undefined;
+    if (this.checker.getPropertiesOfType(type).length > 0) return undefined;
     return this.checker
       .getIndexInfosOfType(type)
       .find((index) => (index.keyType.flags & ts.TypeFlags.String) !== 0)?.type;

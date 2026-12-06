@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/diagnostics/contract-nothrow-origin-switch-no-default.ts"],
+  "diags": []
+}

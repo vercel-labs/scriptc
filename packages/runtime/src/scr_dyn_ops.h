@@ -26,4 +26,16 @@ typedef struct ScrDynConsumerOps {
 
 extern const ScrDynConsumerOps *scr_dyn_consumer_ops;
 
+/* The table is installed by whichever thread first allocates a
+ * checked-dynamic value (or throws one) and read by every thread, so the
+ * pointer is published with release semantics and read with acquire
+ * semantics. A plain load/store would be a data race as soon as a Worker
+ * starts before the parent allocates. */
+static inline const ScrDynConsumerOps *scr_dyn_consumer_ops_acquire(void) {
+  return __atomic_load_n(&scr_dyn_consumer_ops, __ATOMIC_ACQUIRE);
+}
+static inline void scr_dyn_consumer_ops_publish(const ScrDynConsumerOps *ops) {
+  __atomic_store_n(&scr_dyn_consumer_ops, ops, __ATOMIC_RELEASE);
+}
+
 #endif

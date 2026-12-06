@@ -34,6 +34,7 @@ test.skipIf(process.platform === "win32")(
             "scr_stream_ops.c",
             "scr_stream_defaults.c",
             "scr_symbol.c",
+            "scr_context.c",
             "scr_events.c",
             "scr_events_emitter.c",
             "scr_async_dyn.c",

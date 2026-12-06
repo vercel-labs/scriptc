@@ -773,7 +773,7 @@ static ScrRgnSlotKind scr_rgn_slot_kind(void (*release)(void *)) {
   if (release == scr_map_release_v) return (ScrRgnSlotKind){SCR_RGN_W_MAP, NULL};
   if (release == scr_union_release_v) return (ScrRgnSlotKind){SCR_RGN_W_UNION, NULL};
   if (release == scr_closure_release_v) return (ScrRgnSlotKind){SCR_RGN_W_CLOSURE, NULL};
-  if (scr_dyn_consumer_ops != NULL && release == scr_dyn_consumer_ops->release_v)
+  if (scr_dyn_consumer_ops_acquire() != NULL && release == scr_dyn_consumer_ops_acquire()->release_v)
     return (ScrRgnSlotKind){SCR_RGN_W_DYN, NULL};
   const ScrRgnType *ty = scr_rgn_type_of(release);
   if (!ty) return (ScrRgnSlotKind){SCR_RGN_S_NONE, NULL};

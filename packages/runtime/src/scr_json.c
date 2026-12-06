@@ -40,10 +40,10 @@ static const ScrDynConsumerOps scr_dyn_consumer_ops_table = {
  * a held value by comparing its retain/release against the table needs the
  * real entry points as soon as one exists. */
 static void scr_dyn_publish_slow(void) {
-  scr_dyn_consumer_ops = &scr_dyn_consumer_ops_table;
+  scr_dyn_consumer_ops_publish(&scr_dyn_consumer_ops_table);
 }
 void scr_dyn_publish_consumers(void) {
-  if (scr_dyn_consumer_ops != &scr_dyn_consumer_ops_table) scr_dyn_publish_slow();
+  if (scr_dyn_consumer_ops_acquire() != &scr_dyn_consumer_ops_table) scr_dyn_publish_slow();
 }
 
 #include "scr_key.h"

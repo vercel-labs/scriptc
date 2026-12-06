@@ -15042,15 +15042,18 @@ function lowerAssignTargetInto(
         return;
       }
     } else if (recvT?.kind === "record") {
-      // Tuple positions and LITERAL declared record keys are field
-      // writes (the element-write lowering's own rule); runtime keys
+      // Tuple positions and a constant key naming a declared field are
+      // field writes (the element-write lowering's own rule); runtime keys
       // keep the fence below.
       const shape = lowerer.shapes.get(recvT.shapeId);
-      const litKey =
-        ts.isStringLiteralLike(t.argumentExpression) || ts.isNumericLiteral(t.argumentExpression)
-          ? lowerer.foldedStringKeyOf(t.argumentExpression)
-          : null;
-      const field = litKey !== null ? shape?.fields.find((f) => f.name === litKey) : undefined;
+      // The same constant-key resolution a plain keyed write makes: a
+      // syntactic literal AND a pure expression whose checker type proves
+      // one property name (a literal-typed const, a folded template) spell
+      // one key. The declared field must win for both — otherwise the
+      // folded key would write an overflow entry that shadows the field and
+      // skips the field's own type validation.
+      const keyText = lowerer.foldedStringKeyOf(t.argumentExpression);
+      const field = keyText !== null ? shape?.fields.find((f) => f.name === keyText) : undefined;
       if (field) {
         const obj = lowerer.lowerExpr(t.expression);
         if (obj.type.kind === "record") {
@@ -15071,13 +15074,12 @@ function lowerAssignTargetInto(
       if (shape?.indexValue !== undefined) {
         // An index-signature key (`for (dict["k"] of xs)`): the same keyed
         // write `dict["k"] = v` makes, through the overflow entry. A
-        // LITERAL key naming no declared field can only hit the overflow,
+        // constant key naming no declared field can only hit the overflow,
         // so no collision with a declared field is validated; a runtime
         // key may name any field, so every field must be able to take the
         // index signature's value (the same gate the plain keyed write
         // makes, and a fence rather than an IR the validator rejects).
-        const folded = lowerer.foldedStringKeyOf(t.argumentExpression);
-        const overflowOnly = folded !== null;
+        const overflowOnly = keyText !== null;
         const writable =
           overflowOnly ||
           (shape.indexValue.kind === "dyn"
@@ -15095,8 +15097,8 @@ function lowerAssignTargetInto(
           const recv = lowerer.declareHiddenLocal("%dtRecv", obj.type);
           out.push({ kind: "varDecl", localId: recv.id, init: obj, loc });
           let key: IrExpr;
-          if (folded !== null) {
-            key = { kind: "strLit", value: folded, type: STRING, loc };
+          if (keyText !== null) {
+            key = { kind: "strLit", value: keyText, type: STRING, loc };
           } else {
             key = lowerer.lowerExpr(t.argumentExpression);
             if (key.type.kind !== "string") {

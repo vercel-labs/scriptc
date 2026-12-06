@@ -1206,6 +1206,84 @@ static void test_dense_wide_spread(void) {
   scr_map_release(m);
 }
 
+/* Read the direct index's base from the eight bytes before its table, the
+ * way the runtime keeps it. Used to count window rebuilds. */
+static int64_t dense_base_of(const ScrMap *m) {
+  int64_t base;
+  memcpy(&base, (const char *)m->dense - sizeof base, sizeof base);
+  return base;
+}
+
+/* A downward build whose key stride sits just past the cushion used to
+ * rebase on almost every other insert: the layout kept a fixed cushion (the
+ * old code shrank the cushion to `limit - spread`, here about 8 slots), so
+ * N inserts cost O(N^2) rescans. The cushion now grows geometrically across
+ * rebuilds, and a window that cannot keep it moves to hashing. Count base
+ * moves to prove the rebuilds stay bounded, and verify values, size,
+ * insertion order, delete, reinsert and clear for strides around the old
+ * cushion boundary. */
+static void test_dense_descending_rebases(void) {
+  const double top = 900000000.0;
+  const int strides[] = {1, 7, 8, 9, 16};
+  const int n = 5000;
+  for (size_t si = 0; si < sizeof strides / sizeof strides[0]; si++) {
+    int stride = strides[si];
+    ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+    size_t rebases = 0;
+    bool was_dense = m->ndense != 0;
+    int64_t was_base = was_dense ? dense_base_of(m) : 0;
+    for (int i = 0; i < n; i++) {
+      scr_map_set_f64_f64(m, top - (double)(i * stride), (double)i);
+      bool dense = m->ndense != 0;
+      int64_t base = dense ? dense_base_of(m) : 0;
+      if (was_dense && dense && base != was_base) rebases++;
+      was_dense = dense;
+      was_base = base;
+    }
+    check(rebases <= 128, "descending window rebuild count stays bounded");
+    check(scr_map_size(m) == (size_t)n, "descending window size");
+    double out = 0;
+    bool all = true;
+    for (int i = 0; i < n; i++)
+      all &= scr_map_get_f64_f64(m, top - (double)(i * stride), &out) && out == (double)i;
+    check(all, "descending window values readable");
+    /* Insertion order: the first key is the largest, then strictly down. */
+    size_t seen = 0;
+    double prev = INFINITY;
+    bool ordered = true;
+    for (double e = scr_map_iter_start(m); e < scr_map_iter_count(m); e = scr_map_iter_skip(m, e + 1)) {
+      if (!scr_map_iter_live(m, e)) continue;
+      double k = scr_map_iter_key_f64(m, e);
+      if (k >= prev) ordered = false;
+      prev = k;
+      seen++;
+    }
+    check(seen == (size_t)n && ordered, "descending window keeps insertion order");
+    /* Delete every third key and reinsert half of them with new values. */
+    int deleted = 0;
+    for (int i = 0; i < n; i += 3)
+      deleted += scr_map_delete_f64(m, top - (double)(i * stride)) ? 1 : 0;
+    check(deleted > 1600 && scr_map_size(m) == (size_t)(n - deleted), "descending window delete");
+    check(!scr_map_has_f64(m, top - (double)(3 * stride)), "deleted descending key absent");
+    int reinserted = 0;
+    for (int i = 0; i < n; i += 6) {
+      scr_map_set_f64_f64(m, top - (double)(i * stride), 1000000.0 + i);
+      reinserted++;
+    }
+    check(scr_map_get_f64_f64(m, top, &out) && out == 1000000.0, "descending window reinsert");
+    check(scr_map_size(m) == (size_t)(n - deleted + reinserted), "reinsert appends deleted keys");
+    scr_map_clear(m);
+    bool none = scr_map_size(m) == 0;
+    for (int i = 0; i < n; i++) none &= !scr_map_has_f64(m, top - (double)(i * stride));
+    check(none, "no stale descending key after clear");
+    scr_map_set_f64_f64(m, top, 7);
+    scr_map_set_f64_f64(m, top - stride, 8);
+    check(scr_map_size(m) == 2 && scr_map_get_f64_f64(m, top - stride, &out) && out == 8,
+          "descending window reuse after clear");
+    scr_map_release(m);
+  }
+}
+
 int main(void) {
   test_key_bytes();
   test_string_bucket_collisions();
@@ -1226,6 +1304,7 @@ int main(void) {
   test_dense_clone();
   test_dense_exact_base();
   test_dense_wide_spread();
+  test_dense_descending_rebases();
   test_dense_window();
   test_identity_key_ownership();
   test_identity_scalar_values();

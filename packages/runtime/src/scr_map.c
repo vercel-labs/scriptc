@@ -759,32 +759,57 @@ static size_t scr_map_dense_limit(size_t live) {
   return limit < SCR_MAP_DENSE_MAX ? limit : SCR_MAP_DENSE_MAX;
 }
 
-/* Choose a table layout for `spread` live key values within `limit` slots:
- * a lower cushion of half the spread (at least one step) lets a window that
- * keeps extending below its minimum insert without rebasing on every key.
- * A spread at the limit leaves no cushion; one beyond it keeps hashing.
+/* Choose a table layout for `spread` live key values within `limit` slots.
+ * The lower cushion is what keeps rebuilds amortized: a window that keeps
+ * extending below its minimum takes new keys without a rescan until it walks
+ * past the cushion, and a cushion of half the spread makes the spread a
+ * downward rebuild admits grow geometrically. A *fixed* small cushion would
+ * let a downward build with keys spaced just past it force a rescan on
+ * almost every insertion, so the build becomes quadratic. `previous` is the
+ * size of the table this layout replaces (zero when the map enters the
+ * direct index). A layout whose natural cushion does not fit may shrink it
+ * to fit only on entering the index; a rebuild must keep a shrunken cushion
+ * of at least half the table it replaces, and otherwise rejects the layout
+ * so the map leaves the direct index and keeps hashing. A spread at the
+ * limit leaves no cushion; one beyond it keeps hashing.
  *
  * The spread arrives as an int64 and is validated before it is narrowed: on
  * 32-bit targets a cast first would truncate a 64-bit key spread into a
  * small value and admit a table that cannot hold the keys. The base
  * (`lo - cushion`) is likewise kept within +/-2^53, where an int64 base is
  * exactly a double; past that the integer rebuild and the double lookup
- * would disagree about a key's slot. */
+ * would disagree about a key's slot. Clamping the cushion at that floor can
+ * only happen once: a key below -2^53 is not a dense key, so the next
+ * downward step leaves the direct index instead of rebasing again. */
 #define SCR_MAP_DENSE_CUSHION_MIN SCR_MAP_DENSE_STEP
-static bool scr_map_dense_layout(int64_t spread, size_t limit, int64_t lo, size_t *cushion,
-                                 size_t *slots) {
+static bool scr_map_dense_layout(int64_t spread, size_t limit, size_t previous, int64_t lo,
+                                 size_t *cushion, size_t *slots) {
   if (spread < 0) return false;
   if ((uint64_t)spread >= (uint64_t)limit) return false;
   if ((uint64_t)spread >= (uint64_t)SIZE_MAX) return false;
   size_t s = (size_t)spread;
   size_t c = s / 2;
   if (c < SCR_MAP_DENSE_CUSHION_MIN) c = SCR_MAP_DENSE_CUSHION_MIN;
-  if (s + c > limit) c = limit - s;
   /* Keep base = lo - c within the exactly representable int64 range. */
   if (lo < -SCR_MAP_DENSE_EXACT_INT) return false;
   if (lo - (int64_t)c < -SCR_MAP_DENSE_EXACT_INT) {
     int64_t room = lo + SCR_MAP_DENSE_EXACT_INT;
     c = room >= 0 ? (size_t)room : 0;
+  }
+  if (s + c > limit) {
+    /* The natural cushion does not fit. An initial layout may shrink it to
+     * fit (`previous` is zero, so the check below cannot reject). A rebuild
+     * may not: once the cushion shrinks to `limit - spread`, keys spaced
+     * just past it reach the base again after a bounded number of
+     * insertions, so a downward build with that stride rescans the whole
+     * table on almost every insert and takes quadratic time. Keep the
+     * rebuild only when the shrunken cushion is still at least half the
+     * table it replaces; otherwise reject it so the map keeps hashing. A
+     * successful rebuild then leaves that much downward room, and the
+     * spread it admits grows geometrically, so rebuild rescans stay
+     * amortized. */
+    c = limit - s;
+    if (previous / 2 > c) return false;
   }
   *cushion = c;
   *slots = scr_map_dense_size(s + c);
@@ -817,7 +842,7 @@ static __attribute__((noinline)) void scr_map_enter_dense(ScrMap *m, double inco
   }
   int64_t spread = (int64_t)(hi - lo);
   size_t cushion, slots;
-  if (!scr_map_dense_layout(spread, limit, (int64_t)lo, &cushion, &slots)) return;
+  if (!scr_map_dense_layout(spread, limit, 0, (int64_t)lo, &cushion, &slots)) return;
   scr_mem_free(m->buckets);
   m->buckets = NULL;
   m->nbuckets = 0;
@@ -844,7 +869,8 @@ static __attribute__((noinline)) bool scr_map_rebase_dense(ScrMap *m, double inc
   }
   int64_t spread = (int64_t)(hi - lo);
   size_t cushion, slots;
-  if (!scr_map_dense_layout(spread, limit, (int64_t)lo, &cushion, &slots)) return false;
+  if (!scr_map_dense_layout(spread, limit, m->ndense, (int64_t)lo, &cushion, &slots))
+    return false;
   scr_map_dense_alloc(m, slots);
   scr_map_dense_set_base(m, (int64_t)lo - (int64_t)cushion);
   scr_map_fill_dense(m);
@@ -931,7 +957,11 @@ static void scr_map_compact(ScrMap *m, bool reindex) {
     int64_t spread = (int64_t)top - lo;
     size_t cushion, slots;
     int64_t new_lo = scr_map_dense_base(m) + lo;
-    if (!scr_map_dense_layout(spread, limit, new_lo, &cushion, &slots)) {
+    /* Compaction is already amortized by the deletes that trigger it (at
+     * least three quarters of the entries are tombstones), so this layout
+     * may shrink its cushion to fit. The table it leaves is what a later
+     * rebase measures its own cushion against. */
+    if (!scr_map_dense_layout(spread, limit, 0, new_lo, &cushion, &slots)) {
       scr_map_leave_dense(m);
       return;
     }

@@ -37,6 +37,23 @@ function functionDigest(fn: IrFunction): string {
   return createHash("sha256").update(JSON.stringify(fn)).digest("hex");
 }
 
+/** The content digest of a unit record: its function, table entries, events
+ * and reads. The plan's record for a unit and a producer's record for it
+ * must agree. */
+function recordDigest(record: UnitRecord): string {
+  const fn =
+    record.fn === null
+      ? null
+      : typeof record.fn === "string"
+        ? record.fn
+        : Buffer.from(record.fn.buffer, record.fn.byteOffset, record.fn.byteLength).toString(
+            "base64",
+          );
+  return createHash("sha256")
+    .update(JSON.stringify({ ...record, fn }))
+    .digest("hex");
+}
+
 /** The content digest of a module: its tables and its functions in order. */
 function moduleDigest(mod: IrModule): string {
   const hash = createHash("sha256");
@@ -44,6 +61,52 @@ function moduleDigest(mod: IrModule): string {
   hash.update(JSON.stringify(tables));
   for (const fn of functions) hash.update(fn.name).update("\0").update(functionDigest(fn));
   return hash.digest("hex");
+}
+
+/** Checks the units one producer lowered against the plan: a unit the plan
+ * recorded must have made the same record, and a unit without a record must
+ * have the same module function. FAILS CLOSED: a shard that reports no unit
+ * to compare ends the build, because a check that compares nothing would
+ * accept every mismatch. Returns the number of units compared. */
+export function verifyProducerUnits(input: {
+  shard: number;
+  own: ReadonlySet<string>;
+  planRecords: ReadonlyMap<string, UnitRecord>;
+  madeRecords: ReadonlyMap<string, UnitRecord>;
+  producedFunctions?: readonly IrFunction[] | undefined;
+  planFunctions: ReadonlyMap<string, string>;
+}): number {
+  const functions = new Map((input.producedFunctions ?? []).map((fn) => [fn.name, fn]));
+  let compared = 0;
+  for (const name of input.own) {
+    const planned = input.planRecords.get(name);
+    if (planned !== undefined) {
+      const made = input.madeRecords.get(name);
+      if (made === undefined)
+        throw new InternalCompilerError(
+          `shard ${input.shard} made no record for unit ${name}, which the plan recorded; the unit records do not restore the state its lowering read`,
+        );
+      if (recordDigest(planned) !== recordDigest(made))
+        throw new InternalCompilerError(
+          `shard ${input.shard} lowered unit ${name} differently from the plan; the unit records do not restore the state its lowering read`,
+        );
+      compared++;
+      continue;
+    }
+    const fn = functions.get(name);
+    const plannedDigest = input.planFunctions.get(name);
+    if (fn === undefined || plannedDigest === undefined) continue;
+    if (plannedDigest !== functionDigest(fn))
+      throw new InternalCompilerError(
+        `shard ${input.shard} lowered unit ${name} differently from the plan; the unit records do not restore the state its lowering read`,
+      );
+    compared++;
+  }
+  if (compared === 0)
+    throw new InternalCompilerError(
+      `shard ${input.shard} reported no unit to compare; the producer check would accept every mismatch`,
+    );
+  return compared;
 }
 
 /** The options one of a sharded build's builds runs with: the single-pass
@@ -162,16 +225,17 @@ export function lowerSharded(
       buildOptions(options, { reuseOwn: own, recordSource: planRecords, recordSink: sink }),
     );
     for (const [name, record] of sink) producedRecords.set(name, record);
-    const lowered = new Set(produced.changedUnits ?? []);
-    for (const fn of produced.loweredFunctions ?? []) {
-      if (!own.has(fn.name) || !lowered.has(fn.name)) continue;
-      const plannedDigest = planFunctions.get(fn.name);
-      if (plannedDigest === undefined) continue;
-      if (plannedDigest !== functionDigest(fn))
-        throw new InternalCompilerError(
-          `shard ${index} lowered unit ${fn.name} differently from the plan; the unit records do not restore the state its lowering read`,
-        );
-    }
+    // Every own unit is compared, with or without a record: changedUnits is
+    // absent without a unit store, and keying the check on it skipped every
+    // unit.
+    verifyProducerUnits({
+      shard: index,
+      own,
+      planRecords,
+      madeRecords: sink,
+      producedFunctions: produced.loweredFunctions,
+      planFunctions,
+    });
   }
   // The merge. The producers' records apply; record-less units lower here.
   beforeBuild?.();

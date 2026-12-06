@@ -19,6 +19,7 @@
  * Prints the programs whose texts differ or that build in one mode only, and
  * exits with status 1 then. */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -124,10 +125,11 @@ async function main() {
       const index = next++;
       if (index >= sampled.length) return;
       const entry = sampled[index];
-      const name = entry
-        .replace(corpus + "/", "")
-        .replace(/[\\/]+/g, "__")
-        .replace(/\.(?:ts|js|mjs|cjs)$/, "");
+      // Key outputs by the full relative path, extension included, plus a
+      // digest of it: stripping the extension made same-stem entries share
+      // files, so concurrent jobs overwrote each other's IR.
+      const relative = entry.startsWith(corpus + "/") ? entry.slice(corpus.length + 1) : entry;
+      const name = `${relative.replace(/[\\/]+/g, "__").replace(/[^A-Za-z0-9._-]/g, "_")}-${createHash("sha256").update(relative).digest("hex").slice(0, 12)}`;
       const paths = new Map([["1", join(out, `${name}.plain.ir.json`)]]);
       // Unlink a path a previous run (or another user) left before the
       // compiler writes it: unlinking removes a symlink rather than

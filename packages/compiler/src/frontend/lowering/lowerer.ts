@@ -7222,6 +7222,15 @@ export class Lowerer {
     // emission.
     "islandTlaMemo",
     // settings
+    // The sharded build's inputs: the shard count, the units a producer
+    // lowers itself, whether it writes records, the unit-order report and
+    // the records it reads and keeps. They are fixed before any unit lowers.
+    "shards",
+    "reuseOwn",
+    "reuseReadOnly",
+    "unitOrderReport",
+    "recordSource",
+    "recordSink",
     "frontendServices",
     "nodeIslands",
     "remainder",

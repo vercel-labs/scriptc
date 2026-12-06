@@ -79,6 +79,7 @@ import { varRef } from "../../ir/build.js";
 import type { GeneratedImport, GeneratedModule } from "../../node-islands/generated.js";
 import { isForeignType } from "../../node-islands/boundary.js";
 import { islandGraphNeedsImport } from "../../node-islands/tla-graph.js";
+import { islandFrontendParser } from "./lower-node-island.js";
 import type { Lowerer } from "./lowerer.js";
 import {
   fromIsland,
@@ -954,7 +955,14 @@ function isAsyncClosedConstant(
   seen.add(constant);
   for (const imported of constant.imports.values()) {
     if (imported.target === "") continue;
-    if (islandGraphNeedsImport(imported.target, lowerer.islandTlaMemo) !== null) return true;
+    if (
+      islandGraphNeedsImport(
+        imported.target,
+        lowerer.islandTlaMemo,
+        islandFrontendParser(lowerer),
+      ) !== null
+    )
+      return true;
   }
   for (const operand of constant.operands.values())
     if (isAsyncClosedConstant(lowerer, operand, seen)) return true;

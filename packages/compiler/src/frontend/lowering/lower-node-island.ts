@@ -53,7 +53,7 @@ import { claimKey } from "./type-claims.js";
 import { classMethodValue } from "./class-method-values.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import { resolveBareModule } from "../resolve.js";
-import { islandGraphNeedsImport } from "../../node-islands/tla-graph.js";
+import { islandGraphNeedsImport, type IslandSourceParser } from "../../node-islands/tla-graph.js";
 import {
   nativeSubclassOfIslandDiag,
   nodeIslandBoundaryDiag,
@@ -499,7 +499,18 @@ function islandStatementActions(lowerer: Lowerer, sf: ts.SourceFile, stmt: ts.St
  * Node's own require(esm) semantics apply. */
 function islandLoadsAsynchronously(lowerer: Lowerer, sf: ts.SourceFile, path: string): boolean {
   if (!isNodeEsmFile(sf, lowerer.program)) return false;
-  return islandGraphNeedsImport(path, lowerer.islandTlaMemo) !== null;
+  return (
+    islandGraphNeedsImport(path, lowerer.islandTlaMemo, islandFrontendParser(lowerer)) !== null
+  );
+}
+
+/** The frontend's syntax parser, when the lowering has one: the same parser
+ * the npm-static passes use, so the scan reads no package of its own. */
+export function islandFrontendParser(lowerer: Lowerer): IslandSourceParser | undefined {
+  const services = lowerer.frontendServices;
+  return services === undefined
+    ? undefined
+    : (file, source, kind) => services.parse(file, source, kind);
 }
 
 /** The load of an asynchronous island module: `nodeIsland.import(path)`, a

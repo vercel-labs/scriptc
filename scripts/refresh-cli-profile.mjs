@@ -55,7 +55,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { constants, gunzipSync, gzipSync } from "node:zlib";
-import { LLVM_VERSION } from "../native/llvm-codegen/llvm-dist.mjs";
+import { checkCollectHelper } from "../native/llvm-codegen/helper-check.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const { values } = parseArgs({
@@ -138,44 +138,19 @@ const profileFile = join(raw, "cli-%4m.profraw");
 // --instrumented reuses a compiler an earlier run built in <work>/cli.
 const cli = resolve(values.instrumented ?? join(work, "cli"));
 /** The native helper the instrumented compiler bundles. The profile describes every
- * function of the compiler the check build produces, the helper's among them, so a
- * collection made with another helper — the published package's copy, say — does
- * not fit CI. Returns the checked path, which the build is then told to use. */
+ * function of the compiler the check build produces, the helper's among them, so the
+ * collection must run the helper CI builds from native/llvm-codegen (helper-check.mjs
+ * decides that). Returns the checked path, which the build is then told to use. */
 function verifiedHelper() {
   const helper = resolve(
     process.env.SCRIPTC_LLVM_HELPER ??
       join(root, "packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen"),
   );
-  const buildIt =
-    "build it from native/llvm-codegen: LLVM_DIR=<llvm cmake dir> pnpm --filter @scriptc/llvm-linux-x64-gnu build:native";
-  if (!existsSync(helper)) throw new Error(`${helper} is missing; ${buildIt}`);
-  const reported = spawnSync(helper, ["version", "--format=json"], { encoding: "utf8" });
-  if (reported.status !== 0) throw new Error(`${helper} did not report its version; ${buildIt}`);
-  const llvm = JSON.parse(reported.stdout).llvm_version;
-  if (llvm !== LLVM_VERSION)
-    throw new Error(`${helper} links LLVM ${llvm}, the pin is ${LLVM_VERSION}; ${buildIt}`);
-  // The newest commit that touched the helper's sources, so a checkout's file
-  // times do not decide it: git writes those when it writes the sources.
-  const sourceLog = spawnSync(
-    "git",
-    ["-C", root, "log", "-1", "--format=%ct", "--", "native/llvm-codegen"],
-    { encoding: "utf8" },
-  );
-  const sourceTime = sourceLog.status === 0 ? Number(sourceLog.stdout.trim()) * 1000 : NaN;
-  if (Number.isFinite(sourceTime) && statSync(helper).mtimeMs < sourceTime)
-    throw new Error(`${helper} predates the last native/llvm-codegen change; ${buildIt}`);
-  const published = join(
-    tscTs,
-    "node_modules/@scriptc/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen",
-  );
-  if (
-    existsSync(published) &&
-    statSync(published).size === statSync(helper).size &&
-    readFileSync(helper).equals(readFileSync(published))
-  )
-    throw new Error(
-      `${helper} is the published package's helper, not the tree's build; ${buildIt}`,
-    );
+  checkCollectHelper({
+    root,
+    helper,
+    published: join(tscTs, "node_modules/@scriptc/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen"),
+  });
   return helper;
 }
 const helper = values.instrumented === undefined ? verifiedHelper() : undefined;

@@ -9358,11 +9358,7 @@ bool scr_bytes_instanceof(const ScrDyn *value, const ScrDyn *callee) {
  * answers its ordinary `prototype` property. */
 bool scr_dyn_ordinary_has_instance(const ScrDyn *value, const ScrDyn *callee) {
   if (scr_ni_dyn_handle(callee)) return scr_ni_dyn_ops->instance_of((ScrDyn *)value, (ScrDyn *)callee) == 1;
-  if (!callee || callee->kind != SCR_DYN_FUNC) {
-    static const char message[] = "Right-hand side of 'instanceof' is not callable";
-    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
-    return false;
-  }
+  if (!callee || callee->kind != SCR_DYN_FUNC) return false;
   ScrStr *name = scr_str_new("prototype", 9);
   ScrDyn *key = scr_dyn_new_str(name);
   scr_str_release(name);

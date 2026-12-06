@@ -3828,9 +3828,16 @@ static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
   w->fd = st->file_fd;
   /* The descriptor form borrows the caller's fd: poll a private duplicate so
    * a cancelled or settled stream never leaves the worker on a descriptor
-   * the program can close and reuse. */
+   * the program can close and reuse. The duplicate is close-on-exec like the
+   * descriptors this unit opens, so a child spawned during the wait does not
+   * inherit a readable copy of a source the program closed on exec. */
   if (!st->file_owns_fd && w->fd >= 0) {
+#ifdef F_DUPFD_CLOEXEC
+    int copy = fcntl(w->fd, F_DUPFD_CLOEXEC, 0);
+#else
     int copy = dup(w->fd);
+    if (copy >= 0) fcntl(copy, F_SETFD, FD_CLOEXEC);
+#endif
     if (copy >= 0) {
       w->fd = copy;
       w->fd_owned_by_wait = true;

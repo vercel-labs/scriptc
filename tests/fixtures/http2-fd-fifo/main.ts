@@ -10,6 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 
+// open(2) close-on-exec: the typings here omit it, the value is per platform.
+const O_CLOEXEC = process.platform === "darwin" ? 0x1000000 : 0x80000;
+
 const lines: string[] = [];
 const dir = fs.mkdtempSync(join(tmpdir(), "h2-fd-fifo-"));
 const makeFifo = (name: string): Promise<void> =>
@@ -35,6 +38,45 @@ const canStat = (fd: number): boolean => {
   await makeFifo("wait");
   await makeFifo("budget");
   await makeFifo("blocking");
+  await makeFifo("cloexec");
+
+  // A borrowed descriptor's private duplicate is close-on-exec: a child
+  // spawned while the wait is outstanding sees no readable copy of the FIFO.
+  {
+    const fifo = join(dir, "cloexec");
+    const fd = fs.openSync(
+      fifo,
+      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | O_CLOEXEC,
+    );
+    const server = http2.createServer();
+    server.on("stream", (stream) => {
+      stream.respondWithFD(fd, { ":status": 200 });
+      stream.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => {
+        const client = connect(server);
+        const request = client.request({ ":path": "/" });
+        request.on("error", () => {});
+        request.resume();
+        setTimeout(() => {
+          const child = spawn("/bin/sh", ["-c", 'for f in /proc/self/fd/*; do readlink "$f"; done'], {
+            stdio: ["ignore", "pipe", "ignore"],
+          });
+          let out = "";
+          child.stdout?.on("data", (chunk: Buffer) => (out += String(chunk)));
+          child.on("error", () => {});
+          child.on("close", () => {
+            lines.push(`wait child saw fifo ${out.includes(fifo)}`);
+            client.destroy();
+            server.close(() => {});
+            fs.closeSync(fd);
+            resolve();
+          });
+        }, 150);
+      });
+    });
+  }
 
   // A wait with no writer outstanding: cancelling the response must leave the
   // caller's descriptor open.

@@ -50,6 +50,22 @@ test("a reachable stack read is observed", () => {
   expect(observesStacks(mod([fn("%main", [call("parse")]), fn("parse", [stackRead])]))).toBe(true);
 });
 
+test("the Error stack APIs are observations without reading a stack", () => {
+  const api = (name: string): IrStmt => ({
+    loc,
+    kind: "exprStmt",
+    expr: { loc, kind: "libCall", fn: name, args: [], type: VOID } as unknown as IrExpr,
+  });
+  for (const name of [
+    "error.prepareStackTraceGet",
+    "error.prepareStackTraceSet",
+    "error.stackLimitGet",
+    "error.stackLimitSet",
+    "error.captureStackTrace",
+  ])
+    expect(observesStacks(mod([fn("%main", [api(name)])]))).toBe(true);
+});
+
 test("a stack read on a checked-dynamic value is observed", () => {
   const value: IrExpr = { loc, kind: "varRef", localId: "d", type: DYN };
   const read = (key: string): IrStmt => ({

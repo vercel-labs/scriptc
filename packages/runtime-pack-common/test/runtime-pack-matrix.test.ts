@@ -423,7 +423,11 @@ test("Node islands select no build of the units that reach them through the inst
   }
   expect(variantsFor("scr_exception.c").map((variant: { id: string }) => variant.id)).toEqual([
     "default",
+    "plain",
   ]);
+  expect(selected("scr_exception.c", { workers: false, plainErrorHandling: true }).defines).toEqual(
+    ["SCR_PLAIN_STACK"],
+  );
   // instanceof over web stream handles keeps its build, with or without islands.
   expect(
     selected("scr_dyn_builtin_class.c", { workers: false, webStreams: true, nodeIsland: true })

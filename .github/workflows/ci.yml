@@ -226,6 +226,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      # ci-attest lists and downloads Actions artifacts on a main push (and lists them in the dry run below).
+      actions: read
     outputs:
       # A pull request runs the base revision's lane selector, and one that
       # predates a lane emits nothing for it; that lane is off then, so its job
@@ -266,6 +268,13 @@ jobs:
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           ref: ${{ inputs.ref }}
+      # Exercise the attestation path on every pull request: it lists the Actions artifacts (the permission a push
+      # to main needs) and never attests anything.
+      - name: Attestation dry run
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-attest.mjs --dry-run
       - id: attest
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         env:

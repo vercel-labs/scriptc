@@ -75,6 +75,12 @@ test("a full-tier pull request records its tree and a main push consumes it", ()
     steps?: Step[];
   };
   expect(lanes.needs ?? []).not.toContain("attest");
+  // The attestation lists Actions artifacts, which needs actions: read; a pull-request dry run exercises it.
+  const permissions = (jobs["lanes"] as { permissions?: Record<string, string> }).permissions;
+  expect(permissions?.["actions"]).toBe("read");
+  const dryRun = lanes.steps?.find((step) => step.run?.includes("--dry-run"));
+  expect(dryRun?.run).toContain("ci-attest.mjs --dry-run");
+  expect(String(dryRun?.["if"])).toContain("github.event_name == 'pull_request'");
   const attestStep = lanes.steps?.find((step) => step.id === "attest");
   expect(attestStep?.run).toBe("node scripts/ci-attest.mjs");
   expect(String(attestStep?.["if"])).toContain("github.ref == 'refs/heads/main'");

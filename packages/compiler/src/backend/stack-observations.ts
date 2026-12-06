@@ -14,10 +14,18 @@ import {
   type IrNodeKind,
 } from "../ir/node-index.js";
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
-import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "../ir/ir.js";
+import type {
+  IrClassDef,
+  IrExpr,
+  IrFunction,
+  IrModule,
+  IrStmt,
+  IrType,
+  IrUnionDef,
+} from "../ir/ir.js";
 import type { IrLibFn } from "../ir/builtin-signatures.js";
 import { MAY_THROW_ARR_METHODS } from "../ir/ir.js";
-import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
+import { everyExprChild, everyModuleNode, everyStmtChild } from "../ir/traverse.js";
 import { unreachableStatements } from "./may-throw.js";
 import type { PublishedTypes } from "./publication.js";
 import { writesPublished } from "./publication.js";
@@ -176,6 +184,84 @@ function readsStack(fn: IrFunction, expr: IrExpr, keys: StackKeys): boolean {
   if (expr.kind === "intrinsic") return STACK_READ_INTRINSICS.has(expr.name);
   if (expr.kind !== "dynKeyGet") return false;
   return keys.mayBeStack(fn, expr.key);
+}
+
+/** The builtin classes whose instances the uncaught report prints
+ * natively: its Error branch reads name, message and the captured frame
+ * strings, and its primitive branches read the value. */
+const NATIVE_THROWN_CLASSES: ReadonlySet<string> = new Set([
+  "Error",
+  "EvalError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "TypeError",
+  "URIError",
+  "AggregateError",
+  "DOMException",
+  "SuppressedError",
+]);
+
+/** Whether a thrown value of type `t` prints without the checked-dynamic
+ * object model: a primitive the uncaught report knows, or an Error
+ * hierarchy instance whose native fields it prints. */
+function nativeThrownType(
+  t: IrType,
+  unions: ReadonlyMap<string, IrUnionDef>,
+  classes: ReadonlyMap<string, IrClassDef>,
+  seen: Set<string>,
+): boolean {
+  switch (t.kind) {
+    case "f64":
+    case "string":
+    case "bool":
+    case "void":
+      return true;
+    case "object": {
+      /* Builtin classes carry the IR's "%" prefix ("%Error"). */
+      const name = t.className.startsWith("%") ? t.className.slice(1) : t.className;
+      return (
+        NATIVE_THROWN_CLASSES.has(name) ||
+        classes.get(name)?.errorNameAfter !== undefined
+      );
+    }
+    case "union": {
+      if (seen.has(t.unionId)) return false;
+      seen.add(t.unionId);
+      const union = unions.get(t.unionId);
+      return (
+        union !== undefined &&
+        union.arms.every((arm) => nativeThrownType(arm, unions, classes, seen))
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+/** Whether every throw in the module is a value the uncaught report prints
+ * natively and no catch clause can observe it. A catch is treated as an
+ * observation: it may inspect, rethrow, print or store the caught value.
+ * The checked-dynamic tier is excluded separately (a thrown `unknown`
+ * value is a dyn value). */
+export function uncaughtValuesAreNative(mod: IrModule): boolean {
+  const unions = new Map((mod.unions ?? []).map((union) => [union.id, union]));
+  const classes = new Map((mod.classes ?? []).map((cls) => [cls.name, cls]));
+  let native = true;
+  everyModuleNode(mod, {
+    stmt: (node) => {
+      if (node.kind === "tryCatch") native = false;
+      else if (
+        node.kind === "throw" &&
+        !nativeThrownType(node.value.type, unions, classes, new Set())
+      )
+        native = false;
+      return native;
+    },
+    expr: () => native,
+    type: () => native,
+  });
+  return native;
 }
 
 /** Whether the module contains the string literal "stack". */

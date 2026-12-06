@@ -17,7 +17,12 @@
  * The instrumented compiler is built with the committed function layout, or
  * the one SCRIPTC_NATIVE_LAYOUT names, and the profile matches builds that
  * use the same layout. When refreshing both, refresh the layout first
- * (scripts/refresh-cli-layout.mjs).
+ * (scripts/refresh-cli-layout.mjs). The compiler bundles the tree's native
+ * helper, so the run checks that
+ * packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen was built from
+ * native/llvm-codegen against the LLVM pin (LLVM_VERSION in
+ * native/llvm-codegen/llvm-dist.mjs) and stops rather than collect with
+ * another one.
  *
  * With --context-sensitive, a second phase follows: a compiler optimized by
  * the first profile and instrumented after inlining runs the same training,
@@ -50,6 +55,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { constants, gunzipSync, gzipSync } from "node:zlib";
+import { LLVM_VERSION } from "../native/llvm-codegen/llvm-dist.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const { values } = parseArgs({
@@ -131,6 +137,48 @@ const log = join(work, "training.log");
 const profileFile = join(raw, "cli-%4m.profraw");
 // --instrumented reuses a compiler an earlier run built in <work>/cli.
 const cli = resolve(values.instrumented ?? join(work, "cli"));
+/** The native helper the instrumented compiler bundles. The profile describes every
+ * function of the compiler the check build produces, the helper's among them, so a
+ * collection made with another helper — the published package's copy, say — does
+ * not fit CI. Returns the checked path, which the build is then told to use. */
+function verifiedHelper() {
+  const helper = resolve(
+    process.env.SCRIPTC_LLVM_HELPER ??
+      join(root, "packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen"),
+  );
+  const buildIt =
+    "build it from native/llvm-codegen: LLVM_DIR=<llvm cmake dir> pnpm --filter @scriptc/llvm-linux-x64-gnu build:native";
+  if (!existsSync(helper)) throw new Error(`${helper} is missing; ${buildIt}`);
+  const reported = spawnSync(helper, ["version", "--format=json"], { encoding: "utf8" });
+  if (reported.status !== 0) throw new Error(`${helper} did not report its version; ${buildIt}`);
+  const llvm = JSON.parse(reported.stdout).llvm_version;
+  if (llvm !== LLVM_VERSION)
+    throw new Error(`${helper} links LLVM ${llvm}, the pin is ${LLVM_VERSION}; ${buildIt}`);
+  // The newest commit that touched the helper's sources, so a checkout's file
+  // times do not decide it: git writes those when it writes the sources.
+  const sourceLog = spawnSync(
+    "git",
+    ["-C", root, "log", "-1", "--format=%ct", "--", "native/llvm-codegen"],
+    { encoding: "utf8" },
+  );
+  const sourceTime = sourceLog.status === 0 ? Number(sourceLog.stdout.trim()) * 1000 : NaN;
+  if (Number.isFinite(sourceTime) && statSync(helper).mtimeMs < sourceTime)
+    throw new Error(`${helper} predates the last native/llvm-codegen change; ${buildIt}`);
+  const published = join(
+    tscTs,
+    "node_modules/@scriptc/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen",
+  );
+  if (
+    existsSync(published) &&
+    statSync(published).size === statSync(helper).size &&
+    readFileSync(helper).equals(readFileSync(published))
+  )
+    throw new Error(
+      `${helper} is the published package's helper, not the tree's build; ${buildIt}`,
+    );
+  return helper;
+}
+const helper = values.instrumented === undefined ? verifiedHelper() : undefined;
 if (values.instrumented === undefined) {
   console.log(`building the instrumented compiler in ${cli}`);
   const built = spawnSync(
@@ -147,6 +195,7 @@ if (values.instrumented === undefined) {
       stdio: "inherit",
       env: {
         ...process.env,
+        SCRIPTC_LLVM_HELPER: helper,
         SCRIPTC_NATIVE_PROFILE_GENERATE: profileFile,
         ...(baseProfile === undefined
           ? {}

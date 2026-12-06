@@ -8975,19 +8975,57 @@ export class Lowerer {
    * consult the instance's own-field bag: the family keeps no fixed layout
    * (js-class-fields' fixedFieldFamily), so an untyped delete can remove one
    * of its fields, and Node's [[Get]] then answers the prototype value or
-   * undefined instead of the stale slot. Records the family, so a bag the
-   * class dispatch pass creates for it records field presence, and gives the
-   * family the hidden bag field. A bag that does not exist yet has lost no
-   * entry, so the slot still answers. */
-  ownFieldBagReadable(info: ClassInfo): boolean {
+   * undefined instead of the stale slot. A bag that does not exist yet has
+   * lost no entry, so the slot still answers. */
+  private fieldFamilyMayLoseFields(info: ClassInfo): boolean {
     let root = info;
     while (root.base && !root.base.def.runtime) root = root.base;
     if (root.def.runtime || root.base?.def.runtime) return false;
     if (!this.familyIsJavaScriptSource(root)) return false;
-    if (this.familyFieldLayoutFixed(root)) return false;
+    return !this.familyFieldLayoutFixed(root);
+  }
+
+  /** ownFieldBagReadable's layout side: records the family, so a bag the
+   * class dispatch pass creates for it records field presence, and gives the
+   * family the hidden bag field. */
+  ownFieldBagReadable(info: ClassInfo): boolean {
+    if (!this.fieldFamilyMayLoseFields(info)) return false;
+    let root = info;
+    while (root.base && !root.base.def.runtime) root = root.base;
     this.ownFieldBagFamilies.add(root);
     this.ensureOwnFieldBag(root);
     return true;
+  }
+
+  /** Whether `node` reads an own field of a class family that can lose
+   * fields, the read fieldGetExpr answers through the instance's bag. The
+   * optional-value analyses ask this before bodies lower, so an inferred
+   * binding that stores the read takes storage the absent answer fits. */
+  bagCheckedFieldReadSite(node: ts.Expression): boolean {
+    const e = withoutParenthesesTypeWrappers(node);
+    let receiver: ts.Expression;
+    let field: string;
+    if (ts.isPropertyAccessExpression(e)) {
+      if (ts.isPrivateIdentifier(e.name)) return false;
+      receiver = e.expression;
+      field = e.name.text;
+    } else if (ts.isElementAccessExpression(e) && e.argumentExpression !== undefined) {
+      const key = e.argumentExpression;
+      const name = ts.isStringLiteralLike(key)
+        ? key.text
+        : ts.isNumericLiteral(key)
+          ? key.text
+          : null;
+      if (name === null) return false;
+      receiver = e.expression;
+      field = name;
+    } else return false;
+    const type = panicSafe(() => this.mapTypeOf(this.typeOf(receiver)), null);
+    if (type?.kind !== "object") return false;
+    const info = this.classes.get(type.className);
+    if (!info || !info.fields.has(field)) return false;
+    if (info.deferredInitFields?.has(field) === true) return false;
+    return this.fieldFamilyMayLoseFields(info);
   }
 
   /** familyAnswersFromInstance answers, by family root. */
@@ -12194,6 +12232,44 @@ export class Lowerer {
           const setterParam = this.resolveValueSymbol(node.name);
           if (setterParam) this.jsWidenedBindings.add(setterParam);
           return undefined;
+        }
+        // A statically typed read of a field an untyped delete can remove
+        // answers the prototype value or undefined (fieldGetExpr's
+        // bag-checked read): an inferred binding that stores it takes
+        // checked-dynamic storage, so the absent answer reaches it instead
+        // of a typed slot's check.
+        if (
+          !checked &&
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.initializer !== undefined &&
+          !node.type &&
+          !hasJsTypeAnnotation(node)
+        ) {
+          const symbol = this.resolveValueSymbol(node.name);
+          if (
+            symbol &&
+            !this.runtimeOptionalBindingTypes.has(symbol) &&
+            this.bagCheckedFieldReadSite(node.initializer)
+          )
+            widenBinding(symbol);
+        }
+        if (
+          !checked &&
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(node.left) &&
+          this.bagCheckedFieldReadSite(node.right)
+        ) {
+          const target = this.resolveValueSymbol(node.left);
+          const decl = target?.valueDeclaration;
+          if (
+            target &&
+            decl !== undefined &&
+            (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) &&
+            !this.runtimeOptionalBindingTypes.has(target)
+          )
+            widenBinding(target);
         }
         // A binding initialized by a call whose callee answers a raw JS
         // value (`var out = process(u)`, where `process` returns an array

@@ -1962,22 +1962,21 @@ static void scr_assert_cf_value(ScrAssertBuf *b, const ScrDyn *d, size_t indent,
         ab_cstr(b, "[Array]");
         return;
       }
-      /* A getter in an element can rewrite the array: snapshot its elements
-       * and hold each one for the render, as Node's inspect takes a copy of
-       * the values it prints. */
-      size_t n = d->v.arr.len;
-      ScrDyn **items = malloc(n * sizeof *items);
-      if (!items) scr_assert_oom();
-      for (size_t i = 0; i < n; i++) items[i] = scr_dyn_retain(d->v.arr.items[i]);
+      /* A getter in an element can rewrite the array. Node reads the element
+       * just before printing it, so an element a getter replaced later in the
+       * same render prints its new value; hold the element for its own render
+       * only, and re-read the length each turn. */
+      ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
       ab_char(b, '[');
-      for (size_t i = 0; i < n; i++) {
+      for (size_t i = 0; i < d->v.arr.len; i++) {
+        ScrDyn *item = scr_dyn_retain(d->v.arr.items[i]);
         ab_char(b, '\n');
         scr_assert_cf_pad(b, indent + 2);
-        scr_assert_cf_value(b, items[i], indent + 2, depth - 1);
-        if (i + 1 < n) ab_char(b, ',');
+        scr_assert_cf_value(b, item, indent + 2, depth - 1);
+        scr_dyn_release(item);
+        if (i + 1 < d->v.arr.len) ab_char(b, ',');
       }
-      for (size_t i = 0; i < n; i++) scr_dyn_release(items[i]);
-      free(items);
+      scr_dyn_release(held);
       ab_char(b, '\n');
       scr_assert_cf_pad(b, indent);
       ab_char(b, ']');

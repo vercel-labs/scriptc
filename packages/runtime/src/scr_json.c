@@ -10571,6 +10571,16 @@ const ScrDynHandleOps *scr_dyn_handle_ops_of(const ScrDyn *d) {
   return scr_dyn_handle_ops(d->v.handle.tag);
 }
 
+/* A value handed to an error path need not be heap-managed: the net port
+ * validators and DNS setServers build a zero-initialised stack ScrDyn to
+ * describe a number. Its refcount is 0, so retaining and releasing it would
+ * free stack memory. Hold only a live heap value (rc >= 1); an immortal or
+ * stack value answers NULL and the caller does not release it. */
+static ScrDyn *scr_dyn_hold_managed(const ScrDyn *d) {
+  if (d == NULL || d->rc == 0 || d->rc == SIZE_MAX) return NULL;
+  return scr_dyn_retain((ScrDyn *)d);
+}
+
 /* errors.js's determineSpecificType over a dyn value — the "Received
  * ..." tail of Node's ERR_INVALID_ARG_TYPE messages. Renders into buf
  * when the shape needs a payload; returns the text either way. Lives
@@ -10579,7 +10589,7 @@ const ScrDynHandleOps *scr_dyn_handle_ops_of(const ScrDyn *d) {
 static const char *scr_dyn_specific_type_impl(const ScrDyn *cb, char *detail, size_t cap, size_t *len) {
   /* DetermineSpecificType reads @@toStringTag, a program getter: hold the
    * value it describes across the lookup and the kind switches around it. */
-  ScrDyn *held = scr_dyn_retain((ScrDyn *)cb);
+  ScrDyn *held = scr_dyn_hold_managed(cb);
   const char *d = detail;
   size_t exact = 0;
   bool have_exact = false;
@@ -14858,7 +14868,7 @@ static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
  * retain is released before the caller sees the answer, so an object that
  * really was on its last reference is reclaimed then. */
 ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
-  ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
+  ScrDyn *held = scr_dyn_hold_managed(d);
   ScrStr *tag = scr_dyn_object_tag_body(d);
   scr_dyn_release(held);
   return tag;

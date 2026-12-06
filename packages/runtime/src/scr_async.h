@@ -450,6 +450,9 @@ typedef struct ScrAsyncHookOps {
   void (*after)(double id);  /* the callback returned or threw */
   void (*destroy)(double id);
   void (*promise_resolve)(double id); /* a tracked promise settled */
+  /* Whether an enabled hook has a destroy callback: the promise side table
+   * asks before it queues the destroy a reclaimed promise emits. */
+  bool (*destroy_wanted)(void);
 } ScrAsyncHookOps;
 extern SCR_TL const ScrAsyncHookOps *scr_async_hook_ops; /* NULL: not tracking */
 double scr_async_execution_id(void);
@@ -465,19 +468,22 @@ typedef struct {
 ScrAsyncExecState scr_async_exec_enter(double id, double trigger);
 void scr_async_exec_leave(ScrAsyncExecState prev);
 double scr_async_next_id(void);
+/* Test-only: the number of exit-stack entries the promise destroy queue
+ * registered (must be one for the life of the thread). */
+size_t scr_async_prom_destroy_registration_count(void);
 
 /* createHook and the table's installation (scr_async_dyn.c). createHook
- * validates its five callbacks with Node's ERR_ASYNC_CALLBACK and answers a
- * 1-based f64 handle (NaN with the exception pending); enable/disable flip
- * the hook and answer the handle, as Node's methods answer `this`; the
- * install entry is emitted before the entry of a program whose IR uses
- * async_hooks. */
+ * validates its five callbacks with Node's ERR_ASYNC_CALLBACK and answers an
+ * AsyncHook handle whose payload owns the callbacks (NULL with the exception
+ * pending); enable/disable flip the hook and answer the handle, as Node's
+ * methods answer `this`; the install entry is emitted before the entry of a
+ * program whose IR uses async_hooks. */
 void scr_async_hooks_install(void);
-double scr_ah_create(ScrDyn *options);
-double scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
-                    ScrDyn *promise_resolve);
-double scr_ah_enable(double handle);
-double scr_ah_disable(double handle);
+ScrDyn *scr_ah_create(ScrDyn *options);
+ScrDyn *scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
+                     ScrDyn *promise_resolve);
+ScrDyn *scr_ah_enable(ScrDyn *handle);
+ScrDyn *scr_ah_disable(ScrDyn *handle);
 /* asyncWrapProviders: Node 24's published provider-name → id table as a
  * null-prototype checked-dynamic object (+1). */
 ScrDyn *scr_ah_providers(void);

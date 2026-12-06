@@ -187,15 +187,18 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - id: tree
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          commit=$(git rev-parse HEAD)
           tree=$(git rev-parse "HEAD^{tree}")
-          mkdir -p "$RUNNER_TEMP/tested-tree"
-          printf '%s\n' "$tree" > "$RUNNER_TEMP/tested-tree/tree"
+          printf '{"tree":"%s","head":"%s","commit":"%s"}\n' "$tree" "$HEAD_SHA" "$commit" \
+            > "$RUNNER_TEMP/tested-tree.json"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ci-tested-tree-${{ steps.tree.outputs.tree }}
-          path: ${{ runner.temp }}/tested-tree
+          path: ${{ runner.temp }}/tested-tree.json
           retention-days: 30
 
   # A push to main looks for a completed full-tier pull-request run on the same tree and, when it finds one,

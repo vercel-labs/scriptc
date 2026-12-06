@@ -150,3 +150,66 @@ test("a statement after a return is not a use", () => {
   });
   expect(featureReachability(mod([fn("%main", [ret, call])]), PROBES).canvas).toBe("absent");
 });
+
+test("a computed key supplied at run time keeps every family", () => {
+  const key: IrExpr = {
+    loc,
+    kind: "call",
+    callee: "%%m1.keyName",
+    args: [],
+    type: STRING,
+  };
+  const read: IrStmt = exprStmt({
+    loc,
+    kind: "dynKeyGet",
+    key,
+    value: { loc, kind: "varRef", localId: "window", type: DYN },
+    type: DYN,
+  });
+  expect(featureReachability(mod([fn("%main", [read])]), PROBES)).toEqual({
+    canvas: "dynamic",
+    idb: "dynamic",
+    net: "dynamic",
+  });
+});
+
+test("a direct construction reaches its family", () => {
+  const construct: IrStmt = exprStmt({
+    loc,
+    kind: "new",
+    className: "%%m1.WebSocket",
+    args: [],
+    type: DYN,
+  });
+  expect(featureReachability(mod([fn("%main", [construct])]), PROBES).net).toBe("reached");
+});
+
+test("a module-qualified call counts as a program spelling", () => {
+  const fetchProbe: FeatureProbe = { family: "fetch", names: ["fetch"] };
+  const call: IrStmt = exprStmt({
+    loc,
+    kind: "call",
+    callee: "%m12.fetch",
+    args: [],
+    type: DYN,
+  });
+  expect(featureReachability(mod([fn("%main", [call])]), [fetchProbe]).fetch).toBe("reached");
+});
+
+test("a typed alias reference keeps its family", () => {
+  const closure: IrExpr = {
+    loc,
+    kind: "closure",
+    fnName: "%%m1.WebSocket",
+    captures: [],
+    type: DYN,
+  };
+  const call: IrStmt = exprStmt({
+    loc,
+    kind: "callValue",
+    callee: closure,
+    args: [],
+    type: DYN,
+  });
+  expect(featureReachability(mod([fn("%main", [call])]), PROBES).net).toBe("dynamic");
+});

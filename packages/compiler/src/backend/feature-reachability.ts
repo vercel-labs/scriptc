@@ -37,19 +37,15 @@ export interface FeatureReachabilityOptions {
   /** Only call sites in files this accepts count: the app and its
    * dependencies, not the platform runtime. Absent scans every file. */
   includeFile?: (file: string) => boolean;
-  /** The files whose string literals may name a computed member key. A
-   * generated script wrapper carries the compiler's class plumbing, whose
-   * literals name every builtin class; the caller excludes those ranges and
-   * keeps the user's own files here. Defaults to `includeFile`. */
-  spellFile?: (file: string) => boolean;
 }
 
 /** Whether a callee/local name is a program spelling rather than the
  * compiler's class plumbing: prototype bags, class property tables and the
- * generated `%class.`/`%prototype.` locals all name every builtin class. */
+ * generated `%class.`/`%prototype.` locals all name every builtin class. A
+ * module-qualified function (`%m12.fetch`) is a program spelling. */
 function programName(name: string): boolean {
-  if (name.startsWith("%%")) return true; // a program function: %%m12.Class.method
   if (!name.startsWith("%")) return true;
+  if (/^%{1,2}m[0-9]+\./.test(name)) return true; // program/module functions
   // A generated local carries more than its leading marker: the prototype
   // bags and class property tables name every builtin class
   // (`%g.%prototype.data.%m12.HTMLMediaElement`).
@@ -71,7 +67,6 @@ export function featureReachability(
   options: FeatureReachabilityOptions = {},
 ): Record<string, FeatureReachability> {
   const includeFile = options.includeFile ?? (() => true);
-  const spellFile = options.spellFile ?? includeFile;
   const answers = new Map<string, FeatureReachability>();
   for (const probe of probes) answers.set(probe.family, "absent");
 
@@ -86,20 +81,6 @@ export function featureReachability(
     }
   };
 
-  /** Literal strings the program spells, per probe name: a computed member
-   * key can be the name only if the program spells it. Collected over the
-   * included files only, so the platform runtime's own strings do not count. */
-  const spelled = new Set<string>();
-  const collect = (expr: IrExpr): boolean => {
-    if (expr.kind === "strLit") spelled.add(expr.value);
-    return everyExprChild(expr, collect, stmtSpelling);
-  };
-  const stmtSpelling = (stmt: IrStmt): boolean => everyStmtChild(stmt, collect, stmtSpelling);
-  for (const fn of mod.functions) {
-    if (!spellFile(fn.loc.file)) continue;
-    for (const stmt of fn.body) stmtSpelling(stmt);
-  }
-
   const keyMayName = (key: IrExpr): void => {
     if (key.kind === "strLit") {
       const last = key.value;
@@ -107,12 +88,11 @@ export function featureReachability(
         if (probe.names.includes(last)) answers.set(probe.family, "reached");
       return;
     }
-    // A computed key can be a probe name the program spells somewhere; the
-    // type has to be able to carry a string at all.
+    // Any other expression is a key the build cannot see: it may be built or
+    // supplied at run time, so every family a string key could name stays.
     const kind = key.type.kind;
     if (kind !== "string" && kind !== "dyn" && kind !== "jsval" && kind !== "union") return;
-    for (const probe of probes)
-      if (probe.names.some((name) => spelled.has(name))) answers.set(probe.family, "dynamic");
+    for (const probe of probes) answers.set(probe.family, "dynamic");
   };
 
   for (const fn of mod.functions) {
@@ -137,6 +117,14 @@ export function featureReachability(
           break;
         case "varRef":
           reached(expr.localId, false);
+          break;
+        case "new":
+          reached(expr.className, false);
+          break;
+        case "closure":
+          // A function value taken by name (`const f = fetch`, a callback
+          // argument): the typed alias reaches the family indirectly.
+          reached(expr.fnName, true);
           break;
         case "libCall":
           reached(expr.fn, false);

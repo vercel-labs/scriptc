@@ -65,7 +65,7 @@ import {
   npmPackageNameOf,
   packageNameOfSpecifier,
 } from "./workspace-registry.js";
-import { lowerToIr, type LowerOptions, type LowerResult } from "./lowering/lowerer.js";
+import type { LowerOptions, LowerResult } from "./lowering/lowerer.js";
 import { lowerSharded } from "./lowering/sharded-build.js";
 import type { FrontendServices } from "./services.js";
 import type { Ladder, LadderRung } from "./npm-static-ladder.js";

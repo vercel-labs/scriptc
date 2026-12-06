@@ -17,6 +17,11 @@ function localHelper(): string {
 }
 console.log("local", neverWritten && localHelper());
 
+const outer = false;
+const middle = outer;
+const inner = middle;
+console.log("nested", inner && localHelper());
+
 // A member whose declared type is a union lowers through the union; the
 // callback's write selects the other operand at run time.
 const gate: { open: "yes" | "" } = { open: "yes" };

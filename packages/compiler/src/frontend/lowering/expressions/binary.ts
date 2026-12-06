@@ -4764,17 +4764,43 @@ function canBeNonUnitFalsy(type: ts.Type): boolean {
   return true;
 }
 
-/** Whether the literal-only checker type of `node` is only a flow narrowing,
- * not the value's own type. A `let`, `var` or parameter that something in its
- * file writes may hold another value: a closure can run between the narrowing
- * and this use (the checker keeps the narrowed type across calls). A member
- * read is the same when its DECLARED type is broader — an object's `kind`
- * narrowed to one arm can be written through another function first. In
- * both, the pair must evaluate the operand. A `const` is never written, a
- * binding nothing writes keeps its initializer's type, and a member whose
- * declared type also has only truthy (or only falsy) values selects the same
- * operand however it was written. */
+/** Whether the checker's literal-only type for `node` is only a flow
+ * narrowing rather than a value the source fixes at compile time. The fold
+ * answers one operand statically, so the operand must be a literal here: see
+ * literalValueAt. */
 function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
+  // The fold is sound only on a value that IS a compile-time literal at this
+  // point: a literal expression, or a const (or a binding nothing in its file
+  // writes) whose initializer chain reaches one. A literal-only checker type
+  // can also be a flow narrowing of a mutable binding, which a callback, an
+  // `any`-typed write or an await can have changed before the value was
+  // copied — at any depth of const copies — so any value that flows through
+  // one is not literal and the pair keeps the ordinary lowering (SC1042 when
+  // no operand representation fits).
+  return !literalValueAt(lowerer, node, new Set());
+}
+
+/** A literal expression whose runtime value the source fixes here. */
+function isLiteralAtSource(expr: ts.Expression): boolean {
+  return (
+    expr.kind === ts.SyntaxKind.TrueKeyword ||
+    expr.kind === ts.SyntaxKind.FalseKeyword ||
+    expr.kind === ts.SyntaxKind.NullKeyword ||
+    ts.isStringLiteral(expr) ||
+    ts.isNoSubstitutionTemplateLiteral(expr) ||
+    ts.isNumericLiteral(expr) ||
+    ts.isBigIntLiteral(expr)
+  );
+}
+
+/** Whether `node`'s runtime value is fixed at compile time. Type-only
+ * wrappers and a comma's left operand do not change the value; `!` of a
+ * literal is still literal. An identifier proves itself only through its
+ * initializer, and only a const or a binding its file never writes may be
+ * trusted to hold that initializer; a parameter or import has no such
+ * initializer, and a call, an await or any other expression is not a
+ * literal. */
+function literalValueAt(lowerer: Lowerer, node: ts.Expression, seen: Set<ts.Symbol>): boolean {
   let expr = node;
   for (;;) {
     if (
@@ -4787,47 +4813,103 @@ function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
       expr = expr.expression;
       continue;
     }
-    // A comma expression's value is its RIGHT operand; the left runs for its
-    // effects only, so the binding the folded value comes from is the right.
+    // A comma expression's value is its RIGHT operand; its left runs for
+    // effects only.
     if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.CommaToken) {
       expr = expr.right;
       continue;
     }
-    if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
-      expr = expr.operand;
-      continue;
-    }
     break;
   }
-  if (ts.isPropertyAccessExpression(expr)) {
-    // A member's declared type is not a guarantee: the program can write it
-    // through an untyped or `any`-typed alias, a callback, or a Proxy the
-    // checker does not follow, so a literal-only flow type is only the
-    // checker's narrowing. Only a binding that is a const or provably never
-    // written folds (an optional read can be absent at run time anyway).
+  if (isLiteralAtSource(expr)) return true;
+  // `undefined`, `NaN` and `Infinity` are non-writable globals: their value
+  // is a literal of the language, and a local shadow resolves to its own
+  // symbol (isStdlibGlobal answers false there).
+  if (
+    ts.isIdentifier(expr) &&
+    (lowerer.isStdlibGlobal(expr, "undefined") ||
+      lowerer.isStdlibGlobal(expr, "NaN") ||
+      lowerer.isStdlibGlobal(expr, "Infinity"))
+  )
     return true;
-  }
-  // An element read's declared element type is not resolved here, so a
-  // narrowed literal it selected is not trusted.
-  if (ts.isElementAccessExpression(expr)) return true;
+  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken)
+    return literalValueAt(lowerer, expr.operand, seen);
+  // A value the source produces HERE as a reference (a call's result, `new`,
+  // an object/array/function literal) is always truthy and cannot have been
+  // narrowed earlier; its contents may change, its truthiness cannot.
+  if (producesReferenceValue(lowerer, expr)) return true;
+  // A nested logical pair whose operands are both literal-valued (or fresh
+  // references) answers one of them, so its own value is literal too: the
+  // chain `(alwaysTrue && one && text) || "unused"` is fixed at the use.
+  if (
+    ts.isBinaryExpression(expr) &&
+    (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+      expr.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+      expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+  )
+    return (
+      literalValueAt(lowerer, expr.left, new Set(seen)) &&
+      literalValueAt(lowerer, expr.right, new Set(seen))
+    );
   if (!ts.isIdentifier(expr)) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(expr);
   const declaration = symbol?.valueDeclaration;
-  if (symbol === undefined || declaration === undefined) return true;
-  // A parameter's value comes from the caller, and an import's from another
-  // module: a file-local write scan cannot prove either away, and a caller
-  // can pass an out-of-type value through `any`. Only a variable the file
-  // itself initializes is a candidate.
-  if (!ts.isVariableDeclaration(declaration)) return true;
+  if (symbol === undefined || declaration === undefined) return false;
+  // A parameter's value comes from the caller and an import's from another
+  // module: neither has a literal initializer here.
+  if (!ts.isVariableDeclaration(declaration)) return false;
+  if (seen.has(symbol)) return false;
+  seen.add(symbol);
   const list = declaration.parent;
-  if (ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0) return false;
-  // A binding nothing writes keeps its initializer's type.
-  if (bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration)) return false;
-  // A mutable binding's DECLARED type is not a guarantee either: JavaScript
-  // can write it through an untyped alias the checker does not follow
-  // (`(x as any) = "v"`), so a literal-only flow type is only its current
-  // narrowing. Only consts and bindings nothing writes fold.
-  return true;
+  const isConst = ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+  // A binding the file writes can hold another value by the time the copy
+  // runs, whatever its initializer says.
+  if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration))
+    return false;
+  if (declaration.initializer === undefined) return false;
+  return (
+    literalValueAt(lowerer, declaration.initializer, seen) ||
+    producesReferenceValue(lowerer, declaration.initializer)
+  );
+}
+
+/** Whether `expr` produces a reference value (object, array, function, map,
+ * set, promise, generator, bytes or record) at the point it runs: a call, a
+ * `new`, or a fresh object/array/function/class literal. Such a value is
+ * truthy whatever its contents do afterwards, and it is not a flow narrowing
+ * of a mutable binding. */
+function producesReferenceValue(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (
+    !(
+      ts.isCallExpression(e) ||
+      ts.isNewExpression(e) ||
+      ts.isObjectLiteralExpression(e) ||
+      ts.isArrayLiteralExpression(e) ||
+      ts.isFunctionExpression(e) ||
+      ts.isArrowFunction(e) ||
+      ts.isClassExpression(e)
+    )
+  )
+    return false;
+  const type = lowerer.mapTypeOf(lowerer.typeOf(e));
+  if (type === null) return false;
+  switch (type.kind) {
+    case "object":
+    case "array":
+    case "func":
+    case "classval":
+    case "record":
+    case "map":
+    case "set":
+    case "promise":
+    case "generator":
+    case "bytes":
+      return true;
+    default:
+      return false;
+  }
 }
 
 /** Whether EVERY value the checker gives `type` is truthy: `true`, a

@@ -90,6 +90,92 @@ console.log((side(), ok) && check());
   expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
 });
 
+test("a const copy of a callback-mutated binding does not fold", async () => {
+  const result = await compileSource(`
+let ok = false;
+const state = {
+  arm(): number {
+    ok = true;
+    return 0;
+  },
+};
+function check(): string {
+  console.log("check ran");
+  return "yes";
+}
+state.arm();
+const copy = ok;
+console.log(copy && check());
+`);
+  // The const holds the runtime value the callback wrote (true), whatever
+  // its literal flow/declared type says; only a literal initializer may fold.
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
+});
+
+test("nested const copies of a callback-mutated binding do not fold", async () => {
+  const result = await compileSource(`
+let ok = false;
+const state = {
+  arm(): number {
+    ok = true;
+    return 0;
+  },
+};
+function check(): string {
+  console.log("check ran");
+  return "yes";
+}
+state.arm();
+const first = ok;
+const second = first;
+const third = second;
+console.log(third && check());
+`);
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
+});
+
+test("nested const copies of a literal still fold", async () => {
+  const result = await compileSource(`
+const first = false;
+const second = first;
+const third = second;
+function check(): string {
+  console.log("check ran");
+  return "yes";
+}
+console.log(third && check());
+`);
+  expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+});
+
+test("an await between the narrowing and the copy does not fold", async () => {
+  const result = await compileSource(`
+let ok: false = false;
+const state = {
+  arm(): number {
+    ok = true as any;
+    return 0;
+  },
+};
+function check(): string {
+  console.log("check ran");
+  return "yes";
+}
+async function run(): Promise<void> {
+  state.arm();
+  const copy = await Promise.resolve(ok);
+  console.log(copy && check());
+}
+void run();
+`);
+  // The awaited value comes from a binding a callback wrote before the copy;
+  // the initializer is not a literal.
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.map((d) => d.code)).toContain("SC1042");
+});
+
 test("a declared all-falsy type lowers through its union", async () => {
   const result = await compileSource(`
 let missing: null | undefined = null;

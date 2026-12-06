@@ -785,8 +785,12 @@ test.skipIf(process.platform !== "linux")(
       }),
     });
     vi.mocked(partitionNativeObject).mockImplementation((options) => {
-      for (const path of options.outputPaths)
-        writeFileSync(path, "define i32 @part() {\nentry:\n  ret i32 0\n}\n");
+      // Distinct text per partition, as the real partitioner emits; identical
+      // partitions share an object-cache key and a build with fewer workers
+      // than partitions could reuse one within the first build.
+      options.outputPaths.forEach((path, index) =>
+        writeFileSync(path, `define i32 @part${index}() {\nentry:\n  ret i32 ${index}\n}\n`),
+      );
       return options.outputPaths.map(() => 16);
     });
     vi.mocked(runNativeToolAsync).mockImplementation(async (_executable, args) => {
@@ -834,6 +838,13 @@ test.skipIf(process.platform !== "linux")(
     vi.mocked(runNativeToolAsync).mockClear();
     expect(await compiler.compile(entry, options)).toMatchObject({ ok: true, binaryPath: output });
     expect(runNativeToolAsync).not.toHaveBeenCalled();
+    // A compiler-option environment variable is part of the key: a build
+    // under another toolchain posture must not reuse these objects.
+    vi.mocked(runNativeToolAsync).mockClear();
+    vi.stubEnv("CPATH", join(directory, "include"));
+    expect(await compiler.compile(entry, options)).toMatchObject({ ok: true, binaryPath: output });
+    expect(runNativeToolAsync).toHaveBeenCalledTimes(partition.outputPaths.length);
+    vi.unstubAllEnvs();
     // The linker receives every partition, not a single whole-module object.
     const link = vi
       .mocked(execFileSync)

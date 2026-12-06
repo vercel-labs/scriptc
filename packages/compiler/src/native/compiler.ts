@@ -93,6 +93,11 @@ import { unitsModeValue } from "../units/mode.js";
 import { usesLoweredProgram } from "../executable/lowered.js";
 import { readUnchangedBuild, recordUnchangedBuild, unchangedBuildKey } from "./unchanged.js";
 import { buildSanitizedRuntime, sanitizerDriver, sanitizerFlags } from "./sanitizer.js";
+import { resolvedTool } from "../backend/native/tool-identity.js";
+import {
+  toolchainEnvironmentCachePolicy,
+  toolchainEnvironmentFingerprint,
+} from "../backend/toolchain-environment.js";
 import { inputsWithoutLld, lldLinkerArgs } from "../backend/lld.js";
 import {
   hugeTextLinkerArgs,
@@ -560,33 +565,36 @@ export class NativeCompiler {
     } catch {
       driverIdentity = driver;
     }
-    // Everything besides a partition's own bytes that decides its object.
+    // Everything besides a partition's own bytes that decides its object:
+    // the driver's own bytes (a wrapper can change without its --version
+    // changing), every environment variable the driver reads, the flags and
+    // the target. A header, SDK or clang config file behind a stable path can
+    // still change an object in place, so the toolchain posture that disables
+    // other runtime-object reuse disables this cache too.
+    let driverPath = driver;
+    let driverContent: string | null = null;
+    try {
+      const resolved = await resolvedTool(driver);
+      if (resolved !== null) {
+        driverPath = resolved.canonicalPath;
+        driverContent = contentDigest(readFileSync(resolved.canonicalPath));
+      }
+    } catch {
+      // An unreadable driver still keys by its spelling and version.
+    }
     const salt = contentDigest(
       JSON.stringify({
-        schema: 1,
-        driver,
+        schema: 2,
+        driver: { spelling: driver, path: driverPath, content: driverContent },
         driverIdentity,
         target: toolchain.target,
         optimization,
         flags,
-        // What can change the driver's result without changing its --version;
-        // the runner image's own variables stay out so the cache survives an
-        // ordinary push.
-        environment: [
-          "PATH",
-          "SDKROOT",
-          "MACOSX_DEPLOYMENT_TARGET",
-          "CPATH",
-          "C_INCLUDE_PATH",
-          "CPLUS_INCLUDE_PATH",
-          "LIBRARY_PATH",
-          "CFLAGS",
-          "CXXFLAGS",
-          "LDFLAGS",
-        ].map((name) => [name, process.env[name] ?? null]),
+        environment: toolchainEnvironmentFingerprint(),
       }),
     );
-    const cache = this.cache;
+    const cache =
+      this.cache !== null && toolchainEnvironmentCachePolicy().runtimeObjects ? this.cache : null;
     let next = 0;
     const worker = async (): Promise<void> => {
       for (;;) {

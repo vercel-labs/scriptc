@@ -151,6 +151,16 @@ function preValidatedLiteral(node: ts.Expression): boolean {
 
 const HINT = "convert the URL first: fileURLToPath(url) from node:url";
 
+function dynPathOptionsPrevalidated(
+  args: readonly ts.Expression[],
+  member: string,
+  row: FsPathRow,
+): boolean {
+  if (row.pathsFirst) return true;
+  const data = /^(writeFile|appendFile)(Sync)?$/.test(member) ? 1 : -1;
+  return args.every((arg, i) => row.paths.includes(i) || i === data || preValidatedLiteral(arg));
+}
+
 /** SC2020 for an argument Node validates before the paths that is neither
  * absent nor a literal passing that validation, other than a string
  * readFileSync encoding (returned: it is checked before the conversion).
@@ -284,10 +294,13 @@ export function lowerFallibleFsUrlCall(
   // answers, so an invalid value rejects the promise exactly like a URL
   // that converts no file path. TypeScript sources keep the checked cast.
   const dyns =
-    isJsSourceFile(ts.getSourceFileOfNode(call)) && bi.module === "fs/promises"
+    isJsSourceFile(ts.getSourceFileOfNode(call)) &&
+    bi.module === "fs/promises" &&
+    dynPathOptionsPrevalidated(args, bi.member, row)
       ? row.paths.filter((i) => {
           const arg = args[i];
           if (arg === undefined || urls.includes(i)) return false;
+          if (row.paths.some((j) => j < i && args[j] !== undefined)) return false;
           const type = lowerer.mapTypeOf(lowerer.typeOf(arg));
           if (type?.kind === "string" || type?.kind === "url") return false;
           return (

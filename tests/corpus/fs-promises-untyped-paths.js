@@ -3,7 +3,7 @@
 // Uint8Array reads the file it names, and any other value rejects the
 // promise with Node's ERR_INVALID_ARG_TYPE — nothing throws synchronously,
 // and a later argument's effects still run before the validation.
-import { readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -26,6 +26,11 @@ async function attempt(label, thunk) {
 }
 
 await attempt("string", () => readFile(asUntyped(file), "utf8"));
+const encoding = "utf8";
+await attempt("encoding-binding", () => readFile(asUntyped(file), encoding));
+const copy = join(dir, "copy.txt");
+await copyFile(file, asUntyped(copy));
+console.log("copy-string", await readFile(copy, encoding));
 await attempt("url", () => readFile(asUntyped(pathToFileURL(file)), "utf8"));
 await attempt("bytes", () => readFile(asUntyped(new Uint8Array(Buffer.from(file))), "utf8"));
 await attempt("number", () => readFile(asUntyped(123), "utf8"));

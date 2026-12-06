@@ -746,8 +746,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     // A chunk updates its caller initializer's frame instead of pushing
     // one. Position stores are live whenever the caller's frame carries
     // positions, whether as text (a dev build) or as numeric call sites.
-    emitter.framePositions = positions;
-    emitter.frameActive = positions !== null || emitter.stackPositions;
+    // WASI initializers keep no source frames and pass a null placeholder.
+    emitter.framePositions = emitter.wasi ? null : positions;
+    emitter.frameActive = !emitter.wasi && (positions !== null || emitter.stackPositions);
   }
   if (emitter.stackChecks?.has(fn.name)) emitter.emitStackCheck();
   if (emitter.workerEntryPolls?.has(fn.name)) emitter.emitPendingCheck(undefined, true);

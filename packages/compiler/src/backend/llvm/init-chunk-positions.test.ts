@@ -91,3 +91,19 @@ test("a capture-free initializer keeps the frame its pure chunks write", () => {
   expect(init).toContain("%source_frame = alloca");
   expect(llvm).toContain("call void @sc_f__x25_init_0_x25_chunk0(ptr %source_frame)");
 });
+
+test("a WASI initializer chunk does not write a null caller frame", () => {
+  const llvm = emitLlvmModule(module(), {
+    wasi: true,
+    debugSources: new Map([[file, source]]),
+    positionSources: new Map([[file, source]]),
+    sanitizeAttributes: false,
+  });
+  const chunk =
+    /define internal void @sc_f__x25_init_0_x25_chunk0\(ptr %caller_source_frame\)[\s\S]*?\n}/.exec(
+      llvm,
+    )?.[0];
+  expect(chunk).toBeDefined();
+  expect(chunk).not.toContain("ptr %caller_source_frame, i32");
+  expect(llvm).toContain("call void @sc_f__x25_init_0_x25_chunk0(ptr null)");
+});

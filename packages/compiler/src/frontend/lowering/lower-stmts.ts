@@ -15070,12 +15070,30 @@ function lowerAssignTargetInto(
       }
       if (shape?.indexValue !== undefined) {
         // An index-signature key (`for (dict["k"] of xs)`): the same keyed
-        // write `dict["k"] = v` makes, through the overflow entry.
+        // write `dict["k"] = v` makes, through the overflow entry. A
+        // LITERAL key naming no declared field can only hit the overflow,
+        // so no collision with a declared field is validated; a runtime
+        // key may name any field, so every field must be able to take the
+        // index signature's value (the same gate the plain keyed write
+        // makes, and a fence rather than an IR the validator rejects).
+        const folded = lowerer.foldedStringKeyOf(t.argumentExpression);
+        const overflowOnly = folded !== null;
+        const writable =
+          overflowOnly ||
+          (shape.indexValue.kind === "dyn"
+            ? shape.fields.every((f) => lowerer.dynConvertible(f.type))
+            : shape.fields.every((f) => typeEquals(f.type, shape.indexValue!)));
+        if (!writable) {
+          lowerer.unsupported(
+            "SC1090",
+            t,
+            `dynamic keyed writes to '${lowerer.fmt(recvT)}' (a declared field's type cannot take the index signature's value at runtime)`,
+          );
+        }
         const obj = lowerer.lowerExpr(t.expression);
         if (obj.type.kind === "record") {
           const recv = lowerer.declareHiddenLocal("%dtRecv", obj.type);
           out.push({ kind: "varDecl", localId: recv.id, init: obj, loc });
-          const folded = lowerer.foldedStringKeyOf(t.argumentExpression);
           let key: IrExpr;
           if (folded !== null) {
             key = { kind: "strLit", value: folded, type: STRING, loc };
@@ -15096,6 +15114,7 @@ function lowerAssignTargetInto(
             shapeId: recvT.shapeId,
             key,
             value,
+            ...(overflowOnly ? { overflowOnly: true as const } : {}),
             loc,
           });
           return;
@@ -17243,6 +17262,13 @@ function lowerForOfClassIterator(
         },
         loc,
       },
+      // The iterator is open from the moment next() yields a value: Node's
+      // IteratorClose runs return() when the loop head's own work throws —
+      // a setter the assignment target calls, a computed key, a
+      // destructuring target — so the close flag must be clear before the
+      // target is written, not after. (A next() that throws keeps it set:
+      // there is no open iterator to close then.)
+      ...setDone(false),
       ...(varTarget
         ? [
             {
@@ -17255,7 +17281,6 @@ function lowerForOfClassIterator(
         : exprWrites
           ? exprWrites(xRef)
           : []),
-      ...setDone(false),
       // A destructuring loop variable binds from the value just read, in
       // the body's own control flow: an abrupt completion there (a trapping
       // position read, a throwing default) closes the iterator like the

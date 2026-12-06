@@ -22,7 +22,7 @@ import {
   type ClassInfo,
 } from "./lower-classes.js";
 import { classPrototypeData } from "./class-prototypes.js";
-import { classSymbolKeyOf, type ClassSymbolKey } from "./symbol-fields.js";
+import { classSymbolKeyOf, symbolIdentityValue, type ClassSymbolKey } from "./symbol-fields.js";
 import {
   reflectedClassStaticMethodValueForTable,
   staticTableMemberRefused,
@@ -85,8 +85,7 @@ export function staticSymbolKeyValue(
   key: ClassSymbolKey,
   loc: SrcLoc,
 ): IrExpr | null {
-  const global = lowerer.globalsBySymbol.get(key.identity) ?? lowerer.globalsBySymbol.get(key.sym);
-  return global ? varRef(global.id, global.type, loc) : null;
+  return symbolIdentityValue(lowerer, key.identity, loc);
 }
 
 export function stableSymbolValue(

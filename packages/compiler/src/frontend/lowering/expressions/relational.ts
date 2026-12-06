@@ -86,7 +86,6 @@ import {
   staticReceiverClass,
   hasOwnStatic,
 } from "../lower-classes.js";
-import { classSymbolKeyOf } from "../symbol-fields.js";
 import { classInstanceOf } from "../class-dynamic-dispatch.js";
 import { InternalCompilerError } from "../../../errors.js";
 import { tryLowerExpression } from "./try-lower-expression.js";

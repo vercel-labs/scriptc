@@ -4,7 +4,7 @@
 // files until the main thread's listen loop finishes.
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import * as http from "node:http";
-import { statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +18,9 @@ if (!isMainThread) {
   Atomics.store(started, 0, 1);
   while (Atomics.load(flag, 0) === 0) {
     const file = join(dir, `${base}-f${created}`);
-    writeFileSync(file, "x", { mode: 0o666 });
+    // Exclusive create: a name planted ahead of the write is an error, not a
+    // file to truncate.
+    writeFileSync(file, "x", { mode: 0o666, flag: "wx" });
     if ((statSync(file).mode & 0o777) !== 0o644) wrong += 1;
     unlinkSync(file);
     created += 1;
@@ -26,8 +28,10 @@ if (!isMainThread) {
   parentPort!.postMessage({ created, wrong });
 } else {
   process.umask(0o022);
-  const dir = tmpdir();
-  const base = `scriptc-listen-workers-${process.pid}`;
+  // A private directory: the fixture's files and sockets never share the
+  // temp directory with anything another user can plant.
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-listen-workers-"));
+  const base = "race";
   const signal = new SharedArrayBuffer(4);
   const flag = new Int32Array(signal);
   const startedSignal = new SharedArrayBuffer(4);
@@ -66,4 +70,5 @@ if (!isMainThread) {
   const result = await report;
   console.log("worker files", result.wrong === 0 ? "all 644" : `${result.wrong} wrong`);
   console.log("worker created at least", result.created > 0 ? "one file" : "nothing");
+  rmSync(dir, { recursive: true, force: true });
 }

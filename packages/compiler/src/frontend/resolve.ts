@@ -329,6 +329,20 @@ export function projectDtsRuntimeSibling(path: string): string | null {
   return null;
 }
 
+/** The declaration a project runtime file answers to (`lib.js` ->
+ * `lib.d.ts`): the same-stem declaration whose runtime sibling this file
+ * is under the project realm rule. Null for a runtime file with no such
+ * declaration (or one outside the program's realm). */
+export function projectDeclarationSiblingOf(runtimePath: string): string | null {
+  for (const [declaration, runtime] of DTS_RUNTIME_SIBLINGS) {
+    if (!runtimePath.endsWith(runtime)) continue;
+    const candidate = runtimePath.slice(0, -runtime.length) + declaration;
+    if (!isFile(candidate)) return null;
+    return projectDtsRuntimeSibling(candidate) !== null ? normalizeResolvedPath(candidate) : null;
+  }
+  return null;
+}
+
 /** Active tsconfig `paths` mappings for the program being compiled. The
  * targets are absolute: program.ts resolves them against the real config's
  * baseUrl/config directory before handing the same map to tsgo's synthesized
@@ -1081,13 +1095,31 @@ export function resolveBareModule(
   };
 
   const resolveFrom = (from: string): BareResolution | null => {
-    if (mode === "types-only" || byPath) return passOnce("types", from);
+    if (mode === "types-only" || byPath) {
+      const types = passOnce("types", from);
+      if (types !== null || byPath) return types;
+      // A package whose exports map names no types condition answers the
+      // types pass with nothing; its runtime file is what the declarations
+      // BESIDE it type, so the types-only query falls through to that file
+      // only when a same-stem declaration exists (withSiblingTypes below
+      // takes it). Any other package keeps the types pass's refusal.
+      const js = passOnce("js", from);
+      return js !== null && siblingDeclarationFor(js.typesFile) !== null ? js : null;
+    }
     if (mode === "runtime-source") return passOnce("source", from);
     if (mode === "runtime-js") return passOnce("js", from);
     return npmStatic ? passOnce("js", from) : (passOnce("types", from) ?? passOnce("js", from));
   };
   const answer = resolveFrom(fromFile);
-  if (answer !== null) return answer;
+  if (answer !== null) {
+    // The sibling declaration is a TYPES answer. A default-mode query for an
+    // opted-in (--npm-static) package answers its runtime JavaScript, which
+    // the program compiles: that answer is never rewritten to a declaration,
+    // or the runtime entry never joins the compiled program.
+    const takesTypes =
+      mode !== "js-only" && !runtimeImport && !byPath && !(npmStatic && mode === undefined);
+    return takesTypes ? withSiblingTypes(answer) : answer;
+  }
   // --provenance-sources: a mapped source lives inside its attested source
   // tree, which has no installed node_modules. The published packages it
   // imports are the APP's installs — the realm the declaration mapping
@@ -1099,6 +1131,30 @@ export function resolveBareModule(
   if (!provenancePublishedSpecifier(specifier)) return null;
   if (!isProvenanceSourceFile(fromFile)) return null;
   return resolveFrom(realm);
+}
+
+/** A package whose "exports" map has no "types" condition answers a
+ * types-first query with its runtime file (index.mjs); the declarations it
+ * ships live beside it (index.d.ts at the same stem), which is where
+ * TypeScript's own declaration lookup looks for a resolved JS file. Only a
+ * same-stem sibling is taken, so a package without declarations keeps its
+ * refusal. */
+/** The declaration beside a runtime file (`index.mjs` -> `index.d.ts`), or
+ * null when the package ships none at that stem. */
+function siblingDeclarationFor(runtimeFile: string): string | null {
+  if (/\.d\.(ts|mts|cts)$/.test(runtimeFile)) return null;
+  const stem = runtimeFile.replace(/\.(mjs|cjs|js|tsx?|mts|cts)$/, "");
+  if (stem === runtimeFile) return null;
+  for (const ext of [".d.ts", ".d.mts", ".d.cts"]) {
+    const candidate = stem + ext;
+    if (isFile(candidate)) return normalizeResolvedPath(candidate);
+  }
+  return null;
+}
+
+function withSiblingTypes(r: BareResolution): BareResolution {
+  const sibling = siblingDeclarationFor(r.typesFile);
+  return sibling !== null ? { ...r, typesFile: sibling } : r;
 }
 
 /** A name under one of a project's `typeRoots`. tsc resolves the name under

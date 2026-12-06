@@ -99,7 +99,7 @@ test("CI checks the committed profile in a build that keeps the committed layout
   ) as {
     jobs: Record<string, { if?: string; steps: { run?: string; env?: Record<string, string> }[] }>;
   };
-  const job = workflow.jobs.native_profile!;
+  const job = workflow.jobs.native_compiler!;
   expect(job.if).toContain("needs.lanes.outputs.profile == 'true'");
   // The build runs through the self-compile budget, which runs the script
   // `pnpm build:native-compiler` runs and judges the build's own cost.
@@ -119,7 +119,7 @@ test("CI checks the committed profile in a build that keeps the committed layout
   expect(build.env).toEqual({ SCRIPTC_NATIVE_PROFILE_CHECK: "1" });
 });
 
-test("the nightly profile refresh collects a profile on main and opens a pull request", () => {
+test("the nightly profile refresh collects a layout and a profile on canary and opens a pull request", () => {
   const workflow = load(
     readFileSync(new URL("../../.github/workflows/profile-refresh.yml", import.meta.url), "utf8"),
   ) as {
@@ -131,12 +131,18 @@ test("the nightly profile refresh collects a profile on main and opens a pull re
   expect(workflow.on.schedule.map((entry) => entry.cron)).toEqual(["43 8 * * *"]);
   expect("workflow_dispatch" in workflow.on).toBe(true);
   const steps = workflow.jobs.refresh.steps;
+  const layout = steps.find((step) => step.run?.includes("scripts/refresh-cli-layout.mjs"))!;
+  expect(layout).toBeDefined();
   const collect = steps.find((step) => step.run?.includes("scripts/refresh-cli-profile.mjs"))!;
   expect(collect.run).toContain("--context-sensitive");
-  // The profile must be collected with the committed layout: a profile
-  // collected with a fresh one would describe partitions builds on main do
-  // not use, and the check would fail on it.
-  expect(collect.env).toBeUndefined();
+  // The layout is collected first, and the profile is collected with it: a
+  // profile describes functions partitioned as its own build's layout puts
+  // them, so a profile collected with a different layout matches fewer of the
+  // functions builds on canary compile.
+  expect(steps.indexOf(layout)).toBeLessThan(steps.indexOf(collect));
+  expect(collect.env).toEqual({
+    SCRIPTC_NATIVE_LAYOUT: "${{ runner.temp }}/cli-profile/cli.layout.gz",
+  });
   const build = steps.find((step) => step.run?.includes("pnpm build:native-compiler"))!;
   // The build writes the record beside the profile it verified, and the pull
   // request commits both, so a later build can tell how much of the profile
@@ -158,6 +164,8 @@ test("the nightly profile refresh collects a profile on main and opens a pull re
   const open = steps.find((step) => step.run?.includes("gh pr create"))!;
   expect(open.run).toContain("createCommitOnBranch");
   expect(open.run).toContain(".commit.verification.verified");
+  // The commit carries the layout with the profile and its record.
+  expect(open.run).toContain("cli.layout.gz");
   expect(open.run).not.toMatch(/\bgit (commit|push)\b/);
   expect(open.run!.indexOf(".commit.verification.verified")).toBeLessThan(
     open.run!.indexOf("--method PATCH"),

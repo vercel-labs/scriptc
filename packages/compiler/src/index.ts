@@ -105,6 +105,8 @@ import {
   type NativeArtifactDependency,
 } from "./backend/native-toolchain.js";
 import { buildCacheRoot, prepareBuildCacheRoot, pruneBuildCache } from "./backend/build-cache.js";
+import { finishObservedUnits } from "./units/finalize.js";
+import { unitsModeRefusal, unitsModeValue } from "./units/mode.js";
 import {
   CcCompileError,
   compileExternalC,
@@ -571,6 +573,26 @@ function clearCompileSessionCaches(): void {
   clearFenceEvalCaches();
 }
 
+/** Whether this build sets SCRIPTC_UNITS at all (a refused value still takes
+ * the full path, so its refusal is the one diagnostic). */
+function unitsObserving(): boolean {
+  const raw = unitsModeValue();
+  return raw !== undefined && raw !== "";
+}
+
+/** SCRIPTC_UNITS' gate: separate compilation is a development-build feature,
+ * and only M0's observe mode exists. A refused build reports one diagnostic
+ * before any load, so it costs nothing. */
+function unitsOptionRefusal(entryPath: string, opts: CompileRequestOptions): CompileFailure | null {
+  const refusal = unitsModeRefusal(opts.optimization);
+  if (refusal === null) return null;
+  return {
+    ok: false,
+    diagnostics: [nativeCodegenDiag("SC3002", refusal.message, entryPath, refusal.hint)],
+    sourceTexts: new Map(),
+  };
+}
+
 export function compile(
   entryPath: string,
   opts: CompileSourceOptions,
@@ -584,6 +606,8 @@ export async function compile(
   entryPath: string,
   opts: CompileRequestOptions,
 ): Promise<CompileRequestResult> {
+  const unitsRefusal = unitsOptionRefusal(entryPath, opts);
+  if (unitsRefusal !== null) return unitsRefusal;
   clearCompileSessionCaches();
   // `shapeOverlay` reaches the frontend (and its child process) through
   // the environment the overlay reads.
@@ -718,7 +742,12 @@ function executableNativeFeatures(
   const features = {
     backend,
     ...optimizationField(optimization),
-    ...executableLinkFeatures(mod, largePages, carriesDebugSources(optimization, strip)),
+    ...executableLinkFeatures(
+      mod,
+      largePages,
+      carriesDebugSources(optimization, strip),
+      nativeCodegenTarget()?.objectFormat === "coff",
+    ),
   };
   // The executable cache record spells every boolean key (BOOLEAN_NATIVE_KEYS
   // in executable-cache.ts), and mutableBuffers is optional in the link
@@ -1327,6 +1356,8 @@ async function prepareExecutableInput(
     frontend,
   );
   if (!prepared.ok) return prepared;
+  if (prepared.unitObservation !== undefined)
+    await finishObservedUnits(prepared.unitObservation, opts, ffi, buildPlatform);
   const { mod, sourceTexts } = prepared;
   // The island steps (executable/islands.ts): the libnode record, the
   // deferral probe and the module tree.
@@ -2301,8 +2332,13 @@ async function compileTracked(
   }
   // A cache hit emits no module, so it would write no representation report,
   // and it runs no frontend, so it would write or read no lowered program.
+  // SCRIPTC_UNITS=observe reports from a lowering a hit would skip, so it
+  // never reads the cache (it still writes its own unit store entries).
   const cachedHit =
-    earlyCacheOptions === null || representationReportPath() !== null || usesLoweredProgram(opts)
+    earlyCacheOptions === null ||
+    representationReportPath() !== null ||
+    usesLoweredProgram(opts) ||
+    unitsObserving()
       ? null
       : await readEarlyExecutableCache(cacheRoot, earlyCacheOptions);
   // A --libnode=beside build that calls into Node places its island modules
@@ -2699,6 +2735,15 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   if (features.dynBuffer) out.dynBuffer = true;
   if (features.dynTier) out.dynTier = true;
   if (features.hostAbsentGlobals) out.hostAbsentGlobals = true;
+  // A checked cast of a dynamic value calls the adoption unit, and an
+  // instanceof on one reads the prototype unit. The archive must carry
+  // both or the embedder's link fails on the symbols.
+  if (features.declAdopt) out.declAdopt = true;
+  if (features.classTestPrototype) out.classTestPrototype = true;
+  // assert.ifError's inspect table: the archive compiles the
+  // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and its initializer calls
+  // scr_inspect_install(), without a constructor.
+  if (features.assertIfErrorDyn) out.assertIfErrorDyn = true;
   if (mod.lib?.identity !== undefined) out.buildId = mod.lib.identity.buildId;
   return out;
 }
@@ -2802,6 +2847,17 @@ async function compileLibraryNative(
   if (features.dynBuffer === true) archiveOptions.dynBuffer = true;
   if (features.dynTier === true) archiveOptions.dynTier = true;
   if (features.hostAbsentGlobals === true) archiveOptions.hostAbsentGlobals = true;
+  // A library whose program can call assert.ifError with a non-Error value
+  // compiles the SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and calls
+  // scr_inspect_install from its initializer (libraryNativeFeatures); the
+  // archive must carry the same flag or the installer is not defined for an
+  // embedder to link.
+  if (features.assertIfErrorDyn === true) archiveOptions.assertIfErrorDyn = true;
+  // A dynamic record cast adopts through scr_decl_adopt.c and an instanceof
+  // on a checked-dynamic value walks scr_dyn_class_test.c; the archive must
+  // carry both units or the embedder's link fails on the symbols.
+  if (features.declAdopt === true) archiveOptions.declAdopt = true;
+  if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);

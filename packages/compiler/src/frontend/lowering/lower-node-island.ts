@@ -28,6 +28,7 @@ import { isRelativeSpecifier } from "../workspace-registry.js";
 import type { NodeApiMember } from "../node-api-import.js";
 import { PoisonError, newFnCtx, type Lowerer } from "./lowerer.js";
 import { exactClassCrossing } from "./exact-class.js";
+import { constructedDynValue } from "./constructor-returns.js";
 import { findMethodOn, genericOverrideBelow } from "./lower-classes.js";
 import { isOptionalChainTail } from "./expressions/optional-chains.js";
 import {
@@ -1341,10 +1342,27 @@ function programClassInstance(type: ts.Type): boolean {
   );
 }
 
-/** An array whose elements are copied values or such arrays. */
+/** An array whose elements are copied values or such arrays. A tuple is a
+ * plain JS array at run time (`[1, "a"]`), so its positional fields answer
+ * the same test, and a field with no static representation (a function typed
+ * through a callable interface, `Dispatch<SetStateAction<S>>`) crosses as
+ * the island's handle, the value a dyn slot already holds. */
 function copiedArrayType(lowerer: Lowerer, t: IrType): boolean {
-  if (t.kind !== "array") return false;
-  return copiedType(lowerer, t.elem) || copiedArrayType(lowerer, t.elem);
+  if (t.kind === "array") return copiedType(lowerer, t.elem) || copiedArrayType(lowerer, t.elem);
+  if (t.kind === "record") {
+    const shape = lowerer.shapes.get(t.shapeId);
+    return (
+      shape?.tuple === true &&
+      shape.fields.every(
+        (f) =>
+          copiedType(lowerer, f.type) ||
+          copiedArrayType(lowerer, f.type) ||
+          f.type.kind === "func" ||
+          f.type.kind === "dyn",
+      )
+    );
+  }
+  return false;
 }
 
 /** An array of copied values, or a union of one with null and/or
@@ -2238,10 +2256,10 @@ function classMethodsBuilderOf(
 export function classMethodsBuilder(
   lowerer: Lowerer,
   decl: ts.ClassLikeDeclaration,
-  ident: ts.Identifier,
+  blame: ts.Node,
   loc: SrcLoc,
 ): IrExpr | null {
-  return classMethodsBuilderOf(lowerer, lowerer.classNamer(decl), ident, loc);
+  return classMethodsBuilderOf(lowerer, lowerer.classNamer(decl), blame, loc);
 }
 
 /** NI-6: `new C(...)` from island code for the class a shared module
@@ -2271,24 +2289,24 @@ export function classConstructHelper(
     lowerer.noteEdge(`%${className}.constructor`);
     const params = shapes.map((s, i) => ({ localId: `p${i}`, name: `p${i}`, type: s.type }));
     const objectType: IrType = { kind: "object", className };
+    const instance: IrExpr = {
+      kind: "new",
+      className,
+      args: params.map((p) => varRef(p.localId, p.type, loc)),
+      type: objectType,
+      loc,
+    };
+    // The island gets what Node's `new C(...)` answers: a JavaScript
+    // constructor that returns an object replaces the receiver, so the
+    // construction runs the class's return-slot completion
+    // (constructedDynValue) instead of handing over the raw instance.
+    const result = constructedDynValue(lowerer, info, instance);
     lowerer.liftedFns.push({
       name,
       params,
-      returnType: objectType,
+      returnType: DYN,
       locals: params.map((p) => ({ id: p.localId, name: p.name, type: p.type, mutable: false })),
-      body: [
-        {
-          kind: "return",
-          value: {
-            kind: "new",
-            className,
-            args: params.map((p) => varRef(p.localId, p.type, loc)),
-            type: objectType,
-            loc,
-          },
-          loc,
-        },
-      ],
+      body: [{ kind: "return", value: result, loc }],
       loc,
     });
   }
@@ -2296,7 +2314,7 @@ export function classConstructHelper(
     kind: "closure",
     fnName: name,
     captures: [],
-    type: funcTypeFromParamShapes(shapes, { kind: "object", className }),
+    type: funcTypeFromParamShapes(shapes, DYN),
     loc,
   };
   return lowerer.coerceToExpected(closure, DYN);

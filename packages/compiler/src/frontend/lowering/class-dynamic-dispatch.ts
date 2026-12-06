@@ -1,11 +1,19 @@
 import { primitiveConstructorOr } from "./lower-exprs.js";
-import { TO_STRING_TAG_FIELD, wellKnownSymbolOfField } from "./symbol-fields.js";
+import {
+  TO_STRING_TAG_FIELD,
+  registeredSymbolDescriptionOf,
+  symbolIdentityValue,
+  type ClassSymbolIdentity,
+  wellKnownSymbolOfField,
+} from "./symbol-fields.js";
 import { InternalCompilerError } from "../../errors.js";
 import { dynUndefinedExpr, helperLoc, nodeThrowExpr, numLit, varRef } from "../../ir/build.js";
 import { classKeyHash, classValueSlot, classValueSlotBits } from "../../ir/class-key-index.js";
 import { classCaseBranches, isClassCaseDispatch } from "../../ir/class-case.js";
 import { constructedDynValue } from "./constructor-returns.js";
 import { descendantClasses } from "./class-descendants.js";
+import { classConstructHelper, classMethodsBuilder } from "./lower-node-island.js";
+import { classDeclaresHasInstanceHook } from "./lower-classes.js";
 import { eventTargetApiMembers, eventTargetInheritedMember } from "./lower-event-target.js";
 import {
   DATE_PROTOTYPE_METHOD_NAMES,
@@ -104,7 +112,7 @@ import {
   refreshClassMethodValueSelections,
 } from "./class-method-values.js";
 import { classStaticData } from "./class-static-data.js";
-import { isJsSourceFile } from "../program.js";
+import { isJsSourceFile, locOf } from "../program.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import * as ts from "../ts7/adapter.js";
 import { SYMBOL_T, type IrLibFn } from "../../ir/ir.js";
@@ -128,6 +136,15 @@ import {
   reduceSignalSetup,
 } from "./lower-stream.js";
 import { deletedPropertyNames, fixedFieldFamily } from "./js-class-fields.js";
+
+/** A receiver for a `%dyn.class.property` helper, whose parameter is DYN. A
+ * process stream's fd scalar boxes to the stream object Node hands the
+ * dynamic operation; every other value already has the representation the
+ * helper takes, and boxing it would mark class instances and records as
+ * crossing into untyped code. */
+function dynamicReceiver(value: IrExpr, loc: SrcLoc): IrExpr {
+  return value.type.kind === "procStream" ? { kind: "dynFrom", value, type: DYN, loc } : value;
+}
 
 /** The receiver local of a call rewritten for a getter-only name. */
 const GETTER_RECEIVER = "%dispatch.getter.receiver.";
@@ -335,15 +352,15 @@ function symbolMemberKey(
   if (info.symbolFields !== undefined) {
     for (const [symbol, member] of info.symbolFields) {
       if (member !== name) continue;
-      const global = lowerer.globalsBySymbol.get(symbol);
-      if (global) return lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN);
+      const value = symbolIdentityValue(lowerer, symbol, loc);
+      if (value) return lowerer.coerceToExpected(value, DYN);
     }
   }
   if (info.symbolMethods !== undefined) {
     for (const [symbol, member] of info.symbolMethods) {
       if (member !== name) continue;
-      const global = lowerer.globalsBySymbol.get(symbol);
-      if (global) return lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN);
+      const value = symbolIdentityValue(lowerer, symbol, loc);
+      if (value) return lowerer.coerceToExpected(value, DYN);
     }
   }
   return null;
@@ -1910,6 +1927,22 @@ function isStaticTableSyncExpr(node: IrExpr): boolean {
 /** Whether `value`, a class value boxed as `keyClass`, holds exactly the
  * class `actual`. The boxed type only bounds the class: a slot typed with a
  * base class can hold any of its subclasses. */
+/** The class object, for an identity comparison. Not a read of the class
+ * binding: the object exists before the binding is initialized, and a
+ * location that spans a later reference would make the initialization
+ * walker throw on that binding while an earlier class's statics are
+ * installed. A point location covers no reference, so the comparison
+ * loads the object and does not check the binding. An uninitialized
+ * class cannot be the class being installed. */
+function classObjectRef(className: string, loc: SrcLoc): IrExpr {
+  return {
+    kind: "classRef",
+    className,
+    type: { kind: "classval", className },
+    loc: { file: loc.file, start: loc.start, end: loc.start },
+  };
+}
+
 function classValueIdentity(value: IrExpr, keyClass: string, actual: string, loc: SrcLoc): IrExpr {
   const keyType: IrType = { kind: "classval", className: keyClass };
   return {
@@ -1926,12 +1959,7 @@ function classValueIdentity(value: IrExpr, keyClass: string, actual: string, loc
       kind: "bin",
       op: "===",
       left: { kind: "dynCheck", value, type: keyType, loc },
-      right: {
-        kind: "classRef",
-        className: actual,
-        type: { kind: "classval", className: actual },
-        loc,
-      },
+      right: classObjectRef(actual, loc),
       type: BOOL,
       loc,
     },
@@ -2087,12 +2115,7 @@ export function groupStaticFieldBranches(
               kind: "bin",
               op: "===",
               left: varRef(id, keyType, loc),
-              right: {
-                kind: "classRef",
-                className: actual,
-                type: { kind: "classval", className: actual },
-                loc,
-              },
+              right: classObjectRef(actual, loc),
               type: BOOL,
               loc,
             };
@@ -3233,6 +3256,70 @@ export class ClassDynamicDispatch {
     }
     return changed;
   }
+  /** Whether a class value boxed into the checked-dynamic tree was
+   * registered with the Node island runtime (method table + constructor
+   * helper), once per class. */
+  private readonly islandRegistered = new Set<string>();
+
+  /** Registers every class value the program boxes with the Node island
+   * runtime (nodeIsland.classMethodsOf): island code that receives the class
+   * value constructs it through the registered constructor helper, and its
+   * instances answer the class's methods (NI-6). Programs without islands
+   * keep their IR. */
+  private installIslandClassRegistration(
+    lowerer: Lowerer,
+    functions: readonly IrFunction[],
+  ): boolean {
+    if (!lowerer.hasNodeIslands() || this.boxedConstructors.size === 0) return false;
+    let changed = false;
+    for (const name of this.boxedConstructors) {
+      if (this.islandRegistered.has(name)) continue;
+      const info = lowerer.classes.get(name);
+      if (!info || !info.decl || info.def.runtime || info.generic || info.localClass) continue;
+      // A class EXPRESSION registers like a declaration: `const A = class {
+      // ... }` (the form bundlers write for a class) boxes the expression's
+      // class value, and the helper names it through the class's IR name. An
+      // anonymous expression has no name node, so the class itself is the
+      // blame for a refused member table.
+      const blame: ts.Node = info.decl.name ?? info.decl;
+      /* An island representative gets the bridge's own Symbol.hasInstance,
+       * so a hook the class (or an ancestor) defines would be silently
+       * replaced and island `instanceof` would answer by the class
+       * hierarchy where the hook would deny, or where it would throw.
+       * Refuse the crossing by name rather than swap the hook. */
+      if (classDeclaresHasInstanceHook(info))
+        lowerer.noLowering(
+          "a class with a Symbol.hasInstance hook that crosses into a Node island",
+          info.decl,
+          "island instanceof answers by the class hierarchy alone, so the hook would be silently replaced",
+        );
+      const loc = locOf(info.decl);
+      let builder: IrExpr | null = null;
+      let ctor: IrExpr | null = null;
+      try {
+        builder = classMethodsBuilder(lowerer, info.decl, blame, loc);
+        ctor = classConstructHelper(lowerer, info.decl, loc);
+      } catch (error) {
+        if (!(error instanceof PoisonError)) throw error;
+        continue;
+      }
+      if (ctor === null) continue;
+      if (
+        !insertIslandClassRegistration(
+          lowerer,
+          info,
+          functions,
+          builder ?? dynUndefinedExpr(loc),
+          ctor,
+        )
+      )
+        continue;
+      this.islandRegistered.add(name);
+      changed = true;
+    }
+    return changed;
+  }
+
   private readonly boxedConstructors = new Set<string>();
   /** Every class a boxed value was statically typed as, runtime error
    * classes included: the value's capsule can be any of its subclasses. */
@@ -3409,6 +3496,7 @@ export class ClassDynamicDispatch {
     sortAdded(lowerer, this.boxed, boxedBefore);
     sortAdded(lowerer, this.boxedConstructors, boxedConstructorsBefore);
     changed = this.installStaticTables(lowerer, functions) || changed;
+    changed = this.installIslandClassRegistration(lowerer, functions) || changed;
     changed = this.branchComputedStaticWrites(lowerer) || changed;
     changed = this.branchStaticDescriptorWrites(lowerer) || changed;
     changed = this.syncStaticTableWrites(lowerer, functions) || changed;
@@ -3484,8 +3572,13 @@ export class ClassDynamicDispatch {
       if (info.symbolFields && info.def.symbolFields === undefined) {
         info.def.symbolFields = [...info.symbolFields].flatMap(
           ([symbol, field]): NonNullable<IrClassDef["symbolFields"]> => {
-            const global = lowerer.globalsBySymbol.get(symbol);
-            if (global?.type.kind === "symbol") return [{ field, globalId: global.id }];
+            if (typeof symbol !== "string") {
+              const global = lowerer.globalsBySymbol.get(symbol);
+              if (global?.type.kind === "symbol") return [{ field, globalId: global.id }];
+            } else {
+              const registry = registeredSymbolDescriptionOf(symbol);
+              if (registry !== null) return [{ field, registry }];
+            }
             const wellKnown = wellKnownSymbolOfField(field);
             return wellKnown === null ? [] : [{ field, wellKnown }];
           },
@@ -5026,7 +5119,10 @@ export class ClassDynamicDispatch {
             args: reflect
               ? (reflectRead ?? reflectWrite)!.args
               : computedRead
-                ? [computedRead.value, indexKey ? indexKey.operand : computedRead.key]
+                ? [
+                    dynamicReceiver(computedRead.value, expr.loc),
+                    indexKey ? indexKey.operand : computedRead.key,
+                  ]
                 : (computedWrite ?? computedProbe)!.args,
             type: dispatch.fn.returnType,
             loc: expr.loc,
@@ -5232,7 +5328,9 @@ export class ClassDynamicDispatch {
           return {
             kind: "call",
             callee: dispatch.fn.name,
-            args: read ? [read.value] : [write!.args[0]!, write!.args[2]!],
+            args: read
+              ? [dynamicReceiver(read.value, expr.loc)]
+              : [dynamicReceiver(write!.args[0]!, expr.loc), write!.args[2]!],
             type: dispatch.fn.returnType,
             loc: expr.loc,
           };
@@ -6240,13 +6338,13 @@ export class ClassDynamicDispatch {
         };
         if (dispatch.dynamicKey) {
           const symbols = new Map<string, IrExpr>();
-          const symbolEntries: [ts.Symbol, string][] = [];
+          const symbolEntries: [ClassSymbolIdentity, string][] = [];
           if (info.symbolFields)
             for (const [symbol, name] of info.symbolFields) symbolEntries.push([symbol, name]);
           if (info.symbolMethods)
             for (const [symbol, name] of info.symbolMethods) symbolEntries.push([symbol, name]);
           for (const [symbol, name] of symbolEntries) {
-            const declaration = symbol.valueDeclaration;
+            const declaration = typeof symbol === "string" ? undefined : symbol.valueDeclaration;
             // Module-scope consts and CommonJS key-table properties
             // (classSymbolKeyOfSymbol) both hold their key in a global.
             if (
@@ -6254,12 +6352,21 @@ export class ClassDynamicDispatch {
               ((ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)) ||
                 ts.isPropertyAssignment(declaration))
             ) {
-              const global = lowerer.globalsBySymbol.get(symbol);
-              if (global)
+              const symbolValue =
+                typeof symbol === "string" ? null : lowerer.globalsBySymbol.get(symbol);
+              if (symbolValue)
                 symbols.set(
                   name,
-                  lowerer.coerceToExpected(varRef(global.id, global.type, loc), DYN),
+                  lowerer.coerceToExpected(varRef(symbolValue.id, symbolValue.type, loc), DYN),
                 );
+            } else if (typeof symbol === "string") {
+              // A registered identity (`registered:<name>`) has no binding;
+              // its runtime key is the registry entry, which
+              // symbolIdentityValue spells. Without this branch a dynamic
+              // symbol key fell to the property bag and a native symbol field
+              // read as undefined.
+              const registry = symbolIdentityValue(lowerer, symbol, loc);
+              if (registry) symbols.set(name, lowerer.coerceToExpected(registry, DYN));
             } else if (wellKnownSymbolOfField(name) !== null) {
               // A field keyed by a well-known symbol (Symbol.toStringTag).
               symbols.set(name, {
@@ -9356,35 +9463,49 @@ export class ClassDynamicDispatch {
           );
           const body: IrStmt[] = [];
           const symbol = symbolMemberKey(lowerer, info, name, loc);
-          // An Array subclass instance keeps no property bag and no prototype
-          // data behind one: its method is the class's.
-          if (
-            info.extendsArray === undefined &&
-            (symbol || (isClassOwnEnumerableFieldName(name) && !name.startsWith("sym:")))
-          ) {
-            const prototypeMethod = observedPrototypeMethod(lowerer, info, name, loc, receiver);
+          // An Array subclass instance keeps its named properties in the
+          // array's own table, which the instance answers as its bag: an own
+          // property written under a method's name shadows the method. It
+          // keeps no other prototype data behind the array, so when no own
+          // property answers, the method is the class's. Other classes read
+          // their bag through the prototype chain, where an inherited member
+          // may answer too.
+          const ownName = isClassOwnEnumerableFieldName(name) && !name.startsWith("sym:");
+          if (info.extendsArray !== undefined ? ownName : symbol || ownName) {
+            const prototypeMethod =
+              info.extendsArray === undefined &&
+              observedPrototypeMethod(lowerer, info, name, loc, receiver);
             // Selecting the method must not give the object own storage.
             const bag = this.branchPropertyBag(lowerer, info, receiver, false, loc);
             const key: IrExpr = symbol ?? { kind: "strLit", value: name, type: STRING, loc };
             body.push({
               kind: "if",
-              cond: this.readBagHas(
-                lowerer,
-                symbol ? "dyn.hasOwnComputed" : "dyn.hasKey",
-                bag,
-                key,
-                loc,
-              ),
+              cond:
+                info.extendsArray !== undefined
+                  ? this.readBagHasOwn(lowerer, bag, key, loc)
+                  : this.readBagHas(
+                      lowerer,
+                      symbol ? "dyn.hasOwnComputed" : "dyn.hasKey",
+                      bag,
+                      key,
+                      loc,
+                    ),
               then: [
                 {
                   kind: "return",
-                  value: {
-                    kind: "libCall",
-                    fn: symbol ? "dyn.reflectGet" : "dyn.bagGet",
-                    args: [bag, key, lowerer.coerceToExpected(receiver, DYN)],
-                    type: DYN,
-                    loc,
-                  },
+                  value:
+                    info.extendsArray !== undefined
+                      ? // The array's own table answers this name: read it as
+                        // a dynamic key does, which resolves the instance's
+                        // view when the value is a checked class reference.
+                        { kind: "dynKeyGet", value: bag, key, type: DYN, loc }
+                      : {
+                          kind: "libCall",
+                          fn: symbol ? "dyn.reflectGet" : "dyn.bagGet",
+                          args: [bag, key, lowerer.coerceToExpected(receiver, DYN)],
+                          type: DYN,
+                          loc,
+                        },
                   loc,
                 },
               ],
@@ -10305,4 +10426,111 @@ function isAsyncGenerator(decl: GenericFnInfo["decl"]): boolean {
     decl.asteriskToken !== undefined &&
     decl.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
   );
+}
+
+/** Inserts the class's registration with the Node island runtime after its
+ * class statement in the module's %init (the class value exists there):
+ * `nodeIsland.classMethodsOf(value, builder, ctor)`, whose result is
+ * discarded — the call is the island's record of how to construct the class
+ * and answer its method tables. */
+function insertIslandClassRegistration(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  functions: readonly IrFunction[],
+  builder: IrExpr,
+  ctor: IrExpr,
+): boolean {
+  const decl = info.decl;
+  if (!decl) return false;
+  const sf = ts.getSourceFileOfNode(decl);
+  const initName = lowerer.initNameOf.get(sf);
+  if (initName === undefined) return false;
+  const init = functions.find((candidate) => candidate.name === initName);
+  if (!init) return false;
+  const loc = locOf(decl);
+  const call: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "nodeIsland.classMethodsOf",
+      args: [lowerer.coerceToExpected(classValueRef(lowerer, info, decl), DYN), builder, ctor],
+      type: DYN,
+      loc,
+    },
+    loc,
+  };
+  // The class's own statement sits in the statement list the module body was
+  // wrapped in (a CommonJS module's %init runs its body in a tryCatch that
+  // records a failed evaluation), so the registration goes right after the
+  // statement that holds the class: an island call later in the same body
+  // then constructs the class. The search stays in that list and never
+  // descends into a statement's own blocks: a user `try`/`catch` before the
+  // class would otherwise take the registration into its branch, where
+  // normal execution never runs it.
+  const anchor = classStatementAnchor(decl);
+  const body = moduleBodyOf(init.body);
+  body.splice(registrationIndexAfter(body, sf.fileName, anchor), 0, call);
+  return true;
+}
+
+/** The statement list the module's own statements run in: the body of the
+ * bookkeeping tryCatch that wraps a CommonJS module's %init (it records a
+ * failed evaluation around the module's statements), or %init's body itself.
+ * The class's own declaration-time statement can sit AFTER that wrapper in
+ * %init; the registration belongs where the module's statements run. */
+function moduleBodyOf(body: readonly IrStmt[]): IrStmt[] {
+  for (const statement of body) {
+    if (statement.kind !== "tryCatch") continue;
+    const first = statement.tryBody[0];
+    if (first !== undefined && moduleEnterStatement(first)) return statement.tryBody;
+  }
+  return body as IrStmt[];
+}
+
+/** Whether `statement` is the bookkeeping's `module.enter` call. */
+function moduleEnterStatement(statement: IrStmt): boolean {
+  return (
+    statement.kind === "exprStmt" &&
+    statement.expr.kind === "libCall" &&
+    statement.expr.fn === "module.enter"
+  );
+}
+
+/** The statement that declares the class value: the class declaration
+ * itself, or the statement a class expression initializes
+ * (`const A = class { ... };`). */
+function classStatementAnchor(decl: ts.ClassLikeDeclaration): ts.Node {
+  if (!ts.isClassExpression(decl)) return decl;
+  let anchor: ts.Node = decl;
+  while (
+    anchor.parent !== undefined &&
+    !ts.isSourceFile(anchor.parent) &&
+    !ts.isBlock(anchor.parent) &&
+    !ts.isModuleBlock(anchor.parent)
+  )
+    anchor = anchor.parent;
+  return anchor;
+}
+
+/** Where the registration goes in the module body's statement list: right
+ * after the statement that holds the class, else just before the first
+ * module statement that follows it (a statement the module lowering
+ * synthesised with a zero-width location does not count), else at the end. */
+function registrationIndexAfter(body: readonly IrStmt[], file: string, anchor: ts.Node): number {
+  const start = ts.tokenStartOfNode(anchor);
+  const end = anchor.end;
+  let containing = -1;
+  let firstAfter = -1;
+  for (let i = 0; i < body.length; i++) {
+    const statement = body[i]!;
+    if (statement.loc.file !== file) continue;
+    if (statement.loc.start <= start && start < statement.loc.end) {
+      containing = i;
+      continue;
+    }
+    if (firstAfter < 0 && statement.loc.start >= end) firstAfter = i;
+  }
+  if (containing >= 0) return containing + 1;
+  if (firstAfter >= 0) return firstAfter;
+  return body.length;
 }

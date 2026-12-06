@@ -885,6 +885,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     const clusterEvent = lowerer.lowerClusterMethodCall(expr, expr.expression);
     if (clusterEvent) return clusterEvent;
   }
+  noteComputedOrBoundPostMessage(lowerer, expr);
   // `c.toString()` of a builtin constructor value is the constructor's text,
   // whatever tier holds the value (held-constructors.ts).
   if (
@@ -7177,6 +7178,86 @@ const DYN_DISPATCH_METHODS = new Set([
   "hasRef",
 ]);
 
+/** Whether `receiver` is a BroadcastChannel, whose second postMessage
+ * argument Node ignores. */
+function isBroadcastChannelReceiver(lowerer: Lowerer, receiver: ts.Expression): boolean {
+  const symbol = lowerer.typeOf(receiver)?.getSymbol?.();
+  return symbol !== undefined && ts.symbolName(symbol) === "BroadcastChannel";
+}
+
+/** Whether a worker/port postMessage's transfer list may hold a value that is
+ * not a MessagePort — an ArrayBuffer — so the program links the buffer unit
+ * and can detach the sender's buffer as Node's transfer does. A list of only
+ * statically known MessagePorts, an empty list, no list, or a
+ * BroadcastChannel receiver leaves the unit out. */
+function transferListMayCarryBuffer(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  receiver: ts.Expression,
+): boolean {
+  if (call.arguments.nodes.length < 2) return false;
+  if (isBroadcastChannelReceiver(lowerer, receiver)) return false;
+  /* Lowering also dispatches synthesized postMessage calls whose argument
+   * list may be shorter than the node's; only a real second argument can
+   * name a transfer list. */
+  const transferArg = call.arguments.nodes[1];
+  if (transferArg === undefined) return false;
+  const skip = (node: ts.Expression): ts.Expression => {
+    let current = node;
+    while (
+      ts.isParenthesizedExpression(current) ||
+      ts.isAsExpression(current) ||
+      ts.isNonNullExpression(current)
+    )
+      current = current.expression;
+    return current;
+  };
+  const list = skip(transferArg);
+  if (list.kind === ts.SyntaxKind.NullKeyword) return false;
+  if (ts.isIdentifier(list) && list.text === "undefined") return false;
+  if (!ts.isArrayLiteralExpression(list)) return true;
+  for (const element of list.elements.nodes) {
+    const value = skip(element);
+    if (ts.isSpreadElement(value)) return true;
+    const symbol = lowerer.typeOf(value)?.getSymbol?.();
+    if (symbol === undefined || ts.symbolName(symbol) !== "MessagePort") return true;
+  }
+  return false;
+}
+
+/** A postMessage reached through a computed key (`port["postMessage"](...)`)
+ * or a bound method value (`port.postMessage.bind(port)`): the dotted call
+ * check in lowerDynDispatchMethodCall never sees those spellings, so a
+ * transfer through one of them still links the buffer unit. A bound function
+ * carries its transfer list to the later call, so any bound postMessage links
+ * it. */
+function noteComputedOrBoundPostMessage(lowerer: Lowerer, call: ts.CallExpression): void {
+  const callee = call.expression;
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === "bind") {
+    const target = callee.expression;
+    const receiver =
+      ts.isPropertyAccessExpression(target) && !target.questionDotToken
+        ? target.name.text === "postMessage"
+          ? target.expression
+          : null
+        : ts.isElementAccessExpression(target) &&
+            !target.questionDotToken &&
+            lowerer.foldedStringKeyOf(target.argumentExpression) === "postMessage"
+          ? target.expression
+          : null;
+    if (receiver !== null && !isBroadcastChannelReceiver(lowerer, receiver))
+      lowerer.buffersMutable = true;
+    return;
+  }
+  if (
+    ts.isElementAccessExpression(callee) &&
+    !callee.questionDotToken &&
+    lowerer.foldedStringKeyOf(callee.argumentExpression) === "postMessage" &&
+    transferListMayCarryBuffer(lowerer, call, callee.expression)
+  )
+    lowerer.buffersMutable = true;
+}
+
 export function lowerDynDispatchMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -7190,6 +7271,8 @@ export function lowerDynDispatchMethodCall(
     lowerer.chainBlocked(call, access)
   )
     return null;
+  if (method === "postMessage" && transferListMayCarryBuffer(lowerer, call, access.expression))
+    lowerer.buffersMutable = true;
   // readable.compose lowers its stages from their syntax, so it needs the
   // stream's class: a stream a JavaScript function returns untyped has none.
   if (method === "compose") {

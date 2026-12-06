@@ -1,0 +1,79 @@
+name: Measure darwin native CLI build memory
+
+# Throwaway instrument for #4903: build only @scriptc/cli-darwin-arm64's native binary on a 7 GB macOS runner and
+# report peak RSS and swap, to prove whether running the packed-installation smoke in its own job stops the swap.
+# Needs to exist on the default branch to be dispatchable; dispatch with ref = the PR head to measure.
+on:
+  # A draft pull request that touches only this file runs it; no merge is needed. Dispatch stays for a ref.
+  pull_request:
+    paths:
+      - .github/workflows/measure-darwin-native-rss.yml
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit whose native CLI build to measure (defaults to the pull request head)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    # The runner under test: a standard 7 GB arm64 macOS runner.
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.event.pull_request.head.sha }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/native-packages
+        with:
+          target: darwin-arm64
+      - run: pnpm build
+      - name: Measure the native CLI build
+        env:
+          # The smoke builds the dev-optimized CLI.
+          SCRIPTC_NATIVE_OPTIMIZATION: dev
+        run: |
+          set -euo pipefail
+          sysctl -n hw.memsize hw.ncpu
+          sysctl -n vm.swapusage
+          started=$(date +%s)
+          ( while :; do
+              printf '%s ' "$(date +%s)"
+              sysctl -n vm.swapusage
+              vm_stat | grep -E 'Pageouts|Swapouts|Pages free|Pages active' | tr '\n' ' '
+              echo
+              sleep 2
+            done ) > "$RUNNER_TEMP/swap.log" 2>&1 &
+          sampler=$!
+          set +e
+          /usr/bin/time -l pnpm --filter @scriptc/cli-darwin-arm64 build:native > "$RUNNER_TEMP/build.log" 2>&1
+          status=$?
+          set -e
+          kill "$sampler" 2>/dev/null || true
+          echo "build exit: $status after $(( $(date +%s) - started ))s"
+          echo "--- build tail ---"
+          tail -30 "$RUNNER_TEMP/build.log"
+          echo "--- time -l ---"
+          grep -E 'maximum resident set size|page reclaims|page faults' "$RUNNER_TEMP/build.log" || true
+          echo "--- swap samples (peak used, then last) ---"
+          grep -o 'used = [0-9.]*[MG]' "$RUNNER_TEMP/swap.log" | sort -t= -k2 -h | tail -3 || true
+          tail -2 "$RUNNER_TEMP/swap.log" || true
+          echo "--- swapouts ---"
+          grep -o 'Swapouts:[[:space:]]*[0-9]*' "$RUNNER_TEMP/swap.log" | awk '{if ($2>m) m=$2} END {print m+0}' || true
+          {
+            echo "### darwin-arm64 native CLI build on $(sysctl -n hw.memsize | awk '{print $1/1073741824 " GB"}'), $(sysctl -n hw.ncpu) cores"
+            echo ""
+            grep -E 'maximum resident set size' "$RUNNER_TEMP/build.log" || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

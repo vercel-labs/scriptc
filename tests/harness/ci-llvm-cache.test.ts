@@ -9,7 +9,9 @@ test("the LLVM action serves a tools subset and a full development distribution"
     readFileSync(new URL("../../.github/actions/llvm-linux/action.yml", import.meta.url), "utf8"),
   ) as { inputs: Record<string, { default: string }>; runs: { steps: Step[] } };
   expect(action.inputs["parts"]!.default).toBe("dev");
-  const restores = action.runs.steps.filter((step) => step.uses?.startsWith("actions/cache/restore"));
+  const restores = action.runs.steps.filter((step) =>
+    step.uses?.startsWith("actions/cache/restore"),
+  );
   expect(restores.map((step) => step.with!.key)).toEqual(
     expect.arrayContaining([
       expect.stringContaining("llvm-22.1.8-linux-x64-tools-"),
@@ -25,17 +27,14 @@ test("test lanes take the tools subset; native builds keep the development distr
     readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
   ) as { jobs: Record<string, { steps: Step[] }> };
   const parts = (name: string) =>
-    jobs[name]!.steps.find((step) => step.uses === "./.github/actions/llvm-linux")?.with?.["parts"] ??
-    "dev";
+    jobs[name]!.steps.find((step) => step.uses === "./.github/actions/llvm-linux")?.with?.[
+      "parts"
+    ] ?? "dev";
+  // Only the pure test/compile lanes take the tools subset: a native-helper cache miss in fast_tests or the
+  // artifact smokes builds a helper against LLVM's cmake files, which live only in the development distribution.
+  for (const name of ["tests", "native_frontend_san"]) expect(parts(name), name).toBe("tools");
   for (const name of [
     "fast_tests",
-    "tests",
-    "native_frontend_san",
-    "llvm_artifacts_linux_x64_musl",
-    "llvm_artifacts_linux_x64_wasi",
-  ])
-    expect(parts(name), name).toBe("tools");
-  for (const name of [
     "native_linux",
     "native_compiler",
     "shape_overlay_native",
@@ -43,6 +42,8 @@ test("test lanes take the tools subset; native builds keep the development distr
     "bootstrap_seed_san",
     "bootstrap_plain",
     "bootstrap_san",
+    "llvm_artifacts_linux_x64_musl",
+    "llvm_artifacts_linux_x64_wasi",
   ])
     expect(parts(name), name).toBe("dev");
 });

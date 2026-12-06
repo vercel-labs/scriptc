@@ -7155,6 +7155,9 @@ export class Lowerer {
     // emission.
     "islandTlaMemo",
     // settings
+    // The number of unit shards the pass retains (a build setting, not
+    // lowering state).
+    "shards",
     "frontendServices",
     "nodeIslands",
     "remainder",

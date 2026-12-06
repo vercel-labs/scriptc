@@ -906,9 +906,13 @@ jobs:
       # pass's end, the classes that must not become dynamic values, and the
       # committed profile's match, all from this one build.
       - name: Build the native compiler from its own source, within the self-compile budget
+        # A pull request reports a profile that moved past its record instead
+        # of failing; canary, main and the release build keep the strict check.
+        # A stale canary profile is refreshed by profile-refresh-dispatch.yml.
         run: node scripts/self-compile-budget.mjs --native-build
         env:
           SCRIPTC_NATIVE_PROFILE_CHECK: "1"
+          SCRIPTC_NATIVE_PROFILE_STRICT: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr != '')) && '0' || '1' }}
       # A view-cast program the width-copies pass rewrites: the pass's probe
       # of every expression is an identity lookup, and an asserted subtype
       # there is a checked conversion that throws only in the native compiler.

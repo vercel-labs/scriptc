@@ -26,7 +26,7 @@ import {
   toolchainEnvironmentCachePolicy,
   toolchainEnvironmentFingerprint,
 } from "./toolchain-environment.js";
-import { type NativeArtifactDependency } from "./native/contracts.js";
+import { type NativeArtifactDependency, type ValidatedNativeArtifact } from "./native/contracts.js";
 import {
   RuntimePackError,
   stageRuntimePackArtifacts,
@@ -471,9 +471,10 @@ function runLinker(linker: string, args: readonly string[]): Promise<void> {
 
 /** Whether a link that drops the ordering file is an error. CI requires the
  * driver's lld, which applies the order; a local build without it links with
- * the default linker and says so. */
-function runtimeSymbolOrderRequired(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env["SCRIPTC_CI"] === "1" || env["CI"] === "true";
+ * the default linker and says so. CI is exported as `true` by GitHub Actions
+ * and as `1` by the repository's sandbox test lanes, so both spellings count. */
+export function runtimeSymbolOrderRequired(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env["SCRIPTC_CI"] === "1" || env["CI"] === "true" || env["CI"] === "1";
 }
 
 /** Reports a link that did not apply the symbol ordering file. The file is
@@ -505,7 +506,7 @@ export async function linkNativeExecutable(
   plan: NativeLinkPlan,
   options: {
     linker?: string;
-    onArtifactReady?: (artifact: { dependencies: NativeArtifactDependency[] }) => Promise<void>;
+    onArtifactReady?: (artifact: ValidatedNativeArtifact) => Promise<void>;
   } = {},
 ): Promise<void> {
   const explicitLinker = options.linker ?? process.env["SCRIPTC_LINKER"];
@@ -694,7 +695,20 @@ export async function linkNativeExecutable(
       preLinkDependencies !== null &&
       (await nativeArtifactDependenciesStillMatch(preLinkDependencies).catch(() => false))
     ) {
-      await options.onArtifactReady({ dependencies: preLinkDependencies }).catch(() => undefined);
+      // Record whether this link applied the ordering file it needed. A link
+      // that could not select lld dropped it (CI already failed, and a local
+      // build warned), so an entry it publishes must not answer a CI build
+      // that requires the ordering.
+      const symbolOrder =
+        startupOrder === null || !orderingUsesDriverLld
+          ? undefined
+          : { required: true, applied: lld.length !== 0 };
+      await options
+        .onArtifactReady({
+          dependencies: preLinkDependencies,
+          ...(symbolOrder === undefined ? {} : { symbolOrder }),
+        })
+        .catch(() => undefined);
     }
   } catch (error) {
     if (

@@ -18,7 +18,11 @@ import type { FrontendInputSnapshot } from "../frontend/input-tracker.js";
 import { frontendInputsStillMatch, validFrontendInputSnapshot } from "../frontend/input-tracker.js";
 import { compilerReleaseVersion } from "../library/sidecar.js";
 import { nativeArtifactDependenciesStillMatch } from "../backend/native/artifact-stamps.js";
-import { type NativeArtifactDependency } from "../backend/native/contracts.js";
+import {
+  type NativeArtifactDependency,
+  type NativeSymbolOrderState,
+} from "../backend/native/contracts.js";
+import { runtimeSymbolOrderRequired } from "../backend/linker.js";
 import { optimizationKeyParts } from "../backend/optimization.js";
 import { type TargetCpu, cpuDispatchKeyParts, targetCpuKeyParts } from "../backend/target-cpu.js";
 import { laneShapesFromEnvironment, laneShapesKeyParts } from "../ir/lane-plans.js";
@@ -260,6 +264,10 @@ interface EarlyExecutableCacheStamp {
   libnode?: string;
   /** How a --profile-use build's profile matched, which a cache hit reports. */
   profileMatch?: NativeProfileMatch;
+  /** Whether the link that produced the executable applied the symbol ordering
+   * file the program needed. CI fails a link that drops one, so its reader
+   * must not restore an entry that recorded the drop. */
+  symbolOrder?: NativeSymbolOrderState;
   /** The partitions the executable was linked from (native-codegen-core.ts
    * nativeBuildPartitions; one for a module small enough to stay whole, and
    * left out of a link of a single native object). Part of the entry rather
@@ -404,6 +412,8 @@ export interface EarlyExecutableCacheHit {
 
 export interface EarlyExecutableCachePublish extends EarlyExecutableCacheHit {
   nativeDependencies?: NativeArtifactDependency[];
+  /** Set when the link had a symbol ordering file to apply. */
+  symbolOrder?: NativeSymbolOrderState;
   /** The partitions the native helper compiled, when the build divided the
    * module; omitted when it linked one object. */
   partitions?: number;
@@ -485,6 +495,12 @@ function validNativeFeatures(value: unknown): value is EarlyExecutableNativeFeat
       (native.workers === undefined || typeof native.workers === "boolean") &&
       (native.youngNursery === undefined || typeof native.youngNursery === "boolean"),
   );
+}
+
+function validSymbolOrder(value: unknown): value is NativeSymbolOrderState {
+  if (value === null || typeof value !== "object") return false;
+  const order = value as Record<string, unknown>;
+  return typeof order.required === "boolean" && typeof order.applied === "boolean";
 }
 
 function cacheKey(options: EarlyExecutableCacheOptions): string {
@@ -798,6 +814,7 @@ async function readExecutableCache(
       (stamp.nativeDependencies !== null && !Array.isArray(stamp.nativeDependencies)) ||
       (stamp.partitions !== undefined &&
         (!Number.isInteger(stamp.partitions) || stamp.partitions < 1)) ||
+      (stamp.symbolOrder !== undefined && !validSymbolOrder(stamp.symbolOrder)) ||
       (stamp.files.ir !== null) !== options.emitIr ||
       stampIntegrity(unsigned) !== integrity ||
       (stamp.native.nodeIsland === true &&
@@ -806,6 +823,18 @@ async function readExecutableCache(
         validateRoute === undefined ? stamp.frontend : routedFrontendCandidate(stamp.frontend),
         executableFrontendOutputExclusions(options, stamp.native.backend),
       )
+    )
+      return null;
+
+    // A link that dropped the symbol ordering file the program needed is a
+    // warning outside CI and an error in it. CI must not answer such a build
+    // from an entry a local link published, or the failure would never run:
+    // the build relinks and reports it.
+    if (
+      stamp.files.executable !== null &&
+      stamp.symbolOrder?.required === true &&
+      !stamp.symbolOrder.applied &&
+      runtimeSymbolOrderRequired()
     )
       return null;
 
@@ -1153,6 +1182,7 @@ export async function publishEarlyExecutableCache(
         ...(debugSymbols === undefined ? {} : { debugSymbols }),
       },
       nativeDependencies: executable === null ? null : result.nativeDependencies!,
+      ...(result.symbolOrder === undefined ? {} : { symbolOrder: result.symbolOrder }),
       native: result.native,
       ...(executable !== null && result.partitions !== undefined
         ? { partitions: result.partitions }

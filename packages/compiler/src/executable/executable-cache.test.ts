@@ -1015,3 +1015,47 @@ test("every build and run option is in the cache keys or says why it need not be
   expect(keys.get("tier")).not.toBe(keys.get("strip"));
   expect(earlyExecutableCacheKeys({ ...f.options }).entry).toBe(base.entry);
 });
+
+test("a cached executable linked without its required symbol ordering is not restored in CI", async () => {
+  const f = await fixture();
+  await writeFile(f.options.outPath, "native binary");
+  const tracker = new FrontendInputTracker();
+  tracker.run(() => trackedReadFile(f.source));
+  const publish = (symbolOrder?: { required: boolean; applied: boolean }) =>
+    publishEarlyExecutableCache(f.root, f.options, {
+      llvmPath: f.llvmPath,
+      irPath: f.irPath,
+      native,
+      executableRestored: true,
+      nativeDependencies: [],
+      frontend: tracker.snapshot(),
+      ...(symbolOrder === undefined ? {} : { symbolOrder }),
+    });
+  const savedCI = process.env["CI"];
+  const savedScriptcCI = process.env["SCRIPTC_CI"];
+  const setEnvironment = (ci: string | undefined): void => {
+    if (ci === undefined) delete process.env["CI"];
+    else process.env["CI"] = ci;
+    delete process.env["SCRIPTC_CI"];
+  };
+  try {
+    // A local link without lld dropped the ordering file and warned.
+    await publish({ required: true, applied: false });
+    setEnvironment(undefined);
+    expect((await readEarlyExecutableCache(f.root, f.options))?.executableRestored).toBe(true);
+    setEnvironment("1");
+    expect(await readEarlyExecutableCache(f.root, f.options)).toBeNull();
+    setEnvironment("true");
+    expect(await readEarlyExecutableCache(f.root, f.options)).toBeNull();
+    // A link that applied the ordering stays reusable in CI.
+    await publish({ required: true, applied: true });
+    expect((await readEarlyExecutableCache(f.root, f.options))?.executableRestored).toBe(true);
+    // Ordering the program did not need is not a reason to reject an entry.
+    await publish(undefined);
+    expect((await readEarlyExecutableCache(f.root, f.options))?.executableRestored).toBe(true);
+  } finally {
+    setEnvironment(savedCI);
+    if (savedScriptcCI === undefined) delete process.env["SCRIPTC_CI"];
+    else process.env["SCRIPTC_CI"] = savedScriptcCI;
+  }
+});

@@ -93,6 +93,7 @@ import { runtimeStaticDefines } from "./class-runtime-statics.js";
 import {
   classStaticsRepresentable,
   insertClassStaticsInstall,
+  staticSymbolKeyValue,
   staticTableFields,
   staticTableReadyGlobal,
 } from "./class-static-tables.js";
@@ -2414,7 +2415,7 @@ export class ClassDynamicDispatch {
       kind: "exprStmt",
       expr: {
         kind: "libCall",
-        fn: "dyn.keySet",
+        fn: name.type.kind === "string" ? "dyn.keySet" : "dyn.keySetComputed",
         args: [
           { kind: "call", callee: this.propertyBag!.name, args: [value], type: DYN, loc },
           name,
@@ -2885,10 +2886,24 @@ export class ClassDynamicDispatch {
   }
 
   /** Native writes to a field an installed table lists, by global id. */
-  private staticTableGlobals(
-    lowerer: Lowerer,
-  ): Map<string, { info: ClassInfo; name: string; type: IrType }> {
-    const globals = new Map<string, { info: ClassInfo; name: string; type: IrType }>();
+  private staticTableGlobals(lowerer: Lowerer): Map<
+    string,
+    {
+      info: ClassInfo;
+      name: string;
+      type: IrType;
+      symbol?: import("./symbol-fields.js").ClassSymbolKey;
+    }
+  > {
+    const globals = new Map<
+      string,
+      {
+        info: ClassInfo;
+        name: string;
+        type: IrType;
+        symbol?: import("./symbol-fields.js").ClassSymbolKey;
+      }
+    >();
     for (const className of this.staticTablesInstalled) {
       const info = lowerer.classes.get(className);
       if (!info) continue;
@@ -2896,7 +2911,13 @@ export class ClassDynamicDispatch {
         const type = info.staticFields.find(
           (candidate) => candidate.globalId === field.globalId,
         )?.type;
-        if (type) globals.set(field.globalId, { info, name: field.name, type });
+        if (type)
+          globals.set(field.globalId, {
+            info,
+            name: field.name,
+            type,
+            ...(field.symbol ? { symbol: field.symbol } : {}),
+          });
       }
     }
     return globals;
@@ -2953,14 +2974,18 @@ export class ClassDynamicDispatch {
         continue;
       }
       const tableStore = (globalId: string, stored: IrExpr, loc: SrcLoc): IrStmt => {
-        const { info, name } = globals.get(globalId)!;
+        const { info, name, symbol } = globals.get(globalId)!;
+        const keyValue = symbol ? staticSymbolKeyValue(lowerer, symbol, loc) : null;
+        const key: IrExpr = keyValue
+          ? lowerer.coerceToExpected(keyValue, DYN)
+          : { kind: "strLit", value: name, type: STRING, loc };
         return {
           kind: "if",
           cond: varRef(staticTableReadyGlobal(info), BOOL, loc),
           then: [
             this.staticTableStore(
               lowerer.coerceToExpected(classValueRef(lowerer, info, info.decl!), DYN),
-              { kind: "strLit", value: name, type: STRING, loc },
+              key,
               lowerer.coerceToExpected(stored, DYN),
               loc,
             ),
@@ -4740,14 +4765,15 @@ export class ClassDynamicDispatch {
                 ? "own"
                 : "enumerable"
             : undefined;
+          const rawKey = computedRead?.key ?? (computedWrite ?? computedProbe)!.args[1]!;
+          const sourceKey = keyValue(rawKey);
           const dynamicKey =
             reflect ||
             (!!computedProbe && !namedProbe) ||
             computedWrite?.fn === "dyn.keySetComputed" ||
-            computedRead?.key.type.kind === "dyn";
-          const sourceKey = keyValue(
-            computedRead?.key ?? (computedWrite ?? computedProbe)!.args[1]!,
-          );
+            rawKey.type.kind === "dyn" ||
+            computedRead?.key.type.kind === "dyn" ||
+            sourceKey.type.kind === "symbol";
           const numericKey =
             sourceKey.type.kind === "f64" ||
             (sourceKey.kind === "dynFrom" && sourceKey.value.type.kind === "f64") ||
@@ -4927,6 +4953,7 @@ export class ClassDynamicDispatch {
                               kind: "exprStmt",
                               expr: {
                                 ...computedWrite!,
+                                fn: "dyn.keySetComputed",
                                 args: [bag, varRef("p.key", DYN, loc), varRef("p.1", DYN, loc)],
                               },
                               loc,

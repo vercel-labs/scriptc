@@ -1633,6 +1633,24 @@ export function lambdaSignature(
     );
   }
   const shapes = lowerer.paramShapes(node.parameters.nodes);
+  // An erased generic value is JavaScript's one runtime function, not a
+  // statically checked instantiation: values can reach it through the
+  // checked-dynamic boundary without the concrete parameter contract.
+  // Bind positional parameters dynamically while keeping the body's own
+  // return ABI. Monomorphized direct calls instantiate separately.
+  if (lowerer.erasingLambdas.has(node)) {
+    for (let i = 0; i < shapes.length; i++) {
+      const param = node.parameters.nodes.filter((p) => !isThisParameter(p))[i];
+      const shape = shapes[i]!;
+      if (param?.dotDotDotToken) {
+        shape.type = DYN;
+        shape.mode = "dynRest";
+      } else {
+        shape.type = DYN;
+        if (shape.bodyType !== undefined) shape.bodyType = DYN;
+      }
+    }
+  }
   // Error-first callbacks captured by native filesystem adapters receive
   // the selected runtime overload. Ambient contextual inference can pick
   // the string overload even when options request a Buffer.

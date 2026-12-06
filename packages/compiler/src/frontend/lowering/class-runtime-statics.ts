@@ -20,13 +20,35 @@ export function hasRuntimeStatics(info: ClassInfo): boolean {
  * name defines the key it folds to (`static ['m']` defines `m`, overriding
  * an inherited static); a name keyed at run time defines no key a source
  * name reads. */
+function ownRuntimeStaticDefines(lowerer: Lowerer, info: ClassInfo, name: string): boolean {
+  for (const member of info.runtimeStatics ?? []) {
+    const memberName = (member as { name?: ts.PropertyName }).name;
+    if (memberName === undefined) continue;
+    if (classMemberNameOf(lowerer, memberName) === name) return true;
+  }
+  return false;
+}
+
 export function runtimeStaticDefines(lowerer: Lowerer, info: ClassInfo, name: string): boolean {
   for (let current: ClassInfo | null = info; current; current = current.base) {
-    for (const member of current.runtimeStatics ?? []) {
-      const memberName = (member as { name?: ts.PropertyName }).name;
-      if (memberName === undefined) continue;
-      if (classMemberNameOf(lowerer, memberName) === name) return true;
-    }
+    if (ownRuntimeStaticDefines(lowerer, current, name)) return true;
+  }
+  return false;
+}
+
+/** Whether a constructor-table static shadows the static storage found at
+ * `boundary`: only definitions on classes nearer than the boundary do. A
+ * runtime table entry inherited from the boundary itself or a farther base
+ * must not replace the nearer static storage resolution. */
+export function runtimeStaticDefinesBefore(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  name: string,
+  boundary: ClassInfo,
+): boolean {
+  for (let current: ClassInfo | null = info; current; current = current.base) {
+    if (current === boundary) return false;
+    if (ownRuntimeStaticDefines(lowerer, current, name)) return true;
   }
   return false;
 }

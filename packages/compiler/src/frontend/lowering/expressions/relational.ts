@@ -83,6 +83,8 @@ import {
   parameterPropertiesFirst,
   type ClassInfo,
   storedClassValueType,
+  staticReceiverClass,
+  hasOwnStatic,
 } from "../lower-classes.js";
 import { classInstanceOf } from "../class-dynamic-dispatch.js";
 import { InternalCompilerError } from "../../../errors.js";
@@ -3079,6 +3081,40 @@ export function lowerInExpression(
     }
   }
   const key = foldedStringKeyOf(lowerer, expr.left);
+  // `key in C` for a stable symbol key and an exactly-known class binding:
+  // static properties live in the class's compile-time prototype chain, not
+  // in the dynamic class object's reflectable property table. A positive
+  // answer is exact once any class in the chain declares the member; absent
+  // members still need the runtime table because library code may install
+  // one later.
+  if (key === null && lowerer.mapTypeOf(lowerer.typeOf(expr.left))?.kind === "symbol") {
+    const symbolKey = classSymbolKeyOf(lowerer, expr.left);
+    const receiverClass = staticReceiverClass(lowerer, expr.right);
+    if (symbolKey && receiverClass) {
+      let present = false;
+      for (let owner: ClassInfo | null = receiverClass; owner; owner = owner.base) {
+        if (hasOwnStatic(owner, symbolKey.fieldName)) {
+          present = true;
+          break;
+        }
+      }
+      if (present) {
+        const keyValue = tryLowerExpression(lowerer, expr.left);
+        const receiverValue = tryLowerExpression(lowerer, expr.right);
+        if (keyValue && receiverValue)
+          return {
+            kind: "seqExpr",
+            stmts: [
+              { kind: "exprStmt", expr: keyValue, loc },
+              { kind: "exprStmt", expr: receiverValue, loc },
+            ],
+            result: { kind: "boolLit", value: true, type: BOOL, loc },
+            type: BOOL,
+            loc,
+          };
+      }
+    }
+  }
   if (key === null) {
     // A RUNTIME string key over an INDEX-SIGNATURE record receiver (the
     // `names.filter((k) => k in config)` idiom): the interned key-

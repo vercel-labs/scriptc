@@ -11018,6 +11018,39 @@ export function isPlainDescriptorMap(
  * Object.getOwnPropertyDescriptor, lowered. An untyped value whose declared
  * type is a class instance is that instance, so the class lowerings see it. */
 function lowerDefineReceiver(lowerer: Lowerer, targetNode: ts.Expression): IrExpr | null {
+  // A constructor parameter's `.prototype` is the constructor function's
+  // prototype object, not an instance of the class even though the checker
+  // types it that way. When the root is not an exact class binding (the
+  // mixin-helper shape), read it through the constructor's dynamic value;
+  // exact class bindings keep the shared reflected-view lowering below.
+  if (
+    ts.isPropertyAccessExpression(targetNode) &&
+    !targetNode.questionDotToken &&
+    targetNode.name.text === "prototype" &&
+    exactClassOfReceiver(lowerer, targetNode.expression) === null
+  ) {
+    const root = tryLowerExpression(lowerer, targetNode.expression);
+    if (root && root.type.kind !== "dyn" && lowerer.dynConvertible(root.type)) {
+      const loc = locOf(targetNode);
+      return {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(root, DYN),
+        key: { kind: "strLit", value: "prototype", type: STRING, loc },
+        type: DYN,
+        loc,
+      };
+    }
+    if (root?.type.kind === "dyn") {
+      const loc = locOf(targetNode);
+      return {
+        kind: "dynKeyGet",
+        value: root,
+        key: { kind: "strLit", value: "prototype", type: STRING, loc },
+        type: DYN,
+        loc,
+      };
+    }
+  }
   const target = tryLowerExpression(lowerer, targetNode);
   // The checker gives C.prototype the instance type, but its lowered
   // value is the shared prototype table, not an instance to unbox.

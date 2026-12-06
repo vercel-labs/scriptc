@@ -75,6 +75,7 @@ import { isRuntimeOptionalHttp2StreamRead } from "./narrowing.js";
 import { InternalCompilerError } from "../../../errors.js";
 import { isJsSourceFile, isJsWriteTarget7, isStrictCode, locOf } from "../../program.js";
 import { findStaticOn, storedClassValueType } from "../lower-classes.js";
+import { classSymbolKeyOf } from "../symbol-fields.js";
 import { builtinClassKind } from "../builtins/builtin-class-dyn.js";
 import { hasRuntimeStatics, runtimeStaticDefines } from "../class-runtime-statics.js";
 import { constantCondition } from "../constant-conditions.js";
@@ -1196,13 +1197,16 @@ export function lowerNativeFunctionAssignment(
   // `Symbol.hasInstance` hook) writes its own storage instead, exactly as
   // it reads it. A member the class does not declare at all is a property
   // of the class object, wherever the key comes from.
+  const symbolStaticName = ts.isElementAccessExpression(target)
+    ? classSymbolKeyOf(lowerer, target.argumentExpression)?.fieldName
+    : undefined;
   const staticName = ts.isPropertyAccessExpression(target)
     ? ts.isPrivateIdentifier(target.name)
       ? null
       : target.name.text
     : ts.isStringLiteral(target.argumentExpression)
       ? target.argumentExpression.text
-      : undefined;
+      : symbolStaticName;
   const writesThroughTable =
     staticClass !== undefined &&
     hasRuntimeStatics(staticClass) &&

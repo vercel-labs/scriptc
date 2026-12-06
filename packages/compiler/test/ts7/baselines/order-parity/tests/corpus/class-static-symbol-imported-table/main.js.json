@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-static-symbol-imported-table/key.js",
+  "<repo>/tests/corpus/class-static-symbol-imported-table/main.js"
+ ],
+ "diags": []
+}

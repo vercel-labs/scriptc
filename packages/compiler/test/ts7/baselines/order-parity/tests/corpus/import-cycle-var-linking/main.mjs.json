@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-var-linking/b.mjs",
+  "<repo>/tests/corpus/import-cycle-var-linking/a.mjs",
+  "<repo>/tests/corpus/import-cycle-var-linking/main.mjs"
+ ],
+ "diags": []
+}

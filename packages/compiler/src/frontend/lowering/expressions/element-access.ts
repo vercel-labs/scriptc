@@ -585,7 +585,14 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
   // symbol key stays fenced: record shapes, runtime-identity keys
   // (symbol parameters, reassigned bindings), and keys no class declares
   // — the layouts are compile-time field lists.
-  if (lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression))?.kind === "symbol") {
+  // A static-table key (`C.Symbol.Key`) can carry the checker's `any` in
+  // bundled JavaScript even though its initializer is a stable Symbol.
+  // classSymbolKeyOf is the stronger proof: the value is a symbol by
+  // construction, so the symbol-keyed paths apply exactly.
+  if (
+    lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression))?.kind === "symbol" ||
+    classSymbolKeyOf(lowerer, expr.argumentExpression) !== null
+  ) {
     const target = symbolFieldTarget(lowerer, expr);
     if (target) return lowerer.maybeNarrow(lowerer.fieldGetExpr(target, locOf(expr), expr), expr);
     // Reading a symbol-keyed METHOD as a value (`const f = obj[Symbol.for(x)]`)
@@ -636,8 +643,17 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         loc,
       };
     }
+    // A bundler namespace-merge guard (`C || (C = {})`) can widen the
+    // binding's checker/storage type away from the class even though the
+    // assignment is provably dead. When the receiver is still exactly one
+    // class binding, use that class for static member resolution just as a
+    // classval receiver would; dynamic class-object reads remain the fallback
+    // for genuinely polymorphic values.
+    const exactClassInfo = staticReceiverClass(lowerer, expr.expression);
     const classInfo =
-      receiver.type.kind === "classval" ? lowerer.classes.get(receiver.type.className) : undefined;
+      receiver.type.kind === "classval"
+        ? lowerer.classes.get(receiver.type.className)
+        : (exactClassInfo ?? undefined);
     // A symbol-keyed STATIC member read through a class value
     // (`C[kError]`): the nearest declaration decides where the value lives —
     // the lowering's own module global or function, or a runtime-statics
@@ -761,6 +777,15 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         }
       }
     }
+    const classValueUnion =
+      receiver.type.kind === "union" &&
+      (lowerer.unions.get(receiver.type.unionId)?.arms.some((arm) => arm.kind === "classval") ??
+        false) &&
+      (lowerer.unions
+        .get(receiver.type.unionId)
+        ?.arms.every((arm) => arm.kind === "classval" || isUnitType(arm)) ??
+        false) &&
+      lowerer.dynConvertible(receiver.type);
     if (
       receiver.type.kind === "func" ||
       receiver.type.kind === "generator" ||
@@ -771,6 +796,7 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
       (receiver.type.kind === "object" && lowerer.dynConvertible(receiver.type)) ||
       isDynTypedRefType(receiver.type) ||
       (classInfo && (classInfo.callableBase || hasRuntimeStatics(classInfo))) ||
+      classValueUnion ||
       ((receiver.type.kind === "map" || receiver.type.kind === "set") &&
         lowerer.dynConvertible(receiver.type))
     ) {
@@ -3222,7 +3248,37 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
   // twin — a statically-resolvable unique-symbol key declared on the
   // receiver's class writes the hidden field slot; everything else keeps
   // the fence (static shapes have no symbol-keyed storage).
-  if (lowerer.mapTypeOf(lowerer.typeOf(target.argumentExpression))?.kind === "symbol") {
+  // `C[K] = v` where C is exactly one class binding and K is its stable
+  // symbol key writes the static field's native storage, just as the
+  // dotted static assignment does. The receiver can carry a dynamic type
+  // after a bundler's namespace merge, so use the exact binding rather
+  // than the lowered type; otherwise this falls into a constructor-table
+  // write and the native storage diverges.
+  const exactClass = staticReceiverClass(lowerer, target.expression);
+  const keyInfo = classSymbolKeyOf(lowerer, target.argumentExpression);
+  if (exactClass && keyInfo) {
+    const found = lowerer.findStaticOn(exactClass, keyInfo.fieldName);
+    if (found?.field !== undefined) {
+      if (found.declarer !== exactClass)
+        lowerer.unsupported(
+          "SC1090",
+          target,
+          `assigning the inherited symbol-keyed static '${symbolFieldDisplayName(keyInfo.fieldName)}' through a subclass name (JS creates an own property on the subclass — assign through '${found.declarer.def.jsName ?? found.declarer.def.name}' instead)`,
+        );
+      if (found.field.readonly)
+        lowerer.unsupported(
+          "SC1090",
+          target,
+          `assigning the readonly symbol-keyed static '${symbolFieldDisplayName(keyInfo.fieldName)}'`,
+        );
+      const value = lowerer.lowerExprExpecting(expr.right, found.field.type);
+      return { kind: "assign", localId: found.field.globalId, value, loc: locOf(expr) };
+    }
+  }
+  if (
+    lowerer.mapTypeOf(lowerer.typeOf(target.argumentExpression))?.kind === "symbol" ||
+    classSymbolKeyOf(lowerer, target.argumentExpression) !== null
+  ) {
     const fieldT = symbolFieldTarget(lowerer, target);
     if (fieldT) {
       const value = lowerer.lowerExprExpecting(expr.right, fieldT.fieldType);

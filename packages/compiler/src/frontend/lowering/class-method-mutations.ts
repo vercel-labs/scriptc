@@ -102,9 +102,10 @@ export function collectClassMethodMutations(
   // declarations (including JavaScript files TypeScript checks), while
   // writes in either source language can invalidate it.
   for (const file of files) {
-    if (isJsSourceFile(file) && !lowerer.checkedJsFile(file)) continue;
+    const uncheckedJs = isJsSourceFile(file) && !lowerer.checkedJsFile(file);
     ts.walkPreorder(file, (node) => {
-      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) typedClasses.push(node);
+      if ((ts.isClassDeclaration(node) || ts.isClassExpression(node)) && !uncheckedJs)
+        typedClasses.push(node);
       // A LEGACY accessor decorator gets the property's get/set descriptor
       // and may replace either half; the accessor's reads and writes must be
       // able to observe a replaced prototype accessor, so its name becomes an

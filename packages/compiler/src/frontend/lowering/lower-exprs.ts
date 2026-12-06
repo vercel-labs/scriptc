@@ -4790,6 +4790,12 @@ export function symbolFieldTarget(
   const info = symbolFieldInfo(lowerer, expr);
   if (!info) return null;
   const obj = lowerer.lowerExpr(expr.expression);
+  // The checker can spell the class type while the value itself crossed
+  // through a checked-dynamic boundary (Object.assign's intersection is
+  // one such case). The dyn receiver branch of element access is exact
+  // for that value; a static field target here would pair class storage
+  // with a dyn receiver and fail validation.
+  if (obj.type.kind !== "object" || obj.type.className !== info.className) return null;
   return {
     container: "class",
     obj,

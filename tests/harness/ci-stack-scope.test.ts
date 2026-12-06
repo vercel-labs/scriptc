@@ -317,8 +317,14 @@ test("a lane the base revision's selector does not name leaves its job off", () 
   // skip; an empty lane would fail it.
   // effect_shards is not a lane: it names the shards of the effects lane, and
   // every shard when the selector says nothing (ci-lanes.test.ts).
-  const { effect_shards: effectShards, ...outputs } = workflow.jobs.lanes!.outputs!;
+  const {
+    effect_shards: effectShards,
+    effect_shards_total: effectShardsTotal,
+    ...outputs
+  } = workflow.jobs.lanes!.outputs!;
   expect(effectShards).toBeDefined();
+  // Not a lane: the denominator the effects job runs its shards with.
+  expect(effectShardsTotal).toContain("steps.effects.outputs.total");
   expect(Object.keys(outputs).sort()).toEqual([
     "bootstrap",
     "effects",

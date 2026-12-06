@@ -5484,6 +5484,7 @@ typedef struct {
   ScrDyn *descriptor;
   bool present;
   bool configurable;
+  bool enumerable;
   bool writable;
   bool accessor;
   const ScrDyn *value;
@@ -5502,6 +5503,8 @@ static inline __attribute__((always_inline)) bool scr_dyn_proxy_typed_property(c
   const ScrDyn *configurable = scr_dyn_obj_get(descriptor, "configurable", 12);
   const ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8);
   out->configurable = configurable && scr_dyn_truthy(configurable);
+  const ScrDyn *enumerable = scr_dyn_obj_get(descriptor, "enumerable", 10);
+  out->enumerable = enumerable && scr_dyn_truthy(enumerable);
   out->writable = writable && scr_dyn_truthy(writable);
   out->value = scr_dyn_obj_get(descriptor, "value", 5);
   out->getter = scr_dyn_obj_get(descriptor, "get", 3);
@@ -5545,6 +5548,35 @@ static inline __attribute__((always_inline)) bool scr_dyn_proxy_typed_present_in
   bool present = prop.present && !prop.configurable;
   scr_dyn_proxy_typed_property_drop(&prop);
   return present;
+}
+
+/* The getOwnPropertyDescriptor invariant over a typed target's materialized
+ * descriptor. This mirrors the ScrDynEntry check below: a trap may not
+ * report a missing or configurable target property as non-configurable,
+ * and may not change a non-configurable property's enumerability, kind,
+ * accessors, writability or frozen value. */
+static inline __attribute__((always_inline)) bool scr_dyn_proxy_typed_descriptor_invariant(
+    const ScrDyn *target, const ScrStr *key, bool c, bool e, bool w, bool accessor,
+    const ScrDyn *getter, const ScrDyn *setter, const ScrDyn *data) {
+  ScrDynProxyTargetProp prop;
+  if (!scr_dyn_proxy_typed_property(target, key, &prop)) return false;
+  bool violates = false;
+  if (!c && (!prop.present || prop.configurable)) {
+    violates = true;
+  } else if (prop.present && !prop.configurable) {
+    violates = c || e != prop.enumerable ||
+      accessor != prop.accessor ||
+      (accessor
+        ? (!scr_dyn_property_same_value(prop.getter ? prop.getter : scr_dyn_undefined(),
+                                        getter ? getter : scr_dyn_undefined()) ||
+           !scr_dyn_property_same_value(prop.setter ? prop.setter : scr_dyn_undefined(),
+                                        setter ? setter : scr_dyn_undefined()))
+        : (w != prop.writable ||
+           (!w && !scr_dyn_property_same_value(prop.value ? prop.value : scr_dyn_undefined(),
+                                               data ? data : scr_dyn_undefined()))));
+  }
+  scr_dyn_proxy_typed_property_drop(&prop);
+  return violates;
 }
 
 static bool scr_dyn_name_in(const ScrStr *key, const char *const *names, size_t count) {
@@ -6063,9 +6095,14 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
   ScrDyn *desc = scr_dyn_proxy_call(value, trap, "getOwnPropertyDescriptor", args, 2);
   scr_dyn_release(property);
   if (!desc) return NULL;
-  ScrDynEntry *entry = scr_dyn_entry(value->v.proxy.target, key);
+  const ScrDyn *target = value->v.proxy.target;
+  bool target_typed = target->kind == SCR_DYN_TYPED_REF;
+  ScrDynEntry *entry = target_typed ? NULL : scr_dyn_entry((ScrDyn *)target, key);
   if (desc->kind == SCR_DYN_UNDEF) {
-    if (entry && !entry->configurable) { scr_dyn_release(desc); scr_dyn_proxy_invariant(); return NULL; }
+    bool nonconfig_present = target_typed
+      ? scr_dyn_proxy_typed_present_invariant(target, key)
+      : entry && !entry->configurable;
+    if (nonconfig_present) { scr_dyn_release(desc); scr_dyn_proxy_invariant(); return NULL; }
     return desc;
   }
   if (desc->kind != SCR_DYN_OBJ) {
@@ -6091,16 +6128,24 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
   bool e = enumerable && scr_dyn_truthy(enumerable);
   bool w = writable && scr_dyn_truthy(writable);
   bool accessor = getter || setter;
-  if (!error && ((!c && (!entry || entry->configurable)) ||
-      (entry && !entry->configurable &&
-       (c || e != entry->enumerable || accessor != entry->accessor ||
-        (accessor
-          ? (!scr_dyn_property_same_value(entry->getter ? entry->getter : scr_dyn_undefined(),
-                                          getter ? getter : scr_dyn_undefined()) ||
-             !scr_dyn_property_same_value(entry->setter ? entry->setter : scr_dyn_undefined(),
-                                          setter ? setter : scr_dyn_undefined()))
-          : (w != entry->writable ||
-             (!w && !scr_dyn_property_same_value(entry->value, data ? data : scr_dyn_undefined())))))))) {
+  bool violates = false;
+  if (!error) {
+    if (target_typed) {
+      violates = scr_dyn_proxy_typed_descriptor_invariant(target, key, c, e, w, accessor, getter, setter, data);
+    } else {
+      violates = (!c && (!entry || entry->configurable)) ||
+        (entry && !entry->configurable &&
+         (c || e != entry->enumerable || accessor != entry->accessor ||
+          (accessor
+            ? (!scr_dyn_property_same_value(entry->getter ? entry->getter : scr_dyn_undefined(),
+                                            getter ? getter : scr_dyn_undefined()) ||
+               !scr_dyn_property_same_value(entry->setter ? entry->setter : scr_dyn_undefined(),
+                                            setter ? setter : scr_dyn_undefined()))
+            : (w != entry->writable ||
+               (!w && !scr_dyn_property_same_value(entry->value, data ? data : scr_dyn_undefined()))))));
+    }
+  }
+  if (violates) {
     scr_dyn_release(desc);
     scr_dyn_proxy_invariant();
     return NULL;
@@ -23870,7 +23915,10 @@ ScrDyn *scr_dyn_get_own_property_descriptors(ScrDyn *object) {
   return result;
 }
 
+static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v);
+
 ScrDyn *scr_dyn_own_keys(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_PROXY) return scr_dyn_proxy_key_list(value);
   if (!scr_dyn_to_primitive_result_is_object(value)) {
     static const char message[] = "Reflect.ownKeys called on non-object";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
@@ -23979,9 +24027,14 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   ScrDyn *keys = scr_dyn_new_arr();
   for (size_t i = 0; i < raw->v.arr.len; i++) {
     ScrDyn *key = raw->v.arr.items[i];
-    const char *error = key->kind != SCR_DYN_STR ? "Proxy ownKeys result contains a non-string key" : NULL;
+    const bool property_key = key->kind == SCR_DYN_STR || key->kind == SCR_DYN_SYMBOL;
+    const char *error = !property_key ? "Proxy ownKeys result contains a non-string or non-symbol key" : NULL;
     for (size_t j = 0; !error && j < keys->v.arr.len; j++) {
-      if (scr_str_eq(key->v.str, keys->v.arr.items[j]->v.str)) error = "'ownKeys' on proxy: trap returned duplicate entries";
+      const ScrDyn *prior = keys->v.arr.items[j];
+      const bool duplicate = key->kind == prior->kind &&
+        (key->kind == SCR_DYN_STR ? scr_str_eq(key->v.str, prior->v.str)
+                                  : key->v.symbol.value == prior->v.symbol.value);
+      if (duplicate) error = "'ownKeys' on proxy: trap returned duplicate entries";
     }
     if (error) {
       scr_throw_error_msg(SCR_ERR_TYPE, error, strlen(error));
@@ -23993,17 +24046,48 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   }
   scr_dyn_release(raw);
   const ScrDyn *target = v->v.proxy.target;
-  for (size_t i = 0; target->kind == SCR_DYN_OBJ && i < target->v.obj.len; i++) {
-    const ScrDynProp entry_prop = scr_dyn_obj_prop_at(target, i);
-    const ScrDynProp *entry = &entry_prop;
-    if (entry->configurable) continue;
+  ScrDyn *typed_view = NULL;
+  if (target->kind == SCR_DYN_TYPED_REF) {
+    typed_view = scr_dyn_typed_ref_materialize(target);
+    if (!typed_view) { scr_dyn_release(keys); return NULL; }
+    target = typed_view;
+  }
+  bool violates = false;
+  /* An array's length is its one intrinsic non-configurable own key. Typed
+   * array capsules reach here through their materialized array view. */
+  if (target->kind == SCR_DYN_ARR) {
     bool found = false;
     for (size_t j = 0; j < keys->v.arr.len; j++) {
-      const ScrStr *key = keys->v.arr.items[j]->v.str;
-      if (key->len == entry->key_len && memcmp(key->data, entry->key, key->len) == 0) { found = true; break; }
+      const ScrDyn *item = keys->v.arr.items[j];
+      if (item->kind != SCR_DYN_STR) continue;
+      const ScrStr *key = item->v.str;
+      if (key->len == 6 && memcmp(key->data, "length", 6) == 0) { found = true; break; }
     }
-    if (!found) { scr_dyn_release(keys); scr_dyn_proxy_invariant(); return NULL; }
+    violates = !found;
   }
+  const ScrDyn *tables[2] = { NULL, NULL };
+  size_t table_count = 0;
+  if (target->kind == SCR_DYN_OBJ) tables[table_count++] = target;
+  if (target->kind == SCR_DYN_ARR && target->v.arr.properties)
+    tables[table_count++] = target->v.arr.properties;
+  for (size_t table_index = 0; !violates && table_index < table_count; table_index++) {
+    const ScrDyn *table = tables[table_index];
+    for (size_t i = 0; table->kind == SCR_DYN_OBJ && i < table->v.obj.len; i++) {
+      const ScrDynProp entry_prop = scr_dyn_obj_prop_at(table, i);
+      const ScrDynProp *entry = &entry_prop;
+      if (entry->configurable) continue;
+      bool found = false;
+      for (size_t j = 0; j < keys->v.arr.len; j++) {
+        const ScrDyn *item = keys->v.arr.items[j];
+        if (item->kind != SCR_DYN_STR) continue;
+        const ScrStr *key = item->v.str;
+        if (key->len == entry->key_len && memcmp(key->data, entry->key, key->len) == 0) { found = true; break; }
+      }
+      if (!found) { violates = true; break; }
+    }
+  }
+  scr_dyn_release(typed_view);
+  if (violates) { scr_dyn_release(keys); scr_dyn_proxy_invariant(); return NULL; }
   return keys;
 }
 
@@ -24014,6 +24098,7 @@ static ScrDyn *scr_dyn_proxy_objwalk_held(const ScrDyn *v, ScrObjWalk mode) {
   if (!keys) return NULL;
   ScrDyn *out = scr_dyn_new_arr();
   for (size_t i = 0; i < keys->v.arr.len; i++) {
+    if (keys->v.arr.items[i]->kind != SCR_DYN_STR) continue;
     ScrStr *key = keys->v.arr.items[i]->v.str;
     ScrDyn *desc = scr_dyn_own_descriptor(v, key);
     if (!desc) { scr_dyn_release(keys); scr_dyn_release(out); return NULL; }

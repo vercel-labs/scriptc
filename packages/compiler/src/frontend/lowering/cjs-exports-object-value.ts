@@ -29,6 +29,7 @@ import { PoisonError, type Lowerer } from "./lowerer.js";
 import {
   cjsExportAssignmentOf,
   cjsExportDiscardReason,
+  cjsExportPositions7,
   isCjsJsFile,
   isEsModuleStamp,
   locOf,
@@ -458,12 +459,14 @@ function wholeExportReplacedBefore(
   sf: ts.SourceFile,
   stmt: ts.Statement,
 ): boolean {
-  for (const sibling of sf.statements.nodes) {
-    if (sibling === stmt) return false;
-    const assignment = cjsExportAssignmentOf(sibling);
-    if (assignment !== null && assignment.kind !== "member") return true;
-  }
-  return false;
+  // The scan the loop below performed is positional and file-level: the
+  // first non-member assignment's index never changes, so a per-file
+  // positions table answers every statement in constant time — the loop
+  // itself squared in bundled mega-modules.
+  const positions = cjsExportPositions7(sf);
+  if (positions.firstNonMember < 0) return false;
+  const myIdx = positions.posOf.get(stmt);
+  return myIdx !== undefined && positions.firstNonMember < myIdx;
 }
 
 export function cjsExportStatementObjectWrites(lowerer: Lowerer, stmt: ts.Statement): IrStmt[] {

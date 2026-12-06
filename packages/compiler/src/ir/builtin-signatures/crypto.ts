@@ -24,6 +24,18 @@ export const cryptoSignatures = defineLibFnSignatures({
   "crypto.x509Raw": { argTypes: [BYTES_U8], result: BYTES_U8 },
   "crypto.x509RawDer": { argTypes: [BYTES_U8], result: BYTES_U8 },
   "crypto.x509RawStr": { argTypes: [STRING], result: BYTES_U8 },
+  /** The constructor's input when its type is not known statically
+   * (`unknown`, `any`, a primitive or a union): a PEM/DER Buffer or a
+   * PEM string decodes as the static forms do, and every other value
+   * throws Node's ERR_INVALID_ARG_TYPE TypeError for "buffer" (may-throw). */
+  "crypto.x509RawDyn": { argTypes: [DYN], result: BYTES_U8 },
+  /** The certificate's dynamic handle for a record's DER: the record
+   * crossing into a dynamic slot, with Node's prototype fields and
+   * methods, no own keys, and its PEM as JSON. */
+  "crypto.x509Dyn": { argTypes: [BYTES_U8], result: DYN },
+  /** `value instanceof crypto.X509Certificate` for a dynamic value: true
+   * for a certificate handle. */
+  "crypto.x509IsDyn": { argTypes: [DYN], result: BOOL },
   /** The remaining X509Certificate fields over that DER, in Node's
    * renderings (scr_lib.c). subjectAltName, infoAccess and
    * signatureAlgorithm answer "" where Node answers undefined. Borrowed;
@@ -105,9 +117,31 @@ export const cryptoSignatures = defineLibFnSignatures({
    * cipher, key, iv and options arguments (scr_cipher.c): a native
    * Cipheriv/Decipheriv handle whose methods dispatch through dynInvoke. */
   "crypto.cipherNew": { argTypes: [BOOL, DYN, DYN, DYN, DYN], result: DYN },
+  /** The typed Cipheriv/Decipheriv methods (lowerCipherMethodCall): the
+   * handle's own update/final/setAAD/setAutoPadding/getAuthTag/setAuthTag
+   * at a fixed method name, with borrowed checked-dynamic arguments. Each
+   * answers a checked-dynamic value the frontend converts to the call's
+   * declared type. `argc` is the number of arguments the call spelled, so
+   * setAutoPadding sees absence as Node does. */
+  "crypto.cipherUpdate": { argTypes: [DYN, DYN, DYN, DYN], result: DYN },
+  "crypto.cipherFinal": { argTypes: [DYN, DYN], result: DYN },
+  "crypto.cipherSetAAD": { argTypes: [DYN, DYN, DYN], result: DYN },
+  "crypto.cipherSetAutoPadding": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
+  "crypto.cipherGetAuthTag": { argTypes: [DYN], result: DYN },
+  "crypto.cipherSetAuthTag": { argTypes: [DYN, DYN, DYN], result: DYN },
   /** createECDH(curveName) over a checked-dynamic curve (scr_ecdh.c): a
    * native ECDH handle whose methods dispatch through dynInvoke. */
   "crypto.ecdhNew": { argTypes: [DYN], result: DYN },
+  /** The typed ECDH methods (lowerEcdhCall): generateKeys/computeSecret/
+   * getPublicKey/getPrivateKey/setPrivateKey/setPublicKey at a fixed
+   * method name, with borrowed checked-dynamic arguments and the call's
+   * argument count where an absent argument is observably different. */
+  "crypto.ecdhGenerateKeys": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
+  "crypto.ecdhComputeSecret": { argTypes: [DYN, DYN, DYN, DYN], result: DYN },
+  "crypto.ecdhGetPublicKey": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
+  "crypto.ecdhGetPrivateKey": { argTypes: [DYN, DYN, F64], result: DYN },
+  "crypto.ecdhSetPrivateKey": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
+  "crypto.ecdhSetPublicKey": { argTypes: [DYN, DYN, DYN, F64], result: DYN },
   /** ECDH.convertKey(key, curve, inputEncoding, outputEncoding, format):
    * the converted point as a Buffer or string. */
   "crypto.ecdhConvertKey": { argTypes: [DYN, DYN, DYN, DYN, DYN], result: DYN },
@@ -243,6 +277,14 @@ export const cryptoSignatures = defineLibFnSignatures({
    * receives (null, publicKey, privateKey) in a later macrotask. */
   "crypto.createPrivateKey": { argTypes: [DYN], result: DYN },
   "crypto.createPublicKey": { argTypes: [DYN], result: DYN },
+  /** crypto.parsePKCS12's parsed bundle and the three reads the frontend
+   * composes Node's result record from (scr_pki.c): the parts handle, the
+   * private key or null, a certificate's DER (index -1 is the matching one),
+   * and the additional certificates' count. */
+  "crypto.parsePKCS12": { argTypes: [DYN, DYN], result: DYN },
+  "crypto.pkcs12Key": { argTypes: [DYN], result: DYN },
+  "crypto.pkcs12Der": { argTypes: [DYN, F64], result: BYTES_U8 },
+  "crypto.pkcs12Count": { argTypes: [DYN], result: F64 },
   "crypto.generateKeyPairSync": { argTypes: [DYN, DYN], result: DYN },
   "crypto.encapsulate": { argTypes: [DYN, DYN], result: DYN },
   "crypto.decapsulate": { argTypes: [DYN, DYN, DYN], result: DYN },

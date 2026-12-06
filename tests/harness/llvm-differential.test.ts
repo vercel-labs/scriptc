@@ -21,6 +21,11 @@ import { runStep, type Track, STEP_TIMEOUT_MS } from "./step-timeout.js";
 import { createNodeOracleCache } from "./oracle-cache.js";
 import { libnodePack, requiresLibnode } from "./libnode.js";
 import { tscOracleEntry, wantsTscOracle } from "./jsx-oracle.js";
+import {
+  legacyDecoratorOracleEntry,
+  wantsDecoratorMetadata,
+  wantsLegacyDecorators,
+} from "./tsc-legacy-decorators.js";
 import { programDefines } from "./define-directive.js";
 
 type TargetCpu = NonNullable<NonNullable<Parameters<typeof compile>[1]>["targetCpu"]>;
@@ -115,7 +120,7 @@ function requiresIcu(file: string): boolean {
  * does not finish on macOS (it aborts while exiting), so there is no
  * reference output for the LLVM-built program to match. */
 function skipsDarwin(file: string): boolean {
-  return directiveHead(file).some((l) => /^\/\/ @skip-darwin\s*$/.test(l));
+  return directiveHead(file).some((l) => /^\/\/ @skip-darwin\b/.test(l));
 }
 
 async function runBinary(
@@ -161,14 +166,20 @@ async function runBinary(
 
 function comparableStderr(stderr: Buffer): Buffer {
   if (!sanitize) return stderr;
-  const lines = stderr.toString("utf8").split("\n");
-  const kept = lines.filter(
-    (l) =>
-      !l.startsWith("scriptc RC audit skipped:") &&
-      // Linux ASan's once-per-process fiber-swapcontext warning (see
-      // differential.test.ts's comparableStderr).
-      !/^==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext/.test(l),
-  );
+  // Linux ASan's once-per-process fiber-swapcontext warning (see
+  // differential.test.ts's comparableStderr) can follow program output on
+  // the same line, so it is removed anywhere, not only at a line's start.
+  const text = stderr
+    .toString("utf8")
+    .replace(/==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext[^\n]*\n?/g, "")
+    // A forked child's exit runs ASan's __asan_handle_no_return probe with a
+    // stack it does not track (optional-options-undefined-fork): sanitizer
+    // noise on stderr, not the program's.
+    .replace(
+      /==\d+==WARNING: ASan is ignoring requested __asan_handle_no_return:[^\n]*\n?(?:False positive error reports may follow\n?)?(?:For details see https:\/\/github\.com\/google\/sanitizers\/issues\/189\n?)?/g,
+      "",
+    );
+  const kept = text.split("\n").filter((l) => !l.startsWith("scriptc RC audit skipped:"));
   return Buffer.from(kept.join("\n"), "utf8");
 }
 
@@ -207,6 +218,10 @@ function wantsTscDecorators(file: string): boolean {
 
 function nodeOracleFile(file: string): string {
   if (wantsTscOracle(directiveHead(file))) return tscOracleEntry(file, cacheDir);
+  if (wantsLegacyDecorators(directiveHead(file)))
+    return legacyDecoratorOracleEntry(file, cacheDir, {
+      metadata: wantsDecoratorMetadata(directiveHead(file)),
+    });
   if (!wantsTscDecorators(file)) return file;
   const src = readFileSync(file, "utf8");
   const out = ts5.transpileModule(src, {

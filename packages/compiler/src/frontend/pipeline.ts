@@ -12,6 +12,7 @@ import {
   shapeOverlayReport,
 } from "./shape-inference/index.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
+import { isImportFence } from "./import-fences.js";
 import { startupFailureDiag } from "../diagnostics/diagnostic.js";
 import type { IrModule } from "../ir/ir.js";
 import type { SrcLoc } from "../ir/ir.js";
@@ -23,6 +24,7 @@ import {
   npmBuiltinAliasOf,
   checkModuleOrder,
   checkPreflight,
+  isCjsJsFile,
   isNodeTypesPath,
   locOf,
   npmStaticDepSf7,
@@ -42,11 +44,19 @@ import {
 import {
   clearResolveCaches,
   isInstalledPackagePath,
+  nearestPackageType,
   resolveBareModule,
   resolveWorkspaceSourceModule,
 } from "./resolve.js";
 import { isShimmedImport } from "./package-shims.js";
-import { provenanceEntryFor } from "./provenance-registry.js";
+import {
+  provenanceActive,
+  provenanceEntryFor,
+  provenancePublishedPackages,
+  provenancePublishedSpecifiers,
+  setProvenanceStrict,
+  setPublishedImplementation,
+} from "./provenance-registry.js";
 import { isJsSourceFileName } from "./tsc-codes.js";
 import { isRelativeSpecifier, packageNameOfSpecifier } from "./workspace-registry.js";
 import { lowerToIr, type LowerOptions, type LowerResult } from "./lowering/lowerer.js";
@@ -177,6 +187,11 @@ export interface FrontendOptions {
   /** The detector's scan alone, for a build that may run packages in Node
    * islands (executable/prepare.ts decides which). */
   islandScan?: boolean;
+  /** `--strict`: Node islands are refused and untyped values fail, so a
+   * provenance source's published dependencies compile from their shipped
+   * JavaScript instead of becoming islands or refusals (see the selection
+   * in loadFrontend). */
+  strict?: boolean;
 }
 
 export type FrontendFactory = (
@@ -309,6 +324,27 @@ function addLazyRequireGraph(load: LoadResult, scanned: Set<SourceFile>): void {
   }
 }
 
+/** Whether a literal `import(spec)` of a package compiles natively: its
+ * installed entry is an ES module or a TypeScript source, whose graph the
+ * build embeds and evaluates at the call. A CommonJS entry keeps its
+ * pre-existing treatment (the refusal a static import of its exports object
+ * gets, which the automatic policy may answer with a Node island): its
+ * import() namespace is Node's CJS facade, which this build has no
+ * compiled story for. Null when nothing installed resolves the specifier. */
+function dynamicImportCompilesNatively(
+  program: LoadResult["program"],
+  fromFile: string,
+  spec: string,
+): boolean | null {
+  const js = resolveBareModule(fromFile, spec, "js-only");
+  if (js === null) return null;
+  const source = program.getSourceFile(js.typesFile);
+  if (source !== undefined) return !isCjsJsFile(source, program);
+  if (/\.(mjs|mts)$/.test(js.typesFile)) return true;
+  if (/\.(cjs|cts)$/.test(js.typesFile)) return false;
+  return nearestPackageType(js.typesFile) === "module";
+}
+
 function detectAutoPackages(
   load: LoadResult,
   statuses: NpmStaticStatus[],
@@ -375,6 +411,32 @@ function detectAutoPackages(
         // import-statement scan alone would miss every one of them.
         for (const req of requiresOf(stmt, load.program))
           edges.push({ spec: req.spec, loc: locOf(req.node) });
+      }
+    }
+    // A program file's literal import("pkg") names a package the module
+    // graph must hold: the specifier is static, so the selection judges the
+    // package exactly as a static import would, and the compiled module is
+    // what the import() site evaluates at the call. Without this edge the
+    // package stays outside the graph and the site refuses with SC2013,
+    // even though nothing about the load is decided at run time.
+    if (
+      owner === null &&
+      !isInstalledPackagePath(sf.fileName) &&
+      sourceTextIncludes(sf, "import")
+    ) {
+      for (const call of moduleSourceCandidates(load.program, sf).calls) {
+        const arg = call.arguments.nodes[0];
+        if (
+          call.expression.kind !== SyntaxKind.ImportKeyword ||
+          arg === undefined ||
+          !isStringLiteralLike(arg)
+        )
+          continue;
+        // A CommonJS package keeps its old treatment: selecting it here
+        // would replace the island the automatic policy gives it with the
+        // dynamic-import refusal for its exports object.
+        if (dynamicImportCompilesNatively(load.program, sf.fileName, arg.text) !== true) continue;
+        edges.push({ spec: arg.text, loc: locOf(call) });
       }
     }
     // A program file's literal require() calls outside top-level require
@@ -736,6 +798,10 @@ function loadFrontend(
   transitive: Set<string> = new Set(),
   options: FrontendOptions = {},
 ): Frontend {
+  // The strict provenance lane compiles a mapped source's published
+  // dependencies from their shipped JavaScript; every other build keeps the
+  // island path (provenance-registry.ts).
+  setProvenanceStrict(options.strict === true);
   // Resolver package/workspace metadata is intentionally shared across the
   // several load attempts of ONE auto-detection fixpoint, but never across
   // separate compiles in a long-lived process.  A cache miss must observe
@@ -810,6 +876,89 @@ function loadFrontend(
     }
   } else if (npmStatic !== undefined) {
     requested = [...new Set(npmStatic)];
+  }
+  // --strict --provenance-sources, resolution order: a mapped source
+  // compiles its dependencies from their attested TypeScript source when a
+  // mapping exists; the packages that stayed on published JavaScript
+  // (provenance-registry.ts `published`) compile from their shipped
+  // JavaScript, typed by the declarations the app's dependency mapping
+  // resolves the imports to. Strict refuses every Node island (SC8001), and
+  // a note would leave the program without the implementation it calls, so
+  // the package joins the program here. Outside --strict the default build
+  // keeps its island path, and this selection never runs.
+  if (options.strict === true && provenanceActive()) {
+    // The automatic selection already refused some of these packages for not
+    // shipping their own declarations. That refusal is a rule of the auto
+    // policy, not of this lane: the declarations here type the importer and
+    // the shipped JavaScript is the compile target, so a package the scout
+    // judged that way is considered again (and its stale refusal dropped if
+    // this lane selects it). A package in a Node island or an explicit
+    // selection stays judged.
+    const refusedByScout = new Set(
+      statuses.filter((entry) => entry.status === "refused").map((entry) => entry.package),
+    );
+    for (const { name, value } of provenancePublishedPackages()) {
+      if (requested.includes(name)) continue;
+      if (judged.has(name) && !refusedByScout.has(name)) continue;
+      // A workspace source package is program code already, and a package
+      // scriptc implements itself is its shim's business: neither is a
+      // published implementation to compile.
+      if (resolveWorkspaceSourceModule(entryPath, name) !== null) continue;
+      if (isShimmedImport(entryPath, name)) continue;
+      const js =
+        resolveBareModule(entryPath, name, "js-only") ??
+        resolveBareModule(entryPath, name, "js-only", "require");
+      // A type-only import loads nothing in Node: the package joins the
+      // program only when the app has an implementation of it (a value can
+      // be typed by its declarations), and its absence is not an error.
+      if (js === null && !value) continue;
+      const reason =
+        js === null
+          ? "no runtime JS entry resolves in the app's realm"
+          : // Its declarations type the importer (the app's dependency
+            // mapping); the JavaScript is the compile target, so a package
+            // without its own .d.ts is still selected and each value that
+            // stays untyped reports where it is used.
+            npmStaticIneligibleReason(name, js.typesFile, js.typesFile, true);
+      if (reason === null) {
+        requested.push(name);
+        for (const spec of provenancePublishedSpecifiers(name))
+          setPublishedImplementation(spec, js!.typesFile);
+        // The scout's refusal is superseded: the package is program code now.
+        for (let i = statuses.length - 1; i >= 0; i--) {
+          if (statuses[i]!.package === name && statuses[i]!.status === "refused")
+            statuses.splice(i, 1);
+        }
+      } else if (value) {
+        // One refusal per package: when the scout already recorded one, this
+        // lane's reason replaces it (its declaration rule does not apply
+        // here, so the earlier detail would name the wrong remedy).
+        const stale = statuses.find(
+          (entry) => entry.package === name && entry.status === "refused",
+        );
+        if (stale === undefined)
+          statuses.push({
+            package: name,
+            status: "refused",
+            detail: reason,
+            hint: npmStaticOptInHint(name, null),
+          });
+        else {
+          stale.detail = reason;
+          stale.hint = npmStaticOptInHint(name, null);
+        }
+      }
+    }
+  }
+  // The automatic selection selected nothing, so its scout was kept to skip
+  // a second program load. The strict lane above can still add packages to
+  // that empty request: the kept program holds none of their implementations,
+  // and lowering it would report them static and refuse their uses. Load the
+  // program with the selection instead.
+  if (requested.length > 0 && reusableScout !== null) {
+    reusableScout.dispose();
+    reusableScout = null;
+    reusablePreflight = null;
   }
 
   // One exact --external-types mapping makes the containing package an
@@ -1079,7 +1228,8 @@ function loadFrontend(
     // (program.ts), and lowering and the program-source classification read
     // that state after this function returns. A load opened here with a
     // probe's set therefore has to be followed by one reload of the set the
-    // retained program keeps, unless a culprit reload already reset it.
+    // retained program keeps, unless a culprit reload already reset it or the
+    // preflight has already stopped the build (the reload below).
     let probeStateStale = false;
     const programOwnsDiagnostic = (): boolean => {
       if (baselineKeys === null) {
@@ -1160,7 +1310,18 @@ function loadFrontend(
         probeStateStale = false;
       }
     }
-    if (probeStateStale) {
+    // The reload restores the retained program's package set as npm-static's
+    // live state, which lowering and the program-source classification read
+    // after this function returns. A preflight holding a diagnostic outside
+    // the import fences stops both before they read it: the analysis stops
+    // before lowering and a build fails on the diagnostic. Then the program
+    // that reported the blockers stands and the reload is skipped, because it
+    // would rebuild the whole graph for a state nothing reads. The analysis
+    // reads the preflight without the island modules' own blockers (it stops
+    // on `withoutIslandModules`), so only those count here: a blocker inside
+    // an island module leaves the lowering running, and the state it reads
+    // has to be the one the program was compiled with.
+    if (probeStateStale && !withoutIslandModules(preflight).some((d) => !isImportFence(d.code))) {
       load.dispose();
       load = loadProgram(entryPath, { npmStatic: [...effective], externalTypes });
       preflight = checkPreflight(load);
@@ -1284,10 +1445,13 @@ function loadFrontend(
           admittedOpinions: l.admittedOpinions,
           inlineRequireCycleCalls: l.inlineRequireCycleCalls,
           moduleEdges: l.moduleEdges,
+          unitOriginalTexts: l.elidedSources,
           dynamicImportRejections: l.dynamicImportRejections,
           projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
           dependencyJs: l.dependencyJs,
           parameterPropertiesFirst: l.parameterPropertiesFirst,
+          legacyDecoratorFiles: l.typeWorld?.legacyDecoratorFiles,
+          decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
           externalTypes: l.externalTypes,
           externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
         });

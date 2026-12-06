@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import * as ts from "./ts7/adapter.js";
 import { bodyReadsArguments } from "./arguments-usage.js";
 import { isNodeModulesPath } from "./resolve.js";
@@ -38,6 +39,14 @@ export const ADOPTED_OPTIONS = [
   "jsxFragmentFactory",
   "jsxImportSource",
   "reactNamespace",
+  // Decorator semantics: the checker must grade a legacy decorator against
+  // the legacy signature (`(target, key, descriptor)`), not the standard
+  // context call; `emitDecoratorMetadata` also changes the declared design
+  // types the checker admits. Programs with the latter setting are refused
+  // until the metadata lowering lands, but the checker still answers as the
+  // project's tsc would.
+  "experimentalDecorators",
+  "emitDecoratorMetadata",
 ] as const;
 
 /* ── The early-error boundary (read this before relaxing a code) ────────
@@ -594,9 +603,9 @@ const newTargetInMethod = (node: ts.Node, _d: ts.Diagnostic): boolean => {
 };
 
 /** TS1345 at a PREFIX `!` whose boolean is discarded (`!register();`,
- * `!function () { … }();`): the operand still evaluates once for its
- * effects and any exception, while the value the negation would read is
- * never consumed. */
+ * `!function () { … }();`, `!!callback();`, `!!!(callback());`): the operand
+ * still evaluates once for its effects and any exception, while the value
+ * the negation chain would read is never consumed. */
 const discardedVoidNegation = (node: ts.Node): boolean => {
   // The diagnostic's span is the void-typed OPERAND (the call), so climb
   // to the `!` that tests it, then out of any parentheses.
@@ -610,9 +619,26 @@ const discardedVoidNegation = (node: ts.Node): boolean => {
     negation.operator !== ts.SyntaxKind.ExclamationToken
   )
     return false;
+  // Every enclosing `!` and parenthesis shares the innermost negation's
+  // discarded fate: the chain answers one boolean and nothing reads it.
+  // A consumed chain (`const b = !!callback()`) keeps the refusal.
   let outer: ts.Node = negation;
-  while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
-    outer = outer.parent;
+  for (;;) {
+    const parent = outer.parent;
+    if (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+      outer = parent;
+      continue;
+    }
+    if (
+      parent !== undefined &&
+      ts.isPrefixUnaryExpression(parent) &&
+      parent.operator === ts.SyntaxKind.ExclamationToken
+    ) {
+      outer = parent;
+      continue;
+    }
+    break;
+  }
   return outer.parent !== undefined && ts.isExpressionStatement(outer.parent);
 };
 
@@ -804,6 +830,398 @@ const jsArrayFieldAppend = (node: ts.Node, _d: ts.Diagnostic, program: ts.Progra
   );
 };
 
+/** The runtime file Node loads for a declaration file, or null when the
+ * file is not a declaration file. */
+function runtimeSiblingOfDeclaration(fileName: string): string | null {
+  const siblings: readonly (readonly [string, string])[] = [
+    [".d.ts", ".js"],
+    [".d.mts", ".mjs"],
+    [".d.cts", ".cjs"],
+  ];
+  for (const [declaration, runtime] of siblings)
+    if (fileName.endsWith(declaration)) return fileName.slice(0, -declaration.length) + runtime;
+  return null;
+}
+
+/** Whether the declaration carries the `static` modifier. */
+function hasStaticModifier(node: ts.Node): boolean {
+  return (
+    node.modifiers !== undefined &&
+    node.modifiers.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
+  );
+}
+
+/** The function a value node implements when it is a function declaration,
+ * an arrow or function expression, or a class expression. */
+function functionImplementationOf(node: ts.Node | undefined): ts.SignatureDeclaration | null {
+  if (node === undefined) return null;
+  if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.body !== undefined)
+    return node;
+  if (ts.isFunctionDeclaration(node) && node.body !== undefined) return node;
+  return null;
+}
+
+/** A runtime module's top-level implementation by local name: a function
+ * declaration, a variable's initializer, or a class declaration. */
+function localDeclaration(sf: ts.SourceFile, name: string): ts.Node | undefined {
+  for (const statement of sf.statements.nodes) {
+    if (
+      ts.isFunctionDeclaration(statement) &&
+      statement.name?.text === name &&
+      statement.body !== undefined
+    )
+      return statement;
+    if (ts.isClassDeclaration(statement) && statement.name?.text === name) return statement;
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations.nodes)
+        if (
+          ts.isIdentifier(declaration.name) &&
+          declaration.name.text === name &&
+          declaration.initializer !== undefined
+        )
+          return declaration.initializer;
+    }
+  }
+  return undefined;
+}
+
+/** The export name a CommonJS assignment target writes: `module.exports`
+ * answers the default export, and `exports.name` or `module.exports.name`
+ * answers `name`. Null for any other target. */
+function commonJsExportName(left: ts.Expression): string | null {
+  const isExports = (expression: ts.Expression): boolean =>
+    ts.isIdentifier(expression) && expression.text === "exports";
+  const isModuleExports = (expression: ts.Expression): boolean =>
+    ts.isPropertyAccessExpression(expression) &&
+    ts.isIdentifier(expression.name) &&
+    expression.name.text === "exports" &&
+    ts.isIdentifier(expression.expression) &&
+    expression.expression.text === "module";
+  if (isModuleExports(left)) return "default";
+  if (
+    ts.isPropertyAccessExpression(left) &&
+    ts.isIdentifier(left.name) &&
+    (isExports(left.expression) || isModuleExports(left.expression))
+  )
+    return left.name.text;
+  return null;
+}
+
+/** What a runtime module exports, by exported name: a top-level declaration,
+ * an export list entry (renamed exports and `as default` included), a default
+ * export, or a CommonJS assignment. A re-export from another module names no
+ * implementation here and is left for the module that holds it. */
+function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
+  const exported = new Map<string, ts.Node>();
+  const add = (name: string, value: ts.Node | undefined): void => {
+    if (value !== undefined) exported.set(name, value);
+  };
+  const hasDefaultModifier = (node: ts.Node): boolean =>
+    node.modifiers !== undefined &&
+    node.modifiers.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword);
+  for (const statement of sf.statements.nodes) {
+    if (ts.isFunctionDeclaration(statement)) {
+      if (statement.name !== undefined) add(statement.name.text, statement);
+      if (hasDefaultModifier(statement)) add("default", statement);
+    } else if (ts.isClassDeclaration(statement)) {
+      if (statement.name !== undefined) add(statement.name.text, statement);
+      if (hasDefaultModifier(statement)) add("default", statement);
+    } else if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations.nodes)
+        if (ts.isIdentifier(declaration.name) && declaration.initializer !== undefined)
+          add(declaration.name.text, declaration.initializer);
+    } else if (ts.isExportDeclaration(statement)) {
+      if (
+        statement.exportClause === undefined ||
+        !ts.isNamedExports(statement.exportClause) ||
+        statement.moduleSpecifier !== undefined
+      )
+        continue;
+      for (const specifier of statement.exportClause.elements.nodes)
+        add(
+          specifier.name.text,
+          localDeclaration(sf, specifier.propertyName?.text ?? specifier.name.text),
+        );
+    } else if (ts.isExportAssignment(statement)) {
+      const value = statement.expression;
+      add("default", ts.isIdentifier(value) ? localDeclaration(sf, value.text) : value);
+    } else if (
+      ts.isExpressionStatement(statement) &&
+      ts.isBinaryExpression(statement.expression) &&
+      statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const name = commonJsExportName(statement.expression.left);
+      if (name !== null) add(name, statement.expression.right);
+    }
+  }
+  return exported;
+}
+
+/** The function a runtime value implements for a declaration's target: a
+ * class constructor, a class member with the same static-ness, or a plain
+ * function value. */
+function implementationForExport(
+  value: ts.Node | undefined,
+  member: string | null,
+  memberStatic: boolean,
+): ts.SignatureDeclaration | null {
+  if (value === undefined) return null;
+  if (ts.isClassDeclaration(value) || ts.isClassExpression(value)) {
+    if (member === null) {
+      for (const classMember of value.members.nodes)
+        if (ts.isConstructorDeclaration(classMember) && classMember.body !== undefined)
+          return classMember;
+      return null;
+    }
+    for (const classMember of value.members.nodes) {
+      const name =
+        classMember.name !== undefined &&
+        (ts.isIdentifier(classMember.name) || ts.isStringLiteral(classMember.name))
+          ? classMember.name.text
+          : null;
+      if (name !== member || hasStaticModifier(classMember) !== memberStatic) continue;
+      if (
+        (ts.isMethodDeclaration(classMember) ||
+          ts.isGetAccessorDeclaration(classMember) ||
+          ts.isSetAccessorDeclaration(classMember)) &&
+        classMember.body !== undefined
+      )
+        return classMember;
+      if (ts.isPropertyDeclaration(classMember))
+        return functionImplementationOf(classMember.initializer as ts.Expression | undefined);
+    }
+    return null;
+  }
+  return member === null ? functionImplementationOf(value) : null;
+}
+
+/** The exported names a runtime module may implement a declaration under, in
+ * lookup order: `default` when the declaration is default-exported, its local
+ * name, and every alias an export list renames it to. */
+function declarationExportNames(exporting: ts.Node, localName: string): readonly string[] {
+  const names: string[] = [];
+  const add = (name: string): void => {
+    if (!names.includes(name)) names.push(name);
+  };
+  if (
+    exporting.modifiers !== undefined &&
+    exporting.modifiers.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword)
+  )
+    add("default");
+  add(localName);
+  const sf = ts.getSourceFileOfNode(exporting);
+  for (const statement of sf.statements.nodes) {
+    if (
+      ts.isExportAssignment(statement) &&
+      ts.isIdentifier(statement.expression) &&
+      statement.expression.text === localName
+    )
+      add("default");
+    if (
+      ts.isExportDeclaration(statement) &&
+      statement.exportClause !== undefined &&
+      ts.isNamedExports(statement.exportClause)
+    )
+      for (const specifier of statement.exportClause.elements.nodes)
+        if ((specifier.propertyName?.text ?? specifier.name.text) === localName)
+          add(specifier.name.text);
+  }
+  return names;
+}
+
+/** The runtime module's implementation a declaration-file signature
+ * describes: the exported names it may answer to, the class member a
+ * signature names, and whether that member is static. */
+interface RuntimeImplementationTarget {
+  readonly exports: readonly string[];
+  readonly member: string | null;
+  readonly memberStatic: boolean;
+}
+
+/** The class or binding a declaration-file signature describes in its
+ * runtime module: a function's exported names, a constructor's class, or a
+ * method signature's class and member (with its static-ness). */
+function runtimeImplementationTarget(
+  declaration: ts.SignatureDeclaration,
+): RuntimeImplementationTarget | null {
+  const identifierName = (node: ts.Node): string | null =>
+    node.name !== undefined && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
+      ? node.name.text
+      : null;
+  const ownerOfClassLike = (node: ts.Node | undefined): { owner: ts.Node; name: string } | null =>
+    node !== undefined &&
+    (ts.isClassLikeDeclaration(node) || ts.isInterfaceDeclaration(node)) &&
+    node.name !== undefined &&
+    ts.isIdentifier(node.name)
+      ? { owner: node, name: node.name.text }
+      : null;
+  if (ts.isConstructorDeclaration(declaration)) {
+    const owner = ownerOfClassLike(declaration.parent);
+    return owner === null
+      ? null
+      : {
+          exports: declarationExportNames(owner.owner, owner.name),
+          member: null,
+          memberStatic: false,
+        };
+  }
+  // A function type is the declaration of a `declare const f: (…) => …`
+  // whose runtime module implements `f` as a function value, or of a
+  // function-valued class member.
+  if (ts.isFunctionTypeNode(declaration) || ts.isConstructorTypeNode(declaration)) {
+    const owner = declaration.parent;
+    if (
+      owner === undefined ||
+      !(
+        ts.isVariableDeclaration(owner) ||
+        ts.isPropertyDeclaration(owner) ||
+        ts.isPropertySignatureDeclaration(owner)
+      ) ||
+      owner.name === undefined ||
+      !ts.isIdentifier(owner.name)
+    )
+      return null;
+    if (ts.isPropertyDeclaration(owner) || ts.isPropertySignatureDeclaration(owner)) {
+      const holder = ownerOfClassLike(owner.parent);
+      if (holder !== null)
+        return {
+          exports: declarationExportNames(holder.owner, holder.name),
+          member: owner.name.text,
+          memberStatic: hasStaticModifier(owner),
+        };
+    }
+    return {
+      exports: declarationExportNames(owner, owner.name.text),
+      member: null,
+      memberStatic: false,
+    };
+  }
+  if (
+    ts.isMethodDeclaration(declaration) ||
+    ts.isMethodSignatureDeclaration(declaration) ||
+    ts.isGetAccessorDeclaration(declaration) ||
+    ts.isSetAccessorDeclaration(declaration) ||
+    ts.isPropertyDeclaration(declaration) ||
+    ts.isPropertySignatureDeclaration(declaration)
+  ) {
+    const member = identifierName(declaration);
+    const holder = ownerOfClassLike(declaration.parent);
+    return member === null || holder === null
+      ? null
+      : {
+          exports: declarationExportNames(holder.owner, holder.name),
+          member,
+          memberStatic: hasStaticModifier(declaration),
+        };
+  }
+  const name = identifierName(declaration);
+  return name === null
+    ? null
+    : { exports: declarationExportNames(declaration, name), member: null, memberStatic: false };
+}
+
+/** The JavaScript implementation a resolved signature declaration names:
+ * the declaration itself in a JavaScript source, or the runtime sibling of
+ * a declaration file, found by the name the declaration exports. `files`
+ * names the runtime modules the lowering compiles when the checking
+ * program does not hold the sibling. */
+function jsImplementationOf(
+  declaration: ts.SignatureDeclaration,
+  program: ts.Program,
+  files?: readonly ts.SourceFile[],
+): ts.SignatureDeclaration | undefined {
+  const sf = ts.getSourceFileOfNode(declaration);
+  if (isJsSourceFileName(sf.fileName))
+    return declaration.body !== undefined ? declaration : undefined;
+  if (!sf.isDeclarationFile) return undefined;
+  const target = runtimeImplementationTarget(declaration);
+  if (target === null) return undefined;
+  const siblingPath = runtimeSiblingOfDeclaration(sf.fileName);
+  if (siblingPath === null) return undefined;
+  const runtime =
+    program.getSourceFile(siblingPath) ?? files?.find((file) => file.fileName === siblingPath);
+  if (runtime === undefined || runtime.isDeclarationFile) return undefined;
+  const exported = runtimeExportTable(runtime);
+  for (const name of target.exports) {
+    const implementation = implementationForExport(
+      exported.get(name),
+      target.member,
+      target.memberStatic,
+    );
+    if (implementation !== null) return implementation;
+  }
+  return undefined;
+}
+
+/** Where a call or `new` argument lands: the resolved signature
+ * declaration and the argument's index in its parameter list. */
+function callArgumentSite(
+  node: ts.Node,
+  program: ts.Program,
+): { declaration: ts.SignatureDeclaration; index: number } | null {
+  const call = node.parent;
+  if (call === undefined) return null;
+  if (!ts.isCallExpression(call) && !ts.isNewExpression(call)) return null;
+  const args = call.arguments;
+  if (args === undefined) return null;
+  const index = args.nodes.indexOf(node as ts.Expression);
+  if (index < 0) return null;
+  const signature = program.getTypeChecker().getResolvedSignature(call);
+  const declaration = signature?.declaration;
+  if (declaration === undefined || !ts.isSignatureDeclaration(declaration)) return null;
+  return { declaration, index };
+}
+
+/** The JavaScript parameter a call or `new` argument reaches, when the
+ * callee's runtime implementation is JavaScript in the program: the
+ * parameter whose declared type the checker says the argument lacks
+ * properties of. A value missing declared properties is legal JavaScript,
+ * and a JavaScript function's parameter storage follows what its callers
+ * pass, so preflight admits the diagnostic and the lowering widens that
+ * parameter to checked-dynamic storage (analyzeJsCallArgumentParameters).
+ * `files`, the lowering's modules, finds a declaration file's runtime
+ * sibling when the checking program does not hold it. Null for a callee
+ * declared only in TypeScript, a generic implementation, a rest or
+ * destructuring parameter, and a declaration file whose runtime sibling is
+ * not found. */
+export function jsCallArgumentImplementationParameter(
+  node: ts.Node,
+  program: ts.Program,
+  files?: readonly ts.SourceFile[],
+): ts.ParameterDeclaration | null {
+  const site = callArgumentSite(node, program);
+  if (site === null) return null;
+  const implementation = jsImplementationOf(site.declaration, program, files);
+  if (implementation === undefined) return null;
+  if (implementation.typeParameters !== undefined && implementation.typeParameters.nodes.length > 0)
+    return null;
+  const parameters = implementation.parameters.nodes;
+  const parameter =
+    parameters[site.index] ??
+    (parameters[parameters.length - 1]?.dotDotDotToken !== undefined
+      ? parameters[parameters.length - 1]
+      : undefined);
+  return parameter !== undefined && ts.isIdentifier(parameter.name) ? parameter : null;
+}
+
+/** Whether a call or `new` argument reaches a JavaScript implementation
+ * the program lowers: the implementation's parameter when the program
+ * holds it (jsCallArgumentImplementationParameter), or a declaration
+ * file's runtime sibling Node loads when that file is not part of the
+ * checking program yet. The parameter of an unannotated JavaScript
+ * implementation is already checked-dynamic; one the program holds is
+ * widened (analyzeJsCallArgumentParameters). Null for a callee declared
+ * only in TypeScript. */
+export function jsCallArgumentReachesJavaScript(node: ts.Node, program: ts.Program): boolean {
+  if (jsCallArgumentImplementationParameter(node, program) !== null) return true;
+  const site = callArgumentSite(node, program);
+  if (site === null) return false;
+  const sf = ts.getSourceFileOfNode(site.declaration);
+  if (!sf.isDeclarationFile) return false;
+  const sibling = runtimeSiblingOfDeclaration(sf.fileName);
+  return sibling !== null && existsSync(sibling);
+}
+
 /** Whether `node` writes a JavaScript accessor property whose setter is
  * declared in a JavaScript class (`this.depthTexture = texture` over a
  * `set depthTexture(value)` documented `@type {?DepthTexture}`): the value
@@ -857,6 +1275,14 @@ const jsStorageWriteTarget = (node: ts.Node, d: ts.Diagnostic, program: ts.Progr
   // a `const` keeps its inferred type, so its write stays refused.
   return (decl.parent.flags & ts.NodeFlags.Const) === 0;
 };
+
+/** TS2739 at a site whose storage follows the value: a write into a
+ * JavaScript binding or field (jsStorageWriteTarget), or a call argument
+ * reaching a JavaScript implementation's parameter, which holds whatever
+ * its callers pass (jsCallArgumentImplementationParameter, widened by
+ * analyzeJsCallArgumentParameters before signatures are collected). */
+const jsWidenedValueSite = (node: ts.Node, d: ts.Diagnostic, program: ts.Program): boolean =>
+  jsStorageWriteTarget(node, d, program) || jsCallArgumentReachesJavaScript(node, program);
 
 /** Whether a JavaScript method joins its override family's checked-dynamic
  * slot: an ordinary method with a body, no type parameters, rest parameter
@@ -1095,6 +1521,236 @@ const undefinedAtRunTime = (node: ts.Node, program: ts.Program, depth = 0): bool
   return named.initializer === held && constInitializerOf(held);
 };
 
+/** Whether the node carries a JSDoc `@type` tag. */
+const jsDocTypeTagged = (node: ts.Node): boolean =>
+  ((node as { jsDoc?: readonly { tags?: { nodes?: readonly ts.Node[] } }[] }).jsDoc ?? []).some(
+    (doc) => (doc.tags?.nodes ?? []).some((tag) => tag.kind === ts.SyntaxKind.JSDocTypeTag),
+  );
+
+/** Whether a function literal written into a void slot drops its answer: its
+ * own signature answers a value type while the slot types the call void, so
+ * the slot's annotation, cast or contextual type gives it a void return. A
+ * literal whose own body answers only void keeps the value the lowering
+ * infers, and one that provably completes with `undefined` answers what the
+ * erased call carries. */
+function literalDropsAnswer(
+  checker: ts.TypeChecker,
+  impl: ts.FunctionExpression | ts.ArrowFunction,
+  annotated: boolean,
+): boolean {
+  if (!annotated && impl.type !== undefined) annotated = true;
+  if (!annotated) {
+    const own = checker.getSignatureFromDeclaration(impl);
+    const ownReturn = own === undefined ? undefined : checker.getReturnTypeOfSignature(own);
+    if (ownReturn !== undefined && (ownReturn.flags & ts.TypeFlags.Void) === 0) annotated = true;
+  }
+  return annotated && !answersUndefined(impl);
+}
+
+/** Whether a call through a member drops a void-typed answer. A METHOD
+ * declaration compiles the value its own body answers, so it keeps it; a
+ * property or class field holding a function value written into a void-typed
+ * slot adapts that value to the slot's void return and drops the answer, the
+ * same as a literal. A host member answers `undefined` by its contract, and
+ * a member whose declaration is not in the program cannot be judged, so
+ * neither is refused. */
+/** Whether a destructured binding (`const { cb } = o`) reads a member whose
+ * void slot drops the answer: the property member decision of the object the
+ * pattern destructures, resolved through the checker's property symbol. A
+ * host module or namespace answers `undefined` by its contract, and a source
+ * the analysis cannot name keeps the binding unproven. */
+function destructuredDropsAnswer(
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  decl: ts.BindingElement,
+  strict: boolean,
+): boolean {
+  const pattern = decl.parent;
+  if (pattern === undefined || !ts.isObjectBindingPattern(pattern)) return true;
+  const holder = pattern.parent;
+  if (holder === undefined || !ts.isVariableDeclaration(holder) || holder.initializer === undefined)
+    return true;
+  const nameNode = decl.propertyName ?? decl.name;
+  const name =
+    ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode) ? nameNode.text : undefined;
+  if (name === undefined) return true;
+  const property = checker.getPropertyOfType(checker.getTypeAtLocation(holder.initializer), name);
+  if (property === undefined) return true;
+  const member = property.valueDeclaration ?? property.declarations?.[0];
+  if (member === undefined || ts.getSourceFileOfNode(member).isDeclarationFile) return false;
+  return memberDeclarationDropsAnswer(program, checker, member, strict);
+}
+
+/** Whether the program writes the member `name` anywhere: an initializer
+ * that answers undefined proves the call's answer only while nothing can
+ * replace the function it wrote. */
+function memberNameWritten(program: ts.Program, name: ts.Node | undefined): boolean {
+  if (name === undefined) return true;
+  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name))
+    return methodNameWritten(program, name.text);
+  return true;
+}
+
+/** Whether a program member declaration drops a void-typed answer written
+ * into its slot. A method compiles the value its own body answers, so it
+ * keeps it. Every other program member stores whatever was written into its
+ * void-typed slot, and the lowering reads that stored value only where the
+ * consumer keeps it; the literal written there decides whether the answer is
+ * provably `undefined`. A member whose declaration is not in the program, or
+ * whose stored value provably completes with `undefined`, keeps the value
+ * the erased call carries. */
+function memberDeclarationDropsAnswer(
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  decl: ts.Node,
+  strict: boolean,
+): boolean {
+  if (ts.isMethodDeclaration(decl)) return false;
+  if (
+    (ts.isPropertyAssignment(decl) ||
+      ts.isPropertyDeclaration(decl) ||
+      ts.isPropertySignature(decl)) &&
+    decl.initializer !== undefined
+  ) {
+    let init: ts.Node = decl.initializer;
+    while (
+      ts.isParenthesizedExpression(init) ||
+      ts.isAsExpression(init) ||
+      ts.isTypeAssertion(init) ||
+      ts.isNonNullExpression(init) ||
+      ts.isSatisfiesExpression(init)
+    )
+      init = init.expression;
+    if (ts.isFunctionExpression(init) || ts.isArrowFunction(init)) {
+      // A writable member can be replaced by a computed-key write, an aliased
+      // Object.assign patch or a reflective set, which the name scan does not
+      // see; a boolean coercion cannot rely on its initializer.
+      if (strict) return true;
+      return !(answersUndefined(init) && !memberNameWritten(program, decl.name));
+    }
+    // A value written elsewhere; the member machinery keeps it in the
+    // consumers the corpora measure, and a boolean coercion keeps the
+    // refusal.
+    return strict;
+  }
+  return strict;
+}
+
+function memberDropsAnswer(
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  call: ts.CallExpression,
+  strict: boolean,
+): boolean {
+  let callee: ts.Node = call.expression;
+  while (
+    ts.isParenthesizedExpression(callee) ||
+    ts.isAsExpression(callee) ||
+    ts.isTypeAssertion(callee) ||
+    ts.isNonNullExpression(callee) ||
+    ts.isSatisfiesExpression(callee)
+  )
+    callee = callee.expression;
+  if (ts.isElementAccessExpression(callee) && !ts.isStringLiteralLike(callee.argumentExpression)) {
+    // A key the program computes reaches a member the analysis cannot name.
+    // The call's own resolution still names the host declaration it reaches
+    // (`bound[Symbol.dispose]()`), whose answer is undefined by contract.
+    const resolved = checker.getResolvedSignature(call)?.declaration;
+    return !(resolved !== undefined && ts.getSourceFileOfNode(resolved).isDeclarationFile);
+  }
+  const site = ts.isPropertyAccessExpression(callee)
+    ? callee.name
+    : ts.isElementAccessExpression(callee)
+      ? callee.argumentExpression
+      : undefined;
+  if (site === undefined) return false;
+  let symbol = checker.getSymbolAtLocation(site);
+  if (symbol === undefined) return false;
+  if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+  if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
+  return memberDeclarationDropsAnswer(program, checker, decl, strict);
+}
+
+/** Whether the void-typed call `node`'s callee answers through an ABI that
+ * drops its value. The lowered return ABI decides, not the callee's spelling:
+ *
+ * - a function literal written into a void slot compiles a void return and
+ *   drops the answer (literalDropsAnswer);
+ * - a callback PARAMETER answers through the declared void signature, so the
+ *   adapter drops whatever the passed function returns;
+ * - a MUTABLE binding or an alias lets any function flow in, so its answer is
+ *   unproven;
+ * - a function declaration compiles the value its body answers;
+ * - a host callee (a declaration file's function, a builtin global) answers
+ *   `undefined` by its contract.
+ *
+ * A callee whose body provably completes with `undefined` answers what the
+ * erased call carries, so its read is admitted. */
+export function voidCalleeDropsItsAnswer(
+  node: ts.Node,
+  program: ts.Program,
+  /** The read coerces to a boolean (an argument to `Boolean(...)`): a
+   * member the program wrote elsewhere answers through the member machinery
+   * and is unproven then, so it keeps the refusal. */
+  strict = false,
+): boolean {
+  if (!ts.isCallExpression(node)) return false;
+  const checker = program.getTypeChecker();
+  let callee: ts.Node = node.expression;
+  // Parentheses and type-only wrappers leave the callee value alone: a
+  // non-null assertion, a cast or a `satisfies` clause still names the same
+  // function.
+  while (
+    ts.isParenthesizedExpression(callee) ||
+    ts.isAsExpression(callee) ||
+    ts.isTypeAssertion(callee) ||
+    ts.isNonNullExpression(callee) ||
+    ts.isSatisfiesExpression(callee)
+  )
+    callee = callee.expression;
+  if (ts.isFunctionExpression(callee) || ts.isArrowFunction(callee))
+    return literalDropsAnswer(checker, callee, callee.type !== undefined);
+  if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
+    return memberDropsAnswer(program, checker, node, strict);
+  // A function value obtained from a call (`handlers.get(key)(...)`, a
+  // factory's answer) is not proven to keep its answer through the void
+  // return it is called with.
+  if (ts.isCallExpression(callee)) return true;
+  if (!ts.isIdentifier(callee)) return false;
+  let symbol = checker.getSymbolAtLocation(callee);
+  if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+    symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol?.valueDeclaration;
+  if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return false;
+  if (ts.isParameter(decl)) return true;
+  // A destructured binding: the same member decision for the property it
+  // reads, or unproven when the pattern's source is not an object read.
+  if (ts.isBindingElement(decl)) return destructuredDropsAnswer(program, checker, decl, strict);
+  if (ts.isFunctionDeclaration(decl)) return false;
+  if (!ts.isVariableDeclaration(decl) || decl.initializer === undefined) return false;
+  // A `let`/`var` binding can hold any function by the time it is called.
+  if (decl.parent === undefined || (decl.parent.flags & ts.NodeFlags.Const) === 0) return true;
+  // A `@type` tag on the expression is a cast: it types the literal it wraps.
+  let annotated = decl.type !== undefined || jsDocTypeTagged(decl.initializer);
+  let init: ts.Node = decl.initializer;
+  while (
+    ts.isParenthesizedExpression(init) ||
+    ts.isAsExpression(init) ||
+    ts.isTypeAssertion(init) ||
+    ts.isNonNullExpression(init) ||
+    ts.isSatisfiesExpression(init)
+  ) {
+    if (jsDocTypeTagged(init)) annotated = true;
+    init = init.expression;
+  }
+  if (ts.isFunctionExpression(init) || ts.isArrowFunction(init))
+    return literalDropsAnswer(checker, init, annotated);
+  // An alias of anything else keeps the refusal: the value it answers is not
+  // proven.
+  return true;
+}
+
 /** A void-typed truthiness operand whose value Node reads at run time: a
  * call the checker types `void` that the analysis cannot prove answers
  * undefined. The lowering performs the call through the checked-dynamic
@@ -1151,6 +1807,124 @@ export function voidTruthinessHeldCall(
   return ts.isCallExpression(call) && voidTruthinessNeedsRuntimeValue(call, program) ? call : null;
 }
 
+export function voidTruthinessAwaitedCall(node: ts.Node, program: ts.Program): boolean {
+  // The diagnostic can be reported on an enclosing parenthesized expression.
+  let awaited: ts.Node = node;
+  while (ts.isParenthesizedExpression(awaited)) awaited = awaited.expression;
+  if (!ts.isAwaitExpression(awaited)) return false;
+  let inner: ts.Expression = awaited.expression;
+  while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+  return (
+    ts.isCallExpression(inner) &&
+    !undefinedAtRunTime(awaited, program) &&
+    voidTruthinessNeedsRuntimeValue(inner, program) &&
+    memberKeepsValue(program, inner) &&
+    // A member that answers a promise fulfills with the value its async body
+    // returns, and a void signature drops that fulfillment where the
+    // function is defined. The dynamic awaited call reads undefined there,
+    // so the test keeps the named refusal instead of admitting it.
+    !promiseReturning(program.getTypeChecker(), inner)
+  );
+}
+
+/** Whether the call answers a promise (or another thenable): its awaited
+ * type differs from its own type. */
+function promiseReturning(checker: ts.TypeChecker, call: ts.CallExpression): boolean {
+  const type = checker.getTypeAtLocation(call);
+  const awaited = checker.getAwaitedType(type);
+  return awaited !== undefined && awaited !== type;
+}
+
+/** Whether the member an awaited call reads keeps the value its callee
+ * answers. An object-literal METHOD declaration compiles with a
+ * value-carrying return, so its answer survives; a property holding a
+ * function literal written into a void-typed slot keeps the slot's void ABI
+ * and drops the value, so a waited call through it answers undefined where
+ * Node answers the callee's value. Only proof of the first shape admits the
+ * awaited call. */
+function memberKeepsValue(program: ts.Program, call: ts.CallExpression): boolean {
+  const checker = program.getTypeChecker();
+  let callee: ts.Node = call.expression;
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  const site = ts.isPropertyAccessExpression(callee)
+    ? callee.name
+    : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
+      ? callee.argumentExpression
+      : null;
+  if (site === null) return false;
+  let symbol = checker.getSymbolAtLocation(site);
+  if (symbol === undefined) return false;
+  if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
+  if (decl === undefined) return false;
+  if (ts.isMethodDeclaration(decl)) return methodReturnsOwnValue(checker, decl);
+  if (ts.isPropertyAssignment(decl) && decl.initializer !== undefined) {
+    const type = checker.getTypeAtLocation(decl.initializer);
+    const signatures = checker.getSignaturesOfType(type, ts.SignatureKind.Call);
+    return (
+      signatures.length > 0 &&
+      signatures.every(
+        (signature) =>
+          (checker.getReturnTypeOfSignature(signature).flags & ts.TypeFlags.Void) === 0,
+      )
+    );
+  }
+  return false;
+}
+
+/** Whether a method's own returns carry values it produces: at least one
+ * return with a non-void expression, and none typed void or containing a
+ * void-typed call. A nested function's returns answer that function. */
+function methodReturnsOwnValue(checker: ts.TypeChecker, decl: ts.MethodDeclaration): boolean {
+  const body = decl.body;
+  if (body === undefined) return false;
+  const containsVoidCall = (node: ts.Node): boolean => {
+    if (
+      ts.isCallExpression(node) &&
+      (checker.getTypeAtLocation(node).flags & ts.TypeFlags.Void) !== 0
+    )
+      return true;
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isClassDeclaration(node)
+    )
+      return false;
+    let hit = false;
+    ts.forEachChild(node, (child) => {
+      if (!hit && containsVoidCall(child)) hit = true;
+    });
+    return hit;
+  };
+  let found = false;
+  let bad = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isReturnStatement(node) && node.expression !== undefined) {
+      if (
+        (checker.getTypeAtLocation(node.expression).flags & ts.TypeFlags.Void) !== 0 ||
+        containsVoidCall(node.expression)
+      )
+        bad = true;
+      else found = true;
+      return;
+    }
+    if (
+      node !== body &&
+      (ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node) ||
+        ts.isClassDeclaration(node))
+    )
+      return;
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(body, visit);
+  return found && !bad;
+}
+
 /** TS1345 where Node's ToBoolean of the operand is known: the boolean of a
  * discarded negation is never read, an operand that is always `undefined`
  * tests false, a call through a plain object's member reads the value
@@ -1162,7 +1936,8 @@ const voidTruthinessKnown = (node: ts.Node, _d: ts.Diagnostic, program: ts.Progr
   discardedVoidNegation(node) ||
   undefinedAtRunTime(node, program) ||
   voidTruthinessNeedsRuntimeValue(node, program) ||
-  voidTruthinessHeldCall(node, program) !== null;
+  voidTruthinessHeldCall(node, program) !== null ||
+  voidTruthinessAwaitedCall(node, program);
 
 /* ---- family reasons ---- */
 
@@ -1170,6 +1945,8 @@ const IMPLICIT_ANY =
   "a JavaScript value with no annotation is whatever the caller passes: Node has no types to check, and the lowering maps the value dynamically";
 const NULLISH_DEMAND =
   "strict-null's demand is an inference, not a rule: Node reads whatever the value is, and the use site re-checks or throws as Node does";
+const NULLISH_REACHABILITY =
+  "the checker's nullish reachability claim is dead-code analysis, not a rule: Node evaluates the chain left to right, and the ?? lowering tests every operand at run time";
 const DYNAMIC_SHAPE =
   "assignability, arity and callability of an inferred shape are checker opinions: Node calls the value, and the lowering re-checks every lowered form per site";
 const JSDOC_CLAIM =
@@ -1195,6 +1972,25 @@ const UNDECLARED_NAME_READ = THROW(
 );
 
 const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
+  // 1320, `await` on a value with a callable `then` (JavaScript): Node
+  // calls it. The lowering adopts the thenable through the checked-dynamic
+  // path (the result is checked into the awaited type where it is used),
+  // and refuses by name when the value has no checked-dynamic form. A
+  // checked project keeps the diagnostic: it asked tsc to judge the await.
+  [
+    1320,
+    inCheckedJs(
+      CHECKER(
+        "Node awaits a thenable by calling its 'then'; the lowering adopts it and checks what it hands over, and a thenable with no checked-dynamic form is refused by name",
+        [
+          "tests/corpus/js-await-class-thenable/main.mjs",
+          "tests/corpus/js-await-function-thenable/main.mjs",
+          "tests/corpus/js-await-object-thenable/main.mjs",
+          "tests/corpus/js-await-thenable-errors/main.mjs",
+        ],
+      ),
+    ),
+  ],
   // legacy decimal escapes in non-Unicode regex literals
   [1533, LEGACY_REGEX_ESCAPE],
   [1534, LEGACY_REGEX_ESCAPE],
@@ -1368,17 +2164,27 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   // the storage follows the values the program writes to it
   // (analyzeJsWidenedBindings and analyzeJsWidenedFields), including a
   // JavaScript accessor pair's values and the elements a program appends to
-  // a JSDoc-typed array field. Every other 2739 site keeps its triage row.
+  // a JSDoc-typed array field. A call argument reaches a JavaScript
+  // implementation's parameter, which holds whatever its callers pass
+  // (analyzeJsCallArgumentParameters widens it before signatures are
+  // collected, and a declaration file's runtime sibling is the JavaScript
+  // module the program lowers). Every other 2739 site keeps its triage row.
   [
     2739,
     at(
-      jsStorageWriteTarget,
+      jsWidenedValueSite,
       inCheckedJs(
-        WIDEN("the storage follows the values a JavaScript program writes to a typed target", [
-          "tests/corpus/jsdoc-field-foreign-instance/main.js",
-          "tests/corpus/js-frozen-object-reassignment.js",
-          "tests/corpus/jsdoc-accessor-and-array-field-writes/main.ts",
-        ]),
+        WIDEN(
+          "the storage follows the values a JavaScript program writes to a typed target, or passes to a JavaScript function's parameter",
+          [
+            "tests/corpus/jsdoc-field-foreign-instance/main.js",
+            "tests/corpus/js-frozen-object-reassignment.js",
+            "tests/corpus/jsdoc-accessor-and-array-field-writes/main.ts",
+            "tests/corpus/jsdoc-call-argument-missing-properties/main.js",
+            "tests/corpus/jsdoc-call-argument-imported-parameter/main.js",
+            "tests/corpus/jsdoc-call-argument-declaration-twin/main.js",
+          ],
+        ),
       ),
     ),
   ],
@@ -1806,6 +2612,14 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   // never that it is illegal JavaScript: Node gives it a defined runtime
   // meaning and the lowerer already builds it. TypeScript input keeps every
   // one of them.
+  //
+  // 2869, the right operand of a `??` chain the checker calls unreachable:
+  // the reachability answer is dead-code analysis, not a rule. `files.get(k)`
+  // on an untyped Map answers `any`, and a middle arm spelled `void 0`
+  // makes the checker report the LAST operand as unreachable; Node evaluates
+  // the chain left to right and the `??` lowering tests each operand at run
+  // time, so the fallback's side effects stay Node's.
+  [2869, CHECKER(NULLISH_REACHABILITY, ["tests/corpus/js-nullish-coalesce-unreachable.js"])],
   //
   // 2695, an unused comma-operand left side (`(0, fn)`, `(0, [[x]] = [])`):
   // the operator evaluates the left operand for its effects and yields the
@@ -2355,6 +3169,10 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [1010, KEEP(KEEP_GRAMMAR)],
   [1014, KEEP(KEEP_GRAMMAR)],
   [1042, KEEP(KEEP_GRAMMAR)],
+  // A JavaScript setter's default parameter is admitted in preflight
+  // (program.ts, jsSetterParameterInitializerSuppressed): the TypeScript
+  // grammar rule forbids it, Node applies the default. The row stays as the
+  // table's decision for the code.
   [1052, KEEP(KEEP_GRAMMAR)],
   [1054, KEEP(KEEP_GRAMMAR)],
   [1089, KEEP(KEEP_GRAMMAR)],
@@ -2392,13 +3210,6 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [1260, KEEP(KEEP_GRAMMAR)],
   [1262, KEEP(KEEP_GRAMMAR)],
   [1312, KEEP(KEEP_GRAMMAR)],
-  [
-    1320,
-    REWRITE(
-      "an 'await' operand the checker cannot prove is a promise",
-      "Node awaits any value and ignores a non-callable 'then'; the await lowering needs the hostile-'then' path",
-    ),
-  ],
   [1329, KEEP(KEEP_GRAMMAR)],
   [1341, KEEP(KEEP_GRAMMAR)],
   // The 1345 opinion row admits the sites whose truthiness is known; any
@@ -2612,7 +3423,7 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
     2629,
     REWRITE(
       "assigning to a class binding",
-      "a class declaration's outer binding is mutable, so Node replaces it; only a named class expression's inner binding is immutable, where strict code throws a TypeError. The class lowering does not model either assignment",
+      "a class declaration's outer binding is mutable, so Node replaces it, but the class's name inside its own body is an immutable inner binding for a declaration and a named class expression alike: strict code throws a TypeError assigning it once initialized, and a ReferenceError assigning (or reading) it before initialization, which a computed member name runs in. The class lowering does not model the assignment",
     ),
   ],
   [
@@ -2707,13 +3518,6 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
     ),
   ],
   [2855, KEEP(KEEP_GRAMMAR)],
-  [
-    2869,
-    REFUSE(
-      "the right operand of '??' the checker proves unreachable",
-      "the construct is legal JavaScript: admitting it needs a differential proof that the lowering is Node-exact — the checker's refusal stands until then",
-    ),
-  ],
   [
     2871,
     REFUSE(

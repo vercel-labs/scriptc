@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/child-process-timeout-null.mjs"
+ ],
+ "diags": []
+}

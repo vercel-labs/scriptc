@@ -52,6 +52,26 @@
  * no blob unit — the sanitized runtime has no section collection to drop
  * an unused strong reference. */
 ScrDyn *scr_sc_blob_value(ScrBytes *all) __attribute__((weak));
+/* [Symbol.asyncDispose]() hands back a promise, which the checked-dynamic
+ * promise unit boxes. That unit installs this hook at startup when it is
+ * linked, so a program that reads the member without calling it links
+ * without the unit. */
+ScrDyn *(*scr_stream_promise_box_hook)(ScrPromise *) = NULL;
+/* Readable.from's `signal` option adds its abort listener through the events
+ * unit. The program links that unit when the option is present (a feature
+ * rule), and the weak reference keeps a stream program that never passes one
+ * from needing it. Mach-O refuses an undefined weak reference in an
+ * executable, so Apple gets a weak definition here; the events unit's strong
+ * definition replaces it whenever that unit is linked. */
+#if defined(__APPLE__)
+__attribute__((weak)) ScrDyn *scr_events_add_abort_listener(ScrDyn *signal, ScrDyn *listener) {
+  (void)signal;
+  (void)listener;
+  return NULL;
+}
+#else
+extern ScrDyn *scr_events_add_abort_listener(ScrDyn *signal, ScrDyn *listener) __attribute__((weak));
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -204,6 +224,12 @@ struct ScrStreamState {
      * a readable-only stream with autoDestroy and emitClose, not yet
      * closed). next_eof_close: the ended waiter is held for 'close'. */
     bool next_started, next_close_wait, next_eof_close;
+    /* The async iterator is still consuming: from its first next() until it
+     * observes the end or an error (or is closed). Node's iterator registers
+     * its own 'error' handler for that whole span, so an error that lands
+     * between two next() calls is kept for the iterator instead of being an
+     * unhandled 'error' event. */
+    bool next_open;
     ScrClosure *read_cb;
     ScrStreamReadInv read_inv;
   } r;
@@ -248,7 +274,7 @@ struct ScrStreamState {
      * stream without _write sends each write through it. */
     ScrClosure *writev_cb;
     ScrStreamWritevInv writev_inv;
-    bool ending, finished, prefinished, final_called, finish_scheduled;
+    bool ending, finished, prefinished, final_called, finish_scheduled, final_done, prefinish_emitted;
     bool final_pending; /* _final called, its callback not yet run */
     ScrClosure *inflight_cb; /* owned or NULL */
     ScrDyn *cur_enc;         /* borrowed: the running write's encoding argument */
@@ -570,8 +596,13 @@ void scr_stream_trace(void *obj, ScrTraceVisit visit, void *ctx) {
   scr_stream_st_trace(s->st, visit, ctx);
 }
 
+static bool scr_stream_ref_is_stream(const void *ptr);
+static void scr_stream_live_add(const void *ptr);
+static void scr_stream_live_remove(const void *ptr);
+
 static void scr_stream_gcfree(void *obj) {
   ScrStream *s = obj;
+  scr_stream_live_remove(s);
   scr_emitter_reg_gcfree(s->reg);
   scr_stream_state_drop(s->st, true);
   scr_obj_free_note();
@@ -581,6 +612,7 @@ static void scr_stream_gcfree(void *obj) {
 static void scr_stream_release_direct(void *obj) {
   ScrStream *s = obj;
   if (--s->rc == 0) {
+    scr_stream_live_remove(s);
     scr_cyc_dead(s);
     scr_emitter_reg_drop(s->reg);
     scr_stream_state_drop(s->st, false);
@@ -784,7 +816,28 @@ static void scr_stream_emit_stream(ScrStream *s, const char *name, ScrStream *pa
   ScrStr *n = scr_stream_event_name(name);
   ScrEmitter *em = (ScrEmitter *)s;
   if (scr_emitter_has_dyn(em, n)) {
-    ScrDyn *arg = scr_stream_dyn_view(payload);
+    /* The listener reads the source as the stream value itself, not a
+     * snapshot of it: a typed capsule over the stream is the value the
+     * program holds for the source (a comparison against it holds, capsule
+     * to capsule by stream identity), and its members read live through the
+     * stream's ref hooks instead of freezing at the emission. */
+    /* The longest class name the runtime records is 63 bytes (BcsRec.cls in
+     * scr_dyn_builtin_stream.c), so the key holds the prefix and that name.
+     * snprintf answers the length it WOULD write, which is longer than the
+     * buffer when a caller names a longer class: the answer is clamped
+     * before it is used as a length. */
+    char key[80];
+    int wanted =
+        snprintf(key, sizeof key, "object:%%%s", payload->cls != NULL ? payload->cls : "Readable");
+    size_t key_len =
+        wanted < 0 ? 0 : (size_t)wanted < sizeof key ? (size_t)wanted : sizeof key - 1;
+    /* The capsule keeps the key pointer it is given, so the stack buffer is
+     * interned: a listener that keeps the stream value reads a key that
+     * outlives this frame (a later pipe of the same stream compares it). */
+    const char *interned = key_len > 0 ? scr_dyn_type_key_intern(key, key_len) : key;
+    ScrDyn *arg = scr_dyn_new_typed_ref_traced(
+        payload, scr_stream_retain_v, scr_stream_release_v, interned, key_len,
+        scr_stream_ref_view, NULL);
     bool had = scr_emitter_emit_mixed(em, n, &arg, 1, payload);
     scr_dyn_release(arg);
     (void)had;
@@ -881,6 +934,9 @@ static inline void scr_stream_settle_next(ScrStream *s) {
   if (s->st->r.next_waiter && !s->st->r.next_reading) scr_stream_settle_next_waiter(s);
 }
 static int scr_stream_ref_member(void *p, const char *key, size_t key_len, ScrDyn **value);
+static ScrDyn *scr_stream_ref_symbol(void *p, const ScrDyn *key);
+
+
 static ScrStream *scr_stream_alloc(const ScrVt *vt, const char *cls, bool has_r, bool has_w,
                                     double rhwm, double whwm, bool auto_destroy,
                                     bool emit_close, bool allow_half_open);
@@ -1053,13 +1109,18 @@ static void scr_stream_emit_data_entry(ScrStream *s, void *chunk, ScrEntryKind k
    * its 'drain'. Encoded sources write the string (utf8 bytes at the
    * destination — Node writes the decoded string through). */
   for (size_t i = 0; i < st->pipes.n;) {
-    ScrStream *dst = st->pipes.dst[i];
+    /* Hold the destination across the write and its failure handling: a
+     * write's error renders an invalid chunk through the chunk's own hooks,
+     * and a hook that unpipes drops the pipe's reference before this
+     * iteration is done with the destination. */
+    ScrStream *dst = scr_stream_retain(st->pipes.dst[i]);
     if (dst->st->destroyed) {
       /* Node's pipe cleanup: a destroyed destination unhooks (the
        * onerror/onclose → unpipe path) and pauses the source — writing
        * after destroy would drop the error without reporting it and spin
        * an infinite synchronous flow over an endless source. */
       scr_stream_release(scr_stream_unpipe(s, dst));
+      scr_stream_release(dst);
       if (scr_exc_pending()) return;
       continue; /* the pipes array shifted down over i */
     }
@@ -1077,6 +1138,7 @@ static void scr_stream_emit_data_entry(ScrStream *s, void *chunk, ScrEntryKind k
         scr_stream_error_or_destroy(dst, werr);
         scr_error_release(werr);
       }
+      scr_stream_release(dst);
       return;
     }
     i++;
@@ -1098,6 +1160,7 @@ static void scr_stream_emit_data_entry(ScrStream *s, void *chunk, ScrEntryKind k
         st->r.flowing = 0;
       }
     }
+    scr_stream_release(dst);
   }
 }
 
@@ -1164,6 +1227,14 @@ static void scr_stream_call_read(ScrStream *s) {
   st->r.read_inv(st->r.read_cb, s, (double)st->r.hwm);
   st->r.in_read_call = false;
   st->r.in_read_sync = false;
+  /* Node's read: a synchronous throw from _read (or from a listener it
+   * emits) is an error on the stream, not the caller's. The error taken
+   * from the exception is owned here; errorOrDestroy borrows it. */
+  if (scr_exc_pending()) {
+    ScrError *error = scr_stream_take_error();
+    scr_stream_error_or_destroy(s, error);
+    scr_error_release(error);
+  }
 }
 
 /* readableAddChunk. Borrows chunk (retains its own ref). Returns the
@@ -1272,22 +1343,61 @@ static void *scr_stream_read_n(ScrStream *s, double size) {
 static void *scr_stream_read_n_kind(ScrStream *s, double size, ScrEntryKind *kind) {
   ScrStreamState *st = s->st;
   *kind = scr_stream_rkind(st);
-  bool absent = size < 0;
+  bool absent = isnan(size);
+  /* Node's read() takes the readable-event path only when its parsed size
+   * is 0 (or -0); a negative size reads nothing but does not. */
+  bool zero = false;
   size_t n = 0;
   if (!absent) {
-    n = (size_t)size;
-    if (n > st->r.hwm) {
-      /* Node grows hwm to the next power of two above n */
-      size_t h = st->r.hwm;
-      while (h < n) h *= 2;
-      st->r.hwm = h;
+    if (!isfinite(size)) {
+      /* parseInt(±Infinity) is NaN: Node's absent form, which drains */
+      absent = true;
+    } else {
+      /* a non-integer size goes through parseInt (toward zero) */
+      double whole = trunc(size);
+      zero = whole == 0;
+      n = whole > 0 ? (size_t)whole : 0;
+      if (n > st->r.hwm) {
+        /* computeNewHighWaterMark's MAX_HWM (1GiB): only a size that grows
+         * the watermark is bounded, so a stream configured above it reads a
+         * larger size as it is. */
+        if (whole > 1073741824.0) {
+          char num[32];
+          size_t len = scr_f64_to_str(whole, num);
+          char msg[192];
+          int wrote = snprintf(msg, sizeof msg,
+                               "The value of \"size\" is out of range. It must be <= 1GiB. Received %.*s",
+                               (int)len, num);
+          scr_throw_error_msg_code(SCR_ERR_RANGE, msg, wrote < 0 ? 0 : (size_t)wrote,
+                                   "ERR_OUT_OF_RANGE");
+          return NULL;
+        }
+        /* Node grows hwm to the smallest power of two at least n
+         * (readable.js's computeNewHighWaterMark), computed from the request
+         * rather than from the current watermark — which may be 0 (a
+         * highWaterMark: 0 is legal) or not a power of two. The growth starts
+         * at 1: a highWaterMark of 0 still grows. */
+        size_t h = 1;
+        while (h < n) {
+          if (h > SIZE_MAX / 2) {
+            h = n;
+            break;
+          }
+          h *= 2;
+        }
+        st->r.hwm = h;
+      }
     }
   }
   /* Node's read(): `if (n !== 0) state.emittedReadable = false` — the
    * absent form is NaN there, which also clears; only read(0) keeps it. */
-  if (absent || n != 0) st->r.emitted_readable = false;
-  if (!absent && n == 0 && st->r.need_readable &&
-      (st->r.length >= st->r.hwm || st->r.ended)) {
+  if (absent || !zero) st->r.emitted_readable = false;
+  /* Node's guard: with highWaterMark 0 the ask is "something arrived"
+   * (length > 0), not "the buffer reached the mark", so read(0) on an
+   * empty zero-mark stream leaves emittedReadable alone and the next
+   * push still reports 'readable'. */
+  if (!absent && zero && st->r.need_readable &&
+      ((st->r.hwm != 0 ? st->r.length >= st->r.hwm : st->r.length > 0) || st->r.ended)) {
     if (st->r.length == 0 && st->r.ended) scr_stream_end_readable(s);
     else scr_stream_emit_readable_nt(s);
     return NULL;
@@ -1357,7 +1467,7 @@ static void scr_stream_flow(ScrStream *s) {
   ScrStreamState *st = s->st;
   while (st->r.flowing == 1 && !scr_exc_pending()) {
     ScrEntryKind kind;
-    void *b = scr_stream_read_n_kind(s, -1, &kind);
+    void *b = scr_stream_read_n_kind(s, NAN, &kind);
     if (b == NULL) break;
     scr_stream_entry_release_kind(st, b, kind);
   }
@@ -1573,6 +1683,8 @@ static void scr_stream_next_fulfill(ScrStreamState *st, ScrPromise *w /*moves*/,
     payload = chunk ? (ScrBytes *)chunk : scr_bytes_new(SCR_BYTES_U8, 0);
   }
   if (chunk == NULL) {
+    /* the iterator saw the end: its error handler goes with it */
+    st->r.next_open = false;
     if (dyn) scr_promise_fulfill_ref(w, payload, scr_dyn_retain_v, scr_dyn_release_v, NULL);
     else scr_promise_fulfill_ref(w, payload, scr_bytes_retain_v, scr_bytes_release_v, NULL);
     scr_promise_release(w);
@@ -1619,7 +1731,7 @@ static void scr_stream_iter_step(ScrStream *s) {
      * An empty buffer first runs the stream's _read through a zero-size
      * read, so the chunks it pushes synchronously buffer as entries of
      * their own instead of arriving as one merged read. */
-    double want = -1;
+    double want = NAN;
     if (st->r.next_single && !st->r.object_entries && st->r.n == 0 && !st->r.ended &&
         !st->r.reading && !st->destroyed && !st->errored && !st->constructing &&
         st->r.read_cb != NULL) {
@@ -1632,6 +1744,11 @@ static void scr_stream_iter_step(ScrStream *s) {
       st->r.read_inv(st->r.read_cb, s, (double)st->r.hwm);
       st->r.in_read_call = false;
       st->r.in_read_sync = false;
+      if (scr_exc_pending()) {
+        ScrError *error = scr_stream_take_error();
+        scr_stream_error_or_destroy(s, error);
+        scr_error_release(error);
+      }
     }
     if (st->r.next_single && !st->r.object_entries && st->r.n > 0) {
       /* Take the head entry directly: an explicit read size would grow the
@@ -1687,6 +1804,16 @@ static void scr_stream_next_wake_job(ScrClosure *job) {
 static void scr_stream_settle_next_waiter(ScrStream *s) {
   ScrStreamState *st = s->st;
   if (!st->r.next_waiter || st->r.next_reading) return;
+  if (st->destroyed && st->destroy_cb != NULL && !st->close_scheduled &&
+      !st->error_scheduled) {
+    /* A destroy hook that has not called its callback back yet may still
+     * report an error of its own: Node's iterator waits for the eos
+     * 'error'/'close' the callback precedes, so a destroy() with no
+     * argument is not a premature close until the hook has answered.
+     * Once the callback has scheduled its close/error tick the answer is
+     * in and the waiter settles below. */
+    return;
+  }
   if (st->errored && !st->error_emitted) {
     /* Node's iterator learns of the error from its eos 'error' listener,
      * after the listeners registered before it: the waiter rejects once
@@ -1699,6 +1826,7 @@ static void scr_stream_settle_next_waiter(ScrStream *s) {
     ScrPromise *w = st->r.next_waiter;
     st->r.next_waiter = NULL;
     st->next_err_consumed = true;
+    st->r.next_open = false;
     scr_throw_obj(scr_error_retain(st->errored), &scr_error_retain_v, &scr_error_release_v,
                   scr_error_trace_arg());
     scr_promise_reject_pending(w);
@@ -1741,6 +1869,19 @@ static void scr_stream_settle_next_waiter(ScrStream *s) {
       scr_st_tick(s, SCR_ST_NEXT_EOF, NULL, NULL);
       return;
     }
+    if (!st->r.ended) {
+      /* Node's iterator reports a readable destroyed before its end as the
+       * eos premature close; destroy(err) reached the errored branch above. */
+      ScrPromise *w = st->r.next_waiter;
+      st->r.next_waiter = NULL;
+      ScrError *err = scr_stream_mkerr("ERR_STREAM_PREMATURE_CLOSE", "Premature close");
+      scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
+                    scr_error_trace_arg());
+      scr_error_release(err);
+      scr_promise_reject_pending(w);
+      scr_promise_release(w);
+      return;
+    }
     ScrPromise *w = st->r.next_waiter;
     st->r.next_waiter = NULL;
     scr_stream_next_fulfill(st, w, NULL, SCR_ENTRY_BYTES);
@@ -1766,6 +1907,8 @@ static ScrPromise *scr_stream_next_chunk_impl(ScrStream *s, bool dyn, bool resul
   st->r.next_dyn = dyn;
   st->r.next_result = result;
   st->r.next_single = single;
+  /* the iterator is consuming until it sees the end or an error */
+  st->r.next_open = true;
   st->r.next_waiter = scr_promise_retain(p);
   st->r.next_parked = false;
   if (!st->r.next_started) {
@@ -2087,7 +2230,10 @@ static ScrStream *scr_from_dyn_ex(ScrDyn *src, ScrDyn *opts, bool duplex) {
     kind = scr_dyn_iterable_kind(src);
     if (kind < 0) return NULL;
   } else if (!single) {
-    iter = scr_dyn_from_iterator(src, &kind);
+    /* A compiled generator an object's iterator method returns is stepped
+     * through its checked-dynamic next/return members, as for await steps
+     * one: from.js opens the same iterator either way. */
+    iter = scr_dyn_open_iterator(src, &kind, true);
     if (kind < 0) return NULL;
   }
   if (!single && kind == 0) {
@@ -2117,7 +2263,8 @@ static ScrStream *scr_from_dyn_ex(ScrDyn *src, ScrDyn *opts, bool duplex) {
       ScrStr *name = k->v.str;
       if ((name->len == 10 && memcmp(name->data, "objectMode", 10) == 0) ||
           (name->len == 13 && memcmp(name->data, "highWaterMark", 13) == 0) ||
-          (name->len == 8 && memcmp(name->data, "encoding", 8) == 0)) {
+          (name->len == 8 && memcmp(name->data, "encoding", 8) == 0) ||
+          (name->len == 6 && memcmp(name->data, "signal", 6) == 0)) {
         continue;
       }
       char m[200];
@@ -2198,6 +2345,17 @@ static ScrStream *scr_from_dyn_ex(ScrDyn *src, ScrDyn *opts, bool duplex) {
   }
   scr_str_release(encoding);
   scr_str_release(encoding_name);
+  if (fout && opts && opts->kind == SCR_DYN_OBJ) {
+    /* from.js's `signal`: addAbortSignal over the stream it builds, so an
+     * abort before or after the first read destroys it with AbortError. */
+    ScrDyn *signal = scr_dyn_obj_get(opts, "signal", 6);
+    if (signal && scr_dyn_truthy(signal) && scr_events_add_abort_listener != NULL) {
+      ScrStream *with_signal =
+          scr_stream_add_abort_signal(fout, signal, true, scr_events_add_abort_listener);
+      scr_stream_release(fout);
+      fout = with_signal;
+    }
+  }
   return fout;
 }
 
@@ -2223,9 +2381,9 @@ ScrStream *scr_stream_duplex_from_dyn(ScrDyn *body) {
   return sf_duplex_from_dyn_flags(body, 0);
 }
 
-/* `pair_flags` reaches the web pair adaptation: the pipeline runs a pair
- * stage with its web chunks untouched (object mode), where Duplex.from and
- * compose adapt it byte for byte. */
+/* `pair_flags` reaches the web pair adaptation: the pipeline, and compose's
+ * head and middle stages, run a pair with its web chunks untouched (object
+ * mode), where Duplex.from and compose's tail adapt it byte for byte. */
 static ScrStream *sf_duplex_from_dyn_flags(ScrDyn *body, double pair_flags) {
   ScrStream *native = scr_stream_of_handle(body); /* +1 */
   if (!native) native = scr_stream_boxed(body);   /* +1 */
@@ -2241,6 +2399,25 @@ static ScrStream *sf_duplex_from_dyn_flags(ScrDyn *body, double pair_flags) {
   if (scr_stream_web_pair_hook != NULL) {
     ScrStream *paired = scr_stream_web_pair_hook(body, pair_flags);
     if (paired) {
+      /* A lone web WritableStream answers its writer's adapter alone:
+       * duplexify.js reads it as the body's `writable` (Duplex.from's
+       * writable-only Duplex). */
+      if (!(paired->st->has_r && paired->st->has_w)) {
+        /* The adapter's writable mode and web chunks reach the duplexify the
+         * pipeline writes through, so a null a stage enqueued is a value
+         * written here too. */
+        bool web_chunks = paired->st->web_chunks;
+        bool writable_object_mode = paired->st->has_w && paired->st->w.object_mode;
+        ScrStream *d = paired->st->has_r ? scr_stream_duplexify(paired, NULL)
+                                         : scr_stream_duplexify(NULL, paired);
+        if (d != NULL) {
+          if (web_chunks) scr_stream_set_web_chunks(d, true);
+          if (writable_object_mode) scr_stream_set_object_mode(d, false, true);
+        }
+        scr_stream_release(paired);
+        if (!d) return NULL;
+        paired = d;
+      }
       paired->st->web_pair_body = true;
       return paired;
     }
@@ -2495,6 +2672,8 @@ static void scr_stream_do_write_inner(ScrStream *s, ScrBytes *chunk /*moves*/, S
     st->transform_inv(st->transform_cb, s, chunk);
     scr_stream_wchunk_release(st, chunk, desc);
     st->w.wsync = false;
+    /* Node does not wrap _transform: a synchronous throw escapes to the
+     * caller of write()/end() and the write stays uncompleted. */
     return;
   }
   if (st->w.write_cb == NULL && st->w.writev_cb) {
@@ -2521,6 +2700,8 @@ static void scr_stream_do_write_inner(ScrStream *s, ScrBytes *chunk /*moves*/, S
   st->w.write_inv(st->w.write_cb, s, chunk);
   scr_stream_wchunk_release(st, chunk, desc);
   st->w.wsync = false;
+  /* Node's doWrite does not wrap _write: a synchronous throw escapes to
+   * the caller of write()/end() and the write stays uncompleted. */
 }
 
 #ifdef SCR_STREAM_WRITE_ERRORS
@@ -2755,6 +2936,7 @@ static void scr_stream_writev_call(ScrStream *s, ScrDyn *chunks, size_t len, Scr
   st->w.inflight_cb = cb;
   st->w.writev_inv(st->w.writev_cb, s, chunks);
   st->w.wsync = false;
+  /* Node does not wrap _writev either: a throw escapes to the caller. */
 }
 
 /* Node's clearBuffer with _writev and more than one buffered write: the
@@ -2855,7 +3037,7 @@ static void scr_stream_finish_maybe(ScrStream *s) {
   ScrStreamState *st = s->st;
   if (!st->w.ending || st->w.writing || st->w.err_pending || st->w.head < st->w.n ||
       st->w.finished || st->destroyed || st->w.finish_scheduled || st->w.final_pending ||
-      st->flush_pending || st->constructing) {
+      (st->flush_pending && !st->w.final_done) || st->constructing) {
     /* a pending _final/_flush callback holds the finish (Node's
      * pendingcb), as does a construction in progress */
     return;
@@ -2867,10 +3049,16 @@ static void scr_stream_finish_maybe(ScrStream *s) {
     if (!st->flush_called) {
       st->flush_called = true;
       st->flush_inv(st->flush_cb, s);
+      if (scr_exc_pending()) {
+        scr_stream_flush_done(s, scr_stream_take_error(), NULL, NULL);
+        return;
+      }
+    }
+    if (!st->w.prefinish_emitted) {
+      st->w.prefinish_emitted = true;
+      scr_stream_emit0(s, "prefinish");
       if (scr_exc_pending()) return;
     }
-    scr_stream_emit0(s, "prefinish");
-    if (scr_exc_pending()) return;
   }
   if (!st->w.prefinished) {
     if ((st->is_transform || st->passthrough) && !st->flush_called) {
@@ -2878,6 +3066,7 @@ static void scr_stream_finish_maybe(ScrStream *s) {
       if (st->flush_cb) {
         st->flush_pending = true;
         st->flush_inv(st->flush_cb, s);
+        if (scr_exc_pending()) scr_stream_flush_done(s, scr_stream_take_error(), NULL, NULL);
         return; /* flush_done resumes the finish path */
       }
       /* no flush: EOF the readable side now */
@@ -2888,11 +3077,15 @@ static void scr_stream_finish_maybe(ScrStream *s) {
       st->w.final_called = true;
       st->w.final_pending = true;
       st->w.final_inv(st->w.final_cb, s);
+      if (scr_exc_pending()) scr_stream_final_done(s, scr_stream_take_error());
       return; /* final_done resumes the finish path */
     }
     st->w.prefinished = true;
-    scr_stream_emit0(s, "prefinish");
-    if (scr_exc_pending()) return;
+    if (!st->w.prefinish_emitted) {
+      st->w.prefinish_emitted = true;
+      scr_stream_emit0(s, "prefinish");
+      if (scr_exc_pending()) return;
+    }
   }
   /* prefinish ran; without a _final the deferred afterWrites still hold
    * 'finish' (Node's pendingcb), and the last of them comes back here.
@@ -2944,10 +3137,13 @@ static ScrStream *scr_stream_alloc(const ScrVt *vt, const char *cls, bool has_r,
                                     bool emit_close, bool allow_half_open) {
   static ScrCycType cyc_type = { &scr_stream_trace, &scr_stream_gcfree, SCR_CYC_KIND_STREAM };
   ScrStream *s = scr_cyc_alloc(sizeof *s, &cyc_type);
+  scr_stream_live_add(s);
   /* A stream seen as `unknown` answers member questions from here on: the
    * address a capsule is known by goes in last. */
   if (!scr_stream_ref_hooks.view) {
     scr_stream_ref_hooks.member = scr_stream_ref_member;
+    scr_stream_ref_hooks.symbol = scr_stream_ref_symbol;
+    scr_stream_ref_hooks.is_stream = scr_stream_ref_is_stream;
     scr_stream_ref_hooks.get = scr_typed_ref_stream_get;
     scr_stream_ref_hooks.has = scr_typed_ref_stream_has;
     scr_stream_ref_hooks.view = scr_stream_ref_view;
@@ -3294,13 +3490,20 @@ static ScrDyn *scr_stream_dynopt_done(ScrStream *s, ScrDynThunk glue, uint32_t a
 }
 
 static void scr_stream_dynopt_read_inv(ScrClosure *cb, ScrStream *s, double size) {
-  (void)s;
   ScrDyn *fn = scr_stream_dynopt_target(cb);
   ScrDyn *a = scr_dyn_new_num(size);
   ScrDyn *r = scr_dyn_call(fn, &a, 1, "read");
   scr_dyn_release(a);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  /* A throw from a dyn _read is the stream's error, as Node's read catches
+   * it. The error taken from the exception is owned here; errorOrDestroy
+   * borrows it. */
+  if (r == NULL && scr_exc_pending()) {
+    ScrError *error = scr_stream_take_error();
+    scr_stream_error_or_destroy(s, error);
+    scr_error_release(error);
+  }
 }
 
 static void scr_stream_dynopt_chunk3(ScrClosure *cb, ScrStream *s, ScrBytes *chunk,
@@ -3316,6 +3519,8 @@ static void scr_stream_dynopt_chunk3(ScrClosure *cb, ScrStream *s, ScrBytes *chu
   for (int i = 0; i < 3; i++) scr_dyn_release(args[i]);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  /* A dyn _write that throws leaves the exception pending: it escapes to
+   * the caller, as Node's doWrite lets it. */
 }
 
 static void scr_stream_dynopt_write_inv(ScrClosure *cb, ScrStream *s, ScrBytes *chunk) {
@@ -3332,6 +3537,8 @@ static void scr_stream_dynopt_transform_inv(ScrClosure *cb, ScrStream *s, ScrByt
   for (int i = 0; i < 3; i++) scr_dyn_release(args[i]);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  /* A dyn _transform that throws leaves the exception pending for the
+   * caller, as Node's transform dispatch does. */
 }
 
 static void scr_stream_dynopt_construct_inv(ScrClosure *cb, ScrStream *s) {
@@ -3341,6 +3548,7 @@ static void scr_stream_dynopt_construct_inv(ScrClosure *cb, ScrStream *s) {
   scr_dyn_release(a);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  if (r == NULL && scr_exc_pending()) scr_stream_construct_done(s, scr_stream_take_error());
 }
 
 static void scr_stream_dynopt_writev_inv(ScrClosure *cb, ScrStream *s, ScrDyn *chunks) {
@@ -3353,6 +3561,8 @@ static void scr_stream_dynopt_writev_inv(ScrClosure *cb, ScrStream *s, ScrDyn *c
   scr_dyn_release(args[1]);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  /* A dyn _writev that throws leaves the exception pending for the
+   * caller. */
 }
 
 static void scr_stream_dynopt_final_inv(ScrClosure *cb, ScrStream *s) {
@@ -3362,6 +3572,7 @@ static void scr_stream_dynopt_final_inv(ScrClosure *cb, ScrStream *s) {
   scr_dyn_release(a);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  if (r == NULL && scr_exc_pending()) scr_stream_final_done(s, scr_stream_take_error());
 }
 
 static void scr_stream_dynopt_flush_inv(ScrClosure *cb, ScrStream *s) {
@@ -3371,6 +3582,8 @@ static void scr_stream_dynopt_flush_inv(ScrClosure *cb, ScrStream *s) {
   scr_dyn_release(a);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  if (r == NULL && scr_exc_pending())
+    scr_stream_flush_done(s, scr_stream_take_error(), NULL, NULL);
 }
 
 static void scr_stream_dynopt_destroy_inv(ScrClosure *cb, ScrStream *s, ScrError *err) {
@@ -3383,6 +3596,7 @@ static void scr_stream_dynopt_destroy_inv(ScrClosure *cb, ScrStream *s, ScrError
   scr_dyn_release(args[1]);
   scr_dyn_release(fn);
   if (r != NULL) scr_dyn_release(r);
+  if (r == NULL && scr_exc_pending()) scr_stream_destroy_done(s, scr_stream_take_error());
 }
 
 static ScrClosure *scr_stream_dynopt_clo(ScrDyn *fn, void *inv) {
@@ -4008,6 +4222,12 @@ static ScrClosure *scr_stream_eos_impl(ScrStream *s, ScrClosure *cb, ScrStreamEr
  * and value_p its promise (NULL for an async generator destination). */
 typedef void (*ScrPipeValInv)(ScrClosure *cb, ScrError *err, ScrDyn *value, ScrPromise *value_p);
 
+/* the readable-only Duplexify a web stage is fed through; the pipeline owns
+ * it and drops it when the pipeline settles */
+static ScrStream *scr_stream_duplexify_owned(ScrStream *r);
+/* drops a wrapper the runtime created; the stream it read is left alone */
+static void scr_stream_duplexify_dispose(ScrStream *d);
+
 /* stream.pipeline over streams (lib/internal/streams/pipeline.js). Each
  * stream gets the destroyer (a 'close' listener and an eos watcher over
  * the sides it plays), an 'error' listener, and each adjacent pair the
@@ -4048,6 +4268,10 @@ typedef struct {
   ScrPromise *value_p;
   /* the final callback with the value: callback(error, value) */
   ScrPipeValInv val_inv;
+  /* the wrapper a web stage is fed through (+1 each): the context owns it
+   * and drops it when the pipeline settles */
+  ScrStream **feeds;
+  size_t feeds_n, feeds_cap;
   void *live_prev, *live_next;
 } ScrStreamPipeCtx;
 
@@ -4074,6 +4298,15 @@ static void scr_stream_pipectx_drop(ScrStreamPipeCtx *ctx) {
     for (size_t i = 0; i < ctx->n; i++) scr_stream_release(ctx->streams[i]);
     free(ctx->streams);
     ctx->streams = NULL;
+  }
+  if (ctx->feeds) {
+    for (size_t i = 0; i < ctx->feeds_n; i++) {
+      scr_stream_duplexify_dispose(ctx->feeds[i]);
+      scr_stream_release(ctx->feeds[i]);
+    }
+    free(ctx->feeds);
+    ctx->feeds = NULL;
+    ctx->feeds_n = ctx->feeds_cap = 0;
   }
   if (ctx->cb) {
     scr_closure_release(ctx->cb);
@@ -4106,6 +4339,16 @@ static void scr_stream_pipectx_drop(ScrStreamPipeCtx *ctx) {
     scr_promise_release(ctx->value_p);
     ctx->value_p = NULL;
   }
+}
+
+/* The context owns a web stage's feed wrapper; a +1 moves in. */
+static void scr_pipe_track_feed(ScrStreamPipeCtx *ctx, ScrStream *feed) {
+  if (ctx->feeds_n == ctx->feeds_cap) {
+    ctx->feeds_cap = ctx->feeds_cap ? ctx->feeds_cap * 2 : 2;
+    ctx->feeds = realloc(ctx->feeds, ctx->feeds_cap * sizeof *ctx->feeds);
+    if (!ctx->feeds) scr_stream_oom();
+  }
+  ctx->feeds[ctx->feeds_n++] = feed;
 }
 
 static void scr_stream_pipectx_release_v(void *p) {
@@ -4334,6 +4577,15 @@ static void scr_pipe_error_l(ScrClosure *cb, void *errp) {
     scr_pipe_finish_impl(ctx, err, false);
   }
   scr_stream_pipectx_release_v(ctx);
+}
+
+/* The feed wrapper mirrors the previous stage's error, which the pipeline's
+ * own listener on that stage reports: this copy is consumed here, where the
+ * wrapper's own listener list would otherwise turn it into an unhandled
+ * 'error' event that ends the process. */
+static void scr_pipe_feed_error_l(ScrClosure *cb, void *errp) {
+  (void)cb;
+  (void)errp;
 }
 
 /* pipe(): the destination closed before the source ended */
@@ -4856,9 +5108,10 @@ typedef ScrGen *(*ScrPipeIterFn)(ScrClosure *, ScrDyn *);
 static bool scr_stream_dyn_has_method(const ScrDyn *value, const char *key);
 static bool scr_stream_dyn_transform_like(const ScrDyn *value);
 static void scr_stream_throw_web_stage(void);
-static bool scr_stream_dyn_stage_returned_stream(const ScrDyn *value);
 static void scr_stream_throw_invalid_return(const char *expected, const char *name,
                                            const ScrDyn *got);
+static void scr_stream_throw_invalid_return_class(const char *expected, const char *name,
+                                                  const char *cls);
 
 /* What pipelineImpl does with an untyped destination function's result:
  * a promise settles the pipeline's value (the `then` branch), and an
@@ -4879,7 +5132,28 @@ static int scr_pipe_dest_dyn_kind(const ScrPipeStages *fs, ScrDyn *r, void **out
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
     return -1;
   }
-  if (scr_exc_pending() || scr_stream_dyn_stage_returned_stream(r)) return -1;
+  /* A native stream the destination function answered: Node pumps its
+   * readable side (a Writable-only stream is not async iterable, so it
+   * throws ERR_INVALID_RETURN_VALUE). */
+  if (scr_exc_pending()) return -1;
+  ScrStream *native = scr_stream_of_handle(r);
+  if (!native) native = scr_stream_boxed(r);
+  if (native) {
+    char cls[64];
+    snprintf(cls, sizeof cls, "%s", native->cls ? native->cls : "Stream");
+    bool readable = native->st->has_r;
+    scr_stream_release(native);
+    if (!readable) {
+      if (!scr_exc_pending())
+        scr_stream_throw_invalid_return_class("AsyncIterable or Promise", "destination", cls);
+      return -1;
+    }
+    ScrGen *g = ((ScrPipeIterFn)fs->box->fn)(fs->box, scr_dyn_retain((ScrDyn *)r));
+    if (!g) return -1;
+    *out = g;
+    return SCR_PIPE_DYN_ITER;
+  }
+  if (scr_exc_pending()) return -1;
   ScrDyn *read = NULL;
   int kind = scr_dyn_iterable_kind(r);
   if (kind < 0) return -1;
@@ -5068,15 +5342,49 @@ static ScrStream *scr_stream_pipeline_ex(size_t n, ScrStream **streams, ScrClosu
         scr_stream_pipectx_release_v(ctx);
         return NULL;
       }
-      /* pipe(ret, s, finish, finishOnlyHandleError, { end }) */
+      /* Node's pipeline reads the stage before a web stream as an async
+       * iterator, whose reads combine the chunks the stage has buffered;
+       * pipe() would hand them over one at a time. A Duplex.from readable
+       * side reads like that iterator, so the web stage is fed through one. */
+      ScrStream *feed = ret;
+      /* An encoded source answers strings, which the wrapper's byte-mode
+       * readable side would turn back into Buffers; it keeps the plain pipe. */
+      if (s->st->web_pair_body && !ret->st->r.encoded) {
+        feed = scr_stream_duplexify_owned(ret); /* +1, the context's */
+        if (!feed) {
+          scr_stream_pipectx_drop(ctx);
+          scr_stream_pipectx_release_v(ctx);
+          return NULL;
+        }
+        /* The wrapper reads the stage's values: its object-mode entries and
+         * web chunks come through, so a null the stage enqueued stays a value
+         * instead of a push that ends the wrapper, and the destination keeps
+         * the web chunks it writes. */
+        if (ret->st->r.object_entries) scr_stream_set_object_mode(feed, true, false);
+        if (ret->st->web_chunks) scr_stream_set_web_chunks(feed, true);
+        scr_stream_set_web_chunks(s, true);
+        /* The wrapper's copy of an upstream failure is the pipeline's error
+         * too: it is consumed here so the wrapper never answers it as an
+         * unhandled 'error' event of its own. */
+        ScrClosure *feed_error = scr_pipe_closure((void *)&scr_pipe_feed_error_l, ctx, 0);
+        scr_pipe_on(feed, "error", scr_closure_retain(feed_error), scr_ee_inv_fixed1, false);
+        scr_closure_release(feed_error);
+        scr_pipe_track_feed(ctx, feed); /* the reference moves */
+      }
+      /* pipe(feed, s, finish, finishOnlyHandleError, { end }) */
       ctx->finish_count += 2;
       scr_pipe_on(s, "close", scr_pipe_closure((void *)&scr_pipe_dst_close_l, ctx, i), scr_ee_inv_fixed0,
                   false);
-      scr_stream_release(scr_stream_pipe(ret, s, false));
+      scr_stream_release(scr_stream_pipe(feed, s, false));
+      /* The destination ends when what feeds it ends. With a wrapper that is
+       * the wrapper: it ends once its buffered values reach the destination,
+       * while the stage it wrapped ends as soon as the values are buffered.
+       * Ending on the stage's 'end' would close the destination ahead of the
+       * values still buffered in the wrapper. */
       if (end) {
         ScrClosure *end_fn = scr_pipe_closure((void *)&scr_pipe_end_fn, ctx, i);
-        if (ret->st->r.end_emitted) scr_next_tick(end_fn);
-        else scr_pipe_on(ret, "end", end_fn, scr_ee_inv_fixed0, true);
+        if (feed->st->r.end_emitted) scr_next_tick(end_fn);
+        else scr_pipe_on(feed, "end", end_fn, scr_ee_inv_fixed0, true);
       } else {
         scr_pipe_finish_impl(ctx, NULL, --ctx->finish_count == 0);
       }
@@ -5323,7 +5631,11 @@ static void scr_compose_read_inv(ScrClosure *cb, ScrStream *s, double size) {
 /* tail.on('data'): d.push(chunk), pausing the tail when d is full. The
  * chunk is the tail's Buffer, its string when the tail is encoded, or an
  * object-mode value. */
-static void scr_compose_data_l(ScrClosure *cb, ScrBytes *bytes, ScrStr *str, ScrDyn *value) {
+/* The fixed3 thunk calls this through (ScrClosure *, void *, void *, void *). */
+static void scr_compose_data_l(ScrClosure *cb, void *bytes_arg, void *str_arg, void *value_arg) {
+  ScrBytes *bytes = bytes_arg;
+  ScrStr *str = str_arg;
+  ScrDyn *value = value_arg;
   ScrCompose *c = scr_box_get_ref(cb->caps[0]);
   ScrStream *d = c->d;
   if (d) {
@@ -5446,9 +5758,13 @@ static ScrStream *scr_stream_compose_impl(size_t n, ScrStream **streams, const S
   c->writable = c->head && scr_stream_prop(c->head, "writable") != 0;
   c->readable = scr_stream_prop(c->tail, "readable") != 0;
   /* readableObjectMode: !!tail?.readableObjectMode, writableObjectMode:
-   * !!head?.writableObjectMode */
-  bool object_mode = c->tail->st->has_r && c->tail->st->r.object_entries;
-  bool w_object = c->head && c->head->st->has_w && c->head->st->w.object_mode;
+   * !!head?.writableObjectMode. A web stream has neither member, so a pair
+   * adapted in object mode (its chunks are web values) still answers a
+   * byte-mode end for the composed Duplex. */
+  bool object_mode = c->tail->st->has_r && !c->tail->st->web_pair_body &&
+                     c->tail->st->r.object_entries;
+  bool w_object =
+      c->head && !c->head->st->web_pair_body && c->head->st->has_w && c->head->st->w.object_mode;
   ScrStream *d = scr_stream_new_duplex(
       object_mode ? scr_stream_get_default_hwm(true) : -1, w_object ? scr_stream_get_default_hwm(true) : -1,
       true, true, true, c->readable, c->writable,
@@ -5514,6 +5830,9 @@ typedef struct ScrDuplexify {
   /* Duplex.fromWeb's pair: destroying it without an error closes the web
    * sides cleanly, Node's web-pair adapter (no synthesized AbortError). */
   bool web_pair;
+  /* the pipeline's feed wrapper: it is dropped by the pipeline, so its eos
+   * listeners come off with it instead of staying on the streams it read */
+  bool owned;
   /* The error this duplexify was destroyed with while the peers settle
    * (the destroy callback receives it, not a peer's secondary error). +1. */
   ScrError *destroy_err;
@@ -5555,12 +5874,19 @@ static void scr_dupx_on(ScrStream *s, const char *name, ScrClosure **slot, void 
   scr_str_release(n);
 }
 
-/* Drop the Duplex and the listeners on r and w (the eos listeners stay
- * registered; their cleanups, which hold the context, are dropped). */
+/* Drop the Duplex and the listeners on r and w (the eos listeners of a
+ * Duplex the user made stay registered, their cleanups dropped; a wrapper
+ * the pipeline owns takes its eos listeners with it). */
 static void scr_dupx_teardown(ScrDuplexify *x) {
   if (!x->d) return;
-  if (x->r_eos) scr_closure_release(x->r_eos);
-  if (x->w_eos) scr_closure_release(x->w_eos);
+  if (x->r_eos) {
+    if (x->owned) ((void (*)(ScrClosure *))x->r_eos->fn)(x->r_eos);
+    scr_closure_release(x->r_eos);
+  }
+  if (x->w_eos) {
+    if (x->owned) ((void (*)(ScrClosure *))x->w_eos->fn)(x->w_eos);
+    scr_closure_release(x->w_eos);
+  }
   x->r_eos = x->w_eos = NULL;
   if (x->w) {
     scr_compose_off(x->w, "drain", &x->drain_l);
@@ -5578,6 +5904,14 @@ static void scr_dupx_teardown(ScrDuplexify *x) {
   x->d = NULL;
   scr_stream_release(d);
   scr_dupx_release_v(x); /* the live list's reference */
+}
+
+/* The pipeline drops the wrapper it fed a web stage through: the wrapper's
+ * listeners and buffered values go; the stream it read is left alone. */
+static void scr_stream_duplexify_dispose(ScrStream *d) {
+  ScrDuplexify *x = scr_dupx_live;
+  while (x && x->d != d) x = x->live_next;
+  if (x) scr_dupx_teardown(x);
 }
 
 /* At exit, a Duplexify still open also drops its eos listeners on r and
@@ -5717,7 +6051,7 @@ static void scr_dupx_pull(ScrDuplexify *x) {
   ScrStream *d = x->d;
   while (d && x->r) {
     ScrEntryKind kind = SCR_ENTRY_BYTES;
-    void *chunk = scr_stream_read_n_kind(x->r, -1, &kind);
+    void *chunk = scr_stream_read_n_kind(x->r, NAN, &kind);
     if (scr_exc_pending()) return;
     if (!chunk) {
       x->onreadable = true;
@@ -5789,14 +6123,15 @@ static void scr_dupx_destroy_inv(ScrClosure *cb, ScrStream *s, ScrError *err) {
 
 /* _duplexify({ readable: r, writable: w }): r and w borrowed, either NULL.
  * +1. */
-static ScrStream *scr_stream_duplexify_impl(ScrStream *r, ScrStream *w, bool web_pair) {
+static ScrStream *scr_stream_duplexify_impl(ScrStream *r, ScrStream *w, bool web_pair, bool owned) {
   ScrDuplexify *x = calloc(1, sizeof *x);
   if (!x) scr_stream_oom();
   x->rc = 1;
   x->r = r ? scr_stream_retain(r) : NULL;
   x->w = w ? scr_stream_retain(w) : NULL;
-  x->onclose = SCR_DUPX_UNSET;
+  x->onclose = owned ? SCR_DUPX_NULL : SCR_DUPX_UNSET;
   x->web_pair = web_pair;
+  x->owned = owned;
   x->readable = r && scr_stream_prop(r, "readable") != 0;
   x->writable = w && scr_stream_prop(w, "writable") != 0;
   /* new Duplexify({ readableObjectMode, writableObjectMode, readable, writable }) */
@@ -5837,8 +6172,14 @@ static ScrStream *scr_stream_duplexify_impl(ScrStream *r, ScrStream *w, bool web
   return d;
 }
 
+/* The readable-only wrapper a pipeline feeds a web stage through. The
+ * pipeline owns it and drops it without destroying the readable it reads. */
+static ScrStream *scr_stream_duplexify_owned(ScrStream *r) {
+  return scr_stream_duplexify_impl(r, NULL, false, true);
+}
+
 ScrStream *scr_stream_duplexify(ScrStream *r, ScrStream *w) {
-  return scr_stream_duplexify_impl(r, w, false);
+  return scr_stream_duplexify_impl(r, w, false, false);
 }
 
 /* Duplex.from(promise) (duplexify.js): a Duplexify({ objectMode: true,
@@ -5905,7 +6246,7 @@ ScrStream *scr_stream_duplexify_pair(ScrStream *r, ScrStream *w) { return scr_st
  * adapter passes false (adapters.js's newStreamDuplexFromReadableWritablePair
  * defaults it). */
 ScrStream *scr_stream_duplexify_pair_opt(ScrStream *r, ScrStream *w, bool allow_half_open) {
-  ScrStream *d = scr_stream_duplexify_impl(r, w, true);
+  ScrStream *d = scr_stream_duplexify_impl(r, w, true, false);
   if (d->st) d->st->allow_half_open = allow_half_open;
   return d;
 }
@@ -7182,7 +7523,11 @@ void scr_console_bind(ScrDyn *console, double which, ScrStream *stream) {
   if (inst->on_written[i]) scr_closure_release(inst->on_written[i]);
   inst->stream[i] = scr_stream_retain(stream);
   ScrClosure *cb = scr_closure_new((void *)&scr_console_on_written, 1);
-  cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, NULL);
+  /* The handler's stream is a traced edge like the console's own: a
+   * detached output method used as a listener on this stream closes a
+   * cycle through the console, and the collector has to see the handler's
+   * reference to give the whole group up. */
+  cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, &scr_stream_trace);
   scr_box_set_ref(cb->caps[0], scr_stream_retain(stream));
   inst->on_written[i] = cb;
   inst->stream_write = &scr_console_stream_write;
@@ -7293,7 +7638,13 @@ void scr_stream_check_encoding_option(ScrDyn *v) {
     if (canonical) scr_str_release(canonical);
     return;
   }
-  ScrStr *shown = scr_dyn_string_coerce_js(v);
+  /* The conversion runs the value's own toString/valueOf, and that code can
+   * remove the last reference to the value (a delete of the property that
+   * held it): hold it across the conversion, which rereads it between the
+   * candidate methods. */
+  ScrDyn *held = scr_dyn_retain(v);
+  ScrStr *shown = scr_dyn_string_coerce_js(held);
+  scr_dyn_release(held);
   if (!shown) return;
   char msg[128];
   int len = snprintf(msg, sizeof msg, "Unknown encoding: %.*s", (int)(shown->len < 64 ? shown->len : 64),
@@ -7598,7 +7949,11 @@ bool scr_stream_unshift_dyn(ScrStream *s, const ScrDyn *d) {
   return scr_stream_push_dyn(s, d);
 }
 
-static void scr_stream_listener_error(ScrClosure *adapter, ScrError *error) {
+/* The fixed-arity invoke shims (scr_ee_inv_fixed*) call the adapter through
+ * pointer-typed slots; the adapter takes them as void * and casts back, so
+ * the call is through its own signature (UBSan's function check holds). */
+static void scr_stream_listener_error(ScrClosure *adapter, void *error_value) {
+  ScrError *error = (ScrError *)error_value;
   ScrDyn *fn = scr_dyn_listener_fn(adapter);
   ScrDyn *arg = scr_dyn_from_error(error);
   ScrDyn *answer = scr_dyn_call(fn, &arg, 1, "listener");
@@ -7607,7 +7962,15 @@ static void scr_stream_listener_error(ScrClosure *adapter, ScrError *error) {
   scr_dyn_release(fn);
 }
 
-static void scr_stream_listener_data(ScrClosure *adapter, ScrBytes *bytes, ScrStr *string, ScrDyn *value) {
+/* The fixed3 thunk invokes a dynamic listener's fire function through
+ * (ScrClosure *, void *, void *, void *), the spelling the other data
+ * listeners declare (scr_sc_data, bcs_listener_data); a typed parameter
+ * list is a function-type mismatch there (-fsanitize=function). */
+static void scr_stream_listener_data(ScrClosure *adapter, void *bytes_arg, void *text_arg,
+                                    void *value_arg) {
+  ScrBytes *bytes = bytes_arg;
+  ScrStr *string = text_arg;
+  ScrDyn *value = value_arg;
   ScrDyn *fn = scr_dyn_listener_fn(adapter);
   ScrDyn *arg = value ? scr_dyn_retain(value) : string ? scr_dyn_new_str(string) : scr_dyn_new_bytes(bytes);
   ScrDyn *answer = scr_dyn_call(fn, &arg, 1, "listener");
@@ -7636,19 +7999,38 @@ ScrStream *scr_stream_on_dyn(ScrStream *s, ScrStr *name, ScrDyn *cb, bool once, 
     return (ScrStream *)scr_emitter_on_dyn((ScrEmitter *)s, name, cb, adapter,
       error ? scr_ee_inv_fixed1 : scr_ee_inv_fixed0, once, prepend);
   }
-  /* The stream emits 'pipe' and 'unpipe' with its source stream; other
-   * names reach the listener only through emit calls, with every argument
-   * they pass. */
-  bool piping = (name->len == 4 && memcmp(name->data, "pipe", 4) == 0) ||
-    (name->len == 6 && memcmp(name->data, "unpipe", 6) == 0);
-  if (!piping) return (ScrStream *)scr_emitter_on_flex((ScrEmitter *)s, name, cb, once, prepend);
-  static const char message[] = "this stream event has no checked-dynamic listener adapter";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  return NULL;
+  /* 'pipe' and 'unpipe' reach their listeners as the source stream's
+   * checked-dynamic view (scr_stream_emit_stream passes it), the same
+   * flexible adapter every other named event uses; a listener registered
+   * through a typed value gets the stream itself. */
+  return (ScrStream *)scr_emitter_on_flex((ScrEmitter *)s, name, cb, once, prepend);
 }
 
 ScrDyn *scr_stream_read_dyn(ScrStream *s, ScrDyn *size) {
-  double n = size && size->kind != SCR_DYN_UNDEF ? scr_dyn_number_coerce(size) : -1;
+  /* Node's read() takes parseInt of a value that is not an integer, and
+   * a NaN size (no argument, or one parseInt cannot read) is the absent
+   * form that drains. */
+  double n;
+  if (!size || size->kind == SCR_DYN_UNDEF) n = NAN;
+  else if (size->kind == SCR_DYN_STR) {
+    n = scr_parse_int(size->v.str, 10);
+    /* parseInt of a digit run too long for a double is Infinity, which
+     * Node's computeNewHighWaterMark refuses (a numeric Infinity is the
+     * absent form instead: parseInt(String(Infinity)) is NaN), and a
+     * negative Infinity reads nothing. */
+    if (isnan(n)) {
+      /* parseInt could not read a digit: Node's absent form */
+    } else if (!isfinite(n)) {
+      if (n > 0) {
+        static const char msg[] =
+            "The value of \"size\" is out of range. It must be <= 1GiB. Received Infinity";
+        scr_throw_error_msg_code(SCR_ERR_RANGE, msg, sizeof msg - 1, "ERR_OUT_OF_RANGE");
+        return scr_dyn_undefined();
+      }
+      /* -Infinity: a negative size reads nothing */
+      n = -1.0;
+    }
+  } else n = scr_dyn_number_coerce(size);
   if (scr_exc_pending()) return scr_dyn_undefined();
   ScrEntryKind kind = SCR_ENTRY_BYTES;
   void *chunk = s->st->has_r ? scr_stream_read_n_kind(s, n, &kind) : NULL;
@@ -8254,8 +8636,12 @@ void scr_stream_final_done(ScrStream *s, ScrError *err /*moves*/) {
     return;
   }
   st->w.prefinished = true;
-  scr_stream_emit0(s, "prefinish");
-  if (scr_exc_pending()) return;
+  st->w.final_done = true;
+  if (!st->w.prefinish_emitted) {
+    st->w.prefinish_emitted = true;
+    scr_stream_emit0(s, "prefinish");
+    if (scr_exc_pending()) return;
+  }
   scr_stream_finish_maybe(s);
 }
 
@@ -8277,6 +8663,26 @@ void scr_stream_destroy_done(ScrStream *s, ScrError *err /*moves*/) {
   if (!st->close_scheduled) {
     st->close_scheduled = true;
     scr_st_tick(s, SCR_ST_CLOSE, NULL, NULL);
+  }
+  /* The hook's answer decides a parked iterator now: its error through the
+   * queued 'error' tick, a swallowed destroy(err) at once, or the premature
+   * close a clean callback leaves. A stream torn down without a destroy hook
+   * keeps its old close-tick path (do_destroy/run_destroy) untouched. */
+  if (!scr_exc_pending()) {
+    if (!err && st->errored && !st->error_emitted && !st->error_scheduled) {
+      ScrPromise *w = st->r.next_waiter;
+      if (w != NULL && !st->r.next_reading) {
+        st->r.next_waiter = NULL;
+        st->next_err_consumed = true;
+        st->r.next_open = false;
+        scr_throw_obj(scr_error_retain(st->errored), &scr_error_retain_v,
+                      &scr_error_release_v, scr_error_trace_arg());
+        scr_promise_reject_pending(w);
+        scr_promise_release(w);
+      }
+    } else {
+      scr_stream_settle_next(s);
+    }
   }
 }
 
@@ -8418,7 +8824,10 @@ static void scr_stream_run_destroy(ScrStream *s, ScrError *err /*borrowed*/) {
     st->destroy_calling = true;
     st->destroy_inv(st->destroy_cb, s, err);
     st->destroy_calling = false;
-    if (scr_exc_pending()) return;
+    if (scr_exc_pending()) {
+      scr_stream_destroy_done(s, scr_stream_take_error());
+      return;
+    }
     /* the user's destroy must call its callback (destroy_done schedules
      * 'error'/'close'); a user destroy that never calls back leaves the
      * stream half-closed, exactly Node */
@@ -8471,12 +8880,19 @@ ScrStream *scr_stream_destroy(ScrStream *s, ScrError *err) {
 
 ScrStream *scr_stream_iterator_close(ScrStream *s) {
   ScrStreamState *st = s->st;
+  /* the iterator is leaving: its error handler leaves with it */
+  st->r.next_open = false;
   if (st->destroyed) return scr_stream_retain(s);
   ScrStr *message = scr_str_new("The operation was aborted", 25);
   ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
   scr_str_release(message);
   scr_str_release(error->name);
   error->name = scr_str_new("AbortError", 10);
+  /* The name is the error's own, as Node's AbortError reports it: a
+   * checked-dynamic view of a plain Error chains to Error.prototype
+   * (name "Error"), so a name that is not the class's marks itself. */
+  error->name_present = true;
+  error->name_enumerable = true;
   scr_error_set_code(error, "ABORT_ERR");
   /* Node's iterator registers an internal error listener: the AbortError is
    * still observable through stream.errored and user listeners, but it does
@@ -8492,6 +8908,8 @@ void scr_stream_next_error_consumed(ScrStream *s) { s->st->next_err_consumed = t
 ScrError *scr_stream_errored(ScrStream *s) {
   return s->st->errored ? scr_error_retain(s->st->errored) : NULL;
 }
+
+bool scr_stream_is_destroyed(const ScrStream *s) { return s->st->destroyed; }
 
 /* ── properties ───────────────────────────────────────────────────────── */
 
@@ -8903,10 +9321,16 @@ static void scr_stream_run_tick(ScrStreamTick *t) {
       st->error_scheduled = false;
       if (!st->error_emitted && t->err) {
         st->error_emitted = true;
-        if (st->next_err_consumed && !scr_emitter_has((ScrEmitter *)s, "error")) {
+        if ((st->next_err_consumed || st->r.next_open) && !scr_emitter_has((ScrEmitter *)s, "error")) {
           /* the for-await's rejection consumed it (Node's iterator
-           * registers its own 'error' handler — no unhandled crash) */
+           * registers its own 'error' handler for its whole life — the
+           * error reaches the next() even when none is parked right now,
+           * never an unhandled 'error' event) */
           scr_stream_settle_next(s);
+          /* The iterator consuming it does not displace the finished()
+           * watchers: Node's eos reports the error from its own 'error'
+           * handler, which the loop's rejection leaves in place. */
+          if (!scr_exc_pending()) scr_stream_notify_finished(s);
           break;
         }
         if (st->fin.n > 0 && !scr_emitter_has((ScrEmitter *)s, "error")) {
@@ -9533,10 +9957,117 @@ static ScrDyn *scr_stream_dyn_call(ScrStream *stream, ScrDyn *self, const char *
     ScrError *error = scr_dyn_truthy(first) ? scr_error_from_dyn(first) : NULL;
     scr_stream_release(scr_stream_destroy(stream, error));
     scr_error_release(error);
+  } else if (!strcmp(method, "asyncDispose")) {
+    ScrPromise *p = scr_stream_async_dispose(stream);
+    if (p) {
+      if (scr_stream_promise_box_hook) result = scr_stream_promise_box_hook(p);
+      scr_promise_release(p);
+    }
   } else if (!strcmp(method, "cork")) scr_stream_cork(stream);
   else if (!strcmp(method, "uncork")) scr_stream_uncork(stream);
   if (!result && !scr_exc_pending()) result = self ? scr_dyn_retain(self) : scr_dyn_this_get();
   return result;
+}
+
+static ScrDyn *scr_stream_view_call(ScrClosure *cb, ScrDyn *const *args, size_t argc);
+
+/* The live streams of this thread, by address: a symbol read on a live
+ * stream capsule asks whether the capsule's payload is one of these, which
+ * is a real type test rather than a look at a view that may have been freed
+ * and whose address a pooled allocation can reuse. Every stream enters the
+ * set in scr_stream_alloc and leaves it in scr_stream_gcfree, so an address
+ * is in the set only while the stream is live. */
+static SCR_TL void **scr_stream_live;
+static SCR_TL size_t scr_stream_live_cap, scr_stream_live_count, scr_stream_live_tombs;
+static void *const scr_stream_live_tomb = (void *)(uintptr_t)1;
+
+static size_t scr_stream_live_bucket(const void *ptr, size_t cap) {
+  return (size_t)((((uintptr_t)ptr >> 4) * UINT64_C(11400714819323198485)) & (cap - 1));
+}
+
+static void scr_stream_live_put(void **slots, size_t cap, const void *ptr) {
+  size_t slot = scr_stream_live_bucket(ptr, cap);
+  while (slots[slot] != NULL && slots[slot] != scr_stream_live_tomb) slot = (slot + 1) & (cap - 1);
+  slots[slot] = (void *)ptr;
+}
+
+static void scr_stream_live_rehash(size_t capacity) {
+  void **slots = calloc(capacity, sizeof *slots);
+  if (!slots) scr_stream_oom();
+  for (size_t i = 0; i < scr_stream_live_cap; i++) {
+    void *entry = scr_stream_live[i];
+    if (entry != NULL && entry != scr_stream_live_tomb) scr_stream_live_put(slots, capacity, entry);
+  }
+  free(scr_stream_live);
+  scr_stream_live = slots;
+  scr_stream_live_cap = capacity;
+  scr_stream_live_tombs = 0;
+}
+
+/* Additions after a removal hold the same address until the stream is freed
+ * twice, so entries are never duplicated. */
+static void scr_stream_live_add(const void *ptr) {
+  if ((scr_stream_live_count + scr_stream_live_tombs + 1) * 2 >= scr_stream_live_cap)
+    scr_stream_live_rehash(scr_stream_live_cap ? scr_stream_live_cap * 2 : 64);
+  size_t slot = scr_stream_live_bucket(ptr, scr_stream_live_cap);
+  while (scr_stream_live[slot] != NULL && scr_stream_live[slot] != scr_stream_live_tomb &&
+         scr_stream_live[slot] != ptr)
+    slot = (slot + 1) & (scr_stream_live_cap - 1);
+  if (scr_stream_live[slot] == ptr) return; /* already registered */
+  if (scr_stream_live[slot] == scr_stream_live_tomb) scr_stream_live_tombs--;
+  scr_stream_live_count++;
+  scr_stream_live[slot] = (void *)ptr;
+}
+
+static void scr_stream_live_remove(const void *ptr) {
+  if (scr_stream_live_cap == 0) return;
+  size_t slot = scr_stream_live_bucket(ptr, scr_stream_live_cap);
+  while (scr_stream_live[slot] != NULL) {
+    if (scr_stream_live[slot] == ptr) {
+      scr_stream_live[slot] = scr_stream_live_tomb;
+      scr_stream_live_count--;
+      /* The table is the thread's, and a worker's streams can all be gone
+       * long before it exits: free it with the last stream so nothing is
+       * left for a thread-exit leak check to find. */
+      if (scr_stream_live_count == 0) {
+        free(scr_stream_live);
+        scr_stream_live = NULL;
+        scr_stream_live_cap = 0;
+        scr_stream_live_tombs = 0;
+      } else {
+        scr_stream_live_tombs++;
+      }
+      return;
+    }
+    slot = (slot + 1) & (scr_stream_live_cap - 1);
+  }
+}
+
+static bool scr_stream_ref_is_stream(const void *ptr) {
+  if (scr_stream_live_cap == 0 || ptr == NULL) return false;
+  size_t slot = scr_stream_live_bucket(ptr, scr_stream_live_cap);
+  while (scr_stream_live[slot] != NULL) {
+    if (scr_stream_live[slot] == ptr) return true;
+    slot = (slot + 1) & (scr_stream_live_cap - 1);
+  }
+  return false;
+}
+
+/* ScrStreamRefHooks.symbol: the symbol-keyed member of a live stream
+ * capsule, +1, or NULL when the symbol is not one the stream answers.
+ * [Symbol.asyncIterator]() is Node's Readable.prototype method: the stream's
+ * async iterator, the same value readable.iterator() answers. Only the
+ * readable side has one; a Writable answers undefined. */
+static ScrDyn *scr_stream_ref_symbol(void *p, const ScrDyn *key) {
+  ScrStream *stream = p;
+  if (!stream->st->has_r) return NULL;
+  if (!scr_dyn_is_async_iterator_symbol(key)) return NULL;
+  ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
+  cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
+  cb->caps[1] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(cb->caps[0], scr_stream_retain(stream));
+  scr_box_set_ref(cb->caps[1], scr_str_new("iterator", 8));
+  return scr_dyn_new_func(cb, scr_stream_view_call, 0, "()", "[Symbol.asyncIterator]");
 }
 
 static ScrDyn *scr_stream_view_call(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
@@ -9657,6 +10188,34 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
     scr_dyn_obj_set(prototype, "close", 5,
         scr_dyn_new_func(cb, scr_stream_view_call, 0, "native stream method", "close"));
     stream->st->native_ops->view(stream, view);
+  }
+  {
+    ScrDyn *async_dispose_symbol = scr_dyn_async_dispose_symbol_value();
+    if (async_dispose_symbol) {
+      ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
+      cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
+      cb->caps[1] = scr_box_new(SCR_BOX_STR);
+      scr_box_set_ref(cb->caps[0], scr_stream_retain(stream));
+      scr_box_set_ref(cb->caps[1], scr_str_new("asyncDispose", 12));
+      ScrDyn *fn = scr_dyn_new_func(cb, scr_stream_view_call, 0, "()", "[Symbol.asyncDispose]");
+      scr_dyn_symbol_key_set(prototype, async_dispose_symbol, fn);
+      scr_dyn_release(fn);
+    }
+  }
+  /* A stream answers its class through `constructor`, as Node's instances
+   * do: a checked-dynamic box of a 'pipe' payload, or of any member that
+   * hands the stream on, names the class the stream was built from. It is
+   * inherited from the prototype and non-enumerable there, as Node's is, so
+   * it stays out of Object.keys and object spreads. */
+  if (stream->cls != NULL) {
+    ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
+    cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
+    cb->caps[1] = scr_box_new(SCR_BOX_STR);
+    scr_box_set_ref(cb->caps[0], scr_stream_retain(stream));
+    scr_box_set_ref(cb->caps[1], scr_str_new("constructor", 11));
+    scr_dyn_obj_set(prototype, "constructor", 11,
+                    scr_dyn_new_func(cb, scr_stream_view_call, 0, "()", stream->cls));
+    scr_dyn_obj_set_attrs_at(prototype, scr_dyn_obj_count(prototype) - 1, true, false, true);
   }
   ScrDyn *attached = scr_dyn_set_prototype(view, prototype);
   scr_dyn_release(attached);
@@ -9954,6 +10513,31 @@ static bool scr_stream_dyn_transform_like(const ScrDyn *value) {
          !scr_exc_pending() && scr_stream_dyn_member_object(value, "writable");
 }
 
+/* compose's head and middle stages (stream.composeStageDyn): a web stream
+ * pair keeps its chunks, as the pipeline's stages do; the composed Duplex's
+ * own ends still adapt byte for byte. The web unit's pair adaptation answers
+ * NULL for any other value, which takes Duplex.from's body adaptation. */
+ScrStream *scr_stream_duplex_stage_dyn(ScrDyn *body) {
+  if (scr_stream_web_pair_hook != NULL) {
+    ScrStream *paired = scr_stream_web_pair_hook(body, 2 /* object mode */ | 8 /* web chunks */);
+    if (paired) {
+      paired->st->web_pair_body = true;
+      return paired;
+    }
+    if (scr_exc_pending()) return NULL;
+  }
+  return sf_duplex_from_dyn_flags(body, 0);
+}
+
+/* compose's last stage (stream.composeTailDyn): a pair keeps duplexify's
+ * byte-for-byte readable side (the composed Duplex reads them as Buffers)
+ * while its writable side keeps the chunks the stage before it hands over
+ * (bit 4, decodeStrings: false), and a lone web WritableStream keeps those
+ * chunks in object mode (bit 16). Any other value is Duplex.from's body. */
+ScrStream *scr_stream_duplex_tail_dyn(ScrDyn *body) {
+  return sf_duplex_from_dyn_flags(body, 4 | 16);
+}
+
 /* Whether a checked-dynamic object has a function member `key`. */
 static bool scr_stream_dyn_has_method(const ScrDyn *value, const char *key) {
   ScrDyn *m = scr_dyn_obj_read(value, key, strlen(key));
@@ -10058,20 +10642,35 @@ bool scr_stream_dyn_iterable_source(const ScrDyn *value) {
   return scr_dyn_iterable_kind(value) > 0;
 }
 
+/* Whether the value a source stage pumped reaches the next function stage
+ * as itself: makeAsyncIterable answers an iterable, and a native readable
+ * stream answers its iterator (so Node passes the stream on); a stream-like
+ * JavaScript object, which is not iterable, goes as the generator over it. */
+bool scr_stream_dyn_hands_value(const ScrDyn *value) {
+  ScrStream *stream = scr_stream_of_handle(value);
+  if (!stream) stream = scr_stream_boxed(value);
+  if (stream) {
+    bool readable = stream->st->has_r;
+    scr_stream_release(stream);
+    return readable;
+  }
+  return scr_stream_dyn_iterable_source(value);
+}
+
 /* Untyped web streams as pipeline stages have no lowering. */
 static void scr_stream_throw_web_stage(void) {
   static const char msg[] = "pipeline stages that are untyped web streams are not supported yet";
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
 }
 
-/* A native stream returned by an untyped pipeline function, which Node
- * pipes or passes on as the stream: throws the not-supported Error. */
+/* A native stream returned by an untyped pipeline source function, which
+ * Node pumps as the source: throws the not-supported Error. */
 static bool scr_stream_dyn_stage_returned_stream(const ScrDyn *value) {
   ScrStream *stream = scr_stream_of_handle(value);
   if (!stream) stream = scr_stream_boxed(value);
   if (!stream) return false;
   scr_stream_release(stream);
-  static const char msg[] = "pipeline function stages that return a stream are not supported yet";
+  static const char msg[] = "a pipeline source function that returns a stream is not supported yet";
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
   return true;
 }
@@ -10090,16 +10689,85 @@ static void scr_stream_throw_invalid_return(const char *expected, const char *na
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_INVALID_RETURN_VALUE");
 }
 
+/* The same error with a ready-made tail: a native stream renders as its
+ * Node class ("an instance of Writable"), which the checked-dynamic value
+ * the stage answered does not carry. */
+static void scr_stream_throw_invalid_return_class(const char *expected, const char *name,
+                                                  const char *cls) {
+  char detail[160];
+  snprintf(detail, sizeof detail, "an instance of %s", cls);
+  char msg[384];
+  int n = snprintf(msg, sizeof msg, "Expected %s to be returned from the \"%s\" function but got %s.",
+                   expected, name, detail);
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof msg) n = (int)sizeof msg - 1;
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_INVALID_RETURN_VALUE");
+}
+
 /* An untyped pipeline function stage's result before the last stage
- * (pipelineImpl's `isIterable(ret, true)` check): an async iterable
- * answers itself (+1); other values throw ERR_INVALID_RETURN_VALUE naming
- * the stage, as `label` ("transform[i]") does. */
+ * (pipelineImpl's `isIterable(ret, true)` check): an async iterable or a
+ * native readable stream answers itself (+1); other values throw
+ * ERR_INVALID_RETURN_VALUE naming the stage, as `label` ("transform[i]")
+ * does. */
 ScrDyn *scr_stream_dyn_transform_result(const ScrDyn *value, const ScrStr *label) {
-  if (scr_stream_dyn_stage_returned_stream(value)) return NULL;
+  /* A native readable stream is async iterable in Node, so the wrapper
+   * iterates it like any other; a Writable-only stream is not. */
+  ScrStream *native = scr_stream_of_handle(value);
+  if (!native) native = scr_stream_boxed(value);
+  if (native) {
+    char cls[64];
+    snprintf(cls, sizeof cls, "%s", native->cls ? native->cls : "Stream");
+    bool readable = native->st->has_r;
+    scr_stream_release(native);
+    if (!readable) {
+      if (!scr_exc_pending())
+        scr_stream_throw_invalid_return_class("AsyncIterable", label->data, cls);
+      return NULL;
+    }
+    return scr_dyn_retain((ScrDyn *)value);
+  }
   int kind = scr_dyn_iterable_kind(value);
   if (kind < 0) return NULL;
   if (kind != 2) {
     scr_stream_throw_invalid_return("AsyncIterable", label->data, value);
+    return NULL;
+  }
+  return scr_dyn_retain((ScrDyn *)value);
+}
+
+/* duplexify's function-body check: the function a Duplex was built from
+ * must answer an iterable (synchronous or asynchronous), or a native
+ * readable stream (which answers its iterator in Node); it reads that
+ * value as the duplex's readable side. Any other value throws the "body"
+ * form of ERR_INVALID_RETURN_VALUE. +1, or NULL with an exception
+ * pending. */
+ScrDyn *scr_stream_duplex_body_value(const ScrDyn *value) {
+  /* from.js's string and Buffer bodies push the value whole, not each of
+   * its characters or bytes: one entry reads back as that chunk. */
+  if (value->kind == SCR_DYN_STR || value->kind == SCR_DYN_BYTES) {
+    ScrDyn *one = scr_dyn_new_arr();
+    scr_dyn_arr_push(one, scr_dyn_retain((ScrDyn *)value));
+    return one;
+  }
+  ScrStream *native = scr_stream_of_handle(value);
+  if (!native) native = scr_stream_boxed(value);
+  if (native) {
+    char cls[64];
+    snprintf(cls, sizeof cls, "%s", native->cls ? native->cls : "Stream");
+    bool readable = native->st->has_r;
+    scr_stream_release(native);
+    if (!readable) {
+      if (!scr_exc_pending())
+        scr_stream_throw_invalid_return_class("Iterable, AsyncIterable or AsyncFunction", "body",
+                                              cls);
+      return NULL;
+    }
+    return scr_dyn_retain((ScrDyn *)value);
+  }
+  int kind = scr_dyn_iterable_kind(value);
+  if (kind < 0) return NULL;
+  if (kind == 0) {
+    scr_stream_throw_invalid_return("Iterable, AsyncIterable or AsyncFunction", "body", value);
     return NULL;
   }
   return scr_dyn_retain((ScrDyn *)value);
@@ -10119,7 +10787,24 @@ ScrDyn *scr_stream_dyn_source_value(const ScrDyn *value, bool returned) {
     if (scr_exc_pending()) return NULL;
     return scr_dyn_retain((ScrDyn *)value);
   }
-  if (scr_stream_dyn_stage_returned_stream(value)) return NULL;
+  /* A source function's result is pipelineImpl's isIterable(ret, true): a
+   * readable stream answers an iterator, so it is pumped like one, where a
+   * transform stage's result must be an iterable. A stream of the other side
+   * is Node's invalid-return error naming the class. */
+  ScrStream *native = scr_stream_of_handle(value);
+  if (!native) native = scr_stream_boxed(value);
+  if (native) {
+    bool readable = native->st->has_r;
+    char cls[64];
+    snprintf(cls, sizeof cls, "%s", native->cls ? native->cls : "Stream");
+    scr_stream_release(native);
+    if (!readable) {
+      if (!scr_exc_pending())
+        scr_stream_throw_invalid_return_class("Iterable, AsyncIterable or Stream", "source", cls);
+      return NULL;
+    }
+    return scr_dyn_retain((ScrDyn *)value);
+  }
   int kind = scr_dyn_iterable_kind(value);
   if (kind < 0) return NULL;
   if (kind == 0) {
@@ -10762,6 +11447,11 @@ ScrPromise *scr_stream_async_dispose(ScrStream *s) {
       scr_str_release(message);
       scr_str_release(error->name);
       error->name = scr_str_new("AbortError", 10);
+      /* The name is the error's own, as Node's AbortError reports it: a
+       * checked-dynamic view of a plain Error chains to Error.prototype
+       * (name "Error"), so a name that is not the class's marks itself. */
+      error->name_present = true;
+      error->name_enumerable = true;
       scr_error_set_code(error, "ABORT_ERR");
     }
     scr_stream_do_destroy(s, error);
@@ -10905,7 +11595,11 @@ static void scr_pl_on_end(ScrClosure *c) {
  * program's unhandled 'error'. A for-await loop or a finished()/pipeline
  * watcher on the destination takes the error instead, as the error tick
  * decides for a stream without listeners. */
-static void scr_pl_on_error(ScrClosure *c, ScrError *err) {
+/* The emitter's fixed-arity shim calls every one-argument listener through
+ * void (*)(ScrClosure *, void *), so the listener takes that type and reads
+ * its stream arguments from it. */
+static void scr_pl_on_error(ScrClosure *c, void *reason) {
+  ScrError *err = reason;
   scr_closure_retain(c);
   scr_pl_unpipe(c);
   if (!scr_exc_pending()) scr_pl_off(c, SCR_PL_ERROR);
@@ -10921,7 +11615,8 @@ static void scr_pl_on_error(ScrClosure *c, ScrError *err) {
   scr_closure_release(c);
 }
 
-static void scr_pl_on_unpipe(ScrClosure *c, ScrStream *readable) {
+static void scr_pl_on_unpipe(ScrClosure *c, void *source) {
+  ScrStream *readable = source;
   ScrStream *src = scr_box_get_ref(c->caps[SCR_PL_SRC]);
   bool mine = src == readable;
   scr_stream_release(src);

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/worker-terminate-pending-dyn-await/main.ts"
+ ],
+ "diags": []
+}

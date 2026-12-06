@@ -12,10 +12,11 @@ import {
   type IrExpr,
   type IrFunction,
   type IrLibFn,
+  type IrStmt,
   type IrType,
   type SrcLoc,
 } from "../../../ir/ir.js";
-import { everyStmtList } from "../../../ir/traverse.js";
+import { mapExprChildren, mapStmtChildren } from "../../../ir/traverse.js";
 import { unsupportedDiag } from "../../../diagnostics/diagnostic.js";
 import { X509_DER_FIELD, X509_PUBLIC_KEY_FIELD } from "../../type-mapper.js";
 import { keyedHelperName } from "../stable-names.js";
@@ -52,12 +53,13 @@ function isX509Record(lowerer: Lowerer, node: ts.Expression): boolean {
   return isX509Type(lowerer, lowerer.mapTypeOf(type));
 }
 
-/** A certificate in an `unknown` or `any` slot would cross as a plain
- * object of its fields, which Node's certificate is not: its fields are
- * prototype getters, and toString() and toJSON() give its PEM. Every such
- * conversion in the lowered program, including a certificate inside an
- * array or record that converts, is refused where it happens. */
-export function refuseX509DynValues(lowerer: Lowerer, functions: readonly IrFunction[]): void {
+/** A certificate crossing into a dynamic slot becomes the runtime handle
+ * Node's X509Certificate is: the record's DER behind the prototype fields
+ * and methods, no own keys, and its PEM as JSON. A certificate nested in
+ * a record or array converts with the container's own deep copy, which
+ * cannot carry the handle, so those conversions stay refused where they
+ * happen. */
+export function lowerX509DynValues(lowerer: Lowerer, functions: IrFunction[]): void {
   // Certificates exist only where `new X509Certificate` built one.
   if (
     !lowerer.valueHelpers.has("x509.record:bytes") &&
@@ -121,28 +123,121 @@ export function refuseX509DynValues(lowerer: Lowerer, functions: readonly IrFunc
         return false;
     }
   };
-  const visitor = {
-    expr: (e: IrExpr): boolean => {
-      if (e.kind === "dynFrom" && holds(e.value.type)) {
+  function rewriteStmt(stmt: IrStmt): IrStmt {
+    return mapStmtChildren(stmt, rewriteExpr, rewriteStmt);
+  }
+  function rewriteExpr(e: IrExpr): IrExpr {
+    if (e.kind === "dynFrom") {
+      if (isX509Type(lowerer, e.value.type))
+        return {
+          kind: "libCall",
+          fn: "crypto.x509Dyn",
+          args: [derOf(e.value, e.loc)],
+          type: DYN,
+          loc: e.loc,
+        };
+      if (holds(e.value.type)) {
         lowerer.pushDiag(
           unsupportedDiag(
             "SC1090",
             e.loc,
-            "X509Certificate values in 'unknown' or 'any' slots (Node keeps a certificate's fields as prototype getters, and its toString() and toJSON() give the PEM; keep the X509Certificate type)",
+            "X509Certificate values inside a record or array crossing into 'unknown' or 'any' slots (the container's copy cannot carry the certificate's handle; convert the certificate itself, or read its fields)",
           ),
         );
+        return e;
       }
-      return true;
-    },
-    stmt: (): boolean => true,
-  };
-  for (const fn of functions) everyStmtList(fn.body, visitor);
+    }
+    return mapExprChildren(e, rewriteExpr, rewriteStmt);
+  }
+  for (let i = 0; i < functions.length; i++) {
+    const fn = functions[i]!;
+    const body = fn.body.map(rewriteStmt);
+    if (body.some((stmt, k) => stmt !== fn.body[k])) functions[i] = { ...fn, body };
+  }
 }
 
 /** String(x509), `${x509}` and x509 + "": the certificate's toString(),
  * its PEM. */
 export function x509ToString(record: IrExpr, loc: SrcLoc): IrExpr {
   return { kind: "libCall", fn: "crypto.x509Pem", args: [derOf(record, loc)], type: STRING, loc };
+}
+
+/** The own-key walk over a certificate: Node keeps its fields as prototype
+ * getters, so `Object.keys`/`values`/`entries`/`getOwnPropertyNames` see
+ * none, `Object.getOwnPropertyDescriptor` is undefined, and
+ * `Object.hasOwn`/`hasOwnProperty` answer false. The receiver (and the key
+ * of the keyed forms) is still evaluated, in argument order. NULL when the
+ * member is not one this answers. */
+/** The answer for a present certificate, or null when `member` is not one
+ * of the walks this answers. */
+export function x509OwnKeyWalkAnswer(
+  lowerer: Lowerer,
+  member: string,
+  call: ts.CallExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  const resultT = lowerer.irTypeOf(call);
+  if (
+    member === "keys" ||
+    member === "values" ||
+    member === "entries" ||
+    member === "getOwnPropertyNames"
+  ) {
+    if (resultT?.kind !== "array") return null;
+    return { kind: "arrayLit", elems: [], type: resultT, loc };
+  }
+  if (member === "getOwnPropertyDescriptor") {
+    if (resultT === null || resultT === undefined) return null;
+    const nothing: IrExpr = {
+      kind: "dynFrom",
+      value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+      type: DYN,
+      loc,
+    };
+    return lowerer.coerceInto(call, nothing, resultT);
+  }
+  if (member === "hasOwn" || member === "hasOwnProperty" || member === "propertyIsEnumerable")
+    return { kind: "boolLit", value: false, type: BOOL, loc };
+  return null;
+}
+
+/** The own-key walk over a certificate whose receiver and arguments the
+ * caller has not evaluated yet: the helper lowers the (already lowered)
+ * receiver it is given and then every argument, in order. NULL when the
+ * member is not one this answers or the receiver can be absent (that case
+ * keeps the caller's refusal). */
+export function lowerX509OwnKeyWalk(
+  lowerer: Lowerer,
+  receiver: IrExpr,
+  member: string,
+  argNodes: readonly ts.Expression[],
+  call: ts.CallExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  const answer = x509OwnKeyWalkAnswer(lowerer, member, call, loc);
+  if (answer === null) return null;
+  /* The receiver is evaluated here (the caller lowered it but reads only its
+   * type), then every argument: a validation call inside the reflected
+   * expression always runs. */
+  const stmts: IrStmt[] = [];
+  if (!isSafeToDiscard(receiver)) stmts.push({ kind: "exprStmt", expr: receiver, loc });
+  for (const arg of argNodes) {
+    const effect = lowerer.lowerExpr(arg);
+    if (!isSafeToDiscard(effect)) stmts.push({ kind: "exprStmt", expr: effect, loc });
+  }
+  const finish = (result: IrExpr): IrExpr => ({
+    kind: "seqExpr",
+    stmts,
+    result,
+    type: result.type,
+    loc,
+  });
+  if (receiver.type.kind === "record" && isX509Type(lowerer, receiver.type)) return finish(answer);
+  // A certificate read that can be absent at run time (an indexed read the
+  // checker typed as the record) keeps the refusal: Node's walk throws its
+  // TypeError for it, and answering the present value's empty result would
+  // let a missing entry pass for a certificate.
+  return null;
 }
 
 /** Node keeps a certificate's fields as prototype getters, so own-key

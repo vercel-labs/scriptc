@@ -5,6 +5,7 @@ import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { allOrderEntries, orderBaselinePath } from "./ts7-order-fixtures.mjs";
+import { parseShard } from "./ts7-shard.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -64,20 +65,31 @@ if (missing.length > 0 || unexpected.length > 0) {
   process.exit(1);
 }
 
+// The TypeScript 7 toolchain is the build's compiler. A package may run the
+// repository's @types/node materializer first (it undoes a store link that
+// tsc-ts would otherwise resolve beside the store file); nothing else may
+// precede or replace tsc-ts.
+const TSC_TS_BUILD = "node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json";
+const MATERIALIZE_NODE_TYPES = "node ../../scripts/materialize-node-types.mjs";
+const buildsWithTypeScript7 = (build) =>
+  build === TSC_TS_BUILD || build === `${MATERIALIZE_NODE_TYPES} && ${TSC_TS_BUILD}`;
 const compilerPackage = JSON.parse(
   readFileSync(resolve(repoRoot, "packages/compiler/package.json"), "utf8"),
 );
-if (compilerPackage.scripts?.build !== "node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json") {
+if (!buildsWithTypeScript7(compilerPackage.scripts?.build)) {
   console.error("@scriptc/compiler must build with the TypeScript 7 toolchain");
   process.exit(1);
 }
 const cliPackage = JSON.parse(readFileSync(resolve(repoRoot, "packages/cli/package.json"), "utf8"));
-if (cliPackage.scripts?.build !== "node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json") {
+if (!buildsWithTypeScript7(cliPackage.scripts?.build)) {
   console.error("scriptc must build with the TypeScript 7 toolchain");
   process.exit(1);
 }
 
 const vitest = resolve(repoRoot, "node_modules/vitest/vitest.mjs");
+const shardIndex = process.argv.indexOf("--shard");
+const shard = shardIndex === -1 ? undefined : process.argv[shardIndex + 1];
+parseShard(shard);
 const schema = spawnSync(
   process.execPath,
   [resolve(repoRoot, "scripts/generate-ts7-ast-schema.mjs"), "--check"],
@@ -87,7 +99,11 @@ if (schema.error || schema.status !== 0) process.exit(1);
 const result = spawnSync(process.execPath, [vitest, "run", "packages/compiler/test/ts7"], {
   cwd: repoRoot,
   stdio: "inherit",
-  env: { ...process.env, SCRIPTC_TS7_ALL: "1" },
+  env: {
+    ...process.env,
+    SCRIPTC_TS7_ALL: "1",
+    ...(shard === undefined ? {} : { SCRIPTC_TS7_SHARD: shard }),
+  },
 });
 
 if (result.error !== undefined) {

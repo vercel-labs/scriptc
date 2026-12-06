@@ -5,12 +5,17 @@ import {
   NODE_GLOBALS_WITHOUT_NATIVE,
   hostGlobalCallTarget,
   hostGlobalNameOfIdentifier,
+  hostGlobalNewTarget,
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
 import { predeclareForwardClass } from "../lower-stmts.js";
-import { cjsMemberAliasValueOf } from "../cjs-exports-object.js";
+import { cjsMemberAliasValueOf, cjsPartialCaptureVar } from "../cjs-exports-object.js";
 import { builtinClassValue, builtinMemberClassKind } from "../builtins/builtin-class-dyn.js";
-import { cryptoConstantsValue, zlibConstantsValue } from "../builtins/constants.js";
+import {
+  cryptoConstantsValue,
+  perfHooksConstantsValue,
+  zlibConstantsValue,
+} from "../builtins/constants.js";
 import { legacyUrlClassValue } from "../builtins/url.js";
 import { captureRejectionSymbolValue } from "../lower-event-emitter.js";
 import { lowerWebStreamClassRead } from "../builtins/web-streams-dyn.js";
@@ -18,9 +23,11 @@ import * as ts from "../../ts7/adapter.js";
 import { globalFunctionValue } from "../global-function-values.js";
 import * as posix from "node:path/posix";
 import { type Lowerer, PoisonError } from "../lowerer.js";
+import { functionReadsOwnReceiver as declReadsOwnReceiver } from "../receiver-reads.js";
 import {
   BIGINT_BYTES_NAMES,
   BOOL,
+  VOID,
   BYTES_ELEMENT_NAME,
   DATE_T,
   DYN,
@@ -38,6 +45,8 @@ import {
   typeEquals,
 } from "../../../ir/ir.js";
 import { isNodeModuleHandle, lowerNodeModuleIdentifier } from "../lower-node-module.js";
+import { missingLinkRead } from "../missing-link-read.js";
+import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { builtinImportBindingByName } from "../builtins/module-bindings.js";
 import { createRequireLoaderValue } from "../builtins/module-resolution.js";
 import { lowerCjsExportsObjectValue } from "../cjs-exports-object.js";
@@ -172,6 +181,58 @@ function isJsWidenedBinding(lowerer: Lowerer, expr: ts.Identifier): boolean {
 }
 
 export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: SrcLoc): IrExpr {
+  // A read of a require binding from a function defined before the
+  // declaration: while the require evaluates, Node throws ReferenceError
+  // (the const binding is in its TDZ). The done flag is false until the
+  // require returns; module.tdzCheck throws on false.
+  const requireDone = lowerer.requireTdzDone.get(expr);
+  if (requireDone !== undefined) {
+    lowerer.requireTdzDone.delete(expr);
+    try {
+      const read = lowerIdentifierExpr(lowerer, expr, loc);
+      return {
+        kind: "seqExpr",
+        stmts: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "intrinsic",
+              name: "module.tdzCheck",
+              args: [
+                { kind: "varRef", localId: requireDone.id, type: BOOL, loc },
+                { kind: "strLit", value: expr.text, type: STRING, loc },
+              ],
+              type: VOID,
+              loc,
+            },
+            loc,
+          },
+        ],
+        result: read,
+        type: read.type,
+        loc,
+      };
+    } finally {
+      lowerer.requireTdzDone.set(expr, requireDone);
+    }
+  }
+  // A binding Node's linker proved missing never evaluates (the link error
+  // precedes every module): the read is the checker's dead value, whatever
+  // the module system would otherwise make of the name.
+  {
+    const unbound = missingLinkRead(lowerer, expr);
+    if (unbound !== null) return unbound;
+  }
+  // A member read on a module namespace object for a name the JavaScript
+  // module does not provide: undefined (the property read path answers the
+  // expression form; call lowerings reach the member name here).
+  {
+    const parent = expr.parent;
+    if (parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === expr) {
+      const unbound = missingNamespaceMemberValue(lowerer, parent);
+      if (unbound !== null) return unbound;
+    }
+  }
   if (lowerer.isStdlibGlobal(expr, "console")) {
     return { kind: "libCall", fn: "console.native", args: [], type: DYN, loc };
   }
@@ -186,6 +247,41 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       const snapshot = cjsNamespaceMemberSnapshotOf(lowerer, parent);
       if (snapshot) return { kind: "varRef", localId: snapshot.id, type: snapshot.type, loc };
     }
+  }
+
+  // A member read through a CommonJS require binding names an esbuild
+  // getter-table entry whose body is not one module-level identifier
+  // (`metaTag: () => meta.tag`): the checker gives the member no symbol, so
+  // the read is the getter's returned expression evaluated here — Node runs
+  // the getter on every read. Identifier entries resolve through
+  // resolveValueSymbol like plain member exports.
+  {
+    const parent = expr.parent;
+    if (
+      parent !== undefined &&
+      ts.isPropertyAccessExpression(parent) &&
+      parent.name === expr &&
+      !parent.questionDotToken
+    ) {
+      const dep = ts.isIdentifier(parent.expression)
+        ? lowerer.cjsModuleBindingDepOf(parent.expression)
+        : lowerer.cjsModuleRefDepOf(parent.expression);
+      const value = dep === null ? undefined : lowerer.getterTableOf(dep)?.entries.get(expr.text);
+      if (value !== undefined && !ts.isIdentifier(value)) return lowerer.lowerExpr(value);
+    }
+  }
+
+  // A module binding of a partial require() cycle used as a VALUE (an
+  // initializer, an argument, an assignment source): it holds the exports
+  // object its require answered, which a later module.exports replacement
+  // in the target does not change (Node's per-requirer identity).
+  {
+    // The capture is looked up by raw symbol, value symbol and declaration
+    // (cjsPartialCaptureVar): the checker can hand a reference its own
+    // wrapper symbol, and a bare read must answer the same object the
+    // member reads through this binding do.
+    const captured = cjsPartialCaptureVar(lowerer, expr, loc);
+    if (captured !== null) return captured;
   }
 
   // A createRequire loader as a VALUE (not the callee of a lowered call or
@@ -257,7 +353,11 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
   {
     const hostGlobal = hostGlobalNameOfIdentifier(lowerer, expr);
     if (hostGlobal !== null) {
-      if (hostGlobalCallTarget(expr)) lowerer.hostGlobalFence(hostGlobal, expr);
+      /* `new WebSocket(url)` is the native client's: its lowering runs on
+       * the new-expression before this fence (a plain call stays a fence,
+       * Node throws for one). Every other use of a listed global refuses. */
+      const nativeNew = hostGlobal === "WebSocket" && hostGlobalNewTarget(expr);
+      if (hostGlobalCallTarget(expr) && !nativeNew) lowerer.hostGlobalFence(hostGlobal, expr);
       return hostGlobalValue(lowerer, hostGlobal, expr);
     }
   }
@@ -311,13 +411,14 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       );
     }
     if (projection?.kind === "builtin-function") {
-      if (!isJsSourceFile(ts.getSourceFileOfNode(expr))) {
-        const callable = lowerer.lowerBuiltinCallableValue(
-          { module: projection.module, member: projection.member },
-          loc,
-        );
-        if (callable) return callable;
-      }
+      const callable = lowerer.lowerBuiltinCallableValue(
+        { module: projection.module, member: projection.member },
+        loc,
+      );
+      if (callable)
+        return isJsSourceFile(ts.getSourceFileOfNode(expr))
+          ? lowerer.checkedBuiltinValue(callable)
+          : callable;
       lowerer.unsupported(
         "SC1090",
         expr,
@@ -648,10 +749,18 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       return ref;
     return lowerer.maybeNarrow(ref, expr);
   }
-  // `undefined` — tsc's intrinsic global (a local shadowing the name
-  // resolved above): a unit literal, exactly like the `null` keyword.
-  if (expr.text === "undefined" && lowerer.typeOf(expr).flags & ts.TypeFlags.Undefined) {
-    return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
+  // `undefined` — tsc's intrinsic global (a local, import or module-level
+  // function shadowing the name resolves above or falls through to the
+  // closure read below): a unit literal, exactly like the `null` keyword.
+  // The checker types the intrinsic global without a declaration, and a
+  // program binding of the same name is a declaration in this program, so
+  // the symbol's declarations tell the intrinsic apart from a shadow. Its
+  // checker type is not reliable in every position this read can take (an
+  // optional chain receiver, an argument coercion), so the symbol decides.
+  if (expr.text === "undefined") {
+    const symbol = lowerer.resolveValueSymbol(expr);
+    if (symbol === null || symbol.declarations.length === 0 || lowerer.isStdlibSymbol(symbol))
+      return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
   }
   // `__dirname` / `__filename` — the CommonJS module globals: per-
   // MODULE compile-time constants, the containing file's location
@@ -709,6 +818,18 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       loc,
     };
     const decl = lowerer.resolveValueSymbol(expr)?.valueDeclaration;
+    // A declared function whose source never reads `this` observes no
+    // receiver: a signature adapter may call the value without a dynamic
+    // receiver, keeping the adapter static under --strict. Known from the
+    // declaration here, so the answer does not depend on whether another
+    // reference has already lowered the body.
+    if (
+      decl !== undefined &&
+      ts.isFunctionDeclaration(decl) &&
+      !isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      !declReadsOwnReceiver(decl)
+    )
+      lowerer.callReceiverFreeFunctions.add(sig.name);
     return decl && ts.isFunctionDeclaration(decl) && funcType.kind === "func"
       ? argumentCountValue(lowerer, decl, expr, { ...closure, type: funcType })
       : closure;
@@ -818,6 +939,10 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
         const value = lowerer.clusterMemberValue(bi.member, loc);
         if (value) return value;
       }
+      // node:crypto's subtle export as a value: the Crypto object's own
+      // SubtleCrypto, through the object the direct path initializes.
+      if (bi.module === "crypto" && bi.member === "subtle")
+        return lowerer.webcryptoSubtleValue(loc);
       const c = builtinModuleConstOf(lowerer, bi.module, bi.member);
       if (c !== undefined) return builtinConstLit(c, loc);
       // `import { posix, win32 } from "node:path"` as VALUES: the platform
@@ -867,6 +992,10 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       // property form answers.
       if (bi.module === "crypto" && bi.member === "constants")
         return cryptoConstantsValue(lowerer, loc);
+      // `import { constants } from "node:perf_hooks"`: the same singleton
+      // the property form answers.
+      if (bi.module === "perf_hooks" && bi.member === "constants")
+        return perfHooksConstantsValue(lowerer, loc);
       // `import { O_RDONLY } from "constants"`: the member of the frozen
       // module object.
       if (bi.module === "constants") {
@@ -1031,6 +1160,10 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       `module namespace objects as values (access '${expr.text}' members directly)`,
     );
   }
+  {
+    const webStream = lowerWebStreamClassRead(lowerer, expr);
+    if (webStream) return webStream;
+  }
   if (lowerer.stdlibGlobalFnOf(expr)) {
     // JavaScript reads the global functions with values as those values
     // (global-function-values.ts).
@@ -1164,10 +1297,6 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
   // flows (the harness's knownGlobals Set, === comparisons) and `typeof`
   // are exact; any other value is refused by name where it is read
   // (node-value-reads.ts).
-  {
-    const webStream = lowerWebStreamClassRead(lowerer, expr);
-    if (webStream) return webStream;
-  }
   if (stdlibGlobalNameOf(lowerer, expr) === "globalThis") {
     return lowerGlobalValue(lowerer, expr);
   }
@@ -1210,7 +1339,8 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       sym !== undefined &&
       !lowerer.isStdlibSymbol(sym) &&
       expr.text !== "globalThis" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr))
+      (isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+        stdlibGlobalNameOf(lowerer, expr) === "crypto.subtle")
         ? stdlibGlobalNameOf(lowerer, expr)
         : null;
     if (lowerer.isStdlibSymbol(sym) || expr.text === "globalThis" || aliasedGlobal !== null) {
@@ -1242,7 +1372,7 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
           "Proxy constructor values have no native lowering; use a direct new Proxy with checked-native plain objects",
         Reflect:
           "reflective property access has no static lowering — read and call members directly",
-        Intl: 'native Intl supports Intl.NumberFormat and Intl.DateTimeFormat objects with format() (the default locale, "en-US" or "en"), the toLocaleString() forms that construct them, and Intl.Segmenter with grapheme or word granularity; locale negotiation and the other Intl constructors remain unsupported',
+        Intl: "native Intl supports Intl.NumberFormat and Intl.DateTimeFormat objects with format(), Intl.NumberFormat's resolvedOptions() (the default locale or a string locale tag, negotiated as Node does), the toLocaleString() forms that construct them, and Intl.Segmenter with grapheme or word granularity; locale lists, DateTimeFormat/ListFormat resolvedOptions, and the other Intl constructors remain unsupported",
         SharedArrayBuffer: "use direct new SharedArrayBuffer(length) for fixed shared storage",
         ArrayBuffer:
           "ArrayBuffer constructor values have no native lowering; use new ArrayBuffer(length) for fixed-length shared storage",

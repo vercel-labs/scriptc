@@ -4,6 +4,16 @@
       "dir": "./attested-src/greeter",
       "commit": "0000000000000000000000000000000000000000",
       "repo": "https://github.com/example/greeter"
+    },
+    "faller": {
+      "dir": "./attested-src/faller",
+      "commit": "0000000000000000000000000000000000000000",
+      "repo": "https://github.com/example/faller"
+    },
+    "wsconn": {
+      "dir": "./attested-src/wsconn",
+      "commit": "0000000000000000000000000000000000000000",
+      "repo": "https://github.com/example/wsconn"
     }
   }
 }

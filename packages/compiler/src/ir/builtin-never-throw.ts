@@ -16,6 +16,7 @@ import { dynNeverThrow } from "./builtin-never-throw/dyn.js";
 import { emitterNeverThrow } from "./builtin-never-throw/emitter.js";
 import { errorNeverThrow } from "./builtin-never-throw/error.js";
 import { eventsNeverThrow } from "./builtin-never-throw/events.js";
+import { fetchNeverThrow } from "./builtin-never-throw/fetch.js";
 import { fsNeverThrow } from "./builtin-never-throw/fs.js";
 import { globalNeverThrow } from "./builtin-never-throw/global.js";
 import { httpNeverThrow } from "./builtin-never-throw/http.js";
@@ -31,6 +32,7 @@ import { promiseNeverThrow } from "./builtin-never-throw/promise.js";
 import { readableNeverThrow } from "./builtin-never-throw/readable.js";
 import { recordNeverThrow } from "./builtin-never-throw/record.js";
 import { seaNeverThrow } from "./builtin-never-throw/sea.js";
+import { sourceMapNeverThrow } from "./builtin-never-throw/sourceMap.js";
 import { sqliteNeverThrow } from "./builtin-never-throw/sqlite.js";
 import { statWatcherNeverThrow } from "./builtin-never-throw/statWatcher.js";
 import { streamNeverThrow } from "./builtin-never-throw/stream.js";
@@ -44,6 +46,7 @@ import { watchEventsNeverThrow } from "./builtin-never-throw/watchEvents.js";
 import { watcherNeverThrow } from "./builtin-never-throw/watcher.js";
 import { weakMapNeverThrow } from "./builtin-never-throw/weakMap.js";
 import { weakRefNeverThrow } from "./builtin-never-throw/weakRef.js";
+import { websocketNeverThrow } from "./builtin-never-throw/websocket.js";
 import { webstreamNeverThrow } from "./builtin-never-throw/webstream.js";
 import { workerNeverThrow } from "./builtin-never-throw/worker.js";
 import { zlibNeverThrow } from "./builtin-never-throw/zlib.js";
@@ -77,6 +80,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...emitterNeverThrow,
   ...errorNeverThrow,
   ...eventsNeverThrow,
+  ...fetchNeverThrow,
   ...fsNeverThrow,
   ...globalNeverThrow,
   ...httpNeverThrow,
@@ -92,6 +96,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...readableNeverThrow,
   ...recordNeverThrow,
   ...seaNeverThrow,
+  ...sourceMapNeverThrow,
   ...sqliteNeverThrow,
   ...statWatcherNeverThrow,
   ...streamNeverThrow,
@@ -105,6 +110,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...watcherNeverThrow,
   ...weakMapNeverThrow,
   ...weakRefNeverThrow,
+  ...websocketNeverThrow,
   ...webstreamNeverThrow,
   ...workerNeverThrow,
   ...zlibNeverThrow,

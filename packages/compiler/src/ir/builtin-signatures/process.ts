@@ -129,6 +129,10 @@ export const processSignatures = defineLibFnSignatures({
   "process.disconnect": { argTypes: [], result: VOID },
   "process.onMessage": { argTypes: [null, BOOL], result: VOID },
   "process.onDisconnect": { argTypes: [null, BOOL], result: VOID },
+  /** process.off / removeListener on those two events: the listener is a
+   * borrowed closure compared by value identity. */
+  "process.offMessage": { argTypes: [null], result: VOID },
+  "process.offDisconnect": { argTypes: [null], result: VOID },
   /** The Buffer overloads of the raw stream writes — same promptly
    * submitted streams as process.stdoutWrite/stderrWrite, constantly true.
    * The encoding arg is evaluated but ignored for bytes, like Node. The Cb
@@ -327,6 +331,22 @@ export const processSignatures = defineLibFnSignatures({
   /** The same stream object for a procStream VALUE (the cursor methods'
    * receiver): its scalar representation IS the descriptor. */
   "process.stdioOf": { argTypes: [PROCSTREAM_T], result: DYN },
+  /** The descriptor a process-stream value names, read from the stream
+   * object it boxes to (scr_dyn_process_stdio_fd). */
+  "process.stdioFdOf": { argTypes: [DYN], result: F64 },
+  /** tty.WriteStream#getColorDepth(env?) on a stream value: Node's color
+   * rules over the environment value (undefined reads process.env). */
+  "stdio.colorDepth": { argTypes: [DYN], result: F64 },
+  /** tty.WriteStream#hasColors(...) with the original argument count and
+   * both argument slots, reproducing Node's overload reading and count
+   * validation. */
+  "stdio.hasColors": { argTypes: [DYN, DYN, F64], result: BOOL },
+  /** A compiled 'resize' listener on a process stream value: the listener
+   * (moved in) joins the stream's resize list, on or once. */
+  "stdio.onResize": {
+    argTypes: [PROCSTREAM_T, { kind: "func", params: [], ret: VOID }, BOOL],
+    result: VOID,
+  },
   /** The same stream object, reached by the typed write-slot lowering
    * (the write method as a value, its replacement, a patched program's
    * typed writes): identical at run time. */
@@ -379,6 +399,10 @@ export const processSignatures = defineLibFnSignatures({
    * event name and its argument vector arrive as checked values; the
    * result is whether any listener existed. */
   "process.emit": { argTypes: [DYN, DYN], result: BOOL },
+  /** process.emit('SIG…'): dispatch the signal's registered listeners
+   * synchronously, as Node's EventEmitter emit does, and answer whether any
+   * existed. */
+  "process.emitSignal": { argTypes: [STRING], result: BOOL },
   /** process.emit('error', ...): no listener can be registered for it, so
    * the runtime throws Node's unhandled-error contract. */
   "process.emitError": { argTypes: [DYN], result: VOID },
@@ -396,6 +420,8 @@ export const processSignatures = defineLibFnSignatures({
   /** Validated isatty(3) probe. Stream property lowering maps false to
    * undefined; tty.isatty exposes the boolean result directly. */
   "process.isTTY": { argTypes: [F64], result: BOOL },
+  /** The isatty(3) probe over a process-stream VALUE. */
+  "process.isTTYOf": { argTypes: [PROCSTREAM_T], result: BOOL },
   "process.isTTYValue": { argTypes: [DYN], result: BOOL },
   // Like process.envGet: the result is the module's interned
   // `number | undefined` union — checked by arms in the libCall case.
@@ -405,6 +431,10 @@ export const processSignatures = defineLibFnSignatures({
    * yields the undefined arm, exactly Node's missing `.columns`. Never
    * throws. */
   "process.columns": { argTypes: [F64], result: VOID },
+  /** The same geometry over a process-stream VALUE (its fd is the scalar
+   * the type carries). */
+  "process.columnsOf": { argTypes: [PROCSTREAM_T], result: VOID },
+  "process.rowsOf": { argTypes: [PROCSTREAM_T], result: VOID },
   /** Terminal height, with the same fd and optional-number contract. */
   "process.rows": { argTypes: [F64], result: VOID },
   /** process.stdin.isRaw: the raw-mode flag of a TTY stdin as the
@@ -422,4 +452,6 @@ export const processSignatures = defineLibFnSignatures({
    * ("process.stdin.setRawMode is not a function") — the may-throw seed
    * carries it. */
   "process.stdinSetRawMode": { argTypes: [BOOL], result: VOID },
+  /** process.config: the frozen build-description object. */
+  "process.configValue": { argTypes: [], result: DYN },
 });

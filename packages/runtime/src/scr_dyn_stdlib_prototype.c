@@ -32,6 +32,8 @@
 #include <stdio.h>
 #include <string.h>
 
+static void dyn_stdlib_define(ScrDyn *target, ScrStr *name, ScrDyn *value);
+
 /* Date.prototype's interface: every method the standard defines, plus the two
  * Annex B ones (getYear, setYear), whose presence the existence tests assert.
  * Each member carries the ECMAScript `length` of the function it holds —
@@ -80,6 +82,8 @@ static void dyn_stdlib_prototype_cleanup(void) {
   scr_dyn_release(dyn_stdlib_prototype_array_buffer);
   dyn_stdlib_prototype_array_buffer = NULL;
 }
+
+
 
 /* Defines `value` (borrowed) on `target` as a non-enumerable, writable,
  * configurable data property named `name` — the shape every built-in
@@ -250,6 +254,31 @@ static ScrDyn *dyn_stdlib_prototype_build_array_buffer(const ScrStr *name) {
 /* The prototype object of the named constructor, as a value;
  * dyn.stdlibPrototype's implementation. `name` is a string literal the
  * frontend emitted, so an unknown one is a compiler/runtime mismatch. */
+/* Object.getPrototypeOf's Date arm (scr_json.c): this unit's Date.prototype,
+ * installed at load so the edge shares the object Date.prototype reads. */
+static ScrDyn *scr_dyn_date_proto(void) {
+  ScrStr *name = scr_str_new("Date", 4);
+  ScrDyn *prototype = scr_dyn_stdlib_prototype(name);
+  scr_str_release(name);
+  return prototype;
+}
+__attribute__((constructor)) static void scr_dyn_install_date_proto_hook(void) {
+  scr_dyn_date_proto_hook = scr_dyn_date_proto;
+}
+
+/* Object.getPrototypeOf's ArrayBuffer arm (scr_json.c): this unit's
+ * ArrayBuffer.prototype, installed at load so a buffer answers the object
+ * ArrayBuffer.prototype reads. */
+static ScrDyn *scr_dyn_array_buffer_proto(void) {
+  ScrStr *name = scr_str_new("ArrayBuffer", 11);
+  ScrDyn *prototype = scr_dyn_stdlib_prototype(name);
+  scr_str_release(name);
+  return prototype;
+}
+__attribute__((constructor)) static void scr_dyn_install_array_buffer_proto_hook(void) {
+  scr_dyn_array_buffer_proto_hook = scr_dyn_array_buffer_proto;
+}
+
 ScrDyn *scr_dyn_stdlib_prototype(const ScrStr *name) {
   if (strcmp(name->data, "Date") == 0) {
     if (!dyn_stdlib_prototype_date) {
@@ -264,6 +293,23 @@ ScrDyn *scr_dyn_stdlib_prototype(const ScrStr *name) {
       scr_atexit(dyn_stdlib_prototype_cleanup);
     }
     return scr_dyn_retain(dyn_stdlib_prototype_array_buffer);
+  }
+  /* The error classes' prototype objects live in the core so the
+   * checked-dynamic prototype edge can answer a subclass instance before the
+   * program reads the prototype object. */
+  if (strcmp(name->data, "Error") == 0) return scr_dyn_error_prototype();
+  {
+    static const struct { const char *name; int kind; } errors[] = {
+        {"TypeError", SCR_ERR_TYPE},
+        {"RangeError", SCR_ERR_RANGE},
+        {"SyntaxError", SCR_ERR_SYNTAX},
+        {"ReferenceError", SCR_ERR_REFERENCE},
+        {"EvalError", SCR_ERR_EVAL},
+        {"URIError", SCR_ERR_URI},
+    };
+    for (size_t i = 0; i < sizeof errors / sizeof errors[0]; i++)
+      if (strcmp(name->data, errors[i].name) == 0)
+        return scr_dyn_error_prototype_for_kind(errors[i].kind);
   }
   static const char message[] = "scriptc: unknown standard library prototype\n";
   scr_trap(message);

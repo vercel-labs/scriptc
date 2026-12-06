@@ -172,6 +172,7 @@ export function eachStringField(
     case "dynCheck": {
       visit(node.kind, "kind");
       if (typeof node.inferredSite === "string") visit(node.inferredSite, "inferredSite");
+      if (typeof node.pathKey === "string") visit(node.pathKey, "pathKey");
       return;
     }
     case "dynDestrCheck": {
@@ -443,6 +444,7 @@ export function eachStringField(
       visit(node.kind, "kind");
       visit(node.code, "code");
       visit(node.message, "message");
+      if (typeof node.errorClass === "string") visit(node.errorClass, "errorClass");
       return;
     }
     case "selfRef": {
@@ -904,6 +906,9 @@ export function walkExprFields(node: IrExpr, walker: IrFieldWalker, skipType: bo
       walkExprFields(node.value, walker, skipType);
       if (node.inferredSite !== undefined && node.inferredSite !== null) {
         walker.string(node.inferredSite);
+      }
+      if (node.pathKey !== undefined && node.pathKey !== null) {
+        walker.string(node.pathKey);
       }
       if (!skipType) {
         walkTypeFields(node.type, walker, skipType);
@@ -1842,6 +1847,9 @@ export function walkStmtFields(node: IrStmt, walker: IrFieldWalker, skipType: bo
       walker.string(node.kind);
       walker.string(node.code);
       walker.string(node.message);
+      if (node.errorClass !== undefined && node.errorClass !== null) {
+        walker.string(node.errorClass);
+      }
       return;
     }
     case "switch": {
@@ -3239,10 +3247,11 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<NonNullable<Extract<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>, readonly unknown[]>[number]>, object>, "arg" | "what">>,
   Unread<ValuesNotRead<Extract<NonNullable<Extract<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>, readonly unknown[]>[number]>, object>["arg"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynCall" }>, "kind" | "callee" | "receiver" | "calleeName" | "calleeNameValue" | "args" | "spreads" | "type" | "loc">>,
-  Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynCheck" }>, "kind" | "value" | "preserveRefs" | "adopt" | "shared" | "exact" | "partialView" | "inferredSite" | "origin" | "pathIndex" | "type" | "loc">>,
+  Unread<FieldsNotRead<Extract<IrExpr, { kind: "dynCheck" }>, "kind" | "value" | "preserveRefs" | "adopt" | "shared" | "keyIdentity" | "exact" | "partialView" | "inferredSite" | "origin" | "pathIndex" | "pathKey" | "type" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["preserveRefs"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["adopt"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["shared"]>>,
+  Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["keyIdentity"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["exact"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["partialView"]>>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "dynCheck" }>["origin"]>>,
@@ -3391,7 +3400,7 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrStmt, { kind: "rethrow" }>, "kind" | "localId" | "loc">>,
   Unread<FieldsNotRead<Extract<IrStmt, { kind: "return" }>, "kind" | "value" | "awaited" | "loc">>,
   Unread<ValuesNotRead<Extract<IrStmt, { kind: "return" }>["awaited"]>>,
-  Unread<FieldsNotRead<Extract<IrStmt, { kind: "runtimeFence" }>, "kind" | "code" | "message" | "guarded" | "loc">>,
+  Unread<FieldsNotRead<Extract<IrStmt, { kind: "runtimeFence" }>, "kind" | "code" | "message" | "guarded" | "errorClass" | "loc">>,
   Unread<ValuesNotRead<Extract<IrStmt, { kind: "runtimeFence" }>["guarded"]>>,
   Unread<FieldsNotRead<Extract<NonNullable<Extract<NonNullable<Extract<IrStmt, { kind: "switch" }>["cases"]>, readonly unknown[]>[number]>, object>, "test" | "body">>,
   Unread<FieldsNotRead<Extract<IrStmt, { kind: "switch" }>, "kind" | "disc" | "cases" | "labels" | "loc">>,

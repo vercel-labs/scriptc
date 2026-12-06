@@ -1377,8 +1377,42 @@ static ScrStr *scr_rejection_reason_text(const ScrDyn *reason, const ScrDyn *vie
   case SCR_DYN_SYMBOL: return reason->v.symbol.render(reason->v.symbol.value);
   case SCR_DYN_ARR: return scr_str_new("[object Array]", 14);
   case SCR_DYN_PROMISE: return scr_str_new("#<Promise>", 10);
+  case SCR_DYN_BYTES: {
+    const ScrBytes *bytes = reason->v.bytes;
+    const char *tag = bytes->is_data_view ? "DataView"
+                      : bytes->is_buffer   ? "Uint8Array"
+                                           : scr_bytes_elem_name(bytes->elem);
+    ScrStr *parts[3] = {
+      scr_str_new("[object ", 8),
+      scr_str_new(tag, strlen(tag)),
+      scr_str_new("]", 1),
+    };
+    ScrStr *text = scr_str_concat_parts(parts, 3);
+    for (size_t i = 0; i < 3; i++) scr_str_release(parts[i]);
+    return text;
+  }
+  case SCR_DYN_HANDLE: {
+    const ScrDynHandleOps *ops = scr_dyn_handle_ops_of((const ScrDyn *)reason);
+    const char *cls = ops != NULL ? ops->cls : NULL;
+    if (cls == NULL) break;
+    bool tagged = strcmp(cls, "Date") == 0 || strcmp(cls, "RegExp") == 0;
+    ScrStr *parts[3] = {
+      scr_str_new(tagged ? "[object " : "#<", tagged ? 8 : 2),
+      scr_str_new(cls, strlen(cls)),
+      scr_str_new(tagged ? "]" : ">", 1),
+    };
+    ScrStr *text = scr_str_concat_parts(parts, 3);
+    for (size_t i = 0; i < 3; i++) scr_str_release(parts[i]);
+    return text;
+  }
   case SCR_DYN_OBJ: {
     if (scr_rejection_custom_to_string(reason) || scr_rejection_custom_to_string(view))
+      return scr_str_new("[object Object]", 15);
+    /* An object created with a NULL prototype has no constructor to name:
+     * Node prints the Object.prototype.toString form. An ordinary object's
+     * implicit prototype is also a NULL pointer here, which still names
+     * Object, so the explicit flag is the answer. */
+    if (reason->kind == SCR_DYN_OBJ && reason->null_proto)
       return scr_str_new("[object Object]", 15);
     const char *name = reason->kind == SCR_DYN_OBJ ? scr_dyn_class_name(reason) : NULL;
     const ScrStr *typed = reason->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_class_name(reason) : NULL;
@@ -2113,6 +2147,10 @@ static ScrDyn *scr_dyn_promise_payload(ScrPromise *p);
 ScrDyn *scr_coro_await_dyn_value(ScrDyn *value) {
   if (value->kind != SCR_DYN_PROMISE) return scr_dyn_retain(value);
   ScrPromise *p = value->v.promise;
+  /* A stopping worker resumed the body without settling the promise: leave
+   * the waiter list and let the body's pending check unwind it with the
+   * termination sentinel instead of trapping (scr_coro_await_abort). */
+  if (scr_coro_await_abort(p)) return NULL;
   if (!scr_promise_settled_now(p))
     scr_trap("scriptc: internal error: resumed before awaited promise settled\n");
   if (scr_promise_is_rejected(p)) return NULL;
@@ -2279,15 +2317,11 @@ static bool scr_warning_is_deprecation(const ScrDyn *w) {
   return deprecation;
 }
 
-/* NODE_NO_WARNINGS=1: Node reads it once at startup (a value whose first
- * character is "1") and leaves out its default report, while 'warning'
- * listeners still run. The process's own environment table is not the
- * program's `process.env`, so an assignment at run time changes nothing
- * here, as in Node. */
-static bool scr_warnings_silenced(void) {
-  const char *value = scr_getenv("NODE_NO_WARNINGS");
-  return value != NULL && value[0] == '1';
-}
+/* NODE_NO_WARNINGS=1: Node reads it once at startup (exactly the value "1")
+ * and leaves out its default report, while 'warning' listeners still run. The
+ * process's own environment table is not the program's `process.env`, so an
+ * assignment at run time changes nothing here, as in Node. */
+static bool scr_warnings_silenced(void) { return scr_env_no_warnings(); }
 
 /* The default stderr report + dispatch over a built warning dyn node.
  * Borrowed. A listener throw propagates (the dc publish stance). */
@@ -3181,6 +3215,22 @@ ScrDyn *scr_dyn_new_promise(ScrPromise *p) {
   return d;
 }
 
+/* The stream unit's [Symbol.asyncDispose]() answers through this hook: the
+ * promise it creates is boxed here. The reference is weak because an async
+ * program without the stream unit links this one alone. Mach-O refuses an
+ * undefined weak data reference in an executable, so Apple gets a weak
+ * definition here; the stream unit's strong definition replaces it when both
+ * are linked. */
+#if defined(__APPLE__)
+__attribute__((weak)) ScrDyn *(*scr_stream_promise_box_hook)(ScrPromise *) = NULL;
+#else
+extern ScrDyn *(*scr_stream_promise_box_hook)(ScrPromise *) __attribute__((weak));
+#endif
+
+__attribute__((constructor)) static void scr_async_dyn_install_stream_hook(void) {
+  if (&scr_stream_promise_box_hook) scr_stream_promise_box_hook = scr_dyn_new_promise;
+}
+
 /* The typed-inner box: a fresh destination promise parked on `src`
  * through the Promise.race cb-waiter machinery — `adapt` (emitted,
  * per-inner-type) converts the fulfillment payload into a dyn value and
@@ -3523,7 +3573,10 @@ static ScrDyn *scr_crypto_digest_call(ScrClosure *closure, ScrDyn *const *args, 
     ScrCryptoHash *hash = scr_crypto_hash_new(alg);
     scr_str_release(alg);
     if (hash) {
-      scr_crypto_hash_update_bytes(hash, bytes);
+      /* update answers the hash it retained for chaining; the digest owns
+       * this one reference, so it lets go of it. */
+      ScrCryptoHash *updated = scr_crypto_hash_update_bytes(hash, bytes);
+      if (updated) scr_crypto_hash_release(updated);
       ScrBytes *digest = scr_exc_pending() ? NULL : scr_crypto_hash_digest_buffer(hash);
       scr_crypto_hash_release(hash);
       if (digest) {
@@ -3535,9 +3588,55 @@ static ScrDyn *scr_crypto_digest_call(ScrClosure *closure, ScrDyn *const *args, 
   scr_str_release(text); scr_bytes_release(bytes);
   ScrDyn *result = scr_dyn_new_promise(promise); scr_promise_release(promise); return result;
 }
+/* A SubtleCrypto method read as a value (`const { importKey } = subtle`, a
+ * computed `subtle[name]`): Node answers the method function, and native
+ * code keeps no receiver-bearing value, so this one carries Node's name and
+ * length and refuses the call — the method is called on the SubtleCrypto
+ * object, as the compiler's member reads refuse it. */
+static ScrDyn *scr_crypto_subtle_method_fence(ScrClosure *closure, ScrDyn *const *args,
+                                              size_t argc) {
+  (void)args;
+  (void)argc;
+  ScrDyn *name = scr_box_get_ref(closure->caps[0]);
+  ScrStr *text = scr_dyn_string_coerce_js(name);
+  char message[128];
+  int n = snprintf(message, sizeof message,
+                   "crypto.subtle.%.*s as a value (call it on the SubtleCrypto object) [SC1090]",
+                   (int)(text ? text->len : 6), text ? (const char *)text->data : "method");
+  if (text) scr_str_release(text);
+  scr_dyn_release(name);
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, (size_t)n, "SC1090");
+  return NULL;
+}
+
+/* Adds `name`, with Node's `length`, to `subtle` as a refusing method value. */
+static void scr_crypto_subtle_method(ScrDyn *subtle, const char *name, uint32_t length) {
+  ScrClosure *closure = scr_closure_new(NULL, 1);
+  ScrStr *text = scr_str_new(name, strlen(name));
+  closure->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  scr_box_set_ref(closure->caps[0], scr_dyn_new_str(text));
+  scr_str_release(text);
+  scr_dyn_obj_set(subtle, name, strlen(name),
+                  scr_dyn_new_func(closure, scr_crypto_subtle_method_fence, length,
+                                   "crypto.subtle.method", name));
+}
+
 ScrDyn *scr_crypto_native(void) {
   ScrDyn *subtle = scr_dyn_new_obj();
   scr_dyn_obj_set(subtle, "digest", 6, scr_dyn_new_func(scr_closure_new(NULL, 0), scr_crypto_digest_call, 2, "crypto.subtle.digest", "digest"));
+  /* The other methods answer Node's name and length; digest above keeps its
+   * working value, which the object has answered since before the rest. */
+  static const struct {
+    const char *name;
+    uint32_t length;
+  } methods[] = {
+      {"importKey", 5},       {"generateKey", 3},     {"exportKey", 2},       {"encrypt", 3},
+      {"decrypt", 3},         {"wrapKey", 4},         {"unwrapKey", 7},       {"deriveBits", 2},
+      {"deriveKey", 5},       {"sign", 3},            {"verify", 4},          {"getPublicKey", 2},
+      {"encapsulateBits", 2}, {"encapsulateKey", 5},  {"decapsulateBits", 3}, {"decapsulateKey", 6},
+  };
+  for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++)
+    scr_crypto_subtle_method(subtle, methods[i].name, methods[i].length);
   ScrDyn *result = scr_dyn_new_obj(); scr_dyn_obj_set(result, "subtle", 6, subtle); return result;
 }
 

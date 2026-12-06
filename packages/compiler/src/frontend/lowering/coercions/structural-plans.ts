@@ -1,7 +1,9 @@
 import { planRecordUnionLift, planRecordUnionWrap, planUnionRetag } from "../union-retag.js";
+import { discriminantField, discriminantOwners } from "../../union-discriminants.js";
 import type { WidthLift } from "../width-lift.js";
-import type { IrRecordShape, IrType } from "../../../ir/ir.js";
+import type { IrRecordField, IrRecordShape, IrType, IrUnionDef } from "../../../ir/ir.js";
 import {
+  KEY_ORDER_FIELD,
   canDynCheckTo,
   isUnitType,
   shapeHasAccessorSlots,
@@ -10,6 +12,7 @@ import {
 } from "../../../ir/ir.js";
 import { type ClassInfo, findMethodOn, findGenericMethodOn } from "../lower-classes.js";
 import { recordKeyResultOk } from "../lower-exprs.js";
+import { canProjectBuiltinMembers } from "./builtin-member-records.js";
 import type { Lowerer } from "../lowerer.js";
 
 /** Whether a record pair relates ONLY through the index-signature rule: the
@@ -67,6 +70,10 @@ function overflowReadsAt(lowerer: Lowerer, from: IrRecordShape, to: IrType): boo
  * and conversions that can only throw are not structural conversions. */
 export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): WidthLift | null {
   if (typeEquals(src, dst)) return { how: "copy" };
+  // A builtin handle's members into a record the handle has them for (the
+  // process streams into `{ write }` / `{ isTTY }`): the member projection.
+  if (dst.kind === "record" && canProjectBuiltinMembers(lowerer, src, dst.shapeId))
+    return { how: "builtinMembers" };
   // A promise whose payload widens (`Promise<void>` into `Promise<unknown>`,
   // a settlement type gaining optional members): the checked payload
   // widening coerceToExpected applies at a promise slot. The promise keeps
@@ -145,10 +152,16 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
     const tag = lowerer.armTag(dst.unionId, src);
     const def = lowerer.unions.get(dst.unionId);
     if (!def) return null;
+    if (src.kind === "record" && def.discriminant !== undefined) {
+      const ruKey = `ru:${src.shapeId}:${def.id}`;
+      if (lowerer.coercions.planning.has(ruKey)) return { how: "discriminantRoute" };
+    }
     if (tag >= 0) {
       const shape = src.kind === "record" ? lowerer.shapes.get(src.shapeId) : undefined;
       if (shape && planRecordUnionWrap(shape, def, (id) => lowerer.shapes.get(id)))
         return { how: "discriminantWrap" };
+      if (shape && needsDiscriminantRoute(lowerer, shape, def, tag))
+        return { how: "discriminantRoute" };
       return { how: "wrap", tag };
     }
     const candidates: { tag: number; arm: IrType; checked: boolean }[] = [];
@@ -166,7 +179,10 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
           lowerer.shapes.get(src.shapeId)?.tuple === true &&
           arm.kind === "array") ||
         (src.kind === "object" && arm.kind === "record") ||
-        (src.kind === "record" && arm.kind === "object");
+        (src.kind === "record" && arm.kind === "object") ||
+        // A builtin handle into a record of its members (`process.stderr`
+        // into `{ isTTY } | undefined`): the member projection above.
+        (arm.kind === "record" && canProjectBuiltinMembers(lowerer, src, arm.shapeId));
       const armLift = sameFamily ? lowerer.widthLiftPlan(src, arm) : null;
       if (armLift !== null) {
         // A layout the source reaches only inside the assertion's checked
@@ -191,6 +207,18 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
     // selection that resolves today resolves the same way.
     if (selected.some((c) => c.checked) && selected.some((c) => !c.checked))
       selected = selected.filter((c) => !c.checked);
+    // A record that fits several arms of a discriminated union selects one
+    // by its discriminant at run time. Run this before heuristics like
+    // absentOnly so an arm without optional fields cannot preempt a sibling
+    // arm with optional fields. Without this, an arm that a nested field
+    // could reach only ambiguously dropped out of the candidates, and an arm
+    // reached by dropping fields could win alone.
+    if (selected.length !== 1 && src.kind === "record") {
+      const source = lowerer.shapes.get(src.shapeId);
+      if (source && canDiscriminantRoute(lowerer, source, def)) {
+        return { how: "discriminantRoute" };
+      }
+    }
     if (selected.length > 1 && src.kind === "record") {
       const source = lowerer.shapes.get(src.shapeId);
       // An inferred JS union may widen its tag while retaining variants
@@ -221,24 +249,6 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
         !(dropsFields(absentOnly[0]!.arm) && selected.some(({ arm }) => !dropsFields(arm)))
       )
         selected = absentOnly;
-    }
-    // A record that fits several arms of a discriminated union selects one
-    // by its discriminant at run time. Without this, an arm that a nested
-    // field could reach only ambiguously dropped out of the candidates, and
-    // an arm reached by dropping fields could win alone.
-    if (selected.length !== 1 && src.kind === "record") {
-      const source = lowerer.shapes.get(src.shapeId);
-      if (
-        source &&
-        planRecordUnionLift(
-          source,
-          def,
-          (id) => lowerer.shapes.get(id),
-          (from, to) => lowerer.widthLiftPlan(from, to),
-        )
-      ) {
-        return { how: "discriminantRoute" };
-      }
     }
     if (selected.length === 2 && src.kind === "record") {
       const route = presenceRoute(lowerer, src.shapeId, selected[0]!, selected[1]!);
@@ -503,6 +513,73 @@ export function checkedWidthLift(lowerer: Lowerer, src: IrType, dst: IrType): Wi
   return checkedWidenPlan(lowerer, src.shapeId, dst.shapeId) ? { how: "checkedWiden" } : null;
 }
 
+/** True when `source` can route into `def` by its discriminant under the
+ * in-progress planning guard for `(source, def)`. */
+function canDiscriminantRoute(lowerer: Lowerer, source: IrRecordShape, def: IrUnionDef): boolean {
+  if (!def.discriminant || source.tuple || source.indexValue || shapeHasAccessorSlots(source))
+    return false;
+  const ruKey = `ru:${source.id}:${def.id}`;
+  lowerer.coercions.planning.add(ruKey);
+  try {
+    return (
+      planRecordUnionLift(
+        source,
+        def,
+        (id) => lowerer.shapes.get(id),
+        (from, to) => lowerer.widthLiftPlan(from, to),
+      ) !== null
+    );
+  } finally {
+    lowerer.coercions.planning.delete(ruKey);
+  }
+}
+
+/** True when a record whose shape already matches arm `tag` of a discriminated
+ * union `def` can still represent another arm of `def` at run time (for
+ * example, a sibling variant with optional fields that the source omitted, an
+ * arm that widens a field type, or a narrower arm that omits only optional
+ * fields of `shape`). Wrapping blindly into `tag` without checking the
+ * discriminant field would attach the wrong union tag and layout. */
+function needsDiscriminantRoute(
+  lowerer: Lowerer,
+  shape: IrRecordShape,
+  def: IrUnionDef,
+  tag: number,
+): boolean {
+  const discriminant = def.discriminant;
+  if (!discriminant || shape.tuple || shape.indexValue || shapeHasAccessorSlots(shape))
+    return false;
+  const shapeOf = (id: string): IrRecordShape | undefined => lowerer.shapes.get(id);
+  if (!discriminantField(shape, discriminant.field) || discriminantOwners(def, shapeOf) === null)
+    return false;
+  const ruKey = `ru:${shape.id}:${def.id}`;
+  const sourceType: IrType = { kind: "record", shapeId: shape.id };
+  const isOptional = (field: IrRecordField): boolean =>
+    field.optional === true ||
+    field.type.kind === "undefinedT" ||
+    (field.type.kind === "union" && lowerer.armTag(field.type.unionId, UNDEFINED_T) >= 0);
+  lowerer.coercions.planning.add(ruKey);
+  try {
+    for (const entry of discriminant.cases) {
+      if (entry.tag === tag) continue;
+      const arm = def.arms[entry.tag];
+      if (!arm || arm.kind !== "record") continue;
+      const target = shapeOf(arm.shapeId);
+      if (!target || target.tuple || target.indexValue) continue;
+      if (
+        !shape.fields.every(
+          (field) => isOptional(field) || target.fields.some((kept) => kept.name === field.name),
+        )
+      )
+        continue;
+      if (lowerer.widthLiftPlan(sourceType, arm) !== null) return true;
+    }
+    return false;
+  } finally {
+    lowerer.coercions.planning.delete(ruKey);
+  }
+}
+
 /** True when the record arm `arm` has a field of every name the record
  * `source` has. Tuples keep their own positional layouts. */
 function keepsEveryField(
@@ -682,6 +759,10 @@ export function recordWidthPlan(
   try {
     const plan = new Map<string, FieldLift>();
     for (const tf of to.fields) {
+      // The hidden key-order slot is the witness pass's: a copy literal
+      // records its source's order, so the plan neither requires nor
+      // writes it.
+      if (tf.name === KEY_ORDER_FIELD) continue;
       const ff = from.fields.find((f) => f.name === tf.name);
       if (!ff) {
         // A target field MISSING on the source: the source's INDEX

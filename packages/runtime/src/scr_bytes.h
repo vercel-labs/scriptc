@@ -191,6 +191,10 @@ void scr_worker_stdio_install(const struct ScrChildStreamOps *ops, ScrDyn *(*rea
                               ScrDyn *(*writable_box)(void *));
 void scr_worker_stdio_default(const struct ScrChildStreamOps *ops, ScrDyn *(*view)(void *));
 ScrDyn *scr_worker_new(double root, ScrStr *filename, ScrDyn *options);
+/* worker.getHeapStatistics(): the worker thread's heap figures in V8's
+ * field names, a promise that rejects with ERR_WORKER_NOT_RUNNING before
+ * the worker's 'online' event and after it exits (scr_worker_events.c). */
+ScrPromise *scr_worker_heap_statistics(ScrDyn *worker);
 bool scr_shared_array_buffer_is(const ScrDyn *);
 bool scr_buffer_storage_is(const ScrDyn *);
 ScrBytes *scr_bytes_from_external(void *data, size_t length);
@@ -393,6 +397,10 @@ typedef struct ScrJsBufferOps {
    * false with the exception pending on a bad receiver or argument. */
   bool (*resize)(ScrBytes *owner, double length);
   bool (*grow)(ScrBytes *owner, double length);
+  /* The clone of a SharedArrayBuffer: a fresh owner over the same store at
+   * the source's current byte length, and a growable source's capacity and
+   * growable flag (+1). NULL for a source that has no shared store. */
+  ScrBytes *(*shared_clone)(const ScrBytes *source);
 } ScrJsBufferOps;
 
 extern SCR_TL const ScrJsBufferOps *scr_js_buffer_ops;
@@ -595,6 +603,7 @@ ScrBytes *scr_buffer_transcode(const ScrDyn *source, const ScrDyn *from, const S
 ScrBytes *scr_bytes_buffer_source(const ScrDyn *value);
 ScrBytes *scr_text_decoder_input(const ScrDyn *value, double encoding, const ScrDyn *state, bool stream);
 bool scr_text_decoder_flag(const ScrDyn *options, const ScrStr *name);
+ScrStr *scr_text_encode_input(const ScrDyn *value); /* encode() input: "" for undefined, else ToString */
 bool scr_text_decode_stream_option(const ScrDyn *options);
 double scr_text_decoder_encoding_options(const ScrDyn *label, const ScrDyn *options);
 ScrStr *scr_text_decode_buffer_source(const ScrDyn *value);

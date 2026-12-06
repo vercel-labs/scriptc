@@ -199,6 +199,12 @@ declare module "child_process" {
       listener: (code: number | null, signal: string | null) => void,
     ): this;
     removeListener(event: "error", listener: (err: Error) => void): this;
+    /* EventEmitter's removal and counting, as Node's class (which extends
+     * EventEmitter and inherits them) answers: no argument clears every
+     * event, a name clears that event, and listenerCount answers the live
+     * count for it. */
+    removeAllListeners(event?: string): this;
+    listenerCount(event: string, listener?: (...args: any[]) => void): number;
     /* The lifecycle members, Node's exact shapes: pid is undefined exactly
      * when the spawn failed; exitCode is null while running, the code
      * after a normal exit, null for a signal death, and -errno once a

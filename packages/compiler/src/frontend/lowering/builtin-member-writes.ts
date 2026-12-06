@@ -494,7 +494,10 @@ function writeTargetOf(lowerer: Lowerer, expr: ts.Expression): WriteTarget | nul
 /** A built-in member the runtime models as program state: assigning it is
  * what the member is for, and compiled code reads the assigned value. */
 function isAssignableState(target: { owner: string; member: string }): boolean {
-  return target.owner === "Error" && target.member === "stackTraceLimit";
+  return (
+    target.owner === "Error" &&
+    (target.member === "stackTraceLimit" || target.member === "prepareStackTrace")
+  );
 }
 
 /** Whether a read of the member always answers a value that is neither
@@ -1074,4 +1077,30 @@ export function isBuiltinPolyfillEarlyExit(
       return true;
     }
   return false;
+}
+
+/** Whether the program may have replaced `owner.member` anywhere in its
+ * sources. Cached on the lowerer (`builtinWrittenMemberKeys`): the first
+ * query walks every source once. The cache belongs to the lowering pass it
+ * describes; the self-compiled compiler keeps it out of weak collections so
+ * the Lowerer is never handed over as a key. */
+export function builtinMemberMayBeWritten(
+  lowerer: Lowerer,
+  owner: string,
+  member: string,
+): boolean {
+  let keys = lowerer.builtinWrittenMemberKeys;
+  if (keys === null) {
+    const found = new Set<string>();
+    const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
+    for (const file of files)
+      ts.walkPreorder(file, (node) => {
+        const write = builtinMemberWriteOf(lowerer, node);
+        if (write !== null) found.add(`${write.owner} ${write.member}`);
+        return undefined;
+      });
+    keys = found;
+    lowerer.builtinWrittenMemberKeys = keys;
+  }
+  return keys.has(`${owner} ${member}`);
 }

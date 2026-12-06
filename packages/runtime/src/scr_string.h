@@ -44,6 +44,19 @@
 #define SCR_STR_HASH_CACHE 0
 #endif
 #define SCR_STR_MAX_CAP ((size_t)0x7fffffff)
+
+/* Node 24's maximum string length in UTF-16 code units: V8's
+ * String::kMaxLength and buffer.constants.MAX_STRING_LENGTH (2^29 - 24).
+ * A result past it throws Node's catchable RangeError "Invalid string
+ * length" instead of trapping. SCR_STR_MAX_CAP sits above the longest UTF-8
+ * encoding of a string at this limit (at most three bytes per unit), so the
+ * capacity field's 31 bits stay out of reach of any string a program can
+ * legally build. The macro is overridable so the runtime checks can force
+ * the limit with a small value. */
+#ifndef SCR_STR_MAX_UNITS
+#define SCR_STR_MAX_UNITS ((size_t)UINT32_C(0x1fffffe8))
+#endif
+
 typedef struct ScrStr {
   size_t rc;
   size_t len;
@@ -232,12 +245,15 @@ ScrStr *scr_str_symbol_key(ScrSym *sym); /* +1; borrows sym */
  * in eventNames(). The pointer lives here, in the always-linked string
  * unit, so neither the emitter nor a symbol-using program references the
  * other unit's data: a program without symbols links scr_symbol.o and a
- * program without emitters links no emitter object. */
+ * program without emitters links no emitter object. `registry` is
+ * Symbol.for, for a unit that interns a registered key without referencing
+ * the symbol unit itself (node:sqlite's DatabaseSync brand). */
 typedef struct ScrSymEventOps {
   ScrSym *(*retain)(ScrSym *sym);
   void (*release)(ScrSym *sym);
   ScrDyn *(*box)(ScrSym *sym);       /* +1 checked-dynamic symbol value */
   ScrStr *(*to_string)(ScrSym *sym); /* +1 "Symbol(desc)" */
+  ScrSym *(*registry)(ScrStr *key);  /* Symbol.for: the interned symbol, +1 */
 } ScrSymEventOps;
 extern const ScrSymEventOps *scr_sym_event_ops;
 static inline bool scr_str_is_symbol_key(const ScrStr *s) { return s->len == SIZE_MAX; }

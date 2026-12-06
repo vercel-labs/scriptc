@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
-import { VOID, type IrModule } from "../../ir/ir.js";
+import { STRING, VOID, type IrModule } from "../../ir/ir.js";
 import { LlEmitter } from "./emitter.js";
+import { textOfPart } from "../../text-parts.js";
 
 const loc = { file: "large-metadata.ts", start: 0, end: 0 };
 
@@ -38,6 +39,27 @@ test("the library module emits the same large field-alias table", () => {
     {},
   );
   expectLargeFieldAliasTable(emitter);
+});
+
+test("an async entry with a large refcounted-global set emits its pending exits", () => {
+  // The pending-exit epilogue carries a release pair per refcounted global
+  // (topPendingExitLines). Spreading that array into the entry's push()
+  // overflows the engine's argument limit on a large program; every global
+  // must still be released there.
+  const tags = 80_000;
+  const module = emptyModule();
+  module.globals = Array.from({ length: tags }, (_, i) => ({
+    id: `%g.n${i}`,
+    name: `n${i}`,
+    type: STRING,
+    mutable: true,
+  }));
+  const entry = module.functions[0]!;
+  entry.async = true;
+  const lines = new LlEmitter(module, {}).emitParts().map(textOfPart);
+  const pendingLoads = lines.filter((line) => /^ {2}%gp\d+ = load ptr/.test(line));
+  expect(pendingLoads).toHaveLength(tags);
+  expect(lines.some((line) => line.includes(`; n${tags - 1}`))).toBe(true);
 });
 
 test("a source file keeps its partition group number when a file is added", () => {
@@ -95,7 +117,7 @@ function expectLargeFieldAliasTable(emitter: LlEmitter): void {
   const tags = 100_000;
   for (let i = 0; i < tags; i++) emitter.fieldAliasTags.set(`field:f${i}`, 2 + i * 2);
 
-  const lines = emitter.emitParts();
+  const lines = emitter.emitParts().map(textOfPart);
   expect(lines.join("\n").split('!0 = !{!"scriptc native fields"}').length - 1).toBe(1);
   const first = lines.findIndex((line) => line.includes('!"field:f0"'));
   const middle = lines.findIndex((line) => line.includes(`!"field:f${tags >> 1}"`));

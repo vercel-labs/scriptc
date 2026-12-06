@@ -28,11 +28,48 @@ test("mixed program: percentage and grouped blockers", async () => {
   await expect(report(fixture("mixed.ts"))).toMatchFileSnapshot("__snapshots__/coverage-mixed.txt");
 });
 
+test("a package refused for a run-time-computed require reports as an island, not SC2013", async () => {
+  // A build under the default auto policy islands a refused package on its
+  // first load (executable/prepare.ts refusalIslands), so coverage reports it
+  // in the island section with the class and reason that path gives
+  // (node-islands/classify.ts classifyRefusal) instead of failing preflight.
+  const text = report(fixture("island-refused-create-require/main.mjs"));
+  // The island section names the package with the build's class and rule...
+  expect(text).toContain("runtime  dyn-loader@1.0.0");
+  expect(text).toContain("R1.2");
+  expect(text).toContain("--explain-island");
+  // ...and it is not a blocker: the build islands it on its first load.
+  expect(text).not.toContain("cannot compile npm package");
+});
+
 test("unsupported operations appear as native compilation blockers", async () => {
   // constructs no flag fixes stay under "blockers".
   await expect(report(fixture("dynamic-mix.ts"))).toMatchFileSnapshot(
     "__snapshots__/coverage-dynamic-mix.txt",
   );
+});
+
+test("a contract a build rejects blocks coverage", () => {
+  // The frontend compiles the program, but a build's contract check refuses
+  // it: a possibly-missing element widens a NoThrow function's parameter,
+  // whose read can throw. Coverage runs the same check, so the gate that
+  // reported the program fully static now fails it.
+  const { coverage } = analyze(fixture("contract-nothrow.ts"));
+  expect(coverage.diagnostics.map((d) => d.code)).toContain("SC7001");
+  expect(coveragePasses(coverage, "dynamic")).toBe(false);
+});
+
+test("an interface extending a class with a Symbol.toStringTag getter maps as its class", () => {
+  // projects/scriptc-gaps msg_ecdb2388: `export function f(b: B): B` with
+  // `interface B extends A {}` and `get [Symbol.toStringTag]()` on A was
+  // refused SC2001 naming no member on canary (this analyzer's static tier);
+  // the class view finds the symbol-keyed member on the base's property list.
+  const program = fixture("interface-extends-class-tostringtag.ts");
+  for (const options of [{}, { tier: "static-only" as const }]) {
+    const { coverage } = analyze(program, options);
+    expect(coverage.diagnostics).toEqual([]);
+    expect(coverage.preflightFailed).toBe(false);
+  }
 });
 
 test("unreached blockers report in their own group", async () => {
@@ -70,7 +107,7 @@ test("WebAssembly modules the build can see report with their sources", async ()
       [],
       ["package"],
     ],
-    ["tests/coverage-fixtures/wasm/build/generated.wasm", "unsupported", ["simd"], ["config"]],
+    ["tests/coverage-fixtures/wasm/build/generated.wasm", "valid", [], ["config"]],
   ]);
   const envelope = coverageEnvelope(coverage, { compilerVersion: "test" });
   expect(envelope.wasmModules?.map((m) => m.sha256.length)).toEqual([64, 64, 64, 64, 64]);
@@ -80,7 +117,9 @@ test("divergences report as warnings, never as blockers", async () => {
   const { coverage } = analyze(fixture("divergences.ts"));
   expect(coverage.diagnostics).toEqual([]);
   expect((coverage.divergences ?? []).map((d) => d.code)).toEqual([
-    "SC6001",
+    // The target that adds an optional property still copies. The narrower
+    // parameter and binding keep one object (a view), so they report
+    // nothing.
     "SC6001",
     "SC6002",
     "SC6003",
@@ -99,15 +138,14 @@ test("divergences report as warnings, never as blockers", async () => {
 test("record width copies report at every storing site", async () => {
   const { coverage } = analyze(fixture("width-copies.ts"));
   expect(coverage.diagnostics).toEqual([]);
-  // Three sites copy: a parameter that adds an optional property, a later
-  // assignment, and an array element. The empty record type has no field to
-  // copy into, so its binding holds the object itself and `===` is true, as
-  // under Node. The assertions report nothing either: `tagged as Labeled`
-  // and the union arm `blocks[0] as { text: string }` name only members the
-  // value itself stores, so the binding keeps the value's storage and its
-  // writes reach that object (as do the unknown-only views at the end of the
-  // fixture).
-  expect((coverage.divergences ?? []).map((d) => d.code)).toEqual(["SC6001", "SC6001", "SC6001"]);
+  // Two sites still copy: a parameter whose type adds an optional property,
+  // and an array element store (a collection holds the record by value).
+  // The empty record type has no field to copy into, so its binding holds
+  // the object itself and `===` is true, as under Node. The narrower
+  // parameter, the later assignment and the assertions keep one object: the
+  // narrower name is a view of the original record, so their writes reach it
+  // (as do the views at the end of the fixture).
+  expect((coverage.divergences ?? []).map((d) => d.code)).toEqual(["SC6001", "SC6001"]);
   await expect(report(fixture("width-copies.ts"))).toMatchFileSnapshot(
     "__snapshots__/coverage-width-copies.txt",
   );
@@ -188,11 +226,60 @@ test("the performance warning names the untyped value of each function", () => {
   const { coverage } = analyze(fixture("dynamic-tier/typed-hot.ts"));
   expect(coverage.performance?.[0]?.message.split("\n")).toEqual([
     "4 functions that likely run often use untyped values, which runs slower than typed code:",
-    "  regionTotals (typed-hot.ts:5): `items` is `any`, in a loop",
-    "  entryCount (typed-hot.ts:26): `key` is `any`, in a loop",
-    "  countRegions (typed-hot.ts:11): `parsed` holds an untyped `JSON.parse` result, in a loop",
-    "  weights (typed-hot.ts:18): `rows` is `any`, in a loop",
+    "  regionTotals (typed-hot.ts:5): a for…of loop over `any`, because `items` is `any`",
+    "  entryCount (typed-hot.ts:26): a for…of loop over `any`, because `key` is `any`",
+    "  countRegions (typed-hot.ts:11): a `for` loop over `unknown`, because `parsed` holds an untyped `JSON.parse` result",
+    "  weights (typed-hot.ts:18): a `for` loop over `any`, because `rows` is `any`",
   ]);
+});
+
+test("coverage --explain-dynamic names likely-hot functions and their constructs", () => {
+  const { coverage, sourceTexts } = analyze(fixture("dynamic-tier/typed-hot.ts"), {
+    explainDynamic: true,
+  });
+  const explained = renderCoverage(
+    { ...coverage, file: coverage.file.replace(repoRoot + "/", "") },
+    { root: repoRoot, sourceTexts },
+  );
+  expect(explained).toContain("untyped and likely hot");
+  expect(explained).toContain("regionTotals (typed-hot.ts:5): a for…of loop over `any`");
+  expect(explained).toContain("countRegions (typed-hot.ts:11): a `for` loop over `unknown`");
+});
+
+test("--explain-dynamic names the crossing that demotes a class", () => {
+  const scriptcCli = join(repoRoot, "packages/cli/src/main.ts");
+  const run = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      scriptcCli,
+      "coverage",
+      fixture("dynamic-tier/class-crossing.ts"),
+      "--strict",
+      "--explain-dynamic",
+    ],
+    { cwd: repoRoot, encoding: "utf8", env: { ...process.env, SCRIPTC_NO_CACHE: "1" } },
+  );
+  expect(run.status).toBe(1);
+  // The generated helper's line is longer than the blocker header's cap;
+  // --explain-dynamic prints it whole, ending at the crossing site.
+  expect(run.stdout).toContain(
+    "an instance of `Box` flows into an `any` parameter `value` at class-crossing.ts:18",
+  );
+  // The typed method bodies are not demoted by the crossing.
+  expect(run.stdout).not.toContain("Box.add");
+});
+
+test("TextDecoder and TextEncoder construction stays in the static tier", () => {
+  const { coverage } = analyze(fixture("dynamic-tier/text-codec.ts"), { explainDynamic: true });
+  expect(coverage.diagnostics).toEqual([]);
+  expect(coverage.performance).toBeUndefined();
+  const dynamic = (coverage.tiers?.dynamicFunctions ?? []).map((fn) => fn.name);
+  expect(dynamic).not.toContain("makeDefault");
+  expect(dynamic).not.toContain("makeDecoder");
+  expect(dynamic).not.toContain("makeConfigured");
+  expect(dynamic).not.toContain("makeEncoder");
 });
 
 test("untyped setup code that runs once reports no performance warning", () => {
@@ -205,10 +292,10 @@ test("untyped setup code that runs once reports no performance warning", () => {
 test("the performance warning names function expressions as the source does", () => {
   const { coverage } = analyze(fixture("dynamic-tier/function-names.js"));
   expect(coverage.performance?.[0]?.message.split("\n").slice(1)).toEqual([
-    "  sum (function-names.js:5): untyped JavaScript file, in a loop",
-    "  count (function-names.js:13): untyped JavaScript file, in a loop",
-    "  scale (function-names.js:20): untyped JavaScript file, in a loop",
-    "  anonymous function (function-names.js:27): untyped JavaScript file, in a loop",
+    "  sum (function-names.js:5): a `for` loop over `any`, because the file is untyped JavaScript",
+    "  count (function-names.js:13): a `for` loop over `any`, because the file is untyped JavaScript",
+    "  scale (function-names.js:20): a `for` loop over `any`, because the file is untyped JavaScript",
+    "  anonymous function (function-names.js:27): a `for` loop over `any`, because the file is untyped JavaScript",
   ]);
 });
 
@@ -218,11 +305,21 @@ test("the performance warning names neither type names nor generated helpers", (
   expect(coverage.performance).toBeUndefined();
 });
 
+test("a shared catch helper's classes do not blame a typed loop", () => {
+  const { coverage } = analyze(fixture("dynamic-tier/unnamed.ts"));
+  const entries = coverage.strictDynamic?.dynamicTier?.entries ?? [];
+  const readEntries = entries.find((entry) => entry.name === "readEntries");
+  expect(readEntries).toBeDefined();
+  // `readEntries` uses the same %caught helper as the ReadError throw in
+  // `readAll`; that helper's class must not be attributed to this loop.
+  expect(readEntries?.cause?.kind).not.toBe("class-crossing");
+});
+
 test("dynamic-tier code in npm packages is summarized by package", () => {
   const { coverage } = analyze(fixture("dynamic-tier/package/main.ts"));
   expect(coverage.performance?.[0]?.message.split("\n")).toEqual([
     "1 function that likely runs often uses untyped values, which runs slower than typed code:",
-    "  sumAmounts (main.ts:6): `rows` is `any`, in a loop",
+    "  sumAmounts (main.ts:6): a for…of loop over `any`, because `rows` is `any`",
     "  untyped code in npm packages: untyped-lib (1 function)",
   ]);
 });
@@ -561,11 +658,11 @@ test("CLI: build --print=diagnostics reports failures and divergence warnings as
     };
     expect(envelope.success).toBe(true);
     expect(envelope.artifact).toBe(join(outDir, "out.ir.json"));
-    expect(envelope.diagnostics.map((d) => d.severity)).toEqual(Array(6).fill("warning"));
+    expect(envelope.diagnostics.map((d) => d.severity)).toEqual(Array(5).fill("warning"));
     const human = build(fixture("divergences.ts"));
     expect(human.status).toBe(0);
     expect(human.stderr).toContain("warning SC6001");
-    expect(human.stderr).toContain("6 warnings: the program compiled");
+    expect(human.stderr).toContain("5 warnings: the program compiled");
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
@@ -1008,7 +1105,7 @@ test("inferred JavaScript compiles natively", async () => {
   );
 });
 
-test("JavaScript builtin aliases keep their deferred value fence", async () => {
+test("a JavaScript builtin alias reads the same function value as the call target", async () => {
   await expect(report(fixture("js-builtin-callable-alias.js"))).toMatchFileSnapshot(
     "__snapshots__/coverage-js-builtin-callable-alias.txt",
   );
@@ -1526,4 +1623,14 @@ test("island packages: package data types and callable handles cross the boundar
       name,
     ).toContain(pkg);
   }
+});
+
+test("a typed AbortSignal's fixed members compile statically under --strict", () => {
+  // The handle stays checked-dynamic (identity and listener state are the
+  // runtime's), but aborted, the inherited EventTarget methods,
+  // throwIfAborted and AbortController's signal/abort lower to typed native
+  // calls. No function in the fixture may enter the dynamic tier.
+  const { coverage } = analyze(fixture("abort-signal-static.ts"), { strict: true });
+  expect(coverage.diagnostics).toEqual([]);
+  expect(coverage.strictDynamic).toBeUndefined();
 });

@@ -34,6 +34,7 @@ import type { Frontend, FrontendFactory } from "../frontend/pipeline.js";
 import { shapeOverlayEnabled } from "../frontend/shape-inference/index.js";
 import type { NpmStaticStatus } from "../coverage/report.js";
 import type { UnitStore } from "../frontend/lowering/unit-reuse.js";
+import type { UnitObservation } from "../units/types.js";
 import type { CompilationTiming } from "../timing.js";
 import { readProjectConfig } from "../project-config.js";
 import {
@@ -54,6 +55,7 @@ import type { IslandModule, IslandPackage, NodeIslandSet } from "../node-islands
 import {
   classifyDiagnostic,
   classifyMarker,
+  classifyRefusal,
   isIslandReasonCode,
 } from "../node-islands/classify.js";
 import { packageDirOf, packageVersionOf } from "../node-islands/origin.js";
@@ -88,6 +90,9 @@ export interface PreparedExecutableModule {
   /** The first place the program reached into Node (LowerResult), for
    * SC8005's hint when no pack can be recorded. */
   nodeIslandUse?: { file: string; api: string };
+  /** SCRIPTC_UNITS=observe: the unit observation the host reports and
+   * stores (units/observe.ts). Absent in every other build. */
+  unitObservation?: UnitObservation;
 }
 
 /** prepareRounds, with each diagnostic and warning on a line a source shadow
@@ -303,9 +308,11 @@ function prepareRounds(
     foldFenceGrowth: roundOptions.foldFenceGrowth !== false,
     round: 1,
   };
-  // The island decision reads the detector's scan unless islands are off,
-  // and so does the check of the command line's --native and --npm-static
-  // marks (node-islands/package-marks.ts).
+  // The island decision reads the detector's scan, and so does the check of
+  // the command line's --native and --npm-static marks
+  // (node-islands/package-marks.ts) and the off-mode SC8002 check: a package
+  // outside the native subset under `--node-islands=off` fails the build, so
+  // that mode needs the scan too.
   const loadPolicy = nodeIslandPolicy(readProjectConfig(entryPath), opts.nodeIslands, entryPath);
   const packageMarks = commandLinePackageMarks(loadPolicy, opts.npmStatic);
   const inputs: PrepareInputs = {
@@ -315,7 +322,7 @@ function prepareRounds(
     buildPlatform,
     createFrontend,
     timing,
-    islandScan: loadPolicy.mode !== "off" || packageMarks.length > 0,
+    islandScan: true,
     packageMarks,
   };
   // The island rounds run one at a time. A round whose preflight, lowering
@@ -432,6 +439,7 @@ function prepareRound(
     first = createFrontend(entryPath, opts.npmStatic, undefined, undefined, {
       islandScan,
       ...(opts.define !== undefined ? { define: opts.define } : {}),
+      ...(opts.strict === true ? { strict: true } : {}),
     });
     timing("frontend-load");
     // A mark that names nothing the build could act on is refused instead of
@@ -489,6 +497,7 @@ function prepareRound(
       // The reload re-reads the program: the define values still decide its
       // branches and set its variables at startup.
       ...(opts.define !== undefined ? { define: opts.define } : {}),
+      ...(opts.strict === true ? { strict: true } : {}),
     });
     timing("frontend-island-reload");
   } else {
@@ -760,6 +769,10 @@ function prepareRound(
     if (validation.length > 0) {
       return fail(validation.map((v) => iceDiag(v.message, v.loc)));
     }
+    // Islands off: a package outside the native subset fails here, before a
+    // program with its deferred fences can be emitted.
+    const outsideSubset = offModeOutsideSubset(entryPath, opts, fe, lowered);
+    if (outsideSubset.length > 0) return fail(outsideSubset);
     if (buildPlatform === "wasi") {
       const entryLoc: SrcLoc = { file: entryPath, start: 0, end: 0 };
       if (opts.sanitize) {
@@ -818,10 +831,19 @@ function prepareRound(
     stats: lowered.stats,
     ...(lowered.changedUnits !== undefined ? { changedUnits: lowered.changedUnits } : {}),
     ...(lowered.nodeIslandUse !== undefined ? { nodeIslandUse: lowered.nodeIslandUse } : {}),
+    ...(lowered.unitObservation !== undefined ? { unitObservation: lowered.unitObservation } : {}),
     warnings: [
       ...(islandDecision?.notes ?? []),
       ...(fe.warnings ?? []),
       ...(lowered.divergences ?? []),
+      // Strict mode's dynamic-tier finding (SC6107) rides with the build's
+      // warnings so its cache entry keeps it; whether the build reports it
+      // is decided where the result and the command's output are assembled
+      // (a --strict build of a cached ordinary build still sees it). An
+      // ordinary compile leaves it out (index.ts, withCompileWarnings) and
+      // the command drops it while printing (diagnostics/build-warnings.ts);
+      // --strict keeps it and promotes it to an error.
+      ...(lowered.strictDynamic === undefined ? [] : [lowered.strictDynamic]),
       ...(lowered.performance ?? []),
       ...contractWarnings,
     ],
@@ -979,6 +1001,33 @@ function moduleIslands(
   for (const mark of unmatched.values())
     markProblems.push(nodeIslandUnmatchedMarkDiag(mark, start(entryPath)));
   return { modules, markProblems, entryPatch, stripProblems };
+}
+
+/** SC8002 failures for a build with islands off: a package (or marked
+ * module) outside the native subset cannot compile natively, and a native-only
+ * build must not carry its deferred fences to run time. Decided from the same
+ * report coverage prints, over the lowering this round produced: refusals and
+ * runtime fences inside npm modules, plus the pre-scan reasons. */
+function offModeOutsideSubset(
+  entryPath: string,
+  opts: CompileRequestOptions,
+  fe: Frontend,
+  lowered: {
+    diagnostics: readonly ScrDiagnostic[];
+    runtimeFences: readonly ScrDiagnostic[];
+  },
+): ScrDiagnostic[] {
+  if (fe.nodeIslandScan === undefined) return [];
+  const policy = nodeIslandPolicy(readProjectConfig(entryPath), opts.nodeIslands, entryPath);
+  if (policy.mode !== "off") return [];
+  return buildNodeIslandReport({
+    entry: entryPath,
+    scan: fe.nodeIslandScan({ userJs: false }),
+    npm: fe.npmStatic,
+    diagnostics: lowered.diagnostics,
+    fences: lowered.runtimeFences,
+    policy,
+  }).violations;
 }
 
 /** The packages and modules a build runs in Node islands, or null for none:
@@ -1438,12 +1487,25 @@ function refusalIslands(
     // A refusal whose directory cannot be resolved has nothing to island;
     // the fatal diagnostic keeps it visible.
     if (dir === null) continue;
+    // The class and reason the island report gives this refusal: both paths
+    // name one island the same way (a createRequire refusal is the runtime
+    // class, rule R1.2, reason dynamic-require).
+    const classified = classifyRefusal(entry.detail ?? "", {
+      package: entry.package,
+      kind: "offender",
+      diag: null,
+    });
     grown.set(entry.package, {
       name: entry.package,
       version: packageVersionOf(dir),
       dir,
-      class: "packaging",
-      reason: entry.detail ?? "its static compilation was refused",
+      class: classified?.class ?? "packaging",
+      // A classified rule names the reason id; every other refusal keeps its
+      // own detail, which names the construct.
+      reason:
+        classified !== null && classified.rule !== null
+          ? classified.reason
+          : (entry.detail ?? "its static compilation was refused"),
     });
   }
   return grown.size === known.size ? null : grown;

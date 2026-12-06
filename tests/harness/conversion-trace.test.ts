@@ -252,7 +252,7 @@ try {
     expect(r.stdout).toBe("view caught\n");
     expect(r.stderr).toBe(
       [
-        "scriptc: checked conversion failed: TypeError: expected number at $, got string",
+        "scriptc: checked conversion failed: TypeError: expected number | undefined at $.a, got string",
         "    at view.ts:4:23",
         "",
       ].join("\n"),

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/system-error-constructor-prototype.mjs"
+ ],
+ "diags": []
+}

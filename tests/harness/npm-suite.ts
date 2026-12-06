@@ -61,8 +61,6 @@ const KNOWN: Record<string, Known> = {
   "dynamic-import": { island: true },
   "dynamic-import-local": { build: "SC2012" },
   "esbuild-require": { island: true },
-  "esm-missing-default": { build: "SC1090" },
-  "esm-missing-export": { build: "SC1090" },
   "fs-shims": { run: "SC1101" },
   "import-refusal": { build: "SC2020" },
   "island-registry": { build: "SC2011" },
@@ -93,7 +91,6 @@ const KNOWN: Record<string, Known> = {
   // stops at the constructor of TracingChannel's collection members.
   "node24-diagnostics-tracing": { run: "SC2020" },
   "node24-esm-metadata": { island: true },
-  "node24-event-emitter": { run: "SC2020" },
   "node24-file-url-conversion": { island: true },
   "node24-fs-descriptors": { run: "SC2020" },
   // The exports identities, every parse line and the shape line (the class's

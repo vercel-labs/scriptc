@@ -54,6 +54,23 @@ static inline bool scr_ni_main_thread(void) { return scr_context_is_main(); }
 static inline bool scr_ni_main_thread(void) { return true; }
 #endif
 
+/* The process-wide locks over the island's tables: a mutex on POSIX,
+ * a slim reader/writer lock on Windows, both usable as static
+ * initialization and never destroyed. */
+#if defined(_WIN32)
+#include <windows.h>
+typedef SRWLOCK ScrNiLock;
+#define SCR_NI_LOCK_INITIALIZER SRWLOCK_INIT
+static inline void scr_ni_lock_enter(ScrNiLock *lock) { AcquireSRWLockExclusive(lock); }
+static inline void scr_ni_lock_leave(ScrNiLock *lock) { ReleaseSRWLockExclusive(lock); }
+#elif !defined(__wasi__)
+#include <pthread.h>
+typedef pthread_mutex_t ScrNiLock;
+#define SCR_NI_LOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+static inline void scr_ni_lock_enter(ScrNiLock *lock) { pthread_mutex_lock(lock); }
+static inline void scr_ni_lock_leave(ScrNiLock *lock) { pthread_mutex_unlock(lock); }
+#endif
+
 /* Island operations from other threads. Node runs on the thread that
  * started it (the main thread), so an operation another thread reaches
  * through an island value posts itself to that thread and waits for the
@@ -119,6 +136,7 @@ void scr_node_island_leave_stack(uintptr_t sp);
 enum {
   SCR_NODE_ISLAND_EVENT_SIGNAL = SCR_EVENTS_ISLAND_SIGNAL,
   SCR_NODE_ISLAND_EVENT_EXIT = SCR_EVENTS_ISLAND_EXIT,
+  SCR_NODE_ISLAND_EVENT_SIGNAL_EMIT = SCR_EVENTS_ISLAND_SIGNAL_EMIT,
   SCR_NODE_ISLAND_EVENT_TURN = 3,
 };
 void scr_node_island_emit(uint32_t event, uint32_t listener, ScrStr *name, int arg);
@@ -357,6 +375,11 @@ void scr_ni_stop(void);
 bool scr_ni_value_out(ScrDyn *v, struct ScrNodeValue *out); /* NI-4's into-V8 conversion */
 ScrDyn *scr_ni_value_in(const struct ScrNodeValue *v);      /* +1 */
 ScrDyn *scr_ni_arg_in(const struct ScrNodeValue *v); /* +1; island Errors as their ScrError */
+/* Leaves a thrown island value pending as the runtime's exception: an
+ * island Error becomes the native error of its nearest class (a native
+ * catch sees instanceof, name, message, stack and code), anything else the
+ * value itself. Borrows `v` for the call. */
+void scr_ni_throw_value_in(const struct ScrNodeValue *v);
 bool scr_ni_exportable(const ScrDyn *v);
 void scr_ni_export_out(ScrDyn *v, struct ScrNodeValue *out);
 uint32_t scr_ni_export_id(ScrDyn *v); /* the export id of `v` (borrowed), minted on first crossing */
@@ -385,6 +408,14 @@ void scr_ni_host_export_release(uint32_t id);
 void scr_node_island_share(ScrStr *path, ScrStr *exports, ScrDyn *accessor);
 ScrDyn *scr_node_island_shared_tdz(void);
 ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *ctor);
+/* Whether the class value `cls` registered with the island runtime (it has
+ * crossed into island code, or is about to): a Symbol.hasInstance hook
+ * added to such a class afterwards would be replaced by the island
+ * representative's own hierarchy check. */
+bool scr_ni_class_crossed(const ScrDyn *cls);
+/* The same check for the units every program links (scr_json.c reads it;
+ * NULL when no island unit is linked). */
+extern bool (*scr_ni_class_crossed_hook)(const ScrDyn *cls);
 void scr_ni_shared_refresh(void);
 void scr_ni_exports_release_all(void); /* at exit, after Node stopped */
 void *scr_ni_value_out_begin(ScrDyn *v, struct ScrNodeValue *out, bool *ok);

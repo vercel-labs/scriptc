@@ -69,6 +69,9 @@ export interface EarlyLibraryNativeFeatures {
   /** Buffer.prototype methods on checked-dynamic values (scr_bytes_dyn.c). */
   dynBuffer?: boolean;
   dynTier?: boolean;
+  /** A computed read of the global object (scr_global_host_absent.c and
+   * the SCR_GLOBAL_HOST_ABSENT build of scr_node_builtin.c). */
+  hostAbsentGlobals?: boolean;
   regex: boolean;
   assert: boolean;
   inspect: boolean;
@@ -96,6 +99,15 @@ export interface EarlyLibraryNativeFeatures {
    * inside the archive, so the library selects the same build the
    * executable lane does. */
   fnMemberProps: boolean;
+  /** A checked cast of a dynamic value adopts the object it converts instead
+   * of copying it (scr_decl_adopt.c). Absent (false) otherwise. */
+  declAdopt?: boolean;
+  /** An instanceof on an untyped value reads the class's prototype
+   * (scr_dyn_class_test.c). Absent (false) otherwise. */
+  classTestPrototype?: boolean;
+  /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
+   * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
+  assertIfErrorDyn?: boolean;
   /** Volatile exact-source build identity emitted from the tiny identity TU. */
   buildId?: string;
 }

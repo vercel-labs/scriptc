@@ -1,5 +1,6 @@
 /* fs.watch — the OPTIONAL file-watching half of the event loop: FSWatcher
- * handles over the unit's own kqueue (EVFILT_VNODE on an O_EVTONLY fd).
+ * handles over the unit's own kqueue (EVFILT_VNODE on an O_EVTONLY fd) for
+ * files, and over an FSEvents stream for directories on macOS.
  * This translation unit links ONLY into binaries whose IR uses fs.watch
  * (moduleUsesFsWatch — the scr_events/scr_net gating precedent), and the
  * emitted main calls scr_watch_install() before %main, which points the
@@ -18,15 +19,17 @@
  * - close() is idempotent: the fd closes (dropping its kqueue filter),
  *   listeners release, nothing fires again.
  *
- * Platform honesty: kqueue watches the INODE behind the opened fd, not
- * the name — the same stance as libuv's kqueue backend. A
- * rewrite-in-place (writeFileSync truncate, append) delivers "change"
- * reliably. A replace-by-rename delivers ONE "rename" for the old inode,
- * after which this unit REOPENS the path best-effort: when a new file
- * took the name (the atomic-rewrite idiom), watching continues on the
- * new inode; when the name is gone, the watcher stays registered but
- * stops emitting events (Node's kqueue backend stops the same way — its
- * FSEvents backend on macOS would keep reporting, a documented divergence).
+ * Platform honesty: a FILE watch is kqueue, which watches the INODE
+ * behind the opened fd, not the name — the same stance as libuv's kqueue
+ * backend. A rewrite-in-place (writeFileSync truncate, append) delivers
+ * "change" reliably. A replace-by-rename delivers ONE "rename" for the old
+ * inode, after which this unit REOPENS the path best-effort: when a new
+ * file took the name (the atomic-rewrite idiom), watching continues on the
+ * new inode; when the name is gone, the watcher stays registered but stops
+ * emitting events (Node's kqueue backend stops the same way). A DIRECTORY
+ * watch is an FSEvents stream on macOS, recursive or not, as libuv's macOS
+ * backend is: it sees writes to files inside the directory, and a
+ * non-recursive stream delivers only the root's direct entries.
  *
  * The Linux arm is inotify, matched against Linux Node (the differential
  * container's oracle — probed, not assumed): one inotify fd for the
@@ -67,13 +70,6 @@
 #define SCR_HAVE_KQUEUE 1
 #include <sys/event.h>
 #include <sys/param.h>
-/* Darwin directory watches deliver through FSEvents in libuv, which names
- * entries; the kqueue arm watches the directory inode and cannot. Until
- * slice F3 lands FSEvents, a listener that reads the filename has no
- * lowering there. */
-#if defined(__APPLE__)
-#define SCR_WATCH_DIR_NAMES_REFUSED 1
-#endif
 #elif defined(__linux__)
 #define SCR_HAVE_INOTIFY 1
 #include <sys/inotify.h>
@@ -141,9 +137,6 @@ struct ScrWatcher {
   int fd;       /* -1 once closed, or after a failed reopen (no further events) */
   bool recursive; /* watch the whole directory subtree */
   ScrStr *abs_root; /* its canonical path: child paths must not move with the cwd */
-#ifdef SCR_WATCH_DIR_NAMES_REFUSED
-  bool is_dir;  /* the opened path is a directory (the F3 gap) */
-#endif
 #ifdef SCR_HAVE_INOTIFY
   int wd;       /* the inotify watch descriptor; -1 once dead (IN_IGNORED
                  * arrived or close() removed it) */
@@ -187,14 +180,6 @@ static const char *scr_watch_basename(const char *path) {
 }
 #endif
 
-#if defined(SCR_WATCH_DIR_NAMES_REFUSED)
-static void scr_watch_refuse_dir_names(void) {
-  const char *m =
-      "fs.watch of a directory with a listener that reads the filename has no lowering on macOS yet [SC2020]";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, m, strlen(m), "SC2020");
-}
-#endif
-
 #ifdef SCR_HAVE_KQUEUE
 static SCR_TL int scr_watch_kq = -1; /* created with the first watch; lives forever */
 
@@ -216,9 +201,11 @@ static bool scr_watch_arm(ScrWatcher *w) {
 #endif
 
 #if defined(__APPLE__)
-/* ── the FSEvents arm for a recursive directory watch ──────────────────
- * kqueue watches one inode, so it can neither name an entry nor follow a
- * tree; Node-on-macOS implements a recursive watch with an FSEvents stream.
+/* ── the FSEvents arm for a directory watch ─────────────────────────────
+ * kqueue watches one inode, so it cannot see a write to a file inside a
+ * watched directory, nor follow a tree; Node-on-macOS watches directories
+ * with an FSEvents stream, recursive or not. A non-recursive stream
+ * delivers only the root's direct entries.
  * CoreServices is loaded with dlopen so the runtime archive carries no
  * framework link flag, which the compiler's link line does not have.
  * Events arrive on a private serial queue. Watchers and kqueues are
@@ -499,9 +486,9 @@ static void scr_fse_callback(void *stream, void *info, size_t count, void *paths
   pthread_mutex_unlock(&scr_fse_reg_mu);
 }
 
-/** Starts the stream for a recursive directory watch. False leaves the
- * watcher open, holding the loop, emitting nothing (the kqueue exhaustion
- * stance). */
+/** Starts the stream for a directory watch (recursive or not). False
+ * leaves the watcher open, holding the loop, emitting nothing (the kqueue
+ * exhaustion stance). */
 static bool scr_fse_start(ScrWatcher *w) {
   ScrFseApi *a = &scr_fse_api_state;
   if (!scr_fse_load()) return false;
@@ -550,9 +537,11 @@ static void scr_fse_stop(ScrWatcher *w) {
   if (q != NULL) scr_fse_queue_detach(q);
 }
 
-/** Delivers this thread's queued batches to its own recursive watchers whose
- * root names the event's path. The name is the path relative to the root,
- * which is what Node reports. */
+/** Delivers this thread's queued batches to its own FSEvents watchers whose
+ * root names the event's path. A recursive watcher receives the path
+ * relative to its root, which is what Node reports; a non-recursive one
+ * receives only its direct entries and no name (its listeners cannot read
+ * one). */
 static void scr_fse_drain(void) {
   ScrFseQueue *q = scr_fse_own;
   if (q == NULL) return;
@@ -578,7 +567,7 @@ static void scr_fse_drain(void) {
                     SCR_FSE_ITEM_XATTR_MOD)) != 0;
     if (rename || change) {
       for (ScrWatcher *w = scr_watchers; w != NULL; w = w->next) {
-        if (w->closed || !w->recursive) continue;
+        if (w->closed || w->fse == NULL) continue;
         const char *roots[2] = {w->abs_root != NULL ? w->abs_root->data : NULL, w->path->data};
         for (int r = 0; r < 2; r++) {
           if (roots[r] == NULL) continue;
@@ -587,7 +576,13 @@ static void scr_fse_drain(void) {
           if (plen <= rlen + 1) continue;
           if (memcmp(list->path, roots[r], rlen) != 0) continue;
           if (list->path[rlen] != '/') continue;
-          scr_watch_fire(w, rename ? "rename" : "change", list->path + rlen + 1);
+          const char *rel = list->path + rlen + 1;
+          /* A non-recursive watch reports its direct entries only, the way
+           * libuv filters a non-recursive FSEvents stream; either way the
+           * event carries the entry's path relative to the root, which is
+           * what Node's listener reads. */
+          if (!w->recursive && strchr(rel, '/') != NULL) continue;
+          scr_watch_fire(w, rename ? "rename" : "change", rel);
           if (scr_exc_pending()) return;
           break; /* one delivery per watcher per event, whichever spelling matched */
         }
@@ -888,22 +883,18 @@ ScrWatcher *scr_fs_watch(ScrStr *path, ScrClosure *cb /*moves, nullable*/, ScrWa
     return NULL; /* exception pending */
   }
 #endif
-#ifdef SCR_WATCH_DIR_NAMES_REFUSED
-  /* The path opened: a DIRECTORY watch on macOS has no name source before
-   * F3, so a listener that reads the filename is refused HERE, before the
-   * watcher is registered. */
+#if defined(__APPLE__)
+  /* The path opened: a DIRECTORY watch delivers through FSEvents rather
+   * than the opened inode, recursively or not. */
   bool is_dir = false;
   {
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
   }
-  if (wants_name && is_dir && !recursive) {
-    close(fd);
-    if (cb != NULL) scr_closure_release(cb);
-    scr_watch_refuse_dir_names();
-    return NULL; /* exception pending */
-  }
 #endif
+  /* Every backend names an entry: a listener that reads the filename is
+   * served on files and directories alike. */
+  (void)wants_name;
   ScrWatcher *w = calloc(1, sizeof *w);
   if (!w) scr_watch_oom();
   w->rc = 1;
@@ -924,6 +915,16 @@ ScrWatcher *scr_fs_watch(ScrStr *path, ScrClosure *cb /*moves, nullable*/, ScrWa
     w->abs_root = scr_str_new(root, strlen(root));
 #endif
   }
+#if defined(__APPLE__)
+  else if (is_dir) {
+    /* A non-recursive directory watch delivers through FSEvents, whose
+     * events come back under the root's canonical spelling; the path text
+     * cannot be relative to a cwd that may move. */
+    char resolved[PATH_MAX];
+    const char *root = realpath(path->data, resolved) != NULL ? resolved : path->data;
+    w->abs_root = scr_str_new(root, strlen(root));
+  }
+#endif
   if (cb != NULL) {
     w->ls = malloc(sizeof *w->ls);
     if (!w->ls) scr_watch_oom();
@@ -933,23 +934,16 @@ ScrWatcher *scr_fs_watch(ScrStr *path, ScrClosure *cb /*moves, nullable*/, ScrWa
     w->ls[0].once = false;
     w->n = w->cap = 1;
   }
-#ifdef SCR_WATCH_DIR_NAMES_REFUSED
-  w->is_dir = is_dir;
-#endif
 #ifdef SCR_HAVE_INOTIFY
   w->fd = -1; /* inotify holds the watch; there is no per-watcher fd */
   w->wd = wd;
 #elif defined(SCR_HAVE_KQUEUE)
   w->fd = fd;
 #if defined(__APPLE__)
-  bool watched_subtree = false;
-  if (recursive) {
-    struct stat st;
-    watched_subtree = fstat(fd, &st) == 0 && S_ISDIR(st.st_mode);
-  }
-  if (watched_subtree) {
-    /* FSEvents owns the subtree; the opened descriptor only validated the
-     * path, because kqueue would watch the one inode. */
+  if (is_dir) {
+    /* FSEvents owns a directory watch, recursive or not: kqueue watches
+     * the one inode and cannot see a write to a file inside the
+     * directory. The opened descriptor only validated the path. */
     close(fd);
     w->fd = -1;
     (void)scr_fse_start(w);
@@ -1123,15 +1117,7 @@ void scr_watcher_on(ScrWatcher *w, double event, ScrClosure *cb, void *fn, bool 
     scr_closure_release(cb);
     return;
   }
-#ifdef SCR_WATCH_DIR_NAMES_REFUSED
-  if (event == SCR_WATCH_EV_CHANGE && wants_name && w->is_dir && !w->recursive) {
-    scr_closure_release(cb);
-    scr_watch_refuse_dir_names();
-    return;
-  }
-#else
-  (void)wants_name;
-#endif
+  (void)wants_name; /* every backend names the entry the listener receives */
   if (w->n == w->cap) {
     size_t cap = w->cap == 0 ? 1 : w->cap * 2;
     ScrWatchL *grown = realloc(w->ls, cap * sizeof *grown);

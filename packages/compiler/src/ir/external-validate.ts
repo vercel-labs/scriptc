@@ -526,6 +526,21 @@ function validateRefusals(walk: Walk, mod: IrModule): void {
       if (fn[field] !== undefined)
         issue(walk, "SC3014", reason, `$.module.functions[${index}].${String(field)}`, fn.loc);
     }
+    const params = [
+      ["params", fn.params],
+      ["captures", fn.captures ?? []],
+      ["classCaptures", fn.classCaptures ?? []],
+    ] as const;
+    for (const [field, entries] of params)
+      for (let entry = 0; entry < entries.length; entry++)
+        if ((entries[entry] as { constLength?: number }).constLength !== undefined)
+          issue(
+            walk,
+            "SC3014",
+            "constLength is a frontend argument fact the backend trusts",
+            `$.module.functions[${index}].${field}[${entry}].constLength`,
+            fn.loc,
+          );
   }
 }
 
@@ -644,10 +659,30 @@ function validateControlCharacters(walk: Walk, mod: IrModule): void {
   visit(mod, "$.module");
 }
 
-/** A module must have a function named by `entry`; the backend emits a call
- * to that symbol. */
+/** A module must have a function named by `entry`; the backend emits a
+ * call to that symbol with no arguments and no closure environment. */
 function validateEntry(walk: Walk, mod: IrModule): void {
-  for (const fn of mod.functions) if (fn.name === mod.entry) return;
+  for (let index = 0; index < mod.functions.length; index++) {
+    const fn = mod.functions[index]!;
+    if (fn.name !== mod.entry) continue;
+    if (fn.params.length > 0)
+      issue(
+        walk,
+        "SC3012",
+        `the module entry ${JSON.stringify(mod.entry)} takes ${fn.params.length} parameter(s), but startup calls it with none`,
+        `$.module.functions[${index}].params`,
+        fn.loc,
+      );
+    if ((fn.captures?.length ?? 0) > 0 || (fn.classCaptures?.length ?? 0) > 0)
+      issue(
+        walk,
+        "SC3012",
+        `the module entry ${JSON.stringify(mod.entry)} has a closure environment, but startup calls it with none`,
+        `$.module.functions[${index}].captures`,
+        fn.loc,
+      );
+    return;
+  }
   issue(
     walk,
     "SC3012",

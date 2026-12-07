@@ -31,7 +31,7 @@ import { arrayValueRead, arrayValueType } from "./array-values.js";
 import { buildArrayConversion } from "./coercions/builders.js";
 import { lowerArraySpreadItems, lowerArrayValueItems } from "./containers/array-construction.js";
 import { restTupleElementTypes, typeKey } from "../type-mapper.js";
-import { lowerPrimitiveUnionNumber } from "./lower-calls.js";
+import { lowerScalarUnionNumber } from "./coercions/union-number.js";
 
 function fixedTupleSpreadInfo(
   lowerer: Lowerer,
@@ -454,7 +454,7 @@ export function completeArgs(
         // union — computes NaN, as `undefined + n` does, instead of trapping
         // at the parameter slot. 0.5.1 and pre-#4946 builds behaved this way.
         const value = lowerer.lowerExpr(arg);
-        const converted = lowerPrimitiveUnionNumber(lowerer, value, arg, loc);
+        const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
         if (converted !== null) return converted;
       }
       return lowerer.lowerExprExpecting(arg, shape.type);

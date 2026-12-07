@@ -753,6 +753,28 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
         return { kind: "libCall", fn: "dyn.toNumberOrNaN", args: [inner], type: F64, loc };
       return inner;
     }
+    // The same reader through a receiver that lowers straight to the index
+    // value's undefined-bearing union (an annotated dictionary local, an
+    // interface or type literal with a string or numeric index signature):
+    // `!` performs no check there either, so a missing key reaches a value
+    // consumer as undefined (typeof answers "undefined", String() prints it,
+    // a binding keeps the arm for its later uses) and a numeric consumer as
+    // NaN (undefined + n). Arrays, typed arrays and strings keep their own
+    // asserted-read handling even though the checker gives them an index
+    // signature too.
+    if (
+      inner.type.kind === "union" &&
+      assertedDictionaryReceiverIsPlainDictionary(lowerer, expr.expression) &&
+      assertedDictionaryRead(lowerer, expr.expression)
+    ) {
+      if (assertedDictionaryReadUse(lowerer, expr) === "raw") return inner;
+      const asserted = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      if (asserted !== null && numericAssertionType(lowerer, asserted)) {
+        const numeric = lowerPrimitiveUnionNumber(lowerer, inner, expr, loc);
+        if (numeric !== null) return numeric;
+      }
+      return inner;
+    }
     if (inner.type.kind === "union") {
       // `!` performs no runtime check: a missing array element stays
       // undefined where its destination can hold it.
@@ -2113,6 +2135,22 @@ function numericAssertionType(lowerer: Lowerer, type: IrType): boolean {
  * surrounding non-null assertion keeps the runtime value for the consumer. */
 function assertedDictionaryRead(lowerer: Lowerer, node: ts.Expression): boolean {
   return assertedDictionaryReadType(lowerer, node) !== null;
+}
+
+/** Whether the receiver of an asserted element read is a plain dictionary
+ * (an object with an index signature) rather than an array, typed array or
+ * string, whose reads keep their own asserted-read handling. */
+function assertedDictionaryReceiverIsPlainDictionary(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): boolean {
+  let read = node;
+  while (ts.isParenthesizedExpression(read)) read = read.expression;
+  if (!ts.isElementAccessExpression(read) && !ts.isPropertyAccessExpression(read)) return false;
+  const receiverType = lowerer.typeOf(read.expression);
+  if (lowerer.checker.isArrayType(receiverType)) return false;
+  const kind = lowerer.mapTypeOf(receiverType)?.kind;
+  return kind !== "bytes" && kind !== "string";
 }
 
 /** The declared index-signature value type of a dictionary read, or null

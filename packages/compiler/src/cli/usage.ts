@@ -867,9 +867,13 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
           "contract sidecar JSON beside the archive",
         ],
       },
+      {
+        term: "scriptc build --lib --profile <p.json> --print=diagnostics",
+        help: ["write the versioned JSON diagnostics envelope to stdout"],
+      },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm"],
+    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "print"],
     toleratedOptions: [
       "libnode",
       "shape-overlay",
@@ -878,7 +882,7 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       "wasm",
     ],
     requiredOptions: ["profile"],
-    diagnostics: false,
+    diagnostics: true,
     effect: "write",
   },
   {

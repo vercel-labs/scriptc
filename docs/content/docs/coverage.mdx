@@ -375,7 +375,7 @@ Coverage caches its result. Running it again on an unchanged program, or after e
 
 ## Machine-readable diagnostics
 
-For editors, CI annotations, and other tools, `scriptc coverage --print=diagnostics` and `scriptc build --print=diagnostics` write one JSON document to stdout instead of the human-readable report. The exit status is unchanged. The document looks like this:
+For editors, CI annotations, and other tools, `scriptc coverage --print=diagnostics`, `scriptc build --print=diagnostics`, and `scriptc build --lib --profile <profile.json> --print=diagnostics` write one JSON document to stdout instead of the command's usual output. The exit status is unchanged. A library build reports the profile path as `entry`, because the profile names the invocation, and keeps each diagnostic at its original source location. On success it reports the archive as `artifact` and the contract sidecar, when the profile declares one, as `sidecar`. The document looks like this:
 
 ```json
 {
@@ -444,6 +444,10 @@ For editors, CI annotations, and other tools, `scriptc coverage --print=diagnost
     <tr>
       <td><code>success</code></td>
       <td>Coverage: no blockers on the entry path (and, with <code>--fail-on=divergences</code>, no divergences). Build: an artifact was produced, named by <code>artifact</code>.</td>
+    </tr>
+    <tr>
+      <td><code>sidecar</code></td>
+      <td>Library builds only, present when the profile declares a <code>sidecar</code> section: the contract sidecar written beside the archive.</td>
     </tr>
     <tr>
       <td><code>phase</code></td>

@@ -38,6 +38,15 @@ async function main() {
   await settle("copy null src", fsp.copyFile("a\0b", path.join(dir, "d.txt")));
   await settle("rename null old", fsp.rename("a\0b", 42));
   await settle("copy null dest", fsp.copyFile(file, "a\0b"));
+  // Null and undefined literals are untyped path values in either position.
+  await settle("copy null dest value", fsp.copyFile(file, null));
+  await settle("copy null both", fsp.copyFile(null, null));
+  await settle("copy undefined dest", fsp.copyFile(file, undefined));
+  await settle("copy undefined src", fsp.copyFile(undefined, file));
+  await settle("rename null dest value", fsp.rename(file, null));
+  await settle("rename null both", fsp.rename(null, null));
+  await settle("rename undefined dest", fsp.rename(file, undefined));
+  await settle("rename undefined src", fsp.rename(undefined, file));
   await settle("mkdir", fsp.mkdir(42));
   fs.rmSync(dir, { recursive: true, force: true });
   console.log("done");

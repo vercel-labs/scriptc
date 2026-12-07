@@ -288,7 +288,20 @@ export function lowerFallibleFsUrlCall(
   // (not statically a string or a URL) is validated at run time for that.
   const untypedType = (index: number): boolean => {
     const type = lowerer.mapTypeOf(lowerer.typeOf(args[index]!));
-    return type != null && (type.kind === "dyn" || lowerer.dynConvertible(type));
+    return (
+      type != null &&
+      (type.kind === "dyn" ||
+        type.kind === "nullT" ||
+        type.kind === "undefinedT" ||
+        lowerer.dynConvertible(type))
+    );
+  };
+  const unitLiteral = (index: number): boolean => {
+    const node = withoutParentheses(args[index]!);
+    return (
+      node.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(node) && node.text === "undefined")
+    );
   };
   const untyped =
     bi.module === "fs/promises" && isJsSourceFile(ts.getSourceFileOfNode(call))
@@ -296,8 +309,7 @@ export function lowerFallibleFsUrlCall(
           (i) =>
             args[i] !== undefined &&
             !isUrlArgument(lowerer, args[i]) &&
-            staticKind(i) !== "string" &&
-            untypedType(i),
+            (unitLiteral(i) || (staticKind(i) !== "string" && untypedType(i))),
         )
       : [];
   const converting = [...urls, ...untyped].sort((a, b) => a - b);
@@ -352,7 +364,10 @@ export function lowerFallibleFsUrlCall(
   const asDyn = (value: IrExpr): IrExpr | null =>
     value.type.kind === "dyn"
       ? value
-      : value.kind === "unitLit" || lowerer.dynConvertible(value.type)
+      : value.kind === "unitLit" ||
+          value.type.kind === "nullT" ||
+          value.type.kind === "undefinedT" ||
+          lowerer.dynConvertible(value.type)
         ? { kind: "dynFrom", value, type: DYN, loc: value.loc }
         : null;
   if (urls.includes(first)) {
@@ -373,17 +388,22 @@ export function lowerFallibleFsUrlCall(
     // argument anew; the slot an earlier lowering saved it in is gone.
     lowerer.stagedArguments.delete(e);
     const value = lowerer.lowerExpr(e);
-    const slot = save(value, "%fsArg", e);
-    lowerer.stagedArguments.set(e, { localId: slot, type: value.type });
     const index = args.findIndex((arg) => withoutParenthesesTypeWrappers(arg) === e);
-    if (urls.includes(index)) urlValues.set(index, slot);
-    else if (validated.includes(index)) {
-      const held = varRef(slot, value.type, locOf(e));
-      const dynValue = asDyn(held);
+    if (validated.includes(index) && !urls.includes(index)) {
+      // A null or undefined literal has a bare unit type, which has no
+      // local of its own: wrap it as a dynamic value before the shared
+      // path validation.
+      const dynValue = asDyn(value);
       if (dynValue === null)
         throw new InternalCompilerError("an fs.promises path value has no untyped form");
-      untypedValues.set(index, dynValue === held ? slot : save(dynValue, "%fsArg", e));
+      const slot = save(dynValue, "%fsArg", e);
+      lowerer.stagedArguments.set(e, { localId: slot, type: DYN });
+      untypedValues.set(index, slot);
+      continue;
     }
+    const slot = save(value, "%fsArg", e);
+    lowerer.stagedArguments.set(e, { localId: slot, type: value.type });
+    if (urls.includes(index)) urlValues.set(index, slot);
   }
   const results: string[] = [];
   for (const i of validated) {

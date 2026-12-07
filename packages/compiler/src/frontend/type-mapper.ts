@@ -5419,7 +5419,11 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     psym &&
     psym.declarations.some((decl) => {
       if (!ctx.isStdlibFile(ts.getSourceFileOfNode(decl))) return false;
-      if (ts.isInterfaceDeclaration(decl) && decl.name.text === "EncodeIntoResult") return true;
+      if (
+        ts.isInterfaceDeclaration(decl) &&
+        (decl.name.text === "EncodeIntoResult" || decl.name.text === "TextEncoderEncodeIntoResult")
+      )
+        return true;
       const parent = decl.parent;
       return (
         ts.isTypeLiteralNode(decl) &&

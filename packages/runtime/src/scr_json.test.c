@@ -569,16 +569,32 @@ static void checked_storage(void) {
   }
   /* Cross index growth boundaries, invalidate moved entry positions, then
    * recreate the index from survivors. Repeat after pool reuse. */
+  /* A 128-column CSV/JSON row stays in layout mode: one 8-byte slot per
+   * property, not a 48-byte dictionary entry. Before the wide cap it
+   * crossed at 64 keys and dominated heap on wide documents. */
+  {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 128; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    assert(object->v.obj.layout != NULL);
+    assert(object->v.obj.index == NULL);
+    assert(object->v.obj.len == 128);
+    scr_dyn_release(object);
+  }
+  const int wide_keys = (int)SCR_LAYOUT_MAX_KEYS + 1;
   for (int round = 0; round < 4; round++) {
     ScrDyn *object = scr_dyn_new_obj();
     assert(!object->v.obj.index);
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
       assert((object->v.obj.index != NULL) == (i >= (int)SCR_LAYOUT_MAX_KEYS));
     }
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       assert(scr_dyn_obj_get(object, key, (size_t)length)->v.num == i);
@@ -589,17 +605,20 @@ static void checked_storage(void) {
         assert(!scr_dyn_obj_get(object, key, (size_t)length));
       }
     }
-    scr_dyn_obj_set(object, "last", 4, scr_dyn_new_num(129));
+    const int survivors = wide_keys - (wide_keys + 2) / 3;
+    scr_dyn_obj_set(object, "last", 4, scr_dyn_new_num(wide_keys));
     assert(object->v.obj.index);
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       ScrDyn *value = scr_dyn_obj_get(object, key, (size_t)length);
       assert(i % 3 == 0 ? value == NULL : value && value->v.num == i);
     }
-    scr_dyn_obj_set(object, "key-128", 7, scr_dyn_new_num(900));
-    assert(object->v.obj.len == 87);
-    assert(scr_dyn_obj_get(object, "key-128", 7)->v.num == 900);
+    char last_key[16];
+    int last_len = snprintf(last_key, sizeof last_key, "key-%d", wide_keys - 2);
+    scr_dyn_obj_set(object, last_key, (size_t)last_len, scr_dyn_new_num(900));
+    assert(object->v.obj.len == survivors + 1);
+    assert(scr_dyn_obj_get(object, last_key, (size_t)last_len)->v.num == 900);
     scr_dyn_release(object);
   }
   /* A direct step is authorized only by the captured builtin method. */

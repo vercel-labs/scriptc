@@ -671,7 +671,10 @@ struct ScrDyn {
        * interfaces may request a fresh snapshot with the true arm. */
       void *source_identity;
       ScrDyn *(*source_access)(void *, bool materialize);
-      struct ScrDynObjectIndex *index; /* dictionary mode: optional wide-object lookup; owns no values */
+      /* Dictionary mode: the optional wide-object lookup. Layout mode with
+       * more than one word of slots: the traced-slot bitmap (NULL when no slot
+       * holds a traced value; the two modes never coexist). Owns no values. */
+      struct ScrDynObjectIndex *index;
       /* On a runtime-built class prototype (e.g. url.Url.prototype) and
        * on a compiled class's prototype object: the constructor name
        * (static or immortal text) util.inspect prints for objects
@@ -825,7 +828,11 @@ _Static_assert(sizeof(void *) != 4 || offsetof(ScrDyn, v.arr.length) == 44, "v.a
  * Layouts belong to one thread and live until its runtime state is torn
  * down; they are never owned by a parse region. Each holds one reference
  * to its key's bytes (scr_json.c's shared key storage). */
-#define SCR_LAYOUT_MAX_KEYS (8 * sizeof(size_t))
+/* One byte of ScrLayout.lookup stores slot + 1, so the last index (count - 1)
+ * is 254 and the cap is 255. Wide JSON/CSV rows (128 columns and up) stay in
+ * layout mode, where a property costs one slot word instead of a 48-byte
+ * dictionary entry. */
+#define SCR_LAYOUT_MAX_KEYS 255
 
 typedef struct ScrLayoutKey {
   char *key; /* shared key bytes; one reference belongs to the layout that added it */

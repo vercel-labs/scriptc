@@ -59,6 +59,10 @@ const STRINGS = [
   "AES128-SHA:HIGH",
   "AES128-SHA:COMPLEMENTOFDEFAULT",
   "DEFAULTX",
+  "DEFAULT!AES128-SHA",
+  "DEFAULT@SECLEVEL=2",
+  "DEFAULT@SECLEVEL=3",
+  "DEFAULT!kRSA",
 ];
 
 /* Strings OpenSSL refuses: a non-leading DEFAULT matches nothing, and a
@@ -72,6 +76,8 @@ const ERRORS: readonly (readonly [string, string])[] = [
   ["DEFAULT:@SECLEVEL=01", "ERR_SSL_INVALID_COMMAND"],
   ["DEFAULT:@SECLEVEL=10", "ERR_SSL_INVALID_COMMAND"],
   ["DEFAULT:@SECLEVEL=5x", "ERR_SSL_INVALID_COMMAND"],
+  ["DEFAULT@SECLEVEL=01", "ERR_SSL_INVALID_COMMAND"],
+  ["DEFAULT!@SECLEVEL=5", "ERR_SSL_INVALID_COMMAND"],
 ];
 
 test.skipIf(

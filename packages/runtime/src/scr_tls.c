@@ -1566,9 +1566,16 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
         while (seg_end < token_len && token[seg_end] != ' ' && token[seg_end] != ',') seg_end++;
         size_t first = seg, last = seg_end;
         bool leading = at == 0 && seg == 0;
-        char op = 0;
-        if (first < last && (token[first] == '!' || token[first] == '-' || token[first] == '+'))
-          op = token[first++];
+        /* A leading DEFAULT expands, and the rest of that rule is read as
+         * further rules (`DEFAULT:!X`, `DEFAULT@SECLEVEL=n`, `DEFAULT!X`):
+         * OpenSSL processes the rule string in place rather than dropping
+         * the characters after the keyword. */
+        bool reprocess = true;
+        while (reprocess) {
+          reprocess = false;
+          char op = 0;
+          if (first < last && (token[first] == '!' || token[first] == '-' || token[first] == '+'))
+            op = token[first++];
         if (first < last && token[first] == '@') {
           if (op != 0) {
             free(ids);
@@ -1610,6 +1617,12 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
               for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_ORDER / sizeof *SCR_TLS_CIPHER_ORDER;
                    i++)
                 scr_tls_cipher_add(&ids, &n, &cap, SCR_TLS_CIPHER_ORDER[i], banned, nbanned);
+              size_t rest = first + (sizeof "DEFAULT" - 1);
+              if (rest < last) {
+                first = rest;
+                leading = false;
+                reprocess = true;
+              }
             }
           } else if (op == 0 && scr_tls_cipher_keyword_adds(text)) {
             adds_any = true;
@@ -1673,6 +1686,7 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
               }
             }
           }
+        }
         }
         seg = seg_end + 1;
       }

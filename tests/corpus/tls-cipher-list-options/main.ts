@@ -32,6 +32,11 @@ const table: string[] = [
   "DEFAULT:!@SECLEVEL=5",
   "DEFAULT:@SECLEVEL=01",
   "DEFAULTX",
+  "DEFAULT!AES128-SHA",
+  "DEFAULT@SECLEVEL=3",
+  "DEFAULT!kRSA",
+  "DEFAULT@SECLEVEL=01",
+  "DEFAULT!@SECLEVEL=5",
 ];
 for (const ciphers of table) {
   try {

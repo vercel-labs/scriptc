@@ -54,6 +54,12 @@ export class ClassProtocols {
   /** The value types of the string-keyed dictionaries that keep checked
    * identity (see markDictionaryViews). */
   private readonly dictionaryViews = new Set<ts.Type>();
+  /** The interfaces and type literals with a numeric index signature that
+   * a native Proxy flows into. The Proxy's traps answer their indexed
+   * reads and writes, so the types keep checked identity instead of the
+   * record layout a Proxy cannot enter (see markDictionaryViews). */
+  private readonly indexedViews = new Set<ts.Type>();
+  private readonly indexedViewSymbols = new Set<ts.Symbol>();
   /** The structural types a lib Map or Set flows into while it answers one
    * of their members (see markIdentityFlows). They keep checked identity
    * without protocol dispatch: their members are invoked on the collection
@@ -2736,11 +2742,19 @@ export class ClassProtocols {
     );
     const received = new Set<ts.Type>();
     const proxied = new Set<ts.Type>();
+    const proxiedIndexed: ts.Type[] = [];
     for (const { index, sourceType, proxy } of candidates) {
       const target = attempt(sites[index]!.target);
       const parts =
         target === undefined ? [] : target.isUnionType() ? ts.constituentTypes(target) : [target];
       for (const part of parts) {
+        // A Proxy flowing into a numeric-index interface keeps identity:
+        // its traps answer `v[i]` and `v[i] = x`, which a record layout
+        // cannot (see usesCheckedIdentity).
+        if (proxy && this.indexedCollectionType(part)) {
+          proxiedIndexed.push(part);
+          continue;
+        }
         const value = this.dictionaryValueType(part);
         // A dictionary of `unknown` or `any` values is checked-dynamic already.
         if (value === undefined || (value.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) !== 0)
@@ -2750,7 +2764,7 @@ export class ClassProtocols {
           received.add(value);
       }
     }
-    if (received.size === 0 && proxied.size === 0) return;
+    if (received.size === 0 && proxied.size === 0 && proxiedIndexed.length === 0) return;
     // The dictionary values the program writes through or observes.
     const seen = new Set<ts.Type>();
     for (const node of [...writeNodes, ...observedNodes]) {
@@ -2764,13 +2778,49 @@ export class ClassProtocols {
     }
     for (const value of received) if (seen.has(value)) this.dictionaryViews.add(value);
     for (const value of proxied) this.dictionaryViews.add(value);
+    for (const type of proxiedIndexed) {
+      this.indexedViews.add(type);
+      const symbol = type.getSymbol();
+      if (symbol !== undefined) this.indexedViewSymbols.add(symbol);
+      // The type may have been asked earlier in this walk (a target check);
+      // forget that answer so the identity set decides from now on.
+      this.answers.delete(type);
+    }
+  }
+
+  /** A named interface or type literal with a numeric index signature and
+   * no class layout: a Proxy flowing into it keeps checked identity. A
+   * program class instance keeps its native layout (a Proxy is not an
+   * instance of the class), and arrays and tuples keep their element
+   * storage. */
+  private indexedCollectionType(type: ts.Type): boolean {
+    if ((type.flags & ts.TypeFlags.Object) === 0) return false;
+    if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) return false;
+    if (this.checker.getCallSignatures(type).length > 0) return false;
+    if (this.isProgramClassInstance(type)) return false;
+    return this.checker
+      .getIndexInfosOfType(type)
+      .some((index) => (index.keyType.flags & ts.TypeFlags.Number) !== 0);
   }
 
   /** `new Proxy(target, handler)` over the standard library's Proxy
    * constructor: the one construction the compiler lowers to a live native
    * proxy (expressions/native-proxy.ts), a value a dictionary cannot copy. */
-  private nativeProxyConstruction(expr: ts.Expression): boolean {
+  private nativeProxyConstruction(expr: ts.Expression, depth = 0): boolean {
     while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    // A const binding of a Proxy is the same live object: follow its
+    // initializer so `const p = new Proxy(...); return p` keeps identity.
+    if (ts.isIdentifier(expr) && depth < 8) {
+      const declaration = attempt(() => this.checker.getSymbolAtLocation(expr))?.valueDeclaration;
+      if (
+        declaration !== undefined &&
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer !== undefined &&
+        (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) !== 0
+      )
+        return this.nativeProxyConstruction(declaration.initializer, depth + 1);
+      return false;
+    }
     if (!ts.isNewExpression(expr) || !ts.isIdentifier(expr.expression)) return false;
     if (expr.expression.text !== "Proxy") return false;
     const symbol = attempt(() => this.checker.getSymbolAtLocation(expr.expression));
@@ -3170,6 +3220,8 @@ export class ClassProtocols {
     const view = type.getSymbol();
     const answer =
       this.protocol(type) ||
+      this.indexedViews.has(type) ||
+      (view !== undefined && this.indexedViewSymbols.has(view)) ||
       (dictionaryValue !== undefined && this.dictionaryViews.has(dictionaryValue)) ||
       // A record view of a Map or Set answers through the collection itself.
       (view !== undefined && this.collectionViews.has(view));

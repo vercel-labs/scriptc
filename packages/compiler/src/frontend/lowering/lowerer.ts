@@ -47,7 +47,10 @@ import {
   type JournalScalar,
   type JournalTable,
   type UnitEvents,
+  type StoredRecord,
+  type UnitRecord,
   type WaveHost,
+  decodeRecordFunction,
 } from "./unit-journal.js";
 import { UnitReuse, unitReuseVerify, verifyStoredUnit, type UnitStore } from "./unit-reuse.js";
 import { ShardRetention, shardCountOf } from "./shard-retention.js";
@@ -1402,6 +1405,19 @@ export interface LowerOptions {
    * the unreached remainder: a sharded build reaches exactly the single
    * pass's units. */
   shards?: number;
+  /** Sharded build (sharded-build.ts): the units this build lowers instead
+   * of applying their stored record. */
+  reuseOwn?: ReadonlySet<string> | undefined;
+  /** Sharded build: do not write the records this build makes back to the
+   * unit store. */
+  reuseReadOnly?: boolean | undefined;
+  /** Called with the reached units' function names in unit order. */
+  unitOrderReport?: ((names: readonly string[]) => void) | undefined;
+  /** Sharded build: the records this build applies to units it does not
+   * lower (its shard's own units lower from their source). */
+  recordSource?: ReadonlyMap<string, UnitRecord> | null | undefined;
+  /** Sharded build: receives the records this build makes. */
+  recordSink?: Map<string, UnitRecord> | null | undefined;
   /** Coverage only: lower the unreached remainder (default true).
    * `--coverage=reached` sets false; the report then has no unreached group,
    * and the aggregates cover the reached statements only. */
@@ -1547,6 +1563,19 @@ export interface LowererMode {
   /** Unit shards reachable emit retains separately and merges in unit order
    * (LowerOptions.shards, shard-retention.ts). 1 is the single-pass path. */
   shards?: number;
+  /** Sharded build (sharded-build.ts): units this pass lowers instead of
+   * applying their stored record. */
+  reuseOwn?: ReadonlySet<string> | undefined;
+  /** Sharded build: do not write this pass's records back to the unit
+   * store (the plan pass owns it). */
+  reuseReadOnly?: boolean | undefined;
+  /** Called with the reached units' function names in unit order, once the
+   * worklist has settled (the sharded build partitions them). */
+  unitOrderReport?: ((names: readonly string[]) => void) | undefined;
+  /** Sharded build: records this pass applies to units it does not lower,
+   * and the records it makes (see the sharded build's merge). */
+  recordSource?: ReadonlyMap<string, UnitRecord> | null | undefined;
+  recordSink?: Map<string, UnitRecord> | null | undefined;
   /** Symbols whose deferred diagnostics reachable emit already flushed —
    * the remainder must not report them a second time. */
   alreadyFlushed?: ReadonlySet<ts.Symbol>;
@@ -2090,6 +2119,11 @@ function lowerToIrWithIslands(
     const validation = new Lowerer(program, entry, moduleOrder, {
       facts,
       shards: shardCount,
+      reuseOwn: options.reuseOwn,
+      reuseReadOnly: options.reuseReadOnly,
+      unitOrderReport: options.unitOrderReport,
+      recordSource: options.recordSource,
+      recordSink: options.recordSink,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2130,6 +2164,11 @@ function lowerToIrWithIslands(
         : new Lowerer(program, entry, moduleOrder, {
             facts,
             shards: shardCount,
+            reuseOwn: options.reuseOwn,
+            reuseReadOnly: options.reuseReadOnly,
+            unitOrderReport: options.unitOrderReport,
+            recordSource: options.recordSource,
+            recordSink: options.recordSink,
             frontendServices: options.frontendServices,
             projectCheckJs: options.projectCheckJs ?? false,
             dependencyJs: options.dependencyJs,
@@ -2267,6 +2306,11 @@ function lowerToIrWithIslands(
       const pass = new Lowerer(program, entry, moduleOrder, {
         facts,
         shards: shardCount,
+        reuseOwn: options.reuseOwn,
+        reuseReadOnly: options.reuseReadOnly,
+        unitOrderReport: options.unitOrderReport,
+        recordSource: options.recordSource,
+        recordSink: options.recordSink,
         frontendServices: options.frontendServices,
         projectCheckJs: options.projectCheckJs ?? false,
         dependencyJs: options.dependencyJs,
@@ -2367,6 +2411,11 @@ function lowerToIrWithIslands(
     const general = new Lowerer(program, entry, moduleOrder, {
       facts,
       shards: shardCount,
+      reuseOwn: options.reuseOwn,
+      reuseReadOnly: options.reuseReadOnly,
+      unitOrderReport: options.unitOrderReport,
+      recordSource: options.recordSource,
+      recordSink: options.recordSink,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2465,6 +2514,11 @@ function lowerToIrWithIslands(
     const emit = new Lowerer(program, entry, moduleOrder, {
       facts,
       shards: shardCount,
+      reuseOwn: options.reuseOwn,
+      reuseReadOnly: options.reuseReadOnly,
+      unitOrderReport: options.unitOrderReport,
+      recordSource: options.recordSource,
+      recordSink: options.recordSink,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2748,6 +2802,11 @@ function lowerToIrWithIslands(
     new Lowerer(program, entry, moduleOrder, {
       facts,
       shards: shardCount,
+      reuseOwn: options.reuseOwn,
+      reuseReadOnly: options.reuseReadOnly,
+      unitOrderReport: options.unitOrderReport,
+      recordSource: options.recordSource,
+      recordSink: options.recordSink,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -5454,6 +5513,14 @@ export class Lowerer {
   /** Unit shards reachable emit retains separately (LowerOptions.shards;
    * shard-retention.ts). 1 is the single-pass path. */
   readonly shards: number;
+  /** Sharded build: units this pass lowers instead of applying their
+   * stored record, whether the pass writes its records, and the unit-order
+   * report. */
+  readonly reuseOwn: ReadonlySet<string> | null;
+  readonly reuseReadOnly: boolean;
+  readonly unitOrderReport: ((names: readonly string[]) => void) | null;
+  readonly recordSource: ReadonlyMap<string, UnitRecord> | null;
+  readonly recordSink: Map<string, UnitRecord> | null;
   /** A general stream value (a runtime stream class instance) reached a
    * slot the child/process stdio handles represent — NodeJS.ReadableStream,
    * NodeJS.WritableStream, or @types/node's stream.Readable/Writable — or
@@ -7155,9 +7222,15 @@ export class Lowerer {
     // emission.
     "islandTlaMemo",
     // settings
-    // The number of unit shards the pass retains (a build setting, not
-    // lowering state).
+    // The sharded build's inputs: the shard count, the units a producer
+    // lowers itself, whether it writes records, the unit-order report and
+    // the records it reads and keeps. They are fixed before any unit lowers.
     "shards",
+    "reuseOwn",
+    "reuseReadOnly",
+    "unitOrderReport",
+    "recordSource",
+    "recordSink",
     "frontendServices",
     "nodeIslands",
     "remainder",
@@ -8413,6 +8486,11 @@ export class Lowerer {
     this.dynamicClassValues = mode.dynamicClassValues ?? new Set();
     this.abortOnStreamFlags = mode.abortOnStreamFlags === true;
     this.shards = mode.shards ?? 1;
+    this.reuseOwn = mode.reuseOwn ?? null;
+    this.reuseReadOnly = mode.reuseReadOnly === true;
+    this.unitOrderReport = mode.unitOrderReport ?? null;
+    this.recordSource = mode.recordSource ?? null;
+    this.recordSink = mode.recordSink ?? null;
     this.externalTypes = mode.externalTypes ?? new Map();
     this.ffiBindingSymbols = mode.ffiBindingSymbols ?? null;
     this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
@@ -17858,7 +17936,12 @@ export class Lowerer {
             },
           );
     const recorded =
-      journalMode() === "serial" || (reuse !== null && reuse.records) ? waveStats() : null;
+      journalMode() === "serial" ||
+      (reuse !== null && reuse.records) ||
+      this.recordSource !== null ||
+      this.recordSink !== null
+        ? waveStats()
+        : null;
     // The shape registry keeps the journal its records carry only in a build
     // that records units.
     this.shapes.journaling = recorded !== null;
@@ -17874,23 +17957,50 @@ export class Lowerer {
       const source = units.get(name)?.source;
       return source === undefined ? null : ts.getSourceFileOfNode(source).fileName;
     };
+    // The record a unit applies at its turn: none for a shard's own unit,
+    // the build's source when it has one, else the unit store's.
+    const storedRecord = (name: string): StoredRecord | null => {
+      if (this.reuseOwn?.has(name) === true) return null;
+      // A unit without a declared rank takes the next expression rank when
+      // it lowers, which applying a record would not advance.
+      const unit = units.get(name);
+      if (unit === undefined || !metadataPriority.has(name)) return null;
+      if (this.recordSource !== null) {
+        const record = this.recordSource.get(name);
+        if (record === undefined) return null;
+        return {
+          record,
+          fn: () => (record.fn === null ? null : decodeRecordFunction(record.fn)),
+        };
+      }
+      // A sink-only plan build lowers every unit.
+      if (reuse === null) return null;
+      const file = fileOfUnit(name);
+      if (file === null) return null;
+      return reuse.candidate(name, file, unit.source ?? null, unit.owners ?? []);
+    };
+    const captureRecord = (name: string, record: UnitRecord | null): void => {
+      if (record === null || this.recordSink === null) return;
+      if (this.reuseOwn !== null && !this.reuseOwn.has(name)) return;
+      this.recordSink.set(name, record);
+    };
     const waveReuse: WaveReuse | null =
       reuse === null || !reuse.records
-        ? null
+        ? this.recordSource === null && this.recordSink === null
+          ? null
+          : {
+              verify: false,
+              stored: storedRecord,
+              check: () => {},
+              note: (name, record) => captureRecord(name, record),
+            }
         : {
             verify: unitReuseVerify(),
-            stored: (name) => {
-              // A unit without a declared rank takes the next expression
-              // rank when it lowers, which applying a record would not
-              // advance.
-              const unit = units.get(name);
-              const file = fileOfUnit(name);
-              if (unit === undefined || file === null || !metadataPriority.has(name)) return null;
-              return reuse.candidate(name, file, unit.source ?? null, unit.owners ?? []);
-            },
+            stored: storedRecord,
             check: (name, stored, pending, unit) =>
               verifyStoredUnit(name, stored, pending, unit.record, unit.reasons),
             note: (name, record, applied, files) => {
+              captureRecord(name, record);
               const file = fileOfUnit(name);
               if (file !== null) reuse.note(name, file, record, applied, files);
               else reuse.noteUnfiled(name, applied);
@@ -18055,7 +18165,9 @@ export class Lowerer {
     this.emitPhase("fixpoint", fixpointStarted);
     if (dump !== null) writeRecords(dump, recordLines);
     if (reuse !== null) {
-      reuse.finish();
+      // A shard's producer pass reads the plan's records and must not
+      // replace them with its own.
+      if (!this.reuseReadOnly) reuse.finish();
       if (process.env["SCRIPTC_TIMING"] === "1")
         process.stderr.write(
           `scriptc lowering ${JSON.stringify({ phase: "unit-reuse", ...timingProcessMetrics(), ...reuse.stats })}\n`,
@@ -18070,6 +18182,7 @@ export class Lowerer {
         `scriptc lowering ${JSON.stringify({ phase: "unit-shards", ...timingProcessMetrics(), ...shardRetention.stats() })}\n`,
       );
     const orderedUnits = unitsInOrder();
+    this.unitOrderReport?.(orderedUnits.map((fn) => fn.name));
     this.settleGenericDemandPriorities();
     this.shapes.settleDeclaredOrderPriorities();
     for (const finalize of this.shapeOrderMetadataFinalizers) finalize();

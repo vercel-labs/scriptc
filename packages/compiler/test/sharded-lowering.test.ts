@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { compile } from "../src/index.js";
 import { ShardRetention } from "../src/frontend/lowering/shard-retention.js";
+import { verifyProducerUnits } from "../src/frontend/lowering/sharded-build.js";
+import type { UnitRecord } from "../src/frontend/lowering/unit-journal.js";
 import type { IrFunction } from "../src/ir/ir.js";
 
 // Programs whose units lift closures, register class expressions, demand
@@ -78,4 +80,57 @@ test("a sharded pass refuses two units with one declaration order", () => {
 
 test("a shard count below one is refused", () => {
   expect(() => new ShardRetention(0, () => 0)).toThrow(/positive integer/);
+});
+
+/** A minimal unit record with `fn` as its function text. */
+function unitRecord(name: string, fn: string): UnitRecord {
+  return { name, fn, poisoned: false, events: [], tables: {}, reads: {} };
+}
+
+test("the producer check compares a recorded unit's record", () => {
+  const own = new Set(["a"]);
+  const planRecords = new Map([["a", unitRecord("a", "plan")]]);
+  const planFunctions = new Map<string, string>();
+  expect(
+    verifyProducerUnits({
+      shard: 0,
+      own,
+      planRecords,
+      madeRecords: new Map([["a", unitRecord("a", "plan")]]),
+      planFunctions,
+    }),
+  ).toBe(1);
+  expect(() =>
+    verifyProducerUnits({
+      shard: 0,
+      own,
+      planRecords,
+      madeRecords: new Map([["a", unitRecord("a", "corrupted")]]),
+      planFunctions,
+    }),
+  ).toThrow(/lowered unit a differently from the plan/);
+});
+
+test("the producer check fails closed when a recorded unit made no record", () => {
+  expect(() =>
+    verifyProducerUnits({
+      shard: 0,
+      own: new Set(["a"]),
+      planRecords: new Map([["a", unitRecord("a", "plan")]]),
+      madeRecords: new Map(),
+      planFunctions: new Map(),
+    }),
+  ).toThrow(/made no record for unit a/);
+});
+
+test("the producer check fails closed when it compares nothing", () => {
+  expect(() =>
+    verifyProducerUnits({
+      shard: 0,
+      own: new Set(["a"]),
+      planRecords: new Map(),
+      madeRecords: new Map(),
+      planFunctions: new Map(),
+    }),
+  ).toThrow(/no unit to compare/);
 });

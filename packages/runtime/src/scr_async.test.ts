@@ -27,6 +27,10 @@ beforeAll(async () => {
     join(import.meta.dirname, "scr_async.test.c"),
     // The gated async unit: the AsyncResource handle and its payload.
     join(import.meta.dirname, "scr_async_dyn.c"),
+    // Its process introspection entry points answer through the events
+    // unit's registries. A compiled program links that unit when it uses
+    // process events; this link has no --gc-sections to drop the references.
+    join(import.meta.dirname, "scr_events.c"),
     // The off-loop lookup test links the net unit; POSIX only, since the test
     // interposes getaddrinfo (Winsock's on Windows). The net unit dials
     // through the platform poller, reaches listeners through the dynamic

@@ -3,6 +3,7 @@ import {
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -140,7 +141,7 @@ test.skipIf(process.platform === "win32")("relinks a pnpm shim that runs the lau
   // pnpm writes the marker relative to the shim's own directory.
   writeFileSync(
     join(bin, "scriptc"),
-    `#!/bin/sh\n# cmd-shim-target=../installation/launcher.mjs\nexec node "$basedir"/'../installation/launcher.mjs' "$@"\n`,
+    `#!/bin/sh\nexec node "$basedir"/'../installation/launcher.mjs' "$@"\n# cmd-shim-target=../installation/launcher.mjs\n`,
   );
   expect(linkNativeBin(f.directory, command)).toBe(true);
   const shim = readFileSync(join(bin, "scriptc"), "utf8");
@@ -413,9 +414,10 @@ test.skipIf(process.platform === "win32")(
     mkdirSync(bin, { recursive: true });
     writeFileSync(
       join(bin, "scriptc"),
-      "#!/bin/sh\n# cmd-shim-target=../scriptc/launcher.mjs\n" +
+      "#!/bin/sh\n" +
         `basedir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n` +
-        `exec node "$basedir"/'../scriptc/launcher.mjs' "$@"\n`,
+        `exec node "$basedir"/'../scriptc/launcher.mjs' "$@"\n` +
+        "# cmd-shim-target=../scriptc/launcher.mjs\n",
       { mode: 0o755 },
     );
     const shim = join(bin, "scriptc");
@@ -462,6 +464,56 @@ test.skipIf(process.platform === "win32")(
   },
   60_000,
 );
+
+test.skipIf(process.platform === "win32")(
+  "a planted staging symlink cannot redirect the shim rewrite",
+  () => {
+    const f = fixture();
+    const command = installNativeCli(f.directory, f.packageName);
+    const launcher = join(f.directory, "launcher.mjs");
+    writeFileSync(launcher, "#!/usr/bin/env node\n");
+    writeFileSync(
+      join(f.directory, "package.json"),
+      JSON.stringify({ name: "scriptc", version: "1.2.3", bin: { scriptc: "launcher.mjs" } }),
+    );
+    const bin = join(f.root, ".bin");
+    mkdirSync(bin, { recursive: true });
+    // A forged marker in a regular pnpm-shaped shim.
+    writeFileSync(
+      join(bin, "scriptc"),
+      `#!/bin/sh\nexec node "$basedir"/'../installation/launcher.mjs' "$@"\n` +
+        "# cmd-shim-target=../installation/launcher.mjs\n",
+    );
+    const victim = join(f.root, "victim.txt");
+    writeFileSync(victim, "do not touch\n");
+    // The staging name the old implementation used, planted as a symlink to
+    // a file the trusted run must never write.
+    const planted = join(bin, `scriptc.link-${process.pid}`);
+    symlinkSync(victim, planted);
+    expect(linkNativeBin(f.directory, command)).toBe(true);
+    expect(readFileSync(victim, "utf8")).toBe("do not touch\n");
+    const shim = readFileSync(join(bin, "scriptc"), "utf8");
+    expect(shim).toContain(`compiler="$basedir"/'../installation/bin/scriptc.exe'`);
+    expect(lstatSync(planted).isSymbolicLink()).toBe(true);
+  },
+);
+
+test.skipIf(process.platform === "win32")("a bin entry linked elsewhere is left alone", () => {
+  const f = fixture();
+  const command = installNativeCli(f.directory, f.packageName);
+  writeFileSync(join(f.directory, "launcher.mjs"), "#!/usr/bin/env node\n");
+  writeFileSync(
+    join(f.directory, "package.json"),
+    JSON.stringify({ name: "scriptc", version: "1.2.3", bin: { scriptc: "launcher.mjs" } }),
+  );
+  const bin = join(f.root, ".bin");
+  mkdirSync(bin, { recursive: true });
+  const victim = join(f.root, "victim.txt");
+  writeFileSync(victim, "do not touch\n");
+  symlinkSync(victim, join(bin, "scriptc"));
+  expect(linkNativeBin(f.directory, command)).toBe(false);
+  expect(readFileSync(victim, "utf8")).toBe("do not touch\n");
+});
 
 test("a missing native package fails with the package to install", () => {
   const f = fixture();

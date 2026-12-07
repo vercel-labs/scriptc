@@ -20,7 +20,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 const LAUNCHER = "launcher.mjs";
 
@@ -34,6 +35,13 @@ function launcherEntries(packageRoot) {
   } catch {
     return [];
   }
+}
+
+/** A fresh staging name in the entry's own directory: unpredictable, and
+ * created exclusively so nothing another process planted there is opened or
+ * replaced. */
+function stagingName(entry) {
+  return join(dirname(entry), `.${basename(entry)}-${randomBytes(12).toString("hex")}.tmp`);
 }
 
 function sameFile(a, b) {
@@ -77,12 +85,19 @@ function binDirectories(packageRoot) {
 function relinkShim(entry, launcher, command) {
   let content;
   try {
+    // Only a regular file is a shim. A symlink is the other layout (handled
+    // by relinkEntry), and reading one would follow it out of the bin dir.
+    if (!lstatSync(entry).isFile()) return false;
     content = readFileSync(entry, "utf8");
   } catch {
     return false;
   }
+  if (!content.startsWith("#!/bin/sh\n")) return false;
   const marker = content.match(/^# cmd-shim-target=(.+)$/m)?.[1];
   if (marker === undefined) return false;
+  // pnpm writes its marker as the shim's last line. A file that merely
+  // mentions the marker is not a shim we made and is left alone.
+  if (!content.replace(/[ \t\r\n]+$/, "").endsWith(`# cmd-shim-target=${marker}`)) return false;
   // pnpm writes the marker relative to the shim's own directory (it may also
   // be absolute); resolve it the same way before judging it ours.
   const shimDirectory = resolve(dirname(entry));
@@ -95,8 +110,11 @@ function relinkShim(entry, launcher, command) {
   // shell parameter expansion and name the node that linked it absolutely:
   // no PATH-resolved helper runs before the compiler.
   const nodeExecutable = process.execPath;
-  const staged = `${entry}.link-${process.pid}`;
+  const staged = stagingName(entry);
+  let created = false;
   try {
+    // O_CREAT|O_EXCL: a path planted at the staging name (even a symlink) is
+    // never followed or overwritten.
     writeFileSync(
       staged,
       `#!/bin/sh\n# cmd-shim-target=${marker}\n` +
@@ -110,30 +128,38 @@ function relinkShim(entry, launcher, command) {
         `if [ -x "$node_exec" ]; then exec "$node_exec" "$basedir"/${shellQuote(fallback)} "$@"; fi\n` +
         `printf '%s\\n' 'scriptc: the native compiler and its Node launcher are both missing; reinstall scriptc' >&2\n` +
         `exit 1\n`,
-      { mode: 0o755 },
+      { flag: "wx", mode: 0o755 },
     );
+    created = true;
     renameSync(staged, entry);
     return true;
   } catch {
-    rmSync(staged, { force: true });
+    if (created) rmSync(staged, { force: true });
     return false;
   }
 }
 
 function relinkEntry(entry, launcher, command) {
   try {
-    if (lstatSync(entry).isSymbolicLink()) {
+    const current = lstatSync(entry);
+    if (current.isSymbolicLink()) {
+      // Only the package manager's link to our launcher is replaced. A link
+      // to anything else is left alone (and never followed).
       if (!sameFile(entry, launcher)) return false;
-      const staged = `${entry}.link-${process.pid}`;
+      const staged = stagingName(entry);
+      let created = false;
       try {
         symlinkSync(relative(resolve(dirname(entry)), command), staged);
+        created = true;
         renameSync(staged, entry);
         return true;
       } catch {
-        rmSync(staged, { force: true });
+        if (created) rmSync(staged, { force: true });
         return false;
       }
     }
+    // A directory, FIFO or device at the entry is not a shim.
+    if (!current.isFile()) return false;
     return relinkShim(entry, launcher, command);
   } catch {
     // Missing or unreadable entry: nothing to relink.
@@ -152,6 +178,15 @@ export function linkNativeBin(packageRoot, command) {
   for (const bin of binDirectories(packageRoot)) {
     if (seen.has(bin)) continue;
     seen.add(bin);
+    let stat;
+    try {
+      stat = lstatSync(bin);
+    } catch {
+      continue;
+    }
+    // A symlinked .bin would move the staging file and the rename into an
+    // arbitrary directory.
+    if (!stat.isDirectory()) continue;
     for (const name of launcherEntries(packageRoot))
       changed = relinkEntry(join(bin, name), launcher, target) || changed;
   }

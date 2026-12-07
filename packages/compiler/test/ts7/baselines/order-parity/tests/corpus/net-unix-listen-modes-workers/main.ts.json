@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/net-unix-listen-modes-workers/main.ts"
+ ],
+ "diags": []
+}

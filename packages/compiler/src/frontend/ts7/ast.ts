@@ -210,29 +210,51 @@ function semanticChildIndices(root: Node, index: number, out: number[]): void {
   }
 }
 
+/** The semantic children of a wire node, and whether their spans stay in
+ * source order inside the node. JSDoc-derived children (a parameter's
+ * `@param` type, a declaration's `@type`) are attached as children whose
+ * spans lie in the comment before the node: they can precede or overlap the
+ * node's other children, so the span lookup falls back to a linear scan for
+ * those nodes. */
+interface SemanticChildren {
+  readonly nodes: readonly number[];
+  readonly ordered: boolean;
+}
+
 /** The semantic children of every wire node a span lookup descends
  * through, cached per file: one nodeAtSpan call per lifted closure would
  * otherwise walk the whole statement list from its first child at every
  * call. */
-const semanticChildrenByFile = new WeakMap<AstWireFile, Map<number, readonly number[]>>();
+const semanticChildrenByFile = new WeakMap<AstWireFile, Map<number, SemanticChildren>>();
 
-function semanticChildrenOf(wire: AstWireFile, index: number): readonly number[] {
+function semanticChildrenOf(wire: AstWireFile, index: number): SemanticChildren {
   let byIndex = semanticChildrenByFile.get(wire);
   if (byIndex === undefined) {
     byIndex = new Map();
     semanticChildrenByFile.set(wire, byIndex);
   }
-  const children = byIndex.get(index);
-  if (children !== undefined) return children;
-  const out: number[] = [];
+  const cached = byIndex.get(index);
+  if (cached !== undefined) return cached;
+  const nodes: number[] = [];
   for (let child = wire.firstChild(index); child !== 0; child = wire.next(child)) {
     const kind = wire.kind(child);
     if (kind === KIND_NODE_LIST) {
-      for (let item = wire.firstChild(child); item !== 0; item = wire.next(item)) out.push(item);
-    } else if (kind !== AstKind.JSDoc) out.push(child);
+      for (let item = wire.firstChild(child); item !== 0; item = wire.next(item)) nodes.push(item);
+    } else if (kind !== AstKind.JSDoc) nodes.push(child);
   }
-  byIndex.set(index, out);
-  return out;
+  let ordered = true;
+  let previousEnd = -1;
+  const parentPos = wire.pos(index);
+  const parentEnd = wire.end(index);
+  for (const node of nodes) {
+    const pos = wire.pos(node);
+    const childEnd = wire.end(node);
+    if (pos < previousEnd || pos < parentPos || childEnd > parentEnd) ordered = false;
+    if (childEnd > previousEnd) previousEnd = childEnd;
+  }
+  const result = { nodes, ordered };
+  byIndex.set(index, result);
+  return result;
 }
 
 /** The outermost node of `sourceFile` whose token span is exactly
@@ -242,30 +264,40 @@ export function nodeAtSpan(sourceFile: SourceFile, start: number, end: number): 
   const wire = sourceFile.file.wire;
   let index = sourceFile.index;
   for (;;) {
-    const children = semanticChildrenOf(wire, index);
-    // Children are in source order: the candidate starts at the last
-    // position at or before `start`.
-    let low = 0;
-    let high = children.length - 1;
-    let last = -1;
-    while (low <= high) {
-      const middle = (low + high) >>> 1;
-      if (wire.pos(children[middle]!) <= start) {
-        last = middle;
-        low = middle + 1;
-      } else {
-        high = middle - 1;
-      }
-    }
-    if (last < 0) return undefined;
-    // Zero-width siblings can share a start position; the outermost node is
-    // the first of them that reaches `end`.
-    let first = last;
-    while (first > 0 && wire.pos(children[first - 1]!) === wire.pos(children[last]!)) first--;
+    const { nodes: children, ordered } = semanticChildrenOf(wire, index);
     let next = -1;
-    for (let i = first; i <= last; i++) {
-      if (wire.end(children[i]!) >= end) {
-        next = children[i]!;
+    if (ordered) {
+      // Children are in source order: the candidate starts at the last
+      // position at or before `start`.
+      let low = 0;
+      let high = children.length - 1;
+      let last = -1;
+      while (low <= high) {
+        const middle = (low + high) >>> 1;
+        if (wire.pos(children[middle]!) <= start) {
+          last = middle;
+          low = middle + 1;
+        } else {
+          high = middle - 1;
+        }
+      }
+      if (last < 0) return undefined;
+      // Zero-width siblings can share a start position; the outermost node
+      // is the first of them that reaches `end`.
+      let first = last;
+      while (first > 0 && wire.pos(children[first - 1]!) === wire.pos(children[last]!)) first--;
+      for (let i = first; i <= last; i++) {
+        if (wire.end(children[i]!) >= end) {
+          next = children[i]!;
+          break;
+        }
+      }
+    } else {
+      // JSDoc-derived children break the source order: skip every child
+      // that does not contain the span.
+      for (const child of children) {
+        if (wire.pos(child) > start || wire.end(child) < end) continue;
+        next = child;
         break;
       }
     }

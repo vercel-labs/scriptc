@@ -4702,6 +4702,10 @@ export function collectClassShapeInner(
           !lowerer.prototypeMethodAccesses.has(member.name.text) &&
           inst === undefined &&
           decl.typeParameters === undefined &&
+          // An emitter `on` override is an ordinary method the spoke leaves
+          // to the class: implicit-any monomorphization would keep it off the
+          // vtable, so direct subclass calls would bypass it.
+          !(member.name.text === "on" && emitterRooted(lowerer, base)) &&
           !fields.has(member.name.text) &&
           !lowerer.findMethodOn(base, member.name.text) &&
           !findGenericMethodOn(lowerer, base, member.name.text)

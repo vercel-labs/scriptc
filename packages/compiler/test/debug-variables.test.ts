@@ -29,6 +29,7 @@ test.runIf(process.platform === "darwin")(
           outPath,
           backend: "llvm",
           optimization: "dev",
+          debugInfo: "full",
           sanitize,
         });
         expect(result.ok, !result.ok ? JSON.stringify(result.diagnostics) : "").toBe(true);

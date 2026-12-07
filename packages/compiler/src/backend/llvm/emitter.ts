@@ -656,6 +656,10 @@ export interface LlvmTargetOptions {
   timing?: CompilationTiming;
   /** Exact frontend sources for dev-build locations and variable metadata. */
   debugSources?: ReadonlyMap<string, string>;
+  /** How much a dev build's debug info describes: line tables only (the
+   * default) or local variables and types too. Ignored without
+   * `debugSources`. */
+  debugInfo?: "full" | "line-tables";
   /** Receives the module's runtime features (moduleRuntimeFeatures), which
    * the emission computes in one walk. A host that needs the same answer
    * passes this instead of walking the module again. */
@@ -2720,6 +2724,7 @@ export class LlEmitter {
             mod.unions,
             this.nullableUnions.armTypes(),
             options.sourcePathMap,
+            options.debugInfo !== "line-tables",
           );
     this.constantNumericTables = findConstantNumericTables(mod);
     this.staticArrayTables = findStaticArrayTables(mod);

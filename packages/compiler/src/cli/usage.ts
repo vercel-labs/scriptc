@@ -31,6 +31,7 @@ export const CLI_OPTIONS = {
   range: { type: "string" },
   "dry-run": { type: "boolean", default: false },
   "keep-llvm": { type: "boolean", default: true },
+  debug: { type: "string" },
   "emit-ir": { type: "boolean", default: false },
   "emit-lowered": { type: "string" },
   "from-lowered": { type: "string" },
@@ -367,6 +368,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
     entries: [
       { term: "--keep-llvm", help: ["keep generated LLVM IR beside the executable (default)"] },
       { term: "--no-keep-llvm", help: ["delete generated LLVM IR after compiling"] },
+    ],
+  },
+  debug: {
+    entries: [
+      {
+        term: "--debug <mode>",
+        help: [
+          "debug info in dev builds: line-tables (default) keeps",
+          "source lines for breakpoints and stepping; full adds",
+          "local variables and types for debugger inspection",
+        ],
+      },
     ],
   },
   "emit-ir": {
@@ -726,6 +739,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "backend",
   "optimization",
   "strip",
+  "debug",
   "static",
   "windows-subsystem",
   "detached-exit",

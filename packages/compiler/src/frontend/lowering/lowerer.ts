@@ -287,7 +287,7 @@ import {
 import { presentAtUse, reassignedBindings } from "./runtime-optional-guards.js";
 import { NarrowingStability, widenedReceiver } from "./narrowing-stability.js";
 import { ArrayElementStates } from "./runtime-optional-elements.js";
-import { bindingMayBeCapture, callReturnsCaptureArray } from "./call-returns.js";
+import { createCaptureReturns } from "./call-returns.js";
 import { indexReadInBounds } from "./runtime-optional-bounds.js";
 import { ArrayOwnership } from "./runtime-optional-ownership.js";
 import { RecordFlowClasses } from "./runtime-optional-records.js";
@@ -14994,6 +14994,13 @@ export class Lowerer {
         separatorMayCapture(separator)
       );
     };
+    // One analysis for the program: a callee reached through many paths with
+    // the same argument shape is analysed once, and its work is capped.
+    const captureReturns = createCaptureReturns(
+      (ident) => this.resolveValueSymbol(ident),
+      (node) => this.checker.getSymbolAtLocation(node),
+      buildsCaptureArray,
+    );
     const elementStates = new ArrayElementStates({
       isDynamicArray: (node) => {
         const type = typeOrNull(node);
@@ -15010,24 +15017,11 @@ export class Lowerer {
       // or a later assignment) keeps the unmatched capture groups'
       // possible-undefined elements; unrelated arrays do not.
       bindingMayBeCapture: (node) =>
-        ts.isIdentifier(node)
-          ? bindingMayBeCapture(
-              (ident) => this.resolveValueSymbol(ident),
-              (node) => this.checker.getSymbolAtLocation(node),
-              buildsCaptureArray,
-              node,
-            )
-          : false,
+        ts.isIdentifier(node) ? captureReturns.bindingMayBeCapture(node) : false,
       // A function the program declares whose return expressions can carry
       // a regex match array: its result keeps the unmatched capture groups'
       // possible-undefined elements at the call site.
-      callReturnsCaptureArray: (call) =>
-        callReturnsCaptureArray(
-          (ident) => this.resolveValueSymbol(ident),
-          (node) => this.checker.getSymbolAtLocation(node),
-          buildsCaptureArray,
-          call,
-        ),
+      callReturnsCaptureArray: (call) => captureReturns.callReturnsCaptureArray(call),
       regexMatchArray: regexMatchArrayOf,
       regexSeparatorMayCapture: separatorMayCapture,
       parameterOf: (node) => {

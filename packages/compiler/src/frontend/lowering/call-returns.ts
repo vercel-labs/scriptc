@@ -42,6 +42,29 @@ interface Environment {
 
 const byFunction = new WeakMap<ts.Node, readonly ts.Expression[]>();
 
+/** The most analysis steps one program's capture queries may take before the
+ * walk answers "may be a capture array". An unmodelled write could have
+ * stored one, so a capped answer only widens the checks a program keeps. */
+const MAX_ANALYSIS_STEPS = 200_000;
+
+/** One program's capture-return analysis. */
+export interface CaptureReturnsAnalyzer {
+  /** Whether the call's result can be a regex match array. */
+  callReturnsCaptureArray(call: ts.CallExpression | ts.NewExpression): boolean;
+  /** Whether the binding `ident` names can hold a regex match array. */
+  bindingMayBeCapture(ident: ts.Identifier): boolean;
+}
+
+/** Builds the analysis a program shares across its queries: a callee reached
+ * through many paths with the same argument shape is analysed once. */
+export function createCaptureReturns(
+  resolve: Resolve,
+  symbolAt: SymbolAt,
+  isCaptureArray: IsCaptureArray,
+): CaptureReturnsAnalyzer {
+  return new CaptureReturns(resolve, symbolAt, isCaptureArray);
+}
+
 /** Whether the call's result can be a regex match array. `resolve` reads an
  * identifier's value symbol, `symbolAt` any node's symbol (a method name),
  * and `isCaptureArray` tells whether an expression itself builds one (a
@@ -54,11 +77,7 @@ export function callReturnsCaptureArray(
 ): boolean {
   // A constructor builds its instance; it returns no array value here.
   if (!ts.isCallExpression(call)) return false;
-  return new CaptureReturns(resolve, symbolAt, isCaptureArray).callReturnsCapture(
-    call,
-    null,
-    new Set(),
-  );
+  return createCaptureReturns(resolve, symbolAt, isCaptureArray).callReturnsCaptureArray(call);
 }
 
 /** Whether the local binding `ident` names can hold a regex match array:
@@ -70,11 +89,7 @@ export function bindingMayBeCapture(
   isCaptureArray: IsCaptureArray,
   ident: ts.Identifier,
 ): boolean {
-  return new CaptureReturns(resolve, symbolAt, isCaptureArray).valueMayBeCapture(
-    ident,
-    null,
-    new Set(),
-  );
+  return createCaptureReturns(resolve, symbolAt, isCaptureArray).bindingMayBeCapture(ident);
 }
 
 class CaptureReturns {
@@ -84,13 +99,83 @@ class CaptureReturns {
     private readonly isCaptureArray: IsCaptureArray,
   ) {}
 
-  callReturnsCapture(
-    call: ts.CallExpression,
-    env: Environment | null,
-    visited: Set<ts.Node>,
-  ): boolean {
+  /** (callee, argument shape) pairs a query already found a capture in. A
+   * positive answer does not depend on the path that found it, so later
+   * calls with the same arguments reuse it. */
+  private readonly carried = new Set<string>();
+  private readonly environmentShapes = new WeakMap<Environment, string>();
+  private readonly nodeIds = new WeakMap<ts.Node, number>();
+  private readonly symbolIds = new WeakMap<ts.Symbol, number>();
+  private nextNodeId = 1;
+  private nextSymbolId = 1;
+  /** Analysis steps left before the walk answers conservatively. */
+  private stepsLeft = MAX_ANALYSIS_STEPS;
+
+  callReturnsCaptureArray(call: ts.CallExpression | ts.NewExpression): boolean {
     if (!ts.isCallExpression(call)) return false;
-    return this.callLikeReturnsCapture(call, env, visited);
+    return this.callLikeReturnsCapture(call, null, new Set());
+  }
+
+  bindingMayBeCapture(ident: ts.Identifier): boolean {
+    return this.valueMayBeCapture(ident, null, new Set());
+  }
+
+  /** Spends one analysis step; true once the budget is exhausted. */
+  private overBudget(): boolean {
+    if (this.stepsLeft > 0) {
+      this.stepsLeft--;
+      return false;
+    }
+    return true;
+  }
+
+  /** The callee's arguments as the values they name: a parameter substitutes
+   * the argument the caller passed, an identifier is the binding it names
+   * (so the same argument at two call sites has one shape), and any other
+   * expression is the node itself. */
+  private argumentShape(expression: ts.Expression, env: Environment | null): string {
+    const e = withoutTypeWrappers(expression);
+    if (ts.isIdentifier(e)) {
+      const symbol = this.resolve(e);
+      if (symbol === null || symbol === undefined) return `?n${this.nodeId(e)}`;
+      const bound = env?.arguments.get(symbol);
+      if (bound !== undefined)
+        return `${this.argumentShape(bound.expression, bound.env)}@${this.shapeOf(bound.env)}`;
+      return `s${this.symbolId(symbol)}`;
+    }
+    return `n${this.nodeId(e)}`;
+  }
+
+  /** The shape of one call's bindings: parameter symbol to argument shape. */
+  private shapeOf(env: Environment | null): string {
+    if (env === null || env.arguments.size === 0) return "";
+    const cached = this.environmentShapes.get(env);
+    if (cached !== undefined) return cached;
+    const parts: string[] = [];
+    for (const [symbol, bound] of env.arguments)
+      parts.push(`${this.symbolId(symbol)}=${this.argumentShape(bound.expression, bound.env)}`);
+    parts.sort();
+    const shape = parts.join(",");
+    this.environmentShapes.set(env, shape);
+    return shape;
+  }
+
+  private nodeId(node: ts.Node): number {
+    let id = this.nodeIds.get(node);
+    if (id === undefined) {
+      id = this.nextNodeId++;
+      this.nodeIds.set(node, id);
+    }
+    return id;
+  }
+
+  private symbolId(symbol: ts.Symbol): number {
+    let id = this.symbolIds.get(symbol);
+    if (id === undefined) {
+      id = this.nextSymbolId++;
+      this.symbolIds.set(symbol, id);
+    }
+    return id;
   }
 
   /** A call or construction: every function it can reach, with the call's
@@ -109,6 +194,7 @@ class CaptureReturns {
   }
 
   valueMayBeCapture(node: ts.Expression, env: Environment | null, visited: Set<ts.Node>): boolean {
+    if (this.overBudget()) return true;
     const e = withoutTypeWrappers(node);
     if (this.isCaptureArray(e)) return true;
     if (ts.isConditionalExpression(e))
@@ -160,9 +246,16 @@ class CaptureReturns {
     env: Environment | null,
     visited: Set<ts.Node>,
   ): boolean {
+    if (this.overBudget()) return true;
+    const key = `${this.nodeId(fn)}@${this.shapeOf(env)}`;
+    if (this.carried.has(key)) return true;
     if (visited.has(fn)) return false;
     visited.add(fn);
-    return returnExpressions(fn).some((value) => this.valueMayBeCapture(value, env, visited));
+    const result = returnExpressions(fn).some((value) =>
+      this.valueMayBeCapture(value, env, visited),
+    );
+    if (result) this.carried.add(key);
+    return result;
   }
 
   /** The function values `expression` can name. `unknown` when a binding can

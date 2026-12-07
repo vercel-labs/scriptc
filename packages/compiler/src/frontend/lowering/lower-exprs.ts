@@ -745,11 +745,17 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
         const armed = withNull === null ? null : (lowerer.withUndefinedArmOf(withNull) ?? withNull);
         return armed !== null ? lowerer.coerceToExpected(inner, armed) : inner;
       }
-      if (asserted !== null && numericAssertionType(lowerer, asserted))
-        // ToNumber with the missing key answered as NaN on the inline fast
-        // path (js.toNumberOrNaN), so the read stays unboxed: a present
+      if (
+        asserted !== null &&
+        numericAssertionType(lowerer, asserted) &&
+        numericDictionaryReadConsumer(lowerer, expr)
+      )
+        // A numeric consumer (arithmetic, Math.*, a number-typed parameter)
+        // gets ToNumber with the missing key answered as NaN on the inline
+        // fast path (js.toNumberOrNaN), so the read stays unboxed: a present
         // number unboxes in place, `undefined` is NaN and `null` is 0,
-        // exactly what the arithmetic computes.
+        // exactly what the arithmetic computes. Every other consumer keeps
+        // the runtime value; a string slot must never receive a NaN.
         return { kind: "libCall", fn: "dyn.toNumberOrNaN", args: [inner], type: F64, loc };
       return inner;
     }
@@ -769,10 +775,17 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     ) {
       if (assertedDictionaryReadUse(lowerer, expr) === "raw") return inner;
       const asserted = lowerer.mapTypeOf(lowerer.typeOf(expr));
-      if (asserted !== null && numericAssertionType(lowerer, asserted)) {
+      if (
+        asserted !== null &&
+        numericAssertionType(lowerer, asserted) &&
+        numericDictionaryReadConsumer(lowerer, expr)
+      ) {
         const numeric = lowerPrimitiveUnionNumber(lowerer, inner, expr, loc);
         if (numeric !== null) return numeric;
       }
+      // Any other slot (a string, object or boolean parameter) keeps the
+      // union: its own coercion runs the checked extraction, so a string
+      // slot never receives a NaN.
       return inner;
     }
     if (inner.type.kind === "union") {
@@ -2211,6 +2224,25 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
       return "raw";
   }
   return "number";
+}
+
+/** Whether the consumer of an asserted dictionary read applies a numeric
+ * conversion itself: arithmetic and the numeric unary operators, Math.*
+ * calls, or a parameter typed exactly number. A call argument in any other
+ * slot — a string, object or boolean parameter, or a number | undefined
+ * parameter that can hold the absence — keeps the read's union so the
+ * slot's own coercion runs, as it did before the direct lowering; a string
+ * slot must never receive a NaN and a slot that can hold undefined keeps
+ * it. */
+function numericDictionaryReadConsumer(lowerer: Lowerer, expr: ts.NonNullExpression): boolean {
+  if (convertingUseOf(lowerer, expr) === "number") return true;
+  let outer: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(outer)) return false;
+  const contextual = lowerer.checker.getContextualType(outer);
+  if (contextual === undefined) return false;
+  return lowerer.mapTypeOf(contextual)?.kind === "f64";
 }
 
 export function convertingUseOf(

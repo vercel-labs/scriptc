@@ -453,9 +453,14 @@ export function completeArgs(
         // non-null asserted dictionary read widened into an undefined-bearing
         // union — computes NaN, as `undefined + n` does, instead of trapping
         // at the parameter slot. 0.5.1 and pre-#4946 builds behaved this way.
-        const value = lowerer.lowerExpr(arg);
+        // The argument lowers EXACTLY ONCE: the ToNumber treatment is decided
+        // from the lowered value's type, never by re-lowering through
+        // lowerExprExpecting (a second pass would duplicate side effects and
+        // hidden locals, doubling the work of nested numeric calls level by
+        // level).
+        const value = lowerer.lowerExprBeforeSlotCoercion(arg, shape.type);
         const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
-        if (converted !== null) return converted;
+        return converted ?? lowerer.coerceExistingInto(arg, value, shape.type);
       }
       return lowerer.lowerExprExpecting(arg, shape.type);
     }

@@ -23179,6 +23179,28 @@ export class Lowerer {
   /** Lower for a known destination, then apply ordinary value coercion.
    * Fresh arrays and records use the destination layout directly. */
   lowerExprExpecting(node: ts.Expression, expected: IrType | undefined): IrExpr {
+    return this.lowerExprExpectingInternal(node, expected, true);
+  }
+
+  /** `lowerExprExpecting` without its final conversion into the slot: every
+   * destination-directed construction still runs for `expected`, but the
+   * returned value is not coerced into it. A caller that applies its own
+   * conversion — the `%number.scalar` ToNumber of an undefined-bearing union
+   * in a number-typed parameter slot — lowers the argument exactly once this
+   * way, then decides from the value's type and finishes with
+   * `coerceExistingInto`. Lowering the same argument twice would duplicate
+   * side effects and declare the same hidden locals twice, so nested numeric
+   * calls around a side-effecting operand would double their work at every
+   * level. */
+  lowerExprBeforeSlotCoercion(node: ts.Expression, expected: IrType | undefined): IrExpr {
+    return this.lowerExprExpectingInternal(node, expected, false);
+  }
+
+  private lowerExprExpectingInternal(
+    node: ts.Expression,
+    expected: IrType | undefined,
+    coerceSlot: boolean,
+  ): IrExpr {
     // These wrappers do not change the value or its inferred type. Keep a
     // fresh literal visible to destination-directed construction. Assertions
     // retain their own checked conversion and must not be erased here.
@@ -23370,7 +23392,7 @@ export class Lowerer {
       }
     }
     const e = this.lowerAtSlot(node, expected);
-    return expected ? this.coerceExistingInto(node, e, expected) : e;
+    return coerceSlot && expected ? this.coerceExistingInto(node, e, expected) : e;
   }
 
   /** lowerExpr for a value whose destination has type `expected`, before

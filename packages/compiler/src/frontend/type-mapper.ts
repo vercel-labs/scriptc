@@ -2420,6 +2420,16 @@ export interface TypeMapperCtx {
    * and static types name the compiled class rather than a structural
    * copy. */
   classTwinDeclaration?: (decl: ts.ClassLikeDeclaration) => ts.ClassLikeDeclaration | null;
+  /** A JavaScript parameter whose storage is checked-dynamic because a
+   * caller through a project declaration passed a value its documented
+   * type does not accept (analyzeDeclarationTwinCallArguments): a function
+   * type that names the parameter maps the slot as the checked-dynamic
+   * value the implementation takes. */
+  widenedParameter?: (symbol: ts.Symbol) => boolean;
+  /** A JavaScript function whose result follows a widened parameter
+   * (`return value.missing`): the mapped result is the checked-dynamic
+   * value the body answers. */
+  widenedResult?: (decl: ts.Node | undefined) => boolean;
   /** MIXIN instance INTERSECTIONS (`Tagged.C & Derived` — values built
    * through a mixin result): resolved by chain structure to the unique
    * pinned instantiation they describe; null when ambiguous or when no
@@ -8954,6 +8964,10 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
       ts.isParameter(decl) &&
       (decl.questionToken !== undefined || decl.initializer !== undefined);
     let pt = mapType(checker.getTypeOfSymbol(p), ctx);
+    // A JavaScript parameter a project declaration's callers widened to
+    // follow the value they pass (analyzeDeclarationTwinCallArguments): the
+    // compiled slot is checked-dynamic, so the function TYPE names it too.
+    if (pt !== null && ctx.widenedParameter !== undefined && ctx.widenedParameter(p)) pt = DYN;
     // A parameter a TypeScript program types `any` takes whatever the
     // caller passes: the checked-dynamic slot, as an `any`-typed binding
     // already is (dynFallbackType). This holds in every declaration world
@@ -9183,6 +9197,7 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
   // with a rest parameter, a live object) is the checked-dynamic value the
   // call converts, as the erased instance's own result already is.
   if (!ret && ctx.erasingSignature === sig) ret = DYN;
+  if (ret && ctx.widenedResult !== undefined && ctx.widenedResult(sigDecl)) ret = DYN;
   if (!ret) return null;
   return typedRest
     ? { kind: "func", params, ret, rest: true, restAbi: "typed" }

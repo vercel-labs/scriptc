@@ -852,12 +852,29 @@ function hasStaticModifier(node: ts.Node): boolean {
 }
 
 /** The function a value node implements when it is a function declaration,
- * an arrow or function expression, or a class expression. */
-function functionImplementationOf(node: ts.Node | undefined): ts.SignatureDeclaration | null {
+ * an arrow or function expression, or a class expression. A binding
+ * initialized by a call that returns a function (`const open = factory()`)
+ * implements the returned closure, whose declaration the call's type names. */
+function functionImplementationOf(
+  node: ts.Node | undefined,
+  checker?: ts.TypeChecker,
+): ts.SignatureDeclaration | null {
   if (node === undefined) return null;
   if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.body !== undefined)
     return node;
   if (ts.isFunctionDeclaration(node) && node.body !== undefined) return node;
+  if (checker !== undefined && (ts.isCallExpression(node) || ts.isNewExpression(node))) {
+    const returned = checker.getTypeAtLocation(node);
+    for (const signature of checker.getCallSignatures(returned)) {
+      const declaration = signature.declaration;
+      if (
+        declaration !== undefined &&
+        (ts.isArrowFunction(declaration) || ts.isFunctionExpression(declaration)) &&
+        declaration.body !== undefined
+      )
+        return declaration;
+    }
+  }
   return null;
 }
 
@@ -964,6 +981,7 @@ function implementationForExport(
   value: ts.Node | undefined,
   member: string | null,
   memberStatic: boolean,
+  checker?: ts.TypeChecker,
 ): ts.SignatureDeclaration | null {
   if (value === undefined) return null;
   if (ts.isClassDeclaration(value) || ts.isClassExpression(value)) {
@@ -988,11 +1006,14 @@ function implementationForExport(
       )
         return classMember;
       if (ts.isPropertyDeclaration(classMember))
-        return functionImplementationOf(classMember.initializer as ts.Expression | undefined);
+        return functionImplementationOf(
+          classMember.initializer as ts.Expression | undefined,
+          checker,
+        );
     }
     return null;
   }
-  return member === null ? functionImplementationOf(value) : null;
+  return member === null ? functionImplementationOf(value, checker) : null;
 }
 
 /** The exported names a runtime module may implement a declaration under, in
@@ -1142,11 +1163,13 @@ function jsImplementationOf(
     program.getSourceFile(siblingPath) ?? files?.find((file) => file.fileName === siblingPath);
   if (runtime === undefined || runtime.isDeclarationFile) return undefined;
   const exported = runtimeExportTable(runtime);
+  const checker = program.getTypeChecker();
   for (const name of target.exports) {
     const implementation = implementationForExport(
       exported.get(name),
       target.member,
       target.memberStatic,
+      checker,
     );
     if (implementation !== null) return implementation;
   }

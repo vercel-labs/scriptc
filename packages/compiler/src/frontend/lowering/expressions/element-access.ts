@@ -54,6 +54,7 @@ import {
   withModuleClassReceiverLoad,
 } from "../lower-node-module.js";
 import { lowerModuleNamespaceElement } from "../module-namespace-elements.js";
+import { exactGlobalObjectMember, nodeGlobalObjectOf } from "../node-value-reads.js";
 import { type CompoundOp, stdlibGlobalNameOf } from "../surfaces.js";
 import { globalSymbolKey } from "./global-symbols.js";
 import {
@@ -602,6 +603,25 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         loc: locOf(expr),
       };
       return lowerer.maybeNarrow(get, expr);
+    }
+  }
+  // A constant-key member read of a Node global object in a JavaScript
+  // source answers what the exact global-member table has (`process.type` is
+  // undefined, `process["debugPort"]` is 9229). The object is always
+  // defined, so the optional step of `process?.["type"]` cannot
+  // short-circuit. A member the table does not answer exactly falls through
+  // to the ordinary member read below, so a function the receiver object
+  // carries at run time (`crypto.subtle["digest"]`) is that function rather
+  // than a refusing value.
+  if (
+    (expr.questionDotToken === undefined || lowerer.chainHandled.has(expr)) &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr))
+  ) {
+    const object = nodeGlobalObjectOf(lowerer, expr.expression);
+    const key = lowerer.foldedStringKeyOf(expr.argumentExpression);
+    if (object !== null && key !== null) {
+      const value = exactGlobalObjectMember(lowerer, object, key, expr, locOf(expr));
+      if (value !== null) return value;
     }
   }
   // Expando function members in element clothing (`foo[strMem]`,

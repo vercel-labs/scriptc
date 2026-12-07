@@ -71,21 +71,26 @@ test("every diagnostic carries a category and a hint", () => {
 test("an untyped-code hint keeps every named function in the structured envelope", () => {
   const source = "function hot(x: any) {}\n";
   const sources = new Map([["/src/main.ts", source]]);
-  const hint: ScrDiagnostic = diag("SC6101", "1 function that likely runs often uses untyped values", 0, {
-    severity: "warning",
-    dynamicTier: {
-      entries: [
-        {
-          name: "hot",
-          where: "main.ts:1",
-          loc: { file: "/src/main.ts", start: 0, end: 3 },
-          cause: null,
-          hot: "loop",
-        },
-      ],
-      packages: [{ name: "left-pad", functions: 2 }],
+  const hint: ScrDiagnostic = diag(
+    "SC6101",
+    "1 function that likely runs often uses untyped values",
+    0,
+    {
+      severity: "warning",
+      dynamicTier: {
+        entries: [
+          {
+            name: "hot",
+            where: "main.ts:1",
+            loc: { file: "/src/main.ts", start: 0, end: 3 },
+            cause: null,
+            hot: "loop",
+          },
+        ],
+        packages: [{ name: "left-pad", functions: 2 }],
+      },
     },
-  });
+  );
   const envelope = buildEnvelope({
     compilerVersion: "0.0.0",
     entry: "/src/main.ts",

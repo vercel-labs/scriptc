@@ -17,7 +17,6 @@
 import { readFileSync } from "node:fs";
 import { isTypePatchCode, type ScrDiagnostic } from "./diagnostic.js";
 import { entryDetail, isPerformanceCode } from "./dynamic-tier.js";
-import type { DynamicTierEntry, DynamicTierPackageCount } from "./dynamic-tier.js";
 import type { WasmModuleReport } from "../wasm/discover.js";
 
 export const DIAGNOSTICS_SCHEMA = "scriptc-diagnostics";
@@ -536,7 +535,10 @@ export function locateDiagnostic(
                 detail: entryDetail(entry),
               };
             }),
-            packages: diag.dynamicTier.packages.map((pkg) => ({ name: pkg.name, functions: pkg.functions })),
+            packages: diag.dynamicTier.packages.map((pkg) => ({
+              name: pkg.name,
+              functions: pkg.functions,
+            })),
           },
         }),
     ...(scope === "deferred" && diag.startup === true ? { startup: true as const } : {}),

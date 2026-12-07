@@ -51,6 +51,27 @@ const STRINGS = [
   "DEFAULT:@SECLEVEL=3",
   "DEFAULT:@SECLEVEL=4",
   "DEFAULT:@SECLEVEL=5",
+  "AES128-SHA:DEFAULT",
+  "DEFAULT:DEFAULT",
+  "HIGH:DEFAULT",
+  "AES128-SHA:ALL",
+  "ALL:AES128-SHA",
+  "AES128-SHA:HIGH",
+  "AES128-SHA:COMPLEMENTOFDEFAULT",
+  "DEFAULTX",
+];
+
+/* Strings OpenSSL refuses: a non-leading DEFAULT matches nothing, and a
+ * malformed directive is an invalid command. */
+const ERRORS: readonly (readonly [string, string])[] = [
+  ["!AES128-SHA:DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
+  [":DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["!DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["+DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["DEFAULT:!@SECLEVEL=5", "ERR_SSL_INVALID_COMMAND"],
+  ["DEFAULT:@SECLEVEL=01", "ERR_SSL_INVALID_COMMAND"],
+  ["DEFAULT:@SECLEVEL=10", "ERR_SSL_INVALID_COMMAND"],
+  ["DEFAULT:@SECLEVEL=5x", "ERR_SSL_INVALID_COMMAND"],
 ];
 
 test.skipIf(
@@ -100,12 +121,107 @@ test.skipIf(
           .filter((name) => known.has(name));
         expect(parsed, ciphers).toEqual(expected);
       }
-      for (const bad of ["DEFAULT:@SECLEVEL=9", "DEFAULT:@FOO", "DEFAULT:@SECLEVEL=x"]) {
+      for (const [bad, code] of ERRORS) {
         const { stdout } = await exec(bin, [bad]);
-        expect(stdout.trim(), bad).toBe("error ERR_SSL_INVALID_COMMAND");
+        expect(stdout.trim(), bad).toBe(`error ${code}`);
+        // OpenSSL's own command refuses the same string.
+        await expect(exec("openssl", ["ciphers", "-s", "-v", bad])).rejects.toBeTruthy();
       }
       const secLevel = await exec(bin, ["DEFAULT:AES128-SHA:@SECLEVEL=2"]);
       expect(secLevel.stdout.split("\n")[0]).toBe("level 2");
+      /* The certificate and group policy an @SECLEVEL request installs:
+       * OpenSSL's 80/112/128/192/256-bit floors map to RSA 1024/2048/3072/
+       * 7680/15360, to the hashes whose digest meets the floor, and to the
+       * named groups whose strength meets it. */
+      const policies = [
+        {
+          level: 0,
+          rsa: 0,
+          sha1: 1,
+          sha256: 1,
+          sha384: 1,
+          sha512: 1,
+          x25519: 0,
+          p256: 0,
+          p384: 0,
+          p521: 0,
+        },
+        {
+          level: 1,
+          rsa: 1024,
+          sha1: 0,
+          sha256: 1,
+          sha384: 1,
+          sha512: 1,
+          x25519: 0,
+          p256: 0,
+          p384: 0,
+          p521: 0,
+        },
+        {
+          level: 2,
+          rsa: 2048,
+          sha1: 0,
+          sha256: 1,
+          sha384: 1,
+          sha512: 1,
+          x25519: 0,
+          p256: 0,
+          p384: 0,
+          p521: 0,
+        },
+        {
+          level: 3,
+          rsa: 3072,
+          sha1: 0,
+          sha256: 1,
+          sha384: 1,
+          sha512: 1,
+          x25519: 1,
+          p256: 1,
+          p384: 1,
+          p521: 1,
+        },
+        {
+          level: 4,
+          rsa: 7680,
+          sha1: 0,
+          sha256: 0,
+          sha384: 1,
+          sha512: 1,
+          x25519: 0,
+          p256: 0,
+          p384: 1,
+          p521: 1,
+        },
+        {
+          level: 5,
+          rsa: 15360,
+          sha1: 0,
+          sha256: 0,
+          sha384: 0,
+          sha512: 1,
+          x25519: 0,
+          p256: 0,
+          p384: 0,
+          p521: 1,
+        },
+      ];
+      for (const policy of policies) {
+        const { stdout } = await exec(bin, ["--policy", String(policy.level)]);
+        const value = (name: string): number =>
+          Number(new RegExp(`^${name} (\\d+)$`, "m").exec(stdout)![1]);
+        expect(value("rsa_min"), `level ${policy.level} rsa`).toBe(policy.rsa);
+        for (const md of ["sha1", "sha256", "sha384", "sha512"] as const)
+          expect(value(`md ${md}`), `level ${policy.level} ${md}`).toBe(policy[md]);
+        for (const [group, key] of [
+          ["x25519", "x25519"],
+          ["secp256r1", "p256"],
+          ["secp384r1", "p384"],
+          ["secp521r1", "p521"],
+        ] as const)
+          expect(value(`group ${group}`), `level ${policy.level} ${group}`).toBe(policy[key]);
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

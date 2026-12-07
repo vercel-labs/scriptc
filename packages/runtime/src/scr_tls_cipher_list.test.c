@@ -12,6 +12,7 @@
 
 #include <mbedtls/ssl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 const mbedtls_ssl_ciphersuite_t *mbedtls_ssl_ciphersuite_from_string(const char *name) {
@@ -19,7 +20,21 @@ const mbedtls_ssl_ciphersuite_t *mbedtls_ssl_ciphersuite_from_string(const char 
   return NULL;
 }
 
+/* The real profile lives in the mbedtls library, which this test does not
+ * link. Level 0 takes its curve and public-key sets from it. */
+const mbedtls_x509_crt_profile mbedtls_x509_crt_profile_default = {
+  MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA256) | MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA384) |
+    MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA512),
+  0xFFFFFFF,
+  MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP256R1) |
+    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP384R1) |
+    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP521R1),
+  0,
+};
+
 bool scr_tls_cipher_list_test(const char *text, size_t len, int **ids, size_t *n, int *level);
+void scr_tls_level_policy_test(int level, mbedtls_x509_crt_profile *profile,
+                               const uint16_t **groups);
 
 static const struct {
   int id;
@@ -41,8 +56,32 @@ static const struct {
   {MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA, "AES128-SHA"},
 };
 
+static bool has_md(uint32_t mds, int id) { return (mds & MBEDTLS_X509_ID_FLAG(id)) != 0; }
+static bool has_group(const uint16_t *groups, uint16_t id) {
+  if (groups == NULL) return false;
+  for (size_t i = 0; groups[i] != 0; i++)
+    if (groups[i] == id) return true;
+  return false;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
+  if (strcmp(argv[1], "--policy") == 0 && argc >= 3) {
+    mbedtls_x509_crt_profile profile;
+    const uint16_t *groups = NULL;
+    scr_tls_level_policy_test(atoi(argv[2]), &profile, &groups);
+    printf("rsa_min %u\n", (unsigned)profile.rsa_min_bitlen);
+    printf("md sha1 %d\n", has_md(profile.allowed_mds, MBEDTLS_MD_SHA1));
+    printf("md sha256 %d\n", has_md(profile.allowed_mds, MBEDTLS_MD_SHA256));
+    printf("md sha384 %d\n", has_md(profile.allowed_mds, MBEDTLS_MD_SHA384));
+    printf("md sha512 %d\n", has_md(profile.allowed_mds, MBEDTLS_MD_SHA512));
+    printf("group x25519 %d\n", has_group(groups, MBEDTLS_SSL_IANA_TLS_GROUP_X25519));
+    printf("group secp256r1 %d\n", has_group(groups, MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1));
+    printf("group secp384r1 %d\n", has_group(groups, MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1));
+    printf("group secp521r1 %d\n", has_group(groups, MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1));
+    printf("group x448 %d\n", has_group(groups, MBEDTLS_SSL_IANA_TLS_GROUP_X448));
+    return 0;
+  }
   int *ids = NULL;
   size_t n = 0;
   int level = -1;

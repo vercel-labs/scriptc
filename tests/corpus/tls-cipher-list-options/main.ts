@@ -24,6 +24,14 @@ const table: string[] = [
   "DEFAULT:@FOO",
   "ALL",
   "HIGH:!aRSA",
+  "AES128-SHA:DEFAULT",
+  "!AES128-SHA:DEFAULT",
+  "AES128-SHA:ALL",
+  "DEFAULT:AES128-SHA",
+  "AES128-SHA:COMPLEMENTOFDEFAULT",
+  "DEFAULT:!@SECLEVEL=5",
+  "DEFAULT:@SECLEVEL=01",
+  "DEFAULTX",
 ];
 for (const ciphers of table) {
   try {

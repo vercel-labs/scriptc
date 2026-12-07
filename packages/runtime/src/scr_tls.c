@@ -946,6 +946,9 @@ typedef struct ScrTlsCli {
   /* tls.connect's ciphers option as mbedTLS ciphersuite ids, 0-terminated
    * (owned; the config keeps the pointer): NULL keeps the engine defaults. */
   int *ciphers;
+  /* The certificate verification profile an @SECLEVEL request installs on
+   * the config (the config keeps the pointer). */
+  mbedtls_x509_crt_profile cert_profile;
   /* No TLS version is in the configured range: the handshake fails as
    * soon as it starts (Node's ERR_SSL_NO_PROTOCOLS_AVAILABLE). */
   bool no_protocols;
@@ -1562,30 +1565,30 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
         size_t seg_end = seg;
         while (seg_end < token_len && token[seg_end] != ' ' && token[seg_end] != ',') seg_end++;
         size_t first = seg, last = seg_end;
+        bool leading = at == 0 && seg == 0;
         char op = 0;
         if (first < last && (token[first] == '!' || token[first] == '-' || token[first] == '+'))
           op = token[first++];
         if (first < last && token[first] == '@') {
+          if (op != 0) {
+            free(ids);
+            free(banned);
+            return scr_tls_cipher_invalid_command();
+          }
           const char *directive = token + first + 1;
           size_t directive_len = last - first - 1;
           if (directive_len == sizeof "STRENGTH" - 1 &&
               memcmp(directive, "STRENGTH", sizeof "STRENGTH" - 1) == 0) {
             scr_tls_cipher_sort_strength(ids, n);
-          } else if (directive_len > sizeof "SECLEVEL=" - 1 &&
+          } else if (directive_len == sizeof "SECLEVEL=" - 1 + 1 &&
                      memcmp(directive, "SECLEVEL=", sizeof "SECLEVEL=" - 1) == 0) {
-            int level = 0;
-            bool valid = true;
-            for (size_t i = sizeof "SECLEVEL=" - 1; i < directive_len; i++) {
-              if (directive[i] < '0' || directive[i] > '9') valid = false;
-              else level = level * 10 + (directive[i] - '0');
-              if (level > 5) valid = false;
-            }
-            if (!valid) {
+            char digit = directive[sizeof "SECLEVEL=" - 1];
+            if (digit < '0' || digit > '5') {
               free(ids);
               free(banned);
               return scr_tls_cipher_invalid_command();
             }
-            *out_level = level;
+            *out_level = digit - '0';
           } else {
             free(ids);
             free(banned);
@@ -1596,7 +1599,19 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
           for (size_t i = first; i < last; i++) text[i - first] = token[i];
           text[last - first] = '\0';
           ScrTlsCipherClassFn covers = scr_tls_cipher_class(text);
-          if (op == 0 && scr_tls_cipher_keyword_adds(text)) {
+          bool default_alias = last - first >= (int)(sizeof "DEFAULT" - 1) &&
+                               memcmp(text, "DEFAULT", sizeof "DEFAULT" - 1) == 0;
+          if (op == 0 && default_alias) {
+            /* OpenSSL expands DEFAULT only as the whole string's first rule;
+             * a later DEFAULT is an unknown cipher name matching nothing. */
+            if (leading) {
+              adds_any = true;
+              added_named = true;
+              for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_ORDER / sizeof *SCR_TLS_CIPHER_ORDER;
+                   i++)
+                scr_tls_cipher_add(&ids, &n, &cap, SCR_TLS_CIPHER_ORDER[i], banned, nbanned);
+            }
+          } else if (op == 0 && scr_tls_cipher_keyword_adds(text)) {
             adds_any = true;
             added_named = true;
             for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_ORDER / sizeof *SCR_TLS_CIPHER_ORDER;
@@ -1740,6 +1755,96 @@ static bool scr_tls_cipher_parse_suites(const ScrStr *list, int **out, size_t *o
   return true;
 }
 
+/* OpenSSL's security levels over this engine's certificate and key
+ * exchange policy. The bit floors follow OpenSSL's ssl_security_default_callback:
+ * 80/112/128/192/256-bit security for levels 1..5, mapped to RSA key sizes
+ * 1024/2048/3072/7680/15360, to signature hashes whose digest strength meets
+ * the floor, and to named groups whose strength meets it. Level 0 accepts
+ * everything. */
+static void scr_tls_profile_for_level(int level, mbedtls_x509_crt_profile *profile) {
+  uint32_t mds = MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA224) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA256) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA384) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA512) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA3_256) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA3_384) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA3_512);
+  uint32_t curves = MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP256R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP384R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP521R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP256R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP384R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP512R1);
+  if (level <= 0) {
+    mds |= MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_MD5) | MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA1);
+    curves = mbedtls_x509_crt_profile_default.allowed_curves;
+  }
+  /* The public-key algorithm is not the level's constraint: key sizes,
+   * signature hashes and curves above carry the bit floors (EC keys are
+   * classified as ECKEY, ECDSA or ECKEY_DH depending on the certificate). */
+  profile->allowed_pks = 0xFFFFFFF;
+  if (level >= 3) mds &= ~MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA224);
+  if (level >= 4) {
+    mds &= ~MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA256);
+    curves = MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP384R1) |
+             MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP521R1) |
+             MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP384R1) |
+             MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP512R1);
+  }
+  if (level >= 5) {
+    mds &= ~MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA384);
+    curves = MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP521R1) |
+             MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP512R1);
+  }
+  profile->allowed_mds = mds;
+  profile->allowed_curves = curves;
+  profile->rsa_min_bitlen = level <= 0 ? 0 : level == 1 ? 1024 : level == 2 ? 2048
+                            : level == 3 ? 3072 : level == 4 ? 7680 : 15360;
+}
+
+/* The named groups a level offers: 128+-bit groups at level 3, 192+-bit at
+ * level 4 and 256-bit at level 5 (None of the finite-field groups meets
+ * level 5). */
+static const uint16_t SCR_TLS_GROUPS_L3[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_X25519,      MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,   MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_X448,        MBEDTLS_SSL_IANA_TLS_GROUP_BP256R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_BP384R1,     MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE3072,   MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE4096,
+  MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE6144,   MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192,
+  0,
+};
+static const uint16_t SCR_TLS_GROUPS_L4[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_X448,      MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1, MBEDTLS_SSL_IANA_TLS_GROUP_BP384R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1,   MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192,
+  0,
+};
+static const uint16_t SCR_TLS_GROUPS_L5[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1,
+  0,
+};
+
+/* Test entry for packages/runtime/src/scr_tls_cipher_list.test.c: the
+ * certificate profile and named groups an @SECLEVEL request installs. */
+void scr_tls_level_policy_test(int level, mbedtls_x509_crt_profile *profile,
+                               const uint16_t **groups) {
+  scr_tls_profile_for_level(level, profile);
+  *groups = level >= 5 ? SCR_TLS_GROUPS_L5 : level == 4 ? SCR_TLS_GROUPS_L4
+            : level == 3 ? SCR_TLS_GROUPS_L3
+                         : NULL;
+}
+
+static void scr_tls_apply_level(ScrTlsCli *c, int level) {
+  if (level < 0) return;
+  scr_tls_profile_for_level(level, &c->cert_profile);
+  mbedtls_ssl_conf_cert_profile(&c->conf, &c->cert_profile);
+  if (level >= 5) mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L5);
+  else if (level == 4) mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L4);
+  else if (level == 3) mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L3);
+}
+
 /* tls.connect's `ciphers`: its TLS_ tokens reach the TLS 1.3 setter and the
  * rest the TLS 1.2 list, as Node's processCiphers splits them. Node has no
  * `ciphersuites` option and ignores it entirely, so TLS 1.3 narrowing comes
@@ -1757,6 +1862,7 @@ static bool scr_tls_cli_apply_cipher_options(ScrTlsCli *c, const ScrStr *ciphers
     free(t12);
     return false;
   }
+  if (level >= 0) scr_tls_apply_level(c, level);
   if (!g12 && !g13) {
     free(t12);
     free(t13);

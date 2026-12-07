@@ -3,6 +3,7 @@ import { SANITIZER_FLAG } from "../backend/sanitizer-checks.js";
 import { compilationTiming } from "../timing.js";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -396,7 +397,24 @@ export class NativeCompiler {
         if (cached.every((bytes) => bytes !== null)) {
           verifyNativeHelper(helperOptions);
           if (nativeFileIdentity(toolchain.helperExecutable) === identity) {
-            cached.forEach((bytes, index) => writeFileSync(outputs[index]!, bytes!));
+            // The entry was read and verified; link it into the stage instead
+            // of writing its bytes out again. A file system that refuses the
+            // link gets the verified bytes.
+            const entries = outputs.map((_, index) =>
+              this.cache!.entryPath("object", partitionCacheKey(key!, index)),
+            );
+            cached.forEach((bytes, index) => {
+              const entry = entries[index] ?? null;
+              if (entry !== null) {
+                try {
+                  linkSync(entry, outputs[index]!);
+                  return;
+                } catch {
+                  /* the copy below */
+                }
+              }
+              writeFileSync(outputs[index]!, bytes!);
+            });
             if (profile?.use === undefined) return { paths: outputs };
             // Without the cached match, every partition's counts are unknown.
             const match = this.cache.read("object", profileMatchCacheKey(key));
@@ -435,7 +453,12 @@ export class NativeCompiler {
       ...(optimization === "release" ? { dispatchOpt: GENERATED_DISPATCH_OPT } : {}),
       ...(profile === undefined ? {} : { profile }),
     });
-    if (this.cache !== null && key !== null) {
+    // A divided dev or release module keeps its objects in the helper's
+    // partition cache, keyed per partition text, which a later edit reuses.
+    // Copies keyed by the whole module's text are dead weight: the only
+    // build that could find them again is one unchanged.ts already answers
+    // without compiling.
+    if (this.cache !== null && key !== null && partitions === 1) {
       try {
         if (nativeFileIdentity(toolchain.helperExecutable) === identity) {
           // The match goes in first: a reader that finds every partition finds it too.

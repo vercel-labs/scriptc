@@ -14,6 +14,7 @@ import {
   copyFileSync,
   existsSync,
   fstatSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -321,8 +322,48 @@ function stageArtifact(
 ): string {
   const source = join(root, artifact.path);
   const destination = join(stage, artifact.path);
-  let bytes: Buffer;
+  mkdirSync(dirname(destination), { recursive: true });
+  // An artifact a record verified is linked, not copied: the link names the
+  // pack's own bytes, so the linker reads them once and staging writes
+  // nothing. The link's identity is checked again, which catches a path that
+  // moved between the stat and the link; anything else falls back to the
+  // verified copy below (another file system, a link the platform refuses).
   let before: FileIdentity;
+  try {
+    before = statsIdentity(statSync(source));
+  } catch {
+    throw new RuntimePackError(`runtime pack artifact is missing: ${artifact.path}`, "invalid");
+  }
+  if (records.some((record) => verifiedAs(record.get(artifact.path), artifact, before))) {
+    try {
+      linkSync(source, destination);
+      // Linking changes the inode's ctime (its link count), so the record is
+      // the identity after the link. Anything else moving between the stat
+      // and the link means the bytes are no longer the verified ones.
+      const linked = statsIdentity(statSync(destination));
+      if (
+        linked.dev === before.dev &&
+        linked.ino === before.ino &&
+        linked.size === before.size &&
+        linked.mtime === before.mtime
+      ) {
+        verified.push({
+          path: artifact.path,
+          sha256: artifact.sha256,
+          dev: linked.dev,
+          ino: linked.ino,
+          size: linked.size,
+          mtime: linked.mtime,
+          ctime: linked.ctime,
+        });
+        return destination;
+      }
+    } catch {
+      /* fall back to the verified copy */
+    }
+    rmSync(destination, { force: true });
+  }
+  let bytes: Buffer;
   let after: FileIdentity;
   try {
     // The identities are those of the open file the bytes come from, also
@@ -359,7 +400,6 @@ function stageArtifact(
       mtime: before.mtime,
       ctime: before.ctime,
     });
-  mkdirSync(dirname(destination), { recursive: true });
   const fd = openSync(
     destination,
     constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,

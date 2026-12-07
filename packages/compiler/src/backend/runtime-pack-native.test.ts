@@ -251,6 +251,16 @@ test.each(["replaced", "rewritten in place"])(
   },
 );
 
+test("a verified artifact is linked into the stage instead of copied", async () => {
+  const f = await packFixture();
+  const selection = f.select();
+  // The first stage records the pack's identities.
+  f.stage(selection);
+  const staged = f.stage(selection);
+  expect(statSync(staged.runtimeObjects[0]!).ino).toBe(statSync(f.object).ino);
+  expect(readFileSync(staged.runtimeObjects[0]!, "utf8")).toBe("base object");
+});
+
 test("staging does not hash an unchanged artifact again", async () => {
   const f = await packFixture();
   const selection = f.select();
@@ -275,7 +285,10 @@ test.skipIf(process.platform === "win32")(
     symlinkSync(real, f.object);
     const selection = f.select();
     f.stage(selection);
-    // During the next read the link names another file of the same size,
+    // Without a record to trust, the next stage copies: force that path so
+    // the read this test watches is the one that produces the bytes.
+    rmSync(packRecord(f.root));
+    // During the read the link names another file of the same size,
     // and it names the verified file again before the read ends.
     const other = f.object + ".other";
     writeFileSync(other, "x".repeat(statSync(real).size));
@@ -294,7 +307,7 @@ test.skipIf(process.platform === "win32")(
         symlinkSync(real, f.object);
       }
     }) as typeof readFileSync);
-    const staged = f.stage(selection);
+    const staged = f.stage(selection, emptyStore());
     expect(read.getMockImplementation()).toBe(original);
     expect(readFileSync(staged.runtimeObjects[0]!, "utf8")).toBe("base object");
   },

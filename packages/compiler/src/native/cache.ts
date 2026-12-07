@@ -136,6 +136,13 @@ export class NativeCache {
     return existsSync(join(this.root, family, key));
   }
 
+  /** The path of an entry the caller read and verified, for reuse by link
+   * instead of copying its bytes out again; null when it is gone. */
+  entryPath(family: string, key: string): string | null {
+    const path = join(this.root, family, key);
+    return existsSync(path) ? path : null;
+  }
+
   /** Writes `bytes` under their content digest, and returns the digest. */
   writeContent(family: string, bytes: Uint8Array): string {
     const digest = contentDigest(bytes);

@@ -1212,8 +1212,14 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         if (declared !== null) return declared;
         // An interface with an index signature answers a missing key with
         // undefined; keep the value type armed with undefined, as a class
-        // instance's checked-dynamic view does.
-        const indexValue = receiverIndexValueType(lowerer, expr.expression);
+        // instance's checked-dynamic view does. A non-null assertion is the
+        // explicit proven-present form (`record[key]!`): `!` performs no
+        // check, and a numeric use coerces the direct value with ToNumber
+        // (undefined answers NaN, as Node computes), so the asserted read
+        // keeps the direct lowering instead of the index value's union.
+        const asserted =
+          ts.isNonNullExpression(expr.parent) && expr.parent.expression === expr;
+        const indexValue = asserted ? null : receiverIndexValueType(lowerer, expr.expression);
         const optional = indexValue !== null ? lowerer.withUndefinedArmOf(indexValue) : null;
         return optional !== null
           ? lowerer.coerceInto(expr, read, optional)

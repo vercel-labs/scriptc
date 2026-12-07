@@ -2886,6 +2886,10 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
+  // A join past the maximum string length throws Node's RangeError, and an
+  // element's ToString can throw; callers of a helper that joins must keep
+  // their exception check.
+  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw

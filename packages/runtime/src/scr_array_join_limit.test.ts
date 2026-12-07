@@ -52,6 +52,34 @@ test.skipIf(process.platform !== "linux" || process.arch !== "x64" || !hasZig())
       expect(result.stdout).not.toContain("FAILED");
       expect(result.stdout.endsWith("array join limit checks passed\n")).toBe(true);
       expect(result.stderr).toBe("");
+      // A second build narrows the byte capacity too, so the elements' own
+      // bytes size the result past it while only the unit count is over:
+      // the preallocation must not trap before the RangeError.
+      const capBin = join(dir, "join-element-cap");
+      await exec("zig", [
+        "cc",
+        "-std=c11",
+        "-O1",
+        "-Wall",
+        "-Wextra",
+        "-D_GNU_SOURCE",
+        "-DSCR_STR_MAX_UNITS=64",
+        "-DSCR_STR_MAX_CAP=200",
+        "-DSCR_TEST_ELEMENT_CAP",
+        ...[
+          join(runtime, "scr_array_join_limit.test.c"),
+          ...EXECUTABLE_RUNTIME_SOURCES.map((source) => join(runtime, source)),
+          join(runtime, "scr_arr_join_str.c"),
+        ],
+        "-lm",
+        "-lunwind",
+        "-o",
+        capBin,
+      ]);
+      const capped = await exec(capBin, [], { timeout: 120000 });
+      expect(capped.stdout).not.toContain("FAILED");
+      expect(capped.stdout).toContain("element capacity over: RangeError");
+      expect(capped.stderr).toBe("");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

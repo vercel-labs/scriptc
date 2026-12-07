@@ -43,7 +43,9 @@
 #else
 #define SCR_STR_HASH_CACHE 0
 #endif
+#ifndef SCR_STR_MAX_CAP
 #define SCR_STR_MAX_CAP ((size_t)0x7fffffff)
+#endif
 
 /* Node 24's maximum string length in UTF-16 code units: V8's
  * String::kMaxLength and buffer.constants.MAX_STRING_LENGTH (2^29 - 24).

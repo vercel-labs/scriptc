@@ -82,6 +82,23 @@ int main(void) {
   check_fits("typed join counts units", scr_arr_join_str(astral_fits, sep), 121);
   scr_arr_release(astral_fits);
 
+#ifdef SCR_TEST_ELEMENT_CAP
+  /* Two 150-byte elements: their bytes size the result past the overridden
+   * capacity (301 bytes) while 150 + 150 + 1 = 301 units cross the unit
+   * limit. The preallocation used to trap before the append guard ran. */
+  char buf[151];
+  memset(buf, 'a', 150);
+  buf[150] = '\0';
+  ScrStr *long1 = scr_str_new(buf, 150);
+  ScrStr *long2 = scr_str_new(buf, 150);
+  ScrArr *elements = scr_arr_new(SCR_ELEM_STR, 2);
+  scr_arr_push_ref(elements, scr_str_retain(long1));
+  scr_arr_push_ref(elements, scr_str_retain(long2));
+  check_range("element capacity over", scr_arr_join(elements, sep));
+  scr_arr_release(elements);
+  scr_str_release(long1);
+  scr_str_release(long2);
+#endif
   scr_str_release(sep);
   scr_str_release(a20);
   scr_str_release(a30);

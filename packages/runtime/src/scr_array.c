@@ -6370,11 +6370,24 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
     const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
     if (a->len > 1 && sep->len > limit / (a->len - 1)) scr_arr_oom();
     cap = a->len > 1 ? (a->len - 1) * sep->len : 0;
+    /* The result's byte capacity is summed before anything is appended; the
+     * elements can size it past the string cap even when the separators fit
+     * (two near-maximum strings), and the allocation would trap before the
+     * append guard reported Node's RangeError. Count the pieces' UTF-16
+     * length here and fail with that RangeError first. */
+    size_t units = a->len > 1 ? (a->len - 1) * sep_units : 0;
     for (size_t i = 0; i < a->len; i++) {
       uint64_t slot;
       if (scr_arr_state_at(a, i, &slot) != SCR_ARR_VALUE) continue;
       const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(slot);
-      if (s) cap = scr_join_size(cap, s->len);
+      if (!s) continue;
+      cap = scr_join_size(cap, s->len);
+      size_t piece = scr_str_units_count(s);
+      if (piece > SCR_STR_MAX_UNITS - units) {
+        scr_str_throw_too_long();
+        return scr_str_empty_value();
+      }
+      units += piece;
     }
   }
   ScrStr *out = scr_str_alloc_raw(0, cap);

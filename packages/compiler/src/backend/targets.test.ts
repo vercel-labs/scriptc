@@ -211,6 +211,27 @@ describe("native code-generation targets", () => {
     },
   );
 
+  test.each(["x64", "arm64"])(
+    "GNU %s accepts any explicit glibc floor and links for it",
+    (architecture) => {
+      const arch = architecture === "x64" ? "x86_64" : "aarch64";
+      for (const [raw, triple] of [
+        [`${arch}-linux-gnu.2.31`, `${arch}-linux-gnu.2.31`],
+        [`${arch}-unknown-linux-gnu.2.31`, `${arch}-unknown-linux-gnu.2.31`],
+      ] as const) {
+        expect(
+          nativeCodegenTarget({ SCRIPTC_TARGET: raw }, "linux", architecture, "6.8.0", "gnu"),
+        ).toMatchObject({
+          name: `linux-${architecture}-gnu`,
+          minimumOs: "glibc 2.34",
+          defaultLinker: "zig",
+          defaultLinkerArgs: ["cc"],
+          linkerTargetTriple: triple,
+        });
+      }
+    },
+  );
+
   test("owns helper executable linker arguments in the target specification", () => {
     expect(MACOS_ARM64_TARGET.executableLinkerArgs).toEqual([
       "-target",

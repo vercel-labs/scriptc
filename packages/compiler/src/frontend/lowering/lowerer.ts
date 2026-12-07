@@ -23088,7 +23088,11 @@ export class Lowerer {
             typeEquals(from, to) ||
             (from.kind === "object" &&
               to.kind === "object" &&
-              this.isSubclassOf(from.className, to.className)),
+              this.isSubclassOf(from.className, to.className)) ||
+            // Every promise is the same runtime object whatever its
+            // settled type: viewing it at another promise type (Promise<void>
+            // as a Set<Promise<unknown>> key) keeps the reference.
+            (from.kind === "promise" && to.kind === "promise"),
         ),
       );
     if (!preservesIdentity || value.kind === "dynCheck") {

@@ -21,3 +21,35 @@ try {
 } catch (error) {
   console.log("call", (error as Error).name, (error as Error).message)
 }
+// An element's ToString exception wins over the separator-only length
+// refusal: the elements are converted before the result length is refused.
+const bad = {
+  toString(): string {
+    throw new Error("element");
+  },
+};
+const badParts: any[] = [bad, "x", "y"];
+try {
+  badParts.join("a".repeat(300000000));
+} catch (error) {
+  console.log("element", (error as Error).message);
+}
+// A separator whose ToString throws releases the join's builder state, so
+// caught failures cannot disable later joins' length checks.
+const badSeparator: any = {
+  toString(): string {
+    throw new Error("separator");
+  },
+};
+for (let i = 0; i < 10; i++) {
+  try {
+    ["a", "b"].join(badSeparator);
+  } catch {
+    // expected
+  }
+}
+try {
+  console.log("after", anyParts.join(",").length);
+} catch (error) {
+  console.log("after", (error as Error).name, (error as Error).message);
+}

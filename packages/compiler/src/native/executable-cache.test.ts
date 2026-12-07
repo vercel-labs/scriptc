@@ -371,3 +371,17 @@ test("a Linux link that runs as its linker job is traced from the job's run, and
     identity(f.library),
   ]);
 });
+
+test("a Linux key publishes only once a build has recorded its output", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-publish-"));
+  directories.push(root);
+  const cache = new NativeCache(root);
+  const linux = new NativeExecutableCache(cache, "key", "clang", false, [], true);
+  // A key's first Linux build only records its output (recordOutput).
+  expect(linux.canPublish()).toBe(false);
+  cache.write("kept", "key", "{}");
+  expect(linux.canPublish()).toBe(true);
+  // Other platforms publish the trace's own output.
+  const other = new NativeExecutableCache(cache, "other", "clang", false, []);
+  expect(other.canPublish()).toBe(true);
+});

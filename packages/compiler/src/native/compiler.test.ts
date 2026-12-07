@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -938,3 +939,80 @@ test.skipIf(process.platform !== "linux")(
   },
   60_000,
 );
+
+test("a build told not to keep the LLVM text does not write it", async () => {
+  const directory = mkdtempSync(
+    join(process.platform === "win32" ? tmpdir() : "/tmp", "scriptc-native-keep-llvm-"),
+  );
+  directories.push(directory);
+  const entry = join(directory, "entry.ts");
+  const output = join(directory, "program");
+  const module: IrModule = {
+    irVersion: 17,
+    sourceFile: entry,
+    entry: "%main",
+    functions: [
+      {
+        name: "%main",
+        params: [],
+        locals: [],
+        body: [],
+        returnType: VOID,
+        loc: { file: entry, start: 0, end: 0 },
+      },
+    ],
+  };
+  vi.mocked(runNativeFrontend).mockReturnValue({
+    preflight: [],
+    entryText: () => "",
+    entryExports: () => new Map(),
+    entryContract: () => {
+      throw new Error("unexpected contract request");
+    },
+    sourceTexts: () => new Map(),
+    npmStatic: [],
+    npmImportSites: new Map(),
+    dispose: () => {},
+    lower: () => ({
+      module,
+      diagnostics: [],
+      runtimeFences: [],
+      stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
+    }),
+  });
+  vi.mocked(emitNativeObject).mockImplementation((options) => {
+    writeFileSync(options.outputPath, "object");
+    return { outputs: [options.outputPath], profileMatch: null };
+  });
+  vi.mocked(openNativeExecutableCache).mockReturnValue(null);
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    writeFileSync(args![args!.indexOf("-o") + 1]!, "executable");
+    return "";
+  });
+  const target = MACOS_ARM64_TARGET;
+  const compiler = new NativeCompiler({
+    compilerVersion: "0.0.0",
+    target,
+    helper: target.helper,
+    ts7Executable: "unused",
+    helperExecutable: "unused",
+    helperPackageRoot: "unused",
+    runtimePackRoot: "unused",
+    linker: "clang",
+    linkerArgs: [],
+    dsymutil: "unused",
+  });
+  const build = (keepLlvm: boolean) =>
+    compiler.compile(entry, {
+      outDir: directory,
+      outPath: output,
+      backend: "llvm",
+      optimization: "release",
+      strip: true,
+      keepLlvm,
+    });
+  expect(await build(false)).toMatchObject({ ok: true, binaryPath: output });
+  expect(existsSync(join(directory, "entry.ll"))).toBe(false);
+  expect(await build(true)).toMatchObject({ ok: true, binaryPath: output });
+  expect(existsSync(join(directory, "entry.ll"))).toBe(true);
+});

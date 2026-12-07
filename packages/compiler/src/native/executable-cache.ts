@@ -286,6 +286,15 @@ export class NativeExecutableCache {
     }
   }
 
+  /** Whether a traced link could publish its result now. Linux records a
+   * key's first output without storing the executable (recordOutput), so
+   * the first build of a key gains nothing from the trace: the caller links
+   * directly and the next build traces only when it has something to
+   * publish. */
+  canPublish(): boolean {
+    return !this.linux || this.cache.has("kept", this.key);
+  }
+
   /** Trace the real object-only link, including the SDK's transitive stubs.
    * Directories from the driver's search line detect a newly added candidate.
    * Private build inputs already belong to the LLVM/runtime cache identity.

@@ -37,6 +37,10 @@ export interface CompileBaseOptions {
   optimization?: NativeOptimization;
   /** Remove symbol/debug payload from an executable at link time. */
   strip?: boolean;
+  /** Write the program's LLVM text beside the executable. True unless
+   * `--no-keep-llvm` asks for it to be omitted; a build that omits it does
+   * not write and delete the file. */
+  keepLlvm?: boolean;
   /** Link the C library and the other system libraries into the executable
    * (`--static`). glibc executables link as static PIE and need the C
    * library's static archives on the build host; musl executables are always

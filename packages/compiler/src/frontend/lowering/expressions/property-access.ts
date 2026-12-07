@@ -1890,8 +1890,15 @@ export function lowerPropertyAccessExpr(
   // undefined, as in Node (`process.browser`); a function is a function
   // value that refuses when it is called; any other value is refused by
   // name. Without this the member would be read off whatever the object
-  // itself lowers to as a value, and the object has none.
-  if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+  // itself lowers to as a value, and the object has none. An optional step
+  // over the object is the same read: the chain lowering re-dispatches it
+  // when the receiver is a Node global that is always defined, so `?.`
+  // cannot short-circuit (`process?.browser` reads what `process.browser`
+  // does).
+  if (
+    (expr.questionDotToken === undefined || lowerer.chainHandled.has(expr)) &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr))
+  ) {
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     if (object !== null) {
       // The Crypto object's subtle member is the module's SubtleCrypto

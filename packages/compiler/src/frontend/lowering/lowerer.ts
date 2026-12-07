@@ -22187,7 +22187,40 @@ export class Lowerer {
         : expr.kind === "varRef"
           ? this.ctx.localClosureFunctions.get(expr.localId)
           : undefined;
-    return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
+    if (fnName !== undefined && this.callReceiverFreeFunctions.has(fnName)) return true;
+    // A reference to a function declared elsewhere (another module, a module-level declaration):
+    // receiver-free when its body never reads `this`. An arrow captures a lexical `this`, so it never
+    // receives the call's. A member used as a method value keeps its receiver.
+    const node = this.nodeAtLoc(expr.loc);
+    if (node === null) return false;
+    let target: ts.Node = node;
+    while (ts.isParenthesizedExpression(target)) target = target.expression;
+    const symbol = ts.isIdentifier(target) ? this.resolveValueSymbol(target) : undefined;
+    const declaration = symbol?.valueDeclaration;
+    const fn =
+      declaration === undefined
+        ? undefined
+        : ts.isFunctionDeclaration(declaration)
+          ? declaration
+          : ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined
+            ? declaration.initializer
+            : undefined;
+    if (fn === undefined) return false;
+    if (!ts.isFunctionDeclaration(fn) && !ts.isFunctionExpression(fn) && !ts.isArrowFunction(fn))
+      return false;
+    if (ts.isArrowFunction(fn)) return true;
+    if (fn.body === undefined) return false;
+    let readsThis = false;
+    const visit = (child: ts.Node): void => {
+      if (readsThis) return;
+      if (child.kind === ts.SyntaxKind.ThisKeyword) {
+        readsThis = true;
+        return;
+      }
+      ts.forEachChild(child, visit);
+    };
+    visit(fn.body);
+    return !readsThis;
   }
 
   namespacePromiseFnAdapter(

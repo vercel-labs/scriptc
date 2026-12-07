@@ -43,6 +43,8 @@ export const CANARY_SUITES = [
   "tests/harness/source-package.test.ts",
   "tests/harness/partial-assertion-read-rule.test.ts",
   "packages/compiler/src/program-facts.test.ts",
+  "packages/compiler/test/asserted-dictionary-read-emission.test.ts",
+  "packages/compiler/test/builtin-attributes.test.ts",
   "tests/harness/ci-lanes.test.ts",
   "tests/harness/ci-test-plan.test.ts",
   "tests/harness/ci-bisect.test.ts",

@@ -51,6 +51,8 @@ jobs:
       # The corpus generator runs the CLI's --emit=ir path; the fuzzer
       # imports the compiler's IR modules and emitter directly.
       - run: pnpm --filter @scriptc/compiler --filter scriptc build
+      - name: Type-check the worked producer
+        run: node packages/compiler/node_modules/tsc-ts/bin/tsc-ts.js -p examples/external-ir/tsconfig.json
       - name: The fixtures match what the compiler lowers
         run: node scripts/generate-ir-fuzz-corpus.mjs --check
       - name: Fuzz

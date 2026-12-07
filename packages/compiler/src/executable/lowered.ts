@@ -83,7 +83,7 @@ export function loweringOptions(
   options: CompileRequestOptions,
 ): Omit<
   CompileRequestOptions,
-  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept"
+  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept" | "fromModule"
 > {
   const {
     outPath: _outPath,
@@ -91,6 +91,7 @@ export function loweringOptions(
     emitLowered: _emitLowered,
     fromLowered: _fromLowered,
     fromLoweredAccept: _fromLoweredAccept,
+    fromModule: _fromModule,
     ...lowering
   } = options;
   return lowering;

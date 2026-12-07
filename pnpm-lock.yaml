@@ -241,6 +241,9 @@ importers:
 
   packages/experimental:
     dependencies:
+      '@scriptc/compiler':
+        specifier: workspace:*
+        version: link:../compiler
       '@scriptc/threads':
         specifier: workspace:*
         version: link:../threads

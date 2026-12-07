@@ -176,6 +176,9 @@ typedef struct ScrArrExt {
    * array's other children, and the teardown releases it. */
   struct ScrDyn *prototype;
   double match_index;
+  /* match_index is the result's UTF-16 start index even when the result
+   * carries no match source (a result whose captures are all unread). */
+  bool match_index_valid;
   /* The element ops of an array whose ops have no registry id
    * (SCR_ARR_OPS_OVERFLOW). */
   const ScrArrOps *ops;

@@ -115,6 +115,7 @@ export const DIAGNOSTIC_CODES = {
   SC6004: "divergence: cast to an unrelated class",
   SC6007: "divergence: island value crosses as a copy",
   SC6008: "divergence: import kept that tsc's output drops",
+  SC6010: "divergence: package code generation from strings throws at run time",
   SC6011: "divergence: one Node island module instance for all threads",
   SC6012: "divergence: refused statement inside its own try",
   SC6013: "divergence: member written on a promise",

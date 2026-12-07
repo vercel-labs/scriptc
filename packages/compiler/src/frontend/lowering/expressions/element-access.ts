@@ -148,6 +148,7 @@ import {
 } from "../class-prototypes.js";
 import { isClassCallback } from "../class-callbacks.js";
 import {
+  elementAccessorFieldTarget,
   isKeyedFieldAccess,
   keyedFieldRead,
   keyedFieldWrite,
@@ -1119,7 +1120,12 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     // A generic mapped type can stay unresolved at this body use even
     // though its instantiated parameter has a concrete record ABI.
     // Dispatch from that stored shape, as the array fallback below does.
-    if (receiverIr === null && obj.type.kind === "record") {
+    // A UNION checker type does the same where the lowering stored a
+    // record: the regex named-groups projection is typed `{ [key: string]:
+    // string } | undefined` by the checker but lowers to one record (its
+    // helper throws Node's TypeError for the unit arms), so a keyed read
+    // reads that record rather than refusing.
+    if ((receiverIr === null || receiverIr.kind === "union") && obj.type.kind === "record") {
       const shape = lowerer.shapes.get(obj.type.shapeId);
       const index = tupleLiteralIndex(expr.argumentExpression);
       const field =
@@ -1295,11 +1301,11 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     }
     // A checker-`any` receiver that lowers to a string (an implicit-any
     // package parameter specialized for a string argument) indexes the
-    // string the same way.
-    if (
-      receiverIr?.kind === "string" ||
-      (receiverIr === null && receiver?.type.kind === "string")
-    ) {
+    // string the same way. A string parameter's storage may be a union the
+    // checker declares as `string` (runtime-optional storage widens a
+    // parameter so a missing argument holds undefined); the lowered value
+    // narrows back to string, and it indexes like any string receiver.
+    if (receiverIr?.kind === "string" || receiver?.type.kind === "string") {
       // An indexed string property is absent for non-integer and missing
       // indexes. charAt has different coercion and out-of-range semantics.
       const recv = lowerer.lowerExpr(expr.expression);
@@ -1345,6 +1351,39 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           locOf(expr),
         );
       }
+      // A stored string | undefined receiver whose read the bounds proof
+      // covers: the guard that proved the index is in bounds also read the
+      // receiver's length, so a read that is reached has the string arm and
+      // names a code unit. Read it directly: no union wrapper, bounds test,
+      // integrality test or unit-arm throw remains in the loop.
+      if (
+        index.type.kind === "f64" &&
+        recv.type.kind === "union" &&
+        lowerer.stringIndexBounds.inBounds(expr)
+      ) {
+        const tag = lowerer.armTag(recv.type.unionId, STRING);
+        const present = lowerer.unions
+          .get(recv.type.unionId)
+          ?.arms.filter((arm) => !isUnitType(arm));
+        if (tag >= 0 && present?.length === 1 && present[0]?.kind === "string") {
+          const text: IrExpr = {
+            kind: "unionNarrow",
+            unionId: recv.type.unionId,
+            tag,
+            value: recv,
+            type: STRING,
+            loc: locOf(expr.expression),
+          };
+          return {
+            kind: "strIntrinsic",
+            method: "charAt",
+            receiver: text,
+            args: [index],
+            type: STRING,
+            loc: locOf(expr),
+          };
+        }
+      }
       // The checker narrowed the receiver to string, but its stored value
       // is still the union (an array-derived binding, a typeof guard).
       if (index.type.kind === "f64") {
@@ -1352,7 +1391,6 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           lowerer,
           recv,
           index,
-          expr.argumentExpression,
           lowerer.withUndefinedArm(STRING),
           locOf(expr),
         );
@@ -2745,6 +2783,18 @@ export function lowerElementCompoundParts(
   if (isKeyedFieldAccess(lowerer, target))
     return { expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc), stmts: null };
   const checked = lowerer.lowerExpr(target.expression);
+  // `n["x"] op= v` on an accessor property: the bracket spelling of the
+  // dot compound — the accessor's getter, then RHS, then setter.
+  {
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, checked);
+    if (accessorTarget)
+      return {
+        expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc, accessorTarget, () =>
+          lowerer.lowerExpr(target.argumentExpression),
+        ),
+        stmts: null,
+      };
+  }
   // A typed callable's element is its own-property table entry: the same
   // read-modify-write the checked-dynamic receiver takes, through the
   // identity-preserving box (`fn[k] += 1`, `fn[k] -= 1`).
@@ -3305,6 +3355,33 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
         kind: "exprStmt",
         expr: lowerDynMemberAssignment(lowerer, expr, receiver),
         loc: locOf(expr),
+      };
+    }
+  }
+  // `C["x"] = v` on a static accessor: the bracket spelling of the dot
+  // write — the setter runs with the class as `this`.
+  if (
+    checkedReceiver?.type.kind === "classval" ||
+    (checkedReceiver?.type.kind === "union" && hasClassPayload(lowerer, checkedReceiver.type))
+  ) {
+    const loc = locOf(expr);
+    const receiver = checkedReceiver ?? lowerer.lowerExpr(target.expression);
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, receiver);
+    if (accessorTarget) {
+      /* The receiver, then the computed key (which may have effects, and
+       * names the accessor through its type alone), then the value. */
+      const held = lowerer.declareHiddenLocal("%accessorReceiver", receiver.type);
+      accessorTarget.obj = varRef(held.id, receiver.type, loc);
+      const key = lowerer.lowerExpr(target.argumentExpression);
+      const value = lowerer.lowerExprExpecting(expr.right, accessorTarget.fieldType);
+      return {
+        kind: "block",
+        body: [
+          { kind: "varDecl", localId: held.id, init: receiver, loc },
+          { kind: "exprStmt", expr: key, loc },
+          lowerer.fieldSetStmt(accessorTarget, value, loc, target),
+        ],
+        loc,
       };
     }
   }

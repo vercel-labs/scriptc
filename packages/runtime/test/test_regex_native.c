@@ -275,6 +275,15 @@ int main(int argc, char **argv) {
       {"(a|ab)(c|bcd)(d*)", 0, "abcd"},
       {"(?:a+|b)*c", 0, "aababbc"},
       {"x*", 0, ""},
+      {"(?=(a+))a*b\\1", 0, "aaabaaa"},
+      {"(?<=(a)?b)c", 0, "abc"},
+      {"(?<!(a|ab))c", 0, "abc"},
+      {"(a)?b\\1", 0, "b"},
+      {"(?:(?<x>a)|(?<x>b))\\k<x>", 0, "bb"},
+      {"a+(?=a)", 0, "aa"},
+      {"a*(?=a)", 0, "a"},
+      {"(?<=ab+)c", 0, "abbbc"},
+      {"-->[\\s\\S]*$", 0, "text --> comment"},
   };
   for (size_t i = 0; i < sizeof FIXED / sizeof FIXED[0]; i++) {
     char err[64];

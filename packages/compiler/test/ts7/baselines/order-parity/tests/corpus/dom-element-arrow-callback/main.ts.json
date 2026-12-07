@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dom-element-arrow-callback/fw.d.ts",
+  "<repo>/tests/corpus/dom-element-arrow-callback/main.ts"
+ ],
+ "diags": []
+}

@@ -1001,6 +1001,8 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "perf.histoRecordCorrected",
   // add/subtract reject a non-RecordableHistogram argument.
   "perf.histoAdd",
+  // new URLPattern: a bad pattern or regexp throws catchably.
+  "urlpattern.new",
   "perf.histoSubtract",
   // The comparisons reject an `other` that is not a Histogram with Node's
   // ERR_INVALID_ARG_TYPE.
@@ -1083,6 +1085,12 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "dyn.bitwise",
   "dyn.proxyNew",
   "dyn.classBasePrototype",
+  // A class's materialized prototype: a non-constructor value throws the
+  // type error, and a prototype its class statement never made throws.
+  "dyn.classPrototypeData",
+  // Reading a stream hook answers an own or option hook and delivers the
+  // runtime's pending error (the emitter arm calls emitPendingCheck).
+  "stream.hookGetOr",
   "dyn.classInherit",
   "dyn.classSuper",
   // Promise.<s>.call(C, …) validates its `this` and runs C's constructor and
@@ -1330,6 +1338,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "regex.callChecked",
   "regex.replaceCallback",
   "dyn.keySet",
+  "dyn.arrayLengthSet",
   "dyn.fnOwnSet",
   "dyn.keySetComputed",
   "process.builtinId",

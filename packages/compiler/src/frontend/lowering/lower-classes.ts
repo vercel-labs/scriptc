@@ -16,6 +16,7 @@ import {
   isDatePrototypeMethod,
   lowerDateSuperMethodCall,
 } from "./builtins/date-classes.js";
+import type { FieldTarget } from "./lower-exprs.js";
 import { predeclareForwardClass } from "./lower-stmts.js";
 import { classInitFlagStore } from "./cycle-initialization.js";
 import {
@@ -200,6 +201,7 @@ import { lowerObjectConstructor } from "./containers/indexed-objects.js";
 import { knownBufEncoding, lowerBufferConstruct } from "./containers/bytes.js";
 import { lowerSearchParamsNew } from "./builtins/url.js";
 import { lowerTextCodecNew } from "./builtins/text-codecs.js";
+import { lowerUrlPatternNew } from "./builtins/urlpattern.js";
 import { lowerWebSocketNew } from "./builtins/websocket.js";
 import {
   lowerBroadcastChannelNew,
@@ -8342,6 +8344,78 @@ export function staticAccessorWrite(
   };
 }
 
+/** A write of the static accessor `name` through the class `receiver`
+ * over an ALREADY-LOWERED value (a compound assignment's computed
+ * result). Null when the name is not an accessor there. */
+export function staticAccessorWriteValue(
+  lowerer: Lowerer,
+  receiver: ClassInfo,
+  name: string,
+  value: IrExpr,
+  site: ts.Node,
+  loc: SrcLoc,
+): IrExpr | null {
+  const accessor = findStaticAccessorOn(receiver, name);
+  if (!accessor) return null;
+  if (!accessor.set) {
+    lowerer.unsupported(
+      "SC1090",
+      site,
+      `assigning the static '${name}' of class '${accessor.declarer.def.jsName ?? accessor.declarer.def.name}', which declares a getter and no setter (a TypeError in JavaScript)`,
+    );
+  }
+  const target = staticMethodFunctionFor(lowerer, site, receiver, `set:${name}`);
+  if (!target) return null;
+  if (!target.receiverDependent) lowerer.noteEdge(target.fn);
+  return {
+    kind: "call",
+    callee: target.fn,
+    args: [lowerer.coerceInto(site, value, target.params[0]!.type)],
+    type: target.ret,
+    loc,
+  };
+}
+
+/** A static accessor of a program class named through the class itself
+ * (`C.x`, or `this.x` in a static member) as an assignable target for an
+ * in-place update: its getter serves the read and its setter the write,
+ * with the class (or the subclass receiver) as `this`. The placeholder
+ * `obj` carries no receiver — updates save it like any other target's.
+ * Null when the name is not a static accessor of an exactly known class,
+ * or its setter cannot lower (the ordinary paths report those). */
+export function staticAccessorFieldTarget(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+): FieldTarget | null {
+  if (access.questionDotToken || ts.isPrivateIdentifier(access.name)) return null;
+  return staticAccessorFieldTargetForName(lowerer, access.expression, access.name.text, access);
+}
+
+/** `staticAccessorFieldTarget` for a name spelled outside a dot access —
+ * `C["x"]` or `C[key]` with a literal key. */
+export function staticAccessorFieldTargetForName(
+  lowerer: Lowerer,
+  receiverNode: ts.Expression,
+  name: string,
+  site: ts.Node,
+): FieldTarget | null {
+  if (!ts.isIdentifier(receiverNode) && receiverNode.kind !== ts.SyntaxKind.ThisKeyword)
+    return null;
+  const info = lowerer.exactClassOfReceiver(receiverNode);
+  if (!info) return null;
+  const accessor = findStaticAccessorOn(info, name);
+  if (!accessor?.set) return null;
+  const setter = staticMethodFunctionFor(lowerer, site, info, `set:${name}`);
+  if (!setter) return null;
+  return {
+    container: "staticAccessor",
+    obj: { kind: "numLit", value: 0, type: F64, loc: locOf(site) },
+    className: info.def.name,
+    field: name,
+    fieldType: setter.params[0]!.type,
+  };
+}
+
 /** The nearest GENERIC static declaration of `name` at/above `info` —
  * findStaticOn's twin over the genericStatics tables. */
 export function findGenericStaticOn(
@@ -8606,7 +8680,15 @@ export function staticFieldWriteTarget(
     return null;
   const info = lowerer.exactClassOfReceiver(access.expression);
   if (!info) return null;
-  fenceStaticAccessorUpdate(lowerer, access);
+  // A static accessor has no storage to update in place: updates that can
+  // lower read its getter and write its setter (staticAccessorFieldTarget);
+  // the others keep the named refusal.
+  const accessor = findStaticAccessorOn(info, access.name.text);
+  if (accessor) {
+    if (accessor.set && staticAccessorFieldTarget(lowerer, access) === null)
+      fenceStaticAccessorUpdate(lowerer, access);
+    return null;
+  }
   const found = lowerer.findStaticOn(info, access.name.text);
   if (!found?.field) return null;
   if (found.declarer !== info) {
@@ -11101,6 +11183,12 @@ export function collectInheritedJsFieldWrites(
 export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.SourceFile[]): void {
   const families: [ts.MethodDeclaration, ts.MethodDeclaration][] = [];
   lowerer.speculativeTypeQueries(() => collectClassMethodMutations(lowerer, files));
+  // Every declaration these walks look for lives in a JavaScript source, so a
+  // program with none cannot have one: skip the per-base, per-member checker
+  // queries, which are O(classes x ancestors x members) on a deep chain. The
+  // whole program counts, not only the lowered files: a JavaScript package's
+  // type-included sources declare the bases a TypeScript class may override.
+  const hasJsSources = lowerer.program.getSourceFiles().some((sf) => isJsSourceFile(sf));
   const visit = (node: ts.Node): void => {
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
       const accessors = node.members.nodes.filter(
@@ -11112,6 +11200,7 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
           ),
       );
       if (
+        hasJsSources &&
         node.heritageClauses?.nodes.length &&
         accessors.length &&
         isJsSourceFile(ts.getSourceFileOfNode(node))
@@ -11158,7 +11247,7 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
             (modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword,
           ),
       );
-      if (node.heritageClauses?.nodes.length && members.length > 0) {
+      if (hasJsSources && node.heritageClauses?.nodes.length && members.length > 0) {
         const symbol = lowerer.typeOf(node).getSymbol();
         const instance = symbol ? lowerer.checker.getDeclaredTypeOfSymbol(symbol) : null;
         const seen = new Set<ts.Type>();
@@ -14514,6 +14603,12 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     const urlClass = stdlibUrlClassOf(lowerer, expr.expression);
     if (urlClass === "URL") return lowerUrlNew(lowerer, expr);
     if (urlClass === "URLSearchParams") return lowerSearchParamsNew(lowerer, expr, loc);
+  }
+  // `new URLPattern(...)`: the runtime compiles and matches the pattern
+  // (urlpattern.ts).
+  {
+    const pattern = lowerUrlPatternNew(lowerer, expr);
+    if (pattern) return pattern;
   }
   // `new fs.Utf8Stream(options?)`: the fs module's buffered file writer.
   {

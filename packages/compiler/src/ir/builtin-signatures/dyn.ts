@@ -17,6 +17,12 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.keySet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.fnOwnSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.keySetComputed": { argTypes: [DYN, DYN, DYN], result: VOID },
+  /** A write of an array's `length` through a checked-dynamic value whose
+   * static type is an array (a `T[]` that reaches checked-dynamic code as
+   * itself): the runtime applies the array-length rules of `dyn.keySet` on
+   * "length". The receiver is an array, so no class instance's property bag
+   * can be written by this store. */
+  "dyn.arrayLengthSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   /** Delete an ordinary checked-native object's own key. Borrows both
    * arguments; other receiver representations retain a runtime refusal. */
   "dyn.keyDelete": { argTypes: [DYN, STRING, BOOL], result: VOID },
@@ -397,6 +403,7 @@ export const dynSignatures = defineLibFnSignatures({
    * unit in scr_data_view_proto.c. */
   "dyn.dataViewPrototype": { argTypes: [DYN], result: DYN },
   "dyn.classPrototype": { argTypes: [DYN, DYN], result: DYN },
+  "dyn.classPrototypeData": { argTypes: [DYN], result: DYN },
   "dyn.classBasePrototype": { argTypes: [DYN], result: DYN },
   "dyn.classInherit": { argTypes: [DYN, DYN], result: DYN },
   /** EventEmitter (0), Stream (1), Readable (2), Writable (3), Duplex (4),

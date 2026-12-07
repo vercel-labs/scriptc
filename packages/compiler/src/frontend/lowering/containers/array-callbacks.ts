@@ -65,6 +65,7 @@ import {
 } from "./callback-arguments.js";
 import {
   reverseArrayLoop,
+  arrayElementRead,
   arrayLengthDeclaration,
   arrayCallbackParams,
   arrayCallbackLocals,
@@ -78,6 +79,101 @@ import {
   supersetGuardFields,
 } from "./filter-predicates.js";
 import { omittableTrailingParam } from "../coercions/function-adapters.js";
+
+/** `s.split(sep).forEach(f)` for a callback taking at most (value, index):
+ * the split pieces are walked in order and the source string never becomes
+ * an array. The helper mirrors the array HOF loop (a split result is dense,
+ * so it has no holes), so the backend's indexed-split
+ * streaming sees a plain `const a = s.split(sep, limit)` plus a canonical
+ * indexed read and never allocates the array. A callback that names the
+ * array argument (arity 3) or a thisArg keeps the ordinary array helper. */
+function splitForEachHelper(
+  lowerer: Lowerer,
+  fnArg: IrExpr & { type: IrType & { kind: "func" } },
+  arity: number,
+  loc: SrcLoc,
+): string {
+  const key = `split.forEach:${typeKey(fnArg.type)}:${arity}`;
+  const existing = lowerer.arrHofHelpers.get(key);
+  if (existing) return existing;
+  const name = keyedHelperName(lowerer, "%split.forEach", key);
+  lowerer.arrHofHelpers.set(key, name);
+  const fnT = fnArg.type;
+  const arrT = arrayOf(STRING);
+  const params: IrParam[] = [
+    { localId: "s.0", name: "s", type: STRING },
+    { localId: "sep.0", name: "sep", type: STRING },
+    { localId: "lim.0", name: "lim", type: F64 },
+    { localId: "f.0", name: "f", type: fnT },
+  ];
+  const locals: IrLocal[] = [
+    { id: "s.0", name: "s", type: STRING, mutable: false },
+    { id: "sep.0", name: "sep", type: STRING, mutable: false },
+    { id: "lim.0", name: "lim", type: F64, mutable: false },
+    { id: "f.0", name: "f", type: fnT, mutable: true },
+    { id: "a.0", name: "a", type: arrT, mutable: false },
+    { id: "i.0", name: "i", type: F64, mutable: true },
+    { id: "x.0", name: "x", type: STRING, mutable: false },
+  ];
+  const fn: IrFunction = {
+    name,
+    params,
+    returnType: VOID,
+    locals,
+    body: [
+      {
+        kind: "varDecl",
+        localId: "a.0",
+        init: {
+          kind: "strIntrinsic",
+          method: "split",
+          receiver: varRef("s.0", STRING, loc),
+          args: [varRef("sep.0", STRING, loc), varRef("lim.0", F64, loc)],
+          type: arrT,
+          loc,
+        },
+        loc,
+      },
+      // The split result never becomes an array, so its length is constant:
+      // the loop reads it directly (the indexed-split shape the backend
+      // streams) instead of caching it in a separate local.
+      countedFor(
+        loc,
+        {
+          kind: "arrIntrinsic",
+          method: "length",
+          receiver: varRef("a.0", arrT, loc),
+          args: [],
+          type: F64,
+          loc,
+        },
+        () => [
+          {
+            kind: "varDecl",
+            localId: "x.0",
+            init: arrayElementRead(arrT, STRING, loc),
+            loc,
+          },
+          {
+            kind: "exprStmt",
+            expr: callArrayCallback(
+              arrT,
+              fnT,
+              fnArg.type.ret,
+              arity,
+              varRef("x.0", STRING, loc),
+              loc,
+            ),
+            loc,
+          },
+        ],
+      ),
+    ],
+    loc,
+  };
+  lowerer.liftedFns.push(fn);
+  return name;
+}
 
 /** `a.map(fn)` / `a.filter(fn)` / `a.forEach(fn)` desugar to a direct
  * call of a synthetic module function — one per method + element/result
@@ -131,6 +227,19 @@ export function lowerArrayHofCall(
   // leave an element its callback ignores unread.
   const unread = callback.unread && !present && elementMayBeForeign(lowerer, elem);
   const fnRet = fnArg.type.ret;
+  if (method === "forEach" && thisArg === null && arity <= 2) {
+    const split = receiver;
+    if (split.kind === "strIntrinsic" && split.method === "split") {
+      const helper = splitForEachHelper(lowerer, fnArg, arity, loc);
+      return {
+        kind: "call",
+        callee: helper,
+        args: [split.receiver, split.args[0]!, split.args[1] ?? numLit(4294967295, loc), fnArg],
+        type: VOID,
+        loc,
+      };
+    }
+  }
   if (method === "map" && fnRet.kind === "void") {
     // The result array `void[]` is unrepresentable: a void return value is
     // erased before it could be stored. A CLOSURE-returning callback is an

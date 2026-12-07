@@ -4802,6 +4802,10 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   }
   const ScrDyn *opts = NULL;
   ScrDyn *made = NULL; /* a checked value's materialized bag (+1) */
+  /* the owned result of the blockList Get: released on every exit, and
+   * initialized here because a materialization failure below jumps to fail */
+  ScrDyn *block_owned = NULL;
+  const ScrDyn *block_list = NULL;
   const ScrDyn *port = NULL;
   const ScrDyn *host = NULL;
   const ScrDyn *path = NULL;
@@ -4844,6 +4848,27 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     break;
   }
   if (opts_keys) {
+    /* Node reads options.blockList with Get, so a getter-provided list is
+     * honoured. Read it before any other option value is borrowed: the
+     * getter may replace those properties and free what an earlier borrow
+     * pointed at. A getter that throws stops the connect here, before a
+     * socket exists. */
+    block_owned = scr_dyn_obj_read(opts, "blockList", 9);
+    if (scr_exc_pending()) goto fail;
+    if (block_owned != NULL && block_owned->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(block_owned);
+      block_owned = NULL;
+    }
+    if (block_owned != NULL && scr_net_dyn_truthy(block_owned)) {
+      if (!scr_net_is_block_list(block_owned)) {
+        scr_dyn_prop_type_fail("options.blockList", "an net.BlockList", block_owned);
+        goto fail;
+      }
+      block_list = block_owned;
+    } else if (block_owned != NULL) {
+      scr_dyn_release(block_owned);
+      block_owned = NULL;
+    }
     port = scr_dyn_obj_get(opts, "port", 4);
     host = scr_dyn_obj_get(opts, "host", 4);
     path = scr_dyn_obj_get(opts, "path", 4);
@@ -4858,7 +4883,6 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   bool tos_given = false;
   int adopt_fd = -1;
   const ScrDyn *signal = NULL;
-  const ScrDyn *block_list = NULL;
   if (opts_keys) {
     for (size_t i = 0; i < 3; i++) {
       const ScrDyn *v = scr_dyn_obj_get(opts, om[i], strlen(om[i]));
@@ -4916,14 +4940,6 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     } else {
       signal = NULL;
     }
-    v = scr_dyn_obj_get(opts, "blockList", 9);
-    if (v != NULL && scr_net_dyn_truthy(v)) {
-      if (!scr_net_is_block_list(v)) {
-        scr_dyn_prop_type_fail("options.blockList", "an net.BlockList", v);
-        goto fail;
-      }
-      block_list = v;
-    }
   }
 
   /* net.connect's own `if (options.timeout) socket.setTimeout(...)` */
@@ -4959,6 +4975,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     ScrNetSocket *ps = scr_net_connect_path_armed(path->v.str, signal, add_abort);
     if (ps == NULL) {
       /* the signal install threw: the socket was never dialed or registered */
+      scr_dyn_release(block_owned);
       scr_dyn_release(made);
       if (cb != NULL) scr_closure_release(cb);
       return NULL;
@@ -4968,6 +4985,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
      * allowHalfOpen keeps the write half open after the peer's FIN */
     ps->allow_half_open = allow_half_open;
     if (cb != NULL) scr_net_ls_add(&ps->conn_ls, cb, NULL, true);
+    scr_dyn_release(block_owned);
     scr_dyn_release(made);
     return ps;
   }
@@ -5099,7 +5117,12 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   s->autosel = auto_sel && !local_set && family != 4 && family != 6;
   if (attempt_ms > 0) s->attempt_ms = attempt_ms;
   s->timeout_ms = timeout_ms;
-  if (block_list != NULL) s->block_list = scr_dyn_retain((ScrDyn *)block_list);
+  if (block_list != NULL) {
+    s->block_list = scr_dyn_retain((ScrDyn *)block_list);
+    scr_dyn_release(block_owned); /* the socket holds its own reference */
+    block_owned = NULL;
+    block_list = NULL;
+  }
   s->adopt_fd = adopt_fd;
   if (tos_given) {
     ScrNetSocket *kept = scr_net_sock_set_tos(s, tos);
@@ -5125,6 +5148,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   return s;
 
 fail:
+  scr_dyn_release(block_owned);
   scr_dyn_release(made);
   if (cb != NULL) scr_closure_release(cb);
   return NULL;
@@ -5655,13 +5679,18 @@ static const char *scr_net_unix_reason(int err) {
 }
 
 /* Fills a sockaddr_un for `path`; false (with errno set) when it does not
- * fit, which libuv reports as ENAMETOOLONG too. */
+ * fit or carries an embedded NUL. Node (libuv) accepts a path that fills
+ * sun_path exactly — no NUL terminator — and reports anything longer, and an
+ * embedded NUL, as EINVAL for both listen and connect. */
 #ifndef _WIN32
 static bool scr_net_unix_addr(const ScrStr *path, struct sockaddr_un *sa) {
   memset(sa, 0, sizeof *sa);
+#if defined(__APPLE__)
+  sa->sun_len = (unsigned char)sizeof *sa;
+#endif
   sa->sun_family = AF_UNIX;
-  if (path->len >= sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
-    errno = ENAMETOOLONG;
+  if (path->len > sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
+    errno = EINVAL;
     return false;
   }
   memcpy(sa->sun_path, path->data, path->len);
@@ -9537,7 +9566,11 @@ int scr_net_sock_fd(ScrNetSocket *s) { return s->fd; }
 
 /* The host a client socket was told to dial (Node's socket._host). +1;
  * NULL on server sockets. */
-ScrStr *scr_net_sock_dial_name(ScrNetSocket *s) { return scr_str_retain(s->host_name); }
+ScrStr *scr_net_sock_dial_name(ScrNetSocket *s) {
+  /* an idle socket never dialed (tls.connect's adoption probe reads this
+   * before the socket is checked): no name to answer */
+  return s != NULL && s->host_name != NULL ? scr_str_retain(s->host_name) : NULL;
+}
 
 /* Drain up to n bytes of the receive buffer (peeked/unshifted bytes) —
  * consumers call this BEFORE the fd so re-queued bytes keep their
@@ -9910,6 +9943,16 @@ static bool scr_net_sock_settle(ScrNetSocket *sock) {
     scr_net_server_release(sock->conn_pending);
     sock->conn_pending = NULL;
   }
+  /* A settled socket dispatches no further listener, so the AsyncLocalStorage
+   * snapshots it captured with it are dead weight — and keeping them can
+   * form a cycle the collector cannot see: a Set (or Map key) holding the
+   * socket, stored in a store reached through the socket's own snapshot
+   * (Set -> socket -> snapshot -> store -> Set). Drop them with the
+   * listeners. */
+  scr_als_ctx_release(sock->als);
+  sock->als = NULL;
+  scr_als_ctx_release(sock->end_ctx);
+  sock->end_ctx = NULL;
   scr_net_sock_unregister(sock);
   return !scr_exc_pending();
 }

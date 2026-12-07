@@ -22237,10 +22237,9 @@ export class Lowerer {
     // Everything else in the nested scope reads its own receiver.
     const visitNestedScopeOuterExpressions = (scope: ts.Node): void => {
       const visitDecorators = (node: ts.Node): void => {
-        const decorators = (node as { decorators?: { length: number; [index: number]: ts.Node } })
-          .decorators;
-        for (let i = 0; decorators !== undefined && i < decorators.length; i++)
-          visit((decorators[i] as { expression: ts.Node }).expression);
+        const decorators = (node as { decorators?: { nodes: readonly ts.Node[] } }).decorators;
+        for (const decorator of decorators?.nodes ?? [])
+          visit((decorator as { expression: ts.Node }).expression);
       };
       if (ts.isClassLikeDeclaration(scope)) {
         for (const clause of scope.heritageClauses?.nodes ?? []) ts.forEachChild(clause, visit);

@@ -50,6 +50,7 @@ import {
   type WaveHost,
 } from "./unit-journal.js";
 import { UnitReuse, unitReuseVerify, verifyStoredUnit, type UnitStore } from "./unit-reuse.js";
+import { ShardRetention, shardCountOf } from "./shard-retention.js";
 import {
   moduleNamespaceBuiltinDynValue,
   moduleNamespaceDynValue,
@@ -1394,6 +1395,13 @@ export interface LowerOptions {
    * diagnostics and stats under `unreached` — the whole-program analysis
    * builds deliberately gave up. */
   coverage?: boolean;
+  /** The number of unit shards reachable emit retains separately and
+   * merges in unit order (shard-retention.ts). 1 (the default) is the
+   * single-pass path; the sharded path checks that the ordered merge
+   * produces the single pass's IR. Distinct from `coverage`, which lowers
+   * the unreached remainder: a sharded build reaches exactly the single
+   * pass's units. */
+  shards?: number;
   /** Coverage only: lower the unreached remainder (default true).
    * `--coverage=reached` sets false; the report then has no unreached group,
    * and the aggregates cover the reached statements only. */
@@ -1536,6 +1544,9 @@ export interface DegradedType {
 
 /** The Lowerer's pass configuration (see lowerToIr). */
 export interface LowererMode {
+  /** Unit shards reachable emit retains separately and merges in unit order
+   * (LowerOptions.shards, shard-retention.ts). 1 is the single-pass path. */
+  shards?: number;
   /** Symbols whose deferred diagnostics reachable emit already flushed —
    * the remainder must not report them a second time. */
   alreadyFlushed?: ReadonlySet<ts.Symbol>;
@@ -1981,6 +1992,10 @@ function lowerToIrWithIslands(
   };
   const targetPlatform = options.targetPlatform ?? process.platform;
   const startupCrash = options.startupCrash ?? null;
+  // Unit shards every pass of this build retains (shard-retention.ts). The
+  // sharded path is a development gate for the ordered merge; 1 keeps the
+  // single pass.
+  const shardCount = shardCountOf(options.shards);
   // Modules reachable only through literal import() of the program's own
   // files join the compiled graph here, ONCE, before any
   // pass constructs (nothing calls their %init at startup — the import()
@@ -2074,6 +2089,7 @@ function lowerToIrWithIslands(
   {
     const validation = new Lowerer(program, entry, moduleOrder, {
       facts,
+      shards: shardCount,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2113,6 +2129,7 @@ function lowerToIrWithIslands(
         ? validation
         : new Lowerer(program, entry, moduleOrder, {
             facts,
+            shards: shardCount,
             frontendServices: options.frontendServices,
             projectCheckJs: options.projectCheckJs ?? false,
             dependencyJs: options.dependencyJs,
@@ -2249,6 +2266,7 @@ function lowerToIrWithIslands(
         : resultLowerer.dynamicClassValues;
       const pass = new Lowerer(program, entry, moduleOrder, {
         facts,
+        shards: shardCount,
         frontendServices: options.frontendServices,
         projectCheckJs: options.projectCheckJs ?? false,
         dependencyJs: options.dependencyJs,
@@ -2348,6 +2366,7 @@ function lowerToIrWithIslands(
     const dynamicClassValues = dynamicClassValuesOf(resultLowerer);
     const general = new Lowerer(program, entry, moduleOrder, {
       facts,
+      shards: shardCount,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2445,6 +2464,7 @@ function lowerToIrWithIslands(
   if (resultLowerer.requiresHistoricalOrderRelower) {
     const emit = new Lowerer(program, entry, moduleOrder, {
       facts,
+      shards: shardCount,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2727,6 +2747,7 @@ function lowerToIrWithIslands(
   const remainderPass = (general: boolean, dyn = dynNodeStreams): Lowerer =>
     new Lowerer(program, entry, moduleOrder, {
       facts,
+      shards: shardCount,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -5430,6 +5451,9 @@ export class Lowerer {
    * store records the build's units and coverage does not read the
    * push-down pass's reachable set (lowerToIrWithIslands). */
   readonly abortOnStreamFlags: boolean;
+  /** Unit shards reachable emit retains separately (LowerOptions.shards;
+   * shard-retention.ts). 1 is the single-pass path. */
+  readonly shards: number;
   /** A general stream value (a runtime stream class instance) reached a
    * slot the child/process stdio handles represent — NodeJS.ReadableStream,
    * NodeJS.WritableStream, or @types/node's stream.Readable/Writable — or
@@ -7131,6 +7155,9 @@ export class Lowerer {
     // emission.
     "islandTlaMemo",
     // settings
+    // The number of unit shards the pass retains (a build setting, not
+    // lowering state).
+    "shards",
     "frontendServices",
     "nodeIslands",
     "remainder",
@@ -8385,6 +8412,7 @@ export class Lowerer {
     this.untypedConstructors = mode.untypedConstructors ?? false;
     this.dynamicClassValues = mode.dynamicClassValues ?? new Set();
     this.abortOnStreamFlags = mode.abortOnStreamFlags === true;
+    this.shards = mode.shards ?? 1;
     this.externalTypes = mode.externalTypes ?? new Map();
     this.ffiBindingSymbols = mode.ffiBindingSymbols ?? null;
     this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
@@ -17466,7 +17494,25 @@ export class Lowerer {
     // construction, ...).
     const instantiated = new Set<string>();
     const queue: string[] = [];
+    // A sharded pass retains each unit's function in the shard its unit
+    // order assigns and merges them back in that order (shard-retention.ts);
+    // one shard keeps the plain map.
+    const shardRetention =
+      this.shards > 1
+        ? new ShardRetention(this.shards, (name) => {
+            const unit = units.get(name);
+            if (unit === undefined)
+              throw new InternalCompilerError(`lowered unit ${name} has no declaration order`);
+            return unit.order;
+          })
+        : null;
+    // A sharded pass also keeps each unit's function in its shard
+    // (shard-retention.ts); the Map stays this build's own.
     const loweredUnits = new Map<string, IrFunction>();
+    const storeUnit = (name: string, fn: IrFunction): void => {
+      loweredUnits.set(name, fn);
+      shardRetention?.retain(name, fn);
+    };
     const initFunctions: IrFunction[] = [];
     const instanceFunctions: IrFunction[] = [];
     // Each finished function's long string literals become the one string
@@ -17819,7 +17865,7 @@ export class Lowerer {
     const host =
       recorded === null
         ? null
-        : this.waveHost(loweredUnits, lowerUnitBody, (name) => {
+        : this.waveHost(loweredUnits, storeUnit, lowerUnitBody, (name) => {
             const priority = metadataPriority.get(name)!;
             return { owner: demandOwner(priority), priority };
           });
@@ -17880,7 +17926,7 @@ export class Lowerer {
           // stays recorded and the member stays omitted.
           try {
             const fn = lowerUnitBody(name);
-            if (fn) loweredUnits.set(name, fn);
+            if (fn) storeUnit(name, fn);
             reuse?.noteUnfiled(name, false);
             relieveHeapPressure();
           } catch (e) {
@@ -17907,10 +17953,13 @@ export class Lowerer {
     const functionViews = new FunctionViews();
     // Units in declaration order, so the passes below meet functions, and the
     // classes they collect, in an order that does not depend on lowering order.
+    // A sharded pass takes the same order from its shards' merge.
     const unitsInOrder = (): IrFunction[] =>
-      [...loweredUnits]
-        .sort(([left], [right]) => units.get(left)!.order - units.get(right)!.order)
-        .map(([, fn]) => fn);
+      shardRetention !== null
+        ? shardRetention.merge().map((unit) => unit.fn)
+        : [...loweredUnits]
+            .sort(([left], [right]) => units.get(left)!.order - units.get(right)!.order)
+            .map(([, fn]) => fn);
     for (;;) {
       this.settleStreamRequest();
       drainInstances();
@@ -18015,6 +18064,10 @@ export class Lowerer {
     if (recorded !== null && process.env["SCRIPTC_TIMING"] === "1")
       process.stderr.write(
         `scriptc lowering ${JSON.stringify({ phase: "unit-records", ...timingProcessMetrics(), ...recorded })}\n`,
+      );
+    if (shardRetention !== null && process.env["SCRIPTC_TIMING"] === "1")
+      process.stderr.write(
+        `scriptc lowering ${JSON.stringify({ phase: "unit-shards", ...timingProcessMetrics(), ...shardRetention.stats() })}\n`,
       );
     const orderedUnits = unitsInOrder();
     this.settleGenericDemandPriorities();
@@ -18411,6 +18464,7 @@ export class Lowerer {
    * `lowerUnitBody` lowers a unit as reachable emit does. */
   private waveHost(
     loweredUnits: Map<string, IrFunction>,
+    storeUnit: (name: string, fn: IrFunction) => void,
     lowerUnitBody: (name: string) => IrFunction | null,
     ownerOf: (name: string) => { owner: GenericDemandOwner; priority: readonly [number, number] },
   ): WaveHost {
@@ -18500,7 +18554,7 @@ export class Lowerer {
         }
       },
       store: (name, fn) => {
-        if (fn) loweredUnits.set(name, fn);
+        if (fn) storeUnit(name, fn);
       },
       statementCounts: () => ({
         total: this.stats.statementsTotal,
@@ -18524,7 +18578,7 @@ export class Lowerer {
         }
       },
       keep: (name, fn, events) => {
-        if (fn) loweredUnits.set(name, fn);
+        if (fn) storeUnit(name, fn);
         const { owner, priority } = ownerOf(name);
         this.withGenericDemandOwner(owner, () =>
           this.shapes.withDeclaredOrderPriority(priority, () => {

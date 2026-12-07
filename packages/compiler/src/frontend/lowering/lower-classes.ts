@@ -617,6 +617,21 @@ export function privateNameDeclaration(
   return null;
 }
 
+/** Class-qualified slot keys of private instance fields that redeclare an
+ * inherited private field of the same spelling, by declaring class. */
+const privateAliasSlots = new WeakMap<ts.ClassLikeDeclaration, Map<string, string>>();
+
+/** The slot key a private member access names: the declaring class's own key
+ * when it redeclares an inherited private field (a class-qualified name),
+ * and the spelled name otherwise. JavaScript resolves a private name
+ * lexically inside the declaring class body, so the nearest enclosing class
+ * declaring the name decides the slot. */
+export function privateMemberSlotName(priv: ts.PrivateIdentifier): string {
+  const declaration = privateNameDeclaration(priv);
+  if (declaration === null) return priv.text;
+  return privateAliasSlots.get(declaration.cls)?.get(priv.text) ?? priv.text;
+}
+
 /** The expression a cast that erases the value's type wraps: `as any`,
  * `as unknown`, and the parenthesized, `!` and `satisfies` forms around
  * one. Such a cast is gone at run time, so a member read under it asks the
@@ -2428,6 +2443,83 @@ function widenJsFieldsForUndefinedWrites(
   }
 }
 
+/** A JavaScript class field read inside an EARLIER field initializer of the
+ * same class: Node defines each field as its own initializer finishes, so
+ * the read answers the slot's current value — undefined until an earlier
+ * initializer or assignment writes it. Widen the read field's slot (and the
+ * reading field's, which stores that value) to the undefined-armed union,
+ * which allocation starts at undefined and whose reads keep the stored
+ * value. Only fields that are actually observed this way widen. */
+function widenJsFieldsForPreInitializationReads(
+  lowerer: Lowerer,
+  decl: ts.ClassLikeDeclaration,
+  fields: Map<string, IrType>,
+  fieldOrder: ClassInfo["fieldOrder"],
+  runtimeOptionalFields: Set<string>,
+): void {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(decl))) return;
+  const position = new Map<string, number>();
+  fieldOrder.forEach((field, index) => {
+    if (field.redeclared !== true) position.set(field.name, index);
+  });
+  if (position.size === 0) return;
+  const widen = (name: string): void => {
+    const current = fields.get(name);
+    if (current === undefined) return;
+    if (current.kind === "dyn") {
+      runtimeOptionalFields.add(name);
+      return;
+    }
+    if (current.kind === "union" && lowerer.armTag(current.unionId, UNDEFINED_T) >= 0) {
+      runtimeOptionalFields.add(name);
+      return;
+    }
+    const widened = lowerer.withUndefinedArmOf(current);
+    if (widened === null) return;
+    fields.set(name, widened);
+    const entry = fieldOrder.find((field) => field.name === name && field.redeclared !== true);
+    if (entry) entry.type = widened;
+    runtimeOptionalFields.add(name);
+  };
+  for (const field of fieldOrder) {
+    if (!field.initializer || field.redeclared === true) continue;
+    const ownIndex = position.get(field.name);
+    if (ownIndex === undefined) continue;
+    const visit = (node: ts.Node): void => {
+      // A nested function or class body runs after the initializer (or
+      // rebinds `this`), so its reads observe the field once it is defined.
+      if (
+        node !== field.initializer &&
+        (ts.isFunctionLike(node) || ts.isClassLikeDeclaration(node))
+      )
+        return;
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        node.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        const later = position.get(node.name.text);
+        if (later !== undefined && later > ownIndex) {
+          widen(node.name.text);
+          widen(field.name);
+        }
+      } else if (
+        ts.isElementAccessExpression(node) &&
+        node.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        const key = node.argumentExpression;
+        const name = classSymbolKeyOf(lowerer, key)?.fieldName ?? lowerer.foldedStringKeyOf(key);
+        const later = name === null ? undefined : position.get(name);
+        if (name !== null && later !== undefined && later > ownIndex) {
+          widen(name);
+          widen(field.name);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(field.initializer);
+  }
+}
+
 /** Whether `expr` names a member of a namespace binding without evaluating
  * anything: a dotted chain of identifiers (`a.B`, `a.b.C`) or string-literal
  * element accesses (`a["B"]`), never a computed key, call, or `this`. The
@@ -3409,6 +3501,11 @@ export function collectClassShapeInner(
       }
     }
     const fields = new Map<string, IrType>(base ? base.fields : []);
+    // Private instance fields this class redeclares from a base: JavaScript
+    // gives each declaration its own slot under one spelling, so each such
+    // member is keyed by a class-qualified name (see privateMemberSlotName).
+    const privateAliases = new Map<string, string>();
+    privateAliasSlots.set(decl, privateAliases);
     const errorRooted = (() => {
       for (let c = base; c; c = c.base) if (c.builtinError) return true;
       return false;
@@ -3967,19 +4064,38 @@ export function collectClassShapeInner(
       // override.
       if (memberName && ts.isPrivateIdentifier(memberName)) {
         const pname = memberName.text;
-        if (
+        const conflicts =
           base !== null &&
           (base.fields.has(pname) ||
             lowerer.findMethodOn(base, pname) !== null ||
             lowerer.findMethodOn(base, `get:${pname}`) !== null ||
             lowerer.findMethodOn(base, `set:${pname}`) !== null ||
-            findGenericMethodOn(lowerer, base, pname) !== null)
-        ) {
-          lowerer.unsupported(
-            "SC1090",
-            memberName,
-            `redeclaring the private name '${pname}' of a base class (JS gives each class its own distinct '${pname}' slot; these layouts have one slot per name — rename one)`,
-          );
+            findGenericMethodOn(lowerer, base, pname) !== null);
+        if (conflicts) {
+          // A private FIELD redeclaring an inherited private field keeps
+          // its own slot: the class-qualified key makes the two distinct,
+          // and access resolution (privateMemberSlotName) picks the slot of
+          // the class whose body spells the name. Any other member keeps
+          // the refusal.
+          const ownField =
+            ts.isPropertyDeclaration(member) &&
+            !(ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static);
+          const baseFieldOnly =
+            base !== null &&
+            base.fields.has(pname) &&
+            lowerer.findMethodOn(base, pname) === null &&
+            lowerer.findMethodOn(base, `get:${pname}`) === null &&
+            lowerer.findMethodOn(base, `set:${pname}`) === null &&
+            findGenericMethodOn(lowerer, base, pname) === null;
+          if (ownField && baseFieldOnly && inst === undefined && !familyMode && !mixin) {
+            privateAliases.set(pname, `#${pname.slice(1)}@${className}`);
+          } else {
+            lowerer.unsupported(
+              "SC1090",
+              memberName,
+              `redeclaring the private name '${pname}' of a base class with a method or accessor (JS gives each class its own distinct '${pname}' slot; these layouts keep one slot per name for that form — rename one)`,
+            );
+          }
         }
       }
       // The EventEmitter API surface is runtime-provided: a subclass
@@ -4261,6 +4377,12 @@ export function collectClassShapeInner(
         if (!ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) {
           lowerer.unsupported("SC1090", member, "computed field names");
         }
+        // A private field this class redeclares from a base keeps its own
+        // slot under a class-qualified key; every other member uses the
+        // spelled name.
+        const fieldKey = ts.isPrivateIdentifier(member.name)
+          ? (privateAliases.get(member.name.text) ?? member.name.text)
+          : member.name.text;
         // A field initialized with a GENERIC arrow/function expression
         // (`time = async <T>(label, fn) => {...}` — the Output.time
         // idiom): a generic MEMBER, not a field. No closure slot can
@@ -4277,13 +4399,13 @@ export function collectClassShapeInner(
           genericFieldFnNodeOf(member) !== null &&
           isGenericCallableMemberType(lowerer.typeOf(member.name), lowerer.checker)
         ) {
-          if (fields.has(member.name.text)) {
+          if (fields.has(fieldKey)) {
             lowerer.unsupported("SC1090", member.name, "redeclaring inherited fields");
           }
-          if (lowerer.findMethodOn(base, member.name.text)) {
+          if (lowerer.findMethodOn(base, fieldKey)) {
             lowerer.unsupported("SC1090", member.name, "fields shadowing inherited methods");
           }
-          if (findGenericMethodOn(lowerer, base, member.name.text)) {
+          if (findGenericMethodOn(lowerer, base, fieldKey)) {
             lowerer.unsupported(
               "SC1090",
               member.name,
@@ -4297,7 +4419,7 @@ export function collectClassShapeInner(
         // the two dispatch worlds (static per-instantiation calls would
         // never see the field's value) — the method-vs-generic mixing
         // fence, field form.
-        if (findGenericMethodOn(lowerer, base, member.name.text)) {
+        if (findGenericMethodOn(lowerer, base, fieldKey)) {
           lowerer.unsupported(
             "SC1090",
             member.name,
@@ -4327,7 +4449,7 @@ export function collectClassShapeInner(
             if (
               !ts.isPropertyAccessExpression(left) ||
               left.expression.kind !== ts.SyntaxKind.ThisKeyword ||
-              left.name.text !== member.name.text
+              left.name.text !== fieldKey
             )
               continue;
             type =
@@ -4358,9 +4480,9 @@ export function collectClassShapeInner(
           type = lowerer.withUndefinedArmOf(type) ?? DYN;
         }
         if (isJsSourceFile(ts.getSourceFileOfNode(member))) {
-          type = inheritedJsFieldType(lowerer, decl, member.name.text, type);
-          if (base?.fields.get(member.name.text)?.kind === "dyn") type = DYN;
-          if (base && !fields.has(member.name.text) && lowerer.dynConvertible(type)) type = DYN;
+          type = inheritedJsFieldType(lowerer, decl, fieldKey, type);
+          if (base?.fields.get(fieldKey)?.kind === "dyn") type = DYN;
+          if (base && !fields.has(fieldKey) && lowerer.dynConvertible(type)) type = DYN;
           // A JSDoc-typed field the program writes values outside the
           // annotation to holds them (analyzeJsWidenedFields), exactly like
           // an unannotated one.
@@ -4386,7 +4508,7 @@ export function collectClassShapeInner(
         }
         const undefinedInitializer =
           type.kind === "dyn" && !member.initializer ? locOf(member) : undefined;
-        if (fields.has(member.name.text)) {
+        if (fields.has(fieldKey)) {
           // REDECLARING an inherited field: Node [[Define]]s the OWN
           // property again when THIS class's field initializers run
           // (after super()), so the base slot simply takes the new
@@ -4398,10 +4520,10 @@ export function collectClassShapeInner(
           // reports all answer the overwritten name like Node). A bare
           // JS dyn redeclaration resets the existing slot to undefined.
           // Other bare or type-changing redeclarations keep the fence.
-          const baseType = fields.get(member.name.text)!;
+          const baseType = fields.get(fieldKey)!;
           if ((member.initializer || type.kind === "dyn") && typeEquals(type, baseType)) {
             fieldOrder.push({
-              name: member.name.text,
+              name: fieldKey,
               type,
               initializer: member.initializer,
               ...(undefinedInitializer ? { undefinedInitializer } : {}),
@@ -4417,14 +4539,14 @@ export function collectClassShapeInner(
               : "redeclaring inherited fields without an initializer (Node resets the field to undefined)",
           );
         }
-        if (lowerer.findMethodOn(base, member.name.text)) {
+        if (lowerer.findMethodOn(base, fieldKey)) {
           lowerer.unsupported("SC1090", member.name, "fields shadowing inherited methods");
         }
         // A JavaScript field over an inherited accessor has its own
         // lowering; in TypeScript it is a suppressed error.
         if (
           !isJsSourceFile(ts.getSourceFileOfNode(member)) &&
-          redeclaresInheritedMember(lowerer, base, member.name.text, true)
+          redeclaresInheritedMember(lowerer, base, fieldKey, true)
         ) {
           lowerer.unsupported("SC1090", member.name, "fields shadowing inherited accessors");
         }
@@ -4452,20 +4574,20 @@ export function collectClassShapeInner(
           if (member.postfixToken?.kind === ts.SyntaxKind.ExclamationToken) {
             unguardedFields.push({
               node: member.name,
-              name: member.name.text,
+              name: fieldKey,
               why: `definite assignment assertions on fields not assigned at the constructor's top level ('${member.name.text}!' defers the first assignment past construction — the field would hold garbage, not undefined, until it runs; assign it in the constructor or include undefined in its type)`,
             });
           } else if (!spi) {
             unguardedFields.push({
               node: member.name,
-              name: member.name.text,
+              name: fieldKey,
               why: `initializer-less fields not assigned at the constructor's top level when strictPropertyInitialization is off (nothing guarantees '${member.name.text}' is assigned before a read — enable the option, assign it unconditionally at the top of the constructor, or include undefined in its type)`,
             });
           }
         }
-        fields.set(member.name.text, type);
+        fields.set(fieldKey, type);
         fieldOrder.push({
-          name: member.name.text,
+          name: fieldKey,
           type,
           initializer: member.initializer,
           ...(undefinedInitializer ? { undefinedInitializer } : {}),
@@ -6073,6 +6195,13 @@ export function collectClassShapeInner(
 
     if (isJsSourceFile(ts.getSourceFileOfNode(decl))) {
       widenJsFieldsForUndefinedWrites(lowerer, decl, fields, fieldOrder, runtimeOptionalFields);
+      widenJsFieldsForPreInitializationReads(
+        lowerer,
+        decl,
+        fields,
+        fieldOrder,
+        runtimeOptionalFields,
+      );
       // The member loop above ran before the constructor scan settled the
       // field slots, so a method returning a runtime-optional field (`return
       // this.ready` after `this.ready = void 0`) still carries the checker's

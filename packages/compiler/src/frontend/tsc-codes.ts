@@ -186,6 +186,13 @@ const inCheckedJs = (row: Opinion): Opinion => ({ ...row, checkedJs: "enforce" }
 const notPrivateName = (node: ts.Node, d: ts.Diagnostic): boolean =>
   !ts.isPrivateIdentifier(node) && !ts.getSourceFileOfNode(node).text.startsWith("#", d.pos ?? -1);
 
+/** TS2729 on a PUBLIC field: the read answers the property's current value
+ * at run time (undefined until an earlier initializer or assignment defines
+ * it). A private name's brand check throws instead, and keeps the triage
+ * row. */
+const publicFieldReadBeforeInitialization = (node: ts.Node): boolean =>
+  !ts.isPrivateIdentifier(node);
+
 /** TS1533/TS1534 report a decimal escape (`\1`, `\8`) that names no
  * capture group, and TS1536 one inside a character class (`[\1]`). Without
  * the `u` or `v` flag, JavaScript reads such an escape as a legacy octal or
@@ -3044,6 +3051,22 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
       CHECKER(
         "a bigint never equals a non-finite number or a nullish value: the comparison lowering applies Node's type test",
         ["tests/corpus/8952-js-bigint-non-finite-comparisons.js"],
+      ),
+    ),
+  ],
+  // 2729, a public class field read inside an earlier field initializer:
+  // Node defines each field as its own initializer finishes, so the read
+  // answers whatever the slot holds then — undefined unless an earlier
+  // initializer or assignment wrote it. The collector widens that field's
+  // slot to carry undefined. A private name keeps the refusal: its brand
+  // check throws instead.
+  [
+    2729,
+    at(
+      publicFieldReadBeforeInitialization,
+      WIDEN(
+        "a public class field read before its initializer runs answers the slot's current value, which is undefined until an earlier initializer or assignment defines it",
+        ["tests/corpus/4944-js-field-order-and-private-redeclare.js"],
       ),
     ),
   ],

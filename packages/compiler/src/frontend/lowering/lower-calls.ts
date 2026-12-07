@@ -345,6 +345,7 @@ import {
   lowerStaticMethodCall,
   lowerStaticSuperCall,
   lowerStaticFieldRead,
+  privateMemberSlotName,
   returnsOnlyThis,
   storedClassValueType,
   type ClassInfo,
@@ -16594,7 +16595,7 @@ function lowerCheckedPrivateFieldCall(
 ): IrExpr | null {
   if (!ts.isPrivateIdentifier(access.name) || lowerer.chainBlocked(access, call)) return null;
   const owner = privateNameClass(lowerer, access.name);
-  const fieldType = owner?.fields.get(access.name.text);
+  const fieldType = owner?.fields.get(privateMemberSlotName(access.name));
   if (!fieldType) return null;
   const probed = tryLowerExpression(lowerer, access.expression);
   if (!probed || !checkedDynamicOperand(probed)) return null;

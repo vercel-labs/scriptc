@@ -1364,6 +1364,11 @@ const TDZ_KINDS = new Set<IrType["kind"]>([
   "f64",
   "bool",
   "dyn",
+  // A promise's box holds the promise reference (NULL until the declaration
+  // initializes it), so a callback the initializer registers that reads the
+  // binding after it settles (`const p = Promise.resolve(1).finally(() =>
+  // log(p))`) captures the TDZ box like any other refcounted value.
+  "promise",
   // The runtime HANDLE kinds — heap, refcounted, pointer-backed like
   // `object`, so the box's NULL sentinel works unchanged. The canonical
   // shape is the const's own initializer capturing the const:

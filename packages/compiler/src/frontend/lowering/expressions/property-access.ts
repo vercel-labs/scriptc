@@ -705,6 +705,9 @@ export function lowerPropertyAccessExpr(
     isWorkerThreadsClass(lowerer, expr.expression, "Worker")
   ) {
     lowerer.usesWorkers = true;
+    // The receiver is a Worker instance, so compiled code can run on another
+    // thread.
+    lowerer.workerThreads = true;
     return {
       kind: "libCall",
       fn: "worker.performance",

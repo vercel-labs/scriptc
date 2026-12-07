@@ -892,6 +892,10 @@ export function lowerBuiltinLoaderValue(lowerer: Lowerer, loc: SrcLoc, held = fa
   // the program asked for `process`, not for the loader, and holding it
   // decides nothing (settleLoaderShareEnv).
   if (!held) lowerer.usesWorkers = true;
+  // Spelled, the loader can hand the program worker_threads at run time and
+  // it can construct a Worker through it: compiled code can then run on
+  // another thread.
+  if (!held) lowerer.workerThreads = true;
   const cacheKey = "%builtin.process.getBuiltinModule";
   let name = lowerer.builtinCallableValueFns.get(cacheKey);
   if (!name) {

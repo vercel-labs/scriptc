@@ -6055,6 +6055,12 @@ export class Lowerer {
   readonly workerModules: ReadonlySet<ts.SourceFile>;
   readonly workerTargetIdByPath = new Map<string, number>();
   usesWorkers = false;
+  /** The program can run compiled code on more than one thread: it
+   * constructs a Worker, reads worker state, or can obtain `worker_threads`
+   * at run time, so the emitter makes the program's own mutable storage
+   * thread-local. MessageChannel and the other port APIs link
+   * `usesWorkers`' units without setting this (ir.ts workerThreads). */
+  workerThreads = false;
   /** The program uses the WebAssembly API (builtins/webassembly.ts): the
    * build translates the modules it discovers. */
   usesWebAssembly = false;
@@ -7665,6 +7671,11 @@ export class Lowerer {
         "usesWorkers",
         () => this.usesWorkers,
         () => (this.usesWorkers = true),
+      ),
+      flag(
+        "workerThreads",
+        () => this.workerThreads,
+        () => (this.workerThreads = true),
       ),
       flag(
         "usesWebAssembly",
@@ -17114,6 +17125,11 @@ export class Lowerer {
             globals: this.globalsInTableOrder(),
             entry: ENTRY_NAME,
             ...(this.usesWorkers ? { workers: true } : {}),
+            // A worker-mode program that constructs no Worker and reads no
+            // worker state says so explicitly, so its generated storage stays
+            // ordinary; an absent field would mean the old, thread-local
+            // answer (ir.ts workerThreads).
+            ...(this.usesWorkers ? { workerThreads: this.workerThreads } : {}),
             ...(this.usesLifetimeRegions ? { lifetimeRegions: true as const } : {}),
             ...(this.usesNodeIsland ? { nodeIsland: this.nodeIslandRecord() } : {}),
             ...(this.declBoundary ? { declBoundary: true as const } : {}),

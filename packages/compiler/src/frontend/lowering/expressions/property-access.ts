@@ -807,7 +807,8 @@ export function lowerPropertyAccessExpr(
   // one: the field of the brand-checked receiver (checkedPrivateValue).
   if (ts.isPrivateIdentifier(expr.name)) {
     const owner = privateNameClass(lowerer, expr.name);
-    const field = owner?.fields.get(expr.name.text);
+    const slot = privateMemberSlotName(expr.name);
+    const field = owner?.fields.get(slot);
     const probed = field ? tryLowerExpression(lowerer, expr.expression) : null;
     if (owner && field && probed && checkedDynamicValue(probed)) {
       const value = checkedDynamicValue(lowerer.lowerExpr(expr.expression))!;
@@ -815,7 +816,7 @@ export function lowerPropertyAccessExpr(
         kind: "fieldGet",
         obj: checkedPrivateValue(lowerer, owner, expr, value, loc),
         className: owner.def.name,
-        field: expr.name.text,
+        field: slot,
         type: field,
         loc,
       };
@@ -2613,13 +2614,14 @@ export function lowerPropertyAccessExpr(
   // an absent element takes the normal checked-value TypeError.
   const nativeReceiver = lowerer.stripUndefinedArm(recvLowered.type);
   if (ts.isPrivateIdentifier(expr.name) && recvLowered.type.kind === "object") {
-    const field = lowerer.classes.get(recvLowered.type.className)?.fields.get(expr.name.text);
+    const slot = privateMemberSlotName(expr.name);
+    const field = lowerer.classes.get(recvLowered.type.className)?.fields.get(slot);
     if (field)
       return {
         kind: "fieldGet",
         obj: recvLowered,
         className: recvLowered.type.className,
-        field: expr.name.text,
+        field: slot,
         type: field,
         loc,
       };

@@ -15257,7 +15257,9 @@ function lowerObjectMethodCallOn(
   }
   // A field in call position (`this.cb()`): the call of the field's value.
   if (info && !found) {
-    const fieldType = info.fields.get(access.name.text);
+    const fieldType = info.fields.get(
+      ts.isPrivateIdentifier(access.name) ? privateMemberSlotName(access.name) : access.name.text,
+    );
     if (fieldType) return lowerFieldValueCall(lowerer, call, access, fieldType);
     if (
       isJsSourceFile(ts.getSourceFileOfNode(call)) &&

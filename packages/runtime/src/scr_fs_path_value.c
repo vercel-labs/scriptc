@@ -51,3 +51,21 @@ ScrStr *scr_value_fs_path(const ScrDyn *value, ScrStr *name, bool descriptor) {
   scr_dyn_arg_type_fail(name->data, "of type string or an instance of Buffer or URL", value);
   return NULL;
 }
+
+/* getValidatedPath as a value, for the fs.promises functions: the path
+ * string, or the error the conversion would throw. Node validates inside
+ * the async function, so the error rejects the returned promise instead of
+ * throwing from the call, and the caller checks the result's type. Borrows
+ * both. */
+ScrDyn *scr_value_fs_path_value(const ScrDyn *value, ScrStr *name) {
+  ScrStr *path = scr_value_fs_path(value, name, false);
+  if (path) {
+    ScrDyn *out = scr_dyn_new_str(path);
+    scr_str_release(path);
+    return out;
+  }
+  ScrCaught *caught = scr_exc_take();
+  ScrDyn *error = scr_caught_to_dyn(caught);
+  scr_caught_release(caught);
+  return error;
+}

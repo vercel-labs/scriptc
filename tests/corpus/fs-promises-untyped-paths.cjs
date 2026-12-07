@@ -1,0 +1,39 @@
+// fs/promises validates the paths inside the async function, so an invalid
+// path rejects the returned promise with Node's ERR_INVALID_ARG_TYPE; it is
+// not thrown from the call. Strings, file URLs and Uint8Array paths are
+// accepted.
+const fs = require("node:fs");
+const fsp = require("node:fs/promises");
+const path = require("node:path");
+const os = require("node:os");
+const { pathToFileURL } = require("node:url");
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fsp-untyped-"));
+const file = path.join(dir, "a.txt");
+fs.writeFileSync(file, "hello");
+const clean = (text) => String(text).split(dir).join("<dir>");
+const settle = (label, promise) =>
+  promise.then(
+    (value) => console.log(label, "fulfilled", clean(value)),
+    (error) => console.log(label, "rejected", error.name, error.code, clean(error.message)),
+  );
+
+async function main() {
+  console.log("before");
+  await settle("string", fsp.readFile(file, "utf8"));
+  await settle("file URL", fsp.readFile(pathToFileURL(file), "utf8"));
+  await settle("bytes", fsp.readFile(new TextEncoder().encode(file), "utf8"));
+  await settle("http URL", fsp.readFile(new URL("http://example.com/a.txt"), "utf8"));
+  for (const value of [42, null, true, {}, []]) {
+    await settle(`invalid ${typeof value}`, fsp.readFile(value));
+  }
+  await settle("copy src", fsp.copyFile(42, path.join(dir, "b.txt")));
+  await settle("copy dest", fsp.copyFile(file, 42));
+  await settle("rename old", fsp.rename(42, path.join(dir, "c.txt")));
+  await settle("rename new", fsp.rename(file, 42));
+  await settle("mkdir", fsp.mkdir(42));
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log("done");
+}
+
+main();

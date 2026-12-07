@@ -2884,6 +2884,13 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       const unionMutation = lowerUnionArrayMutationCall(lowerer, expr, expr.expression);
       if (unionMutation) return unionMutation;
     }
+    // A method call on a union of object/record arms before the lib fence,
+    // which has no union form of the member: JavaScript reads the member off
+    // the value, so the call dispatches on the arm the value holds.
+    {
+      const unionCall = lowerUnionReceiverMethodCall(lowerer, expr, expr.expression);
+      if (unionCall) return unionCall;
+    }
     // The lib fence's METHOD-CALL chokepoint: a stdlib-declared member
     // that every lowering above declined — an unlowered member
     // (m.keys(), p.then(f), Object.keys(o)) or an unlowered call FORM of
@@ -2950,10 +2957,6 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     {
       const optionalCall = lowerOptionalMemberCall(lowerer, expr, expr.expression);
       if (optionalCall) return optionalCall;
-    }
-    {
-      const unionCall = lowerUnionReceiverMethodCall(lowerer, expr, expr.expression);
-      if (unionCall) return unionCall;
     }
     {
       const presentCall = lowerPresentArmReceiverMethodCall(lowerer, expr, expr.expression);
@@ -5811,16 +5814,101 @@ function lowerUnionReceiverMethodCall(
     };
   };
   if (primitiveArms.length === 0) {
-    if (!unionArmsDispatchMember(lowerer, union.arms, access)) return null;
-    const local = lowerer.declareHiddenLocal("%unionReceiver", DYN);
-    const receiver: IrExpr = { kind: "varRef", localId: local.id, type: DYN, loc };
+    if (unionArmsDispatchMember(lowerer, union.arms, access)) {
+      const local = lowerer.declareHiddenLocal("%unionReceiver", DYN);
+      const receiver: IrExpr = { kind: "varRef", localId: local.id, type: DYN, loc };
+      return {
+        kind: "seqExpr",
+        stmts: [
+          { kind: "varDecl", localId: local.id, init: lowerer.coerceToExpected(value, DYN), loc },
+        ],
+        result: dynCall(receiver),
+        type: DYN,
+        loc,
+      };
+    }
+    // Some arm has no dynamic form for the member (a Map or Set method value
+    // is not callable through the checked-dynamic value). Every arm that can
+    // lower the member statically does so under its own tag; a unit arm
+    // throws the member-read TypeError before the argument list evaluates,
+    // as Node's member access does.
+    const staticKinds = new Set(["object", "record", "map", "set", "array", "dyn"]);
+    if (!union.arms.every((arm) => isUnitType(arm) || staticKinds.has(arm.kind))) return null;
+    const resultType = lowerer.irTypeOf(call);
+    const unionType = value.type;
+    const source = lowerer.declareHiddenLocal("%unionReceiver", unionType);
+    const sourceRef = (): IrExpr => ({ kind: "varRef", localId: source.id, type: unionType, loc });
+    const receiverTs = lowerer.typeOf(access.expression);
+    const parts = receiverTs.isUnionType() ? ts.constituentTypes(receiverTs) : [receiverTs];
+    const declaredArm = (arm: IrType): ts.Type | null => {
+      const key = typeKey(arm);
+      for (const part of parts) {
+        const mapped = lowerer.mapTypeOf(part);
+        if (mapped !== null && typeKey(mapped) === key) return part;
+      }
+      return null;
+    };
+    let result: IrExpr | null = null;
+    for (let tag = union.arms.length - 1; tag >= 0; tag--) {
+      const arm = union.arms[tag]!;
+      let branch: IrExpr;
+      if (isUnitType(arm)) {
+        branch = nullishReadTypeError(
+          arm.kind === "nullT" ? "null" : "undefined",
+          access.name.text,
+          resultType,
+          loc,
+        );
+      } else {
+        const declared = declaredArm(arm);
+        if (declared === null) return null;
+        const narrowed: IrExpr = {
+          kind: "unionNarrow",
+          unionId: unionType.unionId,
+          tag,
+          value: sourceRef(),
+          type: arm,
+          loc,
+        };
+        const previous = lowerer.chainNarrowedType.get(access.expression);
+        lowerer.chainNarrowedType.set(access.expression, declared);
+        try {
+          branch = lowerer.coerceToExpected(
+            lowerer.withExpressionOverride(access.expression, narrowed, () =>
+              lowerer.lowerExpr(call),
+            ),
+            resultType,
+          );
+        } finally {
+          if (previous === undefined) lowerer.chainNarrowedType.delete(access.expression);
+          else lowerer.chainNarrowedType.set(access.expression, previous);
+        }
+      }
+      result =
+        result === null
+          ? branch
+          : {
+              kind: "ternary",
+              cond: {
+                kind: "unionIsTag",
+                unionId: unionType.unionId,
+                tag,
+                negated: false,
+                value: sourceRef(),
+                type: BOOL,
+                loc,
+              },
+              then: branch,
+              else_: result,
+              type: resultType,
+              loc,
+            };
+    }
     return {
       kind: "seqExpr",
-      stmts: [
-        { kind: "varDecl", localId: local.id, init: lowerer.coerceToExpected(value, DYN), loc },
-      ],
-      result: dynCall(receiver),
-      type: DYN,
+      stmts: [{ kind: "varDecl", localId: source.id, init: value, loc }],
+      result: result!,
+      type: resultType,
       loc,
     };
   }

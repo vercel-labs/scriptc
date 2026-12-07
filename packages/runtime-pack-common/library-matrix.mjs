@@ -21,6 +21,8 @@ export function withLibraryRuntimeFlavors(matrix) {
     // The inspect unit reads inspect.colors from the style unit's table, so
     // a library whose program renders a colored value carries it too.
     "scr_util_style.c",
+    "scr_util.c",
+    "scr_util_compare.c",
     "scr_symbol.c",
     "scr_bigint_assert.c",
     "scr_url_params.c",

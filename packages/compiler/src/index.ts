@@ -2721,6 +2721,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   out.assert = features.assert;
   out.inspect = features.inspect;
   out.symbol = features.symbol;
+  out.parseArgs = features.parseArgs;
   out.bigint = features.bigint;
   out.searchParams = features.searchParams;
   out.emitter = features.emitter;
@@ -2833,6 +2834,7 @@ async function compileLibraryNative(
   archiveOptions.assert = features.assert;
   archiveOptions.inspect = features.inspect;
   archiveOptions.symbol = features.symbol;
+  archiveOptions.parseArgs = features.parseArgs;
   archiveOptions.bigint = features.bigint;
   archiveOptions.searchParams = features.searchParams;
   archiveOptions.emitter = features.emitter;

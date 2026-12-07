@@ -68,7 +68,7 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     utilPromisify: false,
     dynBuiltinClass: false,
     dynBuiltinStream: false,
-    parseArgs: false,
+    parseArgs: options.parseArgs ?? false,
     stream: false,
     net: false,
     http: false,

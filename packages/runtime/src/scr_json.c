@@ -28291,7 +28291,12 @@ double scr_array_buffer_byte_length_getter(void) {
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return 0;
   }
-  double length = scr_bytes_byte_len(receiver->v.handle.ptr);
+  ScrBytes *storage = (ScrBytes *)receiver->v.handle.ptr;
+  double length = scr_bytes_byte_len(storage);
+  /* A detached buffer answers 0 (WebAssembly memory growth detaches every
+   * buffer it handed out). */
+  const ScrJsBufferOps *ops = scr_js_buffer_ops;
+  if (ops != NULL && ops->owner_detached != NULL && ops->owner_detached(storage)) length = 0;
   scr_dyn_release(receiver);
   return length;
 }

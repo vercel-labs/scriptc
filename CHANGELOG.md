@@ -6,6 +6,14 @@ All notable changes to scriptc will be documented in this file.
 
 <!-- release:start -->
 
+## 0.5.2
+
+### Fixes
+
+- **compiler:** closures that capture an `http.IncomingMessage` or `http.ServerResponse` no longer fail to link in a large program.
+
+<!-- release:end -->
+
 ## 0.5.1
 
 ### Features
@@ -174,8 +182,6 @@ All notable changes to scriptc will be documented in this file.
 - **fs and Blob:** Blob reads are iterative, validate before allocating and open with `O_CLOEXEC`, a file-backed Blob reads through its creation descriptor, macOS directory-watch writes are reported, `fs.watchFile` keeps Node's registration baseline, and FileHandle web streams close and keep `toWeb` writes and sized reads safe.
 - **memory safety:** a segmented record's prototype is released before its block is freed, a region held only by an array's metadata is collected, stackless coroutine frames allocate on the inline small-block fast path, and an allocation grow that cannot map its new run copies instead of trapping.
 - **security:** registry tokens, the regex scan cache and histogram buckets are hardened, the WebSocket subprotocol duplicate check is bounded, header names from dynamic records refuse NUL, TLS checks certificate revocation lists, an island tree another process may be loading from is never deleted, island directories are created owned by the user, and Windows island cache ownership and DACLs are verified before reuse.
-
-<!-- release:end -->
 
 ## 0.4.17
 

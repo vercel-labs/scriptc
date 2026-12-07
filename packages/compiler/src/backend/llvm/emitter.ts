@@ -7722,6 +7722,7 @@ export class LlEmitter {
         needsBadKey: this.needsBadKey,
         needsRetainBox: this.needsRetainBox,
       },
+      traceStubs: [...this.traceStubs],
       publishedNamesSym: this.publishedNamesSym,
       rcHelpers: this.rcHelpers === null ? [] : [...this.rcHelpers],
       immortalValues: [...this.immortalValues],
@@ -7760,6 +7761,11 @@ export class LlEmitter {
     this.needsBadTag ||= flags.needsBadTag;
     this.needsBadKey ||= flags.needsBadKey;
     this.needsRetainBox ||= flags.needsRetainBox;
+    // A range's bodies can be the only ones that name a trace stub, and its
+    // environment-value table (journaled as an internal constant) names the
+    // stub from this emitter's module. Defining the stub is helperDefs's
+    // work, which runs on this emitter after the ranges merge.
+    for (const kind of chunk.traceStubs) this.traceStubs.add(kind);
     this.publishedNamesSym ??= chunk.publishedNamesSym;
     if (this.rcHelpers !== null) for (const key of chunk.rcHelpers) this.rcHelpers.add(key);
     for (const name of chunk.immortalValues) this.immortalValues.add(name);

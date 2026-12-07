@@ -31,6 +31,7 @@ import type {
   SourceFile,
   StringLiteralLikeNode,
 } from "./ast-types.js";
+import type { AstWireFile } from "./ast-wire.js";
 import {
   isAccessorDeclaration,
   isBindingElement,
@@ -209,27 +210,70 @@ function semanticChildIndices(root: Node, index: number, out: number[]): void {
   }
 }
 
+/** The semantic children of every wire node a span lookup descends
+ * through, cached per file: one nodeAtSpan call per lifted closure would
+ * otherwise walk the whole statement list from its first child at every
+ * call. */
+const semanticChildrenByFile = new WeakMap<AstWireFile, Map<number, readonly number[]>>();
+
+function semanticChildrenOf(wire: AstWireFile, index: number): readonly number[] {
+  let byIndex = semanticChildrenByFile.get(wire);
+  if (byIndex === undefined) {
+    byIndex = new Map();
+    semanticChildrenByFile.set(wire, byIndex);
+  }
+  const children = byIndex.get(index);
+  if (children !== undefined) return children;
+  const out: number[] = [];
+  for (let child = wire.firstChild(index); child !== 0; child = wire.next(child)) {
+    const kind = wire.kind(child);
+    if (kind === KIND_NODE_LIST) {
+      for (let item = wire.firstChild(child); item !== 0; item = wire.next(item)) out.push(item);
+    } else if (kind !== AstKind.JSDoc) out.push(child);
+  }
+  byIndex.set(index, out);
+  return out;
+}
+
 /** The outermost node of `sourceFile` whose token span is exactly
  * [start, end), or undefined. Only nodes ending at `end` are
  * materialized. */
 export function nodeAtSpan(sourceFile: SourceFile, start: number, end: number): Node | undefined {
   const wire = sourceFile.file.wire;
-  const children: number[] = [];
   let index = sourceFile.index;
   for (;;) {
-    children.length = 0;
-    semanticChildIndices(sourceFile, index, children);
-    let next = 0;
-    for (const child of children) {
-      if (wire.pos(child) > start || wire.end(child) < end) continue;
-      if (wire.end(child) === end) {
-        const node = sourceFile.file.node(child);
-        if (tokenStartOfNode(node) === start) return node;
+    const children = semanticChildrenOf(wire, index);
+    // Children are in source order: the candidate starts at the last
+    // position at or before `start`.
+    let low = 0;
+    let high = children.length - 1;
+    let last = -1;
+    while (low <= high) {
+      const middle = (low + high) >>> 1;
+      if (wire.pos(children[middle]!) <= start) {
+        last = middle;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
       }
-      next = child;
-      break;
     }
-    if (next === 0) return undefined;
+    if (last < 0) return undefined;
+    // Zero-width siblings can share a start position; the outermost node is
+    // the first of them that reaches `end`.
+    let first = last;
+    while (first > 0 && wire.pos(children[first - 1]!) === wire.pos(children[last]!)) first--;
+    let next = -1;
+    for (let i = first; i <= last; i++) {
+      if (wire.end(children[i]!) >= end) {
+        next = children[i]!;
+        break;
+      }
+    }
+    if (next < 0) return undefined;
+    if (wire.end(next) === end) {
+      const node = sourceFile.file.node(next);
+      if (tokenStartOfNode(node) === start) return node;
+    }
     index = next;
   }
 }

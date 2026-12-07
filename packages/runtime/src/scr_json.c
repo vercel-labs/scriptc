@@ -6020,6 +6020,18 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
   ScrDyn *desc = scr_dyn_proxy_call(value, trap, args, 2);
   scr_dyn_release(property);
   if (!desc) return NULL;
+  /* A trap written in typed code answers a typed record (a checked view of
+   * an object literal), not a plain dynamic object: read the descriptor
+   * from that view, as Node reads any object. */
+  if (desc->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(desc);
+    scr_dyn_release(desc);
+    if (!view) {
+      if (!scr_exc_pending()) scr_dyn_proxy_unsupported("non-plain descriptors");
+      return NULL;
+    }
+    desc = view;
+  }
   ScrDynEntry *entry = scr_dyn_entry(value->v.proxy.target, key);
   if (desc->kind == SCR_DYN_UNDEF) {
     if (entry && !entry->configurable) { scr_dyn_release(desc); scr_dyn_proxy_invariant(); return NULL; }
@@ -6085,6 +6097,12 @@ bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn 
 bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value);
 static void scr_dyn_throw_property(const ScrDyn *object, const char *key, size_t key_len, bool deleting);
 
+/* Set by scr_dyn_reflect_set when the RECEIVER's own descriptor refused a
+ * data write (OrdinarySetWithOwnDescriptor step 2.d): the strict assignment
+ * that reaches a Proxy with no set trap throws Node's TypeError for it
+ * ("Cannot redefine property: key"), not the target's read-only wording. */
+static SCR_TL int scr_dyn_set_receiver_refused;
+
 static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
   ScrDyn *trap = scr_dyn_proxy_trap(proxy, "set");
   if (scr_exc_pending()) return;
@@ -6096,10 +6114,19 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
      * throws Node's TypeError and sloppy code ignores it. */
     ScrDyn *target = proxy->v.proxy.target;
     ScrDyn *keyValue = scr_dyn_new_str(key);
+    scr_dyn_set_receiver_refused = 0;
     bool ok = scr_dyn_reflect_set(target, keyValue, value, proxy);
     scr_dyn_release(keyValue);
     if (ok) return;
-    if (!scr_exc_pending()) {
+    if (!scr_exc_pending() && scr_dyn_set_receiver_refused) {
+      /* Node's wording for the receiver's descriptor refusing the write. */
+      ScrJsonBuf message;
+      scr_jb_init(&message);
+      scr_jb_puts(&message, "Cannot redefine property: ");
+      scr_jb_write(&message, key->data, key->len);
+      scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+      scr_dyn_assign_failure_note();
+    } else if (!scr_exc_pending()) {
       ScrDyn *defineTrap = scr_dyn_obj_read(proxy->v.proxy.handler, "defineProperty", 14);
       bool hasDefineTrap =
         defineTrap && defineTrap->kind != SCR_DYN_UNDEF && defineTrap->kind != SCR_DYN_NULL;
@@ -6124,9 +6151,10 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
           scr_jb_init(&message);
           scr_jb_puts(&message, "Cannot set property ");
           scr_jb_write(&message, key->data, key->len);
-          scr_jb_puts(&message, " of ");
-          scr_jb_puts(&message, scr_dyn_class_name(target));
-          scr_jb_puts(&message, " which has only a getter");
+          scr_jb_puts(&message, " of #<");
+          const char *owner = scr_dyn_class_name(target);
+          scr_jb_puts(&message, owner ? owner : "Object");
+          scr_jb_puts(&message, "> which has only a getter");
           scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
         } else if (target->kind == SCR_DYN_OBJ && !scr_dyn_is_extensible(target) &&
                    !scr_dyn_entry(target, key)) {
@@ -23472,6 +23500,7 @@ bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn 
        * Proxy that is its getOwnPropertyDescriptor trap, which may also
        * throw; the throw propagates. */
       bool allowed = true;
+      bool receiver_refused = false;
       if (key->kind == SCR_DYN_STR && scr_dyn_to_primitive_result_is_object(receiver)) {
         ScrDyn *existing = scr_dyn_own_descriptor(receiver, key->v.str);
         if (existing == NULL) allowed = false;
@@ -23483,11 +23512,15 @@ bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn 
             /* An accessor or a non-writable own descriptor on the receiver
              * refuses the write (Node refuses these; its non-configurable
              * check completes to false too). */
-            if (getter || setter || !(writable && scr_dyn_truthy(writable))) allowed = false;
+            if (getter || setter || !(writable && scr_dyn_truthy(writable))) {
+              allowed = false;
+              receiver_refused = true;
+            }
           }
           scr_dyn_release(existing);
         }
       }
+      if (receiver_refused && !scr_exc_pending()) scr_dyn_set_receiver_refused = 1;
       if (allowed) ok = scr_dyn_reflect_define(receiver, key, value);
     }
     scr_dyn_release(symbols);

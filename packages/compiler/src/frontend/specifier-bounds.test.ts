@@ -235,6 +235,66 @@ export const nested = new Worker(entryUrl(entryName(flag)));
   ).toEqual([]);
 });
 
+test("a computed Worker entry bounds through a private zero-parameter method", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+class Pool {
+  private getWorkerPath(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.getWorkerPath());
+  }
+}
+
+export const pool = new Pool();
+`),
+  ).toEqual([]);
+});
+
+test("public, parameterized and escaping private methods keep the refusal", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+class Public {
+  entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+  start(): Worker {
+    return new Worker(this.entry());
+  }
+}
+
+class Parameterized {
+  private entry(suffix: string): URL {
+    return new URL("./worker.ts" + suffix, import.meta.url);
+  }
+  start(): Worker {
+    return new Worker(this.entry(""));
+  }
+}
+
+class Escaping {
+  private entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+  read = this.entry;
+  start(): Worker {
+    return new Worker(this.entry());
+  }
+}
+
+export const fromPublic = new Public().start();
+export const fromParameterized = new Parameterized().start();
+export const fromEscaping = new Escaping().start();
+`).length,
+  ).toBe(3);
+});
+
 test("a return value that depends on itself keeps the refusal", () => {
   expect(
     workerRefusals(`

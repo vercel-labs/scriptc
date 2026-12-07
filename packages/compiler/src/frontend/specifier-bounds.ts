@@ -703,7 +703,7 @@ function boundReturns(
     return null;
   let callee: ts.Expression = call.expression;
   while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
-  if (!ts.isIdentifier(callee)) return null;
+  if (!ts.isIdentifier(callee)) return boundPrivateMethodReturns(ctx, call, callee, inProgress);
   const sym = ctx.resolveValueSymbol(callee) ?? ctx.checker.getSymbolAtLocation(callee);
   if (sym === undefined) return null;
   const fn = localFunctionOf(sym);
@@ -729,6 +729,93 @@ function boundReturns(
       `the function value '${binding.text}', which is used other than as a direct call`,
     );
   return returnedValues(ctx, fn, inProgress);
+}
+
+/** `this.<m>()` where `<m>` is a TypeScript-private, zero-parameter method of
+ * the enclosing class: the union of its return values. The method must not
+ * be referenced anywhere else in the class body except as a direct call
+ * through `this` (no other receiver, no value use, no optional call), so the
+ * class's own implementation is the one every call reaches. Public methods,
+ * methods with parameters, static methods and escaping methods stay
+ * unbounded. */
+function boundPrivateMethodReturns(
+  ctx: SpecifierBoundContext,
+  call: ts.CallExpression,
+  callee: ts.Expression,
+  inProgress: InProgress,
+): SpecifierBound | null {
+  if (call.questionDotToken !== undefined || !ts.isPropertyAccessExpression(callee)) return null;
+  if (callee.questionDotToken !== undefined) return null;
+  if (callee.expression.kind !== ts.SyntaxKind.ThisKeyword) return null;
+  const sym = ctx.checker.getSymbolAtLocation(callee.name);
+  if (sym === undefined) return null;
+  const decl = sym.valueDeclaration ?? sym.declarations?.[0];
+  if (decl === undefined || !ts.isMethodDeclaration(decl) || decl.body === undefined) return null;
+  const modifiers = ts.getModifiers(decl) ?? [];
+  const privateMember =
+    ts.isPrivateIdentifier(decl.name) ||
+    modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.PrivateKeyword);
+  if (!privateMember || modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword))
+    return null;
+  if (decl.parameters.nodes.length !== 0) return null;
+  const cls = enclosingClassOf(decl);
+  if (cls === null) return null;
+  if (inProgress.has(decl))
+    return top(callee, `the method '${callee.name.text}', which is recursive`);
+  if (!methodReferencesAreDirectCalls(ctx, cls, sym, decl.name))
+    return top(
+      callee,
+      `the method '${callee.name.text}', which is used other than as a direct call`,
+    );
+  return returnedValues(ctx, decl, inProgress);
+}
+
+/** The class that declares `node`. */
+function enclosingClassOf(node: ts.Node): ts.ClassLikeDeclaration | null {
+  for (
+    let parent: ts.Node | undefined = node.parent;
+    parent !== undefined;
+    parent = parent.parent
+  ) {
+    if (ts.isClassDeclaration(parent) || ts.isClassExpression(parent)) return parent;
+  }
+  return null;
+}
+
+/** Whether every reference to the private method `sym` inside `cls` is a
+ * direct call `this.<name>(...)`. */
+function methodReferencesAreDirectCalls(
+  ctx: SpecifierBoundContext,
+  cls: ts.ClassLikeDeclaration,
+  sym: ts.Symbol,
+  declaration: ts.Node,
+): boolean {
+  let direct = true;
+  ts.walkPreorder(cls, (node) => {
+    if (!direct) return "stop";
+    if (node === declaration) return;
+    if (!ts.isIdentifier(node) && !ts.isPrivateIdentifier(node)) return;
+    const target = ctx.checker.getSymbolAtLocation(node);
+    if (target !== sym) return;
+    const access = node.parent;
+    if (access === undefined || !ts.isPropertyAccessExpression(access) || access.name !== node) {
+      direct = false;
+      return "stop";
+    }
+    const call = access.parent;
+    if (
+      access.questionDotToken !== undefined ||
+      call === undefined ||
+      !ts.isCallExpression(call) ||
+      call.expression !== access ||
+      call.questionDotToken !== undefined ||
+      access.expression.kind !== ts.SyntaxKind.ThisKeyword
+    ) {
+      direct = false;
+      return "stop";
+    }
+  });
+  return direct;
 }
 
 /** The function a `const` binding's symbol declares, or null for anything

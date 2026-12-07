@@ -47,8 +47,18 @@ import type {
 } from "./semantic-types.js";
 import { NODE_BATCH_QUERIES, type SemanticChecker as Checker } from "./semantic-checker.js";
 import { symbolNameOf, type SemanticProject as Project } from "./semantic-model.js";
-import { isTypeNode, walkPreorder } from "./ast.js";
-import { SignatureKind, SyntaxKind, TypeFlags, type SymbolFlags } from "./enums.js";
+import {
+  isCallSignatureDeclaration,
+  isComputedPropertyName,
+  isConstructSignatureDeclaration,
+  isIndexSignatureDeclaration,
+  isObjectLiteralExpression,
+  isSpreadAssignment,
+  isTypeLiteralNode,
+  isTypeNode,
+  walkPreorder,
+} from "./ast.js";
+import { ObjectFlags, SignatureKind, SyntaxKind, TypeFlags, type SymbolFlags } from "./enums.js";
 import { getSourceFileOfNode } from "./node-functions.js";
 
 /** Array-overload chunk size: large enough that per-request overhead
@@ -115,6 +125,58 @@ function batchAnswers<I, O>(
  * and tsc-ts before 0.0.7, answer the batch methods this way. */
 function unknownMethod(error: unknown, method: string): boolean {
   return error instanceof Error && error.message.includes(`unknown API method "${method}"`);
+}
+
+/** Empty answers shared by the declaration fast paths below. */
+const NO_SIGNATURES: readonly Signature[] = [];
+const NO_SYMBOLS: readonly Ts7Symbol[] = [];
+const NO_INDEX_INFOS: readonly IndexInfo[] = [];
+
+/** The member kinds a declaration answers without the checker: a call,
+ * construct or index signature is not a property. */
+function isSignatureMember(member: Node): boolean {
+  return (
+    isCallSignatureDeclaration(member) ||
+    isConstructSignatureDeclaration(member) ||
+    isIndexSignatureDeclaration(member)
+  );
+}
+
+/** The name a member declares, undefined for a member that declares none
+ * (a call, construct or index signature), null when it is computed and so
+ * could name anything. */
+function memberName(member: Node): string | null | undefined {
+  const name = (member as { name?: Node }).name;
+  if (name === undefined) return undefined;
+  if (isComputedPropertyName(name)) return null;
+  return (name as { text?: string }).text ?? null;
+}
+
+/** The members a type's own declaration states in full: a type literal's,
+ * or an object literal's without a spread (a spread states members the
+ * literal does not). Null for every other type: its members come from a
+ * declaration this query does not have, another declaration can add to
+ * them, or the type evolves (a JavaScript object literal's expando
+ * properties). */
+function membersStatedByDeclaration(type: Type): readonly Node[] | null {
+  if (!(type.flags & TypeFlags.Object) || (type.objectFlags & ObjectFlags.Reference) !== 0)
+    return null;
+  const evolving =
+    ObjectFlags.JSLiteral |
+    ObjectFlags.ObjectLiteralPatternWithComputedProperties |
+    ObjectFlags.Mapped |
+    ObjectFlags.InstantiatedMapped |
+    ObjectFlags.ReverseMapped;
+  if ((type.objectFlags & evolving) !== 0) return null;
+  const declarations = type.getSymbol()?.declarations;
+  if (declarations === undefined || declarations.length !== 1) return null;
+  const declaration = declarations[0]!;
+  if (isTypeLiteralNode(declaration)) return declaration.members.nodes;
+  if (isObjectLiteralExpression(declaration)) {
+    const members = declaration.properties.nodes;
+    return members.some(isSpreadAssignment) ? null : members;
+  }
+  return null;
 }
 
 function chunked<T, R>(items: readonly T[], fetch: (chunk: readonly T[]) => readonly R[]): R[] {
@@ -275,6 +337,16 @@ export class CheckerFacade {
     this.raw.project.ensureActive();
   }
 
+  /** membersStatedByDeclaration, memoized: finding the declaration asks
+   * for the type's symbol, a request of its own. */
+  private declaredMembersOf(type: Type): readonly Node[] | null {
+    if (this.cache.declarationMembersOf.has(type))
+      return this.cache.declarationMembersOf.get(type)!;
+    const members = membersStatedByDeclaration(type);
+    this.cache.declarationMembersOf.set(type, members);
+    return members;
+  }
+
   /** Eagerly release memoized answers when a facade is no longer needed.
    * The semantic project also owns this cleanup, covering session close
    * and snapshot disposal even when callers retain the facade. */
@@ -287,7 +359,11 @@ export class CheckerFacade {
     this.ensureActive();
     let sigs = this.cache.callSigsOf.get(type);
     if (sigs === undefined) {
-      sigs = this.raw.getSignaturesOfType(type, SignatureKind.Call);
+      const members = this.declaredMembersOf(type);
+      sigs =
+        members !== null && !members.some(isCallSignatureDeclaration)
+          ? NO_SIGNATURES
+          : this.raw.getSignaturesOfType(type, SignatureKind.Call);
       this.cache.callSigsOf.set(type, sigs);
     }
     return sigs;
@@ -298,7 +374,11 @@ export class CheckerFacade {
     this.ensureActive();
     let sigs = this.cache.ctorSigsOf.get(type);
     if (sigs === undefined) {
-      sigs = this.raw.getSignaturesOfType(type, SignatureKind.Construct);
+      const members = this.declaredMembersOf(type);
+      sigs =
+        members !== null && !members.some(isConstructSignatureDeclaration)
+          ? NO_SIGNATURES
+          : this.raw.getSignaturesOfType(type, SignatureKind.Construct);
       this.cache.ctorSigsOf.set(type, sigs);
     }
     return sigs;
@@ -909,7 +989,11 @@ export class CheckerFacade {
     this.ensureActive();
     let props = this.cache.propertiesOfType.get(type);
     if (props === undefined) {
-      props = this.raw.getPropertiesOfType(type);
+      const members = this.declaredMembersOf(type);
+      props =
+        members !== null && members.every(isSignatureMember)
+          ? NO_SYMBOLS
+          : this.raw.getPropertiesOfType(type);
       this.cache.propertiesOfType.set(type, props);
     }
     return props;
@@ -961,7 +1045,11 @@ export class CheckerFacade {
     this.ensureActive();
     let infos = this.cache.indexInfosOfType.get(type);
     if (infos === undefined) {
-      infos = this.raw.getIndexInfosOfType(type);
+      const members = this.declaredMembersOf(type);
+      infos =
+        members !== null && !members.some(isIndexSignatureDeclaration)
+          ? NO_INDEX_INFOS
+          : this.raw.getIndexInfosOfType(type);
       this.cache.indexInfosOfType.set(type, infos);
     }
     return infos;
@@ -987,7 +1075,10 @@ export class CheckerFacade {
     // union/intersection, and type-parameter objects themselves are not
     // arrays (a narrowed array arm arrives as its object type), so avoid a
     // request for every visibly non-object type just as isTupleType does.
+    // An array is a reference, so an object type that is not one is not an
+    // array either.
     if (!(type.flags & TypeFlags.Object)) return false;
+    if ((type.objectFlags & ObjectFlags.Reference) === 0) return false;
     let answer = this.cache.arrayTypeAnswer.get(type);
     if (answer === undefined) {
       answer = this.raw.isArrayType(type);
@@ -1018,7 +1109,17 @@ export class CheckerFacade {
     this.ensureActive();
     let answer = this.cache.arrayLikeAnswer.get(type);
     if (answer === undefined) {
-      answer = this.raw.isArrayLikeType(type);
+      // A declaration states no `length` member and no index signature: the
+      // type cannot be assignable to a readonly array, which has both.
+      const members = this.declaredMembersOf(type);
+      const mayBeArrayLike =
+        members === null ||
+        members.some((member) => {
+          if (isIndexSignatureDeclaration(member)) return true;
+          const name = memberName(member);
+          return name === null || name === "length";
+        });
+      answer = mayBeArrayLike ? this.raw.isArrayLikeType(type) : false;
       this.cache.arrayLikeAnswer.set(type, answer);
     }
     return answer;

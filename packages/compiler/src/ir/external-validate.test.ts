@@ -12,7 +12,16 @@ import {
   validateExternalEnvelope,
   type IrExternalValidationResult,
 } from "./external-validate.js";
-import { F64, VOID, type IrExpr, type IrModule, type IrStmt, type IrType } from "./ir.js";
+import {
+  DYN,
+  F64,
+  STRING,
+  VOID,
+  type IrExpr,
+  type IrModule,
+  type IrStmt,
+  type IrType,
+} from "./ir.js";
 import { IR_VERSION, serializeModule } from "./serialize.js";
 
 const loc = { file: "external-validate.test.ts", start: 0, end: 0 };
@@ -129,6 +138,146 @@ test("a literal field outside its declared domain is refused", () => {
   );
   expect(failure?.code).toBe("SC3012");
   expect(failure?.irPath).toBe("$.module.functions[0].body[0].expr.op");
+});
+
+test("the nesting bound counts IR nodes, not record fields or arrays", () => {
+  const nested = (levels: number): IrType => {
+    let type: IrType = F64;
+    for (let level = 0; level < levels; level++) type = { kind: "array", elem: type };
+    return type;
+  };
+  // 120 nested array types are 120 IR nodes: below the 128 bound, although
+  // the schema fields and array containers between them are many more.
+  const accepted = valuesModule([]);
+  accepted.functions[0]!.locals.push({ id: "x.0", name: "x", type: nested(120), mutable: false });
+  expectOk(validateExternalEnvelope(envelope(accepted)));
+  const refusedModule = valuesModule([]);
+  refusedModule.functions[0]!.locals.push({
+    id: "x.0",
+    name: "x",
+    type: nested(MAX_IR_NESTING_DEPTH + 4),
+    mutable: false,
+  });
+  expect(
+    validateExternalEnvelope(envelope(refusedModule)).diagnostics.some((candidate) =>
+      candidate.message.includes("nesting exceeds"),
+    ),
+  ).toBe(true);
+});
+
+test("an entry that names no function is refused", () => {
+  const module = valuesModule([1]);
+  module.functions[0]!.name = "%other";
+  const failure = validateExternalEnvelope(envelope(module)).diagnostics.find((candidate) =>
+    candidate.message.includes('entry "main" names no function'),
+  );
+  expect(failure?.code).toBe("SC3012");
+  expect(failure?.irPath).toBe("$.module.entry");
+});
+
+test("a scalar union arm is accepted (an FFI parameter of string)", () => {
+  const module = valuesModule([1]);
+  module.ffiImports = [
+    {
+      name: "puts",
+      symbol: "puts",
+      params: ["string"],
+      returns: "void",
+    } as unknown as NonNullable<IrModule["ffiImports"]>[number],
+  ];
+  expectOk(validateExternalEnvelope(envelope(module, ["core-static", "ffi"]), { ffi: true }));
+});
+
+test("control characters in identifiers and paths are refused", () => {
+  const cases: {
+    readonly prepare: (module: IrModule) => IrInputEnvelope;
+    readonly irPath: string;
+  }[] = [
+    {
+      prepare: (module) => {
+        module.sourceFile = "evil.ll\n@evil = global i32 1";
+        return envelope(module);
+      },
+      irPath: "$.module.sourceFile",
+    },
+    {
+      prepare: (module) => {
+        module.functions[0]!.name = "main\r@evil = global i32 1";
+        return envelope(module);
+      },
+      irPath: "$.module.functions[0].name",
+    },
+    {
+      prepare: (module) => {
+        module.functions[0]!.loc = { ...loc, file: "evil.ll\u0000@evil = global i32 1" };
+        return envelope(module);
+      },
+      irPath: "$.module.functions[0].loc.file",
+    },
+    {
+      prepare: (module) => ({
+        ...envelope(module),
+        sources: [{ file: "evil.ll\n@evil = global i32 1", text: "" }],
+      }),
+      irPath: "$.sources[0].file",
+    },
+  ];
+  for (const { prepare, irPath } of cases) {
+    const result = validateExternalEnvelope(prepare(valuesModule([1])));
+    expect(result.ok, irPath).toBe(false);
+    const failure = result.diagnostics.find((candidate) => candidate.irPath === irPath);
+    expect(failure, irPath).toBeDefined();
+    expect(failure?.message).toContain("control character");
+  }
+});
+
+test("backend-trusted fact fields are refused", () => {
+  for (const field of [
+    "int32ArrayCandidates",
+    "freezableArrays",
+    "sloppyDynWrites",
+    "recordSourcesFolded",
+    "weakKeys",
+  ] as const) {
+    const module = valuesModule([1]);
+    (module as unknown as Record<string, unknown>)[field] = [];
+    const failure = validateExternalEnvelope(envelope(module)).diagnostics.find(
+      (candidate) => candidate.code === "SC3014",
+    );
+    expect(failure, field).toBeDefined();
+    expect(failure?.irPath).toBe(`$.module.${field}`);
+  }
+});
+
+test("a function tier must match its body's dynamic operations", () => {
+  const declared = valuesModule([1]);
+  declared.functions[0]!.tier = "dynamic";
+  const overdeclared = validateExternalEnvelope(envelope(declared)).diagnostics.find((candidate) =>
+    candidate.message.includes("declares the dynamic tier but has no dynamic operation"),
+  );
+  expect(overdeclared?.code).toBe("SC3012");
+  expect(overdeclared?.irPath).toBe("$.module.functions[0].tier");
+
+  const derived = valuesModule([]);
+  const fn = derived.functions[0]!;
+  fn.locals.push({ id: "d.0", name: "d", type: DYN, mutable: false });
+  fn.body.push({
+    kind: "exprStmt",
+    expr: {
+      kind: "dynKeyGet",
+      key: { kind: "strLit", value: "x", type: STRING, loc },
+      value: { kind: "varRef", localId: "d.0", type: DYN, loc },
+      type: F64,
+      loc,
+    },
+    loc,
+  });
+  const undeclared = validateExternalEnvelope(
+    envelope(derived, ["core-static", "dynamic-tier"]),
+  ).diagnostics.find((candidate) =>
+    candidate.message.includes("uses dynamic operations but does not declare"),
+  );
+  expect(undeclared?.code).toBe("SC3012");
 });
 
 test("IR nesting past the bound is refused before the semantic pass", () => {

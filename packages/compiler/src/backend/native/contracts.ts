@@ -630,6 +630,8 @@ export interface LibArchiveOptions {
    * exported function that defines one of its own call/apply/bind members
    * runs the write the way the executable lane does. */
   fnMemberProps?: boolean;
+  /** Primitive wrapper objects use scr_js_wrapper.c in the archive. */
+  primitiveWrapper?: boolean;
   /** See CcOptions.declAdopt: a checked cast of a dynamic value adopts the
    * object instead of copying it, and the archive carries scr_decl_adopt.c. */
   declAdopt?: boolean;

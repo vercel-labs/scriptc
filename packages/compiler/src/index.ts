@@ -2740,6 +2740,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // both or the embedder's link fails on the symbols.
   if (features.declAdopt) out.declAdopt = true;
   if (features.classTestPrototype) out.classTestPrototype = true;
+  if (features.primitiveWrapper) out.primitiveWrapper = true;
   // assert.ifError's inspect table: the archive compiles the
   // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and its initializer calls
   // scr_inspect_install(), without a constructor.
@@ -2858,6 +2859,7 @@ async function compileLibraryNative(
   // carry both units or the embedder's link fails on the symbols.
   if (features.declAdopt === true) archiveOptions.declAdopt = true;
   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
+  if (features.primitiveWrapper === true) archiveOptions.primitiveWrapper = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);

@@ -1,0 +1,22 @@
+{
+  "profile_format": 2,
+  "name": "wrapper",
+  "entry": "wrapper.mjs",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "wrap_",
+    "init_symbol": "wrap_init",
+    "sink_register_symbol": "wrap_set_panic_sink",
+    "instance_per_thread": true
+  },
+  "exports": [
+    {
+      "export": "countKeys",
+      "symbol": "wrap_count_keys",
+      "params": [
+        "cstring"
+      ],
+      "returns": "f64"
+    }
+  ]
+}

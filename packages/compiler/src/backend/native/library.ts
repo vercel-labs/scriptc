@@ -135,6 +135,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     // that leaves them out links undefined from the embedder.
     ...(opts.declAdopt === true ? ["scr_decl_adopt.c"] : []),
     ...(opts.classTestPrototype === true ? ["scr_dyn_class_test.c"] : []),
+    ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),
   ];
   const cflags = [
     "-std=c11",

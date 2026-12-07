@@ -1844,9 +1844,23 @@ static ScrDyn *scr_dyn_invoke_impl(
     if ((mid == DYN_M_join)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
+      /* The result is a JS string: count its UTF-16 units against Node's
+       * maximum and fail with its catchable RangeError instead of growing
+       * past the string capacity. */
+      scr_jb_limit_units(&b);
       ScrStr *separator = argc > 0 && args[0]->kind != SCR_DYN_UNDEF
         ? scr_dyn_string_coerce_js(args[0]) : scr_str_new(",", 1);
       if (!separator) return NULL; /* nothing written yet */
+      /* The separators alone can pass the limit before any element is
+       * written: report that before the loop (a sparse array's length can
+       * be enormous). */
+      size_t sep_units = scr_jb_utf16_units(separator->data, separator->len);
+      if (len > 1 && sep_units > SCR_STR_MAX_UNITS / (len - 1)) {
+        scr_str_release(separator);
+        scr_jb_abandon(&b);
+        scr_jb_string_too_long();
+        return NULL;
+      }
       for (size_t i = 0; i < len; i++) {
         if (i > 0) scr_jb_write(&b, separator->data, separator->len);
         ScrDyn *e = scr_dyn_arr_at(recv, (double)i);

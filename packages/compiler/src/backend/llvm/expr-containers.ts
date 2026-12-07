@@ -1028,6 +1028,10 @@ export function emitArrIntrinsic(
         const helper = host.walkers.unionJoinHelper(elem.unionId);
         const t = B.tmp();
         B.line(`${t} = call ptr @${helper}(ptr ${r.name}, ptr ${sep.name})`);
+        // A join past Node's maximum string length throws its catchable
+        // RangeError and answers the empty sentinel: poll it here so the
+        // caller's catch runs (as repeat, pad and normalize do).
+        host.emitPendingCheck();
         return host.own({ name: t, type: e.type });
       }
       if (elem.kind === "date") {

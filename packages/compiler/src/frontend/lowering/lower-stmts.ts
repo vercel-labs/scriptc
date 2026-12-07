@@ -11550,12 +11550,19 @@ function lowerCjsExportStatement(
       }
     }
     const sf = ts.getSourceFileOfNode(cjs.expr);
-    let root: IrGlobal | undefined;
-    for (const stmt of sf.statements.nodes) {
-      const whole = cjsExportAssignmentOf(stmt);
-      if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
-      root = lowerer.globalsByDeclNode.get(whole.expr);
+    let table = lowerer.cjsWholeExportTables.get(sf);
+    if (table === undefined) {
+      let found: ts.BinaryExpression | null = null;
+      for (const stmt of sf.statements.nodes) {
+        const whole = cjsExportAssignmentOf(stmt);
+        if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
+        found = whole.expr;
+      }
+      table = found;
+      lowerer.cjsWholeExportTables.set(sf, table);
     }
+    let root: IrGlobal | undefined;
+    if (table !== null) root = lowerer.globalsByDeclNode.get(table);
     // A module whose whole export a run-time write chooses (a UMD wrapper, or
     // a bundler's `cond && (module.exports = value)`): `module.exports.md = v`
     // mutates the value that write stored, which the module's checked-dynamic

@@ -3405,7 +3405,7 @@ function pureCjsExport7(program: ts.Program, stmt: ts.Statement): boolean {
     if (!ts.isPropertyAccessExpression(left) || left.questionDotToken) return false;
     // A replacement export can have setters or non-writable function
     // properties. Only the wrapper's original object gets this exception.
-    if (sf.statements.nodes.some((s) => cjsExportAssignmentOf(s)?.kind === "table")) return false;
+    if (cjsExportTableFactsOf(sf).replacesExports) return false;
     if (left.name.text === "__proto__" || left.name.text === "__esModule") return false;
     let receiver = left.expression;
     if (isModuleExportsAccess(receiver)) {
@@ -3776,7 +3776,7 @@ export function requireBindingEarlyUse7(
     isWrapperName(e, "exports") ||
     isModuleThis(e) ||
     (isModuleExportsAccess(e) && isWrapperName(e.expression, "module"));
-  const replacesExports = stmts.some((st) => cjsExportAssignmentOf(st)?.kind === "table");
+  const replacesExports = cjsExportTableFactsOf(sf).replacesExports;
   // Published values: by export name ("*" for a whole replacement), and by
   // the stored callable whose properties hold them.
   const exportLinks = new Map<string, ts.Node[]>();
@@ -11544,7 +11544,7 @@ export function isModuleExportsAccess(expr: ts.Expression): expr is ts.PropertyA
  *   - member: `exports.f = <expr>` / `module.exports.f = <expr>`.
  * Null for everything else. Callers gate on top-level position in a JS
  * module file — these forms anywhere else keep their generic fences. */
-export function cjsExportAssignmentOf(stmt: ts.Statement):
+export type CjsExportAssignment =
   | {
       kind: "table";
       obj: ts.ObjectLiteralExpression | null;
@@ -11553,8 +11553,23 @@ export function cjsExportAssignmentOf(stmt: ts.Statement):
        * the new value too, so later `exports.f =` members attach to it. */
       rebindsExports?: true;
     }
-  | { kind: "member"; name: ts.MemberName; value: ts.Expression; expr: ts.BinaryExpression }
-  | null {
+  | { kind: "member"; name: ts.MemberName; value: ts.Expression; expr: ts.BinaryExpression };
+
+/** The immutable classification of every statement, memoized: the prologue
+ * walk asks about one statement from many earlier positions, and each
+ * question walks the statement's own syntax. A statement node never changes
+ * after parsing, so one answer per node serves every caller. */
+const cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment | null>();
+
+export function cjsExportAssignmentOf(stmt: ts.Statement): CjsExportAssignment | null {
+  const cached = cjsExportAssignments.get(stmt);
+  if (cached !== undefined) return cached;
+  const classified = classifyCjsExportAssignment(stmt);
+  cjsExportAssignments.set(stmt, classified);
+  return classified;
+}
+
+function classifyCjsExportAssignment(stmt: ts.Statement): CjsExportAssignment | null {
   if (ts.isVariableStatement(stmt)) {
     // `var x = module.exports = <value>` / `var x = (module.exports = <value>)`:
     // Node's whole-export replacement spelled as a declaration initializer
@@ -11608,6 +11623,49 @@ export function cjsExportAssignmentOf(stmt: ts.Statement):
     }
   }
   return null;
+}
+
+/** Per-file export-table positions: the first and last statement that
+ * replaces the export table, each statement's index, and whether any
+ * statement does. The prologue walk asks "does any statement replace the
+ * table" and "did a replacement precede this one" once per statement; both
+ * answers come from this one pass over the file. */
+interface CjsExportTableFacts {
+  readonly firstTable: number;
+  readonly lastTable: number;
+  readonly indexes: ReadonlyMap<ts.Statement, number>;
+  readonly replacesExports: boolean;
+}
+
+const cjsExportTableFacts = new WeakMap<ts.SourceFile, CjsExportTableFacts>();
+
+function cjsExportTableFactsOf(sf: ts.SourceFile): CjsExportTableFacts {
+  const cached = cjsExportTableFacts.get(sf);
+  if (cached !== undefined) return cached;
+  const stmts = sf.statements.nodes;
+  const indexes = new Map<ts.Statement, number>();
+  let firstTable = -1;
+  let lastTable = -1;
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i]!;
+    indexes.set(stmt, i);
+    if (cjsExportAssignmentOf(stmt)?.kind === "table") {
+      if (firstTable < 0) firstTable = i;
+      lastTable = i;
+    }
+  }
+  const facts = { firstTable, lastTable, indexes, replacesExports: lastTable >= 0 };
+  cjsExportTableFacts.set(sf, facts);
+  return facts;
+}
+
+/** Whether a whole-export assignment precedes `stmt` in its file. */
+export function cjsWholeExportReplacedBefore(stmt: ts.Statement): boolean {
+  const sf = stmt.parent;
+  if (!ts.isSourceFile(sf)) return false;
+  const facts = cjsExportTableFactsOf(sf);
+  const index = facts.indexes.get(stmt);
+  return index !== undefined && facts.firstTable >= 0 && index > facts.firstTable;
 }
 
 /** The declarator of a chained whole-export declaration (`var x =
@@ -12016,12 +12074,11 @@ export function cjsExportDiscardReason(stmt: ts.Statement): string | null {
   const mine = cjsExportAssignmentOf(stmt);
   if (!mine) return null;
   const stmts = sf.statements.nodes;
-  let lastTable = -1;
-  for (let i = 0; i < stmts.length; i++) {
-    if (cjsExportAssignmentOf(stmts[i]!)?.kind === "table") lastTable = i;
-  }
+  const facts = cjsExportTableFactsOf(sf);
+  const lastTable = facts.lastTable;
   if (lastTable < 0) return null;
-  const myIdx = stmts.indexOf(stmt as never);
+  const myIdx = facts.indexes.get(stmt);
+  if (myIdx === undefined) return null;
   if (mine.kind === "table") {
     return myIdx < lastTable
       ? "multiple 'module.exports =' assignments (Node keeps only the last one — this table is discarded)"

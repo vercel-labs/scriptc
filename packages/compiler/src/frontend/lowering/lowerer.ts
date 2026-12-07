@@ -4367,6 +4367,10 @@ export class Lowerer {
   /** Per CommonJS table module whose `module.exports` object some code takes
    * as a value: the global holding that object (cjs-exports-object-value.ts). */
   readonly cjsExportsObjects = new Map<ts.SourceFile, IrGlobal>();
+  /** Per CommonJS file: the assignment of the last top-level
+   * `module.exports = …` table that survives (lowerCjsExportStatement's
+   * member mirror reads its export global), or null when no table survives. */
+  readonly cjsWholeExportTables = new Map<ts.SourceFile, ts.BinaryExpression | null>();
   /** `var m; m = require("./x")` alias bindings (cjs-inline-require.ts).
    * Null entries cache declarations that keep ordinary storage. */
   readonly cjsSplitRequireBindings = new Map<ts.VariableDeclaration, SplitRequireBinding | null>();
@@ -7292,6 +7296,9 @@ export class Lowerer {
     // scan of the program's modules, computed on first ask and recomputed
     // by a replay that asks again; never part of a unit's emission.
     "nativeProxyTargetSymbolsCache",
+    // The surviving whole-export table of a CommonJS file, a pure answer
+    // about its statements, recomputed when a unit replays.
+    "cjsWholeExportTables",
     // The folded static-string memo: a per-lowering cache of fold results,
     // recomputed when asked; a replay folds what its units need again.
     "staticStringMemos",

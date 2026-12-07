@@ -2488,7 +2488,7 @@ async function compileTracked(
         nativeProgramObject?.dependencies,
         opts.nativeProgramObject === true
           ? undefined
-          : async ({ dependencies }) => {
+          : async ({ dependencies, symbolOrder }) => {
               await publishEarlyExecutableCache(cacheRoot, executableCacheOptions, {
                 ...earlyHit,
                 llvmPath: nativeSources.llvmSourcePath,
@@ -2497,6 +2497,7 @@ async function compileTracked(
                   : { irPath: nativeSources.irSourcePath }),
                 executableRestored: true,
                 nativeDependencies: dependencies,
+                ...(symbolOrder === undefined ? {} : { symbolOrder }),
                 frontend: earlyHit.frontend,
                 ...(earlyHit.warningSources === undefined
                   ? {}
@@ -2645,12 +2646,13 @@ async function compileTracked(
       nativeProgramObject?.dependencies,
       opts.nativeProgramObject === true
         ? undefined
-        : async ({ dependencies }) => {
+        : async ({ dependencies, symbolOrder }) => {
             await publishEarlyExecutableCache(cacheRoot, executableCacheOptions, {
               llvmPath: llvmSourcePath,
               native: nativeFeatures,
               executableRestored: true,
               nativeDependencies: dependencies,
+              ...(symbolOrder === undefined ? {} : { symbolOrder }),
               frontend: frontendInputs.snapshot(),
               ...(irSourcePath === undefined ? {} : { irPath: irSourcePath }),
               ...warningFields(warningSink),

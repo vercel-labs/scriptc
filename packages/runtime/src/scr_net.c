@@ -5679,13 +5679,18 @@ static const char *scr_net_unix_reason(int err) {
 }
 
 /* Fills a sockaddr_un for `path`; false (with errno set) when it does not
- * fit, which libuv reports as ENAMETOOLONG too. */
+ * fit or carries an embedded NUL. Node (libuv) accepts a path that fills
+ * sun_path exactly — no NUL terminator — and reports anything longer, and an
+ * embedded NUL, as EINVAL for both listen and connect. */
 #ifndef _WIN32
 static bool scr_net_unix_addr(const ScrStr *path, struct sockaddr_un *sa) {
   memset(sa, 0, sizeof *sa);
+#if defined(__APPLE__)
+  sa->sun_len = (unsigned char)sizeof *sa;
+#endif
   sa->sun_family = AF_UNIX;
-  if (path->len >= sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
-    errno = ENAMETOOLONG;
+  if (path->len > sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
+    errno = EINVAL;
     return false;
   }
   memcpy(sa->sun_path, path->data, path->len);
@@ -9938,6 +9943,16 @@ static bool scr_net_sock_settle(ScrNetSocket *sock) {
     scr_net_server_release(sock->conn_pending);
     sock->conn_pending = NULL;
   }
+  /* A settled socket dispatches no further listener, so the AsyncLocalStorage
+   * snapshots it captured with it are dead weight — and keeping them can
+   * form a cycle the collector cannot see: a Set (or Map key) holding the
+   * socket, stored in a store reached through the socket's own snapshot
+   * (Set -> socket -> snapshot -> store -> Set). Drop them with the
+   * listeners. */
+  scr_als_ctx_release(sock->als);
+  sock->als = NULL;
+  scr_als_ctx_release(sock->end_ctx);
+  sock->end_ctx = NULL;
   scr_net_sock_unregister(sock);
   return !scr_exc_pending();
 }

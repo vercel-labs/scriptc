@@ -393,6 +393,13 @@ test.each([
     'import { MessageChannel, receiveMessageOnPort } from "node:worker_threads"; console.log(receiveMessageOnPort(new MessageChannel().port1));',
     { workers: true, workerThreads: false },
   ],
+  // Materializing `process` builds the builtin loader's worker_threads member
+  // table; listing a member is not the program reading worker state.
+  [
+    "channel-process.mjs",
+    "const c = new MessageChannel(); c.port1.close(); c.port2.close(); console.log(process);",
+    { workers: true, workerThreads: false },
+  ],
   // Worker-capable shapes run compiled code on another thread.
   [
     "worker.ts",

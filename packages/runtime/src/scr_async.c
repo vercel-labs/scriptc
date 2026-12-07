@@ -570,7 +570,9 @@ void scr_promise_identity_drop(const void *key) {
 #endif
 
 bool scr_promise_identity_equal(ScrPromise *a, ScrPromise *b) {
-  return a == b || (a->identity != NULL && a->identity == b->identity);
+  if (a == b) return true;
+  if (a == NULL || b == NULL) return false;
+  return a->identity != NULL && a->identity == b->identity;
 }
 
 /* The 'rejectionHandled' hook (scr_async_dyn.c installs it at listener

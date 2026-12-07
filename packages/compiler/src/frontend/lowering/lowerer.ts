@@ -9577,11 +9577,42 @@ export class Lowerer {
       // promise unconverted so the destination's own fence reports it.
       if (!namespace) return null;
     }
+    // The mapped promise views the import promise: share its identity so a
+    // Set or Map keyed by either one hashes and compares alike, and the
+    // per-site key cache can reuse one view.
+    const promiseDyn: IrType & { kind: "promise" } = { kind: "promise", inner: DYN };
+    const sourceSlot = this.declareHiddenLocal("%nsPromiseSource", value.type);
+    const mappedSlot = this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
     return {
-      kind: "call",
-      callee: name,
-      args: [value],
-      type: { kind: "promise", inner: DYN },
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: sourceSlot.id, init: value, loc },
+        {
+          kind: "varDecl",
+          localId: mappedSlot.id,
+          init: {
+            kind: "call",
+            callee: name,
+            args: [varRef(sourceSlot.id, value.type, loc)],
+            type: promiseDyn,
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "promise.shareIdentity",
+            args: [varRef(mappedSlot.id, promiseDyn, loc), varRef(sourceSlot.id, value.type, loc)],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      result: varRef(mappedSlot.id, promiseDyn, loc),
+      type: promiseDyn,
       loc,
     };
   }
@@ -23133,6 +23164,70 @@ export class Lowerer {
         node,
         "use the same reference type for the key and collection; copying a key would change its identity",
       );
+    }
+    // A promise key keeps one adapter per call site and source promise: a
+    // pending promise retains every settlement adapter registered on it, so
+    // repeated membership checks would otherwise grow without bound.
+    if (
+      value.type.kind === "promise" &&
+      expected.kind === "promise" &&
+      !typeEquals(value.type, expected)
+    ) {
+      const source = this.declareHiddenLocal("%keyPromise", value.type);
+      const cached = this.declareHiddenLocal("%keyPromiseCached", value.type, true);
+      const converted = this.declareHiddenLocal("%keyPromiseView", expected, true);
+      const ref = (local: { id: string }, type: IrType): IrExpr => ({
+        kind: "varRef",
+        localId: local.id,
+        type,
+        loc: locOf(node),
+      });
+      return {
+        kind: "seqExpr",
+        stmts: [
+          {
+            kind: "varDecl",
+            localId: source.id,
+            init: value,
+            loc: locOf(node),
+          },
+          {
+            kind: "if",
+            cond: {
+              kind: "unary",
+              op: "!",
+              operand: {
+                kind: "libCall",
+                fn: "promise.identityEqual",
+                args: [ref(source, value.type), ref(cached, value.type)],
+                type: BOOL,
+                loc: locOf(node),
+              },
+              type: BOOL,
+              loc: locOf(node),
+            },
+            then: [
+              {
+                kind: "assign",
+                localId: converted.id,
+                value: this.coerceInto(node, ref(source, value.type), expected),
+                loc: locOf(node),
+              },
+              {
+                kind: "assign",
+                localId: cached.id,
+                value: ref(source, value.type),
+                loc: locOf(node),
+              },
+            ],
+            else_: null,
+            loc: locOf(node),
+          },
+        ],
+        result: ref(converted, expected),
+        type: expected,
+        loc: locOf(node),
+      };
     }
     return this.coerceInto(node, value, expected);
   }

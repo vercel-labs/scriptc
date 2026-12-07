@@ -838,7 +838,9 @@ export function regexLiteralTemplate(
     host.regexInstances.set(key, re);
   }
   host.journal?.entry("regex", key, re);
-  return `@${re.sym}`;
+  // A module-context build keeps the template's mutable lazy-compile slots
+  // in the isolate's %ScrModule.
+  return host.moduleContext ? host.moduleSlot(`re:${key}`) : `@${re.sym}`;
 }
 
 /** The build-time replacer of a global substitution of regex literal `e`

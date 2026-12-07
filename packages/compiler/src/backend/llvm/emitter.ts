@@ -751,6 +751,11 @@ export interface LlvmTargetOptions {
    * cpuCopyBudget by default): lowers the set for a build or a test that
    * wants fewer copies. */
   cpuCopyCapBytes?: number;
+  /** Keep worker executables' per-instance module state in one %ScrModule
+   * context per JS isolate (backend/module-context.ts, the
+   * SCRIPTC_MODULE_CONTEXT=1 opt-in). Ignored for non-worker builds and dev
+   * builds (whose global debug metadata names the globals). */
+  moduleContext?: boolean;
 }
 
 /** LlvmTargetOptions.lowRegion for an executable: Linux targets without
@@ -1743,6 +1748,25 @@ export class LlEmitter {
   readonly inlineTrunc: boolean;
   /** ELF worker executables give thread-locals the executable TLS models. */
   readonly executableTls: boolean;
+  /** Per-isolate module context (LlvmTargetOptions.moduleContext): worker
+   * executables keep their per-instance module bindings in one %ScrModule
+   * block, addressed through the thread-local @scr_module_ctx pointer. */
+  readonly moduleContext: boolean;
+  /** The %ScrModule field of each per-context binding, by key (a global's
+   * id, `re:<flags>/<pattern>` for a regex literal's mutable template). */
+  private readonly moduleFieldIndices = new Map<string, number>();
+  /** The LLVM type of each %ScrModule field, in field order. */
+  readonly moduleFieldTypes: string[] = [];
+  /** The binding key of each %ScrModule field, in field order (a global's
+   * id, or `re:<flags>/<pattern>`). */
+  readonly moduleFieldKeys: string[] = [];
+  /** The slot temp of each binding already addressed in the function being
+   * emitted, and the shared context temp of that function. Reset whenever a
+   * new function body starts. */
+  private moduleSlotTemps: Map<string, string> | null = null;
+  private moduleCtxTemp: string | null = null;
+  /** The builder `moduleCtxTemp` and `moduleSlotTemps` belong to. */
+  private moduleCtxTempFor: BlockBuilder | null = null;
   /** Source loops enclosing the statement being emitted in the current
    * function body. */
   loopDepth = 0;
@@ -2754,6 +2778,16 @@ export class LlEmitter {
       mod.lib === undefined &&
       !this.wasi &&
       !/apple|darwin|windows|mingw|cygwin|win32/.test(options.targetTriple || process.platform);
+    // Per-isolate module state (backend/module-context.ts). A dev build's
+    // global debug metadata names the module globals, so it keeps the
+    // thread-local form until the context carries field debug info.
+    this.moduleContext =
+      options.moduleContext === true &&
+      mod.workers === true &&
+      mod.lib === undefined &&
+      options.debugSources === undefined;
+    // The context allocator traps through the shared OOM helper.
+    if (this.moduleContext) this.needOom();
     const host = options.targetTriple || `${process.arch}-${process.platform}`;
     this.stackGuardTsd =
       mod.workers === true && mod.lib === undefined && !this.wasi && /apple|darwin/.test(host)
@@ -3143,6 +3177,8 @@ export class LlEmitter {
       ...(youngNurseryRequested() && mod.lib === undefined ? { youngNursery: true } : {}),
       unionsById: this.unionsById,
       declare: (decl) => this.declare(decl),
+      moduleContext: this.moduleContext,
+      rawGlobalSlot: (prefix, id) => this.rawGlobalSlot(prefix, id),
       needOom: () => this.needOom(),
       needBadTag: () => this.needBadTag(),
       mayHoldForeign: (elem) => this.mayHoldForeign(elem),
@@ -3521,7 +3557,126 @@ export class LlEmitter {
     const viewTargets = this.recordViewTargets;
     if (arenaShapes !== undefined && viewTargets !== null)
       for (const id of arenaShapes) viewTargets.delete(id);
+    if (this.moduleContext) this.initModuleFields();
     this.int32SlotsValue ??= this.joinInt32Slots();
+  }
+
+  /** Lays out %ScrModule, once per emitter: one field per per-instance
+   * module binding, in an order every emitter of the module agrees on. The
+   * IR globals keep their module order; regex literal templates follow,
+   * sorted by their (flags, pattern) key so chunked emission assigns the
+   * same field from any chunk. */
+  private initModuleFields(): void {
+    // Field 0 is padding: a binding at offset 0 is the context pointer
+    // itself, which LLVM's alias analysis treats as able to name any
+    // object, forcing stores to that field ahead of an exception poll in
+    // every loop iteration. Offsetting the real fields removes that store
+    // from hot loops; the cost is eight bytes per context.
+    this.moduleFieldTypes.push("i64");
+    this.moduleFieldKeys.push("%padding");
+    const seen = new Set<string>();
+    const add = (key: string, type: string): void => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      this.moduleFieldIndices.set(key, this.moduleFieldTypes.length);
+      this.moduleFieldTypes.push(type);
+      this.moduleFieldKeys.push(key);
+    };
+    for (const g of this.mod.globals ?? []) add(g.id, this.llType(g.type));
+    const regexKeys = new Set<string>();
+    const classNames = new Set<string>();
+    const scan = this.nodeIndex.scan(["regexLit", "classRef"]);
+    for (const fn of this.mod.functions)
+      eachNodeOfKinds(fn, scan, (node) => {
+        if (node.kind === "regexLit") regexKeys.add(`${node.flags}/${node.pattern}`);
+        else if (node.kind === "classRef") classNames.add(node.className);
+      });
+    for (const key of [...regexKeys].sort()) add(`re:${key}`, "%ScrRegex");
+    for (const name of [...classNames].sort()) add(`cls:${name}`, "%ScrClassObj");
+  }
+
+  /** Starts a new function body's module-context temps. */
+  resetModuleContextTemps(): void {
+    this.moduleSlotTemps = null;
+    this.moduleCtxTemp = null;
+    this.moduleCtxTempFor = null;
+  }
+
+  /** Drops the cached temps when the current block builder changed (a raw
+   * helper body swaps `B` without going through resetModuleContextTemps). */
+  private syncModuleContextTemps(): void {
+    if (this.moduleCtxTempFor === this.B) return;
+    this.moduleSlotTemps = null;
+    this.moduleCtxTemp = null;
+    this.moduleCtxTempFor = this.B;
+  }
+
+  /** The function-local pointer to the active %ScrModule: the worker's
+   * heap block, or the static main block while @scr_module_ctx is null. The
+   * preamble is spliced into the entry block at render time. */
+  private moduleContextPointer(): string {
+    this.syncModuleContextTemps();
+    if (this.moduleCtxTemp !== null) return this.moduleCtxTemp;
+    const B = this.B;
+    const tl = B.tmp();
+    const loaded = B.tmp();
+    const isNull = B.tmp();
+    const ctx = B.tmp();
+    B.entryAllocas.push(
+      `${tl} = call ptr @llvm.threadlocal.address.p0(ptr @scr_module_ctx)`,
+      `${loaded} = load ptr, ptr ${tl}`,
+      `${isNull} = icmp eq ptr ${loaded}, null`,
+      `${ctx} = select i1 ${isNull}, ptr @scr_module_main, ptr ${loaded}`,
+    );
+    this.moduleCtxTemp = ctx;
+    return ctx;
+  }
+
+  /** The address of a per-context binding's slot, as an operand for the
+   * current function's load/store. Outside module-context builds this is the
+   * binding's own global symbol. */
+  moduleSlot(key: string): string {
+    this.syncModuleContextTemps();
+    const cached = this.moduleSlotTemps?.get(key);
+    if (cached !== undefined) return cached;
+    const index = this.moduleFieldIndices.get(key);
+    if (index === undefined)
+      throw new InternalCompilerError(`llvm emitter bug: no %ScrModule field for ${key}`);
+    const B = this.B;
+    const slot = B.tmp();
+    B.entryAllocas.push(
+      `${slot} = getelementptr inbounds %ScrModule, ptr ${this.moduleContextPointer()}, i32 0, i32 ${index}`,
+    );
+    if (this.moduleSlotTemps === null) this.moduleSlotTemps = new Map();
+    this.moduleSlotTemps.set(key, slot);
+    return slot;
+  }
+
+  /** The slot operand of a module binding for a raw function body (one
+   * assembled as text, outside the block builder): the preamble lines that
+   * compute the context and the slot, and the slot's name. `prefix` must be
+   * unique within that function. */
+  rawGlobalSlot(prefix: string, id: string): { pre: string[]; slot: string } {
+    if (!this.moduleContext) return { pre: [], slot: `@${mangleGlobal(id)}` };
+    return this.rawModuleField(prefix, id);
+  }
+
+  /** A non-global per-context binding's slot for a raw function body (a
+   * regex template or class object). */
+  rawModuleField(prefix: string, key: string): { pre: string[]; slot: string } {
+    const index = this.moduleFieldIndices.get(key);
+    if (index === undefined)
+      throw new InternalCompilerError(`llvm emitter bug: no %ScrModule field for ${key}`);
+    return {
+      pre: [
+        `  %${prefix}.tl = call ptr @llvm.threadlocal.address.p0(ptr @scr_module_ctx)`,
+        `  %${prefix}.v = load ptr, ptr %${prefix}.tl`,
+        `  %${prefix}.n = icmp eq ptr %${prefix}.v, null`,
+        `  %${prefix}.ctx = select i1 %${prefix}.n, ptr @scr_module_main, ptr %${prefix}.v`,
+        `  %${prefix}.slot = getelementptr inbounds %ScrModule, ptr %${prefix}.ctx, i32 0, i32 ${index}`,
+      ],
+      slot: `%${prefix}.slot`,
+    };
   }
 
   /** Computes the int32 slot analysis, or starts it on a forked process.
@@ -6569,7 +6724,11 @@ export class LlEmitter {
       });
     }
     this.journal?.entry("classObj", className, this.classObjs.get(className));
-    return mangleClassObj(className);
+    // A module-context build keeps each class object in the isolate's
+    // %ScrModule; the emitted symbol is the shared initialization template.
+    return this.moduleContext
+      ? this.moduleSlot(`cls:${className}`)
+      : `@${mangleClassObj(className)}`;
   }
 
   // ── record plumbing ─────────────────────────────────────────────────────
@@ -7134,7 +7293,9 @@ export class LlEmitter {
     if (!g) throw new InternalCompilerError(`llvm emitter bug: unknown binding ${id}`);
     return {
       kind: "global",
-      slot: this.privateGlobalSlots.get(id) ?? `@${mangleGlobal(id)}`,
+      slot:
+        this.privateGlobalSlots.get(id) ??
+        (this.moduleContext ? this.moduleSlot(id) : `@${mangleGlobal(id)}`),
       type: g,
     };
   }
@@ -7403,7 +7564,8 @@ export class LlEmitter {
     const B = this.B;
     const value = B.tmp();
     const empty = B.tmp();
-    B.line(`${value} = load ptr, ptr @${mangleGlobal(id)}`);
+    const slot = this.moduleContext ? this.moduleSlot(id) : `@${mangleGlobal(id)}`;
+    B.line(`${value} = load ptr, ptr ${slot}`);
     B.line(`${empty} = icmp eq ptr ${value}, null`);
     this.throwIfUninitialized(empty, name);
   }

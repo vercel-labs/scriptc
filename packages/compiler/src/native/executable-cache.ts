@@ -202,32 +202,6 @@ function stageSymbols(bytes: Buffer, binary: string): void {
 /** A completed executable is reusable only after the frontend has validated
  * its source observations and emitted the same LLVM. Native inputs bracket
  * helper verification, runtime staging and the actual link. */
-/** Startup objects and system archives a Linux driver picks from its search
- * directories by name, not path: the kept entry of an untraced first build
- * records the ones that exist there. */
-const SYSTEM_LINK_INPUTS = [
-  "crt1.o",
-  "Scrt1.o",
-  "crti.o",
-  "crtn.o",
-  "crtbegin.o",
-  "crtbeginS.o",
-  "crtbeginT.o",
-  "crtend.o",
-  "crtendS.o",
-  "crtendT.o",
-  "libc.so",
-  "libc.so.6",
-  "libc.a",
-  "libc_nonshared.a",
-  "libm.so",
-  "libm.so.6",
-  "libm.a",
-  "libgcc.a",
-  "libgcc_s.so.1",
-  "ld-linux-x86-64.so.2",
-] as const;
-
 /** The state-cache family that remembers the driver's own link inputs, so
  * the dry run that collects them runs once per toolchain, not per build. */
 const DRIVER_INPUTS_FAMILY = "link-driver-inputs";
@@ -355,23 +329,18 @@ export class NativeExecutableCache {
     return !this.linux || this.cache.has("kept", this.key);
   }
 
-  /** Whether the caller traces this link. A Linux key's first build records
-   * the driver's own inputs instead, so the output it leaves behind can be
-   * kept; every other build traces as before. */
-  prepareLink(args: string[], stage: string): boolean {
+  /** Whether the caller traces this link. A Linux key's first build of a
+   * link shape traces (and remembers what the linker read); later keys of
+   * the same shape link directly with the remembered inputs. */
+  prepareLink(): boolean {
     if (!this.linux || this.cache.has("kept", this.key)) return true;
-    // Without a state store the dry run would run on every build, so the
-    // traced link stays the cheaper path.
+    // Without a state store there is nothing to remember, so every build
+    // traces as before.
     if (this.state === null) return true;
     const key = this.driverInputsKey();
     const remembered = key === null ? null : readDriverInputs(this.state, key);
-    if (remembered !== null) {
-      for (const path of remembered) this.addInput(path);
-      return false;
-    }
-    const recorded = this.recordDriverInputs(args, stage);
-    if (recorded === null) return true;
-    if (key !== null) writeDriverInputs(this.state, key, recorded);
+    if (remembered === null) return true;
+    for (const path of remembered) this.addInput(path);
     return false;
   }
 
@@ -384,6 +353,19 @@ export class NativeExecutableCache {
     }
   }
 
+  /** Records what the traced link read, so later keys of this link shape
+   * skip the trace. Called by trace() when it succeeds. */
+  private rememberLinkInputs(): void {
+    if (!this.linux || this.state === null) return;
+    const key = this.driverInputsKey();
+    if (key === null) return;
+    writeDriverInputs(
+      this.state,
+      key,
+      this.inputs.map((input) => input.path),
+    );
+  }
+
   /** Adds `path` to the inputs unless it is already there or absent. */
   private addInput(path: string): void {
     if (this.inputs.some((input) => input.path === resolve(path))) return;
@@ -391,32 +373,6 @@ export class NativeExecutableCache {
       this.inputs.push(identity(path));
     } catch {
       /* A name the driver searched that does not exist. */
-    }
-  }
-
-  /** Linux: collect the driver's link inputs with a dry run (the crt
-   * objects, library search directories, and the system archives and
-   * startup objects those directories hold), so the kept entry covers a
-   * toolchain or system archive change without tracing the real link.
-   * Returns the recorded paths, or null when the dry run cannot be read. */
-  recordDriverInputs(args: string[], stage: string): string[] | null {
-    if (!this.linux) return null;
-    try {
-      this.addDeferredInputs();
-      const roots = [resolve(stage), realpathSync(stage)];
-      const before = new Set(this.inputs.map((input) => input.path));
-      for (const path of tracePaths(toolOutput(this.linker, [...args, "-###"]), true, roots))
-        this.addInput(path);
-      const directories = this.inputs
-        .filter((input) => input.kind === "directory")
-        .map((input) => input.path);
-      for (const directory of directories)
-        for (const name of SYSTEM_LINK_INPUTS) this.addInput(join(directory, name));
-      // Only this dry run's paths are remembered: the deferred runtime
-      // inputs are derived again for the next key.
-      return this.inputs.map((input) => input.path).filter((path) => !before.has(path));
-    } catch {
-      return null;
     }
   }
 
@@ -456,6 +412,7 @@ export class NativeExecutableCache {
           this.inputs.push(input);
         }
       this.traced = true;
+      this.rememberLinkInputs();
       return true;
     } catch {
       return false;

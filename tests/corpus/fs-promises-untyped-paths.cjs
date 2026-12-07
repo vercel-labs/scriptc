@@ -31,6 +31,13 @@ async function main() {
   await settle("copy dest", fsp.copyFile(file, 42));
   await settle("rename old", fsp.rename(42, path.join(dir, "c.txt")));
   await settle("rename new", fsp.rename(file, 42));
+  // Node validates the paths in argument order, and each check covers both
+  // the type and the null byte, so the source's null-byte error comes
+  // before a later destination's type error.
+  await settle("copy null src dest bad", fsp.copyFile("a\0b", 42));
+  await settle("copy null src", fsp.copyFile("a\0b", path.join(dir, "d.txt")));
+  await settle("rename null old", fsp.rename("a\0b", 42));
+  await settle("copy null dest", fsp.copyFile(file, "a\0b"));
   await settle("mkdir", fsp.mkdir(42));
   fs.rmSync(dir, { recursive: true, force: true });
   console.log("done");

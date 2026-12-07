@@ -280,6 +280,8 @@ export function lowerFallibleFsUrlCall(
         : undefined;
   if (!row) return null;
   const args = call.arguments.nodes;
+  const staticKind = (index: number) =>
+    args[index] === undefined ? undefined : lowerer.mapTypeOf(lowerer.typeOf(args[index]!))?.kind;
   const urls = row.paths.filter((i) => isUrlArgument(lowerer, args[i]));
   // Node validates an fs.promises path inside the async function, so an
   // invalid value rejects the promise. A JavaScript source's untyped path
@@ -294,24 +296,48 @@ export function lowerFallibleFsUrlCall(
           (i) =>
             args[i] !== undefined &&
             !isUrlArgument(lowerer, args[i]) &&
-            lowerer.mapTypeOf(lowerer.typeOf(args[i]!))?.kind !== "string" &&
+            staticKind(i) !== "string" &&
             untypedType(i),
         )
       : [];
-  const validated = [...urls, ...untyped].sort((a, b) => a - b);
+  const converting = [...urls, ...untyped].sort((a, b) => a - b);
+  // Node validates the paths in argument order, and each validation checks
+  // both the type and the null byte. When a later path is validated here, a
+  // statically string path before it is validated here too, so its
+  // null-byte error comes first; the call then runs on that same value.
+  const validated = [...converting];
+  if (converting.length > 0) {
+    const firstConverting = converting[0]!;
+    for (const i of row.paths) {
+      if (
+        i < firstConverting &&
+        args[i] !== undefined &&
+        staticKind(i) === "string" &&
+        !validated.includes(i)
+      )
+        validated.push(i);
+    }
+    validated.sort((a, b) => a - b);
+  }
   if (validated.length === 0 || lowerer.fallibleFsCalls.has(call)) return null;
+  const first = validated[0]!;
   const name = bi.module === "fs/promises" ? `fs.promises.${bi.member}` : bi.member;
   if (args.some(ts.isSpreadElement))
     lowerer.noLowering(`${name} with spread arguments and a URL path`, call);
-  const first = validated[0]!;
-  // A statically string path before the first URL would be checked in the
-  // call itself, after the conversion.
+  // A non-string path before the first URL would be checked in the call
+  // itself, after the conversion.
   const firstUrl = urls[0];
   if (
     firstUrl !== undefined &&
-    row.paths.some((i) => i < firstUrl && args[i] !== undefined && !validated.includes(i))
+    row.paths.some(
+      (i) =>
+        i < firstUrl &&
+        args[i] !== undefined &&
+        !validated.includes(i) &&
+        staticKind(i) !== "string",
+    )
   )
-    lowerer.noLowering(`${name} with a string path before a URL path`, call, HINT);
+    lowerer.noLowering(`${name} with a non-string path before a URL path`, call, HINT);
   if (urls.length > 0 && optionsBeforePaths(lowerer, args, bi.member, row, name) !== null)
     lowerer.noLowering(`${name} with a URL path and options that are not literals`, args[1]!, HINT);
   const loc = locOf(call);
@@ -351,7 +377,7 @@ export function lowerFallibleFsUrlCall(
     lowerer.stagedArguments.set(e, { localId: slot, type: value.type });
     const index = args.findIndex((arg) => withoutParenthesesTypeWrappers(arg) === e);
     if (urls.includes(index)) urlValues.set(index, slot);
-    else if (untyped.includes(index)) {
+    else if (validated.includes(index)) {
       const held = varRef(slot, value.type, locOf(e));
       const dynValue = asDyn(held);
       if (dynValue === null)

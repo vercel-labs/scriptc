@@ -5829,15 +5829,13 @@ function lowerUnionReceiverMethodCall(
     }
     // Some arm has no dynamic form for the member (a Map or Set method value
     // is not callable through the checked-dynamic value). Every arm that can
-    // lower the member statically does so under its own tag; a unit arm
-    // throws the member-read TypeError before the argument list evaluates,
-    // as Node's member access does.
+    // lower the member statically does so under its own tag. The receiver and
+    // every argument evaluate ONCE, in JavaScript's order; only the per-arm
+    // member dispatch repeats, so nested union calls do not multiply.
     const staticKinds = new Set(["object", "record", "map", "set", "array", "dyn"]);
     if (!union.arms.every((arm) => isUnitType(arm) || staticKinds.has(arm.kind))) return null;
     const resultType = lowerer.irTypeOf(call);
     const unionType = value.type;
-    const source = lowerer.declareHiddenLocal("%unionReceiver", unionType);
-    const sourceRef = (): IrExpr => ({ kind: "varRef", localId: source.id, type: unionType, loc });
     const receiverTs = lowerer.typeOf(access.expression);
     const parts = receiverTs.isUnionType() ? ts.constituentTypes(receiverTs) : [receiverTs];
     const declaredArm = (arm: IrType): ts.Type | null => {
@@ -5848,6 +5846,71 @@ function lowerUnionReceiverMethodCall(
       }
       return null;
     };
+    // Validate every present arm declares the member before anything
+    // evaluates: JavaScript reads the member before the argument list.
+    const armDeclared = new Map<number, ts.Type>();
+    const armReturn = new Map<number, ts.Type>();
+    for (let tag = 0; tag < union.arms.length; tag++) {
+      if (isUnitType(union.arms[tag]!)) continue;
+      const declared = declaredArm(union.arms[tag]!);
+      if (declared === null) return null;
+      const property = lowerer.checker.getPropertyOfType(declared, access.name.text);
+      if (property === undefined) return null;
+      const signature = lowerer.checker.getSignaturesOfType(
+        lowerer.checker.getTypeOfSymbolAtLocation(property, access.name),
+        ts.SignatureKind.Call,
+      )[0];
+      if (signature !== undefined)
+        armReturn.set(tag, lowerer.checker.getReturnTypeOfSignature(signature));
+      armDeclared.set(tag, declared);
+    }
+    const source = lowerer.declareHiddenLocal("%unionReceiver", unionType);
+    const sourceRef = (): IrExpr => ({ kind: "varRef", localId: source.id, type: unionType, loc });
+    const stmts: IrStmt[] = [{ kind: "varDecl", localId: source.id, init: value, loc }];
+    // A unit arm throws the member-read TypeError before the argument list
+    // evaluates, exactly as JavaScript reads the member first.
+    for (let tag = union.arms.length - 1; tag >= 0; tag--) {
+      const arm = union.arms[tag]!;
+      if (!isUnitType(arm)) continue;
+      stmts.push({
+        kind: "if",
+        cond: {
+          kind: "unionIsTag",
+          unionId: unionType.unionId,
+          tag,
+          negated: false,
+          value: sourceRef(),
+          type: BOOL,
+          loc,
+        },
+        then: [
+          {
+            kind: "exprStmt",
+            expr: nullishReadTypeError(
+              arm.kind === "nullT" ? "null" : "undefined",
+              access.name.text,
+              resultType,
+              loc,
+            ),
+            loc,
+          },
+        ],
+        else_: null,
+        loc,
+      });
+    }
+    // Argument expressions evaluate once, in order; every arm reads the
+    // same values.
+    const argumentOverrides: { node: ts.Expression; value: IrExpr }[] = [];
+    for (const argument of call.arguments.nodes) {
+      const lowered = lowerer.lowerExpr(argument);
+      const slot = lowerer.declareHiddenLocal("%unionArg", lowered.type);
+      stmts.push({ kind: "varDecl", localId: slot.id, init: lowered, loc });
+      argumentOverrides.push({
+        node: argument,
+        value: { kind: "varRef", localId: slot.id, type: lowered.type, loc },
+      });
+    }
     let result: IrExpr | null = null;
     for (let tag = union.arms.length - 1; tag >= 0; tag--) {
       const arm = union.arms[tag]!;
@@ -5860,8 +5923,7 @@ function lowerUnionReceiverMethodCall(
           loc,
         );
       } else {
-        const declared = declaredArm(arm);
-        if (declared === null) return null;
+        const declared = armDeclared.get(tag)!;
         const narrowed: IrExpr = {
           kind: "unionNarrow",
           unionId: unionType.unionId,
@@ -5870,18 +5932,24 @@ function lowerUnionReceiverMethodCall(
           type: arm,
           loc,
         };
-        const previous = lowerer.chainNarrowedType.get(access.expression);
+        const previousReceiver = lowerer.chainNarrowedType.get(access.expression);
+        const previousCall = lowerer.chainNarrowedType.get(call);
         lowerer.chainNarrowedType.set(access.expression, declared);
+        const returnType = armReturn.get(tag);
+        if (returnType !== undefined) lowerer.chainNarrowedType.set(call, returnType);
         try {
           branch = lowerer.coerceToExpected(
-            lowerer.withExpressionOverride(access.expression, narrowed, () =>
-              lowerer.lowerExpr(call),
+            lowerer.withExpressionOverrides(
+              [{ node: access.expression, value: narrowed }, ...argumentOverrides],
+              () => lowerer.lowerExpr(call),
             ),
             resultType,
           );
         } finally {
-          if (previous === undefined) lowerer.chainNarrowedType.delete(access.expression);
-          else lowerer.chainNarrowedType.set(access.expression, previous);
+          if (previousReceiver === undefined) lowerer.chainNarrowedType.delete(access.expression);
+          else lowerer.chainNarrowedType.set(access.expression, previousReceiver);
+          if (previousCall === undefined) lowerer.chainNarrowedType.delete(call);
+          else lowerer.chainNarrowedType.set(call, previousCall);
         }
       }
       result =
@@ -5906,7 +5974,7 @@ function lowerUnionReceiverMethodCall(
     }
     return {
       kind: "seqExpr",
-      stmts: [{ kind: "varDecl", localId: source.id, init: value, loc }],
+      stmts,
       result: result!,
       type: resultType,
       loc,

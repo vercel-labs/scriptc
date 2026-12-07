@@ -22197,12 +22197,17 @@ export class Lowerer {
     while (ts.isParenthesizedExpression(target)) target = target.expression;
     const symbol = ts.isIdentifier(target) ? this.resolveValueSymbol(target) : undefined;
     const declaration = symbol?.valueDeclaration;
+    // A reassigned function declaration can hold another function by the time the value is read.
+    if (isRebindableFunctionSymbol(this, symbol ?? undefined)) return false;
     const fn =
       declaration === undefined
         ? undefined
         : ts.isFunctionDeclaration(declaration)
           ? declaration
-          : ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined
+          : ts.isVariableDeclaration(declaration) &&
+              declaration.initializer !== undefined &&
+              ts.isVariableDeclarationList(declaration.parent) &&
+              (declaration.parent.flags & ts.NodeFlags.Const) !== 0
             ? declaration.initializer
             : undefined;
     if (fn === undefined) return false;
@@ -22210,6 +22215,9 @@ export class Lowerer {
       return false;
     if (ts.isArrowFunction(fn)) return true;
     if (fn.body === undefined) return false;
+    // The receiver is read by the function's own parameters (default values included) and body, but
+    // not by a nested function, whose `this` is its own call receiver. A nested arrow captures this
+    // function's `this`, so it counts.
     let readsThis = false;
     const visit = (child: ts.Node): void => {
       if (readsThis) return;
@@ -22217,9 +22225,13 @@ export class Lowerer {
         readsThis = true;
         return;
       }
+      if (child !== fn && (ts.isFunctionLike(child) || ts.isClassLikeDeclaration(child))) {
+        if (ts.isArrowFunction(child)) ts.forEachChild(child, visit);
+        return;
+      }
       ts.forEachChild(child, visit);
     };
-    visit(fn.body);
+    visit(fn);
     return !readsThis;
   }
 

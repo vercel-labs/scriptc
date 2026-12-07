@@ -3238,8 +3238,7 @@ function jsArgumentsFunctionType(lowerer: Lowerer, t: ts.Type): IrType | null {
   if (
     sigs.length !== 1 ||
     sigs[0]!.getTypeParameters().length !== 0 ||
-    lowerer.checker.getConstructSignatures(t).length !== 0 ||
-    lowerer.checker.getPropertiesOfType(t).length !== 0
+    lowerer.checker.getConstructSignatures(t).length !== 0
   )
     return null;
   const decl = sigs[0]!.declaration;
@@ -3250,7 +3249,8 @@ function jsArgumentsFunctionType(lowerer: Lowerer, t: ts.Type): IrType | null {
       ts.isFunctionExpression(decl) ||
       ts.isArrowFunction(decl)
     ) ||
-    !isJsSourceFile(ts.getSourceFileOfNode(decl))
+    !isJsSourceFile(ts.getSourceFileOfNode(decl)) ||
+    lowerer.checker.getPropertiesOfType(t).length !== 0
   )
     return null;
   const hasRest = decl.parameters.nodes.some((p) => p.dotDotDotToken !== undefined);
@@ -14985,6 +14985,22 @@ export class Lowerer {
         if (from === null) keys.add("*");
         else collect(mapped(from));
       };
+      /** The values `node` places where a contextual type says what they
+       * convert to. */
+      const placed = (node: ts.Node): readonly ts.Expression[] => {
+        if ((ts.isReturnStatement(node) || ts.isYieldExpression(node)) && node.expression)
+          return [node.expression];
+        if (ts.isCallExpression(node) || ts.isNewExpression(node))
+          return standardLibraryReader(node) ? [] : (node.arguments?.nodes ?? []);
+        if (ts.isPropertyAssignment(node)) return [node.initializer];
+        if (ts.isShorthandPropertyAssignment(node)) return [node.name as ts.Expression];
+        if (ts.isArrayLiteralExpression(node))
+          return node.elements.nodes.filter(
+            (element) => !ts.isSpreadElement(element) && !ts.isOmittedExpression(element),
+          );
+        if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) return [node.body as ts.Expression];
+        return [];
+      };
       const visit = (node: ts.Node): void => {
         if (ts.isAsExpression(node) || ts.isTypeAssertion(node))
           flow(node.expression, typeOrNull(node));
@@ -14993,28 +15009,20 @@ export class Lowerer {
         else if (initializedBinding(node)) flow(node.initializer!, typeOrNull(node.name ?? node));
         else if (ts.isBinaryExpression(node) && assignmentOperators.has(node.operatorToken.kind))
           flow(node.right, typeOrNull(node.left));
-        else if (ts.isReturnStatement(node) && node.expression)
-          flow(node.expression, contextualOrNull(node.expression));
-        else if (ts.isYieldExpression(node) && node.expression)
-          flow(node.expression, contextualOrNull(node.expression));
         // A thrown value reaches a catch binding, which is dynamic.
         else if (ts.isThrowStatement(node)) flow(node.expression, null);
-        else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-          if (!standardLibraryReader(node))
-            for (const arg of node.arguments?.nodes ?? [])
-              flow(ts.isSpreadElement(arg) ? arg.expression : arg, contextualOrNull(arg));
-        } else if (ts.isPropertyAssignment(node))
-          flow(node.initializer, contextualOrNull(node.initializer));
-        else if (ts.isShorthandPropertyAssignment(node)) {
-          const name = node.name as ts.Expression;
-          flow(name, contextualOrNull(name));
-        } else if (ts.isArrayLiteralExpression(node)) {
-          for (const element of node.elements.nodes)
-            if (!ts.isSpreadElement(element) && !ts.isOmittedExpression(element))
-              flow(element, contextualOrNull(element));
-        } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body))
-          flow(node.body as ts.Expression, contextualOrNull(node.body as ts.Expression));
+        else
+          for (const value of placed(node))
+            flow(ts.isSpreadElement(value) ? value.expression : value, contextualOrNull(value));
       };
+      // Every placed value's contextual type, in the order the walk asks.
+      const values: ts.Expression[] = [];
+      for (const sf of sourceFiles)
+        ts.walkPreorder(sf, (node) => {
+          values.push(...placed(node));
+          return undefined;
+        });
+      panicSafe(() => this.checker.prefetchContextualTypes(values), undefined);
       for (const sf of sourceFiles)
         ts.walkPreorder(sf, (node) => {
           // A checker panic hides this conversion: any array.

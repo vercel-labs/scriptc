@@ -3676,6 +3676,41 @@ function isFetchHeadersUnion(type: ts.Type, ctx: Pick<TypeMapperCtx, "isStdlibFi
   return headers && other;
 }
 
+/** Whether a declaration outside the standard library writes one of the
+ * type's members, or it is a function's type, whose members are written
+ * beside it or not at all. */
+export function writesOwnMember(type: ts.Type, ctx: Pick<TypeMapperCtx, "isStdlibFile">): boolean {
+  const symbol = type.getSymbol();
+  const declarations = symbol?.declarations ?? [];
+  if (
+    symbol === undefined ||
+    declarations.length === 0 ||
+    declarations.some((d) => ctx.isStdlibFile(ts.getSourceFileOfNode(d)))
+  )
+    return false;
+  if ((symbol.flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Method)) !== 0) return true;
+  const named = (name: ts.Node | undefined): boolean =>
+    ts.isIdentifier(name) || ts.isStringLiteral(name);
+  return declarations.some((node) => {
+    if (ts.isFunctionTypeNode(node)) return true;
+    if (ts.isObjectLiteralExpression(node)) {
+      // A spread replaces a property written before it with its own member.
+      let own = false;
+      for (const property of node.properties.nodes)
+        own = ts.isSpreadAssignment(property)
+          ? false
+          : own ||
+            ((ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) &&
+              named(property.name));
+      return own;
+    }
+    return (
+      (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) &&
+      node.members.nodes.some((member) => ts.isPropertySignature(member) && named(member.name))
+    );
+  });
+}
+
 function isReceiveMessageResult(
   type: ts.Type,
   ctx: Pick<TypeMapperCtx, "checker" | "isStdlibFile">,
@@ -4570,7 +4605,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     // its own and its base classes', never an interface's, and a class is
     // never declared in the util module the family lives in. Ruling those
     // out first avoids transferring the flattened member list, which grows
-    // with the inheritance depth.
+    // with the inheritance depth. Neither can a type whose own declaration
+    // outside the lib writes a member (writesOwnMember).
     const classSymbol = widened.getSymbol();
     const programClass =
       classSymbol !== undefined &&
@@ -4578,7 +4614,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       classSymbol.declarations.every(
         (declaration) => !ctx.isStdlibFile(ts.getSourceFileOfNode(declaration)),
       );
-    if (!programClass) {
+    if (!programClass && !writesOwnMember(widened, ctx)) {
       const members = checker.getPropertiesOfType(widened);
       if (members.length > 0 && members.every((member) => member.declarations.some(belongs)))
         return DYN;

@@ -122,29 +122,35 @@ type MarkerResolution =
       module?: string;
     };
 
-/** The marker a type reference names when its name is a named or namespace
- * import binding of @scriptc/types (`import type { Int32 } from
- * "@scriptc/types"`, `import type * as sc from "@scriptc/types"`), directly
- * or through an alias or re-export. */
-function markerOf(checker: ts.TypeChecker, ref: ts.TypeReferenceNode): MarkerResolution | null {
-  const name = ref.typeName;
-  if (ts.isIdentifier(name)) return markerNamed(checker, name, false);
+/** The identifier a type reference or heritage element names a marker by:
+ * the whole name, or the namespace of a qualified one with the member it
+ * reads there. */
+function markerNameOf(node: HeritageElement): { ident: ts.Identifier; member?: string } | null {
+  const name = ts.isTypeReferenceNode(node) ? node.typeName : node.expression;
+  if (ts.isIdentifier(name)) return { ident: name };
   if (ts.isQualifiedName(name) && ts.isIdentifier(name.left))
-    return markerNamed(checker, name.left, true, name.right.text);
+    return { ident: name.left, member: name.right.text };
+  if (
+    ts.isPropertyAccessExpression(name) &&
+    ts.isIdentifier(name.expression) &&
+    ts.isIdentifier(name.name)
+  )
+    return { ident: name.expression, member: name.name.text };
   return null;
 }
 
-/** The marker a heritage clause names (`implements Acyclic`,
- * `implements sc.ProgramLifetime`), as an ExpressionWithTypeArguments or,
- * in TypeScript 7.1's interface `extends` and class `implements`, a
- * TypeReference. */
-function markerOfHeritage(checker: ts.TypeChecker, node: HeritageElement): MarkerResolution | null {
-  if (ts.isTypeReferenceNode(node)) return markerOf(checker, node);
-  const e = node.expression;
-  if (ts.isIdentifier(e)) return markerNamed(checker, e, false);
-  if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && ts.isIdentifier(e.name))
-    return markerNamed(checker, e.expression, true, e.name.text);
-  return null;
+/** The marker a type reference or heritage clause names when its name is a
+ * named or namespace import binding of @scriptc/types (`import type { Int32
+ * } from "@scriptc/types"`, `import type * as sc from "@scriptc/types"`),
+ * directly or through an alias or re-export. A heritage clause
+ * (`implements Acyclic`, `implements sc.ProgramLifetime`) is an
+ * ExpressionWithTypeArguments or, in TypeScript 7.1's interface `extends`
+ * and class `implements`, a TypeReference. */
+function markerOf(checker: ts.TypeChecker, node: HeritageElement): MarkerResolution | null {
+  const name = markerNameOf(node);
+  return name === null
+    ? null
+    : markerNamed(checker, name.ident, name.member !== undefined, name.member);
 }
 
 /** The marker a type reference names, when it names one. */
@@ -440,15 +446,24 @@ export function collectContractAnnotations(
   const interesting = contractFiles(checker, files);
   for (const sf of files) {
     if (!interesting.has(sf)) continue;
+    // The names markerOf asks for, in one request.
+    const names: ts.Node[] = [];
+    ts.walkPreorder(
+      sf,
+      (node) => {
+        const name =
+          ts.isTypeReferenceNode(node) || isHeritageElement(node) ? markerNameOf(node) : null;
+        if (name !== null) names.push(name.ident);
+      },
+      kinds,
+    );
+    checker.prefetchSymbolsAtExact(names);
     ts.walkPreorder(
       sf,
       (node) => {
         const heritage = isHeritageElement(node);
-        const resolution = heritage
-          ? markerOfHeritage(checker, node)
-          : ts.isTypeReferenceNode(node)
-            ? markerOf(checker, node)
-            : null;
+        const resolution =
+          heritage || ts.isTypeReferenceNode(node) ? markerOf(checker, node) : null;
         if (resolution === null) return;
         if (resolution.kind === "unresolved") {
           out.diagnostics.push(unresolvedMarker(node, resolution.name, resolution.module));

@@ -10,7 +10,7 @@ import { ts7Executable } from "./rpc-api.js";
 import { ts7TestServers, type Ts7TestServer } from "./test-servers.js";
 import { Ts7Session } from "./session.js";
 import { SemanticChecker } from "./semantic-checker.js";
-import { SemanticSnapshot } from "./semantic-model.js";
+import { SemanticSnapshot, symbolNameOf } from "./semantic-model.js";
 import { SignatureKind, SymbolFlags, SyntaxKind, TypeFlags } from "./enums.js";
 import { createProgram, Ts7Host } from "./program-adapter.js";
 import type { AstNode } from "./ast-node.js";
@@ -588,6 +588,136 @@ for (const server of servers)
       const [entry] = facade.getResolvedSignature(inner)!.getParameters();
       // T is its constraint: `undefined` gives it no candidate that satisfies `T extends Catalogue`.
       expect(facade.typeToString(facade.getTypeOfSymbol(entry!))).toBe("Catalogue | undefined");
+    } finally {
+      h.close();
+    }
+  });
+
+for (const server of servers)
+  test(`answers read from a declaration are the checker's (${server.name})`, () => {
+    const shapes = [
+      "{ a: number }",
+      "{ a?: string; 'b-c': number; 1: boolean }",
+      "{ length: number }",
+      "{ length: number; [index: number]: string }",
+      "{ [key: string]: number }",
+      "{ [key: `x${string}`]: number; a: string }",
+      "{ (): void }",
+      "{ (): void; a: number }",
+      "{ new (): Date }",
+      "{ new (a: number): Date; (): string }",
+      "{ method(a: number): void; get got(): string }",
+      "{ [Symbol.iterator](): Iterator<number> }",
+      "{}",
+      "() => void",
+      "new () => Date",
+      "<T>(value: T) => T[]",
+      "(() => void) | undefined",
+      "(() => void) | null | { a: number }",
+      "{ a: number } | { b: string }",
+      "(() => void) & { a: number }",
+      "Pick<{ a: number; b: string }, 'a'>",
+      "Record<string, number>",
+      "Record<'a' | 'length', number>",
+      "Partial<{ (): void; a: number }>",
+      "number[]",
+      "readonly string[]",
+      "[number, string]",
+      "Array<() => void>",
+      "Own",
+      "Map<string, number>",
+      "Promise<void>",
+      "string",
+      "object",
+    ];
+    const values = [
+      "{ a: 1, 'b': 2, 3: 4 }",
+      "{ length: 1 }",
+      "{ ...{ length: 1, a: 2 } }",
+      "{ ['len' + 'gth']: 1 }",
+      "{ method() {}, get got() { return 1 } }",
+      "() => 1",
+      "function () {}",
+      "class { static made = 1 }",
+      "generic<string>",
+      "[1, 'two']",
+      "Object.assign(() => 1, { a: 1 })",
+    ];
+    // Declarations a JavaScript file adds members to later, or that construct.
+    const script = [
+      "const object = { a: 1, length: 2 };",
+      "const assigned = {};",
+      "assigned.later = 1;",
+      "function Made() { this.a = 1; }",
+      "const expando = () => 1;",
+      "expando.extra = 2;",
+      "const withMethod = { method() {} };",
+      "const jsMethod = withMethod.method;",
+    ];
+    const h = connect(server, {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { strict: true, target: "esnext", types: [], allowJs: true },
+        files: ["main.ts", "script.js"],
+      }),
+      "main.ts": [
+        "interface Own { a: number; (): void; new (): Date }",
+        "function generic<T>(value: T): { (): T } { return () => value }",
+        "namespace generic { export const a = 1 }",
+        "enum Choice { A, B }",
+        "declare const methods: { method(a: number): void };",
+        "const signatureMethod = methods.method;",
+        "const declaredMethod = { method() {} }.method;",
+        "const expando = () => 1;",
+        "expando.extra = 2;",
+        "export {};",
+        ...shapes.map((shape, i) => `declare const shape${i}: ${shape};`),
+        ...values.map((value, i) => `const value${i} = ${value};`),
+      ].join("\n"),
+      "script.js": script.join("\n"),
+    });
+    try {
+      const snapshot = h.session.updateSnapshot({ openProjects: [h.path("tsconfig.json")] });
+      const project = snapshot.getProjects()[0]!;
+      const root = project.program.getSourceFile(h.path("main.ts"))!;
+      const js = project.program.getSourceFile(h.path("script.js"))!;
+      const raw = project.checker;
+      const names = [
+        ...[
+          ...shapes.map((_, i) => `shape${i}`),
+          ...values.map((_, i) => `value${i}`),
+          "Own",
+          "generic",
+          "Choice",
+          "signatureMethod",
+          "declaredMethod",
+          "expando",
+        ].map((name) => ({ file: root, name })),
+        ...["object", "assigned", "Made", "expando", "withMethod", "jsMethod"].map((name) => ({
+          file: js,
+          name,
+        })),
+      ];
+      // Constituents once loaded give answers of their own, so each type is
+      // asked before and after.
+      for (const loaded of [false, true]) {
+        const facade = new CheckerFacade(raw);
+        for (const { file, name } of names) {
+          const type = facade.getTypeAtLocation(declaration(file, name).name!);
+          if (loaded && (type.flags & TypeFlags.UnionOrIntersection) !== 0) type.getTypes();
+          const answers = (checker: CheckerFacade | typeof raw) => ({
+            file: file.fileName,
+            name,
+            call: checker.getSignaturesOfType(type, SignatureKind.Call).length,
+            construct: checker.getSignaturesOfType(type, SignatureKind.Construct).length,
+            properties: checker.getPropertiesOfType(type).map((symbol) => symbolNameOf(symbol)),
+            indexes: checker.getIndexInfosOfType(type).length,
+            array: checker.isArrayType(type),
+            arrayLike: checker.isArrayLikeType(type),
+          });
+          expect(answers(facade)).toEqual(answers(raw));
+        }
+      }
+      snapshot.dispose();
     } finally {
       h.close();
     }

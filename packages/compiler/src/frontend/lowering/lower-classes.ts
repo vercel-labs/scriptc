@@ -5136,7 +5136,6 @@ export function collectClassShapeInner(
           !returnAdapters.has(mName) &&
           !refusedMembers.has(mName) &&
           (asyncMember || overridden.sig.async === true) &&
-          !isJsSourceFile(ts.getSourceFileOfNode(member)) &&
           !perEvaluationClass(decl) &&
           member.asteriskToken === undefined &&
           overridden.sig.gen === undefined &&

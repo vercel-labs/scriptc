@@ -23,7 +23,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
-import { branchKey, stackHead } from "./registry-stacks.mjs";
+import { branchKey, localBranchName, stackHead } from "./registry-stacks.mjs";
 import { claimCollisions, claimSources } from "./registry-claims-core.mjs";
 
 const run = promisify(execFile);
@@ -117,7 +117,7 @@ const prs = JSON.parse(
     ])
   ).stdout,
 );
-const head = git("rev-parse", "--abbrev-ref", "HEAD").trim();
+const head = localBranchName(process.env, git("rev-parse", "--abbrev-ref", "HEAD").trim());
 const here = `this branch (${head})`;
 
 // A stack of pull requests (each based on the previous one's branch) is one

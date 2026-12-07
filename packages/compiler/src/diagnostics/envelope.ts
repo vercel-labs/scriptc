@@ -17,7 +17,7 @@
  * bumps it. */
 import { readFileSync } from "node:fs";
 import { isTypePatchCode, type ScrDiagnostic } from "./diagnostic.js";
-import { isPerformanceCode } from "./dynamic-tier.js";
+import { entryDetail, isPerformanceCode } from "./dynamic-tier.js";
 import type { WasmModuleReport } from "../wasm/discover.js";
 
 export const DIAGNOSTICS_SCHEMA = "scriptc-diagnostics";
@@ -68,9 +68,35 @@ export interface LocatedDiagnostic extends SourcePosition {
   hint: string;
   /** The id of the root-cause group this site belongs to. */
   group: string;
+  /** SC6101/SC6107 only: every named function, so a tool can attribute the
+   *  hint by file instead of reading the (truncated) message list. */
+  dynamicTier?: { entries: LocatedTierEntry[]; packages: LocatedTierUsage[] };
   /** Deferred scope only: the statement is module top-level code, so it
    * runs when its module loads. */
   startup?: true;
+}
+
+/** One function the untyped-code hint (SC6101/SC6107) names, with both the
+ *  human `where` text and the resolved location. Every named function is
+ *  listed here, including the ones the message itself truncates. */
+export interface LocatedTierEntry {
+  /** Display name (`advance`, `Parser.next`). */
+  name: string;
+  /** The declaration as the human message prints it (`runtime/sheets.ts:140`). */
+  where: string;
+  file: string;
+  line: number;
+  column: number;
+  /** Why the function likely runs often (`in a loop`), or null. */
+  hot: string | null;
+  /** The untyped construct, as the human message prints it after the colon. */
+  detail: string;
+}
+
+/** Untyped code the hint found in an npm package, with its function count. */
+export interface LocatedTierUsage {
+  name: string;
+  functions: number;
 }
 
 export interface DiagnosticGroup {
@@ -498,6 +524,28 @@ export function locateDiagnostic(
     message: diag.message,
     hint: hintOf(diag),
     group: groupId(diag, scope),
+    ...(diag.dynamicTier === undefined
+      ? {}
+      : {
+          dynamicTier: {
+            entries: diag.dynamicTier.entries.map((entry) => {
+              const at = locator.position(entry.loc.file, entry.loc.start);
+              return {
+                name: entry.name,
+                where: entry.where,
+                file: entry.loc.file,
+                line: at.line,
+                column: at.column,
+                hot: entry.hot,
+                detail: entryDetail(entry),
+              };
+            }),
+            packages: diag.dynamicTier.packages.map((pkg) => ({
+              name: pkg.name,
+              functions: pkg.functions,
+            })),
+          },
+        }),
     ...(scope === "deferred" && diag.startup === true ? { startup: true as const } : {}),
   };
 }

@@ -47,21 +47,21 @@ export interface ElementStateHost {
   ownerOf(node: ts.Expression): ts.Symbol | null;
   /** The owning slot a newly built array is stored into. */
   allocationOwner(node: ts.Expression): ts.Symbol | null;
-  /** The values the local binding `node` names can hold: its declaration's
-   * initializer and the right-hand sides of the assignments to it in its
-   * declaring file (a `let` reassigned from several places contributes each
-   * value). `unknown` is true when something else writes it (a compound
-   * assignment, ++/--, a for-of/for-in head or a destructuring target),
-   * where the stored value is not one of `values`. Null for parameters,
-   * destructured bindings, imports and unresolvable names. */
-  bindingSources?(node: ts.Expression): {
-    values: readonly ts.Expression[];
-    unknown: boolean;
-  } | null;
+  /** Whether the local binding `node` names can hold a regex match array:
+   * its declaration's initializer, an assignment the scan models, or a
+   * value that came through a forwarder. */
+  bindingMayBeCapture?(node: ts.Expression): boolean;
+  /** Whether the call's result can be a regex match array: a function the
+   * program declares whose return expressions can carry one (a forwarder
+   * included). */
+  callReturnsCaptureArray?(call: ts.CallExpression | ts.NewExpression): boolean;
   /** `node`'s declared type is the standard library's RegExpExecArray or
    * RegExpMatchArray: a match result whose non-participating capture
    * groups read as undefined. */
   regexMatchArray?(node: ts.Expression): boolean;
+  /** The regex separator `node` can match with a capturing group: a split
+   * then places an unmatched group's position as an undefined element. */
+  regexSeparatorMayCapture?(node: ts.Expression): boolean;
   /** The parameter symbol `node` names, when it is a parameter reference. */
   parameterOf?(node: ts.Expression): ts.Symbol | null;
   /** The callee's parameter symbol filled by argument `index`, when the
@@ -442,7 +442,7 @@ export class ArrayElementStates {
       let holes = false;
       for (const element of e.elements.nodes) {
         if (ts.isOmittedExpression(element)) holes = true;
-        else if (this.valueMayBeUndefined(element)) undefinedValue = true;
+        else if (this.valueMayBeUndefined(element, seen)) undefinedValue = true;
       }
       return { undefined: undefinedValue, holes };
     }
@@ -456,7 +456,7 @@ export class ArrayElementStates {
         return this.contents(e.right, seen);
     }
     if (ts.isCallExpression(e) || ts.isNewExpression(e)) {
-      const built = this.builtContents(e);
+      const built = this.builtContents(e, seen);
       if (built !== undefined) return built;
     }
     const owner = this.host.ownerOf(e);
@@ -481,12 +481,12 @@ export class ArrayElementStates {
         holes: own.holes || built.holes.size > 0,
       };
     }
-    return this.storedIn(e, seen);
+    return this.storedIn(e);
   }
 
   /** The facts recorded for the arrays `node` can evaluate to. A generic
    * array has none here; it is noted as a source for its instances. */
-  private storedIn(node: ts.Expression, seen?: Set<ts.Node>): Contents | null {
+  private storedIn(node: ts.Expression): Contents | null {
     const keys = this.host.arrayKeys(node);
     if (keys === null || (keys.length === 0 && (this.host.instanceTyped?.(node) ?? false))) {
       this.genericReads++;
@@ -496,41 +496,22 @@ export class ArrayElementStates {
     let contents = this.stored(keys);
     // A regex match result's missing captures belong to that value, not to
     // every array of its element type. Its declared type names the result
-    // (through a parameter too), and a local binding follows its
-    // initializer and every later assignment, so the fact stays with the
-    // value it describes.
-    if (this.host.regexMatchArray?.(node) === true)
+    // (through a parameter too), a local binding follows its initializer
+    // and every later assignment, and a function's return follows the
+    // value it returns, so the fact stays with the value it describes.
+    // Capture groups are strings: the fact needs a string-element array.
+    const stringElements = keys !== null && keys.includes("string");
+    if (stringElements && this.host.regexMatchArray?.(node) === true)
       contents = orContents(contents, { undefined: true, holes: false });
     const e = withoutParenthesesTypeWrappers(node);
     if (ts.isIdentifier(e)) {
-      const sources = this.host.bindingSources?.(e) ?? null;
-      if (sources !== null) {
-        const visited = seen ?? new Set<ts.Node>();
-        if (!visited.has(e)) {
-          visited.add(e);
-          for (const value of sources.values) {
-            const source = withoutParenthesesTypeWrappers(value);
-            // Only a binding that can itself build or carry an array is
-            // worth following; a literal initializer answers nothing new.
-            if (
-              ts.isCallExpression(source) ||
-              ts.isNewExpression(source) ||
-              ts.isIdentifier(source) ||
-              ts.isArrayLiteralExpression(source) ||
-              ts.isConditionalExpression(source) ||
-              ts.isBinaryExpression(source)
-            ) {
-              const fromValue = this.contents(source, visited);
-              if (fromValue !== null) contents = orContents(contents, fromValue);
-            }
-          }
-          // A write whose value is not one of those expressions can store
-          // any array of the binding's type.
-          if (sources.unknown) contents = orContents(contents, { undefined: true, holes: true });
-        }
-      }
+      // Only a value that can actually be a match array carries the fact;
+      // following every array a binding can hold would widen unrelated
+      // slots whose storage happens to share the element ABI.
+      if (stringElements && this.host.bindingMayBeCapture?.(e) === true)
+        contents = orContents(contents, { undefined: true, holes: false });
       const parameter = this.host.parameterOf?.(e) ?? null;
-      if (parameter !== null) {
+      if (stringElements && parameter !== null) {
         const fact = this.parameterContents.get(parameter);
         if (fact !== undefined) contents = orContents(contents, fact);
       }
@@ -540,22 +521,25 @@ export class ArrayElementStates {
 
   /** Contents of an array a call creates; undefined when the call is not a
    * known array constructor or method. */
-  private builtContents(node: ts.CallExpression | ts.NewExpression): Contents | null | undefined {
+  private builtContents(
+    node: ts.CallExpression | ts.NewExpression,
+    seen?: Set<ts.Node>,
+  ): Contents | null | undefined {
     const args = node.arguments?.nodes ?? [];
     const callee = withoutParenthesesTypeWrappers(node.expression);
     if (ts.isIdentifier(callee)) {
-      if (!this.host.isGlobal(callee, "Array")) return undefined;
+      if (!this.host.isGlobal(callee, "Array")) return this.captureResult(node);
       // `new Array(n)` allocates holes; more arguments are the elements.
       if (args.length === 1 && !ts.isSpreadElement(args[0]!) && isNumberLike(args[0]!))
         return { undefined: false, holes: true };
-      return { undefined: args.some((arg) => this.valueMayBeUndefined(arg)), holes: false };
+      return { undefined: args.some((arg) => this.valueMayBeUndefined(arg, seen)), holes: false };
     }
-    if (!ts.isPropertyAccessExpression(callee)) return undefined;
+    if (!ts.isPropertyAccessExpression(callee)) return this.captureResult(node);
     const method = callee.name.text;
     const owner = callee.expression;
     if (this.host.isGlobal(owner, "Array")) {
       if (method === "of")
-        return { undefined: args.some((arg) => this.valueMayBeUndefined(arg)), holes: false };
+        return { undefined: args.some((arg) => this.valueMayBeUndefined(arg, seen)), holes: false };
       if (method === "from" || method === "fromAsync") {
         const source = args[0];
         const mapper = args[1];
@@ -563,7 +547,7 @@ export class ArrayElementStates {
         const fromSource =
           source !== undefined &&
           !ts.isSpreadElement(source) &&
-          (this.mayYieldUndefined(source) ||
+          (this.mayYieldUndefined(source, seen) ||
             (mapper === undefined && this.host.isArrayLikeObject(source)));
         const fromMapper = mapper !== undefined && this.host.callbackReturnsUndefined(mapper);
         return { undefined: fromSource || fromMapper, holes: false };
@@ -589,7 +573,7 @@ export class ArrayElementStates {
             (ts.isSpreadElement(source) ||
               !ts.isCallExpression(node) ||
               (this.host.settledMayBeUndefined?.(node) ?? true) ||
-              this.mayYieldUndefined(source) ||
+              this.mayYieldUndefined(source, seen) ||
               (this.host.iterationMayYieldUndefined?.(source) ?? false)),
           holes: false,
         };
@@ -613,7 +597,7 @@ export class ArrayElementStates {
     if (receiverKeys !== null && receiverKeys.length === 0) return undefined;
     if (method === "map") {
       const callback = args[0];
-      const receiver = this.contents(owner);
+      const receiver = this.contents(owner, seen);
       // map keeps the receiver's holes; its values are the callback's.
       if (receiver === null) return null;
       return {
@@ -635,8 +619,8 @@ export class ArrayElementStates {
       !HOLES_SKIPPED.has(method) &&
       !HOLES_FILLED.has(method)
     )
-      return undefined;
-    const receiver = this.contents(owner);
+      return this.captureResult(node);
+    const receiver = this.contents(owner, seen);
     // A whole-array fill writes every slot.
     if (method === "fill" && args.length === 1 && !ts.isSpreadElement(args[0]!))
       return receiver === null
@@ -650,7 +634,7 @@ export class ArrayElementStates {
       if (method === "concat") {
         for (const arg of args) {
           if (ts.isSpreadElement(arg)) {
-            if (this.mayYieldUndefined(arg.expression)) undefinedValue = true;
+            if (this.mayYieldUndefined(arg.expression, seen)) undefinedValue = true;
             continue;
           }
           const keys = this.host.arrayKeys(arg);
@@ -658,7 +642,7 @@ export class ArrayElementStates {
             if (this.host.mayBeUndefined(arg)) undefinedValue = true;
             continue;
           }
-          const other = this.contents(arg);
+          const other = this.contents(arg, seen);
           if (other === null) return null;
           undefinedValue ||= other.undefined;
           holes ||= other.holes;
@@ -676,11 +660,20 @@ export class ArrayElementStates {
       return { undefined: receiver.undefined, holes: false };
     }
     let undefinedValue = receiver.undefined || receiver.holes;
-    if (method === "with" && args[1] !== undefined && this.valueMayBeUndefined(args[1]))
+    if (method === "with" && args[1] !== undefined && this.valueMayBeUndefined(args[1], seen))
       undefinedValue = true;
     if (method === "toSpliced")
-      for (const arg of args.slice(2)) if (this.valueMayBeUndefined(arg)) undefinedValue = true;
+      for (const arg of args.slice(2))
+        if (this.valueMayBeUndefined(arg, seen)) undefinedValue = true;
     return { undefined: undefinedValue, holes: false };
+  }
+
+  /** A call whose result may be a regex match array the program's function
+   * returns: its unmatched capture groups read as undefined. */
+  private captureResult(node: ts.CallExpression | ts.NewExpression): Contents | undefined {
+    if (this.host.callReturnsCaptureArray?.(node) !== true) return undefined;
+    const keys = this.host.arrayKeys(node);
+    return keys !== null && keys.includes("string") ? { undefined: true, holes: false } : undefined;
   }
 
   /** The facts recorded for arrays with these element ABIs. */
@@ -754,7 +747,7 @@ export class ArrayElementStates {
   /** Reading every index of `node` (a spread, an iteration, `Array.from`)
    * can produce `undefined`. Only native arrays can: other iterables reject
    * an undefined value when it is stored. */
-  private mayYieldUndefined(node: ts.Expression): boolean {
+  private mayYieldUndefined(node: ts.Expression, seen?: Set<ts.Node>): boolean {
     const keys = this.host.arrayKeys(node);
     if (keys !== null && keys.length === 0) {
       // A value typed by a type parameter is an array in some instances.
@@ -763,7 +756,7 @@ export class ArrayElementStates {
       this.sources?.add(node);
       return this.genericArrays === "missing";
     }
-    const contents = this.contents(node);
+    const contents = this.contents(node, seen);
     this.host.read?.(ANY_ARRAY);
     return contents === null
       ? this.anyUndefined || this.anyHoley
@@ -771,10 +764,10 @@ export class ArrayElementStates {
   }
 
   /** One stored value, or the elements a spread copies. */
-  private valueMayBeUndefined(value: ts.Expression): boolean {
+  private valueMayBeUndefined(value: ts.Expression, seen?: Set<ts.Node>): boolean {
     if (ts.isSpreadElement(value))
       return (
-        this.mayYieldUndefined(value.expression) ||
+        this.mayYieldUndefined(value.expression, seen) ||
         (this.host.iterationMayYieldUndefined?.(value.expression) ?? false)
       );
     return this.host.mayBeUndefined(value);
@@ -793,8 +786,42 @@ export class ArrayElementStates {
     if (method !== "split" || !this.host.isString(callee.expression)) return false;
     const separator = node.arguments?.nodes[0];
     return (
-      separator !== undefined && !ts.isSpreadElement(separator) && !this.host.isString(separator)
+      separator !== undefined &&
+      !ts.isSpreadElement(separator) &&
+      !this.host.isString(separator) &&
+      (this.host.regexSeparatorMayCapture?.(separator) ?? true)
     );
+  }
+
+  /** Whether the argument can be a regex match array: the expression builds
+   * one, is typed as one, names a binding that can hold one, selects one,
+   * or calls a function that returns one. */
+  private argumentMayBeCapture(node: ts.Expression): boolean {
+    const e = withoutParenthesesTypeWrappers(node);
+    if (this.regexCaptureArray(e)) return true;
+    if (this.host.regexMatchArray?.(e) === true) return true;
+    if (ts.isIdentifier(e)) {
+      if (this.host.bindingMayBeCapture?.(e) === true) return true;
+      // A parameter that received a match array from its caller carries the
+      // fact on to a call it makes.
+      const parameter = this.host.parameterOf?.(e) ?? null;
+      return parameter !== null && this.parameterContents.get(parameter)?.undefined === true;
+    }
+    if (ts.isCallExpression(e) || ts.isNewExpression(e))
+      return this.host.callReturnsCaptureArray?.(e) === true;
+    if (ts.isConditionalExpression(e))
+      return this.argumentMayBeCapture(e.whenTrue) || this.argumentMayBeCapture(e.whenFalse);
+    if (ts.isBinaryExpression(e)) {
+      const operator = e.operatorToken.kind;
+      if (
+        operator === ts.SyntaxKind.QuestionQuestionToken ||
+        operator === ts.SyntaxKind.BarBarToken ||
+        operator === ts.SyntaxKind.AmpersandAmpersandToken ||
+        operator === ts.SyntaxKind.CommaToken
+      )
+        return this.argumentMayBeCapture(e.left) || this.argumentMayBeCapture(e.right);
+    }
+    return false;
   }
 
   /** Records an array the expression creates, for the slot that owns it
@@ -1017,26 +1044,22 @@ export class ArrayElementStates {
           this.addUndefined(this.host.restKeys(node))
         )
           changed = true;
-    // A call passes an array value into a parameter: reads through that
-    // parameter can see the argument's undefined elements and holes. The
-    // fact belongs to the parameter, not to its element ABI, so a regex
-    // match array reaches the callee's checked reads without widening every
-    // array of the same element type.
+    // A call passes a regex match array into a parameter: reads through that
+    // parameter can see the unmatched capture groups' undefined. The fact
+    // belongs to the parameter, not to its element ABI, so it reaches the
+    // callee's checked reads without widening every array of the same
+    // element type. Only a capture fact crosses: an ordinary array's holes
+    // or undefined values stay with that array.
     if (this.host.parameterAt !== undefined) {
       const arguments_ = node.arguments?.nodes ?? [];
       for (let i = 0; i < arguments_.length; i++) {
         const arg = arguments_[i]!;
-        if (ts.isSpreadElement(arg)) continue;
-        const passed = this.contents(arg);
-        if (passed === null || (!passed.undefined && !passed.holes)) continue;
+        if (ts.isSpreadElement(arg) || !this.argumentMayBeCapture(arg)) continue;
         const parameter = this.host.parameterAt(node, i);
         if (parameter === null) continue;
         const known = this.parameterContents.get(parameter) ?? NOTHING;
-        if ((passed.undefined && !known.undefined) || (passed.holes && !known.holes)) {
-          this.parameterContents.set(parameter, {
-            undefined: known.undefined || passed.undefined,
-            holes: known.holes || passed.holes,
-          });
+        if (!known.undefined) {
+          this.parameterContents.set(parameter, { undefined: true, holes: false });
           changed = true;
           this.host.changed?.(parameter);
         }

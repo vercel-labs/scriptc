@@ -287,7 +287,7 @@ import {
 import { presentAtUse, reassignedBindings } from "./runtime-optional-guards.js";
 import { NarrowingStability, widenedReceiver } from "./narrowing-stability.js";
 import { ArrayElementStates } from "./runtime-optional-elements.js";
-import { bindingSourceFacts } from "./binding-sources.js";
+import { bindingMayBeCapture, callReturnsCaptureArray } from "./call-returns.js";
 import { indexReadInBounds } from "./runtime-optional-bounds.js";
 import { ArrayOwnership } from "./runtime-optional-ownership.js";
 import { RecordFlowClasses } from "./runtime-optional-records.js";
@@ -994,6 +994,7 @@ import {
   matchCallbackParamGroupsOf,
   isArrayIterationCallback,
   unitEffectStatements,
+  constInitializerOf,
 } from "./lower-exprs.js";
 import {
   finishOptionalChain,
@@ -14897,6 +14898,102 @@ export class Lowerer {
       ts.CallExpression | ts.NewExpression,
       readonly ts.Symbol[] | null
     >();
+    // A value whose declared type is the standard library's regex match
+    // array can hold a non-participating capture group's undefined, whatever
+    // expression produced it (a parameter of that type too).
+    const regexMatchArrayOf = (node: ts.Expression): boolean => {
+      const cached = regexMatchArrays.get(node);
+      if (cached !== undefined) return cached;
+      const type = typeOrNull(node);
+      let match = false;
+      if (type !== null) {
+        const nonNull = this.checker.getNonNullableType(type);
+        const symbol = nonNull.getAliasSymbol() ?? nonNull.getSymbol();
+        match =
+          symbol !== undefined &&
+          (ts.symbolName(symbol) === "RegExpExecArray" ||
+            ts.symbolName(symbol) === "RegExpMatchArray") &&
+          this.isStdlibSymbol(symbol);
+      }
+      regexMatchArrays.set(node, match);
+      return match;
+    };
+    const isStringValue = (node: ts.Expression): boolean => {
+      const type = typeOrNull(node);
+      return type !== null && this.mapTypeOf(type)?.kind === "string";
+    };
+    // Whether a regex pattern has a capturing group. Only such a group can
+    // leave a split's element undefined when it does not participate; a
+    // split on a group-less pattern yields only strings.
+    const regexPatternHasCaptures = (pattern: string): boolean => {
+      let inClass = false;
+      for (let index = 0; index < pattern.length; index++) {
+        const ch = pattern[index];
+        if (ch === "\\") {
+          index++;
+          continue;
+        }
+        if (inClass) {
+          if (ch === "]") inClass = false;
+          continue;
+        }
+        if (ch === "[") {
+          inClass = true;
+          continue;
+        }
+        if (ch !== "(") continue;
+        if (pattern[index + 1] !== "?") return true;
+        // `(?<name>` captures; `(?:`, `(?=`, `(?!`, `(?<=` and `(?<!` do not.
+        if (pattern[index + 2] === "<" && pattern[index + 3] !== "=" && pattern[index + 3] !== "!")
+          return true;
+      }
+      return false;
+    };
+    // The pattern text of a regex literal, a `RegExp("...")` constructor or
+    // a const binding holding one; null when it is not statically known.
+    const regexPatternOf = (node: ts.Expression): string | null => {
+      let value = node;
+      while (ts.isParenthesizedExpression(value)) value = value.expression;
+      if (ts.isRegularExpressionLiteral(value)) {
+        const text = value.text;
+        const end = text.lastIndexOf("/");
+        return end > 0 ? text.slice(1, end) : null;
+      }
+      if (ts.isStringLiteral(value)) return value.text;
+      if (ts.isIdentifier(value)) {
+        const initializer = constInitializerOf(this, value);
+        return initializer === null ? null : regexPatternOf(initializer);
+      }
+      if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
+        const callee = value.expression;
+        if (ts.isIdentifier(callee) && this.isStdlibGlobal(callee, "RegExp")) {
+          const first = value.arguments?.nodes[0];
+          if (first !== undefined && ts.isStringLiteral(first)) return first.text;
+        }
+      }
+      return null;
+    };
+    const separatorMayCapture = (node: ts.Expression): boolean => {
+      const pattern = regexPatternOf(node);
+      return pattern === null ? true : regexPatternHasCaptures(pattern);
+    };
+    // A call that itself builds a regex match array: `exec`/`match` (its
+    // declared type is a match array) or a split with a non-string separator.
+    const buildsCaptureArray = (node: ts.Expression): boolean => {
+      if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+      const callee = withoutParenthesesTypeWrappers(node.expression);
+      if (!ts.isPropertyAccessExpression(callee)) return false;
+      const method = callee.name.text;
+      if (method === "exec" || method === "match") return regexMatchArrayOf(node);
+      if (method !== "split" || !isStringValue(callee.expression)) return false;
+      const separator = node.arguments?.nodes[0];
+      return (
+        separator !== undefined &&
+        !ts.isSpreadElement(separator) &&
+        !isStringValue(separator) &&
+        separatorMayCapture(separator)
+      );
+    };
     const elementStates = new ArrayElementStates({
       isDynamicArray: (node) => {
         const type = typeOrNull(node);
@@ -14909,34 +15006,30 @@ export class Lowerer {
       },
       ownerOf: (node) => ownership.ownerOf(node),
       allocationOwner: (node) => ownership.allocationOwner(node),
-      // The one-hop provenance step a regex result follows through a local
-      // binding (its initializer and every reassignment), so its
-      // possible-undefined entries stay with that value instead of becoming
-      // a fact about every array of the element type.
-      bindingSources: (node) =>
+      // A local binding that can hold a regex match array (its initializer
+      // or a later assignment) keeps the unmatched capture groups'
+      // possible-undefined elements; unrelated arrays do not.
+      bindingMayBeCapture: (node) =>
         ts.isIdentifier(node)
-          ? bindingSourceFacts((ident) => this.resolveValueSymbol(ident), node)
-          : null,
-      // A value whose declared type is the standard library's regex match
-      // array can hold a non-participating capture group's undefined,
-      // whatever expression produced it (a parameter of that type too).
-      regexMatchArray: (node) => {
-        const cached = regexMatchArrays.get(node);
-        if (cached !== undefined) return cached;
-        const type = typeOrNull(node);
-        let match = false;
-        if (type !== null) {
-          const nonNull = this.checker.getNonNullableType(type);
-          const symbol = nonNull.getAliasSymbol() ?? nonNull.getSymbol();
-          match =
-            symbol !== undefined &&
-            (ts.symbolName(symbol) === "RegExpExecArray" ||
-              ts.symbolName(symbol) === "RegExpMatchArray") &&
-            this.isStdlibSymbol(symbol);
-        }
-        regexMatchArrays.set(node, match);
-        return match;
-      },
+          ? bindingMayBeCapture(
+              (ident) => this.resolveValueSymbol(ident),
+              (node) => this.checker.getSymbolAtLocation(node),
+              buildsCaptureArray,
+              node,
+            )
+          : false,
+      // A function the program declares whose return expressions can carry
+      // a regex match array: its result keeps the unmatched capture groups'
+      // possible-undefined elements at the call site.
+      callReturnsCaptureArray: (call) =>
+        callReturnsCaptureArray(
+          (ident) => this.resolveValueSymbol(ident),
+          (node) => this.checker.getSymbolAtLocation(node),
+          buildsCaptureArray,
+          call,
+        ),
+      regexMatchArray: regexMatchArrayOf,
+      regexSeparatorMayCapture: separatorMayCapture,
       parameterOf: (node) => {
         if (!ts.isIdentifier(node)) return null;
         if (parameterSymbols.has(node)) return parameterSymbols.get(node) ?? null;

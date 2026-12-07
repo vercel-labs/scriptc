@@ -704,7 +704,7 @@ function jsvalRcHelper(host: ShapeHost, op: RcOp, attrs: string): string[] {
   // line. dyn's release tolerates NULL; its retain does not.
   const inline = host.rcHelpersNoinline === true ? attrs : `alwaysinline ${attrs}`;
   return [
-    `define internal ${op === "retain" ? "ptr" : "void"} @sc_rc_${op}_js(ptr %o) ${inline} { ; jsval ${op}: cells, strings and BigInts`,
+    `define internal ${op === "retain" ? "ptr" : "void"} @sc_rc_${op}_js(ptr %o) ${inline} { ; jsval ${llvmCommentText(op)}: cells, strings and BigInts`,
     `entry:`,
     `  %b = ptrtoint ptr %o to i64`,
     `  %tag = lshr i64 %b, 48`,
@@ -1069,7 +1069,7 @@ function rcHeaderTest(cycle: "arr" | "map", yes: string, no: string): string[] {
 function retainHelper(host: ShapeHost, family: string, row: InlineRcFamily): string[] {
   const S = host.sizeType;
   return [
-    `define internal ptr @${inlineRcName(family, "retain")}(ptr %o) ${rcHelperAttrs(host)} { ; scr_${family}_retain fast path`,
+    `define internal ptr @${inlineRcName(family, "retain")}(ptr %o) ${rcHelperAttrs(host)} { ; scr_${llvmCommentText(family)}_retain fast path`,
     `entry:`,
     ...(row.retainNull
       ? [`  %isnull = icmp eq ptr %o, null`, `  br i1 %isnull, label %done, label %check`, `check:`]
@@ -2660,7 +2660,7 @@ export function emitRecordShapes(
     if (host.nullableUnions.shapeNumber(shape.id) !== 0) fieldTys.unshift("i32");
     typeDefs.push(
       `%${struct} = type { ${host.sizeType}${fieldTys.length ? ", " + fieldTys.join(", ") : ""} } ` +
-        `; record ${shape.id} { ${shape.fields.map((f) => llvmCommentText(f.name)).join("; ")}${shape.indexValue ? "; [key: string]" : ""} }`,
+        `; record ${llvmCommentText(shape.id)} { ${llvmCommentText(shape.fields.map((f) => llvmCommentText(f.name)).join("; "))}${llvmCommentText(shape.indexValue ? "; [key: string]" : "")} }`,
     );
   }
 
@@ -3044,7 +3044,7 @@ export function emitRecordShapes(
 
     if (proto >= 0)
       defs.push(
-        `define internal ptr @${mangleRecordProtoGet(shape.id)}(ptr %o) ${FN_ATTRS} { ; [Prototype] of ${shape.id}`,
+        `define internal ptr @${mangleRecordProtoGet(shape.id)}(ptr %o) ${FN_ATTRS} { ; [Prototype] of ${llvmCommentText(shape.id)}`,
         `entry:`,
         `  %gf = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
         `  %gv = load ptr, ptr %gf`,
@@ -3057,7 +3057,7 @@ export function emitRecordShapes(
         `  ret ptr null`,
         `}`,
         ``,
-        `define internal void @${mangleRecordProtoSet(shape.id)}(ptr %o, ptr %prototype) ${FN_ATTRS} { ; [Prototype] of ${shape.id}`,
+        `define internal void @${mangleRecordProtoSet(shape.id)}(ptr %o, ptr %prototype) ${FN_ATTRS} { ; [Prototype] of ${llvmCommentText(shape.id)}`,
         `entry:`,
         `  %sf = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
         `  %sv = load ptr, ptr %sf`,

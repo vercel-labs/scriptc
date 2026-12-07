@@ -531,6 +531,18 @@ function jsUntypedFsPath(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
   return jsFsPathValue(lowerer, node, value) ?? lowerer.coerceInto(node, value, STRING);
 }
 
+/** A path argument of an fs.promises call as the dynamic value the call
+ * takes: the value lowerFallibleFsUrlCall saved (the validated or converted
+ * path) when this call is lowered inside it, else the argument lowered once.
+ * A saved path is never lowered again, so a branch that takes the untyped
+ * value cannot evaluate the expression a second time. */
+export function lowerFsPathValue(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  const loc = locOf(node);
+  const plan = lowerer.fsPathPlans.get(withoutParentheses(node));
+  if (plan?.kind === "value") return varRef(plan.local, DYN, loc);
+  return lowerer.lowerExprExpecting(node, DYN);
+}
+
 /** An fs path argument as a string: a URL converts with fileURLToPath's
  * conversion (url.fileURLToPathUrl), which throws Node's errors for other
  * schemes, hosts and encoded separators, after the checks its plan names. */

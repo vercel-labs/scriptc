@@ -1027,6 +1027,7 @@ static void scr_event_trace(void *p, ScrTraceVisit visit, void *ctx) {
   visit(ev->detail, ctx);
   visit(ev->ports, ctx);
   visit(ev->source, ctx);
+  visit(ev->error, ctx);
 }
 
 static void scr_event_gcfree(void *p) {
@@ -1036,6 +1037,9 @@ static void scr_event_gcfree(void *p) {
   scr_str_release(ev->origin);
   scr_str_release(ev->last_event_id);
   scr_str_release(ev->reason);
+  /* Untraced children: the collector already dropped every traced edge,
+   * but a string is refcounted only and still needs its release here. */
+  scr_str_release(ev->error_message);
   scr_obj_free_note();
   scr_cyc_free(ev);
 }
@@ -1805,6 +1809,7 @@ void scr_event_state_trace(ScrEvent *ev, ScrTraceVisit visit, void *ctx) {
   if (ev->target) visit(ev->target, ctx);
   if (ev->detail) visit(ev->detail, ctx);
   if (ev->source) visit(ev->source, ctx);
+  if (ev->error) visit(ev->error, ctx);
 }
 
 void scr_event_state_gcfree(ScrEvent *ev) {
@@ -1812,6 +1817,7 @@ void scr_event_state_gcfree(ScrEvent *ev) {
   ev->target = NULL;
   ev->detail = NULL;
   ev->source = NULL;
+  ev->error = NULL;
   scr_event_release_v(ev);
 }
 
@@ -1973,7 +1979,7 @@ ScrDyn *scr_event_new_error(const char *message, size_t message_len, ScrDyn *err
   scr_et_install();
   ScrEvent *ev = scr_event_alloc(scr_str_new("error", 5), false);
   ev->error_event = true;
-  ev->error_message = scr_str_new(message, message_len);
+  ev->error_message = message != NULL ? scr_str_new(message, message_len) : scr_str_new("", 0);
   ev->error = error ? scr_dyn_retain(error) : NULL;
   ScrDyn *out = scr_dyn_new_handle(ev, SCR_DYNH_EVENT);
   scr_event_release_v(ev);

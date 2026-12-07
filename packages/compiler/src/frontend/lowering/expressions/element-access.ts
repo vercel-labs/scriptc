@@ -233,11 +233,12 @@ function declaredMemberRead(
  * Proxy-backed interface, say) answers a missing key with undefined, so the
  * read keeps the value type armed with undefined instead of forcing the
  * checker's present-key type (which would throw for a missing index). */
-function receiverIndexValueType(lowerer: Lowerer, receiver: ts.Expression): IrType | null {
-  const infos = lowerer.checker.getIndexInfosOfType(lowerer.typeOf(receiver));
-  const info = infos.find(
-    (entry) => (entry.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.String)) !== 0,
-  );
+function receiverIndexValueType(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  key: ts.Expression,
+): IrType | null {
+  const info = lowerer.indexSignatureForRead(lowerer.typeOf(receiver), key);
   return info === undefined ? null : lowerer.mapTypeOf(info.type);
 }
 
@@ -1224,7 +1225,11 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
             : null;
         if (assertion !== null && convertingUseOf(lowerer, assertion) === "number")
           return lowerer.maybeNarrow(read, expr);
-        const indexValue = receiverIndexValueType(lowerer, expr.expression);
+        const indexValue = receiverIndexValueType(
+          lowerer,
+          expr.expression,
+          expr.argumentExpression,
+        );
         const optional = indexValue !== null ? lowerer.withUndefinedArmOf(indexValue) : null;
         return optional !== null
           ? lowerer.coerceInto(expr, read, optional)

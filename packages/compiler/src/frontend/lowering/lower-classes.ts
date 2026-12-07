@@ -4013,13 +4013,21 @@ export function collectClassShapeInner(
         // the surface keeps the fence: the runtime fires the meta events,
         // removes once wrappers and dispatches streams internally, past an
         // override.
-        const overridableOn =
+        const instanceMethodOn =
           memberName.text === "on" &&
           !streamRooted &&
           !inst &&
           !mixin &&
           ts.isMethodDeclaration(member) &&
           !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
+        if (instanceMethodOn && (member as ts.MethodDeclaration).typeParameters !== undefined) {
+          lowerer.unsupported(
+            "SC1090",
+            memberName,
+            "a generic 'on' override has no lowering (declare on(event: string, listener): this without type parameters)",
+          );
+        }
+        const overridableOn = instanceMethodOn;
         if (!overridableOn) {
           if (
             memberName.text === "emit" &&
@@ -13419,12 +13427,16 @@ export function superCallStmt(
  * the lexical class's `this` rather than the declaring base class. */
 function methodDeclaresThisReturn(info: ClassInfo, name: string): boolean {
   if (!info.decl) return false;
+  let found = false;
   for (const member of info.decl.members.nodes) {
     if (!ts.isMethodDeclaration(member) || !ts.isIdentifier(member.name)) continue;
     if (member.name.text !== name) continue;
-    return member.type !== undefined && ts.isThisTypeNode(member.type);
+    // Every overload (and the implementation) must answer `this`; a
+    // numeric or other overload must keep its own result type.
+    if (member.type === undefined || !ts.isThisTypeNode(member.type)) return false;
+    found = true;
   }
-  return false;
+  return found;
 }
 
 /** `super.method(args)`: the base chain's implementation, called

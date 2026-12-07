@@ -2751,7 +2751,7 @@ function onOverrideBelow(info: ClassInfo): ClassInfo | null {
 }
 
 /** An `on` override an instance at this static type could dispatch through. */
-function onOverrideComparable(info: ClassInfo): ClassInfo | null {
+export function onOverrideComparable(info: ClassInfo): ClassInfo | null {
   return onOverrideAtOrAbove(info) ?? onOverrideBelow(info);
 }
 
@@ -3341,6 +3341,13 @@ export function lowerEventsOnce(lowerer: Lowerer, call: ts.CallExpression, loc: 
   }
   const info =
     receiver.type.kind === "object" ? lowerer.classes.get(receiver.type.className) : undefined;
+  if (info && emitterRooted(lowerer, info) && onOverrideComparable(info)) {
+    lowerer.noLowering(
+      "events.once over an emitter whose class overrides 'on'",
+      args[0]!,
+      "Node's events.once registers through the instance's once, which calls this.on; call once from a class hierarchy that does not override on",
+    );
+  }
   if (!emitterRooted(lowerer, info)) {
     if (nodeStreamInterfaceSide(lowerer, lowerer.typeOf(args[0]!)) !== null) {
       // A NodeJS stream interface slot that holds a stdio handle here: the
@@ -3493,6 +3500,13 @@ export function lowerEventsOn(lowerer: Lowerer, call: ts.CallExpression, loc: Sr
     args.length > 2 ? lowerer.lowerExprExpecting(args[2]!, DYN) : dynUndefinedExpr(loc);
   const info =
     receiver.type.kind === "object" ? lowerer.classes.get(receiver.type.className) : undefined;
+  if (info && emitterRooted(lowerer, info) && onOverrideComparable(info)) {
+    lowerer.noLowering(
+      "events.on over an emitter whose class overrides 'on'",
+      args[0]!,
+      "Node's events.on registers through the instance's on; call on directly through the class that declares the override",
+    );
+  }
   if (!emitterRooted(lowerer, info)) {
     if (nodeStreamInterfaceSide(lowerer, lowerer.typeOf(args[0]!)) !== null) {
       // A NodeJS stream interface slot that holds a stdio handle here: the

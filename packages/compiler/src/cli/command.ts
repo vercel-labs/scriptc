@@ -728,6 +728,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       outDir,
       outputKind: output.outputKind,
       emitIr: output.emitIr,
+      ...(values["keep-llvm"] ? {} : { keepLlvm: false }),
       sanitize: values.sanitize,
       ...(strict ? { strict: true } : {}),
       ...(backend !== undefined ? { backend } : {}),

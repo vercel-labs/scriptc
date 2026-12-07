@@ -202,6 +202,59 @@ function stageSymbols(bytes: Buffer, binary: string): void {
 /** A completed executable is reusable only after the frontend has validated
  * its source observations and emitted the same LLVM. Native inputs bracket
  * helper verification, runtime staging and the actual link. */
+/** Startup objects and system archives a Linux driver picks from its search
+ * directories by name, not path: the kept entry of an untraced first build
+ * records the ones that exist there. */
+const SYSTEM_LINK_INPUTS = [
+  "crt1.o",
+  "Scrt1.o",
+  "crti.o",
+  "crtn.o",
+  "crtbegin.o",
+  "crtbeginS.o",
+  "crtbeginT.o",
+  "crtend.o",
+  "crtendS.o",
+  "crtendT.o",
+  "libc.so",
+  "libc.so.6",
+  "libc.a",
+  "libc_nonshared.a",
+  "libm.so",
+  "libm.so.6",
+  "libm.a",
+  "libgcc.a",
+  "libgcc_s.so.1",
+  "ld-linux-x86-64.so.2",
+] as const;
+
+/** The state-cache family that remembers the driver's own link inputs, so
+ * the dry run that collects them runs once per toolchain, not per build. */
+const DRIVER_INPUTS_FAMILY = "link-driver-inputs";
+
+/** The absolute paths a previous dry run recorded, when every one still
+ * exists; null asks for a fresh dry run. */
+function readDriverInputs(cache: NativeCache | null, key: string): string[] | null {
+  if (cache === null) return null;
+  try {
+    const value: unknown = JSON.parse(cache.read(DRIVER_INPUTS_FAMILY, key)!.toString("utf8"));
+    if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) return null;
+    for (const path of value) identity(path);
+    return value as string[];
+  } catch {
+    return null;
+  }
+}
+
+/** Remembers the driver's inputs for the next build of any key with this
+ * driver. A failed write only means the dry run runs again. */
+function writeDriverInputs(cache: NativeCache | null, key: string, paths: readonly string[]): void {
+  try {
+    cache?.write(DRIVER_INPUTS_FAMILY, key, JSON.stringify(paths));
+  } catch {
+    /* The next build pays the dry run again. */
+  }
+}
 export class NativeExecutableCache {
   private inputs: InputIdentity[];
   private traced = false;
@@ -222,6 +275,13 @@ export class NativeExecutableCache {
      * artifacts. keep() does not read them, because the entry it checks
      * lists them; restore() and trace() add their identities first. */
     private readonly deferredPaths: () => string[] = () => [],
+    /** The compiler-level store, where the driver's own link inputs are
+     * remembered across builds. */
+    private readonly state: NativeCache | null = null,
+    /** The link shape (static or dynamic, target, exception posture): two
+     * shapes pick different startup objects and archives, so they never
+     * share a remembered input list. */
+    private readonly linkShape = "",
   ) {
     this.inputs = [...new Set(paths)].sort().map(identity);
   }
@@ -283,6 +343,80 @@ export class NativeExecutableCache {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /** Whether a traced link could publish its result now. Linux records a
+   * key's first output without storing the executable (recordOutput), so
+   * the first build of a key gains nothing from the trace: the caller links
+   * directly and the next build traces only when it has something to
+   * publish. */
+  canPublish(): boolean {
+    return !this.linux || this.cache.has("kept", this.key);
+  }
+
+  /** Whether the caller traces this link. A Linux key's first build records
+   * the driver's own inputs instead, so the output it leaves behind can be
+   * kept; every other build traces as before. */
+  prepareLink(args: string[], stage: string): boolean {
+    if (!this.linux || this.cache.has("kept", this.key)) return true;
+    // Without a state store the dry run would run on every build, so the
+    // traced link stays the cheaper path.
+    if (this.state === null) return true;
+    const key = this.driverInputsKey();
+    const remembered = key === null ? null : readDriverInputs(this.state, key);
+    if (remembered !== null) {
+      for (const path of remembered) this.addInput(path);
+      return false;
+    }
+    const recorded = this.recordDriverInputs(args, stage);
+    if (recorded === null) return true;
+    if (key !== null) writeDriverInputs(this.state, key, recorded);
+    return false;
+  }
+
+  /** The state entry that remembers this driver's inputs. */
+  private driverInputsKey(): string | null {
+    try {
+      return contentDigest(JSON.stringify([identity(this.linker), this.linkShape]));
+    } catch {
+      return null;
+    }
+  }
+
+  /** Adds `path` to the inputs unless it is already there or absent. */
+  private addInput(path: string): void {
+    if (this.inputs.some((input) => input.path === resolve(path))) return;
+    try {
+      this.inputs.push(identity(path));
+    } catch {
+      /* A name the driver searched that does not exist. */
+    }
+  }
+
+  /** Linux: collect the driver's link inputs with a dry run (the crt
+   * objects, library search directories, and the system archives and
+   * startup objects those directories hold), so the kept entry covers a
+   * toolchain or system archive change without tracing the real link.
+   * Returns the recorded paths, or null when the dry run cannot be read. */
+  recordDriverInputs(args: string[], stage: string): string[] | null {
+    if (!this.linux) return null;
+    try {
+      this.addDeferredInputs();
+      const roots = [resolve(stage), realpathSync(stage)];
+      const before = new Set(this.inputs.map((input) => input.path));
+      for (const path of tracePaths(toolOutput(this.linker, [...args, "-###"]), true, roots))
+        this.addInput(path);
+      const directories = this.inputs
+        .filter((input) => input.kind === "directory")
+        .map((input) => input.path);
+      for (const directory of directories)
+        for (const name of SYSTEM_LINK_INPUTS) this.addInput(join(directory, name));
+      // Only this dry run's paths are remembered: the deferred runtime
+      // inputs are derived again for the next key.
+      return this.inputs.map((input) => input.path).filter((path) => !before.has(path));
+    } catch {
+      return null;
     }
   }
 
@@ -352,11 +486,13 @@ export class NativeExecutableCache {
   }
 
   /** Linux: records `output`, the executable this build left in place, for
-   * keep(). */
+   * keep(). A first build links without tracing, so there is no traced set:
+   * its own inputs, which the key already covers, are the record. */
   recordOutput(output: string): void {
     if (!this.linux) return;
     try {
-      const inputs = this.traced ? this.inputs : this.restoredInputs;
+      this.addDeferredInputs();
+      const inputs = this.traced ? this.inputs : (this.restoredInputs ?? this.inputs);
       if (inputs === null || !stillMatches(inputs)) return;
       const entry: KeptEntry = {
         schema: "scriptc.native-kept.v1",
@@ -393,7 +529,11 @@ export function openNativeExecutableCache(
   options: CompileRequestOptions,
   ffi: FfiProfile | null,
   pack: ExecutableRuntimePack,
+  state: NativeCache | null = null,
 ): NativeExecutableCache | null {
+  const linkShape = `${toolchain.target.name}:${
+    options.staticLink === true ? "static" : "dynamic"
+  }:${options.exceptions ?? "common"}`;
   // Match the established complete-cache contract: the default Apple driver
   // or a Linux clang driver, known runtime inputs, and no wrapper or
   // caller-supplied library searches.
@@ -485,6 +625,8 @@ export function openNativeExecutableCache(
       paths,
       platform === "linux",
       artifacts,
+      state,
+      linkShape,
     );
   } catch {
     return null;

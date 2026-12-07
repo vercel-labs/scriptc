@@ -811,6 +811,7 @@ export class NativeCompiler {
                 flavor: optimization,
                 select: selectPack,
               },
+              this.state,
             )
           : null;
       // An unchanged rebuild keeps the executable the last build left.
@@ -947,7 +948,11 @@ export class NativeCompiler {
           [...plan.inputs, stagedOutput, ...(mapArgs.length === 0 ? [] : [linkMap])],
           stage,
         );
-        const cacheable = executableCache?.trace(linkArgs, stage, job) ?? false;
+        // A key's first Linux build has nothing to publish, so tracing its
+        // link gains nothing: link directly, and trace from the second build
+        // of the key on, when publish can store the executable.
+        const traceable = executableCache != null && executableCache.prepareLink(linkArgs, stage);
+        const cacheable = traceable ? executableCache!.trace(linkArgs, stage, job) : false;
         timing("link-inputs");
         // A successful dependency trace already produced this executable.
         // Keep its verified output instead of asking the linker to repeat it.
@@ -985,7 +990,8 @@ export class NativeCompiler {
         renameSync(stagedOutput + ".dSYM", output + ".dSYM");
       }
       mkdirSync(options.outDir, { recursive: true });
-      writeTextPartsSync(llvmPath, llvm);
+      // --no-keep-llvm: the caller would delete the file this writes.
+      if (options.keepLlvm !== false) writeTextPartsSync(llvmPath, llvm);
       let irPath: string | undefined;
       if (options.emitIr) {
         irPath = join(options.outDir, `${stem}.ir.json`);

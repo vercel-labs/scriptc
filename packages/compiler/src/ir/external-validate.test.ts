@@ -12,6 +12,7 @@ import {
   validateExternalEnvelope,
   type IrExternalValidationResult,
 } from "./external-validate.js";
+import { IR_SCHEMA } from "./codec.generated.js";
 import {
   DYN,
   F64,
@@ -200,6 +201,15 @@ test("a runtime class the compiler does not provide is refused", () => {
   );
   expect(failure?.code).toBe("SC3012");
   expect(failure?.irPath).toBe("$.module.classes[0].name");
+});
+
+test("schema kind maps are arrays, so a kind named toString compiles", () => {
+  const expr = IR_SCHEMA["IrExpr"]!;
+  expect(expr.t).toBe("kinds");
+  if (expr.t !== "kinds") return;
+  expect(Array.isArray(expr.m)).toBe(true);
+  const toString = expr.m.find((member) => member.k === "toString");
+  expect(toString).toBeDefined();
 });
 
 test("control characters in identifiers and paths are refused", () => {

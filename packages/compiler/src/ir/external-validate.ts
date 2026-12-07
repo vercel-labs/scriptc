@@ -291,11 +291,11 @@ function validateNode(walk: Walk, path: string, name: string, value: unknown, de
       issue(walk, "SC3010", `kind must be a string, got ${typeOf(kind)}`, `${path}.kind`, loc);
       return;
     }
-    // The kind map is a plain object: `constructor`, `valueOf`, `toString`
-    // and `__proto__` are Object.prototype members, not declared kinds.
-    const fields = Object.hasOwn(node.m, kind) ? node.m[kind] : undefined;
+    // Kinds are an array of entries, so a kind spelled `constructor`,
+    // `toString` or `__proto__` is an ordinary value, not a prototype member.
+    const fields = node.m.find((member) => member.k === kind)?.f;
     if (fields === undefined) {
-      const declared = Object.keys(node.m).sort();
+      const declared = node.m.map((member) => member.k).sort();
       issue(
         walk,
         "SC3010",
@@ -739,6 +739,7 @@ export function validateExternalEnvelope(
       validateCapabilityUses(walk, envelope.capabilities);
       validateRefusals(walk, envelope.module);
       validateRuntimeClasses(walk, envelope.module);
+
       validateControlCharacters(walk, envelope.module);
       validateEntry(walk, envelope.module);
       validateTiers(walk, envelope.module);

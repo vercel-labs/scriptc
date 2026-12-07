@@ -272,10 +272,10 @@ export async function buildIrWith(
   const outPath = resolve(options.outPath);
   const outputKind = options.outputKind ?? "exe";
   const request: CompileRequestOptions = {
+    ...compileOptions,
     outPath,
     outDir: resolve(options.outDir ?? dirname(outPath)),
     outputKind,
-    ...compileOptions,
     fromModule: { module, sourceTexts, digest },
   };
   let result: Awaited<ReturnType<IrCompilePipeline>>;

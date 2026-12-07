@@ -318,10 +318,10 @@ async function main(args: string[], host: CliHost): Promise<number> {
     }
     const { module, sourceTexts, digest, entryPath, compileOptions } = prepared.prepared;
     const request: CompileRequestOptions = {
+      ...compileOptions,
       outPath: resolve(values.out),
       outDir: dirname(resolve(values.out)),
       outputKind: emit,
-      ...compileOptions,
       fromModule: { module, sourceTexts, digest },
     };
     let result;

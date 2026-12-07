@@ -376,14 +376,14 @@ function emit(coder) {
   } else if (coder.code === "kinds") {
     const members = [...coder.members].sort((a, b) => (kindOf(a) < kindOf(b) ? -1 : 1));
     let kinds = schema.get(name);
-    if (kinds === undefined) schema.set(name, (kinds = { t: "kinds", m: {} }));
+    if (kinds === undefined) schema.set(name, (kinds = { t: "kinds", m: [] }));
     const enc = [`function enc${name}(w: IrWriter, v: ${typeExpr}): void {`, "  switch (v.kind) {"];
     const dec = [`function dec${name}(r: IrReader): ${typeExpr} {`, `  switch (r.length()) {`];
     members.forEach((member, index) => {
       const kind = kindOf(member);
       const memberExpr = `Extract<${typeExpr}, { kind: ${JSON.stringify(kind)} }>`;
       const lines = objectLines(member, memberExpr, `${coder.where}<${kind}>`, kind);
-      kinds.m[kind] = lines.declaredFields;
+      kinds.m.push({ k: kind, f: lines.declaredFields });
       enc.push(
         `    case ${JSON.stringify(kind)}: {`,
         `      w.length(${index});`,

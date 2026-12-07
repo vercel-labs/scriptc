@@ -175,6 +175,39 @@ test("an entry that names no function is refused", () => {
   expect(failure?.irPath).toBe("$.module.entry");
 });
 
+test("the entry must take no parameters or closure environment", () => {
+  const withParam = valuesModule([1]);
+  withParam.functions[0]!.params.push({ localId: "x.0", name: "x", type: F64 });
+  const paramFailure = validateExternalEnvelope(envelope(withParam)).diagnostics.find(
+    (candidate) => candidate.irPath === "$.module.functions[0].params",
+  );
+  expect(paramFailure?.code).toBe("SC3012");
+  expect(paramFailure?.message).toContain("takes 1 parameter");
+
+  const withCapture = valuesModule([1]);
+  withCapture.functions[0]!.captures = [{ localId: "c.0", name: "c", type: F64 }];
+  const captureFailure = validateExternalEnvelope(envelope(withCapture)).diagnostics.find(
+    (candidate) => candidate.irPath === "$.module.functions[0].captures",
+  );
+  expect(captureFailure?.code).toBe("SC3012");
+  expect(captureFailure?.message).toContain("closure environment");
+});
+
+test("a parameter constLength fact is refused", () => {
+  const module = valuesModule([1]);
+  module.functions[0]!.params.push({
+    localId: "x.0",
+    name: "x",
+    type: { kind: "array", elem: F64 },
+    constLength: 2,
+  });
+  const failure = validateExternalEnvelope(envelope(module)).diagnostics.find((candidate) =>
+    candidate.message.includes("constLength"),
+  );
+  expect(failure?.code).toBe("SC3014");
+  expect(failure?.irPath).toBe("$.module.functions[0].params[0].constLength");
+});
+
 test("a scalar union arm is accepted (an FFI parameter of string)", () => {
   const module = valuesModule([1]);
   module.ffiImports = [

@@ -372,6 +372,123 @@ test("a Linux link that runs as its linker job is traced from the job's run, and
   ]);
 });
 
+test("an untraced first Linux build records the driver's system inputs", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-driver-inputs-"));
+  directories.push(root);
+  const lib = join(root, "lib");
+  mkdirSync(lib);
+  const crt = join(root, "Scrt1.o");
+  writeFileSync(crt, "crt");
+  writeFileSync(join(lib, "libc.so"), "libc");
+  writeFileSync(join(lib, "libm.a"), "libm");
+  const stage = join(root, "stage");
+  mkdirSync(stage);
+  const output = join(stage, "program");
+  writeFileSync(output, "executable");
+  const cache = new NativeCache(join(root, "cache"));
+  const linux = new NativeExecutableCache(cache, "key", "clang", false, [], true);
+  vi.mocked(spawnSync).mockReturnValue({
+    pid: 1,
+    status: 0,
+    signal: null,
+    output: [],
+    stdout: `"${crt}" "-L${lib}"`,
+    stderr: "",
+  } as never);
+  expect(linux.prepareLink(["-o", output], stage)).toBe(false);
+  linux.recordOutput(output);
+  const kept = JSON.parse(cache.read("kept", "key")!.toString()) as {
+    inputs: { path: string }[];
+  };
+  const paths = kept.inputs.map((input) => input.path);
+  expect(paths).toContain(crt);
+  expect(paths).toContain(join(lib, "libc.so"));
+  expect(paths).toContain(join(lib, "libm.a"));
+});
+
+test("a second key reuses the remembered driver inputs without a dry run", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-driver-state-"));
+  directories.push(root);
+  const lib = join(root, "lib");
+  mkdirSync(lib);
+  const crt = join(root, "Scrt1.o");
+  writeFileSync(crt, "crt");
+  writeFileSync(join(lib, "libc.so"), "libc");
+  const stage = join(root, "stage");
+  mkdirSync(stage);
+  const output = join(stage, "program");
+  writeFileSync(output, "executable");
+  const cache = new NativeCache(join(root, "cache"));
+  const state = new NativeCache(join(root, "state"));
+  vi.mocked(spawnSync).mockReturnValue({
+    pid: 1,
+    status: 0,
+    signal: null,
+    output: [],
+    stdout: `"${crt}" "-L${lib}"`,
+    stderr: "",
+  } as never);
+  const first = new NativeExecutableCache(
+    cache,
+    "one",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    state,
+  );
+  expect(first.prepareLink(["-o", output], stage)).toBe(false);
+  expect(spawnSync).toHaveBeenCalledTimes(1);
+  vi.mocked(spawnSync).mockClear();
+  const second = new NativeExecutableCache(
+    cache,
+    "two",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    state,
+  );
+  expect(second.prepareLink(["-o", output], stage)).toBe(false);
+  expect(spawnSync).not.toHaveBeenCalled();
+  second.recordOutput(output);
+  const kept = JSON.parse(cache.read("kept", "two")!.toString()) as {
+    inputs: { path: string }[];
+  };
+  expect(kept.inputs.map((input) => input.path)).toContain(crt);
+});
+
+test("a changed system startup object makes the kept output miss", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-system-change-"));
+  directories.push(root);
+  const lib = join(root, "lib");
+  mkdirSync(lib);
+  const crt = join(root, "Scrt1.o");
+  writeFileSync(crt, "crt");
+  const stage = join(root, "stage");
+  mkdirSync(stage);
+  const output = join(stage, "program");
+  writeFileSync(output, "executable");
+  const cache = new NativeCache(join(root, "cache"));
+  vi.mocked(spawnSync).mockReturnValue({
+    pid: 1,
+    status: 0,
+    signal: null,
+    output: [],
+    stdout: `"${crt}" "-L${lib}"`,
+    stderr: "",
+  } as never);
+  const linux = new NativeExecutableCache(cache, "key", process.execPath, false, [], true);
+  expect(linux.prepareLink(["-o", output], stage)).toBe(false);
+  linux.recordOutput(output);
+  expect(linux.keep(output)).toBe(true);
+  // A toolchain upgrade rewrites the startup object in place.
+  writeFileSync(crt, "changed startup object");
+  expect(linux.keep(output)).toBe(false);
+});
+
 test("a first untraced Linux build records its output for keep", () => {
   const root = mkdtempSync(join(tmpdir(), "scriptc-native-untraced-kept-"));
   directories.push(root);

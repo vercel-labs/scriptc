@@ -401,6 +401,7 @@ import { dirname, resolve } from "node:path";
 import { bindingSource } from "../binding-source.js";
 import { compilerOwnedFileName, tsgoPath } from "../dts-paths.js";
 import * as ts from "../ts7/adapter.js";
+import type { IndexInfo } from "../ts7/semantic-types.js";
 import {
   withoutParenthesesAssertionsNonNull,
   withoutParenthesesTypeWrappers,
@@ -5095,14 +5096,47 @@ export class Lowerer {
     const name = declaredName();
     if (name !== null && this.checker.getPropertyOfType(receiverType, name) !== undefined)
       return null;
-    const signature = this.checker
-      .getIndexInfosOfType(receiverType)
-      .find((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0);
+    // A numeric index signature answers a numeric key the same way a string
+    // index signature answers a string key: a missing element is undefined,
+    // so a non-null asserted read of one must keep that arm too.
+    const signature = this.indexSignatureForRead(
+      receiverType,
+      ts.isPropertyAccessExpression(e) ? null : e.argumentExpression,
+    );
     if (signature === undefined) return null;
     const value = panicSafe(() => this.mapTypeOf(signature.type), null);
     if (!value || value.kind === "dyn" || value.kind === "void" || isUnitType(value)) return null;
     if (value.kind === "union" && this.armTag(value.unionId, UNDEFINED_T) >= 0) return null;
     return value;
+  }
+
+  /** The index signature a keyed read consults, chosen by the key's static
+   * kind: a numeric key selects the number signature (a string signature
+   * still answers a numeric key when it is the only one), and every other
+   * key — a property name, a string key, a union key — selects the string
+   * signature (a number signature answers only when no string one exists).
+   * Declaration order does not decide: a numeric signature declared first
+   * must not shadow a wider string signature for string keys, which would
+   * check asserted string reads against the numeric value type and reject
+   * valid strings. */
+  indexSignatureForRead(
+    receiverType: ts.Type,
+    keyNode: ts.Expression | null,
+  ): IndexInfo | undefined {
+    const infos = this.checker.getIndexInfosOfType(receiverType);
+    const numberInfo = infos.find((info) => (info.keyType.flags & ts.TypeFlags.Number) !== 0);
+    const stringInfo = infos.find((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0);
+    const keyIsNumeric = (): boolean => {
+      if (keyNode === null) return false;
+      if (ts.isNumericLiteral(keyNode)) return true;
+      const keyType = this.checker.getTypeAtLocation(keyNode);
+      if ((keyType.flags & ts.TypeFlags.Union) !== 0) return false;
+      return (
+        (keyType.flags & ts.TypeFlags.NumberLike) !== 0 &&
+        (keyType.flags & ts.TypeFlags.StringLike) === 0
+      );
+    };
+    return keyIsNumeric() ? (numberInfo ?? stringInfo) : (stringInfo ?? numberInfo);
   }
 
   /** The index value of a keyed read of a record's index signature that
@@ -23291,6 +23325,28 @@ export class Lowerer {
   /** Lower for a known destination, then apply ordinary value coercion.
    * Fresh arrays and records use the destination layout directly. */
   lowerExprExpecting(node: ts.Expression, expected: IrType | undefined): IrExpr {
+    return this.lowerExprExpectingInternal(node, expected, true);
+  }
+
+  /** `lowerExprExpecting` without its final conversion into the slot: every
+   * destination-directed construction still runs for `expected`, but the
+   * returned value is not coerced into it. A caller that applies its own
+   * conversion — the `%number.scalar` ToNumber of an undefined-bearing union
+   * in a number-typed parameter slot — lowers the argument exactly once this
+   * way, then decides from the value's type and finishes with
+   * `coerceExistingInto`. Lowering the same argument twice would duplicate
+   * side effects and declare the same hidden locals twice, so nested numeric
+   * calls around a side-effecting operand would double their work at every
+   * level. */
+  lowerExprBeforeSlotCoercion(node: ts.Expression, expected: IrType | undefined): IrExpr {
+    return this.lowerExprExpectingInternal(node, expected, false);
+  }
+
+  private lowerExprExpectingInternal(
+    node: ts.Expression,
+    expected: IrType | undefined,
+    coerceSlot: boolean,
+  ): IrExpr {
     // These wrappers do not change the value or its inferred type. Keep a
     // fresh literal visible to destination-directed construction. Assertions
     // retain their own checked conversion and must not be erased here.
@@ -23482,7 +23538,7 @@ export class Lowerer {
       }
     }
     const e = this.lowerAtSlot(node, expected);
-    return expected ? this.coerceExistingInto(node, e, expected) : e;
+    return coerceSlot && expected ? this.coerceExistingInto(node, e, expected) : e;
   }
 
   /** lowerExpr for a value whose destination has type `expected`, before

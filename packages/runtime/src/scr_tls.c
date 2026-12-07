@@ -1545,6 +1545,9 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
    * (the all-empty class case is ERR_SSL_NO_CIPHER_MATCH, not a defaults
    * restoration). */
   bool has_list = false, adds_any = false, added_named = false;
+  /* Node drops empty ':' groups before OpenSSL sees the list, so the first
+   * non-empty rule is the leading one (`:DEFAULT` expands). */
+  bool first_rule = true;
   for (size_t at = 0; at <= list->len;) {
     size_t end = at;
     while (end < list->len && list->data[end] != ':') end++;
@@ -1565,7 +1568,7 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
         size_t seg_end = seg;
         while (seg_end < token_len && token[seg_end] != ' ' && token[seg_end] != ',') seg_end++;
         size_t first = seg, last = seg_end;
-        bool leading = at == 0 && seg == 0;
+        bool leading = first_rule && seg == 0;
         /* A leading DEFAULT expands, and the rest of that rule is read as
          * further rules (`DEFAULT:!X`, `DEFAULT@SECLEVEL=n`, `DEFAULT!X`):
          * OpenSSL processes the rule string in place rather than dropping
@@ -1690,6 +1693,7 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
         }
         seg = seg_end + 1;
       }
+      first_rule = false;
     }
     at = end + 1;
   }

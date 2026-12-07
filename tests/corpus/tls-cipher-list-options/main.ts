@@ -32,6 +32,8 @@ const table: string[] = [
   "DEFAULT:!@SECLEVEL=5",
   "DEFAULT:@SECLEVEL=01",
   "DEFAULTX",
+  ":DEFAULT",
+  "::DEFAULT",
   "DEFAULT!AES128-SHA",
   "DEFAULT@SECLEVEL=3",
   "DEFAULT!kRSA",

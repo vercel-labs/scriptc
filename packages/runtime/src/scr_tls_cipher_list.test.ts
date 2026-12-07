@@ -69,7 +69,6 @@ const STRINGS = [
  * malformed directive is an invalid command. */
 const ERRORS: readonly (readonly [string, string])[] = [
   ["!AES128-SHA:DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
-  [":DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
   ["!DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
   ["+DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
   ["DEFAULT:!@SECLEVEL=5", "ERR_SSL_INVALID_COMMAND"],

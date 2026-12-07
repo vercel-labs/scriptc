@@ -4397,7 +4397,7 @@ export class LlEmitter {
     }
     const bodyCall = `call ${retTy} @${mangleFunction(fn.name)}(${spawnParams.join(", ")})`;
     const out = [
-      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; fiberless ${fn.name}`,
+      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; fiberless ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...(framed ? [`  %frame = alloca { ptr, ptr }`] : []),
       // The fiber path holds +1 on a lifted environment for the body's
@@ -4526,7 +4526,7 @@ export class LlEmitter {
     }
     const bodyCall = `call ${retTy} @${mangleFunction(fn.name)}(${args})`;
     return [
-      `define internal ${retTy} @${mangleAsyncInlineAwaitCall(fn.name)}(${args}) ${FN_ATTRS} { ; inline await ${fn.name}`,
+      `define internal ${retTy} @${mangleAsyncInlineAwaitCall(fn.name)}(${args}) ${FN_ATTRS} { ; inline await ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...(framed
         ? [`  %frame = alloca { ptr, ptr }`, `  call void @scr_async_inline_enter(ptr %frame)`]

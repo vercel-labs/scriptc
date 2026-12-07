@@ -1,6 +1,6 @@
 import type { TypePatchCommandRequest } from "../frontend/type-patches/command.js";
 import type { CompileRequestOptions, CoverageMode } from "../compile-types.js";
-import { prepareIrBuild } from "../ir/external-build.js";
+import { prepareIrBuild, type IrBuildOptions } from "../ir/external-build.js";
 import type { DiagnosticCode } from "../diagnostics/codes.js";
 import { rmSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -272,7 +272,23 @@ async function main(args: string[], host: CliHost): Promise<number> {
         `scriptc build-ir: cannot read ${envelopePath}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    const prepared = prepareIrBuild(input, {
+    const windowsSubsystem: "gui" | "console" | undefined =
+      values["windows-subsystem"] === undefined
+        ? undefined
+        : values["windows-subsystem"] === "gui"
+          ? "gui"
+          : "console";
+    let targetCpu: TargetCpu | undefined;
+    if (values["target-cpu"] !== undefined) {
+      if (!isTargetCpuOption(values["target-cpu"]))
+        fail(`unknown --target-cpu "${values["target-cpu"]}"\n\n${USAGE}`);
+      targetCpu =
+        values["target-cpu"] === "native"
+          ? (hostTargetCpu() ??
+            fail(`--target-cpu=native: this host's CPU level is not known\n\n${USAGE}`))
+          : values["target-cpu"];
+    }
+    const buildOptions: IrBuildOptions = {
       outPath: resolve(values.out),
       outDir: dirname(resolve(values.out)),
       outputKind: emit,
@@ -281,22 +297,11 @@ async function main(args: string[], host: CliHost): Promise<number> {
       sanitize: values.sanitize,
       strip: values.strip,
       staticLink: values.static,
-      ...(values["windows-subsystem"] === undefined
-        ? {}
-        : { windowsSubsystem: values["windows-subsystem"] === "gui" ? "gui" : "console" }),
-      ...(values["target-cpu"] === undefined
-        ? {}
-        : isTargetCpuOption(values["target-cpu"])
-          ? {
-              targetCpu:
-                values["target-cpu"] === "native"
-                  ? (hostTargetCpu() ??
-                    fail(`--target-cpu=native: this host's CPU level is not known\n\n${USAGE}`))
-                  : values["target-cpu"],
-            }
-          : fail(`unknown --target-cpu "${values["target-cpu"]}"\n\n${USAGE}`)),
+      ...(windowsSubsystem === undefined ? {} : { windowsSubsystem }),
+      ...(targetCpu === undefined ? {} : { targetCpu }),
       ...(values.ffi === undefined ? {} : { ffiProfilePath: resolve(values.ffi) }),
-    });
+    };
+    const prepared = prepareIrBuild(input, buildOptions);
     if (!prepared.ok) {
       const color = process.stderr.isTTY ?? false;
       const diagnostics = prepared.diagnostics.map((diagnostic) => ({

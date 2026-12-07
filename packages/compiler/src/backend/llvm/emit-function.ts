@@ -478,7 +478,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       if (emitter.int32Locals.has(id)) continue;
       const slot = B.slot();
       B.entryAllocas.push(
-        `${slot} = alloca i32 ; integer view ${emitter.numericLocals.get(id)!.name}`,
+        `${slot} = alloca i32 ; integer view ${llvmCommentText(emitter.numericLocals.get(id)!.name)}`,
       );
       emitter.integerViews.set(id, slot);
       // A local of exact integers or NaN also keeps whether it is NaN, so
@@ -486,7 +486,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       if (emitter.integerOrNaNLocals.has(id)) {
         const ordered = B.slot();
         B.entryAllocas.push(
-          `${ordered} = alloca i1 ; ordered view ${emitter.numericLocals.get(id)!.name}`,
+          `${ordered} = alloca i1 ; ordered view ${llvmCommentText(emitter.numericLocals.get(id)!.name)}`,
         );
         emitter.orderedViews.set(id, ordered);
       }
@@ -516,7 +516,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       if (conditional?.has(global.id)) continue;
       const slot = B.slot();
       const value = B.tmp();
-      B.entryAllocas.push(`${slot} = alloca double ; module binding ${global.name}`);
+      B.entryAllocas.push(
+        `${slot} = alloca double ; module binding ${llvmCommentText(global.name)}`,
+      );
       B.line(`${value} = load double, ptr @${mangleGlobal(global.id)}`);
       B.line(`store double ${value}, ptr ${slot}`);
       emitter.privateGlobalSlots.set(global.id, slot);
@@ -581,7 +583,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         B.line(`${value} = icmp ne i8 ${stored}, 0`);
       }
       B.line(
-        `store ${emitter.llType(c.type)} ${value}, ptr %${mangleLocal(c.localId)} ; captured value ${c.name}`,
+        `store ${emitter.llType(c.type)} ${value}, ptr %${mangleLocal(c.localId)} ; captured value ${llvmCommentText(c.name)}`,
       );
       return;
     }
@@ -591,10 +593,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     const box = B.tmp();
     B.line(`${caps} = getelementptr inbounds %ScrClosure, ptr %sc_env, i64 1 ; caps`);
     B.line(
-      `${p} = getelementptr inbounds ptr, ptr ${caps}, ${emitter.sizeType} ${index} ; caps[${index}]`,
+      `${p} = getelementptr inbounds ptr, ptr ${caps}, ${emitter.sizeType} ${index} ; caps[${llvmCommentText(index)}]`,
     );
     B.line(`${box} = load ptr, ptr ${p}`);
-    B.line(`store ptr ${box}, ptr %${mangleLocal(c.localId)} ; captured ${c.name}`);
+    B.line(
+      `store ptr ${box}, ptr %${mangleLocal(c.localId)} ; captured ${llvmCommentText(c.name)}`,
+    );
   });
   (fn.classCaptures ?? []).forEach((c) => {
     const self = fn.params[0]!;
@@ -612,7 +616,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     B.line(`${caps} = getelementptr inbounds %ScrClassObj, ptr ${classValue}, i64 1`);
     B.line(`${slot} = getelementptr inbounds ptr, ptr ${caps}, ${emitter.sizeType} ${c.slot}`);
     B.line(`${box} = load ptr, ptr ${slot}`);
-    B.line(`store ptr ${box}, ptr %${mangleLocal(c.localId)} ; class capture ${c.name}`);
+    B.line(
+      `store ptr ${box}, ptr %${mangleLocal(c.localId)} ; class capture ${llvmCommentText(c.name)}`,
+    );
   });
   // Params spill into their slots; the function scope owns refcounted
   // params (callees own their params — callers passed +1). Boxed params
@@ -620,7 +626,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const fnScope: LlScopeEntry[] = [];
   for (const id of emitter.lazyCaptureBoxes.keys()) {
     const cache = B.slot();
-    B.entryAllocas.push(`${cache} = alloca ptr ; lazy box ${emitter.currentLocals.get(id)!.name}`);
+    B.entryAllocas.push(
+      `${cache} = alloca ptr ; lazy box ${llvmCommentText(emitter.currentLocals.get(id)!.name)}`,
+    );
     B.line(`store ptr null, ptr ${cache}`);
     fnScope.push({
       slot: cache,
@@ -1112,7 +1120,7 @@ export function emitGenScaffolding(emitter: LlEmitter): string[] {
       emitter.declare(`declare ptr @scr_closure_retain_v(ptr)`);
     }
     const sp: string[] = [
-      `define internal ptr @${mangleGenSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; gen spawn ${fn.name}`,
+      `define internal ptr @${mangleGenSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; gen spawn ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...argPackLines,
     ];
@@ -1220,7 +1228,7 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
       // inside the returned fiber record.
       emitter.declare(`declare ptr @scr_async_spawn_direct(ptr, ptr)`);
       out.push(
-        `define internal ptr @${mangleAsyncDirectSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; direct spawn ${fn.name}`,
+        `define internal ptr @${mangleAsyncDirectSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; direct spawn ${llvmCommentText(fn.name)}`,
         `entry:`,
         ...argPackLines,
         `  %f = call ptr @scr_async_spawn_direct(ptr @${mangleTrampoline(fn.name)}, ptr %ap)`,
@@ -1285,7 +1293,7 @@ export function emitAsyncScaffolding(emitter: LlEmitter): string[] {
       emitter.declare(`declare ptr @scr_closure_retain_v(ptr)`);
     }
     const sp: string[] = [
-      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; spawn ${fn.name}`,
+      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; spawn ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...(cache !== null
         ? [
@@ -1387,8 +1395,8 @@ export function emitAsyncAwaitCall(
   };
   const retLine = (v: string): string => (retTy === "void" ? `  ret void` : `  ret ${retTy} ${v}`);
   const head = adopt
-    ? `define internal ${retTy} @${mangleAsyncAdoptCall(fn.name)}(${params.join(", ")}) ${FN_ATTRS} { ; adopt ${fn.name}`
-    : `define internal ${retTy} @${mangleAsyncAwaitCall(fn.name)}(${params.join(", ")}) ${FN_ATTRS} { ; await ${fn.name}`;
+    ? `define internal ${retTy} @${mangleAsyncAdoptCall(fn.name)}(${params.join(", ")}) ${FN_ATTRS} { ; adopt ${llvmCommentText(fn.name)}`
+    : `define internal ${retTy} @${mangleAsyncAwaitCall(fn.name)}(${params.join(", ")}) ${FN_ATTRS} { ; await ${llvmCommentText(fn.name)}`;
   const args = params.join(", ");
   if (adopt && argPackLines !== null) {
     // A body that may suspend settles later than the adoption's then job

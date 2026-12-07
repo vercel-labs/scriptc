@@ -313,6 +313,10 @@ export const DOM_CHECKED_DYN_TYPES = [
   "KeyboardEvent",
   "MouseEvent",
   "HTMLInputElement",
+  // The ErrorEvent a WebSocket error listener receives (Node's global
+  // WebSocket dispatches one): the runtime builds the event value, and its
+  // members read through the checked-dynamic view.
+  "ErrorEvent",
 ] as const;
 
 /** node:crypto's Cipheriv and Decipheriv names in @types/node. */

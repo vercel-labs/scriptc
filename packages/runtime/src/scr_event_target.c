@@ -1079,6 +1079,8 @@ static void scr_event_drop_refs(ScrEvent *ev) {
   ScrStr *origin = ev->origin;
   ScrStr *last_event_id = ev->last_event_id;
   ScrStr *reason = ev->reason;
+  ScrStr *error_message = ev->error_message;
+  ScrDyn *error = ev->error;
   ev->target = NULL;
   ev->detail = NULL;
   ev->ports = NULL;
@@ -1086,6 +1088,8 @@ static void scr_event_drop_refs(ScrEvent *ev) {
   ev->origin = NULL;
   ev->last_event_id = NULL;
   ev->reason = NULL;
+  ev->error_message = NULL;
+  ev->error = NULL;
   scr_dyn_release(target);
   scr_dyn_release(detail);
   scr_dyn_release(ports);
@@ -1093,6 +1097,8 @@ static void scr_event_drop_refs(ScrEvent *ev) {
   scr_str_release(origin);
   scr_str_release(last_event_id);
   scr_str_release(reason);
+  scr_str_release(error_message);
+  scr_dyn_release(error);
 }
 
 static void scr_event_release_v(void *p) {
@@ -1252,6 +1258,14 @@ static ScrDyn *scr_event_get(void *ptr, const char *key, size_t len) {
     if (scr_et_key(key, len, "code")) return scr_dyn_new_num((double)ev->code);
     if (scr_et_key(key, len, "reason")) return scr_et_str_value(ev->reason);
     if (scr_et_key(key, len, "wasClean")) return scr_dyn_new_bool(ev->was_clean);
+  }
+  if (ev->error_event) {
+    if (scr_et_key(key, len, "message")) return scr_et_str_value(ev->error_message);
+    if (scr_et_key(key, len, "error"))
+      return ev->error ? scr_dyn_retain(ev->error) : scr_dyn_retain(scr_dyn_undefined());
+    if (scr_et_key(key, len, "filename")) return scr_et_str_value(NULL);
+    if (scr_et_key(key, len, "lineno") || scr_et_key(key, len, "colno"))
+      return scr_dyn_new_num(0);
   }
   return scr_et_method_value(key, len, false);
 }
@@ -1950,6 +1964,17 @@ ScrDyn *scr_event_new_trusted(const char *type) {
   scr_et_install();
   ScrEvent *ev = scr_event_alloc(scr_str_new(type, strlen(type)), false);
   ev->trusted = true;
+  ScrDyn *out = scr_dyn_new_handle(ev, SCR_DYNH_EVENT);
+  scr_event_release_v(ev);
+  return out;
+}
+
+ScrDyn *scr_event_new_error(const char *message, size_t message_len, ScrDyn *error) {
+  scr_et_install();
+  ScrEvent *ev = scr_event_alloc(scr_str_new("error", 5), false);
+  ev->error_event = true;
+  ev->error_message = scr_str_new(message, message_len);
+  ev->error = error ? scr_dyn_retain(error) : NULL;
   ScrDyn *out = scr_dyn_new_handle(ev, SCR_DYNH_EVENT);
   scr_event_release_v(ev);
   return out;

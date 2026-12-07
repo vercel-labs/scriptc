@@ -5911,7 +5911,7 @@ function lowerUnionReceiverMethodCall(
         value: { kind: "varRef", localId: slot.id, type: lowered.type, loc },
       });
     }
-    let result: IrExpr | null = null;
+    const branches: IrExpr[] = new Array(union.arms.length);
     for (let tag = union.arms.length - 1; tag >= 0; tag--) {
       const arm = union.arms[tag]!;
       let branch: IrExpr;
@@ -5952,30 +5952,63 @@ function lowerUnionReceiverMethodCall(
           else lowerer.chainNarrowedType.set(call, previousCall);
         }
       }
-      result =
-        result === null
-          ? branch
-          : {
-              kind: "ternary",
-              cond: {
-                kind: "unionIsTag",
-                unionId: unionType.unionId,
-                tag,
-                negated: false,
-                value: sourceRef(),
-                type: BOOL,
-                loc,
-              },
-              then: branch,
-              else_: result,
-              type: resultType,
+      branches[tag] = branch;
+    }
+    // A void call has no value to join: run the arm the value holds and
+    // answer the call's unused void value.
+    if (resultType.kind === "void") {
+      let chain: IrStmt[] = [{ kind: "exprStmt", expr: branches[union.arms.length - 1]!, loc }];
+      for (let tag = union.arms.length - 2; tag >= 0; tag--) {
+        chain = [
+          {
+            kind: "if",
+            cond: {
+              kind: "unionIsTag",
+              unionId: unionType.unionId,
+              tag,
+              negated: false,
+              value: sourceRef(),
+              type: BOOL,
               loc,
-            };
+            },
+            then: [{ kind: "exprStmt", expr: branches[tag]!, loc }],
+            else_: chain,
+            loc,
+          },
+        ];
+      }
+      stmts.push(...chain);
+      return {
+        kind: "seqExpr",
+        stmts,
+        result: { kind: "libCall", fn: "console.noop", args: [], type: VOID, loc },
+        type: VOID,
+        loc,
+      };
+    }
+    let result: IrExpr = branches[union.arms.length - 1]!;
+    for (let tag = union.arms.length - 2; tag >= 0; tag--) {
+      result = {
+        kind: "ternary",
+        cond: {
+          kind: "unionIsTag",
+          unionId: unionType.unionId,
+          tag,
+          negated: false,
+          value: sourceRef(),
+          type: BOOL,
+          loc,
+        },
+        then: branches[tag]!,
+        else_: result,
+        type: resultType,
+        loc,
+      };
     }
     return {
       kind: "seqExpr",
       stmts,
-      result: result!,
+      result,
       type: resultType,
       loc,
     };

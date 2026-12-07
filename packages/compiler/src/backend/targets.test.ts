@@ -215,10 +215,9 @@ describe("native code-generation targets", () => {
     "GNU %s accepts any explicit glibc floor and links for it",
     (architecture) => {
       const arch = architecture === "x64" ? "x86_64" : "aarch64";
-      for (const [raw, triple] of [
-        [`${arch}-linux-gnu.2.31`, `${arch}-linux-gnu.2.31`],
-        [`${arch}-unknown-linux-gnu.2.31`, `${arch}-unknown-linux-gnu.2.31`],
-      ] as const) {
+      // Both spellings name the same target, and zig links the vendor-less
+      // triple: it rejects a vendor component in a versioned GNU triple.
+      for (const raw of [`${arch}-linux-gnu.2.31`, `${arch}-unknown-linux-gnu.2.31`]) {
         expect(
           nativeCodegenTarget({ SCRIPTC_TARGET: raw }, "linux", architecture, "6.8.0", "gnu"),
         ).toMatchObject({
@@ -226,7 +225,7 @@ describe("native code-generation targets", () => {
           minimumOs: "glibc 2.34",
           defaultLinker: "zig",
           defaultLinkerArgs: ["cc"],
-          linkerTargetTriple: triple,
+          linkerTargetTriple: `${arch}-linux-gnu.2.31`,
         });
       }
     },

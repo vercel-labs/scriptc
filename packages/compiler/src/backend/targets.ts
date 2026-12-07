@@ -728,21 +728,21 @@ export function selectNativeTarget(
   const target = requestedTarget(raw, host, hostPlatform as NodeJS.Platform);
   if (target === null) return null;
   // A GNU triple may name its minimum glibc version; the link triple carries
-  // that exact floor. Without one, cross links keep the default floor.
-  const gnuFloorSuffix = /-gnu\.\d+\.\d+$/.exec(raw)?.[0];
+  // that exact floor in zig's spelling. Zig rejects a vendor component in a
+  // versioned GNU triple (`x86_64-unknown-linux-gnu.2.31` fails with
+  // UnknownOperatingSystem), so the vendor is dropped. Without a floor,
+  // cross links keep the default floor.
+  const gnuFloor = /-gnu\.(\d+\.\d+)$/.exec(raw)?.[1];
   if (
     target.platform === "linux" &&
     target.name !== "android-arm64" &&
-    (target.name !== host.name || gnuFloorSuffix !== undefined)
+    (target.name !== host.name || gnuFloor !== undefined)
   ) {
     return {
       ...target,
       defaultLinker: "zig",
       defaultLinkerArgs: ["cc"],
-      linkerTargetTriple:
-        gnuFloorSuffix !== undefined
-          ? raw
-          : `${target.architecture === "x64" ? "x86_64" : "aarch64"}-linux-${target.name.endsWith("musl") ? "musl" : "gnu.2.34"}`,
+      linkerTargetTriple: `${target.architecture === "x64" ? "x86_64" : "aarch64"}-linux-${target.name.endsWith("musl") ? "musl" : `gnu.${gnuFloor ?? "2.34"}`}`,
     };
   }
   if (target.platform === "darwin" && hostPlatform !== "darwin") {

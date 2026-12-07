@@ -73,6 +73,8 @@ const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
     "trimEnd",
     "trimLeft",
     "trimRight",
+    "isWellFormed",
+    "toWellFormed",
   ],
   Number: ["toString", "valueOf"],
   Object: ["hasOwnProperty", "propertyIsEnumerable", "toString", "valueOf"],

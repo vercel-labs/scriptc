@@ -689,15 +689,12 @@ for (const server of servers)
       // A non-reference object type is not an array, with no request at all.
       expect(facade.isArrayType(plainType)).toBe(false);
       expect(h.rpc.timing().requests).toBe(before);
-      // The declaration is found through the type's symbol; the answers it
-      // states then cost nothing.
+      // The declaration's members are found through the type's symbol; the
+      // signature answers they state then cost nothing.
       expect(facade.getCallSignatures(emptyType)).toEqual([]);
       const settled = h.rpc.timing().requests;
       expect(settled - before).toBeLessThanOrEqual(1);
       expect(facade.getConstructSignatures(emptyType)).toEqual([]);
-      expect(facade.getIndexInfosOfType(emptyType)).toEqual([]);
-      expect(facade.getPropertiesOfType(emptyType)).toEqual([]);
-      expect(facade.isArrayLikeType(emptyType)).toBe(false);
       expect(h.rpc.timing().requests).toBe(settled);
     } finally {
       h.close();

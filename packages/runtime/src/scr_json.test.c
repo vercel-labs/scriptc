@@ -257,6 +257,11 @@ static void weak_entries_held_by_their_values(ScrDyn *witness) {
 
 size_t scr_cyc_pass_at(unsigned gen);
 
+static void count_trace_visit(void *ptr, void *ctx) {
+  (void)ptr;
+  (*(size_t *)ctx)++;
+}
+
 /* Marks a weak collection (its handle and the collection itself) as having
  * survived earlier passes. A candidate is listed under its generation, so
  * each leaves its candidate list first. */
@@ -569,6 +574,53 @@ static void checked_storage(void) {
   }
   /* Cross index growth boundaries, invalidate moved entry positions, then
    * recreate the index from survivors. Repeat after pool reuse. */
+  /* Wide records parsed and released in a loop, with a traced child and a
+   * self-cycle: tracing >64 slots allocates the snapshot bitmap, and
+   * dictionary conversion, teardown and pooled reuse must free it with the
+   * allocator that made it and keep the slot buffer for the pool. LSan and
+   * the RC audit watch a mismatch, a leak, or a dropped buffer. */
+  for (int round = 0; round < 64; round++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 127; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    scr_dyn_obj_set(object, "col-127", 7, scr_dyn_new_obj());
+    size_t visits = 0;
+    scr_dyn_trace_v(object, count_trace_visit, &visits);
+    assert(visits == 1);
+    if (round % 2 == 0) scr_dyn_to_dictionary(object);
+    scr_dyn_release(object);
+  }
+  /* The same shape closing a self-cycle reaches teardown through the
+   * collector, where the snapshot is read and released. */
+  for (int round = 0; round < 32; round++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 127; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    scr_dyn_obj_set(object, "col-127", 7, scr_dyn_retain(object));
+    scr_dyn_release(object);
+    scr_cyc_pass_at(SCR_CYC_NURSERY);
+  }
+  /* Wide JSON text parsed and released in a loop: the parser builds the same
+   * 128-key layout-mode object, and repeated release exercises pooled slot
+   * buffers; LSan and the RC audit watch the snapshot and the pool. */
+  for (int round = 0; round < 32; round++) {
+    char text[4096];
+    size_t n = (size_t)snprintf(text, sizeof text, "{");
+    for (int i = 0; i < 128; i++)
+      n += (size_t)snprintf(text + n, sizeof text - n, "\"col-%d\":%d%s", i, i, i < 127 ? "," : "");
+    n += (size_t)snprintf(text + n, sizeof text - n, "}");
+    ScrStr *encoded = scr_str_new(text, n);
+    ScrDyn *parsed = scr_json_parse(encoded);
+    assert(parsed && parsed->kind == SCR_DYN_OBJ && parsed->v.obj.layout);
+    scr_dyn_release(parsed);
+    scr_str_release(encoded);
+  }
   /* A 128-column CSV/JSON row stays in layout mode: one 8-byte slot per
    * property, not a 48-byte dictionary entry. Before the wide cap it
    * crossed at 64 keys and dominated heap on wide documents. */

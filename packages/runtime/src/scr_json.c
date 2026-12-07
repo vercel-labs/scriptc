@@ -1455,7 +1455,7 @@ void scr_dyn_to_dictionary(ScrDyn *object) {
     e->writable = e->enumerable = e->configurable = true;
   }
   scr_mem_free(slots);
-  free(object->v.obj.index);
+  scr_mem_free(object->v.obj.index);
   object->v.obj.index = NULL;
   object->v.obj.entries = entries;
   object->v.obj.cap = cap;
@@ -1511,10 +1511,15 @@ static SCR_TL size_t scr_dyn_free_count;
  * life). Leaves the node empty, in layout mode's representation. */
 static void scr_dyn_obj_drop_keys(ScrDyn *d, bool keep_slots) {
   if (d->v.obj.layout) {
-    if (!keep_slots) scr_mem_free(d->v.obj.slots);
-    free(d->v.obj.index);
+    /* The traced snapshot is a scr_mem_calloc block (the slot buffer is
+     * scr_mem_alloc): release both through the allocator that made them. A
+     * pooled node keeps its slot buffer for its next life (scr_dyn_alloc
+     * reuses cap/slots), so do not clear the pointer here. */
+    scr_mem_free(d->v.obj.index);
     d->v.obj.index = NULL;
     d->v.obj.slots_traced = 0;
+    if (keep_slots) return;
+    scr_mem_free(d->v.obj.slots);
   } else {
     for (size_t i = 0; i < d->v.obj.cap; i++) {
       ScrDynEntry *entry = &d->v.obj.entries[i];
@@ -1558,7 +1563,7 @@ void scr_dyn_trace_v(void *ptr, ScrTraceVisit visit, void *ctx) {
       if (d->v.obj.len > SCR_DYN_INLINE_TRACED) {
         /* A stale snapshot from an earlier collection cannot be reused:
          * the set of traced slots is recomputed from the current slots. */
-        free(d->v.obj.index);
+        scr_mem_free(d->v.obj.index);
         d->v.obj.index = NULL;
       }
       for (size_t i = 0; i < d->v.obj.len; i++) {
@@ -2362,7 +2367,7 @@ static void scr_dyn_dispose(ScrDyn *d, bool collected) {
         void *word = d->v.obj.slots[i];
         if (scr_jsval_is_cell(word)) scr_dyn_release_child((ScrDyn *)scr_jsval_cell(word));
       }
-      free(d->v.obj.index);
+      scr_mem_free(d->v.obj.index);
       d->v.obj.index = NULL;
       d->v.obj.slots_traced = 0;
       d->v.obj.len = 0;

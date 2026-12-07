@@ -5091,9 +5091,12 @@ export class Lowerer {
     const name = declaredName();
     if (name !== null && this.checker.getPropertyOfType(receiverType, name) !== undefined)
       return null;
+    // A numeric index signature answers a numeric key the same way a string
+    // index signature answers a string key: a missing element is undefined,
+    // so a non-null asserted read of one must keep that arm too.
     const signature = this.checker
       .getIndexInfosOfType(receiverType)
-      .find((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0);
+      .find((info) => (info.keyType.flags & (ts.TypeFlags.String | ts.TypeFlags.Number)) !== 0);
     if (signature === undefined) return null;
     const value = panicSafe(() => this.mapTypeOf(signature.type), null);
     if (!value || value.kind === "dyn" || value.kind === "void" || isUnitType(value)) return null;

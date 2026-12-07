@@ -9537,7 +9537,8 @@ export function lowerVarDecl(
   // A const binding of a closure that never reads its call receiver: an
   // adapter may call it without a dynamic receiver, keeping the adapter
   // static (lower-functions.ts records the same for function declarations).
-  if (!isLet && init.kind === "closure") lowerer.ctx.localClosureFunctions.set(local.id, init.fnName);
+  if (!isLet && init.kind === "closure")
+    lowerer.ctx.localClosureFunctions.set(local.id, init.fnName);
   if (runtimeStringArithmetic && init.type.kind === "union") {
     lowerer.runtimeOptionalArithmeticLocals.add(lowerer.runtimeOptionalRootOf(local));
   }

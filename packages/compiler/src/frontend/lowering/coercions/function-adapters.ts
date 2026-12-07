@@ -533,7 +533,9 @@ function variadicBoundaryAdapter(
     const call: IrExpr = {
       kind: "dynCall",
       callee: { kind: "varRef", localId: "b.0", type: DYN, loc },
-      ...(receiverless ? {} : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
+      ...(receiverless
+        ? {}
+        : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
       calleeName: "value",
       args,
       ...(toT.rest === true ? { spreads: [{ arg: args.length - 1, what: "arguments" }] } : {}),
@@ -660,7 +662,9 @@ function restPackingAdapter(
   const call: IrExpr = {
     kind: "callValue",
     callee: { kind: "varRef", localId: "f.0", type: fromT, loc },
-    ...(receiverless ? {} : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
+    ...(receiverless
+      ? {}
+      : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
     args,
     type: fromT.ret,
     loc,
@@ -779,7 +783,9 @@ function funcIntoDynRestAdapter(
   const call: IrExpr = {
     kind: "callValue",
     callee: { kind: "varRef", localId: "f.0", type: fromT, loc },
-    ...(receiverless ? {} : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
+    ...(receiverless
+      ? {}
+      : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
     args: fromT.params.map((want, i): IrExpr => {
       const element: IrExpr = {
         kind: "dynKeyGet",

@@ -1939,7 +1939,7 @@ function liveClassOps(host: LlvmEmitterContext, snapshot: string, meta: LlClassM
       const thunk = `${snapshot}_aget${index}`;
       getters.push(`ptr @${thunk}`);
       thunks.push(
-        `define internal ptr @${thunk}(ptr %p) ${FN_ATTRS} { ; ${entry.member} of ${meta.def.name}`,
+        `define internal ptr @${thunk}(ptr %p) ${FN_ATTRS} { ; ${llvmCommentText(entry.member)} of ${meta.def.name}`,
         `entry:`,
         `  %owned = call ptr ${retain}(ptr %p)`,
         `  %value = call ptr @${mangleFunction(entry.helper)}(ptr %owned)`,

@@ -52,6 +52,7 @@ import {
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import {
+  llvmCommentText,
   CLOSURE_KIND,
   f64Lit,
   ffiNativeTypeLl,
@@ -1602,7 +1603,7 @@ export function emitCallExpr(
       B.line(
         `${fnp} = getelementptr inbounds %${mangleVtStruct(meta.root.def.name)}, ptr ${vt}, i64 0, i32 ${slotIdx + 1}`,
       );
-      B.line(`${fn} = load ptr, ptr ${fnp} ; ${e.method}`);
+      B.line(`${fn} = load ptr, ptr ${fnp} ; ${llvmCommentText(e.method)}`);
       const argList = args
         .map((a, i) => `${host.llType(slot.fn.params[i]!.type)} ${a.name}`)
         .join(", ");

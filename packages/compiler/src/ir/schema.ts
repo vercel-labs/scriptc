@@ -35,7 +35,13 @@ export type IrSchemaNode =
   /** An array of the descriptor's values. */
   | { readonly t: "array"; readonly i: IrSchemaValue }
   /** A union told apart by `kind`; `m` maps each kind to its fields. */
-  | { readonly t: "kinds"; readonly m: Readonly<Record<string, readonly IrSchemaField[]>> }
+  | {
+      readonly t: "kinds";
+      readonly m: readonly {
+        readonly k: string;
+        readonly f: readonly IrSchemaField[];
+      }[];
+    }
   /** An untagged union; an arm validates when its test matches the value's
    * JavaScript type, or exists and is not null. */
   | {

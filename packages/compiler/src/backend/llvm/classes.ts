@@ -1352,7 +1352,7 @@ export function emitClassShapes(
       return [
         `  %${tag}p = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${slot}`,
         `  %${tag}v = load ptr, ptr %${tag}p`,
-        `  call void @${entry}(ptr %${tag}v${tail}) ; ${what}`,
+        `  call void @${entry}(ptr %${tag}v${tail}) ; ${llvmCommentText(what)}`,
       ];
     };
     const regCall = (tag: string, entry: string, tail: string): string[] =>
@@ -1849,7 +1849,7 @@ export function emitClassShapes(
         : cls.name;
       nw.push(
         `  %clsp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 3`,
-        `  store ptr ${host.cstr(displayName)}, ptr %clsp ; ${runtimePrefix.what} display name`,
+        `  store ptr ${host.cstr(displayName)}, ptr %clsp ; ${llvmCommentText(runtimePrefix.what)} display name`,
       );
     }
     nw.push(...undefFieldInits(host, meta, nullable));

@@ -63,7 +63,7 @@ import { classEnvironmentIndex } from "./classes.js";
 import { FN_ATTRS, boxNewCall, releaseSym, traceArg, vAdapters } from "./shapes.js";
 import type { LlValue } from "./expr-context.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 import { RESULT_ENTRY_PREFIX } from "./record-results.js";
 import { emitIntegerClone, emitIntegerDispatcher } from "./integer-clones.js";
 import { beginFunctionLoops, LOOPS } from "./loop-state.js";
@@ -535,7 +535,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         : emitter.int32Locals.has(local.id)
           ? "i32"
           : emitter.llType(local.type);
-    B.entryAllocas.push(`%${mangleLocal(local.id)} = alloca ${slotTy} ; ${local.name}`);
+    B.entryAllocas.push(
+      `%${mangleLocal(local.id)} = alloca ${slotTy} ; ${llvmCommentText(local.name)}`,
+    );
     emitter.emitDebugLocal(
       local,
       `%${mangleLocal(local.id)}`,
@@ -641,7 +643,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     const slot = `%${mangleLocal(p.localId)}`;
     if (local.boxed) {
       const box = B.tmp();
-      B.line(`${box} = ${boxNewCall(emitter.shapeHost, p.type)} ; ${p.name} (boxed param)`);
+      B.line(
+        `${box} = ${boxNewCall(emitter.shapeHost, p.type)} ; ${llvmCommentText(p.name)} (boxed param)`,
+      );
       emitter.boxSet(box, p.type, `%p_${mangleLocal(p.localId)}`);
       B.line(`store ptr ${box}, ptr ${slot}`);
       fnScope.push({ slot, type: p.type, boxed: true });
@@ -926,7 +930,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     emitter.declare(`declare i32 @__gcc_personality_v0(...)`);
     emitter.declare(UNWIND_RESUME_DECLARATION);
   }
-  let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${fn.name}\n${B.render()}\n}`;
+  let body = `define internal ${ret} @${symbol}${int32Abi ? INT32_ABI_SUFFIX : ""}(${params.join(", ")}) ${attrs}${personality}${debug} { ; ${llvmCommentText(fn.name)}\n${B.render()}\n}`;
   if (int32Abi) body += "\n" + emitter.emitInt32AbiWrapper(fn, symbol, int32Abi);
   if (emitter.integerClones.members.has(fn.name)) {
     const cloneHost = emitter.integerCloneHost();
@@ -1560,7 +1564,9 @@ export function emitArgPackAndTrampolinePrologue(
   const pack = mangleArgPack(fn.name);
   const lifted = fn.captures !== undefined;
   const fieldTys = [...(lifted ? ["ptr"] : []), ...fn.params.map((p) => emitter.llType(p.type))];
-  const definitions = [`%${pack} = type { ${fieldTys.join(", ") || "i8"} } ; ${fn.name} args`];
+  const definitions = [
+    `%${pack} = type { ${fieldTys.join(", ") || "i8"} } ; ${llvmCommentText(fn.name)} args`,
+  ];
   const sizeOf = `ptrtoint (ptr getelementptr (%${pack}, ptr null, i32 1) to ${emitter.sizeType})`;
 
   // Async argument packs live from the spawn to the trampoline's first

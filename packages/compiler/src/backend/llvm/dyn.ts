@@ -2,6 +2,7 @@ import { emitPerKeyOrder } from "./key-orders.js";
 import { typedRefConstructor } from "./shapes.js";
 import { bindLiveArrayOps } from "./expr-stream-bridges.js";
 import {
+  llvmCommentText,
   BYTES_ELEM_NUM,
   CLOSURE_KIND,
   SCR_ARR_FIELD,
@@ -69,7 +70,6 @@ import {
   encodeCollectionKeyIn,
   releaseKeyTemporary,
 } from "./string-union-keys.js";
-import { llvmCommentText } from "./common.js";
 import { JS_BITS } from "./jsval-encoding.js";
 import {
   arrNewCall,
@@ -1452,7 +1452,7 @@ export class LlDyn {
   private puts(B: BlockBuilder, buf: string, text: string): void {
     this.host.declare(`declare void @scr_jb_write_utf8(ptr, ptr, ${this.S})`);
     B.line(
-      `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${JSON.stringify(text)}`,
+      `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${llvmCommentText(JSON.stringify(text))}`,
     );
   }
 
@@ -1504,7 +1504,7 @@ export class LlDyn {
   private mapHeaderField(B: BlockBuilder, map: string, index: number): string {
     const p = B.tmp();
     B.line(
-      `${p} = getelementptr inbounds { ${this.S}, i8, i8, i8, i8, i32, i32, i32, ptr, ptr, i64, ptr, i32, i32, ptr, ptr, i32, i32 }, ptr ${map}, i32 0, i32 ${index} ; ${MAP_HEADER_FIELDS[index]!.name}`,
+      `${p} = getelementptr inbounds { ${this.S}, i8, i8, i8, i8, i32, i32, i32, ptr, ptr, i64, ptr, i32, i32, ptr, ptr, i32, i32 }, ptr ${map}, i32 0, i32 ${index} ; ${llvmCommentText(MAP_HEADER_FIELDS[index]!.name)}`,
     );
     return p;
   }
@@ -4735,7 +4735,9 @@ export class LlDyn {
           B.line(
             `${checkedPtr} = getelementptr inbounds %ScrUnion, ptr ${checked}, i64 0, i32 ${index}`,
           );
-          B.line(`${oldValue} = load ${fieldType}, ptr ${cachedPtr} ; ${fieldName}`);
+          B.line(
+            `${oldValue} = load ${fieldType}, ptr ${cachedPtr} ; ${llvmCommentText(fieldName)}`,
+          );
           B.line(`${newValue} = load ${fieldType}, ptr ${checkedPtr}`);
           B.line(`store ${fieldType} ${newValue}, ptr ${cachedPtr}`);
           B.line(`store ${fieldType} ${oldValue}, ptr ${checkedPtr}`);
@@ -5692,7 +5694,9 @@ export class LlDyn {
           } else {
             const p = emitUnionPeek(B, nullable, "%v");
             const r = B.tmp();
-            B.line(`${r} = call ptr @${this.toDynHelper(arm)}(ptr ${p}) ; ${arm.kind}`);
+            B.line(
+              `${r} = call ptr @${this.toDynHelper(arm)}(ptr ${p}) ; ${llvmCommentText(arm.kind)}`,
+            );
             B.terminate(`ret ptr ${r}`);
           }
         });
@@ -7578,7 +7582,7 @@ export class LlDyn {
       `  ret void`,
       `}`,
       ``,
-      `define internal ptr @${symbol}(ptr %v) ${FN_ATTRS} { ; ${description}`,
+      `define internal ptr @${symbol}(ptr %v) ${FN_ATTRS} { ; ${llvmCommentText(description)}`,
       `entry:`,
       `  %idp = getelementptr inbounds %ScrClosure, ptr %v, i64 0, i32 6`,
       `  %id = load ptr, ptr %idp`,

@@ -697,19 +697,25 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     }
     return defaultParameterShape(lowerer, param, raw);
   }
-  // In a generic binding scope a parameter maps under the instantiation's
-  // type arguments, so the same parameter symbol has a different type in
-  // each instantiation. The per-symbol promotion table would answer with the
-  // type the FIRST instantiation widened; inside a scope the parameter
-  // widens its own mapped type instead. A checked-dynamic storage the
-  // analyses registered is the same in every scope and still wins.
+  // A parameter whose type NAMES one of the instantiation's type parameters
+  // maps under those bindings, so the same parameter symbol has a different
+  // type in each instantiation. The per-symbol promotion table would answer
+  // with the type the FIRST instantiation widened; such a parameter widens
+  // its own mapped type instead. Every other parameter keeps the table's
+  // answer — widening it would move a record slot to a union and hide the
+  // statements that take one layout out of a generic instance's binding
+  // (SC6015). A checked-dynamic storage the analyses registered is the same
+  // in every scope and still wins.
   const boundScope = lowerer.typeParamBindings !== null || lowerer.typeParamTsBindings !== null;
+  const bindings = lowerer.typeParamBindings;
+  const instantiationMapped =
+    bindings !== null && namesBoundTypeParameter(lowerer, lowerer.typeOf(param.name), bindings);
   const paramSymbol = boundScope ? lowerer.checker.getSymbolAtLocation(param.name) : undefined;
   const cachedType =
     paramSymbol === undefined ? undefined : lowerer.runtimeOptionalBindingTypes.get(paramSymbol);
   const widenInScope = (t: IrType): IrType =>
     cachedType?.kind === "dyn" ? cachedType : lowerer.runtimeOptionalType(t);
-  let type = boundScope
+  let type = instantiationMapped
     ? widenInScope(lowerer.irTypeOf(param.name))
     : lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name));
   const body = param.parent?.body;
@@ -738,7 +744,7 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     // contract than its JSDoc's usual value. Checked callers must deliver
     // undefined to that branch rather than reject it at the ABI boundary.
     if (acceptsUndefined)
-      type = boundScope
+      type = instantiationMapped
         ? widenInScope(type)
         : lowerer.promoteRuntimeOptionalParameter(param.name, type);
   }
@@ -753,7 +759,7 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     // parameter's slot must be able to hold it, so the parameter takes the
     // undefined arm its JSDoc type otherwise lacks (a body that calls the
     // callback reaches the same "not a function" answer Node gives).
-    type = boundScope
+    type = instantiationMapped
       ? widenInScope(type)
       : lowerer.promoteRuntimeOptionalParameter(param.name, type);
   }
@@ -945,6 +951,45 @@ function mentionsTypeParameter(
     ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0 &&
     lowerer.checker.getTypeArguments(t as ts.TypeReference).some(mentions)
   );
+}
+
+/** Whether `t` names one of `bound`'s type parameters anywhere: as the type
+ * itself, a union or intersection arm, a type argument, a call or construct
+ * signature's parameter or return type, or a property's type. A parameter of
+ * a type that merely sits in a generic scope (`(item: Column) => void`)
+ * names none, and keeps the type it had outside that scope. */
+function namesBoundTypeParameter(
+  lowerer: Lowerer,
+  t: ts.Type,
+  bound: ReadonlyMap<ts.Symbol, IrType>,
+  seen: Set<ts.Type> = new Set(),
+): boolean {
+  if (t.flags & ts.TypeFlags.TypeParameter) {
+    const symbol = t.getSymbol();
+    return symbol !== undefined && bound.has(symbol);
+  }
+  if (seen.has(t)) return false;
+  seen.add(t);
+  const names = (part: ts.Type): boolean => namesBoundTypeParameter(lowerer, part, bound, seen);
+  if (t.isUnionType() || t.isIntersectionType()) return ts.constituentTypes(t).some(names);
+  if (t.getAliasTypeArguments().some(names)) return true;
+  if ((t.flags & ts.TypeFlags.Object) === 0) return false;
+  const object = t as ts.ObjectType;
+  if ((object.objectFlags & ts.ObjectFlags.Reference) !== 0)
+    return lowerer.checker.getTypeArguments(t as ts.TypeReference).some(names);
+  for (const signature of [
+    ...lowerer.checker.getCallSignatures(t),
+    ...lowerer.checker.getConstructSignatures(t),
+  ]) {
+    if (names(lowerer.checker.getReturnTypeOfSignature(signature))) return true;
+    for (const parameter of signature.getParameters()) {
+      if (names(lowerer.checker.getTypeOfSymbol(parameter))) return true;
+    }
+  }
+  for (const property of lowerer.checker.getPropertiesOfType(t)) {
+    if (names(lowerer.checker.getTypeOfSymbol(property))) return true;
+  }
+  return false;
 }
 
 /** A default expression may itself yield undefined. Keep that arm in the

@@ -6403,7 +6403,14 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
       scr_dyn_retain(value);
       ScrStr *text = scr_arr_foreign_conversions()->to_string(value);
       scr_dyn_consumer_ops_acquire()->release(value);
-      if (!text) break;
+      if (!text) {
+        /* ToString threw: the exception is pending, and the partially built
+         * result must not escape. Compiled code polls the exception as the
+         * call returns, so hand back the empty sentinel (as the length guard
+         * does) instead of leaking the builder. */
+        scr_str_release(out);
+        return scr_str_empty_value();
+      }
       if (!scr_join_append(&out, &units, text->data, text->len, scr_str_units_count(text))) {
         scr_str_release(text);
         goto too_long;

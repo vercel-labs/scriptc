@@ -5500,11 +5500,6 @@ static ScrDyn *scr_dyn_proxy_trap(const ScrDyn *proxy, const char *name) {
     scr_dyn_release(method);
     return NULL;
   }
-  if (proxy->v.proxy.target->kind == SCR_DYN_TYPED_REF) {
-    scr_dyn_release(method);
-    scr_dyn_proxy_unsupported("traps over typed native targets");
-    return NULL;
-  }
   return method;
 }
 

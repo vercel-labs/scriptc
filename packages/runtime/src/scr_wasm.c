@@ -918,7 +918,8 @@ static ScrWasmMemory *scr_wasm_memory_new(uint64_t min, uint64_t max, bool guard
 static void scr_wasm_memory_detach_buffers(ScrWasmMemory *m) {
   for (size_t i = 0; i < m->exposed_count; i++) {
     ScrBytes *buffer = m->exposed[i];
-    if (buffer->len == 0) continue;
+    /* A zero-length buffer (a memory that started with no pages) is not a
+     * detached one: the registry still has to mark it and its views. */
     buffer->len = 0;
     /* The registry refreshes every view over the buffer (a program that can
      * grow memory armed it); without it the owner's zero length still

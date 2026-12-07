@@ -22,7 +22,7 @@ import {
 import * as ts from "../ts7/adapter.js";
 import { isJsSourceFile } from "../program.js";
 import { ENTRY_NAME, type Lowerer } from "./lowerer.js";
-import { stdlibGlobalNameOf } from "./surfaces.js";
+import { isWebAssemblyGlobal } from "./builtins/webassembly.js";
 
 /** Member names whose call can change a buffer's length or detach it. */
 export const MUTABLE_BUFFER_MEMBERS: ReadonlySet<string> = new Set([
@@ -70,9 +70,12 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
     let webAssembly = false;
     // A read of the WebAssembly global: every memory it can grow detaches
     // the buffers it handed out, so the program needs the registry armed.
-    // Type positions (`WebAssembly.Memory` annotations) do not count.
+    // The API's own recognition covers the identifier, `globalThis` property
+    // and bracket spellings, and casts of the global object. Type positions
+    // (`WebAssembly.Memory` annotations) do not count.
     const namesWebAssembly = (node: ts.Node): boolean => {
-      if (ts.isIdentifier(node) && node.text === "WebAssembly") {
+      let expression: ts.Expression;
+      if (ts.isIdentifier(node)) {
         const parent = node.parent;
         if (
           parent !== undefined &&
@@ -81,24 +84,17 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
             (ts.isPropertyAccessExpression(parent) && parent.name === node))
         )
           return false;
-        try {
-          return stdlibGlobalNameOf(lowerer, node) === "WebAssembly";
-        } catch {
-          return false;
-        }
+        expression = node;
+      } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        expression = node;
+      } else {
+        return false;
       }
-      if (
-        ts.isPropertyAccessExpression(node) &&
-        node.name.text === "WebAssembly" &&
-        ts.isIdentifier(node.expression)
-      ) {
-        try {
-          return stdlibGlobalNameOf(lowerer, node.expression) === "globalThis";
-        } catch {
-          return false;
-        }
+      try {
+        return isWebAssemblyGlobal(lowerer, expression);
+      } catch {
+        return false;
       }
-      return false;
     };
     const visit = (node: ts.Node): void => {
       if (found) return;

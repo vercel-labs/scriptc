@@ -57,6 +57,11 @@ console.log(
 // is unset, so this also pins the distinct sentinel: it must be counted,
 // listed, and run at exit.
 process.removeAllListeners();
+// A dynamically allocated event name crosses into the island helpers; the
+// forwarded name must not leak (the sanitized RC audit checks the refcount).
+const dynamic = ["SIG", "USR2"].join("");
+console.log("dynamic", process.listenerCount(dynamic), process.listeners(dynamic).length);
+process.removeAllListeners(dynamic);
 island("listenExit", "island-exit");
 const exits = process.listeners("exit");
 console.log("exit", process.listenerCount("exit"), exits.length, typeof exits[0]);

@@ -4429,6 +4429,13 @@ void scr_process_dyn_remove_everything(void) {
  * so those names keep the runtime path and the id slots are filled from
  * Node's own listener list. Every other name — and every name at all for
  * the no-argument removal — is answered by Node after the hand-off. */
+static bool scr_process_ipc_event(const ScrStr *name) {
+  size_t len = strlen("message");
+  if (name->len == len && memcmp(name->data, "message", len) == 0) return true;
+  len = strlen("disconnect");
+  return name->len == len && memcmp(name->data, "disconnect", len) == 0;
+}
+
 #ifdef SCR_NODE_ISLANDS
 static bool scr_process_native_event(const ScrStr *name) {
   if (name->len >= 3 && memcmp(name->data, "SIG", 3) == 0) return true;
@@ -4492,6 +4499,10 @@ double scr_process_listener_count(ScrStr *name) {
   if (scr_pe_node && !scr_process_native_event(name))
     return scr_ni_process_listener_count(name);
 #endif
+  if (scr_process_ipc_event(name))
+    return scr_process_ipc_listener_hooks != NULL
+               ? scr_process_ipc_listener_hooks->listener_count(name)
+               : 0;
   if (scr_process_dyn_family(name)) return scr_process_dyn_listener_count(name);
   return scr_process_events_listener_count(name);
 }
@@ -4502,6 +4513,11 @@ ScrDyn *scr_process_listeners(ScrStr *name) {
   if (scr_pe_node && !scr_process_native_event(name))
     return scr_ni_process_listeners(name);
 #endif
+  if (scr_process_ipc_event(name)) {
+    if (scr_process_ipc_listener_hooks != NULL)
+      return scr_process_ipc_listener_hooks->listeners(name);
+    return scr_dyn_new_arr();
+  }
   if (scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
   ScrDyn *list = scr_process_events_listeners(name);
 #ifdef SCR_NODE_ISLANDS
@@ -4523,6 +4539,11 @@ void scr_process_remove_all_listeners(ScrStr *name) {
   // the program's own native listeners.
   if (scr_pe_node) scr_ni_process_remove_all_listeners(name);
 #endif
+  if (scr_process_ipc_event(name)) {
+    if (scr_process_ipc_listener_hooks != NULL)
+      scr_process_ipc_listener_hooks->remove_all(name);
+    return;
+  }
   if (scr_process_dyn_family(name)) {
     scr_process_dyn_remove_all(name);
     return;
@@ -4534,6 +4555,9 @@ void scr_process_remove_all_listener_events(void) {
 #ifdef SCR_NODE_ISLANDS
   if (scr_pe_node) scr_ni_process_remove_all_listeners(NULL);
 #endif
+  // The IPC registries are native even when Node islands are loaded.
+  if (scr_process_ipc_listener_hooks != NULL)
+    scr_process_ipc_listener_hooks->remove_everything();
   scr_process_events_remove_everything();
   scr_process_dyn_remove_everything();
 }

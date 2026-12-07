@@ -2894,7 +2894,11 @@ static void scr_ev_bx_remove_all(void) {
 
 double scr_process_events_listener_count(ScrStr *name) {
   if (name == NULL) return 0;
-  if (scr_ev_signal_name(name)) return (double)scr_ev_sig_count(name);
+  // The signal registry is process-global and main-thread owned: a worker
+  // reads only its own thread-local registries, never the main thread's
+  // storage (which a concurrent registration or dispatch could be walking).
+  if (scr_ev_signal_name(name))
+    return scr_context_is_main() ? (double)scr_ev_sig_count(name) : 0;
   if (scr_ev_name_is(name, "exit")) return (double)scr_ev_exit_count();
   if (scr_ev_name_is(name, "beforeExit")) return (double)scr_ev_bx_count();
   return 0;
@@ -2902,7 +2906,8 @@ double scr_process_events_listener_count(ScrStr *name) {
 
 ScrDyn *scr_process_events_listeners(ScrStr *name) {
   if (name == NULL) return scr_dyn_new_arr();
-  if (scr_ev_signal_name(name)) return scr_ev_sig_listeners(name);
+  if (scr_ev_signal_name(name))
+    return scr_context_is_main() ? scr_ev_sig_listeners(name) : scr_dyn_new_arr();
   if (scr_ev_name_is(name, "exit")) return scr_ev_exit_listeners();
   if (scr_ev_name_is(name, "beforeExit")) return scr_ev_bx_listeners();
   return scr_dyn_new_arr();
@@ -2911,7 +2916,7 @@ ScrDyn *scr_process_events_listeners(ScrStr *name) {
 void scr_process_events_remove_all(ScrStr *name) {
   if (name == NULL) return;
   if (scr_ev_signal_name(name)) {
-    scr_ev_sig_remove_all(name);
+    if (scr_context_is_main()) scr_ev_sig_remove_all(name);
     return;
   }
   if (scr_ev_name_is(name, "exit")) {
@@ -2922,7 +2927,9 @@ void scr_process_events_remove_all(ScrStr *name) {
 }
 
 void scr_process_events_remove_everything(void) {
-  while (scr_sig_regs != NULL) {
+  // A worker must not clear the main thread's process-global signal registry;
+  // its own 'exit'/'beforeExit' registries are thread-local and safe.
+  while (scr_context_is_main() && scr_sig_regs != NULL) {
     ScrSigReg *reg = scr_sig_regs;
     while (reg->n > 0) {
       size_t n = reg->n;

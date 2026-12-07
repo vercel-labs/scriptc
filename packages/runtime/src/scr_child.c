@@ -10749,6 +10749,99 @@ void scr_process_ipc_off_disconnect(ScrClosure *cb) {
   scr_ipc_remove_disconnect(scr_process_ipc, cb);
 }
 
+/* ── process listeners introspection over the IPC registries ──────────
+ * process.listeners/listenerCount/removeAllListeners see the channel's
+ * 'message' and 'disconnect' listeners (the introspection entry points live
+ * in the dyn-async unit, so these are installed through a hook when this
+ * unit is linked). Removing every listener drops the callbacks and unrefs
+ * the channel, as Node does, so a child whose listeners are gone can exit. */
+
+static bool scr_ipc_name_is(const ScrStr *name, const char *literal) {
+  size_t len = strlen(literal);
+  return name->len == len && memcmp(name->data, literal, len) == 0;
+}
+
+/* Manual invocation of a message listener from listeners(): deliver the
+ * argument as the registration's adapter expects it. */
+static ScrDyn *scr_ipc_message_listener_call(ScrClosure *clo, ScrDyn *const *args,
+                                              size_t argc) {
+  ScrDyn *message = argc > 0 && args[0] != NULL ? args[0] : scr_dyn_undefined();
+  ((ScrIpcMessageFn)clo->fn)(clo, message);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_ipc_disconnect_listener_call(ScrClosure *clo, ScrDyn *const *args,
+                                                 size_t argc) {
+  (void)args;
+  (void)argc;
+  ((void (*)(ScrClosure *))clo->fn)(clo);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static double scr_ipc_process_listener_count(ScrStr *name) {
+  if (scr_process_ipc == NULL) return 0;
+  if (scr_ipc_name_is(name, "message")) return (double)scr_process_ipc->n_message;
+  if (scr_ipc_name_is(name, "disconnect")) return (double)scr_process_ipc->n_disconnect;
+  return 0;
+}
+
+static ScrDyn *scr_ipc_process_listeners(ScrStr *name) {
+  ScrDyn *out = scr_dyn_new_arr();
+  if (scr_process_ipc == NULL) return out;
+  if (scr_ipc_name_is(name, "message")) {
+    for (size_t i = 0; i < scr_process_ipc->n_message; i++)
+      scr_dyn_arr_push(
+          out, scr_dyn_new_func(scr_closure_retain(scr_process_ipc->message_ls[i].cb),
+                                scr_ipc_message_listener_call, 1, "(message)", NULL));
+  } else if (scr_ipc_name_is(name, "disconnect")) {
+    for (size_t i = 0; i < scr_process_ipc->n_disconnect; i++)
+      scr_dyn_arr_push(
+          out, scr_dyn_new_func(scr_closure_retain(scr_process_ipc->disconnect_ls[i].cb),
+                                scr_ipc_disconnect_listener_call, 0, "()", NULL));
+  }
+  return out;
+}
+
+static void scr_ipc_process_remove_all(ScrStr *name) {
+  if (scr_process_ipc == NULL) return;
+  if (scr_ipc_name_is(name, "message")) {
+    for (size_t i = 0; i < scr_process_ipc->n_message; i++)
+      scr_closure_release(scr_process_ipc->message_ls[i].cb);
+    scr_process_ipc->n_message = 0;
+  } else if (scr_ipc_name_is(name, "disconnect")) {
+    for (size_t i = 0; i < scr_process_ipc->n_disconnect; i++)
+      scr_closure_release(scr_process_ipc->disconnect_ls[i].cb);
+    scr_process_ipc->n_disconnect = 0;
+  } else {
+    return;
+  }
+  // No listeners left on a channel: unref it so the child can exit (Node's
+  // receiver refcount).
+  scr_ipc_listener_balance(scr_process_ipc);
+}
+
+static void scr_ipc_process_remove_everything(void) {
+  if (scr_process_ipc == NULL) return;
+  for (size_t i = 0; i < scr_process_ipc->n_message; i++)
+    scr_closure_release(scr_process_ipc->message_ls[i].cb);
+  scr_process_ipc->n_message = 0;
+  for (size_t i = 0; i < scr_process_ipc->n_disconnect; i++)
+    scr_closure_release(scr_process_ipc->disconnect_ls[i].cb);
+  scr_process_ipc->n_disconnect = 0;
+  scr_ipc_listener_balance(scr_process_ipc);
+}
+
+static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
+    .listener_count = scr_ipc_process_listener_count,
+    .listeners = scr_ipc_process_listeners,
+    .remove_all = scr_ipc_process_remove_all,
+    .remove_everything = scr_ipc_process_remove_everything,
+};
+
+__attribute__((constructor)) static void scr_ipc_listener_hooks_install(void) {
+  scr_process_ipc_listener_hooks = &scr_ipc_listener_hooks;
+}
+
 /* process.channel — Node's Control in a forked child: the cached object
  * with ref()/unref() while the channel is open, undefined in a process
  * that never had one, and null once it is gone (local or remote

@@ -54,14 +54,14 @@ void scr_ni_process_listen(int mode, const char *event, ScrDyn *listener) {
 /* process.listeners(event) once Node's `process` is the registry: the
  * listener functions in Node's order (+1 array). */
 ScrDyn *scr_ni_process_listeners(ScrStr *event) {
-  ScrDyn *name = scr_dyn_new_str(scr_str_retain(event));
+  ScrDyn *name = scr_dyn_new_str(event); /* the box retains; releasing it balances */
   ScrDyn *list = scr_ni_helper("processListeners", &name, 1);
   scr_dyn_release(name);
   return list;
 }
 
 double scr_ni_process_listener_count(ScrStr *event) {
-  ScrDyn *name = scr_dyn_new_str(scr_str_retain(event));
+  ScrDyn *name = scr_dyn_new_str(event); /* the box retains; releasing it balances */
   ScrDyn *count = scr_ni_helper("processListenerCount", &name, 1);
   scr_dyn_release(name);
   double value = count != NULL && count->kind == SCR_DYN_NUM ? count->v.num : 0;
@@ -75,7 +75,7 @@ void scr_ni_process_remove_all_listeners(ScrStr *event) {
     scr_dyn_release(scr_ni_helper("processRemoveAllListeners", NULL, 0));
     return;
   }
-  ScrDyn *name = scr_dyn_new_str(scr_str_retain(event));
+  ScrDyn *name = scr_dyn_new_str(event); /* the box retains; releasing it balances */
   scr_dyn_release(scr_ni_helper("processRemoveAllListeners", &name, 1));
   scr_dyn_release(name);
 }

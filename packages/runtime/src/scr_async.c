@@ -719,6 +719,10 @@ static bool scr_drain_rejection_handled(void) {
  * false = no listener is registered. */
 SCR_TL bool (*scr_process_before_exit_hook)(double code) = NULL;
 
+/* The IPC process-listener introspection hooks (scr_child.c installs them
+ * when the child_process unit is linked; scr_async_dyn.c reads them). */
+ScrProcessIpcListenerHooks *scr_process_ipc_listener_hooks = NULL;
+
 /* The 'multipleResolves' hook (scr_async_dyn.c installs it while a listener
  * is registered — the same listener-free-binaries pattern): called by the
  * settle paths when a resolution or rejection arrives at a promise that

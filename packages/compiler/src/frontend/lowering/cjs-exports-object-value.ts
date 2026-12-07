@@ -29,6 +29,7 @@ import { PoisonError, type Lowerer } from "./lowerer.js";
 import {
   cjsExportAssignmentOf,
   cjsExportDiscardReason,
+  cjsWholeExportReplacedBefore,
   isCjsJsFile,
   isEsModuleStamp,
   locOf,
@@ -453,19 +454,6 @@ export function cjsExportsObjectWrites(
  * after `module.exports = …`, a member write targets the replacement, and the
  * original top-level `this` object is a separate object Node never writes it
  * to. */
-function wholeExportReplacedBefore(
-  lowerer: Lowerer,
-  sf: ts.SourceFile,
-  stmt: ts.Statement,
-): boolean {
-  for (const sibling of sf.statements.nodes) {
-    if (sibling === stmt) return false;
-    const assignment = cjsExportAssignmentOf(sibling);
-    if (assignment !== null && assignment.kind !== "member") return true;
-  }
-  return false;
-}
-
 export function cjsExportStatementObjectWrites(lowerer: Lowerer, stmt: ts.Statement): IrStmt[] {
   const sf = ts.getSourceFileOfNode(stmt);
   const cjs = cjsExportAssignmentOf(stmt);
@@ -483,9 +471,7 @@ export function cjsExportStatementObjectWrites(lowerer: Lowerer, stmt: ts.Statem
   // replacement does not rebind it).
   const g =
     cjsExportsObjectOf(lowerer, sf) ??
-    (cjs.kind === "table" || wholeExportReplacedBefore(lowerer, sf, stmt)
-      ? null
-      : (thisObject ?? null));
+    (cjs.kind === "table" || cjsWholeExportReplacedBefore(stmt) ? null : (thisObject ?? null));
   if (g === null) return [];
   // A statement Node discards writes onto the exports object a
   // `module.exports =` assignment replaced: the module's object no longer

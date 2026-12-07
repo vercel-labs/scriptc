@@ -2413,6 +2413,13 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.offRejectionHandled": "scr_process_off_rejection_handled",
   "process.onMultipleResolves": "scr_process_on_multiple_resolves",
   "process.offMultipleResolves": "scr_process_off_multiple_resolves",
+  // process listeners introspection: the entry points live in
+  // scr_async_dyn.c and compose its families with scr_events.c's signal and
+  // exit registries.
+  "process.listeners": "scr_process_listeners",
+  "process.listenerCount": "scr_process_listener_count",
+  "process.removeAllListeners": "scr_process_remove_all_listeners",
+  "process.removeAllListenersAll": "scr_process_remove_all_listener_events",
   // The await lowering's loop hop and the dyn await (both park the
   // current fiber — USES_TIMERS_LIB_FNS marks the loop live).
   "async.hop": "scr_await_hop",

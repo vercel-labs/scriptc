@@ -75,6 +75,7 @@ const VALUES: Partial<Record<CliOptionName, string>> = {
   coverage: "reached",
   backend: "llvm",
   optimization: "dev",
+  debug: "line-tables",
   "windows-subsystem": "gui",
   exceptions: "rare",
   "target-cpu": "x86-64-v3",

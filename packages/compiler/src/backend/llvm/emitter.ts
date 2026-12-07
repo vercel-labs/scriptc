@@ -656,6 +656,14 @@ export interface LlvmTargetOptions {
   timing?: CompilationTiming;
   /** Exact frontend sources for dev-build locations and variable metadata. */
   debugSources?: ReadonlyMap<string, string>;
+  /** How much a dev build's debug info describes: line tables only (the
+   * default) or local variables and types too. Ignored without
+   * `debugSources`. */
+  debugInfo?: "full" | "line-tables";
+  /** Receives the module's runtime features (moduleRuntimeFeatures), which
+   * the emission computes in one walk. A host that needs the same answer
+   * passes this instead of walking the module again. */
+  runtimeFeaturesOut?: { runtimeFeatures?: RuntimeFeatures };
   /** The name a source location EMITS as (a library profile's
    * `file_prefix_map`): debug info, stack frames and conversion traces use
    * it, while diagnostics keep the path scriptc read. */
@@ -1085,6 +1093,8 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
         if (excluded !== given && process.env["SCRIPTC_EMIT_UNWIND_VERIFY"] === "1")
           verifyRetriedEmission(input, options, excluded, parts);
         writeRepresentationReport(emitter);
+        if (options.runtimeFeaturesOut !== undefined)
+          options.runtimeFeaturesOut.runtimeFeatures = emitter.runtimeFeatures;
         return parts;
       }
     } catch (error) {
@@ -2714,6 +2724,7 @@ export class LlEmitter {
             mod.unions,
             this.nullableUnions.armTypes(),
             options.sourcePathMap,
+            options.debugInfo !== "line-tables",
           );
     this.constantNumericTables = findConstantNumericTables(mod);
     this.staticArrayTables = findStaticArrayTables(mod);

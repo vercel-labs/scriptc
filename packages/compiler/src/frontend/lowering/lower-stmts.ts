@@ -11550,12 +11550,19 @@ function lowerCjsExportStatement(
       }
     }
     const sf = ts.getSourceFileOfNode(cjs.expr);
-    let root: IrGlobal | undefined;
-    for (const stmt of sf.statements.nodes) {
-      const whole = cjsExportAssignmentOf(stmt);
-      if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
-      root = lowerer.globalsByDeclNode.get(whole.expr);
+    let table = lowerer.cjsWholeExportTables.get(sf);
+    if (table === undefined) {
+      let found: ts.BinaryExpression | null = null;
+      for (const stmt of sf.statements.nodes) {
+        const whole = cjsExportAssignmentOf(stmt);
+        if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
+        found = whole.expr;
+      }
+      table = found;
+      lowerer.cjsWholeExportTables.set(sf, table);
     }
+    let root: IrGlobal | undefined;
+    if (table !== null) root = lowerer.globalsByDeclNode.get(table);
     // A module whose whole export a run-time write chooses (a UMD wrapper, or
     // a bundler's `cond && (module.exports = value)`): `module.exports.md = v`
     // mutates the value that write stored, which the module's checked-dynamic
@@ -12632,13 +12639,28 @@ export function lowerExprStatement(
   if (ts.isBinaryExpression(expr)) {
     const opKind = expr.operatorToken.kind;
     // Statement-position comma (`({} = a, [] = a);`, `i++, j++` in a
-    // for-incrementor): both operands run for effect in source order and
-    // both values are discarded — a block of the two statement
-    // lowerings. Chains associate left, so recursion flattens them.
+    // for-incrementor): every operand runs for effect in source order and
+    // every value is discarded — one ordered block of the operand statement
+    // lowerings. Chains associate left, so the operands are one left spine:
+    // walk it iteratively instead of recursing through `expr.left`, whose
+    // frame per operand overflows on the long chains generated JavaScript
+    // contains. Each operand still lowers through this entry, in source
+    // order, so the other operand lowerings are unchanged.
     if (opKind === ts.SyntaxKind.CommaToken) {
+      const operands: ts.Expression[] = [expr.right];
+      let left: ts.Expression = expr.left;
+      for (;;) {
+        while (ts.isParenthesizedExpression(left)) left = left.expression;
+        if (!ts.isBinaryExpression(left) || left.operatorToken.kind !== ts.SyntaxKind.CommaToken)
+          break;
+        operands.push(left.right);
+        left = left.left;
+      }
+      operands.push(left);
+      operands.reverse();
       return {
         kind: "block",
-        body: [lowerExprStatement(lowerer, expr.left), lowerExprStatement(lowerer, expr.right)],
+        body: operands.map((operand) => lowerExprStatement(lowerer, operand)),
         loc: locOf(expr),
       };
     }

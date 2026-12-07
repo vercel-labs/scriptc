@@ -20,6 +20,7 @@ import {
   UNWIND_CHAIN_MIN_VALUES,
 } from "./emitter.js";
 import { INLINE_STR_RELEASES_PER_FUNCTION } from "./shapes.js";
+import { moduleRuntimeFeatures, type RuntimeFeatures } from "../../ir/runtime-features.js";
 
 /** A pending-exception check: the inline active-cell test or a runtime call. */
 const PENDING_CHECK = /@scr_exc_(?:active|pending)\b/;
@@ -952,4 +953,12 @@ test("synchronous bodies load the active exception cell once for all pending che
   const looped = body(emitLlvmModule({ ...moduleFor([spin]), workers: true }, elf), "sc_f_work");
   expect(looped.match(/= load atomic i32, ptr @scr_exc_flag monotonic/g)).toHaveLength(1);
   expect(looped).not.toContain("unordered");
+});
+
+test("emission reports the module's runtime features it computed", () => {
+  const mod = moduleFor([call()]);
+  const out: { runtimeFeatures?: RuntimeFeatures } = {};
+  emitLlvmModuleSource(mod, { runtimeFeaturesOut: out });
+  expect(out.runtimeFeatures).toBeDefined();
+  expect(out.runtimeFeatures).toEqual(moduleRuntimeFeatures(mod));
 });

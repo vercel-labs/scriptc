@@ -547,6 +547,39 @@ export function nodeGlobalObjectOf(lowerer: Lowerer, expr: ts.Expression): strin
   return null;
 }
 
+/** The value the exact Node global-member table answers for `object.member`
+ * without a refusal: a name the object does not have (undefined) and the
+ * cheap exact data members. Null for everything else — a function member,
+ * a value the table only refuses by name, a member whose declaration
+ * describes a value the object itself carries. Callers that must fall
+ * through to the ordinary member read use this; the property path keeps
+ * unloweredGlobalObjectMember, whose refusing function value still models
+ * `typeof` and identity for a member without a value lowering. */
+export function exactGlobalObjectMember(
+  lowerer: Lowerer,
+  object: string,
+  member: string,
+  node: ts.Node,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (object === "process") {
+    // `mainModule` is the entry module in a CommonJS program, a value
+    // native code has no object for: the ordinary read keeps its refusal.
+    if (processMemberNeedsCommonJsMain(member) && !isNodeEsmFile(lowerer.entry, lowerer.program))
+      return null;
+    const exact = exactProcessMember(lowerer, member, node, loc);
+    if (exact !== null) return exact;
+  }
+  if (object === "performance" && member === "timeOrigin")
+    return performanceTimeOrigin(lowerer, loc);
+  const kind = nodeGlobalObjectMemberKind(object, member);
+  if (kind !== null) return null;
+  // A name the global function's census does not list is not absent: the
+  // function inherits Function.prototype's members.
+  if (nodeGlobalKind(object)?.kind === "function") return null;
+  return dynUndefinedExpr(loc);
+}
+
 /** The value of the member `member` of the Node global object `object`
  * ("process", "performance", "console", "crypto", "navigator",
  * "crypto.subtle"), or null when the census does not describe `object`. */

@@ -536,6 +536,10 @@ async function main(args: string[], host: CliHost): Promise<number> {
       fail(`--target-cpu=native needs an x86-64 Linux or macOS build host; name a level instead`);
     targetCpu = level;
   }
+  const debugMode = values["debug"];
+  if (debugMode !== undefined && debugMode !== "full" && debugMode !== "line-tables") {
+    fail(`unknown debug info "${debugMode}" (supported: line-tables, full)\n\n${USAGE}`);
+  }
   const output =
     command === "coverage"
       ? null
@@ -732,6 +736,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(strict ? { strict: true } : {}),
       ...(backend !== undefined ? { backend } : {}),
       ...(optimization !== undefined ? { optimization } : {}),
+      ...(debugMode === undefined ? {} : { debugInfo: debugMode }),
       ...(values.strip ? { strip: true } : {}),
       ...(values.static ? { staticLink: true } : {}),
       ...(windowsSubsystem !== undefined ? { windowsSubsystem } : {}),

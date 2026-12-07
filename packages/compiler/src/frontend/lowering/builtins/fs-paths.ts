@@ -41,7 +41,9 @@ interface FsPathRow {
   readonly untyped?: "validate" | "descriptor";
 }
 
-/** The fs functions whose path parameters accept a URL. */
+/** The fs functions whose path parameters accept a URL: the synchronous
+ * forms and the callback rename (renameSync's spelling of the same two
+ * paths). */
 const FS_URL_PATHS: Readonly<Record<string, FsPathRow>> = {
   accessSync: { paths: [0], pathsFirst: true, untyped: "validate" },
   appendFileSync: { paths: [0], pathsFirst: false, untyped: "descriptor" },
@@ -58,6 +60,7 @@ const FS_URL_PATHS: Readonly<Record<string, FsPathRow>> = {
   readdirSync: { paths: [0], pathsFirst: false, untyped: "validate" },
   realpathSync: { paths: [0], pathsFirst: false },
   "realpathSync.native": { paths: [0], pathsFirst: false, untyped: "validate" },
+  rename: { paths: [0, 1], pathsFirst: true, names: ["oldPath", "newPath"], untyped: "validate" },
   renameSync: {
     paths: [0, 1],
     pathsFirst: true,
@@ -377,6 +380,41 @@ function jsSyncPathParam(
   return { name: row.names?.[at] ?? "path", descriptor: row.untyped === "descriptor" };
 }
 
+/** The parameter name `node` must be null-checked under before a later path
+ * argument is validated while lowering, or null. Node validates the paths in
+ * argument order, and a later untyped path's validation runs as its argument
+ * is lowered, so a statically string path before it must get its null-byte
+ * check first. Null when no later path is validated that way. */
+function earlierStringPathName(lowerer: Lowerer, node: ts.Expression): string | null {
+  if (!isJsSourceFile(ts.getSourceFileOfNode(node))) return null;
+  if (lowerer.mapTypeOf(lowerer.typeOf(node))?.kind !== "string") return null;
+  const call = node.parent;
+  if (!ts.isCallExpression(call)) return null;
+  const callee = call.expression;
+  const builtin = ts.isIdentifier(callee)
+    ? lowerer.builtinImportOf(callee)
+    : ts.isPropertyAccessExpression(callee)
+      ? lowerer.builtinMemberOf(callee)
+      : null;
+  if (builtin?.module !== "fs") return null;
+  const row = FS_URL_PATHS[builtin.member];
+  const index = call.arguments.nodes.indexOf(node);
+  if (row === undefined || index < 0 || !row.paths.includes(index)) return null;
+  for (const i of row.paths) {
+    if (i <= index || call.arguments.nodes[i] === undefined) continue;
+    const later = call.arguments.nodes[i]!;
+    if (isUrlArgument(lowerer, later)) continue;
+    const type = lowerer.mapTypeOf(lowerer.typeOf(later));
+    if (
+      type != null &&
+      type.kind !== "string" &&
+      (type.kind === "dyn" || lowerer.dynConvertible(type))
+    )
+      return row.names?.[index] ?? "path";
+  }
+  return null;
+}
+
 /** An untyped path of a synchronous fs function in a JavaScript source, as
  * its string: `dyn.validateFsPath` answers the path of a string, a URL or a
  * Uint8Array and throws Node's ERR_INVALID_ARG_TYPE under the parameter's
@@ -426,6 +464,30 @@ export function lowerFsPath(lowerer: Lowerer, node: ts.Expression): IrExpr {
     return { kind: "dynCheck", value: varRef(plan.local, DYN, loc), type: STRING, loc };
   if (!isUrlArgument(lowerer, node)) {
     const value = jsUntypedFsPath(lowerer, node) ?? lowerer.lowerExprExpecting(node, STRING);
+    const check = plan === undefined ? earlierStringPathName(lowerer, node) : null;
+    if (check !== null) {
+      const slot = lowerer.declareHiddenLocal("%fsPath", STRING);
+      return {
+        kind: "seqExpr",
+        stmts: [
+          { kind: "varDecl", localId: slot.id, init: value, loc },
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "fs.checkPath",
+              args: [varRef(slot.id, STRING, loc), strLit(check, loc)],
+              type: VOID,
+              loc,
+            },
+            loc,
+          },
+        ],
+        result: varRef(slot.id, STRING, loc),
+        type: STRING,
+        loc,
+      };
+    }
     if (plan?.kind !== "save") return value;
     const slot = lowerer.declareHiddenLocal("%fsPath", STRING);
     plan.local = slot.id;

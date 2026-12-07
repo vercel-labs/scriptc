@@ -4427,8 +4427,12 @@ void scr_process_dyn_remove_everything(void) {
  * 'exit' and 'beforeExit' registries stay native (they own the signal
  * dispositions and the exit sequence; island listeners sit in them as ids),
  * so those names keep the runtime path and the id slots are filled from
- * Node's own listener list. Every other name — and every name at all for
- * the no-argument removal — is answered by Node after the hand-off. */
+ * Node's own listener list. The channel's 'message' and 'disconnect'
+ * listeners are not moved either: the compiled program's registrations stay
+ * in the runtime's channel registry, while island code registers on Node's
+ * `process`, so introspection combines the two and a removal clears both.
+ * Every other name — and every name at all for the no-argument removal — is
+ * answered by Node after the hand-off. */
 static bool scr_process_ipc_event(const ScrStr *name) {
   size_t len = strlen("message");
   if (name->len == len && memcmp(name->data, "message", len) == 0) return true;
@@ -4491,55 +4495,81 @@ static void scr_process_fill_island_listeners(ScrStr *name, ScrDyn *list) {
   }
   scr_dyn_release(island);
 }
+
+/* Appends Node's listeners for `name` to `out`. The hand-off leaves the
+ * families Node raises on Node's `process`; the channel's 'message' and
+ * 'disconnect' registries stay native, so island registrations for those
+ * events are on Node's side and are added beside the compiled program's. */
+static void scr_process_island_append(ScrStr *name, ScrDyn *out) {
+  if (out == NULL || out->kind != SCR_DYN_ARR) return;
+  ScrDyn *island = scr_ni_process_listeners(name);
+  if (island == NULL) return;
+  size_t length = scr_process_island_length(island);
+  for (size_t i = 0; i < length; i++) {
+    ScrDyn *value = scr_process_island_at(island, i);
+    if (value == NULL) break;
+    scr_dyn_arr_push(out, value);
+  }
+  scr_dyn_release(island);
+}
 #endif
 
 double scr_process_listener_count(ScrStr *name) {
   if (name == NULL) return 0;
+  bool ipc = scr_process_ipc_event(name);
+  double count = 0;
+  if (ipc && scr_process_ipc_listener_hooks != NULL)
+    count = scr_process_ipc_listener_hooks->listener_count(name);
 #ifdef SCR_NODE_ISLANDS
+  // The channel's registries stay native after the hand-off while island
+  // listeners for the same events sit on Node's process: count both.
   if (scr_pe_node && !scr_process_native_event(name))
-    return scr_ni_process_listener_count(name);
+    return ipc ? count + scr_ni_process_listener_count(name)
+               : scr_ni_process_listener_count(name);
 #endif
-  if (scr_process_ipc_event(name))
-    return scr_process_ipc_listener_hooks != NULL
-               ? scr_process_ipc_listener_hooks->listener_count(name)
-               : 0;
+  if (ipc) return count;
   if (scr_process_dyn_family(name)) return scr_process_dyn_listener_count(name);
   return scr_process_events_listener_count(name);
 }
 
 ScrDyn *scr_process_listeners(ScrStr *name) {
   if (name == NULL) return scr_dyn_new_arr();
+  bool ipc = scr_process_ipc_event(name);
+  ScrDyn *list = NULL;
+  if (ipc)
+    list = scr_process_ipc_listener_hooks != NULL
+               ? scr_process_ipc_listener_hooks->listeners(name)
+               : scr_dyn_new_arr();
 #ifdef SCR_NODE_ISLANDS
-  if (scr_pe_node && !scr_process_native_event(name))
-    return scr_ni_process_listeners(name);
-#endif
-  if (scr_process_ipc_event(name)) {
-    if (scr_process_ipc_listener_hooks != NULL)
-      return scr_process_ipc_listener_hooks->listeners(name);
-    return scr_dyn_new_arr();
+  if (scr_pe_node && !scr_process_native_event(name)) {
+    if (!ipc) return scr_ni_process_listeners(name);
+    scr_process_island_append(name, list);
+    return list;
   }
-  if (scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
-  ScrDyn *list = scr_process_events_listeners(name);
-#ifdef SCR_NODE_ISLANDS
-  if (scr_pe_node) scr_process_fill_island_listeners(name, list);
 #endif
-  return list;
+  if (ipc) return list;
+  if (scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
+  ScrDyn *events = scr_process_events_listeners(name);
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node) scr_process_fill_island_listeners(name, events);
+#endif
+  return events;
 }
 
 void scr_process_remove_all_listeners(ScrStr *name) {
   if (name == NULL) return;
+  bool ipc = scr_process_ipc_event(name);
 #ifdef SCR_NODE_ISLANDS
-  // The events Node already owns: removing them there is the whole job.
-  if (scr_pe_node && !scr_process_native_event(name)) {
+  if (scr_pe_node) {
+    // Node's side first: its removals drop the native ids island
+    // registrations hold. Every event Node owns is then cleared; the
+    // channel's two events also have listeners in the native registry (the
+    // compiled program's registrations stay there), so they fall through.
     scr_ni_process_remove_all_listeners(name);
-    return;
+    if (!ipc && !scr_process_native_event(name)) return;
   }
-  // A native registry also knows island entries, whose functions live in
-  // Node: clear Node's side first (its removals drop the native ids), then
-  // the program's own native listeners.
-  if (scr_pe_node) scr_ni_process_remove_all_listeners(name);
 #endif
-  if (scr_process_ipc_event(name)) {
+  if (ipc) {
     if (scr_process_ipc_listener_hooks != NULL)
       scr_process_ipc_listener_hooks->remove_all(name);
     return;

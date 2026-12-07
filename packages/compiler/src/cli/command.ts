@@ -270,9 +270,15 @@ async function main(args: string[], host: CliHost): Promise<number> {
     }
     if (firstUnacceptedOption("build-lib", values) !== undefined) {
       fail(
-        "scriptc build --lib takes no --backend/--emit/--print/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
+        "scriptc build --lib takes no --backend/--emit/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
       );
     }
+    if (values.print !== undefined && values.print !== "diagnostics") {
+      fail(
+        `unknown print kind "${values.print}" for a library build (supported: diagnostics)\n\n${USAGE}`,
+      );
+    }
+    const printDiagnostics = values.print === "diagnostics";
     const profilePath = resolve(profileArg);
     const libOutDir = values.out
       ? dirname(resolve(values.out))
@@ -285,6 +291,20 @@ async function main(args: string[], host: CliHost): Promise<number> {
       sanitize: values.sanitize,
     });
     if (!result.ok) {
+      if (printDiagnostics) {
+        // Keep stdout pure JSON for tooling, as executable builds do. The
+        // profile names the invocation; every diagnostic keeps the span of
+        // the source file it reports.
+        const envelope = buildEnvelope({
+          compilerVersion: host.version(),
+          entry: profilePath,
+          ok: false,
+          diagnostics: result.diagnostics,
+          sourceTexts: result.sourceTexts,
+        });
+        process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+        return 1;
+      }
       const color = process.stderr.isTTY ?? false;
       process.stderr.write(
         renderDiagnostics(result.diagnostics, result.sourceTexts, { color }) + "\n",
@@ -294,6 +314,18 @@ async function main(args: string[], host: CliHost): Promise<number> {
       return 1;
     }
     if (!values["keep-llvm"]) rmSync(result.llvmPath, { force: true });
+    if (printDiagnostics) {
+      const envelope = buildEnvelope({
+        compilerVersion: host.version(),
+        entry: profilePath,
+        ok: true,
+        artifact: result.archivePath,
+        ...(result.sidecarPath === undefined ? {} : { sidecar: result.sidecarPath }),
+        diagnostics: [],
+      });
+      process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+      return 0;
+    }
     process.stdout.write(`${result.archivePath}\n`);
     // The contract sidecar rides the same invocation when the profile
     // declares one — name it so the embedder's tooling knows where to look.

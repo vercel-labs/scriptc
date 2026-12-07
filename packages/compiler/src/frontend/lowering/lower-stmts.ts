@@ -8765,6 +8765,18 @@ export function lowerVarDecl(
     }
     if (type.kind === "void") lowerer.badType(decl.name, lowerer.typeOf(decl.name));
     const local = lowerer.declareLocal(decl.name, decl.name.text, type, isLet);
+    if (
+      type.kind === "union" &&
+      lowerer.armTag(type.unionId, UNDEFINED_T) >= 0 &&
+      !isUnitType(lowerer.stripUndefinedArm(type))
+    ) {
+      // The declaration admits undefined beside other arms: reads keep the
+      // stored value (a missing read may fill it) instead of re-tagging it
+      // to a checker-narrowed arm.
+      const root = lowerer.runtimeOptionalRootOf(local);
+      lowerer.runtimeOptionalLocals.add(root);
+      lowerer.runtimeOptionalStorageLocals.add(root);
+    }
     if (earlyRead) noteEarlyReadVar(lowerer, declSymbol, local);
     // tsc's definite-assignment analysis never guards `any` reads, so
     // uninitialized checked-value bindings must hold native undefined.
@@ -9527,6 +9539,30 @@ export function lowerVarDecl(
         lowerer.jsWidenedBindings.add(declSymbol);
         lowerer.runtimeOptionalBindingTypes.set(declSymbol, DYN);
       }
+    }
+  }
+  // A non-null asserted dictionary read may still hold undefined at run
+  // time (`const value = record[key]!`). An unannotated binding keeps the
+  // read's undefined-bearing union, so `typeof`, string conversion and
+  // arithmetic observe the missing key as Node does; coercing it to the
+  // checker's number would trap on the undefined a lying assertion left.
+  if (
+    decl.type === undefined &&
+    init.type.kind === "union" &&
+    lowerer.armTag(init.type.unionId, UNDEFINED_T) >= 0
+  ) {
+    let asserted: ts.Expression = decl.initializer;
+    while (ts.isParenthesizedExpression(asserted)) asserted = asserted.expression;
+    if (ts.isNonNullExpression(asserted)) {
+      let read: ts.Expression = asserted.expression;
+      while (ts.isParenthesizedExpression(read)) read = read.expression;
+      if (
+        ts.isElementAccessExpression(read) &&
+        lowerer.checker
+          .getIndexInfosOfType(lowerer.typeOf(read.expression))
+          .some((info) => (info.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.String)) !== 0)
+      )
+        settledType = init.type;
     }
   }
   // Slot coercion: `const r: A | B = bValue;` wraps implicitly; width

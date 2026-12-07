@@ -13,6 +13,7 @@ import {
 } from "../undefined-index.js";
 import { callableBox, isCallableTableValue } from "../callable-properties.js";
 import { type Lowerer, jsFuncNameOf, neverTaintedJsType } from "../lowerer.js";
+import { convertingUseOf } from "../lower-exprs.js";
 import {
   BOOL,
   DYN,
@@ -233,11 +234,12 @@ function declaredMemberRead(
  * Proxy-backed interface, say) answers a missing key with undefined, so the
  * read keeps the value type armed with undefined instead of forcing the
  * checker's present-key type (which would throw for a missing index). */
-function receiverIndexValueType(lowerer: Lowerer, receiver: ts.Expression): IrType | null {
-  const infos = lowerer.checker.getIndexInfosOfType(lowerer.typeOf(receiver));
-  const info = infos.find(
-    (entry) => (entry.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.String)) !== 0,
-  );
+function receiverIndexValueType(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  key: ts.Expression,
+): IrType | null {
+  const info = lowerer.indexSignatureForRead(lowerer.typeOf(receiver), key);
   return info === undefined ? null : lowerer.mapTypeOf(info.type);
 }
 
@@ -1232,8 +1234,22 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         if (declared !== null) return declared;
         // An interface with an index signature answers a missing key with
         // undefined; keep the value type armed with undefined, as a class
-        // instance's checked-dynamic view does.
-        const indexValue = receiverIndexValueType(lowerer, expr.expression);
+        // instance's checked-dynamic view does. A non-null assertion is the
+        // explicit proven-present form (`record[key]!`): `!` performs no
+        // check, so a numeric consumer coerces the direct read (ToNumber
+        // answers NaN for undefined, as Node computes), while a use that
+        // lets the value escape keeps the index value's undefined arm.
+        const assertion =
+          ts.isNonNullExpression(expr.parent) && expr.parent.expression === expr
+            ? expr.parent
+            : null;
+        if (assertion !== null && convertingUseOf(lowerer, assertion) === "number")
+          return lowerer.maybeNarrow(read, expr);
+        const indexValue = receiverIndexValueType(
+          lowerer,
+          expr.expression,
+          expr.argumentExpression,
+        );
         const optional = indexValue !== null ? lowerer.withUndefinedArmOf(indexValue) : null;
         return optional !== null
           ? lowerer.coerceInto(expr, read, optional)

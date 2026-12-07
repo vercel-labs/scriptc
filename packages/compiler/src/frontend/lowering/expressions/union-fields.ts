@@ -205,13 +205,24 @@ export function lowerUnionFieldRead(
     // into one representable union of the distinct field types, read each
     // tag's slot and retag the answer into that union (Atomics.waitAsync's
     // `value`: the immediate string beside the promise arm).
-    const distinct: IrType[] = [];
-    for (const field of fields)
-      if (!distinct.some((t) => typeEquals(t, field.type))) distinct.push(field.type);
-    if (distinct.length < 2) return null;
+    // Union arms are flat: a field that is itself a union contributes its
+    // arms, not a nested union.
+    const parts: IrType[] = [];
+    const add = (t: IrType): void => {
+      if (t.kind === "union") {
+        const nested = lowerer.unions.get(t.unionId);
+        if (nested !== undefined) {
+          for (const arm of nested.arms) add(arm);
+          return;
+        }
+      }
+      if (!parts.some((p) => typeEquals(p, t))) parts.push(t);
+    };
+    for (const field of fields) add(field.type);
+    if (parts.length < 2) return null;
     const joined: IrType = {
       kind: "union",
-      unionId: lowerer.unions.intern(sortArms(distinct)),
+      unionId: lowerer.unions.intern(sortArms(parts)),
     };
     const converts = fields.every((field, tag) => {
       const probe = unionFieldRead(unionId, tag, receiver, field, name, loc);

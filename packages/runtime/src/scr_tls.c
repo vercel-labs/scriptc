@@ -1844,23 +1844,58 @@ static const uint16_t SCR_TLS_GROUPS_L5[] = {
   0,
 };
 
+/* The handshake signature algorithms a level offers, written as the TLS 1.2
+ * HashAlgorithm/SignatureAlgorithm pairs (the same codes are the TLS 1.3
+ * schemes for the algorithms both versions share). The 192-bit floor of
+ * level 4 keeps SHA-384/SHA-512 algorithms and Ed448; the 256-bit floor of
+ * level 5 keeps only SHA-512. Levels 3 and below leave the engine defaults,
+ * whose SHA-256 algorithms are still above OpenSSL's 128-bit floor. */
+static const uint16_t SCR_TLS_SIG_ALGS_L4[] = {
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA384,
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA512,
+  MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA384,
+  MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA512,
+  MBEDTLS_TLS1_3_SIG_ECDSA_SECP384R1_SHA384,
+  MBEDTLS_TLS1_3_SIG_ECDSA_SECP521R1_SHA512,
+  MBEDTLS_TLS1_3_SIG_ED448,
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_PSS_SHA384,
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_PSS_SHA512,
+  0,
+};
+static const uint16_t SCR_TLS_SIG_ALGS_L5[] = {
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA512,
+  MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA512,
+  MBEDTLS_TLS1_3_SIG_ECDSA_SECP521R1_SHA512,
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_PSS_SHA512,
+  0,
+};
+
 /* Test entry for packages/runtime/src/scr_tls_cipher_list.test.c: the
- * certificate profile and named groups an @SECLEVEL request installs. */
+ * certificate profile, named groups and handshake signature algorithms an
+ * @SECLEVEL request installs. */
 void scr_tls_level_policy_test(int level, mbedtls_x509_crt_profile *profile,
-                               const uint16_t **groups) {
+                               const uint16_t **groups, const uint16_t **sig_algs) {
   scr_tls_profile_for_level(level, profile);
   *groups = level >= 5 ? SCR_TLS_GROUPS_L5 : level == 4 ? SCR_TLS_GROUPS_L4
             : level == 3 ? SCR_TLS_GROUPS_L3
                          : NULL;
+  *sig_algs = level >= 5 ? SCR_TLS_SIG_ALGS_L5 : level == 4 ? SCR_TLS_SIG_ALGS_L4
+                                                                 : NULL;
 }
 
 static void scr_tls_apply_level(ScrTlsCli *c, int level) {
   if (level < 0) return;
   scr_tls_profile_for_level(level, &c->cert_profile);
   mbedtls_ssl_conf_cert_profile(&c->conf, &c->cert_profile);
-  if (level >= 5) mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L5);
-  else if (level == 4) mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L4);
-  else if (level == 3) mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L3);
+  if (level >= 5) {
+    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L5);
+    mbedtls_ssl_conf_sig_algs(&c->conf, SCR_TLS_SIG_ALGS_L5);
+  } else if (level == 4) {
+    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L4);
+    mbedtls_ssl_conf_sig_algs(&c->conf, SCR_TLS_SIG_ALGS_L4);
+  } else if (level == 3) {
+    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L3);
+  }
 }
 
 /* tls.connect's `ciphers`: its TLS_ tokens reach the TLS 1.3 setter and the

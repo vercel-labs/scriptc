@@ -150,6 +150,11 @@ test.skipIf(
           p256: 0,
           p384: 0,
           p521: 0,
+          sigInstalled: 0,
+          sig256: 1,
+          sig384: 1,
+          ed25519: 1,
+          ed448: 1,
         },
         {
           level: 1,
@@ -162,6 +167,11 @@ test.skipIf(
           p256: 0,
           p384: 0,
           p521: 0,
+          sigInstalled: 0,
+          sig256: 1,
+          sig384: 1,
+          ed25519: 1,
+          ed448: 1,
         },
         {
           level: 2,
@@ -174,6 +184,11 @@ test.skipIf(
           p256: 0,
           p384: 0,
           p521: 0,
+          sigInstalled: 0,
+          sig256: 1,
+          sig384: 1,
+          ed25519: 1,
+          ed448: 1,
         },
         {
           level: 3,
@@ -186,6 +201,11 @@ test.skipIf(
           p256: 1,
           p384: 1,
           p521: 1,
+          sigInstalled: 0,
+          sig256: 1,
+          sig384: 1,
+          ed25519: 1,
+          ed448: 1,
         },
         {
           level: 4,
@@ -198,6 +218,11 @@ test.skipIf(
           p256: 0,
           p384: 1,
           p521: 1,
+          sigInstalled: 1,
+          sig256: 0,
+          sig384: 1,
+          ed25519: 0,
+          ed448: 1,
         },
         {
           level: 5,
@@ -210,6 +235,11 @@ test.skipIf(
           p256: 0,
           p384: 0,
           p521: 1,
+          sigInstalled: 1,
+          sig256: 0,
+          sig384: 0,
+          ed25519: 0,
+          ed448: 0,
         },
       ];
       for (const policy of policies) {
@@ -226,6 +256,14 @@ test.skipIf(
           ["secp521r1", "p521"],
         ] as const)
           expect(value(`group ${group}`), `level ${policy.level} ${group}`).toBe(policy[key]);
+        /* OpenSSL's signature-algorithm floor: level 4 drops SHA-256 and
+         * Ed25519 (128-bit) and keeps Ed448 (224-bit); level 5 keeps only
+         * the 256-bit SHA-512 algorithms. */
+        expect(value("sig installed"), `level ${policy.level} installed`).toBe(policy.sigInstalled);
+        expect(value("sig rsa_pkcs1_sha256"), `level ${policy.level} sha256`).toBe(policy.sig256);
+        expect(value("sig rsa_pkcs1_sha384"), `level ${policy.level} sha384`).toBe(policy.sig384);
+        expect(value("sig ed25519"), `level ${policy.level} ed25519`).toBe(policy.ed25519);
+        expect(value("sig ed448"), `level ${policy.level} ed448`).toBe(policy.ed448);
       }
     } finally {
       await rm(dir, { recursive: true, force: true });

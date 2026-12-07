@@ -34,7 +34,7 @@ const mbedtls_x509_crt_profile mbedtls_x509_crt_profile_default = {
 
 bool scr_tls_cipher_list_test(const char *text, size_t len, int **ids, size_t *n, int *level);
 void scr_tls_level_policy_test(int level, mbedtls_x509_crt_profile *profile,
-                               const uint16_t **groups);
+                               const uint16_t **groups, const uint16_t **sig_algs);
 
 static const struct {
   int id;
@@ -63,13 +63,41 @@ static bool has_group(const uint16_t *groups, uint16_t id) {
     if (groups[i] == id) return true;
   return false;
 }
+/* No installed list leaves the engine defaults, which carry the SHA-256
+ * algorithms this probe asks about. */
+static bool has_sig(const uint16_t *sig_algs, uint16_t id) {
+  if (sig_algs == NULL) return true;
+  for (size_t i = 0; sig_algs[i] != 0; i++)
+    if (sig_algs[i] == id) return true;
+  return false;
+}
 
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
   if (strcmp(argv[1], "--policy") == 0 && argc >= 3) {
     mbedtls_x509_crt_profile profile;
     const uint16_t *groups = NULL;
-    scr_tls_level_policy_test(atoi(argv[2]), &profile, &groups);
+    const uint16_t *sig_algs = NULL;
+    scr_tls_level_policy_test(atoi(argv[2]), &profile, &groups, &sig_algs);
+    printf("sig installed %d\n", sig_algs != NULL);
+    printf("sig rsa_pkcs1_sha256 %d\n",
+           has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA256));
+    printf("sig rsa_pkcs1_sha384 %d\n",
+           has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA384));
+    printf("sig rsa_pkcs1_sha512 %d\n",
+           has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA512));
+    printf("sig ecdsa_secp256r1_sha256 %d\n",
+           has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_ECDSA_SECP256R1_SHA256));
+    printf("sig ecdsa_secp384r1_sha384 %d\n",
+           has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_ECDSA_SECP384R1_SHA384));
+    printf("sig ecdsa_secp521r1_sha512 %d\n",
+           has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_ECDSA_SECP521R1_SHA512));
+    printf("sig ed25519 %d\n", has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_ED25519));
+    printf("sig ed448 %d\n", has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_ED448));
+    printf("sig rsa_pss_rsae_sha384 %d\n",
+           has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA384));
+    printf("sig rsa_pss_rsae_sha512 %d\n",
+           has_sig(sig_algs, MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA512));
     printf("rsa_min %u\n", (unsigned)profile.rsa_min_bitlen);
     printf("md sha1 %d\n", has_md(profile.allowed_mds, MBEDTLS_MD_SHA1));
     printf("md sha256 %d\n", has_md(profile.allowed_mds, MBEDTLS_MD_SHA256));

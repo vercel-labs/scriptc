@@ -1835,6 +1835,13 @@ export interface IrClassDef {
    * RUNTIME_ERROR_CLASSES). User subclasses are ordinary emitted classes
    * whose layout prefix embeds ScrError's fields. */
   runtime?: true;
+  /** A constructor in this class's hierarchy can answer an instance of
+   * another class in it (a structural return the checker accepts), so a
+   * value statically typed as any class of the hierarchy may not hold that
+   * exact class. Teardown does not call a static class's direct destructor
+   * for such a type: the release dispatches through the instance's own
+   * class. */
+  nonExact?: true;
   /** A class declared `extends Array`: its instances are arrays of this
    * element type. The struct begins with the runtime's array header (the
    * reference count is the array's, field 0) and the class's fields follow

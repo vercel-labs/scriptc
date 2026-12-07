@@ -12,6 +12,7 @@ class ErrorView extends Error {
 const original = new Error("original");
 const view = new ErrorView(original);
 console.log(view === original, view instanceof ErrorView, view instanceof Error, view.message);
+console.log(view.constructor === Error, view.constructor === ErrorView, view.constructor.name);
 
 class Base {
   value: number;
@@ -29,6 +30,7 @@ class Empty extends Base {
 const base = new Base(7);
 const empty = new Empty(base);
 console.log(empty === base, empty instanceof Empty, empty.value);
+console.log(empty.constructor === Base, empty.constructor === Empty, empty.constructor.name);
 
 class TypeErrorView extends TypeError {
   constructor(error: TypeError) {
@@ -39,3 +41,8 @@ class TypeErrorView extends TypeError {
 const typeError = new TypeError("bad");
 const typeView = new TypeErrorView(typeError);
 console.log(typeView === typeError, typeView instanceof TypeError, typeView instanceof TypeErrorView);
+console.log(
+  typeView.constructor === TypeError,
+  typeView.constructor === TypeErrorView,
+  typeView.constructor.name,
+);

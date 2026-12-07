@@ -249,24 +249,45 @@ function ownReturns(body: ts.Node): ts.ReturnStatement[] {
   return out;
 }
 
-/** Whether every class from `info` up to (excluding) `ancestor` adds nothing
- * to the runtime representation: no fields, methods, accessors, generic
- * methods or refused member slots, and no array representation. A value of
- * the ancestor class then has the descendant's full layout, so the
- * construction can answer it through the descendant's static type. */
-function inheritsRepresentationFrom(info: ClassInfo, ancestor: string): boolean {
-  for (let c: ClassInfo | null = info; c !== null; c = c.base) {
-    if (c.def.name === ancestor) return true;
-    if (
-      c.fieldOrder.length > 0 ||
-      c.methods.size > 0 ||
-      (c.genericMethods?.size ?? 0) > 0 ||
-      (c.refusedMembers?.size ?? 0) > 0 ||
-      c.def.arrayElem !== undefined
-    )
-      return false;
+/** Whether `info` adds nothing to its base's runtime representation: no
+ * fields, methods, accessors, generic methods or refused member slots, and
+ * no array representation. A value of a class sharing the base then has
+ * `info`'s full layout as a prefix, so the construction can answer it
+ * through `info`'s static type. */
+function addsNoRepresentation(info: ClassInfo): boolean {
+  return (
+    info.fieldOrder.length === 0 &&
+    info.methods.size === 0 &&
+    (info.genericMethods?.size ?? 0) === 0 &&
+    (info.refusedMembers?.size ?? 0) === 0 &&
+    info.def.arrayElem === undefined
+  );
+}
+
+/** Whether a value of `mapped` can be read through `info`'s static type: it
+ * shares `info`'s base (an ancestor, a sibling, or a descendant through
+ * `info`) and `info` adds no layout of its own. */
+function layoutCompatibleReturn(lowerer: Lowerer, info: ClassInfo, mapped: IrType | null): boolean {
+  if (mapped?.kind !== "object" || mapped.className === info.def.name) return false;
+  if (info.base === null || !addsNoRepresentation(info)) return false;
+  for (let c = lowerer.classes.get(mapped.className) ?? null; c !== null; c = c.base) {
+    if (c.def.name === info.base.def.name) return true;
   }
   return false;
+}
+
+/** Marks every class of `info`'s hierarchy non-exact: a value typed as any
+ * of them may hold another class's instance, so teardown must dispatch
+ * through the object's own class instead of calling the static type's
+ * direct destructor. */
+function markHierarchyNonExact(info: ClassInfo): void {
+  let root = info;
+  while (root.base !== null) root = root.base;
+  const visit = (c: ClassInfo): void => {
+    c.def.nonExact = true;
+    for (const sub of c.subclasses) visit(sub);
+  };
+  visit(root);
 }
 
 export function constructorReturnPlan(
@@ -310,10 +331,8 @@ export function constructorReturnPlan(
         info.localClass === undefined &&
         !isJsSourceFile(ts.getSourceFileOfNode(ctor)) &&
         !insideFinallyTry(stmt, ctor) &&
-        mapped?.kind === "object" &&
-        mapped.className !== info.def.name &&
-        lowerer.isSubclassOf(info.def.name, mapped.className) &&
-        inheritsRepresentationFrom(info, mapped.className);
+        layoutCompatibleReturn(lowerer, info, mapped);
+      if (downcast) markHierarchyNonExact(info);
       returns.set(
         stmt,
         instance ? "instance" : downcast ? "downcast" : shape === "always" ? "object" : "mixed",

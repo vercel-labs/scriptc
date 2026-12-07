@@ -1386,7 +1386,7 @@ export function emitDynamicExpr(
       B.line(`${kp} = getelementptr inbounds %ScrCaught, ptr ${c.name}, i64 0, i32 1`);
       B.line(`${k} = load i32, ptr ${kp}`);
       B.line(
-        `${t} = icmp ${e.negated === true ? "ne" : "eq"} i32 ${k}, ${tag} ; typeof e === "${e.test}"`,
+        `${t} = icmp ${e.negated === true ? "ne" : "eq"} i32 ${k}, ${tag} ; typeof e === "${llvmCommentText(e.test)}"`,
       );
       return { name: t, type: e.type };
     }

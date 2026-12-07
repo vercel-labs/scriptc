@@ -286,7 +286,7 @@ export class LlWalkers {
     }
     B.terminate("ret void");
     this.defs.push(
-      `define internal void @${name}(ptr %b, ${this.valTy(t)} %v) ${FN_ATTRS} { ; stringify ${key}`,
+      `define internal void @${name}(ptr %b, ${this.valTy(t)} %v) ${FN_ATTRS} { ; stringify ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -605,7 +605,7 @@ export class LlWalkers {
     B.startBlock(lSkip);
     B.terminate("ret i1 false");
     this.defs.push(
-      `define internal zeroext i1 @${name}(ptr %b, ptr %v, ${this.S} %i, i1 zeroext %first) ${FN_ATTRS} { ; kept-source fields of ${shapeId}`,
+      `define internal zeroext i1 @${name}(ptr %b, ptr %v, ${this.S} %i, i1 zeroext %first) ${FN_ATTRS} { ; kept-source fields of ${llvmCommentText(shapeId)}`,
       B.render(),
       `}`,
       ``,
@@ -1155,7 +1155,7 @@ export class LlWalkers {
     B.line(`${r} = call ptr @scr_jb_finish(ptr ${buf})`);
     B.terminate(`ret ptr ${r}`);
     this.defs.push(
-      `define internal ptr @${name}(ptr %a, ptr %sep) ${FN_ATTRS} { ; Array#join over ${unionId}: nullish arms print empty`,
+      `define internal ptr @${name}(ptr %a, ptr %sep) ${FN_ATTRS} { ; Array#join over ${llvmCommentText(unionId)}: nullish arms print empty`,
       B.render(),
       `}`,
       ``,

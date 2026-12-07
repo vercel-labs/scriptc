@@ -224,8 +224,8 @@ export function sizeToDouble(sizeType: string): "uitofp" | "sitofp" {
   return sizeType === "i32" ? "uitofp" : "sitofp";
 }
 
-export function llvmCommentText(text: string): string {
-  return commentText(text);
+export function llvmCommentText(text: string | number): string {
+  return commentText(String(text));
 }
 
 export function ffiNativeTypeLl(

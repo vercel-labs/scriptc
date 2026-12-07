@@ -941,7 +941,7 @@ export function emitCallExpr(
         const capp = B.tmp();
         B.line(`${caps} = getelementptr inbounds %ScrClosure, ptr ${c}, i64 1 ; caps`);
         B.line(
-          `${capp} = getelementptr inbounds ptr, ptr ${caps}, ${host.sizeType} ${index} ; caps[${index}]`,
+          `${capp} = getelementptr inbounds ptr, ptr ${caps}, ${host.sizeType} ${index} ; caps[${llvmCommentText(index)}]`,
         );
         B.line(`store ptr ${retained}, ptr ${capp}`);
         if (i === 0 && e.adapts === true && target.captures?.[0]?.type.kind === "dyn") {

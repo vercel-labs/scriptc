@@ -2935,7 +2935,11 @@ export function emitLibDefs(
       libFeatures.weakCollections === true ||
       libDynConstructorAny);
   const autoReset = lib.resultResetSymbol === null;
-  const out: string[] = [``, `; ── library-mode entries (profile: ${lib.profileName}) ──`, ``];
+  const out: string[] = [
+    ``,
+    `; ── library-mode entries (profile: ${llvmCommentText(lib.profileName)}) ──`,
+    ``,
+  ];
   // Every entry's prologue records its external symbol in the funnel's
   // current-entry slot (structured trap-teaching field 2); the symbols
   // live as internal constants, one per entry.
@@ -3068,7 +3072,7 @@ export function emitLibDefs(
     lib.callbacks.forEach((cb, i) => {
       const next = i + 1 < lib.callbacks!.length ? `try${i + 1}` : "miss";
       out.push(
-        `try${i}: ; channel '${cb.name}'`,
+        `try${i}: ; channel '${llvmCommentText(cb.name)}'`,
         `  %cmp${i} = call i32 @strcmp(ptr %name, ptr @sc_lib_cb_name_${cb.slot})`,
         `  %eq${i} = icmp eq i32 %cmp${i}, 0`,
         `  br i1 %eq${i}, label %set${i}, label %${next}`,
@@ -3285,7 +3289,7 @@ export function emitLibDefs(
         break;
     }
     out.push(
-      `define ${retType} @${e.symbol}(${params.join(", ")}) ${FN_ATTRS} { ; library export ${e.fnName}`,
+      `define ${retType} @${e.symbol}(${params.join(", ")}) ${FN_ATTRS} { ; library export ${llvmCommentText(e.fnName)}`,
       `entry:`,
       ...body,
       `}`,

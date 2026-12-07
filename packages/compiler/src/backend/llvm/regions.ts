@@ -433,7 +433,7 @@ export class LifetimeRegions {
       const walk = `@${mangleRecordStruct(shape.id)}.rwalk`;
       out.push(
         ...this.reportBody(
-          `define internal void ${walk}(ptr %o, ptr %w) ${FN_ATTRS} { ; region walk record ${shape.id}`,
+          `define internal void ${walk}(ptr %o, ptr %w) ${FN_ATTRS} { ; region walk record ${llvmCommentText(shape.id)}`,
           mangleRecordStruct(shape.id),
           rcMembers(shape, this.host.inlineUnions, this.host.nullableUnions.fieldBase(shape.id)),
         ),

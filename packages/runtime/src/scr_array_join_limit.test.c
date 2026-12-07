@@ -69,6 +69,14 @@ int main(void) {
   check_range("typed join over", scr_arr_join_str(typed_over, sep));
   scr_arr_release(typed_over);
 
+  /* A sparse array long enough that the separators alone pass the runtime's
+   * byte capacity: the preallocation must not trap before the length guard
+   * reports Node's RangeError. */
+  ScrArr *sparse = scr_arr_new(SCR_ELEM_STR, 0);
+  scr_arr_set_len(sparse, 3000000000.0);
+  check_range("sparse join over", scr_arr_join(sparse, sep));
+  scr_arr_release(sparse);
+
   /* 30 + 1 + 30 units fit (61) although the pieces' 121 bytes do not. */
   ScrArr *astral_fits = join_parts(2, astral);
   check_fits("typed join counts units", scr_arr_join_str(astral_fits, sep), 121);

@@ -6355,6 +6355,14 @@ bool scr_arr_sort_dense(ScrArr *a, ScrClosure *f, uint32_t arity, bool owned, in
 
 ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
   size_t cap = 64;
+  /* The separators alone can pass Node's maximum string length. A sparse
+   * array's result would be preallocated below first (its byte capacity can
+   * exceed the string cap and trap), so fail with Node's RangeError here. */
+  size_t sep_units = scr_str_units_count(sep);
+  if (a->len > 1 && sep_units > SCR_STR_MAX_UNITS / (a->len - 1)) {
+    scr_str_throw_too_long();
+    return scr_str_empty_value();
+  }
   /* String widths are already known. Size once to avoid growth and copying
    * even when the array holds holes, explicit undefined or sparse slots.
    * Numeric formatting stays single-pass rather than formatting twice. */
@@ -6376,7 +6384,7 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
   bool lead_low = lone && a->len > 1 && scr_wtf8_low_at(sep->data);
   /* The result's UTF-16 length against Node's maximum, accumulated as the
    * pieces are appended (scr_join_append). */
-  size_t units = 0, sep_units = scr_str_units_count(sep);
+  size_t units = 0;
   /* The length is read once: a conversion that shortens the array leaves
    * the indices past its new end empty. */
   size_t length = a->len;

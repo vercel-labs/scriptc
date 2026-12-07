@@ -10761,12 +10761,31 @@ static bool scr_ipc_name_is(const ScrStr *name, const char *literal) {
   return name->len == len && memcmp(name->data, literal, len) == 0;
 }
 
-/* Manual invocation of a message listener from listeners(): deliver the
- * argument as the registration's adapter expects it. */
+/* A listeners() value for a channel listener. Its own fn is the adapter the
+ * runtime dispatches through (the compiler's typed message thunk, or the
+ * disconnect listener's compiled fn); caps[0] holds the compiled listener
+ * that adapter/invocation needs. The wrapper adopts the listener's identity
+ * root, so it is the same JS function Node answers. */
+static ScrDyn *scr_ipc_listener_value(ScrClosure *cb, void *fn, uint32_t arity,
+                                      ScrDynThunk thunk) {
+  ScrClosure *wrapper = scr_closure_new(fn, 1);
+  ScrBox *box = scr_box_new(SCR_BOX_FUNC);
+  scr_box_set_ref(box, scr_closure_retain(cb));
+  wrapper->caps[0] = box;
+  scr_closure_adopt_identity(wrapper, cb, arity);
+  return scr_dyn_new_func(wrapper, thunk, arity, arity == 1 ? "(message)" : "()", NULL);
+}
+
 static ScrDyn *scr_ipc_message_listener_call(ScrClosure *clo, ScrDyn *const *args,
                                               size_t argc) {
   ScrDyn *message = argc > 0 && args[0] != NULL ? args[0] : scr_dyn_undefined();
-  ((ScrIpcMessageFn)clo->fn)(clo, message);
+  ScrClosure *target = scr_box_get_ref(clo->caps[0]);
+  if (target != NULL) {
+    // Through the registered adapter: it converts and checks the dynamic
+    // message by the listener's declared parameter, as real dispatch does.
+    ((ScrIpcMessageFn)clo->fn)(target, message);
+    scr_closure_release(target);
+  }
   return scr_dyn_retain(scr_dyn_undefined());
 }
 
@@ -10774,7 +10793,11 @@ static ScrDyn *scr_ipc_disconnect_listener_call(ScrClosure *clo, ScrDyn *const *
                                                  size_t argc) {
   (void)args;
   (void)argc;
-  ((void (*)(ScrClosure *))clo->fn)(clo);
+  ScrClosure *target = scr_box_get_ref(clo->caps[0]);
+  if (target != NULL) {
+    ((void (*)(ScrClosure *))clo->fn)(target);
+    scr_closure_release(target);
+  }
   return scr_dyn_retain(scr_dyn_undefined());
 }
 
@@ -10790,14 +10813,14 @@ static ScrDyn *scr_ipc_process_listeners(ScrStr *name) {
   if (scr_process_ipc == NULL) return out;
   if (scr_ipc_name_is(name, "message")) {
     for (size_t i = 0; i < scr_process_ipc->n_message; i++)
-      scr_dyn_arr_push(
-          out, scr_dyn_new_func(scr_closure_retain(scr_process_ipc->message_ls[i].cb),
-                                scr_ipc_message_listener_call, 1, "(message)", NULL));
+      scr_dyn_arr_push(out, scr_ipc_listener_value(scr_process_ipc->message_ls[i].cb,
+                                                   (void *)scr_process_ipc->message_ls[i].fn, 1,
+                                                   scr_ipc_message_listener_call));
   } else if (scr_ipc_name_is(name, "disconnect")) {
     for (size_t i = 0; i < scr_process_ipc->n_disconnect; i++)
-      scr_dyn_arr_push(
-          out, scr_dyn_new_func(scr_closure_retain(scr_process_ipc->disconnect_ls[i].cb),
-                                scr_ipc_disconnect_listener_call, 0, "()", NULL));
+      scr_dyn_arr_push(out, scr_ipc_listener_value(scr_process_ipc->disconnect_ls[i].cb,
+                                                   scr_process_ipc->disconnect_ls[i].cb->fn, 0,
+                                                   scr_ipc_disconnect_listener_call));
   }
   return out;
 }

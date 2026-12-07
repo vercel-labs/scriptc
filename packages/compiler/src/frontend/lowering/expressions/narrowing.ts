@@ -7,6 +7,8 @@ import {
   isWebStreamMemberInJavaScript,
   typeInvolvesWebStream,
 } from "../builtins/web-streams-dyn.js";
+import { presentAtUse } from "../runtime-optional-guards.js";
+import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import * as ts from "../../ts7/adapter.js";
 import { declaredTupleRestStart } from "../tuple-rest.js";
 import { type Lowerer, dynFallbackType } from "../lowerer.js";
@@ -685,6 +687,72 @@ export function isRuntimeOptionalHttp2StreamRead(lowerer: Lowerer, node: ts.Expr
   );
 }
 
+/** The name a member read selects: a property name, or a literal bracket
+ * key. Null for a computed key. */
+function memberReadName(e: ts.Expression): string | null {
+  if (ts.isPropertyAccessExpression(e)) return e.name.text;
+  if (ts.isElementAccessExpression(e)) {
+    const key = withoutParenthesesTypeWrappers(e.argumentExpression);
+    if (
+      ts.isStringLiteral(key) ||
+      ts.isNumericLiteral(key) ||
+      ts.isNoSubstitutionTemplateLiteral(key)
+    )
+      return key.text;
+  }
+  return null;
+}
+
+/** Whether `a` and `b` name the same read path: the same binding selected
+ * by the same property names (a literal bracket key counts as the
+ * property's name). */
+function sameReadPath(lowerer: Lowerer, a: ts.Expression, b: ts.Expression): boolean {
+  const l = withoutParenthesesTypeWrappers(a);
+  const r = withoutParenthesesTypeWrappers(b);
+  if (ts.isIdentifier(l) || ts.isIdentifier(r)) {
+    if (!ts.isIdentifier(l) || !ts.isIdentifier(r) || l.text !== r.text) return false;
+    const left = lowerer.checker.getSymbolAtLocation(l);
+    const right = lowerer.checker.getSymbolAtLocation(r);
+    return left === undefined || right === undefined || left === right;
+  }
+  if (l.kind === ts.SyntaxKind.ThisKeyword || r.kind === ts.SyntaxKind.ThisKeyword)
+    return l.kind === r.kind;
+  const ln = memberReadName(l);
+  const rn = memberReadName(r);
+  if (ln === null || rn === null || ln !== rn) return false;
+  const lb = (l as ts.PropertyAccessExpression | ts.ElementAccessExpression).expression;
+  const rb = (r as ts.PropertyAccessExpression | ts.ElementAccessExpression).expression;
+  return sameReadPath(lowerer, lb, rb);
+}
+
+/** Control flow proves a member read's value present: a positive typeof,
+ * instanceof, Array.isArray or discriminant test, `!== undefined`,
+ * `!= null`, truthiness, a dereference, or an earlier guard that exits for
+ * absence. Only then can a hidden missing-key arm be dropped. */
+function memberReadPresentAtUse(
+  lowerer: Lowerer,
+  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+): boolean {
+  return presentAtUse(node, {
+    sameBinding: () => false,
+    sameValue: (other) => sameReadPath(lowerer, node, other),
+    isUndefined: (identifier) =>
+      identifier.text === "undefined" &&
+      (lowerer.typeOf(identifier).flags & ts.TypeFlags.Undefined) !== 0,
+    neverReturns: (call) => (lowerer.typeOf(call).flags & ts.TypeFlags.Never) !== 0,
+    isPresentCall: (call) => {
+      const callee = withoutParenthesesTypeWrappers(call.expression);
+      if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "isArray") return false;
+      const receiver = withoutParenthesesTypeWrappers(callee.expression);
+      return (
+        ts.isIdentifier(receiver) &&
+        receiver.text === "Array" &&
+        lowerer.isStdlibGlobal(receiver, "Array")
+      );
+    },
+  });
+}
+
 /** Whether `narrowed` names a strict part of `declared`'s arms: the checker
  * narrowed the read below the type stored for it (a guard on an indexed
  * member then a method call on the same expression). */
@@ -1191,6 +1259,13 @@ export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrEx
       // checker's narrowing is stale, so the read keeps the signed union
       // (its consumers answer by the value the record holds now).
       if (lowerer.narrowing.untrusted(node, checkerNarrowed!)) return expr;
+      // The declared index value cannot spell the arm a missing key stores:
+      // a negative guard (`typeof bag.x !== "number"`, `bag.x !== 3`)
+      // accepts undefined, so dropping the arm would make the read trust a
+      // value Node leaves absent. Keep it unless control flow proves the
+      // read present, which is what noUncheckedIndexedAccess's own type
+      // would say.
+      if (!memberReadPresentAtUse(lowerer, node)) return expr;
     }
     // The same for a field holding a Date's toJSON() result, whose null
     // the declared string does not represent.

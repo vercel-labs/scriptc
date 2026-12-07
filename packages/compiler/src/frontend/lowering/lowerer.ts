@@ -3882,6 +3882,8 @@ export class Lowerer {
    * run() (processing an instance body can queue more). */
   readonly instantiationQueue: { info: GenericFnInfo; inst: GenericInstance }[] = [];
   genericInstantiationPath: InstantiationPath | null = null;
+  /** Names the hidden module globals that cache promise key views. */
+  promiseKeyCacheCount = 0;
   /** Historical emit rank of the retained declaration/init body currently
    * lowering, and the earliest such owner that demanded each generic
    * instance. Reachability can encounter a later caller first; the minimum
@@ -23167,30 +23169,41 @@ export class Lowerer {
     }
     // A promise key keeps one adapter per call site and source promise: a
     // pending promise retains every settlement adapter registered on it, so
-    // repeated membership checks would otherwise grow without bound.
+    // repeated membership checks would otherwise grow without bound. The
+    // cache lives in hidden module globals, whose values outlive one call
+    // and are released at program teardown; a hidden local would be recreated
+    // (and its adapter retained again) on every call.
     if (
       value.type.kind === "promise" &&
       expected.kind === "promise" &&
       !typeEquals(value.type, expected)
     ) {
+      const ordinal = this.promiseKeyCacheCount++;
+      const cached: IrGlobal = {
+        id: `%g.promiseKey.${ordinal}.source`,
+        name: "%keyPromiseSource",
+        type: value.type,
+        mutable: true,
+      };
+      const converted: IrGlobal = {
+        id: `%g.promiseKey.${ordinal}.view`,
+        name: "%keyPromiseView",
+        type: expected,
+        mutable: true,
+      };
+      this.globalsList.push(cached, converted);
       const source = this.declareHiddenLocal("%keyPromise", value.type);
-      const cached = this.declareHiddenLocal("%keyPromiseCached", value.type, true);
-      const converted = this.declareHiddenLocal("%keyPromiseView", expected, true);
-      const ref = (local: { id: string }, type: IrType): IrExpr => ({
+      const loc = locOf(node);
+      const sourceRef = (): IrExpr => ({
         kind: "varRef",
-        localId: local.id,
-        type,
-        loc: locOf(node),
+        localId: source.id,
+        type: value.type,
+        loc,
       });
       return {
         kind: "seqExpr",
         stmts: [
-          {
-            kind: "varDecl",
-            localId: source.id,
-            init: value,
-            loc: locOf(node),
-          },
+          { kind: "varDecl", localId: source.id, init: value, loc },
           {
             kind: "if",
             cond: {
@@ -23199,34 +23212,34 @@ export class Lowerer {
               operand: {
                 kind: "libCall",
                 fn: "promise.identityEqual",
-                args: [ref(source, value.type), ref(cached, value.type)],
+                args: [sourceRef(), { kind: "varRef", localId: cached.id, type: value.type, loc }],
                 type: BOOL,
-                loc: locOf(node),
+                loc,
               },
               type: BOOL,
-              loc: locOf(node),
+              loc,
             },
             then: [
               {
                 kind: "assign",
                 localId: converted.id,
-                value: this.coerceInto(node, ref(source, value.type), expected),
-                loc: locOf(node),
+                value: this.coerceInto(node, sourceRef(), expected),
+                loc,
               },
               {
                 kind: "assign",
                 localId: cached.id,
-                value: ref(source, value.type),
-                loc: locOf(node),
+                value: sourceRef(),
+                loc,
               },
             ],
             else_: null,
-            loc: locOf(node),
+            loc,
           },
         ],
-        result: ref(converted, expected),
+        result: { kind: "varRef", localId: converted.id, type: expected, loc },
         type: expected,
-        loc: locOf(node),
+        loc,
       };
     }
     return this.coerceInto(node, value, expected);

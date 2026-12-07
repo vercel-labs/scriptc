@@ -361,11 +361,13 @@ export class NativeExecutableCache {
   }
 
   /** Linux: records `output`, the executable this build left in place, for
-   * keep(). */
+   * keep(). A first build links without tracing, so there is no traced set:
+   * its own inputs, which the key already covers, are the record. */
   recordOutput(output: string): void {
     if (!this.linux) return;
     try {
-      const inputs = this.traced ? this.inputs : this.restoredInputs;
+      this.addDeferredInputs();
+      const inputs = this.traced ? this.inputs : (this.restoredInputs ?? this.inputs);
       if (inputs === null || !stillMatches(inputs)) return;
       const entry: KeptEntry = {
         schema: "scriptc.native-kept.v1",

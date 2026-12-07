@@ -372,6 +372,19 @@ test("a Linux link that runs as its linker job is traced from the job's run, and
   ]);
 });
 
+test("a first untraced Linux build records its output for keep", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-untraced-kept-"));
+  directories.push(root);
+  const cache = new NativeCache(root);
+  const output = join(root, "program");
+  writeFileSync(output, "executable");
+  const linux = new NativeExecutableCache(cache, "key", "clang", false, [], true);
+  expect(linux.canPublish()).toBe(false);
+  linux.recordOutput(output);
+  expect(cache.has("kept", "key")).toBe(true);
+  expect(linux.canPublish()).toBe(true);
+});
+
 test("a Linux key publishes only once a build has recorded its output", () => {
   const root = mkdtempSync(join(tmpdir(), "scriptc-native-publish-"));
   directories.push(root);

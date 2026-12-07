@@ -1955,6 +1955,25 @@ export function lowerEmitterMethodCall(
       );
     }
     const registering = REGISTER_MEMBERS.has(member);
+    // Node's once() registers through this.on, so an on override answers it
+    // too; the compiled once path registers with the runtime directly. A
+    // subclass on override also answers `on` calls through a base-typed
+    // binding (virtual dispatch), which the spoke would bypass. Refuse both
+    // shapes with the site named instead of diverging silently.
+    if (registering && member === "once" && onOverrideComparable(info)) {
+      lowerer.noLowering(
+        "'once' on an emitter whose class overrides 'on'",
+        call,
+        "Node's once registers through this.on; register the wrapper with on, or call once from a class hierarchy that does not override on",
+      );
+    }
+    if (registering && member === "on" && superRecv === undefined && onOverrideBelow(info)) {
+      lowerer.noLowering(
+        "'on' on a base-typed receiver whose class overrides 'on'",
+        call,
+        "call on through the class type that declares the override",
+      );
+    }
     if (literalEventName(lowerer, args[0]!) === null) {
       // An unrestricted name on a plain emitter takes the any-name path;
       // streams keep the fence (their runtime events carry fixed ABIs).
@@ -2709,6 +2728,31 @@ export function emitOverrideAtOrAbove(info: ClassInfo | null | undefined): Class
     if (c.emitOverride) return c;
   }
   return null;
+}
+
+/** The nearest class at-or-above `info` declaring an `on` override (an
+ * ordinary method, so it sits in the class's methods table). */
+function onOverrideAtOrAbove(info: ClassInfo | null | undefined): ClassInfo | null {
+  for (let c: ClassInfo | null = info ?? null; c; c = c.base) {
+    if (c.methods.has("on")) return c;
+  }
+  return null;
+}
+
+/** The first class strictly below `info` (breadth over the topmost level)
+ * declaring an `on` override. */
+function onOverrideBelow(info: ClassInfo): ClassInfo | null {
+  const level = [...info.subclasses];
+  for (const s of level) {
+    if (s.methods.has("on")) return s;
+    level.push(...s.subclasses);
+  }
+  return null;
+}
+
+/** An `on` override an instance at this static type could dispatch through. */
+function onOverrideComparable(info: ClassInfo): ClassInfo | null {
+  return onOverrideAtOrAbove(info) ?? onOverrideBelow(info);
 }
 
 /** Every STRICT descendant of `info` declaring an emit override. */

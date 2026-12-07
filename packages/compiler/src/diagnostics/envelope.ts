@@ -9,7 +9,8 @@
  *
  *   { schema: "scriptc-diagnostics", schemaVersion: 1, compilerVersion,
  *     command: "coverage" | "build", entry, success, phase, stats?,
- *     artifact?, groups: DiagnosticGroup[], diagnostics: LocatedDiagnostic[] }
+ *     artifact?, sidecar?, groups: DiagnosticGroup[],
+ *     diagnostics: LocatedDiagnostic[] }
  *
  * Additive changes (new optional fields, new categories or codes) keep the
  * version; renaming or removing a field, or changing a field's meaning,
@@ -238,8 +239,12 @@ export interface DiagnosticsEnvelope {
     functionsSkipped: number;
     percentStatic: number;
   };
-  /** build only: the produced artifact path. */
+  /** build only: the produced artifact path. For a library build this is
+   * the archive (or the Wasm reactor). */
   artifact?: string;
+  /** build only: the contract sidecar written beside a library archive,
+   * present exactly when the profile declares a `sidecar` section. */
+  sidecar?: string;
   /** coverage only, when there are any: the checked dynamic slots
    * (localized failure, SC6104). */
   dynamicSlots?: (SourcePosition & {
@@ -552,6 +557,7 @@ export function buildEnvelope(opts: {
   entry: string;
   ok: boolean;
   artifact?: string;
+  sidecar?: string;
   diagnostics: readonly ScrDiagnostic[];
   warnings?: readonly ScrDiagnostic[];
   sourceTexts?: ReadonlyMap<string, string>;
@@ -588,6 +594,7 @@ export function buildEnvelope(opts: {
           ? "native"
           : "compile",
     ...(opts.artifact === undefined ? {} : { artifact: opts.artifact }),
+    ...(opts.sidecar === undefined ? {} : { sidecar: opts.sidecar }),
     groups,
     diagnostics: located,
   };

@@ -212,8 +212,10 @@ const SYSTEM_LINK_INPUTS = [
   "crtn.o",
   "crtbegin.o",
   "crtbeginS.o",
+  "crtbeginT.o",
   "crtend.o",
   "crtendS.o",
+  "crtendT.o",
   "libc.so",
   "libc.so.6",
   "libc.a",
@@ -276,6 +278,10 @@ export class NativeExecutableCache {
     /** The compiler-level store, where the driver's own link inputs are
      * remembered across builds. */
     private readonly state: NativeCache | null = null,
+    /** The link shape (static or dynamic, target, exception posture): two
+     * shapes pick different startup objects and archives, so they never
+     * share a remembered input list. */
+    private readonly linkShape = "",
   ) {
     this.inputs = [...new Set(paths)].sort().map(identity);
   }
@@ -372,7 +378,7 @@ export class NativeExecutableCache {
   /** The state entry that remembers this driver's inputs. */
   private driverInputsKey(): string | null {
     try {
-      return contentDigest(JSON.stringify(identity(this.linker)));
+      return contentDigest(JSON.stringify([identity(this.linker), this.linkShape]));
     } catch {
       return null;
     }
@@ -525,6 +531,9 @@ export function openNativeExecutableCache(
   pack: ExecutableRuntimePack,
   state: NativeCache | null = null,
 ): NativeExecutableCache | null {
+  const linkShape = `${toolchain.target.name}:${
+    options.staticLink === true ? "static" : "dynamic"
+  }:${options.exceptions ?? "common"}`;
   // Match the established complete-cache contract: the default Apple driver
   // or a Linux clang driver, known runtime inputs, and no wrapper or
   // caller-supplied library searches.
@@ -617,6 +626,7 @@ export function openNativeExecutableCache(
       platform === "linux",
       artifacts,
       state,
+      linkShape,
     );
   } catch {
     return null;

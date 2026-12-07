@@ -518,6 +518,56 @@ test("without a state store a first Linux link is traced", () => {
   expect(linux.prepareLink(["-o", output], stage)).toBe(true);
 });
 
+test("a static link does not reuse a dynamic link's remembered inputs", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-link-shape-"));
+  directories.push(root);
+  const lib = join(root, "lib");
+  mkdirSync(lib);
+  const crt = join(root, "Scrt1.o");
+  writeFileSync(crt, "crt");
+  const stage = join(root, "stage");
+  mkdirSync(stage);
+  const output = join(stage, "program");
+  writeFileSync(output, "executable");
+  const cache = new NativeCache(join(root, "cache"));
+  const state = new NativeCache(join(root, "state"));
+  vi.mocked(spawnSync).mockReturnValue({
+    pid: 1,
+    status: 0,
+    signal: null,
+    output: [],
+    stdout: `"${crt}" "-L${lib}"`,
+    stderr: "",
+  } as never);
+  const dynamic = new NativeExecutableCache(
+    cache,
+    "dynamic",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    state,
+    "linux:dynamic:common",
+  );
+  expect(dynamic.prepareLink(["-o", output], stage)).toBe(false);
+  expect(spawnSync).toHaveBeenCalledTimes(1);
+  vi.mocked(spawnSync).mockClear();
+  const staticLink = new NativeExecutableCache(
+    cache,
+    "static",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    state,
+    "linux:static:common",
+  );
+  expect(staticLink.prepareLink(["-o", output], stage)).toBe(false);
+  expect(spawnSync).toHaveBeenCalledTimes(1);
+});
+
 test("a first untraced Linux build records its output for keep", () => {
   const root = mkdtempSync(join(tmpdir(), "scriptc-native-untraced-kept-"));
   directories.push(root);

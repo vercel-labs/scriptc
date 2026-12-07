@@ -7,6 +7,14 @@ import { proto } from "./runtime.mjs";
 console.log(proto.History.Kind.FULL);
 console.log(proto.History.Kind.PARTIAL, proto["History"].Kind["FULL"]);
 
+// Numeric and computed-key reads are ordinary keyed reads on the runtime
+// object too: the reverse mapping and a runtime string key answer the
+// object's own entries.
+const index: number = 2;
+const member: string = "FULL";
+console.log(proto.History.Kind[index], proto.History.Kind[1]);
+console.log(proto.History.Kind[member as keyof typeof proto.History.Kind]);
+
 // A namespace that exists only as a declaration has no object to read; Node
 // throws ReferenceError for the root name.
 declare namespace OnlyDeclared {
@@ -16,6 +24,12 @@ declare namespace OnlyDeclared {
 }
 try {
   console.log(OnlyDeclared.Kind.A);
+} catch (error) {
+  const err = error as Error;
+  console.log(err.name + ": " + err.message);
+}
+try {
+  console.log(OnlyDeclared.Kind[0]);
 } catch (error) {
   const err = error as Error;
   console.log(err.name + ": " + err.message);

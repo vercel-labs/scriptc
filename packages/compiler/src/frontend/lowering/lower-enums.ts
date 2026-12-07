@@ -32,7 +32,7 @@
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
 import { locOf } from "../program.js";
-import { BOOL, F64, type IrExpr, type IrStmt, STRING, UNDEFINED_T } from "../../ir/ir.js";
+import { BOOL, DYN, F64, type IrExpr, type IrStmt, STRING, UNDEFINED_T } from "../../ir/ir.js";
 import { nodeThrowExpr } from "../../ir/build.js";
 import { lowerEnumObjectInit } from "./enum-objects.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
@@ -274,15 +274,32 @@ function lowerEnumReverseRead(
 ): IrExpr | null {
   const loc = locOf(expr);
   const enumName = ts.symbolName(recvSym);
-  // Ambient: no object exists — the member-read stance.
+  // Ambient: no object exists — the member-read stance. A member read
+  // through a namespace whose value exists at run time is an ordinary
+  // keyed read on that object instead (the declaration is ambient but the
+  // namespace value is not).
   if (decls.every((d) => isAmbientEnumDecl(d))) {
     if (decls.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)))) {
       return null;
     }
+    if (enumReceiverRootHasValue(lowerer, expr.expression)) {
+      // The namespace value is the object: read the key from it, answering
+      // whatever it holds (a plain JavaScript object paired with the
+      // declaration may carry neither a reverse mapping nor a member).
+      return {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(lowerer.lowerExpr(expr.expression), DYN),
+        key: lowerer.coerceToExpected(lowerer.lowerExpr(key), DYN),
+        type: DYN,
+        loc,
+      };
+    }
+    const root = enumReceiverRoot(expr.expression);
+    const missing = ts.isIdentifier(root) ? root.text : enumName;
     return {
       kind: "libCall",
       fn: "global.undefRead",
-      args: [{ kind: "strLit", value: enumName, type: STRING, loc }],
+      args: [{ kind: "strLit", value: missing, type: STRING, loc }],
       type: STRING,
       loc,
     };

@@ -287,6 +287,7 @@ import {
 import { presentAtUse, reassignedBindings } from "./runtime-optional-guards.js";
 import { NarrowingStability, widenedReceiver } from "./narrowing-stability.js";
 import { ArrayElementStates } from "./runtime-optional-elements.js";
+import { bindingSourceFacts } from "./binding-sources.js";
 import { indexReadInBounds } from "./runtime-optional-bounds.js";
 import { ArrayOwnership } from "./runtime-optional-ownership.js";
 import { RecordFlowClasses } from "./runtime-optional-records.js";
@@ -993,7 +994,6 @@ import {
   matchCallbackParamGroupsOf,
   isArrayIterationCallback,
   unitEffectStatements,
-  constInitializerOf,
 } from "./lower-exprs.js";
 import {
   finishOptionalChain,
@@ -14887,10 +14887,10 @@ export class Lowerer {
         !nanCoded.isNumericRead(read)
       );
     };
-    // One-hop value provenance for the element-state scan: a const binding's
-    // initializer, and whether a value's declared type is a regex match
-    // array. Both are fixed facts of the node, so each query is remembered.
-    const constInitializers = new WeakMap<ts.Node, ts.Expression | null>();
+    // One-hop value provenance for the element-state scan: the values a
+    // local binding can hold, and whether a value's declared type is a regex
+    // match array. Both are fixed facts of the program's syntax, so each is
+    // computed once.
     const regexMatchArrays = new WeakMap<ts.Node, boolean>();
     const parameterSymbols = new WeakMap<ts.Node, ts.Symbol | null>();
     const callParameters = new WeakMap<
@@ -14909,16 +14909,14 @@ export class Lowerer {
       },
       ownerOf: (node) => ownership.ownerOf(node),
       allocationOwner: (node) => ownership.allocationOwner(node),
-      // The one-hop provenance step a regex result follows through a const
-      // binding, so its possible-undefined entries stay with that value
-      // instead of becoming a fact about every array of the element type.
-      constInitializer: (node) => {
-        if (!ts.isIdentifier(node)) return null;
-        if (constInitializers.has(node)) return constInitializers.get(node) ?? null;
-        const initializer = constInitializerOf(this, node);
-        constInitializers.set(node, initializer);
-        return initializer;
-      },
+      // The one-hop provenance step a regex result follows through a local
+      // binding (its initializer and every reassignment), so its
+      // possible-undefined entries stay with that value instead of becoming
+      // a fact about every array of the element type.
+      bindingSources: (node) =>
+        ts.isIdentifier(node)
+          ? bindingSourceFacts((ident) => this.resolveValueSymbol(ident), node)
+          : null,
       // A value whose declared type is the standard library's regex match
       // array can hold a non-participating capture group's undefined,
       // whatever expression produced it (a parameter of that type too).

@@ -47,9 +47,17 @@ export interface ElementStateHost {
   ownerOf(node: ts.Expression): ts.Symbol | null;
   /** The owning slot a newly built array is stored into. */
   allocationOwner(node: ts.Expression): ts.Symbol | null;
-  /** The initializer of the `const` binding `node` names, one hop (null
-   * for let/var, parameters and destructured bindings). */
-  constInitializer?(node: ts.Expression): ts.Expression | null;
+  /** The values the local binding `node` names can hold: its declaration's
+   * initializer and the right-hand sides of the assignments to it in its
+   * declaring file (a `let` reassigned from several places contributes each
+   * value). `unknown` is true when something else writes it (a compound
+   * assignment, ++/--, a for-of/for-in head or a destructuring target),
+   * where the stored value is not one of `values`. Null for parameters,
+   * destructured bindings, imports and unresolvable names. */
+  bindingSources?(node: ts.Expression): {
+    values: readonly ts.Expression[];
+    unknown: boolean;
+  } | null;
   /** `node`'s declared type is the standard library's RegExpExecArray or
    * RegExpMatchArray: a match result whose non-participating capture
    * groups read as undefined. */
@@ -488,33 +496,37 @@ export class ArrayElementStates {
     let contents = this.stored(keys);
     // A regex match result's missing captures belong to that value, not to
     // every array of its element type. Its declared type names the result
-    // (through a parameter too), and a const binding follows its
-    // initializer, so the fact stays with the value it describes.
+    // (through a parameter too), and a local binding follows its
+    // initializer and every later assignment, so the fact stays with the
+    // value it describes.
     if (this.host.regexMatchArray?.(node) === true)
       contents = orContents(contents, { undefined: true, holes: false });
     const e = withoutParenthesesTypeWrappers(node);
     if (ts.isIdentifier(e)) {
-      const initializer = this.host.constInitializer?.(e);
-      // Only a binding that can itself build or carry an array is worth
-      // following; a literal initializer answers nothing new.
-      const source =
-        initializer === undefined || initializer === null
-          ? null
-          : withoutParenthesesTypeWrappers(initializer);
-      if (
-        source !== null &&
-        (ts.isCallExpression(source) ||
-          ts.isNewExpression(source) ||
-          ts.isIdentifier(source) ||
-          ts.isArrayLiteralExpression(source) ||
-          ts.isConditionalExpression(source) ||
-          ts.isBinaryExpression(source))
-      ) {
+      const sources = this.host.bindingSources?.(e) ?? null;
+      if (sources !== null) {
         const visited = seen ?? new Set<ts.Node>();
         if (!visited.has(e)) {
           visited.add(e);
-          const fromInitializer = this.contents(source, visited);
-          if (fromInitializer !== null) contents = orContents(contents, fromInitializer);
+          for (const value of sources.values) {
+            const source = withoutParenthesesTypeWrappers(value);
+            // Only a binding that can itself build or carry an array is
+            // worth following; a literal initializer answers nothing new.
+            if (
+              ts.isCallExpression(source) ||
+              ts.isNewExpression(source) ||
+              ts.isIdentifier(source) ||
+              ts.isArrayLiteralExpression(source) ||
+              ts.isConditionalExpression(source) ||
+              ts.isBinaryExpression(source)
+            ) {
+              const fromValue = this.contents(source, visited);
+              if (fromValue !== null) contents = orContents(contents, fromValue);
+            }
+          }
+          // A write whose value is not one of those expressions can store
+          // any array of the binding's type.
+          if (sources.unknown) contents = orContents(contents, { undefined: true, holes: true });
         }
       }
       const parameter = this.host.parameterOf?.(e) ?? null;

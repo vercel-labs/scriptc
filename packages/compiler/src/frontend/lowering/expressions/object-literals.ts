@@ -456,7 +456,8 @@ export function lowerDynObjectLiteral(
           : !boxValue &&
               conditionalArms &&
               (conditionalSpreadOf(prop.expression) !== null ||
-                andSpreadOf(lowerer, prop.expression) !== null)
+                andSpreadOf(lowerer, prop.expression) !== null ||
+                conditionalTreeSpread(prop.expression))
             ? lowerConditionalDynSource(lowerer, prop.expression)
             : isJsSourceFile(ts.getSourceFileOfNode(expr))
               ? lowerer.lowerExprExpecting(prop.expression, DYN)
@@ -1213,7 +1214,7 @@ export function lowerObjectLiteral(
       // (lowerDistributedUnionSpread) spreads that arm's record.
       const cs = conditionalSpreadOf(prop.expression) ?? andSpreadOf(lowerer, prop.expression);
       if (
-        cs === "unsupported" &&
+        (cs === "unsupported" || conditionalTreeSpread(prop.expression)) &&
         conditionalRecordSpreadOf(lowerer, prop.expression) === null &&
         !lowerer.spreadArmOverrides.has(spreadSourceNode(lowerer, prop.expression))
       ) {
@@ -3860,6 +3861,24 @@ function lowerUnionRecordClone(lowerer: Lowerer, expr: ts.ObjectLiteralExpressio
   };
 }
 
+/** A spread expression that is a conditional tree: a conditional, or a
+ * `&&` whose right side continues one (`c && (d ? { a } : { b })`). Its
+ * chosen leaf spreads; each arm is evaluated and copied in source order.
+ * The static single-arm forms (conditionalSpreadOf, andSpreadOf,
+ * conditionalRecordSpreadOf) handle the plain shapes; anything the field
+ * desugar cannot express takes the dyn copy, which builds the nested arms
+ * (lowerConditionalDynSource). */
+function conditionalTreeSpread(expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isConditionalExpression(e)) return true;
+  return (
+    ts.isBinaryExpression(e) &&
+    e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+    conditionalTreeSpread(e.right)
+  );
+}
+
 /** `...(c && { k: v })`: spreading a falsy primitive (false, 0, "", NaN)
  * copies nothing, so the idiom is `...(c ? { k: v } : {})` with `c`
  * evaluated once. Recognized only where the spread's own type mixes the
@@ -3983,6 +4002,12 @@ export function conditionalRecordSpreadOf(
   const sourceIsTrue = isEmpty(whenFalse) && !isEmpty(whenTrue);
   if (!sourceIsTrue && !(isEmpty(whenTrue) && !isEmpty(whenFalse))) return null;
   const source = sourceIsTrue ? whenTrue : whenFalse;
+  // A nested conditional arm is not one record source: its checker type is
+  // the join of its arms (and the enclosing literal's context), and each
+  // arm spreads its own keys. The whole literal takes the general
+  // conditional-spread lowering instead (lowerConditionalDynSource builds
+  // the nested arms in order, merged with the surrounding fields).
+  if (ts.isConditionalExpression(source)) return null;
   if (lowerer.mapTypeOf(lowerer.typeOf(source))?.kind !== "record") return null;
   return { cond: e.condition, source, whenTrue: sourceIsTrue };
 }
@@ -4125,7 +4150,10 @@ function dynSpreadLiteral(
   // name an earlier contributor already wrote.
   const qualifies = (node: ts.Expression): boolean =>
     dynSpreadSource(lowerer, node) ||
-    (conditional && (conditionalSpreadOf(node) !== null || andSpreadOf(lowerer, node) !== null));
+    (conditional &&
+      (conditionalSpreadOf(node) !== null ||
+        andSpreadOf(lowerer, node) !== null ||
+        conditionalTreeSpread(node)));
   if (
     !expr.properties.nodes.some((prop) => ts.isSpreadAssignment(prop) && qualifies(prop.expression))
   )
@@ -4233,19 +4261,18 @@ function lowerConditionalDynSource(lowerer: Lowerer, node: ts.Expression): IrExp
       ts.isBinaryExpression(e) &&
       e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
     ) {
-      let right = e.right;
-      while (ts.isParenthesizedExpression(right)) right = right.expression;
-      if (ts.isObjectLiteralExpression(right)) {
-        const loc = locOf(e);
-        return {
-          kind: "ternary",
-          cond: lowerer.lowerCondition(e.left),
-          then: toDyn(right),
-          else_: dynUndefinedExpr(loc),
-          type: DYN,
-          loc,
-        };
-      }
+      // `c && arm`: a falsy left is a primitive with no own keys, so its
+      // spread copies nothing — the empty arm. `arm` may be a fresh literal,
+      // a nested conditional or any other record-valued expression.
+      const loc = locOf(e);
+      return {
+        kind: "ternary",
+        cond: lowerer.lowerCondition(e.left),
+        then: toDyn(e.right),
+        else_: dynUndefinedExpr(loc),
+        type: DYN,
+        loc,
+      };
     }
     // A fresh arm literal builds as the dyn object its keys describe. Asking
     // the record lowering for it would read the arm's checker CONTEXT — the

@@ -1,0 +1,17 @@
+5013-js-static-field-read-before-init.js:4:21 - error SC1090: a static or private field read before its initialization is not supported yet
+
+  3 | class ByName {
+  4 |   static a = ByName.b;
+    |                     ^
+  5 |   static b = 2;
+
+  hint: Node reads undefined for a public static field and throws a TypeError for a private name (TypeScript reports TS2729 here.)
+
+5013-js-static-field-read-before-init.js:9:19 - error SC1090: a static or private field read before its initialization is not supported yet
+
+   8 | class ByThis {
+   9 |   static a = this.b;
+     |                   ^
+  10 |   static b = 2;
+
+  hint: Node reads undefined for a public static field and throws a TypeError for a private name (TypeScript reports TS2729 here.)

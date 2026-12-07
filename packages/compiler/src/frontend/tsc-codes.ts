@@ -186,12 +186,28 @@ const inCheckedJs = (row: Opinion): Opinion => ({ ...row, checkedJs: "enforce" }
 const notPrivateName = (node: ts.Node, d: ts.Diagnostic): boolean =>
   !ts.isPrivateIdentifier(node) && !ts.getSourceFileOfNode(node).text.startsWith("#", d.pos ?? -1);
 
-/** TS2729 on a PUBLIC field: the read answers the property's current value
- * at run time (undefined until an earlier initializer or assignment defines
- * it). A private name's brand check throws instead, and keeps the triage
- * row. */
-const publicFieldReadBeforeInitialization = (node: ts.Node): boolean =>
-  !ts.isPrivateIdentifier(node);
+/** TS2729 on a PUBLIC INSTANCE field: the read answers the property's
+ * current value at run time (undefined until an earlier initializer or
+ * assignment defines it), and the collector widens that slot. A private
+ * name's brand check throws instead, and a static field's module global is
+ * not widened, so both keep the triage row. */
+const publicFieldReadBeforeInitialization = (
+  node: ts.Node,
+  _diagnostic: ts.Diagnostic,
+  program: ts.Program,
+): boolean => {
+  if (ts.isPrivateIdentifier(node)) return false;
+  const checker = program.getTypeChecker();
+  const symbol = checker.getSymbolAtLocation(node);
+  const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  if (
+    declaration !== undefined &&
+    ts.isPropertyDeclaration(declaration) &&
+    (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Static) !== 0
+  )
+    return false;
+  return true;
+};
 
 /** TS1533/TS1534 report a decimal escape (`\1`, `\8`) that names no
  * capture group, and TS1536 one inside a character class (`[\1]`). Without
@@ -3498,8 +3514,8 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [
     2729,
     REWRITE(
-      "a private field read before its initialization",
-      "Node throws a TypeError at the read",
+      "a static or private field read before its initialization",
+      "Node reads undefined for a public static field and throws a TypeError for a private name",
     ),
   ],
   [2736, REWRITE("unary '+' on a bigint", "Node throws a TypeError at the operator")],

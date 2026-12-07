@@ -1,0 +1,29 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/5013-js-static-field-read-before-init.js"
+ ],
+ "diags": [
+  {
+   "code": "SC1090",
+   "message": "a static or private field read before its initialization is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/5013-js-static-field-read-before-init.js",
+    "start": 179,
+    "end": 180
+   },
+   "milestone": "later",
+   "hint": "Node reads undefined for a public static field and throws a TypeError for a private name (TypeScript reports TS2729 here.)"
+  },
+  {
+   "code": "SC1090",
+   "message": "a static or private field read before its initialization is not supported yet",
+   "loc": {
+    "file": "<repo>/tests/diagnostics/5013-js-static-field-read-before-init.js",
+    "start": 234,
+    "end": 235
+   },
+   "milestone": "later",
+   "hint": "Node reads undefined for a public static field and throws a TypeError for a private name (TypeScript reports TS2729 here.)"
+  }
+ ]
+}

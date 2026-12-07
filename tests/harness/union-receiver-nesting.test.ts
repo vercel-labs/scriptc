@@ -8,6 +8,30 @@ import { join } from "node:path";
 import { analyze } from "@scriptc/compiler";
 import { expect, test } from "vitest";
 
+test("a union member declared as an accessor keeps the fence", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-union-accessor-"));
+  try {
+    const entry = join(dir, "main.ts");
+    writeFileSync(
+      entry,
+      `class View {
+  get has() {
+    return (key: string) => key === 'a'
+  }
+}
+function run(rows: Map<string, number> | View): boolean {
+  return rows.has('a')
+}
+console.log(run(new Map()))
+`,
+    );
+    const { coverage } = analyze(entry);
+    expect(coverage.diagnostics.some((d) => d.code === "SC2020")).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a nested union method call lowers in linear work", () => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-union-nesting-"));
   try {

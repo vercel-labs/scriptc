@@ -5856,6 +5856,16 @@ function lowerUnionReceiverMethodCall(
       if (declared === null) return null;
       const property = lowerer.checker.getPropertyOfType(declared, access.name.text);
       if (property === undefined) return null;
+      // A getter runs when JavaScript reads the member, before the argument
+      // list. The hoisted arguments cannot preserve that order, so an
+      // accessor-declared member keeps the call for the fence.
+      if (
+        property.declarations?.some(
+          (declaration) =>
+            ts.isGetAccessorDeclaration(declaration) || ts.isSetAccessorDeclaration(declaration),
+        )
+      )
+        return null;
       const signature = lowerer.checker.getSignaturesOfType(
         lowerer.checker.getTypeOfSymbolAtLocation(property, access.name),
         ts.SignatureKind.Call,
@@ -5900,16 +5910,30 @@ function lowerUnionReceiverMethodCall(
       });
     }
     // Argument expressions evaluate once, in order; every arm reads the
-    // same values.
+    // same values. lowerExprExpecting unwraps parentheses and satisfies
+    // wrappers before it lowers, so every node on that chain answers the
+    // hoisted value.
+    const overrideChain = (
+      node: ts.Expression,
+      value: IrExpr,
+    ): { node: ts.Expression; value: IrExpr }[] => {
+      const chain: { node: ts.Expression; value: IrExpr }[] = [];
+      let current = node;
+      for (;;) {
+        chain.push({ node: current, value });
+        if (ts.isParenthesizedExpression(current) || ts.isSatisfiesExpression(current))
+          current = current.expression;
+        else return chain;
+      }
+    };
     const argumentOverrides: { node: ts.Expression; value: IrExpr }[] = [];
     for (const argument of call.arguments.nodes) {
       const lowered = lowerer.lowerExpr(argument);
       const slot = lowerer.declareHiddenLocal("%unionArg", lowered.type);
       stmts.push({ kind: "varDecl", localId: slot.id, init: lowered, loc });
-      argumentOverrides.push({
-        node: argument,
-        value: { kind: "varRef", localId: slot.id, type: lowered.type, loc },
-      });
+      argumentOverrides.push(
+        ...overrideChain(argument, { kind: "varRef", localId: slot.id, type: lowered.type, loc }),
+      );
     }
     const branches: IrExpr[] = new Array(union.arms.length);
     for (let tag = union.arms.length - 1; tag >= 0; tag--) {
@@ -5940,7 +5964,7 @@ function lowerUnionReceiverMethodCall(
         try {
           branch = lowerer.coerceToExpected(
             lowerer.withExpressionOverrides(
-              [{ node: access.expression, value: narrowed }, ...argumentOverrides],
+              [...overrideChain(access.expression, narrowed), ...argumentOverrides],
               () => lowerer.lowerExpr(call),
             ),
             resultType,

@@ -5508,59 +5508,6 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       ]),
     };
   }
-  // Promise.withResolvers's return type — `{ promise, resolve, reject }`
-  // from the overrides declaration (or es2024's PromiseWithResolvers,
-  // the same shape): a real data record, but its anonymous literal lives
-  // in a declaration file, which recordProvenanceOk rightly refuses for
-  // lib type worlds. Map it manually with the executor's own scriptc
-  // field shapes (plain-value resolve — () => void for Promise<void> —
-  // and the reject the promise's own reason representation picks: Error
-  // for a typed payload, the checked-dynamic value for a promise whose
-  // settled value is unknown), so both the destructured and the
-  // record-holding binding forms compile. User-declared literals with
-  // these member names keep the ordinary record path (their declarations
-  // are not in declaration files).
-  const promiseDeclarations = psym ? psym.declarations : [];
-  if (
-    flags & ts.TypeFlags.Object &&
-    promiseDeclarations.length > 0 &&
-    promiseDeclarations.every((d) => ts.getSourceFileOfNode(d).isDeclarationFile)
-  ) {
-    const props = checker.getPropertiesOfType(widened);
-    if (
-      props.length === 3 &&
-      ["promise", "resolve", "reject"].every((n) => props.some((p) => ts.symbolName(p) === n))
-    ) {
-      const promProp = props.find((p) => ts.symbolName(p) === "promise")!;
-      const promT = mapType(checker.getTypeOfSymbol(promProp), ctx);
-      if (promT?.kind === "promise") {
-        const inner = promT.inner;
-        return {
-          kind: "record",
-          shapeId: ctx.shapes.intern(
-            [
-              { name: "promise", type: promT },
-              {
-                name: "reject",
-                type: {
-                  kind: "func",
-                  params: [inner.kind === "dyn" ? DYN : { kind: "object", className: "%Error" }],
-                  ret: VOID,
-                },
-              },
-              {
-                name: "resolve",
-                type: { kind: "func", params: inner.kind === "void" ? [] : [inner], ret: VOID },
-              },
-            ],
-            false,
-            undefined,
-            ["promise", "resolve", "reject"],
-          ),
-        };
-      }
-    }
-  }
   // NodeJS.ErrnoException (@types/node): an Error with optional
   // code/errno/syscall/path members. The VALUE is a plain runtime error
   // (fs/exec throw sites stamp `code`), so the type maps to the %Error
@@ -11656,20 +11603,31 @@ function recordProvenanceOk(t: ts.Type, ctx: TypeMapperCtx): boolean {
   if (!decls || decls.length === 0) {
     // Inferred destructuring parameters can have a synthesized anonymous
     // shape with no declaration or member symbols to trace to a source.
-    return checker
-      .getPropertiesOfType(t)
-      .every((property) =>
-        property.declarations.every(
-          (decl) =>
-            !ts.getSourceFileOfNode(decl).isDeclarationFile ||
-            ctx.isExternalTypeFile(ts.getSourceFileOfNode(decl)) ||
-            packageTypeFile(ts.getSourceFileOfNode(decl), ctx),
-        ),
-      );
+    return checker.getPropertiesOfType(t).every((property) =>
+      property.declarations.every((decl) => {
+        const sf = ts.getSourceFileOfNode(decl);
+        return (
+          !sf.isDeclarationFile ||
+          ctx.isExternalTypeFile(sf) ||
+          packageTypeFile(sf, ctx) ||
+          ts.isTypeLiteralNode(decl.parent)
+        );
+      }),
+    );
   }
   return !decls.some((d) => {
     const sf = ts.getSourceFileOfNode(d);
-    return sf.isDeclarationFile && !ctx.isExternalTypeFile(sf) && !packageTypeFile(sf, ctx);
+    // An anonymous type literal (`{ async: false; value: ... }` written
+    // inline in a .d.ts) is a structural data shape, mapped by its members
+    // exactly like the same literal in program code. The named ambient
+    // declarations (`Object`, `Function`, `Boolean`, ...) keep the refusal:
+    // they exist only to satisfy tsc and must not become zero-field records.
+    return (
+      sf.isDeclarationFile &&
+      !ctx.isExternalTypeFile(sf) &&
+      !packageTypeFile(sf, ctx) &&
+      !ts.isTypeLiteralNode(d)
+    );
   });
 }
 

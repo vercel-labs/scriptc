@@ -11,6 +11,7 @@ import {
   type IrType,
   type SrcLoc,
   isUnitType,
+  sortArms,
   typeEquals,
 } from "../../../ir/ir.js";
 import { locOf, isJsSourceFile } from "../../program.js";
@@ -198,8 +199,27 @@ export function lowerUnionFieldRead(
     fields.push(field);
   }
   const loc = locOf(access);
-  const type = sharedFieldType(lowerer, unionId, receiver, fields, name, loc, true);
-  if (type === null) return null;
+  let type = sharedFieldType(lowerer, unionId, receiver, fields, name, loc, true);
+  if (type === null) {
+    // No single arm type holds every field. When each arm's field converts
+    // into one representable union of the distinct field types, read each
+    // tag's slot and retag the answer into that union (Atomics.waitAsync's
+    // `value`: the immediate string beside the promise arm).
+    const distinct: IrType[] = [];
+    for (const field of fields)
+      if (!distinct.some((t) => typeEquals(t, field.type))) distinct.push(field.type);
+    if (distinct.length < 2) return null;
+    const joined: IrType = {
+      kind: "union",
+      unionId: lowerer.unions.intern(sortArms(distinct)),
+    };
+    const converts = fields.every((field, tag) => {
+      const probe = unionFieldRead(unionId, tag, receiver, field, name, loc);
+      return typeEquals(lowerer.coerceToExpected(probe, joined).type, joined);
+    });
+    if (!converts) return null;
+    type = joined;
+  }
   const object = lowerer.declareHiddenLocal("%unionReadObject", receiver.type);
   const objectRef = varRef(object.id, object.type, loc);
   let dispatch: IrExpr = lowerer.coerceToExpected(

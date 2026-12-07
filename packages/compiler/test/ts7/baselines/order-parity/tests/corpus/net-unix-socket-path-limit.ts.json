@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/net-unix-socket-path-limit.ts"
+ ],
+ "diags": []
+}

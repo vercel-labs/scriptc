@@ -13,11 +13,14 @@
  * --stride and --offset sample the corpus entries in name order. An --entry
  * (repeatable) is compiled beside the corpus ones, so a checkout outside the
  * repository (a large project) runs with --entry <file.ts>. Needs a built
- * compiler (pnpm build). Without --out it writes into a private per-run
- * directory under the system temp dir; results.json is created exclusively,
- * so an existing file (or a symlink) is refused rather than written through.
- * Prints the programs whose texts differ or that build in one mode only, and
- * exits with status 1 then. */
+ * compiler (pnpm build). Every path the compiler opens belongs to a private
+ * per-run directory created with mkdtemp (inside --out when given, else under
+ * the system temp dir); a shared or pre-created --out has no path this run
+ * opens, so another local user cannot replace one with a symlink while a
+ * compile runs. results.json is created exclusively, so an existing file (or
+ * a symlink) is refused rather than written through. Prints the programs
+ * whose texts differ or that build in one mode only, and exits with status 1
+ * then. */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -33,7 +36,10 @@ if (process.argv[2] === "--child") {
   const [, , , entry, outPath, shards] = process.argv;
   if (shards !== "1") process.env["SCRIPTC_LOWER_SHARDS"] = shards;
   const { compile } = await import(pathToFileURL(join(dist, "index.js")).href);
-  const outDir = join(tmpdir(), `scriptc-sharded-lowering-${process.pid}`);
+  // A private intermediate directory, like the run's output directory: a
+  // predictable name under the shared temp dir is something another local
+  // user can create first.
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-sharded-lowering-"));
   try {
     const result = await compile(entry, {
       outDir,
@@ -71,13 +77,12 @@ async function main() {
       throw new Error(`--shards takes shard counts from 2 to 64, not ${JSON.stringify(text)}`);
     return count;
   });
-  // A private directory per run when no --out is given: a fixed shared path
-  // under the temp dir is something another local user can create first.
-  const out =
-    values.out === undefined
-      ? mkdtempSync(join(tmpdir(), "scriptc-sharded-"))
-      : resolve(values.out);
-  mkdirSync(out, { recursive: true });
+  // Every compiler-written path lives in a private directory created for this
+  // run: mkdtemp makes it unpredictable and 0700, whether it is under the
+  // system temp dir or inside a shared --out directory.
+  const base = values.out === undefined ? tmpdir() : resolve(values.out);
+  mkdirSync(base, { recursive: true });
+  const out = mkdtempSync(join(base, "scriptc-sharded-"));
   const corpus = join(root, "tests/corpus");
   const sampled =
     values.entry.length > 0
@@ -130,17 +135,14 @@ async function main() {
       // files, so concurrent jobs overwrote each other's IR.
       const relative = entry.startsWith(corpus + "/") ? entry.slice(corpus.length + 1) : entry;
       const name = `${relative.replace(/[\\/]+/g, "__").replace(/[^A-Za-z0-9._-]/g, "_")}-${createHash("sha256").update(relative).digest("hex").slice(0, 12)}`;
+      // The paths are inside this run's private directory, so no local user
+      // can create them (or a symlink) before the compiler opens them.
       const paths = new Map([["1", join(out, `${name}.plain.ir.json`)]]);
-      // Unlink a path a previous run (or another user) left before the
-      // compiler writes it: unlinking removes a symlink rather than
-      // following it.
-      rmSync(paths.get("1"), { force: true });
       const plain = await child(entry, paths.get("1"), "1");
       const runs = [];
       for (const count of shardCounts) {
         const path = join(out, `${name}.shards-${count}.ir.json`);
         paths.set(String(count), path);
-        rmSync(path, { force: true });
         runs.push({ count, result: await child(entry, path, String(count)) });
       }
       const result = {
@@ -163,6 +165,8 @@ async function main() {
           if (!same) result.same = false;
         }
       }
+      if (!plain.ok && runs.every(({ result: run }) => !run.ok))
+        result.error = plain.stderr.slice(-2000);
       if (result.same) for (const path of paths.values()) rmSync(path, { force: true });
       results.push(result);
     }
@@ -188,24 +192,29 @@ async function main() {
       !built.includes(result) &&
       (result.plain || shardCounts.some((count) => result.shards[String(count)])),
   );
+  // A program whose compiler child failed in every mode produced no IR to
+  // compare: it is a failure of the gate, not a match (two matching failures
+  // would otherwise leave the gate reporting success).
+  const failed = results.filter(
+    (result) => !result.plain && shardCounts.every((count) => !result.shards[String(count)]),
+  );
   const totals = { units: 0, perShard: {}, empty: {}, fallback: {} };
   for (const { stats } of results)
     for (const count of shardCounts) {
       const entry = stats[String(count)];
       if (entry === null || entry === undefined) continue;
       totals.units += entry.units;
-      const counts = (totals.perShard[String(count)] ??= Array.from({ length: count }, () => 0));
       const perShard = entry.perShard ?? [];
-      perShard.forEach((size, index) => {
-        counts[index] = (counts[index] ?? 0) + size;
-      });
-      const empty = perShard.filter((size) => size === 0).length;
       if (entry.fallback !== undefined)
         totals.fallback[entry.fallback] = (totals.fallback[entry.fallback] ?? 0) + 1;
+      if (perShard.length === 0) continue;
+      const counts = (totals.perShard[String(count)] ??= Array.from({ length: count }, () => 0));
+      perShard.forEach((size, index) => (counts[index] += size));
+      const empty = perShard.filter((size) => size === 0).length;
       totals.empty[String(count)] = (totals.empty[String(count)] ?? 0) + empty;
     }
   console.log(
-    `${results.length} programs, ${built.length} built, ${differ.length} differ, ${oneMode.length} build in one mode only`,
+    `${results.length} programs, ${built.length} built, ${differ.length} differ, ${oneMode.length} build in one mode only, ${failed.length} failed`,
   );
   for (const count of shardCounts) {
     const sizes = totals.perShard[String(count)];
@@ -218,6 +227,7 @@ async function main() {
     console.log(`fallback ${reason}: ${count}`);
   for (const result of differ) console.log(`differs: ${result.entry}`);
   for (const result of oneMode) console.log(`builds in one mode only: ${result.entry}`);
+  for (const result of failed) console.log(`failed to build: ${result.entry}`);
   console.log(`results: ${resultsPath}`);
-  if (differ.length > 0 || oneMode.length > 0) process.exitCode = 1;
+  if (differ.length > 0 || oneMode.length > 0 || failed.length > 0) process.exitCode = 1;
 }

@@ -10351,6 +10351,7 @@ function evalMappedTemplate(
     if (!checked) return null;
     const inferred =
       primitiveExtendsCheck(checked, extendsType, ctx) ??
+      unknownExtendsBoundParam(checked, extendsType, ctx) ??
       matchInferReference(checked, extendsType, ctx) ??
       (ctx.memberPatterns
         ? memberPatternExtendsCheck(checked, extendsType, keys, scope, ctx)
@@ -10385,6 +10386,27 @@ function primitiveExtendsCheck(
   const extendsParts = extendsType.isUnionType() ? ts.constituentTypes(extendsType) : [extendsType];
   if (!isPrimitive(checked) || !extendsParts.every(isPrimitive)) return undefined;
   return ctx.checker.isTypeAssignableTo(checked, extendsType) ? new Map() : false;
+}
+
+/** `unknown extends T ? A : B` over a bound type parameter (scriptc's
+ * Promise executor reject reason): true exactly when the instance binds T to
+ * the checked-dynamic value — `unknown extends T` holds for `unknown` and an
+ * untyped JavaScript executor's `any` — and false for every narrower
+ * binding. Undecided without a binding. */
+function unknownExtendsBoundParam(
+  checked: ts.Type,
+  extendsType: ts.Type,
+  ctx: TypeMapperCtx,
+): Map<ts.Symbol, ts.Type> | false | undefined {
+  if ((checked.flags & ts.TypeFlags.Unknown) === 0) return undefined;
+  if ((extendsType.flags & ts.TypeFlags.TypeParameter) === 0) return undefined;
+  if (!ctx.resolveTypeParam) return undefined;
+  const bound = ctx.resolveTypeParam(extendsType);
+  if (!bound) return undefined;
+  // The branch follows the instance's binding, like every other conditional
+  // over a bound parameter.
+  contextResolutions++;
+  return bound.kind === "dyn" ? new Map() : false;
 }
 
 /** `checked extends { k: T }` where the extends side is an object type that

@@ -699,13 +699,13 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
   }
   // A parameter whose type NAMES one of the instantiation's type parameters
   // maps under those bindings, so the same parameter symbol has a different
-  // type in each instantiation. The per-symbol promotion table would answer
-  // with the type the FIRST instantiation widened; such a parameter widens
-  // its own mapped type instead. Every other parameter keeps the table's
-  // answer — widening it would move a record slot to a union and hide the
-  // statements that take one layout out of a generic instance's binding
-  // (SC6015). A checked-dynamic storage the analyses registered is the same
-  // in every scope and still wins.
+  // type in each instantiation. Such a parameter takes its own mapped type
+  // (widened with undefined only where the promotion table says the slot was
+  // promoted), not the type the FIRST instantiation widened. Every other
+  // parameter keeps the table's answer — widening it would move a record slot
+  // to a union and hide the statements that take one layout out of a generic
+  // instance's binding (SC6015). A checked-dynamic storage the analyses
+  // registered is the same in every scope and still wins.
   const boundScope = lowerer.typeParamBindings !== null || lowerer.typeParamTsBindings !== null;
   const bindings = lowerer.typeParamBindings;
   const instantiationMapped =
@@ -715,8 +715,13 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     paramSymbol === undefined ? undefined : lowerer.runtimeOptionalBindingTypes.get(paramSymbol);
   const widenInScope = (t: IrType): IrType =>
     cachedType?.kind === "dyn" ? cachedType : lowerer.runtimeOptionalType(t);
+  // The table entry records that an earlier shape of this parameter was
+  // promoted to a runtime-optional slot; a parameter the table never widened
+  // keeps this instance's mapped type as it is (a Promise executor's resolve
+  // and reject are such parameters).
+  const scopedType = (t: IrType): IrType => (cachedType === undefined ? t : widenInScope(t));
   let type = instantiationMapped
-    ? widenInScope(lowerer.irTypeOf(param.name))
+    ? scopedType(lowerer.irTypeOf(param.name))
     : lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name));
   const body = param.parent?.body;
   if (isJsSourceFile(ts.getSourceFileOfNode(param)) && body && type.kind !== "dyn") {

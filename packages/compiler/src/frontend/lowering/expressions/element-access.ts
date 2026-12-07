@@ -13,6 +13,7 @@ import {
 } from "../undefined-index.js";
 import { callableBox, isCallableTableValue } from "../callable-properties.js";
 import { type Lowerer, jsFuncNameOf, neverTaintedJsType } from "../lowerer.js";
+import { convertingUseOf } from "../lower-exprs.js";
 import {
   BOOL,
   DYN,
@@ -1214,12 +1215,16 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         // undefined; keep the value type armed with undefined, as a class
         // instance's checked-dynamic view does. A non-null assertion is the
         // explicit proven-present form (`record[key]!`): `!` performs no
-        // check, and a numeric use coerces the direct value with ToNumber
-        // (undefined answers NaN, as Node computes), so the asserted read
-        // keeps the direct lowering instead of the index value's union.
-        const asserted =
-          ts.isNonNullExpression(expr.parent) && expr.parent.expression === expr;
-        const indexValue = asserted ? null : receiverIndexValueType(lowerer, expr.expression);
+        // check, so a numeric consumer coerces the direct read (ToNumber
+        // answers NaN for undefined, as Node computes), while a use that
+        // lets the value escape keeps the index value's undefined arm.
+        const assertion =
+          ts.isNonNullExpression(expr.parent) && expr.parent.expression === expr
+            ? expr.parent
+            : null;
+        if (assertion !== null && convertingUseOf(lowerer, assertion) === "number")
+          return lowerer.maybeNarrow(read, expr);
+        const indexValue = receiverIndexValueType(lowerer, expr.expression);
         const optional = indexValue !== null ? lowerer.withUndefinedArmOf(indexValue) : null;
         return optional !== null
           ? lowerer.coerceInto(expr, read, optional)

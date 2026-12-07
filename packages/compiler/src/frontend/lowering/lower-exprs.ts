@@ -2141,6 +2141,10 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
   // typeof answers "undefined"), as Node does.
   if (ts.isPropertyAssignment(parent) && parent.initializer === outer) return "raw";
   if (ts.isShorthandPropertyAssignment(parent)) return "raw";
+  // A binding holds the runtime value: a missing read keeps its undefined
+  // arm, so a later typeof, string conversion or arithmetic observes
+  // undefined as Node does instead of a NaN the declarator made.
+  if (ts.isVariableDeclaration(parent) && parent.initializer === outer) return "raw";
   if (ts.isCallExpression(parent) && parent.arguments.nodes.includes(outer)) {
     const callee = parent.expression;
     if (
@@ -2171,7 +2175,7 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
   return "number";
 }
 
-function convertingUseOf(
+export function convertingUseOf(
   lowerer: Lowerer,
   expr: ts.NonNullExpression,
 ): "number" | "string" | "value" | null {

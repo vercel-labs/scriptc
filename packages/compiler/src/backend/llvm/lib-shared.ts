@@ -237,7 +237,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "error.newSuppressed": "scr_suppressed_new",
   "error.aggregateSetErrors": "scr_aggregate_set_errors",
   "error.aggregateErrors": "scr_aggregate_errors",
-  "dyn.errInstanceof": "scr_dyn_err_instanceof",
+  "dyn.errInstanceof": "scr_dyn_err_instanceof_ordinary",
   "num.toExponential": "scr_num_to_exponential",
   "num.toFixed0": "scr_num_to_fixed0",
   "num.toFixed": "scr_num_to_fixed",

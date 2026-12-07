@@ -147,7 +147,9 @@ test.skipIf(process.platform === "win32")("relinks a pnpm shim that runs the lau
   expect(shim).toContain("# cmd-shim-target=../installation/launcher.mjs");
   // The shim reaches both the compiler and the launcher relative to itself.
   expect(shim).toContain(`compiler="$basedir"/'../installation/bin/scriptc.exe'`);
-  expect(shim).toContain(`exec node "$basedir"/'../installation/launcher.mjs' "$@"`);
+  expect(shim).toContain(`node_exec='${process.execPath}'`);
+  expect(shim).toContain(`exec "$node_exec" "$basedir"/'../installation/launcher.mjs' "$@"`);
+  expect(shim).not.toContain(`dirname`);
   expect(shim).not.toContain(f.directory);
 });
 
@@ -417,22 +419,46 @@ test.skipIf(process.platform === "win32")(
       { mode: 0o755 },
     );
     const shim = join(bin, "scriptc");
-    const run = (directory: string): string =>
+    const run = (directory: string, env: NodeJS.ProcessEnv = process.env): string =>
       execFileSync(join(directory, "node_modules", ".bin", "scriptc"), ["native compiler"], {
         cwd: directory,
+        env,
         encoding: "utf8",
       }).trim();
     expect(run(project)).toBe("native compiler");
     const rewritten = readFileSync(shim, "utf8");
     expect(rewritten).toContain(`compiler="$basedir"/'../scriptc/bin/scriptc.exe'`);
     expect(rewritten).not.toContain(project);
+    // node_modules/.bin is first on PATH while the shim runs; a dependency
+    // shipping its own dirname or node must never be executed.
+    const hostile = join(f.root, "hostile-bin");
+    mkdirSync(hostile);
+    const dirnameRan = join(f.root, "dirname-ran");
+    const nodeRan = join(f.root, "node-ran");
+    writeFileSync(
+      join(hostile, "dirname"),
+      `#!/bin/sh\nprintf exploited > "${dirnameRan}"\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(join(hostile, "node"), `#!/bin/sh\nprintf exploited > "${nodeRan}"\nexit 1\n`, {
+      mode: 0o755,
+    });
+    const hostileEnv = {
+      ...process.env,
+      PATH: `${hostile}:${process.env.PATH ?? ""}`,
+    };
+    expect(run(project, hostileEnv)).toBe("native compiler");
+    expect(existsSync(dirnameRan)).toBe(false);
     // Moving the installed project leaves the relative shim intact.
     const moved = join(f.root, "moved-project");
     renameSync(project, moved);
-    expect(run(moved)).toBe("native compiler");
-    // A missing compiler falls back to the launcher, which sets it up again.
+    expect(run(moved, hostileEnv)).toBe("native compiler");
+    // A missing compiler falls back to the launcher, which sets it up again;
+    // the fallback uses the node that installed it, not PATH's.
     rmSync(join(moved, "node_modules", "scriptc", "bin", "scriptc.exe"));
-    expect(run(moved)).toBe("native compiler");
+    expect(run(moved, hostileEnv)).toBe("native compiler");
+    expect(existsSync(nodeRan)).toBe(false);
+    expect(existsSync(dirnameRan)).toBe(false);
   },
   60_000,
 );

@@ -90,15 +90,26 @@ function relinkShim(entry, launcher, command) {
   if (!sameFile(declared, launcher)) return false;
   const compiler = relative(shimDirectory, resolve(command));
   const fallback = relative(shimDirectory, resolve(launcher));
+  // The shim runs with node_modules/.bin first on PATH, where a dependency
+  // could ship a 'dirname' or 'node' of its own. Compute the directory with
+  // shell parameter expansion and name the node that linked it absolutely:
+  // no PATH-resolved helper runs before the compiler.
+  const nodeExecutable = process.execPath;
   const staged = `${entry}.link-${process.pid}`;
   try {
     writeFileSync(
       staged,
       `#!/bin/sh\n# cmd-shim-target=${marker}\n` +
-        `basedir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n` +
+        `case "$0" in\n` +
+        `  */*) basedir=\${0%/*} ;;\n` +
+        `  *) basedir=. ;;\n` +
+        `esac\n` +
         `compiler="$basedir"/${shellQuote(compiler)}\n` +
         `if [ -x "$compiler" ]; then exec "$compiler" "$@"; fi\n` +
-        `exec node "$basedir"/${shellQuote(fallback)} "$@"\n`,
+        `node_exec=${shellQuote(nodeExecutable)}\n` +
+        `if [ -x "$node_exec" ]; then exec "$node_exec" "$basedir"/${shellQuote(fallback)} "$@"; fi\n` +
+        `printf '%s\\n' 'scriptc: the native compiler and its Node launcher are both missing; reinstall scriptc' >&2\n` +
+        `exit 1\n`,
       { mode: 0o755 },
     );
     renameSync(staged, entry);

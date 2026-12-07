@@ -1,5 +1,5 @@
 import * as ts from "../../ts7/adapter.js";
-import { isJsSourceFile, locOf } from "../../program.js";
+import { locOf } from "../../program.js";
 import { DYN, type IrExpr } from "../../../ir/ir.js";
 import type { Lowerer } from "../lowerer.js";
 import { lowerDynObjectLiteral } from "./object-literals.js";
@@ -26,7 +26,7 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
   if (args.length !== 2 || args.some(ts.isSpreadElement))
     lowerer.noLowering("new Proxy with this argument list", expr);
   const handler = args[1]!;
-  if (isJsSourceFile(ts.getSourceFileOfNode(expr)) && ts.isObjectLiteralExpression(handler)) {
+  if (ts.isObjectLiteralExpression(handler)) {
     for (const prop of handler.properties.nodes) {
       const callback = ts.isMethodDeclaration(prop)
         ? prop
@@ -36,12 +36,14 @@ export function lowerNativeProxy(lowerer: Lowerer, expr: ts.NewExpression): IrEx
           : null;
       if (!callback) continue;
       if (!callback.type) lowerer.runtimeOptionalFunctionReturns.set(callback, DYN);
-      // The native trap ABI passes live checked values. Contextual
-      // ProxyHandler types include symbols, which this boundary
-      // explicitly refuses; they must not force a copying record
-      // parameter or an unboxable string|symbol closure signature.
+      // The native trap ABI passes live checked values. A typed trap
+      // parameter would otherwise materialize a copy of the target, so a
+      // write through it would never reach the object the trap describes.
+      // Contextual ProxyHandler types include symbols, which this boundary
+      // explicitly refuses; they must not force a copying record parameter
+      // or an unboxable string|symbol closure signature.
       for (const param of callback.parameters.nodes) {
-        if (ts.isIdentifier(param.name) && !param.type && !param.dotDotDotToken)
+        if (ts.isIdentifier(param.name) && !param.dotDotDotToken)
           lowerer.checkedCallbackParams.add(param);
       }
     }

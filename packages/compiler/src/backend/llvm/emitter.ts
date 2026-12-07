@@ -660,6 +660,10 @@ export interface LlvmTargetOptions {
    * default) or local variables and types too. Ignored without
    * `debugSources`. */
   debugInfo?: "full" | "line-tables";
+  /** Receives the module's runtime features (moduleRuntimeFeatures), which
+   * the emission computes in one walk. A host that needs the same answer
+   * passes this instead of walking the module again. */
+  runtimeFeaturesOut?: { runtimeFeatures?: RuntimeFeatures };
   /** The name a source location EMITS as (a library profile's
    * `file_prefix_map`): debug info, stack frames and conversion traces use
    * it, while diagnostics keep the path scriptc read. */
@@ -1089,6 +1093,8 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
         if (excluded !== given && process.env["SCRIPTC_EMIT_UNWIND_VERIFY"] === "1")
           verifyRetriedEmission(input, options, excluded, parts);
         writeRepresentationReport(emitter);
+        if (options.runtimeFeaturesOut !== undefined)
+          options.runtimeFeaturesOut.runtimeFeatures = emitter.runtimeFeatures;
         return parts;
       }
     } catch (error) {
@@ -7754,6 +7760,7 @@ export class LlEmitter {
         needsBadKey: this.needsBadKey,
         needsRetainBox: this.needsRetainBox,
       },
+      traceStubs: [...this.traceStubs],
       publishedNamesSym: this.publishedNamesSym,
       rcHelpers: this.rcHelpers === null ? [] : [...this.rcHelpers],
       immortalValues: [...this.immortalValues],
@@ -7792,6 +7799,11 @@ export class LlEmitter {
     this.needsBadTag ||= flags.needsBadTag;
     this.needsBadKey ||= flags.needsBadKey;
     this.needsRetainBox ||= flags.needsRetainBox;
+    // A range's bodies can be the only ones that name a trace stub, and its
+    // environment-value table (journaled as an internal constant) names the
+    // stub from this emitter's module. Defining the stub is helperDefs's
+    // work, which runs on this emitter after the ranges merge.
+    for (const kind of chunk.traceStubs) this.traceStubs.add(kind);
     this.publishedNamesSym ??= chunk.publishedNamesSym;
     if (this.rcHelpers !== null) for (const key of chunk.rcHelpers) this.rcHelpers.add(key);
     for (const name of chunk.immortalValues) this.immortalValues.add(name);

@@ -3635,6 +3635,36 @@ export function collectGlobals(
         if (nameIndex !== retriedIndex) retries = 0;
         const diagsBefore = lowerer.diags.length;
         try {
+          // An OBJECT-LITERAL binding used as a native Proxy's TARGET keeps
+          // the Proxy's own checked-dynamic property table, so its module
+          // slot is registered dynamic from the start (the statement lowering
+          // builds the dyn literal at the declaration).
+          if (
+            ts.isIdentifier(decl.name) &&
+            nameNode === decl.name &&
+            declValue !== undefined &&
+            ts.isObjectLiteralExpression(withoutParenthesesTypeWrappers(declValue))
+          ) {
+            const symbol = lowerer.checker.getSymbolAtLocation(nameNode);
+            if (
+              symbol &&
+              !lowerer.globalsBySymbol.has(symbol) &&
+              lowerer.isNativeProxyTargetSymbol(symbol)
+            ) {
+              const g: IrGlobal = {
+                id: `%g.${tag}${nsPrefix}${nameNode.text}`,
+                name: nameNode.text,
+                type: DYN,
+                mutable: isLet,
+                source: bindingSource(nameNode),
+                ...(!isVarDeclared(decl) ? { tdz: true as const } : {}),
+              };
+              lowerer.globalsBySymbol.set(symbol, g);
+              lowerer.globalsList.push(g);
+              if (isVarDeclared(decl)) noteVarGlobalEntryInit(lowerer, sf, g);
+              continue;
+            }
+          }
           // Checked JavaScript factories can expose inferred callables by
           // destructuring. Keep each exported binding in module storage so
           // separately lowered functions see the initialized value.

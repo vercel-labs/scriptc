@@ -204,9 +204,40 @@ function classKeyedReadResult(
   expr: ts.ElementAccessExpression,
   read: IrExpr,
 ): IrExpr {
+  const declared = declaredMemberRead(lowerer, expr, read);
+  if (declared !== null) return declared;
   const indexValue = lowerer.classIndexSignatureRead(expr);
   const optional = indexValue ? lowerer.withUndefinedArmOf(indexValue) : null;
   return optional ? lowerer.coerceInto(expr, read, optional) : lowerer.maybeNarrow(read, expr);
+}
+
+/** A bracket read whose LITERAL key names a declared member (`list["length"]`,
+ * `list["item"]`) reads that member at its own type, not the index
+ * signature's value type; null for any other key. */
+function declaredMemberRead(
+  lowerer: Lowerer,
+  expr: ts.ElementAccessExpression,
+  read: IrExpr,
+): IrExpr | null {
+  const literalKey = lowerer.foldedStringKeyOf(expr.argumentExpression);
+  if (literalKey === null) return null;
+  const receiverType = lowerer.checker.getNonNullableType(lowerer.typeOf(expr.expression));
+  return lowerer.checker.getPropertyOfType(receiverType, literalKey) !== undefined
+    ? lowerer.maybeNarrow(read, expr)
+    : null;
+}
+
+/** The value type of the receiver's checker-type index signature(s), if it
+ * declares one. A checked-dynamic receiver built from such a type (a
+ * Proxy-backed interface, say) answers a missing key with undefined, so the
+ * read keeps the value type armed with undefined instead of forcing the
+ * checker's present-key type (which would throw for a missing index). */
+function receiverIndexValueType(lowerer: Lowerer, receiver: ts.Expression): IrType | null {
+  const infos = lowerer.checker.getIndexInfosOfType(lowerer.typeOf(receiver));
+  const info = infos.find(
+    (entry) => (entry.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.String)) !== 0,
+  );
+  return info === undefined ? null : lowerer.mapTypeOf(info.type);
 }
 
 /** The well-known symbols `Symbol[name]` answers. */
@@ -1173,8 +1204,19 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           type: DYN,
           loc: locOf(expr),
         };
-        return obj.type.kind === "object"
-          ? classKeyedReadResult(lowerer, expr, read)
+        if (obj.type.kind === "object") return classKeyedReadResult(lowerer, expr, read);
+        // A literal key naming a DECLARED member (`list["length"]`,
+        // `list["item"]`) reads that member at its own type; only keys the
+        // index signature answers take the index value type.
+        const declared = declaredMemberRead(lowerer, expr, read);
+        if (declared !== null) return declared;
+        // An interface with an index signature answers a missing key with
+        // undefined; keep the value type armed with undefined, as a class
+        // instance's checked-dynamic view does.
+        const indexValue = receiverIndexValueType(lowerer, expr.expression);
+        const optional = indexValue !== null ? lowerer.withUndefinedArmOf(indexValue) : null;
+        return optional !== null
+          ? lowerer.coerceInto(expr, read, optional)
           : lowerer.maybeNarrow(read, expr);
       }
     }

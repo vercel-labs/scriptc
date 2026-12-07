@@ -146,6 +146,13 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  // The process listener introspection entry points live in this unit (they
+  // dispatch to scr_events.c's signal/exit registries and these families);
+  // naming one links both units so the calls need no weak references.
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.onWarning",
   "process.setDeprecationFlag",
   "process.setEmitWarning",
@@ -1013,6 +1020,10 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.offBeforeExit",
   "process.offExit",
   "process.offSignal",
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.finalization",
   "process.onBeforeExit",
   "process.onExit",

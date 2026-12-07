@@ -47,7 +47,10 @@ import {
   type JournalScalar,
   type JournalTable,
   type UnitEvents,
+  type StoredRecord,
+  type UnitRecord,
   type WaveHost,
+  decodeRecordFunction,
 } from "./unit-journal.js";
 import { UnitReuse, unitReuseVerify, verifyStoredUnit, type UnitStore } from "./unit-reuse.js";
 import { ShardRetention, shardCountOf } from "./shard-retention.js";
@@ -1402,6 +1405,19 @@ export interface LowerOptions {
    * the unreached remainder: a sharded build reaches exactly the single
    * pass's units. */
   shards?: number;
+  /** Sharded build (sharded-build.ts): the units this build lowers instead
+   * of applying their stored record. */
+  reuseOwn?: ReadonlySet<string> | undefined;
+  /** Sharded build: do not write the records this build makes back to the
+   * unit store. */
+  reuseReadOnly?: boolean | undefined;
+  /** Called with the reached units' function names in unit order. */
+  unitOrderReport?: ((names: readonly string[]) => void) | undefined;
+  /** Sharded build: the records this build applies to units it does not
+   * lower (its shard's own units lower from their source). */
+  recordSource?: ReadonlyMap<string, UnitRecord> | null | undefined;
+  /** Sharded build: receives the records this build makes. */
+  recordSink?: Map<string, UnitRecord> | null | undefined;
   /** Coverage only: lower the unreached remainder (default true).
    * `--coverage=reached` sets false; the report then has no unreached group,
    * and the aggregates cover the reached statements only. */
@@ -1547,6 +1563,19 @@ export interface LowererMode {
   /** Unit shards reachable emit retains separately and merges in unit order
    * (LowerOptions.shards, shard-retention.ts). 1 is the single-pass path. */
   shards?: number;
+  /** Sharded build (sharded-build.ts): units this pass lowers instead of
+   * applying their stored record. */
+  reuseOwn?: ReadonlySet<string> | undefined;
+  /** Sharded build: do not write this pass's records back to the unit
+   * store (the plan pass owns it). */
+  reuseReadOnly?: boolean | undefined;
+  /** Called with the reached units' function names in unit order, once the
+   * worklist has settled (the sharded build partitions them). */
+  unitOrderReport?: ((names: readonly string[]) => void) | undefined;
+  /** Sharded build: records this pass applies to units it does not lower,
+   * and the records it makes (see the sharded build's merge). */
+  recordSource?: ReadonlyMap<string, UnitRecord> | null | undefined;
+  recordSink?: Map<string, UnitRecord> | null | undefined;
   /** Symbols whose deferred diagnostics reachable emit already flushed —
    * the remainder must not report them a second time. */
   alreadyFlushed?: ReadonlySet<ts.Symbol>;
@@ -2090,6 +2119,11 @@ function lowerToIrWithIslands(
     const validation = new Lowerer(program, entry, moduleOrder, {
       facts,
       shards: shardCount,
+      reuseOwn: options.reuseOwn,
+      reuseReadOnly: options.reuseReadOnly,
+      unitOrderReport: options.unitOrderReport,
+      recordSource: options.recordSource,
+      recordSink: options.recordSink,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2130,6 +2164,11 @@ function lowerToIrWithIslands(
         : new Lowerer(program, entry, moduleOrder, {
             facts,
             shards: shardCount,
+            reuseOwn: options.reuseOwn,
+            reuseReadOnly: options.reuseReadOnly,
+            unitOrderReport: options.unitOrderReport,
+            recordSource: options.recordSource,
+            recordSink: options.recordSink,
             frontendServices: options.frontendServices,
             projectCheckJs: options.projectCheckJs ?? false,
             dependencyJs: options.dependencyJs,
@@ -2267,6 +2306,11 @@ function lowerToIrWithIslands(
       const pass = new Lowerer(program, entry, moduleOrder, {
         facts,
         shards: shardCount,
+        reuseOwn: options.reuseOwn,
+        reuseReadOnly: options.reuseReadOnly,
+        unitOrderReport: options.unitOrderReport,
+        recordSource: options.recordSource,
+        recordSink: options.recordSink,
         frontendServices: options.frontendServices,
         projectCheckJs: options.projectCheckJs ?? false,
         dependencyJs: options.dependencyJs,
@@ -2367,6 +2411,11 @@ function lowerToIrWithIslands(
     const general = new Lowerer(program, entry, moduleOrder, {
       facts,
       shards: shardCount,
+      reuseOwn: options.reuseOwn,
+      reuseReadOnly: options.reuseReadOnly,
+      unitOrderReport: options.unitOrderReport,
+      recordSource: options.recordSource,
+      recordSink: options.recordSink,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2465,6 +2514,11 @@ function lowerToIrWithIslands(
     const emit = new Lowerer(program, entry, moduleOrder, {
       facts,
       shards: shardCount,
+      reuseOwn: options.reuseOwn,
+      reuseReadOnly: options.reuseReadOnly,
+      unitOrderReport: options.unitOrderReport,
+      recordSource: options.recordSource,
+      recordSink: options.recordSink,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -2748,6 +2802,11 @@ function lowerToIrWithIslands(
     new Lowerer(program, entry, moduleOrder, {
       facts,
       shards: shardCount,
+      reuseOwn: options.reuseOwn,
+      reuseReadOnly: options.reuseReadOnly,
+      unitOrderReport: options.unitOrderReport,
+      recordSource: options.recordSource,
+      recordSink: options.recordSink,
       frontendServices: options.frontendServices,
       projectCheckJs: options.projectCheckJs ?? false,
       dependencyJs: options.dependencyJs,
@@ -4450,6 +4509,9 @@ export class Lowerer {
    * TypeScript bindings that take the values of an open spread value's
    * enumeration as they are (analyzeOpenEnumerations). */
   readonly jsWidenedBindings = new Set<ts.Symbol>();
+  /** Bindings a `new Proxy(binding, …)` names as its target (lazy, see
+   * isNativeProxyTargetSymbol). */
+  private nativeProxyTargetSymbolsCache: Set<ts.Symbol> | null = null;
   /** JavaScript functions that return a binding a for-in head writes a key
    * into (analyzeJsForInKeyBindings). The checker types the return from the
    * binding's declaration, so the function's returned value would be
@@ -5454,6 +5516,14 @@ export class Lowerer {
   /** Unit shards reachable emit retains separately (LowerOptions.shards;
    * shard-retention.ts). 1 is the single-pass path. */
   readonly shards: number;
+  /** Sharded build: units this pass lowers instead of applying their
+   * stored record, whether the pass writes its records, and the unit-order
+   * report. */
+  readonly reuseOwn: ReadonlySet<string> | null;
+  readonly reuseReadOnly: boolean;
+  readonly unitOrderReport: ((names: readonly string[]) => void) | null;
+  readonly recordSource: ReadonlyMap<string, UnitRecord> | null;
+  readonly recordSink: Map<string, UnitRecord> | null;
   /** A general stream value (a runtime stream class instance) reached a
    * slot the child/process stdio handles represent — NodeJS.ReadableStream,
    * NodeJS.WritableStream, or @types/node's stream.Readable/Writable — or
@@ -7155,9 +7225,15 @@ export class Lowerer {
     // emission.
     "islandTlaMemo",
     // settings
-    // The number of unit shards the pass retains (a build setting, not
-    // lowering state).
+    // The sharded build's inputs: the shard count, the units a producer
+    // lowers itself, whether it writes records, the unit-order report and
+    // the records it reads and keeps. They are fixed before any unit lowers.
     "shards",
+    "reuseOwn",
+    "reuseReadOnly",
+    "unitOrderReport",
+    "recordSource",
+    "recordSink",
     "frontendServices",
     "nodeIslands",
     "remainder",
@@ -7212,6 +7288,10 @@ export class Lowerer {
     "programSourceFiles",
     "classHierarchyCache",
     "nanCodedReads",
+    // Which bindings a `new Proxy(binding, …)` uses as its target: a pure
+    // scan of the program's modules, computed on first ask and recomputed
+    // by a replay that asks again; never part of a unit's emission.
+    "nativeProxyTargetSymbolsCache",
     // The folded static-string memo: a per-lowering cache of fold results,
     // recomputed when asked; a replay folds what its units need again.
     "staticStringMemos",
@@ -8413,6 +8493,11 @@ export class Lowerer {
     this.dynamicClassValues = mode.dynamicClassValues ?? new Set();
     this.abortOnStreamFlags = mode.abortOnStreamFlags === true;
     this.shards = mode.shards ?? 1;
+    this.reuseOwn = mode.reuseOwn ?? null;
+    this.reuseReadOnly = mode.reuseReadOnly === true;
+    this.unitOrderReport = mode.unitOrderReport ?? null;
+    this.recordSource = mode.recordSource ?? null;
+    this.recordSink = mode.recordSink ?? null;
     this.externalTypes = mode.externalTypes ?? new Map();
     this.ffiBindingSymbols = mode.ffiBindingSymbols ?? null;
     this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
@@ -8507,6 +8592,9 @@ export class Lowerer {
         this.genericClassInstanceType(decl, ref, mapArgument),
       runtimeClassValue: (type) => runtimeClassValueOfType(this, type),
       classTwinDeclaration: (decl) => this.declarationTwinClassDeclarationOf(decl),
+      widenedParameter: (symbol) => this.runtimeOptionalBindingTypes.get(symbol)?.kind === "dyn",
+      widenedResult: (decl) =>
+        decl !== undefined && this.jsWidenedReturnDecls.has(decl as ts.SignatureDeclaration),
       localClassValue: (type) =>
         this.instanceResultClass !== null && this.instanceResultClass.declared === type.id
           ? (noteScopeSensitiveMapping(), this.instanceResultClass.value)
@@ -8754,6 +8842,42 @@ export class Lowerer {
     return this.verifyProtocol("usesCheckedIdentity", type, (protocols) =>
       protocols.usesCheckedIdentity(type),
     );
+  }
+
+  /** Whether `symbol` names a binding a `new Proxy(binding, …)` uses as its
+   * TARGET. The target is the Proxy's own property table: a typed record
+   * would reach the runtime as a capsule the traps cannot enter, so the
+   * binding is built and stored as a checked-dynamic object instead. */
+  isNativeProxyTargetSymbol(symbol: ts.Symbol): boolean {
+    if (this.nativeProxyTargetSymbolsCache === null) {
+      const targets = new Set<ts.Symbol>();
+      for (const sf of this.program.getSourceFiles()) {
+        if (sf.isDeclarationFile) continue;
+        const visit = (node: ts.Node): void => {
+          if (
+            ts.isNewExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === "Proxy" &&
+            this.isStdlibGlobal(node.expression, "Proxy")
+          ) {
+            const target = node.arguments?.nodes[0];
+            if (target !== undefined && ts.isIdentifier(target)) {
+              let symbolAt: ts.Symbol | undefined;
+              try {
+                symbolAt = this.checker.getSymbolAtLocation(target);
+              } catch {
+                symbolAt = undefined;
+              }
+              if (symbolAt !== undefined) targets.add(symbolAt);
+            }
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(sf);
+      }
+      this.nativeProxyTargetSymbolsCache = targets;
+    }
+    return this.nativeProxyTargetSymbolsCache.has(symbol);
   }
 
   /** The native storage of a closed class protocol: the union of the
@@ -12108,6 +12232,106 @@ export class Lowerer {
         return undefined;
       });
     }
+  }
+
+  /** A call through a project declaration's signature (a `.d.ts` beside the
+   * JavaScript Node loads, or a declaration bridge) may pass a value the
+   * implementation's own JSDoc type does not accept: the checker validates
+   * the call against the declaration, and Node passes the value as written.
+   * When the argument fits the resolved declaration's parameter but not the
+   * implementation parameter, the parameter follows the caller's value
+   * (checked-dynamic storage), as the admitted TS2739 pass does for the same
+   * shape. Only a record missing a required field of the implementation's
+   * documented record is widened, so every other contract keeps its own
+   * storage. */
+  analyzeDeclarationTwinCallArguments(parts: FileParts[]): void {
+    // Nothing to widen unless the program holds a project declaration whose
+    // runtime JavaScript it compiles; every other program keeps its IR and
+    // compile time.
+    if (
+      !parts.some(
+        ({ sf }) =>
+          !sf.isDeclarationFile && projectDeclarationSiblingOf(tsgoPath(sf.fileName)) !== null,
+      )
+    )
+      return;
+    const files = parts.map((part) => part.sf);
+    for (const { sf } of parts) {
+      if (sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+        const signature = this.checker.getResolvedSignature(node);
+        const declaration = signature?.declaration;
+        if (signature === undefined || declaration === undefined) return undefined;
+        const declarationFile = ts.getSourceFileOfNode(declaration);
+        if (!declarationFile.isDeclarationFile || this.isStdlibFile(declarationFile))
+          return undefined;
+        const resolved = signature.getParameters();
+        const args = node.arguments?.nodes ?? [];
+        for (let index = 0; index < args.length; index++) {
+          const argument = args[index]!;
+          if (ts.isSpreadElement(argument)) continue;
+          const declared = resolved[Math.min(index, resolved.length - 1)];
+          if (declared === undefined) continue;
+          const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
+          if (parameter === null || !ts.isIdentifier(parameter.name)) continue;
+          const symbol = this.checker.getSymbolAtLocation(parameter.name);
+          if (symbol === null || symbol === undefined) continue;
+          if (this.runtimeOptionalBindingTypes.get(symbol)?.kind === "dyn") continue;
+          const argumentType = this.checker.getTypeAtLocation(argument);
+          if (
+            !this.checker.isTypeAssignableTo(argumentType, this.checker.getTypeOfSymbol(declared))
+          )
+            continue;
+          const parameterType = this.checker.getTypeOfSymbol(symbol);
+          if (this.checker.isTypeAssignableTo(argumentType, parameterType)) continue;
+          if (
+            !this.recordLacksRequiredField(
+              this.mapTypeOf(argumentType),
+              this.mapTypeOf(parameterType),
+            )
+          )
+            continue;
+          this.runtimeOptionalBindingTypes.set(symbol, DYN);
+          this.jsWidenedBindings.add(symbol);
+          // A local the body initializes from the parameter carries the
+          // caller's value too (widenLocalsReadingParameter).
+          if (parameter.parent !== undefined)
+            this.widenLocalsReadingParameter(parameter.parent, symbol);
+          // A result the body reads off the parameter answers the value the
+          // caller supplied, so the return slot follows it too
+          // (declaredReturnTypeInner).
+          const owner = parameter.parent;
+          if (
+            owner !== undefined &&
+            ts.isSignatureDeclaration(owner) &&
+            this.returnsValueReadingParameter(owner, symbol)
+          )
+            this.jsWidenedReturnDecls.add(owner);
+        }
+        return undefined;
+      });
+    }
+  }
+
+  /** Whether `actual` is a record missing a field `expected` requires (a
+   * required field, not an undefined-armed or absent-capable one). */
+  private recordLacksRequiredField(actual: IrType | null, expected: IrType | null): boolean {
+    if (actual?.kind !== "record" || expected?.kind !== "record") return false;
+    const actualShape = this.shapes.get(actual.shapeId);
+    const expectedShape = this.shapes.get(expected.shapeId);
+    if (actualShape === undefined || expectedShape === undefined) return false;
+    const have = new Set(actualShape.fields.map((field) => field.name));
+    return expectedShape.fields.some(
+      (field) =>
+        !have.has(field.name) &&
+        field.optional !== true &&
+        !(
+          field.type.kind === "union" &&
+          (this.unions.get(field.type.unionId)?.arms.some((arm) => arm.kind === "undefinedT") ??
+            false)
+        ),
+    );
   }
 
   /** Local bindings `fn` initializes from a read of the widened parameter
@@ -16411,6 +16635,7 @@ export class Lowerer {
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
       this.analyzeJsCallArgumentParameters(parts);
+      this.analyzeDeclarationTwinCallArguments(parts);
       this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
@@ -17264,6 +17489,7 @@ export class Lowerer {
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
         this.analyzeJsCallArgumentParameters(parts);
+        this.analyzeDeclarationTwinCallArguments(parts);
         this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();
@@ -17858,7 +18084,12 @@ export class Lowerer {
             },
           );
     const recorded =
-      journalMode() === "serial" || (reuse !== null && reuse.records) ? waveStats() : null;
+      journalMode() === "serial" ||
+      (reuse !== null && reuse.records) ||
+      this.recordSource !== null ||
+      this.recordSink !== null
+        ? waveStats()
+        : null;
     // The shape registry keeps the journal its records carry only in a build
     // that records units.
     this.shapes.journaling = recorded !== null;
@@ -17874,23 +18105,50 @@ export class Lowerer {
       const source = units.get(name)?.source;
       return source === undefined ? null : ts.getSourceFileOfNode(source).fileName;
     };
+    // The record a unit applies at its turn: none for a shard's own unit,
+    // the build's source when it has one, else the unit store's.
+    const storedRecord = (name: string): StoredRecord | null => {
+      if (this.reuseOwn?.has(name) === true) return null;
+      // A unit without a declared rank takes the next expression rank when
+      // it lowers, which applying a record would not advance.
+      const unit = units.get(name);
+      if (unit === undefined || !metadataPriority.has(name)) return null;
+      if (this.recordSource !== null) {
+        const record = this.recordSource.get(name);
+        if (record === undefined) return null;
+        return {
+          record,
+          fn: () => (record.fn === null ? null : decodeRecordFunction(record.fn)),
+        };
+      }
+      // A sink-only plan build lowers every unit.
+      if (reuse === null) return null;
+      const file = fileOfUnit(name);
+      if (file === null) return null;
+      return reuse.candidate(name, file, unit.source ?? null, unit.owners ?? []);
+    };
+    const captureRecord = (name: string, record: UnitRecord | null): void => {
+      if (record === null || this.recordSink === null) return;
+      if (this.reuseOwn !== null && !this.reuseOwn.has(name)) return;
+      this.recordSink.set(name, record);
+    };
     const waveReuse: WaveReuse | null =
       reuse === null || !reuse.records
-        ? null
+        ? this.recordSource === null && this.recordSink === null
+          ? null
+          : {
+              verify: false,
+              stored: storedRecord,
+              check: () => {},
+              note: (name, record) => captureRecord(name, record),
+            }
         : {
             verify: unitReuseVerify(),
-            stored: (name) => {
-              // A unit without a declared rank takes the next expression
-              // rank when it lowers, which applying a record would not
-              // advance.
-              const unit = units.get(name);
-              const file = fileOfUnit(name);
-              if (unit === undefined || file === null || !metadataPriority.has(name)) return null;
-              return reuse.candidate(name, file, unit.source ?? null, unit.owners ?? []);
-            },
+            stored: storedRecord,
             check: (name, stored, pending, unit) =>
               verifyStoredUnit(name, stored, pending, unit.record, unit.reasons),
             note: (name, record, applied, files) => {
+              captureRecord(name, record);
               const file = fileOfUnit(name);
               if (file !== null) reuse.note(name, file, record, applied, files);
               else reuse.noteUnfiled(name, applied);
@@ -18055,7 +18313,9 @@ export class Lowerer {
     this.emitPhase("fixpoint", fixpointStarted);
     if (dump !== null) writeRecords(dump, recordLines);
     if (reuse !== null) {
-      reuse.finish();
+      // A shard's producer pass reads the plan's records and must not
+      // replace them with its own.
+      if (!this.reuseReadOnly) reuse.finish();
       if (process.env["SCRIPTC_TIMING"] === "1")
         process.stderr.write(
           `scriptc lowering ${JSON.stringify({ phase: "unit-reuse", ...timingProcessMetrics(), ...reuse.stats })}\n`,
@@ -18070,6 +18330,7 @@ export class Lowerer {
         `scriptc lowering ${JSON.stringify({ phase: "unit-shards", ...timingProcessMetrics(), ...shardRetention.stats() })}\n`,
       );
     const orderedUnits = unitsInOrder();
+    this.unitOrderReport?.(orderedUnits.map((fn) => fn.name));
     this.settleGenericDemandPriorities();
     this.shapes.settleDeclaredOrderPriorities();
     for (const finalize of this.shapeOrderMetadataFinalizers) finalize();

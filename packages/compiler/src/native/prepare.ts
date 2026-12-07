@@ -19,6 +19,7 @@ import { carriesDebugSources, executableLinkFeatures } from "../backend/executab
 import { sourceTextLoader } from "../backend/source-text-loader.js";
 import { REQUIRED_LINK_FEATURES } from "../backend/native-link-info-core.js";
 import type { NativeLinkFeatures } from "../backend/native-link-info-core.js";
+import type { RuntimeFeatures } from "../ir/runtime-features.js";
 import { finishNodeIslands } from "../executable/islands.js";
 import {
   loweringOptions,
@@ -675,6 +676,10 @@ export function prepareNativeExecutable(
   const conversionTrace =
     carriesDebugSources(options.optimization, options.strip) &&
     (outputKind === "exe" || (outputKind === "obj" && options.nativeLinkInfo === true));
+  // The emitter computes the module's runtime features for its own emission;
+  // the link below needs the same answer and must not walk every function
+  // again for it.
+  const emitted: { runtimeFeatures?: RuntimeFeatures } = {};
   const llvm =
     outputKind === "ir"
       ? []
@@ -716,12 +721,14 @@ export function prepareNativeExecutable(
             : { positionSourceLoader: sourceTextLoader() }),
           ...(conversionTrace ? { conversionTrace: true } : {}),
           ...(islandModuleData === undefined ? {} : { nodeIslandModuleData: islandModuleData }),
+          runtimeFeaturesOut: emitted,
         });
   timing("llvm-emit");
   const features = executableLinkFeatures(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
     conversionTrace,
+    emitted.runtimeFeatures,
   );
   const input: NativeExecutableInput = {
     ok: true,

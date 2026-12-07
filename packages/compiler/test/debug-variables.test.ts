@@ -117,27 +117,31 @@ test.runIf(process.platform === "darwin")(
   },
 );
 
-test("release LLVM output omits dev variable metadata", async () => {
+test("dev LLVM output carries line tables, and full debug adds variables", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-debug-modes-"));
   try {
-    for (const mode of ["dev", "release"] as const) {
-      const outPath = join(dir, `${mode}.ll`);
+    const build = async (mode: "dev" | "release", debugInfo?: "full"): Promise<string> => {
+      const outPath = join(dir, `${mode}${debugInfo === "full" ? "-full" : ""}.ll`);
       const result = await compile(join(corpus, "main.ts"), {
         outDir: dir,
         outPath,
         outputKind: "llvm",
         optimization: mode,
+        ...(debugInfo === undefined ? {} : { debugInfo }),
       });
       expect(result.ok, !result.ok ? JSON.stringify(result.diagnostics) : "").toBe(true);
-      const llvm = await readFile(outPath, "utf8");
-      if (mode === "dev") {
-        expect(llvm).toContain("emissionKind: FullDebug");
-        expect(llvm).toContain('!DILocalVariable(name: "input", arg: 1');
-        expect(llvm).not.toContain("LineTablesOnly");
-      } else {
-        expect(llvm).not.toMatch(/!DI|llvm\.dbg\./);
-      }
-    }
+      return readFile(outPath, "utf8");
+    };
+    // A dev build carries a line table by default and describes no variables;
+    // debugInfo "full" adds the variable metadata.
+    const lineTables = await build("dev");
+    expect(lineTables).toContain("emissionKind: LineTablesOnly");
+    expect(lineTables).not.toContain("DILocalVariable");
+    const full = await build("dev", "full");
+    expect(full).toContain("emissionKind: FullDebug");
+    expect(full).toContain('!DILocalVariable(name: "input", arg: 1');
+    const release = await build("release");
+    expect(release).not.toMatch(/!DI|llvm\.dbg\./);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -54,6 +54,9 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
     // source can name as well. Under-arming would be a silent divergence,
     // and a false positive costs only this program's invariant metadata.
     if (sf.isDeclarationFile) continue;
+    // A white-box test's stub source answers only what it lowered and may
+    // carry no text: it decides no fact here, exactly as the TS lane did.
+    if (typeof sf.text !== "string") continue;
     const jsSource = isJsSourceFile(sf);
     const text = sf.text;
     if (

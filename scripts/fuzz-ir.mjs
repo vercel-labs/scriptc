@@ -27,6 +27,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { containers, mutateNumber, mutateString } from "./fuzz-ir-mutations.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const { parseIrEnvelope } = await import(
@@ -86,26 +87,6 @@ function readCorpus() {
   }
   if (seeds.length === 0) throw new Error(`no seeds in ${corpusDir}`);
   return seeds;
-}
-
-/** Every object and array inside `root`, with its parent and the key that
- * holds it. */
-function containers(root) {
-  const out = [];
-  const pending = [{ value: root, parent: null, key: null }];
-  while (pending.length > 0) {
-    const entry = pending.pop();
-    const value = entry.value;
-    if (value === null || typeof value !== "object") continue;
-    out.push(entry);
-    if (Array.isArray(value)) {
-      for (let index = 0; index < value.length; index++)
-        pending.push({ value: value[index], parent: value, key: index });
-    } else {
-      for (const key of Object.keys(value)) pending.push({ value: value[key], parent: value, key });
-    }
-  }
-  return out;
 }
 
 function countNodes(root) {
@@ -204,32 +185,6 @@ function mutateInjectKey(module) {
     {},
     null,
   ]);
-  return true;
-}
-
-function mutateString(module) {
-  const objects = containers(module).filter(
-    (entry) =>
-      !Array.isArray(entry.value) && entry.parent !== null && typeof entry.value === "string",
-  );
-  if (objects.length === 0) return false;
-  const entry = pick(objects);
-  entry.parent[entry.key] = pick([
-    "",
-    "unknown",
-    entry.value.slice(0, Math.max(0, entry.value.length - 1)),
-    `${entry.value}x`,
-  ]);
-  return true;
-}
-
-function mutateNumber(module) {
-  const objects = containers(module).filter(
-    (entry) => entry.parent !== null && typeof entry.value === "number",
-  );
-  if (objects.length === 0) return false;
-  const entry = pick(objects);
-  entry.parent[entry.key] = pick([0, 1, -1, 2 ** 53, 1.5, -0]);
   return true;
 }
 
@@ -343,8 +298,8 @@ function mutateEnvelope(envelope) {
 const MUTATORS = [
   ["drop-key", (e) => mutateDropKey(e.module)],
   ["inject-key", (e) => mutateInjectKey(e.module)],
-  ["string", (e) => mutateString(e.module)],
-  ["number", (e) => mutateNumber(e.module)],
+  ["string", (e) => mutateString(e.module, random)],
+  ["number", (e) => mutateNumber(e.module, random)],
   ["special-number", (e) => mutateSpecialNumber(e.module)],
   ["swap-types", (e) => mutateSwapTypes(e.module)],
   ["splice-expr", (e) => mutateSpliceExpr(e.module)],

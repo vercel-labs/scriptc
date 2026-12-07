@@ -70,7 +70,7 @@ import {
   ffiNativeTypeLl,
 } from "./common.js";
 import { literalCapWord, literalCapWord32 } from "./string-key-hash.js";
-import { hasLoneSurrogate, llvmBytes, wtf8Bytes } from "../literals.js";
+import { hasLoneSurrogate, llvmBytes, sanitizeLlvmComments, wtf8Bytes } from "../literals.js";
 import { nodeIslandManifest } from "../../node-islands/modules.js";
 import { undefinedArmTag } from "../../ir/analysis.js";
 import { NULLABLE_ABSENT, NULLABLE_NULL } from "./nullable-unions.js";
@@ -635,6 +635,15 @@ function nameSitesByOwner(
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
 export function emitModuleParts(emitter: LlEmitter): TextPart[] {
+  // Each element is a line (or a run of lines) of the module skeleton. A
+  // comment in one is escaped before the parts are ever split or joined, so
+  // a newline carried by an input string cannot start a new line.
+  return emitModulePartsUnsafe(emitter).map((part) =>
+    typeof part === "string" ? sanitizeLlvmComments(part) : part,
+  );
+}
+
+function emitModulePartsUnsafe(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
   const chunks = emitter.targetOptions.functionChunks ?? 1;
@@ -3654,7 +3663,15 @@ export function emitParts(emitter: LlEmitter): TextPart[] {
     ...limitInlineReleases(emitter.emitModuleParts(), emitter.shapeHost.rcMode),
     ...emitter.disposeObserverGates(),
   ];
-  if (!emitter.executableTls) return parts;
+  // A line's comment never carries raw text: an input string (a source
+  // path, a name in a note) that reached one cannot end it and introduce
+  // an instruction. Function bodies are sanitized as their lines are
+  // built (blocks.ts); this covers the module skeleton and tables.
+  const sanitized = (text: string): string => text.split("\n").map(sanitizeLlvmComments).join("\n");
+  const partsSafe: TextPart[] = parts.map((part) =>
+    typeof part === "string" ? sanitized(part) : part,
+  );
+  if (!emitter.executableTls) return partsSafe;
   // A worker executable's thread-locals all live in the executable's own
   // TLS block: the program's internal ones, and the runtime's external
   // ones, because the runtime is always linked statically into the
@@ -3673,7 +3690,7 @@ export function emitParts(emitter: LlEmitter): TextPart[] {
         /^(@[-$._A-Za-z0-9]+ = external )thread_local global /gm,
         "$1thread_local(localexec) global ",
       );
-  return parts.map((part) =>
+  return partsSafe.map((part) =>
     typeof part === "string" ? localexec(part) : bytesOfText(localexec(textOfPart(part))),
   );
 }

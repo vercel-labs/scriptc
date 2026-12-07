@@ -19,8 +19,10 @@ const scratch = mkdtempSync(join(tmpdir(), "scriptc-command-test-"));
 const entry = join(scratch, "main.ts");
 const declaration = join(scratch, "host.d.ts");
 const envelope = join(scratch, "envelope.json");
+const ffiManifest = join(scratch, "ffi.json");
 writeFileSync(entry, 'console.log("one");\n');
 writeFileSync(declaration, "export declare const value: number;\n");
+writeFileSync(ffiManifest, JSON.stringify({ ffi_format: 7, functions: [] }));
 writeFileSync(
   envelope,
   JSON.stringify({
@@ -109,6 +111,7 @@ const VALUES: Partial<Record<CliOptionName, string>> = {
   "node-islands": "explicit",
   "from-lowered-accept": "compiler",
   define: 'process.env.NODE_ENV="production"',
+  ffi: ffiManifest,
 };
 
 function spelling(option: CliOptionName): string {

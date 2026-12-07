@@ -27,9 +27,19 @@ import type { IrInputEnvelope } from "./external-format.js";
 import { IR_CAPABILITIES, MAX_IR_NESTING_DEPTH, type IrCapability } from "./external-format.js";
 import { IR_SCHEMA } from "./codec.generated.js";
 import { libFnSignature } from "./builtin-signatures.js";
-import type { IrFunction, IrModule, SrcLoc } from "./ir.js";
+import {
+  RUNTIME_EMITTER_CLASS,
+  RUNTIME_ERROR_CLASSES,
+  RUNTIME_EVENT_CLASS,
+  RUNTIME_EVENT_TARGET_CLASS,
+  RUNTIME_STREAM_CLASSES,
+  type IrFunction,
+  type IrModule,
+  type SrcLoc,
+} from "./ir.js";
 import type { IrSchemaField, IrSchemaNode, IrSchemaValue } from "./schema.js";
 import { validateModule } from "./validate.js";
+import { firstDynamicOperation } from "./tiers.js";
 import { checkIrAbiCompat } from "./abi-compat.js";
 
 export interface IrExternalDiagnostic {
@@ -204,7 +214,9 @@ function validateFields(
       }
       continue;
     }
-    validateValue(walk, `${path}.${field.n}`, field.d, member, depth + 1);
+    // Only IR nodes (expressions, statements and types) raise the nesting
+    // depth; record fields and array containers do not.
+    validateValue(walk, `${path}.${field.n}`, field.d, member, depth);
   }
 }
 
@@ -237,7 +249,25 @@ function validateNode(walk: Walk, path: string, name: string, value: unknown, de
       return;
     }
     for (let index = 0; index < value.length; index++)
-      validateValue(walk, `${path}[${index}]`, node.i, value[index], depth + 1);
+      validateValue(walk, `${path}[${index}]`, node.i, value[index], depth);
+    return;
+  }
+  if (node.t === "arms") {
+    // An untagged union can have scalar arms (an FFI parameter class is a
+    // string).
+    const candidates = node.a.filter((arm) => armMatches(arm.t, value));
+    const loc = isObject(value) ? readLoc(value) : undefined;
+    if (candidates.length === 0) {
+      issue(walk, "SC3010", `${typeOf(value)} matches no declared arm of ${name}`, path, loc);
+      return;
+    }
+    for (const arm of candidates) {
+      // Validate into a scratch list to pick the arm without noise.
+      const trial: IrExternalDiagnostic[] = [];
+      validateValue({ ...walk, diagnostics: trial }, path, arm.d, value, depth);
+      if (trial.length === 0) return;
+    }
+    validateValue(walk, path, candidates[0]!.d, value, depth);
     return;
   }
   if (!isObject(value)) {
@@ -283,19 +313,6 @@ function validateNode(walk: Walk, path: string, name: string, value: unknown, de
     validateFields(walk, path, fields, value, nested, true);
     return;
   }
-  // An untagged union: try the arms the value's JavaScript type allows.
-  const candidates = node.a.filter((arm) => armMatches(arm.t, value));
-  if (candidates.length === 0) {
-    issue(walk, "SC3010", `${typeOf(value)} matches no declared arm of ${name}`, path, loc);
-    return;
-  }
-  for (const arm of candidates) {
-    // Validate into a scratch list to pick the arm without noise.
-    const trial: IrExternalDiagnostic[] = [];
-    validateValue({ ...walk, diagnostics: trial }, path, arm.d, value, depth);
-    if (trial.length === 0) return;
-  }
-  validateValue(walk, path, candidates[0]!.d, value, depth);
 }
 
 /** The kind of an IR type or statement, when the object names one the
@@ -394,6 +411,24 @@ export function moduleCapabilities(mod: IrModule): readonly IrCapability[] {
 const INTERNAL_MODULE_FIELDS: readonly [keyof IrModule, string][] = [
   ["nodeIsland", "Node-island bridge data names files on the build host"],
   ["lib", "library mode is not an external IR surface yet"],
+  ["contracts", "contract facts are trusted by the backend and cannot be checked from external IR"],
+  ["declBoundary", "declaration-boundary boxing is a frontend lowering fact"],
+  ["declOrigins", "declaration origins are a frontend lowering fact"],
+  ["inferredFactFiles", "inferred fact files are a frontend analysis result"],
+  ["lifetimeRegions", "lifetime regions need the frontend's region analysis"],
+  ["foreignElementKeys", "foreign-element facts are a frontend analysis result"],
+  ["recordLinks", "record copy links carry a frontend-assigned pair id"],
+  ["recordSourcesFolded", "folded record-source tests are a frontend analysis result"],
+  ["threadSlotKeys", "thread-slot keys are a frontend analysis result"],
+  ["weakKeys", "weak-key facts are a frontend analysis result"],
+  ["bytesHeadersMutable", "mutable buffer headers are a frontend analysis result"],
+  ["freezableArrays", "freezable array facts are a frontend analysis result"],
+  ["sloppyDynWrites", "sloppy dynamic-write sites are a frontend lowering fact"],
+  ["sloppyArrayWrites", "sloppy array-write sites are a frontend lowering fact"],
+  ["untypedIntegrity", "untyped integrity needs the frontend's object-model facts"],
+  ["commonJsEntry", "the CommonJS entry classification is a frontend fact"],
+  ["int32ArrayCandidates", "int32 array candidates are a frontend analysis result"],
+  ["prototypeOverrideArrayKinds", "prototype-override array kinds are a frontend analysis result"],
 ];
 
 /** Function fields only the compiler's own lowering writes. */
@@ -402,6 +437,9 @@ const INTERNAL_FUNCTION_FIELDS: readonly [keyof IrFunction, string][] = [
   ["boxesSource", "boxesSource is a compiler-internal closure view"],
   ["speculativeDispatch", "speculativeDispatch is a compiler-internal reflection edge"],
   ["fastRead", "fastRead is a compiler-internal read helper"],
+  ["plainLoops", "plainLoops is a compiler-internal loop-versioning fact"],
+  ["asyncCacheGlobal", "asyncCacheGlobal names a frontend-order cache slot"],
+  ["asyncCycleCacheGlobal", "asyncCycleCacheGlobal names a frontend-order cache slot"],
 ];
 
 /** Check the envelope's declared capability list: known names, no duplicate
@@ -522,6 +560,128 @@ function validateRuntimeSymbols(walk: Walk, mod: IrModule): void {
     walkSymbols(mod.functions[index]!.body, `$.module.functions[${index}].body`);
 }
 
+/** A `runtime` class must be one whose layout the backend provides. */
+function validateRuntimeClasses(walk: Walk, mod: IrModule): void {
+  for (let index = 0; index < (mod.classes?.length ?? 0); index++) {
+    const cls = mod.classes![index]!;
+    if (cls.runtime !== true) continue;
+    if (
+      RUNTIME_ERROR_CLASSES.has(cls.name) ||
+      RUNTIME_STREAM_CLASSES.has(cls.name) ||
+      cls.name === RUNTIME_EMITTER_CLASS ||
+      cls.name === RUNTIME_EVENT_TARGET_CLASS ||
+      cls.name === RUNTIME_EVENT_CLASS
+    )
+      continue;
+    issue(
+      walk,
+      "SC3012",
+      `runtime class ${JSON.stringify(cls.name)} is not one this compiler provides`,
+      `$.module.classes[${index}].name`,
+      cls.loc,
+    );
+  }
+}
+
+/** Code units a name or a path may not carry: they would end a line or a
+ * comment, or make an invalid source byte, in emitted text. */
+// eslint-disable-next-line no-control-regex -- control characters are the subject.
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+/** Object keys whose string values are identifiers or paths. A control
+ * character in one is refused before the backend sees it, in addition to
+ * the emitter's comment escaping. */
+const IDENTIFIER_OR_PATH_KEYS = new Set([
+  "file",
+  "sourceFile",
+  "name",
+  "id",
+  "localId",
+  "symbol",
+  "library",
+  "className",
+  "shapeId",
+  "unionId",
+  "field",
+  "fn",
+  "method",
+  "intrinsic",
+  "jsName",
+  "displayName",
+  "sourceName",
+  "profileName",
+  "prefix",
+  "initSymbol",
+  "sinkRegisterSymbol",
+  "collectSymbol",
+  "resultResetSymbol",
+  "callbackRegisterSymbol",
+  "files",
+  "pkg",
+]);
+
+function validateControlCharacters(walk: Walk, mod: IrModule): void {
+  const visit = (value: unknown, path: string): void => {
+    if (Array.isArray(value)) {
+      for (let index = 0; index < value.length; index++) visit(value[index], `${path}[${index}]`);
+      return;
+    }
+    if (!isObject(value)) return;
+    for (const key of Object.keys(value)) {
+      const child = value[key];
+      if (typeof child === "string") {
+        if (IDENTIFIER_OR_PATH_KEYS.has(key) && CONTROL_CHARACTERS.test(child))
+          issue(
+            walk,
+            "SC3012",
+            `control character in ${key} ${JSON.stringify(child)}`,
+            `${path}.${key}`,
+            readLoc(value),
+          );
+      } else if (child !== null && typeof child === "object") visit(child, `${path}.${key}`);
+    }
+  };
+  visit(mod, "$.module");
+}
+
+/** A module must have a function named by `entry`; the backend emits a call
+ * to that symbol. */
+function validateEntry(walk: Walk, mod: IrModule): void {
+  for (const fn of mod.functions) if (fn.name === mod.entry) return;
+  issue(
+    walk,
+    "SC3012",
+    `the module entry ${JSON.stringify(mod.entry)} names no function`,
+    "$.module.entry",
+  );
+}
+
+/** The execution tier is a frontend-derived fact the backend trusts. Check
+ * it against the body's dynamic operations instead of trusting the field. */
+function validateTiers(walk: Walk, mod: IrModule): void {
+  for (let index = 0; index < mod.functions.length; index++) {
+    const fn = mod.functions[index]!;
+    const derived = firstDynamicOperation(fn) !== null;
+    const declared = fn.tier === "dynamic";
+    if (derived && !declared)
+      issue(
+        walk,
+        "SC3012",
+        `function ${JSON.stringify(fn.name)} uses dynamic operations but does not declare the dynamic tier`,
+        `$.module.functions[${index}].tier`,
+        fn.loc,
+      );
+    else if (!derived && declared)
+      issue(
+        walk,
+        "SC3012",
+        `function ${JSON.stringify(fn.name)} declares the dynamic tier but has no dynamic operation`,
+        `$.module.functions[${index}].tier`,
+        fn.loc,
+      );
+  }
+}
+
 /** Map the semantic validator's location-only errors back to a JSON path. */
 function semanticDiagnostics(walk: Walk, mod: IrModule): void {
   let errors;
@@ -563,11 +723,25 @@ export function validateExternalEnvelope(
     // The envelope's own capability list is checked whatever the module's
     // shape: a group the format refuses is refused by its declaration alone.
     validateDeclaredCapabilities(walk, envelope.capabilities, options);
+    for (let index = 0; index < (envelope.sources?.length ?? 0); index++) {
+      const file = envelope.sources![index]!.file;
+      if (CONTROL_CHARACTERS.test(file))
+        issue(
+          walk,
+          "SC3010",
+          `control character in source file ${JSON.stringify(file)}`,
+          `$.sources[${index}].file`,
+        );
+    }
     // Only a module whose shape is well formed can be classified safely.
     if (walk.diagnostics.length === 0) {
       noteModuleUses(walk, envelope.module);
       validateCapabilityUses(walk, envelope.capabilities);
       validateRefusals(walk, envelope.module);
+      validateRuntimeClasses(walk, envelope.module);
+      validateControlCharacters(walk, envelope.module);
+      validateEntry(walk, envelope.module);
+      validateTiers(walk, envelope.module);
       validateRuntimeSymbols(walk, envelope.module);
       semanticDiagnostics(walk, envelope.module);
     }

@@ -13,7 +13,9 @@ type JsonObject = Record<string, unknown>;
 const scratch = mkdtempSync(join(tmpdir(), "scriptc-mcp-test-"));
 const declaration = join(scratch, "host.d.ts");
 const envelope = join(scratch, "envelope.json");
+const ffiManifest = join(scratch, "ffi.json");
 writeFileSync(declaration, "export declare const value: number;\n");
+writeFileSync(ffiManifest, JSON.stringify({ ffi_format: 7, functions: [] }));
 writeFileSync(
   envelope,
   JSON.stringify({
@@ -121,7 +123,7 @@ const SAMPLES: Record<string, Json> = {
   emit_lowered: join(scratch, "main.lowered"),
   from_lowered: join(scratch, "main.lowered"),
   from_lowered_accept: ["compiler"],
-  ffi: join(scratch, "ffi.json"),
+  ffi: ffiManifest,
   npm_static: ["auto"],
   define: ['process.env.NODE_ENV="production"'],
   external_types: [`host-module=${declaration}`],

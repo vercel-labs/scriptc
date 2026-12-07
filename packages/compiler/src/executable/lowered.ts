@@ -612,7 +612,9 @@ export function usesLoweredProgram(options: CompileRequestOptions): boolean {
   return (
     options.emitLowered !== undefined ||
     options.fromLowered !== undefined ||
-    options.fromLoweredAccept !== undefined
+    options.fromLoweredAccept !== undefined ||
+    // A supplied module has no frontend inputs, so it takes no cache entry.
+    options.fromModule !== undefined
   );
 }
 

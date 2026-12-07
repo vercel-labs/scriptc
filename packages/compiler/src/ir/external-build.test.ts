@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "vitest";
 import type { CompileRequestOptions, CompileRequestResult } from "../compile-types.js";
 import {
@@ -195,6 +198,77 @@ test("a pipeline refusal is returned as a diagnostic, not thrown", async () => {
         end: 0,
       },
     ]);
+});
+
+test("FFI imports must match the supplied manifest", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-external-ffi-"));
+  try {
+    const manifest = join(directory, "ffi.json");
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        ffi_format: 7,
+        functions: [{ name: "puts", symbol: "puts", params: ["string"], returns: "i32" }],
+      }),
+    );
+    const base = envelope();
+    const withFfi: IrInputEnvelope = {
+      ...base,
+      capabilities: [...base.capabilities, "ffi"],
+      module: {
+        ...base.module,
+        ffiImports: [{ name: "puts", symbol: "puts", params: ["string"], returns: "i32" } as never],
+      },
+    };
+    let called = 0;
+    const compile = async () => {
+      called++;
+      return executableResult("/tmp/x");
+    };
+    const accepted = await buildIrWith(compile, JSON.stringify(withFfi), {
+      outPath: "/tmp/x",
+      ffiProfilePath: manifest,
+    });
+    expect(accepted.ok, accepted.ok ? "" : JSON.stringify(accepted.diagnostics)).toBe(true);
+    expect(called).toBe(1);
+
+    const mismatched: IrInputEnvelope = {
+      ...withFfi,
+      module: {
+        ...withFfi.module,
+        ffiImports: [{ name: "puts", symbol: "puts", params: ["string"], returns: "u64" } as never],
+      },
+    };
+    const refused = await buildIrWith(compile, JSON.stringify(mismatched), {
+      outPath: "/tmp/x",
+      ffiProfilePath: manifest,
+    });
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.diagnostics[0]?.code).toBe("SC3012");
+      expect(refused.diagnostics[0]?.irPath).toBe("$.module.ffiImports[0].returns");
+    }
+    expect(called).toBe(1);
+
+    const unknown: IrInputEnvelope = {
+      ...withFfi,
+      module: {
+        ...withFfi.module,
+        ffiImports: [{ name: "missing", symbol: "missing", params: [], returns: "void" } as never],
+      },
+    };
+    const unknownResult = await buildIrWith(compile, JSON.stringify(unknown), {
+      outPath: "/tmp/x",
+      ffiProfilePath: manifest,
+    });
+    expect(unknownResult.ok).toBe(false);
+    if (!unknownResult.ok)
+      expect(unknownResult.diagnostics[0]?.message).toContain(
+        "not declared in the supplied manifest",
+      );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("a pipeline throw becomes an internal-error diagnostic", async () => {

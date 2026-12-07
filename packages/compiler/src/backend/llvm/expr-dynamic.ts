@@ -25,7 +25,7 @@ import {
   typeKey,
   VOID,
 } from "../../ir/ir.js";
-import { BYTES_ELEM_NUM, closureIdentityEqual } from "./common.js";
+import { llvmCommentText, BYTES_ELEM_NUM, closureIdentityEqual } from "./common.js";
 import { DYN_KIND } from "./dyn.js";
 import { elemAccess, releaseSym, vAdapters } from "./shapes.js";
 import { JS_BITS } from "./jsval-encoding.js";
@@ -1290,7 +1290,7 @@ export function emitDynamicExpr(
             else if (arm.kind === "promise") {
               host.declare(`declare zeroext i1 @scr_promise_identity_equal(ptr, ptr)`);
               B.line(`${t} = call zeroext i1 @scr_promise_identity_equal(ptr ${a}, ptr ${b})`);
-            } else B.line(`${t} = icmp eq ptr ${a}, ${b} ; ${arm.kind}`);
+            } else B.line(`${t} = icmp eq ptr ${a}, ${b} ; ${llvmCommentText(arm.kind)}`);
             B.line(`store i1 ${t}, ptr ${slot}`);
             break;
           }

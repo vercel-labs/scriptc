@@ -14,6 +14,16 @@ const view = new ErrorView(original);
 console.log(view === original, view instanceof ErrorView, view instanceof Error, view.message);
 console.log(view.constructor === Error, view.constructor === ErrorView, view.constructor.name);
 
+// The returned object's own `constructor` property wins over its class.
+const overridden = new Error("overridden");
+(overridden as any).constructor = ErrorView;
+const overriddenView = new ErrorView(overridden);
+console.log(
+  overriddenView.constructor === ErrorView,
+  overriddenView.constructor === Error,
+  overriddenView.constructor.name,
+);
+
 class Base {
   value: number;
   constructor(value: number) {

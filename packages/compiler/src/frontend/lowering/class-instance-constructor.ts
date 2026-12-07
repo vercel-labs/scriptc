@@ -478,10 +478,7 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
       refuse(
         `reading 'constructor' of a '${displayName(info)}' instance (the subclass '${displayName(c)}' declares a member of that name)`,
       );
-  // An ancestor instance has no property bag of this class, so the bag's
-  // own `constructor` is only consulted for a value of the class itself.
-  const replacedBase = replaceable(info);
-  const replaced = nonExact ? { ...replacedBase, own: false } : replacedBase;
+  const replaced = replaceable(info);
   // The property as the dynamic view reads it: exact wherever the
   // program can have written a prototype. The view answers for classes
   // with one class object only.
@@ -503,9 +500,12 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
   // property bag of a program class (absent until the instance takes a
   // dynamic property), or among an error's own properties.
   const key = strLit("constructor", loc);
+  // A non-exact value may be another class's instance, which carries none of
+  // this class's property-bag slot: its own `constructor` is read through the
+  // dynamic view instead of the bag field.
   const own: { has: IrExpr; read: () => IrExpr } | null = !replaced.own
     ? null
-    : info.fields.has(DYN_CLASS_PROPERTIES)
+    : info.fields.has(DYN_CLASS_PROPERTIES) && !nonExact
       ? (() => {
           const bag = (): IrExpr => ({
             kind: "fieldGet",

@@ -318,6 +318,19 @@ export class SemanticSnapshot {
   /** TypeScript 7.1's symbol references, on a server that speaks 7.1. */
   readonly references: Ts71SymbolTable | undefined;
 
+  /** Symbols the server sent in full, by the server's own symbol id. A
+   * server asked for object references repeats an earlier symbol as that
+   * number instead of sending it again. */
+  private readonly symbolsById = new Map<number, SemanticSymbol>();
+
+  symbolById(id: number): SemanticSymbol | undefined {
+    return this.symbolsById.get(id);
+  }
+
+  rememberSymbol(id: number, symbol: SemanticSymbol): void {
+    this.symbolsById.set(id, symbol);
+  }
+
   constructor(
     readonly id: number,
     readonly transport: SemanticTransport,
@@ -477,7 +490,10 @@ export class SemanticProject {
   symbol71(data: Ts71SymbolData): SemanticSymbol {
     const references = this.snapshot.references;
     if (references === undefined) throw new Error("TypeScript 7.1 symbol from a 7.0 server");
-    return this.symbol(references.symbolData(data, this.id));
+    const symbol = this.symbol(references.symbolData(data, this.id));
+    const id = data.reference?.id;
+    if (typeof id === "number") this.snapshot.rememberSymbol(id, symbol);
+    return symbol;
   }
 
   /** The local id of a symbol id a TypeScript 7.1 server reports as a plain
@@ -518,11 +534,11 @@ export class SemanticProject {
     const bytes = this.requestBinary(method, query);
     const references = this.snapshot.references;
     if (references !== undefined) {
-      // TypeScript 7.1's symbols start with their reference, not an id.
-      const none = (): SemanticSymbol | undefined => undefined;
-      const build71 = (data: Ts71SymbolData): SemanticSymbol =>
-        this.symbol(references.symbolData(data, this.id));
-      return decodeSemanticObject(bytes, none, build71) ?? undefined;
+      // TypeScript 7.1's symbols start with their reference, not an id. A
+      // server asked for object references repeats one as its server id.
+      const cached = (id: number): SemanticSymbol | undefined => this.snapshot.symbolById(id);
+      const build71 = (data: Ts71SymbolData): SemanticSymbol => this.symbol71(data);
+      return decodeSemanticObject(bytes, cached, build71) ?? undefined;
     }
     const cached = (id: number): SemanticSymbol | undefined => this.snapshot.cachedSymbol(id);
     const build = (data: SymbolResponse): SemanticSymbol => this.symbol(data);
@@ -534,10 +550,9 @@ export class SemanticProject {
     const bytes = this.requestBinary(method, query);
     const references = this.snapshot.references;
     if (references !== undefined) {
-      const none = (): SemanticSymbol | undefined => undefined;
-      const build71 = (data: Ts71SymbolData): SemanticSymbol =>
-        this.symbol(references.symbolData(data, this.id));
-      return (decodeSemanticObjects(bytes, none, build71) ?? []).map((item) => item ?? undefined);
+      const cached = (id: number): SemanticSymbol | undefined => this.snapshot.symbolById(id);
+      const build71 = (data: Ts71SymbolData): SemanticSymbol => this.symbol71(data);
+      return (decodeSemanticObjects(bytes, cached, build71) ?? []).map((item) => item ?? undefined);
     }
     const cached = (id: number): SemanticSymbol | undefined => this.snapshot.cachedSymbol(id);
     const build = (data: SymbolResponse): SemanticSymbol => this.symbol(data);

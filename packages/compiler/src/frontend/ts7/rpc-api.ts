@@ -61,6 +61,8 @@ export class Ts7Api extends ConnectedTs7Api {
     const args = ["--api", "--cwd", options.cwd, `--callbacks=${TS7_FILE_SYSTEM_CALLBACKS}`];
     if (timing) args.push("--timing");
     const rpc = new Ts7RpcClient(spawnTs7Wire(ts7Executable(), args));
-    super(rpc, options.fs, timing);
+    // tsc-ts repeats objects it already sent as their ids when asked; tsgo
+    // does not take the parameter.
+    super(rpc, options.fs, timing, checkerBackend() === "tsc-ts");
   }
 }

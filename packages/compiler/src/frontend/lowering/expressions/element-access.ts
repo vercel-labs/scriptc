@@ -54,7 +54,7 @@ import {
   withModuleClassReceiverLoad,
 } from "../lower-node-module.js";
 import { lowerModuleNamespaceElement } from "../module-namespace-elements.js";
-import { nodeGlobalObjectOf, unloweredGlobalObjectMember } from "../node-value-reads.js";
+import { exactGlobalObjectMember, nodeGlobalObjectOf } from "../node-value-reads.js";
 import { type CompoundOp, stdlibGlobalNameOf } from "../surfaces.js";
 import { globalSymbolKey } from "./global-symbols.js";
 import {
@@ -606,11 +606,13 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     }
   }
   // A constant-key member read of a Node global object in a JavaScript
-  // source is the dot spelling's read (node-value-reads.ts). The object is
-  // always defined, so the optional step of `process?.["type"]` cannot
-  // short-circuit, and a name Node's object does not have reads undefined,
-  // exactly as `process.type` does. The receiver's other lowerings have run
-  // above; this is the last answer for the spelling, like the dot rule.
+  // source answers what the exact global-member table has (`process.type` is
+  // undefined, `process["debugPort"]` is 9229). The object is always
+  // defined, so the optional step of `process?.["type"]` cannot
+  // short-circuit. A member the table does not answer exactly falls through
+  // to the ordinary member read below, so a function the receiver object
+  // carries at run time (`crypto.subtle["digest"]`) is that function rather
+  // than a refusing value.
   if (
     (expr.questionDotToken === undefined || lowerer.chainHandled.has(expr)) &&
     isJsSourceFile(ts.getSourceFileOfNode(expr))
@@ -618,15 +620,7 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     const key = lowerer.foldedStringKeyOf(expr.argumentExpression);
     if (object !== null && key !== null) {
-      const member = lowerer.checker.getPropertyOfType(lowerer.typeOf(expr.expression), key);
-      const value = unloweredGlobalObjectMember(
-        lowerer,
-        object,
-        key,
-        expr,
-        locOf(expr),
-        lowerer.isStdlibSymbol(member),
-      );
+      const value = exactGlobalObjectMember(lowerer, object, key, expr, locOf(expr));
       if (value !== null) return value;
     }
   }

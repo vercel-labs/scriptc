@@ -120,20 +120,31 @@ test.runIf(process.platform === "darwin")(
 test("release LLVM output omits dev variable metadata", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-debug-modes-"));
   try {
-    for (const mode of ["dev", "release"] as const) {
-      const outPath = join(dir, `${mode}.ll`);
+    // A dev build defaults to line tables; `debugInfo: "full"` adds source
+    // variables and types. A release build carries no debug metadata.
+    const cases = [
+      { name: "dev-line-tables", optimization: "dev", debugInfo: undefined },
+      { name: "dev-full", optimization: "dev", debugInfo: "full" },
+      { name: "release", optimization: "release", debugInfo: undefined },
+    ] as const;
+    for (const c of cases) {
+      const outPath = join(dir, `${c.name}.ll`);
       const result = await compile(join(corpus, "main.ts"), {
         outDir: dir,
         outPath,
         outputKind: "llvm",
-        optimization: mode,
+        optimization: c.optimization,
+        ...(c.debugInfo === undefined ? {} : { debugInfo: c.debugInfo }),
       });
       expect(result.ok, !result.ok ? JSON.stringify(result.diagnostics) : "").toBe(true);
       const llvm = await readFile(outPath, "utf8");
-      if (mode === "dev") {
+      if (c.name === "dev-full") {
         expect(llvm).toContain("emissionKind: FullDebug");
         expect(llvm).toContain('!DILocalVariable(name: "input", arg: 1');
         expect(llvm).not.toContain("LineTablesOnly");
+      } else if (c.name === "dev-line-tables") {
+        expect(llvm).toContain("emissionKind: LineTablesOnly");
+        expect(llvm).not.toContain("!DILocalVariable");
       } else {
         expect(llvm).not.toMatch(/!DI|llvm\.dbg\./);
       }

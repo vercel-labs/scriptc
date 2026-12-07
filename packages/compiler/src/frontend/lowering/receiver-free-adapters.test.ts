@@ -54,6 +54,16 @@ console.log([1, 2].map(withDefault).join(","));
     expect(adapterReadsReceiver(mod)).toBe(true);
   });
 
+  test("a `this` read in a nested method's computed name keeps the enclosing receiver", async () => {
+    const mod = await lowerProgram(`
+function outer(this: { key: string }, value: number = Object.keys({ [this.key](): number { return 0; } }).length): number {
+  return value;
+}
+console.log([1, 2].map(outer).join(","));
+`);
+    expect(adapterReadsReceiver(mod)).toBe(true);
+  });
+
   test("a mutable binding reassigned to a receiver-reading function keeps the receiver", async () => {
     const mod = await lowerProgram(`
 const base = 2;

@@ -22227,9 +22227,40 @@ export class Lowerer {
       }
       if (child !== fn && (ts.isFunctionLike(child) || ts.isClassLikeDeclaration(child))) {
         if (ts.isArrowFunction(child)) ts.forEachChild(child, visit);
+        else visitNestedScopeOuterExpressions(child);
         return;
       }
       ts.forEachChild(child, visit);
+    };
+    // Expressions of a nested function or class that are evaluated in this function's scope: a
+    // computed member name, a heritage expression, a decorator (including parameter decorators).
+    // Everything else in the nested scope reads its own receiver.
+    const visitNestedScopeOuterExpressions = (scope: ts.Node): void => {
+      const visitDecorators = (node: ts.Node): void => {
+        const decorators = (node as { decorators?: { length: number; [index: number]: ts.Node } })
+          .decorators;
+        for (let i = 0; decorators !== undefined && i < decorators.length; i++)
+          visit((decorators[i] as { expression: ts.Node }).expression);
+      };
+      if (ts.isClassLikeDeclaration(scope)) {
+        for (const clause of scope.heritageClauses?.nodes ?? []) ts.forEachChild(clause, visit);
+        visitDecorators(scope);
+        for (const member of scope.members.nodes) {
+          const name = (member as { name?: ts.Node }).name;
+          if (name !== undefined && ts.isComputedPropertyName(name)) visit(name.expression);
+          visitDecorators(member);
+          const parameters = (member as { parameters?: { nodes: readonly ts.Node[] } }).parameters;
+          for (const parameter of parameters?.nodes ?? []) visitDecorators(parameter);
+        }
+        return;
+      }
+      if (ts.isFunctionLike(scope)) {
+        const name = (scope as { name?: ts.Node }).name;
+        if (name !== undefined && ts.isComputedPropertyName(name)) visit(name.expression);
+        visitDecorators(scope);
+        const parameters = (scope as { parameters?: { nodes: readonly ts.Node[] } }).parameters;
+        for (const parameter of parameters?.nodes ?? []) visitDecorators(parameter);
+      }
     };
     visit(fn);
     return !readsThis;

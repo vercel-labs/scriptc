@@ -731,43 +731,98 @@ function boundReturns(
   return returnedValues(ctx, fn, inProgress);
 }
 
-/** `this.<m>()` where `<m>` is a TypeScript-private, zero-parameter method of
- * the enclosing class: the union of its return values. The method must not
- * be referenced anywhere else in the class body except as a direct call
- * through `this` (no other receiver, no value use, no optional call), so the
- * class's own implementation is the one every call reaches. Public methods,
- * methods with parameters, static methods and escaping methods stay
- * unbounded. */
+/** `this.<m>()` (or `this["<m>"]()`) where `<m>` is a TypeScript-private,
+ * zero-parameter method of the enclosing class: the union of its return
+ * values. The method must not be referenced anywhere else in the class body
+ * except as a direct call through `this` (no other receiver, no value use, no
+ * optional call), so the class's own implementation is the one every call
+ * reaches. Public methods, methods with parameters, static methods and
+ * escaping methods stay unbounded. */
 function boundPrivateMethodReturns(
   ctx: SpecifierBoundContext,
   call: ts.CallExpression,
   callee: ts.Expression,
   inProgress: InProgress,
 ): SpecifierBound | null {
-  if (call.questionDotToken !== undefined || !ts.isPropertyAccessExpression(callee)) return null;
-  if (callee.questionDotToken !== undefined) return null;
-  if (callee.expression.kind !== ts.SyntaxKind.ThisKeyword) return null;
-  const sym = ctx.checker.getSymbolAtLocation(callee.name);
-  if (sym === undefined) return null;
-  const decl = sym.valueDeclaration ?? sym.declarations?.[0];
-  if (decl === undefined || !ts.isMethodDeclaration(decl) || decl.body === undefined) return null;
-  const modifiers = ts.getModifiers(decl) ?? [];
+  if (call.questionDotToken !== undefined) return null;
+  let methodName: string;
+  let sym: ts.Symbol | undefined;
+  if (ts.isPropertyAccessExpression(callee)) {
+    if (callee.questionDotToken !== undefined) return null;
+    if (callee.expression.kind !== ts.SyntaxKind.ThisKeyword) return null;
+    methodName = callee.name.text;
+    sym = ctx.checker.getSymbolAtLocation(callee.name);
+  } else if (ts.isElementAccessExpression(callee)) {
+    if (callee.questionDotToken !== undefined) return null;
+    if (callee.expression.kind !== ts.SyntaxKind.ThisKeyword) return null;
+    const key = callee.argumentExpression;
+    if (!ts.isStringLiteralLike(key)) return null;
+    methodName = key.text;
+    sym = ctx.checker.getPropertyOfType(
+      ctx.checker.getTypeAtLocation(callee.expression),
+      methodName,
+    );
+    if (sym === undefined) {
+      // The checker may keep a separate AST: resolve the spelling on the
+      // enclosing class's canonical declaration.
+      const cls = canonicalClassOf(ctx, call);
+      const member = cls?.members.nodes.find(
+        (candidate): candidate is ts.MethodDeclaration =>
+          ts.isMethodDeclaration(candidate) &&
+          ts.isIdentifier(candidate.name) &&
+          candidate.name.text === methodName,
+      );
+      if (member !== undefined) sym = ctx.checker.getSymbolAtLocation(member.name);
+    }
+  } else return null;
+  const declaration = sym?.valueDeclaration ?? sym?.declarations?.[0];
+  if (declaration === undefined || !ts.isMethodDeclaration(declaration)) return null;
+  if (declaration.body === undefined) return null;
+  const modifiers = ts.getModifiers(declaration) ?? [];
   const privateMember =
-    ts.isPrivateIdentifier(decl.name) ||
+    ts.isPrivateIdentifier(declaration.name) ||
     modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.PrivateKeyword);
   if (!privateMember || modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword))
     return null;
-  if (decl.parameters.nodes.length !== 0) return null;
-  const cls = enclosingClassOf(decl);
+  if (declaration.parameters.nodes.length !== 0) return null;
+  const cls = canonicalClassOf(ctx, declaration) ?? enclosingClassOf(declaration);
   if (cls === null) return null;
-  if (inProgress.has(decl))
-    return top(callee, `the method '${callee.name.text}', which is recursive`);
-  if (!methodReferencesAreDirectCalls(ctx, cls, sym, decl.name))
-    return top(
-      callee,
-      `the method '${callee.name.text}', which is used other than as a direct call`,
-    );
-  return returnedValues(ctx, decl, inProgress);
+  if (inProgress.has(declaration))
+    return top(callee, `the method '${methodName}', which is recursive`);
+  if (
+    !methodReferencesAreDirectCalls(
+      ctx,
+      cls,
+      sym,
+      declaration.name,
+      !ts.isPrivateIdentifier(declaration.name),
+      methodName,
+    )
+  )
+    return top(callee, `the method '${methodName}', which is used other than as a direct call`);
+  return returnedValues(ctx, declaration, inProgress);
+}
+
+/** The class in `ctx.program`'s own AST that declares `declaration`, found
+ * by the declaration name's position: checker symbols may expose declarations
+ * from another AST instance, which the walker cannot visit. */
+function canonicalClassOf(
+  ctx: SpecifierBoundContext,
+  declaration: ts.Node,
+): ts.ClassLikeDeclaration | null {
+  const sf = ctx.program.getSourceFile(ts.getSourceFileOfNode(declaration).fileName);
+  if (sf === undefined) return null;
+  const pos = ts.tokenStartOfNode(declaration);
+  let found: ts.ClassLikeDeclaration | null = null;
+  ts.walkPreorder(sf, (node) => {
+    if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return;
+    const member = node.members.nodes.find((candidate) => {
+      const name = (candidate as { name?: ts.Node }).name;
+      return name !== undefined && ts.tokenStartOfNode(name) === pos;
+    });
+    if (member !== undefined) found = node;
+  });
+  return found;
 }
 
 /** The class that declares `node`. */
@@ -783,17 +838,46 @@ function enclosingClassOf(node: ts.Node): ts.ClassLikeDeclaration | null {
 }
 
 /** Whether every reference to the private method `sym` inside `cls` is a
- * direct call `this.<name>(...)`. */
+ * direct call `this.<name>(...)` (or `this["<name>"]()`). A method declared
+ * with the TypeScript-private modifier is a runtime property under its plain
+ * name, so an element access — a literal that names it, or a computed key
+ * through `this` that may name it — can replace it and is not a reference the
+ * bounder may ignore. */
 function methodReferencesAreDirectCalls(
   ctx: SpecifierBoundContext,
   cls: ts.ClassLikeDeclaration,
-  sym: ts.Symbol,
+  sym: ts.Symbol | undefined,
   declaration: ts.Node,
+  runtimePublicName: boolean,
+  methodName: string,
 ): boolean {
   let direct = true;
   ts.walkPreorder(cls, (node) => {
     if (!direct) return "stop";
     if (node === declaration) return;
+    if (ts.isElementAccessExpression(node)) {
+      const key = node.argumentExpression;
+      if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) {
+        if (!runtimePublicName || key.text !== methodName) return;
+        const call = node.parent;
+        if (
+          node.questionDotToken !== undefined ||
+          node.expression.kind !== ts.SyntaxKind.ThisKeyword ||
+          call === undefined ||
+          !ts.isCallExpression(call) ||
+          call.expression !== node ||
+          call.questionDotToken !== undefined
+        ) {
+          direct = false;
+          return "stop";
+        }
+      } else if (runtimePublicName && node.expression.kind === ts.SyntaxKind.ThisKeyword) {
+        // A computed key through `this` may name the method and replace it.
+        direct = false;
+        return "stop";
+      }
+      return;
+    }
     if (!ts.isIdentifier(node) && !ts.isPrivateIdentifier(node)) return;
     const target = ctx.checker.getSymbolAtLocation(node);
     if (target !== sym) return;

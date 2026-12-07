@@ -295,6 +295,47 @@ export const fromEscaping = new Escaping().start();
   ).toBe(3);
 });
 
+test("a replaced private method keeps the refusal through an element access", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+class Replaced {
+  private entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+  replace(): void {
+    this["entry"] = () => new URL("./other.ts", import.meta.url);
+  }
+  start(): Worker {
+    return new Worker(this.entry());
+  }
+}
+
+export const replaced = new Replaced().start();
+`).length,
+  ).toBe(1);
+});
+
+test('a direct call through this["name"] still bounds the entry', () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+class Pool {
+  private entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+  start(): Worker {
+    return new Worker(this["entry"]());
+  }
+}
+
+export const pool = new Pool().start();
+`),
+  ).toEqual([]);
+});
+
 test("a return value that depends on itself keeps the refusal", () => {
   expect(
     workerRefusals(`

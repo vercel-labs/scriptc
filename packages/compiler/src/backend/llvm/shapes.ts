@@ -177,6 +177,9 @@ export interface ShapeHost {
   readonly sizeType: "i32" | "i64";
   /** Worker executables: the inline allocator state is thread-local. */
   readonly threadLocalAlloc?: boolean;
+  /** Compiled code can run on more than one thread: the program's own
+   * mutable storage is thread-local (LlEmitter.threadLocalCode). */
+  readonly threadLocalCode?: boolean;
   /** The inline frees read the chunk map (alloc.ts AllocHost.windowMap). */
   readonly windowMap?: boolean;
   readonly tracedShapes: Set<string>;

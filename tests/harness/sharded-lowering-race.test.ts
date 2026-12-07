@@ -13,6 +13,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -37,6 +38,25 @@ function oldIrPath(out: string, entry: string): string {
   return join(out, `${name}.plain.ir.json`);
 }
 
+/** Runs the gate on one entry, collecting its output. */
+function runGate(
+  entry: string,
+  out: string,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((done) => {
+    const proc = spawn(
+      process.execPath,
+      [script, "--entry", entry, "--out", out, "--shards", "2", "--jobs", "1"],
+      { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.on("data", (chunk) => (stdout += chunk));
+    proc.stderr.on("data", (chunk) => (stderr += chunk));
+    proc.on("close", (code) => done({ code, stdout, stderr }));
+  });
+}
+
 test.skipIf(process.platform === "win32")(
   "a symlink planted in a shared --out is never opened",
   async () => {
@@ -55,7 +75,8 @@ test.skipIf(process.platform === "win32")(
     const planted = oldIrPath(out, entry);
 
     // Keep the old predictable path a symlink to the victim for the whole
-    // run: the gate unlinks it before spawning, so plant it again at once.
+    // run: a gate that opens it unlinks and reopens it, so plant it again at
+    // once; the fixed gate never touches the path.
     const timer = setInterval(() => {
       try {
         if (!existsSync(planted)) symlinkSync(victim, planted);
@@ -63,36 +84,83 @@ test.skipIf(process.platform === "win32")(
         // Another tick or the gate won this instant; the next tick retries.
       }
     }, 1);
-    let stdout = "";
-    let stderr = "";
+    // The IR files are removed when the texts match, so watch the run's
+    // private directory for one: the gate must really have compiled, not
+    // exited 0 without a compiler write. A 3000-function entry leaves about
+    // a second and a half between the first write and the cleanup.
+    let wroteIr = false;
+    const watcher = setInterval(() => {
+      try {
+        for (const name of readdirSync(out)) {
+          if (!name.startsWith("scriptc-sharded-")) continue;
+          try {
+            if (readdirSync(join(out, name)).some((file) => file.endsWith(".ir.json"))) {
+              wroteIr = true;
+              return;
+            }
+          } catch {
+            // The run directory vanished or is not ours; retry next tick.
+          }
+        }
+      } catch {
+        // The out directory is being written; retry next tick.
+      }
+    }, 5);
+    const { code, stdout, stderr } = await runGate(entry, out);
     try {
-      const proc = spawn(
-        process.execPath,
-        [script, "--entry", entry, "--out", out, "--shards", "2", "--jobs", "1"],
-        { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
-      );
-      proc.stdout.on("data", (chunk) => (stdout += chunk));
-      proc.stderr.on("data", (chunk) => (stderr += chunk));
-      const code = await new Promise<number | null>((done) => proc.on("close", done));
       expect(code, stderr).toBe(0);
     } finally {
       clearInterval(timer);
+      clearInterval(watcher);
     }
+    expect(wroteIr).toBe(true);
     expect(readFileSync(victim, "utf8")).toBe("secret\n");
     expect(lstatSync(planted).isSymbolicLink()).toBe(true);
 
-    // The run's results live in a private directory inside --out.
+    // The run's results live in a private directory inside --out, and they
+    // record that both modes built.
     const match = /^results: (.+)$/m.exec(stdout);
     expect(match, stdout).not.toBeNull();
-    const results = match![1]!;
-    expect(existsSync(results)).toBe(true);
-    const runDir = join(results, "..");
-    const dir = statSync(join(results, ".."));
+    const resultsPath = match![1]!;
+    expect(existsSync(resultsPath)).toBe(true);
+    const dir = statSync(join(resultsPath, ".."));
     expect(dir.isDirectory()).toBe(true);
-    expect(results.startsWith(out + sep)).toBe(true);
-    expect(runDir).not.toBe(out);
+    expect(resultsPath.startsWith(out + sep)).toBe(true);
+    expect(join(resultsPath, "..")).not.toBe(out);
     expect(dir.mode & 0o777).toBe(0o700);
+    const report = JSON.parse(readFileSync(resultsPath, "utf8")) as {
+      entry: string;
+      plain: boolean;
+      shards: Record<string, boolean>;
+      same: boolean;
+      stats: Record<string, { units: number } | null>;
+      error: string | undefined;
+    }[];
+    expect(report).toHaveLength(1);
+    expect(report[0]!.entry).toBe(entry);
+    expect(report[0]!.plain).toBe(true);
+    expect(report[0]!.shards["2"]).toBe(true);
+    expect(report[0]!.same).toBe(true);
+    expect(report[0]!.stats["2"]?.units ?? 0).toBeGreaterThan(0);
     rmSync(root, { recursive: true, force: true });
+  },
+  180_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a program that fails to compile in every mode fails the gate",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "scriptc-sharded-failed-"));
+    const entry = join(root, "broken.ts");
+    // A type error: every compiler child refuses it, so no IR is written.
+    writeFileSync(entry, 'const count: number = "three";\nconsole.log(count);\n');
+    try {
+      const { code, stdout, stderr } = await runGate(entry, root);
+      expect(code, stdout + stderr).not.toBe(0);
+      expect(stdout).toContain(`failed to build: ${entry}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   },
   180_000,
 );

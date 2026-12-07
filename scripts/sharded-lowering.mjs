@@ -165,6 +165,8 @@ async function main() {
           if (!same) result.same = false;
         }
       }
+      if (!plain.ok && runs.every(({ result: run }) => !run.ok))
+        result.error = plain.stderr.slice(-2000);
       if (result.same) for (const path of paths.values()) rmSync(path, { force: true });
       results.push(result);
     }
@@ -190,6 +192,12 @@ async function main() {
       !built.includes(result) &&
       (result.plain || shardCounts.some((count) => result.shards[String(count)])),
   );
+  // A program whose compiler child failed in every mode produced no IR to
+  // compare: it is a failure of the gate, not a match (two matching failures
+  // would otherwise leave the gate reporting success).
+  const failed = results.filter(
+    (result) => !result.plain && shardCounts.every((count) => !result.shards[String(count)]),
+  );
   const totals = { units: 0, perShard: {}, empty: {} };
   for (const { stats } of results)
     for (const count of shardCounts) {
@@ -204,7 +212,7 @@ async function main() {
       totals.empty[String(count)] = (totals.empty[String(count)] ?? 0) + empty;
     }
   console.log(
-    `${results.length} programs, ${built.length} built, ${differ.length} differ, ${oneMode.length} build in one mode only`,
+    `${results.length} programs, ${built.length} built, ${differ.length} differ, ${oneMode.length} build in one mode only, ${failed.length} failed`,
   );
   for (const count of shardCounts) {
     const sizes = totals.perShard[String(count)];
@@ -215,6 +223,7 @@ async function main() {
   }
   for (const result of differ) console.log(`differs: ${result.entry}`);
   for (const result of oneMode) console.log(`builds in one mode only: ${result.entry}`);
+  for (const result of failed) console.log(`failed to build: ${result.entry}`);
   console.log(`results: ${resultsPath}`);
-  if (differ.length > 0 || oneMode.length > 0) process.exitCode = 1;
+  if (differ.length > 0 || oneMode.length > 0 || failed.length > 0) process.exitCode = 1;
 }

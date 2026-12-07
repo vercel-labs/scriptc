@@ -697,7 +697,21 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     }
     return defaultParameterShape(lowerer, param, raw);
   }
-  let type = lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name));
+  // In a generic binding scope a parameter maps under the instantiation's
+  // type arguments, so the same parameter symbol has a different type in
+  // each instantiation. The per-symbol promotion table would answer with the
+  // type the FIRST instantiation widened; inside a scope the parameter
+  // widens its own mapped type instead. A checked-dynamic storage the
+  // analyses registered is the same in every scope and still wins.
+  const boundScope = lowerer.typeParamBindings !== null || lowerer.typeParamTsBindings !== null;
+  const paramSymbol = boundScope ? lowerer.checker.getSymbolAtLocation(param.name) : undefined;
+  const cachedType =
+    paramSymbol === undefined ? undefined : lowerer.runtimeOptionalBindingTypes.get(paramSymbol);
+  const widenInScope = (t: IrType): IrType =>
+    cachedType?.kind === "dyn" ? cachedType : lowerer.runtimeOptionalType(t);
+  let type = boundScope
+    ? widenInScope(lowerer.irTypeOf(param.name))
+    : lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name));
   const body = param.parent?.body;
   if (isJsSourceFile(ts.getSourceFileOfNode(param)) && body && type.kind !== "dyn") {
     const symbol = lowerer.checker.getSymbolAtLocation(param.name);
@@ -723,7 +737,10 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     // A JavaScript body that handles an absent argument defines a wider
     // contract than its JSDoc's usual value. Checked callers must deliver
     // undefined to that branch rather than reject it at the ABI boundary.
-    if (acceptsUndefined) type = lowerer.promoteRuntimeOptionalParameter(param.name, type);
+    if (acceptsUndefined)
+      type = boundScope
+        ? widenInScope(type)
+        : lowerer.promoteRuntimeOptionalParameter(param.name, type);
   }
   if (
     type.kind === "func" &&
@@ -736,7 +753,9 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     // parameter's slot must be able to hold it, so the parameter takes the
     // undefined arm its JSDoc type otherwise lacks (a body that calls the
     // callback reaches the same "not a function" answer Node gives).
-    type = lowerer.promoteRuntimeOptionalParameter(param.name, type);
+    type = boundScope
+      ? widenInScope(type)
+      : lowerer.promoteRuntimeOptionalParameter(param.name, type);
   }
   if (type.kind === "void") {
     return { type: DYN, mode: param.questionToken ? "omittable" : "required" };

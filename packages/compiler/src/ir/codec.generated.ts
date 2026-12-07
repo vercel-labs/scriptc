@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "a9c58ffc08eb3a7d";
+export const IR_CODEC_LAYOUT = "c98a70d3faee7ff6";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -153,7 +153,7 @@ const KEYS125: readonly string[] = ["kind","id","type","loc"];
 const KEYS126: readonly string[] = ["kind","className","type","loc","captures"];
 const KEYS127: readonly string[] = ["kind","fnName","captures","adapts","length","type","loc"];
 const KEYS128: readonly string[] = ["kind","numbers","strings","index","type","loc"];
-const KEYS129: readonly string[] = ["kind","value","type","loc"];
+const KEYS129: readonly string[] = ["kind","value","type","noGuard","loc"];
 const KEYS130: readonly string[] = ["kind","elems","type","loc"];
 const KEYS131: readonly string[] = ["kind","callee","receiver","calleeName","calleeNameValue","args","spreads","type","loc"];
 const KEYS132: readonly string[] = ["kind","value","preserveRefs","adopt","shared","keyIdentity","exact","partialView","inferredSite","origin","pathIndex","pathKey","type","loc"];
@@ -3107,6 +3107,11 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
       w.keys(Object.keys(v), KEYS129);
       encIrExpr(w, v.value);
       encIrType(w, v.type);
+      if (v.noGuard === undefined) w.byte(0);
+      else {
+        w.byte(1);
+        w.bool(v.noGuard);
+      }
       encSrcLoc(w, v.loc);
       return;
     }
@@ -4255,8 +4260,9 @@ function decIrExpr(r: IrReader): IrExpr {
     case 23: {
       const f0 = decIrExpr(r);
       const f1 = decIrType(r);
-      const f2 = decSrcLoc(r);
-      const o: Extract<IrExpr, { kind: "downcast" }> = { kind: "downcast", value: f0, type: f1, loc: f2 };
+      const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<downcast>.noGuard") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "downcast" }>["noGuard"]>);
+      const f3 = decSrcLoc(r);
+      const o: Extract<IrExpr, { kind: "downcast" }> = { kind: "downcast", value: f0, type: f1, ...(f2 !== undefined ? { noGuard: f2 } : {}), loc: f3 };
       return o;
     }
     case 24: {

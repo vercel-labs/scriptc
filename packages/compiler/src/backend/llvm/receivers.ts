@@ -144,7 +144,7 @@ export function emitReadReceiver(emitter: LlEmitter, e: IrExpr): LlValue {
     // Prefix layouts: a class cast reads the operand's own pointer; a
     // downcast verifies its target class (narrow-guards.ts).
     const receiver = emitter.emitReadReceiver(e.value);
-    if (e.kind === "downcast" && e.type.kind === "object")
+    if (e.kind === "downcast" && e.noGuard !== true && e.type.kind === "object")
       emitDowncastGuard(emitter, receiver.name, e.value.type.className, e.type.className);
     return { name: receiver.name, type: e.type };
   }

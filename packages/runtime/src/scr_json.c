@@ -6228,9 +6228,12 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
           scr_jb_init(&message);
           scr_jb_puts(&message, "Cannot set property ");
           scr_jb_write(&message, key->data, key->len);
-          scr_jb_puts(&message, " of ");
-          scr_jb_puts(&message, scr_dyn_class_name(target));
-          scr_jb_puts(&message, " which has only a getter");
+          /* V8 names the receiver's class, or Object when its prototype
+           * chain names none (scr_dyn_class_name answers NULL there). */
+          scr_jb_puts(&message, " of #<");
+          const char *owner = scr_dyn_class_name(target);
+          scr_jb_puts(&message, owner != NULL ? owner : "Object");
+          scr_jb_puts(&message, "> which has only a getter");
           scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
         } else if (target->kind == SCR_DYN_OBJ && !scr_dyn_is_extensible(target) &&
                    !scr_dyn_entry(target, key)) {

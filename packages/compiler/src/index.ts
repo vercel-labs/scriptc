@@ -1421,7 +1421,10 @@ async function prepareExecutableInput(
     llvm: join(opts.outDir, `${stem}.ll`),
   } as const;
   const debugOptions = carriesDebugSources(opts.optimization, opts.strip)
-    ? { debugSources: sourceTexts }
+    ? {
+        debugSources: sourceTexts,
+        debugInfo: (opts.debugInfo === "full" ? "full" : "line-tables") as "full" | "line-tables",
+      }
     : {};
   // An executable, and a program object that carries its link information,
   // link what their features name (executableNativeFeatures sets

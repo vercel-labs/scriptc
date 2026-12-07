@@ -354,6 +354,9 @@ export class NativeExecutableCache {
    * kept; every other build traces as before. */
   prepareLink(args: string[], stage: string): boolean {
     if (!this.linux || this.cache.has("kept", this.key)) return true;
+    // Without a state store the dry run would run on every build, so the
+    // traced link stays the cheaper path.
+    if (this.state === null) return true;
     const key = this.driverInputsKey();
     const remembered = key === null ? null : readDriverInputs(this.state, key);
     if (remembered !== null) {

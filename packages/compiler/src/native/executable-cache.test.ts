@@ -386,7 +386,8 @@ test("an untraced first Linux build records the driver's system inputs", () => {
   const output = join(stage, "program");
   writeFileSync(output, "executable");
   const cache = new NativeCache(join(root, "cache"));
-  const linux = new NativeExecutableCache(cache, "key", "clang", false, [], true);
+  const state = new NativeCache(join(root, "state"));
+  const linux = new NativeExecutableCache(cache, "key", "clang", false, [], true, () => [], state);
   vi.mocked(spawnSync).mockReturnValue({
     pid: 1,
     status: 0,
@@ -480,13 +481,41 @@ test("a changed system startup object makes the kept output miss", () => {
     stdout: `"${crt}" "-L${lib}"`,
     stderr: "",
   } as never);
-  const linux = new NativeExecutableCache(cache, "key", process.execPath, false, [], true);
+  const state = new NativeCache(join(root, "state"));
+  const linux = new NativeExecutableCache(
+    cache,
+    "key",
+    process.execPath,
+    false,
+    [],
+    true,
+    () => [],
+    state,
+  );
   expect(linux.prepareLink(["-o", output], stage)).toBe(false);
   linux.recordOutput(output);
   expect(linux.keep(output)).toBe(true);
   // A toolchain upgrade rewrites the startup object in place.
   writeFileSync(crt, "changed startup object");
   expect(linux.keep(output)).toBe(false);
+});
+
+test("without a state store a first Linux link is traced", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-native-no-state-"));
+  directories.push(root);
+  const stage = join(root, "stage");
+  mkdirSync(stage);
+  const output = join(stage, "program");
+  writeFileSync(output, "executable");
+  const linux = new NativeExecutableCache(
+    new NativeCache(join(root, "cache")),
+    "key",
+    process.execPath,
+    false,
+    [],
+    true,
+  );
+  expect(linux.prepareLink(["-o", output], stage)).toBe(true);
 });
 
 test("a first untraced Linux build records its output for keep", () => {

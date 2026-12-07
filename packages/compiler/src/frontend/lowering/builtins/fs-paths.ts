@@ -287,13 +287,19 @@ export function lowerFallibleFsUrlCall(
   // invalid value rejects the promise. A JavaScript source's untyped path
   // (not statically a string or a URL) is validated at run time for that.
   const untypedType = (index: number): boolean => {
-    const type = lowerer.mapTypeOf(lowerer.typeOf(args[index]!));
+    const checkerType = lowerer.typeOf(args[index]!);
+    const type = lowerer.mapTypeOf(checkerType);
+    // An `any` value (a TypeScript `any`, or a JavaScript source's
+    // implicit-any parameter, which the mapper leaves unmapped) reaches the
+    // call as a dynamic value, so it takes the same validation as any other
+    // untyped path. An unmappable non-`any` type (a type parameter, a
+    // foreign class) stays on its checked conversion.
+    if (type === null) return (checkerType.flags & ts.TypeFlags.Any) !== 0;
     return (
-      type != null &&
-      (type.kind === "dyn" ||
-        type.kind === "nullT" ||
-        type.kind === "undefinedT" ||
-        lowerer.dynConvertible(type))
+      type.kind === "dyn" ||
+      type.kind === "nullT" ||
+      type.kind === "undefinedT" ||
+      lowerer.dynConvertible(type)
     );
   };
   const unitLiteral = (index: number): boolean => {
@@ -304,7 +310,7 @@ export function lowerFallibleFsUrlCall(
     );
   };
   const untyped =
-    bi.module === "fs/promises" && isJsSourceFile(ts.getSourceFileOfNode(call))
+    bi.module === "fs/promises"
       ? row.paths.filter(
           (i) =>
             args[i] !== undefined &&

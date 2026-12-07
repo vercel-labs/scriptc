@@ -17,6 +17,17 @@ const settle = (label, promise) =>
     (value) => console.log(label, "fulfilled", clean(value)),
     (error) => console.log(label, "rejected", error.name, error.code, clean(error.message)),
   );
+// Implicitly typed helper parameters: the untyped value reaches the call
+// through the parameter, and its validation still rejects the promise.
+function readThroughHelper(value) {
+  return fsp.readFile(value);
+}
+function copyThroughHelper(src, dest) {
+  return fsp.copyFile(src, dest);
+}
+function renameThroughHelper(oldPath, newPath) {
+  return fsp.rename(oldPath, newPath);
+}
 
 async function main() {
   console.log("before");
@@ -47,6 +58,12 @@ async function main() {
   await settle("rename null both", fsp.rename(null, null));
   await settle("rename undefined dest", fsp.rename(file, undefined));
   await settle("rename undefined src", fsp.rename(undefined, file));
+  await settle("helper read number", readThroughHelper(42));
+  await settle("helper read null", readThroughHelper(null));
+  await settle("helper copy src number", copyThroughHelper(42, file));
+  await settle("helper copy dest number", copyThroughHelper(file, 42));
+  await settle("helper rename old number", renameThroughHelper(42, file));
+  await settle("helper rename new number", renameThroughHelper(file, 42));
   await settle("mkdir", fsp.mkdir(42));
   fs.rmSync(dir, { recursive: true, force: true });
   console.log("done");

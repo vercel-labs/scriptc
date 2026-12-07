@@ -55,4 +55,22 @@ show("cp cb src null", () => fs.cp("a\0b", 42, cb));
 show("cp cb src bad", () => fs.cp(42, "a\0b", cb));
 show("cp cb dest null", () => fs.cp(missing, "a\0b", cb));
 
+// A later argument's side effects run before the source's validation, as
+// every argument expression is evaluated first.
+let effect = 0;
+function destWithEffect() {
+  effect += 1;
+  return Buffer.from("x");
+}
+show("copyFileSync null src effect", () => fs.copyFileSync("a\0b", destWithEffect()));
+console.log("effect copyFileSync", effect);
+show("renameSync null src effect", () => fs.renameSync("a\0b", destWithEffect()));
+console.log("effect renameSync", effect);
+show("copyFile cb null src effect", () => fs.copyFile("a\0b", destWithEffect(), cb));
+console.log("effect copyFile cb", effect);
+show("rename cb null src effect", () => fs.rename("a\0b", destWithEffect(), cb));
+console.log("effect rename cb", effect);
+show("copyFileSync bad src effect", () => fs.copyFileSync(42, destWithEffect()));
+console.log("effect bad src", effect);
+
 console.log("done");

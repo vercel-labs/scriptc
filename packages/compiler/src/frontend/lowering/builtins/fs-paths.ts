@@ -110,6 +110,14 @@ export type FsPathPlan =
       staged: ts.Expression[];
       checks: { path: ts.Expression; name: string }[];
       encoding: ts.Expression | null;
+      /** The planned path is a string, not a URL: its null-byte check runs
+       * after the later arguments with effects are evaluated, before the
+       * call. `checks` and `encoding` stay empty for this form. */
+      stringCheck?: string;
+      /** The planned path is an untyped value: its value validation runs
+       * after the later arguments with effects are evaluated, before the
+       * call, so a later expression's effects are not skipped. */
+      untypedCheck?: { name: string; descriptor: boolean };
     }
   /** A string path that a later URL path checks: the local that holds it,
    * once lowered. */
@@ -257,6 +265,80 @@ export function checkFsUrlPaths(
     staged,
     checks,
     encoding,
+  });
+}
+
+/** Plans a synchronous fs call whose earlier string path is checked ahead
+ * of a later untyped path's validation. Node evaluates every argument
+ * expression first, so a destination expression's effects must run before
+ * the source's null-byte check. The source's plan stages the later
+ * arguments with effects and checks the source after evaluating them; the
+ * destination's validation then runs at its own argument, on the staged
+ * value. */
+export function checkFsPathOrder(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  bi: { module: string; member: string },
+): void {
+  if (bi.module !== "fs") return;
+  const row = FS_URL_PATHS[bi.member];
+  if (!row || row.paths.length < 2) return;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(call))) return;
+  const args = call.arguments.nodes;
+  if (args.some(ts.isSpreadElement)) return;
+  if (row.paths.some((i) => isUrlArgument(lowerer, args[i]))) return;
+  const isString = (i: number): boolean =>
+    args[i] !== undefined && lowerer.mapTypeOf(lowerer.typeOf(args[i]!))?.kind === "string";
+  const untypedAt = (i: number): boolean => {
+    const node = args[i];
+    if (node === undefined) return false;
+    const type = lowerer.mapTypeOf(lowerer.typeOf(node));
+    if (type === null) return (lowerer.typeOf(node).flags & ts.TypeFlags.Any) !== 0;
+    return (
+      type.kind !== "string" &&
+      (type.kind === "dyn" ||
+        type.kind === "nullT" ||
+        type.kind === "undefinedT" ||
+        lowerer.dynConvertible(type))
+    );
+  };
+  // The first path whose validation runs while lowering its argument: an
+  // untyped path's value validation, or a string path checked before a later
+  // untyped path. Node evaluates every argument expression first, so the
+  // arguments after it with effects are staged here before that validation.
+  let target: { index: number; stringCheck?: string; untyped?: boolean } | undefined;
+  for (const i of row.paths) {
+    if (args[i] === undefined) continue;
+    if (isString(i)) {
+      if (!row.paths.some((j) => j > i && untypedAt(j))) continue;
+      target = { index: i, stringCheck: row.names?.[i] ?? "path" };
+    } else if (untypedAt(i)) {
+      target = { index: i, untyped: true };
+    } else {
+      continue;
+    }
+    break;
+  }
+  if (target === undefined) return;
+  const planned = withoutParentheses(args[target.index]!);
+  if (lowerer.fsPathPlans.has(planned)) return;
+  const staged = stagedAfter(lowerer, args, target.index, bi.member, () => false);
+  if (staged.length === 0) return;
+  for (const e of staged) lowerer.stagedArguments.set(e, null);
+  lowerer.fsPathPlans.set(planned, {
+    kind: "convert",
+    staged,
+    checks: [],
+    encoding: null,
+    ...(target.stringCheck !== undefined ? { stringCheck: target.stringCheck } : {}),
+    ...(target.untyped === true
+      ? {
+          untypedCheck: {
+            name: row.names?.[target.index] ?? "path",
+            descriptor: row.untyped === "descriptor",
+          },
+        }
+      : {}),
   });
 }
 
@@ -463,7 +545,75 @@ export function lowerFsPath(lowerer: Lowerer, node: ts.Expression): IrExpr {
   if (plan?.kind === "value")
     return { kind: "dynCheck", value: varRef(plan.local, DYN, loc), type: STRING, loc };
   if (!isUrlArgument(lowerer, node)) {
+    if (plan?.kind === "convert" && plan.untypedCheck !== undefined) {
+      // Evaluate the path raw, stage the later arguments with effects, then
+      // validate (Node validates only after every argument is evaluated).
+      const raw = lowerer.lowerExpr(node);
+      const untyped: IrExpr | null =
+        raw.type.kind === "dyn"
+          ? raw
+          : raw.kind === "unitLit" ||
+              raw.type.kind === "nullT" ||
+              raw.type.kind === "undefinedT" ||
+              lowerer.dynConvertible(raw.type)
+            ? { kind: "dynFrom", value: raw, type: DYN, loc: raw.loc }
+            : null;
+      if (untyped !== null) {
+        const rawSlot = lowerer.declareHiddenLocal("%fsArg", DYN);
+        const stmts: IrStmt[] = [{ kind: "varDecl", localId: rawSlot.id, init: untyped, loc }];
+        for (const arg of plan.staged) {
+          lowerer.stagedArguments.delete(arg);
+          const staged = lowerer.lowerExpr(arg);
+          const stagedSlot = lowerer.declareHiddenLocal("%fsArg", staged.type);
+          stmts.push({ kind: "varDecl", localId: stagedSlot.id, init: staged, loc: locOf(arg) });
+          lowerer.stagedArguments.set(arg, { localId: stagedSlot.id, type: staged.type });
+        }
+        const checked: IrExpr = {
+          kind: "libCall",
+          fn: "dyn.validateFsPath",
+          args: [
+            varRef(rawSlot.id, DYN, loc),
+            strLit(plan.untypedCheck.name, loc),
+            boolLit(plan.untypedCheck.descriptor, loc),
+          ],
+          type: STRING,
+          loc,
+        };
+        const slot = lowerer.declareHiddenLocal("%fsPath", STRING);
+        stmts.push({ kind: "varDecl", localId: slot.id, init: checked, loc });
+        return { kind: "seqExpr", stmts, result: varRef(slot.id, STRING, loc), type: STRING, loc };
+      }
+    }
     const value = jsUntypedFsPath(lowerer, node) ?? lowerer.lowerExprExpecting(node, STRING);
+    if (plan?.kind === "convert" && plan.stringCheck !== undefined) {
+      const slot = lowerer.declareHiddenLocal("%fsPath", STRING);
+      const stmts: IrStmt[] = [{ kind: "varDecl", localId: slot.id, init: value, loc }];
+      for (const arg of plan.staged) {
+        lowerer.stagedArguments.delete(arg);
+        const staged = lowerer.lowerExpr(arg);
+        const stagedSlot = lowerer.declareHiddenLocal("%fsArg", staged.type);
+        stmts.push({ kind: "varDecl", localId: stagedSlot.id, init: staged, loc: locOf(arg) });
+        lowerer.stagedArguments.set(arg, { localId: stagedSlot.id, type: staged.type });
+      }
+      stmts.push({
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "fs.checkPath",
+          args: [varRef(slot.id, STRING, loc), strLit(plan.stringCheck, loc)],
+          type: VOID,
+          loc,
+        },
+        loc,
+      });
+      return {
+        kind: "seqExpr",
+        stmts,
+        result: varRef(slot.id, STRING, loc),
+        type: STRING,
+        loc,
+      };
+    }
     const check = plan === undefined ? earlierStringPathName(lowerer, node) : null;
     if (check !== null) {
       const slot = lowerer.declareHiddenLocal("%fsPath", STRING);

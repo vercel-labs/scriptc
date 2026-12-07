@@ -7535,6 +7535,9 @@ export class Lowerer {
     "narrowing.identifierWrites",
     "narrowing.widened",
     "narrowing.plainContainers",
+    // Memo of whether a constructor hands its instance out, keyed by the
+    // constructor node and computed by the program census.
+    "narrowing.constructorEscapes",
     "runtimeOptionalStorageLocals",
     "runtimeOptionalArithmeticLocals",
     "runtimeOptionalRoots",

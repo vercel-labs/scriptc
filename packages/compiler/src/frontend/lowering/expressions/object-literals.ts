@@ -3879,6 +3879,21 @@ function conditionalTreeSpread(expr: ts.Expression): boolean {
   );
 }
 
+/** Whether a conditional tree carries a fresh object literal with properties
+ * at any leaf. Such a leaf is contextually typed by the enclosing literal's
+ * record and must build at its own shape (the conditional-tree lowering); a
+ * tree of record-valued expressions (`c ? {} : d ? rowA : rowB`) is one
+ * record source the field desugar copies as before. */
+function conditionalTreeCarriesLiteral(expr: ts.Expression): boolean {
+  let e: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isConditionalExpression(e))
+    return conditionalTreeCarriesLiteral(e.whenTrue) || conditionalTreeCarriesLiteral(e.whenFalse);
+  if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+    return conditionalTreeCarriesLiteral(e.right);
+  return ts.isObjectLiteralExpression(e) && e.properties.nodes.length > 0;
+}
+
 /** `...(c && { k: v })`: spreading a falsy primitive (false, 0, "", NaN)
  * copies nothing, so the idiom is `...(c ? { k: v } : {})` with `c`
  * evaluated once. Recognized only where the spread's own type mixes the
@@ -4002,12 +4017,19 @@ export function conditionalRecordSpreadOf(
   const sourceIsTrue = isEmpty(whenFalse) && !isEmpty(whenTrue);
   if (!sourceIsTrue && !(isEmpty(whenTrue) && !isEmpty(whenFalse))) return null;
   const source = sourceIsTrue ? whenTrue : whenFalse;
-  // A nested conditional arm is not one record source: its checker type is
-  // the join of its arms (and the enclosing literal's context), and each
-  // arm spreads its own keys. The whole literal takes the general
-  // conditional-spread lowering instead (lowerConditionalDynSource builds
-  // the nested arms in order, merged with the surrounding fields).
-  if (ts.isConditionalExpression(source)) return null;
+  // A nested conditional arm whose leaves are fresh object literals is not
+  // one record source: each literal leaf is contextually typed by the
+  // enclosing literal's record and must build at its own shape. The whole
+  // literal takes the general conditional-spread lowering instead
+  // (lowerConditionalDynSource builds the nested arms in order, merged with
+  // the surrounding fields). A nested conditional of record-valued
+  // expressions (`c ? {} : d ? rowA : rowB`) stays a record source.
+  if (
+    ts.isConditionalExpression(source) &&
+    (conditionalTreeCarriesLiteral(source.whenTrue) ||
+      conditionalTreeCarriesLiteral(source.whenFalse))
+  )
+    return null;
   if (lowerer.mapTypeOf(lowerer.typeOf(source))?.kind !== "record") return null;
   return { cond: e.condition, source, whenTrue: sourceIsTrue };
 }

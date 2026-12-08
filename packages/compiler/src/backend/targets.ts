@@ -693,11 +693,13 @@ function requestedTarget(
       return MACOS_X64_TARGET;
     case "x86_64-unknown-linux-gnu":
     case "x86_64-linux-gnu":
+    case "x86_64-linux-gnu.2.31":
     case "x86_64-linux-gnu.2.34":
     case "x86_64-linux-gnu.2.36":
       return LINUX_X64_GNU_TARGET;
     case "aarch64-unknown-linux-gnu":
     case "aarch64-linux-gnu":
+    case "aarch64-linux-gnu.2.31":
     case "aarch64-linux-gnu.2.34":
     case "aarch64-linux-gnu.2.36":
       return LINUX_ARM64_GNU_TARGET;
@@ -732,18 +734,21 @@ export function selectNativeTarget(
 ): NativeTargetSpec | null {
   const target = requestedTarget(raw, host, hostPlatform as NodeJS.Platform);
   if (target === null) return null;
+  const gnuVersion = /-gnu\.(2\.\d+)$/.exec(raw)?.[1];
   if (
     target.platform === "linux" &&
     target.name !== "android-arm64" &&
-    (target.name !== host.name || raw.endsWith("-gnu.2.34") || raw.endsWith("-gnu.2.36"))
+    (target.name !== host.name || gnuVersion !== undefined)
   ) {
     return {
       ...target,
+      minimumOs: gnuVersion === undefined ? target.minimumOs : `glibc ${gnuVersion}`,
       defaultLinker: "zig",
       defaultLinkerArgs: ["cc"],
-      linkerTargetTriple: raw.endsWith("-gnu.2.36")
-        ? raw
-        : `${target.architecture === "x64" ? "x86_64" : "aarch64"}-linux-${target.name.endsWith("musl") ? "musl" : "gnu.2.34"}`,
+      linkerTargetTriple:
+        gnuVersion !== undefined
+          ? raw
+          : `${target.architecture === "x64" ? "x86_64" : "aarch64"}-linux-${target.name.endsWith("musl") ? "musl" : "gnu.2.34"}`,
     };
   }
   if (target.platform === "darwin" && hostPlatform !== "darwin") {

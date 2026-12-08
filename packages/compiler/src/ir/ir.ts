@@ -1263,8 +1263,23 @@ export interface IrModule {
   unions?: IrUnionDef[];
   /** Name of the synthetic function holding top-level statements. */
   entry: string;
-  /** Executable roots run in isolated native worker contexts. */
+  /** The program links the worker-mode runtime units: it uses `Worker` or
+   * another thread API, or the web `MessageChannel`/`MessagePort` pair the
+   * worker unit serves. Selecting the units does not by itself mean compiled
+   * code runs on more than one thread (`workerThreads`). */
   workers?: boolean;
+  /** Compiled code can run on more than one thread: the program constructs a
+   * `Worker`, is a worker entry, or can obtain `worker_threads` at run time
+   * (`process.getBuiltinModule`). The emitter then puts the program's own
+   * mutable storage — module globals, closure globals, class objects, IC
+   * sites, the FFI callback table — in thread-local storage. A program that
+   * only uses `MessageChannel`, `MessagePort`, `BroadcastChannel` or the
+   * other port APIs links the worker runtime units (`workers`) but never runs
+   * compiled code on another thread, so it keeps ordinary storage.
+   *
+   * Absent on IR from before the fact existed, and then `workers === true`
+   * is the answer: those programs were compiled thread-local. */
+  workerThreads?: boolean;
   /** The program has declaration-typed boundary casts (decl-projection.ts):
    * closures boxed for package code return records and arrays as live
    * capsules, so a value that comes back keeps its identity. */
@@ -2893,6 +2908,10 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
+  // A join past the maximum string length throws Node's RangeError, and an
+  // element's ToString can throw; callers of a helper that joins must keep
+  // their exception check.
+  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw

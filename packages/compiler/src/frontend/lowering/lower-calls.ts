@@ -357,6 +357,7 @@ import {
   emitOverrideAtOrAbove,
   emitterRooted,
   lowerEmitterMethodCall,
+  onOverrideComparable,
 } from "./lower-event-emitter.js";
 import { eventTargetApiMethod, lowerEventTargetMethodCall } from "./lower-event-target.js";
 import {
@@ -409,7 +410,6 @@ import {
   defaultAfterUndefined,
   lowerOptionalArgument,
   lowerStaticallyUndefinedArgument,
-  positionNumber,
 } from "./optional-arguments.js";
 import { fenceSymbolFieldCopy } from "./symbol-fields.js";
 import {
@@ -436,6 +436,7 @@ import { dynamicOverloadChoice } from "./overload-choice.js";
 import { lowerStringIteratorValue } from "./iterator-adapters.js";
 import { iterableGenerator, iterableUnionOf } from "./iterable-values.js";
 import { checkedArmExtraction } from "./coercions/unions.js";
+import { lowerScalarUnionNumber } from "./coercions/union-number.js";
 import {
   maybePromiseReturnStmt,
   promiseArmedUnionOf,
@@ -5298,54 +5299,6 @@ export function lowerPrimitiveUnionNumber(
   return (
     lowerOptionalStringNumber(lowerer, arg, loc) ?? lowerScalarUnionNumber(lowerer, arg, node, loc)
   );
-}
-
-function lowerScalarUnionNumber(
-  lowerer: Lowerer,
-  arg: IrExpr,
-  node: ts.Expression,
-  loc: SrcLoc,
-): IrExpr | null {
-  if (
-    arg.type.kind !== "union" ||
-    !lowerer.unions
-      .get(arg.type.unionId)
-      ?.arms.every(
-        (arm) =>
-          arm.kind === "f64" || arm.kind === "string" || arm.kind === "bool" || isUnitType(arm),
-      )
-  )
-    return null;
-  const key = `number.scalar:${arg.type.unionId}`;
-  let helper = lowerer.valueHelpers.get(key);
-  if (!helper) {
-    helper = keyedHelperName(lowerer, "%number.scalar", key);
-    lowerer.valueHelpers.set(key, helper);
-    const value = varRef("value.0", arg.type, loc);
-    const nan: IrExpr = {
-      kind: "bin",
-      op: "/",
-      left: { kind: "numLit", value: 0, type: F64, loc },
-      right: { kind: "numLit", value: 0, type: F64, loc },
-      type: F64,
-      loc,
-    };
-    lowerer.liftedFns.push({
-      name: helper,
-      params: [{ localId: "value.0", name: "value", type: arg.type }],
-      returnType: F64,
-      locals: [{ id: "value.0", name: "value", type: arg.type, mutable: false }],
-      body: [
-        {
-          kind: "return",
-          value: positionNumber(lowerer, value, nan, node, "Number argument"),
-          loc,
-        },
-      ],
-      loc,
-    });
-  }
-  return { kind: "call", callee: helper, args: [arg], type: F64, loc };
 }
 
 function lowerOptionalStringNumber(
@@ -16658,6 +16611,16 @@ function lowerEmitterMethodValueCall(
   const holder = isPrototype ? null : plainEmitterInfoOf(lowerer, holderNode);
   if (!isPrototype && (!holder || (member === "emit" && emitOverrideAtOrAbove(holder))))
     return null;
+  // The function this path calls is read from the holder: when its class
+  // overrides on, Node reads the override, which this builtin/super
+  // dispatch would skip (an override may do authorization).
+  if (!isPrototype && holder && member === "on" && onOverrideComparable(holder)) {
+    lowerer.noLowering(
+      "EventEmitter.prototype.on.call through a holder whose class overrides on",
+      call,
+      "call on directly through the class that declares the override, or read the method value with a class that does not override on",
+    );
+  }
   const args = call.arguments.nodes;
   if (args.length === 0 || args.some(ts.isSpreadElement)) return null;
   const thisArg = args[0]!;
@@ -16682,6 +16645,15 @@ function lowerEmitterMethodValueCall(
       "EventEmitter.prototype.emit called on an instance whose class overrides emit",
       call,
       "call the override, or emit from a class that does not override emit",
+    );
+  }
+  // Node's once() registers through this.on: even the base method read from
+  // EventEmitter.prototype dispatches to an overriding on on this instance.
+  if (thisInfo && member === "once" && onOverrideComparable(thisInfo)) {
+    lowerer.noLowering(
+      "EventEmitter.prototype.once called on an instance whose class overrides on",
+      call,
+      "Node's once registers through this.on; call once from a class hierarchy that does not override on",
     );
   }
   if (thisInfo) {

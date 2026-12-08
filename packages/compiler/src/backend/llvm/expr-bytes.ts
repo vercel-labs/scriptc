@@ -8,7 +8,7 @@ import { F64_INF, exactIndexLines, exactOffsetIndexLines, f64Lit, sizeToDouble }
 import { alwaysExactInteger, exactInteger } from "./integer-values.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
 import { emitByteNumber } from "./byte-numbers.js";
-import { integerOrNaNIndex, integerOrNaNRange } from "./wrapping-sums.js";
+import { integralOrNaNBound, integerOrNaNIndex, integerOrNaNRange } from "./wrapping-sums.js";
 import { bytesElementAlias, bytesHeaderAlias, bytesHeaderValueAlias } from "./bytes-alias.js";
 
 const BYTES_NUM_KIND: Record<string, { kind: number; le: boolean } | undefined> = {
@@ -600,6 +600,25 @@ export function emitToUint32(
     // low 32 bits, or 0 for NaN. A value whose range is unbounded may lie
     // past the i64 conversion's domain, so it takes the ranged path below.
     // The conversion of NaN is poison, but the select then picks 0.
+    const integer = B.tmp();
+    const low = B.tmp();
+    const ordered = B.tmp();
+    const out = B.tmp();
+    B.line(`${integer} = fptosi double ${value} to i64`);
+    B.line(`${low} = trunc i64 ${integer} to i32`);
+    B.line(`${ordered} = fcmp ord double ${value}, 0.0`);
+    B.line(`${out} = select i1 ${ordered}, i32 ${low}, i32 0`);
+    return out;
+  }
+  // An integral value whose operands are integers but whose product may
+  // round past the exact-integer range: within 2^63 the i64 conversion is
+  // defined (the rounding keeps it an integer), and its low 32 bits are the
+  // value's ToUint32. A NaN operand reads as 0. No branch, so a loop of
+  // integer typed-array stores vectorizes. The bound is computed in doubles
+  // over operand bounds, so it can round down by less than an ulp; the 2^40
+  // margin keeps the value clear of the i64 conversion's upper limit.
+  const bound = expr ? integralOrNaNBound(host, expr) : null;
+  if (bound !== null && bound < 2 ** 63 - 2 ** 40) {
     const integer = B.tmp();
     const low = B.tmp();
     const ordered = B.tmp();

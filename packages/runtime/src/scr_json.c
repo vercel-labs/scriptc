@@ -467,6 +467,25 @@ void scr_dyn_install_iterator_symbol(ScrDyn *key) {
 
 static SCR_TL size_t scr_jb_hint = 64;
 
+/* UTF-16 code units in a UTF-8/WTF-8 span: a BMP character or lone
+ * surrogate counts one, an astral character two. */
+size_t scr_jb_utf16_units(const char *data, size_t len) {
+  const unsigned char *d = (const unsigned char *)data;
+  size_t units = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = d[i];
+    if ((c & 0xC0) == 0x80) continue;
+    units += c >= 0xF0 ? 2 : 1;
+  }
+  return units;
+}
+
+/* Node's catchable RangeError for a string past its maximum length. */
+void scr_jb_string_too_long(void) {
+  static const char message[] = "Invalid string length";
+  scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+}
+
 void scr_jb_init(ScrJsonBuf *b) {
   b->data = NULL;
   b->len = 0;
@@ -474,6 +493,41 @@ void scr_jb_init(ScrJsonBuf *b) {
   b->seen = NULL;
   b->seen_len = 0;
   b->seen_cap = 0;
+}
+
+/* Join builders (the emitted union join walker and the dynamic join) count
+ * the UTF-16 units they write against Node's maximum string length. The
+ * buffer is stack-allocated by emitted code at a fixed size, so the count
+ * lives beside it in thread-local state rather than in ScrJsonBuf: a small
+ * stack covers a join whose element's ToString joins again. */
+typedef struct {
+  ScrJsonBuf *buf;
+  size_t units;
+} ScrJbUnitState;
+static SCR_TL ScrJbUnitState scr_jb_unit_stack[8];
+static SCR_TL int scr_jb_unit_depth;
+
+void scr_jb_limit_units(ScrJsonBuf *b) {
+  if (scr_jb_unit_depth < (int)(sizeof scr_jb_unit_stack / sizeof scr_jb_unit_stack[0])) {
+    scr_jb_unit_stack[scr_jb_unit_depth].buf = b;
+    scr_jb_unit_stack[scr_jb_unit_depth].units = 0;
+    scr_jb_unit_depth++;
+  }
+}
+
+static ScrJbUnitState *scr_jb_unit_state(const ScrJsonBuf *b) {
+  for (int i = scr_jb_unit_depth - 1; i >= 0; i--)
+    if (scr_jb_unit_stack[i].buf == b) return &scr_jb_unit_stack[i];
+  return NULL;
+}
+
+static void scr_jb_unit_remove(const ScrJsonBuf *b) {
+  for (int i = scr_jb_unit_depth - 1; i >= 0; i--) {
+    if (scr_jb_unit_stack[i].buf != b) continue;
+    for (int j = i + 1; j < scr_jb_unit_depth; j++) scr_jb_unit_stack[j - 1] = scr_jb_unit_stack[j];
+    scr_jb_unit_depth--;
+    return;
+  }
 }
 
 static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
@@ -502,6 +556,7 @@ static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
 
 /* Abandon a buffer (parser error paths). */
 static void scr_jb_dispose(ScrJsonBuf *b) {
+  scr_jb_unit_remove(b);
   if (b->data) scr_str_release(SCR_JB_STR(b));
   free(b->seen);
   scr_jb_init(b);
@@ -510,6 +565,15 @@ static void scr_jb_dispose(ScrJsonBuf *b) {
 void scr_jb_abandon(ScrJsonBuf *b) { scr_jb_dispose(b); }
 
 void scr_jb_putc(ScrJsonBuf *b, char c) {
+  ScrJbUnitState *units = scr_jb_unit_state(b);
+  if (units != NULL) {
+    if (scr_exc_pending()) return;
+    if (units->units >= SCR_STR_MAX_UNITS) {
+      scr_jb_string_too_long();
+      return;
+    }
+    units->units++;
+  }
   scr_jb_grow(b, 1);
   b->data[b->len++] = c;
 }
@@ -531,6 +595,16 @@ static __attribute__((noinline, cold)) void scr_jb_write_lead_ed(ScrJsonBuf *b, 
 
 void scr_jb_write(ScrJsonBuf *b, const char *s, size_t n) {
   if (n == 0) return;
+  ScrJbUnitState *units = scr_jb_unit_state(b);
+  if (units != NULL) {
+    if (scr_exc_pending()) return;
+    size_t piece = scr_jb_utf16_units(s, n);
+    if (piece > SCR_STR_MAX_UNITS - units->units) {
+      scr_jb_string_too_long();
+      return;
+    }
+    units->units += piece;
+  }
   if (__builtin_expect((unsigned char)s[0] == 0xED, 0) && scr_wtf8_any()) {
     scr_jb_write_lead_ed(b, s, n);
     return;
@@ -542,6 +616,16 @@ void scr_jb_write(ScrJsonBuf *b, const char *s, size_t n) {
 
 void scr_jb_write_utf8(ScrJsonBuf *b, const char *s, size_t n) {
   if (n == 0) return;
+  ScrJbUnitState *units = scr_jb_unit_state(b);
+  if (units != NULL) {
+    if (scr_exc_pending()) return;
+    size_t piece = scr_jb_utf16_units(s, n);
+    if (piece > SCR_STR_MAX_UNITS - units->units) {
+      scr_jb_string_too_long();
+      return;
+    }
+    units->units += piece;
+  }
   scr_jb_grow(b, n);
   memcpy(b->data + b->len, s, n);
   b->len += n;
@@ -556,6 +640,17 @@ void scr_jb_puts(ScrJsonBuf *b, const char *s) { scr_jb_write(b, s, strlen(s)); 
 void scr_jb_put_number(ScrJsonBuf *b, double v) {
   /* scr_f64_to_str writes at most 31 ASCII bytes and a NUL into the
    * buffer's spare capacity; the NUL is not counted. */
+  ScrJbUnitState *units = scr_jb_unit_state(b);
+  if (units != NULL) {
+    if (scr_exc_pending()) return;
+    char digits[32];
+    size_t n = scr_f64_to_str(v, digits);
+    if (n > SCR_STR_MAX_UNITS - units->units) {
+      scr_jb_string_too_long();
+      return;
+    }
+    units->units += n;
+  }
   scr_jb_grow(b, 32);
   b->len += scr_f64_to_str(v, b->data + b->len);
 }
@@ -739,6 +834,7 @@ static __attribute__((noinline, cold)) ScrStr *scr_jb_hint_grow(ScrStr *s) {
 }
 
 ScrStr *scr_jb_finish(ScrJsonBuf *b) {
+  scr_jb_unit_remove(b);
   free(b->seen);
   b->seen = NULL;
   b->seen_len = 0;
@@ -752,6 +848,14 @@ ScrStr *scr_jb_finish(ScrJsonBuf *b) {
   scr_jb_init(b);
   if (s->cap > scr_jb_hint) return scr_jb_hint_grow(s);
   return s;
+}
+
+ScrStr *scr_jb_finish_join(ScrJsonBuf *b) {
+  if (scr_exc_pending()) {
+    scr_str_release(scr_jb_finish(b));
+    return scr_str_empty_value();
+  }
+  return scr_jb_finish(b);
 }
 
 /* Write newline and a repeated gap with one reservation. Copies never
@@ -1410,6 +1514,24 @@ ScrDyn *scr_dyn_slot_exchange(ScrDyn *object, size_t i, ScrDyn *value) {
   return scr_dyn_slot_move(old);
 }
 
+struct ScrDynObjectIndex;
+
+/* Layout mode keeps its traced-slot snapshot in slots_traced while the slots
+ * fit one size_t word. A wider layout (up to SCR_LAYOUT_MAX_KEYS) stores the
+ * bitmap in v.obj.index, which dictionary mode owns as its hash index; the
+ * two modes never coexist, so the field needs no tag. NULL means no slot
+ * holds a value the collector traced. */
+#define SCR_DYN_INLINE_TRACED (8 * sizeof(size_t))
+static inline size_t *scr_dyn_layout_trace_bits(const ScrDyn *d) {
+  return d->v.obj.len > SCR_DYN_INLINE_TRACED ? (size_t *)d->v.obj.index : NULL;
+}
+static inline bool scr_dyn_layout_slot_traced(const ScrDyn *d, size_t i) {
+  if (i < SCR_DYN_INLINE_TRACED) return ((d->v.obj.slots_traced >> i) & 1) != 0;
+  const size_t *bits = scr_dyn_layout_trace_bits(d);
+  return bits != NULL &&
+         ((bits[i / SCR_DYN_INLINE_TRACED] >> (i % SCR_DYN_INLINE_TRACED)) & 1) != 0;
+}
+
 #define SCR_DYN_OBJECT_INDEX_MIN 32
 
 /* Layout mode → dictionary mode: the same properties in the same order,
@@ -1431,10 +1553,14 @@ void scr_dyn_to_dictionary(ScrDyn *object) {
     e->key = k->key;
     e->key_len = k->len;
     e->value = scr_dyn_slot_move(slots[i]);
-    e->value_traced = (traced >> i) & 1;
+    e->value_traced = i < SCR_DYN_INLINE_TRACED
+        ? ((traced >> i) & 1)
+        : scr_dyn_layout_slot_traced(object, i);
     e->writable = e->enumerable = e->configurable = true;
   }
   scr_mem_free(slots);
+  scr_mem_free(object->v.obj.index);
+  object->v.obj.index = NULL;
   object->v.obj.entries = entries;
   object->v.obj.cap = cap;
   object->v.obj.layout = NULL;
@@ -1489,6 +1615,13 @@ static SCR_TL size_t scr_dyn_free_count;
  * life). Leaves the node empty, in layout mode's representation. */
 static void scr_dyn_obj_drop_keys(ScrDyn *d, bool keep_slots) {
   if (d->v.obj.layout) {
+    /* The traced snapshot is a scr_mem_calloc block (the slot buffer is
+     * scr_mem_alloc): release both through the allocator that made them. A
+     * pooled node keeps its slot buffer for its next life (scr_dyn_alloc
+     * reuses cap/slots), so do not clear the pointer here. */
+    scr_mem_free(d->v.obj.index);
+    d->v.obj.index = NULL;
+    d->v.obj.slots_traced = 0;
     if (keep_slots) return;
     scr_mem_free(d->v.obj.slots);
   } else {
@@ -1530,12 +1663,28 @@ void scr_dyn_trace_v(void *ptr, ScrTraceVisit visit, void *ctx) {
   case SCR_DYN_OBJ:
     if (d->v.obj.layout) {
       size_t traced = 0;
+      size_t *wide = NULL;
+      if (d->v.obj.len > SCR_DYN_INLINE_TRACED) {
+        /* A stale snapshot from an earlier collection cannot be reused:
+         * the set of traced slots is recomputed from the current slots. */
+        scr_mem_free(d->v.obj.index);
+        d->v.obj.index = NULL;
+      }
       for (size_t i = 0; i < d->v.obj.len; i++) {
         void *word = d->v.obj.slots[i];
         if (!scr_jsval_is_cell(word)) continue;
         ScrDyn *value = (ScrDyn *)scr_jsval_cell(word);
         if (!scr_dyn_member_is_traced(value)) continue;
-        traced |= (size_t)1 << i;
+        if (i < SCR_DYN_INLINE_TRACED) traced |= (size_t)1 << i;
+        else {
+          if (wide == NULL) {
+            size_t words = (d->v.obj.len + SCR_DYN_INLINE_TRACED - 1) / SCR_DYN_INLINE_TRACED;
+            wide = scr_mem_calloc(words * sizeof *wide);
+            if (!wide) scr_json_oom();
+            d->v.obj.index = (struct ScrDynObjectIndex *)wide;
+          }
+          wide[i / SCR_DYN_INLINE_TRACED] |= (size_t)1 << (i % SCR_DYN_INLINE_TRACED);
+        }
         visit(value, ctx);
       }
       d->v.obj.slots_traced = traced;
@@ -1954,6 +2103,7 @@ static ScrDyn *scr_dyn_alloc(ScrDynKind kind) {
       d->v.obj.class_name = NULL; /* a released class prototype's name */
       d->v.obj.layout = &scr_layout_empty;
       d->v.obj.slots_traced = 0;
+      d->v.obj.index = NULL;
       d->v.obj.source_identity = NULL;
       d->v.obj.source_access = NULL;
     } else if (kind != SCR_DYN_NUM && kind != SCR_DYN_STR) {
@@ -2314,10 +2464,16 @@ static void scr_dyn_dispose(ScrDyn *d, bool collected) {
     if (d->v.obj.layout) {
       size_t traced = collected ? d->v.obj.slots_traced : 0;
       for (size_t i = 0; i < d->v.obj.len; i++) {
-        if ((traced >> i) & 1) continue;
+        bool skip = collected &&
+            (i < SCR_DYN_INLINE_TRACED ? ((traced >> i) & 1) != 0
+                                       : scr_dyn_layout_slot_traced(d, i));
+        if (skip) continue;
         void *word = d->v.obj.slots[i];
         if (scr_jsval_is_cell(word)) scr_dyn_release_child((ScrDyn *)scr_jsval_cell(word));
       }
+      scr_mem_free(d->v.obj.index);
+      d->v.obj.index = NULL;
+      d->v.obj.slots_traced = 0;
       d->v.obj.len = 0;
     } else for (size_t i = 0; i < d->v.obj.len; i++) {
       ScrDyn *value = d->v.obj.entries[i].value;
@@ -6020,6 +6176,18 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
   ScrDyn *desc = scr_dyn_proxy_call(value, trap, args, 2);
   scr_dyn_release(property);
   if (!desc) return NULL;
+  /* A trap written in typed code answers a typed record (a checked view of
+   * an object literal), not a plain dynamic object: read the descriptor
+   * from that view, as Node reads any object. */
+  if (desc->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(desc);
+    scr_dyn_release(desc);
+    if (!view) {
+      if (!scr_exc_pending()) scr_dyn_proxy_unsupported("non-plain descriptors");
+      return NULL;
+    }
+    desc = view;
+  }
   ScrDynEntry *entry = scr_dyn_entry(value->v.proxy.target, key);
   if (desc->kind == SCR_DYN_UNDEF) {
     if (entry && !entry->configurable) { scr_dyn_release(desc); scr_dyn_proxy_invariant(); return NULL; }
@@ -6082,6 +6250,14 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
 }
 
 bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn *receiver);
+/* The same set, reporting through `receiver_refused` whether THIS logical
+ * write was refused by the receiver's own descriptor (OrdinarySetWithOwn-
+ * Descriptor step 2.d). The public wrapper ignores the answer; the Proxy
+ * assignment uses it for Node's "Cannot redefine property: key" wording. A
+ * nested Reflect.set a trap runs has its own answer, so it cannot change
+ * this one. */
+static bool scr_dyn_reflect_set_impl(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value,
+                                     ScrDyn *receiver, bool *receiver_refused);
 bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value);
 static void scr_dyn_throw_property(const ScrDyn *object, const char *key, size_t key_len, bool deleting);
 
@@ -6096,10 +6272,19 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
      * throws Node's TypeError and sloppy code ignores it. */
     ScrDyn *target = proxy->v.proxy.target;
     ScrDyn *keyValue = scr_dyn_new_str(key);
-    bool ok = scr_dyn_reflect_set(target, keyValue, value, proxy);
+    bool receiver_refused = false;
+    bool ok = scr_dyn_reflect_set_impl(target, keyValue, value, proxy, &receiver_refused);
     scr_dyn_release(keyValue);
     if (ok) return;
-    if (!scr_exc_pending()) {
+    if (!scr_exc_pending() && receiver_refused) {
+      /* Node's wording for the receiver's descriptor refusing the write. */
+      ScrJsonBuf message;
+      scr_jb_init(&message);
+      scr_jb_puts(&message, "Cannot redefine property: ");
+      scr_jb_write(&message, key->data, key->len);
+      scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+      scr_dyn_assign_failure_note();
+    } else if (!scr_exc_pending()) {
       ScrDyn *defineTrap = scr_dyn_obj_read(proxy->v.proxy.handler, "defineProperty", 14);
       bool hasDefineTrap =
         defineTrap && defineTrap->kind != SCR_DYN_UNDEF && defineTrap->kind != SCR_DYN_NULL;
@@ -6124,9 +6309,10 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
           scr_jb_init(&message);
           scr_jb_puts(&message, "Cannot set property ");
           scr_jb_write(&message, key->data, key->len);
-          scr_jb_puts(&message, " of ");
-          scr_jb_puts(&message, scr_dyn_class_name(target));
-          scr_jb_puts(&message, " which has only a getter");
+          scr_jb_puts(&message, " of #<");
+          const char *owner = scr_dyn_class_name(target);
+          scr_jb_puts(&message, owner ? owner : "Object");
+          scr_jb_puts(&message, "> which has only a getter");
           scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
         } else if (target->kind == SCR_DYN_OBJ && !scr_dyn_is_extensible(target) &&
                    !scr_dyn_entry(target, key)) {
@@ -23417,7 +23603,8 @@ bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value) {
   return ok && !scr_exc_pending();
 }
 
-bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn *receiver) {
+static bool scr_dyn_reflect_set_impl(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value,
+                                     ScrDyn *receiver, bool *receiver_refused) {
   if (!scr_dyn_to_primitive_result_is_object(target)) {
     static const char message[] = "Reflect.set called on non-object";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
@@ -23428,12 +23615,13 @@ bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn 
   bool ok = false;
   if (target->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(target);
-    if (!scr_exc_pending()) ok = scr_dyn_reflect_set(view, key, value, receiver);
+    if (!scr_exc_pending()) ok = scr_dyn_reflect_set_impl(view, key, value, receiver, receiver_refused);
     scr_dyn_release(view);
   } else if (target->kind == SCR_DYN_PROXY) {
     ScrDyn *held = scr_dyn_retain(target); /* see scr_dyn_proxy_get_receiver */
     ScrDyn *trap = scr_dyn_proxy_trap(held, "set");
-    if (!scr_exc_pending() && !trap) ok = scr_dyn_reflect_set(held->v.proxy.target, key, value, receiver);
+    if (!scr_exc_pending() && !trap)
+      ok = scr_dyn_reflect_set_impl(held->v.proxy.target, key, value, receiver, receiver_refused);
     else if (trap) {
       ScrDyn *args[] = {held->v.proxy.target, key, value, receiver};
       ScrDyn *result = scr_dyn_proxy_call(held, trap, args, 4);
@@ -23445,7 +23633,7 @@ bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn 
     scr_dyn_release(held);
   } else if (target->kind == SCR_DYN_FUNC) {
     ScrDyn *table = scr_dyn_fn_properties(target);
-    ok = scr_dyn_reflect_set(table, key, value, receiver);
+    ok = scr_dyn_reflect_set_impl(table, key, value, receiver, receiver_refused);
     scr_dyn_release(table);
   } else {
     ScrDyn *symbols = key->kind == SCR_DYN_SYMBOL ? scr_dyn_symbol_receiver(target) : NULL;
@@ -23472,6 +23660,7 @@ bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn 
        * Proxy that is its getOwnPropertyDescriptor trap, which may also
        * throw; the throw propagates. */
       bool allowed = true;
+      bool refused_here = false;
       if (key->kind == SCR_DYN_STR && scr_dyn_to_primitive_result_is_object(receiver)) {
         ScrDyn *existing = scr_dyn_own_descriptor(receiver, key->v.str);
         if (existing == NULL) allowed = false;
@@ -23483,17 +23672,26 @@ bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn 
             /* An accessor or a non-writable own descriptor on the receiver
              * refuses the write (Node refuses these; its non-configurable
              * check completes to false too). */
-            if (getter || setter || !(writable && scr_dyn_truthy(writable))) allowed = false;
+            if (getter || setter || !(writable && scr_dyn_truthy(writable))) {
+              allowed = false;
+              refused_here = true;
+            }
           }
           scr_dyn_release(existing);
         }
       }
+      if (refused_here && !scr_exc_pending() && receiver_refused != NULL) *receiver_refused = true;
       if (allowed) ok = scr_dyn_reflect_define(receiver, key, value);
     }
     scr_dyn_release(symbols);
   }
   scr_dyn_release(key);
   return ok && !scr_exc_pending();
+}
+
+bool scr_dyn_reflect_set(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value, ScrDyn *receiver) {
+  bool receiver_refused = false;
+  return scr_dyn_reflect_set_impl(target, raw_key, value, receiver, &receiver_refused);
 }
 
 /* ── Object.keys/values/entries over the checked-dynamic tree ──────────────────────────

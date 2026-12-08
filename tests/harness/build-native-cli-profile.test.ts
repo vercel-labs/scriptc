@@ -220,12 +220,27 @@ test("the nightly profile refresh collects a layout and a profile on canary and 
   ) as {
     on: { schedule: { cron: string }[]; workflow_dispatch?: unknown };
     jobs: {
-      refresh: { steps: { run?: string; env?: Record<string, string> }[] };
+      refresh: {
+        steps: {
+          run?: string;
+          env?: Record<string, string>;
+          uses?: string;
+          with?: Record<string, unknown>;
+        }[];
+      };
     };
   };
   expect(workflow.on.schedule.map((entry) => entry.cron)).toEqual(["43 8 * * *"]);
   expect("workflow_dispatch" in workflow.on).toBe(true);
   const steps = workflow.jobs.refresh.steps;
+  // The profile collection dates the restored LLVM helper against the last
+  // commit that touched native/llvm-codegen (helper-check.mjs). A shallow
+  // checkout reports the tip commit as that change, so a helper built from
+  // the same sources before the tip landed looked stale and every nightly
+  // refresh failed right after the layout collection. Full history lets the
+  // check see the real source commit.
+  const checkout = steps.find((step) => step.uses?.startsWith("actions/checkout@"))!;
+  expect(checkout.with?.["fetch-depth"]).toBe(0);
   const layout = steps.find((step) => step.run?.includes("scripts/refresh-cli-layout.mjs"))!;
   expect(layout).toBeDefined();
   const collect = steps.find((step) => step.run?.includes("scripts/refresh-cli-profile.mjs"))!;
@@ -272,4 +287,23 @@ test("the nightly profile refresh collects a layout and a profile on canary and 
   expect(open.run).toContain('if gh api "$ref/heads/$branch"');
   expect(open.run).toContain('ref="repos/$GITHUB_REPOSITORY/git/ref"');
   expect(open.run).not.toMatch(/gh api "\$refs\/heads\//);
+});
+
+test("the release profile collection checks out full history for the helper check", () => {
+  const workflow = load(
+    readFileSync(new URL("../../.github/workflows/release-build.yml", import.meta.url), "utf8"),
+  ) as {
+    jobs: Record<
+      string,
+      { steps: { run?: string; uses?: string; with?: Record<string, unknown> }[] }
+    >;
+  };
+  const profileJob = workflow.jobs["cli-profile"]!;
+  expect(
+    profileJob.steps.some((step) => step.run?.includes("scripts/refresh-cli-profile.mjs")),
+  ).toBe(true);
+  // Same check, same shallow-checkout trap: the profile job dates the
+  // restored helper against native/llvm-codegen's last commit.
+  const checkout = profileJob.steps.find((step) => step.uses?.startsWith("actions/checkout@"))!;
+  expect(checkout.with?.["fetch-depth"]).toBe(0);
 });

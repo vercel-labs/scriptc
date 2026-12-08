@@ -78,6 +78,12 @@ function boundNames(name: ts.BindingName): ts.Identifier[] {
 export interface PresenceBindings {
   /** The identifier names the binding whose use is being proven. */
   sameBinding(node: ts.Identifier): boolean;
+  /** The expression is the value whose presence is being proven, for a
+   * read that is more than a binding (a member access). */
+  sameValue?(node: ts.Expression): boolean;
+  /** The call answers true only for a present value of its one argument
+   * (`Array.isArray(x)`: undefined is not an array). */
+  isPresentCall?(call: ts.CallExpression, argument: ts.Expression): boolean;
   /** The identifier is the global `undefined` value. */
   isUndefined(node: ts.Identifier): boolean;
   /** The call's type is `never`: it throws or never returns (`fail(...)`
@@ -99,7 +105,7 @@ export interface PresenceBindings {
  * from the binding's scope to the read stays valid inside nested closures
  * created after it. A hoisted function declaration may run before earlier
  * statements of its block, so statement-order proofs never cross one. */
-export function presentAtUse(use: ts.Identifier, bindings: PresenceBindings): boolean {
+export function presentAtUse(use: ts.Expression, bindings: PresenceBindings): boolean {
   let child: ts.Node = use;
   let parent: ts.Node | undefined = use.parent;
   while (parent) {
@@ -173,6 +179,7 @@ function isStatementList(node: ts.Node): boolean {
 
 function isBinding(node: ts.Expression, bindings: PresenceBindings): boolean {
   const e = withoutParenthesesTypeWrappers(node);
+  if (bindings.sameValue?.(e) === true) return true;
   return ts.isIdentifier(e) && bindings.sameBinding(e);
 }
 
@@ -213,7 +220,17 @@ export function implies(
   if (dereferences(e, bindings)) return true;
   if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken)
     return implies(e.operand, !outcome, bindings);
-  if (ts.isIdentifier(e)) return outcome && bindings.sameBinding(e);
+  // The condition being the value itself proves it truthy (present) when
+  // true; a false condition only rules out truthiness, not absence.
+  if (isBinding(e, bindings)) return outcome;
+  if (ts.isIdentifier(e)) return false;
+  // A predicate call is true only for a present value of its argument
+  // (`Array.isArray(x)`); its false outcome proves nothing.
+  if (ts.isCallExpression(e) && e.questionDotToken === undefined) {
+    const args = e.arguments?.nodes ?? [];
+    if (!outcome || args.length !== 1 || !isBinding(args[0]!, bindings)) return false;
+    return bindings.isPresentCall?.(e, args[0]!) === true;
+  }
   if (!ts.isBinaryExpression(e)) return false;
   const op = e.operatorToken.kind;
   if (op === ts.SyntaxKind.AmpersandAmpersandToken) {

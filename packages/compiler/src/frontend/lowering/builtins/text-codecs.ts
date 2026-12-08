@@ -654,9 +654,13 @@ function lowerStoredTextCodecCall(
       );
     }
   }
+  // A receiver whose declared type is not one stored codec record (a union
+  // that a present-arm or dynamic dispatch owns, a checked-dynamic value) is
+  // that path's call.
+  const declared = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
+  if (declared !== null && declared.kind !== "record") return null;
   const receiver = lowerer.lowerExpr(access.expression);
-  if (receiver.type.kind !== "record")
-    lowerer.badType(access.expression, lowerer.typeOf(access.expression));
+  if (receiver.type.kind !== "record") return null;
   const rawArg: IrExpr =
     call.arguments.nodes.length === 0
       ? cls === "TextEncoder"

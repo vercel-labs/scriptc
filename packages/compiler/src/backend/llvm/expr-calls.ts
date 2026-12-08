@@ -76,6 +76,7 @@ import { emitClassMembership, emitDowncastGuard } from "./narrow-guards.js";
 import { registerContentReplay } from "./emit-journal.js";
 import { exactInteger } from "./integer-values.js";
 import { libHostStateDecl } from "./lib-host-state.js";
+import { isModuleInitChunk } from "./frame-positions.js";
 
 /** The i32 whose bits are a number's ToInt32 (and so its ToUint32) result,
  * for a number proven to be an exact integer: JS reduces such a value to
@@ -235,13 +236,20 @@ export function emitCallExpr(
         if (!borrowed?.has(index)) host.toFrame(a);
       });
       const abi = awaitEntry ? undefined : host.int32Abis.get(e.callee);
-      const argList = args
+      let argList = args
         .map((a, i) =>
           abi?.params[i]
             ? `i32 ${host.int32Argument(a, e.args[i]!)}`
             : `${host.llType(callee.params[i]!.type)} ${a.name}`,
         )
         .join(", ");
+      if (isModuleInitChunk(e.callee)) {
+        // The chunk writes the caller initializer's frame positions through
+        // this backend-only parameter. Builds without source frames never
+        // write it, so a null placeholder keeps the internal ABI uniform.
+        const frame = host.frameActive ? "%source_frame" : "null";
+        argList = argList === "" ? `ptr ${frame}` : `${argList}, ptr ${frame}`;
+      }
       if (awaitEntry === "direct") {
         // A stackless coroutine's await of a stackless callee: the spawn
         // returns the callee's fiber record (emitCoroDirectAwait).

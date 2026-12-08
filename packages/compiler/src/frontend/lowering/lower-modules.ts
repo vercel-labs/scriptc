@@ -4927,6 +4927,138 @@ function runsAfterModuleInit(lowerer: Lowerer, sf: ts.SourceFile, pos: number): 
   return later;
 }
 
+/** The frame-local ids one IR object graph defines or uses, found by a
+ * generic walk: every `localId` on an assign/varDecl is a definition, as is
+ * a tryCatch's `catchLocalId`; any other `localId` is a use. The walk is
+ * deliberately shape-blind — a new IR kind is covered without a case here,
+ * at the price of treating loop-bindings and the like as plain uses, which
+ * the chunking safety rule absorbs conservatively. */
+function scanIrLocalIds(
+  node: unknown,
+  frameIds: Set<string>,
+  defs: Set<string>,
+  uses: Set<string>,
+): void {
+  if (node === null || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const value of node) scanIrLocalIds(value, frameIds, defs, uses);
+    return;
+  }
+  const rec = node as Record<string, unknown>;
+  const id = rec.localId;
+  if (typeof id === "string" && frameIds.has(id)) {
+    if (rec.kind === "assign" || rec.kind === "varDecl") defs.add(id);
+    else uses.add(id);
+  }
+  const catchId = rec.catchLocalId;
+  if (typeof catchId === "string" && frameIds.has(catchId)) defs.add(catchId);
+  for (const value of Object.values(rec)) scanIrLocalIds(value, frameIds, defs, uses);
+}
+
+function irTreeHasReturn(node: unknown): boolean {
+  if (node === null || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some(irTreeHasReturn);
+  const rec = node as Record<string, unknown>;
+  if (rec.kind === "return") return true;
+  return Object.values(rec).some(irTreeHasReturn);
+}
+
+/** The IR-statement count one init chunk is packed to, and the least region
+ * size chunking engages at. LLVM's per-function passes scale superlinearly
+ * in function size, so a bundled mega-module's single init function
+ * dominates machine-code generation; below this size the split's own call
+ * and frame overhead is what remains, so small modules keep one init. */
+const INIT_CHUNK_IR_TARGET = 512;
+const INIT_CHUNK_MIN_REGION = 2 * INIT_CHUNK_IR_TARGET;
+
+/** Splits the statement region of a large module initializer into chunk
+ * functions `%init%chunk<i>` the initializer calls in order, so no single
+ * LLVM function carries a bundled mega-module's whole body. Splitting is
+ * sound exactly because module bindings live in module-global slots — the
+ * only frame values a statement's lowering produces are its own
+ * temporaries, which die with the statement. That invariant is VERIFIED
+ * here rather than trusted: any frame local referenced from more than one
+ * prospective chunk (or defined outside them all) refuses the split, as
+ * does a top-level `return` (it would exit the chunk, not the initializer)
+ * or an async initializer (its awaits would need an async chain — v1
+ * leaves those whole). Evaluation order is untouched: the chunks run
+ * sequentially at the exact position the statements occupied. */
+function chunkModuleInitBody(
+  lowerer: Lowerer,
+  body: IrStmt[],
+  segStarts: number[],
+  isAsync: boolean,
+  name: string,
+  loc: SrcLoc,
+): void {
+  if (isAsync || segStarts.length === 0) return;
+  const regionStart = segStarts[0]!;
+  const regionLen = body.length - regionStart;
+  if (regionLen < INIT_CHUNK_MIN_REGION) return;
+  const region = body.slice(regionStart);
+  if (irTreeHasReturn(region)) return;
+  // Segment i spans [segStarts[i], segStarts[i+1]) of body, ending at the
+  // region's end for the last.
+  const ends = [...segStarts.slice(1), body.length];
+  const frameIds = new Set(lowerer.ctx.locals.map((l) => l.id));
+  // Pack whole segments into chunks of at most INIT_CHUNK_IR_TARGET IR
+  // statements.
+  const chunks: { start: number; end: number }[] = [];
+  let chunkStart = 0;
+  let size = 0;
+  for (let i = 0; i < segStarts.length; i++) {
+    const segLen = ends[i]! - segStarts[i]!;
+    if (size > 0 && size + segLen > INIT_CHUNK_IR_TARGET) {
+      chunks.push({ start: chunkStart, end: i });
+      chunkStart = i;
+      size = 0;
+    }
+    size += segLen;
+  }
+  chunks.push({ start: chunkStart, end: segStarts.length });
+  if (chunks.length < 2) return;
+  // Exact per-chunk containment: scan chunk by chunk, requiring every used
+  // frame local to be defined inside the same chunk. Keep the ids each chunk
+  // touches too: copying the initializer's whole locals table into every
+  // chunk would make the LLVM output quadratic in the number of chunks.
+  const chunkLocals: ReadonlySet<string>[] = [];
+  for (const c of chunks) {
+    const defs = new Set<string>();
+    const uses = new Set<string>();
+    const startPos = segStarts[c.start]!;
+    const endPos = c.end < segStarts.length ? segStarts[c.end]! : body.length;
+    scanIrLocalIds(body.slice(startPos, endPos), frameIds, defs, uses);
+    for (const id of uses) {
+      if (!defs.has(id)) return;
+    }
+    chunkLocals.push(new Set([...defs, ...uses]));
+  }
+  // Emit the chunks and splice their calls in place of the region. A chunk
+  // declares only the frame locals its own segments touch; ids are unique
+  // across the initializer, so the meaning of each kept local is unchanged.
+  const calls: IrStmt[] = [];
+  chunks.forEach((c, ci) => {
+    const startPos = segStarts[c.start]!;
+    const endPos = c.end < segStarts.length ? segStarts[c.end]! : body.length;
+    const chunkName = `${name}%chunk${ci}`;
+    const touched = chunkLocals[ci]!;
+    lowerer.initChunks.push({
+      name: chunkName,
+      params: [],
+      returnType: VOID,
+      locals: lowerer.ctx.locals.filter((local) => touched.has(local.id)),
+      body: body.slice(startPos, endPos),
+      loc,
+    });
+    calls.push({
+      kind: "exprStmt",
+      expr: { kind: "call", callee: chunkName, args: [], type: VOID, loc },
+      loc,
+    });
+  });
+  body.splice(regionStart, regionLen, ...calls);
+}
+
 export function lowerFileInit(
   lowerer: Lowerer,
   sf: ts.SourceFile,
@@ -5345,7 +5477,9 @@ export function lowerFileInit(
     // its statement, after the list was built — is placed by the statement
     // that builds it, and never twice.
     const placedStatics = new Set<ClassInfo>();
+    const initSegStarts: number[] = [];
     for (const stmt of stmts) {
+      initSegStarts.push(body.length);
       // `<=`: a mixin instantiation's position IS its statement's start
       // — its statics run mid-statement in JS (the call), before
       // anything the statement's lowering emits. Hoisted class
@@ -5408,6 +5542,7 @@ export function lowerFileInit(
       body.push(...funduleFnStoreAt(funduleFns[funduleAt]!));
       funduleAt++;
     }
+    chunkModuleInitBody(lowerer, body, initSegStarts, isAsync, name, loc0);
     // The value an ESM default import of this module binds: module.exports
     // after every statement of the module ran (a top-level return records it
     // at its own position, lower-stmts.ts).

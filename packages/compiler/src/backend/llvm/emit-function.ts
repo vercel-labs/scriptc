@@ -71,7 +71,7 @@ import { beginFunctionLanes } from "./lanes.js";
 import { runningExtremumUpdates } from "./running-extrema.js";
 import { findIntegerOrNaNLocals } from "./wrapping-sums.js";
 import { UNWIND_PERSONALITY, UNWIND_RESUME_DECLARATION, UNWIND_SLOT } from "./unwind-abi.js";
-import { frameText } from "./frame-positions.js";
+import { frameText, isModuleInitChunk } from "./frame-positions.js";
 import { isLazyGroupRun } from "../lazy-initializers.js";
 
 /** The function attribute of a fallback body that the LLVM helper's
@@ -103,6 +103,7 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
 }
 
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
+  const initChunk = isModuleInitChunk(fn.name);
   const B = new BlockBuilder();
   emitter.B = B;
   emitter.currentFunctionName = fn.name;
@@ -672,18 +673,25 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const positions = emitter.framePositionsOf(fn);
   // A module's top-level code (its `%init.<n>`) keeps a frame when its
   // positions are recorded: Node prints that frame for a stack captured at
-  // module scope.
-  const initFrame = emitter.stackPositions && fn.name.startsWith("%init.");
+  // module scope. A generated init chunk keeps no frame of its own: it is
+  // not a JavaScript call. It updates the initializer's frame instead, so
+  // captured stacks show the running module statement without adding a
+  // nonexistent frame.
+  const initFrame = emitter.stackPositions && fn.name.startsWith("%init.") && !initChunk;
+  const initChunkCaller = emitter.moduleInitChunkCallers.has(fn.name);
   if (
     emitter.stackTraces &&
     !emitter.wasi &&
+    !initChunk &&
     (fn.sourceName !== undefined ||
       positions !== null ||
       initFrame ||
       (emitter.stackPositions &&
         emitter.currentFrameName !== undefined &&
         !emitter.constructorCapturesOntoSelf(fn.name))) &&
-    !emitter.unframedFunctions.has(fn.name)
+    // Capture-free analysis may otherwise drop an initializer's frame, but
+    // its chunks write that frame through their hidden parameter.
+    (!emitter.unframedFunctions.has(fn.name) || initChunkCaller)
   ) {
     B.entryAllocas.push(`%source_frame = alloca { ptr, ptr, ptr, ptr, i32, i32 }`);
     // Until its first statement runs, a positioned frame names the function
@@ -733,6 +741,14 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     }
     emitter.framePositions = positions;
     emitter.frameActive = true;
+  }
+  if (initChunk && !emitter.frameActive) {
+    // A chunk updates its caller initializer's frame instead of pushing
+    // one. Position stores are live whenever the caller's frame carries
+    // positions, whether as text (a dev build) or as numeric call sites.
+    // WASI initializers keep no source frames and pass a null placeholder.
+    emitter.framePositions = emitter.wasi ? null : positions;
+    emitter.frameActive = !emitter.wasi && (positions !== null || emitter.stackPositions);
   }
   if (emitter.stackChecks?.has(fn.name)) emitter.emitStackCheck();
   if (emitter.workerEntryPolls?.has(fn.name)) emitter.emitPendingCheck(undefined, true);
@@ -844,6 +860,10 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       ? `i32 %p_${mangleLocal(p.localId)}${INT32_ABI_SUFFIX}`
       : `${emitter.llType(p.type)} %p_${mangleLocal(p.localId)}`,
   );
+  // A generated initializer chunk rewrites its caller's frame. The pointer
+  // is backend-only: the IR function has no such parameter, and the direct
+  // calls the initializer makes supply their own frame's address.
+  if (initChunk) params.push("ptr %caller_source_frame");
   // The i32 entry widens its i32 parameters once; the proof makes the
   // double exact, so readers of the incoming number see the same value.
   if (int32Abi)

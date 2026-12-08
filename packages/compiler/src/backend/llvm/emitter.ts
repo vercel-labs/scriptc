@@ -392,6 +392,7 @@ import {
 import {
   FramePositions,
   frameText,
+  isModuleInitChunk,
   memberFrameName,
   positionedFrameText,
 } from "./frame-positions.js";
@@ -2603,6 +2604,9 @@ export class LlEmitter {
   private readonly journaled: boolean;
   /** Stack-trace mode: functions no capture can include (no frame push). */
   readonly unframedFunctions: ReadonlySet<string>;
+  /** Initializer names whose generated chunks write their source frame:
+   * the prefix of every `%init.<n>%chunk<i>` function in the module. */
+  readonly moduleInitChunkCallers: ReadonlySet<string>;
 
   constructor(
     readonly mod: IrModule,
@@ -2613,6 +2617,12 @@ export class LlEmitter {
   ) {
     this.targetOptions = options;
     this.journal = journal;
+    const initChunkCallers = new Set<string>();
+    for (const fn of mod.functions) {
+      if (!isModuleInitChunk(fn.name)) continue;
+      initChunkCallers.add(fn.name.slice(0, fn.name.indexOf("%chunk")));
+    }
+    this.moduleInitChunkCallers = initChunkCallers;
     this.journaled =
       journal !== null ||
       ((options.functionWorkers ?? 1) > 1 && options.forkPrimitives !== undefined);
@@ -4267,15 +4277,16 @@ export class LlEmitter {
   private emitStackPosition(loc: SrcLoc): void {
     const position = this.positionOf?.(loc) ?? null;
     if (position === null) return;
+    const fn = this.currentFrameName === undefined ? "null" : this.cstr(this.currentFrameName);
+    const frame = isModuleInitChunk(this.currentFunctionName)
+      ? "%caller_source_frame"
+      : "%source_frame";
     const shape = "{ ptr, ptr, ptr, ptr, i32, i32 }";
     const slot = (index: number): string => {
       const name = this.B.tmp();
-      this.B.line(
-        `${name} = getelementptr inbounds ${shape}, ptr %source_frame, i32 0, i32 ${index}`,
-      );
+      this.B.line(`${name} = getelementptr inbounds ${shape}, ptr ${frame}, i32 0, i32 ${index}`);
       return name;
     };
-    const fn = this.currentFrameName === undefined ? "null" : this.cstr(this.currentFrameName);
     this.B.line(`store ptr ${fn}, ptr ${slot(2)}`);
     this.B.line(`store ptr ${this.cstr(position.file)}, ptr ${slot(3)}`);
     this.B.line(`store i32 ${position.line}, ptr ${slot(4)}`);
@@ -4309,7 +4320,9 @@ export class LlEmitter {
    * cover what has no source name: class members, and a module's top-level
    * code (its `%init.<n>`), which prints no function name. Generated
    * helpers stay without a frame, so their statements leave the position
-   * of the statement that was lowered through them. */
+   * of the statement that was lowered through them. Module-init chunks are
+   * such helpers: they update their caller's module frame, the only frame
+   * a capture may show for them. */
   framePositionsOf(fn: IrFunction): FramePositions | null {
     const debug = this.debug;
     if (!this.positionedFrames || debug === null) return null;
@@ -4329,9 +4342,10 @@ export class LlEmitter {
       (text) => {
         // The slot's address is computed at each store: unoptimized code
         // folds it into the store, and would keep a shared one on the stack.
+        const frame = isModuleInitChunk(fn.name) ? "%caller_source_frame" : "%source_frame";
         const slot = this.B.tmp();
         this.B.line(
-          `${slot} = getelementptr inbounds { ptr, ptr, ptr, ptr, i32, i32 }, ptr %source_frame, i32 0, i32 1`,
+          `${slot} = getelementptr inbounds { ptr, ptr, ptr, ptr, i32, i32 }, ptr ${frame}, i32 0, i32 1`,
         );
         this.B.line(`store ptr ${this.cstr(text)}, ptr ${slot}`);
       },

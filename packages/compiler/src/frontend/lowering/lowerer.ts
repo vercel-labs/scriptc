@@ -3882,8 +3882,6 @@ export class Lowerer {
    * run() (processing an instance body can queue more). */
   readonly instantiationQueue: { info: GenericFnInfo; inst: GenericInstance }[] = [];
   genericInstantiationPath: InstantiationPath | null = null;
-  /** Names the hidden module globals that cache promise key views. */
-  promiseKeyCacheCount = 0;
   /** Historical emit rank of the retained declaration/init body currently
    * lowering, and the earliest such owner that demanded each generic
    * instance. Reachability can encounter a later caller first; the minimum
@@ -23178,15 +23176,22 @@ export class Lowerer {
       expected.kind === "promise" &&
       !typeEquals(value.type, expected)
     ) {
-      const ordinal = this.promiseKeyCacheCount++;
+      const siteLoc = locOf(node);
+      // A stable name per site and type keeps two units' caches apart when
+      // their records are merged.
+      const cacheName = keyedHelperName(
+        this,
+        "%g.promiseKey",
+        `${siteLoc.file}:${siteLoc.start}:${typeKey(value.type)}:${typeKey(expected)}`,
+      );
       const cached: IrGlobal = {
-        id: `%g.promiseKey.${ordinal}.source`,
+        id: `${cacheName}.source`,
         name: "%keyPromiseSource",
         type: value.type,
         mutable: true,
       };
       const converted: IrGlobal = {
-        id: `%g.promiseKey.${ordinal}.view`,
+        id: `${cacheName}.view`,
         name: "%keyPromiseView",
         type: expected,
         mutable: true,

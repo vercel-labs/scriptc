@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule } from "../src/index.js";
+import { takeDeclaredShapeExpansions } from "../src/frontend/lowering/js-public-params.js";
 import type { IrModule, IrRecordShape, IrType } from "../src/ir/ir.js";
 
 const hostImplementation = `function factory() {
@@ -1277,4 +1278,94 @@ console.log(open({ node: { label: 'a', extra: 1, next: { label: 'b' } } }))
   const nextFields = fieldTypes(built.ir!, next!);
   expect(hasUndefinedArm(built.ir!, nextFields.get("label")!)).toBe(false);
   expect(hasUndefinedArm(built.ir!, nextFields.get("extra")!)).toBe(true);
+});
+
+/** The record types of a declaration whose every level names the next one
+ * `fanout` times: the types number `levels`, the paths through them
+ * `fanout` to the `levels` power. */
+function sharedRecordLevels(levels: number, fanout: number): string {
+  const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+  const lines: string[] = [];
+  for (let level = levels - 1; level >= 0; level--) {
+    const next = level === levels - 1 ? "string" : `Level${String(level + 1)}`;
+    const fields = names.slice(0, fanout).map((name) => `${name}: ${next}`);
+    lines.push(`interface Level${String(level)} { ${fields.join("; ")} }`);
+  }
+  return lines.join("\n");
+}
+
+test("a deep shared record declaration collects once per type, not once per path", async () => {
+  const levels = 8;
+  const fanout = 6;
+  takeDeclaredShapeExpansions();
+  const built = await build({
+    "host.mjs": `/** @param {{ ready: boolean }} config */
+export function open(config) {
+  return config.ready
+}
+`,
+    "host.d.mts": `${sharedRecordLevels(levels, fanout)}
+export declare function open(config: Level0): boolean;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ ready: true }))
+`,
+  });
+  const expansions = takeDeclaredShapeExpansions();
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  // Eight record types below the parameter and one primitive, however many
+  // paths reach them; a collector that followed every path would expand 6^8.
+  expect(expansions).toBeLessThanOrEqual(2 * levels);
+});
+
+test("a companion declaration's shared shape is not reused under a type it reached", async () => {
+  // `Root` names `B` at `first.b` and again at `second.b` through `A`, both at
+  // the same depth. The shape the first path finished for `B` names `A`, whose
+  // own `b` the second path must not carry while `A` is under way: nothing
+  // inside `second.b.a` is guaranteed, so the field the implementation names
+  // there widens.
+  const built = await build({
+    "host.mjs": `/** @param {{ next: { next: { next: { next: { next: { second: { b: { a: { b: string } } } } } } } } }} config */
+export function open(config) {
+  return config.next.next.next.next.next.second.b.a.b
+}
+`,
+    "host.d.mts": `interface A { b: B }
+interface B { a: A }
+interface Root { first: { b: B }; second: A }
+interface Level1 { next: Root }
+interface Level2 { next: Level1 }
+interface Level3 { next: Level2 }
+interface Level4 { next: Level3 }
+interface Level5 { next: Level4 }
+export declare function open(config: Level5): boolean;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+export const handler = open
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "next"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  // Five fields down from the parameter, `Root` sits at depth 3 and both
+  // paths reach `B` at depth 1.
+  let level = fieldTypes(built.ir!, shape!);
+  for (let index = 0; index < 5; index++) {
+    const next = recordOfType(built.ir!, level.get("next")!);
+    expect(next, `level ${String(index)}`).toBeDefined();
+    level = fieldTypes(built.ir!, next!);
+  }
+  const second = recordOfType(built.ir!, level.get("second")!);
+  expect(second).toBeDefined();
+  const b = recordOfType(built.ir!, fieldTypes(built.ir!, second!).get("b")!);
+  expect(b).toBeDefined();
+  const a = recordOfType(built.ir!, fieldTypes(built.ir!, b!).get("a")!);
+  expect(a).toBeDefined();
+  expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, a!).get("b")!)).toBe(true);
 });

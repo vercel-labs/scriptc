@@ -5688,6 +5688,21 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
     s = scr_net_connect(port, dial_addr, cb); /* cb fires post-handshake — secureConnect */
     if (dial_addr) scr_str_release(dial_addr);
   }
+  if (s == NULL) {
+    /* The dial refused the port with its exception pending and released
+     * the connect callback it took: no client transport exists yet, so
+     * every option this call still owns is released here. */
+    scr_tls_alpn_free(alpn);
+    scr_bytes_release(ca);
+    scr_bytes_release(crl);
+    scr_bytes_release(own_cert);
+    scr_bytes_release(own_key);
+    scr_dyn_release(check_identity);
+    scr_bytes_release(session_opt);
+    scr_str_release(localhost_fallback);
+    scr_str_release(socket_host);
+    return NULL;
+  }
   ScrTlsCli *cli = scr_tls_cli_new2(verify_host, reject, scr_tls_ca_data(ca),
                                      ca != NULL ? ca->len : 0, scr_tls_crl_data(crl),
                                      crl != NULL ? crl->len : 0, !reject);

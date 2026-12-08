@@ -79,6 +79,11 @@ typedef __int64 scr_h2_file_off;
 #define SCR_H2_LSEEK lseek
 #define SCR_H2_READ read
 typedef off_t scr_h2_file_off;
+/* No effect on a regular file or a directory; on a FIFO it keeps the open
+ * from waiting for a writer. A libc without the flag keeps the plain open. */
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 #endif
 
 static void scr_h2_oom(void) {
@@ -4433,6 +4438,25 @@ static ScrStr *scr_h2_file_error_message(int err, const char *action, const char
   return m;
 }
 
+/* Node's respondWithFile refusal for a source it will not stream
+ * (ERR_HTTP2_SEND_FILE on the stream, then the NGHTTP2_INTERNAL_ERROR
+ * reset): a directory answers Node's own message, and the runtime-owned
+ * open refuses every other non-regular type because streaming it from the
+ * event-loop thread can wait on a FIFO's writer. */
+static void scr_h2_stream_fail_send_file(ScrH2Stream *st, const char *message) {
+  ScrStr *m = scr_str_new(message, strlen(message));
+  ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
+  scr_error_set_code(e, "ERR_HTTP2_SEND_FILE");
+  scr_h2_dc_publish_error_value(st, e);
+  scr_h2_err_override = e;
+  scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+  scr_h2_err_override = NULL;
+  scr_error_release(e);
+  scr_str_release(m);
+  st->suppress_rst_error = true;
+  scr_h2_stream_reset(st, 2 /* NGHTTP2_INTERNAL_ERROR */);
+}
+
 static void scr_h2_stream_fail_file(ScrH2Stream *st, int err, const char *action,
                                     const char *path, size_t pathlen) {
   const char *name = NULL;
@@ -4576,11 +4600,29 @@ static void scr_h2_file_call_release(void *p) {
   free(c);
 }
 
+/* The descriptor a runtime-owned response file keeps must not survive an
+ * exec: a child spawned between the open and a later fcntl would inherit
+ * it, so O_CLOEXEC (POSIX) / _O_NOINHERIT (Windows CRT) is part of the open
+ * itself. O_NONBLOCK keeps opening a FIFO from parking the event-loop
+ * thread until a writer appears; the fstat that follows rejects the
+ * descriptor without ever reading it. Neither flag changes how a regular
+ * file is read (pread ignores O_NONBLOCK), so no later clearing is needed. */
 static int scr_h2_open_read(const char *path) {
 #ifdef _WIN32
-  return _open(path, _O_RDONLY | _O_BINARY);
+  return _open(path, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
 #else
-  return open(path, O_RDONLY);
+#ifdef O_CLOEXEC
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#else
+  int fd = open(path, O_RDONLY | O_NONBLOCK);
+  /* The libc without O_CLOEXEC: set close-on-exec on the returned
+   * descriptor, the window until the fcntl being the best it allows. */
+  if (fd >= 0) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+  }
+#endif
+  return fd;
 #endif
 }
 
@@ -4646,19 +4688,18 @@ static bool scr_h2_pairs_has(ScrArr *pairs, const char *name) {
   return false;
 }
 
-/* Node's onError: the program's callback answers a failed open/stat
- * instead of a stream 'error'. False when none is set. */
-static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, const char *path,
-                                  size_t pathlen) {
+/* Node's onError: the program's callback answers a failure the runtime
+ * reports instead of the stream 'error'. `message` and `code` are borrowed
+ * and reach the program as the Error Node hands it there. False when none
+ * is set. */
+static bool scr_h2_file_on_error_value(ScrH2FileCall *c, ScrStr *message /*borrowed*/,
+                                        const char *code /*borrowed*/) {
   if (c->on_error == NULL || c->on_error->kind == SCR_DYN_NULL ||
       c->on_error->kind == SCR_DYN_UNDEF) {
     return false;
   }
-  const char *code = NULL;
-  ScrStr *m = scr_h2_file_error_message(err, action, path, pathlen, &code);
-  ScrError *e = scr_error_from_event_message(m);
+  ScrError *e = scr_error_from_event_message(message);
   scr_error_set_code(e, code);
-  scr_str_release(m);
   ScrDyn *arg = scr_dyn_from_error(e);
   scr_error_release(e);
   ScrDyn *args[1] = { arg };
@@ -4668,6 +4709,21 @@ static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, 
   scr_dyn_release(c->on_error);
   c->on_error = NULL;
   return true;
+}
+
+/* The onError for a failed open/stat: Node's ErrnoException message with the
+ * errno name as the code. False when none is set. */
+static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, const char *path,
+                                  size_t pathlen) {
+  if (c->on_error == NULL || c->on_error->kind == SCR_DYN_NULL ||
+      c->on_error->kind == SCR_DYN_UNDEF) {
+    return false;
+  }
+  const char *code = NULL;
+  ScrStr *m = scr_h2_file_error_message(err, action, path, pathlen, &code);
+  bool fired = scr_h2_file_on_error_value(c, m, code);
+  scr_str_release(m);
+  return fired;
 }
 
 static void scr_h2_file_call_cleanup(ScrH2FileCall *c) {
@@ -4723,6 +4779,28 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
     return;
   }
   bool is_file = S_ISREG(info.st_mode);
+  /* A runtime-owned source this loop cannot stream is refused the way Node's
+   * doSendFileFD refuses it: the descriptor is closed, and when the options
+   * carry onError the callback answers ERR_HTTP2_SEND_FILE, leaving the
+   * stream to the program; otherwise the stream is reset with
+   * NGHTTP2_INTERNAL_ERROR. A directory is the type Node names; the open
+   * refuses every other non-regular type too (a FIFO, device or socket),
+   * because reading one from the event-loop thread can wait on a writer. The
+   * descriptor form's descriptor belongs to the caller: its type is not
+   * checked here, so statCheck runs as Node's doSendFD lets it. */
+  if (owns && !is_file) {
+    bool is_dir = S_ISDIR(info.st_mode);
+    const char *message = is_dir ? "Directories cannot be sent" : "Only regular files can be sent";
+    scr_h2_close_fd(fd);
+    ScrStr *refusal = scr_str_new(message, strlen(message));
+    if (!scr_h2_file_on_error_value(c, refusal, "ERR_HTTP2_SEND_FILE")) {
+      scr_h2_stream_fail_send_file(st, message);
+    }
+    scr_str_release(refusal);
+    scr_str_utf8_end(owned);
+    scr_h2_file_call_cleanup(c);
+    return;
+  }
   scr_h2_file_off size = (scr_h2_file_off)info.st_size;
   scr_h2_file_off start = c->offset > 0 ? (scr_h2_file_off)c->offset : 0;
   scr_h2_file_off want = c->length >= 0 ? (scr_h2_file_off)c->length : size - start;
@@ -6931,8 +7009,27 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
     }
   }
   ScrH2Session *s = scr_h2_session_new(true);
-  /* :authority — host[:port], the port elided when it is the default */
   size_t hlen = (size_t)(host_end - host);
+  ScrStr *host_str = scr_str_new(host, hlen);
+  /* Resolve for the dial only (the http client's rule): the TLS wrap below
+   * takes host_str, the NAME, because that is what SNI and verification
+   * must see. */
+  ScrStr *dial_addr = scr_net_blocking_lookup(host_str);
+  ScrNetSocket *sock = scr_net_connect(port, dial_addr, NULL);
+  scr_str_release(dial_addr);
+  if (sock == NULL) {
+    /* An out-of-range port fails the dial's validation, which leaves its
+     * exception pending: there is no socket to install the reader on, so
+     * the half-built session is released and the throw reaches the caller
+     * like every other connect argument error. */
+    scr_str_release(host_str);
+    if (cb) scr_closure_release(cb);
+    scr_http2_session_release(s);
+    return NULL;
+  }
+  /* :authority — host[:port], the port elided when it is the default. The
+   * port text is built only after the dial validated the range, so the
+   * cast to int never sees an out-of-range value. */
   ScrH2Buf auth = {0};
   scr_h2_buf_put(&auth, host, hlen);
   if (port != default_port) {
@@ -6942,18 +7039,11 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
   }
   scr_h2_buf_u8(&auth, 0); /* NUL-terminate; len tracks the text */
   auth.len--;
-  /* stash the authority in the session's hblock buf slot? No — its own
-   * field: reuse rbuf? Neither: a dedicated malloc. */
-  ScrStr *host_str = scr_str_new(host, hlen);
-  /* Resolve for the dial only (the http client's rule): the TLS wrap below
-   * takes host_str, the NAME, because that is what SNI and verification
-   * must see. */
-  ScrStr *dial_addr = scr_net_blocking_lookup(host_str);
-  ScrNetSocket *sock = scr_net_connect(port, dial_addr, NULL);
-  scr_str_release(dial_addr);
   if (secure) scr_tls_h2_client_wrap(sock, host_str, reject_unauthorized, ca, ca_len);
   scr_str_release(host_str);
   s->sock = sock; /* scr_net_connect returned +1 — the session takes it */
+  /* stash the authority in the session's hblock buf slot? No — its own
+   * field: reuse rbuf? Neither: a dedicated malloc. */
   s->authority = auth.data;
   s->authority_len = auth.len;
   if (cb) scr_net_ls_add(&s->connect_ls, cb, (void *)fn, true);

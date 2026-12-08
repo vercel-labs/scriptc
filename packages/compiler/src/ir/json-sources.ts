@@ -16,15 +16,7 @@
  * a value has its parameters treated as sourced because untyped callers can
  * pass anything. Everything unhandled answers `true`, so a gap can only keep
  * a source branch, never drop one. */
-import type {
-  IrExpr,
-  IrFunction,
-  IrModule,
-  IrRecordShape,
-  IrStmt,
-  IrType,
-  IrUnionDef,
-} from "./ir.js";
+import type { IrExpr, IrModule, IrRecordShape, IrStmt, IrType, IrUnionDef } from "./ir.js";
 import { everyExprChild, everyStmtChild } from "./traverse.js";
 
 /** Closed declared-field record layouts the checked record builder can keep
@@ -59,7 +51,13 @@ export function typeMayCarrySource(t: IrType, taint: JsonSourceTaint): boolean {
   switch (t.kind) {
     case "record": {
       const shape = taint.records.get(t.shapeId);
-      return shape === undefined ? true : shapeMayKeepSource(shape);
+      if (shape === undefined) return true;
+      if (shapeMayKeepSource(shape)) return true;
+      // A tuple or an index-signature record keeps no source of its own, but
+      // its members can be records that do (a parsed record placed in a
+      // tuple, an index value). The writer branch must survive for them.
+      if (shape.fields.some((field) => typeMayCarrySource(field.type, taint))) return true;
+      return shape.indexValue !== undefined && typeMayCarrySource(shape.indexValue, taint);
     }
     case "array":
       return typeMayCarrySource(t.elem, taint);
@@ -96,11 +94,7 @@ function paramsForced(taint: JsonSourceTaint, fn: string): boolean {
   return taint.forced.has(fn);
 }
 
-export function exprHasSource(
-  e: IrExpr,
-  fn: string,
-  taint: JsonSourceTaint,
-): boolean {
+export function exprHasSource(e: IrExpr, fn: string, taint: JsonSourceTaint): boolean {
   const capable = (t: IrType): boolean => typeMayCarrySource(t, taint);
   switch (e.kind) {
     case "varRef":
@@ -150,8 +144,7 @@ export function exprHasSource(
     case "arrIntrinsic":
       if (!capable(e.type)) return false;
       return (
-        exprHasSource(e.receiver, fn, taint) ||
-        e.args.some((arg) => exprHasSource(arg, fn, taint))
+        exprHasSource(e.receiver, fn, taint) || e.args.some((arg) => exprHasSource(arg, fn, taint))
       );
     case "new":
       // A fresh instance carries a source only through a source it was
@@ -209,20 +202,21 @@ const MUTATING_ARR = new Set([
   "copyWithin",
 ]);
 
-function walkStmt(
-  fn: string,
-  s: IrStmt,
-  taint: JsonSourceTaint,
-  changed: () => void,
-): void {
+function walkStmt(fn: string, s: IrStmt, taint: JsonSourceTaint, changed: () => void): void {
   switch (s.kind) {
     case "varDecl":
       if (s.init !== null && exprHasSource(s.init, fn, taint))
         if (addLocal(taint, fn, s.localId)) changed();
       break;
     case "assign":
-      if (exprHasSource(s.value, fn, taint))
-        if (addLocal(taint, fn, s.localId)) changed();
+      if (exprHasSource(s.value, fn, taint)) {
+        if (s.localId.startsWith("%g.")) {
+          if (!taint.global.has(s.localId)) {
+            taint.global.add(s.localId);
+            changed();
+          }
+        } else if (addLocal(taint, fn, s.localId)) changed();
+      }
       break;
     case "return":
       if (s.value !== null && exprHasSource(s.value, fn, taint))
@@ -230,6 +224,15 @@ function walkStmt(
           taint.returns.add(fn);
           changed();
         }
+      break;
+    case "arraySet":
+      // A parsed record stored through an array index: the array can now
+      // hold a kept source, whichever name reaches it later.
+      if (exprHasSource(s.value, fn, taint)) {
+        taint.hasSourcedStore = true;
+        const id = receiverLocal(s.arr);
+        if (id !== null && addLocal(taint, fn, id)) changed();
+      }
       break;
     case "recordSet":
     case "recordKeySet":
@@ -261,12 +264,7 @@ function walkStmt(
   everyStmtChild(s, onExpr, onStmt);
 }
 
-function visitExpr(
-  fn: string,
-  e: IrExpr,
-  taint: JsonSourceTaint,
-  changed: () => void,
-): void {
+function visitExpr(fn: string, e: IrExpr, taint: JsonSourceTaint, changed: () => void): void {
   switch (e.kind) {
     case "call":
       e.args.forEach((arg, index) => {
@@ -291,8 +289,7 @@ function visitExpr(
         taint.forced.add(e.fnName);
         changed();
       }
-      for (const capture of e.captures)
-        if (local(taint, fn, capture)) taint.hasSourcedStore = true;
+      for (const capture of e.captures) if (local(taint, fn, capture)) taint.hasSourcedStore = true;
       break;
     case "libCall":
       if (
@@ -321,6 +318,9 @@ function visitExpr(
       break;
     case "arrIntrinsic":
       if (MUTATING_ARR.has(e.method) && e.args.some((arg) => exprHasSource(arg, fn, taint))) {
+        // A mutator on an aliased array can store the source anywhere the
+        // alias reaches: no source-free writer for the module.
+        taint.hasSourcedStore = true;
         const id = receiverLocal(e.receiver);
         if (id !== null && addLocal(taint, fn, id)) changed();
       }
@@ -373,8 +373,7 @@ export function computeJsonSourceTaint(mod: IrModule): JsonSourceTaint {
     for (const fn of mod.functions) {
       // A forced function's parameters arrive untyped.
       if (paramsForced(taint, fn.name))
-        for (const param of fn.params)
-          if (addLocal(taint, fn.name, param.localId)) changed = true;
+        for (const param of fn.params) if (addLocal(taint, fn.name, param.localId)) changed = true;
       const paramSet = taint.params.get(fn.name);
       if (paramSet !== undefined)
         for (const index of paramSet) {
@@ -382,22 +381,6 @@ export function computeJsonSourceTaint(mod: IrModule): JsonSourceTaint {
           if (param !== undefined && addLocal(taint, fn.name, param.localId)) changed = true;
         }
       for (const stmt of fn.body) walkStmt(fn.name, stmt, taint, mark);
-      // A global assignment (`assign` to a module global) is a local id
-      // marked here only for functions that write globals.
-      const isLocal = new Set(fn.locals.map((l) => l.id));
-      for (const stmt of fn.body) {
-        if (
-          stmt.kind === "assign" &&
-          !isLocal.has(stmt.localId) &&
-          exprHasSource(stmt.value, fn.name, taint) &&
-          !taint.global.has(stmt.localId)
-        ) {
-          // Module globals share the local-id namespace; a writer's value
-          // marks the global when the id names one.
-          taint.global.add(stmt.localId);
-          changed = true;
-        }
-      }
     }
     void byName;
     if (!changed) converged = true;

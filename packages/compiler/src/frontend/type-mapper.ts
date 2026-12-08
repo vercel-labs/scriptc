@@ -2276,6 +2276,14 @@ export interface TypeMapperCtx {
    * the checked-dynamic representation holds (js-dynamic-objects.ts).
    * Absent when the program has none: every mapping is unchanged. */
   jsDynamicDeclaration?: (decl: ts.Node) => boolean;
+  /** A JavaScript function value whose record parameters the module's
+   * companion declaration types (js-public-params.ts): for each parameter
+   * position, the fields the declaration guarantees. A field the declaration
+   * never names, a field it makes optional, and a nested field it does not
+   * guarantee are compiled as `T | undefined` in the parameter's record.
+   * Absent, or null for a declaration it does not type, leaves the mapping
+   * unchanged. */
+  jsPublicParamShapes?: (decl: ts.Node) => readonly PublicParamShape[] | null;
   /** Set while mapping a generic callable member's erased type
    * (erasedGenericMemberType): the signature's own type parameters
    * resolve to `unknown` instead of refusing the mapping. */
@@ -8893,6 +8901,13 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
   let typedRest = false;
   let dynRest = false;
   const signatureParams = sig.getParameters();
+  // A JavaScript module's companion declaration is the contract its callers
+  // are typed by: for each parameter position, a record field the
+  // implementation's JSDoc names and that declaration does not guarantee is
+  // compiled with the undefined arm (js-public-params.ts), so a
+  // public-shaped argument converts into this signature.
+  const publicParamShapes =
+    sig.declaration === undefined ? null : (ctx.jsPublicParamShapes?.(sig.declaration) ?? null);
   for (let paramIndex = 0; paramIndex < signatureParams.length; paramIndex++) {
     const p = signatureParams[paramIndex]!;
     const decl = p.valueDeclaration;
@@ -9073,6 +9088,12 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
       continue;
     }
     if (!pt) return null;
+    // The declaration places each exported name's parameter by position, so
+    // this signature's slot widens against the shape its own position has
+    // (js-public-params.ts).
+    const publicShape = publicParamShapes?.[paramIndex];
+    if (publicShape !== undefined)
+      pt = widenPublicParamRecord(pt, publicShape, ctx.shapes, ctx.unions);
     if (rest) {
       if (pt.kind !== "array") return null;
       typedRest = true;
@@ -10968,6 +10989,73 @@ export function withUnitArm(
   const arms = [t, unit];
   sortArms(arms);
   return { kind: "union", unionId: unions.intern(arms) };
+}
+
+/** One field a module's companion declaration names in a parameter's record
+ * type (js-public-params.ts). `guaranteed` is true only when the declaration
+ * makes the field required and its declared type excludes undefined, so a
+ * caller typed by that declaration always supplies a value. `nested` describes
+ * the field's own record type, when its declared type is one. */
+export interface PublicParamField {
+  readonly guaranteed: boolean;
+  readonly nested: PublicParamShape | null;
+}
+
+/** The record fields a companion declaration names for one parameter
+ * position of one exported function value (js-public-params.ts). */
+export interface PublicParamShape {
+  readonly fields: ReadonlyMap<string, PublicParamField>;
+}
+
+/** A record parameter type of a JavaScript function whose module's companion
+ * declaration guarantees the fields `declared` names: a field the declaration
+ * never names carries the undefined arm, because a caller typed by that
+ * declaration cannot set it (js-public-params.ts). A field the declaration
+ * makes optional carries the undefined arm too, and a field whose declared
+ * type is a record is widened recursively against the fields the declaration
+ * names inside it. A field already typed `T | undefined` and a
+ * checked-dynamic field keep their type; a field whose type has no undefined
+ * arm (`void`, a bare unit) keeps its own too — the shape never changes
+ * kind. */
+export function widenPublicParamRecord(
+  type: IrType,
+  declared: PublicParamShape,
+  shapes: ShapeRegistry,
+  unions: UnionRegistry,
+): IrType {
+  if (type.kind === "union") {
+    const def = unions.get(type.unionId);
+    if (def === undefined) return type;
+    let changed = false;
+    const arms = def.arms.map((arm) => {
+      const widened = widenPublicParamRecord(arm, declared, shapes, unions);
+      if (widened !== arm) changed = true;
+      return widened;
+    });
+    return changed ? { kind: "union", unionId: unions.transform(def, arms) } : type;
+  }
+  if (type.kind !== "record") return type;
+  const shape = shapes.get(type.shapeId);
+  if (shape === undefined || shape.tuple === true) return type;
+  let changed = false;
+  const fields = shape.fields.map((field) => {
+    const info = declared.fields.get(field.name);
+    let fieldType = field.type;
+    if (info !== undefined && info.nested !== null)
+      fieldType = widenPublicParamRecord(fieldType, info.nested, shapes, unions);
+    if (info === undefined || !info.guaranteed) {
+      const armed = withUndefinedArm(fieldType, unions);
+      if (armed !== null) fieldType = armed;
+    }
+    if (fieldType === field.type) return field;
+    changed = true;
+    return { ...field, type: fieldType };
+  });
+  if (!changed) return type;
+  return {
+    kind: "record",
+    shapeId: shapes.intern(fields, false, shape.indexValue, shape.declaredOrder),
+  };
 }
 
 /** The chalk-shape recognizer behind mapType's hybrid branch: an

@@ -3397,6 +3397,35 @@ export function isEsModuleStamp(expr: ts.Expression): boolean {
  * publishing a hoisted function does not invoke its body. Later runnable
  * statements may call the export or mutate its receiver, and still need
  * the conservative TDZ scan over the whole prefix. */
+/** Whether a source file replaces its export table at least once is a
+ * fact of the file, not of the statement being classified — but the scan
+ * that answers it walks every statement, and pureCjsExport7 runs once per
+ * prologue statement. In generated mega-modules (an aws-sdk client index
+ * is thousands of `exports.x =` statements) the repeated scan compounds
+ * the TDZ walk into cubic time and the compile never finishes. Source
+ * files are immutable after parsing, so the verdict is memoized per
+ * file. */
+const cjsTableReplacement7 = new WeakMap<ts.SourceFile, boolean>();
+function fileReplacesCjsExports7(sf: ts.SourceFile): boolean {
+  let verdict = cjsTableReplacement7.get(sf);
+  if (verdict === undefined) {
+    verdict = sf.statements.nodes.some((s) => cjsExportAssignmentOf(s)?.kind === "table");
+    cjsTableReplacement7.set(sf, verdict);
+  }
+  return verdict;
+}
+
+/** cjsExportAssignmentOf is a pure syntactic classification of an immutable
+ * AST node, yet bindingEarlyUse7 reaches it once per (declaration x
+ * preceding-statement) pair — in bundled mega-modules thousands of
+ * statements square into millions of AST re-walks, the dominant compile-time
+ * cost of the shape. Memoized per node. */
+const cjsExportMemo7 = new WeakMap<ts.Statement, ReturnType<typeof cjsExportAssignmentOfImpl>>();
+export function cjsExportAssignmentOf(stmt: ts.Statement) {
+  if (!cjsExportMemo7.has(stmt)) cjsExportMemo7.set(stmt, cjsExportAssignmentOfImpl(stmt));
+  return cjsExportMemo7.get(stmt)!;
+}
+
 function pureCjsExport7(program: ts.Program, stmt: ts.Statement): boolean {
   const cjs = cjsExportAssignmentOf(stmt);
   if (cjs === null) return false;
@@ -3405,7 +3434,7 @@ function pureCjsExport7(program: ts.Program, stmt: ts.Statement): boolean {
     if (!ts.isPropertyAccessExpression(left) || left.questionDotToken) return false;
     // A replacement export can have setters or non-writable function
     // properties. Only the wrapper's original object gets this exception.
-    if (sf.statements.nodes.some((s) => cjsExportAssignmentOf(s)?.kind === "table")) return false;
+    if (fileReplacesCjsExports7(sf)) return false;
     if (left.name.text === "__proto__" || left.name.text === "__esModule") return false;
     let receiver = left.expression;
     if (isModuleExportsAccess(receiver)) {
@@ -11501,7 +11530,7 @@ export function isModuleExportsAccess(expr: ts.Expression): expr is ts.PropertyA
  *   - member: `exports.f = <expr>` / `module.exports.f = <expr>`.
  * Null for everything else. Callers gate on top-level position in a JS
  * module file — these forms anywhere else keep their generic fences. */
-export function cjsExportAssignmentOf(stmt: ts.Statement):
+function cjsExportAssignmentOfImpl(stmt: ts.Statement):
   | {
       kind: "table";
       obj: ts.ObjectLiteralExpression | null;

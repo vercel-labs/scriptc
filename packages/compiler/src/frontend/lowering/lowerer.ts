@@ -3817,6 +3817,9 @@ export class Lowerer {
   /** Per-symbol result of the never-reassigned file scan
    * (bindingNeverReassigned — object-literal generic-method receivers). */
   readonly neverReassignedCache = new Map<ts.Symbol, boolean>();
+  /** Per file, the bindings something writes or whose members something
+   * writes (recordBindingIsRewritten in receiver-reads.ts). */
+  readonly rewrittenBindingSymbolsByFile = new Map<ts.SourceFile, Set<ts.Symbol>>();
   /** Typed-array element reads whose every consumer treats undefined like
    * NaN, which lower to plain doubles (see nan-coded-reads.ts). Settled by
    * analyzeRuntimeOptionalArrayReads before any body lowers. */
@@ -3844,6 +3847,12 @@ export class Lowerer {
   /** Syntactic writes indexed once per JS scope. Symbol and RHS type
    * checks remain contextual to each binding probe. */
   readonly jsBindingWritesByOwner = new Map<ts.Node, Map<string, ts.BinaryExpression[]>>();
+  /** The `for (x of <source>)` head sources each owner writes into a name,
+   * built by the same single walk as jsBindingWritesByOwner. */
+  readonly jsForOfHeadSourcesByOwner = new Map<
+    ts.Node,
+    Map<string, { target: ts.Identifier; source: ts.Expression }[]>
+  >();
   /** JavaScript function declarations their own module reassigns
    * (rebindable-functions.ts). */
   readonly rebindableFunctions = new Set<ts.FunctionDeclaration>();
@@ -5670,6 +5679,15 @@ export class Lowerer {
    * signature adapter may call such a value without a receiver, which keeps
    * the adapter static. */
   readonly callReceiverFreeFunctions = new Set<string>();
+  /** Module bindings, by global id, that hold a receiver-free function
+   * value (`localClosureFunctions` for function-scope bindings). Recorded
+   * from the declaration's AST in collectGlobals, so a use lowered before
+   * the declaration still knows it. */
+  readonly receiverFreeGlobalBindings = new Set<string>();
+  /** Which function fields of a module record binding hold receiver-free
+   * values (the global counterpart of `localReceiverFreeFields`), as a JSON
+   * array of field names so the unit journal can carry it. */
+  readonly receiverFreeGlobalRecordFields = new Map<string, string>();
   /** The method value adapters built for an island's method table with the
    * exact-return variant (`%method.value:…exact`). Their name carries a
    * `.exact` suffix, which a method the source names `exact` also produces
@@ -6888,6 +6906,8 @@ export class Lowerer {
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
       setTable("receiverReadingMethodValues", this.receiverReadingMethodValues),
       setTable("callReceiverFreeFunctions", this.callReceiverFreeFunctions),
+      setTable("receiverFreeGlobalBindings", this.receiverFreeGlobalBindings),
+      mapTable("receiverFreeGlobalRecordFields", this.receiverFreeGlobalRecordFields),
       setTable("exactReturnMethodValues", this.exactReturnMethodValues),
       setTable("freshClosureAdapters", this.freshClosureAdapters),
       setTable("islandResultLambdas", this.islandResultLambdas),
@@ -6958,7 +6978,9 @@ export class Lowerer {
       checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
       checkedTable("neverReassignedCache", () => this.neverReassignedCache.size),
+      checkedTable("rewrittenBindingSymbolsByFile", () => this.rewrittenBindingSymbolsByFile.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
+      checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
       checkedTable("rebindableFunctions", () => this.rebindableFunctions.size),
       checkedTable("rebindableRequireDecls", () => this.rebindableRequireDecls.size),
       checkedTable("trapBindings", () => this.trapBindings.size),
@@ -8647,6 +8669,7 @@ export class Lowerer {
         this.genericClassInstanceType(decl, ref, mapArgument),
       runtimeClassValue: (type) => runtimeClassValueOfType(this, type),
       classTwinDeclaration: (decl) => this.declarationTwinClassDeclarationOf(decl),
+      enumTwinDeclaration: (decl) => this.enumTwinOwnedByModuleExport(decl),
       widenedParameter: (symbol) => this.runtimeOptionalBindingTypes.get(symbol)?.kind === "dyn",
       widenedResult: (decl) =>
         decl !== undefined && this.jsWidenedReturnDecls.has(decl as ts.SignatureDeclaration),
@@ -10146,6 +10169,69 @@ export class Lowerer {
     if (symbol === undefined) return null;
     const value = this.declarationTwinExportSymbolOf(symbol, null)?.valueDeclaration;
     return value && (ts.isClassDeclaration(value) || ts.isClassExpression(value)) ? value : null;
+  }
+
+  /** True when `decl` is an enum the project declaration file declares as
+   * part of an exported binding the compiled runtime sibling implements:
+   * `export declare namespace proto { … enum Kind … }` in `runtime.d.mts`
+   * beside the `runtime.mjs` that exports `proto`, `declare namespace
+   * listed { … enum Kind … }; export { listed }`, and `declare namespace
+   * proto { … enum Kind … }; export = proto` in `runtime.d.cts` beside the
+   * `runtime.cjs` that assigns the object alike. The enum object is the
+   * module's value only when the enum hangs off a binding the module exports
+   * as a value — a top-level `declare enum` the module does not export, a
+   * `declare global { … }` member, or a string-named ambient module is not,
+   * so its member reads keep Node's ReferenceError. Both the enum
+   * member/element lowering and the enum-object type lowering ask this one
+   * predicate. */
+  enumTwinOwnedByModuleExport(decl: ts.EnumDeclaration): boolean {
+    const file = ts.getSourceFileOfNode(decl);
+    if (!file.isDeclarationFile) return false;
+    if (this.declarationTwinFileOf(file.fileName) === null) return false;
+    const binding = enumModuleBindingOf(decl);
+    if (binding === null) return false;
+    const symbol = this.checker.getSymbolAtLocation(binding.name);
+    if (symbol === undefined) return false;
+    return this.moduleExportsValue(file, symbol);
+  }
+
+  /** Whether `file`'s module exports `symbol` as a value. The export table is
+   * the answer, not a declaration's own `export` modifier: an export list
+   * (`export { listed }`) binds the name through an alias, so every export is
+   * resolved to the declaration it names before the comparison. An export
+   * that carries `type` (`export type { listed }`) names no value at run time
+   * and does not count. A CommonJS export assignment (`export = proto`) puts
+   * the module's whole export under the table's `export=` entry rather than
+   * under the binding's name, so that entry is resolved the same way. */
+  private moduleExportsValue(file: ts.SourceFile, symbol: ts.Symbol): boolean {
+    const moduleSymbol = this.checker.getSymbolAtLocation(file);
+    if (moduleSymbol === undefined) return false;
+    for (const exported of this.checker.getExportsOfModule(moduleSymbol)) {
+      if (exportedByTypeOnlyDeclaration(exported)) continue;
+      if (this.resolvesToValueSymbol(exported, symbol)) return true;
+    }
+    const exportEquals = moduleSymbol
+      .getExports()
+      .get(ts.escapedSymbolName(ts.InternalSymbolName.ExportEquals));
+    if (exportEquals === undefined) return false;
+    return this.resolvesToValueSymbol(exportEquals, symbol);
+  }
+
+  /** Whether `exported`, an export-table entry that may be an alias, names
+   * `symbol` as a runtime value. An export assignment's target may itself be
+   * an alias, so the chain is followed to its declaration; a target that
+   * carries no value (`export = SomeInterface`) describes a type alone and
+   * does not count. */
+  private resolvesToValueSymbol(exported: ts.Symbol, symbol: ts.Symbol): boolean {
+    let target = exported;
+    // Alias chains are bounded like any other syntactic walk; the checker
+    // refuses export cycles earlier, and this is the belt.
+    for (let hops = 0; hops < 32 && (target.flags & ts.SymbolFlags.Alias) !== 0; hops++) {
+      const next = this.checker.getAliasedSymbol(target);
+      if (next === target) break;
+      target = next;
+    }
+    return target === symbol && (target.flags & ts.SymbolFlags.Value) !== 0;
   }
 
   /** The program file implementing a project declaration (`lib.d.ts` →
@@ -22273,8 +22359,13 @@ export class Lowerer {
     return describeRecordWidthBlocker(this, fromId, toId);
   }
 
-  recordWidthHelper(fromId: string, toId: string, loc: SrcLoc): string | null {
-    return recordWidthHelper(this, fromId, toId, loc);
+  recordWidthHelper(
+    fromId: string,
+    toId: string,
+    loc: SrcLoc,
+    receiverFree?: ReadonlySet<string>,
+  ): string | null {
+    return recordWidthHelper(this, fromId, toId, loc, receiverFree);
   }
 
   tupleArrayWidthHelper(
@@ -22342,17 +22433,44 @@ export class Lowerer {
   }
 
   /** Whether the function value `expr` is known to ignore its call
-   * receiver: a closure whose lifted body never reads `this`, or an
-   * immutable local of the function being lowered holding exactly that
-   * closure. */
+   * receiver: a closure whose lifted body never reads `this`, an immutable
+   * local of the function being lowered holding exactly that closure, or a
+   * module binding whose declaration proved it. */
   callReceiverFreeValue(expr: IrExpr): boolean {
+    const ctx = this.ctx;
+    if (expr.kind === "varRef") {
+      if (this.receiverFreeGlobalBindings.has(expr.localId)) return true;
+      if (ctx.receiverFreeLocals.has(expr.localId)) return true;
+    }
     const fnName =
       expr.kind === "closure"
         ? expr.fnName
         : expr.kind === "varRef"
-          ? this.ctx.localClosureFunctions.get(expr.localId)
+          ? ctx.localClosureFunctions.get(expr.localId)
           : undefined;
     return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
+  }
+
+  /** The fields of the record value `expr` that are known to hold a
+   * receiver-free function: the fields of an object literal, or those a
+   * `const` binding's literal initializer recorded (localReceiverFreeFields).
+   * A record width copy adapts those fields' signatures without a dynamic
+   * call receiver. */
+  receiverFreeRecordFields(expr: IrExpr): ReadonlySet<string> | undefined {
+    if (expr.kind === "varRef") {
+      const local = this.ctx.localReceiverFreeFields.get(expr.localId);
+      if (local !== undefined) return local;
+      const encoded = this.receiverFreeGlobalRecordFields.get(expr.localId);
+      return encoded === undefined ? undefined : new Set(JSON.parse(encoded) as string[]);
+    }
+    if (expr.kind !== "recordLit") return undefined;
+    let receiverFree: Set<string> | undefined;
+    for (const field of expr.fields) {
+      if (!this.callReceiverFreeValue(field.value)) continue;
+      if (receiverFree === undefined) receiverFree = new Set<string>();
+      receiverFree.add(field.name);
+    }
+    return receiverFree;
   }
 
   namespacePromiseFnAdapter(
@@ -29457,6 +29575,36 @@ function exportedByTypeOnlyDeclaration(symbol: ts.Symbol): boolean {
     }
     return owner !== undefined && ts.isExportDeclaration(owner) && owner.isTypeOnly;
   });
+}
+
+/** The declaration whose name the module exports, for an enum declaration:
+ * the enum itself, or the outermost `namespace` around it. Null when the enum
+ * is not part of a namespace at all, or when that namespace declares into
+ * another scope: `declare global { … }` augments the global scope, and a
+ * string-named ambient module (`declare module "x" { … }`) is a different
+ * module, so neither is this module's export. */
+function enumModuleBindingOf(
+  decl: ts.EnumDeclaration,
+): ts.EnumDeclaration | ts.ModuleDeclaration | null {
+  let binding: ts.EnumDeclaration | ts.ModuleDeclaration = decl;
+  for (let parent = decl.parent; parent !== undefined; parent = parent.parent) {
+    if (ts.isSourceFile(parent)) return binding;
+    if (ts.isModuleBlock(parent)) continue;
+    if (!ts.isModuleDeclaration(parent)) return null;
+    if (!ts.isIdentifier(parent.name) || isGlobalAugmentationDeclaration(parent)) return null;
+    binding = parent;
+  }
+  return null;
+}
+
+/** `declare global { … }`: the parser records each such declaration's name in
+ * the source file's `moduleAugmentations`, which is this TypeScript version's
+ * marker for a global augmentation (its `NodeFlags` carries no bit for it). A
+ * namespace merely named `global` — `export declare namespace global { … }`
+ * — augments nothing and is absent from that list. */
+function isGlobalAugmentationDeclaration(decl: ts.ModuleDeclaration): boolean {
+  const file = ts.getSourceFileOfNode(decl);
+  return file.moduleAugmentations.some((name) => name === decl.name);
 }
 
 /** A JSDoc `@param` type on a set accessor's parameter is an annotation like

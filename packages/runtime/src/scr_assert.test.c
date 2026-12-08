@@ -1,0 +1,864 @@
+/* Regression checks for the checked-dynamic deep comparisons over mutable
+ * containers. Comparing two array elements runs the elements' own getters
+ * (the error arm's non-enumerable `cause` read among them), and such a getter
+ * can truncate either array, append to one, or empty the object being
+ * rendered. Every walk re-reads the live lengths and retains the operands it
+ * compares; a sparse walk additionally snapshots both Object.keys lists once,
+ * as Node does, so a getter can change what a key holds but not which keys the
+ * walk visits; the failure frame owns both operands for the whole rendering.
+ *
+ * The expected verdicts are observations of `node:assert` on the same shapes
+ * under the pinned Node release (v24.23.0):
+ *
+ *   const b = [err2, { tag: 1 }];
+ *   const a = [err1, { tag: 1 }];   // err1.cause getter: b.length = 0
+ *   assert.deepStrictEqual(a, b);   // AssertionError: the expected side lost
+ *                                   // an index the actual side still owns
+ *   // the same getter emptying `a` instead: the element loop follows the
+ *   // ACTUAL array's live length, so the comparison holds
+ *
+ * The runner compiles this file with ASan + UBSan + the RC audit, which makes
+ * released dyn nodes real frees, so a stale read is a deterministic
+ * use-after-free there. That run checks the covered cases; it is not a
+ * memory-safety proof.
+ */
+#include "scr_runtime.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int failures = 0;
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    if (!(cond)) {                                                               \
+      failures++;                                                                \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
+    }                                                                            \
+  } while (0)
+
+static int getter_calls = 0;
+
+/* A function value that runs `thunk` when the comparison reads the property
+ * it is installed on. The thunk reaches `target` through the closure's first
+ * box, as a compiled closure captures a local. */
+static ScrDyn *make_getter(ScrDyn *target, ScrDynThunk thunk, const char *name) {
+  ScrClosure *closure = scr_closure_new(NULL, 1);
+  closure->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  scr_box_set_ref(closure->caps[0], scr_dyn_retain(target));
+  return scr_dyn_new_func(closure, thunk, 0, "", name);
+}
+
+/* The thunk's captured target, +1. */
+static ScrDyn *captured(ScrClosure *closure) { return scr_box_get_ref(closure->caps[0]); }
+
+/* `arr.length = 0` through the runtime's own length assignment, so every
+ * element past the new end is released exactly as a program's assignment
+ * releases it. */
+static void truncate_array(ScrDyn *array) {
+  ScrStr *key = scr_str_new("length", 6);
+  ScrDyn *zero = scr_dyn_new_num(0);
+  scr_dyn_key_set(array, key, zero);
+  scr_dyn_release(zero);
+  scr_str_release(key);
+}
+
+/* Empties the captured array and answers undefined. */
+static ScrDyn *truncate_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  truncate_array(target);
+  scr_dyn_release(target);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* Empties the captured array and answers 1, the value an expected `x: 1`
+ * compares against. */
+static ScrDyn *truncate_one_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  truncate_array(target);
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
+
+/* Appends an explicit undefined to the captured array and answers 1: the
+ * actual side gains an own index the expected side does not have. */
+static ScrDyn *append_undefined_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  scr_dyn_arr_push(target, scr_dyn_retain(scr_dyn_undefined()));
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
+
+/* Deletes the own property `x` of the captured object and answers 1. */
+static ScrDyn *delete_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  ScrStr *key = scr_str_new("x", 1);
+  scr_dyn_key_delete(target, key, false);
+  scr_str_release(key);
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
+
+/* Deletes the own property `x` of the captured object and answers 2, the
+ * value its prototype still carries for the key. */
+static ScrDyn *delete_expose_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  ScrStr *key = scr_str_new("x", 1);
+  scr_dyn_key_delete(target, key, false);
+  scr_str_release(key);
+  scr_dyn_release(target);
+  return scr_dyn_new_num(2);
+}
+
+/* Deletes index 3 of the captured expected array, appends index 4 with the
+ * value 30, and answers 1: the expected side's key set moves from 1,2,3 to
+ * 1,2,4 while the sparse walk compares key 2. */
+static ScrDyn *shift_expected_key_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  ScrStr *removed = scr_str_new("3", 1);
+  scr_dyn_key_delete(target, removed, false);
+  scr_str_release(removed);
+  ScrStr *added = scr_str_new("4", 1);
+  ScrDyn *thirty = scr_dyn_new_num(30);
+  scr_dyn_key_set(target, added, thirty);
+  scr_dyn_release(thirty);
+  scr_str_release(added);
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
+
+/* Whether the actual side's named-key accessor below may delete the expected
+ * named key. The expected side's named-key pass runs first and must see an
+ * ordinary matching value; the dense walk arms the accessor, so the deletion
+ * lands inside the sparse walk's comparison of that key. */
+static bool named_key_armed = false;
+
+/* Answers 1, the value of the object property whose comparison runs it, and
+ * arms the actual side's named-key accessor. */
+static ScrDyn *arm_named_key_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  named_key_armed = true;
+  return scr_dyn_new_num(1);
+}
+
+/* A named property key longer than the runtime's interned key slots, so the
+ * expected array's property holds the only reference to its bytes and the
+ * sparse named-key case can tell an owned snapshot key from a borrowed one. */
+static const char owned_named_key[] =
+    "named_key_whose_bytes_only_the_expected_array_property_owns_0123456789";
+#define OWNED_NAMED_KEY_LEN (sizeof owned_named_key - 1)
+
+/* Deletes the captured expected array's long named key once armed, and answers
+ * 1, the value the walk's snapshotted key held before the delete. */
+static ScrDyn *delete_armed_named_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  if (named_key_armed) {
+    ScrStr *key = scr_str_new(owned_named_key, OWNED_NAMED_KEY_LEN);
+    scr_dyn_key_delete(target, key, false);
+    scr_str_release(key);
+  }
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
+
+/* Starts another assertion's record while the outer failure renders:
+ * scr_assert_record() releases what the record held, which is the outer
+ * failure's operand when the record is its only owner. */
+static ScrDyn *nested_record_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  scr_assert_record(scr_dyn_new_num(1), scr_dyn_new_num(2), "==");
+  scr_assert_record(NULL, NULL, NULL);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* A non-enumerable own accessor property, the shape an accessor-backed class
+ * member or a non-enumerable `Error.cause` has: the deep walk's own-property
+ * pass skips it, and the error arm's cause read still runs it. */
+static void define_hidden_getter(ScrDyn *object, const char *key, ScrDyn *getter) {
+  size_t len = strlen(key);
+  scr_dyn_obj_set_accessor(object, key, len, getter, NULL);
+  size_t i = scr_dyn_obj_index_of(object, key, len);
+  CHECK(i != SIZE_MAX);
+  scr_dyn_obj_set_attrs_at(object, i, true, false, true);
+}
+
+/* An enumerable own accessor property: the comparison reads it as the
+ * property's value, and the failure message's inspection shows it. */
+static void define_getter(ScrDyn *object, const char *key, ScrDyn *getter) {
+  scr_dyn_obj_set_accessor(object, key, strlen(key), getter, NULL);
+}
+
+/* An enumerable accessor on an array's named property table; a comparison
+ * reads it as `arr[key]`. */
+static void define_array_getter(ScrDyn *array, const char *key, ScrDyn *getter) {
+  if (array->v.arr.properties == NULL) array->v.arr.properties = scr_dyn_new_obj();
+  define_getter(array->v.arr.properties, key, getter);
+}
+
+/* An enumerable data property on an array's named property table. */
+static void define_array_property(ScrDyn *array, const char *key, ScrDyn *value) {
+  if (array->v.arr.properties == NULL) array->v.arr.properties = scr_dyn_new_obj();
+  scr_dyn_obj_set(array->v.arr.properties, key, strlen(key), value);
+}
+
+/* A non-enumerable own data property holding undefined, so the expected
+ * side has the same own `cause` key without a getter of its own. */
+static void define_hidden_undefined(ScrDyn *object, const char *key) {
+  size_t len = strlen(key);
+  scr_dyn_obj_set(object, key, len, scr_dyn_retain(scr_dyn_undefined()));
+  size_t i = scr_dyn_obj_index_of(object, key, len);
+  CHECK(i != SIZE_MAX);
+  scr_dyn_obj_set_attrs_at(object, i, true, false, true);
+}
+
+static ScrDyn *error_view(const char *message) {
+  ScrError *error = scr_error_new(SCR_ERR_ASSERTION, scr_str_new(message, strlen(message)));
+  ScrDyn *view = scr_dyn_from_error(error);
+  scr_error_release(error);
+  return view;
+}
+
+static ScrDyn *tagged_object(double tag) {
+  ScrDyn *object = scr_dyn_new_obj();
+  scr_dyn_obj_set(object, "tag", 3, scr_dyn_new_num(tag));
+  return object;
+}
+
+/* An object with the one numeric property `v` the sparse-walk cases compare. */
+static ScrDyn *v_object(double v) {
+  ScrDyn *object = scr_dyn_new_obj();
+  scr_dyn_obj_set(object, "v", 1, scr_dyn_new_num(v));
+  return object;
+}
+
+/* Whether the assertion left the AssertionError Node throws (`code` is
+ * ERR_ASSERTION), then drops it. A pending exception of any other shape
+ * answers false, so a failure verdict is never satisfied by an unrelated
+ * throw. */
+static bool takes_assertion_failure(void) {
+  if (!scr_exc_pending()) return false;
+  ScrCaught *caught = scr_exc_take();
+  bool assertion = false;
+  if (caught != NULL && caught->kind == SCR_EXC_OBJ) {
+    ScrError *error = (ScrError *)caught->payload;
+    ScrStr *code = error != NULL ? scr_error_code(error) : NULL;
+    assertion = code != NULL && code->len == 13 && memcmp(code->data, "ERR_ASSERTION", 13) == 0;
+    scr_str_release(code);
+  }
+  scr_caught_release(caught);
+  return assertion;
+}
+
+/* Two errors followed by one object on each side. The hidden `cause`
+ * accessor on the first actual error empties the expected or the actual
+ * array while the first elements compare. Node follows the ACTUAL array's
+ * live length and hands the walk to its sparse arm when the EXPECTED side
+ * loses an index: emptying the expected array fails the comparison, emptying
+ * the actual one holds. */
+static void run_crossing_case(bool loose, bool truncate_actual) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  ScrDyn *error_a = error_view("boom");
+  ScrDyn *error_b = error_view("boom");
+  define_hidden_getter(error_a, "cause", make_getter(truncate_actual ? a : b, truncate_thunk, "cause"));
+  define_hidden_undefined(error_b, "cause");
+  scr_dyn_arr_push(a, error_a); /* ownership moves */
+  scr_dyn_arr_push(a, tagged_object(1));
+  scr_dyn_arr_push(b, error_b);
+  scr_dyn_arr_push(b, tagged_object(1));
+  int before = getter_calls;
+
+  if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+
+  /* The comparison runs the getter once; a failing comparison renders both
+   * operands and may run it again during the inspection. */
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_arr_length(truncate_actual ? a : b) == 0);
+  CHECK(takes_assertion_failure() == !truncate_actual);
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The same shape without the mutation: the comparison is equal, so the walk
+ * itself, not the getter, decides the verdict. */
+static void run_equal_control(bool loose) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  ScrDyn *error_a = error_view("boom");
+  ScrDyn *error_b = error_view("boom");
+  define_hidden_undefined(error_a, "cause");
+  define_hidden_undefined(error_b, "cause");
+  scr_dyn_arr_push(a, error_a);
+  scr_dyn_arr_push(a, tagged_object(1));
+  scr_dyn_arr_push(b, error_b);
+  scr_dyn_arr_push(b, tagged_object(1));
+
+  if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(!takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The first actual element's getter appends an explicit undefined past the
+ * expected length. Node's sparse arm compares Object.keys lengths, so the
+ * extra index fails the comparison instead of matching the expected side's
+ * absent element. */
+static void run_append_case(void) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  ScrDyn *object = scr_dyn_new_obj();
+  define_getter(object, "x", make_getter(a, append_undefined_thunk, "x"));
+  scr_dyn_arr_push(a, object); /* ownership moves */
+  ScrDyn *expected = scr_dyn_new_obj();
+  scr_dyn_obj_set(expected, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_arr_push(b, expected);
+
+  int before = getter_calls;
+  scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  /* The comparison appends one index; the failure message's inspection runs
+   * the getter again. */
+  CHECK(scr_dyn_arr_length(a) >= 2);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* A hole is absent and an explicit undefined is present; Node's element test
+ * requires the actual index to be an own undefined, so the pair differs. */
+static void run_hole_vs_undefined_case(bool loose) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  scr_dyn_arr_push(a, tagged_object(1));
+  scr_dyn_arr_push_hole(a);
+  scr_dyn_arr_push(a, scr_dyn_new_num(3));
+  scr_dyn_arr_push(b, tagged_object(1));
+  scr_dyn_arr_push(b, scr_dyn_retain(scr_dyn_undefined()));
+  scr_dyn_arr_push(b, scr_dyn_new_num(3));
+
+  if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The expected side's named properties compare BEFORE the elements: the
+ * actual side's named getter empties it, and the element loop then follows a
+ * length of zero, so the differing elements are never compared and the pair
+ * holds. A walk that compared elements first would fail here. */
+static void run_named_order_case(void) {
+  for (int variant = 0; variant < 2; variant++) {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_new_num(1));
+    scr_dyn_arr_push(a, scr_dyn_new_num(2));
+    scr_dyn_arr_push(b, scr_dyn_new_num(2));
+    scr_dyn_arr_push(b, scr_dyn_new_num(1));
+    if (variant == 0) {
+      define_array_getter(a, "n", make_getter(a, truncate_thunk, "n"));
+      define_array_property(b, "n", scr_dyn_retain(scr_dyn_undefined()));
+    } else {
+      /* Control: a plain named property, so the differing elements decide. */
+      define_array_property(a, "n", scr_dyn_retain(scr_dyn_undefined()));
+      define_array_property(b, "n", scr_dyn_retain(scr_dyn_undefined()));
+    }
+
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(takes_assertion_failure() == (variant != 0));
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+}
+
+/* A property pair whose getter deletes the counterpart property before its
+ * value is read: Node reads val2[key] after val1[key], so the pair compares
+ * against the expected side's absent property. */
+static void run_object_entry_case(void) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  define_getter(a, "x", make_getter(b, delete_thunk, "x"));
+  scr_dyn_obj_set(b, "x", 1, scr_dyn_new_num(1));
+
+  int before = getter_calls;
+  scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(takes_assertion_failure());
+  CHECK(scr_dyn_obj_index_of(b, "x", 1) == SIZE_MAX);
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The same deletion, where the deleted own property uncovers an inherited
+ * one: Node's re-read resolves it through the prototype chain, so the pair
+ * compares equal. Both objects share their prototype, which is the class a
+ * program would give them. */
+static void run_inherited_counterpart_case(void) {
+  ScrDyn *proto = scr_dyn_new_obj();
+  scr_dyn_obj_set(proto, "x", 1, scr_dyn_new_num(2));
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  ScrDyn *same_a = scr_dyn_set_prototype(a, proto); /* +1, the object */
+  ScrDyn *same_b = scr_dyn_set_prototype(b, proto);
+  CHECK(same_a == a || same_a == NULL);
+  CHECK(same_b == b || same_b == NULL);
+  scr_dyn_release(same_a);
+  scr_dyn_release(same_b);
+  scr_dyn_obj_set(b, "x", 1, scr_dyn_new_num(1));
+  define_getter(a, "x", make_getter(b, delete_expose_thunk, "x"));
+
+  int before = getter_calls;
+  scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(!takes_assertion_failure());
+  CHECK(scr_dyn_obj_index_of(b, "x", 1) == SIZE_MAX);
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+  scr_dyn_release(proto);
+}
+
+/* A failing comparison renders both operands before it throws, and the
+ * rendering runs getters. This array holds the only reference to the object
+ * being rendered, and that object's first property getter empties the array:
+ * the renderer must keep the object alive for the rest of its own rendering.
+ * The lengths differ, so the comparison fails before any getter runs. */
+static void run_render_case(void) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  ScrDyn *object = scr_dyn_new_obj();
+  define_getter(object, "x", make_getter(a, truncate_thunk, "x"));
+  scr_dyn_obj_set(object, "y", 1, scr_dyn_new_obj());
+  scr_dyn_arr_push(a, object); /* ownership moves; the array is the only owner */
+  scr_dyn_arr_push(a, tagged_object(2));
+  scr_dyn_arr_push(b, tagged_object(2));
+
+  int before = getter_calls;
+  scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(takes_assertion_failure());
+  CHECK(scr_dyn_arr_length(a) == 0);
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The recorded-result path: the compiled caller hands both operands to the
+ * record, so the record is their only owner, and rendering the failure runs
+ * a getter that starts another assertion's record. The nested record must
+ * not free the operands the outer rendering is still reading. */
+static void run_render_frame_case(void) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  ScrDyn *object = scr_dyn_new_obj();
+  define_getter(object, "x", make_getter(object, nested_record_thunk, "x"));
+  scr_dyn_arr_push(a, object);
+  scr_dyn_arr_push(b, tagged_object(2));
+  scr_assert_record(a, b, "deepStrictEqual"); /* the record takes both */
+
+  int before = getter_calls;
+  scr_assert_deep_result(false, false, scr_str_new("", 0), false);
+  CHECK(getter_calls > before);
+  CHECK(takes_assertion_failure());
+}
+
+/* partialDeepStrictEqual: an enumerable getter in the first actual element
+ * empties the expected array while that element compares equal. Node's walk
+ * follows the live expected length and the comparison holds. */
+static void run_partial_expected_emptied_case(void) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  ScrDyn *object = scr_dyn_new_obj();
+  define_getter(object, "x", make_getter(b, truncate_one_thunk, "x"));
+  scr_dyn_arr_push(a, object); /* ownership moves */
+  scr_dyn_arr_push(a, scr_dyn_new_num(2));
+  scr_dyn_arr_push(a, scr_dyn_new_num(3));
+  ScrDyn *expected = scr_dyn_new_obj();
+  scr_dyn_obj_set(expected, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_arr_push(b, expected);
+  scr_dyn_arr_push(b, scr_dyn_new_num(2));
+
+  int before = getter_calls;
+  scr_assert_partial_deep_dyn(a, b, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_arr_length(b) == 0);
+  CHECK(!takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The same shape without the mutation: the ordered subsequence decides. */
+static void run_partial_control_case(void) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  ScrDyn *object = scr_dyn_new_obj();
+  scr_dyn_obj_set(object, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_arr_push(a, object);
+  scr_dyn_arr_push(a, scr_dyn_new_num(2));
+  scr_dyn_arr_push(a, scr_dyn_new_num(3));
+  ScrDyn *expected = scr_dyn_new_obj();
+  scr_dyn_obj_set(expected, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_arr_push(b, expected);
+  scr_dyn_arr_push(b, scr_dyn_new_num(2));
+
+  scr_assert_partial_deep_dyn(a, b, NULL, false);
+  CHECK(!takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The same getter emptying the ACTUAL array: the walk runs out of expected
+ * positions to match and fails, as Node's does. */
+static void run_partial_actual_emptied_case(void) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  ScrDyn *object = scr_dyn_new_obj();
+  define_getter(object, "x", make_getter(a, truncate_one_thunk, "x"));
+  scr_dyn_arr_push(a, object); /* ownership moves */
+  scr_dyn_arr_push(a, scr_dyn_new_num(2));
+  scr_dyn_arr_push(a, scr_dyn_new_num(3));
+  ScrDyn *expected = scr_dyn_new_obj();
+  scr_dyn_obj_set(expected, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_arr_push(b, expected);
+  scr_dyn_arr_push(b, scr_dyn_new_num(2));
+
+  int before = getter_calls;
+  scr_assert_partial_deep_dyn(a, b, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_arr_length(a) == 0);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* A getter the sparse comparison runs changes the expected side's key set:
+ * the walk compares two objects at key 2, and the actual object's `v` getter
+ * deletes expected key 3 and adds key 4 with the value 30. Node snapshots
+ * Object.keys(b) once, so the walk still visits key 3 — absent on the
+ * expected side now, against the actual side's own undefined — and the pair
+ * holds. A walk that re-enumerated the expected keys would visit key 4
+ * instead and fail. Under the partial walker the same mutation must keep the
+ * ordered subsequence on the snapshotted keys. */
+static void run_sparse_key_shift_case(bool partial) {
+  ScrDyn *a = scr_dyn_new_arr(); /* [{ v: 1 }, hole, { v: getter }, undefined] */
+  ScrDyn *b = scr_dyn_new_arr(); /* [{ v: 1 }, hole, { v: 1 }, 20] */
+  scr_dyn_arr_push(a, v_object(1));
+  scr_dyn_arr_push_hole(a);
+  ScrDyn *mutator = scr_dyn_new_obj();
+  define_getter(mutator, "v", make_getter(b, shift_expected_key_thunk, "v"));
+  scr_dyn_arr_push(a, mutator);                               /* ownership moves */
+  scr_dyn_arr_push(a, scr_dyn_retain(scr_dyn_undefined()));
+  scr_dyn_arr_push(b, v_object(1));
+  scr_dyn_arr_push_hole(b);
+  scr_dyn_arr_push(b, v_object(1));
+  scr_dyn_arr_push(b, scr_dyn_new_num(20));
+
+  int before = getter_calls;
+  if (partial)
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  /* One comparison of the two index-2 objects runs the getter once per
+   * value read; the key set it leaves is indices 0, 2 and 4. */
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_arr_length(b) >= 5);
+  CHECK(!scr_dyn_arr_has_index(b, 3));
+  CHECK(!takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The sparse partial walk's expected named key outlives the property that
+ * spelled it: the actual side's accessor for that key deletes the expected
+ * side's property while the walk compares the snapshotted key, and the walk
+ * then reads the expected side's value for it. The snapshot owns the key
+ * bytes, so that read and the failure that follows touch no freed memory. The
+ * expected property table is in dictionary mode and the key is longer than the
+ * interned key slots, so the deleted entry held the only reference to its
+ * bytes. Node reads the same keys from its Object.keys snapshot and fails the
+ * comparison. */
+static void run_partial_sparse_named_key_case(void) {
+  ScrDyn *a = scr_dyn_new_arr(); /* [{ v: getter }, hole, 20], long key: accessor */
+  ScrDyn *b = scr_dyn_new_arr(); /* [{ v: 1 }, hole, 20], long key: 1 */
+  ScrDyn *actual = scr_dyn_new_obj();
+  define_getter(actual, "v", make_getter(b, arm_named_key_thunk, "v"));
+  scr_dyn_arr_push(a, actual); /* ownership moves */
+  scr_dyn_arr_push_hole(a);
+  scr_dyn_arr_push(a, scr_dyn_new_num(20));
+  scr_dyn_arr_push(b, v_object(1));
+  scr_dyn_arr_push_hole(b);
+  scr_dyn_arr_push(b, scr_dyn_new_num(20));
+  /* Dictionary mode first, so the expected entry owns the only reference to
+   * the key bytes the snapshot has to keep. */
+  if (b->v.arr.properties == NULL) b->v.arr.properties = scr_dyn_new_obj();
+  scr_dyn_to_dictionary(b->v.arr.properties);
+  define_array_property(b, owned_named_key, scr_dyn_new_num(1));
+  define_array_getter(a, owned_named_key, make_getter(b, delete_armed_named_thunk, "get"));
+
+  named_key_armed = false;
+  int before = getter_calls;
+  scr_assert_partial_deep_dyn(a, b, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(named_key_armed);
+  /* The accessor ran during the sparse walk and removed the expected key. */
+  CHECK(scr_dyn_obj_index_of(b->v.arr.properties, owned_named_key, OWNED_NAMED_KEY_LEN) == SIZE_MAX);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The plain sparse shapes the partial walker must keep answering: a hole on
+ * the expected side makes the rest an ordered subsequence over the two key
+ * lists, so equal values pass and a different value fails. */
+static void run_partial_sparse_cases(void) {
+  for (int variant = 0; variant < 2; variant++) {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_new_num(10));
+    scr_dyn_arr_push(a, scr_dyn_new_num(20));
+    scr_dyn_arr_push(a, scr_dyn_new_num(20));
+    scr_dyn_arr_push(b, scr_dyn_new_num(10));
+    scr_dyn_arr_push_hole(b);
+    scr_dyn_arr_push(b, scr_dyn_new_num(variant == 0 ? 20 : 30));
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+    CHECK(takes_assertion_failure() == (variant != 0));
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+}
+
+/* The ordinary shapes the array arm must keep answering: named properties,
+ * nested arrays, null and undefined elements, holes, and the partial
+ * subsequence walk. Each verdict is Node's on the same input. */
+static void run_plain_semantics_cases(void) {
+  /* Named properties on arrays: equal sets pass, differing or extra keys
+   * fail. */
+  for (int variant = 0; variant < 3; variant++) {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_new_num(1));
+    scr_dyn_arr_push(a, scr_dyn_new_num(2));
+    scr_dyn_arr_push(b, scr_dyn_new_num(1));
+    scr_dyn_arr_push(b, scr_dyn_new_num(2));
+    if (variant == 0) {
+      define_array_property(a, "n", scr_dyn_new_num(7));
+      define_array_property(b, "n", scr_dyn_new_num(7));
+    } else if (variant == 1) {
+      define_array_property(a, "n", scr_dyn_new_num(7));
+      define_array_property(b, "n", scr_dyn_new_num(8));
+    } else {
+      define_array_property(a, "n", scr_dyn_new_num(7));
+    }
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(takes_assertion_failure() == (variant != 0));
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* Nested arrays. */
+  for (int variant = 0; variant < 2; variant++) {
+    ScrDyn *inner_a = scr_dyn_new_arr();
+    ScrDyn *inner_b = scr_dyn_new_arr();
+    scr_dyn_arr_push(inner_a, scr_dyn_new_num(2));
+    scr_dyn_arr_push(inner_b, scr_dyn_new_num(variant == 0 ? 2 : 3));
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_new_num(1));
+    scr_dyn_arr_push(a, inner_a);
+    scr_dyn_arr_push(b, scr_dyn_new_num(1));
+    scr_dyn_arr_push(b, inner_b);
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(takes_assertion_failure() == (variant != 0));
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* An expected null element matches anything under the loose walk only. */
+  {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_new_num(1));
+    scr_dyn_arr_push(b, scr_dyn_new_null());
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(takes_assertion_failure());
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* A null actual element matches an expected undefined under the loose
+   * walk. */
+  {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_new_null());
+    scr_dyn_arr_push(b, scr_dyn_retain(scr_dyn_undefined()));
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* An explicit undefined on both sides is equal in strict mode. */
+  {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_retain(scr_dyn_undefined()));
+    scr_dyn_arr_push(b, scr_dyn_retain(scr_dyn_undefined()));
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* The same hole on both sides is equal; a trailing hole against a shorter
+   * array is not (the lengths differ). */
+  for (int variant = 0; variant < 2; variant++) {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_new_num(1));
+    scr_dyn_arr_push_hole(a);
+    scr_dyn_arr_push(a, scr_dyn_new_num(3));
+    scr_dyn_arr_push(b, scr_dyn_new_num(1));
+    if (variant == 0) {
+      scr_dyn_arr_push_hole(b);
+      scr_dyn_arr_push(b, scr_dyn_new_num(3));
+    } else {
+      /* The same values without the hole: one element shorter. */
+      scr_dyn_arr_push(b, scr_dyn_new_num(3));
+    }
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(takes_assertion_failure() == (variant != 0));
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* Empty arrays. */
+  {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_dyn_arr_push(b, scr_dyn_new_num(1));
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(takes_assertion_failure());
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* partialDeepStrictEqual: an ordered subsequence of the expected values
+   * holds, a different order does not, and objects compare their expected
+   * keys. */
+  {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    scr_dyn_arr_push(a, scr_dyn_new_num(1));
+    scr_dyn_arr_push(a, scr_dyn_new_num(2));
+    scr_dyn_arr_push(a, scr_dyn_new_num(3));
+    scr_dyn_arr_push(b, scr_dyn_new_num(2));
+    scr_dyn_arr_push(b, scr_dyn_new_num(3));
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_dyn_release(b);
+
+    ScrDyn *reversed = scr_dyn_new_arr();
+    scr_dyn_arr_push(reversed, scr_dyn_new_num(3));
+    scr_dyn_arr_push(reversed, scr_dyn_new_num(2));
+    scr_assert_partial_deep_dyn(a, reversed, NULL, false);
+    CHECK(takes_assertion_failure());
+    scr_dyn_release(reversed);
+    scr_dyn_release(a);
+  }
+  {
+    ScrDyn *a = scr_dyn_new_obj();
+    ScrDyn *b = scr_dyn_new_obj();
+    scr_dyn_obj_set(a, "a", 1, scr_dyn_new_num(1));
+    scr_dyn_obj_set(a, "b", 1, scr_dyn_new_num(2));
+    scr_dyn_obj_set(b, "b", 1, scr_dyn_new_num(2));
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+  {
+    ScrDyn *a = scr_dyn_new_obj();
+    ScrDyn *b = scr_dyn_new_obj();
+    ScrDyn *xs = scr_dyn_new_arr();
+    scr_dyn_arr_push(xs, scr_dyn_new_num(1));
+    scr_dyn_arr_push(xs, scr_dyn_new_num(2));
+    scr_dyn_arr_push(xs, scr_dyn_new_num(3));
+    ScrDyn *want = scr_dyn_new_arr();
+    scr_dyn_arr_push(want, scr_dyn_new_num(2));
+    scr_dyn_obj_set(a, "xs", 2, xs);
+    scr_dyn_obj_set(b, "xs", 2, want);
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+}
+
+int main(void) {
+  run_crossing_case(false, false); /* strict: the expected array is emptied */
+  run_crossing_case(false, true);  /* strict: the actual array is emptied */
+  run_crossing_case(true, false);  /* loose: the expected array is emptied */
+  run_crossing_case(true, true);   /* loose: the actual array is emptied */
+  run_equal_control(false);
+  run_equal_control(true);
+  run_append_case();
+  run_hole_vs_undefined_case(false);
+  run_hole_vs_undefined_case(true);
+  run_named_order_case();
+  run_object_entry_case();
+  run_inherited_counterpart_case();
+  run_render_case();
+  run_render_frame_case();
+  run_partial_expected_emptied_case();
+  run_partial_control_case();
+  run_partial_actual_emptied_case();
+  run_sparse_key_shift_case(false);
+  run_sparse_key_shift_case(true);
+  run_partial_sparse_named_key_case();
+  run_partial_sparse_cases();
+  run_plain_semantics_cases();
+
+  if (failures != 0) {
+    fprintf(stderr, "%d assertion(s) failed\n", failures);
+    return 1;
+  }
+  printf("assert deep-eq mutation checks passed\n");
+  return 0;
+}

@@ -2742,6 +2742,14 @@ static void scr_h2_proto_sweep(void) {
         s->close_emitted = true;
         scr_net_fire0_this(&s->close_ls, s, SCR_DYNH_H2_SESSION);
         scr_h2_session_drop_lists(s);
+        /* The listeners have run in the snapshot the session captured, and
+         * nothing dispatches in it again: it goes with them. A store whose
+         * value holds the session's socket reaches the session through the
+         * socket's native reader context, so keeping the snapshot would pin
+         * the cycle snapshot -> Set -> socket -> session -> snapshot after
+         * the session closed (the scr_net.c/scr_http.c settle story). */
+        scr_als_ctx_release(s->als);
+        s->als = NULL;
       }
       break;
     }

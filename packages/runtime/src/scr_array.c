@@ -4152,26 +4152,45 @@ bool scr_arr_includes_ref(ScrArr *a, void *v) {
 
 /* ── join ──────────────────────────────────────────────────────────────── */
 
-static size_t scr_join_size(size_t len, size_t extra) {
-  if (extra > SIZE_MAX - sizeof(ScrStr) - 1 - len) scr_arr_oom();
-  return len + extra;
+/* Adds one piece to a string join's width: the piece's actual width, which
+ * is two bytes less than its own when its leading lone low surrogate
+ * completes the pair of the lone high surrogate ending the previous piece.
+ * `prev` tracks the last piece that wrote bytes. Answers false when the
+ * result would pass SCR_STR_MAX_CAP. */
+static bool scr_join_count(size_t *len, const ScrStr **prev, const ScrStr *piece) {
+  const ScrStr *p = *prev;
+  if (!scr_str_add_width(len, p ? p->data : NULL, p ? p->len : 0, piece->data, piece->len,
+                         SCR_STR_MAX_CAP))
+    return false;
+  if (piece->len != 0) *prev = piece;
+  return true;
 }
 
 /* The builder owns the final string allocation throughout construction.
  * It has no aliases or index-cache entries, and no user callbacks run while
- * appending primitive array values. Finish by publishing the terminator. */
-static void scr_join_append(ScrStr **out, const char *bytes, size_t n) {
+ * appending primitive array values. Finish by publishing the terminator.
+ * A piece that completes a surrogate pair with the text before it is
+ * written as the pair's four-byte character, so the builder's length is
+ * always the result's actual (fused) width and a result exactly at
+ * SCR_STR_MAX_CAP is admitted. A piece that would take the result past it
+ * raises the catchable RangeError and reports false: the caller releases
+ * the prefix, so no build keeps running (or reaches a ToString callback)
+ * with the exception pending. */
+static bool scr_join_append(ScrStr **out, const char *bytes, size_t n) {
   ScrStr *s = *out;
-  size_t need = scr_join_size(s->len, n);
+  if (n == 0) return true;
+  size_t need = s->len;
+  if (!scr_str_add_width(&need, s->data, s->len, bytes, n, SCR_STR_MAX_CAP)) {
+    scr_str_throw_too_long();
+    return false;
+  }
   if (need > s->cap) {
-    const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
-    size_t cap = s->cap;
-    while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
+    size_t cap = scr_str_grow_cap(s->cap, need, SCR_STR_MAX_CAP);
     s = scr_str_regrow(s, cap);
     *out = s;
   }
-  memcpy(s->data + s->len, bytes, n);
-  s->len = need;
+  s->len = scr_wtf8_add_piece(s->data, s->len, bytes, n);
+  return true;
 }
 
 /* `a.slice(start?, end?)` — a fresh shallow copy of the index range,
@@ -6341,43 +6360,60 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
   size_t cap = 64;
   /* String widths are already known. Size once to avoid growth and copying
    * even when the array holds holes, explicit undefined or sparse slots.
-   * Numeric formatting stays single-pass rather than formatting twice. */
+   * The reservation is the result's actual width: a piece whose leading
+   * lone low surrogate completes the pair of the text before it costs the
+   * pair's four bytes, two less than its own three. Numeric formatting
+   * stays single-pass rather than formatting twice. */
   if (a->elem == SCR_ELEM_STR) {
-    const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
-    if (a->len > 1 && sep->len > limit / (a->len - 1)) scr_arr_oom();
-    cap = a->len > 1 ? (a->len - 1) * sep->len : 0;
-    for (size_t i = 0; i < a->len; i++) {
+    const ScrStr *prev = NULL; /* the last piece that writes bytes */
+    bool too_long = false;
+    cap = 0;
+    for (size_t i = 0; i < a->len && !too_long; i++) {
+      if (i > 0 && !scr_join_count(&cap, &prev, sep)) {
+        too_long = true;
+        break;
+      }
       uint64_t slot;
       if (scr_arr_state_at(a, i, &slot) != SCR_ARR_VALUE) continue;
       const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(slot);
-      if (s) cap = scr_join_size(cap, s->len);
+      if (s && !scr_join_count(&cap, &prev, s)) too_long = true;
+    }
+    if (too_long) {
+      scr_str_throw_too_long();
+      return scr_str_empty_value();
     }
   }
   ScrStr *out = scr_str_alloc_raw(0, cap);
-  /* Only a piece starting with a lone low surrogate can complete a pair
-   * across its seam; the finished string then needs fusing. */
-  bool lone = scr_wtf8_any();
-  bool lead_low = lone && a->len > 1 && scr_wtf8_low_at(sep->data);
   /* The length is read once: a conversion that shortens the array leaves
    * the indices past its new end empty. */
   size_t length = a->len;
-  for (size_t i = 0; i < length; i++) {
-    if (i > 0) scr_join_append(&out, sep->data, sep->len);
+  bool failed = false;
+  for (size_t i = 0; i < length && !failed; i++) {
+    if (i > 0 && !scr_join_append(&out, sep->data, sep->len)) {
+      failed = true;
+      break;
+    }
     if (i >= a->len) continue;
     uint64_t slot;
     uint8_t state = scr_arr_state_at(a, i, &slot);
     if (state == SCR_ARR_FOREIGN) {
       /* join converts every element but undefined and null with ToString,
        * which can call user code that removes the element; a throw ends
-       * the join with the exception pending. */
+       * the join with the exception pending. Once a piece no longer fits
+       * or the callback threw, release the prefix instead of continuing
+       * into further callbacks with an exception pending. */
       ScrDyn *value = scr_slot_to_ptr(slot);
       if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) continue;
       scr_dyn_retain(value);
       ScrStr *text = scr_arr_foreign_conversions()->to_string(value);
       scr_dyn_release(value);
-      if (!text) break;
-      scr_join_append(&out, text->data, text->len);
+      if (!text) {
+        failed = true;
+        break;
+      }
+      if (!scr_join_append(&out, text->data, text->len)) failed = true;
       scr_str_release(text);
+      if (failed) break;
       continue;
     }
     if (state != SCR_ARR_VALUE) continue;
@@ -6385,18 +6421,20 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
       case SCR_ELEM_F64: {
         char nb[32];
         size_t n = scr_f64_to_str(scr_slot_to_f64(slot), nb);
-        scr_join_append(&out, nb, n);
+        if (!scr_join_append(&out, nb, n)) failed = true;
         break;
       }
       case SCR_ELEM_BOOL:
-        if (slot != 0) scr_join_append(&out, "true", 4);
-        else scr_join_append(&out, "false", 5);
+        if (slot != 0) {
+          if (!scr_join_append(&out, "true", 4)) failed = true;
+        } else if (!scr_join_append(&out, "false", 5)) {
+          failed = true;
+        }
         break;
       case SCR_ELEM_STR: {
         const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(slot);
         if (!s) break;
-        if (lone) lead_low |= scr_wtf8_low_at(s->data);
-        scr_join_append(&out, s->data, s->len);
+        if (!scr_join_append(&out, s->data, s->len)) failed = true;
         break;
       }
       case SCR_ELEM_ARR:
@@ -6407,8 +6445,14 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
         scr_trap("scriptc: internal error: join on a ref-element array\n");
     }
   }
+  if (failed) {
+    /* A RangeError is pending (or a callback threw): the placeholder is
+     * never observed, and the truncated prefix no longer owns anything
+     * reachable. */
+    scr_str_release(out);
+    return scr_str_empty_value();
+  }
   out->data[out->len] = '\0';
-  if (lead_low) scr_str_fuse_surrogates(out);
   return out;
 }
 
@@ -6416,25 +6460,31 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
  * substitutions (the frontend applies the static ToString per value):
  * raw[0] sub[0] raw[1] sub[1] ... — substitutions beyond raw.len-1 drop,
  * missing ones skip, exactly the spec's loop. Both arrays are
- * SCR_ELEM_STR; borrows both; +1 result. Never throws. */
+ * SCR_ELEM_STR; borrows both; +1 result. A result past SCR_STR_MAX_CAP
+ * raises the catchable RangeError instead of trapping. */
 ScrStr *scr_str_raw(ScrArr *raw, ScrArr *subs) {
   ScrStr *out = scr_str_alloc_raw(0, 64);
-  for (size_t i = 0; i < raw->len; i++) {
+  bool failed = false;
+  for (size_t i = 0; i < raw->len && !failed; i++) {
     uint64_t raw_slot;
     if (scr_arr_slot_at(raw, i, &raw_slot)) {
       const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(raw_slot);
-      if (s) scr_join_append(&out, s->data, s->len);
+      if (s && !scr_join_append(&out, s->data, s->len)) failed = true;
     }
+    if (failed) break;
     if (i + 1 < raw->len && i < subs->len) {
       uint64_t sub_slot;
       if (scr_arr_slot_at(subs, i, &sub_slot)) {
         const ScrStr *v = (const ScrStr *)scr_slot_to_ptr(sub_slot);
-        if (v) scr_join_append(&out, v->data, v->len);
+        if (v && !scr_join_append(&out, v->data, v->len)) failed = true;
       }
     }
   }
+  if (failed) {
+    scr_str_release(out);
+    return scr_str_empty_value();
+  }
   out->data[out->len] = '\0';
-  scr_str_fuse_surrogates(out); /* pieces may complete surrogate pairs */
   return out;
 }
 

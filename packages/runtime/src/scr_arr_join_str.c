@@ -71,21 +71,25 @@ ScrStr *scr_arr_join_str(ScrArr *a, ScrStr *sep) {
    * dense storage (scr_array.h). */
   if (__builtin_expect(a->elem != SCR_ELEM_STR || a->filled != a->len, 0))
     return scr_arr_join(a, sep);
-  const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
+  const size_t limit = SCR_STR_MAX_CAP;
   const uint64_t *slots = a->data;
   size_t n = a->len, sep_len = sep->len;
-  if (n > 1 && sep_len > limit / (n - 1)) scr_trap("scriptc: out of memory\n");
-  size_t total = n > 1 ? (n - 1) * sep_len : 0, carries = 0;
+  /* The width below is the temporary one, before any seam completes a
+   * pair. When it passes SCR_STR_MAX_CAP the result may still fit once
+   * each completed pair is stored as its four-byte character (two bytes
+   * less than its two lone surrogates): the generic join appends piece by
+   * piece, fusing as it goes, so it decides on the fused width. */
+  if (n > 1 && sep_len > limit / (n - 1)) return scr_arr_join(a, sep);
+  size_t total = n > 1 ? (n - 1) * sep_len : 0;
   size_t facts = n > 1 ? scr_join_cap_word(sep) : SCR_STR_ASCII_BIT;
   for (size_t i = 0; i < n; i++) {
     const ScrStr *s = scr_join_slot(slots[i]);
     if (__builtin_expect(s != NULL, 1)) {
+      if (s->len > limit - total) return scr_arr_join(a, sep);
       total += s->len;
-      carries += total < s->len;
       facts &= scr_join_cap_word(s);
     }
   }
-  if (carries || total > limit) scr_trap("scriptc: out of memory\n");
   bool ascii = (facts & SCR_STR_ASCII_BIT) != 0, lead_low = false;
   if (!ascii && __builtin_expect(scr_wtf8_any(), 0)) {
     lead_low = n > 1 && scr_wtf8_low_at(sep->data);

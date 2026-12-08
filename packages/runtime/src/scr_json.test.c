@@ -1949,6 +1949,38 @@ static void leak_scan_record_names_nodes(void) {
 }
 
 
+/* A stringify walk that overflows SCR_STR_MAX_CAP keeps its cycle stack
+ * alive until the frames unwind: scr_jb_leave still pops, and the edge
+ * helpers must not index a freed (null) base while the pending RangeError
+ * stops the walk. */
+static void json_overflow_keeps_cycle_stack(void) {
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  static int marker;
+  assert(scr_jb_enter(&b, &marker, false));
+  scr_jb_edge_prop(&b, "name");
+  struct ScrJsonSeenEnt *seen = b.seen;
+  size_t len = b.seen_len;
+  assert(seen != NULL && len == 1);
+  ScrStr *block = scr_str_alloc_raw(0, 8);
+  b.data = block->data;
+  b.cap = block->cap;
+  b.len = SCR_STR_MAX_CAP; /* one more byte overflows */
+  scr_jb_putc(&b, 'x');
+  assert(scr_exc_pending());
+  assert(b.seen == seen && b.seen_len == len);
+  /* The next sibling records its edge: with the stack freed this wrote
+   * through a wrapped null index. */
+  scr_jb_edge_idx(&b, 0);
+  assert(b.seen == seen && b.seen_len == len);
+  scr_jb_leave(&b);
+  assert(b.seen_len == len - 1);
+  ScrStr *empty = scr_jb_finish(&b);
+  assert(empty->len == 0);
+  assert(b.seen == NULL && b.seen_len == 0);
+  scr_exc_clear();
+}
+
 int main(void) {
   json_string_boundaries();
   record_frozen_bit();
@@ -2130,6 +2162,7 @@ int main(void) {
   weak_entries_held_by_their_values(first);
   weak_collection_freed_by_drain(first);
   scr_dyn_release(first);
+  json_overflow_keeps_cycle_stack();
   assert(!scr_exc_pending());
   puts("checked storage and weak metadata lifetime checks passed");
   return 0;

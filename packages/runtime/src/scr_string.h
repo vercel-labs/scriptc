@@ -57,6 +57,24 @@
 #define SCR_STR_MAX_UNITS ((size_t)UINT32_C(0x1fffffe8))
 #endif
 
+/* The capacity a geometric string builder grows to when `required` bytes
+ * must fit in a block that holds `cap`: `cap` doubled until it covers
+ * `required`, but never past the builder's `limit`. When the next doubling
+ * would pass the limit, the exact `required` capacity is chosen instead, so
+ * a legal capacity above half the limit never rounds past it. Returns 0
+ * when `required` exceeds `limit`: no capacity can hold that result, and
+ * the caller raises the catchable "Invalid string length" RangeError
+ * (scr_str_throw_too_long) instead of aborting. `limit` is a parameter so
+ * the tests drive both edges with a few bytes instead of gigabytes; every
+ * builder passes SCR_STR_MAX_CAP. */
+static inline size_t scr_str_grow_cap(size_t cap, size_t required, size_t limit) {
+  if (required > limit) return 0;
+  if (required <= cap) return cap;
+  if (cap == 0) return required;
+  while (cap < required && cap <= limit / 2) cap *= 2;
+  return cap >= required ? cap : required;
+}
+
 typedef struct ScrStr {
   size_t rc;
   size_t len;
@@ -209,6 +227,11 @@ bool scr_bytes_encoding_is_utf8(const ScrStr *enc);
  * audit's live count exact. */
 ScrStr *scr_str_alloc_raw(size_t len, size_t cap);
 ScrStr *scr_str_regrow(ScrStr *s, size_t newcap);
+/* The catchable RangeError Node raises for a string past its maximum
+ * length ("Invalid string length"). A builder whose result cannot fit
+ * SCR_STR_MAX_CAP calls it and returns an empty string; generated code
+ * observes the pending exception instead of the placeholder result. */
+SCR_COLD void scr_str_throw_too_long(void);
 
 static inline ScrStr *scr_str_retain(ScrStr *s) {
   if (s->rc != SIZE_MAX) s->rc++;
@@ -337,7 +360,61 @@ static inline bool scr_str_has_surrogate(const ScrStr *s) {
 /* Encode one UTF-16 code unit or code point as WTF-8 (1-4 bytes). */
 size_t scr_wtf8_put(char *dst, uint32_t cp);
 
-/* Borrow both args, return +1. */
+/* The surrogate unit of the lone sequence at p. */
+static inline uint32_t scr_wtf8_unit_at(const char *p) {
+  return 0xD000u | (((uint32_t)(unsigned char)p[1] & 0x3F) << 6) |
+         ((uint32_t)(unsigned char)p[2] & 0x3F);
+}
+
+/* Write the character the lone high surrogate ending at `hi` and the lone
+ * low one at `lo` form (four bytes where the two units are six). */
+static inline size_t scr_wtf8_join_put(char *dst, const char *hi, const char *lo) {
+  uint32_t pair = 0x10000 + ((scr_wtf8_unit_at(hi) - 0xD800) << 10) +
+                  (scr_wtf8_unit_at(lo) - 0xDC00);
+  return scr_wtf8_put(dst, pair);
+}
+
+/* The bytes `n` bytes of `src` add to a builder's text that starts at
+ * `prev` and is `prev_len` long: `n`, less two when the piece's leading
+ * lone low surrogate completes the pair of the lone high surrogate ending
+ * the text (its four-byte character replaces the two three-byte units).
+ * The width without a seam is the piece's own, so a caller that keeps the
+ * running length this way checks the result's actual width, not the
+ * temporary unfused one. */
+static inline size_t scr_wtf8_added(const char *prev, size_t prev_len, const char *src, size_t n) {
+  return n - (scr_wtf8_joins(prev, prev_len, src, n) ? 2u : 0u);
+}
+
+/* Adds that width to *len and answers true, or answers false (leaving *len
+ * alone) when the result would pass `limit`: the builder then raises the
+ * catchable "Invalid string length" RangeError. `limit` is a parameter so
+ * the runtime checks drive the seam accounting with a few bytes instead of
+ * gigabytes; every builder passes SCR_STR_MAX_CAP. */
+static inline bool scr_str_add_width(size_t *len, const char *prev, size_t prev_len,
+                                     const char *src, size_t n, size_t limit) {
+  size_t added = scr_wtf8_added(prev, prev_len, src, n);
+  if (added > limit - *len) return false;
+  *len += added;
+  return true;
+}
+
+/* Copy the `n` bytes of `src` to `dst + at`, completing a pair as above,
+ * and answer the new length. `at >= 3` holds whenever a pair can join. */
+static inline size_t scr_wtf8_add_piece(char *dst, size_t at, const char *src, size_t n) {
+  if (n == 0) return at;
+  if (!scr_wtf8_joins(dst, at, src, n)) {
+    memcpy(dst + at, src, n);
+    return at + n;
+  }
+  scr_wtf8_join_put(dst + at - 3, dst + at - 3, src);
+  memcpy(dst + at + 1, src + 3, n - 3);
+  return at + n - 2;
+}
+
+/* Borrow both args, return +1. A result that cannot fit SCR_STR_MAX_CAP
+ * raises the catchable "Invalid string length" RangeError and answers the
+ * empty placeholder, which generated code never uses (it polls the pending
+ * exception instead). */
 ScrStr *scr_str_concat(ScrStr *a, ScrStr *b);
 /* Borrow each part without mutation; return one independently owned result. */
 ScrStr *scr_str_concat_parts(ScrStr *const *parts, size_t count);
@@ -348,12 +425,17 @@ ScrStr *scr_str_concat_parts(ScrStr *const *parts, size_t count);
 ScrStr *scr_str_concat_mixed(ScrStr *head, ScrStr *const *parts, const double *nums, size_t count);
 /* The same with the left operand / head MOVED in (`s = s + x` when nothing
  * else can observe `s`): one call instead of a snapshot retain, the
- * binding's release and the snapshot's release around a borrowing concat. */
+ * binding's release and the snapshot's release around a borrowing concat.
+ * A result past SCR_STR_MAX_CAP raises the catchable RangeError, releases
+ * nothing, and answers the argument unmoved, so the caller restores the
+ * destination it had unlinked: the assignment never happened. */
 ScrStr *scr_str_concat_move(ScrStr *a, ScrStr *b);
 /* scr_str_concat_move(a, String.fromCharCode(code)) without building the
  * one-character string: an ASCII character appends to a uniquely owned a
- * in place. */
+ * in place. Same failure contract as scr_str_concat_move. */
 ScrStr *scr_str_concat_move_char_code(ScrStr *a, double code);
+/* scr_str_concat_move for a mixed concatenation: answers `head` unmoved
+ * when the result cannot fit. */
 ScrStr *scr_str_concat_mixed_move(ScrStr *head, ScrStr *const *parts, const double *nums,
                                   size_t count);
 /* a + String(x): scr_str_concat's contract with a number right operand. */

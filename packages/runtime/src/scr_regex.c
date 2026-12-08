@@ -1478,19 +1478,24 @@ static int scr_re_template_ops(const ScrStr *rep, int capture_count, bool named,
 }
 
 /* The result string of the direct loop, written in place: `cap` caches
- * the block's capacity so a piece costs one compare. */
+ * the block's capacity so a piece costs one compare. `failed` marks a
+ * result past SCR_STR_MAX_CAP: the RangeError is pending and the loop
+ * stops writing (the caller discards the truncated prefix). */
 typedef struct {
   ScrStr *s;
   char *data;
   size_t len;
   size_t cap;
+  bool failed;
 } ScrReOut;
 
 static ScrReOut scr_re_out_grow(ScrReOut o, size_t n) {
-  if (n > SCR_STR_MAX_CAP - o.len) scr_regex_oom();
-  size_t cap = o.cap * 2;
-  if (cap < o.len + n) cap = o.len + n;
-  if (cap > SCR_STR_MAX_CAP) cap = SCR_STR_MAX_CAP;
+  if (n > SCR_STR_MAX_CAP - o.len) {
+    scr_str_throw_too_long();
+    o.failed = true;
+    return o;
+  }
+  size_t cap = scr_str_grow_cap(o.cap, o.len + n, SCR_STR_MAX_CAP);
   o.s->len = o.len;
   o.s = scr_str_regrow(o.s, cap);
   o.data = o.s->data;
@@ -1499,7 +1504,9 @@ static ScrReOut scr_re_out_grow(ScrReOut o, size_t n) {
 }
 
 static inline void scr_re_out_put(ScrReOut *o, const char *p, size_t n) {
+  if (o->failed) return;
   if (n > o->cap - o->len) *o = scr_re_out_grow(*o, n);
+  if (o->failed) return;
   scr_copy_bytes(o->data + o->len, p, n);
   o->len += n;
 }
@@ -1525,14 +1532,16 @@ static ScrStr *scr_replace_matcher(ScrStr *s, ScrRegex *re, ScrStr *rep,
   int next = 0, pos = sticky ? scr_regex_start(re, input) : 0;
   if (pos < 0) pos = len + 1;
   if (sticky && !global) re->last_index = 0;
-  ScrReOut out = { NULL, NULL, 0, 0 };
+  ScrReOut out = { NULL, NULL, 0, 0, false };
   while (pos <= len) {
+    if (out.failed) break; /* a RangeError is pending: discard the prefix */
     if (matcher(data, len, pos, capture) != 1) break;
     int start = (int)(capture[0] - data);
     int end = (int)(capture[1] - data);
     if (sticky && !global) re->last_index = end;
     if (!out.s) {
-      out.s = scr_str_alloc_raw(0, (size_t)len + 16);
+      size_t cap0 = (size_t)len <= SCR_STR_MAX_CAP - 16 ? (size_t)len + 16 : SCR_STR_MAX_CAP;
+      out.s = scr_str_alloc_raw(0, cap0);
       out.data = out.s->data;
       out.cap = out.s->cap;
     }
@@ -1557,6 +1566,10 @@ static ScrStr *scr_replace_matcher(ScrStr *s, ScrRegex *re, ScrStr *rep,
   }
   if (!out.s) return scr_str_retain(s);
   scr_re_out_put(&out, text + next, (size_t)(len - next));
+  if (out.failed) { /* the result passed SCR_STR_MAX_CAP: RangeError pending */
+    scr_str_release(out.s);
+    return scr_str_empty_value();
+  }
   out.s->len = out.len;
   out.data[out.len] = '\0';
   /* The subject is ASCII, so a surrogate pair can only form where two
@@ -1633,15 +1646,35 @@ ScrStr *scr_regex_replace(ScrStr *s, ScrRegex *re, ScrStr *rep) {
   return scr_replace_impl(s, re, rep);
 }
 
-void scr_re_replace_out_reserve(ScrReReplaceOut *o, int64_t need) {
-  if (need < 0 || (uint64_t)need > SCR_STR_MAX_CAP - (uint64_t)o->len) scr_regex_oom();
-  size_t cap = (size_t)o->cap * 2;
-  if (cap < (size_t)(o->len + need)) cap = (size_t)(o->len + need);
-  if (cap > SCR_STR_MAX_CAP) cap = SCR_STR_MAX_CAP;
+/* Grows the block so `need` ACTUAL result bytes fit at data[len]. Answers
+ * false, with the catchable RangeError pending, when the result would pass
+ * SCR_STR_MAX_CAP: the generated replacer then bails before it copies, and
+ * the caller drops the result. Any workspace the generated copy needs (up
+ * to 16 bytes) is capacity, never part of the result width: it must not
+ * refuse a legal length near the cap. */
+bool scr_re_replace_out_reserve(ScrReReplaceOut *o, int64_t need) {
+  if (need < 0) scr_regex_oom();
+  if (o->lost) return false;
+  size_t room = (size_t)need;
+  if (room > SCR_STR_MAX_CAP - (size_t)o->len) {
+    /* The result passed SCR_STR_MAX_CAP. The replacer takes the failure
+     * branch instead of writing the piece, so the real block stays as it
+     * is and no scratch is needed; the caller discards the result. */
+    o->lost = true;
+    scr_str_throw_too_long();
+    return false;
+  }
+  /* The vector replacer may write 16 bytes from data[len] even when the
+   * piece itself is shorter. Grow for that workspace too, clamped to the
+   * limit; the piece's own width always fits (checked above). */
+  size_t workspace = room < 16 ? 16 : room;
+  if (workspace > SCR_STR_MAX_CAP - (size_t)o->len) workspace = SCR_STR_MAX_CAP - (size_t)o->len;
+  size_t cap = scr_str_grow_cap((size_t)o->cap, (size_t)o->len + workspace, SCR_STR_MAX_CAP);
   o->str->len = (size_t)o->len;
   o->str = scr_str_regrow(o->str, cap);
   o->data = o->str->data;
   o->cap = (int64_t)o->str->cap;
+  return true;
 }
 
 /* A global substitution with a literal ASCII replacement through the
@@ -1657,19 +1690,33 @@ ScrStr *scr_regex_replace_with(ScrStr *s, ScrRegex *re, ScrStr *rep,
   if (s->len > (size_t)INT32_MAX - 1) scr_regex_oom();
   re->last_index = 0;
   ScrReReplaceOut o;
-  o.str = scr_str_alloc_raw(0, s->len + 64);
+  size_t cap0 = s->len <= SCR_STR_MAX_CAP - 64 ? s->len + 64 : SCR_STR_MAX_CAP;
+  o.str = scr_str_alloc_raw(0, cap0);
   o.data = o.str->data;
   o.len = 0;
   o.cap = (int64_t)o.str->cap;
   o.next = 0;
+  o.lost = false;
   int32_t n = replacer((const uint8_t *)s->data, (int32_t)s->len, 0, (uint8_t **)(void *)&o);
+  if (o.lost) {
+    /* The result passed SCR_STR_MAX_CAP: the replacer bailed before copying
+     * the piece that would not fit, and the RangeError is pending. */
+    scr_str_release(o.str);
+    return scr_str_empty_value();
+  }
   if (n == 0) {
     o.str->len = 0;
     scr_str_release(o.str);
     return scr_str_retain(s);
   }
   size_t tail = s->len - (size_t)o.next;
-  if ((int64_t)(tail + 1) > o.cap - o.len) scr_re_replace_out_reserve(&o, (int64_t)tail + 1);
+  /* `tail` is result width; the terminator lives in the block's extra byte,
+   * so it is not part of what the cap check must fit. A tail that passes
+   * SCR_STR_MAX_CAP raises the RangeError and is not copied. */
+  if ((int64_t)tail > o.cap - o.len && !scr_re_replace_out_reserve(&o, (int64_t)tail)) {
+    scr_str_release(o.str);
+    return scr_str_empty_value();
+  }
   scr_copy_bytes(o.data + o.len, s->data + o.next, tail);
   o.len += (int64_t)tail;
   o.str->len = (size_t)o.len;

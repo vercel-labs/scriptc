@@ -146,6 +146,13 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  // The process listener introspection entry points live in this unit (they
+  // dispatch to scr_events.c's signal/exit registries and these families);
+  // naming one links both units so the calls need no weak references.
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.onWarning",
   "process.setDeprecationFlag",
   "process.setEmitWarning",
@@ -1013,6 +1020,10 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.offBeforeExit",
   "process.offExit",
   "process.offSignal",
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.finalization",
   "process.onBeforeExit",
   "process.onExit",
@@ -2358,7 +2369,7 @@ const RUNTIME_FEATURE_RULES = {
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath"] }),
+  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [

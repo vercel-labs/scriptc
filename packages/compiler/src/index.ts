@@ -195,7 +195,11 @@ import {
 } from "./library/sidecar.js";
 import { type IrModule, type SrcLoc } from "./ir/ir.js";
 import { buildIrWith, type IrBuildOptions, type IrBuildResult } from "./ir/external-build.js";
-import { jsObjectModelFact, moduleRuntimeFeatures } from "./ir/runtime-features.js";
+import {
+  jsObjectModelFact,
+  moduleRuntimeFeatures,
+  type RuntimeFeatures,
+} from "./ir/runtime-features.js";
 import { serializeModuleParts } from "./ir/serialize.js";
 import { isFileTextPart, readTextParts, type TextPart, writeTextParts } from "./text-parts.js";
 import { validateModule } from "./ir/validate.js";
@@ -788,11 +792,17 @@ function executableNativeFeatures(
   optimization: NativeOptimization,
   largePages: boolean,
   strip: boolean,
+  knownRuntimeFeatures?: RuntimeFeatures,
 ): EarlyExecutableNativeFeatures {
   const features = {
     backend,
     ...optimizationField(optimization),
-    ...executableLinkFeatures(mod, largePages, carriesDebugSources(optimization, strip)),
+    ...executableLinkFeatures(
+      mod,
+      largePages,
+      carriesDebugSources(optimization, strip),
+      knownRuntimeFeatures,
+    ),
   };
   // The executable cache record spells every boolean key (BOOLEAN_NATIVE_KEYS
   // in executable-cache.ts), and mutableBuffers is optional in the link
@@ -1471,7 +1481,10 @@ async function prepareExecutableInput(
     llvm: join(opts.outDir, `${stem}.ll`),
   } as const;
   const debugOptions = carriesDebugSources(opts.optimization, opts.strip)
-    ? { debugSources: sourceTexts }
+    ? {
+        debugSources: sourceTexts,
+        debugInfo: (opts.debugInfo === "full" ? "full" : "line-tables") as "full" | "line-tables",
+      }
     : {};
   // An executable, and a program object that carries its link information,
   // link what their features name (executableNativeFeatures sets
@@ -1587,6 +1600,10 @@ async function prepareExecutableInput(
   const useRuntimePack =
     opts.nativeProgramObject === true || usesPrecompiledRuntimePack(opts, backend);
   const cpuCopyFunctionNames = await cpuCopyFunctions(opts);
+  // The emitter computes the module's runtime features for its own emission;
+  // the link features below reuse them instead of walking every function
+  // again.
+  const emitted: { runtimeFeatures?: RuntimeFeatures } = {};
   let llvmSource: LlvmInput;
   try {
     llvmSource = emitLlvmModuleSource(mod, {
@@ -1615,6 +1632,7 @@ async function prepareExecutableInput(
       ...(opts.cpuDispatch === true ? { cpuDispatch: true } : {}),
       ...(opts.profileGenerate === undefined ? {} : { profileGenerate: true }),
       ...(cpuCopyFunctionNames === undefined ? {} : { cpuCopyFunctions: cpuCopyFunctionNames }),
+      runtimeFeaturesOut: emitted,
     });
   } catch (err) {
     if (!(err instanceof LlvmUnsupportedError)) throw err;
@@ -1642,6 +1660,7 @@ async function prepareExecutableInput(
     opts.optimization ?? "release",
     opts.largePages === true,
     opts.strip === true,
+    emitted.runtimeFeatures,
   );
   timing("link-features");
   // A development build's shards are computed from the written file when the
@@ -2346,6 +2365,7 @@ async function compileTracked(
       sanitize: opts.sanitize ?? false,
       backend: "llvm",
       ...optimizationField(opts.optimization),
+      ...(opts.debugInfo === undefined ? {} : { debugInfo: opts.debugInfo }),
       ...(opts.strip ? { strip: true as const } : {}),
       ...(opts.staticLink === true ? { staticLink: true as const } : {}),
       ...(opts.windowsSubsystem === "gui" ? { windowsSubsystem: "gui" as const } : {}),

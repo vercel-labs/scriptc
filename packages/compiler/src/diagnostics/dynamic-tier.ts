@@ -119,7 +119,7 @@ function causeClause(cause: UntypedCause): string {
 /** One named function in the warning: its construct, its untyped value and
  * why it likely runs often (the construct already says "loop" when it is
  * one). */
-function entryDetail(entry: DynamicTierEntry): string {
+export function entryDetail(entry: DynamicTierEntry): string {
   const parts: string[] = [];
   if (entry.construct !== undefined) parts.push(constructPhrase(entry.construct));
   if (entry.cause === null) {

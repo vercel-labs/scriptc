@@ -291,6 +291,9 @@ export interface EarlyExecutableCacheOptions {
   optimization?: "dev" | "speed";
   /** Omitted retains the unstripped executable's historical cache key. */
   strip?: true;
+  /** The dev build's debug info: line tables or locals too. Omitted is the
+   * default, line tables. */
+  debugInfo?: "full" | "line-tables";
   /** Omitted unless --static is set. */
   staticLink?: true;
   /** Omitted for the default Windows console subsystem. */
@@ -521,6 +524,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     "static",
     options.backend,
     ...optimizationKeyParts(options.optimization),
+    ...(options.debugInfo === undefined ? [] : [`debug-info:${options.debugInfo}`]),
     ...(options.strip ? ["strip"] : []),
     ...(options.staticLink ? ["static-link"] : []),
     ...(options.windowsSubsystem === "gui" ? ["windows-subsystem-gui"] : []),
@@ -582,6 +586,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
     .update(options.backend)
     .update("\0");
   for (const part of optimizationKeyParts(options.optimization)) hash.update(`${part}\0`);
+  if (options.debugInfo !== undefined) hash.update(`debug-info:${options.debugInfo}\0`);
   if (options.strip) hash.update("strip\0");
   if (options.staticLink) hash.update("static-link\0");
   if (options.windowsSubsystem === "gui") hash.update("windows-subsystem-gui\0");

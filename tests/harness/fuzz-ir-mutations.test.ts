@@ -30,3 +30,12 @@ test("string and number mutators change a primitive field instead of replaying t
   expect(mutateNumber(value, zero)).toBe(true);
   expect(value.value).toBe(0);
 });
+
+test("the mutators change empty and zero fields instead of choosing the same value", () => {
+  const value = { text: "", count: 0 };
+  const zero = () => 0;
+  expect(mutateString(value, zero)).toBe(true);
+  expect(value.text).not.toBe("");
+  expect(mutateNumber(value, zero)).toBe(true);
+  expect(Object.is(value.count, 0)).toBe(false);
+});

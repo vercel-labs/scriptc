@@ -1373,6 +1373,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
       ? "thread_local "
       : "";
+  // The program's own mutable storage follows threadLocalCode: a program
+  // that links the worker units for MessageChannel but starts no Worker runs
+  // compiled code on one thread only.
+  const codeTl = emitter.threadLocalCode ? "thread_local " : "";
   out.push(
     ``,
     `@scr_error_vts = external ${tl}global [${RUNTIME_ERROR_CLASSES.size} x %ScrVt]`,
@@ -1406,15 +1410,13 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   out.push(``);
   const flushedDecls = new Set(emitter.decls);
   {
-    const tl =
-      emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
-        ? "thread_local "
-        : "";
+    // ThreadSlots blocks keep the runtime fact: they are few, and their
+    // experimental semantics stay identical in every worker-mode build.
     out.push(...threadSlotsBlockDefinitions(emitter.threadSlotsBlocks, tl !== ""));
     const site = (name: string): string => siteNames.get(name) ?? name;
     for (let n = 0; n < emitter.dynReadIcSites; n++)
       out.push(
-        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${tl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
+        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${codeTl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
       );
     for (let n = 0; n < emitter.jsIcSiteCount; n++) {
       // Table mode: the site names its record's byte offset in its source
@@ -1428,7 +1430,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         out.push(`@${site(`sc_js_ic_${n}`)} = internal constant i64 ${offset}`);
       } else
         out.push(
-          `@${site(`sc_js_ic_${n}`)} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
+          `@${site(`sc_js_ic_${n}`)} = internal ${codeTl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
         );
     }
     if (emitter.jsIcTableMode)
@@ -1436,7 +1438,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         out.push(`@${emitter.icFileSlot(group)} = internal thread_local global ptr null`);
     for (let n = 0; n < emitter.jsGroupCount; n++)
       out.push(
-        `@${site(`sc_js_group_${n}`)} = internal ${tl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
+        `@${site(`sc_js_group_${n}`)} = internal ${codeTl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
       );
     for (const [name, keys] of emitter.jsGroupKeysTable)
       out.push(
@@ -1586,7 +1588,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // Thread-local like module globals: a thread's cast caches hold only
     // its own boxes. Never written, the flag folds to false.
     out.push(
-      `@${sym} = internal ${tl}global i8 0 ; ${llvmCommentText(unionId)} boxes in a cast cache`,
+      `@${sym} = internal ${codeTl}global i8 0 ; ${llvmCommentText(unionId)} boxes in a cast cache`,
     );
   }
   if (emitter.retypeGuards.size > 0) out.push(``);
@@ -1650,7 +1652,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // global, not constant. The last slot is the build-time matcher.
     const matcher = regexMatchers.has(key) ? `@${re.sym}_match` : "null";
     out.push(
-      `@${re.sym} = internal ${tl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${llvmCommentText(key.replace(/\n/g, "\\n"))}`,
+      `@${re.sym} = internal ${codeTl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${llvmCommentText(key.replace(/\n/g, "\\n"))}`,
     );
   }
   if (emitter.regexInstances.size > 0) out.push(``);
@@ -1720,7 +1722,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
     const debug = emitter.debug?.global(g);
     out.push(
-      `@${mangleGlobal(g.id)} = internal ${tl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${llvmCommentText(g.name)}`,
+      `@${mangleGlobal(g.id)} = internal ${codeTl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${llvmCommentText(g.name)}`,
     );
   }
   if (globals.length > 0) out.push(``);
@@ -2154,7 +2156,9 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
   const flavor = loop ? ".loop" : "";
   const attrs = loop ? `${INLINED_LOOKUP_ATTRS} ${FN_ATTRS}` : FN_ATTRS;
   let mapTmp = 0;
-  const mapIndex = exactIndexLines("%k", "%nd", sz, () => `%ix${mapTmp++}`);
+  // The direct index is keyed by the distance from its base, an int64 kept
+  // in the eight bytes before the first slot (scr_map.c dense_base).
+  const mapIndex = exactIndexLines("%off", "%nd", sz, () => `%ix${mapTmp++}`);
   return [
     `define internal ptr @sc_map_entry_f64${flavor}(ptr %m, double %k) ${attrs} {`,
     `entry:`,
@@ -2162,15 +2166,29 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     ...(sz === "i64"
       ? [`  %nd32 = load i32, ptr %ndp`, `  %nd = zext i32 %nd32 to i64`]
       : [`  %nd = load i32, ptr %ndp`]),
-    // A non-integral key inside the table is as absent as one outside it.
+    sz === "i64" ? `  %indexed = icmp ne i32 %nd32, 0` : `  %indexed = icmp ne i32 %nd, 0`,
+    `  br i1 %indexed, label %direct, label %slow`,
+    `direct:`,
+    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+    `  %dense = load ptr, ptr %dp`,
+    `  %bip = getelementptr i64, ptr %dense, i64 -1`,
+    `  %bi = load i64, ptr %bip`,
+    `  %bd = sitofp i64 %bi to double`,
+    `  %off = fsub double %k, %bd`,
+    // A non-integral offset inside the table is as absent as one outside it.
     ...mapIndex.lines.map((line) => `  ${line}`),
-    `  br i1 ${mapIndex.ok}, label %slot, label %slow`,
+    // The key itself must be integral: a large base can round a tiny
+    // fractional key onto an integer offset (see scr_map_dense_slot).
+    `  %kraw = fptosi double %k to i64`,
+    `  %kw = freeze i64 %kraw`,
+    `  %kback = sitofp i64 %kw to double`,
+    `  %kint = fcmp oeq double %kback, %k`,
+    `  %direct.ok = and i1 %kint, ${mapIndex.ok}`,
+    `  br i1 %direct.ok, label %slot, label %slow`,
     `slot:`,
     sz === "i64"
       ? `  %i = add i64 ${mapIndex.wide}, 0`
       : `  %i = trunc i64 ${mapIndex.wide} to ${sz}`,
-    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
-    `  %dense = load ptr, ptr %dp`,
     `  %sp = getelementptr inbounds i32, ptr %dense, ${sz} %i`,
     `  %s = load i32, ptr %sp`,
     `  %empty = icmp eq i32 %s, 0`,
@@ -2198,12 +2216,18 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 12`,
     `  %nd32 = load i32, ptr %ndp`,
     `  %nd = zext i32 %nd32 to i64`,
-    `  %inside = icmp ult i64 %ki, %nd`,
-    `  br i1 %inside, label %slot, label %slow`,
-    `slot:`,
-    sz === "i64" ? `  %i = add i64 %ki, 0` : `  %i = trunc i64 %ki to ${sz}`,
+    `  %indexed = icmp ne i32 %nd32, 0`,
+    `  br i1 %indexed, label %direct, label %slow`,
+    `direct:`,
     `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
     `  %dense = load ptr, ptr %dp`,
+    `  %bip = getelementptr i64, ptr %dense, i64 -1`,
+    `  %bi = load i64, ptr %bip`,
+    `  %offi = sub i64 %ki, %bi`,
+    `  %inside = icmp ult i64 %offi, %nd`,
+    `  br i1 %inside, label %slot, label %slow`,
+    `slot:`,
+    sz === "i64" ? `  %i = add i64 %offi, 0` : `  %i = trunc i64 %offi to ${sz}`,
     `  %sp = getelementptr inbounds i32, ptr %dense, ${sz} %i`,
     `  %s = load i32, ptr %sp`,
     `  %empty = icmp eq i32 %s, 0`,
@@ -3320,7 +3344,7 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
       globals.push(`@${adapter.global} = internal thread_local global ptr null`);
     if (adapter.table !== null) {
       globals.push(
-        `@${adapter.table} = internal ${emitter.mod.workers ? "thread_local " : ""}global %ScrFfiTable zeroinitializer`,
+        `@${adapter.table} = internal ${emitter.threadLocalCode ? "thread_local " : ""}global %ScrFfiTable zeroinitializer`,
       );
     }
     const params = cb.params.flatMap((param, i): string[] => {

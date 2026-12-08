@@ -181,6 +181,10 @@ export function builtinObjectOf(lowerer: Lowerer, expr: ts.Expression, depth = 0
   }
   const instance = prototypeOperand(lowerer, e);
   if (instance === null) return null;
+  // A built-in object's own prototype (e.g. `Object.getPrototypeOf(Map.prototype)`)
+  // is its parent prototype (`Object.prototype`), never the built-in prototype its
+  // static type (`Map`) happens to name.
+  if (depth >= 4 || builtinObjectOf(lowerer, instance, depth + 1) !== null) return null;
   return literalPrototype(lowerer, instance) ?? typedPrototype(lowerer, instance);
 }
 

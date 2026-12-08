@@ -322,6 +322,18 @@ static bool scr_js_buffer_owner_growable(const ScrBytes *owner) {
   return state && state->growable;
 }
 
+/* Detaches `owner`: its byte length becomes 0 and every view over it reads
+ * as out of bounds, with the data pointer the views keep pointing at the
+ * caller's storage (which stays alive; WebAssembly memory growth keeps its
+ * base). */
+static void scr_js_buffer_detach(ScrBytes *owner) {
+  ScrJsBufferOwner *state = scr_js_buffer_owner_state(owner, true);
+  if (state->detached) return;
+  state->detached = true;
+  owner->len = 0;
+  scr_js_buffer_refresh(state);
+}
+
 static double scr_js_buffer_owner_capacity(const ScrBytes *owner, double fallback) {
   ScrJsBufferOwner *state = scr_js_buffer_owner_state((ScrBytes *)owner, false);
   if (state && state->detached) return 0;
@@ -625,6 +637,7 @@ static const ScrJsBufferOps scr_js_buffer_ops_table = {
   &scr_js_buffer_resize,
   &scr_js_buffer_grow,
   &scr_js_buffer_shared_clone,
+  &scr_js_buffer_detach,
 };
 
 /* arrayBuffer.armMutable, lowered into the top of %main: from here on the

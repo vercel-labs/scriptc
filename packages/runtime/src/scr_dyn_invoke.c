@@ -80,6 +80,15 @@ static void scr_dyn_display_buf(ScrJsonBuf *b, const ScrDyn *d, bool to_string) 
     scr_jb_write(b, d->v.str->data, d->v.str->len);
     return;
   case SCR_DYN_ARR: {
+    if (to_string) {
+      /* ToString of an array can run a Symbol.toPrimitive member before the
+       * join; the shared protocol applies it once and renders the answer. */
+      ScrStr *text = scr_dyn_string_coerce_js(d);
+      if (!text) return;
+      scr_jb_write(b, text->data, text->len);
+      scr_str_release(text);
+      return;
+    }
     /* The length is read once, as join reads it; an element's toString can
      * append to or shrink the array (scr_dyn_arr_at answers undefined past
      * its current end). */
@@ -114,6 +123,15 @@ static void scr_dyn_display_buf(ScrJsonBuf *b, const ScrDyn *d, bool to_string) 
     return;
   }
   case SCR_DYN_BYTES:
+    if (to_string) {
+      /* A byte view's Symbol.toPrimitive member answers before its decode or
+       * join, as it does for every object-like kind. */
+      ScrStr *text = scr_dyn_string_coerce_js(d);
+      if (!text) return;
+      scr_jb_write(b, text->data, text->len);
+      scr_str_release(text);
+      return;
+    }
     if (d->buffer) {
       /* Buffer-flavored values (stream chunks) coerce utf8 (Node's
        * Buffer.toString); plain Uint8Array joins its elements. */
@@ -142,6 +160,15 @@ static void scr_dyn_display_buf(ScrJsonBuf *b, const ScrDyn *d, bool to_string) 
     }
     return;
   case SCR_DYN_FUNC: {
+    if (to_string) {
+      /* A function's Symbol.toPrimitive member answers before its source
+       * text, as it does for every object-like kind. */
+      ScrStr *text = scr_dyn_string_coerce_js(d);
+      if (!text) return;
+      scr_jb_write(b, text->data, text->len);
+      scr_str_release(text);
+      return;
+    }
     /* A program function's printed text where the module keeps it, else the
      * native-code form (scr_json.c's scr_dyn_fn_source_text). */
     const char *source = scr_dyn_fn_source_text(d);
@@ -155,7 +182,10 @@ static void scr_dyn_display_buf(ScrJsonBuf *b, const ScrDyn *d, bool to_string) 
     return;
   }
   case SCR_DYN_HANDLE: {
-    ScrStr *s = scr_dyn_to_string(d, NULL);
+    /* ToString runs the handle's Symbol.toPrimitive member; a message form
+     * answers the class's own text without reading it. */
+    ScrStr *s = to_string ? scr_dyn_string_coerce_js(d) : scr_dyn_to_string(d, NULL);
+    if (!s) return;
     scr_jb_write(b, s->data, s->len);
     scr_str_release(s);
     return;

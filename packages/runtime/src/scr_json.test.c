@@ -1148,18 +1148,24 @@ static ScrArr *test_list_new(size_t cap) {
 }
 static void test_arr_release(void *ptr) { scr_arr_release(ptr); }
 
-static const ScrJsonSchema test_f64 = {SCR_JSCHEMA_F64, 0, NULL, NULL, NULL, NULL, NULL};
-static const ScrJsonSchema test_bool = {SCR_JSCHEMA_BOOL, 0, NULL, NULL, NULL, NULL, NULL};
-static const ScrJsonSchema test_str = {SCR_JSCHEMA_STR, 0, NULL, NULL, NULL, NULL, NULL};
-static const ScrJsonSchema test_tags = {SCR_JSCHEMA_ARR, 0, NULL, &test_str, NULL, test_tags_new, test_arr_release};
+static const ScrJsonSchema test_f64 = {SCR_JSCHEMA_F64, 0, NULL, NULL, NULL, NULL, NULL,
+                                       NULL, 0, "number", 6, 0};
+static const ScrJsonSchema test_bool = {SCR_JSCHEMA_BOOL, 0, NULL, NULL, NULL, NULL, NULL,
+                                        NULL, 0, "boolean", 7, 0};
+static const ScrJsonSchema test_str = {SCR_JSCHEMA_STR, 0, NULL, NULL, NULL, NULL, NULL,
+                                       NULL, 0, "string", 6, 0};
+static const ScrJsonSchema test_tags = {SCR_JSCHEMA_ARR, 0, NULL, &test_str, NULL, test_tags_new,
+                                        test_arr_release, NULL, 0, "array", 5, 0};
 static const ScrJsonSchemaField test_item_fields[] = {
     {"sku", 3, offsetof(TestItem, sku), &test_str},
     {"qty", 3, offsetof(TestItem, qty), &test_f64},
     {"ok", 2, offsetof(TestItem, ok), &test_bool},
     {"tags", 4, offsetof(TestItem, tags), &test_tags},
 };
-static const ScrJsonSchema test_item = {SCR_JSCHEMA_REC, 4, test_item_fields, NULL, test_item_new, NULL, test_item_release};
-static const ScrJsonSchema test_list = {SCR_JSCHEMA_ARR, 0, NULL, &test_item, NULL, test_list_new, test_arr_release};
+static const ScrJsonSchema test_item = {SCR_JSCHEMA_REC, 4, test_item_fields, NULL, test_item_new,
+                                        NULL, test_item_release, NULL, 0, "object", 6, 0};
+static const ScrJsonSchema test_list = {SCR_JSCHEMA_ARR, 0, NULL, &test_item, NULL, test_list_new,
+                                        test_arr_release, NULL, 0, "array", 5, 0};
 
 static bool str_is(const ScrStr *s, const char *text) {
   return s->len == strlen(text) && memcmp(s->data, text, s->len) == 0;
@@ -1425,6 +1431,95 @@ static void json_schema_union_members(void) {
     assert(test_opts_live == 0);
   }
   assert(test_opts_live == 0);
+}
+
+static bool str_contains(const ScrStr *s, const char *needle) {
+  size_t n = strlen(needle);
+  if (s->len < n) return false;
+  for (size_t i = 0; i + n <= s->len; i++)
+    if (memcmp(s->data + i, needle, n) == 0) return true;
+  return false;
+}
+
+/* The throwing entry the compiler's JSON.parse lowering calls: a covered
+ * failure reports the checked-dynamic route's exact TypeError (path and
+ * type names), and a syntax error reports the generic parser's exact
+ * SyntaxError; an uncovered construct still declines without throwing. */
+static void json_schema_throwing_errors(void) {
+  struct {
+    const char *text;
+    const char *want;
+    bool keyed; /* the failure's path names a record member */
+  } failures[] = {
+      {"[{\"sku\":1,\"qty\":1,\"ok\":true,\"tags\":[]}]",
+       "expected string at $[0].sku, got number", true},
+      {"[{\"qty\":1,\"ok\":true,\"tags\":[]}]", "expected string at $[0].sku, got undefined",
+       true},
+      {"[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[\"t\",7]}]",
+       "expected string at $[0].tags[1], got number", true},
+      {"[null]", "expected object at $[0], got null", false},
+      {"{}", "expected array at $, got object", false},
+      {"[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[]}, 5]",
+       "expected object at $[1], got number", false},
+  };
+  for (size_t i = 0; i < sizeof failures / sizeof *failures; i++) {
+    /* A source-keeping build defers a keyed failure to the checked route:
+     * a later duplicate key may supersede it (Node keeps the last value),
+     * so the throwing entry declines there without throwing. A failure
+     * outside a record member (the document root, an array element) cannot
+     * be superseded and throws immediately. */
+    ScrStr *input = scr_str_new(failures[i].text, strlen(failures[i].text));
+    void *parsed = scr_json_parse_schema_throwing(input, &test_list);
+    scr_str_release(input);
+    assert(parsed == NULL);
+    if (!failures[i].keyed) {
+      assert(scr_exc_pending());
+      ScrCaught *caught = scr_exc_take();
+      assert(caught != NULL);
+      ScrStr *message = scr_caught_to_string(caught);
+      assert(str_contains(message, failures[i].want));
+      scr_str_release(message);
+      scr_caught_release(caught);
+    } else {
+      assert(!scr_exc_pending());
+    }
+    assert(test_items_live == 0);
+  }
+  /* Syntax errors are the generic parser's own text, raised by the shared
+   * lexer: the two routes agree byte for byte. */
+  static const char *const syntax[] = {
+      "[", "[{", "[{\"sku\":\"a\\q\"}]",
+      "[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[]}]x"};
+  for (size_t i = 0; i < sizeof syntax / sizeof *syntax; i++) {
+    ScrStr *input = scr_str_new(syntax[i], strlen(syntax[i]));
+    ScrDyn *generic = scr_json_parse(input);
+    assert(generic == NULL && scr_exc_pending());
+    ScrCaught *expected = scr_exc_take();
+    ScrStr *expected_text = scr_caught_to_string(expected);
+    ScrStr *again = scr_str_new(syntax[i], strlen(syntax[i]));
+    void *parsed = scr_json_parse_schema_throwing(again, &test_list);
+    scr_str_release(again);
+    assert(parsed == NULL && scr_exc_pending());
+    ScrCaught *actual = scr_exc_take();
+    ScrStr *actual_text = scr_caught_to_string(actual);
+    assert(actual_text->len == expected_text->len &&
+           memcmp(actual_text->data, expected_text->data, actual_text->len) == 0);
+    scr_str_release(expected_text);
+    scr_str_release(actual_text);
+    scr_caught_release(expected);
+    scr_caught_release(actual);
+    scr_str_release(input);
+    assert(test_items_live == 0);
+  }
+  /* An uncovered construct keeps the quiet decline (the checked route
+   * decides): a duplicate declared key. */
+  ScrStr *dup = scr_str_new(
+      "[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[],\"qty\":2}]",
+      strlen("[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[],\"qty\":2}]"));
+  assert(scr_json_parse_schema_throwing(dup, &test_list) == NULL);
+  scr_str_release(dup);
+  assert(!scr_exc_pending());
+  assert(test_items_live == 0);
 }
 
 static ScrDyn *class_member_get(void *instance, size_t index) {
@@ -1985,6 +2080,7 @@ int main(void) {
   json_schema_parse();
   json_schema_special_names();
   json_schema_union_members();
+  json_schema_throwing_errors();
   record_source_class_member();
   copy_prop_modes();
   record_source_get();

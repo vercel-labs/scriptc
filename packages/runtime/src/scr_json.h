@@ -12,10 +12,10 @@ ScrDyn *scr_json_parse(ScrStr *text);
 
 /* Compiler-emitted description of a statically known JSON.parse target
  * (`JSON.parse(text) as T`). Constant data in the program image; the LLVM
- * backend mirrors this layout ({size, size, ptr, ptr, ptr, ptr, ptr, ptr, size},
- * {ptr, size, size, ptr}, {size, [7 x size], [7 x ptr], ptr, ptr, ptr, ptr},
- * and for discriminated unions {ptr, size, size, ptr} with {ptr, size, size,
- * ptr} cases). Records list their declared fields (at most 64), each with
+ * backend mirrors this layout ({size, size, ptr, ptr, ptr, ptr, ptr, ptr, size,
+ * ptr, size, size}, {ptr, size, size, ptr}, {size, [7 x size], [7 x ptr], ptr,
+ * ptr, ptr, ptr}, and for discriminated unions {ptr, size, size, ptr} with
+ * {ptr, size, size, ptr} cases). Records list their declared fields (at most 64), each with
  * its byte offset in the record struct; bool fields are one byte, f64
  * fields doubles, inline union fields a {uint32 tag, uint64 bits} pair,
  * every other kind a +1 pointer. Unions appear as record field types;
@@ -99,13 +99,36 @@ struct ScrJsonSchema {
   void (*release)(void *);          /* records and arrays */
   const ScrJsonUnion *uni;          /* unions */
   size_t ovf_offset;                /* records with an index signature */
+  /* The name the compiler's checked cast uses in its own failures
+   * (dynDesc: "number", "array", "object", an arm list joined with " | ");
+   * the schema parser's TypeError uses the same word, so a fresh parse
+   * reports exactly what the checked-dynamic route would. */
+  const char *name;
+  size_t name_len;
+  /* SCR_JSCHEMA_FLAG_*: how this schema's parse treats members its type
+   * does not declare. */
+  size_t flags;
 };
 
-/* One-pass parse straight into the native layout. Returns the +1 record
- * or array, or NULL WITHOUT throwing whenever the checked-dynamic route
- * (scr_json_parse + dynCheck) might fail or differ; the caller then runs
- * that route, which reports the exact error. */
+/* Records whose undeclared members are discarded instead of kept in a
+ * source view: the compiler proved no surface can observe them (an
+ * unobserved JSON.parse result), so the parse needs no dynamic object
+ * model to build a view. */
+#define SCR_JSCHEMA_FLAG_DISCARD_UNDECLARED 1u
+
+/* One-pass parse straight into the native layout, quiet: returns the +1
+ * record or array, or NULL WITHOUT throwing whenever the checked-dynamic
+ * route (scr_json_parse + dynCheck) might fail or differ; the caller then
+ * runs that route, which reports the exact error. */
 void *scr_json_parse_schema(const ScrStr *text, const ScrJsonSchema *schema);
+
+/* The same parse, reporting the failure the checked-dynamic route would
+ * report: the shared lexer helpers and the schema's own failures raise the
+ * exact SyntaxError/TypeError (with the same path and type names) instead
+ * of returning quietly. A construct the one-pass parser does not cover
+ * still returns NULL without throwing; the caller then runs the checked
+ * route. The compiler's JSON.parse lowering uses this entry. */
+void *scr_json_parse_schema_throwing(const ScrStr *text, const ScrJsonSchema *schema);
 
 /* Native JSON callbacks. All inputs borrowed, result owned (+1), NULL on
  * pending exception. Stringify returns a dyn string OR actual undefined

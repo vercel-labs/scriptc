@@ -23,6 +23,7 @@ test.each([false, true])(
         // Test entry points only (a pass at one generation); the collector
         // itself is the one every executable links.
         "-DSCR_CYC_TESTING",
+        "-DSCR_JSON_KEPT_DISCARD_FLAG",
         ...(audit ? ["-DSCR_RC_AUDIT"] : []),
         "-I",
         src,

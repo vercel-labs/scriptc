@@ -452,7 +452,7 @@ import {
 import { LlvmUnsupportedError, anchorRefusal } from "./unsupported.js";
 import { singleOwnerErrors } from "./single-owner.js";
 import { LlWalkers } from "./walkers.js";
-import { computeJsonSourceTaint, exprHasSource, type JsonSourceTaint } from "../../ir/json-sources.js";
+import { computeJsonSourceTaint, exprHasSource, jsonSourcesUnobservable, type JsonSourceTaint } from "../../ir/json-sources.js";
 import {
   isObjectArm,
   isPayloadTag,
@@ -2324,16 +2324,24 @@ export class LlEmitter {
   currentFunctionName = "";
   /** Memoized may-provenance of kept record sources (json-sources.ts). */
   private jsonSourceTaint: JsonSourceTaint | null = null;
+  private jsonSourcesUnobservableMemo: boolean | null = null;
 
   /** Whether `value` can hold a record that kept an undeclared-key source:
    * false lets JSON.stringify use the source-free writer, which never
    * consults the kept-source table (and so links none of its dyn walker). */
   jsonValueHasSource(value: IrExpr): boolean {
+    if (this.jsonSourcesUnobservable()) return false;
     this.jsonSourceTaint ??= computeJsonSourceTaint(this.mod);
     return (
       this.jsonSourceTaint.hasSourcedStore ||
       exprHasSource(value, this.currentFunctionName, this.jsonSourceTaint)
     );
+  }
+
+  /** Whether no kept record source can be observed anywhere in the module. */
+  jsonSourcesUnobservable(): boolean {
+    this.jsonSourcesUnobservableMemo ??= jsonSourcesUnobservable(this.mod);
+    return this.jsonSourcesUnobservableMemo;
   }
   /** The source file of the IR function being emitted (its IC file). */
   currentFunctionFile = "";
@@ -3114,6 +3122,7 @@ export class LlEmitter {
       this.tracedUnions,
     );
     this.shapeHost = {
+      sourcesUnobservable: () => this.jsonSourcesUnobservable(),
       ...((mod.recordLinks?.length ?? 0) > 0
         ? { recordSourcesGate: RECORD_KEPT_GATE, recordLinks: mod.recordLinks }
         : {}),

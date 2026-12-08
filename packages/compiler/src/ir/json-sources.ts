@@ -25,7 +25,7 @@ import type {
   IrType,
   IrUnionDef,
 } from "./ir.js";
-import { everyExprChild, everyStmtChild } from "./traverse.js";
+import { everyExprChild, everyModuleNode, everyStmtChild } from "./traverse.js";
 
 /** Closed declared-field record layouts the checked record builder can keep
  * an undeclared-key source for (the backend's record-sources.ts rule). */
@@ -50,6 +50,10 @@ export interface JsonSourceTaint {
    * another name, so a source-free writer is used only when no such store
    * exists at all. */
   hasSourcedStore: boolean;
+  /** Whether any surface reads a sourced value: JSON.stringify's value,
+   * a record-source test/view, or console/inspect. A module with neither an
+   * observation nor a store cannot observe a kept source at all. */
+  observedSource: boolean;
   readonly records: ReadonlyMap<string, IrRecordShape>;
   readonly unions: ReadonlyMap<string, IrUnionDef>;
 }
@@ -295,6 +299,8 @@ function visitExpr(
         if (local(taint, fn, capture)) taint.hasSourcedStore = true;
       break;
     case "libCall":
+      if (e.fn.startsWith("record.source") && e.args.some((arg) => exprHasSource(arg, fn, taint)))
+        taint.observedSource = true;
       if (
         e.fn !== "json.parse" &&
         !e.fn.startsWith("record.source") &&
@@ -303,7 +309,16 @@ function visitExpr(
         taint.hasSourcedStore = true;
       break;
     case "dynFrom":
-      if (exprHasSource(e.value, fn, taint)) taint.hasSourcedStore = true;
+      if (exprHasSource(e.value, fn, taint)) {
+        taint.hasSourcedStore = true;
+        taint.observedSource = true;
+      }
+      break;
+    case "jsonStringify":
+      if (exprHasSource(e.value, fn, taint)) taint.observedSource = true;
+      break;
+    case "intrinsic":
+      if (e.args.some((arg) => exprHasSource(arg, fn, taint))) taint.observedSource = true;
       break;
     case "arrayLit":
       if (e.elems.some((item) => exprHasSource(item, fn, taint))) taint.hasSourcedStore = true;
@@ -350,6 +365,7 @@ export function computeJsonSourceTaint(mod: IrModule): JsonSourceTaint {
     params: new Map(),
     forced: new Set(),
     hasSourcedStore: false,
+    observedSource: false,
     records,
     unions,
   };
@@ -406,4 +422,35 @@ export function computeJsonSourceTaint(mod: IrModule): JsonSourceTaint {
   // the source branches everywhere (sound, no optimization).
   if (!converged) taint.hasSourcedStore = true;
   return taint;
+}
+
+/** Whether nothing in the module can observe a kept record source: no state
+ * holds one, no surface reads one, and none is linked. A module like this can
+ * use the runtime pack's no-kept-source scr_json variant and source-free JSON
+ * writers; its kept-source code is dead. */
+export function jsonSourcesUnobservable(mod: IrModule): boolean {
+  if (mod.functions.length > 4000) return false;
+  if (mod.recordSourcesFolded !== undefined) return true;
+  // Record links and weak-collection keys share the dispose bookkeeping
+  // with kept sources; leave the source machinery in place for them.
+  if ((mod.recordLinks?.length ?? 0) > 0) return false;
+  if ((mod.weakKeys?.length ?? 0) > 0) return false;
+  let creator = false;
+  everyModuleNode(mod, {
+    expr: (e) => {
+      if (e.kind === "dynCheck") creator = true;
+      else if (
+        e.kind === "libCall" &&
+        (e.fn === "json.parse" ||
+          (e.fn.startsWith("record.source") && e.fn !== "record.sourceHas"))
+      )
+        creator = true;
+      return !creator;
+    },
+    stmt: () => true,
+    type: () => true,
+  });
+  if (!creator) return true;
+  const taint = computeJsonSourceTaint(mod);
+  return !taint.hasSourcedStore && !taint.observedSource;
 }

@@ -129,6 +129,9 @@ void *scr_json_parse_schema(const ScrStr *text, const ScrJsonSchema *schema);
  * still returns NULL without throwing; the caller then runs the checked
  * route. The compiler's JSON.parse lowering uses this entry. */
 void *scr_json_parse_schema_throwing(const ScrStr *text, const ScrJsonSchema *schema);
+/* Throwing parse of a no-kept-source (discard-mode) schema: a keyed failure
+ * is genuine there and thrown rather than deferred. */
+void *scr_json_parse_schema_discard(const ScrStr *text, const ScrJsonSchema *schema);
 
 /* Native JSON callbacks. All inputs borrowed, result owned (+1), NULL on
  * pending exception. Stringify returns a dyn string OR actual undefined

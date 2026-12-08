@@ -9,6 +9,7 @@ import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { withRequiredLinkFeatures } from "./native-link-info-core.js";
 import { youngNurseryRequested } from "./young-nursery.js";
+import { jsonSourcesUnobservable } from "../ir/json-sources.js";
 
 /** Whether a build hands the program's sources to the emitter
  * (LlvmTargetOptions.debugSources): `--optimization dev` without
@@ -59,6 +60,7 @@ export function executableLinkFeatures(
   // (LINK_FEATURE_REQUIREMENTS), whichever fact selected it.
   return withRequiredLinkFeatures({
     ...(mod.workers ? { workers: true } : {}),
+    ...(jsonSourcesUnobservable(mod) ? { discardRecordSources: true } : {}),
     ...(largePages ? { largePages: true } : {}),
     ...(debugSources && mod.lib === undefined ? { conversionTrace: true } : {}),
     ...(youngNurseryRequested() && mod.lib === undefined ? { youngNursery: true } : {}),

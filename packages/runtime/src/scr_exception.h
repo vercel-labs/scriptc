@@ -97,6 +97,10 @@ void scr_error_prepare_stack_trace_set(ScrDyn *value);
  * calls it when a stack is formatted; native stacks are formatted here, so
  * formatting refuses by name instead of ignoring the formatter. */
 bool scr_error_prepare_stack_trace_custom(void);
+/* Raise the named refusal (SC2020) for a stack whose format point found that
+ * custom formatter. Callers ask scr_error_prepare_stack_trace_custom first,
+ * where the format would run. */
+void scr_error_prepare_stack_trace_refuse(void);
 
 typedef struct ScrExcCell {
   ScrExcKind kind;

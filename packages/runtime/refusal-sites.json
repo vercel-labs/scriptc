@@ -853,7 +853,13 @@
  },
  {
   "file": "scr_http2.c",
-  "function": "scr_h2_settings_validate",
+  "function": "scr_h2_settings_custom_settings",
+  "message": "HTTP/2 customSettings are not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_http2.c",
+  "function": "scr_h2_settings_guard_snapshot",
   "message": "HTTP/2 customSettings are not supported yet",
   "code": "SC2020"
  },

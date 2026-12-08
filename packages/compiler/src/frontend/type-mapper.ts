@@ -898,6 +898,75 @@ export class ShapeRegistry {
     return id;
   }
 
+  /** Mints an empty placeholder shape for a recursive layout a caller builds
+   * from IR types rather than checker types (widenPublicParamRecord): a
+   * back-edge under construction names the placeholder, and the caller fills
+   * it with finalizePlaceholder once its fields are known. `description`
+   * names the placeholder the way a checker type's description names a
+   * recursive one. */
+  placeholder(description: string): string {
+    const id = recursivePlaceholderName(this, "r", description, (name) => this.byId.has(name));
+    const shape: IrRecordShape = { id, fields: [] };
+    this.byId.set(id, shape);
+    this.shapes.push(shape);
+    return id;
+  }
+
+  /** Completes a placeholder from `placeholder` with its computed field list
+   * and registers the structural key (first writer wins, as
+   * finalizeRecursive: the placeholder id stays authoritative for what
+   * already named it). */
+  finalizePlaceholder(
+    id: string,
+    fields: IrRecordField[],
+    indexValue?: IrType,
+    declaredOrder?: string[],
+  ): void {
+    const shape = this.byId.get(id);
+    if (shape === undefined)
+      throw new InternalCompilerError(
+        "shape registry bug: finalizePlaceholder without a placeholder",
+      );
+    shape.fields = fields;
+    if (indexValue) shape.indexValue = indexValue;
+    // No journal entry: the placeholder itself is not an intern op (as with a
+    // checker type's recursive placeholder), so a replay must not meet a
+    // declared-order change naming a shape nothing interned. The widened
+    // layout has the source shape's field names, so it keeps their order.
+    if (declaredOrder !== undefined) shape.declaredOrder = declaredOrder.slice();
+    this.revision++;
+    const key = this.keyOf(fields, false, indexValue);
+    if (!this.byKey.has(key)) this.byKey.set(key, id);
+  }
+
+  /** Removes a placeholder nothing referenced, so a widening that never
+   * recurs leaves the registry as it found it. */
+  discardPlaceholder(id: string): void {
+    if (!this.byId.delete(id)) return;
+    const index = this.shapes.findIndex((shape) => shape.id === id);
+    if (index >= 0) this.shapes.splice(index, 1);
+  }
+
+  /** The public-parameter widening memo of one declared shape
+   * (widenPublicParamRecord): its widened layouts by implementation shape id.
+   * The registry owns the entries, so every call in this build names one
+   * layout for one implementation shape. */
+  publicParamWidening(declared: PublicParamShape): Map<string, { type: IrType; used: boolean }> {
+    let byShape = this.publicParamWidenings.get(declared);
+    if (byShape === undefined) {
+      byShape = new Map();
+      this.publicParamWidenings.set(declared, byShape);
+    }
+    return byShape;
+  }
+
+  /** The registry owns each widening for the build's lifetime, so this stays
+   * a plain Map: the compiled compiler does not depend on weak keys. */
+  private readonly publicParamWidenings = new Map<
+    PublicParamShape,
+    Map<string, { type: IrType; used: boolean }>
+  >();
+
   /** The FINALIZED recursive shape for a checker type — undefined while
    * never mapped, mid-construction, or permanently failed. */
   recursiveShapeFor(t: ts.Type): string | undefined {
@@ -10995,17 +11064,30 @@ export function withUnitArm(
  * type (js-public-params.ts). `guaranteed` is true only when the declaration
  * makes the field required and its declared type excludes undefined, so a
  * caller typed by that declaration always supplies a value. `nested` describes
- * the field's own record type, when its declared type is one. */
+ * the field's own record type, when its declared type is one; a field declared
+ * `any` or `unknown` nests the `namesNothing` shape, which leaves everything
+ * inside it unguaranteed. */
 export interface PublicParamField {
   readonly guaranteed: boolean;
   readonly nested: PublicParamShape | null;
 }
 
 /** The record fields a companion declaration names for one parameter
- * position of one exported function value (js-public-params.ts). */
+ * position of one exported function value (js-public-params.ts).
+ * `namesNothing` marks a position the declaration types `any` or `unknown`:
+ * it names no field and guarantees none inside the value, so a record the
+ * implementation holds there widens every field, however deep. */
 export interface PublicParamShape {
   readonly fields: ReadonlyMap<string, PublicParamField>;
+  readonly namesNothing?: boolean;
 }
+
+/** The shape of a declared position typed `any` or `unknown`, which
+ * guarantees no field at any depth (js-public-params.ts). */
+export const NAMES_NOTHING_PUBLIC_PARAM_SHAPE: PublicParamShape = {
+  fields: new Map(),
+  namesNothing: true,
+};
 
 /** A record parameter type of a JavaScript function whose module's companion
  * declaration guarantees the fields `declared` names: a field the declaration
@@ -11013,10 +11095,25 @@ export interface PublicParamShape {
  * declaration cannot set it (js-public-params.ts). A field the declaration
  * makes optional carries the undefined arm too, and a field whose declared
  * type is a record is widened recursively against the fields the declaration
- * names inside it. A field already typed `T | undefined` and a
- * checked-dynamic field keep their type; a field whose type has no undefined
- * arm (`void`, a bare unit) keeps its own too — the shape never changes
- * kind. */
+ * names inside it. A position the declaration types `any` or `unknown`
+ * widens recursively against every field the implementation holds there,
+ * since the declaration guarantees none of them. A field already typed
+ * `T | undefined` and a checked-dynamic field keep their type; a field whose
+ * type has no undefined arm (`void`, a bare unit) keeps its own too — the
+ * shape never changes kind. The shape registry memoizes each record shape
+ * per declared shape while it is being widened: a record that contains itself
+ * under the same declared shape pre-registers its widened layout before it
+ * descends into its fields, so the back-edge names that widened layout at
+ * every depth instead of the implementation's original one; a layout widened
+ * against another declared shape is a different question and still widens.
+ * The memo is keyed by the declared shape itself, so every call about that
+ * declaration (a parameter's type, body type and slot type) names one layout
+ * for one implementation shape. */
+interface PendingPublicParamWidening {
+  type: IrType;
+  used: boolean;
+}
+
 export function widenPublicParamRecord(
   type: IrType,
   declared: PublicParamShape,
@@ -11037,11 +11134,25 @@ export function widenPublicParamRecord(
   if (type.kind !== "record") return type;
   const shape = shapes.get(type.shapeId);
   if (shape === undefined || shape.tuple === true) return type;
+  const byShape = shapes.publicParamWidening(declared);
+  const known = byShape.get(type.shapeId);
+  if (known !== undefined) {
+    // A back-edge of the widening under way: its outer frame already named
+    // the widened layout and fills it in once its own fields are computed.
+    known.used = true;
+    return known.type;
+  }
+  const placeholderId = shapes.placeholder(`public-param:${type.shapeId}`);
+  const placeholder: IrType = { kind: "record", shapeId: placeholderId };
+  const pending: PendingPublicParamWidening = { type: placeholder, used: false };
+  byShape.set(type.shapeId, pending);
   let changed = false;
   const fields = shape.fields.map((field) => {
-    const info = declared.fields.get(field.name);
+    const info = declared.namesNothing === true ? undefined : declared.fields.get(field.name);
     let fieldType = field.type;
-    if (info !== undefined && info.nested !== null)
+    if (declared.namesNothing === true)
+      fieldType = widenPublicParamRecord(fieldType, declared, shapes, unions);
+    else if (info !== undefined && info.nested !== null)
       fieldType = widenPublicParamRecord(fieldType, info.nested, shapes, unions);
     if (info === undefined || !info.guaranteed) {
       const armed = withUndefinedArm(fieldType, unions);
@@ -11051,11 +11162,23 @@ export function widenPublicParamRecord(
     changed = true;
     return { ...field, type: fieldType };
   });
-  if (!changed) return type;
-  return {
-    kind: "record",
-    shapeId: shapes.intern(fields, false, shape.indexValue, shape.declaredOrder),
-  };
+  if (pending.used) {
+    // The layout contains itself under this declaration, so the repeat names
+    // the placeholder: complete it with the fields just computed.
+    shapes.finalizePlaceholder(placeholderId, fields, shape.indexValue, shape.declaredOrder);
+    return placeholder;
+  }
+  // Nothing named the placeholder, so the widening does not recur here: keep
+  // the layout's canonical identity.
+  shapes.discardPlaceholder(placeholderId);
+  const widened = changed
+    ? {
+        kind: "record" as const,
+        shapeId: shapes.intern(fields, false, shape.indexValue, shape.declaredOrder),
+      }
+    : type;
+  pending.type = widened;
+  return widened;
 }
 
 /** The chalk-shape recognizer behind mapType's hybrid branch: an

@@ -6,7 +6,10 @@
  * stricter record (issue 4981): the field the declaration never names is
  * compiled with its undefined arm, so the public-shaped argument widens into
  * the parameter, and a read of that field inside the implementation keeps
- * the undefined arm instead of reading storage no caller set. */
+ * the undefined arm instead of reading storage no caller set. A CommonJS
+ * module names the same values through its `module.exports` and `exports`
+ * bindings, which its `.d.cts` companion declares as `export = value` and
+ * `export declare function name`. */
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -95,6 +98,13 @@ function hasUndefinedArm(ir: IrModule, type: IrType): boolean {
   return unionArms(ir, type).some((arm) => arm.kind === "undefinedT");
 }
 
+/** The record a field's type holds, whether the type names it directly or as
+ * one arm of a union. */
+function recordOfType(ir: IrModule, type: IrType): IrRecordShape | undefined {
+  const arm = unionArms(ir, type).find((candidate) => candidate.kind === "record");
+  return arm === undefined ? undefined : shapeOf(ir, arm);
+}
+
 /** The type of every field of a parameter record shape. */
 function fieldTypes(ir: IrModule, shape: IrRecordShape): Map<string, IrType> {
   return new Map(shape.fields.map((field) => [field.name, field.type]));
@@ -149,6 +159,37 @@ export const open = factory()
   expect(built.ok).toBe(true);
   expect(built.ir).not.toBeNull();
   expect(hasRuntimeFence(built.ir)).toBe(false);
+  const reads = nodesOfKind(built.ir!.functions, "recordGet").filter(
+    (node) => node["field"] === "legacy",
+  );
+  expect(reads.length).toBeGreaterThan(0);
+  for (const read of reads) expect(hasUndefinedArm(built.ir!, read["type"] as IrType)).toBe(true);
+});
+
+test("a destructured JSDoc record parameter widens against the same declaration", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ ready: boolean; legacy: number }} config */
+export const open = ({ ready, legacy }) => ready && legacy !== undefined
+`,
+    "host.d.mts": hostPublicDeclaration,
+    "main.mjs": hostCaller,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // The pattern binds out of the same record at the same parameter position
+  // as an identifier name would, so the record widens the same way: `ready`
+  // is declared and keeps its type, `legacy` is not and carries the
+  // undefined arm.
+  const shapes = parameterShapes(built.ir!);
+  const widened = shapes.find((shape) => shape.fields.some((field) => field.name === "legacy"));
+  expect(widened, JSON.stringify(shapes)).toBeDefined();
+  const fields = fieldTypes(built.ir!, widened!);
+  expect(fields.get("ready")?.kind).toBe("bool");
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+  // The prologue read that binds `legacy` keeps that undefined arm.
   const reads = nodesOfKind(built.ir!.functions, "recordGet").filter(
     (node) => node["field"] === "legacy",
   );
@@ -446,6 +487,71 @@ console.log(open({ nested: { name: 'n' } }))
   expect(hasUndefinedArm(built.ir!, nestedFields.get("internal")!)).toBe(true);
 });
 
+test("a nested declaration field typed any widens the implementation fields inside it", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ options: { name: string; token: string } }} config */
+export const open = config => config.options.name
+`,
+    "host.d.mts": `export declare const open: (config: { options: any }) => string;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ options: { name: 'test' } }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // `any` names no field and guarantees none inside the value, so every
+  // field the implementation holds there widens, not only the fields the
+  // declaration names at the outer level.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "options"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const options = fieldTypes(built.ir!, shape!).get("options")!;
+  expect(hasUndefinedArm(built.ir!, options)).toBe(true);
+  const record = unionArms(built.ir!, options).find((arm) => arm.kind === "record");
+  expect(record, JSON.stringify(unionArms(built.ir!, options))).toBeDefined();
+  const nestedFields = fieldTypes(built.ir!, shapeOf(built.ir!, record!));
+  expect(hasUndefinedArm(built.ir!, nestedFields.get("name")!)).toBe(true);
+  expect(hasUndefinedArm(built.ir!, nestedFields.get("token")!)).toBe(true);
+});
+
+test("a nested declaration field typed unknown widens every implementation field below it", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ options: { inner: { name: string; token: string } } }} config */
+export const open = config => config.options.inner.name
+`,
+    "host.d.mts": `export declare const open: (config: { options: unknown }) => string;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ options: { inner: { name: 'test' } } }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // `unknown` guarantees nothing inside the value at any depth, so the
+  // widening reaches the record the implementation holds below it too.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "options"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const options = fieldTypes(built.ir!, shape!).get("options")!;
+  expect(hasUndefinedArm(built.ir!, options)).toBe(true);
+  const optionsRecord = unionArms(built.ir!, options).find((arm) => arm.kind === "record");
+  expect(optionsRecord, JSON.stringify(unionArms(built.ir!, options))).toBeDefined();
+  const inner = fieldTypes(built.ir!, shapeOf(built.ir!, optionsRecord!)).get("inner")!;
+  expect(hasUndefinedArm(built.ir!, inner)).toBe(true);
+  const innerRecord = unionArms(built.ir!, inner).find((arm) => arm.kind === "record");
+  expect(innerRecord, JSON.stringify(unionArms(built.ir!, inner))).toBeDefined();
+  const innerFields = fieldTypes(built.ir!, shapeOf(built.ir!, innerRecord!));
+  expect(hasUndefinedArm(built.ir!, innerFields.get("name")!)).toBe(true);
+  expect(hasUndefinedArm(built.ir!, innerFields.get("token")!)).toBe(true);
+});
+
 test("a declared void field widens the implementation field it leaves undefined", async () => {
   const built = await build({
     "host.mjs": `/** @param {{ flag: string }} config */
@@ -535,4 +641,267 @@ console.log(open({ ready: true }))
     expect(hasUndefinedArm(built.ir!, fields.get("legacy")!), host).toBe(true);
     expect(hasUndefinedArm(built.ir!, fields.get("ready")!), host).toBe(false);
   }
+});
+
+test("a union arm that types a field any keeps what it widens inside that field", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ mode: string; options: { name: string } }} config */
+export const open = config => config.mode
+`,
+    "host.d.mts": `export declare const open: (
+  config: { mode: 'typed'; options: any } | { mode: 'other' }
+) => string;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ mode: 'typed', options: {} }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // The `other` arm leaves `options` out, so a caller may omit the field and
+  // it keeps the undefined arm. The `typed` arm accepts the field, typed
+  // `any`, so nothing inside its value is guaranteed and the record the
+  // implementation holds there widens too: dropping a field because the other
+  // arm does not name it would leave `options.name` required.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "options"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const options = fieldTypes(built.ir!, shape!).get("options")!;
+  expect(hasUndefinedArm(built.ir!, options)).toBe(true);
+  const nested = recordOfType(built.ir!, options);
+  expect(nested, JSON.stringify(unionArms(built.ir!, options))).toBeDefined();
+  expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, nested!).get("name")!)).toBe(true);
+});
+
+test("overloads that disagree about a field keep what the arm naming it widens", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ mode: string; options: { name: string } }} config */
+export function open(config) {
+  return config.mode
+}
+`,
+    "host.d.mts": `export declare function open(config: { mode: 'typed'; options: any }): string;
+export declare function open(config: { mode: 'other' }): string;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ mode: 'typed', options: {} }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // Only one overload names `options`, and it types it `any`, so the field is
+  // unguaranteed and everything the implementation holds inside it widens.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "options"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const options = fieldTypes(built.ir!, shape!).get("options")!;
+  expect(hasUndefinedArm(built.ir!, options)).toBe(true);
+  const nested = recordOfType(built.ir!, options);
+  expect(nested, JSON.stringify(unionArms(built.ir!, options))).toBeDefined();
+  expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, nested!).get("name")!)).toBe(true);
+});
+
+test("one export alias naming a field any keeps the widening for every alias", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ mode: string; options: { name: string } }} config */
+const take = config => config.mode
+export { take as open, take as alternate }
+`,
+    "host.d.mts": `export declare const open: (config: { mode: 'typed'; options: any }) => string;
+export declare const alternate: (config: { mode: 'other' }) => string;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ mode: 'typed', options: {} }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // The aliases share one function value, so the field stays unguaranteed for
+  // `alternate` and keeps widening the record for callers that supply it.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "options"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const options = fieldTypes(built.ir!, shape!).get("options")!;
+  expect(hasUndefinedArm(built.ir!, options)).toBe(true);
+  const nested = recordOfType(built.ir!, options);
+  expect(nested, JSON.stringify(unionArms(built.ir!, options))).toBeDefined();
+  expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, nested!).get("name")!)).toBe(true);
+});
+
+test("a recursive implementation record widens inside the field typed unknown", async () => {
+  const built = await build({
+    "host.mjs": `/**
+ * @typedef {object} Link
+ * @property {string} name
+ * @property {Link} [next]
+ */
+/** @param {Link} config */
+export const open = config => (config.next === undefined ? config.name : config.next.name)
+`,
+    "host.d.mts": `export declare const open: (config: { name: string; next: unknown }) => string;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ name: 'root', next: {} }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // `next` is typed `unknown`, so the record that field holds widens too: the
+  // record reaches itself, and the widening it needs under `next` is a
+  // different question from the one its outer frame asked even though both
+  // name the same layout. The walk therefore widens it instead of stopping at
+  // the layout's first occurrence, and the repeat names the widened layout
+  // already under construction.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "next"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const next = recordOfType(built.ir!, fieldTypes(built.ir!, shape!).get("next")!);
+  expect(
+    next,
+    JSON.stringify(unionArms(built.ir!, fieldTypes(built.ir!, shape!).get("next")!)),
+  ).toBeDefined();
+  // Depth one: the record under `next` widened its own fields.
+  expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, next!).get("name")!)).toBe(true);
+  // Depth two: `next.next` names the same widened layout, not the
+  // implementation's original one, so its fields stay widened too.
+  const nextNextType = fieldTypes(built.ir!, next!).get("next")!;
+  expect(hasUndefinedArm(built.ir!, nextNextType)).toBe(true);
+  const nextNext = recordOfType(built.ir!, nextNextType);
+  expect(nextNext, JSON.stringify(unionArms(built.ir!, nextNextType))).toBeDefined();
+  expect(nextNext!.id).toBe(next!.id);
+  expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, nextNext!).get("name")!)).toBe(true);
+  // Every level names that same widened layout rather than minting a fresh
+  // one, so traversal closes on the widened back-edge.
+  let depthType = nextNextType;
+  for (let depth = 2; depth <= 5; depth++) {
+    const record = recordOfType(built.ir!, depthType);
+    expect(record, `depth ${depth}`).toBeDefined();
+    expect(record!.id, `depth ${depth}`).toBe(next!.id);
+    expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, record!).get("name")!)).toBe(true);
+    depthType = fieldTypes(built.ir!, record!).get("next")!;
+  }
+});
+
+test("a CommonJS exports binding reaches the companion declaration", async () => {
+  const built = await build({
+    "host.cjs": `/** @param {{ ready: boolean; legacy: number }} config */
+function open(config) {
+  return config.ready
+}
+exports.open = open
+`,
+    "host.d.cts": `export declare function open(config: { ready: boolean }): boolean;
+`,
+    "main.mjs": `import { open } from './host.cjs'
+console.log(open({ ready: true }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // `exports.open = open` is how this module exports `open`; the declaration
+  // types that parameter, so `legacy` widens and `ready` keeps its type.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "legacy"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const fields = fieldTypes(built.ir!, shape!);
+  expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+});
+
+test("a CommonJS module.exports value reaches its export-equals declaration", async () => {
+  const built = await build({
+    "host.cjs": `/** @param {{ ready: boolean; legacy: number }} config */
+function open(config) {
+  return config.ready
+}
+module.exports = open
+`,
+    "host.d.cts": `declare function open(config: { ready: boolean }): boolean;
+export = open;
+`,
+    "main.mjs": `import open from './host.cjs'
+console.log(open({ ready: true }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // The value the importer receives is the module's own, which the
+  // declaration types with `export = open`, so the same widening applies.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "legacy"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, shape!).get("legacy")!)).toBe(true);
+});
+
+test("a CommonJS module.exports object names each function it exports", async () => {
+  const built = await build({
+    "host.cjs": `/** @param {{ ready: boolean; legacy: number }} config */
+function open(config) {
+  return config.ready
+}
+module.exports = { open }
+`,
+    "host.d.cts": `export declare function open(config: { ready: boolean }): boolean;
+`,
+    "main.mjs": `import { open } from './host.cjs'
+console.log(open({ ready: true }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "legacy"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, shape!).get("legacy")!)).toBe(true);
+});
+
+test("a CommonJS module.exports object method reaches the companion declaration", async () => {
+  const built = await build({
+    "host.cjs": `module.exports = {
+  /** @param {{ ready: boolean; legacy: number }} config */
+  open(config) {
+    return config.ready
+  },
+}
+`,
+    "host.d.cts": `export declare function open(config: { ready: boolean }): boolean;
+`,
+    "main.mjs": `import { open } from './host.cjs'
+console.log(open({ ready: true }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  // A method entry is the function value the object literal exports, so the
+  // declaration types its parameter: `legacy` widens, `ready` keeps its type.
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "legacy"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const fields = fieldTypes(built.ir!, shape!);
+  expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
 });

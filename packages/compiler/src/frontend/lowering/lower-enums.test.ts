@@ -166,3 +166,39 @@ export { Kind };
   });
   expect(JSON.stringify(mod)).not.toContain("undefRead");
 });
+
+test("a CommonJS declaration that assigns its export owns a nested enum", async () => {
+  // `export = proto` makes the namespace the module's whole export: the
+  // export table holds only the `export=` entry, not a binding named `proto`.
+  const mod = await lower({
+    "main.ts": `import proto from "./runtime.cjs";
+console.log(proto.Kind.FULL);
+`,
+    "runtime.cjs": `module.exports = { Kind: { FULL: 2 } };
+`,
+    "runtime.d.cts": `declare namespace proto {
+  enum Kind {
+    FULL = 2,
+  }
+}
+export = proto;
+`,
+  });
+  expect(JSON.stringify(mod)).not.toContain("undefRead");
+});
+
+test("a CommonJS declaration that assigns an enum as its export owns it", async () => {
+  const mod = await lower({
+    "main.ts": `import Kind from "./runtime.cjs";
+console.log(Kind.FULL);
+`,
+    "runtime.cjs": `module.exports = { FULL: 2, "2": "FULL" };
+`,
+    "runtime.d.cts": `declare enum Kind {
+  FULL = 2,
+}
+export = Kind;
+`,
+  });
+  expect(JSON.stringify(mod)).not.toContain("undefRead");
+});

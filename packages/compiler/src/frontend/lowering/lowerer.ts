@@ -9712,14 +9712,16 @@ export class Lowerer {
   /** True when `decl` is an enum the project declaration file declares as
    * part of an exported binding the compiled runtime sibling implements:
    * `export declare namespace proto { … enum Kind … }` in `runtime.d.mts`
-   * beside the `runtime.mjs` that exports `proto`, and `declare namespace
-   * listed { … enum Kind … }; export { listed }` alike. The enum object is
-   * the module's value only when the enum hangs off a binding the module
-   * exports as a value — a top-level `declare enum` the module does not
-   * export, a `declare global { … }` member, or a string-named ambient
-   * module is not, so its member reads keep Node's ReferenceError. Both the
-   * enum member/element lowering and the enum-object type lowering ask this
-   * one predicate. */
+   * beside the `runtime.mjs` that exports `proto`, `declare namespace
+   * listed { … enum Kind … }; export { listed }`, and `declare namespace
+   * proto { … enum Kind … }; export = proto` in `runtime.d.cts` beside the
+   * `runtime.cjs` that assigns the object alike. The enum object is the
+   * module's value only when the enum hangs off a binding the module exports
+   * as a value — a top-level `declare enum` the module does not export, a
+   * `declare global { … }` member, or a string-named ambient module is not,
+   * so its member reads keep Node's ReferenceError. Both the enum
+   * member/element lowering and the enum-object type lowering ask this one
+   * predicate. */
   enumTwinOwnedByModuleExport(decl: ts.EnumDeclaration): boolean {
     const file = ts.getSourceFileOfNode(decl);
     if (!file.isDeclarationFile) return false;
@@ -9736,23 +9738,38 @@ export class Lowerer {
    * (`export { listed }`) binds the name through an alias, so every export is
    * resolved to the declaration it names before the comparison. An export
    * that carries `type` (`export type { listed }`) names no value at run time
-   * and does not count. */
+   * and does not count. A CommonJS export assignment (`export = proto`) puts
+   * the module's whole export under the table's `export=` entry rather than
+   * under the binding's name, so that entry is resolved the same way. */
   private moduleExportsValue(file: ts.SourceFile, symbol: ts.Symbol): boolean {
     const moduleSymbol = this.checker.getSymbolAtLocation(file);
     if (moduleSymbol === undefined) return false;
     for (const exported of this.checker.getExportsOfModule(moduleSymbol)) {
       if (exportedByTypeOnlyDeclaration(exported)) continue;
-      let target = exported;
-      // Alias chains are bounded like any other syntactic walk; the checker
-      // refuses export cycles earlier, and this is the belt.
-      for (let hops = 0; hops < 32 && (target.flags & ts.SymbolFlags.Alias) !== 0; hops++) {
-        const next = this.checker.getAliasedSymbol(target);
-        if (next === target) break;
-        target = next;
-      }
-      if (target === symbol && (target.flags & ts.SymbolFlags.Value) !== 0) return true;
+      if (this.resolvesToValueSymbol(exported, symbol)) return true;
     }
-    return false;
+    const exportEquals = moduleSymbol
+      .getExports()
+      .get(ts.escapedSymbolName(ts.InternalSymbolName.ExportEquals));
+    if (exportEquals === undefined) return false;
+    return this.resolvesToValueSymbol(exportEquals, symbol);
+  }
+
+  /** Whether `exported`, an export-table entry that may be an alias, names
+   * `symbol` as a runtime value. An export assignment's target may itself be
+   * an alias, so the chain is followed to its declaration; a target that
+   * carries no value (`export = SomeInterface`) describes a type alone and
+   * does not count. */
+  private resolvesToValueSymbol(exported: ts.Symbol, symbol: ts.Symbol): boolean {
+    let target = exported;
+    // Alias chains are bounded like any other syntactic walk; the checker
+    // refuses export cycles earlier, and this is the belt.
+    for (let hops = 0; hops < 32 && (target.flags & ts.SymbolFlags.Alias) !== 0; hops++) {
+      const next = this.checker.getAliasedSymbol(target);
+      if (next === target) break;
+      target = next;
+    }
+    return target === symbol && (target.flags & ts.SymbolFlags.Value) !== 0;
   }
 
   /** The program file implementing a project declaration (`lib.d.ts` →

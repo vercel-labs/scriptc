@@ -228,11 +228,7 @@ export class LlWalkers {
     if (existing) return existing;
     const name = this.host.contentSymbol("sc_jw_", variant);
     this.jsonWriters.set(variant, name);
-    this.host.journalAllocated?.(
-      name,
-      "walkers.jsonWriteHelper",
-      noSource ? [t, true] : [t],
-    );
+    this.host.journalAllocated?.(name, "walkers.jsonWriteHelper", noSource ? [t, true] : [t]);
     const B = new BlockBuilder();
     switch (t.kind) {
       case "f64":
@@ -836,16 +832,13 @@ export class LlWalkers {
   ): void {
     const held = isRefCounted(t) && this.serializationMayCallUserCode(t);
     if (held) B.line(`call ptr ${retainSym(this.host, t)}(ptr ${v})`);
-    B.line(`call void @${this.jsonWriteHelper(t, noSource)}(ptr %b, ${this.valTy(t)} ${v}) ; ${comment}`);
+    B.line(
+      `call void @${this.jsonWriteHelper(t, noSource)}(ptr %b, ${this.valTy(t)} ${v}) ; ${comment}`,
+    );
     if (held) B.line(`call void ${releaseSym(this.host, t)}(ptr ${v})`);
   }
 
-  private emitArrayWriter(
-    B: BlockBuilder,
-    elem: IrType,
-    cyclic: boolean,
-    noSource: boolean,
-  ): void {
+  private emitArrayWriter(B: BlockBuilder, elem: IrType, cyclic: boolean, noSource: boolean): void {
     const host = this.host;
     const w = this.jsonWriteHelper(elem, noSource);
     host.declare(`declare double @scr_arr_len(ptr)`);

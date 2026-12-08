@@ -11268,6 +11268,32 @@ static bool scr_child_dyn_matches(ScrClosure *cb, void *fire, const ScrDyn *fn) 
   return matches;
 }
 
+/* Drops the channel's 'message' listeners (removeAllListeners' named and
+ * no-argument forms). Node's ChildProcess keeps these in the channel's own
+ * registry, not the four lifecycle lists, so clearing the lifecycle lists
+ * alone would leave every IPC callback — and the request data it captured —
+ * registered on a persistent worker. */
+static void scr_ipc_clear_messages(ScrIpc *ipc) {
+  if (!ipc || ipc->n_message == 0) {
+    if (ipc) scr_ipc_listener_balance(ipc);
+    return;
+  }
+  for (size_t i = 0; i < ipc->n_message; i++) scr_closure_release(ipc->message_ls[i].cb);
+  ipc->n_message = 0;
+  scr_ipc_listener_balance(ipc);
+}
+
+/* Drops the channel's 'disconnect' listeners, the same two forms. */
+static void scr_ipc_clear_disconnect(ScrIpc *ipc) {
+  if (!ipc || ipc->n_disconnect == 0) {
+    if (ipc) scr_ipc_listener_balance(ipc);
+    return;
+  }
+  for (size_t i = 0; i < ipc->n_disconnect; i++) scr_closure_release(ipc->disconnect_ls[i].cb);
+  ipc->n_disconnect = 0;
+  scr_ipc_listener_balance(ipc);
+}
+
 /* Drops one lifecycle list's listeners (removeAllListeners' named form and
  * its all-events form): spawn entries are bare closures, the others carry
  * their typed invoke alongside. */
@@ -11389,12 +11415,18 @@ static ScrDyn *scr_child_dyn_invoke(
       scr_child_dyn_clear(child, 2);
       scr_child_dyn_clear(child, 3);
       scr_child_dyn_clear(child, 4);
+      /* Node's ChildProcess extends EventEmitter: its channel-backed
+       * 'message' and 'disconnect' events are removed by the same call. */
+      scr_ipc_clear_messages(child->ipc);
+      scr_ipc_clear_disconnect(child->ipc);
     } else if (event->kind == SCR_DYN_STR) {
       const ScrStr *name = event->v.str;
       if (name->len == 5 && !memcmp(name->data, "spawn", 5)) scr_child_dyn_clear(child, 1);
       else if (name->len == 4 && !memcmp(name->data, "exit", 4)) scr_child_dyn_clear(child, 2);
       else if (name->len == 5 && !memcmp(name->data, "close", 5)) scr_child_dyn_clear(child, 3);
       else if (name->len == 5 && !memcmp(name->data, "error", 5)) scr_child_dyn_clear(child, 4);
+      else if (name->len == 7 && !memcmp(name->data, "message", 7)) scr_ipc_clear_messages(child->ipc);
+      else if (name->len == 10 && !memcmp(name->data, "disconnect", 10)) scr_ipc_clear_disconnect(child->ipc);
     }
     return scr_dyn_retain(self);
   }

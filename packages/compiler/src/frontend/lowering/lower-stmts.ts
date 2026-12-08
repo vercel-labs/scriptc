@@ -13923,26 +13923,34 @@ function firstAssignReadsWithDefault(target: ts.ObjectLiteralExpression): boolea
   );
 }
 
+/** Parentheses and the type-only wrappers are not part of the emitted
+ * JavaScript expression V8 prints. */
+function withoutTypeWrappers(e: ts.Expression): ts.Expression {
+  let x = e;
+  while (
+    ts.isParenthesizedExpression(x) ||
+    ts.isAsExpression(x) ||
+    ts.isSatisfiesExpression(x) ||
+    ts.isTypeAssertion(x) ||
+    ts.isNonNullExpression(x)
+  ) {
+    x = x.expression;
+  }
+  return x;
+}
+
 /** V8's spelling of a destructuring RHS in its TypeError message
  * ("Cannot destructure 'a' as it is undefined.") — plain identifiers
  * spell their name (parens unwrap), `this`, property chains and
  * identifier or numeric element reads spell their source, awaited and
  * yielded values spell "(intermediate value)", and calls append an
- * ellipsis to a supported callee spelling. Other CallPrinter forms keep
- * a fence. */
+ * ellipsis to a supported callee spelling, with a function or arrow
+ * literal callee reading as "(intermediate value)". Other CallPrinter
+ * forms keep a fence. */
 function destrSpellingOf(rhs: ts.Expression): string | null {
-  let e = rhs;
   // Parentheses and the type-only wrappers are not part of the emitted
   // JavaScript expression V8 prints.
-  while (
-    ts.isParenthesizedExpression(e) ||
-    ts.isAsExpression(e) ||
-    ts.isSatisfiesExpression(e) ||
-    ts.isTypeAssertion(e) ||
-    ts.isNonNullExpression(e)
-  ) {
-    e = e.expression;
-  }
+  const e = withoutTypeWrappers(rhs);
   if (ts.isIdentifier(e)) return e.text;
   if (e.kind === ts.SyntaxKind.ThisKeyword) return "this";
   // V8 prints an awaited or yielded operand as "(intermediate value)".
@@ -13969,10 +13977,23 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
     return null;
   }
   if (ts.isCallExpression(e) && !e.questionDotToken) {
+    // A call whose callee is a function or arrow literal reads as V8's
+    // placeholder for an expression with no source spelling of its own
+    // ("(intermediate value)(...)"), which is what an inline IIFE
+    // destructuring source gets in Node.
     const callee = destrSpellingOf(e.expression);
-    return callee === null ? null : `${callee}(...)`;
+    if (callee !== null) return `${callee}(...)`;
+    return intermediateValueCallee(e.expression) ? "(intermediate value)(...)" : null;
   }
   return null;
+}
+
+/** True for a callee V8's CallPrinter renders as the intermediate-value
+ * placeholder instead of reading source text: a function or arrow
+ * literal. */
+function intermediateValueCallee(e: ts.Expression): boolean {
+  const callee = withoutTypeWrappers(e);
+  return ts.isFunctionExpression(callee) || ts.isArrowFunction(callee);
 }
 
 /** True when an expression is a `null` literal once parentheses and the
@@ -13980,17 +14001,7 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
  * TypeErrors name without a spelling ("Cannot destructure property 'a'
  * of 'null' as it is null."). */
 function isNullLiteralSource(e: ts.Expression): boolean {
-  let x = e;
-  while (
-    ts.isParenthesizedExpression(x) ||
-    ts.isAsExpression(x) ||
-    ts.isSatisfiesExpression(x) ||
-    ts.isTypeAssertion(x) ||
-    ts.isNonNullExpression(x)
-  ) {
-    x = x.expression;
-  }
-  return x.kind === ts.SyntaxKind.NullKeyword;
+  return withoutTypeWrappers(e).kind === ts.SyntaxKind.NullKeyword;
 }
 
 /** Destructuring ASSIGNMENT (existing bindings — the declaration twin is
@@ -14159,14 +14170,18 @@ function destructuringAssignInto(
           "destructuring assignment from a checked-dynamic source whose expression spelling is unsupported (use a variable, ordinary property chain, or ordinary call)",
         );
       }
+      // The first property V8 names in the message follows the assignment
+      // path's key rule, spelled the same way the declaration path spells
+      // it: an identifier, string or numeric first key (canonical
+      // ToPropertyKey form) names itself, while a computed first key, a
+      // rest element or an empty pattern takes the bare source-only form.
       let firstProp: string | undefined;
       const p0 = target.properties.nodes[0];
       if (p0 !== undefined) {
-        if (ts.isShorthandPropertyAssignment(p0)) firstProp = (p0.name as ts.Identifier).text;
-        else if (ts.isPropertyAssignment(p0)) {
-          const n = p0.name;
-          if (ts.isIdentifier(n)) firstProp = n.text;
-          // computed first keys take V8's bare (source-only) message form
+        if (ts.isShorthandPropertyAssignment(p0)) {
+          firstProp = patternKeyNameOf(lowerer, p0.name) ?? undefined;
+        } else if (ts.isPropertyAssignment(p0) && !ts.isComputedPropertyName(p0.name)) {
+          firstProp = patternKeyNameOf(lowerer, p0.name) ?? undefined;
         }
       }
       out.push({

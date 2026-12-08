@@ -43,6 +43,63 @@ e.on("x", () => console.log("x fired"));
 e.emit("x");
 `;
 
+/** The LOCAL_ESCAPING shape for `once`: Node's once registers through
+ * `this.on`, so a base-typed `once` lowered before the function-local
+ * class's body would register past its `on` override. */
+const ONCE_ESCAPING = `
+import { EventEmitter } from "node:events";
+function make(): EventEmitter {
+  class Local extends EventEmitter {
+    on(event: string, listener: () => void): this {
+      console.log("override ran");
+      return super.on(event, listener);
+    }
+  }
+  return new Local();
+}
+const e = make();
+e.once("x", () => console.log("x fired"));
+e.emit("x");
+`;
+
+/** The same shape for `events.once`: Node registers through the emitter's
+ * own `on()` (eventTargetAgnosticAddListener), so a base-typed call lowered
+ * before the function-local class's body registers past its override. */
+const EVENTS_ONCE_ESCAPING = `
+import * as events from "node:events";
+function make(): events.EventEmitter {
+  class Local extends events.EventEmitter {
+    on(event: string, listener: () => void): this {
+      console.log("override ran");
+      return super.on(event, listener);
+    }
+  }
+  return new Local();
+}
+const e = make();
+void events.once(e, "x");
+e.emit("x");
+`;
+
+/** The same shape for `events.on`: Node registers through the emitter's own
+ * `on()`, so a base-typed call lowered before the function-local class's
+ * body registers past its override. */
+const EVENTS_ON_ESCAPING = `
+import * as events from "node:events";
+function make(): events.EventEmitter {
+  class Local extends events.EventEmitter {
+    on(event: string, listener: () => void): this {
+      console.log("override ran");
+      return super.on(event, listener);
+    }
+  }
+  return new Local();
+}
+const e = make();
+void events.on(e, "x");
+e.emit("x");
+`;
+
 /** A stored method value: the read has to answer the function the override
  * replaces, which a compiled class keeps as a registration slot. */
 const STORED_METHOD_VALUE = `
@@ -164,6 +221,42 @@ test("a base-typed registration above a function-local on override is refused by
   const codes = result.diagnostics.map((d) => d.code);
   expect(codes).not.toContain("SC9001");
   const refused = result.diagnostics.find((d) => d.code === "SC1090");
+  expect(refused?.message).toContain("'Local'");
+  expect(refused?.message).toContain("function-local class");
+});
+
+test("a base-typed once above a function-local on override is refused by name", async () => {
+  const { result } = await compileIr(ONCE_ESCAPING);
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  const codes = result.diagnostics.map((d) => d.code);
+  expect(codes).not.toContain("SC9001");
+  const refused = result.diagnostics.find((d) => d.code === "SC1090");
+  expect(refused?.message).toContain("'once'");
+  expect(refused?.message).toContain("'Local'");
+  expect(refused?.message).toContain("function-local class");
+});
+
+test("a base-typed events.once above a function-local on override is refused by name", async () => {
+  const { result } = await compileIr(EVENTS_ONCE_ESCAPING);
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  const codes = result.diagnostics.map((d) => d.code);
+  expect(codes).not.toContain("SC9001");
+  const refused = result.diagnostics.find((d) => d.code === "SC1090");
+  expect(refused?.message).toContain("events.once");
+  expect(refused?.message).toContain("'Local'");
+  expect(refused?.message).toContain("function-local class");
+});
+
+test("a base-typed events.on above a function-local on override is refused by name", async () => {
+  const { result } = await compileIr(EVENTS_ON_ESCAPING);
+  expect(result.ok).toBe(false);
+  if (result.ok) return;
+  const codes = result.diagnostics.map((d) => d.code);
+  expect(codes).not.toContain("SC9001");
+  const refused = result.diagnostics.find((d) => d.code === "SC1090");
+  expect(refused?.message).toContain("events.on");
   expect(refused?.message).toContain("'Local'");
   expect(refused?.message).toContain("function-local class");
 });

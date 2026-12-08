@@ -1974,6 +1974,22 @@ export function lowerEmitterMethodCall(
           "Node's once registers through this.on, so the override would have to receive the runtime's one-shot wrapper; register with on() in the override or from a class that does not override on",
         );
       }
+      // A function-local class's `on` override is in no class table until its
+      // own body lowers, and Node's once registers through `this.on`, so a
+      // site typed above the class that lowers first would register past the
+      // override — silently, where Node runs it — and nothing revisits a
+      // lowered site. The site is refused by name, as the `on` registration
+      // fence is.
+      const local = pendingLocalOnOverrideBelow(lowerer, info);
+      if (local !== null) {
+        const localName = local.name?.text ?? "a function-local class";
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          `registering 'once' through a receiver typed '${info.def.jsName || info.def.name.replace(/^%/, "")}' while the function-local class '${localName}' below it overrides 'on' (Node's once registers through this.on, and the class's own body has not lowered yet, so this registration would register past the override)`,
+          "declare the class at module scope, or register the listener on the local class's own value",
+        );
+      }
     }
     // A function-local class's `on` override is in no class table until its
     // own body lowers. A registration site typed above the class that lowers
@@ -4147,6 +4163,22 @@ export function lowerEventsOnce(lowerer: Lowerer, call: ts.CallExpression, loc: 
         `Node's events.once registers through the emitter's on()/once(), which '${ov.def.jsName || ov.def.name}' overrides; await the event from a class that does not override on`,
       );
     }
+    // A function-local class's `on` override is in no class table until its
+    // own body lowers, and Node's events.once registers through the
+    // emitter's own on() (eventTargetAgnosticAddListener), so a site typed
+    // above the class that lowers first would register past the override —
+    // silently, where Node runs it. The site is refused by name, as the `on`
+    // registration fence is.
+    const local = pendingLocalOnOverrideBelow(lowerer, info);
+    if (local !== null) {
+      const localName = local.name?.text ?? "a function-local class";
+      lowerer.unsupported(
+        "SC1090",
+        args[0]!,
+        `'events.once' over a receiver typed '${info.def.jsName || info.def.name.replace(/^%/, "")}' while the function-local class '${localName}' below it overrides 'on' (Node's events.once registers through the emitter's on(), and the class's own body has not lowered yet, so this registration would register past the override)`,
+        "declare the class at module scope, or await the event from the local class's own value",
+      );
+    }
   }
   if (!emitterRooted(lowerer, info)) {
     if (nodeStreamInterfaceSide(lowerer, lowerer.typeOf(args[0]!)) !== null) {
@@ -4310,6 +4342,22 @@ export function lowerEventsOn(lowerer: Lowerer, call: ts.CallExpression, loc: Sr
         `events.on over an emitter whose class overrides on`,
         args[0]!,
         `Node's events.on registers through the emitter's on(), which '${ov.def.jsName || ov.def.name}' overrides; register from a class that does not override on`,
+      );
+    }
+    // A function-local class's `on` override is in no class table until its
+    // own body lowers, and Node's events.on registers through the emitter's
+    // own on() (eventTargetAgnosticAddListener), so a site typed above the
+    // class that lowers first would register past the override — silently,
+    // where Node runs it. The site is refused by name, as the `on`
+    // registration fence is.
+    const local = pendingLocalOnOverrideBelow(lowerer, info);
+    if (local !== null) {
+      const localName = local.name?.text ?? "a function-local class";
+      lowerer.unsupported(
+        "SC1090",
+        args[0]!,
+        `'events.on' over a receiver typed '${info.def.jsName || info.def.name.replace(/^%/, "")}' while the function-local class '${localName}' below it overrides 'on' (Node's events.on registers through the emitter's on(), and the class's own body has not lowered yet, so this registration would register past the override)`,
+        "declare the class at module scope, or register the listener on the local class's own value",
       );
     }
   }

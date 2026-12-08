@@ -741,8 +741,11 @@ static bool scr_assert_dyn_same_value(const ScrDyn *a, const ScrDyn *b) {
 
 /* Node's strict deep equality over two dyn values: kind-wise — Object.is
  * numbers, byte-equal strings, units by kind, per-element arrays,
- * key-set-plus-values objects (dyn keys are unique, so equal lengths and
- * an a⊆b value walk prove the bijection), brand-aware bytes (the buffer
+ * key-set-plus-values objects (dyn keys are unique, both enumerable key lists
+ * are snapshotted before any getter runs, the lists' shared ordered prefix
+ * compares through live reads on both sides, and every remaining expected key
+ * must still be an own enumerable actual property with a live expected read),
+ * brand-aware bytes (the buffer
  * flavor bit IS the Buffer-vs-Uint8Array prototype Node compares first),
  * reference identity for functions (boxed closure). Plain recursion:
  * JSON-origin dyn values are trees; a keyed-write cycle (h.self = h) has no
@@ -795,40 +798,9 @@ static ScrDyn *scr_assert_own_value(const ScrDyn *owner, ScrDynProp ent) {
   return value;
 }
 
-/* Compares own property `ea` of `a` with own property `eb` of `b` through
- * `eq`, the comparison the walk is running. A getter that throws leaves
- * its exception pending and the answer false: every assertion returns
- * without a verdict while an exception is pending. */
-static bool scr_assert_own_pair(const ScrDyn *a, ScrDynProp ea, const ScrDyn *b, ScrDynProp eb,
-                                bool (*eq)(const ScrDyn *, const ScrDyn *)) {
-  if (!ea.accessor && !eb.accessor) return eq(ea.value, eb.value);
-  if (scr_exc_pending()) return false;
-  /* When `a`'s accessor runs, its getter can delete or replace the
-   * counterpart entry on `b`, releasing both the entry storage `eb` points
-   * into and the value it names. Node reads val2[key] after val1[key], so
-   * the key bytes are copied before the getter runs and the counterpart is
-   * READ AGAIN afterwards — a normal property read, so a deleted own
-   * property still answers what the prototype chain holds for the key, as
-   * Node's read does. */
-  const bool a_runs_user = ea.accessor && ea.getter != NULL;
-  ScrStr *key = a_runs_user ? scr_str_new(eb.key, eb.key_len) : NULL;
-  ScrDyn *va = scr_assert_own_value(a, ea);
-  ScrDyn *vb = NULL;
-  if (va != NULL) {
-    vb = key != NULL ? scr_dyn_obj_read(b, key->data, key->len) : scr_assert_own_value(b, eb);
-  }
-  bool same = va && vb && eq(va, vb);
-  scr_dyn_release(va);
-  scr_dyn_release(vb);
-  scr_str_release(key);
-  return same;
-}
-
 static bool scr_assert_dyn_deep_eq(const ScrDyn *a, const ScrDyn *b);
 static bool scr_assert_loose_eq(const ScrDyn *a, const ScrDyn *b);
 static bool scr_assert_loose_counted(ScrDynProp ent);
-static bool scr_assert_own_entries(const ScrDyn *a, const ScrDyn *b, ScrDynProp eb,
-                                   bool (*eq)(const ScrDyn *, const ScrDyn *));
 
 /* ── Node's array arm ──────────────────────────────────────────────────
  * comparisons.js walks an array pair in two passes: the expected side's own
@@ -1012,6 +984,129 @@ static void scr_assert_key_list_release(ScrAssertKeyList *list) {
   list->len = 0;
 }
 
+/* Key predicates for the snapshot below: Object.keys lists an own enumerable
+ * string property; the loose walk leaves the runtime's private %error marker
+ * out, and an array's named keys leave its canonical index keys to the element
+ * walk. */
+static bool scr_assert_object_key_counted(ScrDynProp ent) { return ent.enumerable; }
+
+static bool scr_assert_named_key_counted(ScrDynProp ent) {
+  return scr_assert_loose_counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len);
+}
+
+/* The length of Object.keys over the counted own properties. The lists are
+ * read before any getter runs; a caller that only needs the count (Node's
+ * up-front key-count test) pays no key copies. */
+static size_t scr_assert_obj_key_count(const ScrDyn *obj, bool (*counted)(ScrDynProp)) {
+  size_t count = 0;
+  for (size_t i = 0; obj != NULL && i < scr_dyn_obj_count(obj); i++)
+    count += counted(scr_dyn_obj_prop_at(obj, i));
+  return count;
+}
+
+/* Copies one counted own property's key into the snapshot. */
+static void scr_assert_key_list_append(ScrAssertKey *items, size_t *n, ScrDynProp ent) {
+  char *name = malloc(ent.key_len + 1);
+  if (name == NULL) scr_assert_oom();
+  memcpy(name, ent.key, ent.key_len);
+  name[ent.key_len] = '\0';
+  items[*n].is_index = false;
+  items[*n].index = 0;
+  items[*n].name = name;
+  items[*n].name_len = ent.key_len;
+  (*n)++;
+}
+
+static int scr_assert_key_index_order(const void *x, const void *y) {
+  size_t a = 0, b = 0;
+  scr_assert_arr_index_value(((const ScrAssertKey *)x)->name,
+                             ((const ScrAssertKey *)x)->name_len, &a);
+  scr_assert_arr_index_value(((const ScrAssertKey *)y)->name,
+                             ((const ScrAssertKey *)y)->name_len, &b);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/* Object.keys(obj) over an ordinary object's property table: its enumerable
+ * own keys, `counted` selecting the walk's key set. The order is Object.keys'
+ * — canonical index keys ascending, then the rest in table order — because
+ * Node's ordered key-prefix comparison compares the two lists by position.
+ * Every key's bytes are copied into owned storage, because a getter the
+ * comparison runs can delete the property, reallocate the table, or replace
+ * the object the borrowed key pointed into. `obj` may be NULL (an array with
+ * no named-property table). Enumerating the stored entries costs the table,
+ * never a logical length. */
+static void scr_assert_obj_key_list_snapshot(ScrAssertKeyList *list, const ScrDyn *obj,
+                                             bool (*counted)(ScrDynProp)) {
+  list->items = NULL;
+  list->len = 0;
+  size_t count = scr_assert_obj_key_count(obj, counted);
+  if (count == 0) return;
+  ScrAssertKey *items = malloc(count * sizeof *items);
+  if (items == NULL) scr_assert_oom();
+  size_t n = 0;
+  for (size_t i = 0; obj != NULL && i < scr_dyn_obj_count(obj); i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(obj, i);
+    if (counted(ent) && scr_assert_arr_index_key(ent.key, ent.key_len))
+      scr_assert_key_list_append(items, &n, ent);
+  }
+  qsort(items, n, sizeof *items, scr_assert_key_index_order);
+  for (size_t i = 0; obj != NULL && i < scr_dyn_obj_count(obj); i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(obj, i);
+    if (counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len))
+      scr_assert_key_list_append(items, &n, ent);
+  }
+  list->items = items;
+  list->len = n;
+}
+
+/* Whether two snapshotted keys name the same key. */
+static bool scr_assert_key_same(const ScrAssertKey *a, const ScrAssertKey *b) {
+  if (a->is_index != b->is_index) return false;
+  if (a->is_index) return a->index == b->index;
+  return a->name_len == b->name_len && memcmp(a->name, b->name, a->name_len) == 0;
+}
+
+static ScrDyn *scr_assert_arr_key_read(const ScrDyn *arr, const ScrAssertKey *key);
+
+/* Node's ordered key-prefix comparison: both lists name the same key at the
+ * same position, so the pair is compared through live reads on BOTH sides —
+ * `a[key]`, then `b[key]`. A getter that ran for an earlier key may have
+ * deleted this key or replaced its value on either side; the read sees that,
+ * including a deleted own property resolving through the prototype chain. */
+static bool scr_assert_ordered_key_pair(const ScrDyn *a, const ScrDyn *b,
+                                        const ScrAssertKey *key,
+                                        bool (*eq)(const ScrDyn *, const ScrDyn *)) {
+  if (a == NULL || b == NULL) return false;
+  ScrDyn *va = scr_assert_arr_key_read(a, key);
+  ScrDyn *vb = va != NULL ? scr_assert_arr_key_read(b, key) : NULL;
+  bool same = va != NULL && vb != NULL && eq(va, vb);
+  scr_dyn_release(va);
+  scr_dyn_release(vb);
+  return same;
+}
+
+/* Node's unordered key comparison: when the key's turn comes the actual side
+ * must still hold it as an own enumerable property (Node reads that
+ * descriptor), while the expected side is a live read, so a key an earlier
+ * getter deleted still answers its inherited or undefined value. The actual
+ * accessor, if any, runs as the value read. */
+static bool scr_assert_unordered_key_pair(const ScrDyn *a, const ScrDyn *b,
+                                          const ScrAssertKey *key,
+                                          bool (*counted)(ScrDynProp),
+                                          bool (*eq)(const ScrDyn *, const ScrDyn *)) {
+  if (a == NULL || b == NULL || key->is_index) return false;
+  size_t i = scr_dyn_obj_index_of(a, key->name, key->name_len);
+  if (i == SIZE_MAX) return false;
+  ScrDynProp ea = scr_dyn_obj_prop_at(a, i);
+  if (!counted(ea)) return false;
+  ScrDyn *va = scr_assert_own_value(a, ea);
+  ScrDyn *vb = va != NULL ? scr_dyn_obj_read(b, key->name, key->name_len) : NULL;
+  bool same = va != NULL && vb != NULL && eq(va, vb);
+  scr_dyn_release(va);
+  scr_dyn_release(vb);
+  return same;
+}
+
 /* Object.keys(arr) as it stands now: own index keys ascending, then the
  * enumerable named properties in table order, every named key's bytes copied
  * so no later getter can invalidate them. Both storages are walked once: the
@@ -1067,27 +1162,26 @@ static ScrDyn *scr_assert_arr_key_read(const ScrDyn *arr, const ScrAssertKey *ke
   return scr_dyn_obj_read(arr, key->name, key->name_len);
 }
 
-/* Node's objEquiv named-key pass over an array pair: the expected side's own
- * enumerable named keys, in its order, each being an enumerable own property
- * of the actual side with a value `eq` accepts. */
+/* Node's keyCheck named-key pass over an array pair: the expected side's own
+ * enumerable named keys are snapshotted before any getter runs, and the
+ * actual side must hold the same NUMBER of them (Node compares counts, so the
+ * test costs no actual-side key copies). Each expected key then matches an own
+ * enumerable actual property, with a live expected-side read: a getter that
+ * deletes a later named key cannot end the walk before that key is visited,
+ * and the deleted key reads as the expected array answers it now. */
 static bool scr_assert_array_named_keys(const ScrDyn *pa, const ScrDyn *pb,
                                         bool (*eq)(const ScrDyn *, const ScrDyn *)) {
-  size_t na = 0, nb = 0;
-  for (size_t i = 0; pa != NULL && i < scr_dyn_obj_count(pa); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(pa, i);
-    na += scr_assert_loose_counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len);
-  }
-  for (size_t i = 0; pb != NULL && i < scr_dyn_obj_count(pb); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(pb, i);
-    nb += scr_assert_loose_counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len);
-  }
-  if (na != nb) return false;
-  for (size_t i = 0; pb != NULL && i < scr_dyn_obj_count(pb); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(pb, i);
-    if (!scr_assert_loose_counted(ent) || scr_assert_arr_index_key(ent.key, ent.key_len)) continue;
-    if (pa == NULL || !scr_assert_own_entries(pa, pb, ent, eq)) return false;
-  }
-  return true;
+  size_t expected = scr_assert_obj_key_count(pb, scr_assert_named_key_counted);
+  if (expected != scr_assert_obj_key_count(pa, scr_assert_named_key_counted)) return false;
+  if (expected == 0) return true;
+  ScrAssertKeyList keys_b;
+  scr_assert_obj_key_list_snapshot(&keys_b, pb, scr_assert_named_key_counted);
+  bool same = keys_b.len == expected;
+  for (size_t i = 0; same && i < keys_b.len; i++)
+    same = scr_assert_unordered_key_pair(pa, pb, &keys_b.items[i],
+                                         scr_assert_named_key_counted, eq);
+  scr_assert_key_list_release(&keys_b);
+  return same;
 }
 
 /* Node's sparseArrayEquiv(a, b, mode, memos, i): once the expected side has
@@ -1260,20 +1354,33 @@ static bool scr_assert_dyn_deep_eq_body(const ScrDyn *a, const ScrDyn *b) {
         return false;
       }
       /* Node compares the enumerable own properties: a non-enumerable one
-       * (a class view's accessor-backed members among them) takes no part. */
-      size_t na = 0, nb = 0;
-      for (size_t i = 0; i < scr_dyn_obj_count(a); i++) na += scr_dyn_obj_prop_at(a, i).enumerable;
-      for (size_t i = 0; i < scr_dyn_obj_count(b); i++) nb += scr_dyn_obj_prop_at(b, i).enumerable;
-      if (na != nb) return false;
-      for (size_t i = 0; i < scr_dyn_obj_count(a); i++) {
-        ScrDynProp ent = scr_dyn_obj_prop_at(a, i);
-        if (!ent.enumerable) continue;
-        size_t j = scr_dyn_obj_index_of(b, ent.key, ent.key_len);
-        if (j == SIZE_MAX) return false;
-        ScrDynProp other = scr_dyn_obj_prop_at(b, j);
-        if (!other.enumerable || !scr_assert_own_pair(a, ent, b, other, scr_assert_dyn_deep_eq)) return false;
+       * (a class view's accessor-backed members among them) takes no part.
+       * Both Object.keys lists are snapshotted before any getter runs, and
+       * their counts must match. The keys the lists share at the same
+       * position (Node's ordered prefix) compare through live reads on both
+       * sides; from the first differing key each expected key must still be
+       * an own enumerable property of the actual side, and its expected value
+       * is a live read. */
+      size_t count_a = scr_assert_obj_key_count(a, scr_assert_object_key_counted);
+      size_t count_b = scr_assert_obj_key_count(b, scr_assert_object_key_counted);
+      if (count_a != count_b) return false;
+      if (count_b == 0) return true;
+      ScrAssertKeyList keys_a, keys_b;
+      scr_assert_obj_key_list_snapshot(&keys_a, a, scr_assert_object_key_counted);
+      scr_assert_obj_key_list_snapshot(&keys_b, b, scr_assert_object_key_counted);
+      bool same = true;
+      size_t i = 0;
+      for (; same && i < keys_b.len && i < keys_a.len; i++) {
+        if (!scr_assert_key_same(&keys_a.items[i], &keys_b.items[i])) break;
+        same = scr_assert_ordered_key_pair(a, b, &keys_b.items[i], scr_assert_dyn_deep_eq);
       }
-      return true;
+      for (; same && i < keys_b.len; i++)
+        same = scr_assert_unordered_key_pair(a, b, &keys_b.items[i],
+                                             scr_assert_object_key_counted,
+                                             scr_assert_dyn_deep_eq);
+      scr_assert_key_list_release(&keys_a);
+      scr_assert_key_list_release(&keys_b);
+      return same;
     }
 
     case SCR_DYN_TYPED_REF:
@@ -1338,28 +1445,30 @@ static bool scr_assert_loose_counted(ScrDynProp ent) {
   return ent.enumerable && !(ent.key_len == 6 && memcmp(ent.key, "%error", 6) == 0);
 }
 
-/* Whether `a` has enumerable own property `eb` of `b` with a value `eq`
- * accepts (scr_assert_own_pair). */
-static bool scr_assert_own_entries(const ScrDyn *a, const ScrDyn *b, ScrDynProp eb,
-                                   bool (*eq)(const ScrDyn *, const ScrDyn *)) {
-  size_t i = scr_dyn_obj_index_of(a, eb.key, eb.key_len);
-  if (i == SIZE_MAX) return false;
-  ScrDynProp ea = scr_dyn_obj_prop_at(a, i);
-  return ea.enumerable && scr_assert_own_pair(a, ea, b, eb, eq);
-}
-
-/* keyCheck and objEquiv over two objects' enumerable own keys. */
+/* Node's keyCheck and objEquiv over two objects' enumerable own keys under
+ * the loose walk: the same snapshotted lists, count test, ordered live-read
+ * prefix and unordered own-descriptor remainder as the strict pass, with
+ * `scr_assert_loose_eq` as the comparison. */
 static bool scr_assert_loose_keys(const ScrDyn *a, const ScrDyn *b) {
-  size_t na = 0, nb = 0;
-  for (size_t i = 0; i < scr_dyn_obj_count(a); i++) na += scr_assert_loose_counted(scr_dyn_obj_prop_at(a, i));
-  for (size_t i = 0; i < scr_dyn_obj_count(b); i++) nb += scr_assert_loose_counted(scr_dyn_obj_prop_at(b, i));
-  if (na != nb) return false;
-  for (size_t i = 0; i < scr_dyn_obj_count(b); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(b, i);
-    if (!scr_assert_loose_counted(ent)) continue;
-    if (!scr_assert_own_entries(a, b, ent, scr_assert_loose_eq)) return false;
+  size_t count_a = scr_assert_obj_key_count(a, scr_assert_loose_counted);
+  size_t count_b = scr_assert_obj_key_count(b, scr_assert_loose_counted);
+  if (count_a != count_b) return false;
+  if (count_b == 0) return true;
+  ScrAssertKeyList keys_a, keys_b;
+  scr_assert_obj_key_list_snapshot(&keys_a, a, scr_assert_loose_counted);
+  scr_assert_obj_key_list_snapshot(&keys_b, b, scr_assert_loose_counted);
+  bool same = true;
+  size_t i = 0;
+  for (; same && i < keys_b.len && i < keys_a.len; i++) {
+    if (!scr_assert_key_same(&keys_a.items[i], &keys_b.items[i])) break;
+    same = scr_assert_ordered_key_pair(a, b, &keys_b.items[i], scr_assert_loose_eq);
   }
-  return true;
+  for (; same && i < keys_b.len; i++)
+    same = scr_assert_unordered_key_pair(a, b, &keys_b.items[i],
+                                         scr_assert_loose_counted, scr_assert_loose_eq);
+  scr_assert_key_list_release(&keys_a);
+  scr_assert_key_list_release(&keys_b);
+  return same;
 }
 
 /* An error property read through the prototype chain; undefined when
@@ -2763,14 +2872,22 @@ static ScrStr *scr_assert_dyn_eq_message(ScrDyn *a, ScrDyn *b, bool deep,
 
 static bool scr_assert_partial_eq(const ScrDyn *a, const ScrDyn *b);
 
-/* objEquiv over the expected side's enumerable own keys. */
+/* objEquiv in kPartial mode over the expected side's enumerable own keys,
+ * snapshotted before any getter runs. kPartial takes no actual-side key list,
+ * so there is no ordered prefix and no count test: every expected key is an
+ * unordered match against an own enumerable actual property, with a live
+ * expected-side read. A getter that deletes a later expected key therefore
+ * cannot end the walk before that key is compared, and the deleted key reads
+ * as the expected object answers it now. */
 static bool scr_assert_partial_keys(const ScrDyn *a, const ScrDyn *b) {
-  for (size_t i = 0; i < scr_dyn_obj_count(b); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(b, i);
-    if (!scr_assert_loose_counted(ent)) continue;
-    if (!scr_assert_own_entries(a, b, ent, scr_assert_partial_eq)) return false;
-  }
-  return true;
+  ScrAssertKeyList keys_b;
+  scr_assert_obj_key_list_snapshot(&keys_b, b, scr_assert_loose_counted);
+  bool same = true;
+  for (size_t i = 0; same && i < keys_b.len; i++)
+    same = scr_assert_unordered_key_pair(a, b, &keys_b.items[i],
+                                         scr_assert_loose_counted, scr_assert_partial_eq);
+  scr_assert_key_list_release(&keys_b);
+  return same;
 }
 
 /* isError's arm: message, name, cause and errors compare unless the
@@ -2811,17 +2928,20 @@ static bool scr_assert_partial_bytes(const ScrBytes *x, const ScrBytes *y) {
   return true;
 }
 
-/* Node's keyCheck/objEquiv unordered pass in kPartial mode: every own
- * enumerable named key of the expected side must be an enumerable own
- * property of the actual side whose value the partial walk accepts. kPartial
- * has no key-count test, so the two sides' named key sets need not match. */
+/* Node's keyCheck/objEquiv unordered pass over an array pair in kPartial
+ * mode: the expected side's own enumerable named keys are snapshotted before
+ * any getter runs, and each must be an own enumerable property of the actual
+ * side whose live-expected value the partial walk accepts. kPartial has no
+ * key-count test, so the two sides' named key sets need not match. */
 static bool scr_assert_partial_array_named(const ScrDyn *pa, const ScrDyn *pb) {
-  for (size_t i = 0; pb != NULL && i < scr_dyn_obj_count(pb); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(pb, i);
-    if (!scr_assert_loose_counted(ent) || scr_assert_arr_index_key(ent.key, ent.key_len)) continue;
-    if (pa == NULL || !scr_assert_own_entries(pa, pb, ent, scr_assert_partial_eq)) return false;
-  }
-  return true;
+  ScrAssertKeyList keys_b;
+  scr_assert_obj_key_list_snapshot(&keys_b, pb, scr_assert_named_key_counted);
+  bool same = true;
+  for (size_t i = 0; same && i < keys_b.len; i++)
+    same = scr_assert_unordered_key_pair(pa, pb, &keys_b.items[i],
+                                         scr_assert_named_key_counted, scr_assert_partial_eq);
+  scr_assert_key_list_release(&keys_b);
+  return same;
 }
 
 /* Node's partialSparseArrayEquiv: the ordered-subsequence budget over the two

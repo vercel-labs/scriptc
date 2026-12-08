@@ -3,8 +3,9 @@
  * (the error arm's non-enumerable `cause` read among them), and such a getter
  * can truncate either array, append to one, or empty the object being
  * rendered. Every walk re-reads the live lengths and retains the operands it
- * compares; a sparse walk additionally snapshots both Object.keys lists once,
- * as Node does, so a getter can change what a key holds but not which keys the
+ * compares; a sparse walk, an array's named-key pass and a plain object's
+ * key-set pass additionally snapshot the enumerable own key lists once, as
+ * Node does, so a getter can change what a key holds but not which keys the
  * walk visits; the failure frame owns both operands for the whole rendering.
  *
  * The expected verdicts are observations of `node:assert` on the same shapes
@@ -111,6 +112,17 @@ static ScrDyn *delete_thunk(ScrClosure *closure, ScrDyn *const *args, size_t arg
   return scr_dyn_new_num(1);
 }
 
+/* Adds the own property `z` = 3 to the captured object and answers 1. */
+static ScrDyn *add_z_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  scr_dyn_obj_set(target, "z", 1, scr_dyn_new_num(3));
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
+
 /* Deletes the own property `x` of the captured object and answers 2, the
  * value its prototype still carries for the key. */
 static ScrDyn *delete_expose_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
@@ -168,6 +180,48 @@ static ScrDyn *arm_named_key_thunk(ScrClosure *closure, ScrDyn *const *args, siz
 static const char owned_named_key[] =
     "named_key_whose_bytes_only_the_expected_array_property_owns_0123456789";
 #define OWNED_NAMED_KEY_LEN (sizeof owned_named_key - 1)
+
+/* Deletes the captured object's long owned named key and answers 1, the value
+ * the snapshotted key holds. The deleted key's bytes are owned by the
+ * property entry, so a snapshot that borrowed them would dangle here. */
+static ScrDyn *delete_long_named_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  ScrStr *key = scr_str_new(owned_named_key, OWNED_NAMED_KEY_LEN);
+  scr_dyn_key_delete(target, key, false);
+  scr_str_release(key);
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
+
+/* Deletes the captured object's own `y` and answers 1, the value of the
+ * getter's own property. */
+static ScrDyn *delete_y_one_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  ScrStr *key = scr_str_new("y", 1);
+  scr_dyn_key_delete(target, key, false);
+  scr_str_release(key);
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
+
+/* Deletes the captured object's own key "2" and answers 1. */
+static ScrDyn *delete_two_one_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  ScrDyn *target = captured(closure);
+  ScrStr *key = scr_str_new("2", 1);
+  scr_dyn_key_delete(target, key, false);
+  scr_str_release(key);
+  scr_dyn_release(target);
+  return scr_dyn_new_num(1);
+}
 
 /* Deletes the captured expected array's long named key once armed, and answers
  * 1, the value the walk's snapshotted key held before the delete. */
@@ -479,6 +533,317 @@ static void run_inherited_counterpart_case(void) {
   scr_dyn_release(a);
   scr_dyn_release(b);
   scr_dyn_release(proto);
+}
+
+/* A getter on the actual object deletes a later own key of the same object.
+ * Node snapshots Object.keys before the getters run, so the later key is still
+ * visited: the actual side then answers undefined for it while the expected
+ * side still holds its value, and the comparison fails. Enumerating live ends
+ * the loop at the deletion and passes. The deleted key's bytes are longer than
+ * the runtime's interned slots, so the snapshot must own them. */
+static void run_object_actual_later_key_delete_case(bool loose) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  define_getter(a, "x", make_getter(a, delete_long_named_thunk, "x"));
+  scr_dyn_obj_set(a, owned_named_key, OWNED_NAMED_KEY_LEN, scr_dyn_new_num(2));
+  scr_dyn_obj_set(b, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_obj_set(b, owned_named_key, OWNED_NAMED_KEY_LEN, scr_dyn_new_num(2));
+
+  int before = getter_calls;
+  if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(a, owned_named_key, OWNED_NAMED_KEY_LEN) == SIZE_MAX);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The same deletion through the expected side's getter. Node's snapshot still
+ * visits the deleted key, so the comparison fails there too. */
+static void run_object_expected_later_key_delete_case(bool loose) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  scr_dyn_obj_set(a, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_obj_set(a, owned_named_key, OWNED_NAMED_KEY_LEN, scr_dyn_new_num(2));
+  define_getter(b, "x", make_getter(b, delete_long_named_thunk, "x"));
+  scr_dyn_obj_set(b, owned_named_key, OWNED_NAMED_KEY_LEN, scr_dyn_new_num(2));
+
+  int before = getter_calls;
+  if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(b, owned_named_key, OWNED_NAMED_KEY_LEN) == SIZE_MAX);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* A getter that adds a key to the actual object after the keys were
+ * snapshotted: Node never visits the new key, so the comparison holds. */
+static void run_object_added_key_case(bool loose) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  define_getter(a, "x", make_getter(a, add_z_thunk, "x"));
+  scr_dyn_obj_set(b, "x", 1, scr_dyn_new_num(1));
+
+  int before = getter_calls;
+  if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(a, "z", 1) != SIZE_MAX);
+  CHECK(!takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The expected array's named getter deletes a later named key of the expected
+ * array. The named-key pass snapshotted Object.keys first, so the deleted key
+ * is still visited and fails; enumerating the live table would stop before it
+ * and let the comparison pass. */
+static void run_array_expected_named_key_delete_case(bool loose) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  define_array_property(a, "x", scr_dyn_new_num(1));
+  define_array_property(a, owned_named_key, scr_dyn_new_num(2));
+  if (b->v.arr.properties == NULL) b->v.arr.properties = scr_dyn_new_obj();
+  define_array_getter(b, "x", make_getter(b->v.arr.properties, delete_long_named_thunk, "x"));
+  define_array_property(b, owned_named_key, scr_dyn_new_num(2));
+
+  int before = getter_calls;
+  if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(b->v.arr.properties, owned_named_key, OWNED_NAMED_KEY_LEN) == SIZE_MAX);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* partialDeepStrictEqual snapshots the expected side's keys too: the expected
+ * object's getter deletes its own later key, which is still visited and fails
+ * the containment check against the actual side's value. */
+static void run_partial_object_later_key_delete_case(void) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  scr_dyn_obj_set(a, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_obj_set(a, owned_named_key, OWNED_NAMED_KEY_LEN, scr_dyn_new_num(2));
+  define_getter(b, "x", make_getter(b, delete_long_named_thunk, "x"));
+  scr_dyn_obj_set(b, owned_named_key, OWNED_NAMED_KEY_LEN, scr_dyn_new_num(2));
+
+  int before = getter_calls;
+  scr_assert_partial_deep_dyn(a, b, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(b, owned_named_key, OWNED_NAMED_KEY_LEN) == SIZE_MAX);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* A getter on the expected object deletes a later expected key whose own value
+ * is undefined. Node's snapshot fixes only WHICH keys to visit; the expected
+ * value is a live read, so the deleted key resolves to undefined and the pair
+ * holds in all three modes. Requiring both own entries would fail here. */
+static void run_expected_undefined_delete_case(bool loose, bool partial) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  scr_dyn_obj_set(a, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_obj_set(a, "y", 1, scr_dyn_retain(scr_dyn_undefined()));
+  define_getter(b, "x", make_getter(b, delete_y_one_thunk, "x"));
+  scr_dyn_obj_set(b, "y", 1, scr_dyn_retain(scr_dyn_undefined()));
+
+  int before = getter_calls;
+  if (partial)
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+  else if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(b, "y", 1) == SIZE_MAX);
+  CHECK(!takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The mirrored deletion: the ACTUAL object's getter deletes its own later key.
+ * Node's ordered prefix compares that key through a live actual read, which
+ * answers undefined and matches the expected undefined, so strict and loose
+ * hold. kPartial has no ordered prefix: each expected key must still be an own
+ * enumerable property of the actual side when its turn comes, so the deletion
+ * fails there. */
+static void run_actual_undefined_delete_case(bool loose, bool partial) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  define_getter(a, "x", make_getter(a, delete_y_one_thunk, "x"));
+  scr_dyn_obj_set(a, "y", 1, scr_dyn_retain(scr_dyn_undefined()));
+  scr_dyn_obj_set(b, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_obj_set(b, "y", 1, scr_dyn_retain(scr_dyn_undefined()));
+
+  int before = getter_calls;
+  if (partial)
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+  else if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(a, "y", 1) == SIZE_MAX);
+  CHECK(takes_assertion_failure() == partial);
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* A deleted expected key resolves through the expected object's prototype:
+ * Node's live read answers the inherited value, so a matching actual value
+ * holds and a differing one does not. Both objects share the prototype the
+ * strict pass compares. */
+static void run_expected_inherited_delete_case(bool loose, bool partial, bool matching) {
+  ScrDyn *proto = scr_dyn_new_obj();
+  scr_dyn_obj_set(proto, "y", 1, scr_dyn_new_num(1));
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  ScrDyn *same_a = scr_dyn_set_prototype(a, proto); /* +1, the object */
+  ScrDyn *same_b = scr_dyn_set_prototype(b, proto);
+  CHECK(same_a == a || same_a == NULL);
+  CHECK(same_b == b || same_b == NULL);
+  scr_dyn_release(same_a);
+  scr_dyn_release(same_b);
+  scr_dyn_obj_set(a, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_obj_set(a, "y", 1, scr_dyn_new_num(matching ? 1 : 2));
+  define_getter(b, "x", make_getter(b, delete_y_one_thunk, "x"));
+  scr_dyn_obj_set(b, "y", 1, scr_dyn_retain(scr_dyn_undefined()));
+
+  int before = getter_calls;
+  if (partial)
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+  else if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(b, "y", 1) == SIZE_MAX);
+  CHECK(takes_assertion_failure() == !matching);
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+  scr_dyn_release(proto);
+}
+
+/* The same expected-side `undefined` deletion on array named properties: the
+ * named-key list is snapshotted, and each expected value is a live read, so
+ * the deleted name still resolves to undefined in all three modes. */
+static void run_array_named_expected_undefined_delete_case(bool loose, bool partial) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  define_array_property(a, "x", scr_dyn_new_num(1));
+  define_array_property(a, "y", scr_dyn_retain(scr_dyn_undefined()));
+  if (b->v.arr.properties == NULL) b->v.arr.properties = scr_dyn_new_obj();
+  define_array_getter(b, "x", make_getter(b->v.arr.properties, delete_y_one_thunk, "x"));
+  define_array_property(b, "y", scr_dyn_retain(scr_dyn_undefined()));
+
+  int before = getter_calls;
+  if (partial)
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+  else if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(b->v.arr.properties, "y", 1) == SIZE_MAX);
+  CHECK(!takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The mirrored array named deletion: the named-key pass requires each
+ * expected name to be an own enumerable property of the actual side, so the
+ * deleted actual name fails in all three modes. */
+static void run_array_named_actual_undefined_delete_case(bool loose, bool partial) {
+  ScrDyn *a = scr_dyn_new_arr();
+  ScrDyn *b = scr_dyn_new_arr();
+  if (a->v.arr.properties == NULL) a->v.arr.properties = scr_dyn_new_obj();
+  define_array_getter(a, "x", make_getter(a->v.arr.properties, delete_y_one_thunk, "x"));
+  define_array_property(a, "y", scr_dyn_retain(scr_dyn_undefined()));
+  define_array_property(b, "x", scr_dyn_new_num(1));
+  define_array_property(b, "y", scr_dyn_retain(scr_dyn_undefined()));
+
+  int before = getter_calls;
+  if (partial)
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+  else if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(scr_dyn_obj_index_of(a->v.arr.properties, "y", 1) == SIZE_MAX);
+  CHECK(takes_assertion_failure());
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* The ordered-prefix rule decides whether a deleted actual key is read live
+ * or looked up as a descriptor. With both key lists in the same order the key
+ * is in the prefix: strict and loose hold, kPartial (which takes no
+ * actual-side list) fails. Moving the getter's key after the deleted one puts
+ * the deletion in the unordered remainder, where the own-property lookup
+ * fails in every mode. */
+static void run_key_order_split_case(bool loose, bool partial, bool reversed) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  if (reversed) {
+    scr_dyn_obj_set(a, "y", 1, scr_dyn_retain(scr_dyn_undefined()));
+    define_getter(a, "x", make_getter(a, delete_y_one_thunk, "x"));
+  } else {
+    define_getter(a, "x", make_getter(a, delete_y_one_thunk, "x"));
+    scr_dyn_obj_set(a, "y", 1, scr_dyn_retain(scr_dyn_undefined()));
+  }
+  scr_dyn_obj_set(b, "x", 1, scr_dyn_new_num(1));
+  scr_dyn_obj_set(b, "y", 1, scr_dyn_retain(scr_dyn_undefined()));
+
+  int before = getter_calls;
+  if (partial)
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+  else if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(takes_assertion_failure() == (partial || reversed));
+  scr_dyn_release(a);
+  scr_dyn_release(b);
+}
+
+/* Integer-like own keys enumerate in ascending order, so the two snapshots
+ * share their ordered prefix even though the actual object inserted key "2"
+ * before the getter's key "1". Strict and loose read the deleted "2" live and
+ * hold; kPartial's unordered lookup fails. */
+static void run_numeric_key_order_case(bool loose, bool partial) {
+  ScrDyn *a = scr_dyn_new_obj();
+  ScrDyn *b = scr_dyn_new_obj();
+  scr_dyn_obj_set(a, "2", 1, scr_dyn_retain(scr_dyn_undefined()));
+  define_getter(a, "1", make_getter(a, delete_two_one_thunk, "1"));
+  scr_dyn_obj_set(b, "1", 1, scr_dyn_new_num(1));
+  scr_dyn_obj_set(b, "2", 1, scr_dyn_retain(scr_dyn_undefined()));
+
+  int before = getter_calls;
+  if (partial)
+    scr_assert_partial_deep_dyn(a, b, NULL, false);
+  else if (loose)
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+  else
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+  CHECK(getter_calls > before);
+  CHECK(takes_assertion_failure() == partial);
+  scr_dyn_release(a);
+  scr_dyn_release(b);
 }
 
 /* A failing comparison renders both operands before it throws, and the
@@ -1098,8 +1463,31 @@ int main(void) {
   run_named_order_case();
   run_object_entry_case();
   run_inherited_counterpart_case();
+  run_object_actual_later_key_delete_case(false);
+  run_object_actual_later_key_delete_case(true);
+  run_object_expected_later_key_delete_case(false);
+  run_object_expected_later_key_delete_case(true);
+  run_object_added_key_case(false);
+  run_object_added_key_case(true);
+  run_array_expected_named_key_delete_case(false);
+  run_array_expected_named_key_delete_case(true);
   run_render_case();
   run_render_frame_case();
+  run_partial_object_later_key_delete_case();
+  for (int loose = 0; loose < 2; loose++) {
+    for (int partial = 0; partial < 2; partial++) {
+      if (partial && loose) continue; /* the partial walk is one mode */
+      run_expected_undefined_delete_case(loose, partial);
+      run_actual_undefined_delete_case(loose, partial);
+      run_expected_inherited_delete_case(loose, partial, true);
+      run_expected_inherited_delete_case(loose, partial, false);
+      run_array_named_expected_undefined_delete_case(loose, partial);
+      run_array_named_actual_undefined_delete_case(loose, partial);
+      run_key_order_split_case(loose, partial, false);
+      run_key_order_split_case(loose, partial, true);
+      run_numeric_key_order_case(loose, partial);
+    }
+  }
   run_partial_expected_emptied_case();
   run_partial_control_case();
   run_partial_actual_emptied_case();

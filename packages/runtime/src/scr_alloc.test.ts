@@ -89,6 +89,35 @@ test.each([
   }
 });
 
+// A program whose allocations are only its startup objects keeps the window
+// out of startup: small blocks come from the system allocator until the
+// scratch budget is spent, then the window is reserved.
+test.skipIf(process.platform === "win32")(
+  "startup allocations stay on the system allocator until the scratch budget is spent",
+  async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "scriptc-alloc-"));
+    try {
+      const binary = join(scratch, "alloc");
+      await exec("clang", [
+        "-std=c11",
+        "-O1",
+        "-Wall",
+        "-Wextra",
+        ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
+        join(import.meta.dirname, "scr_alloc.test.c"),
+        join(import.meta.dirname, "scr_alloc.c"),
+        "-o",
+        binary,
+      ]);
+      const result = await exec(binary, ["scratch-handoff"]);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe("");
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
+);
+
 // The window's start is drawn per process, a whole number of 4 MiB chunks
 // past its lowest address: runs differ, and a process started with
 // address-space randomization off (`setarch -R`, as gdb starts programs)
@@ -103,6 +132,7 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
         "-std=c11",
         "-O1",
         ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
+        "-DSCR_SA_TEST",
         join(import.meta.dirname, "scr_alloc.test.c"),
         join(import.meta.dirname, "scr_alloc.c"),
         "-o",

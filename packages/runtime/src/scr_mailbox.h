@@ -19,7 +19,11 @@ typedef struct ScrMailEvent {
  * message is then one allocation. Freeing the event frees the message. */
 ScrMailEvent *scr_message_mail_event(ScrMessage *message);
 
+/* A mailbox the event loop polls: it wakes through a pipe. */
 ScrMailbox *scr_mailbox_new(void);
+/* A mailbox no poller watches (a worker's inbox): posts broadcast the
+ * condition variable, and no pipe is created for it. */
+ScrMailbox *scr_mailbox_new_thread(void);
 ScrMailbox *scr_mailbox_retain(ScrMailbox *mailbox);
 void scr_mailbox_release(ScrMailbox *mailbox);
 /* Posting always consumes the event, including when the destination is

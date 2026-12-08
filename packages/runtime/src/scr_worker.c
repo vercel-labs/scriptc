@@ -528,7 +528,7 @@ ScrWorkerThread *scr_worker_thread_start(ScrWorkerEntry entry, uint32_t root,
       scr_str_release(text);
     }
   }
-  worker->inbox = scr_mailbox_new();
+  worker->inbox = scr_mailbox_new_thread();
   if (!worker->inbox) goto failed;
   if (scr_worker_stats()) worker->spawned_ns = scr_hrtime_ns();
 #ifdef _WIN32

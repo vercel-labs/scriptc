@@ -49,9 +49,12 @@ export function mutateString(module, random) {
   const entries = primitiveEntries(module, "string");
   if (entries.length === 0) return false;
   const entry = entries[Math.floor(random() * entries.length)];
-  entry.parent[entry.key] = ["", "unknown", entry.value.slice(0, -1), `${entry.value}x`][
-    Math.floor(random() * 4)
-  ];
+  // Every choice differs from the current value, so the iteration cannot
+  // replay the seed even for an empty field.
+  const choices = ["", "unknown", entry.value.slice(0, -1), `${entry.value}x`].filter(
+    (candidate) => candidate !== entry.value,
+  );
+  entry.parent[entry.key] = choices[Math.floor(random() * choices.length)];
   return true;
 }
 
@@ -60,6 +63,9 @@ export function mutateNumber(module, random) {
   const entries = primitiveEntries(module, "number");
   if (entries.length === 0) return false;
   const entry = entries[Math.floor(random() * entries.length)];
-  entry.parent[entry.key] = [0, 1, -1, 2 ** 53, 1.5, -0][Math.floor(random() * 6)];
+  const choices = [0, 1, -1, 2 ** 53, 1.5, -0].filter(
+    (candidate) => !Object.is(candidate, entry.value),
+  );
+  entry.parent[entry.key] = choices[Math.floor(random() * choices.length)];
   return true;
 }

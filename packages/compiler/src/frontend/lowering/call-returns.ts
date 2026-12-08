@@ -148,13 +148,36 @@ class CaptureReturns {
    * and any other expression is the node itself. The id stays small; no
    * caller environment is copied into it. -1 once the budget is spent. */
   private valueShape(expression: ts.Expression, env: Environment | null): number {
+    return this.valueShapeSeen(expression, env, new Set());
+  }
+
+  private valueShapeSeen(
+    expression: ts.Expression,
+    env: Environment | null,
+    seen: Set<ts.Symbol>,
+  ): number {
     if (this.overBudget()) return -1;
     const e = withoutTypeWrappers(expression);
     if (ts.isIdentifier(e)) {
       const symbol = this.resolve(e);
       if (symbol === null || symbol === undefined) return this.internShape(`?${this.nodeId(e)}`);
       const bound = env?.arguments.get(symbol);
-      if (bound !== undefined) return this.valueShape(bound.expression, bound.env);
+      if (bound !== undefined) return this.valueShapeSeen(bound.expression, bound.env, seen);
+      // A const local alias names the value it aliases, so the same value
+      // reached through an alias and directly has one shape.
+      const declaration = symbol.valueDeclaration;
+      if (
+        !seen.has(symbol) &&
+        declaration !== undefined &&
+        ts.isVariableDeclaration(declaration) &&
+        ts.isVariableDeclarationList(declaration.parent) &&
+        (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
+        declaration.initializer !== undefined
+      ) {
+        seen.add(symbol);
+        const resolved = this.valueShapeSeen(declaration.initializer, env, seen);
+        if (resolved >= 0) return resolved;
+      }
       return this.internShape(`s${this.symbolId(symbol)}`);
     }
     return this.internShape(`n${this.nodeId(e)}`);
@@ -252,8 +275,15 @@ class CaptureReturns {
       // A parameter reads the argument the call passed, evaluated in the
       // caller's scope; a local alias of it expands the same way.
       if (bound !== undefined) return this.valueMayBeCapture(bound.expression, bound.env, visited);
-      if (visited.has(e)) return false;
-      visited.add(e);
+      // The same local identifier appears in one function body under every
+      // call's environment; the visit is per argument shape, so a second call
+      // with different arguments still reads its own values (a returned local
+      // alias of a parameter included).
+      const shape = this.shapeOf(env);
+      if (shape < 0) return true;
+      const visitKey = `i${this.nodeId(e)}:${shape}`;
+      if (visited.has(visitKey)) return false;
+      visited.add(visitKey);
       const sources = bindingSourceFacts(this.resolve, e);
       if (sources === null) return false;
       // A write the sources cannot model may store a match array.

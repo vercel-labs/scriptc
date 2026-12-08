@@ -132,6 +132,13 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   const moduleLoc: SrcLoc = { file: mod.sourceFile, start: 0, end: 0 };
   if (mod.workers !== undefined && typeof mod.workers !== "boolean")
     errors.push({ message: "worker execution mode must be a boolean", loc: moduleLoc });
+  if (mod.workerThreads !== undefined && typeof mod.workerThreads !== "boolean")
+    errors.push({ message: "workerThreads must be a boolean", loc: moduleLoc });
+  if (mod.workerThreads === true && mod.workers !== true)
+    errors.push({
+      message: "workerThreads requires worker execution mode",
+      loc: moduleLoc,
+    });
   if (mod.declBoundary !== undefined && mod.declBoundary !== true)
     errors.push({ message: "declBoundary must be true when present", loc: moduleLoc });
   const declOrigins = mod.declOrigins;

@@ -30,9 +30,16 @@ static void scr_oom(void) {
 /* Node's catchable RangeError for a string past its maximum length. The
  * operation that was building it returns the empty string, which generated
  * code never observes: it polls the pending exception after the call. */
-static void scr_str_throw_too_long(void) {
+void scr_str_throw_too_long(void) {
   static const char message[] = "Invalid string length";
   scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+}
+
+/* The UTF-16 length of s: a proven-ASCII string is its byte length, and a
+ * long non-ASCII string is counted once and remembered
+ * (scr_str_utf16_len). */
+size_t scr_str_units_count(const ScrStr *s) {
+  return s->ascii ? s->len : (size_t)scr_str_utf16_len((ScrStr *)s);
 }
 
 /* Weak, bounded interning for tiny slices (including non-ASCII characters).

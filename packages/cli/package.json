@@ -11,10 +11,11 @@
   },
   "type": "module",
   "bin": {
-    "scriptc": "bin/scriptc.exe"
+    "scriptc": "launcher.mjs"
   },
   "files": [
     "bin",
+    "launcher.mjs",
     "scripts"
   ],
   "engines": {
@@ -22,8 +23,7 @@
   },
   "scripts": {
     "build": "node ../../scripts/materialize-node-types.mjs && node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json",
-    "prepack": "node scripts/prepare-native.mjs",
-    "postinstall": "node scripts/install-native.mjs"
+    "prepack": "node scripts/prepare-native.mjs"
   },
   "devDependencies": {
     "@scriptc/compiler": "workspace:*",

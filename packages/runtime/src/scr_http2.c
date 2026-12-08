@@ -5024,10 +5024,16 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
         st->fifo_path = malloc(plen + 1);
         if (st->fifo_path != NULL) memcpy(st->fifo_path, cpath, plen + 1);
       }
+      // The watch helpers are POSIX-only (Windows has no FIFOs); keep the
+      // calls behind the same guard as their definitions there.
+#ifndef _WIN32
       if (st->fifo_path != NULL) scr_h2_fifo_watch_path(st, st->fifo_path);
+#endif
     }
     fd = scr_h2_open_read(cpath);
+#ifndef _WIN32
     if (fd >= 0) scr_h2_fifo_watch_drained(st, true);
+#endif
     if (fd < 0) {
       int err = errno;
 #ifndef _WIN32

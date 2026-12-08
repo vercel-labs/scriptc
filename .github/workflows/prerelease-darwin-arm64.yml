@@ -189,7 +189,7 @@ jobs:
 
           Version: $version. This is a dev version: it is never published to npm and cannot collide with a release version.
 
-          Requirements: macOS on Apple silicon, Node.js 24 or newer for the install only, and the Xcode command line tools (the compiler links programs with the host's clang).
+          Requirements: macOS on Apple silicon, Node.js 24 or newer for the install and the first run, and the Xcode command line tools (the compiler links programs with the host's clang).
 
           ## Install
 
@@ -199,7 +199,7 @@ jobs:
           $install_command
           ~~~
 
-          npm installs all of them into one global tree, and scriptc's postinstall copies the native executable for this host.
+          npm installs all of them into one global tree; the first `scriptc` run picks the native executable for this host.
 
           ## Checksums
 
@@ -253,7 +253,7 @@ jobs:
           done < "$RUNNER_TEMP/prerelease-install-order.txt"
           # A temp prefix install proves what INSTALL.md's global install does:
           # the tarballs resolve their internal dependencies from each other,
-          # not from the registry, and scriptc's postinstall selects the
+          # not from the registry, and the first scriptc run selects the
           # native CLI for this host.
           npm install --prefix "$prefix" --no-audit --no-fund "${args[@]}"
 

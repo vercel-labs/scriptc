@@ -49,6 +49,17 @@ export function lowerStringReplacement(
         type.kind === "bool" ||
         type.kind === "bigint" ||
         isUnitType(type);
+  // A typed search union that may hold a regex: the boxed value keeps its
+  // runtime identity, so the dynamic dispatch tests it rather than treating
+  // every member as a string needle.
+  const regexSearchUnion = (type: IrType): boolean => {
+    if (type.kind !== "union") return false;
+    const arms = lowerer.unions.get(type.unionId)?.arms ?? [];
+    return (
+      arms.some((arm) => arm.kind === "regex") &&
+      arms.every((arm) => arm.kind === "regex" || primitive(arm))
+    );
+  };
   const argument = (
     node: ts.Expression | undefined,
     callback: boolean,
@@ -63,6 +74,12 @@ export function lowerStringReplacement(
       : lowerer.lowerExpr(node);
     if (callback && !plainSearch) lowerer.noteLongerCall(node, value.type, "a replacer", 3);
     if (value.type.kind === "dyn" || (callback && value.type.kind === "func")) return value;
+    // A search union with a RegExp arm (`RegExp | string`) keeps its runtime
+    // identity: box it once and let the dynamic dispatch below test whether
+    // the value is a native regex.
+    if (!callback && regexSearchUnion(value.type)) {
+      return lowerer.coerceInto(node, value, DYN);
+    }
     if (!primitive(value.type)) {
       lowerer.noLowering(
         `string .${method} with '${lowerer.fmt(value.type)}' ${callback ? "replacement" : "search"} values`,

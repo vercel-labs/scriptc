@@ -662,6 +662,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.validateString": "scr_value_string",
   "dyn.validateStrings": "scr_value_strings",
   "dyn.validateFsPath": "scr_value_fs_path",
+  "dyn.validateFsPathValue": "scr_value_fs_path_value",
   "path.resolveValue": "scr_path_resolve_value",
   "path.parseValue": "scr_path_parse_value",
   "path.formatValue": "scr_path_format_value",
@@ -2412,6 +2413,13 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.offRejectionHandled": "scr_process_off_rejection_handled",
   "process.onMultipleResolves": "scr_process_on_multiple_resolves",
   "process.offMultipleResolves": "scr_process_off_multiple_resolves",
+  // process listeners introspection: the entry points live in
+  // scr_async_dyn.c and compose its families with scr_events.c's signal and
+  // exit registries.
+  "process.listeners": "scr_process_listeners",
+  "process.listenerCount": "scr_process_listener_count",
+  "process.removeAllListeners": "scr_process_remove_all_listeners",
+  "process.removeAllListenersAll": "scr_process_remove_all_listener_events",
   // The await lowering's loop hop and the dyn await (both park the
   // current fiber — USES_TIMERS_LIB_FNS marks the loop live).
   "async.hop": "scr_await_hop",

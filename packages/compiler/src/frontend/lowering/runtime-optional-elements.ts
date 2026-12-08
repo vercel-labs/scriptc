@@ -68,6 +68,11 @@ export interface ElementStateHost {
    * parts = arr`), so a parameter's capture facts reach reads through the
    * alias. */
   aliasedParameter?(node: ts.Expression): ts.Symbol | null;
+  /** Whether the value's provenance is proven not to be a regex capture or
+   * match array (and not an unmodelled alias of one). Arrays without such a
+   * proof keep the undefined-safe read: a lost provenance is not evidence of
+   * a pure string array. */
+  provenNonCapture?(node: ts.Expression): boolean;
   /** The callee's parameter symbol filled by argument `index`, when the
    * call has a known signature and that is not a rest parameter. */
   parameterAt?(call: ts.CallExpression | ts.NewExpression, index: number): ts.Symbol | null;
@@ -168,6 +173,9 @@ export class ArrayElementStates {
   /** Facts of arrays owned by one storage slot. */
   private readonly undefinedOwners = new Set<ts.Symbol>();
   private readonly holeyOwners = new Set<ts.Symbol>();
+  /** Slots whose arrays may hold a regex capture or match array (or its
+   * elements): their reads are never proven strict. */
+  private readonly captureOwners = new Set<ts.Symbol>();
   /** What a call passed into one of a callee's parameters: reads through
    * the parameter see the arguments' undefined values and holes, without
    * making the fact a property of every array with that element ABI. */
@@ -436,6 +444,37 @@ export class ArrayElementStates {
     return this.addUndefinedTo(last.expression);
   }
 
+  /** Whether the value is proven not to be a regex capture or match array.
+   * Only values whose whole provenance is visible qualify: array literals of
+   * proven elements, constructors of proven arguments, and bindings whose
+   * every source is proven. Fields, parameters, calls and other lost
+   * provenance answer false, so their reads stay undefined-safe. */
+  private provenNonCapture(node: ts.Expression): boolean {
+    const e = withoutParenthesesTypeWrappers(node);
+    if (this.regexCaptureArray(e)) return false;
+    if (this.host.regexMatchArray?.(e) === true) return false;
+    if (ts.isArrayLiteralExpression(e))
+      return e.elements.nodes.every((element) =>
+        ts.isOmittedExpression(element)
+          ? true
+          : ts.isSpreadElement(element)
+            ? this.provenNonCapture(element.expression)
+            : this.provenNonCapture(element),
+      );
+    if (ts.isNewExpression(e))
+      return (
+        ts.isIdentifier(e.expression) &&
+        e.expression.text === "Array" &&
+        (e.arguments?.nodes ?? []).every(
+          (arg) => !ts.isSpreadElement(arg) && this.provenNonCapture(arg),
+        )
+      );
+    const owner = this.host.ownerOf(e);
+    if (owner !== null) return !this.captureOwners.has(owner) && !this.viewValues;
+    if (ts.isIdentifier(e)) return this.host.provenNonCapture?.(e) === true;
+    return false;
+  }
+
   /** Contents of the array `node` evaluates to; null when its element ABI
    * is generic. Arrays the expression creates are judged by how they are
    * built; any other array by the facts of its element ABI. */
@@ -473,7 +512,8 @@ export class ArrayElementStates {
       // A slot whose array was built from generic arrays also holds what
       // they hold in an instance.
       const built = this.ownerSources.get(owner);
-      if (built === undefined) return own;
+      if (built === undefined)
+        return own.undefined || own.holes || this.provenNonCapture(e) ? own : null;
       this.genericReads++;
       if (this.sources !== null) {
         for (const source of built.undefined) this.sources.add(source);
@@ -520,6 +560,11 @@ export class ArrayElementStates {
         if (fact !== undefined) contents = orContents(contents, fact);
       }
     }
+    if (contents === null) return null;
+    // Absent facts are not evidence of a pure array: a value whose
+    // provenance is lost (a field, a parameter, a call, a container read)
+    // keeps the undefined-safe read unless it is proven non-capture.
+    if (!contents.undefined && !contents.holes && !this.provenNonCapture(e)) return null;
     return contents;
   }
 
@@ -843,6 +888,12 @@ export class ArrayElementStates {
     if (keys !== null && keys.length === 0) return false;
     const owner = this.host.allocationOwner(node);
     if (owner !== null) {
+      if (
+        this.regexCaptureArray(node) ||
+        ((ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+          this.captureResult(node) !== undefined)
+      )
+        this.captureOwners.add(owner);
       let changed = false;
       if (contents.undefined && !this.undefinedOwners.has(owner)) {
         this.undefinedOwners.add(owner);
@@ -1100,8 +1151,13 @@ export class ArrayElementStates {
         changed = true;
       return changed;
     }
-    for (const value of stored)
+    for (const value of stored) {
+      if (this.argumentMayBeCapture(value)) {
+        const owner = this.host.ownerOf(callee.expression);
+        if (owner !== null) this.captureOwners.add(owner);
+      }
       if (this.valueMayBeUndefined(value) && this.addUndefinedTo(callee.expression)) changed = true;
+    }
     return changed;
   }
 

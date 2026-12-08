@@ -292,6 +292,7 @@ import { presentAtUse, reassignedBindings } from "./runtime-optional-guards.js";
 import { NarrowingStability, widenedReceiver } from "./narrowing-stability.js";
 import { ArrayElementStates } from "./runtime-optional-elements.js";
 import { createCaptureReturns } from "./call-returns.js";
+import { bindingSourceFacts } from "./binding-sources.js";
 import { indexReadInBounds } from "./runtime-optional-bounds.js";
 import { ArrayOwnership } from "./runtime-optional-ownership.js";
 import { RecordFlowClasses } from "./runtime-optional-records.js";
@@ -15308,6 +15309,41 @@ export class Lowerer {
       (node) => this.checker.getSymbolAtLocation(node),
       buildsCaptureArray,
     );
+    // Whether a value's provenance is visible and free of regex capture
+    // arrays: array literals of proven elements, Array constructions, and
+    // bindings whose every source is proven. Parameters, fields, calls and
+    // unmodelled writes answer false, so their reads stay undefined-safe
+    // instead of trusting a lost provenance.
+    const provenanceSeen = new Set<ts.Node>();
+    const provenNonCapture = (value: ts.Expression): boolean => {
+      if (provenanceSeen.has(value)) return false;
+      provenanceSeen.add(value);
+      try {
+        const e = withoutParenthesesAssertionsNonNull(value);
+        if (ts.isArrayLiteralExpression(e))
+          return e.elements.nodes.every((element) =>
+            ts.isOmittedExpression(element)
+              ? true
+              : ts.isSpreadElement(element)
+                ? provenNonCapture(element.expression)
+                : provenNonCapture(element),
+          );
+        if (ts.isNewExpression(e))
+          return (
+            ts.isIdentifier(e.expression) &&
+            e.expression.text === "Array" &&
+            (e.arguments?.nodes ?? []).every(
+              (arg) => !ts.isSpreadElement(arg) && provenNonCapture(arg),
+            )
+          );
+        if (!ts.isIdentifier(e)) return false;
+        const sources = bindingSourceFacts((ident) => this.resolveValueSymbol(ident), e);
+        if (sources === null || sources.unknown) return false;
+        return sources.values.every((source) => provenNonCapture(source));
+      } finally {
+        provenanceSeen.delete(value);
+      }
+    };
     const elementStates = new ArrayElementStates({
       isDynamicArray: (node) => {
         const type = typeOrNull(node);
@@ -15343,6 +15379,7 @@ export class Lowerer {
         parameterSymbols.set(node, parameter);
         return parameter;
       },
+      provenNonCapture: (node) => ts.isIdentifier(node) && provenNonCapture(node),
       aliasedParameter: (node) => {
         if (!ts.isIdentifier(node)) return null;
         const seen = new Set<ts.Symbol>();

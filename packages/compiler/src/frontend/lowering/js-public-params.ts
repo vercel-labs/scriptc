@@ -117,6 +117,12 @@ function declaredShapesFor(
   });
 }
 
+/** The shape pairs one intersection has finished. The shapes a declaration
+ * collects share the types every path of a type graph reaches, so the same
+ * pair of shapes is asked once per path; the memo answers every path after
+ * the first. */
+type ShapeIntersections = Map<PublicParamShape, Map<PublicParamShape, PublicParamShape>>;
+
 /** The fields both shapes guarantee, and the fields both guarantee inside
  * them. A field only one side names stays unguaranteed, because a caller
  * typed by the other side may leave it absent, and keeps the shape the naming
@@ -133,9 +139,36 @@ function intersectPublicParamShapes(
   a: PublicParamShape | null,
   b: PublicParamShape,
 ): PublicParamShape {
+  return intersectShapePair(a, b, new Map());
+}
+
+/** `intersectPublicParamShapes`, keeping each pair's answer in `finished` so
+ * two shared shapes meet once. */
+function intersectShapePair(
+  a: PublicParamShape | null,
+  b: PublicParamShape,
+  finished: ShapeIntersections,
+): PublicParamShape {
   if (a === null) return b;
+  let byOther = finished.get(a);
+  if (byOther === undefined) {
+    byOther = new Map();
+    finished.set(a, byOther);
+  }
+  const remembered = byOther.get(b);
+  if (remembered !== undefined) return remembered;
+  const shape = meetShapes(a, b, finished);
+  byOther.set(b, shape);
+  return shape;
+}
+
+function meetShapes(
+  a: PublicParamShape,
+  b: PublicParamShape,
+  finished: ShapeIntersections,
+): PublicParamShape {
   if (a.namesNothing === true || b.namesNothing === true) return NAMES_NOTHING_PUBLIC_PARAM_SHAPE;
-  if (a.sequence === true || b.sequence === true) return intersectDeclaredSequences(a, b);
+  if (a.sequence === true || b.sequence === true) return intersectDeclaredSequences(a, b, finished);
   const fields = new Map<string, PublicParamField>();
   const onlyA = new Map(a.fields);
   for (const [name, info] of b.fields) {
@@ -149,9 +182,10 @@ function intersectPublicParamShapes(
       guaranteed: other.guaranteed && info.guaranteed,
       nested:
         other.nested !== null || info.nested !== null
-          ? intersectPublicParamShapes(
+          ? intersectShapePair(
               other.nested ?? NO_PUBLIC_PARAM_FIELDS,
               info.nested ?? NO_PUBLIC_PARAM_FIELDS,
+              finished,
             )
           : null,
     });
@@ -169,7 +203,11 @@ function intersectPublicParamShapes(
  * guarantees nothing inside the other's. A record on either side shares
  * nothing with a sequence, so a caller typed by either may leave everything
  * inside unset. */
-function intersectDeclaredSequences(a: PublicParamShape, b: PublicParamShape): PublicParamShape {
+function intersectDeclaredSequences(
+  a: PublicParamShape,
+  b: PublicParamShape,
+  finished: ShapeIntersections,
+): PublicParamShape {
   if (a.sequence !== true || b.sequence !== true) return NAMES_NOTHING_PUBLIC_PARAM_SHAPE;
   const fields = new Map<string, PublicParamField>();
   const meetOptional = (
@@ -182,7 +220,7 @@ function intersectDeclaredSequences(a: PublicParamShape, b: PublicParamShape): P
         ? present.nested === null
           ? null
           : NAMES_NOTHING_PUBLIC_PARAM_SHAPE
-        : intersectPublicParamShapes(present.nested ?? NO_PUBLIC_PARAM_FIELDS, fallback),
+        : intersectShapePair(present.nested ?? NO_PUBLIC_PARAM_FIELDS, fallback, finished),
   });
   for (const [name, info] of a.fields) {
     const other = b.fields.get(name);
@@ -194,9 +232,10 @@ function intersectDeclaredSequences(a: PublicParamShape, b: PublicParamShape): P
       guaranteed: info.guaranteed && other.guaranteed,
       nested:
         info.nested !== null || other.nested !== null
-          ? intersectPublicParamShapes(
+          ? intersectShapePair(
               info.nested ?? NO_PUBLIC_PARAM_FIELDS,
               other.nested ?? NO_PUBLIC_PARAM_FIELDS,
+              finished,
             )
           : null,
     });
@@ -210,7 +249,7 @@ function intersectDeclaredSequences(a: PublicParamShape, b: PublicParamShape): P
       ? undefined
       : a.element === undefined || b.element === undefined
         ? NAMES_NOTHING_PUBLIC_PARAM_SHAPE
-        : intersectPublicParamShapes(a.element, b.element);
+        : intersectShapePair(a.element, b.element, finished);
   return element === undefined ? { fields, sequence: true } : { fields, element, sequence: true };
 }
 
@@ -228,6 +267,9 @@ function publicParameterShapes(
 ): DeclaredParameters {
   const byName = new Map<string, PublicParamShape[]>();
   let typesParameters = false;
+  // One collection for the whole declaration: every exported name and
+  // overload of it asks about the same shared types.
+  const collection: DeclaredShapeCollection = { finished: new Map(), repeats: 0, depthCuts: 0 };
 
   const addSignatures = (name: string, signatures: readonly ts.Signature[]): void => {
     let shapes = byName.get(name);
@@ -239,7 +281,11 @@ function publicParameterShapes(
       const parameters = signature.getParameters();
       if (parameters.length > 0) typesParameters = true;
       for (let index = 0; index < parameters.length; index++) {
-        const shape = declaredParamShape(checker, checker.getTypeOfSymbol(parameters[index]!));
+        const shape = declaredParamShape(
+          checker,
+          checker.getTypeOfSymbol(parameters[index]!),
+          collection,
+        );
         shapes[index] =
           shapes[index] === undefined ? shape : intersectPublicParamShapes(shapes[index]!, shape);
       }
@@ -296,20 +342,42 @@ function publicParameterShapes(
   return { byName, typesParameters };
 }
 
+/** The declared shapes one collection has finished, keyed by the type it
+ * collected and the depth that type sat at, with the number of times a
+ * collection met a type already under way and the number of times it ran out
+ * of depth. A shape collected without meeting either answers the same
+ * question under any enclosing types, so a shared type graph reaches it once
+ * per depth instead of once per path; one collected while a type was under
+ * way, or while a deeper type was cut off, depends on the enclosing path and
+ * is not kept. */
+interface DeclaredShapeCollection {
+  readonly finished: Map<ts.Type, Map<number, PublicParamShape | null>>;
+  repeats: number;
+  depthCuts: number;
+}
+
+/** The counter behind `takeDeclaredShapeExpansions`. */
+let shapeExpansions = 0;
+
+/** The declared types the collector has expanded since the last call. A
+ * shared record type graph must expand each of its types once per depth, not
+ * once per path through it (js-public-params.test.ts). */
+export function takeDeclaredShapeExpansions(): number {
+  const expansions = shapeExpansions;
+  shapeExpansions = 0;
+  return expansions;
+}
+
 /** The record fields one declared parameter type names, and the fields its
  * record fields name. A primitive, array, tuple or callable type names no
  * record field. */
-function declaredParamShape(checker: ts.TypeChecker, type: ts.Type): PublicParamShape {
-  return collectDeclaredShape(checker, type, MAX_DECLARED_TYPE_DEPTH, new Set());
-}
-
-function collectDeclaredShape(
+function declaredParamShape(
   checker: ts.TypeChecker,
   type: ts.Type,
-  depth: number,
-  seen: Set<ts.Type>,
+  collection: DeclaredShapeCollection,
 ): PublicParamShape {
-  return declaredInnerShape(checker, type, depth, seen) ?? { fields: new Map() };
+  const shape = declaredInnerShape(checker, type, MAX_DECLARED_TYPE_DEPTH, new Set(), collection);
+  return shape ?? { fields: new Map() };
 }
 
 /** The fields a declared type guarantees inside a value of it: the fields of
@@ -322,10 +390,11 @@ function declaredInnerShape(
   type: ts.Type,
   depth: number,
   seen: Set<ts.Type>,
+  collection: DeclaredShapeCollection,
 ): PublicParamShape | null {
   if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
     return NAMES_NOTHING_PUBLIC_PARAM_SHAPE;
-  return recordShapeOfDeclaredType(checker, type, depth, seen);
+  return recordShapeOfDeclaredType(checker, type, depth, seen, collection);
 }
 
 /** The record fields a declared type names: the fields of a record type, the
@@ -333,20 +402,72 @@ function declaredInnerShape(
  * caller typed by a union may supply any arm, so a field is present here only
  * when every arm names it, and a field they share is guaranteed only as far
  * as every arm guarantees it. Null when the type names no record field at
- * all. */
+ * all. Every path of a shared type graph asks a type and depth once: the
+ * first path expands it and the collection answers the rest. */
 function recordShapeOfDeclaredType(
   checker: ts.TypeChecker,
   type: ts.Type,
   depth: number,
   seen: Set<ts.Type>,
+  collection: DeclaredShapeCollection,
 ): PublicParamShape | null {
-  if (depth < 0) return null;
+  if (depth < 0) {
+    // A type that names no field at any depth answers the same cut-off as it
+    // would expanded: only one that would have expanded further can hide a
+    // type a later path holds under way.
+    if (
+      type.isUnionType() ||
+      checker.isArrayType(type) ||
+      checker.isTupleType(type) ||
+      isRecordType(checker, type)
+    )
+      collection.depthCuts += 1;
+    return null;
+  }
+  // A declared type that contains itself stops at the first repeat, where it
+  // guarantees no field.
+  if (seen.has(type)) {
+    collection.repeats += 1;
+    return { fields: new Map() };
+  }
+  const finished = collection.finished.get(type)?.get(depth);
+  if (finished !== undefined) return finished;
+  // A shape whose collection met no type under way and never ran out of depth
+  // answers the same question under any enclosing types: a type it names that
+  // a later path holds under way would have made this collection meet it
+  // again, or run out of depth on the way back to this type, and the shape
+  // would not have been kept. One that met either depends on the enclosing
+  // paths and is collected again.
+  const repeats = collection.repeats;
+  const depthCuts = collection.depthCuts;
+  shapeExpansions += 1;
+  const shape = expandDeclaredType(checker, type, depth, seen, collection);
+  if (collection.repeats === repeats && collection.depthCuts === depthCuts) {
+    let byDepth = collection.finished.get(type);
+    if (byDepth === undefined) {
+      byDepth = new Map();
+      collection.finished.set(type, byDepth);
+    }
+    byDepth.set(depth, shape);
+  }
+  return shape;
+}
+
+/** The shape one declared type names at one remaining depth, with each type
+ * it reaches asked of `recordShapeOfDeclaredType`. */
+function expandDeclaredType(
+  checker: ts.TypeChecker,
+  type: ts.Type,
+  depth: number,
+  seen: Set<ts.Type>,
+  collection: DeclaredShapeCollection,
+): PublicParamShape | null {
   // A union is not a level of record nesting: its arms are collected at the
   // same depth the union sits at.
   if (type.isUnionType()) {
     let shape: PublicParamShape | null = null;
     for (const arm of ts.constituentTypes(type)) {
-      const armShape = recordShapeOfDeclaredType(checker, arm, depth, seen);
+      const armShape = recordShapeOfDeclaredType(checker, arm, depth, seen, collection);
       if (armShape === null) continue;
       shape = shape === null ? armShape : intersectPublicParamShapes(shape, armShape);
     }
@@ -358,7 +479,7 @@ function recordShapeOfDeclaredType(
   if (checker.isArrayType(type)) {
     const element = checker.getTypeArguments(type as ts.TypeReference)[0];
     if (element === undefined) return null;
-    const elementShape = declaredInnerShape(checker, element, depth - 1, seen);
+    const elementShape = declaredInnerShape(checker, element, depth - 1, seen, collection);
     return elementShape === null
       ? null
       : { fields: new Map(), element: elementShape, sequence: true };
@@ -372,9 +493,6 @@ function recordShapeOfDeclaredType(
   if (checker.isTupleType(type)) {
     const elements = checker.getTypeArguments(type as ts.TypeReference);
     if (elements.length === 0) return null;
-    // A declared type that contains itself stops at the first repeat, where it
-    // guarantees no field.
-    if (seen.has(type)) return { fields: new Map() };
     seen.add(type);
     const elementFlags = tupleElementFlags(type);
     const fields = new Map<string, PublicParamField>();
@@ -382,7 +500,7 @@ function recordShapeOfDeclaredType(
     let everyElementNamesOne = true;
     for (let index = 0; index < elements.length; index++) {
       const element = elements[index]!;
-      const nested = declaredInnerShape(checker, element, depth - 1, seen);
+      const nested = declaredInnerShape(checker, element, depth - 1, seen, collection);
       // A rest element's position is a pattern for every later index, not a
       // position a caller has to fill: only its shape is guaranteed.
       const rest = ((elementFlags?.[index] ?? 0) & ts.ElementFlags.Rest) !== 0;
@@ -401,9 +519,6 @@ function recordShapeOfDeclaredType(
       : { fields, sequence: true };
   }
   if (!isRecordType(checker, type)) return null;
-  // A declared type that contains itself stops at the first repeat, where it
-  // guarantees no field.
-  if (seen.has(type)) return { fields: new Map() };
   seen.add(type);
   const fields = new Map<string, PublicParamField>();
   for (const property of checker.getPropertiesOfType(type)) {
@@ -412,7 +527,7 @@ function recordShapeOfDeclaredType(
       (property.flags & ts.SymbolFlags.Optional) === 0 && !mayBeUndefinedValue(propertyType);
     fields.set(ts.symbolName(property), {
       guaranteed,
-      nested: declaredInnerShape(checker, propertyType, depth - 1, seen),
+      nested: declaredInnerShape(checker, propertyType, depth - 1, seen, collection),
     });
   }
   seen.delete(type);
@@ -428,6 +543,17 @@ function mayBeUndefinedValue(type: ts.Type): boolean {
   return parts.some((part) => (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0);
 }
 
+/** The answers one widening search has finished, keyed by the implementation
+ * type and the declared shape it was asked about, with the number of times it
+ * met a pair already under way. An answer reached without meeting one holds
+ * for every path that asks the same pair, so a shared implementation type
+ * graph or a shared declared shape graph is walked once per pair instead of
+ * once per path. */
+interface WideningSearch {
+  readonly finished: Map<ts.Type, Map<PublicParamShape, boolean>>;
+  repeats: number;
+}
+
 /** Whether one of the function's record parameters, at the given position,
  * holds a field (or a nested field, or a sequence element's field) the
  * declaration does not guarantee. `seen` holds the (implementation type,
@@ -439,16 +565,35 @@ function needsWidening(
   checker: ts.TypeChecker,
   type: ts.Type,
   shape: PublicParamShape,
+  search: WideningSearch = { finished: new Map(), repeats: 0 },
   seen: Map<ts.Type, Set<PublicParamShape>> = new Map(),
 ): boolean {
   if (type.isUnionType())
-    return ts.constituentTypes(type).some((part) => needsWidening(checker, part, shape, seen));
+    return ts
+      .constituentTypes(type)
+      .some((part) => needsWidening(checker, part, shape, search, seen));
   const under = seen.get(type);
-  if (under?.has(shape) === true) return false;
+  if (under?.has(shape) === true) {
+    search.repeats += 1;
+    return false;
+  }
+  const finished = search.finished.get(type);
+  if (finished !== undefined && finished.has(shape)) return finished.get(shape) === true;
   if (under === undefined) seen.set(type, new Set([shape]));
   else under.add(shape);
-  /** Records the answer for a pair and leaves `seen` as it found it. */
+  const repeats = search.repeats;
+  /** Records the answer for a pair, and leaves `seen` as it found it. An
+   * answer that met no pair under way is kept for the next path that asks the
+   * same pair. */
   const answer = (needs: boolean): boolean => {
+    if (search.repeats === repeats) {
+      let byShape = search.finished.get(type);
+      if (byShape === undefined) {
+        byShape = new Map();
+        search.finished.set(type, byShape);
+      }
+      byShape.set(shape, needs);
+    }
     const pairs = seen.get(type);
     if (pairs === undefined) return needs;
     pairs.delete(shape);
@@ -461,7 +606,9 @@ function needsWidening(
     const elementShape = shape.namesNothing === true ? shape : shape.element;
     if (elementShape === undefined) return answer(false);
     const element = checker.getTypeArguments(type as ts.TypeReference)[0];
-    return answer(element !== undefined && needsWidening(checker, element, elementShape, seen));
+    return answer(
+      element !== undefined && needsWidening(checker, element, elementShape, search, seen),
+    );
   }
   const positions = recordPositions(checker, type);
   if (positions === null) return answer(false);
@@ -471,7 +618,7 @@ function needsWidening(
   for (const [name, value] of positions) {
     const info = publicParamFieldInfo(shape, name);
     if (info === undefined || !info.guaranteed) return answer(true);
-    if (info.nested !== null && needsWidening(checker, value, info.nested, seen))
+    if (info.nested !== null && needsWidening(checker, value, info.nested, search, seen))
       return answer(true);
   }
   return answer(false);

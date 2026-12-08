@@ -1372,6 +1372,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
       ? "thread_local "
       : "";
+  // The program's own mutable storage follows threadLocalCode: a program
+  // that links the worker units for MessageChannel but starts no Worker runs
+  // compiled code on one thread only.
+  const codeTl = emitter.threadLocalCode ? "thread_local " : "";
   out.push(
     ``,
     `@scr_error_vts = external ${tl}global [${RUNTIME_ERROR_CLASSES.size} x %ScrVt]`,
@@ -1405,15 +1409,13 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   out.push(``);
   const flushedDecls = new Set(emitter.decls);
   {
-    const tl =
-      emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
-        ? "thread_local "
-        : "";
+    // ThreadSlots blocks keep the runtime fact: they are few, and their
+    // experimental semantics stay identical in every worker-mode build.
     out.push(...threadSlotsBlockDefinitions(emitter.threadSlotsBlocks, tl !== ""));
     const site = (name: string): string => siteNames.get(name) ?? name;
     for (let n = 0; n < emitter.dynReadIcSites; n++)
       out.push(
-        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${tl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
+        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${codeTl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
       );
     for (let n = 0; n < emitter.jsIcSiteCount; n++) {
       // Table mode: the site names its record's byte offset in its source
@@ -1427,7 +1429,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         out.push(`@${site(`sc_js_ic_${n}`)} = internal constant i64 ${offset}`);
       } else
         out.push(
-          `@${site(`sc_js_ic_${n}`)} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
+          `@${site(`sc_js_ic_${n}`)} = internal ${codeTl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
         );
     }
     if (emitter.jsIcTableMode)
@@ -1435,7 +1437,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
         out.push(`@${emitter.icFileSlot(group)} = internal thread_local global ptr null`);
     for (let n = 0; n < emitter.jsGroupCount; n++)
       out.push(
-        `@${site(`sc_js_group_${n}`)} = internal ${tl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
+        `@${site(`sc_js_group_${n}`)} = internal ${codeTl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
       );
     for (const [name, keys] of emitter.jsGroupKeysTable)
       out.push(
@@ -1584,7 +1586,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   for (const [unionId, sym] of emitter.retypeGuards) {
     // Thread-local like module globals: a thread's cast caches hold only
     // its own boxes. Never written, the flag folds to false.
-    out.push(`@${sym} = internal ${tl}global i8 0 ; ${unionId} boxes in a cast cache`);
+    out.push(`@${sym} = internal ${codeTl}global i8 0 ; ${unionId} boxes in a cast cache`);
   }
   if (emitter.retypeGuards.size > 0) out.push(``);
   for (const [unionId, sym] of emitter.absentInstances) {
@@ -1647,7 +1649,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // global, not constant. The last slot is the build-time matcher.
     const matcher = regexMatchers.has(key) ? `@${re.sym}_match` : "null";
     out.push(
-      `@${re.sym} = internal ${tl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${key.replace(/\n/g, "\\n")}`,
+      `@${re.sym} = internal ${codeTl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${key.replace(/\n/g, "\\n")}`,
     );
   }
   if (emitter.regexInstances.size > 0) out.push(``);
@@ -1717,7 +1719,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
     const debug = emitter.debug?.global(g);
     out.push(
-      `@${mangleGlobal(g.id)} = internal ${tl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${g.name}`,
+      `@${mangleGlobal(g.id)} = internal ${codeTl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${g.name}`,
     );
   }
   if (globals.length > 0) out.push(``);
@@ -3335,7 +3337,7 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
       globals.push(`@${adapter.global} = internal thread_local global ptr null`);
     if (adapter.table !== null) {
       globals.push(
-        `@${adapter.table} = internal ${emitter.mod.workers ? "thread_local " : ""}global %ScrFfiTable zeroinitializer`,
+        `@${adapter.table} = internal ${emitter.threadLocalCode ? "thread_local " : ""}global %ScrFfiTable zeroinitializer`,
       );
     }
     const params = cb.params.flatMap((param, i): string[] => {

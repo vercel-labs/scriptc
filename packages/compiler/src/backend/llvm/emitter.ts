@@ -1753,6 +1753,12 @@ export class LlEmitter {
   readonly inlineTrunc: boolean;
   /** ELF worker executables give thread-locals the executable TLS models. */
   readonly executableTls: boolean;
+  /** Compiled code runs on more than one thread: the program's own mutable
+   * storage — module globals, closure globals, class objects, IC sites, the
+   * FFI callback table — is thread-local (IrModule.workerThreads, and every
+   * instance of a thread-instanced library). Runtime symbols whose storage a
+   * worker-mode unit owns keep their own thread-locality. */
+  readonly threadLocalCode: boolean;
   /** Source loops enclosing the statement being emitted in the current
    * function body. */
   loopDepth = 0;
@@ -2765,6 +2771,10 @@ export class LlEmitter {
       mod.lib === undefined &&
       !this.wasi &&
       !/apple|darwin|windows|mingw|cygwin|win32/.test(options.targetTriple || process.platform);
+    // IR from before workerThreads existed was compiled thread-local whenever
+    // it linked the worker units, so an absent field keeps that answer.
+    this.threadLocalCode =
+      (mod.workerThreads ?? mod.workers === true) === true || mod.lib?.threadInstances === true;
     const host = options.targetTriple || `${process.arch}-${process.platform}`;
     this.stackGuardTsd =
       mod.workers === true && mod.lib === undefined && !this.wasi && /apple|darwin/.test(host)
@@ -3142,8 +3152,11 @@ export class LlEmitter {
         threadInstances: mod.lib?.threadInstances === true,
       }),
       // Worker programs keep one allocator per script thread: the inline
-      // paths address its thread-local state.
+      // paths address its thread-local state. This follows the runtime
+      // units' mode, not threadLocalCode: a worker-mode allocator defines
+      // only the thread-local block.
       threadLocalAlloc: mod.workers === true,
+      threadLocalCode: this.threadLocalCode,
       // Linux executables find a block's owner in the chunk map, which
       // indexes the low 32 GiB by address; a window with a base has none.
       windowMap: options.lowRegion === true && compactRefBaseOf(options.targetTriple) === 0n,
@@ -3220,7 +3233,7 @@ export class LlEmitter {
       pendingTestLines: (dest) => this.pendingTestLines(dest),
       closureNames: () => this.closureNames(),
       closureSources: () => this.closureSources(),
-      threadLocalState: mod.workers === true || mod.lib?.threadInstances === true,
+      threadLocalState: this.threadLocalCode,
       pendingBailReleaseLines: (type, value) => this.pendingBailReleaseLines(type, value),
       virtualEntry: (implFn) => this.virtualEntry(implFn),
       programLifetime: this.programLifetime,
@@ -3872,7 +3885,7 @@ export class LlEmitter {
         ret === "void" ? `  ${call}` : `  %r = ${call}`,
         ret === "void" ? `  ret void` : `  ret ${ret} %r`,
         `}`,
-        `@${mangleFnClosure(name)} = internal ${this.mod.workers === true || this.mod.lib?.threadInstances === true ? "thread_local " : ""}global %ScrClosure { ${this.sizeType} -1, ptr @${mangleWrapper(name)}, ${this.sizeType} 0, ptr null, i32 ${this.closureFunctionKind(fn)}, i32 0, ptr null, ptr ${lending ? `@${mangleBorrowingWrapper(name)}` : "null"} }`,
+        `@${mangleFnClosure(name)} = internal ${this.threadLocalCode ? "thread_local " : ""}global %ScrClosure { ${this.sizeType} -1, ptr @${mangleWrapper(name)}, ${this.sizeType} 0, ptr null, i32 ${this.closureFunctionKind(fn)}, i32 0, ptr null, ptr ${lending ? `@${mangleBorrowingWrapper(name)}` : "null"} }`,
         ``,
       );
       if (lending)

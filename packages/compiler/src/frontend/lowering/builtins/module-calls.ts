@@ -34,7 +34,13 @@ import {
   lowerFsExistsValueCall,
 } from "./filesystem-calls.js";
 import { lowerBuiltinOptionalDefault } from "./arguments.js";
-import { checkFsUrlPaths, isFsPathParam, lowerFallibleFsUrlCall, lowerFsPath } from "./fs-paths.js";
+import {
+  checkFsUrlPaths,
+  isFsPathParam,
+  lowerFallibleFsUrlCall,
+  lowerFsPath,
+  lowerFsPathValue,
+} from "./fs-paths.js";
 import { lowerBufferEncodingCall } from "./text-codecs.js";
 import { lowerUtilTypeCall } from "./util-types.js";
 import { InternalCompilerError } from "../../../errors.js";
@@ -408,7 +414,7 @@ export function lowerBuiltinModuleCall(
       kind: "libCall",
       fn: "fsp.realpathDyn",
       args: [
-        lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, DYN),
+        lowerFsPathValue(lowerer, expr.arguments.nodes[0]!),
         lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, DYN),
       ],
       type: { kind: "promise", inner: DYN },

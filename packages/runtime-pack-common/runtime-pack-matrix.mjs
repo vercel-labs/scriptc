@@ -473,12 +473,7 @@ export function variantsFor(source) {
     // that compiles the kept-source view out of the one-pass parser (the
     // compiler's jsonSourcesUnobservable). Every other program keeps the
     // default object, byte for byte.
-    withBuildColumn(
-      variants,
-      "no-kept-source",
-      "discardRecordSources",
-      "SCR_JSON_NO_KEPT_SOURCE",
-    );
+    withBuildColumn(variants, "no-kept-source", "discardRecordSources", "SCR_JSON_NO_KEPT_SOURCE");
     // The JavaScript object model build (t262-da §J): every runtime feature
     // reached only from JavaScript-source facts — builtin intrinsics, array
     // attributes, BigInt views, handle property tables, buffer views —

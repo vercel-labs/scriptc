@@ -3214,10 +3214,7 @@ export class LlDyn {
     this.jsonParsers.set(key, name);
     this.host.journalAllocated?.(name, "dyn.jsonParseHelper", [t]);
     const schema = this.jsonSchema(t);
-    if (
-      this.host.sourcesUnobservable?.() === true &&
-      this.throwingCovered(t)
-    ) {
+    if (this.host.sourcesUnobservable?.() === true && this.throwingCovered(t)) {
       /* A covered type's one-pass parser raises the checked route's exact
        * error itself, and the module cannot observe a kept source: the
        * generic dynamic parser and the checked cast are dead, so they are
@@ -4386,10 +4383,7 @@ export class LlDyn {
         // A closed layout cannot store undeclared keys: a source object
         // that has them stays beside the record so its reflective
         // surfaces still observe them (scr_record_source_note).
-        if (
-          recordMayKeepSource(shape) &&
-          this.host.sourcesUnobservable?.() !== true
-        ) {
+        if (recordMayKeepSource(shape) && this.host.sourcesUnobservable?.() !== true) {
           this.keepsRecordSources = true;
           this.keptSourceShapes.add(t.shapeId);
           const names = this.recordNameTable(t.shapeId, shape);

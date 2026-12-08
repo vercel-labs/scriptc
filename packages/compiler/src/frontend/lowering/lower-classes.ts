@@ -3985,13 +3985,14 @@ export function collectClassShapeInner(
       // The EventEmitter API surface is runtime-provided: a subclass
       // member with one of its names would shadow behavior the runtime
       // dispatches internally (meta events, once removal), so the
-      // override is fenced instead of compiling to split behavior — with ONE
-      // exception: `emit` in the forwarding shape on a plain (non-
-      // stream) emitter-rooted class monomorphizes per event name
-      // (lower-event-emitter.ts's emit-overrides block). Stream-rooted classes
-      // keep the fence for emit too: the runtime stream machinery emits
-      // 'data'/'end'/... internally, which could never route through
-      // the override.
+      // override is fenced instead of compiling to split behavior — with
+      // two exceptions: `on` on a plain (non-stream) emitter-rooted class
+      // compiles as an ordinary method whose `super.on` registers through
+      // the emitter spoke, and `emit` in the forwarding shape
+      // monomorphizes per event name (lower-event-emitter.ts). Stream-rooted
+      // classes keep the fence for both: the runtime stream machinery emits
+      // 'data'/'end'/... and adds listeners internally, which could never
+      // route through an override.
       if (
         memberName &&
         ts.isIdentifier(memberName) &&
@@ -4005,34 +4006,60 @@ export function collectClassShapeInner(
           for (let c = base; c; c = c.base) if (c.builtinStream !== undefined) return true;
           return false;
         })();
-        if (
-          memberName.text === "emit" &&
+        // `on` is an ordinary overridable method on a plain emitter: calls
+        // through the subclass dispatch to the override, and its
+        // `super.on(...)` lowers through the emitter spoke as the runtime
+        // registration (lower-event-emitter.ts's any-name path). The rest of
+        // the surface keeps the fence: the runtime fires the meta events,
+        // removes once wrappers and dispatches streams internally, past an
+        // override.
+        const instanceMethodOn =
+          memberName.text === "on" &&
           !streamRooted &&
           !inst &&
           !mixin &&
           ts.isMethodDeclaration(member) &&
-          !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)
-        ) {
-          const reason = emitOverrideShapeReason(lowerer, member);
-          if (reason === null) {
-            const eventSym = lowerer.checker.getSymbolAtLocation(member.parameters.nodes[0]!.name);
-            const restSym = lowerer.checker.getSymbolAtLocation(member.parameters.nodes[1]!.name);
-            if (eventSym && restSym) {
-              emitOverride = { decl: member, eventSym, restSym };
-              continue;
+          !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
+        if (instanceMethodOn && (member as ts.MethodDeclaration).typeParameters !== undefined) {
+          lowerer.unsupported(
+            "SC1090",
+            memberName,
+            "a generic 'on' override has no lowering (declare on(event: string, listener): this without type parameters)",
+          );
+        }
+        const overridableOn = instanceMethodOn;
+        if (!overridableOn) {
+          if (
+            memberName.text === "emit" &&
+            !streamRooted &&
+            !inst &&
+            !mixin &&
+            ts.isMethodDeclaration(member) &&
+            !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)
+          ) {
+            const reason = emitOverrideShapeReason(lowerer, member);
+            if (reason === null) {
+              const eventSym = lowerer.checker.getSymbolAtLocation(
+                member.parameters.nodes[0]!.name,
+              );
+              const restSym = lowerer.checker.getSymbolAtLocation(member.parameters.nodes[1]!.name);
+              if (eventSym && restSym) {
+                emitOverride = { decl: member, eventSym, restSym };
+                continue;
+              }
             }
+            lowerer.unsupported(
+              "SC1090",
+              memberName,
+              `overriding EventEmitter's 'emit' outside the forwarding shape (${reason ?? "its parameters do not resolve statically"}; the compiled form is \`emit(event: string, ...args: unknown[]): boolean\`)`,
+            );
           }
           lowerer.unsupported(
             "SC1090",
             memberName,
-            `overriding EventEmitter's 'emit' outside the forwarding shape (${reason ?? "its parameters do not resolve statically"}; the compiled form is \`emit(event: string, ...args: unknown[]): boolean\`)`,
+            `overriding the EventEmitter member '${memberName.text}' (the runtime owns the emitter surface)`,
           );
         }
-        lowerer.unsupported(
-          "SC1090",
-          memberName,
-          `overriding the EventEmitter member '${memberName.text}' (the runtime owns the emitter surface)`,
-        );
       }
       // The inherited EventTarget/Event members read the engine's own
       // state: dispatch never calls a subclass override, and the engine
@@ -4675,6 +4702,10 @@ export function collectClassShapeInner(
           !lowerer.prototypeMethodAccesses.has(member.name.text) &&
           inst === undefined &&
           decl.typeParameters === undefined &&
+          // An emitter `on` override is an ordinary method the spoke leaves
+          // to the class: implicit-any monomorphization would keep it off the
+          // vtable, so direct subclass calls would bypass it.
+          !(member.name.text === "on" && emitterRooted(lowerer, base)) &&
           !fields.has(member.name.text) &&
           !lowerer.findMethodOn(base, member.name.text) &&
           !findGenericMethodOn(lowerer, base, member.name.text)
@@ -13395,6 +13426,23 @@ export function superCallStmt(
   );
 }
 
+/** Whether class `info` declares instance method `name` with a `this`
+ * return type: `super.m(...)` then answers the receiver itself, typed as
+ * the lexical class's `this` rather than the declaring base class. */
+function methodDeclaresThisReturn(info: ClassInfo, name: string): boolean {
+  if (!info.decl) return false;
+  let found = false;
+  for (const member of info.decl.members.nodes) {
+    if (!ts.isMethodDeclaration(member) || !ts.isIdentifier(member.name)) continue;
+    if (member.name.text !== name) continue;
+    // Every overload (and the implementation) must answer `this`; a
+    // numeric or other overload must keep its own result type.
+    if (member.type === undefined || !ts.isThisTypeNode(member.type)) return false;
+    found = true;
+  }
+  return found;
+}
+
 /** `super.method(args)`: the base chain's implementation, called
  * DIRECTLY over this method's own `this` (upcast to the declarer) —
  * super dispatch is static in JS too, never through the dynamic class. */
@@ -13591,13 +13639,18 @@ export function lowerSuperMethodCall(
     };
   }
   const args = lowerer.completeArgs(call.arguments.nodes, found.sig.params, loc, call);
-  return {
+  // A method declared to return `this` answers the receiver, whose static
+  // type here is the lexical class's `this`, not the declaring base class.
+  const returnsThis =
+    thisRef.type.kind === "object" && methodDeclaresThisReturn(found.declarer, memberName);
+  const result: IrExpr = {
     kind: "call",
     callee: `%${found.declarer.def.name}.${memberName}`,
     args: [lowerer.upcastTo(thisRef, found.declarer.def.name), ...args],
     type: found.sig.ret,
     loc,
   };
+  return returnsThis ? { kind: "downcast", value: result, type: thisRef.type, loc } : result;
 }
 
 /** A static element key — a string literal, a numeric literal or a

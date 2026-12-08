@@ -10,7 +10,8 @@ import { ts7Executable } from "./rpc-api.js";
 import { ts7TestServers, type Ts7TestServer } from "./test-servers.js";
 import { Ts7Session } from "./session.js";
 import { SemanticChecker } from "./semantic-checker.js";
-import { SemanticSnapshot } from "./semantic-model.js";
+import { SemanticSnapshot, symbolNameOf } from "./semantic-model.js";
+import type { IndexInfo } from "./semantic-types.js";
 import { SignatureKind, SymbolFlags, SyntaxKind, TypeFlags } from "./enums.js";
 import { createProgram, Ts7Host } from "./program-adapter.js";
 import type { AstNode } from "./ast-node.js";
@@ -588,6 +589,113 @@ for (const server of servers)
       const [entry] = facade.getResolvedSignature(inner)!.getParameters();
       // T is its constraint: `undefined` gives it no candidate that satisfies `T extends Catalogue`.
       expect(facade.typeToString(facade.getTypeOfSymbol(entry!))).toBe("Catalogue | undefined");
+    } finally {
+      h.close();
+    }
+  });
+
+const declarationAnswerSource = [
+  "const empty = {};",
+  'const plain = { a: 1, b: "x" };',
+  "const onlySpread = { ...plain };",
+  "const spreadAfter = { ...plain, c: true };",
+  "declare const values: number[];",
+  "declare const tuple: [number, string];",
+  "declare const fn: (x: number) => number;",
+  "declare const lengthOnly: { length: number };",
+  "declare const arrayLike: { length: number; [index: number]: string };",
+  "type Callable = { (x: number): string; tag: string };",
+  "type Constructs = { new (x: number): Date };",
+  "type Indexed = { [key: string]: number; count: number };",
+  "type NumericIndex = { [index: number]: string };",
+  "type OnlySignatures = { (): void; new (): object; readonly [key: string]: unknown };",
+  "type Generic<T> = { value: T };",
+  "declare const callable: Callable;",
+  "declare const constructs: Constructs;",
+  "declare const indexed: Indexed;",
+  "declare const numericIndex: NumericIndex;",
+  "declare const onlySignatures: OnlySignatures;",
+  "declare const generic: Generic<number>;",
+  "declare const union: { a: string } | { b: number };",
+  "declare const intersection: { a: string } & { b: number };",
+].join("\n");
+
+for (const server of servers)
+  test(`declaration-derived answers match the raw checker (${server.name})`, () => {
+    const h = connect(server, { "tsconfig.json": config, "main.ts": declarationAnswerSource });
+    try {
+      const snapshot = h.session.updateSnapshot({ openProjects: [h.path("tsconfig.json")] });
+      const project = snapshot.getProjects()[0]!;
+      const root = project.program.getSourceFile(h.path("main.ts"))!;
+      const facade = new CheckerFacade(project.checker, { project: project.checker.project });
+      const raw = project.checker;
+      const names = [
+        "empty",
+        "plain",
+        "onlySpread",
+        "spreadAfter",
+        "values",
+        "tuple",
+        "fn",
+        "lengthOnly",
+        "arrayLike",
+        "callable",
+        "constructs",
+        "indexed",
+        "numericIndex",
+        "onlySignatures",
+        "generic",
+        "union",
+        "intersection",
+      ];
+      for (const name of names) {
+        const type = facade.getTypeAtLocation(declaration(root, name).name!);
+        expect(facade.getCallSignatures(type).length, name).toBe(
+          raw.getSignaturesOfType(type, SignatureKind.Call).length,
+        );
+        expect(facade.getConstructSignatures(type).length, name).toBe(
+          raw.getSignaturesOfType(type, SignatureKind.Construct).length,
+        );
+        expect(facade.getPropertiesOfType(type).map(symbolNameOf).sort(), name).toEqual(
+          raw.getPropertiesOfType(type).map(symbolNameOf).sort(),
+        );
+        const keys = (infos: readonly IndexInfo[]) =>
+          infos.map((info) => facade.typeToString(info.keyType)).sort();
+        expect(keys(facade.getIndexInfosOfType(type)), name).toEqual(
+          keys(raw.getIndexInfosOfType(type)),
+        );
+        expect(facade.isArrayType(type), name).toBe(raw.isArrayType(type));
+        expect(facade.isArrayLikeType(type), name).toBe(raw.isArrayLikeType(type));
+      }
+    } finally {
+      h.close();
+    }
+  });
+
+for (const server of servers)
+  test(`declaration answers need at most the type's symbol request (${server.name})`, () => {
+    const h = connect(server, {
+      "tsconfig.json": config,
+      "main.ts": "const empty = {};\nconst plain = { a: 1 };",
+    });
+    try {
+      const snapshot = h.session.updateSnapshot({ openProjects: [h.path("tsconfig.json")] });
+      const project = snapshot.getProjects()[0]!;
+      const root = project.program.getSourceFile(h.path("main.ts"))!;
+      const facade = new CheckerFacade(project.checker, { project: project.checker.project });
+      const emptyType = facade.getTypeAtLocation(declaration(root, "empty").name!);
+      const plainType = facade.getTypeAtLocation(declaration(root, "plain").name!);
+      const before = h.rpc.timing().requests;
+      // A non-reference object type is not an array, with no request at all.
+      expect(facade.isArrayType(plainType)).toBe(false);
+      expect(h.rpc.timing().requests).toBe(before);
+      // The declaration's members are found through the type's symbol; the
+      // signature answers they state then cost nothing.
+      expect(facade.getCallSignatures(emptyType)).toEqual([]);
+      const settled = h.rpc.timing().requests;
+      expect(settled - before).toBeLessThanOrEqual(1);
+      expect(facade.getConstructSignatures(emptyType)).toEqual([]);
+      expect(h.rpc.timing().requests).toBe(settled);
     } finally {
       h.close();
     }

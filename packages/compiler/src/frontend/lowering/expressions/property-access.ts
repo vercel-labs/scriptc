@@ -3504,6 +3504,11 @@ export function lowerIntrinsicProperty(
     // shared with the `''.trim` and `/a/.exec` spellings below.
     const trim = builtinPrototype === "String" ? stringTrimMethodName(expr.name.text) : null;
     if (trim) return builtinMethodValue("String", trim, locOf(expr));
+    if (
+      builtinPrototype === "String" &&
+      (expr.name.text === "isWellFormed" || expr.name.text === "toWellFormed")
+    )
+      return builtinMethodValue("String", expr.name.text, locOf(expr));
     if (builtinPrototype === "RegExp" || builtinPrototype === "Function")
       return builtinMethodValue(builtinPrototype, expr.name.text, locOf(expr));
     return {
@@ -4509,8 +4514,9 @@ export function lowerIntrinsicProperty(
       // its call/apply run the method generically (scr_dyn_builtin_methods.c
       // rather than the invoke unit's table, which has no trim entry).
       const trim = stringTrimMethodName(name);
-      const method: IrExpr = trim
-        ? builtinMethodValue("String", trim, locOf(expr))
+      const owned = trim ?? (name === "isWellFormed" || name === "toWellFormed" ? name : null);
+      const method: IrExpr = owned
+        ? builtinMethodValue("String", owned, locOf(expr))
         : {
             kind: "libCall",
             fn: "dyn.builtinMethod",

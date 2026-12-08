@@ -26,7 +26,7 @@ test.skipIf(process.platform === "win32")(
         bin,
       ]);
       const result = await exec(bin, []);
-      expect(result.stdout).toBe("bridge ABI 22: own revision accepted, neighbours refused\n");
+      expect(result.stdout).toBe("bridge ABI 23: own revision accepted, neighbours refused\n");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

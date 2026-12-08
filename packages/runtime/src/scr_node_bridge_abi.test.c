@@ -18,10 +18,10 @@ int main(void) {
     fputs("a bridge from another revision must be refused\n", stderr);
     return 1;
   }
-  if (SCR_NODE_BRIDGE_ABI < 22u) {
-    fputs("the island signal-emit callback raised the ABI to 22\n", stderr);
+  if (SCR_NODE_BRIDGE_ABI < 23u) {
+    fputs("the ES module's namespace load raised the ABI to 23\n", stderr);
     return 1;
   }
-  puts("bridge ABI 22: own revision accepted, neighbours refused");
+  puts("bridge ABI 23: own revision accepted, neighbours refused");
   return 0;
 }

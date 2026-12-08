@@ -16936,7 +16936,9 @@ static ScrDyn *scr_dyn_exotic_to_primitive(const ScrDyn *value, const char *hint
 }
 
 /* Whether the runtime keeps `d`'s symbol-keyed members where ToPrimitive can
- * read them: the kinds scr_dyn_symbol_receiver answers with a table. */
+ * read them: the kinds scr_dyn_symbol_receiver answers with a table. A typed
+ * reference answers through its materialized view, so the member lives on the
+ * view while the lookup and the call keep the capsule as the receiver. */
 static bool scr_dyn_symbol_holder(const ScrDyn *d) {
   switch (d->kind) {
   case SCR_DYN_OBJ:
@@ -16944,6 +16946,7 @@ static bool scr_dyn_symbol_holder(const ScrDyn *d) {
   case SCR_DYN_BYTES:
   case SCR_DYN_FUNC:
   case SCR_DYN_HANDLE:
+  case SCR_DYN_TYPED_REF:
     return true;
 
   default:
@@ -16962,8 +16965,10 @@ static const char *scr_dyn_hint_text(int hint) {
 
 /* ToPrimitive's first step for every object-like kind, with the conversion's
  * hint: a program may define Symbol.toPrimitive on a plain object, an array,
- * a byte view, a function or a native handle (a URL), so the member is looked
- * up once for all of them before the kind's OrdinaryToPrimitive. *handled
+ * a byte view, a function, a native handle (a URL) or a class, so the member
+ * is looked up once for all of them before the kind's OrdinaryToPrimitive. A
+ * class instance is read on the view its capsule materializes and called with
+ * the capsule as `this`, as V8 reads and calls it on the instance. *handled
  * false means the conversion has no such member — absent or undefined — and
  * the caller must not read it again. An island object's conversion runs in
  * V8, which performs the same read once, so it answers here as one step.

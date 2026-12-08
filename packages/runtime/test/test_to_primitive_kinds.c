@@ -1,9 +1,10 @@
 /* Oracle test for ToPrimitive across the object-like kinds (scr_json.c):
  * ToString, toUSVString, ToNumber and the default hint read an object's
  * Symbol.toPrimitive member exactly once, for plain objects, arrays, byte
- * views, functions and native handles (a URL here) — not only for plain
- * objects — and fall back to the kind's ordinary rendering when the member
- * is absent or holds undefined. An explicit `.toString()` never reads it.
+ * views, functions, native handles (a URL here) and a class instance's
+ * typed-reference capsule — not only for plain objects — and fall back to
+ * the kind's ordinary rendering when the member is absent or holds
+ * undefined. An explicit `.toString()` never reads it.
  *
  * Run by to-primitive-kinds.test.ts. The member is installed through the
  * runtime's own symbol slot (scr_dyn_install_to_primitive_symbol) and the
@@ -18,6 +19,7 @@
 #include "scr_runtime.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int checks = 0;
@@ -92,6 +94,51 @@ static ScrDyn *url_of(const char *href) {
   ScrDyn *url = scr_dyn_native_url(parsed);
   scr_url_release(parsed);
   return url;
+}
+
+/* A typed reference stands in for a class instance: the capsule materializes
+ * a detached object view, and the member a program declares on the class
+ * lives on that view. `amount` gives the view a numeric valueOf, the ordinary
+ * conversion a member that declined leaves in charge. */
+typedef struct {
+  size_t rc;
+  bool amount;
+} NativeInstance;
+
+static void *instance_retain(void *ptr) {
+  ((NativeInstance *)ptr)->rc++;
+  return ptr;
+}
+
+static void instance_release(void *ptr) {
+  if (--((NativeInstance *)ptr)->rc) return;
+  free(ptr);
+}
+
+static ScrDyn *amount_value_of(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return scr_dyn_new_num(1250);
+}
+
+static ScrDyn *instance_view(void *ptr) {
+  ScrDyn *view = scr_dyn_new_obj();
+  if (!((NativeInstance *)ptr)->amount) return view;
+  ScrDyn *value_of =
+    scr_dyn_new_func(scr_closure_new(NULL, 0), amount_value_of, 0, "()", "valueOf");
+  scr_dyn_obj_set(view, "valueOf", 7, value_of); /* moves value_of */
+  return view;
+}
+
+static ScrDyn *instance_capsule(bool amount) {
+  NativeInstance *native = malloc(sizeof *native);
+  native->rc = 1;
+  native->amount = amount;
+  ScrDyn *capsule = scr_dyn_new_typed_ref(native, instance_retain, instance_release,
+                                          "HookedInstance", 14, instance_view, NULL);
+  instance_release(native);
+  return capsule;
 }
 
 /* The member runs with the conversion's hint, once. */
@@ -374,6 +421,54 @@ int main(void) {
   check_text(scr_util_to_string(fn), "hooked", "a function's Symbol.toPrimitive answers ToString");
   check(hook_calls == 1, "the function's member runs once");
 
+  /* ── a class instance's typed-reference capsule ───────────────────── */
+  ScrDyn *instance = instance_capsule(false);
+  install_hook(instance, key);
+
+  hook_calls = 0;
+  check(scr_dyn_number_constructor(instance) == 7 && strcmp(hook_last_hint, "number") == 0,
+        "Number(instance) answers the member's numeric result");
+  check(hook_calls == 1, "Number(instance) reads the member once with the number hint");
+
+  hook_calls = 0;
+  check_text(scr_dyn_string_constructor(instance), "hooked",
+             "String(instance) answers the member");
+  check(hook_calls == 1, "String(instance) reads the member once");
+
+  hook_calls = 0;
+  ScrDyn *instance_sum = scr_dyn_add(instance, scr_dyn_new_num(1));
+  check(instance_sum && instance_sum->kind == SCR_DYN_STR &&
+          str_is(instance_sum->v.str, "hooked1"),
+        "instance + 1 runs the member with the default hint");
+  check(hook_calls == 1, "instance + 1 reads the member once");
+  scr_dyn_release(instance_sum);
+
+  /* The number hint's member is the conversion, so BigInt() takes the same
+   * first step and converts its answer. */
+  hook_calls = 0;
+  ScrBigInt *instance_big = scr_dyn_bigint_constructor(instance);
+  check(instance_big != NULL && scr_bigint_to_f64(instance_big) == 7 && hook_calls == 1,
+        "BigInt(instance) converts the member's numeric answer");
+  if (instance_big) scr_bigint_release(instance_big);
+
+  /* A member that answers undefined is read once and leaves the ordinary
+   * conversion in charge, which finds the view's valueOf. */
+  ScrDyn *declined_instance = instance_capsule(true);
+  define_undefined_getter(declined_instance, key);
+  getter_reads = 0;
+  check(scr_dyn_number_constructor(declined_instance) == 1250,
+        "Number(instance) with a declined getter falls back to valueOf");
+  check(getter_reads == 1, "Number(instance) reads the getter once");
+
+  /* Without the member the capsule keeps its ordinary conversion. */
+  ScrDyn *bare_instance = instance_capsule(false);
+  hook_calls = 0;
+  double bare = scr_dyn_number_constructor(bare_instance);
+  check(bare != bare, "Number(instance) without the member keeps NaN");
+  check(hook_calls == 0, "Number(instance) without the member runs no hook");
+  check_text(scr_dyn_string_constructor(bare_instance), "[object Object]",
+             "String(instance) without the member keeps the ordinary text");
+
   /* DOMException converts its message with ToString, so an array's member
    * answers there instead of the join. */
   ScrDyn *message_arr = scr_dyn_new_arr();
@@ -428,6 +523,9 @@ int main(void) {
   scr_dyn_release(plain_view);
   scr_dyn_release(joined);
   scr_dyn_release(plain);
+  scr_dyn_release(bare_instance);
+  scr_dyn_release(declined_instance);
+  scr_dyn_release(instance);
   scr_dyn_release(fn);
   scr_dyn_release(view);
   scr_dyn_release(arr);

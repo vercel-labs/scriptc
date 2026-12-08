@@ -100,18 +100,8 @@ const STRINGS = [
   "DEFAULT:!kRSA:!kECDHE",
   "AES128-SHA:!AES128-SHA:kDHE+AES",
   "DHE-RSA-AES128-GCM-SHA256",
-  /* A leading Suite B mode replaces the whole rule string with its TLS 1.2
-   * suites: 128-bit keeps the 128- and 256-bit ECDHE-ECDSA GCM suites, its
-   * ONLY variant the 128-bit one, and 192-bit the 256-bit one. Anything after
-   * the mode is discarded. */
-  "SUITEB128",
-  "SUITEB128ONLY",
-  "SUITEB192",
-  "SUITEB128:!AES128-GCM-SHA256",
-  "SUITEB128ONLY:DEFAULT",
-  "SUITEB192:@SECLEVEL=4",
-  /* Only a leading mode applies: after another rule the name matches no
-   * suite and adds nothing. */
+  /* Suite B modes are not enabled because curve/certificate/signature
+   * restrictions are not enforced by the cipher-list parser alone. */
   "DEFAULT:SUITEB128",
 ];
 
@@ -119,6 +109,9 @@ const STRINGS = [
  * malformed directive or an empty intersection component is an invalid
  * command, and a list left empty is no cipher match. */
 const ERRORS: readonly (readonly [string, string])[] = [
+  ["SUITEB128", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["SUITEB128ONLY", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["SUITEB192", "ERR_SSL_NO_CIPHER_MATCH"],
   ["!AES128-SHA:DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
   ["!DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
   ["+DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],

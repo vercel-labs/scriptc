@@ -2140,28 +2140,6 @@ static void scr_tls_cipher_apply_default(ScrTlsCipherList *list) {
   scr_tls_cipher_apply_named(list, '!', "eNULL");
 }
 
-/* OpenSSL's check_suiteb_cipher_list: a rule string that begins with one of
- * these modes is replaced by the mode's TLS 1.2 suites, so the rest of the
- * string -- further rules and directives included -- is never read. 128-bit
- * Suite B keeps the 128- and 256-bit ECDHE-ECDSA GCM suites, its ONLY variant
- * the 128-bit one, its C2 variant the 256-bit one, and 192-bit Suite B the
- * 256-bit one. */
-static const char *scr_tls_cipher_suiteb(const char *text, size_t len) {
-  if (len >= sizeof "SUITEB128ONLY" - 1 &&
-      memcmp(text, "SUITEB128ONLY", sizeof "SUITEB128ONLY" - 1) == 0)
-    return "ECDHE-ECDSA-AES128-GCM-SHA256";
-  if (len >= sizeof "SUITEB128C2" - 1 &&
-      memcmp(text, "SUITEB128C2", sizeof "SUITEB128C2" - 1) == 0)
-    return "ECDHE-ECDSA-AES256-GCM-SHA384";
-  if (len >= sizeof "SUITEB128" - 1 &&
-      memcmp(text, "SUITEB128", sizeof "SUITEB128" - 1) == 0)
-    return "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384";
-  if (len >= sizeof "SUITEB192" - 1 &&
-      memcmp(text, "SUITEB192", sizeof "SUITEB192" - 1) == 0)
-    return "ECDHE-ECDSA-AES256-GCM-SHA384";
-  return NULL;
-}
-
 /* One item of a cipher string -- the rules between separators -- in
  * ssl_cipher_process_rulestr's order. `!`/`-`/`+` and `@` prefix a name; a
  * name carrying a '+' is an intersection whose operands' masks meet; an
@@ -2307,14 +2285,6 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
     size_t token_len = end - at;
     if (token_len > 0 && !scr_tls_cipher_token_is_suites(token, token_len)) {
       has_list = true;
-      /* OpenSSL checks the Suite B modes before it reads any rule, so a
-       * leading mode's suites replace the whole string: nothing after it, a
-       * directive or an invalid character included, is seen. */
-      const char *suiteb = at_start ? scr_tls_cipher_suiteb(token, token_len) : NULL;
-      if (suiteb != NULL) {
-        if (!scr_tls_cipher_apply_item(&state, suiteb, strlen(suiteb), out_level)) return false;
-        break;
-      }
       for (size_t i = 0; i < token_len; i++) {
         if (token[i] == '\t' || token[i] == '\n' || token[i] == '\r')
           return scr_tls_cipher_invalid_command();

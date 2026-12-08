@@ -10710,12 +10710,30 @@ const ScrDynHandleOps *scr_dyn_handle_ops_of(const ScrDyn *d) {
   return scr_dyn_handle_ops(d->v.handle.tag);
 }
 
+/* A reference the Received rendering keeps while it copies text out of a
+ * value whose own code may free it. Only the kinds that run program code
+ * take one: the object case reads @@toStringTag, whose getter can delete the
+ * property that holds the last reference to the value (an option-bag member
+ * such as options.level) and free it, and a view case materializes its
+ * members. A primitive renders from the header it was handed and is never
+ * retained — scr_dnsq_port_fail renders a ScrDyn built on its own stack, and
+ * a retain there would take rc 0 → 1 with the matching release running the
+ * cycle bookkeeping and the leaf free list over stack storage. A value with
+ * rc 0 is one the caller built on its stack and is borrowed for the same
+ * reason; NULL has nothing to hold. */
+static ScrDyn *scr_dyn_render_hold(ScrDyn *d) {
+  if (d == NULL || d->rc == 0 || d->rc == SIZE_MAX) return NULL;
+  if (d->kind != SCR_DYN_OBJ && d->kind != SCR_DYN_TYPED_REF) return NULL;
+  return scr_dyn_retain(d);
+}
+
 /* errors.js's determineSpecificType over a dyn value — the "Received
  * ..." tail of Node's ERR_INVALID_ARG_TYPE messages. Renders into buf
  * when the shape needs a payload; returns the text either way. Lives
  * beside the dyn core (not the gated handle unit) because the always-
  * linked argument validators (bytes, fs) render through it too. */
 static const char *scr_dyn_specific_type_impl(const ScrDyn *cb, char *detail, size_t cap, size_t *len) {
+  ScrDyn *held = scr_dyn_render_hold((ScrDyn *)cb);
   const char *d = detail;
   size_t exact = 0;
   bool have_exact = false;
@@ -10847,6 +10865,7 @@ static const char *scr_dyn_specific_type_impl(const ScrDyn *cb, char *detail, si
   default: d = "an instance of Object"; break;
   }
   if (len != NULL) *len = have_exact ? exact : (d == detail ? strlen(detail) : strlen(d));
+  scr_dyn_release(held);
   return d;
 }
 
@@ -10872,6 +10891,9 @@ void scr_throw_arg_type(const ScrStr *argname, const ScrStr *expected, const Scr
 }
 
 void scr_dyn_arg_type_fail(const char *argname, const char *expected, const ScrDyn *got) {
+  /* A value whose own code runs while the Received tail renders may free
+   * itself there; the reference is kept until the message text is complete. */
+  ScrDyn *held = scr_dyn_render_hold((ScrDyn *)got);
   char detail[256];
   size_t dlen = 0;
   const char *d = scr_dyn_specific_type_len(got, detail, sizeof detail, &dlen);
@@ -10888,6 +10910,7 @@ void scr_dyn_arg_type_fail(const char *argname, const char *expected, const ScrD
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_TYPE");
   scr_str_release(msg);
+  scr_dyn_release(held);
 }
 
 /* The property flavor of the same ladder — Node renders option-bag
@@ -10895,6 +10918,9 @@ void scr_dyn_arg_type_fail(const char *argname, const char *expected, const ScrD
  * wording on the name, but every property-path caller here knows it is
  * one). Same runtime-rendered Received tail; always throws catchably. */
 void scr_dyn_prop_type_fail(const char *name, const char *expected, const ScrDyn *got) {
+  /* A value whose own code runs while the Received tail renders may free
+   * itself there; the reference is kept until the message text is complete. */
+  ScrDyn *held = scr_dyn_render_hold((ScrDyn *)got);
   char detail[256];
   size_t dlen = 0;
   const char *d = scr_dyn_specific_type_len(got, detail, sizeof detail, &dlen);
@@ -10910,6 +10936,7 @@ void scr_dyn_prop_type_fail(const char *name, const char *expected, const ScrDyn
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_TYPE");
   scr_str_release(msg);
+  scr_dyn_release(held);
 }
 
 /* The compiler-resolved property-typed throw (error.propTypeThrow —
@@ -14835,7 +14862,9 @@ static ScrStr *scr_dyn_string_tag(const ScrDyn *d) {
   return NULL;
 }
 
-ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
+/* The tag walk itself. It reads @@toStringTag with a semantic Get, so the
+ * value's own getter runs; the caller holds the value across it. */
+static ScrStr *scr_dyn_object_tag_held(const ScrDyn *d) {
   /* An island object answers from Node, which reads its builtin tag and
    * its @@toStringTag: an island array is "[object Array]". Only a program
    * that links the island units, which install the table, can hold one. */
@@ -14976,6 +15005,21 @@ ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
   }
   }
   return scr_str_new(tag, strlen(tag));
+}
+
+/* Object.prototype.toString's tag of `d` (+1). Reading @@toStringTag runs
+ * the value's getter, which may delete the property that holds the last
+ * reference to `d` and free it; the walk therefore keeps its own reference
+ * for its whole duration and drops it on every exit, the exception paths
+ * included, so no kind or member is read after the value could have died.
+ * Only a heap value takes that reference: rc 0 is a header the caller built
+ * on its stack (never one the release path may see), and an immortal value
+ * cannot die. */
+ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
+  ScrDyn *held = d->rc != 0 && d->rc != SIZE_MAX ? scr_dyn_retain((ScrDyn *)d) : NULL;
+  ScrStr *tag = scr_dyn_object_tag_held(d);
+  scr_dyn_release(held);
+  return tag;
 }
 
 /* V8's side-effect-free string of a value: the text Node quotes in an

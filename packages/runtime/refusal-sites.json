@@ -1261,13 +1261,13 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_object_tag",
+  "function": "scr_dyn_object_tag_held",
   "message": "Object.prototype.toString of this iterator is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_object_tag",
+  "function": "scr_dyn_object_tag_held",
   "message": "Object.prototype.toString.call on this checked-dynamic kind is not supported yet",
   "code": "SC2020"
  },

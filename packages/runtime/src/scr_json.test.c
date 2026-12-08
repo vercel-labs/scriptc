@@ -1949,11 +1949,184 @@ static void leak_scan_record_names_nodes(void) {
 }
 
 
+/* ── @@toStringTag reentrancy in the argument-error tails ───────────────
+ * The "Received ..." tail of an argument-type error reads the offending
+ * value's Symbol.toStringTag. A getter that deletes the option-bag member
+ * holding the only reference to that value frees it while the tail still
+ * compares kinds: every one of these renders from a value the formatting
+ * held, so the message is built from live memory. */
+static ScrDyn *tag_bag;        /* borrowed: the bag the getter empties */
+static const char *tag_member; /* the bag's member holding the tagged value */
+enum { TAG_UNDEFINED, TAG_STRING, TAG_THROWS };
+static int tag_answer;
+
+static ScrDyn *tag_getter(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  ScrStr *member = scr_str_new(tag_member, strlen(tag_member));
+  scr_dyn_key_delete(tag_bag, member, false);
+  scr_str_release(member);
+  if (tag_answer == TAG_THROWS) {
+    static const char message[] = "toStringTag getter failed";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return NULL;
+  }
+  if (tag_answer == TAG_STRING) {
+    ScrStr *text = scr_str_new("Level", 5);
+    ScrDyn *answer = scr_dyn_new_str(text);
+    scr_str_release(text);
+    return answer;
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* The key's symbol identity. Property tables compare the identity
+ * pointer, so the test builds the box here instead of linking the symbol
+ * unit; the release is a no-op because the identity is static. */
+typedef struct {
+  size_t rc;
+} TestSym;
+
+static TestSym tag_symbol_identity = {SIZE_MAX};
+static void tag_symbol_release(ScrSym *symbol) { (void)symbol; }
+static ScrStr *tag_symbol_render(ScrSym *symbol) {
+  (void)symbol;
+  return scr_str_new("Symbol(Symbol.toStringTag)", 26);
+}
+static ScrStr *tag_symbol_description(ScrSym *symbol) {
+  (void)symbol;
+  return scr_str_new("Symbol.toStringTag", 18);
+}
+
+/* Symbol.toStringTag as the runtime installed it (borrowed): the install
+ * keeps the only reference, released by its atexit cleanup. */
+static ScrDyn *tag_symbol_key(void) {
+  const ScrDyn *installed = scr_dyn_to_string_tag_symbol();
+  if (installed == NULL) {
+    ScrDyn *key = scr_dyn_symbol_ref((ScrSym *)&tag_symbol_identity, tag_symbol_release,
+                                     tag_symbol_render, tag_symbol_description);
+    scr_dyn_install_to_string_tag_symbol(key);
+    scr_dyn_release(key);
+    installed = scr_dyn_to_string_tag_symbol();
+  }
+  return (ScrDyn *)installed;
+}
+
+/* Stores an object with `tag_getter` as its own @@toStringTag as
+ * bag[member], the bag's entry being the only reference to it. */
+static void tag_value_into(ScrDyn *bag, const char *member, int answer) {
+  ScrDyn *key = tag_symbol_key();
+  tag_bag = bag;
+  tag_member = member;
+  tag_answer = answer;
+  ScrDyn *value = scr_dyn_new_obj();
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "get", 3,
+                  scr_dyn_new_func(scr_closure_new(NULL, 0), tag_getter, 0, "",
+                                   "get [Symbol.toStringTag]"));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  ScrDyn *defined = scr_dyn_define_property(value, key, descriptor);
+  assert(defined != NULL && !scr_exc_pending());
+  scr_dyn_release(defined);
+  scr_dyn_release(descriptor);
+  scr_dyn_obj_set(bag, member, strlen(member), value); /* takes the reference */
+}
+
+/* The pending exception's text, consumed. */
+static void expect_type_error_text(const char *expected) {
+  assert(scr_exc_pending());
+  ScrCaught *caught = scr_exc_take();
+  ScrStr *text = scr_caught_to_string(caught);
+  assert(text->len == strlen(expected) && memcmp(text->data, expected, text->len) == 0);
+  scr_str_release(text);
+  scr_caught_release(caught);
+}
+
+static void argument_error_tag_reentrancy(void) {
+  (void)tag_symbol_key(); /* the installed key is one live value until exit */
+#ifdef SCR_RC_AUDIT
+  long dyns = scr_dyn_live_count();
+#endif
+  /* Undefined tag: the plain-object wording, from a value the getter
+   * already freed. */
+  ScrDyn *bag = scr_dyn_new_obj();
+  tag_value_into(bag, "level", TAG_UNDEFINED);
+  const ScrDyn *level = scr_dyn_obj_get(bag, "level", 5);
+  assert(level != NULL);
+  scr_dyn_prop_type_fail("options.level", "of type number", level);
+  assert(scr_dyn_obj_get(bag, "level", 5) == NULL); /* the getter ran */
+  expect_type_error_text("TypeError [ERR_INVALID_ARG_TYPE]: The \"options.level\" property must be of type number. Received an instance of Object");
+
+  /* A string tag names the instance. */
+  tag_value_into(bag, "level", TAG_STRING);
+  level = scr_dyn_obj_get(bag, "level", 5);
+  assert(level != NULL);
+  scr_dyn_prop_type_fail("options.level", "of type number", level);
+  expect_type_error_text("TypeError [ERR_INVALID_ARG_TYPE]: The \"options.level\" property must be of type number. Received an instance of Level");
+
+  /* A throwing getter leaves the argument-type error as the pending
+   * exception. */
+  tag_value_into(bag, "level", TAG_THROWS);
+  level = scr_dyn_obj_get(bag, "level", 5);
+  assert(level != NULL);
+  scr_dyn_arg_type_fail("level", "of type number", level);
+  expect_type_error_text("TypeError [ERR_INVALID_ARG_TYPE]: The \"level\" argument must be of type number. Received an instance of Object");
+  scr_dyn_release(bag);
+
+  /* The tag walk itself over a borrowed value its getter frees. */
+  bag = scr_dyn_new_obj();
+  tag_value_into(bag, "level", TAG_STRING);
+  level = scr_dyn_obj_get(bag, "level", 5);
+  assert(level != NULL);
+  ScrStr *tag = scr_dyn_object_tag(level);
+  assert(tag != NULL && tag->len == 14 && memcmp(tag->data, "[object Level]", 14) == 0);
+  scr_str_release(tag);
+  scr_dyn_release(bag);
+#ifdef SCR_RC_AUDIT
+  assert(scr_dyn_live_count() == dyns);
+#endif
+}
+
+/* ── a stack-built numeric renders without taking ownership ─────────────
+ * dns's invalid-port error renders the rejected port through a ScrDyn the
+ * caller builds on its own stack (scr_dnsq_port_fail). Numeric rendering
+ * reads the header alone, so the renderer must borrow that value: a retain
+ * of stack storage takes rc 0 → 1 and the matching release runs the cycle
+ * bookkeeping and the leaf free list over the stack address, which the next
+ * box allocation would then hand out as a node. */
+static void specific_type_stack_number(void) {
+#ifdef SCR_RC_AUDIT
+  long dyns = scr_dyn_live_count();
+#endif
+  char detail[256];
+  ScrDyn value;
+  memset(&value, 0, sizeof value);
+  value.kind = SCR_DYN_NUM;
+  value.v.num = 70000;
+  const char *text = scr_dyn_specific_type(&value, detail, sizeof detail);
+  assert(strcmp(text, "type number (70000)") == 0);
+  size_t len = 0;
+  const char *counted = scr_dyn_specific_type_len(&value, detail, sizeof detail, &len);
+  assert(strcmp(counted, "type number (70000)") == 0);
+  assert(len == strlen("type number (70000)"));
+  /* The leaf free list still serves fresh boxes: a render that pooled the
+   * stack header would answer that address here. */
+  ScrDyn *box = scr_dyn_new_num(70001);
+  assert(box != &value && box->kind == SCR_DYN_NUM && box->v.num == 70001);
+  scr_dyn_release(box);
+#ifdef SCR_RC_AUDIT
+  assert(scr_dyn_live_count() == dyns);
+#endif
+}
+
 int main(void) {
   json_string_boundaries();
   record_frozen_bit();
   json_indent_ownership();
   scr_init();
+  argument_error_tag_reentrancy();
+  specific_type_stack_number();
   class_value_slots();
   leak_scan_record_names_nodes();
   checked_storage();

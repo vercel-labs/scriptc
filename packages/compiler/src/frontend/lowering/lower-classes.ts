@@ -10959,14 +10959,24 @@ function extendedClassNode(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): ts.
   return null;
 }
 
-/** The function-local classes that extend the class node `base`. Function
+/** The per-evaluation classes of the program, read from source. Function
  * bodies lower on demand, after code that may already call methods of a
- * class their local classes extend, so such a subclass is not yet in its
- * base's `subclasses` when those calls lower. */
-function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLikeDeclaration[] {
+ * class their local classes extend, so a local subclass is not yet in its
+ * base's `subclasses` when those calls lower; this source index answers the
+ * same questions without that timing. `byBase` keys the classes whose
+ * heritage names a class node by bare identifier; `withHeritage` holds every
+ * per-evaluation class with an `extends` clause, whatever spelling its
+ * heritage names, for the sites that resolve the heritage type themselves. */
+export interface LocalSubclassIndex {
+  readonly byBase: ReadonlyMap<ts.Node, readonly ts.ClassLikeDeclaration[]>;
+  readonly withHeritage: readonly ts.ClassLikeDeclaration[];
+}
+
+function localSubclassIndex(lowerer: Lowerer): LocalSubclassIndex {
   let index = lowerer.localSubclassIndex;
   if (index === null) {
-    index = new Map();
+    const byBase = new Map<ts.Node, ts.ClassLikeDeclaration[]>();
+    const withHeritage: ts.ClassLikeDeclaration[] = [];
     const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
     for (const sf of files) {
       if (!ts.sourceTextIncludes(sf, "extends")) continue;
@@ -10976,19 +10986,84 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
           node.heritageClauses !== undefined &&
           perEvaluationClass(node)
         ) {
+          withHeritage.push(node);
           const extended = extendedClassNode(lowerer, node);
           if (extended) {
-            const list = index!.get(extended);
+            const list = byBase.get(extended);
             if (list) list.push(node);
-            else index!.set(extended, [node]);
+            else byBase.set(extended, [node]);
           }
         }
         return undefined;
       });
     }
+    index = { byBase, withHeritage };
     lowerer.localSubclassIndex = index;
   }
-  return index.get(base) ?? [];
+  return index;
+}
+
+/** The function-local classes that extend the class node `base`. Function
+ * bodies lower on demand, after code that may already call methods of a
+ * class their local classes extend, so such a subclass is not yet in its
+ * base's `subclasses` when those calls lower. */
+function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLikeDeclaration[] {
+  return localSubclassIndex(lowerer).byBase.get(base) ?? [];
+}
+
+/** Whether a per-evaluation class declaration declares an `on` method with a
+ * body (the instance member the forwarding shape replaces). The shape itself
+ * is judged where the class collects; a registration site above the class
+ * only needs to know the member exists. */
+function declaresOnOverride(decl: ts.ClassLikeDeclaration): boolean {
+  return decl.members.nodes.some(
+    (member) =>
+      ts.isMethodDeclaration(member) &&
+      member.body !== undefined &&
+      member.name !== undefined &&
+      (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name)) &&
+      member.name.text === "on" &&
+      !ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
+  );
+}
+
+/** The function-local class a receiver typed `info` can hold that declares an
+ * `on` override its registration cannot reach yet: the class's own body has
+ * not lowered, so it is in no class table a registration site tests, and no
+ * later pass revisits a lowered site (a class that has lowered is in its
+ * base's `subclasses` and dispatches normally). The site asks by source (the
+ * localSubclassIndex), so it finds the class before that body lowers. */
+export function pendingLocalOnOverrideBelow(
+  lowerer: Lowerer,
+  info: ClassInfo,
+): ts.ClassLikeDeclaration | null {
+  const collected = new Set<ts.Node>();
+  for (const info of lowerer.classes.values()) if (info.decl !== null) collected.add(info.decl);
+  for (const decl of localSubclassIndex(lowerer).withHeritage) {
+    if (!declaresOnOverride(decl)) continue;
+    if (collected.has(decl)) continue;
+    // The heritage TYPE is what names the base, so every spelling of the
+    // clause resolves here (`extends EventEmitter`, `extends
+    // events.EventEmitter`, an import alias); the class node it names need
+    // not resolve by bare identifier for this question.
+    const heritage = decl.heritageClauses?.nodes.find(
+      (clause) => clause.token === ts.SyntaxKind.ExtendsKeyword,
+    )?.types?.nodes[0];
+    if (heritage === undefined) continue;
+    let baseType: IrType | null;
+    try {
+      baseType = lowerer.mapTypeOf(lowerer.checker.getTypeAtLocation(heritage));
+    } catch {
+      continue;
+    }
+    if (baseType?.kind !== "object") continue;
+    if (
+      baseType.className === info.def.name ||
+      isSubclassOf(lowerer, baseType.className, info.def.name)
+    )
+      return decl;
+  }
+  return null;
 }
 
 /** True when a function-local class below the class node `base` declares
@@ -12636,6 +12711,13 @@ function lowerClassMethodMemberInner(
 export function lowerOnOverrideMember(lowerer: Lowerer, info: ClassInfo): IrFunction | null {
   const ov = info.onOverride;
   if (!ov?.decl.body) return null;
+  // A function-local class lowers every body once, inside its class value's
+  // evaluation (lowerClassValue), where the enclosing function's frame is the
+  // capture environment (classCaptureParams maps the body's captures into it).
+  // The unit drain reuses that body: relowering the slot here would run
+  // outside the environment, where no capture has a slot to map into.
+  if (info.localClass?.ready)
+    return info.localClass.bodies.get(`%${info.def.name}.${ON_OVERRIDE_METHOD}`) ?? null;
   return withInstanceBindings(lowerer, info, () => {
     const prevCtx = lowerer.onOverrideCtx;
     lowerer.onOverrideCtx = {

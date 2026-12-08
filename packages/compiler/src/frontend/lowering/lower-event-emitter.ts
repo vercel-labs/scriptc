@@ -53,7 +53,12 @@ import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import type { Lowerer } from "./lowerer.js";
 import { dynFallbackType, newFnCtx } from "./lowerer.js";
-import { findMethodOn, isSubclassOf, type ClassInfo } from "./lower-classes.js";
+import {
+  findMethodOn,
+  isSubclassOf,
+  pendingLocalOnOverrideBelow,
+  type ClassInfo,
+} from "./lower-classes.js";
 import { isJsSourceFile, locOf } from "../program.js";
 import { bodyReadsArguments } from "../arguments-usage.js";
 import { nullishExprUnitOf } from "./binding-analysis.js";
@@ -1970,6 +1975,22 @@ export function lowerEmitterMethodCall(
         );
       }
     }
+    // A function-local class's `on` override is in no class table until its
+    // own body lowers. A registration site typed above the class that lowers
+    // first would register past the override — silently, where Node runs it —
+    // and nothing revisits a lowered site, so the site is refused by name.
+    if (registering && member === "on" && superRecv === undefined) {
+      const local = pendingLocalOnOverrideBelow(lowerer, info);
+      if (local !== null) {
+        const localName = local.name?.text ?? "a function-local class";
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          `registering 'on' through a receiver typed '${info.def.jsName || info.def.name.replace(/^%/, "")}' while the function-local class '${localName}' below it overrides 'on' (the class's own body has not lowered yet, so this registration would register past the override)`,
+          "declare the class at module scope, or register the listener on the local class's own value",
+        );
+      }
+    }
     if (registering && member === "on" && onRegistrationApplies(info, superRecv)) {
       return onRegistrationDispatch(lowerer, {
         info,
@@ -3391,12 +3412,27 @@ function superOnReadsDerivedView(
   return checked?.kind === "object" && checked.className === info.def.name;
 }
 
-/** Whether the `super.on(event, listener)` call's value is discarded: an
- * expression statement, a `void` operand, every comma operand but the last, a
- * `for` header's initializer or incrementor, through any parentheses. Only
- * then may the lowering keep the ancestor's result ABI without the derived
- * `this` view. */
-function superOnResultIsDiscarded(call: ts.CallExpression): boolean {
+/** Whether the checker types an `on` registration's result as the
+ * receiver's own static class — the derived `this` TypeScript assigns through
+ * a polymorphic override chain. Only then does the call site hold the derived
+ * view; any other checked result (an ancestor class, or the checked-dynamic
+ * value of an `any`-inferring JavaScript body) is the slot ABI's own type. */
+function onReadsReceiverView(lowerer: Lowerer, call: ts.CallExpression, receiver: IrType): boolean {
+  const checked = lowerer.mapTypeOf(lowerer.typeOf(call));
+  return (
+    checked?.kind === "object" &&
+    receiver.kind === "object" &&
+    checked.className === receiver.className
+  );
+}
+
+/** Whether an `on` registration's value is discarded: an expression
+ * statement, a `void` operand, every comma operand but the last, a `for`
+ * header's initializer or incrementor, through any parentheses. Only then may
+ * the lowering keep the override's own result ABI instead of the receiver view
+ * the checker assigned to the call (the `super.on` forward and an ordinary
+ * `recv.on(...)` call both ask this). */
+function onResultIsDiscarded(call: ts.CallExpression): boolean {
   let node: ts.Node = call;
   for (;;) {
     const parent = node.parent;
@@ -3471,7 +3507,7 @@ export function onOverrideSuperForward(
     // EventEmitter's polymorphic `this` through a TypeScript override chain,
     // while a JavaScript call (or one typed by a JavaScript ancestor's own
     // result) carries the checked-dynamic value the checker inferred.
-    if (superOnResultIsDiscarded(call) || !superOnReadsDerivedView(lowerer, call, ctx.info))
+    if (onResultIsDiscarded(call) || !superOnReadsDerivedView(lowerer, call, ctx.info))
       return slotView;
     // Narrowing to the lexical class is valid only when the invoked override
     // answers the receiver. A JavaScript declaration above may return a
@@ -3519,7 +3555,7 @@ export function onOverrideSuperForward(
   // the lexical class may carry the derived view; a discarded result and any
   // other checked type keep the slot ABI.
   const slotView = asSlotRet(value, ctx.ret, lowerer);
-  if (superOnResultIsDiscarded(call) || !superOnReadsDerivedView(lowerer, call, ctx.info))
+  if (onResultIsDiscarded(call) || !superOnReadsDerivedView(lowerer, call, ctx.info))
     return slotView;
   return asThisView(lowerer, slotView, ctx.info, loc);
 }
@@ -3595,6 +3631,23 @@ function onOverrideAnswersReceiver(
   } finally {
     seen.delete(info);
   }
+}
+
+/** Whether every `on` override a registration's dispatch can invoke answers
+ * the receiver, so the value the call site holds is provably the receiver it
+ * passed. A virtual call reaches `declarer` plus any override in
+ * `receiverClass`'s subtree; a direct call reaches `declarer` alone. */
+function onOverrideCallAnswersReceiver(
+  lowerer: Lowerer,
+  declarer: ClassInfo,
+  receiverClass: ClassInfo,
+  virtual: boolean,
+): boolean {
+  if (!onOverrideAnswersReceiver(lowerer, declarer, new Set())) return false;
+  if (!virtual) return true;
+  const below: ClassInfo[] = [];
+  collectOnOverridesBelow(receiverClass, below);
+  return below.every((c) => onOverrideAnswersReceiver(lowerer, c, new Set()));
 }
 
 /** Whether one `return` expression of the override named by `ov` answers the
@@ -3726,21 +3779,44 @@ function onRegistrationDispatch(
   // checker assigned to the call), which every invoked override shares.
   const held = lowerer.declareHiddenLocal("%onReceiver", receiver.type);
   const recvRef: IrExpr = { kind: "varRef", localId: held.id, type: receiver.type, loc };
-  const asReceiverType = (value: IrExpr): IrExpr => {
+  // The override's result converts to the receiver's static class — the
+  // class the checker assigned to the call — which every invoked override
+  // shares. An ancestor ABI converts up. A descendant ABI needs the derived
+  // view only when the checker types the call as the receiver's own class,
+  // and then only when every override the call can invoke provably answers
+  // the receiver: a JavaScript body may return a replacement object for a
+  // runtime-selected event, which the downcast would reject by aborting. A
+  // discarded result, or a result the checker types as the ancestor ABI,
+  // needs no view at all, so it keeps the slot ABI.
+  const asReceiverType = (value: IrExpr, declarer: ClassInfo, virtual: boolean): IrExpr => {
     if (value.type.kind !== "object" || receiver.type.kind !== "object") return value;
     if (value.type.className === receiver.type.className) return value;
     if (isSubclassOf(lowerer, value.type.className, receiver.type.className)) {
       return lowerer.upcastTo(value, receiver.type.className);
     }
-    if (isSubclassOf(lowerer, receiver.type.className, value.type.className)) {
+    if (!isSubclassOf(lowerer, receiver.type.className, value.type.className)) return value;
+    // Only a call the checker types as the receiver's own class needs the
+    // descendant view. A JavaScript signature answers a result of its own —
+    // an explicit `@returns {Base}`, or a body the checker infers as the
+    // declaring class or as checked-dynamic — so the slot ABI is the call
+    // site's value there, exactly as the `super.on` forward keeps it
+    // (superOnReadsDerivedView).
+    if (onResultIsDiscarded(call) || !onReadsReceiverView(lowerer, call, receiver.type))
+      return value;
+    if (onOverrideCallAnswersReceiver(lowerer, declarer, info, virtual)) {
       return { kind: "downcast", value, type: receiver.type, loc };
     }
-    return value;
+    lowerer.unsupported(
+      "SC1090",
+      call,
+      `using the result of 'on' as the derived '${receiver.type.className.replace(/^%/, "")}' where the 'on' override of '${declarer.def.jsName || declarer.def.name.replace(/^%/, "")}' may answer a replacement object (its JavaScript body can return a value other than the receiver)`,
+      "discard the result, or declare the ancestor override's result as 'this'",
+    );
   };
-  const yieldResult = (invoke: IrExpr): IrExpr => {
-    const value = asReceiverType(invoke);
-    const result = lowerer.declareHiddenLocal("%onResult", receiver.type);
-    const resultRef: IrExpr = { kind: "varRef", localId: result.id, type: receiver.type, loc };
+  const yieldResult = (invoke: IrExpr, declarer: ClassInfo, virtual: boolean): IrExpr => {
+    const value = asReceiverType(invoke, declarer, virtual);
+    const result = lowerer.declareHiddenLocal("%onResult", value.type);
+    const resultRef: IrExpr = { kind: "varRef", localId: result.id, type: value.type, loc };
     return {
       kind: "seqExpr",
       stmts: [
@@ -3748,7 +3824,7 @@ function onRegistrationDispatch(
         { kind: "varDecl", localId: result.id, init: value, loc },
       ],
       result: resultRef,
-      type: receiver.type,
+      type: value.type,
       loc,
     };
   };
@@ -3781,7 +3857,9 @@ function onRegistrationDispatch(
   if (above !== null) {
     // A deeper override intercepts through the vtable (the static class
     // inherits the slot from `above`).
-    return yieldResult(below.length > 0 ? overrideCall(above, true) : overrideCall(above, false));
+    return below.length > 0
+      ? yieldResult(overrideCall(above, true), above, true)
+      : yieldResult(overrideCall(above, false), above, false);
   }
   // The dispatch helper's no-`on`-override fallback (below) registers through
   // `emitter.onAny`, which fires 'newListener'/'removeListener' inside the
@@ -3907,13 +3985,17 @@ function onRegistrationDispatch(
     // a later site a helper that does not exist.
     lowerer.arrHofHelpers.set(key, helper);
   }
-  return yieldResult({
-    kind: "call",
-    callee: helper,
-    args: [recvRef, name, listener],
-    type: recvT,
-    loc,
-  });
+  return yieldResult(
+    {
+      kind: "call",
+      callee: helper,
+      args: [recvRef, name, listener],
+      type: recvT,
+      loc,
+    },
+    below[0]!,
+    false,
+  );
 }
 
 /** The function that boxes one event tuple into the any[] that

@@ -619,6 +619,7 @@ import {
   type ClassIteratorInfo,
   type ClassIteratorOptions,
   type GenericClassInfo,
+  type LocalSubclassIndex,
   registerBuiltinErrorClasses,
   defineClassValueConstruct,
   runtimeClassConstructs,
@@ -6518,9 +6519,9 @@ export class Lowerer {
    * the class and constructed-class counts, it tells caches over the class
    * graph when the graph changed. */
   subclassLinks = 0;
-  /** Function-local classes by the class node they extend, built on first
-   * use (localSubclassesOf in lower-classes.ts). */
-  localSubclassIndex: Map<ts.Node, ts.ClassLikeDeclaration[]> | null = null;
+  /** The per-evaluation classes read from source, built on first use
+   * (localSubclassIndex in lower-classes.ts). */
+  localSubclassIndex: LocalSubclassIndex | null = null;
   /** Set while a subclass constructor's super() call notes its base
    * constructor edge: that edge does not instantiate the base exactly. */
   private superConstructorEdge = false;

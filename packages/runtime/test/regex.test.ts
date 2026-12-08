@@ -31,6 +31,7 @@ beforeAll(async () => {
       "-O1",
       "-fsanitize=address",
       "-DSCR_RC_AUDIT",
+      "-DSCR_REGEX_TEST_HOOKS",
       "-I",
       vendorDir,
       ...(linux ? ["-D_GNU_SOURCE"] : []),

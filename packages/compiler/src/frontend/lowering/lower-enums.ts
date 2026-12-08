@@ -23,7 +23,14 @@
  *     members the way tsc's emit would — Node is the oracle, measured),
  *     so nothing defines the OBJECT — member reads compile to the
  *     catchable ReferenceError "<E> is not defined" at the access, the
- *     `declare const __VERSION__` stance exactly.
+ *     `declare const __VERSION__` stance exactly. One exception: an
+ *     ambient enum the type companion of a runtime module the program
+ *     compiles (a `.d.mts` beside its `.mjs`) declares off an EXPORTED
+ *     binding of that module describes an object the module exports, so
+ *     its member reads evaluate that value. A sibling declaration's
+ *     `declare global` or plain top-level `declare enum` is not such an
+ *     export and keeps the ReferenceError; a namespace the module exports
+ *     under any name, `global` included, is.
  * What fences: computed members (their initializers are runtime
  * expressions Node evaluates when the declaration executes), and the
  * object of an enum that has no closed layout (enum-object-layout.ts).
@@ -49,6 +56,20 @@ function isAmbientEnumDecl(decl: ts.EnumDeclaration): boolean {
     (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0 ||
     ts.getSourceFileOfNode(decl).isDeclarationFile
   );
+}
+
+/** An ambient enum whose declaration file is the type companion of a
+ * runtime module the program compiles (`.d.mts` beside `.mjs`, `.d.ts`
+ * beside `.js`, `.d.cts` beside `.cjs`) AND whose declaration hangs off an
+ * exported binding of that module (see
+ * `Lowerer.enumTwinOwnedByModuleExport`). The enum object is whatever that
+ * module exports at run time, so a member read evaluates that value instead
+ * of reporting the declaration-only ReferenceError. False for a declaration
+ * with no runtime sibling, and for a sibling declaration's `declare global`
+ * or plain top-level `declare enum` (neither is part of the module's exports). */
+function twinDeclaredEnum(lowerer: Lowerer, decls: readonly ts.EnumDeclaration[]): boolean {
+  if (decls.length === 0) return false;
+  return decls.every((decl) => lowerer.enumTwinOwnedByModuleExport(decl));
 }
 
 /** True for receivers whose evaluation is effect-free — a bare identifier
@@ -102,6 +123,10 @@ export function lowerEnumAccess(
     ts.isEnumDeclaration(d),
   );
   if (decls.length === 0) return null;
+  // A twin-declared enum's object is the runtime module's value: the
+  // ordinary element read evaluates it (the member/reverse stories below
+  // answer a declaration-only enum).
+  if (twinDeclaredEnum(lowerer, decls)) return null;
   let key = expr.argumentExpression;
   while (ts.isParenthesizedExpression(key)) key = key.expression;
   // `E["A"]` — the FORWARD member read in element clothing: find the named
@@ -165,6 +190,9 @@ function lowerEnumMemberRead(
   const enumDecl = member.parent;
   if (!ts.isEnumDeclaration(enumDecl)) return null;
   const loc = locOf(expr);
+  // The declaration describes an object the compiled module exports: read
+  // that value, not the declaration-only ReferenceError.
+  if (twinDeclaredEnum(lowerer, [enumDecl])) return null;
   if (isAmbientEnumDecl(enumDecl)) {
     // An ambient enum's OBJECT is never defined — Node's transform emits
     // nothing for `declare enum` AND `declare const enum` alike (it does

@@ -8442,6 +8442,7 @@ export class Lowerer {
         this.genericClassInstanceType(decl, ref, mapArgument),
       runtimeClassValue: (type) => runtimeClassValueOfType(this, type),
       classTwinDeclaration: (decl) => this.declarationTwinClassDeclarationOf(decl),
+      enumTwinDeclaration: (decl) => this.enumTwinOwnedByModuleExport(decl),
       localClassValue: (type) =>
         this.instanceResultClass !== null && this.instanceResultClass.declared === type.id
           ? (noteScopeSensitiveMapping(), this.instanceResultClass.value)
@@ -9706,6 +9707,52 @@ export class Lowerer {
     if (symbol === undefined) return null;
     const value = this.declarationTwinExportSymbolOf(symbol, null)?.valueDeclaration;
     return value && (ts.isClassDeclaration(value) || ts.isClassExpression(value)) ? value : null;
+  }
+
+  /** True when `decl` is an enum the project declaration file declares as
+   * part of an exported binding the compiled runtime sibling implements:
+   * `export declare namespace proto { … enum Kind … }` in `runtime.d.mts`
+   * beside the `runtime.mjs` that exports `proto`, and `declare namespace
+   * listed { … enum Kind … }; export { listed }` alike. The enum object is
+   * the module's value only when the enum hangs off a binding the module
+   * exports as a value — a top-level `declare enum` the module does not
+   * export, a `declare global { … }` member, or a string-named ambient
+   * module is not, so its member reads keep Node's ReferenceError. Both the
+   * enum member/element lowering and the enum-object type lowering ask this
+   * one predicate. */
+  enumTwinOwnedByModuleExport(decl: ts.EnumDeclaration): boolean {
+    const file = ts.getSourceFileOfNode(decl);
+    if (!file.isDeclarationFile) return false;
+    if (this.declarationTwinFileOf(file.fileName) === null) return false;
+    const binding = enumModuleBindingOf(decl);
+    if (binding === null) return false;
+    const symbol = this.checker.getSymbolAtLocation(binding.name);
+    if (symbol === undefined) return false;
+    return this.moduleExportsValue(file, symbol);
+  }
+
+  /** Whether `file`'s module exports `symbol` as a value. The export table is
+   * the answer, not a declaration's own `export` modifier: an export list
+   * (`export { listed }`) binds the name through an alias, so every export is
+   * resolved to the declaration it names before the comparison. An export
+   * that carries `type` (`export type { listed }`) names no value at run time
+   * and does not count. */
+  private moduleExportsValue(file: ts.SourceFile, symbol: ts.Symbol): boolean {
+    const moduleSymbol = this.checker.getSymbolAtLocation(file);
+    if (moduleSymbol === undefined) return false;
+    for (const exported of this.checker.getExportsOfModule(moduleSymbol)) {
+      if (exportedByTypeOnlyDeclaration(exported)) continue;
+      let target = exported;
+      // Alias chains are bounded like any other syntactic walk; the checker
+      // refuses export cycles earlier, and this is the belt.
+      for (let hops = 0; hops < 32 && (target.flags & ts.SymbolFlags.Alias) !== 0; hops++) {
+        const next = this.checker.getAliasedSymbol(target);
+        if (next === target) break;
+        target = next;
+      }
+      if (target === symbol && (target.flags & ts.SymbolFlags.Value) !== 0) return true;
+    }
+    return false;
   }
 
   /** The program file implementing a project declaration (`lib.d.ts` →
@@ -28589,6 +28636,36 @@ function exportedByTypeOnlyDeclaration(symbol: ts.Symbol): boolean {
     }
     return owner !== undefined && ts.isExportDeclaration(owner) && owner.isTypeOnly;
   });
+}
+
+/** The declaration whose name the module exports, for an enum declaration:
+ * the enum itself, or the outermost `namespace` around it. Null when the enum
+ * is not part of a namespace at all, or when that namespace declares into
+ * another scope: `declare global { … }` augments the global scope, and a
+ * string-named ambient module (`declare module "x" { … }`) is a different
+ * module, so neither is this module's export. */
+function enumModuleBindingOf(
+  decl: ts.EnumDeclaration,
+): ts.EnumDeclaration | ts.ModuleDeclaration | null {
+  let binding: ts.EnumDeclaration | ts.ModuleDeclaration = decl;
+  for (let parent = decl.parent; parent !== undefined; parent = parent.parent) {
+    if (ts.isSourceFile(parent)) return binding;
+    if (ts.isModuleBlock(parent)) continue;
+    if (!ts.isModuleDeclaration(parent)) return null;
+    if (!ts.isIdentifier(parent.name) || isGlobalAugmentationDeclaration(parent)) return null;
+    binding = parent;
+  }
+  return null;
+}
+
+/** `declare global { … }`: the parser records each such declaration's name in
+ * the source file's `moduleAugmentations`, which is this TypeScript version's
+ * marker for a global augmentation (its `NodeFlags` carries no bit for it). A
+ * namespace merely named `global` — `export declare namespace global { … }`
+ * — augments nothing and is absent from that list. */
+function isGlobalAugmentationDeclaration(decl: ts.ModuleDeclaration): boolean {
+  const file = ts.getSourceFileOfNode(decl);
+  return file.moduleAugmentations.some((name) => name === decl.name);
 }
 
 /** A JSDoc `@param` type on a set accessor's parameter is an annotation like

@@ -103,11 +103,14 @@ class CaptureReturns {
    * positive answer does not depend on the path that found it, so later
    * calls with the same arguments reuse it. */
   private readonly carried = new Set<string>();
-  private readonly environmentShapes = new WeakMap<Environment, string>();
+  private readonly environmentShapes = new WeakMap<Environment, number>();
   private readonly nodeIds = new WeakMap<ts.Node, number>();
   private readonly symbolIds = new WeakMap<ts.Symbol, number>();
+  /** Interned shape keys, by their small canonical key. */
+  private readonly shapeKeys = new Map<string, number>();
   private nextNodeId = 1;
   private nextSymbolId = 1;
+  private nextShapeId = 1;
   /** Analysis steps left before the walk answers conservatively. */
   private stepsLeft = MAX_ANALYSIS_STEPS;
 
@@ -129,35 +132,52 @@ class CaptureReturns {
     return true;
   }
 
-  /** The callee's arguments as the values they name: a parameter substitutes
-   * the argument the caller passed, an identifier is the binding it names
-   * (so the same argument at two call sites has one shape), and any other
-   * expression is the node itself. */
-  private argumentShape(expression: ts.Expression, env: Environment | null): string {
+  /** Interns a small canonical shape key, returning its bounded id. */
+  private internShape(key: string): number {
+    let id = this.shapeKeys.get(key);
+    if (id === undefined) {
+      id = this.nextShapeId++;
+      this.shapeKeys.set(key, id);
+    }
+    return id;
+  }
+
+  /** The shape id of the value `expression` names in `env`: a parameter
+   * substitutes the argument the caller passed, an identifier is the
+   * binding it names (so the same argument at two call sites has one shape),
+   * and any other expression is the node itself. The id stays small; no
+   * caller environment is copied into it. -1 once the budget is spent. */
+  private valueShape(expression: ts.Expression, env: Environment | null): number {
+    if (this.overBudget()) return -1;
     const e = withoutTypeWrappers(expression);
     if (ts.isIdentifier(e)) {
       const symbol = this.resolve(e);
-      if (symbol === null || symbol === undefined) return `?n${this.nodeId(e)}`;
+      if (symbol === null || symbol === undefined) return this.internShape(`?${this.nodeId(e)}`);
       const bound = env?.arguments.get(symbol);
-      if (bound !== undefined)
-        return `${this.argumentShape(bound.expression, bound.env)}@${this.shapeOf(bound.env)}`;
-      return `s${this.symbolId(symbol)}`;
+      if (bound !== undefined) return this.valueShape(bound.expression, bound.env);
+      return this.internShape(`s${this.symbolId(symbol)}`);
     }
-    return `n${this.nodeId(e)}`;
+    return this.internShape(`n${this.nodeId(e)}`);
   }
 
-  /** The shape of one call's bindings: parameter symbol to argument shape. */
-  private shapeOf(env: Environment | null): string {
-    if (env === null || env.arguments.size === 0) return "";
+  /** The id of one call's binding shape: parameter symbol to value shape,
+   * interned so equal shapes share one id and building one is charged to the
+   * budget. -1 once the budget is spent. */
+  private shapeOf(env: Environment | null): number {
+    if (env === null || env.arguments.size === 0) return 0;
     const cached = this.environmentShapes.get(env);
     if (cached !== undefined) return cached;
+    if (this.overBudget()) return -1;
     const parts: string[] = [];
-    for (const [symbol, bound] of env.arguments)
-      parts.push(`${this.symbolId(symbol)}=${this.argumentShape(bound.expression, bound.env)}`);
+    for (const [symbol, bound] of env.arguments) {
+      const shape = this.valueShape(bound.expression, bound.env);
+      if (shape < 0) return -1;
+      parts.push(`${this.symbolId(symbol)}=${shape}`);
+    }
     parts.sort();
-    const shape = parts.join(",");
-    this.environmentShapes.set(env, shape);
-    return shape;
+    const id = this.internShape(parts.join(","));
+    this.environmentShapes.set(env, id);
+    return id;
   }
 
   private nodeId(node: ts.Node): number {
@@ -247,7 +267,9 @@ class CaptureReturns {
     visited: Set<ts.Node>,
   ): boolean {
     if (this.overBudget()) return true;
-    const key = `${this.nodeId(fn)}@${this.shapeOf(env)}`;
+    const shape = this.shapeOf(env);
+    if (shape < 0) return true;
+    const key = `${this.nodeId(fn)}:${shape}`;
     if (this.carried.has(key)) return true;
     if (visited.has(fn)) return false;
     visited.add(fn);

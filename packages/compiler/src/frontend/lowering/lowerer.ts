@@ -550,6 +550,7 @@ import {
   UnionRegistry,
   withNullArm as withNullArmCanonical,
   withUndefinedArm as withUndefinedArmCanonical,
+  widenPublicParamRecord,
 } from "../type-mapper.js";
 import {
   type CompoundOp,
@@ -8832,6 +8833,11 @@ export class Lowerer {
     if (this.moduleOrder.length === 0) this.fileTag.set(entry, "");
     const jsDynamic = this.facts.jsDynamicDeclarations();
     if (jsDynamic.size > 0) this.typeCtx.jsDynamicDeclaration = (decl) => jsDynamic.has(decl);
+    // A JavaScript module's companion declaration is the contract its callers
+    // are typed by (js-public-params.ts): a record parameter field the
+    // declaration does not guarantee carries the undefined arm in the
+    // module's compiled signatures.
+    this.typeCtx.jsPublicParamShapes = (decl) => this.facts.jsPublicParamShapes(decl);
     this.registerBuiltinErrorClasses();
     registerBuiltinEmitterClass(this);
     registerBuiltinStreamClasses(this);
@@ -24616,7 +24622,31 @@ export class Lowerer {
   }
 
   paramShape(param: ts.ParameterDeclaration): ParamShape {
-    return paramShape(this, param);
+    return this.widenPublicParamShape(param, paramShape(this, param));
+  }
+
+  /** A JavaScript parameter whose module ships a companion declaration: the
+   * declaration is the contract the module's callers are typed by, so a
+   * record field the implementation's JSDoc names and the declaration does
+   * not guarantee carries the undefined arm (js-public-params.ts). The shape
+   * is the one the declaration gives this export and this parameter position.
+   * A public-shaped argument then converts into the slot, and a read of the
+   * field keeps the undefined arm instead of reading storage no caller set. */
+  private widenPublicParamShape(param: ts.ParameterDeclaration, shape: ParamShape): ParamShape {
+    if (!isJsSourceFile(ts.getSourceFileOfNode(param))) return shape;
+    const fn = param.parent;
+    if (fn === undefined) return shape;
+    const declared = this.facts.jsPublicParamShapes(fn);
+    if (declared === null) return shape;
+    const index = ts.isFunctionLike(fn) ? fn.parameters.nodes.indexOf(param) : -1;
+    const publicShape = index < 0 ? undefined : declared[index];
+    if (publicShape === undefined) return shape;
+    const widen = (type: IrType): IrType =>
+      widenPublicParamRecord(type, publicShape, this.shapes, this.unions);
+    const widened: ParamShape = { ...shape, type: widen(shape.type) };
+    if (shape.bodyType !== undefined) widened.bodyType = widen(shape.bodyType);
+    if (shape.slotType !== undefined) widened.slotType = widen(shape.slotType);
+    return widened;
   }
 
   /** The pipeline stage source type bound to `node` (a parameter name or

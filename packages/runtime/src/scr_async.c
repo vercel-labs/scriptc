@@ -7345,6 +7345,10 @@ static void scr_hosted_io_cap(ScrNodeIoState *st, double ms) {
 /* The loop pass's liveness and sleep decisions, as Node's loop needs them
  * before each poll phase and after each check phase. */
 void scr_loop_hosted_io_state(ScrNodeIoState *st) {
+  /* Quiescent before the poll phase: run the turn's scheduled cycle collection
+   * first so any tracked promises it reclaims are seen by the phase checkpoint
+   * and destroy_pending state on this same pass. */
+  if (st->phase == SCR_NODE_IO_PREPARE) scr_cyc_collect_scheduled();
   /* A loop phase boundary is a checkpoint between Node's callbacks: the
    * hosted promise destroy drain waits for one. The JOBS phase is not one —
    * it reports from the microtasks-completed callback — so the drain never
@@ -7361,8 +7365,6 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
   st->ready = 0;
   st->cap_ms = -1;
   if (destroy_pending) scr_hosted_io_cap(st, 0);
-  /* Quiescent before the poll phase: the turn's scheduled cycle collection. */
-  if (st->phase == SCR_NODE_IO_PREPARE) scr_cyc_collect_scheduled();
   bool kids = scr_loop_children != NULL && scr_loop_children->pending();
   bool kids_reffed = scr_loop_children != NULL && scr_loop_children->reffed_pending();
   bool kids_failed = scr_loop_children != NULL && scr_loop_children->failed_pending();

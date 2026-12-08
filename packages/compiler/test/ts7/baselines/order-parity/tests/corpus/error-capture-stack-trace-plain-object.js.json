@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/error-capture-stack-trace-plain-object.js"
+ ],
+ "diags": []
+}

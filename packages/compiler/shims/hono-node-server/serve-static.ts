@@ -5,7 +5,7 @@
 // its stream-to-Web-Stream bridge, so a Hono app sees the same status,
 // headers and body bytes.
 import { createReadStream, existsSync, statSync, type ReadStream } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 
 export type ServeStaticOptions<E = unknown> = {
   /** Root path. A relative path is based on the current working directory,
@@ -235,14 +235,13 @@ function withoutLeadingSeparators(path: string): string {
  * path functions read them, and neither side follows a symbolic link: a root
  * that is a link is compared by the path it spells, and a link inside the
  * root that points elsewhere is served through the path that reaches it. The
- * comparison ends at a separator, so a sibling directory such as
- * `public-secret` is not inside `public`. The path functions here are POSIX,
- * like the rest of this middleware. */
+ * comparison ends at the platform separator, so a sibling directory such as
+ * `public-secret` is not inside `public`. */
 function isInsideRoot(root: string, path: string): boolean {
   const rootPath = resolve(root);
   const resolved = resolve(path);
   if (resolved === rootPath) return true;
-  return resolved.startsWith(rootPath.endsWith("/") ? rootPath : `${rootPath}/`);
+  return resolved.startsWith(rootPath.endsWith(sep) ? rootPath : `${rootPath}${sep}`);
 }
 
 export const serveStatic = <E = unknown>(

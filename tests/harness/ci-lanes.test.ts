@@ -471,15 +471,15 @@ test("every file of the darwin suite runs the macOS lane", () => {
 
 test("a script only a macOS job runs turns the macOS lane on", () => {
   // The packed installation check with the opt-in libnode pack runs in the
-  // macOS contracts job and nowhere else.
-  const contracts = workflow.jobs["llvm_artifacts_macos_arm64_contracts"]!;
+  // macOS packed npm installation job and nowhere else.
+  const install = workflow.jobs["llvm_artifacts_macos_arm64_install"]!;
   const script = "scripts/smoke-libnode-opt-in.mjs";
-  expect(contracts.steps.some((step) => step.run?.includes(`node ${script}`))).toBe(true);
+  expect(install.steps.some((step) => step.run?.includes(`node ${script}`))).toBe(true);
   expect(
     Object.entries(workflow.jobs)
       .filter(([, job]) => job.steps?.some((step) => step.run?.includes(script)))
       .map(([name]) => name),
-  ).toEqual(["llvm_artifacts_macos_arm64_contracts"]);
+  ).toEqual(["llvm_artifacts_macos_arm64_install"]);
   expect(lanesOf([script]).macos).toBe(true);
 });
 
@@ -579,6 +579,7 @@ test("every job on a macOS runner is in the macos lane, but the main push smoke 
   expect(macosJobs.map(([name]) => name).sort()).toEqual([
     "llvm_artifacts_macos_arm64",
     "llvm_artifacts_macos_arm64_contracts",
+    "llvm_artifacts_macos_arm64_install",
     "llvm_artifacts_macos_x64",
     "mobile_runtime_packs_ios",
     "native_macos",

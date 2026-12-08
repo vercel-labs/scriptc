@@ -2095,12 +2095,24 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
     scr_dyn_release(encoding);
   } else if (!strcmp(op, "writeFile") || !strcmp(op, "appendFile")) {
     const ScrDyn *options = ARG(2);
-    ScrDyn *encoding = options->kind == SCR_DYN_STR ? scr_dyn_retain((ScrDyn *)options) : scr_fs_cb_option(options, "encoding");
-    ScrStr *codec = encoding && encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str) : scr_str_new("utf8", 4);
+    /* A Buffer or view writes its raw window: the conversion reads no option
+     * at all (Node's writeFile reads options.encoding exactly twice, in
+     * getOptions, for view data — a third read here would run a stateful
+     * getter one time too many, and a throw from it must never reach the
+     * open below). A string re-reads the encoding for Buffer.from, as Node
+     * does at the call. */
+    ScrDyn *encoding = NULL;
+    ScrStr *codec = NULL;
+    if (ARG(1)->kind != SCR_DYN_BYTES) {
+      encoding = options->kind == SCR_DYN_STR ? scr_dyn_retain((ScrDyn *)options) : scr_fs_cb_option(options, "encoding");
+      codec = encoding && encoding->kind == SCR_DYN_STR ? scr_str_retain(encoding->v.str) : scr_str_new("utf8", 4);
+    }
     ScrBytes *data = scr_fs_write_data_bytes(ARG(1), encoding, codec);
-    scr_str_release(codec);
-    scr_dyn_release(encoding);
-    if (data) {
+    if (codec) scr_str_release(codec);
+    if (encoding) scr_dyn_release(encoding);
+    /* Never open (and, for the path form, truncate) the target when the
+     * conversion left an exception pending. */
+    if (data && !scr_exc_pending()) {
       double fd = write_descriptor ? write_fd : -1;
       if (!write_descriptor) {
         /* The mode and flag were parsed synchronously above, after the path

@@ -1,90 +1,81 @@
-ee-emit-override.ts:11:3 - error SC1090: overriding EventEmitter's 'emit' outside the forwarding shape (the rest parameter may only forward through super.emit(event, ...args) in the method's own body; the compiled form is `emit(event: string, ...args: unknown[]): boolean`) is not supported yet
+ee-emit-override.ts:14:3 - error SC1090: overriding EventEmitter's 'emit' outside the forwarding shape (the rest parameter may only forward through super.emit(event, ...args) in the method's own body; the compiled form is `emit(event: string, ...args: unknown[]): boolean`) is not supported yet
 
-  10 | class Peeker extends EventEmitter {
-  11 |   emit(event: string, ...args: unknown[]): boolean {
+  13 | class Peeker extends EventEmitter {
+  14 |   emit(event: string, ...args: unknown[]): boolean {
      |   ^~~~
-  12 |     console.log(args.length); // reads the rest parameter — not a forward
+  15 |     console.log(args.length); // reads the rest parameter — not a forward
 
-ee-emit-override.ts:18:3 - error SC1090: overriding the EventEmitter member 'addListener' (the runtime owns the emitter surface) is not supported yet
+ee-emit-override.ts:21:3 - error SC1090: overriding the EventEmitter member 'addListener' (the runtime owns the emitter surface) is not supported yet
 
-  17 | class Wrapped extends EventEmitter {
-  18 |   addListener(event: string, listener: (...a: unknown[]) => void): this {
+  20 | class Wrapped extends EventEmitter {
+  21 |   addListener(event: string, listener: (...a: unknown[]) => void): this {
      |   ^~~~~~~~~~~
-  19 |     return super.addListener(event, listener);
+  22 |     return super.addListener(event, listener);
 
-ee-emit-override.ts:42:1 - error SC2020: ''on' of 'newListener' while 'Fine' overrides emit' is part of the standard library types but has no scriptc lowering yet
+ee-emit-override.ts:45:1 - error SC2020: ''on' of 'newListener' while 'Fine' overrides emit' is part of the standard library types but has no scriptc lowering yet
 
-  41 | const f = new Fine();
-  42 | f.on("newListener", (name: string) => console.log("meta", name));
+  44 | const f = new Fine();
+  45 | f.on("newListener", (name: string) => console.log("meta", name));
      | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  43 | f.emit("x");
+  46 | f.emit("x");
 
   hint: the runtime fires meta events internally, which cannot route through an emit override
 
-ee-emit-override.ts:45:1 - error SC2020: ''once' on an emitter whose class overrides 'on'' is part of the standard library types but has no scriptc lowering yet
+ee-emit-override.ts:48:1 - error SC2020: ''once' while 'Forwards' overrides on' is part of the standard library types but has no scriptc lowering yet
 
-  44 | const w = new Forwards();
-  45 | w.once("x", () => {});
+  47 | const w = new Forwards();
+  48 | w.once("x", () => {});
      | ^~~~~~~~~~~~~~~~~~~~~
-  46 | const base: EventEmitter = w;
+  49 | const base: EventEmitter = w;
 
-  hint: Node's once registers through this.on; register the wrapper with on, or call once from a class hierarchy that does not override on
+  hint: Node's once registers through this.on, so the override would have to receive the runtime's one-shot wrapper; register with on() in the override or from a class that does not override on
 
-ee-emit-override.ts:47:1 - error SC2020: ''on' on a base-typed receiver whose class overrides 'on'' is part of the standard library types but has no scriptc lowering yet
+ee-emit-override.ts:52:1 - error SC2020: 'an EventEmitter instance's 'on' method value where its class overrides on' is part of the standard library types but has no scriptc lowering yet
 
-  46 | const base: EventEmitter = w;
-  47 | base.on("x", () => {});
-     | ^~~~~~~~~~~~~~~~~~~~~~
-  48 | const holder: EventEmitter = w;
-
-  hint: call on through the class type that declares the override
-
-ee-emit-override.ts:49:1 - error SC2020: 'EventEmitter.prototype.on.call through a holder whose class overrides on' is part of the standard library types but has no scriptc lowering yet
-
-  48 | const holder: EventEmitter = w;
-  49 | holder.on.call(w, "x", () => {});
+  51 | const holder: EventEmitter = w;
+  52 | holder.on.call(w, "x", () => {});
      | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  50 | EventEmitter.prototype.once.call(w, "x", () => {});
+  53 | EventEmitter.prototype.once.call(w, "x", () => {});
 
-  hint: call on directly through the class that declares the override, or read the method value with a class that does not override on
+  hint: call the method on the instance (recv.on(...)), or read it from a class that does not override on
 
-ee-emit-override.ts:50:1 - error SC2020: 'EventEmitter.prototype.once called on an instance whose class overrides on' is part of the standard library types but has no scriptc lowering yet
+ee-emit-override.ts:53:1 - error SC2020: 'EventEmitter.prototype.once called on an instance whose class overrides on' is part of the standard library types but has no scriptc lowering yet
 
-  49 | holder.on.call(w, "x", () => {});
-  50 | EventEmitter.prototype.once.call(w, "x", () => {});
+  52 | holder.on.call(w, "x", () => {});
+  53 | EventEmitter.prototype.once.call(w, "x", () => {});
      | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  51 | on(w, "x");
+  54 | on(w, "x");
 
   hint: Node's once registers through this.on; call once from a class hierarchy that does not override on
 
-ee-emit-override.ts:51:4 - error SC2020: 'events.on over an emitter whose class overrides 'on'' is part of the standard library types but has no scriptc lowering yet
+ee-emit-override.ts:54:4 - error SC2020: 'events.on over an emitter whose class overrides on' is part of the standard library types but has no scriptc lowering yet
 
-  50 | EventEmitter.prototype.once.call(w, "x", () => {});
-  51 | on(w, "x");
+  53 | EventEmitter.prototype.once.call(w, "x", () => {});
+  54 | on(w, "x");
      |    ^
-  52 | once(w, "x");
+  55 | once(w, "x");
 
-  hint: Node's events.on registers through the instance's on; call on directly through the class that declares the override
+  hint: Node's events.on registers through the emitter's on(), which 'Forwards' overrides; register from a class that does not override on
 
-ee-emit-override.ts:52:6 - error SC2020: 'events.once over an emitter whose class overrides 'on'' is part of the standard library types but has no scriptc lowering yet
+ee-emit-override.ts:55:6 - error SC2020: 'events.once over an emitter whose class overrides on' is part of the standard library types but has no scriptc lowering yet
 
-  51 | on(w, "x");
-  52 | once(w, "x");
+  54 | on(w, "x");
+  55 | once(w, "x");
      |      ^
-  53 | console.log(new Peeker());
+  56 | console.log(new Peeker());
 
-  hint: Node's events.once registers through the instance's once, which calls this.on; call once from a class hierarchy that does not override on
+  hint: Node's events.once registers through the emitter's on()/once(), which 'Forwards' overrides; await the event from a class that does not override on
 
-ee-emit-override.ts:53:13 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
+ee-emit-override.ts:56:13 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
 
-  52 | once(w, "x");
-  53 | console.log(new Peeker());
+  55 | once(w, "x");
+  56 | console.log(new Peeker());
      |             ^~~~~~~~~~~~
-  54 | console.log(new Wrapped());
+  57 | console.log(new Wrapped());
 
-ee-emit-override.ts:54:13 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
+ee-emit-override.ts:57:13 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
 
-  53 | console.log(new Peeker());
-  54 | console.log(new Wrapped());
+  56 | console.log(new Peeker());
+  57 | console.log(new Wrapped());
      |             ^~~~~~~~~~~~~
-  55 | 
+  58 | 

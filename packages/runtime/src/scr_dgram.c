@@ -3991,11 +3991,16 @@ double scr_dgram_unix_connect(double fd, ScrStr *path) {
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof addr);
   addr.sun_family = AF_UNIX;
+  /* The address is the string's own bytes: a name may fill sun_path exactly
+   * (sizeof(sun_path) bytes, EINVAL for one more), and a NUL inside the name
+   * is EINVAL rather than the shorter prefix connect() would otherwise be
+   * given. The UTF-8 conversion keeps the byte length, so the check and the
+   * copy both read path->len. */
+  if (path->len > sizeof addr.sun_path || memchr(path->data, '\0', path->len) != NULL)
+    return -(double)EINVAL;
   char *owned;
   const char *bytes = scr_str_utf8(path, &owned);
-  size_t n = strlen(bytes);
-  if (n > sizeof addr.sun_path - 1) n = sizeof addr.sun_path - 1;
-  memcpy(addr.sun_path, bytes, n);
+  memcpy(addr.sun_path, bytes, path->len);
   scr_str_utf8_end(owned);
   if (connect((int)fd, (struct sockaddr *)&addr, sizeof addr) != 0) return -(double)errno;
   return 0;

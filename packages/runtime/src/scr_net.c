@@ -2156,8 +2156,15 @@ bool scr_net_is_block_list(const ScrDyn *v);
 static bool scr_net_sock_ip_blocked(ScrNetSocket *s, const char *ip, int family);
 /* the dial's local-address bind (defined with the address chain) */
 static int scr_net_sock_bind_local(ScrNetSocket *s, int fd, int family, char *err, size_t errcap);
-/* the Unix/Windows-pipe listener (defined with the listen path entry) */
-static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog, ScrClosure *cb);
+/* the Unix/Windows-pipe listener (defined with the listen path entry);
+ * answers the errno of a chmod that failed after a successful bind, which
+ * Node throws as 'uv_pipe_chmod', and 0 otherwise */
+static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog, ScrClosure *cb,
+                                    bool readable_all, bool writable_all);
+#ifndef _WIN32
+/* the post-bind chmod failure, thrown as Node's 'uv_pipe_chmod' error */
+static void scr_net_throw_pipe_chmod(int err);
+#endif
 /* libuv's spelling of an errno for the adopted-fd listen path */
 static int scr_net_fd_uv_errno(int err);
 static const char *scr_net_uv_reason(int err);
@@ -5540,9 +5547,13 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   if (o.path != NULL && o.path->kind == SCR_DYN_STR && scr_net_dyn_is_pipe_name(o.path)) {
     const ScrDyn *readable = scr_dyn_obj_get(bag, "readableAll", 11);
     const ScrDyn *writable = scr_dyn_obj_get(bag, "writableAll", 11);
-    bool ra = readable != NULL && scr_net_dyn_truthy(readable);
-    bool wa = writable != NULL && scr_net_dyn_truthy(writable);
-    if (o.path->v.str->data[0] == '\0' && (ra || wa)) {
+    /* Node's abstract-socket check reads the options as truthy; its fchmod
+     * arm reads them as strictly true. */
+    bool readable_set = readable != NULL && scr_net_dyn_truthy(readable);
+    bool writable_set = writable != NULL && scr_net_dyn_truthy(writable);
+    bool ra = readable != NULL && readable->kind == SCR_DYN_BOOL && readable->v.b;
+    bool wa = writable != NULL && writable->kind == SCR_DYN_BOOL && writable->v.b;
+    if (o.path->v.str->data[0] == '\0' && (readable_set || writable_set)) {
       scr_net_throw_arg_value("options", bag,
                               "can not set readableAll or writableAllt to true when path is "
                               "abstract unix socket");
@@ -5550,9 +5561,17 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       scr_dyn_release(made);
       return;
     }
-    scr_net_listen_path_impl(s, o.path->v.str, backlog, NULL);
+    int mode_err = scr_net_listen_path_impl(s, o.path->v.str, backlog, NULL, ra, wa);
     scr_net_listen_bag_drop(&o);
     scr_dyn_release(made);
+#ifndef _WIN32
+    /* A chmod that failed after the bind is thrown, not deferred; the release
+     * above runs first so the exception does not strand the option bag. Only
+     * the Unix listen path chmods, so the Windows one never answers it. */
+    if (mode_err != 0) scr_net_throw_pipe_chmod(mode_err);
+#else
+    (void)mode_err;
+#endif
     return;
   }
 
@@ -5638,6 +5657,7 @@ static const char *scr_net_unix_errname(int err) {
   case ENAMETOOLONG: return "ENAMETOOLONG";
   case EAGAIN: return "EAGAIN";
   case EPROTOTYPE: return "EPROTOTYPE";
+  case EPERM: return "EPERM";
   default: return scr_net_errname(err);
   }
 }
@@ -5646,6 +5666,7 @@ static const char *scr_net_unix_reason(int err) {
   switch (err) {
   case EADDRINUSE: return "address already in use";
   case EACCES: return "permission denied";
+  case EPERM: return "operation not permitted";
   case ENOENT: return "no such file or directory";
   case ENOTDIR: return "not a directory";
   case ENAMETOOLONG: return "name too long";
@@ -5654,18 +5675,74 @@ static const char *scr_net_unix_reason(int err) {
   }
 }
 
-/* Fills a sockaddr_un for `path`; false (with errno set) when it does not
- * fit, which libuv reports as ENAMETOOLONG too. */
+/* Fills a sockaddr_un for `path`; false (with errno set) when the name is
+ * not one address can carry. A name may fill sun_path exactly: Node accepts
+ * sizeof(sun_path) bytes and answers EINVAL for one more. The address goes
+ * to bind()/connect() with its size, so the kernel reads exactly the bytes
+ * the name holds and needs no terminator. Every use that needs the name as
+ * a C string reads the NUL-terminated ScrStr it came from instead of
+ * sun_path, which a maximum-length name fills to its last byte. */
 #ifndef _WIN32
 static bool scr_net_unix_addr(const ScrStr *path, struct sockaddr_un *sa) {
   memset(sa, 0, sizeof *sa);
   sa->sun_family = AF_UNIX;
-  if (path->len >= sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
-    errno = ENAMETOOLONG;
+  if (path->len > sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
+    errno = EINVAL;
     return false;
   }
   memcpy(sa->sun_path, path->data, path->len);
   return true;
+}
+
+/* Node's readableAll/writableAll listen options: libuv chmods the bound
+ * socket file to the requested bits (0444, 0222, or 0666), and a listen
+ * that sets neither keeps the mode bind() created. The pathname is the
+ * NUL-terminated ScrStr, never sun_path, which a maximum-length name
+ * fills without a terminator. */
+static bool scr_net_unix_set_mode(const ScrStr *path, bool readable_all, bool writable_all) {
+  mode_t mode = 0;
+  if (readable_all) mode |= 0444;
+  if (writable_all) mode |= 0222;
+  return mode == 0 || chmod(path->data, mode) == 0;
+}
+
+/* Node throws this one instead of reporting a deferred bind-style 'listen'
+ * error: net.js reads the handle's fchmod result after setupListenHandle has
+ * bound and listened, and on failure closes the handle and throws
+ * ErrnoException(err, 'uv_pipe_chmod') — the message "<syscall> <CODE>",
+ * with errno, code and syscall own properties and no path. The close removes
+ * the socket file the bind created, as libuv's pipe close does.
+ *
+ * The code is libuv's name for the errno itself, read from the map's own
+ * rows by value: a chmod the filesystem refuses with EIO, EROFS or EACCES
+ * reports that errno's code, not the unknown one a socket-only table would
+ * fall back to. On POSIX a libuv errno is the negative errno, one the map
+ * does not name keeps that negative value, and its code is Node's
+ * "Unknown system error <errno>" placeholder. */
+static void scr_net_throw_pipe_chmod(int err) {
+  int uv_errno = err > 0 ? -err : err;
+  char unnamed[48];
+  const char *name = NULL;
+  for (size_t i = 0; i < sizeof scr_uv_errors / sizeof scr_uv_errors[0]; i++) {
+    if (scr_uv_errors[i].value == uv_errno) {
+      name = scr_uv_errors[i].name;
+      break;
+    }
+  }
+  if (name == NULL) {
+    snprintf(unnamed, sizeof unnamed, "Unknown system error %d", uv_errno);
+    name = unnamed;
+  }
+  char text[64];
+  int n = snprintf(text, sizeof text, "uv_pipe_chmod %s", name);
+  ScrStr *message = scr_str_new(text, n < 0 ? 0 : (size_t)n);
+  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
+  scr_str_release(message);
+  scr_error_set_code(error, name);
+  error->system_errno = (double)uv_errno;
+  error->system_call = scr_str_new("uv_pipe_chmod", 13);
+  error->errno_order = true;
+  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
 }
 #endif
 
@@ -5764,22 +5841,31 @@ void scr_net_server_address_check(ScrNetServer *s) {
 }
 
 /* server.listen(path[, cb]): binds a Unix socket now; a failure is the
- * deferred 'error', success the deferred 'listening', as for a port. */
-static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
-                                     ScrClosure *cb /*moves, nullable*/) {
+ * deferred 'error', success the deferred 'listening', as for a port.
+ * `readable_all`/`writable_all` are Node's options of those names. Answers 0
+ * when it reported the outcome itself, or the errno of a chmod that failed
+ * after a successful bind — Node closes the handle and throws that one from
+ * listen() instead of deferring it as a 'listen' error. */
+static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
+                                    ScrClosure *cb /*moves, nullable*/, bool readable_all,
+                                    bool writable_all) {
+#ifdef _WIN32
+  (void)readable_all; /* the Windows listen path binds a pipe, which has no mode to set */
+  (void)writable_all;
+#endif
   /* Node's isPipeName: a string that reads as a non-negative number is a port */
   double port = scr_string_to_number(path);
   if (port >= 0) {
     scr_net_listen_any(s, port, false, false, backlog, cb);
-    return;
+    return 0;
   }
   if (s->listening) {
     scr_net_listen_again(cb);
-    return;
+    return 0;
   }
-  if (!scr_net_listen_add_cb(s, cb)) return;
+  if (!scr_net_listen_add_cb(s, cb)) return 0;
   scr_net_server_capture_listen(s);
-  if (s->close_emitted) return;
+  if (s->close_emitted) return 0;
   if (!scr_net_poller_init()) {
     fputs("scriptc: event poller init failed\n", stderr);
     abort();
@@ -5794,8 +5880,26 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
       abort();
     }
     scr_net_nonblock(fd);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) == 0 &&
-        listen(fd, backlog > 0 ? backlog : 511) == 0) {
+    /* bind() creates the socket file, which splits these failures in two: a
+     * failed bind removed nothing and leaves nothing behind, while a failed
+     * listen() or chmod() closes the descriptor and removes the file the bind
+     * created (libuv's pipe close does the same). Each arm reads the failing
+     * call's errno before close and unlink can overwrite it. */
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+      err = errno;
+      close(fd);
+    } else if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
+      err = errno;
+      close(fd);
+      (void)unlink(path->data);
+    } else if (!scr_net_unix_set_mode(path, readable_all, writable_all)) {
+      /* Node chmods after it listens and throws this one from listen(); the
+       * caller throws it as 'uv_pipe_chmod' (scr_net_throw_pipe_chmod). */
+      int mode_err = errno;
+      close(fd);
+      (void)unlink(path->data);
+      return mode_err;
+    } else {
       s->fd = fd;
       s->listening = true;
       s->emit_listening = true;
@@ -5803,10 +5907,8 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
       s->unix_path = scr_str_retain(path);
       scr_net_watch_read(fd, s, true);
       scr_net_server_register(s);
-      return;
+      return 0;
     }
-    err = errno;
-    close(fd);
   } else {
     err = errno;
   }
@@ -5824,11 +5926,13 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
   if (!s->pending_err) s->pending_err = scr_jb_finish(&b);
   else scr_str_release(scr_jb_finish(&b));
   scr_net_server_register(s); /* the sweep delivers the failure */
+  return 0;
 }
 
 void scr_net_listen_path(ScrNetServer *s, ScrStr *path /*borrowed*/,
                          ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_path_impl(s, path, 0, cb);
+  /* Neither option is set here, so the chmod cannot fail. */
+  (void)scr_net_listen_path_impl(s, path, 0, cb, false, false);
 }
 
 /* ── the caller-lookup dial (net.connect with a lookup option) ─────────

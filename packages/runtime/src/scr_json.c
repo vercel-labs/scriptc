@@ -9332,7 +9332,7 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
    * objects inheriting Error.prototype. */
   for (size_t i = 0; i < SCR_ERROR_CTORS; i++) {
     if (!scr_error_ctor_values[i] || callee->v.fn.clo != scr_error_ctor_values[i]->v.fn.clo) continue;
-    return scr_dyn_err_instanceof(value, (double)i) || (i == 0 && scr_dyn_inherits_error_prototype(value));
+    return scr_dyn_err_instanceof_ordinary(value, (double)i);
   }
   if (scr_array_buffer_ctor && callee->v.fn.clo == scr_array_buffer_ctor->v.fn.clo) return scr_array_buffer_is(value);
   if (scr_array_ctor && callee->v.fn.clo == scr_array_ctor->v.fn.clo) return value->kind == SCR_DYN_ARR || scr_dyn_ref_is_array(value);
@@ -22902,6 +22902,25 @@ bool scr_dyn_err_instanceof(const ScrDyn *d, double kind) {
   const ScrVt *vt = scr_errdyn_cache[hit].err->vt;
   int k = (int)kind;
   return scr_error_vts[k].pre <= vt->pre && vt->pre <= scr_error_vts[k].post;
+}
+
+/* `value instanceof <built-in error class>`: the identity cache answers for
+ * an error value, and an ordinary object whose [[Prototype]] chain reaches
+ * the class's prototype answers too (Object.create(TypeError.prototype, ...)),
+ * exactly Node's OrdinaryHasInstance walk. The prototype objects are created
+ * on demand, so a missing one is on no chain. The runtime's own error brand
+ * tests keep scr_dyn_err_instanceof: an error's prototype object is an
+ * ordinary object, not an error. */
+bool scr_dyn_err_instanceof_ordinary(const ScrDyn *d, double kind) {
+  if (scr_dyn_err_instanceof(d, kind)) return true;
+  int k = (int)kind;
+  if (d == NULL || d->kind != SCR_DYN_OBJ || k < 0 || k >= SCR_ERR_COUNT) return false;
+  const ScrDyn *prototype =
+      k == SCR_ERR_ERROR ? scr_builtin_error_prototype : scr_error_prototypes[k];
+  if (prototype == NULL) return false;
+  for (const ScrDyn *current = scr_dyn_proto_next(d); current; current = scr_dyn_proto_next(current))
+    if (current == prototype) return true;
+  return false;
 }
 
 /* Whether `key` names one of a handle class's accessors (a getter): its

@@ -2435,6 +2435,10 @@ ScrDyn *scr_dyn_bitwise(const ScrDyn *left, const ScrDyn *right, const ScrStr *o
  * back to its runtime error and the class's stamped preorder interval
  * answers. A dyn value that never came from an error answers false. */
 bool scr_dyn_err_instanceof(const ScrDyn *d, double kind);
+/* The `instanceof` operator's answer against a built-in error class: the
+ * brand test above, or an object whose [[Prototype]] chain reaches the
+ * class's prototype (Object.create over an error prototype). */
+bool scr_dyn_err_instanceof_ordinary(const ScrDyn *d, double kind);
 /* Property read on a checked-dynamic object. Own fields take precedence;
  * runtime Error instances inherit their exact builtin constructor token.
  * The result is owned. */

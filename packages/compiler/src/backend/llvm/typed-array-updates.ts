@@ -281,8 +281,10 @@ export function emitTypedArrayUpdate(
   B.line(`${span} = sub i64 ${limit}, ${start}`);
   const enough = B.tmp();
   B.line(`${enough} = icmp sge i64 ${span}, ${width}`);
-  // Both bases are exact integers in [0, 2^32), so the widest index
-  // base + limit - 1 stays below 2^53 and every vector index is in range.
+  // Both bases are exact integers in [0, 2^32). The loop's first index is
+  // base + start, not base + 0: a counted loop may start below zero, and
+  // the guard must cover the entry as well as the exit. The widest index
+  // base + limit - 1 stays below 2^53.
   const targetBase = emitValueIntegerTest(
     emitter,
     emitter.emitExpr(plan.target.base),
@@ -299,25 +301,60 @@ export function emitTypedArrayUpdate(
   );
   const last = B.tmp();
   B.line(`${last} = add i64 ${limit}, -1`);
-  const targetEnd = B.tmp(),
+  const targetFirst = B.tmp(),
+    sourceFirst = B.tmp(),
+    targetEnd = B.tmp(),
     sourceEnd = B.tmp(),
+    targetStartOk = B.tmp(),
+    sourceStartOk = B.tmp(),
     targetIn = B.tmp(),
     sourceIn = B.tmp();
+  B.line(`${targetFirst} = add nsw i64 ${targetBase.integer}, ${start}`);
+  B.line(`${sourceFirst} = add nsw i64 ${sourceBase.integer}, ${start}`);
   B.line(`${targetEnd} = add nsw i64 ${targetBase.integer}, ${last}`);
   B.line(`${sourceEnd} = add nsw i64 ${sourceBase.integer}, ${last}`);
+  B.line(`${targetStartOk} = icmp sge i64 ${targetFirst}, 0`);
+  B.line(`${sourceStartOk} = icmp sge i64 ${sourceFirst}, 0`);
   B.line(`${targetIn} = icmp slt i64 ${targetEnd}, ${targetLength}`);
   B.line(`${sourceIn} = icmp slt i64 ${sourceEnd}, ${sourceLength}`);
   // The lanes read the source and the old target value before any lane of
   // the group is stored. That is the scalar order per element; across the
-  // group it agrees only when the two ranges do not overlap: the last index
-  // of one below the first index of the other. A range that overlaps (a view
-  // of one buffer, or the same array) keeps the scalar loop's interleaving.
-  const before = B.tmp(),
+  // group it agrees when the two byte ranges do not overlap, or when both
+  // names are the same view at the same base (each lane then reads exactly
+  // the element it overwrites). A range that overlaps in memory keeps the
+  // scalar loop's interleaving.
+  const targetAddress = B.tmp(),
+    sourceAddress = B.tmp(),
+    targetOffset = B.tmp(),
+    sourceOffset = B.tmp(),
+    targetByteStart = B.tmp(),
+    sourceByteStart = B.tmp(),
+    spanBytes = B.tmp(),
+    targetByteEnd = B.tmp(),
+    sourceByteEnd = B.tmp(),
+    before = B.tmp(),
     after = B.tmp(),
-    disjoint = B.tmp();
-  B.line(`${before} = icmp slt i64 ${targetEnd}, ${sourceBase.integer}`);
-  B.line(`${after} = icmp slt i64 ${sourceEnd}, ${targetBase.integer}`);
+    disjoint = B.tmp(),
+    sameData = B.tmp(),
+    sameBase = B.tmp(),
+    sameElement = B.tmp(),
+    noOverlap = B.tmp();
+  B.line(`${targetAddress} = ptrtoint ptr ${targetData} to i64`);
+  B.line(`${sourceAddress} = ptrtoint ptr ${sourceData} to i64`);
+  B.line(`${targetOffset} = shl i64 ${targetBase.integer}, 2`);
+  B.line(`${sourceOffset} = shl i64 ${sourceBase.integer}, 2`);
+  B.line(`${targetByteStart} = add i64 ${targetAddress}, ${targetOffset}`);
+  B.line(`${sourceByteStart} = add i64 ${sourceAddress}, ${sourceOffset}`);
+  B.line(`${spanBytes} = shl i64 ${span}, 2`);
+  B.line(`${targetByteEnd} = add i64 ${targetByteStart}, ${spanBytes}`);
+  B.line(`${sourceByteEnd} = add i64 ${sourceByteStart}, ${spanBytes}`);
+  B.line(`${before} = icmp ule i64 ${targetByteEnd}, ${sourceByteStart}`);
+  B.line(`${after} = icmp ule i64 ${sourceByteEnd}, ${targetByteStart}`);
   B.line(`${disjoint} = or i1 ${before}, ${after}`);
+  B.line(`${sameData} = icmp eq ptr ${targetData}, ${sourceData}`);
+  B.line(`${sameBase} = icmp eq i64 ${targetBase.integer}, ${sourceBase.integer}`);
+  B.line(`${sameElement} = and i1 ${sameData}, ${sameBase}`);
+  B.line(`${noOverlap} = or i1 ${disjoint}, ${sameElement}`);
   const bases = B.tmp(),
     enoughBases = B.tmp(),
     withTarget = B.tmp(),
@@ -325,9 +362,13 @@ export function emitTypedArrayUpdate(
     separated = B.tmp();
   B.line(`${bases} = and i1 ${targetBase.ok}, ${sourceBase.ok}`);
   B.line(`${enoughBases} = and i1 ${enough}, ${bases}`);
-  B.line(`${withTarget} = and i1 ${enoughBases}, ${targetIn}`);
-  B.line(`${separated} = and i1 ${withTarget}, ${sourceIn}`);
-  B.line(`${ok} = and i1 ${separated}, ${disjoint}`);
+  B.line(`${withTarget} = and i1 ${enoughBases}, ${targetStartOk}`);
+  const withSource = B.tmp(),
+    endsOk = B.tmp();
+  B.line(`${withSource} = and i1 ${withTarget}, ${sourceStartOk}`);
+  B.line(`${endsOk} = and i1 ${withSource}, ${targetIn}`);
+  B.line(`${separated} = and i1 ${endsOk}, ${sourceIn}`);
+  B.line(`${ok} = and i1 ${separated}, ${noOverlap}`);
   const header = B.newLabel("update.c"),
     body = B.newLabel("update.b"),
     exit = B.newLabel("update.x");

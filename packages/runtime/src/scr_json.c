@@ -1520,17 +1520,22 @@ struct ScrDynObjectIndex;
 /* Layout mode keeps its traced-slot snapshot in slots_traced while the slots
  * fit one size_t word. A wider layout (up to SCR_LAYOUT_MAX_KEYS) stores the
  * bitmap in v.obj.index, which dictionary mode owns as its hash index; the
- * two modes never coexist, so the field needs no tag. NULL means no slot
- * holds a value the collector traced. */
+ * two modes never coexist, so the field needs no tag. The block's first word
+ * records how many bitmap words follow it: layout growth appends slots
+ * without tracing them, so dictionary conversion and teardown read one bit
+ * per CURRENT slot and must stop at the block's capacity instead of running
+ * past it. NULL means no slot holds a value the collector traced. */
 #define SCR_DYN_INLINE_TRACED (8 * sizeof(size_t))
-static inline size_t *scr_dyn_layout_trace_bits(const ScrDyn *d) {
-  return d->v.obj.len > SCR_DYN_INLINE_TRACED ? (size_t *)d->v.obj.index : NULL;
+static inline size_t scr_dyn_layout_trace_words(const ScrDyn *d) {
+  if (d->v.obj.len <= SCR_DYN_INLINE_TRACED || d->v.obj.index == NULL) return 0;
+  return ((const size_t *)d->v.obj.index)[0];
 }
 static inline bool scr_dyn_layout_slot_traced(const ScrDyn *d, size_t i) {
   if (i < SCR_DYN_INLINE_TRACED) return ((d->v.obj.slots_traced >> i) & 1) != 0;
-  const size_t *bits = scr_dyn_layout_trace_bits(d);
-  return bits != NULL &&
-         ((bits[i / SCR_DYN_INLINE_TRACED] >> (i % SCR_DYN_INLINE_TRACED)) & 1) != 0;
+  size_t word = i / SCR_DYN_INLINE_TRACED;
+  if (word >= scr_dyn_layout_trace_words(d)) return false;
+  const size_t *bits = (const size_t *)d->v.obj.index + 1;
+  return ((bits[word] >> (i % SCR_DYN_INLINE_TRACED)) & 1) != 0;
 }
 
 #define SCR_DYN_OBJECT_INDEX_MIN 32
@@ -1680,9 +1685,11 @@ void scr_dyn_trace_v(void *ptr, ScrTraceVisit visit, void *ctx) {
         else {
           if (wide == NULL) {
             size_t words = (d->v.obj.len + SCR_DYN_INLINE_TRACED - 1) / SCR_DYN_INLINE_TRACED;
-            wide = scr_mem_calloc(words * sizeof *wide);
-            if (!wide) scr_json_oom();
-            d->v.obj.index = (struct ScrDynObjectIndex *)wide;
+            size_t *block = scr_mem_calloc((words + 1) * sizeof *block);
+            if (!block) scr_json_oom();
+            block[0] = words; /* capacity in bitmap words, followed by the bits */
+            d->v.obj.index = (struct ScrDynObjectIndex *)block;
+            wide = block + 1;
           }
           wide[i / SCR_DYN_INLINE_TRACED] |= (size_t)1 << (i % SCR_DYN_INLINE_TRACED);
         }
@@ -11095,6 +11102,20 @@ static ScrDyn *scr_dyn_hold_managed(const ScrDyn *d) {
   return scr_dyn_retain((ScrDyn *)d);
 }
 
+/* A reference the Received rendering keeps while it copies text out of a
+ * value whose own code may free it. Only the kinds that run program code
+ * take one: the object case reads @@toStringTag, whose getter can delete the
+ * property that holds the last reference to the value (an option-bag member
+ * such as options.level) and free it, and a view case materializes its
+ * members. A primitive renders from the header it was handed and is never
+ * retained — scr_dnsq_port_fail renders a heap box today, but the dns and net
+ * validators also describe numbers with a zero-initialised stack ScrDyn, and
+ * scr_dyn_hold_managed leaves such a header alone. NULL has nothing to hold. */
+static ScrDyn *scr_dyn_render_hold(ScrDyn *d) {
+  if (d == NULL || (d->kind != SCR_DYN_OBJ && d->kind != SCR_DYN_TYPED_REF)) return NULL;
+  return scr_dyn_hold_managed(d);
+}
+
 /* errors.js's determineSpecificType over a dyn value — the "Received
  * ..." tail of Node's ERR_INVALID_ARG_TYPE messages. Renders into buf
  * when the shape needs a payload; returns the text either way. Lives
@@ -11103,7 +11124,7 @@ static ScrDyn *scr_dyn_hold_managed(const ScrDyn *d) {
 static const char *scr_dyn_specific_type_impl(const ScrDyn *cb, char *detail, size_t cap, size_t *len) {
   /* DetermineSpecificType reads @@toStringTag, a program getter: hold the
    * value it describes across the lookup and the kind switches around it. */
-  ScrDyn *held = scr_dyn_hold_managed(cb);
+  ScrDyn *held = scr_dyn_render_hold((ScrDyn *)cb);
   const char *d = detail;
   size_t exact = 0;
   bool have_exact = false;
@@ -11261,6 +11282,9 @@ void scr_throw_arg_type(const ScrStr *argname, const ScrStr *expected, const Scr
 }
 
 void scr_dyn_arg_type_fail(const char *argname, const char *expected, const ScrDyn *got) {
+  /* A value whose own code runs while the Received tail renders may free
+   * itself there; the reference is kept until the message text is complete. */
+  ScrDyn *held = scr_dyn_render_hold((ScrDyn *)got);
   char detail[256];
   size_t dlen = 0;
   const char *d = scr_dyn_specific_type_len(got, detail, sizeof detail, &dlen);
@@ -11277,6 +11301,7 @@ void scr_dyn_arg_type_fail(const char *argname, const char *expected, const ScrD
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_TYPE");
   scr_str_release(msg);
+  scr_dyn_release(held);
 }
 
 /* The property flavor of the same ladder — Node renders option-bag
@@ -11284,6 +11309,9 @@ void scr_dyn_arg_type_fail(const char *argname, const char *expected, const ScrD
  * wording on the name, but every property-path caller here knows it is
  * one). Same runtime-rendered Received tail; always throws catchably. */
 void scr_dyn_prop_type_fail(const char *name, const char *expected, const ScrDyn *got) {
+  /* A value whose own code runs while the Received tail renders may free
+   * itself there; the reference is kept until the message text is complete. */
+  ScrDyn *held = scr_dyn_render_hold((ScrDyn *)got);
   char detail[256];
   size_t dlen = 0;
   const char *d = scr_dyn_specific_type_len(got, detail, sizeof detail, &dlen);
@@ -11299,6 +11327,7 @@ void scr_dyn_prop_type_fail(const char *name, const char *expected, const ScrDyn
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_TYPE");
   scr_str_release(msg);
+  scr_dyn_release(held);
 }
 
 /* The compiler-resolved property-typed throw (error.propTypeThrow —
@@ -15244,6 +15273,8 @@ static ScrStr *scr_dyn_string_tag(const ScrDyn *d) {
   return NULL;
 }
 
+/* The tag walk itself. It reads @@toStringTag with a semantic Get, so the
+ * value's own getter runs; the caller holds the value across it. */
 static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
   /* An island object answers from Node, which reads its builtin tag and
    * its @@toStringTag: an island array is "[object Array]". Only a program
@@ -15387,11 +15418,15 @@ static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
   return scr_str_new(tag, strlen(tag));
 }
 
-/* The value is held for the whole lookup: reading @@toStringTag runs a
- * program getter, and a getter that drops the object's last reference would
- * otherwise free it before the kind reads below look at it again. The
- * retain is released before the caller sees the answer, so an object that
- * really was on its last reference is reclaimed then. */
+/* Object.prototype.toString's tag of `d` (+1). Reading @@toStringTag runs
+ * the value's getter, which may delete the property that holds the last
+ * reference to `d` and free it; the walk therefore keeps its own reference
+ * for its whole duration and drops it on every exit, the exception paths
+ * included, so no kind or member is read after the value could have died.
+ * Only a heap value takes that reference: rc 0 is a header the caller built
+ * on its stack (never one the release path may see), and an immortal value
+ * cannot die. The retain is released before the caller sees the answer, so
+ * an object that really was on its last reference is reclaimed then. */
 ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
   ScrDyn *held = scr_dyn_hold_managed(d);
   ScrStr *tag = scr_dyn_object_tag_body(d);

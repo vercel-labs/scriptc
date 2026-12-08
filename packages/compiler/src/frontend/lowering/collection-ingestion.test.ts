@@ -1,0 +1,309 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { compile, deserializeModule } from "../../index.js";
+
+/** The IR of a one-file program, serialized: the assertions below read the
+ * fold markers (`mapIntrinsic`, `setIntrinsic`), the checked-dynamic member
+ * read a granted collection takes (`dynKeyGet`) and the dispatch of the
+ * member the program added (`dynInvoke`). */
+async function compileIrText(source: string, extension: "js" | "ts"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-collection-ingestion-"));
+  try {
+    const entry = join(dir, `main.${extension}`);
+    const outPath = join(dir, "main.ir.json");
+    await writeFile(entry, source);
+    const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    return JSON.stringify(deserializeModule(await readFile(outPath, "utf8")));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** An own getter on `target`'s member, installed through
+ * Object.defineProperty: the grant the typed-handle census records. */
+function ownIterable(target: string, member: string): string {
+  return `Object.defineProperty(${target}, "${member}", { get() { return function () { return ["own"]; }; }, configurable: true });`;
+}
+
+/** An own getter whose member answers an ITERATOR, the shape the first-value
+ * chain calls `.next()` on. */
+function ownIterator(target: string, member: string): string {
+  return `Object.defineProperty(${target}, "${member}", { get() { return function () { return { next: function () { return { value: "own", done: true }; } }; }; }, configurable: true });`;
+}
+
+test("map.values().next().value folds to the native iteration primitives", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+console.log(m.values().next().value);
+`,
+    "js",
+  );
+  expect(ir).toContain('"mapIntrinsic"');
+  expect(ir).not.toContain('"dynKeyGet"');
+});
+
+test("an own values member on the map keeps the read and the call", async () => {
+  // The fold reads the map through the iteration primitives and never looks
+  // the member up, so a Map the program gave an own `values` member must keep
+  // the ordinary lowering: the read of the own member, then its call.
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterator("o", "values")}
+console.log(o.values().next().value);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+  expect(ir).toContain('"dynInvoke"');
+  expect(ir).toContain('"own"');
+});
+
+test("Map keys is a denied grant: the write keeps its loud runtime refusal", async () => {
+  // A grant never opens `keys` (Set and Map composition methods read it from
+  // the native object), so the typed lowering is unchanged: the write installs
+  // the table and the runtime refuses it loudly instead of diverging.
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+Object.defineProperty(o, "keys", { get() { return function () { return { next: function () { return { value: "own", done: true }; } }; }; }, configurable: true });
+console.log(o.keys().next().value);
+`,
+    "js",
+  );
+  expect(ir).toContain('"handle.propsInstall"');
+  expect(ir).toContain('"mapIntrinsic"');
+});
+
+test("an own values member on a set keeps the read and the call", async () => {
+  const ir = await compileIrText(
+    `const s = new Set([1]);
+const o = s;
+${ownIterator("o", "values")}
+console.log(o.values().next().value);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"setIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+});
+
+test("for-of over a shadowed values member keeps the ordinary iterable", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "values")}
+for (const v of o.values()) console.log(v);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+});
+
+test("for-of over a shadowed entries member keeps the ordinary iterable", async () => {
+  const ir = await compileIrText(
+    `const s = new Set([1]);
+const o = s;
+${ownIterable("o", "entries")}
+for (const v of o.entries()) console.log(v);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"setIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+  expect(ir).toContain('"dynInvoke"');
+});
+
+test("an unshadowed for-of projection still rides the native walk", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+for (const v of m.values()) console.log(v);
+`,
+    "js",
+  );
+  expect(ir).toContain('"mapIntrinsic"');
+  expect(ir).not.toContain('"dynKeyGet"');
+});
+
+test("a new Set over a shadowed values member seeds from the own member", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "values")}
+console.log(new Set(o.values()).size);
+`,
+    "js",
+  );
+  expect(ir).toContain('"dynKeyGet"');
+  expect(ir).not.toContain('"clone"');
+});
+
+test("a new Map over a shadowed entries member seeds from the own member", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "entries")}
+console.log(new Map(o.entries()).size);
+`,
+    "js",
+  );
+  expect(ir).toContain('"dynKeyGet"');
+});
+
+test("an unshadowed new Set over values still clones the native view", async () => {
+  const ir = await compileIrText(
+    `const s = new Set([1]);
+console.log(new Set(s.values()).size);
+`,
+    "js",
+  );
+  expect(ir).toContain('"setIntrinsic"');
+  expect(ir).not.toContain('"dynKeyGet"');
+});
+
+test("Array.from over a shadowed values member reads the own member", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "values")}
+console.log(Array.from(o.values()).length);
+`,
+    "js",
+  );
+  expect(ir).toContain('"dynKeyGet"');
+});
+
+test("a helper terminal over a shadowed values member keeps the own call", async () => {
+  // The helper chain lowers the member read and its call as written and
+  // adapts the result into the helper's source generator, instead of walking
+  // the native collection in its place.
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "values")}
+console.log(o.values().toArray().length);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+  expect(ir).toContain('"dynInvoke"');
+  expect(ir).toContain('"fn":"dyn.iterator"');
+});
+
+test("a fused for-of chain over a shadowed values member keeps the own call", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "values")}
+for (const v of o.values().map((v) => v + "!")) console.log(v);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+  expect(ir).toContain('"fn":"dyn.iterator"');
+});
+
+test("a shadowed values member into a typed iterator slot keeps the own iterator", async () => {
+  // The own member lowers to the same dynInvoke shape as the builtin call;
+  // only the recorded builtin call may become the native walk, so the slot
+  // adapts the program's iterator and the member runs when the call does.
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterator("o", "values")}
+/** @param {Map<string, number>} rows @returns {IterableIterator<string>} */
+function slot(rows) { return rows.values(); }
+console.log([...slot(o)].length);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"fn":"dyn.iterator"');
+  expect(ir).not.toContain('"fn":"dyn.collectionIteratorIndex"');
+});
+
+test("an unshadowed projection over a shadowed values member keeps the builtin entries", async () => {
+  // The iterator slot opens its native cursor through values, which the
+  // program replaced: the checked adapter over the entries call it wrote
+  // takes the slot instead, so the own values member never runs.
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "values")}
+/** @param {Map<string, number>} rows @returns {IterableIterator<[string, number]>} */
+function slot(rows) { return rows.entries(); }
+console.log(JSON.stringify([...slot(o)]));
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"fn":"dyn.iterator"');
+  expect(ir).not.toContain('"fn":"dyn.collectionIteratorIndex"');
+});
+
+test("a typed iterator slot over an unshadowed collection still walks natively", async () => {
+  const ir = await compileIrText(
+    `/** @param {Map<string, number>} rows @returns {IterableIterator<number>} */
+function slot(rows) { return rows.values(); }
+const m = new Map([["a", 1]]);
+console.log([...slot(m)].length);
+`,
+    "js",
+  );
+  expect(ir).toContain('"mapIntrinsic"');
+  expect(ir).toContain('"fn":"dyn.collectionIteratorIndex"');
+  expect(ir).not.toContain('"fn":"dyn.iterator"');
+});
+
+test("Iterator.from over a collection with a shadowed values member keeps its default iterator", async () => {
+  // Iterator.from reads no named projection: it takes the collection's
+  // default iterator, which is still the builtin one, so the boxed
+  // collection's own iterator fills the slot.
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "values")}
+console.log(JSON.stringify([...Iterator.from(o)]));
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"fn":"dyn.iterator"');
+});
+
+test("a stored stage over Iterator.from keeps the default iterator of a shadowed collection", async () => {
+  // The stage's generator would walk the collection through its builtin
+  // `values` cursor, which the program replaced: the helper walks the boxed
+  // default iterator instead, so the own values member never runs.
+  const ir = await compileIrText(
+    `const s = new Set([1]);
+const o = s;
+${ownIterator("o", "values")}
+const h = Iterator.from(o).map((v) => v + 1);
+console.log(h.next().value);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).not.toContain('"setIntrinsic"');
+  expect(ir).toContain('"fn":"dyn.iterator"');
+});
+
+test("a TypeScript program keeps every fold, since it cannot add a member", async () => {
+  const ir = await compileIrText(
+    `const m = new Map<string, number>([["a", 1]]);
+console.log(m.values().next().value);
+`,
+    "ts",
+  );
+  expect(ir).toContain('"mapIntrinsic"');
+  expect(ir).not.toContain('"dynKeyGet"');
+});

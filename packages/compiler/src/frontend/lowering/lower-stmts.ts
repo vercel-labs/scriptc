@@ -72,6 +72,7 @@ import {
   handleMemberGranted,
   lowerChildPropertyWrite,
   lowerHandlePropertyWrite,
+  shadowedCollectionMember,
 } from "./handle-properties.js";
 import {
   matchAllRowsReadByElements,
@@ -15568,7 +15569,9 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   // applied (JS's container iterators are live views, so the desugar's
   // add-visited/delete-skipped contract is the iterator's own). Stored
   // iterator OBJECTS still have no lowering — the drain-hint fence
-  // stays for every other position.
+  // stays for every other position. A member the program's JavaScript gave
+  // the collection (a grant) is no builtin view: the head keeps the
+  // ordinary lowering, which dispatches the call through the handle's box.
   {
     let src: ts.Expression = stmt.expression;
     while (ts.isParenthesizedExpression(src)) src = src.expression;
@@ -15581,7 +15584,8 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       (src.expression.name.text === "keys" ||
         src.expression.name.text === "values" ||
         src.expression.name.text === "entries") &&
-      lowerer.isStdlibMember(src.expression)
+      lowerer.isStdlibMember(src.expression) &&
+      !shadowedCollectionMember(lowerer, src.expression)
     ) {
       const proj = src.expression.name.text as ForOfIterProjection;
       const recv = lowerer.mapTypeOf(lowerer.typeOf(src.expression.expression));

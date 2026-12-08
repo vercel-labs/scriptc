@@ -45,6 +45,7 @@ import {
   lowerStringIteratorValue,
 } from "../iterator-adapters.js";
 import { lowerArrayCallback } from "./callback-arguments.js";
+import { collectionMemberGranted, shadowedCollectionMember } from "../handle-properties.js";
 
 /* ── iterator helpers (ES2025) ─────────────────────────────────────────── */
 
@@ -502,6 +503,15 @@ export function lowerIteratorFromCall(
       own(elem),
       loc,
     );
+    // An own `values` member means the indexed walk cannot open its native
+    // cursor. Iterator.from reads no named projection: it takes the
+    // collection's default iterator, which is still the builtin one, so the
+    // boxed collection's own iterator adapts into the slot.
+    if (
+      iterator === null &&
+      collectionMemberGranted(lowerer, t.kind === "map" ? "Map" : "Set", "values")
+    )
+      iterator = iteratorSlotAdapter(lowerer, lowerer.coerceToExpected(value, DYN), own(elem));
   }
   if (iterator === null) lowerer.badType(argNode, lowerer.typeOf(argNode));
   const result = lowerer.coerceToExpected(iterator, resultT);
@@ -764,7 +774,14 @@ type ChainSource =
     };
 
 /** `m.keys()`, `m.values()` or `m.entries()` (or a Set's) on a Map or
- * Set value, as the root of a helper chain. */
+ * Set value, as the root of a helper chain. A projection the program's
+ * JavaScript gave the collection (a grant) is not the builtin view, and
+ * neither is the walk valid when the program gave it an own `values`
+ * member: the folded walk opens the builtin `values` cursor. Both keep the
+ * ordinary lowering, which dispatches the member through the handle's box.
+ * `Iterator.from(map/set)` reads no named projection, but the walk it folds
+ * into opens the same `values` cursor, so a granted `values` member sends it
+ * to the default-symbol adapter as well. */
 function collectionIteratorCall(
   lowerer: Lowerer,
   expr: ts.Expression,
@@ -774,11 +791,12 @@ function collectionIteratorCall(
   const fromArg = iteratorFromArgument(lowerer, expr);
   if (fromArg !== null) {
     const kind = lowerer.mapTypeOf(lowerer.typeOf(fromArg))?.kind;
-    return kind === "set"
-      ? { receiver: fromArg, proj: "values" }
-      : kind === "map"
-        ? { receiver: fromArg, proj: "entries" }
-        : null;
+    if (kind !== "map" && kind !== "set") return null;
+    // The folded walk opens the collection's builtin `values` cursor, which
+    // a granted own `values` member replaces, so the default-symbol adapter
+    // reads `Symbol.iterator` instead.
+    if (collectionMemberGranted(lowerer, kind === "map" ? "Map" : "Set", "values")) return null;
+    return { receiver: fromArg, proj: kind === "set" ? "values" : "entries" };
   }
   if (!ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression)) return null;
   if (
@@ -792,6 +810,8 @@ function collectionIteratorCall(
   const kind = lowerer.mapTypeOf(lowerer.typeOf(expr.expression.expression))?.kind;
   if (kind !== "map" && kind !== "set") return null;
   if (!lowerer.isStdlibMember(expr.expression)) return null;
+  if (shadowedCollectionMember(lowerer, expr.expression)) return null;
+  if (collectionMemberGranted(lowerer, kind === "map" ? "Map" : "Set", "values")) return null;
   return { receiver: expr.expression.expression, proj };
 }
 

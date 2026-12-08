@@ -1,4 +1,5 @@
 import { keyedHelperName } from "./stable-names.js";
+import { shadowedCollectionMember } from "./handle-properties.js";
 import * as ts from "../ts7/adapter.js";
 import { InternalCompilerError } from "../../errors.js";
 import { typeKey } from "../type-mapper.js";
@@ -46,7 +47,11 @@ function entryType(lowerer: Lowerer, key: IrType, value: IrType): IrType {
 }
 
 /** Only builtin collection views can bypass iterator dispatch. Stored
- * cursors keep the protocol path, including overridden next/return methods. */
+ * cursors keep the protocol path, including overridden next/return methods.
+ * A member the program's JavaScript added to the collection (a grant) is not
+ * the builtin view: the read keeps the ordinary lowering, which dispatches
+ * the member through the handle's box, so the fold never runs the native
+ * iterator in its place. */
 export function collectionInput(
   lowerer: Lowerer,
   expression: ts.Expression,
@@ -63,7 +68,8 @@ export function collectionInput(
     const selection = access.name.text;
     if (
       (selection === "keys" || selection === "values" || selection === "entries") &&
-      lowerer.isStdlibMember(access)
+      lowerer.isStdlibMember(access) &&
+      !shadowedCollectionMember(lowerer, access)
     ) {
       const collection = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
       if (collection?.kind === "map" || collection?.kind === "set") {
@@ -712,7 +718,11 @@ function cursorConsumption(
  * no dynamic representation, an opaque native handle), while the native
  * iteration primitives walk it typed. Only the exact chain folds: a stored
  * iterator, `.next()` anywhere else, or `entries()` keeps its own refusal.
- * Null for any other read. */
+ * The fold applies only while the member is the builtin view: a Map the
+ * program's JavaScript gave an own `keys` or `values` member (a grant) is
+ * declined by collectionInput, and the chain lowers as the ordinary member
+ * read and call, which dispatch through the handle's box. Null for any other
+ * read. */
 export function lowerCollectionIteratorFirstValue(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,

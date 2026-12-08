@@ -903,6 +903,36 @@ export function handleMemberGranted(
   return programHasJsSource(lowerer) && memberGranted(lowerer, receiver, name);
 }
 
+/** Whether the program's JavaScript may have given a handle of `cls` its own
+ * `name` member. The class-level form of `handleMemberGranted`, for a
+ * decision that knows the collection's kind from IR rather than from a
+ * source expression (the iterator slot adapter's native cursor). */
+export function collectionMemberGranted(
+  lowerer: Lowerer,
+  cls: "Map" | "Set",
+  name: string,
+): boolean {
+  if (!programHasJsSource(lowerer)) return false;
+  return handleAdditions(lowerer).grants.get(cls)?.has(name) === true;
+}
+
+/** Whether `access` reads a member the program's JavaScript may have given
+ * the collection handle it reads from (a Map or a Set, the two classes whose
+ * iteration members a fast path walks natively). Those folds read the native
+ * collection through the iteration primitives and never look the member up,
+ * so a granted receiver keeps the ordinary lowering, which dispatches the
+ * member through the handle's box and runs the program's own member. A name
+ * a grant never opens (Map and Set `has` and `keys`) keeps its loud refusal
+ * at the write instead. */
+export function shadowedCollectionMember(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+): boolean {
+  if (access.questionDotToken) return false;
+  const name = ts.isPropertyAccessExpression(access) ? access.name.text : literalKeyOf(access);
+  return name !== null && handleMemberGranted(lowerer, access.expression, name);
+}
+
 /** Refuses a typed implicit conversion of a handle whose class the program's
  * JavaScript granted the method the conversion would read: Node's
  * ToPrimitive reads the own property, which the typed lowering cannot see. */

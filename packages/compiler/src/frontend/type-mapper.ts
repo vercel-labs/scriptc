@@ -2420,6 +2420,16 @@ export interface TypeMapperCtx {
    * and static types name the compiled class rather than a structural
    * copy. */
   classTwinDeclaration?: (decl: ts.ClassLikeDeclaration) => ts.ClassLikeDeclaration | null;
+  /** A JavaScript parameter whose storage is checked-dynamic because a
+   * caller through a project declaration passed a value its documented
+   * type does not accept (analyzeDeclarationTwinCallArguments): a function
+   * type that names the parameter maps the slot as the checked-dynamic
+   * value the implementation takes. */
+  widenedParameter?: (symbol: ts.Symbol) => boolean;
+  /** A JavaScript function whose result follows a widened parameter
+   * (`return value.missing`): the mapped result is the checked-dynamic
+   * value the body answers. */
+  widenedResult?: (decl: ts.Node | undefined) => boolean;
   /** MIXIN instance INTERSECTIONS (`Tagged.C & Derived` — values built
    * through a mixin result): resolved by chain structure to the unique
    * pinned instantiation they describe; null when ambiguous or when no
@@ -5419,7 +5429,11 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     psym &&
     psym.declarations.some((decl) => {
       if (!ctx.isStdlibFile(ts.getSourceFileOfNode(decl))) return false;
-      if (ts.isInterfaceDeclaration(decl) && decl.name.text === "EncodeIntoResult") return true;
+      if (
+        ts.isInterfaceDeclaration(decl) &&
+        (decl.name.text === "EncodeIntoResult" || decl.name.text === "TextEncoderEncodeIntoResult")
+      )
+        return true;
       const parent = decl.parent;
       return (
         ts.isTypeLiteralNode(decl) &&
@@ -5493,59 +5507,6 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         { name: "%pending", type: F64 },
       ]),
     };
-  }
-  // Promise.withResolvers's return type — `{ promise, resolve, reject }`
-  // from the overrides declaration (or es2024's PromiseWithResolvers,
-  // the same shape): a real data record, but its anonymous literal lives
-  // in a declaration file, which recordProvenanceOk rightly refuses for
-  // lib type worlds. Map it manually with the executor's own scriptc
-  // field shapes (plain-value resolve — () => void for Promise<void> —
-  // and the reject the promise's own reason representation picks: Error
-  // for a typed payload, the checked-dynamic value for a promise whose
-  // settled value is unknown), so both the destructured and the
-  // record-holding binding forms compile. User-declared literals with
-  // these member names keep the ordinary record path (their declarations
-  // are not in declaration files).
-  const promiseDeclarations = psym ? psym.declarations : [];
-  if (
-    flags & ts.TypeFlags.Object &&
-    promiseDeclarations.length > 0 &&
-    promiseDeclarations.every((d) => ts.getSourceFileOfNode(d).isDeclarationFile)
-  ) {
-    const props = checker.getPropertiesOfType(widened);
-    if (
-      props.length === 3 &&
-      ["promise", "resolve", "reject"].every((n) => props.some((p) => ts.symbolName(p) === n))
-    ) {
-      const promProp = props.find((p) => ts.symbolName(p) === "promise")!;
-      const promT = mapType(checker.getTypeOfSymbol(promProp), ctx);
-      if (promT?.kind === "promise") {
-        const inner = promT.inner;
-        return {
-          kind: "record",
-          shapeId: ctx.shapes.intern(
-            [
-              { name: "promise", type: promT },
-              {
-                name: "reject",
-                type: {
-                  kind: "func",
-                  params: [inner.kind === "dyn" ? DYN : { kind: "object", className: "%Error" }],
-                  ret: VOID,
-                },
-              },
-              {
-                name: "resolve",
-                type: { kind: "func", params: inner.kind === "void" ? [] : [inner], ret: VOID },
-              },
-            ],
-            false,
-            undefined,
-            ["promise", "resolve", "reject"],
-          ),
-        };
-      }
-    }
   }
   // NodeJS.ErrnoException (@types/node): an Error with optional
   // code/errno/syscall/path members. The VALUE is a plain runtime error
@@ -8954,6 +8915,10 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
       ts.isParameter(decl) &&
       (decl.questionToken !== undefined || decl.initializer !== undefined);
     let pt = mapType(checker.getTypeOfSymbol(p), ctx);
+    // A JavaScript parameter a project declaration's callers widened to
+    // follow the value they pass (analyzeDeclarationTwinCallArguments): the
+    // compiled slot is checked-dynamic, so the function TYPE names it too.
+    if (pt !== null && ctx.widenedParameter !== undefined && ctx.widenedParameter(p)) pt = DYN;
     // A parameter a TypeScript program types `any` takes whatever the
     // caller passes: the checked-dynamic slot, as an `any`-typed binding
     // already is (dynFallbackType). This holds in every declaration world
@@ -9183,6 +9148,7 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
   // with a rest parameter, a live object) is the checked-dynamic value the
   // call converts, as the erased instance's own result already is.
   if (!ret && ctx.erasingSignature === sig) ret = DYN;
+  if (ret && ctx.widenedResult !== undefined && ctx.widenedResult(sigDecl)) ret = DYN;
   if (!ret) return null;
   return typedRest
     ? { kind: "func", params, ret, rest: true, restAbi: "typed" }
@@ -11637,20 +11603,31 @@ function recordProvenanceOk(t: ts.Type, ctx: TypeMapperCtx): boolean {
   if (!decls || decls.length === 0) {
     // Inferred destructuring parameters can have a synthesized anonymous
     // shape with no declaration or member symbols to trace to a source.
-    return checker
-      .getPropertiesOfType(t)
-      .every((property) =>
-        property.declarations.every(
-          (decl) =>
-            !ts.getSourceFileOfNode(decl).isDeclarationFile ||
-            ctx.isExternalTypeFile(ts.getSourceFileOfNode(decl)) ||
-            packageTypeFile(ts.getSourceFileOfNode(decl), ctx),
-        ),
-      );
+    return checker.getPropertiesOfType(t).every((property) =>
+      property.declarations.every((decl) => {
+        const sf = ts.getSourceFileOfNode(decl);
+        return (
+          !sf.isDeclarationFile ||
+          ctx.isExternalTypeFile(sf) ||
+          packageTypeFile(sf, ctx) ||
+          ts.isTypeLiteralNode(decl.parent)
+        );
+      }),
+    );
   }
   return !decls.some((d) => {
     const sf = ts.getSourceFileOfNode(d);
-    return sf.isDeclarationFile && !ctx.isExternalTypeFile(sf) && !packageTypeFile(sf, ctx);
+    // An anonymous type literal (`{ async: false; value: ... }` written
+    // inline in a .d.ts) is a structural data shape, mapped by its members
+    // exactly like the same literal in program code. The named ambient
+    // declarations (`Object`, `Function`, `Boolean`, ...) keep the refusal:
+    // they exist only to satisfy tsc and must not become zero-field records.
+    return (
+      sf.isDeclarationFile &&
+      !ctx.isExternalTypeFile(sf) &&
+      !packageTypeFile(sf, ctx) &&
+      !ts.isTypeLiteralNode(d)
+    );
   });
 }
 

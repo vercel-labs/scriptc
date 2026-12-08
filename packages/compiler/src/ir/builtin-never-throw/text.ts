@@ -16,4 +16,8 @@ export const textNeverThrow: readonly IrLibFn[] = [
   // scr_str_includes searches two borrowed byte strings for a substring; it
   // runs no program code (both arguments are STRING) and raises nothing.
   "string.includes",
+  // scr_parse_int_slice parses a range of a borrowed string with parseInt's
+  // own digit reader: it runs no program code (the receiver and radix are
+  // STRING and F64) and an unparsable range answers NaN, as parseInt does.
+  "num.parseIntSlice",
 ];

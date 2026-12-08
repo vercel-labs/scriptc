@@ -401,6 +401,7 @@ import { dirname, resolve } from "node:path";
 import { bindingSource } from "../binding-source.js";
 import { compilerOwnedFileName, tsgoPath } from "../dts-paths.js";
 import * as ts from "../ts7/adapter.js";
+import type { IndexInfo } from "../ts7/semantic-types.js";
 import {
   withoutParenthesesAssertionsNonNull,
   withoutParenthesesTypeWrappers,
@@ -4367,6 +4368,10 @@ export class Lowerer {
   /** Per CommonJS table module whose `module.exports` object some code takes
    * as a value: the global holding that object (cjs-exports-object-value.ts). */
   readonly cjsExportsObjects = new Map<ts.SourceFile, IrGlobal>();
+  /** Per CommonJS file: the assignment of the last top-level
+   * `module.exports = …` table that survives (lowerCjsExportStatement's
+   * member mirror reads its export global), or null when no table survives. */
+  readonly cjsWholeExportTables = new Map<ts.SourceFile, ts.BinaryExpression | null>();
   /** `var m; m = require("./x")` alias bindings (cjs-inline-require.ts).
    * Null entries cache declarations that keep ordinary storage. */
   readonly cjsSplitRequireBindings = new Map<ts.VariableDeclaration, SplitRequireBinding | null>();
@@ -5091,14 +5096,47 @@ export class Lowerer {
     const name = declaredName();
     if (name !== null && this.checker.getPropertyOfType(receiverType, name) !== undefined)
       return null;
-    const signature = this.checker
-      .getIndexInfosOfType(receiverType)
-      .find((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0);
+    // A numeric index signature answers a numeric key the same way a string
+    // index signature answers a string key: a missing element is undefined,
+    // so a non-null asserted read of one must keep that arm too.
+    const signature = this.indexSignatureForRead(
+      receiverType,
+      ts.isPropertyAccessExpression(e) ? null : e.argumentExpression,
+    );
     if (signature === undefined) return null;
     const value = panicSafe(() => this.mapTypeOf(signature.type), null);
     if (!value || value.kind === "dyn" || value.kind === "void" || isUnitType(value)) return null;
     if (value.kind === "union" && this.armTag(value.unionId, UNDEFINED_T) >= 0) return null;
     return value;
+  }
+
+  /** The index signature a keyed read consults, chosen by the key's static
+   * kind: a numeric key selects the number signature (a string signature
+   * still answers a numeric key when it is the only one), and every other
+   * key — a property name, a string key, a union key — selects the string
+   * signature (a number signature answers only when no string one exists).
+   * Declaration order does not decide: a numeric signature declared first
+   * must not shadow a wider string signature for string keys, which would
+   * check asserted string reads against the numeric value type and reject
+   * valid strings. */
+  indexSignatureForRead(
+    receiverType: ts.Type,
+    keyNode: ts.Expression | null,
+  ): IndexInfo | undefined {
+    const infos = this.checker.getIndexInfosOfType(receiverType);
+    const numberInfo = infos.find((info) => (info.keyType.flags & ts.TypeFlags.Number) !== 0);
+    const stringInfo = infos.find((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0);
+    const keyIsNumeric = (): boolean => {
+      if (keyNode === null) return false;
+      if (ts.isNumericLiteral(keyNode)) return true;
+      const keyType = this.checker.getTypeAtLocation(keyNode);
+      if ((keyType.flags & ts.TypeFlags.Union) !== 0) return false;
+      return (
+        (keyType.flags & ts.TypeFlags.NumberLike) !== 0 &&
+        (keyType.flags & ts.TypeFlags.StringLike) === 0
+      );
+    };
+    return keyIsNumeric() ? (numberInfo ?? stringInfo) : (stringInfo ?? numberInfo);
   }
 
   /** The index value of a keyed read of a record's index signature that
@@ -6051,6 +6089,12 @@ export class Lowerer {
   readonly workerModules: ReadonlySet<ts.SourceFile>;
   readonly workerTargetIdByPath = new Map<string, number>();
   usesWorkers = false;
+  /** The program can run compiled code on more than one thread: it
+   * constructs a Worker, reads worker state, or can obtain `worker_threads`
+   * at run time, so the emitter makes the program's own mutable storage
+   * thread-local. MessageChannel and the other port APIs link
+   * `usesWorkers`' units without setting this (ir.ts workerThreads). */
+  workerThreads = false;
   /** The program uses the WebAssembly API (builtins/webassembly.ts): the
    * build translates the modules it discovers. */
   usesWebAssembly = false;
@@ -7292,6 +7336,9 @@ export class Lowerer {
     // scan of the program's modules, computed on first ask and recomputed
     // by a replay that asks again; never part of a unit's emission.
     "nativeProxyTargetSymbolsCache",
+    // The surviving whole-export table of a CommonJS file, a pure answer
+    // about its statements, recomputed when a unit replays.
+    "cjsWholeExportTables",
     // The folded static-string memo: a per-lowering cache of fold results,
     // recomputed when asked; a replay folds what its units need again.
     "staticStringMemos",
@@ -7528,6 +7575,9 @@ export class Lowerer {
     "narrowing.identifierWrites",
     "narrowing.widened",
     "narrowing.plainContainers",
+    // Memo of whether a constructor hands its instance out, keyed by the
+    // constructor node and computed by the program census.
+    "narrowing.constructorEscapes",
     "runtimeOptionalStorageLocals",
     "runtimeOptionalArithmeticLocals",
     "runtimeOptionalRoots",
@@ -7655,6 +7705,11 @@ export class Lowerer {
         "usesWorkers",
         () => this.usesWorkers,
         () => (this.usesWorkers = true),
+      ),
+      flag(
+        "workerThreads",
+        () => this.workerThreads,
+        () => (this.workerThreads = true),
       ),
       flag(
         "usesWebAssembly",
@@ -8592,6 +8647,9 @@ export class Lowerer {
         this.genericClassInstanceType(decl, ref, mapArgument),
       runtimeClassValue: (type) => runtimeClassValueOfType(this, type),
       classTwinDeclaration: (decl) => this.declarationTwinClassDeclarationOf(decl),
+      widenedParameter: (symbol) => this.runtimeOptionalBindingTypes.get(symbol)?.kind === "dyn",
+      widenedResult: (decl) =>
+        decl !== undefined && this.jsWidenedReturnDecls.has(decl as ts.SignatureDeclaration),
       localClassValue: (type) =>
         this.instanceResultClass !== null && this.instanceResultClass.declared === type.id
           ? (noteScopeSensitiveMapping(), this.instanceResultClass.value)
@@ -12229,6 +12287,106 @@ export class Lowerer {
         return undefined;
       });
     }
+  }
+
+  /** A call through a project declaration's signature (a `.d.ts` beside the
+   * JavaScript Node loads, or a declaration bridge) may pass a value the
+   * implementation's own JSDoc type does not accept: the checker validates
+   * the call against the declaration, and Node passes the value as written.
+   * When the argument fits the resolved declaration's parameter but not the
+   * implementation parameter, the parameter follows the caller's value
+   * (checked-dynamic storage), as the admitted TS2739 pass does for the same
+   * shape. Only a record missing a required field of the implementation's
+   * documented record is widened, so every other contract keeps its own
+   * storage. */
+  analyzeDeclarationTwinCallArguments(parts: FileParts[]): void {
+    // Nothing to widen unless the program holds a project declaration whose
+    // runtime JavaScript it compiles; every other program keeps its IR and
+    // compile time.
+    if (
+      !parts.some(
+        ({ sf }) =>
+          !sf.isDeclarationFile && projectDeclarationSiblingOf(tsgoPath(sf.fileName)) !== null,
+      )
+    )
+      return;
+    const files = parts.map((part) => part.sf);
+    for (const { sf } of parts) {
+      if (sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+        const signature = this.checker.getResolvedSignature(node);
+        const declaration = signature?.declaration;
+        if (signature === undefined || declaration === undefined) return undefined;
+        const declarationFile = ts.getSourceFileOfNode(declaration);
+        if (!declarationFile.isDeclarationFile || this.isStdlibFile(declarationFile))
+          return undefined;
+        const resolved = signature.getParameters();
+        const args = node.arguments?.nodes ?? [];
+        for (let index = 0; index < args.length; index++) {
+          const argument = args[index]!;
+          if (ts.isSpreadElement(argument)) continue;
+          const declared = resolved[Math.min(index, resolved.length - 1)];
+          if (declared === undefined) continue;
+          const parameter = jsCallArgumentImplementationParameter(argument, this.program, files);
+          if (parameter === null || !ts.isIdentifier(parameter.name)) continue;
+          const symbol = this.checker.getSymbolAtLocation(parameter.name);
+          if (symbol === null || symbol === undefined) continue;
+          if (this.runtimeOptionalBindingTypes.get(symbol)?.kind === "dyn") continue;
+          const argumentType = this.checker.getTypeAtLocation(argument);
+          if (
+            !this.checker.isTypeAssignableTo(argumentType, this.checker.getTypeOfSymbol(declared))
+          )
+            continue;
+          const parameterType = this.checker.getTypeOfSymbol(symbol);
+          if (this.checker.isTypeAssignableTo(argumentType, parameterType)) continue;
+          if (
+            !this.recordLacksRequiredField(
+              this.mapTypeOf(argumentType),
+              this.mapTypeOf(parameterType),
+            )
+          )
+            continue;
+          this.runtimeOptionalBindingTypes.set(symbol, DYN);
+          this.jsWidenedBindings.add(symbol);
+          // A local the body initializes from the parameter carries the
+          // caller's value too (widenLocalsReadingParameter).
+          if (parameter.parent !== undefined)
+            this.widenLocalsReadingParameter(parameter.parent, symbol);
+          // A result the body reads off the parameter answers the value the
+          // caller supplied, so the return slot follows it too
+          // (declaredReturnTypeInner).
+          const owner = parameter.parent;
+          if (
+            owner !== undefined &&
+            ts.isSignatureDeclaration(owner) &&
+            this.returnsValueReadingParameter(owner, symbol)
+          )
+            this.jsWidenedReturnDecls.add(owner);
+        }
+        return undefined;
+      });
+    }
+  }
+
+  /** Whether `actual` is a record missing a field `expected` requires (a
+   * required field, not an undefined-armed or absent-capable one). */
+  private recordLacksRequiredField(actual: IrType | null, expected: IrType | null): boolean {
+    if (actual?.kind !== "record" || expected?.kind !== "record") return false;
+    const actualShape = this.shapes.get(actual.shapeId);
+    const expectedShape = this.shapes.get(expected.shapeId);
+    if (actualShape === undefined || expectedShape === undefined) return false;
+    const have = new Set(actualShape.fields.map((field) => field.name));
+    return expectedShape.fields.some(
+      (field) =>
+        !have.has(field.name) &&
+        field.optional !== true &&
+        !(
+          field.type.kind === "union" &&
+          (this.unions.get(field.type.unionId)?.arms.some((arm) => arm.kind === "undefinedT") ??
+            false)
+        ),
+    );
   }
 
   /** Local bindings `fn` initializes from a read of the widened parameter
@@ -16532,6 +16690,7 @@ export class Lowerer {
     this.speculativeTypeQueries(() => {
       this.analyzeJsWidenedFields(parts);
       this.analyzeJsCallArgumentParameters(parts);
+      this.analyzeDeclarationTwinCallArguments(parts);
       this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
@@ -17000,6 +17159,11 @@ export class Lowerer {
             globals: this.globalsInTableOrder(),
             entry: ENTRY_NAME,
             ...(this.usesWorkers ? { workers: true } : {}),
+            // A worker-mode program that constructs no Worker and reads no
+            // worker state says so explicitly, so its generated storage stays
+            // ordinary; an absent field would mean the old, thread-local
+            // answer (ir.ts workerThreads).
+            ...(this.usesWorkers ? { workerThreads: this.workerThreads } : {}),
             ...(this.usesLifetimeRegions ? { lifetimeRegions: true as const } : {}),
             ...(this.usesNodeIsland ? { nodeIsland: this.nodeIslandRecord() } : {}),
             ...(this.declBoundary ? { declBoundary: true as const } : {}),
@@ -17385,6 +17549,7 @@ export class Lowerer {
       this.speculativeTypeQueries(() => {
         this.analyzeJsWidenedFields(parts);
         this.analyzeJsCallArgumentParameters(parts);
+        this.analyzeDeclarationTwinCallArguments(parts);
         this.analyzeJsForInKeyBindings(parts);
       });
       const collectStarted = performance.now();
@@ -23176,6 +23341,28 @@ export class Lowerer {
   /** Lower for a known destination, then apply ordinary value coercion.
    * Fresh arrays and records use the destination layout directly. */
   lowerExprExpecting(node: ts.Expression, expected: IrType | undefined): IrExpr {
+    return this.lowerExprExpectingInternal(node, expected, true);
+  }
+
+  /** `lowerExprExpecting` without its final conversion into the slot: every
+   * destination-directed construction still runs for `expected`, but the
+   * returned value is not coerced into it. A caller that applies its own
+   * conversion — the `%number.scalar` ToNumber of an undefined-bearing union
+   * in a number-typed parameter slot — lowers the argument exactly once this
+   * way, then decides from the value's type and finishes with
+   * `coerceExistingInto`. Lowering the same argument twice would duplicate
+   * side effects and declare the same hidden locals twice, so nested numeric
+   * calls around a side-effecting operand would double their work at every
+   * level. */
+  lowerExprBeforeSlotCoercion(node: ts.Expression, expected: IrType | undefined): IrExpr {
+    return this.lowerExprExpectingInternal(node, expected, false);
+  }
+
+  private lowerExprExpectingInternal(
+    node: ts.Expression,
+    expected: IrType | undefined,
+    coerceSlot: boolean,
+  ): IrExpr {
     // These wrappers do not change the value or its inferred type. Keep a
     // fresh literal visible to destination-directed construction. Assertions
     // retain their own checked conversion and must not be erased here.
@@ -23367,7 +23554,7 @@ export class Lowerer {
       }
     }
     const e = this.lowerAtSlot(node, expected);
-    return expected ? this.coerceExistingInto(node, e, expected) : e;
+    return coerceSlot && expected ? this.coerceExistingInto(node, e, expected) : e;
   }
 
   /** lowerExpr for a value whose destination has type `expected`, before

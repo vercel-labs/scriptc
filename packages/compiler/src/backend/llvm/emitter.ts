@@ -657,6 +657,14 @@ export interface LlvmTargetOptions {
   timing?: CompilationTiming;
   /** Exact frontend sources for dev-build locations and variable metadata. */
   debugSources?: ReadonlyMap<string, string>;
+  /** How much a dev build's debug info describes: line tables only (the
+   * default) or local variables and types too. Ignored without
+   * `debugSources`. */
+  debugInfo?: "full" | "line-tables";
+  /** Receives the module's runtime features (moduleRuntimeFeatures), which
+   * the emission computes in one walk. A host that needs the same answer
+   * passes this instead of walking the module again. */
+  runtimeFeaturesOut?: { runtimeFeatures?: RuntimeFeatures };
   /** The name a source location EMITS as (a library profile's
    * `file_prefix_map`): debug info, stack frames and conversion traces use
    * it, while diagnostics keep the path scriptc read. */
@@ -1086,6 +1094,8 @@ function emitModuleText(input: IrModule, options: LlvmTargetOptions): TextPart[]
         if (excluded !== given && process.env["SCRIPTC_EMIT_UNWIND_VERIFY"] === "1")
           verifyRetriedEmission(input, options, excluded, parts);
         writeRepresentationReport(emitter);
+        if (options.runtimeFeaturesOut !== undefined)
+          options.runtimeFeaturesOut.runtimeFeatures = emitter.runtimeFeatures;
         return parts;
       }
     } catch (error) {
@@ -1744,6 +1754,12 @@ export class LlEmitter {
   readonly inlineTrunc: boolean;
   /** ELF worker executables give thread-locals the executable TLS models. */
   readonly executableTls: boolean;
+  /** Compiled code runs on more than one thread: the program's own mutable
+   * storage — module globals, closure globals, class objects, IC sites, the
+   * FFI callback table — is thread-local (IrModule.workerThreads, and every
+   * instance of a thread-instanced library). Runtime symbols whose storage a
+   * worker-mode unit owns keep their own thread-locality. */
+  readonly threadLocalCode: boolean;
   /** Source loops enclosing the statement being emitted in the current
    * function body. */
   loopDepth = 0;
@@ -2715,6 +2731,7 @@ export class LlEmitter {
             mod.unions,
             this.nullableUnions.armTypes(),
             options.sourcePathMap,
+            options.debugInfo !== "line-tables",
           );
     this.constantNumericTables = findConstantNumericTables(mod);
     this.staticArrayTables = findStaticArrayTables(mod);
@@ -2755,6 +2772,10 @@ export class LlEmitter {
       mod.lib === undefined &&
       !this.wasi &&
       !/apple|darwin|windows|mingw|cygwin|win32/.test(options.targetTriple || process.platform);
+    // IR from before workerThreads existed was compiled thread-local whenever
+    // it linked the worker units, so an absent field keeps that answer.
+    this.threadLocalCode =
+      (mod.workerThreads ?? mod.workers === true) === true || mod.lib?.threadInstances === true;
     const host = options.targetTriple || `${process.arch}-${process.platform}`;
     this.stackGuardTsd =
       mod.workers === true && mod.lib === undefined && !this.wasi && /apple|darwin/.test(host)
@@ -3132,8 +3153,11 @@ export class LlEmitter {
         threadInstances: mod.lib?.threadInstances === true,
       }),
       // Worker programs keep one allocator per script thread: the inline
-      // paths address its thread-local state.
+      // paths address its thread-local state. This follows the runtime
+      // units' mode, not threadLocalCode: a worker-mode allocator defines
+      // only the thread-local block.
       threadLocalAlloc: mod.workers === true,
+      threadLocalCode: this.threadLocalCode,
       // Linux executables find a block's owner in the chunk map, which
       // indexes the low 32 GiB by address; a window with a base has none.
       windowMap: options.lowRegion === true && compactRefBaseOf(options.targetTriple) === 0n,
@@ -3210,7 +3234,7 @@ export class LlEmitter {
       pendingTestLines: (dest) => this.pendingTestLines(dest),
       closureNames: () => this.closureNames(),
       closureSources: () => this.closureSources(),
-      threadLocalState: mod.workers === true || mod.lib?.threadInstances === true,
+      threadLocalState: this.threadLocalCode,
       pendingBailReleaseLines: (type, value) => this.pendingBailReleaseLines(type, value),
       virtualEntry: (implFn) => this.virtualEntry(implFn),
       programLifetime: this.programLifetime,
@@ -3862,7 +3886,7 @@ export class LlEmitter {
         ret === "void" ? `  ${call}` : `  %r = ${call}`,
         ret === "void" ? `  ret void` : `  ret ${ret} %r`,
         `}`,
-        `@${mangleFnClosure(name)} = internal ${this.mod.workers === true || this.mod.lib?.threadInstances === true ? "thread_local " : ""}global %ScrClosure { ${this.sizeType} -1, ptr @${mangleWrapper(name)}, ${this.sizeType} 0, ptr null, i32 ${this.closureFunctionKind(fn)}, i32 0, ptr null, ptr ${lending ? `@${mangleBorrowingWrapper(name)}` : "null"} }`,
+        `@${mangleFnClosure(name)} = internal ${this.threadLocalCode ? "thread_local " : ""}global %ScrClosure { ${this.sizeType} -1, ptr @${mangleWrapper(name)}, ${this.sizeType} 0, ptr null, i32 ${this.closureFunctionKind(fn)}, i32 0, ptr null, ptr ${lending ? `@${mangleBorrowingWrapper(name)}` : "null"} }`,
         ``,
       );
       if (lending)
@@ -7750,6 +7774,7 @@ export class LlEmitter {
         needsBadKey: this.needsBadKey,
         needsRetainBox: this.needsRetainBox,
       },
+      traceStubs: [...this.traceStubs],
       publishedNamesSym: this.publishedNamesSym,
       rcHelpers: this.rcHelpers === null ? [] : [...this.rcHelpers],
       immortalValues: [...this.immortalValues],
@@ -7788,6 +7813,11 @@ export class LlEmitter {
     this.needsBadTag ||= flags.needsBadTag;
     this.needsBadKey ||= flags.needsBadKey;
     this.needsRetainBox ||= flags.needsRetainBox;
+    // A range's bodies can be the only ones that name a trace stub, and its
+    // environment-value table (journaled as an internal constant) names the
+    // stub from this emitter's module. Defining the stub is helperDefs's
+    // work, which runs on this emitter after the ranges merge.
+    for (const kind of chunk.traceStubs) this.traceStubs.add(kind);
     this.publishedNamesSym ??= chunk.publishedNamesSym;
     if (this.rcHelpers !== null) for (const key of chunk.rcHelpers) this.rcHelpers.add(key);
     for (const name of chunk.immortalValues) this.immortalValues.add(name);

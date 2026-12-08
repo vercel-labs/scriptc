@@ -11,8 +11,12 @@ db.prepare("INSERT INTO t VALUES (?, ?, ?)").run(1, "a", new Uint8Array([1, 2, 3
 const select = db.prepare("SELECT id, name, data FROM t");
 const row = select.get() as { id: number; name: string; data: Uint8Array };
 console.log("record:", row.id, row.name, Array.from(row.data));
+console.log("record-proto:", Object.getPrototypeOf(row) === null);
 const rows = select.all();
 console.log("records:", rows.length, JSON.stringify(rows[0]));
+const sharedRows: unknown = select.all();
+const narrowedRows = sharedRows as { id: number; name: string; data: Uint8Array }[];
+console.log("shared-proto:", Object.getPrototypeOf(narrowedRows[0]) === null, narrowedRows.length);
 
 const arrays = db.prepare("SELECT id, name FROM t");
 arrays.setReturnArrays(true);

@@ -78,11 +78,24 @@ static bool scr_decl_adopt_keeps_attributes(const ScrDyn *capsule) {
   return capsule->kind == SCR_DYN_TYPED_REF && scr_record_source_has(capsule->v.typed_ref.ptr);
 }
 
+/* Whether the record built for a null-prototype source keeps that
+ * prototype in its source view. */
+static bool scr_decl_adopt_null_proto_kept(const ScrDyn *capsule) {
+  if (capsule->kind != SCR_DYN_TYPED_REF || !capsule->v.typed_ref.ptr) return false;
+  const ScrDyn *view = scr_record_source_view(capsule->v.typed_ref.ptr);
+  return view && view->null_proto;
+}
+
 static bool scr_decl_adopt_plain(const ScrDyn *n, const ScrDyn *capsule, const ScrDynPath *path,
                                  bool lenient) {
   const char *want = NULL;
   if (n->kind == SCR_DYN_OBJ) {
-    if (n->prototype || n->null_proto || n->v.obj.class_name)
+    if (n->prototype || n->v.obj.class_name)
+      want = "a plain object (this value has a prototype)";
+    /* A record's kept source view carries the null prototype the closed
+     * native layout cannot hold. Without that view adoption would turn the
+     * object into one with Object.prototype. */
+    else if (n->null_proto && !scr_decl_adopt_null_proto_kept(capsule))
       want = "a plain object (this value has a prototype)";
     else if (n->symbol_properties || n->symbol_keys)
       want = "a plain object (this value has symbol-keyed properties)";

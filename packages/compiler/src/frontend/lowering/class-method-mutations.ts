@@ -98,11 +98,12 @@ export function collectClassMethodMutations(
     return `sym:${member}`;
   };
   // JavaScript method inference and dynamic class factories keep their
-  // existing dispatch contract. The native-call proof applies to typed
-  // declarations (including JavaScript files TypeScript checks), while
-  // writes in either source language can invalidate it.
+  // existing dispatch contract, but their method names still join the
+  // census: a package may type the same class for consumers through its
+  // declarations while its constructor installs an own-property shadow in
+  // unchecked JavaScript. Writes in either source language invalidate the
+  // native-call proof.
   for (const file of files) {
-    if (isJsSourceFile(file) && !lowerer.checkedJsFile(file)) continue;
     ts.walkPreorder(file, (node) => {
       if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) typedClasses.push(node);
       // A LEGACY accessor decorator gets the property's get/set descriptor
@@ -745,7 +746,11 @@ export function collectClassMethodMutations(
     const owners = methodOwners(name);
     const type = receiverType(receiver);
     if (owners === null || type === null) return true;
-    return owners.some((owner) => lowerer.checker.isTypeAssignableTo(owner, type));
+    return owners.some(
+      (owner) =>
+        lowerer.checker.isTypeAssignableTo(owner, type) ||
+        lowerer.checker.isTypeAssignableTo(type, owner),
+    );
   };
   // A named write can replace a method only when the written property can
   // hold a function: a class instance seen through the receiver's type must

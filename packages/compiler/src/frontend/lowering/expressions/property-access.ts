@@ -804,7 +804,8 @@ export function lowerPropertyAccessExpr(
   // one: the field of the brand-checked receiver (checkedPrivateValue).
   if (ts.isPrivateIdentifier(expr.name)) {
     const owner = privateNameClass(lowerer, expr.name);
-    const field = owner?.fields.get(expr.name.text);
+    const storage = owner?.privateInstanceFieldNames?.get(expr.name.text) ?? expr.name.text;
+    const field = owner?.fields.get(storage);
     const probed = field ? tryLowerExpression(lowerer, expr.expression) : null;
     if (owner && field && probed && checkedDynamicValue(probed)) {
       const value = checkedDynamicValue(lowerer.lowerExpr(expr.expression))!;
@@ -812,7 +813,7 @@ export function lowerPropertyAccessExpr(
         kind: "fieldGet",
         obj: checkedPrivateValue(lowerer, owner, expr, value, loc),
         className: owner.def.name,
-        field: expr.name.text,
+        field: storage,
         type: field,
         loc,
       };
@@ -6369,6 +6370,8 @@ export function classFieldTarget(
     lowerer.classes.get(receiverType.className) ??
     lowerer.flushDeferredClass(receiverType.className);
   if (!info) return null;
+  if (fieldName.startsWith("#"))
+    fieldName = info.privateInstanceFieldNames?.get(fieldName) ?? fieldName;
   const fieldType = info.fields.get(fieldName);
   const lowerObjectReceiver = (): IrExpr => {
     let obj = represented;

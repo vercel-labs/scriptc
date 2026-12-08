@@ -731,7 +731,15 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
         return runtimeOptionalReceiverRead(lowerer, expr, g, use.access.name.text, loc);
       if (use?.kind === "element") {
         const key = runtimeOptionalElementKey(use.access.argumentExpression);
-        if (key === null)
+        // Symbol keys need no string literal here: extraction of the
+        // runtime-optional receiver is independent of the member key, and
+        // the element-access lowering resolves stable class symbol slots or
+        // refuses the shape it cannot represent. Passing null only affects
+        // the missing-receiver error spelling, as it does for a call.
+        if (
+          key === null &&
+          lowerer.mapTypeOf(lowerer.typeOf(use.access.argumentExpression))?.kind !== "symbol"
+        )
           lowerer.unsupported(
             "SC1090",
             use.access,
@@ -742,9 +750,16 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       if (use?.kind === "call") return runtimeOptionalReceiverRead(lowerer, expr, g, null, loc);
       return ref;
     }
+    // A var visible early through an import cycle really can hold the
+    // linking-phase undefined here even though the checker spells its
+    // declared type. Keep the checked-dynamic read; narrowing it to the
+    // annotation would reject exactly the value Node produces.
+    const readSymbol = lowerer.resolveValueSymbol(expr);
     if (
       g.type.kind === "dyn" &&
-      (isJsWidenedBinding(lowerer, expr) || isNodeModuleHandle(lowerer, expr))
+      ((readSymbol !== null && lowerer.earlyReadVars.has(readSymbol)) ||
+        isJsWidenedBinding(lowerer, expr) ||
+        isNodeModuleHandle(lowerer, expr))
     )
       return ref;
     return lowerer.maybeNarrow(ref, expr);

@@ -1658,6 +1658,7 @@ ScrDyn *scr_dyn_bytes_item(const ScrBytes *b, size_t k);
 #endif
 ScrDyn *scr_bytes_constructor(const ScrStr *name);
 bool scr_bytes_instanceof(const ScrDyn *value, const ScrDyn *callee);
+bool scr_dyn_ordinary_has_instance(const ScrDyn *value, const ScrDyn *callee);
 bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const ScrStr *refusal);
 bool scr_dyn_data_view_is(const ScrDyn *value);
 ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
@@ -2338,6 +2339,7 @@ ScrDyn *scr_dyn_object_prototype(void);
  * name) every function's prototype chain links to, and `Function.prototype`
  * reads answer. +1, one function per thread. */
 ScrDyn *scr_dyn_function_prototype(void);
+ScrDyn *scr_dyn_function_has_instance(void);
 ScrDyn *scr_dyn_error_prototype(void);
 /* The prototype object of the standard error class `kind` (SCR_ERR_*), or
  * Error.prototype for kinds without a modelled standard class. +1. */

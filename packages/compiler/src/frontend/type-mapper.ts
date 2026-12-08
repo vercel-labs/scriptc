@@ -9026,6 +9026,13 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     )
       pt = DYN;
     if (pt) pt = jsOpenObjectType(decl, pt, ctx.shapes, ctx.unions);
+    // The erased instance of a generic member is the single runtime
+    // function JavaScript sees. Its positional parameters carry no static
+    // instantiation contract: dyn slots both preserve the value across the
+    // checked boundary and avoid a validation copy JavaScript never
+    // performs. Direct generic calls still monomorphize and type-check
+    // against the declaration.
+    if (pt && !rest && ctx.erasingSignature === sig) pt = DYN;
     // Belt and braces for non-strict type worlds: an optional param's
     // ABI slot is always the undefined-armed union (strictNullChecks
     // already spells it that way; arm it here if the world didn't). A
@@ -9072,7 +9079,14 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
       dynRest = true;
       continue;
     }
-    if (!pt) return null;
+    // An erased generic member is the single runtime function JavaScript
+    // sees. A concrete parameter type with no native representation cannot
+    // be enforced at that boundary; the erased value receives it as a
+    // checked-dynamic argument instead of dropping the member outright.
+    if (!pt) {
+      if (ctx.erasingSignature !== sig) return null;
+      pt = DYN;
+    }
     if (rest) {
       if (pt.kind !== "array") return null;
       typedRest = true;
@@ -9150,7 +9164,13 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     functionCanReturnUndefined(sigDecl)
   )
     ret = withUndefinedArm(ret, ctx.unions) ?? ret;
-  if (!ret) return null;
+  // The same erasure rule applies to the result: when the concrete
+  // declaration cannot be represented, the single runtime function answers
+  // a checked-dynamic value rather than disappearing from its object.
+  if (!ret) {
+    if (ctx.erasingSignature !== sig) return null;
+    ret = DYN;
+  }
   return typedRest
     ? { kind: "func", params, ret, rest: true, restAbi: "typed" }
     : dynRest
@@ -11011,16 +11031,23 @@ function mapClassExpandoIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrTy
   const expandoParts: ts.Type[] = [];
   for (const part of ts.constituentTypes(widened)) {
     const mapped = mapType(part, ctx);
-    if (mapped === null) return null;
-    if (mapped.kind === "object") {
+    if (mapped?.kind === "object") {
       if (classPart !== null) return null;
       classPart = part;
       continue;
     }
-    // The expando members are DATA: a plain record, with no call or
-    // construct signature of its own.
-    if (mapped.kind !== "record") return null;
+    // The expando members live in the instance's dynamic property table.
+    // They need no static layout of their own: bundled JavaScript often
+    // spells this part as `{ [k: string]: any }`, whose index value has no
+    // record representation even though every runtime value is exactly an
+    // own property of the same object. A callable or constructible part is
+    // not data decoration on a class instance.
+    if ((part.flags & ts.TypeFlags.Object) === 0) return null;
     if (checker.getCallSignatures(part).length > 0) return null;
+    if (checker.getConstructSignatures(part).length > 0) return null;
+    const partSym = part.getSymbol();
+    if (partSym !== undefined && (partSym.flags & ts.SymbolFlags.Class) !== 0) return null;
+    if (mapped !== null && mapped.kind !== "record" && mapped.kind !== "dyn") return null;
     expandoParts.push(part);
   }
   if (classPart === null) return null;
@@ -11032,7 +11059,11 @@ function mapClassExpandoIntersection(widened: ts.Type, ctx: TypeMapperCtx): IrTy
     checker.getPropertiesOfType(classPart).map((member) => ts.symbolName(member)),
   );
   for (const part of expandoParts) {
-    if (checker.getIndexInfosOfType(part).length > 0) return null;
+    // An index signature cannot join the fixed layout either, but it is
+    // exactly the expando shape Object.assign produces in bundled
+    // JavaScript (`C & { [k: string]: any }`). The checked-dynamic object
+    // model represents those extra keys precisely, so it is not a reason
+    // to fall back to a plain record copy of the instance.
     for (const member of checker.getPropertiesOfType(part))
       if (classMembers.has(ts.symbolName(member))) return null;
   }

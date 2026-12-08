@@ -5231,6 +5231,7 @@ export function lowerFileInit(
       entryInitIds.add(g.id);
     }
     for (const g of entryInits) {
+      if (lowerer.exactCycleVarGlobals.has(g.id)) continue;
       if (g.type.kind !== "union" && g.type.kind !== "dyn") continue;
       const wrapped =
         g.type.kind === "dyn" ? dynUndefinedExpr(loc0) : lowerer.unassignedSlotInit(g.type, loc0);
@@ -5600,7 +5601,20 @@ function rememberEvaluationError(
  * re-imports, re-requires) into a cache hit. */
 export function buildMain(lowerer: Lowerer): IrFunction {
   const loc: SrcLoc = { file: lowerer.entry.fileName, start: 0, end: 0 };
+  const linkingVarInits: IrStmt[] = [];
+  for (const g of lowerer.globalsList) {
+    if (!lowerer.exactCycleVarGlobals.has(g.id)) continue;
+    const wrapped =
+      g.type.kind === "dyn"
+        ? dynUndefinedExpr(loc)
+        : g.type.kind === "union"
+          ? lowerer.unassignedSlotInit(g.type, loc)
+          : null;
+    if (wrapped !== null)
+      linkingVarInits.push({ kind: "assign", localId: g.id, value: wrapped, loc });
+  }
   const body: IrStmt[] = [
+    ...linkingVarInits,
     ...lowerer.mainPrelude,
     ...cjsModuleRegistryPrelude(lowerer, loc),
     ...handleEventReaderPrelude(lowerer, loc),

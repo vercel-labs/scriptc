@@ -158,6 +158,8 @@ import {
   X509_DER_FIELD,
   X509_PUBLIC_KEY_FIELD,
   holdsPrimitiveConstructors,
+  isUnitOnlyTsType,
+  unitOnlyUnion,
 } from "../type-mapper.js";
 import {
   canonicalBuiltinModule,
@@ -173,6 +175,7 @@ import { islandValueOrigin } from "../node-api-import.js";
 import { nativeSubclassOfIslandDiag } from "../../diagnostics/diagnostic.js";
 import { isForeignType, isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { declarationGroupKey } from "./type-failure.js";
+import { bindingNeverReassigned } from "./binding-analysis.js";
 import {
   narrowOverrideArgument,
   overrideParameterNarrows,
@@ -307,6 +310,7 @@ import {
   initializeRuntimeStatics,
   hasRuntimeStatics,
   runtimeStaticDefines,
+  runtimeStaticDefinesBefore,
 } from "./class-runtime-statics.js";
 import {
   reflectedClassMethodValue,
@@ -912,6 +916,11 @@ export interface ClassInfo {
   /** ALL fields visible on instances — the inherited ones included — for
    * receiver-side lookup (def.fields carries the layout order). */
   fields: Map<string, IrType>;
+  /** Own instance private fields whose spelling redeclares a base class's
+   * private name, mapped from the source spelling to the distinct storage
+   * slot. JavaScript private names are lexical: neither declaration sees
+   * the other's slot. */
+  privateInstanceFieldNames?: ReadonlyMap<string, string>;
   /** JS fields the collector WIDENED to an undefined-armed union under
    * trust-but-verify: the declaring assignment says `undefined` (the
    * lazy-init `this[k] = void 0`) while the checker types the field from a
@@ -1122,6 +1131,9 @@ export interface ClassInfo {
      * spells a private name (`static ["#x"]`) is a different member. */
     declaration?: ts.PropertyDeclaration;
   }[];
+  /** Whether a write somewhere in the program mutates one entry of this
+   * class's static Symbol key table, cached by entry name. */
+  staticTableEntryWrites?: Map<string, boolean>;
   /** The names of the static members this class declares in its own body,
    * whether or not they collect below (an accessor whose type has no
    * mapping, a field without an initializer and a member named by a string
@@ -3407,6 +3419,7 @@ export function collectClassShapeInner(
       }
     }
     const fields = new Map<string, IrType>(base ? base.fields : []);
+    const privateInstanceFieldNames = new Map<string, string>();
     const errorRooted = (() => {
       for (let c = base; c; c = c.base) if (c.builtinError) return true;
       return false;
@@ -3967,6 +3980,7 @@ export function collectClassShapeInner(
         const pname = memberName.text;
         if (
           base !== null &&
+          !ts.isPropertyDeclaration(member) &&
           (base.fields.has(pname) ||
             lowerer.findMethodOn(base, pname) !== null ||
             lowerer.findMethodOn(base, `get:${pname}`) !== null ||
@@ -4107,6 +4121,11 @@ export function collectClassShapeInner(
         }
       }
       if (ts.isPropertyDeclaration(member)) {
+        // JavaScript private fields are lexical slots, not inherited
+        // properties. A subclass may declare the same spelling as its base;
+        // the two slots coexist. Keep the plain internal name when there is
+        // no conflict and allocate a distinct one when there is.
+        const privateInstanceName = ts.isPrivateIdentifier(member.name) ? member.name.text : null;
         // An ABSTRACT property declaration is erased at runtime — Node
         // defines NO field for it (verified: `abstract p: number` in the
         // base leaves the concrete subclass's own `p = 3` as the only
@@ -4187,6 +4206,8 @@ export function collectClassShapeInner(
               : mapped
                 ? jsOpenObjectType(member, mapped, lowerer.shapes, lowerer.unions)
                 : null;
+          if (type?.kind === "void" && isUnitOnlyTsType(inferred))
+            type = unitOnlyUnion(lowerer.unions);
           if (
             !type ||
             type.kind === "void" ||
@@ -4259,6 +4280,11 @@ export function collectClassShapeInner(
         if (!ts.isIdentifier(member.name) && !ts.isPrivateIdentifier(member.name)) {
           lowerer.unsupported("SC1090", member, "computed field names");
         }
+        let fieldStorageName = member.name.text;
+        if (privateInstanceName !== null && base !== null && base.fields.has(privateInstanceName)) {
+          fieldStorageName = `${privateInstanceName}%private:${className}`;
+          privateInstanceFieldNames.set(privateInstanceName, fieldStorageName);
+        }
         // A field initialized with a GENERIC arrow/function expression
         // (`time = async <T>(label, fn) => {...}` — the Output.time
         // idiom): a generic MEMBER, not a field. No closure slot can
@@ -4275,10 +4301,10 @@ export function collectClassShapeInner(
           genericFieldFnNodeOf(member) !== null &&
           isGenericCallableMemberType(lowerer.typeOf(member.name), lowerer.checker)
         ) {
-          if (fields.has(member.name.text)) {
+          if (fields.has(fieldStorageName)) {
             lowerer.unsupported("SC1090", member.name, "redeclaring inherited fields");
           }
-          if (lowerer.findMethodOn(base, member.name.text)) {
+          if (privateInstanceName === null && lowerer.findMethodOn(base, member.name.text)) {
             lowerer.unsupported("SC1090", member.name, "fields shadowing inherited methods");
           }
           if (findGenericMethodOn(lowerer, base, member.name.text)) {
@@ -4356,15 +4382,17 @@ export function collectClassShapeInner(
           type = lowerer.withUndefinedArmOf(type) ?? DYN;
         }
         if (isJsSourceFile(ts.getSourceFileOfNode(member))) {
-          type = inheritedJsFieldType(lowerer, decl, member.name.text, type);
-          if (base?.fields.get(member.name.text)?.kind === "dyn") type = DYN;
-          if (base && !fields.has(member.name.text) && lowerer.dynConvertible(type)) type = DYN;
+          type = inheritedJsFieldType(lowerer, decl, fieldStorageName, type);
+          if (base?.fields.get(fieldStorageName)?.kind === "dyn") type = DYN;
+          if (base && !fields.has(fieldStorageName) && lowerer.dynConvertible(type)) type = DYN;
           // A JSDoc-typed field the program writes values outside the
           // annotation to holds them (analyzeJsWidenedFields), exactly like
           // an unannotated one.
           if (ts.isIdentifier(member.name) && lowerer.jsFieldWidened(decl, member.name.text))
             type = DYN;
         }
+        if (type.kind === "void" && isUnitOnlyTsType(lowerer.typeOf(member.name)))
+          type = unitOnlyUnion(lowerer.unions);
         if (type.kind === "void") lowerer.badType(member.name, lowerer.typeOf(member.name));
         // Bundled JS declares fields without annotations before assigning
         // them in the constructor. Use the same native checked-dynamic
@@ -4382,9 +4410,18 @@ export function collectClassShapeInner(
             `${dynFieldTypeSpelling(lowerer, member.name)}-typed class fields`,
           );
         }
+        const admitsUndefined =
+          (type.kind === "union" &&
+            (lowerer.unions.get(type.unionId)?.arms.some((a) => a.kind === "undefinedT") ??
+              false)) ||
+          type.kind === "dyn";
         const undefinedInitializer =
-          type.kind === "dyn" && !member.initializer ? locOf(member) : undefined;
-        if (fields.has(member.name.text)) {
+          !member.initializer &&
+          (type.kind === "dyn" ||
+            (isJsSourceFile(ts.getSourceFileOfNode(member)) && admitsUndefined))
+            ? locOf(member)
+            : undefined;
+        if (fields.has(fieldStorageName)) {
           // REDECLARING an inherited field: Node [[Define]]s the OWN
           // property again when THIS class's field initializers run
           // (after super()), so the base slot simply takes the new
@@ -4396,10 +4433,10 @@ export function collectClassShapeInner(
           // reports all answer the overwritten name like Node). A bare
           // JS dyn redeclaration resets the existing slot to undefined.
           // Other bare or type-changing redeclarations keep the fence.
-          const baseType = fields.get(member.name.text)!;
+          const baseType = fields.get(fieldStorageName)!;
           if ((member.initializer || type.kind === "dyn") && typeEquals(type, baseType)) {
             fieldOrder.push({
-              name: member.name.text,
+              name: fieldStorageName,
               type,
               initializer: member.initializer,
               ...(undefinedInitializer ? { undefinedInitializer } : {}),
@@ -4415,7 +4452,7 @@ export function collectClassShapeInner(
               : "redeclaring inherited fields without an initializer (Node resets the field to undefined)",
           );
         }
-        if (lowerer.findMethodOn(base, member.name.text)) {
+        if (privateInstanceName === null && lowerer.findMethodOn(base, member.name.text)) {
           lowerer.unsupported("SC1090", member.name, "fields shadowing inherited methods");
         }
         // A JavaScript field over an inherited accessor has its own
@@ -4439,31 +4476,26 @@ export function collectClassShapeInner(
         // project's strictness knobs) — the field goes on the deferred
         // list checked against the constructor after the member loop
         // (the constructor may be declared later in the class body).
-        const admitsUndefined =
-          (type.kind === "union" &&
-            (lowerer.unions.get(type.unionId)?.arms.some((a) => a.kind === "undefinedT") ??
-              false)) ||
-          type.kind === "dyn";
         if (!member.initializer && !admitsUndefined) {
           const opts = lowerer.program.getCompilerOptions();
           const spi = opts.strictPropertyInitialization ?? opts.strict ?? false;
           if (member.postfixToken?.kind === ts.SyntaxKind.ExclamationToken) {
             unguardedFields.push({
               node: member.name,
-              name: member.name.text,
+              name: fieldStorageName,
               why: `definite assignment assertions on fields not assigned at the constructor's top level ('${member.name.text}!' defers the first assignment past construction — the field would hold garbage, not undefined, until it runs; assign it in the constructor or include undefined in its type)`,
             });
           } else if (!spi) {
             unguardedFields.push({
               node: member.name,
-              name: member.name.text,
+              name: fieldStorageName,
               why: `initializer-less fields not assigned at the constructor's top level when strictPropertyInitialization is off (nothing guarantees '${member.name.text}' is assigned before a read — enable the option, assign it unconditionally at the top of the constructor, or include undefined in its type)`,
             });
           }
         }
-        fields.set(member.name.text, type);
+        fields.set(fieldStorageName, type);
         fieldOrder.push({
-          name: member.name.text,
+          name: fieldStorageName,
           type,
           initializer: member.initializer,
           ...(undefinedInitializer ? { undefinedInitializer } : {}),
@@ -6234,6 +6266,7 @@ export function collectClassShapeInner(
         loc: locOf(decl),
       },
       fields,
+      ...(privateInstanceFieldNames.size > 0 ? { privateInstanceFieldNames } : {}),
       fieldOrder,
       ...(runtimeOptionalFields.size > 0 ? { runtimeOptionalFields } : {}),
       ...(erasedFields.size > 0 ? { erasedFields } : {}),
@@ -8084,7 +8117,7 @@ function lowerClassDecoration(lowerer: Lowerer, info: ClassInfo): IrStmt[] {
  * body declares (declaredStatics), or one in its collected tables (which
  * also hold the statics of classes that have no body to read). An accessor
  * collects as the static methods `get:name` and `set:name`. */
-function hasOwnStatic(c: ClassInfo, name: string): boolean {
+export function hasOwnStatic(c: ClassInfo, name: string): boolean {
   return (
     c.declaredStatics?.has(name) === true ||
     c.staticFields.some((f) => f.name === name) ||
@@ -8697,9 +8730,10 @@ export function lowerClassStaticRead(
   // reads its own storage, as it would without the hook.
   if (
     hasRuntimeStatics(info) &&
-    !found?.field &&
     !name.startsWith("#") &&
-    (!found || runtimeStaticDefines(lowerer, info, name))
+    (found?.field
+      ? runtimeStaticDefinesBefore(lowerer, info, name, found.declarer)
+      : !found || runtimeStaticDefines(lowerer, info, name))
   )
     return {
       kind: "dynKeyGet",
@@ -9692,14 +9726,18 @@ export function exactClassOfReceiver(lowerer: Lowerer, expr: ts.Expression): Cla
     !ts.isVariableDeclaration(decl) ||
     decl.initializer === undefined ||
     !ts.isVariableDeclarationList(decl.parent) ||
-    (decl.parent.flags & ts.NodeFlags.Const) === 0
+    ((decl.parent.flags & ts.NodeFlags.Const) === 0 &&
+      !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
   ) {
     return null;
   }
   let init: ts.Expression = decl.initializer;
   while (ts.isParenthesizedExpression(init)) init = init.expression;
   if (ts.isClassExpression(init))
-    return lowerer.exprClassInfoByName.get(lowerer.classNamer(init)) ?? null;
+    return (
+      lowerer.exprClassInfoByName.get(lowerer.classNamer(init)) ??
+      lowerer.lowerClassExpressionInfo(init)
+    );
   if (ts.isIdentifier(init)) {
     const initSym = lowerer.resolveValueSymbol(init);
     const aliased = initSym ? (lowerer.classBySymbol.get(initSym) ?? null) : null;
@@ -12796,12 +12834,19 @@ export function fieldInitStmts(lowerer: Lowerer, info: ClassInfo, thisLocal: IrL
     }
     if (f.undefinedInitializer) {
       const loc = f.undefinedInitializer;
+      const value =
+        f.type.kind === "dyn" ? dynUndefinedExpr(loc) : lowerer.wrappedUndefined(f.type, loc);
+      if (value === null) {
+        throw new InternalCompilerError(
+          `initializer-less field ${info.def.name}.${f.name} has no undefined representation`,
+        );
+      }
       out.push({
         kind: "fieldSet",
         obj: { kind: "varRef", localId: thisLocal.id, type: thisType, loc },
         className: info.def.name,
         field: f.name,
-        value: dynUndefinedExpr(loc),
+        value,
         define: true,
         loc,
       });
@@ -15933,6 +15978,18 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
         symbol,
       );
     }
+  }
+  // `new X(...)` where X is a never-reassigned variable initialized with
+  // a class expression: construct the class declaration directly. The
+  // checker's constructor type for an empty subclass can be the inherited
+  // base constructor's type, which maps to the base class value; dispatching
+  // through that type both completes against the wrong constructor surface
+  // and types the result as the base. The binding's own class is exact here
+  // because reassignment is excluded whole-program.
+  if (ts.isIdentifier(expr.expression)) {
+    const exact = exactClassOfReceiver(lowerer, expr.expression);
+    if (exact && !exact.localClass && exact.classDecorators?.valueGlobalId === undefined)
+      return lowerProgramClassNew(lowerer, expr, exact, loc);
   }
   // `new X(...)` through a class VALUE (a classval-typed binding, array
   // element, map read, param): the newValue dispatch through the class

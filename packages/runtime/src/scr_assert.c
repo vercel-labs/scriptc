@@ -864,29 +864,34 @@ static ScrDyn *scr_assert_arr_at(const ScrDyn *arr, size_t i) {
   return scr_dyn_arr_at(arr, (double)i);
 }
 
-/* Whether `key` spells a canonical array index: a key Object.keys lists
- * among the integer indices, not among the named properties. */
-static bool scr_assert_arr_index_key(const char *key, size_t len) {
+/* The canonical array index `key` spells (0…2^32-2, no leading zero), into
+ * `*index`; false for a key Object.keys lists among the named properties. The
+ * same rule the runtime's index writes apply. */
+static bool scr_assert_arr_index_value(const char *key, size_t len, size_t *index) {
   if (len == 0 || len > 10 || (len > 1 && key[0] == '0')) return false;
   size_t value = 0;
   for (size_t i = 0; i < len; i++) {
     if (key[i] < '0' || key[i] > '9') return false;
+    if (value > (4294967294ULL - (size_t)(key[i] - '0')) / 10) return false;
     value = value * 10 + (size_t)(key[i] - '0');
   }
-  return value < 4294967295ULL;
+  *index = value;
+  return true;
 }
 
-/* The length of Object.keys(arr): own index keys (a hole is no key), then
- * the enumerable named properties. */
-static size_t scr_assert_arr_key_count(const ScrDyn *arr) {
-  size_t n = 0;
-  for (size_t i = 0; i < scr_assert_arr_len(arr); i++) n += scr_assert_arr_has(arr, i);
-  const ScrDyn *props = arr->v.arr.properties;
-  for (size_t i = 0; props != NULL && i < scr_dyn_obj_count(props); i++) {
-    ScrDynProp ent = scr_dyn_obj_prop_at(props, i);
-    if (scr_assert_loose_counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len)) n++;
-  }
-  return n;
+/* Whether `key` spells a canonical array index: a key Object.keys lists
+ * among the integer indices, not among the named properties. */
+static bool scr_assert_arr_index_key(const char *key, size_t len) {
+  size_t index = 0;
+  return scr_assert_arr_index_value(key, len, &index);
+}
+
+/* Whether the dense prefix STORES element `i`, as opposed to a hole there.
+ * `arr->v.arr.len` is the allocated prefix, which a length assignment far
+ * past it leaves far below the logical length; the elements past it are own
+ * index properties of the array's property table. */
+static bool scr_assert_arr_dense_has(const ScrDyn *arr, size_t i) {
+  return i < arr->v.arr.len && (arr->v.arr.presence == NULL || arr->v.arr.presence[i] != 0);
 }
 
 /* One key of a snapshotted Object.keys(arr): an own index key, or an
@@ -904,6 +909,97 @@ typedef struct {
   size_t name_len;
 } ScrAssertKey;
 
+/* The array's own index properties that its property table holds, ascending.
+ * A stored element is either a present slot of the dense prefix or such a
+ * table entry; the hole run between the two is never walked, so enumerating a
+ * sparse array costs the stored keys, never its logical length. */
+typedef struct {
+  size_t *items;
+  size_t len;
+} ScrAssertIndexList;
+
+static int scr_assert_index_order(const void *a, const void *b) {
+  size_t x = *(const size_t *)a;
+  size_t y = *(const size_t *)b;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void scr_assert_arr_index_list(const ScrDyn *arr, ScrAssertIndexList *list) {
+  list->items = NULL;
+  list->len = 0;
+  const ScrDyn *props = arr->v.arr.properties;
+  size_t count = props != NULL ? scr_dyn_obj_count(props) : 0;
+  if (count == 0) return;
+  size_t *items = malloc(count * sizeof *items);
+  if (items == NULL) scr_assert_oom();
+  size_t n = 0;
+  for (size_t i = 0; i < count; i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(props, i);
+    if (!scr_assert_loose_counted(ent)) continue;
+    size_t index = 0;
+    if (scr_assert_arr_index_value(ent.key, ent.key_len, &index)) items[n++] = index;
+  }
+  /* The table holds creation order; Object.keys lists indices ascending. */
+  qsort(items, n, sizeof *items, scr_assert_index_order);
+  list->items = items;
+  list->len = n;
+}
+
+/* One own index key of the array, in ascending order: a present dense
+ * element, or a table entry at an index the dense prefix does not store.
+ * Answers the number of keys, appending their ScrAssertKey entries to `out`
+ * when it is non-NULL. */
+static size_t scr_assert_arr_walk_indexes(const ScrDyn *arr, const ScrAssertIndexList *indexes,
+                                          ScrAssertKey *out) {
+  size_t n = 0;
+  size_t next = 0;
+  for (size_t i = 0; i < arr->v.arr.len; i++) {
+    if (next < indexes->len && indexes->items[next] == i) {
+      /* The index reads this element whether the dense slot is a hole or a
+       * value, so the pair of storages contributes one key. */
+      if (out != NULL) {
+        out[n].is_index = true;
+        out[n].index = i;
+        out[n].name = NULL;
+        out[n].name_len = 0;
+      }
+      n++;
+      next++;
+      continue;
+    }
+    if (!scr_assert_arr_dense_has(arr, i)) continue;
+    if (out != NULL) {
+      out[n].is_index = true;
+      out[n].index = i;
+      out[n].name = NULL;
+      out[n].name_len = 0;
+    }
+    n++;
+  }
+  for (; next < indexes->len; next++) {
+    if (out != NULL) {
+      out[n].is_index = true;
+      out[n].index = indexes->items[next];
+      out[n].name = NULL;
+      out[n].name_len = 0;
+    }
+    n++;
+  }
+  return n;
+}
+
+/* The length of Object.keys(arr): own index keys ascending, then the
+ * enumerable named properties in table order. */
+static size_t scr_assert_arr_key_count(const ScrDyn *arr, const ScrAssertIndexList *indexes) {
+  size_t n = scr_assert_arr_walk_indexes(arr, indexes, NULL);
+  const ScrDyn *props = arr->v.arr.properties;
+  for (size_t i = 0; props != NULL && i < scr_dyn_obj_count(props); i++) {
+    ScrDynProp ent = scr_dyn_obj_prop_at(props, i);
+    if (scr_assert_loose_counted(ent) && !scr_assert_arr_index_key(ent.key, ent.key_len)) n++;
+  }
+  return n;
+}
+
 typedef struct {
   ScrAssertKey *items;
   size_t len;
@@ -918,23 +1014,24 @@ static void scr_assert_key_list_release(ScrAssertKeyList *list) {
 
 /* Object.keys(arr) as it stands now: own index keys ascending, then the
  * enumerable named properties in table order, every named key's bytes copied
- * so no later getter can invalidate them. */
+ * so no later getter can invalidate them. Both storages are walked once: the
+ * dense prefix with its presence bits, and the property table's index and
+ * named keys. A logical length far past the stored elements costs nothing
+ * here. */
 static void scr_assert_key_list_snapshot(ScrAssertKeyList *list, const ScrDyn *arr) {
   list->items = NULL;
   list->len = 0;
-  size_t count = scr_assert_arr_key_count(arr);
-  if (count == 0) return;
+  ScrAssertIndexList indexes;
+  scr_assert_arr_index_list(arr, &indexes);
+  size_t count = scr_assert_arr_key_count(arr, &indexes);
+  if (count == 0) {
+    free(indexes.items);
+    return;
+  }
   ScrAssertKey *items = malloc(count * sizeof *items);
   if (items == NULL) scr_assert_oom();
-  size_t n = 0;
-  for (size_t i = 0; i < scr_assert_arr_len(arr); i++) {
-    if (!scr_assert_arr_has(arr, i)) continue;
-    items[n].is_index = true;
-    items[n].index = i;
-    items[n].name = NULL;
-    items[n].name_len = 0;
-    n++;
-  }
+  size_t n = scr_assert_arr_walk_indexes(arr, &indexes, items);
+  free(indexes.items);
   const ScrDyn *props = arr->v.arr.properties;
   for (size_t i = 0; props != NULL && i < scr_dyn_obj_count(props); i++) {
     ScrDynProp ent = scr_dyn_obj_prop_at(props, i);

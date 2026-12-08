@@ -26,6 +26,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0;
 #define CHECK(cond)                                                              \
@@ -225,6 +226,35 @@ static void define_array_getter(ScrDyn *array, const char *key, ScrDyn *getter) 
 static void define_array_property(ScrDyn *array, const char *key, ScrDyn *value) {
   if (array->v.arr.properties == NULL) array->v.arr.properties = scr_dyn_new_obj();
   scr_dyn_obj_set(array->v.arr.properties, key, strlen(key), value);
+}
+
+/* A non-enumerable data property on an array's property table: an own index
+ * the element walk reaches but Object.keys does not list. */
+static void define_hidden_array_property(ScrDyn *array, const char *key, ScrDyn *value) {
+  define_array_property(array, key, value);
+  size_t i = scr_dyn_obj_index_of(array->v.arr.properties, key, strlen(key));
+  CHECK(i != SIZE_MAX);
+  scr_dyn_obj_set_attrs_at(array->v.arr.properties, i, true, false, true);
+}
+
+/* `arr[index] = value` through the runtime's own keyed write, so an element
+ * past the dense prefix is stored the way a program's assignment stores it. */
+static void set_index(ScrDyn *array, size_t index, ScrDyn *value) {
+  char text[24];
+  int n = snprintf(text, sizeof text, "%zu", index);
+  ScrStr *key = scr_str_new(text, (size_t)n);
+  scr_dyn_key_set(array, key, value);
+  scr_str_release(key);
+  scr_dyn_release(value);
+}
+
+/* `arr.length = length` through the runtime's own length assignment. */
+static void set_array_length(ScrDyn *array, double length) {
+  ScrStr *key = scr_str_new("length", 6);
+  ScrDyn *value = scr_dyn_new_num(length);
+  scr_dyn_key_set(array, key, value);
+  scr_dyn_release(value);
+  scr_str_release(key);
 }
 
 /* A non-enumerable own data property holding undefined, so the expected
@@ -659,6 +689,230 @@ static void run_partial_sparse_cases(void) {
   }
 }
 
+/* The stored keys of a sparse array: present dense slots plus the own index
+ * properties past them, holes contributing nothing and a named property
+ * following the indices. Each verdict is Node's on the same shape. */
+static void run_stored_key_cases(void) {
+  /* Two holes among the stored elements: the same stored keys pass, a
+   * differing far element fails, a missing named key fails, and an extra
+   * named key fails through the sparse arm's key-count test even when every
+   * index matches. */
+  for (int variant = 0; variant < 4; variant++) {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    set_array_length(a, 5);
+    set_array_length(b, 5);
+    set_index(a, 0, scr_dyn_new_num(1));
+    set_index(a, 4, scr_dyn_new_num(2));
+    set_index(b, 0, scr_dyn_new_num(1));
+    set_index(b, 4, scr_dyn_new_num(variant == 1 ? 3 : 2));
+    define_array_property(a, "n", scr_dyn_new_num(7));
+    if (variant != 2) define_array_property(b, "n", scr_dyn_new_num(7));
+    if (variant == 3) define_array_property(b, "extra", scr_dyn_new_num(1));
+    CHECK(scr_dyn_arr_length(a) == 5);
+    CHECK(a->v.arr.len == 5); /* the five slots exist; three are holes */
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(takes_assertion_failure() == (variant != 0));
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* The same index stored twice (a dense slot and a shadowing table entry)
+   * is one Object.keys key. A walk that counted both would read key lists of
+   * different lengths here. */
+  for (int variant = 0; variant < 2; variant++) {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    set_array_length(a, 3);
+    set_array_length(b, 3);
+    set_index(a, 1, scr_dyn_new_num(5));
+    set_index(b, 1, scr_dyn_new_num(5));
+    if (variant == 0) define_array_property(a, "1", scr_dyn_new_num(5));
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* A non-enumerable index property is an own element the walk may compare
+   * but no Object.keys key: one side carrying it adds no key to the
+   * snapshot, so the pair stays equal. Node answers the same, and its
+   * element loop stops at the first hole before that index either way. */
+  for (int variant = 0; variant < 2; variant++) {
+    ScrDyn *a = scr_dyn_new_arr();
+    ScrDyn *b = scr_dyn_new_arr();
+    set_array_length(a, 3);
+    set_array_length(b, 3);
+    set_index(a, 1, scr_dyn_new_num(5));
+    set_index(b, 1, scr_dyn_new_num(5));
+    define_hidden_array_property(a, "2", scr_dyn_new_num(7));
+    if (variant == 0) define_hidden_array_property(b, "2", scr_dyn_new_num(7));
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    CHECK(!takes_assertion_failure());
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+}
+
+#ifdef SCR_JS_OBJECT_MODEL
+/* ── a logical length far past the stored elements ────────────────────────
+ * `const a = []; a.length = 1e9; a[0] = 1; a[999999999] = 2;` stores two
+ * elements and no hole run: the far index is an own property of the array,
+ * and the length is only the array's `length`. Object.keys(a) answers
+ * ['0', '999999999'], and every verdict below is the pinned Node release's on
+ * that pair. Enumerating the stored keys must cost them, not the logical
+ * length: the scan these cases replace would step a billion absent indices
+ * for each count and each fill. */
+#define HUGE_ARRAY_LENGTH 1000000000.0
+#define HUGE_ARRAY_LAST ((size_t)999999999)
+/* Generous for a sanitizer build; a logical-length scan costs far more. */
+#define SPARSE_BUDGET_MS 2000.0
+
+/* Milliseconds between two readings of the wall clock, for the cases' cost
+ * bound: generous next to what a sanitizer build needs, far below what a
+ * walk of the hole run would take. */
+static double elapsed_ms(struct timespec start, struct timespec end) {
+  return (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+         (double)(end.tv_nsec - start.tv_nsec) / 1e6;
+}
+
+/* The pair's actual side: 1 at index 0 and 2 at the last index, length 1e9. */
+static ScrDyn *huge_sparse_array(void) {
+  ScrDyn *arr = scr_dyn_new_arr();
+  set_index(arr, 0, scr_dyn_new_num(1));
+  set_index(arr, HUGE_ARRAY_LAST, scr_dyn_new_num(2));
+  return arr;
+}
+
+static void run_huge_sparse_cases(void) {
+  struct timespec start, end;
+
+  /* The stored shape: two elements, a dense prefix of one slot, and the
+   * array's own length far past both. The far element is an own property of
+   * the array under its index spelling, so the read reaches it. */
+  {
+    ScrDyn *a = huge_sparse_array();
+    CHECK(scr_dyn_arr_length(a) == HUGE_ARRAY_LENGTH);
+    CHECK(a->v.arr.len == 1);
+    CHECK(scr_dyn_arr_has_index(a, 0));
+    ScrDyn *last = scr_dyn_arr_at(a, (double)HUGE_ARRAY_LAST);
+    CHECK(last != NULL && last->kind == SCR_DYN_NUM && last->v.num == 2);
+    scr_dyn_release(last);
+    scr_dyn_release(a);
+  }
+
+  /* Two equal pairs hold, and the walk costs the stored keys. */
+  {
+    ScrDyn *a = huge_sparse_array();
+    ScrDyn *b = huge_sparse_array();
+    timespec_get(&start, TIME_UTC);
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    timespec_get(&end, TIME_UTC);
+    CHECK(!takes_assertion_failure());
+    CHECK(elapsed_ms(start, end) < SPARSE_BUDGET_MS);
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* A differing far element fails, and reporting it also costs the stored
+   * keys. */
+  {
+    ScrDyn *a = huge_sparse_array();
+    ScrDyn *b = huge_sparse_array();
+    set_index(b, HUGE_ARRAY_LAST, scr_dyn_new_num(3));
+    timespec_get(&start, TIME_UTC);
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    timespec_get(&end, TIME_UTC);
+    CHECK(takes_assertion_failure());
+    CHECK(elapsed_ms(start, end) < SPARSE_BUDGET_MS);
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* The expected side missing the far element keeps the length, so the key
+   * lists differ. */
+  {
+    ScrDyn *a = huge_sparse_array();
+    ScrDyn *b = scr_dyn_new_arr();
+    set_array_length(b, HUGE_ARRAY_LENGTH);
+    set_index(b, 0, scr_dyn_new_num(1));
+    timespec_get(&start, TIME_UTC);
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    timespec_get(&end, TIME_UTC);
+    CHECK(takes_assertion_failure());
+    CHECK(elapsed_ms(start, end) < SPARSE_BUDGET_MS);
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* An extra named property on the expected side: the named pass matches, so
+   * the sparse arm's key count decides, and it counts the named key without
+   * walking the length. */
+  {
+    ScrDyn *a = huge_sparse_array();
+    ScrDyn *b = huge_sparse_array();
+    define_array_property(b, "extra", scr_dyn_new_num(1));
+    timespec_get(&start, TIME_UTC);
+    scr_assert_eq_dyn(a, b, false, true, NULL, false);
+    timespec_get(&end, TIME_UTC);
+    CHECK(takes_assertion_failure());
+    CHECK(elapsed_ms(start, end) < SPARSE_BUDGET_MS);
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* The loose walk over the same pair. */
+  {
+    ScrDyn *a = huge_sparse_array();
+    ScrDyn *b = huge_sparse_array();
+    timespec_get(&start, TIME_UTC);
+    scr_assert_loose_deep_dyn(a, b, false, NULL, false);
+    timespec_get(&end, TIME_UTC);
+    CHECK(!takes_assertion_failure());
+    CHECK(elapsed_ms(start, end) < SPARSE_BUDGET_MS);
+    scr_dyn_release(a);
+    scr_dyn_release(b);
+  }
+
+  /* partialDeepStrictEqual matches by value sequence: [1] and [1, 2] are
+   * subsequences of the stored values, [2, 1] is not, and the expected
+   * length never makes the walk read the hole run. */
+  {
+    ScrDyn *a = huge_sparse_array();
+    ScrDyn *one = scr_dyn_new_arr();
+    scr_dyn_arr_push(one, scr_dyn_new_num(1));
+    timespec_get(&start, TIME_UTC);
+    scr_assert_partial_deep_dyn(a, one, NULL, false);
+    timespec_get(&end, TIME_UTC);
+    CHECK(!takes_assertion_failure());
+    CHECK(elapsed_ms(start, end) < SPARSE_BUDGET_MS);
+    scr_dyn_release(one);
+
+    ScrDyn *both = scr_dyn_new_arr();
+    scr_dyn_arr_push(both, scr_dyn_new_num(1));
+    scr_dyn_arr_push(both, scr_dyn_new_num(2));
+    timespec_get(&start, TIME_UTC);
+    scr_assert_partial_deep_dyn(a, both, NULL, false);
+    timespec_get(&end, TIME_UTC);
+    CHECK(!takes_assertion_failure());
+    CHECK(elapsed_ms(start, end) < SPARSE_BUDGET_MS);
+    scr_dyn_release(both);
+
+    ScrDyn *reversed = scr_dyn_new_arr();
+    scr_dyn_arr_push(reversed, scr_dyn_new_num(2));
+    scr_dyn_arr_push(reversed, scr_dyn_new_num(1));
+    timespec_get(&start, TIME_UTC);
+    scr_assert_partial_deep_dyn(a, reversed, NULL, false);
+    timespec_get(&end, TIME_UTC);
+    CHECK(takes_assertion_failure());
+    CHECK(elapsed_ms(start, end) < SPARSE_BUDGET_MS);
+    scr_dyn_release(reversed);
+
+    scr_dyn_release(a);
+  }
+}
+#endif /* SCR_JS_OBJECT_MODEL */
+
 /* The ordinary shapes the array arm must keep answering: named properties,
  * nested arrays, null and undefined elements, holes, and the partial
  * subsequence walk. Each verdict is Node's on the same input. */
@@ -853,6 +1107,10 @@ int main(void) {
   run_sparse_key_shift_case(true);
   run_partial_sparse_named_key_case();
   run_partial_sparse_cases();
+  run_stored_key_cases();
+#ifdef SCR_JS_OBJECT_MODEL
+  run_huge_sparse_cases();
+#endif
   run_plain_semantics_cases();
 
   if (failures != 0) {

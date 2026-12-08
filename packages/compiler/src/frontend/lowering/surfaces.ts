@@ -3101,11 +3101,11 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     // carry canonical shapes and route the dispatch). The Channel method
     // surface lowers through lowerDiagnosticsChannelMethodCall/lowerDiagnosticsChannelProperty.
     // node:async_hooks — the hook registry and the execution-id reads. The
-    // callbacks object crosses as a dyn value and AsyncHook values are f64
-    // handles (type-mapper.ts), so the members lower in
+    // callbacks object crosses as a dyn value and AsyncHook values are
+    // checked-dynamic handles (type-mapper.ts), so the members lower in
     // lowerAsyncHooksMethodCall/lowerAsyncHooksCall.
     async_hooks: {
-      createHook: { fn: "ah.createHook", params: [DYN], result: F64 },
+      createHook: { fn: "ah.createHook", params: [DYN], result: DYN },
       executionAsyncId: { fn: "ah.executionId", params: [], result: F64 },
       triggerAsyncId: { fn: "ah.triggerId", params: [], result: F64 },
       executionAsyncResource: { fn: "ah.executionResource", params: [], result: DYN },

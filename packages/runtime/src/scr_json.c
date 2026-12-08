@@ -19030,6 +19030,16 @@ typedef struct {
    * reporting pass: the first pass parses without one (a successful parse
    * never reads the path), and a failure there re-parses with it. */
   bool paths;
+  /* Inside a discard-mode record's field: a field failure may be superseded
+   * by a later duplicate key, so it is deferred to the last-wins scan (one
+   * flag per record, inherited by nested records; the last-wins scan clears
+   * it to report a genuine failure). */
+  bool speculate;
+  /* A record parsed as a union arm: a repeated declared key there can select
+   * a different arm (the union's tag comes from the discriminant the checked
+   * route reads last), so the record declines to the checked route instead
+   * of taking the declared-field last-wins scan. */
+  bool in_union;
 } ScrJsonP;
 
 static void scr_json_throw(const ScrJsonP *p, const char *msg) {
@@ -19884,6 +19894,9 @@ static __attribute__((noinline, cold)) void scr_jschema_fail(ScrJsonP *p,
   /* The first pass parses without path frames: decline, and the reporting
    * pass re-parses to raise the exact message. */
   if (!p->paths) return;
+  /* A discard-mode field is speculative: a later duplicate key may supersede
+   * this failure (the last-wins scan re-parses the last value). */
+  if (p->speculate) return;
   /* A record member can be repeated later (Node keeps the last value), so a
    * keyed failure in a source-keeping build may be superseded: decline and
    * let the checked route decide. Discard-mode records parse only the last
@@ -20163,12 +20176,20 @@ static bool scr_jschema_union_payload(ScrJsonP *p, const ScrJsonUnion *u, size_t
     const ScrJsonCase *selected = scr_jschema_case(p, u->disc);
     if (!selected) return false;
     *tag = selected->tag;
-    return scr_jschema_read(p, selected->record, v);
+    const bool saved_union = p->in_union;
+    p->in_union = true;
+    bool ok = scr_jschema_read(p, selected->record, v);
+    p->in_union = saved_union;
+    return ok;
   }
   *tag = u->tags[arm];
   if (*tag == SCR_JSCHEMA_NO_ARM) return false;
   if (arm == SCR_JARM_NULL) return scr_json_lit(p, "null", 4);
-  return scr_jschema_read(p, u->arms[arm], v);
+  const bool saved_union = p->in_union;
+  p->in_union = true;
+  bool ok = scr_jschema_read(p, u->arms[arm], v);
+  p->in_union = saved_union;
+  return ok;
 }
 
 /* A union member value written into its field slot. Each JSON value kind
@@ -20379,6 +20400,7 @@ static __attribute__((noinline)) bool scr_jschema_overflow(ScrJsonP *p, const Sc
 /* A record's own-key view, started at the first member that leaves the
  * layout's declaration order: placeholders for the declared members read so
  * far, which arrived in that order. */
+#ifndef SCR_JSON_NO_KEPT_SOURCE
 static ScrDyn *scr_jschema_view(const ScrJsonSchema *s, uint64_t seen) {
   ScrDyn *view = scr_dyn_new_obj();
   for (size_t i = 0; i < s->nfields; i++) {
@@ -20481,7 +20503,150 @@ fail:
   return false;
 }
 
+#endif /* !SCR_JSON_NO_KEPT_SOURCE */
+
+/* Last-wins reparse of a record with a repeated declared key, in the
+ * compiler's discard-undeclared mode (the parse result cannot be observed
+ * with undeclared properties). Node's object keeps the last value at the
+ * key's first insertion position; discard mode never reads positions or
+ * undeclared keys, so only the last value of each declared key matters.
+ * Scans the object once (validating every value with the loud skipper,
+ * which also finds syntax errors), then parses each declared field from
+ * its last occurrence. Cold: only duplicate-key input takes it. */
+#if defined(SCR_JSON_NO_KEPT_SOURCE) || defined(SCR_JSON_KEPT_DISCARD_FLAG)
+static __attribute__((noinline, cold)) bool scr_jschema_record_lastwins(
+    ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot *out, char *rec, size_t start) {
+  enum { SCR_LASTWINS_MAX = 64 };
+  const size_t n = s->nfields;
+  size_t last[SCR_LASTWINS_MAX];
+  for (size_t i = 0; i < n; i++) last[i] = SIZE_MAX;
+  /* Re-parsing the last values reports genuine failures: clear the
+   * speculative flag, restoring it for the caller's own deferral. */
+  const bool saved_spec = p->speculate;
+  p->speculate = false;
+  s->release(rec); /* the one-pass parse's partial record */
+  p->pos = start;
+  p->pos++; /* '{' */
+  scr_json_ws(p);
+  if (p->pos >= p->len) {
+    scr_json_throw(p, "Unexpected end of JSON input");
+    return false;
+  }
+  if (p->s[p->pos] != '}') {
+    bool first_member = true;
+    for (;;) {
+      scr_json_ws(p);
+      if (p->pos >= p->len || p->s[p->pos] != '"') {
+        scr_json_throw_pos(p,
+                           first_member ? "Expected property name or '}'"
+                                        : "Expected double-quoted property name",
+                           p->pos);
+        return false;
+      }
+      first_member = false;
+      const char *key;
+      size_t key_len;
+      ScrStr *decoded = NULL;
+      int r = scr_json_string_span(p, &key, &key_len);
+      if (r < 0) return false;
+      if (r == 0) {
+        decoded = scr_json_string_slow(p, key_len);
+        if (!decoded) return false;
+        key = decoded->data;
+        key_len = decoded->len;
+      }
+      size_t idx = n;
+      for (size_t i = 0; i < n; i++) {
+        if (s->fields[i].name_len == key_len &&
+            scr_key_equal(s->fields[i].name, key, key_len)) {
+          idx = i;
+          break;
+        }
+      }
+      scr_str_release(decoded);
+      scr_json_ws(p);
+      if (p->pos >= p->len || p->s[p->pos] != ':') {
+        scr_json_throw_pos(p, "Expected ':' after property name", p->pos);
+        return false;
+      }
+      p->pos++;
+      scr_json_ws(p);
+      if (idx < n) last[idx] = p->pos;
+      if (!scr_jschema_skip(p)) return false; /* loud: syntax errors throw */
+      scr_json_ws(p);
+      if (p->pos >= p->len) {
+        scr_json_throw_pos(p, "Expected ',' or '}' after property value", p->pos);
+        return false;
+      }
+      if (p->s[p->pos] == ',') {
+        p->pos++;
+        continue;
+      }
+      if (p->s[p->pos] != '}') {
+        scr_json_throw_pos(p, "Expected ',' or '}' after property value", p->pos);
+        return false;
+      }
+      p->pos++; /* '}' */
+      break;
+    }
+  } else {
+    p->pos++; /* '}' */
+  }
+  const size_t end = p->pos;
+  const uint64_t all = n == 64 ? ~(uint64_t)0 : (((uint64_t)1 << n) - 1);
+  uint64_t seen = 0;
+  rec = s->rec_new();
+  for (size_t i = 0; i < n; i++) {
+    if (last[i] == SIZE_MAX) continue;
+    seen |= (uint64_t)1 << i;
+    p->pos = last[i];
+    const ScrJsonSchemaField *f = &s->fields[i];
+    ScrJsonPath field_path = { p->path, f->name, f->name_len, 0 };
+    p->path = &field_path;
+    bool ok = scr_jschema_field(p, f, rec);
+    p->path = field_path.parent;
+    if (!ok) {
+      p->speculate = saved_spec;
+      s->release(rec);
+      return false;
+    }
+  }
+  p->pos = end;
+  p->speculate = saved_spec;
+  if (seen != all && !scr_jschema_absent(p, s, rec, all & ~seen)) {
+    s->release(rec);
+    return false;
+  }
+  out->ptr = rec;
+  return true;
+}
+#endif /* SCR_JSON_NO_KEPT_SOURCE || SCR_JSON_KEPT_DISCARD_FLAG */
+
+#ifdef SCR_JSON_NO_KEPT_SOURCE
+/* The no-kept build's record parser carries the discard branches; keeping
+ * it out of the inlined read path keeps the hot loop the kept build's. */
+__attribute__((noinline))
+#endif
 static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot *out) {
+  const size_t start = p->pos;
+#ifdef SCR_JSON_NO_KEPT_SOURCE
+  /* The compiler selected this build because the module cannot observe a
+   * kept source: every record takes the discard path. */
+  const bool discard = true;
+#elif defined(SCR_JSON_KEPT_DISCARD_FLAG)
+  /* The runtime C tests drive both modes through one kept-source build. */
+  const bool discard = (s->flags & SCR_JSCHEMA_FLAG_DISCARD_UNDECLARED) != 0;
+#else
+  /* The compiler emits the discard flag only for a module that selects the
+   * no-kept-source build above; the kept-source path compiles the mode out
+   * so a successful parse reads no flag per record. */
+  const bool discard = false;
+#endif
+  /* A discard-mode record parses its fields speculatively until its own
+   * missing-key check; a record that is itself a field of a discard-mode
+   * record stays speculative (its parent's last-wins scan decides). */
+  const bool saved_spec = p->speculate;
+  if (discard) p->speculate = true;
   p->pos++; /* '{' */
   char *rec = s->rec_new();
   const size_t n = s->nfields;
@@ -20545,7 +20710,23 @@ static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot 
           goto separator;
         }
       } else if (idx == n || idx + 1 < guess) {
-        return scr_jschema_record_kept(p, s, out, rec, seen, guess, idx, key, key_len, decoded);
+        if (discard && idx == n) {
+          /* An undeclared member is discarded: validate and skip it. */
+          scr_str_release(decoded);
+          scr_json_ws(p);
+          if (p->pos >= p->len || p->s[p->pos] != ':') {
+            scr_json_throw_pos(p, "Expected ':' after property name", p->pos);
+            goto fail;
+          }
+          p->pos++;
+          if (!scr_jschema_skip(p)) goto fail;
+          goto separator;
+        }
+#ifndef SCR_JSON_NO_KEPT_SOURCE
+        if (!discard)
+          return scr_jschema_record_kept(p, s, out, rec, seen, guess, idx, key, key_len, decoded);
+#endif
+        /* discard mode, declared key out of order: parse it into its slot. */
       }
       scr_str_release(decoded);
     }
@@ -20558,14 +20739,25 @@ static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot 
     {
       const ScrJsonSchemaField *f = &s->fields[idx];
       uint64_t bit = (uint64_t)1 << idx;
-      if (seen & bit) goto fail; /* duplicate: last-wins stays on the checked route */
+      if (seen & bit) {
+        /* Node last-wins. A covered discard-mode parse re-parses the record
+         * keeping the last value; otherwise the checked route decides. */
+#if defined(SCR_JSON_NO_KEPT_SOURCE) || defined(SCR_JSON_KEPT_DISCARD_FLAG)
+        if (discard && s->elem == NULL && !p->in_union)
+          return scr_jschema_record_lastwins(p, s, out, rec, start);
+#endif
+        goto fail;
+      }
       seen |= bit;
       guess = idx + 1;
-      ScrJsonPath field_path = { p->path, f->name, f->name_len, 0 };
-      p->path = &field_path;
-      bool field_ok = scr_jschema_field(p, f, rec);
-      p->path = field_path.parent;
-      if (!field_ok) goto fail;
+      bool field_ok = scr_jschema_field_at(p, f, rec);
+      if (!field_ok) {
+#if defined(SCR_JSON_NO_KEPT_SOURCE) || defined(SCR_JSON_KEPT_DISCARD_FLAG)
+        if (discard && s->elem == NULL && !p->in_union)
+          return scr_jschema_record_lastwins(p, s, out, rec, start);
+#endif
+        goto fail;
+      }
     }
   separator:
     scr_json_ws(p);
@@ -20585,10 +20777,12 @@ static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot 
     break;
   }
 close:
+  p->speculate = saved_spec;
   if (seen != all && !scr_jschema_absent(p, s, rec, all & ~seen)) goto fail;
   out->ptr = rec;
   return true;
 fail:
+  p->speculate = saved_spec;
   s->release(rec);
   return false;
 }
@@ -20667,7 +20861,16 @@ static bool scr_jschema_read(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot *o
       scr_jschema_fail(p, s, scr_jschema_token_kind(p));
       return false;
     }
-    if (++p->depth > SCR_JSON_MAX_DEPTH) return false;
+    if (++p->depth > SCR_JSON_MAX_DEPTH) {
+      p->depth--;
+      /* The checked route's JSON.parse overflows the engine stack here and
+       * throws this RangeError; a covered parse raises it itself. */
+      if (!p->quiet) {
+        static const char msg[] = "Maximum call stack size exceeded";
+        scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+      }
+      return false;
+    }
     bool ok = s->kind == SCR_JSCHEMA_REC ? scr_jschema_record(p, s, out)
                                          : scr_jschema_array(p, s, out);
     p->depth--;
@@ -20722,6 +20925,12 @@ void *scr_json_parse_schema_throwing(const ScrStr *text, const ScrJsonSchema *sc
    * failure in a source-keeping program may be superseded by a later
    * duplicate key, so it is deferred to the checked route (defer_keyed). */
   return scr_json_parse_schema_mode(text, schema, true, true);
+}
+
+void *scr_json_parse_schema_discard(const ScrStr *text, const ScrJsonSchema *schema) {
+  /* The no-kept-source build: the record parser reads only the last value
+   * of a repeated key, so a keyed failure is genuine and thrown here. */
+  return scr_json_parse_schema_mode(text, schema, true, false);
 }
 
 /* ── Native JSON callback walks ──────────────────────────────────────

@@ -1166,6 +1166,14 @@ static const ScrJsonSchema test_item = {SCR_JSCHEMA_REC, 4, test_item_fields, NU
                                         NULL, test_item_release, NULL, 0, "object", 6, 0};
 static const ScrJsonSchema test_list = {SCR_JSCHEMA_ARR, 0, NULL, &test_item, NULL, test_list_new,
                                         test_arr_release, NULL, 0, "array", 5, 0};
+/* The compiler's discard-undeclared mode: undeclared members are skipped
+ * instead of kept in a source view (the pack's no-kept-source build). */
+static const ScrJsonSchema test_item_discard = {SCR_JSCHEMA_REC, 4, test_item_fields, NULL,
+                                                test_item_new, NULL, test_item_release, NULL, 0,
+                                                "object", 6, 1};
+static const ScrJsonSchema test_list_discard = {SCR_JSCHEMA_ARR, 0, NULL, &test_item_discard,
+                                                NULL, test_list_new, test_arr_release, NULL, 0,
+                                                "array", 5, 0};
 
 static bool str_is(const ScrStr *s, const char *text) {
   return s->len == strlen(text) && memcmp(s->data, text, s->len) == 0;
@@ -1441,6 +1449,61 @@ static bool str_contains(const ScrStr *s, const char *needle) {
   return false;
 }
 
+/* Discard-undeclared mode (SCR_JSCHEMA_FLAG_DISCARD_UNDECLARED, the pack's
+ * no-kept-source build): undeclared members are validated and skipped, a
+ * repeated declared key takes its last value (Node), and no source view is
+ * built. */
+static void json_schema_discard(void) {
+  static const char *const texts[] = {
+      "[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[],\"extra\":2}]",
+      "[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[],\"qty\":2}]",
+      "[{\"tags\":[],\"ok\":true,\"qty\":3,\"sku\":\"b\"}]",
+      /* The first occurrence's value is the wrong type; Node keeps the last
+       * one, which is what the checked route casts. */
+      "[{\"sku\":\"a\",\"qty\":\"x\",\"ok\":true,\"tags\":[],\"qty\":2}]",
+  };
+  double qty[] = {1, 2, 3, 2};
+  for (size_t i = 0; i < sizeof texts / sizeof *texts; i++) {
+    ScrStr *input = scr_str_new(texts[i], strlen(texts[i]));
+    ScrArr *list = scr_json_parse_schema(input, &test_list_discard);
+    scr_str_release(input);
+    assert(list != NULL && !scr_exc_pending() && list->len == 1);
+    TestItem *item = scr_arr_get_ref(list, 0);
+    assert(item->qty == qty[i]);
+    assert(!scr_record_source_has(item)); /* discarded, never kept */
+    test_item_release(item);
+    scr_arr_release(list);
+    assert(test_items_live == 0);
+  }
+  /* A covered failure still throws through the throwing entry, in discard
+   * mode as in the default build. */
+  ScrStr *bad = scr_str_new("[{\"sku\":1,\"qty\":1,\"ok\":true,\"tags\":[]}]",
+                            strlen("[{\"sku\":1,\"qty\":1,\"ok\":true,\"tags\":[]}]"));
+  assert(scr_json_parse_schema_discard(bad, &test_list_discard) == NULL);
+  scr_str_release(bad);
+  assert(scr_exc_pending());
+  ScrCaught *caught = scr_exc_take();
+  ScrStr *message = scr_caught_to_string(caught);
+  assert(str_contains(message, "expected string at $[0].sku, got number"));
+  scr_str_release(message);
+  scr_caught_release(caught);
+  assert(test_items_live == 0);
+  /* ...and a last occurrence of the wrong type still throws the checked
+   * route's TypeError at that member. */
+  ScrStr *last_bad = scr_str_new(
+      "[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[],\"qty\":\"x\"}]",
+      strlen("[{\"sku\":\"a\",\"qty\":1,\"ok\":true,\"tags\":[],\"qty\":\"x\"}]"));
+  assert(scr_json_parse_schema_discard(last_bad, &test_list_discard) == NULL);
+  scr_str_release(last_bad);
+  assert(scr_exc_pending());
+  ScrCaught *last_caught = scr_exc_take();
+  ScrStr *last_message = scr_caught_to_string(last_caught);
+  assert(str_contains(last_message, "expected number at $[0].qty, got string"));
+  scr_str_release(last_message);
+  scr_caught_release(last_caught);
+  assert(test_items_live == 0);
+}
+
 /* The throwing entry the compiler's JSON.parse lowering calls: a covered
  * failure reports the checked-dynamic route's exact TypeError (path and
  * type names), and a syntax error reports the generic parser's exact
@@ -1471,18 +1534,30 @@ static void json_schema_throwing_errors(void) {
     ScrStr *input = scr_str_new(failures[i].text, strlen(failures[i].text));
     void *parsed = scr_json_parse_schema_throwing(input, &test_list);
     scr_str_release(input);
-    assert(parsed == NULL);
-    if (!failures[i].keyed) {
-      assert(scr_exc_pending());
+    if (failures[i].keyed) {
+      assert(parsed == NULL && !scr_exc_pending());
+    } else {
+      assert(parsed == NULL && scr_exc_pending());
       ScrCaught *caught = scr_exc_take();
       assert(caught != NULL);
       ScrStr *message = scr_caught_to_string(caught);
       assert(str_contains(message, failures[i].want));
       scr_str_release(message);
       scr_caught_release(caught);
-    } else {
-      assert(!scr_exc_pending());
     }
+    assert(test_items_live == 0);
+    /* Discard mode keeps only a declared key's last value, so its keyed
+     * failure is genuine: the throwing entry reports it. */
+    ScrStr *discard_input = scr_str_new(failures[i].text, strlen(failures[i].text));
+    void *discard_parsed = scr_json_parse_schema_discard(discard_input, &test_list_discard);
+    scr_str_release(discard_input);
+    assert(discard_parsed == NULL && scr_exc_pending());
+    ScrCaught *discard_caught = scr_exc_take();
+    assert(discard_caught != NULL);
+    ScrStr *discard_message = scr_caught_to_string(discard_caught);
+    assert(str_contains(discard_message, failures[i].want));
+    scr_str_release(discard_message);
+    scr_caught_release(discard_caught);
     assert(test_items_live == 0);
   }
   /* Syntax errors are the generic parser's own text, raised by the shared
@@ -2081,6 +2156,7 @@ int main(void) {
   json_schema_special_names();
   json_schema_union_members();
   json_schema_throwing_errors();
+  json_schema_discard();
   record_source_class_member();
   copy_prop_modes();
   record_source_get();

@@ -74,6 +74,12 @@ export interface NativeLinkFeatures {
   /** node:module's Module class object: scr_module_class.c and the
    * class installs in scr_dyn_handle_class.c. */
   moduleClass?: boolean;
+  /** Nothing in the module can observe a kept record source
+   * (ir/json-sources.ts): links the SCR_JSON_NO_KEPT_SOURCE build of
+   * scr_json.c, which compiles the kept-source view out of the one-pass
+   * parser, and lets the emitter use source-free schemas and writers.
+   * Absent for every other program, so their objects stay identical. */
+  discardRecordSources?: boolean;
   /** The program writes, defines or deletes a function's inherited member
    * name (`fn.call = f`): links the SCR_FN_MEMBER_PROPS builds of scr_json.c
    * and scr_dyn_invoke.c. Absent for every other program, so their objects

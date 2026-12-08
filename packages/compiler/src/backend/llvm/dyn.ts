@@ -2918,6 +2918,7 @@ export class LlDyn {
     this.jsonSchemas.set(key, name);
     this.host.journalAllocated?.(name, "dyn.jsonSchema", [t]);
     let body: string;
+    let flags = 0; /* SCR_JSCHEMA_FLAG_* */
     switch (t.kind) {
       case "f64":
       case "bool":
@@ -2954,8 +2955,15 @@ export class LlDyn {
         // and their source's own order.
         const order = recordSourceFieldOrder(shape).filter((name) => name !== KEY_ORDER_FIELD);
         if (recordMayKeepSource(shape)) {
-          this.keepsRecordSources = true;
-          this.keptSourceShapes.add(t.shapeId);
+          if (this.host.sourcesUnobservable?.() === true) {
+            /* The module cannot observe a source: discard undeclared members
+             * instead of building a kept-source view (the pack's
+             * no-kept-source scr_json variant compiles the view out). */
+            flags = 1; /* SCR_JSCHEMA_FLAG_DISCARD_UNDECLARED */
+          } else {
+            this.keepsRecordSources = true;
+            this.keptSourceShapes.add(t.shapeId);
+          }
         }
         const fieldTy = `{ ptr, ${S}, ${S}, ptr }`;
         const entries = order.map((fieldName) => {
@@ -3000,7 +3008,7 @@ export class LlDyn {
     // (scr_json.h `name`).
     const want = dynDesc(t, this.host.recordsById, this.host.unionsById);
     this.defs.push(
-      `@${name} = internal constant { ${S}, ${S}, ptr, ptr, ptr, ptr, ptr, ptr, ${S}, ptr, ${S}, ${S} } { ${body}, ptr ${host.cstr(want)}, ${S} ${Buffer.byteLength(want, "utf8")}, ${S} 0 }`,
+      `@${name} = internal constant { ${S}, ${S}, ptr, ptr, ptr, ptr, ptr, ptr, ${S}, ptr, ${S}, ${S} } { ${body}, ptr ${host.cstr(want)}, ${S} ${Buffer.byteLength(want, "utf8")}, ${S} ${flags} }`,
       ``,
     );
     this.host.journalBuilt?.();
@@ -3165,6 +3173,31 @@ export class LlDyn {
    * differently), runs the checked-dynamic route — scr_json_parse plus the
    * dynCheck builder — which reports the exact error. Returns +1, or null
    * with the pending flag set. */
+  /** Every failure of this type's one-pass parse is reported by the parser
+   * itself (scr_json_parse_schema_throwing): scalars, closed declared-field
+   * records without an index signature, and arrays of those. A union (or a
+   * record/array holding one) still needs the checked route's arm-order
+   * message, and an index signature still declines __proto__. */
+  private throwingCovered(t: IrType, seen = new Set<string>()): boolean {
+    switch (t.kind) {
+      case "f64":
+      case "bool":
+      case "string":
+        return true;
+      case "record": {
+        const shape = this.host.recordsById.get(t.shapeId);
+        if (!shape || shape.tuple === true || shape.indexValue !== undefined) return false;
+        if (seen.has(t.shapeId)) return true;
+        seen.add(t.shapeId);
+        return shape.fields.every((field) => this.throwingCovered(field.type, seen));
+      }
+      case "array":
+        return this.throwingCovered(t.elem, seen);
+      default:
+        return false;
+    }
+  }
+
   jsonParseHelper(t: IrType): string | null {
     if (
       t.kind !== "record" &&
@@ -3181,6 +3214,23 @@ export class LlDyn {
     this.jsonParsers.set(key, name);
     this.host.journalAllocated?.(name, "dyn.jsonParseHelper", [t]);
     const schema = this.jsonSchema(t);
+    if (this.host.sourcesUnobservable?.() === true && this.throwingCovered(t)) {
+      /* A covered type's one-pass parser raises the checked route's exact
+       * error itself, and the module cannot observe a kept source: the
+       * generic dynamic parser and the checked cast are dead, so they are
+       * not emitted at all. */
+      host.declare(`declare ptr @scr_json_parse_schema_discard(ptr, ptr)`);
+      this.defs.push(
+        `define internal ptr @${name}(ptr %text) ${FN_ATTRS} { ; JSON.parse as ${llvmCommentText(key)}`,
+        `entry:`,
+        `  %fast = call ptr @scr_json_parse_schema_discard(ptr %text, ptr @${schema})`,
+        `  ret ptr %fast`,
+        `}`,
+        ``,
+      );
+      this.host.journalBuilt?.();
+      return name;
+    }
     const check = this.dynCheckHelper(t);
     host.declare(`declare ptr @scr_json_parse_schema_throwing(ptr, ptr)`);
     host.declare(`declare ptr @scr_json_parse(ptr)`);
@@ -4333,7 +4383,7 @@ export class LlDyn {
         // A closed layout cannot store undeclared keys: a source object
         // that has them stays beside the record so its reflective
         // surfaces still observe them (scr_record_source_note).
-        if (recordMayKeepSource(shape)) {
+        if (recordMayKeepSource(shape) && this.host.sourcesUnobservable?.() !== true) {
           this.keepsRecordSources = true;
           this.keptSourceShapes.add(t.shapeId);
           const names = this.recordNameTable(t.shapeId, shape);

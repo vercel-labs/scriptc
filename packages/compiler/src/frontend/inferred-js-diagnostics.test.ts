@@ -246,6 +246,12 @@ interface CheckerOpinionTwin {
 
 const CHECKER_OPINION_TWINS: readonly CheckerOpinionTwin[] = [
   {
+    name: "TS1539",
+    source: 'export const names = { 0n: "NONE" };',
+    checkJs: "bigint property name",
+    ts: "literal cannot be used as a property name",
+  },
+  {
     name: "TS2408",
     source: `class Box {
   constructor() { this.v = 0; }
@@ -490,6 +496,11 @@ function refusal(source: string, extension = "js") {
   expect(diagnostic!.code).toBe("SC1090");
   return diagnostic!;
 }
+
+test("a BigInt class field name keeps its diagnostic", () => {
+  const kept = refusal("export class Box { 1n = 0; }");
+  expect(kept.message).toContain("bigint property name");
+});
 
 test("a class declaration assignment names the mutable outer binding", () => {
   const kept = refusal("class Value {}\nValue = class Replacement {};\nexport { Value };");

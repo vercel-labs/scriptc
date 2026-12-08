@@ -1885,6 +1885,15 @@ jobs:
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-darwin-arm64.tar.gz"
       - run: pnpm build
+      # The smoke below installs the packed LLVM helper; in the combined
+      # contracts job the "Packaged helper contract" step packed it just
+      # before. The package is already built from the downloaded artifact, so
+      # packing it here takes seconds and keeps this job independent of the
+      # contracts job's artifacts.
+      - name: Pack the LLVM helper
+        run: |
+          TARBALL=$(pnpm --dir packages/llvm-darwin-arm64 pack --pack-destination "$RUNNER_TEMP" --silent)
+          node scripts/verify-llvm-package.mjs "$RUNNER_TEMP/$(basename "$TARBALL")"
       # The smoke also installs the host's libnode pack, so the opt-in Node
       # island story is exercised from an npm installation: the same build
       # succeeds with the pack and fails with SC8005 without it.

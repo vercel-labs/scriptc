@@ -483,6 +483,27 @@ test("a script only a macOS job runs turns the macOS lane on", () => {
   expect(lanesOf([script]).macos).toBe(true);
 });
 
+test("the packed npm installation smoke packs every tarball it installs", () => {
+  // Each "$RUNNER_TEMP/scriptc-…-$(node -p …version).tgz" the smoke installs
+  // must be produced by a pack step in the same job: a job cannot see another
+  // job's $RUNNER_TEMP, and the helper tarball used to come from a step in
+  // the contracts job.
+  const install = workflow.jobs["llvm_artifacts_macos_arm64_install"]!;
+  const runs = install.steps
+    .flatMap((step) => (step.run === undefined ? [] : [step.run]))
+    .join("\n");
+  const packs = [...runs.matchAll(/pnpm --dir packages\/([A-Za-z0-9-]+) pack/g)].map(
+    (match) => match[1]!,
+  );
+  const installed = [
+    ...runs.matchAll(
+      /\$RUNNER_TEMP\/scriptc-(?:[A-Za-z0-9-]+-)?\$\(node -p "require\('\.\/packages\/([^']+)\/package\.json'\)\.version"\)\.tgz/g,
+    ),
+  ].map((match) => match[1]!);
+  expect(installed.length).toBeGreaterThan(0);
+  for (const pkg of installed) expect(packs, pkg).toContain(pkg);
+});
+
 test("CI runs the base commit's lane selection against the pull request's diff", () => {
   expect(lanesScript).toContain('git show "$BASE:scripts/ci-lanes.mjs"');
   expect(lanesScript).toContain(

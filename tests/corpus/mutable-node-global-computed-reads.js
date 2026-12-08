@@ -101,6 +101,22 @@ console.log("array custom symbol", readArrayMember(arraySymbolKey));
 console.log("array species key", readArrayMember(Symbol.species) === Array);
 console.log("symbol unfurled well-known", readSymbolMember("iterator") === Symbol.iterator);
 
+// A name that is another constructor's static is not a Symbol static: Node's
+// `Symbol` does not define `of`, `fromAsync`, `isArray` or `from`, so a folded
+// read of one answers the constructor value's own property — undefined until
+// the program stores a value there — and a stored value is read back.
+console.log(
+  "symbol absent statics",
+  Symbol["of"],
+  Symbol["fromAsync"],
+  Symbol["isArray"],
+  Symbol["from"],
+);
+const SymbolStaticAlias = Symbol;
+SymbolStaticAlias.of = 66;
+SymbolStaticAlias.fromAsync = 67;
+console.log("symbol stored statics", Symbol["of"], Symbol["fromAsync"]);
+
 // A value that aliases a constructor is an ordinary dynamic function value:
 // a fresh member stored through it is answered by reads through that value
 // and by the constructor's computed read.

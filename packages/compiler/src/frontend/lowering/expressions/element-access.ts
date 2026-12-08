@@ -229,16 +229,31 @@ const SYMBOL_WELL_KNOWN_NAMES = [
 ];
 
 /** The members `computedConstructorMemberValue` answers for a bare builtin
- * constructor global, in the order its property spellings lower them. */
+ * constructor global, in the order its property spellings lower them. The
+ * lists are per owner: a name is a static of the constructor that has it, so
+ * a key one list answers is not answered for the other. */
 const COMPUTED_CONSTRUCTOR_MEMBERS: Readonly<Record<"Symbol" | "Array", readonly string[]>> = {
   Symbol: ["for", "keyFor", ...SYMBOL_WELL_KNOWN_NAMES, "name", "length"],
   Array: ["isArray", "from", "fromAsync", "of", "name", "length", "prototype"],
 };
 
+/** The members of `owner` whose computed read keeps a refusing function, with
+ * Node's length for it: Array's statics the property spelling has no compiled
+ * value for. Symbol has none — every name Node's `Symbol` does not define is
+ * absent from the constructor, so its read answers the constructor value's
+ * own property (undefined, or the value the program stored there). */
+const COMPUTED_CONSTRUCTOR_REFUSALS: Readonly<
+  Record<"Symbol" | "Array", Readonly<Record<string, number>>>
+> = {
+  Symbol: {},
+  Array: { fromAsync: 1, of: 0 },
+};
+
 /** The value `member` of the builtin constructor global `owner` reads: the
  * compiler's own value for the statics and well-known symbols, the
  * constructor's `name` and `length`, and Array's `prototype`. Null for a
- * member no compiled value is produced for. */
+ * member no compiled value is produced for, which the caller reads off the
+ * constructor value itself. */
 function computedConstructorMemberValue(
   lowerer: Lowerer,
   owner: "Symbol" | "Array",
@@ -252,15 +267,16 @@ function computedConstructorMemberValue(
     return { kind: "libCall", fn: "dyn.arrayPrototype", args: [], type: DYN, loc };
   const value = constructorStaticValue(lowerer, owner, member, loc);
   if (value !== null) return value;
-  if (member !== "fromAsync" && member !== "of") return null;
+  const refusals = COMPUTED_CONSTRUCTOR_REFUSALS[owner];
+  const refusedLength = Object.hasOwn(refusals, member) ? refusals[member] : undefined;
+  if (refusedLength === undefined) return null;
   // The array constructor's members without a compiled value keep the
   // refusal their property spelling has, as a function of Node's name and
   // length.
-  const length = member === "fromAsync" ? 1 : 0;
   const lifted = `%globalComputed.${owner}.${member}`;
   const diag = unsupportedDiag("SC1090", loc, `${owner}.${member} through a computed member read`);
   defineRefusingFunction(lowerer, lifted, diag, `${diag.message} [SC1090]`, loc);
-  return refusingFunctionRef(lifted, member, length, loc);
+  return refusingFunctionRef(lifted, member, refusedLength, loc);
 }
 
 /** Reads the member `key` of the builtin constructor global `owner` for a

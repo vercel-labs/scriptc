@@ -114,6 +114,34 @@ test("a computed symbol read answers the program's Symbol function value", async
   expect(ir).not.toContain('"fn":"dyn.globalConstructor"');
 });
 
+test("a folded name the Symbol constructor does not define reads the constructor", async () => {
+  // `of`, `fromAsync`, `isArray` and `from` are the array constructor's
+  // statics. Node's `Symbol` does not define them, so a folded read answers
+  // the constructor value's own property — undefined, or the value a program
+  // stored there — rather than Array's refusing function.
+  for (const member of ["of", "fromAsync", "isArray", "from"]) {
+    const ir = await compileIr(`const value = Symbol["${member}"];\nconsole.log(value);\n`);
+    expect(ir).toContain("%builtin.global.Symbol");
+    expect(ir).not.toContain("%globalComputed.Symbol");
+    expect(ir).not.toContain("SC1090");
+  }
+});
+
+test("a folded array static without a compiled value keeps its refusal on Array", async () => {
+  const ir = await compileIr('const value = Array["of"];\nconsole.log(typeof value);\n');
+  expect(ir).toContain("%globalComputed.Array.of");
+  expect(ir).toContain("SC1090");
+  expect(ir).not.toContain("%globalComputed.Symbol");
+});
+
+test("a member stored on Symbol under a folded key reads the stored value", async () => {
+  const ir = await compileIr('const S = Symbol;\nS.of = 42;\nconsole.log(Symbol["of"]);\n');
+  expect(ir).toContain("%builtin.global.Symbol");
+  expect(ir).toContain('"fn":"dyn.keySet"');
+  expect(ir).not.toContain("%globalComputed.Symbol");
+  expect(ir).not.toContain("SC1090");
+});
+
 test("a global the program installs is destructured from the global object", async () => {
   const ir = await compileIr(
     "globalThis.localStorage = { installed: 1 };\nconst { localStorage: storage } = globalThis;\nconsole.log(storage.installed);\n",

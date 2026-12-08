@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/zlib-option-tag-reentrancy.ts"
+ ],
+ "diags": []
+}

@@ -1300,9 +1300,7 @@ function jsFamilyMethod(decl: ts.Node): decl is ts.MethodDeclaration {
     isJsSourceFileName(ts.getSourceFileOfNode(decl).fileName) &&
     decl.asteriskToken === undefined &&
     !decl.typeParameters?.nodes.length &&
-    !decl.modifiers?.nodes.some(
-      (m) => m.kind === ts.SyntaxKind.AsyncKeyword || m.kind === ts.SyntaxKind.StaticKeyword,
-    ) &&
+    !decl.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword) &&
     decl.parameters.nodes.every((p) => p.dotDotDotToken === undefined) &&
     !bodyReadsArguments(decl)
   );

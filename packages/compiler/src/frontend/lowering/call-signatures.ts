@@ -726,17 +726,39 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     if (acceptsUndefined) type = lowerer.promoteRuntimeOptionalParameter(param.name, type);
   }
   if (
-    type.kind === "func" &&
     !nativeExecutor &&
     isJsSourceFile(ts.getSourceFileOfNode(param)) &&
-    !lowerer.bareUndefinedArmedUnion(type)
+    type.kind !== "dyn" &&
+    type.kind !== "void" &&
+    !lowerer.bareUndefinedArmedUnion(type) &&
+    (type.kind === "func" || !checkedJsDocumentedParameter(lowerer, param))
   ) {
     // JavaScript callers may leave any argument out, whatever its
-    // documentation says: the callee then reads undefined. A callable
-    // parameter's slot must be able to hold it, so the parameter takes the
-    // undefined arm its JSDoc type otherwise lacks (a body that calls the
-    // callback reaches the same "not a function" answer Node gives).
-    type = lowerer.promoteRuntimeOptionalParameter(param.name, type);
+    // documentation says. A callable parameter still arms undefined, since
+    // a body that calls it reaches the same "not a function" answer Node
+    // gives. A scalar parameter keeps the exact type its documentation
+    // declares: arming it with undefined widens every operation the body
+    // performs on it, and programs whose calls never actually pass
+    // undefined — the ordinary shape — would pay dynamic-tier conversions
+    // or whole dynamic runtimes for a case they never reach. Where
+    // undefined does reach the slot, the checked conversion at the call
+    // boundary answers before the body runs; where the slot degrades to
+    // checked-dynamic storage the widened-binding registration below keeps
+    // the reads honest. In a file TypeScript checks, documented scalar
+    // types are enforced like TypeScript annotations.
+    if (type.kind === "func") type = lowerer.promoteRuntimeOptionalParameter(param.name, type);
+    // Where the slot degrades to checked-dynamic storage (a virtual
+    // method's dyn family slot), the documented type stops describing
+    // what the binding holds: undefined reaches it whatever the checker
+    // proves. Reads must not narrow the stored value by the checker's
+    // control-flow type — `typeof x === 'boolean'` excludes the boolean
+    // arm for tsc, but the stored undefined is still there, and a read
+    // that converted to the narrowed type would throw where JavaScript
+    // proceeds.
+    const symbol = ts.isIdentifier(param.name)
+      ? lowerer.checker.getSymbolAtLocation(param.name)
+      : null;
+    if (symbol) lowerer.jsWidenedBindings.add(symbol);
   }
   if (type.kind === "void") {
     return { type: DYN, mode: param.questionToken ? "omittable" : "required" };

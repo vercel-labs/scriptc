@@ -3377,6 +3377,53 @@ export function onOverrideRecOf(
   }
 }
 
+/** Whether the checker types the `super.on(event, listener)` expression as
+ * `info`'s instance (the derived `this` TypeScript assigns through
+ * EventEmitter's polymorphic result). Only then does a consumer expect the
+ * derived view; a JavaScript call, or a call typed by a JavaScript
+ * ancestor's own result, keeps the ancestor ABI. */
+function superOnReadsDerivedView(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  info: ClassInfo,
+): boolean {
+  const checked = lowerer.mapTypeOf(lowerer.typeOf(call));
+  return checked?.kind === "object" && checked.className === info.def.name;
+}
+
+/** Whether the `super.on(event, listener)` call's value is discarded: an
+ * expression statement, a `void` operand, every comma operand but the last, a
+ * `for` header's initializer or incrementor, through any parentheses. Only
+ * then may the lowering keep the ancestor's result ABI without the derived
+ * `this` view. */
+function superOnResultIsDiscarded(call: ts.CallExpression): boolean {
+  let node: ts.Node = call;
+  for (;;) {
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    // Parentheses pass the value through unchanged.
+    if (ts.isParenthesizedExpression(parent)) {
+      node = parent;
+      continue;
+    }
+    // `void` evaluates its operand for effect alone, wherever the resulting
+    // undefined goes.
+    if (ts.isVoidExpression(parent)) return true;
+    // Every comma operand but the last runs for effect; the last supplies the
+    // comma expression's value.
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      if (parent.left === node) return true;
+      node = parent;
+      continue;
+    }
+    // A `for` header runs its initializer and incrementor for effect; its
+    // condition is read.
+    if (ts.isForStatement(parent))
+      return parent.initializer === node || parent.incrementor === node;
+    return ts.isExpressionStatement(parent);
+  }
+}
+
 /** The `super.on(event, listener)` forward inside an `on` override's body —
  * matched BEFORE the general super lowering (both arguments are the
  * override's own parameters, so the registration name and listener are the
@@ -3416,7 +3463,30 @@ export function onOverrideSuperForward(
       type: ov.ret,
       loc,
     };
-    return asThisView(lowerer, asSlotRet(value, ctx.ret, lowerer), ctx.info, loc);
+    const slotView = asSlotRet(value, ctx.ret, lowerer);
+    // A discarded result needs no derived view (and the `downcast` that
+    // provides one aborts the process when the ancestor answered a
+    // replacement object). A used result keeps the ancestor ABI unless the
+    // checker types the call as the lexical class: TypeScript assigns
+    // EventEmitter's polymorphic `this` through a TypeScript override chain,
+    // while a JavaScript call (or one typed by a JavaScript ancestor's own
+    // result) carries the checked-dynamic value the checker inferred.
+    if (superOnResultIsDiscarded(call) || !superOnReadsDerivedView(lowerer, call, ctx.info))
+      return slotView;
+    // Narrowing to the lexical class is valid only when the invoked override
+    // answers the receiver. A JavaScript declaration above may return a
+    // replacement instance for a runtime-selected event, which the
+    // `downcast` would reject by aborting; refuse the unprovable narrowing at
+    // compile time instead.
+    if (!onOverrideAnswersReceiver(lowerer, ancestor, new Set())) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        `using the result of 'super.on' as the derived 'this' where the 'on' override of '${ancestor.def.jsName || ancestor.def.name}' may answer a replacement object (its JavaScript body can return a value other than the receiver)`,
+        "discard the result and return 'this', or declare the ancestor override's result as 'this'",
+      );
+    }
+    return asThisView(lowerer, slotView, ctx.info, loc);
   }
   // The any-name bridge fires 'newListener'/'removeListener' inside the
   // runtime, past a compiled emit override. Node's base on calls this.emit
@@ -3445,7 +3515,13 @@ export function onOverrideSuperForward(
     "emitter.onAny",
     true,
   );
-  return asThisView(lowerer, asSlotRet(value, ctx.ret, lowerer), ctx.info, loc);
+  // The runtime `on` answers the receiver, so a call the checker types as
+  // the lexical class may carry the derived view; a discarded result and any
+  // other checked type keep the slot ABI.
+  const slotView = asSlotRet(value, ctx.ret, lowerer);
+  if (superOnResultIsDiscarded(call) || !superOnReadsDerivedView(lowerer, call, ctx.info))
+    return slotView;
+  return asThisView(lowerer, slotView, ctx.info, loc);
 }
 
 /** The slot's result ABI is the topmost override class's instance type: a
@@ -3461,11 +3537,102 @@ function asSlotRet(value: IrExpr, ret: IrType, lowerer: Lowerer): IrExpr {
   return value;
 }
 
+/** Whether `info`'s `on` override declares its result `: this`. Only a
+ * TypeScript declaration can: a JavaScript method is unannotated, so its
+ * result carries the checked-dynamic value the checker inferred and keeps
+ * the invoked override's ABI instead of a derived view. */
+function declaresThisResult(info: ClassInfo): boolean {
+  const decl = info.onOverride?.decl;
+  return decl?.type !== undefined && decl.type.kind === ts.SyntaxKind.ThisType;
+}
+
+/** Whether the `on` override of `info` can only answer the receiver: a
+ * `this`-annotated declaration guarantees it, and an unannotated JavaScript
+ * body does so when its last statement returns and every value it returns is
+ * `this` or a forwarding `super.on(event, listener)` whose own chain still
+ * answers the receiver. A body that can return anything else (a replacement
+ * object for a runtime-selected event) or fall off its end does not.
+ * `info === null` is the runtime base, whose `on` answers the receiver. */
+function onOverrideAnswersReceiver(
+  lowerer: Lowerer,
+  info: ClassInfo | null,
+  seen: Set<ClassInfo>,
+): boolean {
+  if (info === null) return true;
+  const ov = info.onOverride;
+  if (ov === undefined) return onOverrideAnswersReceiver(lowerer, info.base, seen);
+  // Only a TypeScript `: this` annotation is a proof. A JavaScript file cannot
+  // annotate in the language, and a JSDoc `@returns {this}` is a claim the
+  // body can contradict through an untyped value.
+  const js = isJsSourceFile(ts.getSourceFileOfNode(ov.decl));
+  if (!js) return declaresThisResult(info);
+  if (seen.has(info)) return false;
+  seen.add(info);
+  try {
+    const body = ov.decl.body;
+    if (body === undefined || !ts.isBlock(body)) return false;
+    // A body that can fall off its end answers undefined, not the receiver.
+    const last = body.statements.nodes.at(-1);
+    if (last === undefined || !ts.isReturnStatement(last)) return false;
+    let answers = true;
+    const next = (): boolean =>
+      onOverrideAnswersReceiver(lowerer, onOverrideAtOrAbove(info.base), seen);
+    const visit = (child: ts.Node): void => {
+      if (!answers) return;
+      // Returns inside a nested function or class belong to that scope.
+      if (ts.isFunctionLike(child) && child !== ov.decl) return;
+      if (ts.isReturnStatement(child)) {
+        if (!returnAnswersReceiver(lowerer, child.expression, ov, next)) answers = false;
+        return;
+      }
+      ts.forEachChild(child, (n) => {
+        visit(n);
+        return undefined;
+      });
+    };
+    visit(body);
+    return answers;
+  } finally {
+    seen.delete(info);
+  }
+}
+
+/** Whether one `return` expression of the override named by `ov` answers the
+ * receiver: `this`, or the override's own forwarding
+ * `super.on(event, listener)` call, whose answer `next` decides. */
+function returnAnswersReceiver(
+  lowerer: Lowerer,
+  expression: ts.Expression | undefined,
+  ov: OnOverrideRec,
+  next: () => boolean,
+): boolean {
+  if (expression === undefined) return false;
+  let e = expression;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (e.kind === ts.SyntaxKind.ThisKeyword) return true;
+  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression)) return false;
+  const callee = e.expression;
+  if (
+    callee.expression.kind !== ts.SyntaxKind.SuperKeyword ||
+    callee.name.text !== "on" ||
+    e.arguments.nodes.length !== 2
+  )
+    return false;
+  const [event, listener] = e.arguments.nodes;
+  if (event === undefined || listener === undefined) return false;
+  if (!ts.isIdentifier(event) || !ts.isIdentifier(listener)) return false;
+  if (lowerer.checker.getSymbolAtLocation(event) !== ov.eventSym) return false;
+  if (lowerer.checker.getSymbolAtLocation(listener) !== ov.listenerSym) return false;
+  return next();
+}
+
 /** TypeScript types `super.on(event, listener)` as the derived `this`, while
  * the invoked override's slot answers its topmost override class. The
  * forward passes this receiver, so the expression holds the `this` view the
  * checker assigned to it: the same reinterpretation `this` return semantics
- * already imply where an override answers a replacement object. */
+ * already imply where an override answers a replacement object. Callers apply
+ * it only to a used result of a `this`-typed override whose invoked ancestor
+ * is `this`-typed too, so the runtime value is the receiver. */
 function asThisView(lowerer: Lowerer, value: IrExpr, info: ClassInfo, loc: SrcLoc): IrExpr {
   const className = info.def.name;
   if (value.type.kind !== "object" || value.type.className === className) return value;

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/ee-on-override-super-on-js-replacement.js"
+ ],
+ "diags": []
+}

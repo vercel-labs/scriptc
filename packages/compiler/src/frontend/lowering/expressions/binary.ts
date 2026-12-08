@@ -4800,7 +4800,52 @@ function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
   // copied — at any depth of const copies — so any value that flows through
   // one is not literal and the pair keeps the ordinary lowering (SC1042 when
   // no operand representation fits).
-  return !literalValueAt(lowerer, node, new Set(), new Map());
+  return !literalValueAt(lowerer, node, new Set(), lowerer.currentLiteralValueMemo());
+}
+
+/** The checker symbols the literal-value proof has walked, across every pair
+ * and lowering pass since the last read. The proof's work is proportional to
+ * the program when one memo serves the pass (literalValueAt); a regression
+ * test reads this count for chains of different lengths instead of timing
+ * them. */
+let literalValueProofSymbols = 0;
+
+/** The proof symbols walked since the last read. */
+export function takeLiteralValueProofSymbols(): number {
+  const count = literalValueProofSymbols;
+  literalValueProofSymbols = 0;
+  return count;
+}
+
+/** While a test watches (watchLiteralValueProofContexts), the binding context
+ * that proved each memo entry, so the test can see whether a memo handed one
+ * instantiation of a generic body another instantiation's answer. Null in an
+ * ordinary build: the record would hold a symbol per entry for the whole
+ * pass. The context is the identity of the type mapper's memo for it
+ * (Lowerer.currentTypeMemo), which is one object per binding context. */
+let watchedLiteralValueProofContexts: Map<ts.Symbol, object> | null = null;
+
+/** The proof answers a memo handed to a binding context other than the one
+ * that proved them, since the last read. */
+let crossContextLiteralValueReads = 0;
+
+/** Start watching the binding context each literal-value answer is proved
+ * in. The proof reads the active type-parameter bindings, so a memo must
+ * never answer for a context other than the one it proved in
+ * (Lowerer.currentLiteralValueMemo); a regression test reads
+ * takeCrossContextLiteralValueReads for that. */
+export function watchLiteralValueProofContexts(): void {
+  watchedLiteralValueProofContexts = new Map();
+  crossContextLiteralValueReads = 0;
+}
+
+/** The answers a memo handed to another binding context than the one that
+ * proved them since the last read, and stop watching. */
+export function takeCrossContextLiteralValueReads(): number {
+  const count = crossContextLiteralValueReads;
+  watchedLiteralValueProofContexts = null;
+  crossContextLiteralValueReads = 0;
+  return count;
 }
 
 /** A literal expression whose runtime value the source fixes here. */
@@ -4822,7 +4867,12 @@ function isLiteralAtSource(expr: ts.Expression): boolean {
  * initializer, and only a const or a binding its file never writes may be
  * trusted to hold that initializer; a parameter or import has no such
  * initializer, and a call, an await or any other expression is not a
- * literal. */
+ * literal. `memo` keeps each declaration's answer for the rest of the
+ * binding context (Lowerer.currentLiteralValueMemo: the proof reads the
+ * active type-parameter bindings, so an answer proved inside one
+ * instantiation of a generic body is no other instantiation's answer), and
+ * `seen` is the DFS path being walked, so an initializer chain is proved
+ * once however many pairs read it. */
 function literalValueAt(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -4869,6 +4919,9 @@ function literalValueAt(
   // A nested logical pair whose operands are both literal-valued (or fresh
   // references) answers one of them, so its own value is literal too: the
   // chain `(alwaysTrue && one && text) || "unused"` is fixed at the use.
+  // The operands are siblings, not ancestors: the walk removes every symbol
+  // it adds before it returns, so both share the one active set instead of
+  // copying the ancestry at every pair.
   if (
     ts.isBinaryExpression(expr) &&
     (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
@@ -4876,8 +4929,8 @@ function literalValueAt(
       expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
   )
     return (
-      literalValueAt(lowerer, expr.left, new Set(seen), memo) &&
-      literalValueAt(lowerer, expr.right, new Set(seen), memo)
+      literalValueAt(lowerer, expr.left, seen, memo) &&
+      literalValueAt(lowerer, expr.right, seen, memo)
     );
   if (!ts.isIdentifier(expr)) return false;
   const symbol = lowerer.checker.getSymbolAtLocation(expr);
@@ -4885,33 +4938,48 @@ function literalValueAt(
   if (symbol === undefined || declaration === undefined) return false;
   // A const referenced more than once (a chain where each step uses the
   // previous one twice) must not expand again per reference: one answer per
-  // declaration keeps the analysis linear in the program's size. The `seen`
-  // set is the in-progress path, so a cycle answers false instead of
-  // recursing.
+  // declaration, kept for the rest of the binding context, keeps the
+  // analysis linear in the program's size. The `seen` set is the in-progress
+  // DFS path, added on entry and removed in `finally`, so a cycle answers
+  // false instead of recursing and a sibling operand sees the ancestry its
+  // parent had.
   const cached = memo.get(symbol);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    // A watcher (watchLiteralValueProofContexts) compares the context the
+    // answer was proved in with the one asking for it.
+    const proved = watchedLiteralValueProofContexts?.get(symbol);
+    if (proved !== undefined && proved !== lowerer.currentTypeMemo())
+      crossContextLiteralValueReads++;
+    return cached;
+  }
+  literalValueProofSymbols++;
   if (seen.has(symbol)) return false;
   seen.add(symbol);
-  let result: boolean;
-  // A parameter's value comes from the caller and an import's from another
-  // module: neither has a literal initializer here.
-  if (!ts.isVariableDeclaration(declaration)) result = false;
-  else {
-    const list = declaration.parent;
-    const isConst = ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
-    // A binding the file writes can hold another value by the time the copy
-    // runs, whatever its initializer says.
-    if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration))
-      result = false;
-    else if (declaration.initializer === undefined) result = false;
-    else
-      result =
-        literalValueAt(lowerer, declaration.initializer, seen, memo) ||
-        producesReferenceValue(lowerer, declaration.initializer);
+  try {
+    let result: boolean;
+    // A parameter's value comes from the caller and an import's from another
+    // module: neither has a literal initializer here.
+    if (!ts.isVariableDeclaration(declaration)) result = false;
+    else {
+      const list = declaration.parent;
+      const isConst = ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+      // A binding the file writes can hold another value by the time the copy
+      // runs, whatever its initializer says.
+      if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration))
+        result = false;
+      else if (declaration.initializer === undefined) result = false;
+      else
+        result =
+          literalValueAt(lowerer, declaration.initializer, seen, memo) ||
+          producesReferenceValue(lowerer, declaration.initializer);
+    }
+    memo.set(symbol, result);
+    if (watchedLiteralValueProofContexts !== null)
+      watchedLiteralValueProofContexts.set(symbol, lowerer.currentTypeMemo());
+    return result;
+  } finally {
+    seen.delete(symbol);
   }
-  seen.delete(symbol);
-  memo.set(symbol, result);
-  return result;
 }
 
 /** Whether `expr` produces a reference value (object, array, function, map,

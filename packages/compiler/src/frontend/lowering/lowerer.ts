@@ -3818,6 +3818,21 @@ export class Lowerer {
   /** Per-symbol result of the never-reassigned file scan
    * (bindingNeverReassigned — object-literal generic-method receivers). */
   readonly neverReassignedCache = new Map<ts.Symbol, boolean>();
+  /** Per-symbol answer of the literal-value proof (literalValueAt in
+   * expressions/binary.ts) at the top level, kept for the whole pass: a const
+   * chain is walked once however many logical pairs read it. A generic
+   * instance's answers are kept per binding context instead
+   * (currentLiteralValueMemo). */
+  readonly literalValueMemo = new Map<ts.Symbol, boolean>();
+  /** The literal-value proof's per-symbol answers per generic binding
+   * context (currentLiteralValueMemo): the proof reads the active
+   * type-parameter bindings through the initializer's mapped type, so a
+   * const inside a generic body is proved again in each instantiation of it
+   * and no two instantiations share an answer. */
+  private readonly scopedLiteralValueMemos = new Map<
+    object,
+    Map<object, Map<ts.Symbol, boolean>>
+  >();
   /** Per file, the bindings something writes or whose members something
    * writes (recordBindingIsRewritten in receiver-reads.ts). */
   readonly rewrittenBindingSymbolsByFile = new Map<ts.SourceFile, Set<ts.Symbol>>();
@@ -6437,6 +6452,35 @@ export class Lowerer {
     return memo;
   }
 
+  /** The literal-value proof's memo for the current binding context
+   * (scopedLiteralValueMemos). The proof answers whether a declaration holds
+   * a value fixed at compile time, and one of its questions — whether an
+   * initializer produces a reference value — maps the initializer's checker
+   * type through the active type-parameter bindings
+   * (producesReferenceValue). The same declaration inside a generic body is
+   * therefore a reference value in one instantiation of that body and not in
+   * another, so each binding context keeps its own entries: an answer proved
+   * while one instance lowers is never handed to the next. Outside a generic
+   * instance no binding can change an answer, and the pass-wide
+   * literalValueMemo serves the top level. */
+  currentLiteralValueMemo(): Map<ts.Symbol, boolean> {
+    if (this.typeParamBindings === null && this.typeParamTsBindings === null)
+      return this.literalValueMemo;
+    const outer: object = this.typeParamBindings ?? NO_BINDINGS;
+    const inner: object = this.typeParamTsBindings ?? NO_BINDINGS;
+    let byTs = this.scopedLiteralValueMemos.get(outer);
+    if (byTs === undefined) {
+      byTs = new Map();
+      this.scopedLiteralValueMemos.set(outer, byTs);
+    }
+    let memo = byTs.get(inner);
+    if (memo === undefined) {
+      memo = new Map();
+      byTs.set(inner, memo);
+    }
+    return memo;
+  }
+
   readonly stats: LowerStats = {
     statementsTotal: 0,
     statementsFailed: 0,
@@ -7374,6 +7418,13 @@ export class Lowerer {
     // The folded static-string memo: a per-lowering cache of fold results,
     // recomputed when asked; a replay folds what its units need again.
     "staticStringMemos",
+    // The literal-value proof's per-symbol answers (literalValueAt in
+    // expressions/binary.ts): a pure answer about a declaration's initializer,
+    // shared by every pair of the pass, kept per binding context for a
+    // generic instance (currentLiteralValueMemo), and recomputed when a
+    // replay asks again.
+    "literalValueMemo",
+    "scopedLiteralValueMemos",
     "mentionsProcessVersions",
     "createsWrappers",
     "memberReceivers",

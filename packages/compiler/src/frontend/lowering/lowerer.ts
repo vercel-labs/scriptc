@@ -15036,6 +15036,39 @@ export class Lowerer {
         parameterSymbols.set(node, parameter);
         return parameter;
       },
+      aliasedParameter: (node) => {
+        if (!ts.isIdentifier(node)) return null;
+        const seen = new Set<ts.Symbol>();
+        let current: ts.Expression = node;
+        for (;;) {
+          const symbol = panicSafe(() => this.checker.getSymbolAtLocation(current), undefined);
+          if (symbol === undefined || seen.has(symbol)) return null;
+          seen.add(symbol);
+          const declaration = symbol.valueDeclaration;
+          if (declaration !== undefined && ts.isParameter(declaration)) return symbol;
+          if (
+            declaration === undefined ||
+            !ts.isVariableDeclaration(declaration) ||
+            declaration.initializer === undefined ||
+            !ts.isVariableDeclarationList(declaration.parent) ||
+            (declaration.parent.flags & ts.NodeFlags.Const) === 0
+          )
+            return null;
+          let value = declaration.initializer;
+          for (;;) {
+            if (
+              ts.isParenthesizedExpression(value) ||
+              ts.isAsExpression(value) ||
+              ts.isSatisfiesExpression(value) ||
+              ts.isNonNullExpression(value)
+            )
+              value = value.expression;
+            else break;
+          }
+          if (!ts.isIdentifier(value)) return null;
+          current = value;
+        }
+      },
       parameterAt: (call, index) => {
         let parameters = callParameters.get(call);
         if (parameters === undefined) {

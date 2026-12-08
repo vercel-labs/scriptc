@@ -203,7 +203,7 @@ class CaptureReturns {
   private callLikeReturnsCapture(
     call: ts.CallExpression | ts.NewExpression,
     env: Environment | null,
-    visited: Set<ts.Node>,
+    visited: Set<ts.Node | string>,
   ): boolean {
     const callees = this.functionValues(call.expression, env, new Set());
     if (callees.unknown) return true;
@@ -213,7 +213,11 @@ class CaptureReturns {
     );
   }
 
-  valueMayBeCapture(node: ts.Expression, env: Environment | null, visited: Set<ts.Node>): boolean {
+  valueMayBeCapture(
+    node: ts.Expression,
+    env: Environment | null,
+    visited: Set<ts.Node | string>,
+  ): boolean {
     if (this.overBudget()) return true;
     const e = withoutTypeWrappers(node);
     if (this.isCaptureArray(e)) return true;
@@ -264,15 +268,18 @@ class CaptureReturns {
   private returnsCapture(
     fn: ts.FunctionLikeDeclaration,
     env: Environment | null,
-    visited: Set<ts.Node>,
+    visited: Set<ts.Node | string>,
   ): boolean {
     if (this.overBudget()) return true;
     const shape = this.shapeOf(env);
     if (shape < 0) return true;
     const key = `${this.nodeId(fn)}:${shape}`;
     if (this.carried.has(key)) return true;
-    if (visited.has(fn)) return false;
-    visited.add(fn);
+    // Suppress one (callee, argument shape) path, not the callee: two return
+    // branches that call the same helper with different arguments each carry
+    // their own facts.
+    if (visited.has(key)) return false;
+    visited.add(key);
     const result = returnExpressions(fn).some((value) =>
       this.valueMayBeCapture(value, env, visited),
     );

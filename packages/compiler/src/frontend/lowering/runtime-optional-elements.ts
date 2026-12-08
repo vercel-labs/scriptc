@@ -64,6 +64,10 @@ export interface ElementStateHost {
   regexSeparatorMayCapture?(node: ts.Expression): boolean;
   /** The parameter symbol `node` names, when it is a parameter reference. */
   parameterOf?(node: ts.Expression): ts.Symbol | null;
+  /** The parameter a `const` local binding ultimately aliases (`const
+   * parts = arr`), so a parameter's capture facts reach reads through the
+   * alias. */
+  aliasedParameter?(node: ts.Expression): ts.Symbol | null;
   /** The callee's parameter symbol filled by argument `index`, when the
    * call has a known signature and that is not a rest parameter. */
   parameterAt?(call: ts.CallExpression | ts.NewExpression, index: number): ts.Symbol | null;
@@ -510,7 +514,7 @@ export class ArrayElementStates {
       // slots whose storage happens to share the element ABI.
       if (stringElements && this.host.bindingMayBeCapture?.(e) === true)
         contents = orContents(contents, { undefined: true, holes: false });
-      const parameter = this.host.parameterOf?.(e) ?? null;
+      const parameter = this.host.parameterOf?.(e) ?? this.host.aliasedParameter?.(e) ?? null;
       if (stringElements && parameter !== null) {
         const fact = this.parameterContents.get(parameter);
         if (fact !== undefined) contents = orContents(contents, fact);
@@ -803,8 +807,8 @@ export class ArrayElementStates {
     if (ts.isIdentifier(e)) {
       if (this.host.bindingMayBeCapture?.(e) === true) return true;
       // A parameter that received a match array from its caller carries the
-      // fact on to a call it makes.
-      const parameter = this.host.parameterOf?.(e) ?? null;
+      // fact on to a call it makes, through a const alias too.
+      const parameter = this.host.parameterOf?.(e) ?? this.host.aliasedParameter?.(e) ?? null;
       return parameter !== null && this.parameterContents.get(parameter)?.undefined === true;
     }
     if (ts.isCallExpression(e) || ts.isNewExpression(e))

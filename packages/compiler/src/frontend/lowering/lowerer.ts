@@ -9537,6 +9537,7 @@ export class Lowerer {
           kind: "awaitExpr",
           value: varRef("promise", promiseT, loc),
           type: inner,
+          unobserved: true,
           loc,
         };
         // The mapper still awaits its input: a rejected import() must reject

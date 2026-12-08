@@ -267,6 +267,7 @@ typedef enum {
  * objects are pinned above at the values they had (100 to 102), so the two
  * Intl formatters could join without renumbering them. */
 #define SCR_DYNH_NEW_TAGS(Y) \
+  Y(ASYNC_HOOK) /* async_hooks AsyncHook (scr_async_dyn.c) */ \
   Y(ASYNC_RESOURCE) /* async_hooks AsyncResource (scr_async_dyn.c) */ \
   Y(CHILD_CHANNEL) /* subprocess.channel's Control object (scr_child.c) */ \
   Y(CLOSE_EVENT) /* CloseEvent (scr_event_target.c) */ \

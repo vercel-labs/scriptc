@@ -5977,6 +5977,10 @@ export class Lowerer {
    * property exports — different object, same declaration — so globalOf
    * falls back through the shared node (collectGlobals registers both). */
   readonly globalsByDeclNode = new Map<ts.Node, IrGlobal>();
+  /** Per file, names declared both as a `var` and as a top-level
+   * `let`/`const` (`// @ts-nocheck` only): one checked-dynamic global is
+   * decided at collection, before any body lowers. */
+  readonly mixedRedeclaredModuleNames = new Map<ts.SourceFile, Set<string>>();
   /** Whether collectProgram has finished registering this pass's globals.
    * Until it has, aliasStorageSymbolOf asks afresh. */
   globalsCollected = false;

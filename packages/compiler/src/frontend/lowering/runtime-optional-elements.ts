@@ -200,6 +200,8 @@ export class ArrayElementStates {
    * generic function that does. Code that only reads a generic array, or
    * returns it, is not among them. */
   private readonly genericBuilders = new Set<ts.Node>();
+  /** captureResult answers, by call node (see captureResult). */
+  private readonly captureResults = new WeakMap<ts.Node, boolean>();
   /** Counts the generic arrays judgements have read, collected or not. */
   private genericReads = 0;
   /** The collector of scan(), reused between sites. */
@@ -720,9 +722,18 @@ export class ArrayElementStates {
   /** A call whose result may be a regex match array the program's function
    * returns: its unmatched capture groups read as undefined. */
   private captureResult(node: ts.CallExpression | ts.NewExpression): Contents | undefined {
-    if (this.host.callReturnsCaptureArray?.(node) !== true) return undefined;
-    const keys = this.host.arrayKeys(node);
-    return keys !== null && keys.includes("string") ? { undefined: true, holes: false } : undefined;
+    // contents() and record() ask for the same call; the answer depends only
+    // on the program's syntax and types, so it is computed once per node.
+    let capture = this.captureResults.get(node);
+    if (capture === undefined) {
+      const keys = this.host.arrayKeys(node);
+      capture =
+        this.host.callReturnsCaptureArray?.(node) === true &&
+        keys !== null &&
+        keys.includes("string");
+      this.captureResults.set(node, capture);
+    }
+    return capture ? { undefined: true, holes: false } : undefined;
   }
 
   /** The facts recorded for arrays with these element ABIs. */

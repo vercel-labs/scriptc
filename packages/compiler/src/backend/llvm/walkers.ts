@@ -84,7 +84,7 @@ export class LlWalkers {
   replayHelper(op: string, args: readonly unknown[]): string {
     switch (op) {
       case "walkers.jsonWriteHelper":
-        return this.jsonWriteHelper(args[0] as IrType);
+        return this.jsonWriteHelper(args[0] as IrType, args[1] === true);
       case "walkers.recordFieldWriter":
         return this.recordFieldWriter(args[0] as string);
       case "walkers.unionJoinHelper":
@@ -217,13 +217,18 @@ export class LlWalkers {
 
   /* ── type-directed JSON serializers (jsonWriteHelper, ported) ─────────── */
 
-  jsonWriteHelper(t: IrType): string {
+  jsonWriteHelper(t: IrType, noSource = false): string {
     const key = typeKey(t);
-    const existing = this.jsonWriters.get(key);
+    // A source-free variant writes the same values except that it never
+    // consults a kept record source: the caller proved no value it writes
+    // can carry one, so the source branch would be a runtime no-op. A type
+    // tree with no source branch at all has one writer either way.
+    const variant = noSource && this.hasSourceBranch(t) ? `${key}|nosrc` : key;
+    const existing = this.jsonWriters.get(variant);
     if (existing) return existing;
-    const name = this.host.contentSymbol("sc_jw_", key);
-    this.jsonWriters.set(key, name);
-    this.host.journalAllocated?.(name, "walkers.jsonWriteHelper", [t]);
+    const name = this.host.contentSymbol("sc_jw_", variant);
+    this.jsonWriters.set(variant, name);
+    this.host.journalAllocated?.(name, "walkers.jsonWriteHelper", noSource ? [t, true] : [t]);
     const B = new BlockBuilder();
     switch (t.kind) {
       case "f64":
@@ -263,13 +268,13 @@ export class LlWalkers {
         B.line(`call void @scr_jb_put_dyn(ptr %b, ptr %v)`);
         break;
       case "record":
-        this.emitRecordWriter(B, t.shapeId);
+        this.emitRecordWriter(B, t.shapeId, noSource);
         break;
       case "array":
-        this.emitArrayWriter(B, t.elem, traceAdapter(this.host, t) !== null);
+        this.emitArrayWriter(B, t.elem, traceAdapter(this.host, t) !== null, noSource);
         break;
       case "union":
-        this.emitUnionWriter(B, t.unionId);
+        this.emitUnionWriter(B, t.unionId, noSource);
         break;
       case "map":
       case "set":
@@ -294,6 +299,25 @@ export class LlWalkers {
     );
     this.host.journalBuilt?.();
     return name;
+  }
+
+  /** Whether serializing a value of `t` has any kept-source branch to skip
+   * (a record shape that can keep one, or an array/union holding it). */
+  private hasSourceBranch(t: IrType): boolean {
+    switch (t.kind) {
+      case "record": {
+        const shape = this.host.recordsById.get(t.shapeId);
+        return shape !== undefined && recordMayKeepSource(shape);
+      }
+      case "array":
+        return this.hasSourceBranch(t.elem);
+      case "union":
+        return (this.host.unionsById.get(t.unionId)?.arms ?? []).some((arm) =>
+          this.hasSourceBranch(arm),
+        );
+      default:
+        return false;
+    }
   }
 
   /** Loads a record field slot (i8-stored bools trunc to i1). */
@@ -346,7 +370,7 @@ export class LlWalkers {
     return b;
   }
 
-  private emitRecordWriter(B: BlockBuilder, shapeId: string): void {
+  private emitRecordWriter(B: BlockBuilder, shapeId: string, noSource: boolean): void {
     const shape = this.host.recordsById.get(shapeId);
     if (!shape)
       throw new InternalCompilerError(
@@ -354,8 +378,8 @@ export class LlWalkers {
       );
     const fieldBase = this.host.nullableUnions.fieldBase(shapeId);
     const fieldIndex = new Map(shape.fields.map((f, i) => [f.name, i + fieldBase]));
-    this.emitLinkedRecordWriter(B, shapeId);
-    if (recordMayKeepSource(shape)) this.emitRecordSourceWriter(B, shapeId);
+    this.emitLinkedRecordWriter(B, shapeId, noSource);
+    if (!noSource && recordMayKeepSource(shape)) this.emitRecordSourceWriter(B, shapeId);
     // CYCLE-CAPABLE shapes bracket the walk with the circular-detection
     // stack; edge labels stamp before members whose walk can re-enter —
     // walkers.ts's contract, ported.
@@ -371,7 +395,7 @@ export class LlWalkers {
         if (i > 0) this.putc(B, "%b", "44"); // ','
         if (edgeable(f.type)) this.jbEdgeIdx(B, String(i));
         const v = this.loadField(B, "%v", shapeId, fieldIndex.get(f.name)!, f.type);
-        this.writeField(B, v, f.type, `[${llvmCommentText(f.name)}]`);
+        this.writeField(B, v, f.type, `[${llvmCommentText(f.name)}]`, noSource);
       });
       this.putc(B, "%b", "93"); // ']'
       if (cyclic) this.jbLeave(B);
@@ -417,7 +441,7 @@ export class LlWalkers {
           this.puts(B, "%b", `${i > 0 ? "," : ""}${jsonObjectKeyLabel(f.name)}`);
           if (edgeable(f.type)) this.jbEdgeProp(B, f.name);
           const v = this.loadField(B, "%v", shapeId, fieldIndex.get(f.name)!, f.type);
-          this.writeField(B, v, f.type, `${llvmCommentText(f.name)}`);
+          this.writeField(B, v, f.type, `${llvmCommentText(f.name)}`, noSource);
         });
       } else {
         const first = B.slot();
@@ -461,13 +485,14 @@ export class LlWalkers {
           comma();
           this.puts(B, "%b", jsonObjectKeyLabel(f.name));
           if (edgeable(f.type)) this.jbEdgeProp(B, f.name);
-          this.writeField(B, v, f.type, `${llvmCommentText(f.name)}`);
+          this.writeField(B, v, f.type, `${llvmCommentText(f.name)}`, noSource);
           if (skip !== null) {
             B.br(skip);
             B.startBlock(skip);
           }
         }
-        if (shape.indexValue) this.emitOverflowEntries(B, shape, first, edgeable(shape.indexValue));
+        if (shape.indexValue)
+          this.emitOverflowEntries(B, shape, first, edgeable(shape.indexValue), noSource);
       }
     });
     this.putc(B, "%b", "125"); // '}'
@@ -477,9 +502,9 @@ export class LlWalkers {
   /** A record copy linked to its source (IrModule.recordLinks) serializes
    * as its composed record, a record of the source's type with the copy's
    * values for the fields both declare. */
-  private emitLinkedRecordWriter(B: BlockBuilder, shapeId: string): void {
+  private emitLinkedRecordWriter(B: BlockBuilder, shapeId: string, noSource: boolean): void {
     emitLinkedRecordBranches(this.host, B, shapeId, "%v", (sourceT, composed) => {
-      B.line(`call void @${this.jsonWriteHelper(sourceT)}(ptr %b, ptr ${composed})`);
+      B.line(`call void @${this.jsonWriteHelper(sourceT, noSource)}(ptr %b, ptr ${composed})`);
       return "ret void";
     });
   }
@@ -600,7 +625,7 @@ export class LlWalkers {
       B.startBlock(lKey);
       this.puts(B, "%b", jsonObjectKeyLabel(fieldName));
       if (cyclic && traceAdapter(this.host, f.type) !== null) this.jbEdgeProp(B, fieldName);
-      this.writeField(B, v, f.type, `${llvmCommentText(fieldName)}`);
+      this.writeField(B, v, f.type, `${llvmCommentText(fieldName)}`, false);
       B.terminate("ret i1 true");
     });
     B.startBlock(lSkip);
@@ -660,6 +685,7 @@ export class LlWalkers {
     shape: IrRecordShape,
     first: string,
     edgeKeys = false,
+    noSource = false,
   ): void {
     const iv = shape.indexValue!;
     const host = this.host;
@@ -755,7 +781,7 @@ export class LlWalkers {
         this.host.declare(`declare void @scr_jb_edge_key(ptr, ptr)`);
         B.line(`call void @scr_jb_edge_key(ptr %b, ptr ${k})`);
       }
-      B.line(`call void @${this.jsonWriteHelper(iv)}(ptr %b, ${this.valTy(iv)} ${val})`);
+      B.line(`call void @${this.jsonWriteHelper(iv, noSource)}(ptr %b, ${this.valTy(iv)} ${val})`);
       B.line(`call void @scr_str_release(ptr ${k})`);
       if (isRefCounted(iv)) B.line(`call void ${releaseSym(host, iv)}(ptr ${val})`);
     });
@@ -797,16 +823,24 @@ export class LlWalkers {
   /** Write a field value loaded borrowed from its record. When its
    * serialization can call user code that replaces the field, the value
    * is held across the write. */
-  private writeField(B: BlockBuilder, v: string, t: IrType, comment: string): void {
+  private writeField(
+    B: BlockBuilder,
+    v: string,
+    t: IrType,
+    comment: string,
+    noSource: boolean,
+  ): void {
     const held = isRefCounted(t) && this.serializationMayCallUserCode(t);
     if (held) B.line(`call ptr ${retainSym(this.host, t)}(ptr ${v})`);
-    B.line(`call void @${this.jsonWriteHelper(t)}(ptr %b, ${this.valTy(t)} ${v}) ; ${comment}`);
+    B.line(
+      `call void @${this.jsonWriteHelper(t, noSource)}(ptr %b, ${this.valTy(t)} ${v}) ; ${comment}`,
+    );
     if (held) B.line(`call void ${releaseSym(this.host, t)}(ptr ${v})`);
   }
 
-  private emitArrayWriter(B: BlockBuilder, elem: IrType, cyclic: boolean): void {
+  private emitArrayWriter(B: BlockBuilder, elem: IrType, cyclic: boolean, noSource: boolean): void {
     const host = this.host;
-    const w = this.jsonWriteHelper(elem);
+    const w = this.jsonWriteHelper(elem, noSource);
     host.declare(`declare double @scr_arr_len(ptr)`);
     // A cycle-capable array joins the circular-detection stack exactly
     // like a cycle-capable record.
@@ -958,7 +992,7 @@ export class LlWalkers {
     B.startBlock(general);
   }
 
-  private emitUnionWriter(B: BlockBuilder, unionId: string): void {
+  private emitUnionWriter(B: BlockBuilder, unionId: string, noSource: boolean): void {
     const def = this.host.unionsById.get(unionId);
     if (!def)
       throw new InternalCompilerError(
@@ -986,7 +1020,7 @@ export class LlWalkers {
         B.br(done);
         return;
       }
-      const w = this.jsonWriteHelper(arm);
+      const w = this.jsonWriteHelper(arm, noSource);
       if (arm.kind === "f64") {
         this.host.declare(`declare double @scr_union_get_f64(ptr)`);
         const x = B.tmp();

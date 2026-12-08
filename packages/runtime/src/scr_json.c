@@ -19495,6 +19495,14 @@ ScrDyn *scr_dyn_visit_view(const ScrDyn *capsule) {
 
 #define SCR_JSON_MAX_DEPTH 1000
 
+/* One step of the schema parser's document path. */
+typedef struct ScrJsonPath {
+  const struct ScrJsonPath *parent;
+  const char *key; /* record member, or NULL for an array element */
+  size_t key_len;
+  size_t index;
+} ScrJsonPath;
+
 typedef struct {
   const char *s;
   size_t len;
@@ -19509,6 +19517,18 @@ typedef struct {
    * would escape. */
   const struct ScrJsonSchema *plain_schema[4];
   uint64_t plain_mask[4];
+  /* The schema fast path's position (record member or array element) in
+   * the document, for the TypeError it raises itself: the checked route's
+   * path, rendered the same way ("$.port", "$[3]"). */
+  const struct ScrJsonPath *path;
+  /* A record member's value is being parsed in a build that keeps record
+   * sources: a failure there may be superseded by a later duplicate key
+   * (Node keeps the last value), so it is left to the checked route. */
+  bool defer_keyed;
+  /* Record members and array elements carry a path frame only in a
+   * reporting pass: the first pass parses without one (a successful parse
+   * never reads the path), and a failure there re-parses with it. */
+  bool paths;
 } ScrJsonP;
 
 static void scr_json_throw(const ScrJsonP *p, const char *msg) {
@@ -20305,6 +20325,99 @@ static void scr_jschema_drop(const ScrJsonSchema *s, ScrJsonSlot *v) {
     s->release(v->ptr);
 }
 
+/* The document path as the checked-cast failures render it: `$` then a
+ * member name or an element index (scr_dyn_path_render). */
+static void scr_jschema_path_render(ScrJsonBuf *b, const ScrJsonPath *p) {
+  if (!p) {
+    scr_jb_putc(b, '$');
+    return;
+  }
+  scr_jschema_path_render(b, p->parent);
+  if (p->key) {
+    scr_jb_putc(b, '.');
+    scr_jb_write(b, p->key, p->key_len);
+  } else {
+    char idx[32];
+    int n = snprintf(idx, sizeof idx, "[%zu]", p->index);
+    if (n > 0) scr_jb_write(b, idx, (size_t)n);
+  }
+}
+
+/* The JSON value kind at p->pos, named as scr_dyn_kind_name names the
+ * checked route's value ("number", "string", "object", ...). */
+static const char *scr_jschema_token_kind(const ScrJsonP *p) {
+  if (p->pos >= p->len) return "undefined";
+  char c = p->s[p->pos];
+  if (c == '{') return "object";
+  if (c == '[') return "array";
+  if (c == '"') return "string";
+  if (c == 't' || c == 'f') return "boolean";
+  if (c == 'n') return "null";
+  if (c == '-' || (c >= '0' && c <= '9')) return "number";
+  return "undefined";
+}
+
+static bool scr_jschema_skip(ScrJsonP *p);
+
+/* Whether the path names a record member (rather than only array indices). */
+static bool scr_jschema_path_has_key(const ScrJsonPath *p) {
+  for (; p; p = p->parent)
+    if (p->key) return true;
+  return false;
+}
+
+/* The TypeError the checked-dynamic route would raise at this path, raised
+ * by the one-pass parser itself: "expected <want> at <path>, got <kind>"
+ * (scr_dyn_check_fail's format and error class). The checked route runs
+ * JSON.parse (syntax) before its cast (types), so a syntax error anywhere
+ * in the text wins: before throwing the type error, validate the whole
+ * document with the type-agnostic skipper. When that finds a syntax error,
+ * its error is the checking route's; when it cannot decide (a construct the
+ * skipper declines), the parser declines quietly and the checked route
+ * reports its own error. Does nothing when the lexer already threw, or
+ * while a speculative scan quieted the parser. */
+static __attribute__((noinline, cold)) void scr_jschema_fail(ScrJsonP *p,
+                                                              const ScrJsonSchema *s,
+                                                              const char *got) {
+  if (p->quiet || scr_exc_pending()) return;
+  /* The first pass parses without path frames: decline, and the reporting
+   * pass re-parses to raise the exact message. */
+  if (!p->paths) return;
+  /* A record member can be repeated later (Node keeps the last value), so a
+   * keyed failure in a source-keeping build may be superseded: decline and
+   * let the checked route decide. Discard-mode records parse only the last
+   * value, so their failures are genuine and throw. */
+  if (p->defer_keyed && scr_jschema_path_has_key(p->path)) return;
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "expected ");
+  if (s->name)
+    scr_jb_write(&b, s->name, s->name_len);
+  else
+    scr_jb_puts(&b, "value");
+  scr_jb_puts(&b, " at ");
+  scr_jschema_path_render(&b, p->path);
+  scr_jb_puts(&b, ", got ");
+  scr_jb_puts(&b, got);
+  ScrStr *message = scr_jb_finish(&b);
+  ScrJsonP check = { .s = p->s, .len = p->len, .quiet = false };
+  scr_json_ws(&check);
+  if (check.pos >= check.len || !scr_jschema_skip(&check)) {
+    /* A syntax error is pending (the skipper threw); otherwise the skipper
+     * declined an input the checked route must decide. */
+    scr_str_release(message);
+    return;
+  }
+  scr_json_ws(&check);
+  if (check.pos < check.len) {
+    scr_str_release(message);
+    scr_json_throw_located(&check, "Unexpected non-whitespace character after JSON", "",
+                           check.pos);
+    return;
+  }
+  scr_throw_error(SCR_ERR_TYPE, message);
+}
+
 static bool scr_jschema_string_skip(ScrJsonP *p) {
   const char *span;
   size_t span_len;
@@ -20317,10 +20430,17 @@ static bool scr_jschema_string_skip(ScrJsonP *p) {
   return true;
 }
 
-/* Validates and skips one value (undeclared members). */
+/* Validates and skips one value (undeclared members, and the whole document
+ * before a type error is raised). Reports V8's SyntaxErrors exactly as
+ * scr_json_value does — the same helper calls at the same positions — so a
+ * document this parser accepts is one the checked route's JSON.parse
+ * accepts, with the same error when it does not. */
 static bool scr_jschema_skip(ScrJsonP *p) {
   scr_json_ws(p);
-  if (p->pos >= p->len) return false;
+  if (p->pos >= p->len) {
+    scr_json_throw(p, "Unexpected end of JSON input");
+    return false;
+  }
   char c = p->s[p->pos];
   if (c == '"') return scr_jschema_string_skip(p);
   if (c == '-' || (c >= '0' && c <= '9')) {
@@ -20330,9 +20450,19 @@ static bool scr_jschema_skip(ScrJsonP *p) {
   if (c == 't') return scr_json_lit(p, "true", 4);
   if (c == 'f') return scr_json_lit(p, "false", 5);
   if (c == 'n') return scr_json_lit(p, "null", 4);
-  if (c != '{' && c != '[') return false;
-  if (++p->depth > SCR_JSON_MAX_DEPTH) return false;
-  char close = c == '{' ? '}' : ']';
+  if (c != '{' && c != '[') {
+    scr_json_throw_unexpected(p, p->pos);
+    return false;
+  }
+  if (++p->depth > SCR_JSON_MAX_DEPTH) {
+    if (!p->quiet) {
+      static const char msg[] = "Maximum call stack size exceeded";
+      scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+    }
+    return false;
+  }
+  const bool object = c == '{';
+  const char close = object ? '}' : ']';
   p->pos++;
   scr_json_ws(p);
   if (p->pos < p->len && p->s[p->pos] == close) {
@@ -20340,22 +20470,46 @@ static bool scr_jschema_skip(ScrJsonP *p) {
     p->depth--;
     return true;
   }
+  bool first_member = true;
   for (;;) {
-    if (c == '{') {
+    if (object) {
       scr_json_ws(p);
-      if (p->pos >= p->len || p->s[p->pos] != '"' || !scr_jschema_string_skip(p)) return false;
+      if (p->pos >= p->len || p->s[p->pos] != '"') {
+        scr_json_throw_pos(p,
+                           first_member ? "Expected property name or '}'"
+                                        : "Expected double-quoted property name",
+                           p->pos);
+        return false;
+      }
+      first_member = false;
+      if (!scr_jschema_string_skip(p)) return false;
       scr_json_ws(p);
-      if (p->pos >= p->len || p->s[p->pos] != ':') return false;
+      if (p->pos >= p->len || p->s[p->pos] != ':') {
+        scr_json_throw_pos(p, "Expected ':' after property name", p->pos);
+        return false;
+      }
       p->pos++;
     }
     if (!scr_jschema_skip(p)) return false;
     scr_json_ws(p);
-    if (p->pos >= p->len) return false;
+    if (p->pos >= p->len) {
+      scr_json_throw_pos(p,
+                         object ? "Expected ',' or '}' after property value"
+                                : "Expected ',' or ']' after array element",
+                         p->pos);
+      return false;
+    }
     if (p->s[p->pos] == ',') {
       p->pos++;
       continue;
     }
-    if (p->s[p->pos] != close) return false;
+    if (p->s[p->pos] != close) {
+      scr_json_throw_pos(p,
+                         object ? "Expected ',' or '}' after property value"
+                                : "Expected ',' or ']' after array element",
+                         p->pos);
+      return false;
+    }
     p->pos++;
     p->depth--;
     return true;
@@ -20401,8 +20555,13 @@ static inline __attribute__((always_inline)) bool scr_jschema_member(ScrJsonP *p
                                                                      ScrJsonSlot *out) {
   if (!scr_jschema_is_scalar(type->kind)) return scr_jschema_read(p, type, out);
   scr_json_ws(p);
-  if (p->pos >= p->len) return false;
-  return scr_jschema_scalar(p, type->kind, out);
+  if (p->pos >= p->len) {
+    scr_json_throw(p, "Unexpected end of JSON input");
+    return false;
+  }
+  bool ok = scr_jschema_scalar(p, type->kind, out);
+  if (!ok) scr_jschema_fail(p, type, scr_jschema_token_kind(p));
+  return ok;
 }
 
 /* An inline union field slot (INLINE_UNION_FIELD in the backend). */
@@ -20516,13 +20675,22 @@ static bool scr_jschema_union_payload(ScrJsonP *p, const ScrJsonUnion *u, size_t
  * its case's arm (the compiler admits no two arms one value could both
  * match), so the checked route's first full match is that arm, and any
  * other value declines. */
-static __attribute__((noinline)) bool scr_jschema_union(ScrJsonP *p, const ScrJsonUnion *u,
+static __attribute__((noinline)) bool scr_jschema_union(ScrJsonP *p, const ScrJsonSchema *s,
                                                          char *slot) {
+  const ScrJsonUnion *u = s->uni;
   scr_json_ws(p);
-  if (p->pos >= p->len) return false;
+  if (p->pos >= p->len) {
+    scr_json_throw(p, "Unexpected end of JSON input");
+    return false;
+  }
   size_t tag, arm;
   ScrJsonSlot v;
-  if (!scr_jschema_union_payload(p, u, &tag, &arm, &v)) return false;
+  if (!scr_jschema_union_payload(p, u, &tag, &arm, &v)) {
+    /* A union miss keeps the checked route: its failure names the last arm
+     * the checked match tried, in an order this parser does not re-derive
+     * (a discriminated union's names its discriminant member). */
+    return false;
+  }
   if (arm == SCR_JARM_NULL) {
     if (u->repr == SCR_JUNION_INLINE) scr_jschema_inline_store(slot, tag, 0);
     else memcpy(slot, &u->null_value, sizeof u->null_value); /* immortal */
@@ -20546,7 +20714,8 @@ static __attribute__((noinline)) bool scr_jschema_union(ScrJsonP *p, const ScrJs
 /* A discriminated union value outside a record field: an array element or
  * the whole document. A pointer union's value is the case's record itself;
  * any other union's is a box. */
-static bool scr_jschema_union_value(ScrJsonP *p, const ScrJsonUnion *u, ScrJsonSlot *out) {
+static bool scr_jschema_union_value(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot *out) {
+  const ScrJsonUnion *u = s->uni;
   size_t tag, arm;
   ScrJsonSlot v;
   if (!scr_jschema_union_payload(p, u, &tag, &arm, &v)) return false;
@@ -20565,7 +20734,15 @@ static inline __attribute__((always_inline)) bool scr_jschema_field(ScrJsonP *p,
   ScrJsonSlot v;
   if (scr_jschema_is_scalar(kind)) {
     scr_json_ws(p);
-    if (p->pos >= p->len || !scr_jschema_scalar(p, kind, &v)) return false;
+    if (p->pos >= p->len) {
+      scr_json_throw(p, "Unexpected end of JSON input");
+      return false;
+    }
+    bool ok = scr_jschema_scalar(p, kind, &v);
+    if (!ok) {
+      scr_jschema_fail(p, f->type, scr_jschema_token_kind(p));
+      return false;
+    }
     switch (kind) {
     case SCR_JSCHEMA_F64: memcpy(slot, &v.f, sizeof v.f); break;
     case SCR_JSCHEMA_BOOL: *(uint8_t *)slot = v.b ? 1 : 0; break;
@@ -20573,24 +20750,60 @@ static inline __attribute__((always_inline)) bool scr_jschema_field(ScrJsonP *p,
     }
     return true;
   }
-  if (kind == SCR_JSCHEMA_UNION) return scr_jschema_union(p, f->type->uni, slot);
+  if (kind == SCR_JSCHEMA_UNION) return scr_jschema_union(p, f->type, slot);
   if (!scr_jschema_read(p, f->type, &v)) return false;
   memcpy(slot, &v.ptr, sizeof v.ptr); /* zeroed slot; moves in */
   return true;
 }
 
+/* Path frames exist only in the reporting pass (ScrJsonP.paths): the fast
+ * pass calls the member/field parsers directly, so a successful parse never
+ * pays for a frame. */
+static inline __attribute__((always_inline)) bool scr_jschema_field_at(
+    ScrJsonP *p, const ScrJsonSchemaField *f, char *rec) {
+  if (!p->paths) return scr_jschema_field(p, f, rec);
+  const ScrJsonPath *saved = p->path;
+  ScrJsonPath frame = { saved, f->name, f->name_len, 0 };
+  p->path = &frame;
+  bool ok = scr_jschema_field(p, f, rec);
+  p->path = saved;
+  return ok;
+}
+
+static inline __attribute__((always_inline)) bool scr_jschema_member_at(
+    ScrJsonP *p, const ScrJsonSchema *elem, ScrJsonSlot *v, size_t index) {
+  if (!p->paths) return scr_jschema_member(p, elem, v);
+  const ScrJsonPath *saved = p->path;
+  ScrJsonPath frame = { saved, NULL, 0, index };
+  p->path = &frame;
+  bool ok = scr_jschema_member(p, elem, v);
+  p->path = saved;
+  return ok;
+}
+
 /* The declared members a record's text omitted (`missing`, by field
  * index): each undefined-armed union member takes its ABSENT state, as the
  * checked route's missing key does. Any other omitted member declines. */
-static __attribute__((noinline)) bool scr_jschema_absent(const ScrJsonSchema *s, char *rec,
-                                                          uint64_t missing) {
+static __attribute__((noinline)) bool scr_jschema_absent(ScrJsonP *p, const ScrJsonSchema *s,
+                                                          char *rec, uint64_t missing) {
   while (missing) {
     const ScrJsonSchemaField *f = &s->fields[__builtin_ctzll(missing)];
     missing &= missing - 1;
-    if (f->type->kind != SCR_JSCHEMA_UNION) return false;
-    const ScrJsonUnion *u = f->type->uni;
-    size_t tag = u->tags[SCR_JARM_ABSENT];
-    if (tag == SCR_JSCHEMA_NO_ARM) return false;
+    size_t tag = SCR_JSCHEMA_NO_ARM;
+    const ScrJsonUnion *u = NULL;
+    if (f->type->kind == SCR_JSCHEMA_UNION) {
+      u = f->type->uni;
+      tag = u->tags[SCR_JARM_ABSENT];
+    }
+    if (u == NULL || tag == SCR_JSCHEMA_NO_ARM) {
+      /* The checked route reads a missing member as undefined, then fails
+       * at the member's path with the member type's own name. */
+      ScrJsonPath node = { p->path, f->name, f->name_len, 0 };
+      p->path = &node;
+      scr_jschema_fail(p, f->type, "undefined");
+      p->path = node.parent;
+      return false;
+    }
     char *slot = rec + f->offset;
     if (u->repr == SCR_JUNION_INLINE) scr_jschema_inline_store(slot, tag, 1); /* ABSENT_FIELD_PAYLOAD */
     else memcpy(slot, &u->absent_value, sizeof u->absent_value); /* immortal */
@@ -20644,7 +20857,11 @@ static __attribute__((noinline)) bool scr_jschema_overflow(ScrJsonP *p, const Sc
   p->pos++;
   if (key_len == 9 && memcmp(key, "__proto__", 9) == 0) return false;
   ScrJsonSlot v;
-  if (!scr_jschema_member(p, s->elem, &v)) return false;
+  ScrJsonPath member_path = { p->path, key, key_len, 0 };
+  p->path = &member_path;
+  bool member_ok = scr_jschema_member(p, s->elem, &v);
+  p->path = member_path.parent;
+  if (!member_ok) return false;
   ScrMap *map;
   memcpy(&map, rec + s->ovf_offset, sizeof map);
   uint32_t before = map->nlive;
@@ -20684,7 +20901,10 @@ static __attribute__((noinline, cold)) bool scr_jschema_record_kept(
   ScrDyn *view = scr_jschema_view(s, seen);
   for (;;) {
     scr_json_ws(p);
-    if (p->pos >= p->len || p->s[p->pos] != ':') goto fail;
+    if (p->pos >= p->len || p->s[p->pos] != ':') {
+      scr_json_throw_pos(p, "Expected ':' after property name", p->pos);
+      goto fail;
+    }
     p->pos++;
     if (idx < n) {
       const ScrJsonSchemaField *f = &s->fields[idx];
@@ -20692,7 +20912,8 @@ static __attribute__((noinline, cold)) bool scr_jschema_record_kept(
       if (seen & bit) goto fail; /* duplicate: last-wins stays on the checked route */
       seen |= bit;
       guess = idx + 1;
-      if (!scr_jschema_field(p, f, rec)) goto fail;
+      bool field_ok = scr_jschema_field_at(p, f, rec);
+      if (!field_ok) goto fail;
       scr_dyn_obj_set(view, key, key_len, scr_dyn_retain(scr_dyn_undefined()));
     } else {
       /* A repeated undeclared key stays on the checked route too. */
@@ -20711,15 +20932,24 @@ static __attribute__((noinline, cold)) bool scr_jschema_record_kept(
     scr_str_release(decoded);
     decoded = NULL;
     scr_json_ws(p);
-    if (p->pos >= p->len) goto fail;
+    if (p->pos >= p->len) {
+      scr_json_throw_pos(p, "Expected ',' or '}' after property value", p->pos);
+      goto fail;
+    }
     if (p->s[p->pos] == '}') {
       p->pos++;
       break;
     }
-    if (p->s[p->pos] != ',') goto fail;
+    if (p->s[p->pos] != ',') {
+      scr_json_throw_pos(p, "Expected ',' or '}' after property value", p->pos);
+      goto fail;
+    }
     p->pos++;
     scr_json_ws(p);
-    if (p->pos >= p->len || p->s[p->pos] != '"') goto fail;
+    if (p->pos >= p->len || p->s[p->pos] != '"') {
+      scr_json_throw_pos(p, "Expected double-quoted property name", p->pos);
+      goto fail;
+    }
     int r = scr_json_string_span(p, &key, &key_len);
     if (r < 0) goto fail;
     if (r == 0) {
@@ -20736,7 +20966,7 @@ static __attribute__((noinline, cold)) bool scr_jschema_record_kept(
       }
     }
   }
-  if (seen != all && !scr_jschema_absent(s, rec, all & ~seen)) goto fail;
+  if (seen != all && !scr_jschema_absent(p, s, rec, all & ~seen)) goto fail;
   ScrRecordSource entry = { rec, view, (const char *)&s->fields[0].name,
                             (const char *)&s->fields[0].name_len, sizeof *s->fields,
                             sizeof *s->fields, n };
@@ -20763,9 +20993,19 @@ static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot 
     p->pos++;
     goto close;
   }
+  bool first_member = true;
   for (;;) {
     scr_json_ws(p);
-    if (p->pos >= p->len || p->s[p->pos] != '"') goto fail;
+    if (p->pos >= p->len || p->s[p->pos] != '"') {
+      /* V8: the first member may close the object; after a comma only a
+       * property name may follow (scr_json_object's messages). */
+      scr_json_throw_pos(p,
+                         first_member ? "Expected property name or '}'"
+                                      : "Expected double-quoted property name",
+                         p->pos);
+      goto fail;
+    }
+    first_member = false;
     /* Members usually arrive in declaration order: try the successor of
      * the previous match, directly against the text, before scanning. */
     size_t idx = n;
@@ -20809,7 +21049,10 @@ static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot 
       scr_str_release(decoded);
     }
     scr_json_ws(p);
-    if (p->pos >= p->len || p->s[p->pos] != ':') goto fail;
+    if (p->pos >= p->len || p->s[p->pos] != ':') {
+      scr_json_throw_pos(p, "Expected ':' after property name", p->pos);
+      goto fail;
+    }
     p->pos++;
     {
       const ScrJsonSchemaField *f = &s->fields[idx];
@@ -20817,21 +21060,31 @@ static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot 
       if (seen & bit) goto fail; /* duplicate: last-wins stays on the checked route */
       seen |= bit;
       guess = idx + 1;
-      if (!scr_jschema_field(p, f, rec)) goto fail;
+      ScrJsonPath field_path = { p->path, f->name, f->name_len, 0 };
+      p->path = &field_path;
+      bool field_ok = scr_jschema_field(p, f, rec);
+      p->path = field_path.parent;
+      if (!field_ok) goto fail;
     }
   separator:
     scr_json_ws(p);
-    if (p->pos >= p->len) goto fail;
+    if (p->pos >= p->len) {
+      scr_json_throw_pos(p, "Expected ',' or '}' after property value", p->pos);
+      goto fail;
+    }
     if (p->s[p->pos] == ',') {
       p->pos++;
       continue;
     }
-    if (p->s[p->pos] != '}') goto fail;
+    if (p->s[p->pos] != '}') {
+      scr_json_throw_pos(p, "Expected ',' or '}' after property value", p->pos);
+      goto fail;
+    }
     p->pos++;
     break;
   }
 close:
-  if (seen != all && !scr_jschema_absent(s, rec, all & ~seen)) goto fail;
+  if (seen != all && !scr_jschema_absent(p, s, rec, all & ~seen)) goto fail;
   out->ptr = rec;
   return true;
 fail:
@@ -20853,9 +21106,12 @@ static bool scr_jschema_array(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot *
    * which moves references in as scr_arr_push_ref does). */
   uint64_t run[32];
   size_t n = 0;
+  size_t elem_index = 0;
   for (;;) {
     ScrJsonSlot v;
-    if (!scr_jschema_member(p, elem, &v)) goto fail;
+    bool elem_ok = scr_jschema_member_at(p, elem, &v, elem_index);
+    if (!elem_ok) goto fail;
+    elem_index++;
     switch (elem->kind) {
     case SCR_JSCHEMA_F64: memcpy(&run[n++], &v.f, sizeof v.f); break;
     case SCR_JSCHEMA_BOOL: run[n++] = v.b ? 1 : 0; break;
@@ -20866,12 +21122,18 @@ static bool scr_jschema_array(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot *
       n = 0;
     }
     scr_json_ws(p);
-    if (p->pos >= p->len) goto fail;
+    if (p->pos >= p->len) {
+      scr_json_throw_pos(p, "Expected ',' or ']' after array element", p->pos);
+      goto fail;
+    }
     if (p->s[p->pos] == ',') {
       p->pos++;
       continue;
     }
-    if (p->s[p->pos] != ']') goto fail;
+    if (p->s[p->pos] != ']') {
+      scr_json_throw_pos(p, "Expected ',' or ']' after array element", p->pos);
+      goto fail;
+    }
     p->pos++;
     scr_arr_push_many(arr, n, run);
     out->ptr = arr;
@@ -20885,16 +21147,25 @@ fail:
 
 static bool scr_jschema_read(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot *out) {
   scr_json_ws(p);
-  if (p->pos >= p->len) return false;
+  if (p->pos >= p->len) {
+    scr_json_throw(p, "Unexpected end of JSON input");
+    return false;
+  }
   char c = p->s[p->pos];
   switch (s->kind) {
   case SCR_JSCHEMA_F64:
   case SCR_JSCHEMA_BOOL:
-  case SCR_JSCHEMA_STR:
-    return scr_jschema_scalar(p, s->kind, out);
+  case SCR_JSCHEMA_STR: {
+    bool ok = scr_jschema_scalar(p, s->kind, out);
+    if (!ok) scr_jschema_fail(p, s, scr_jschema_token_kind(p));
+    return ok;
+  }
   case SCR_JSCHEMA_REC:
   case SCR_JSCHEMA_ARR: {
-    if (c != (s->kind == SCR_JSCHEMA_REC ? '{' : '[')) return false;
+    if (c != (s->kind == SCR_JSCHEMA_REC ? '{' : '[')) {
+      scr_jschema_fail(p, s, scr_jschema_token_kind(p));
+      return false;
+    }
     if (++p->depth > SCR_JSON_MAX_DEPTH) return false;
     bool ok = s->kind == SCR_JSCHEMA_REC ? scr_jschema_record(p, s, out)
                                          : scr_jschema_array(p, s, out);
@@ -20902,23 +21173,54 @@ static bool scr_jschema_read(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot *o
     return ok;
   }
   case SCR_JSCHEMA_UNION:
-    return scr_jschema_union_value(p, s->uni, out);
+    return scr_jschema_union_value(p, s, out);
   }
   return false;
 }
 
-void *scr_json_parse_schema(const ScrStr *text, const ScrJsonSchema *schema) {
-  ScrJsonP p = { text->data, text->len, 0, 0, true };
+static void *scr_json_parse_schema_once(const ScrStr *text, const ScrJsonSchema *schema,
+                                        bool loud, bool defer_keyed, bool paths) {
+  ScrJsonP p = { .s = text->data, .len = text->len, .quiet = !loud,
+                 .defer_keyed = defer_keyed, .paths = paths };
+  scr_json_ws(&p);
+  if (p.pos >= p.len) {
+    scr_json_throw(&p, "Unexpected end of JSON input");
+    return NULL;
+  }
   ScrJsonSlot v;
   bool read = scr_jschema_read(&p, schema, &v);
   scr_json_shapes_free(&p); /* undeclared members parse as checked values */
-  if (!read) return NULL;
+  if (!read) return NULL;   /* a covered failure has thrown already */
   scr_json_ws(&p);
   if (p.pos < p.len) {
     scr_jschema_drop(schema, &v);
+    scr_json_throw_located(&p, "Unexpected non-whitespace character after JSON", "", p.pos);
     return NULL;
   }
   return v.ptr;
+}
+
+/* The first pass tracks no path (a successful parse never needs one). Its
+ * failure must be reported with the exact path, so a loud parse that
+ * declined without a pending exception re-parses once with path frames. */
+static void *scr_json_parse_schema_mode(const ScrStr *text, const ScrJsonSchema *schema,
+                                        bool loud, bool defer_keyed) {
+  void *v = scr_json_parse_schema_once(text, schema, loud, defer_keyed, false);
+  if (v != NULL || !loud || scr_exc_pending()) return v;
+  return scr_json_parse_schema_once(text, schema, loud, defer_keyed, true);
+}
+
+void *scr_json_parse_schema(const ScrStr *text, const ScrJsonSchema *schema) {
+  return scr_json_parse_schema_mode(text, schema, false, false);
+}
+
+void *scr_json_parse_schema_throwing(const ScrStr *text, const ScrJsonSchema *schema) {
+  /* Loud: the shared lexer helpers and the schema failures raise the exact
+   * SyntaxError/TypeError the checked-dynamic route reports, so the
+   * compiler can drop that route for the types this parser covers. A keyed
+   * failure in a source-keeping program may be superseded by a later
+   * duplicate key, so it is deferred to the checked route (defer_keyed). */
+  return scr_json_parse_schema_mode(text, schema, true, true);
 }
 
 /* ── Native JSON callback walks ──────────────────────────────────────

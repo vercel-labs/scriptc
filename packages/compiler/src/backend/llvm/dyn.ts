@@ -2995,8 +2995,12 @@ export class LlDyn {
       default:
         throw new InternalCompilerError(`llvm emitter bug: JSON schema of ${t.kind}`);
     }
+    // The checked cast's own name for this type (dynCheckHelper's `want`,
+    // dynDesc): the schema parser raises its exact failures with it
+    // (scr_json.h `name`).
+    const want = dynDesc(t, this.host.recordsById, this.host.unionsById);
     this.defs.push(
-      `@${name} = internal constant { ${S}, ${S}, ptr, ptr, ptr, ptr, ptr, ptr, ${S} } { ${body} }`,
+      `@${name} = internal constant { ${S}, ${S}, ptr, ptr, ptr, ptr, ptr, ptr, ${S}, ptr, ${S}, ${S} } { ${body}, ptr ${host.cstr(want)}, ${S} ${Buffer.byteLength(want, "utf8")}, ${S} 0 }`,
       ``,
     );
     this.host.journalBuilt?.();
@@ -3178,17 +3182,21 @@ export class LlDyn {
     this.host.journalAllocated?.(name, "dyn.jsonParseHelper", [t]);
     const schema = this.jsonSchema(t);
     const check = this.dynCheckHelper(t);
-    host.declare(`declare ptr @scr_json_parse_schema(ptr, ptr)`);
+    host.declare(`declare ptr @scr_json_parse_schema_throwing(ptr, ptr)`);
     host.declare(`declare ptr @scr_json_parse(ptr)`);
+    host.declare(`declare zeroext i1 @scr_exc_pending()`);
     host.declare(`declare void @scr_dyn_release(ptr)`);
     this.defs.push(
       `define internal ptr @${name}(ptr %text) ${FN_ATTRS} { ; JSON.parse as ${llvmCommentText(key)}`,
       `entry:`,
-      `  %fast = call ptr @scr_json_parse_schema(ptr %text, ptr @${schema})`,
+      `  %fast = call ptr @scr_json_parse_schema_throwing(ptr %text, ptr @${schema})`,
       `  %hit = icmp ne ptr %fast, null`,
-      `  br i1 %hit, label %done, label %slow`,
+      `  br i1 %hit, label %done, label %threw`,
       `done:`,
       `  ret ptr %fast`,
+      `threw:`,
+      `  %pending = call zeroext i1 @scr_exc_pending()`,
+      `  br i1 %pending, label %fail, label %slow`,
       `slow:`,
       `  %d = call ptr @scr_json_parse(ptr %text)`,
       `  %bad = icmp eq ptr %d, null`,

@@ -360,7 +360,10 @@ export function emitSerializationExpr(
         compact = host.own({ name: t, type: e.type });
         host.emitPendingCheck();
       } else {
-        const helper = host.walkers.jsonWriteHelper(e.value.type);
+        const helper = host.walkers.jsonWriteHelper(
+          e.value.type,
+          !host.jsonValueHasSource(e.value),
+        );
         host.declare(`declare void @scr_jb_init(ptr)`);
         host.declare(`declare ptr @scr_jb_finish(ptr)`);
         const buf = B.slot();

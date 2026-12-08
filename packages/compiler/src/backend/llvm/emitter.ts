@@ -453,6 +453,11 @@ import { LlvmUnsupportedError, anchorRefusal } from "./unsupported.js";
 import { singleOwnerErrors } from "./single-owner.js";
 import { LlWalkers } from "./walkers.js";
 import {
+  computeJsonSourceTaint,
+  exprHasSource,
+  type JsonSourceTaint,
+} from "../../ir/json-sources.js";
+import {
   isObjectArm,
   isPayloadTag,
   NULLABLE_ABSENT,
@@ -2321,6 +2326,19 @@ export class LlEmitter {
   readonly cloneReferences: CloneReferences | undefined;
   /** The IR function being emitted. */
   currentFunctionName = "";
+  /** Memoized may-provenance of kept record sources (json-sources.ts). */
+  private jsonSourceTaint: JsonSourceTaint | null = null;
+
+  /** Whether `value` can hold a record that kept an undeclared-key source:
+   * false lets JSON.stringify use the source-free writer, which never
+   * consults the kept-source table (and so links none of its dyn walker). */
+  jsonValueHasSource(value: IrExpr): boolean {
+    this.jsonSourceTaint ??= computeJsonSourceTaint(this.mod);
+    return (
+      this.jsonSourceTaint.hasSourcedStore ||
+      exprHasSource(value, this.currentFunctionName, this.jsonSourceTaint)
+    );
+  }
   /** The source file of the IR function being emitted (its IC file). */
   currentFunctionFile = "";
 

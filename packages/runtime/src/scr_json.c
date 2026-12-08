@@ -1514,6 +1514,24 @@ ScrDyn *scr_dyn_slot_exchange(ScrDyn *object, size_t i, ScrDyn *value) {
   return scr_dyn_slot_move(old);
 }
 
+struct ScrDynObjectIndex;
+
+/* Layout mode keeps its traced-slot snapshot in slots_traced while the slots
+ * fit one size_t word. A wider layout (up to SCR_LAYOUT_MAX_KEYS) stores the
+ * bitmap in v.obj.index, which dictionary mode owns as its hash index; the
+ * two modes never coexist, so the field needs no tag. NULL means no slot
+ * holds a value the collector traced. */
+#define SCR_DYN_INLINE_TRACED (8 * sizeof(size_t))
+static inline size_t *scr_dyn_layout_trace_bits(const ScrDyn *d) {
+  return d->v.obj.len > SCR_DYN_INLINE_TRACED ? (size_t *)d->v.obj.index : NULL;
+}
+static inline bool scr_dyn_layout_slot_traced(const ScrDyn *d, size_t i) {
+  if (i < SCR_DYN_INLINE_TRACED) return ((d->v.obj.slots_traced >> i) & 1) != 0;
+  const size_t *bits = scr_dyn_layout_trace_bits(d);
+  return bits != NULL &&
+         ((bits[i / SCR_DYN_INLINE_TRACED] >> (i % SCR_DYN_INLINE_TRACED)) & 1) != 0;
+}
+
 #define SCR_DYN_OBJECT_INDEX_MIN 32
 
 /* Layout mode → dictionary mode: the same properties in the same order,
@@ -1535,10 +1553,14 @@ void scr_dyn_to_dictionary(ScrDyn *object) {
     e->key = k->key;
     e->key_len = k->len;
     e->value = scr_dyn_slot_move(slots[i]);
-    e->value_traced = (traced >> i) & 1;
+    e->value_traced = i < SCR_DYN_INLINE_TRACED
+        ? ((traced >> i) & 1)
+        : scr_dyn_layout_slot_traced(object, i);
     e->writable = e->enumerable = e->configurable = true;
   }
   scr_mem_free(slots);
+  scr_mem_free(object->v.obj.index);
+  object->v.obj.index = NULL;
   object->v.obj.entries = entries;
   object->v.obj.cap = cap;
   object->v.obj.layout = NULL;
@@ -1593,6 +1615,13 @@ static SCR_TL size_t scr_dyn_free_count;
  * life). Leaves the node empty, in layout mode's representation. */
 static void scr_dyn_obj_drop_keys(ScrDyn *d, bool keep_slots) {
   if (d->v.obj.layout) {
+    /* The traced snapshot is a scr_mem_calloc block (the slot buffer is
+     * scr_mem_alloc): release both through the allocator that made them. A
+     * pooled node keeps its slot buffer for its next life (scr_dyn_alloc
+     * reuses cap/slots), so do not clear the pointer here. */
+    scr_mem_free(d->v.obj.index);
+    d->v.obj.index = NULL;
+    d->v.obj.slots_traced = 0;
     if (keep_slots) return;
     scr_mem_free(d->v.obj.slots);
   } else {
@@ -1634,12 +1663,28 @@ void scr_dyn_trace_v(void *ptr, ScrTraceVisit visit, void *ctx) {
   case SCR_DYN_OBJ:
     if (d->v.obj.layout) {
       size_t traced = 0;
+      size_t *wide = NULL;
+      if (d->v.obj.len > SCR_DYN_INLINE_TRACED) {
+        /* A stale snapshot from an earlier collection cannot be reused:
+         * the set of traced slots is recomputed from the current slots. */
+        scr_mem_free(d->v.obj.index);
+        d->v.obj.index = NULL;
+      }
       for (size_t i = 0; i < d->v.obj.len; i++) {
         void *word = d->v.obj.slots[i];
         if (!scr_jsval_is_cell(word)) continue;
         ScrDyn *value = (ScrDyn *)scr_jsval_cell(word);
         if (!scr_dyn_member_is_traced(value)) continue;
-        traced |= (size_t)1 << i;
+        if (i < SCR_DYN_INLINE_TRACED) traced |= (size_t)1 << i;
+        else {
+          if (wide == NULL) {
+            size_t words = (d->v.obj.len + SCR_DYN_INLINE_TRACED - 1) / SCR_DYN_INLINE_TRACED;
+            wide = scr_mem_calloc(words * sizeof *wide);
+            if (!wide) scr_json_oom();
+            d->v.obj.index = (struct ScrDynObjectIndex *)wide;
+          }
+          wide[i / SCR_DYN_INLINE_TRACED] |= (size_t)1 << (i % SCR_DYN_INLINE_TRACED);
+        }
         visit(value, ctx);
       }
       d->v.obj.slots_traced = traced;
@@ -2058,6 +2103,7 @@ static ScrDyn *scr_dyn_alloc(ScrDynKind kind) {
       d->v.obj.class_name = NULL; /* a released class prototype's name */
       d->v.obj.layout = &scr_layout_empty;
       d->v.obj.slots_traced = 0;
+      d->v.obj.index = NULL;
       d->v.obj.source_identity = NULL;
       d->v.obj.source_access = NULL;
     } else if (kind != SCR_DYN_NUM && kind != SCR_DYN_STR) {
@@ -2418,10 +2464,16 @@ static void scr_dyn_dispose(ScrDyn *d, bool collected) {
     if (d->v.obj.layout) {
       size_t traced = collected ? d->v.obj.slots_traced : 0;
       for (size_t i = 0; i < d->v.obj.len; i++) {
-        if ((traced >> i) & 1) continue;
+        bool skip = collected &&
+            (i < SCR_DYN_INLINE_TRACED ? ((traced >> i) & 1) != 0
+                                       : scr_dyn_layout_slot_traced(d, i));
+        if (skip) continue;
         void *word = d->v.obj.slots[i];
         if (scr_jsval_is_cell(word)) scr_dyn_release_child((ScrDyn *)scr_jsval_cell(word));
       }
+      scr_mem_free(d->v.obj.index);
+      d->v.obj.index = NULL;
+      d->v.obj.slots_traced = 0;
       d->v.obj.len = 0;
     } else for (size_t i = 0; i < d->v.obj.len; i++) {
       ScrDyn *value = d->v.obj.entries[i].value;

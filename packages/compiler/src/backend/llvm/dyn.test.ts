@@ -375,3 +375,57 @@ test("a conversion to a class without ancestors tests only the class and its sub
   for (const className of ["Root", "Sub", "Tip", "Side"])
     expect(root).toContain(`@scr_dyn_typed_ref_is(ptr %d, ptr ${classKey(llvm, className)},`);
 });
+
+test("the nullish-property TypeError message bails on a concat's RangeError", () => {
+  const loc = { file: "dyn-key-get.ts", start: 0, end: 0 };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [
+      {
+        name: "main",
+        params: [{ localId: "d", name: "d", type: DYN }],
+        returnType: VOID,
+        locals: [
+          { id: "d", name: "d", type: DYN, mutable: false },
+          { id: "k", name: "k", type: STRING, mutable: false },
+          { id: "r", name: "r", type: DYN, mutable: true },
+        ],
+        loc,
+        body: [
+          {
+            kind: "varDecl",
+            localId: "k",
+            init: { kind: "strLit", value: "x", type: STRING, loc },
+            loc,
+          },
+          {
+            kind: "assign",
+            localId: "r",
+            value: {
+              kind: "dynKeyGet",
+              value: { kind: "varRef", localId: "d", type: DYN, loc },
+              key: { kind: "varRef", localId: "k", type: STRING, loc },
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+        ],
+      },
+    ],
+  };
+  const ir = emitLlvmModule(mod);
+  const helper = /^define internal ptr @sc_dyn_key_get[^]*?\n}/m.exec(ir)?.[0] ?? "";
+  expect(ir).toContain("Cannot read properties of undefined (reading '");
+  // Each concat's result leaves before the next helper runs: on a pending
+  // RangeError the message build stops instead of throwing over it.
+  expect(helper).toMatch(
+    /kg\.msg\.u\d+:\n {2}call void @scr_str_release\(ptr %t\d+\)\n {2}ret ptr null/,
+  );
+  expect(helper).toMatch(
+    /kg\.msg2\.u\d+:\n {2}call void @scr_str_release\(ptr %t\d+\)\n {2}ret ptr null/,
+  );
+  expect(helper.indexOf("kg.msg.u")).toBeLessThan(helper.indexOf("@scr_throw_error"));
+});

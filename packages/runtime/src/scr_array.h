@@ -879,16 +879,19 @@ bool scr_arr_includes_ref(ScrArr *a, void *v);
 /* join(sep): elements stringified exactly like JS String(x) — numbers via
  * scr_f64_to_str (shortest roundtrip), booleans "true"/"false", strings
  * verbatim — with sep between. f64/bool/str element kinds only (the
- * compiler rejects the rest). Borrows both args; returns +1. */
+ * compiler rejects the rest). Borrows both args; returns +1. A result past
+ * SCR_STR_MAX_CAP raises Node's catchable RangeError. */
 ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep);
 /* join(sep) where the compiler knows the elements are strings
  * (scr_arr_join_str.c, an optional unit): a hole-free string array is sized
  * and copied in two passes, and every other array goes to scr_arr_join.
- * Borrows both args; returns +1. */
+ * Borrows both args; returns +1; a result past SCR_STR_MAX_CAP raises the
+ * catchable RangeError. */
 ScrStr *scr_arr_join_str(ScrArr *a, ScrStr *sep);
 /* String.raw over the raw literals and pre-stringified substitutions
  * (both SCR_ELEM_STR): the spec's interleave — extra substitutions drop,
- * missing ones skip. Borrows both; +1 result; never throws. */
+ * missing ones skip. Borrows both; +1 result; a result past
+ * SCR_STR_MAX_CAP raises the catchable RangeError. */
 ScrStr *scr_str_raw(ScrArr *raw, ScrArr *subs);
 
 /* Marks an element kind whose arrays the program can give a prototype: such

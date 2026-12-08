@@ -244,6 +244,7 @@ import { OptionalArrayReads, type LocalArrayRead } from "./local-array-reads.js"
 import { borrowsCheckedNarrow, CheckedNarrows } from "./checked-narrows.js";
 import {
   emitDenseArraySet,
+  emitDenseSlotRestore,
   emitDenseSlotUnlink,
   SCR_ELEM_I32,
   type ArrayAccess,
@@ -8918,10 +8919,13 @@ export class LlEmitter {
   /**
    * Lower `recv.f = recv.f + suffix` on a plain string field like
    * emitStringSelfConcatAssign does for locals. The field's old value is
-   * snapshotted (+1) and the suffix evaluated in JavaScript order; then the
-   * field unlinks and releases its CURRENT value, so the snapshot is unique
-   * unless a real alias exists and the concat appends in place instead of
-   * copying the whole string on every append. Returns false (emitting
+   * snapshotted (+1) and the suffix evaluated in JavaScript order; then,
+   * while the field still holds the snapshot, it unlinks and releases that
+   * value, so the snapshot is unique unless a real alias exists and the
+   * concat appends in place instead of copying the whole string on every
+   * append. A suffix that rebound the field keeps its own value. A failed
+   * concat (the catchable "Invalid string length" RangeError) restores the
+   * field to the value the right-hand side started with. Returns false (emitting
    * nothing) for every other store.
    */
   emitFieldSelfConcat(s: Extract<IrStmt, { kind: "fieldSet" | "recordSet" }>): boolean {
@@ -8953,14 +8957,27 @@ export class LlEmitter {
       s.kind === "fieldSet"
         ? this.classFieldPtr(obj.name, s.className, s.field)
         : this.recordFieldPtr(obj.name, s.shapeId, s.field);
-    // Unlink, then release: nothing between here and the store below can
-    // run user code or observe the field (the concat only traps on OOM).
-    // Only an owned snapshot may survive the field's release.
+    // Unlink, then release, so the snapshot is the value's only reference
+    // and the concat can append in place — but only while the field still
+    // holds the snapshot. A suffix that rebound the field wrote a value of
+    // its own, which the failed assignment must leave in place (and the
+    // successful one releases through replaceField below).
     const owned = this.ownsSnapshot(snapshot.name);
     if (owned) {
       const old = this.loadField(ptr, fieldType, false);
+      const same = B.tmp();
+      B.line(`${same} = icmp eq ptr ${old}, ${snapshot.name}`);
+      const unlink = B.newLabel("self.field.unlink"),
+        kept = B.newLabel("self.field.kept"),
+        joined = B.newLabel("self.field.joined");
+      B.condBr(same, unlink, kept);
+      B.startBlock(unlink);
       this.storeField(ptr, fieldType, "null", false);
       this.releaseHeap(old, fieldType);
+      B.br(joined);
+      B.startBlock(kept);
+      B.br(joined);
+      B.startBlock(joined);
     }
     let raw: string;
     if (right === null) {
@@ -8970,9 +8987,34 @@ export class LlEmitter {
       raw = B.tmp();
       B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
     }
-    // The +1 result moves straight into the (now empty) field.
-    if (owned) this.storeField(ptr, fieldType, raw, false);
-    else this.replaceField(ptr, fieldType, false, this.own({ name: raw, type: fieldType }));
+    // The builder can leave the catchable "Invalid string length"
+    // RangeError pending. The unlink above released the field's own
+    // reference; the snapshot still holds the value, and a failed concat
+    // puts it back into the field (JavaScript's assignment never happens on
+    // a throw), so a catch — or any other reader of the object — observes
+    // the field's pre-assignment value.
+    const result = this.own({ name: raw, type: fieldType });
+    this.emitPendingCheck(undefined, false, undefined, () => {
+      if (!owned) return; // no unlink ran: the field kept its value
+      // The unlink left null in the field. Restore the field's own value
+      // only while it is still there: a suffix that wrote the field left
+      // its value, and the throw means no store overwrote it.
+      const current = this.loadField(ptr, fieldType, false);
+      const marker = B.tmp();
+      B.line(`${marker} = icmp eq ptr ${current}, null`);
+      const put = B.newLabel("self.field.restore"),
+        done = B.newLabel("self.field.restored");
+      B.condBr(marker, put, done);
+      B.startBlock(put);
+      const keep = this.retainHeap(snapshot.name, fieldType);
+      this.storeField(ptr, fieldType, keep, false);
+      B.br(done);
+      B.startBlock(done);
+    });
+    // The +1 result moves into the field. The field is empty when the unlink
+    // ran and holds the suffix's own value when it rebound the destination;
+    // replaceField moves the result in and releases whichever value is there.
+    this.replaceField(ptr, fieldType, false, result);
     return true;
   }
 
@@ -8989,7 +9031,9 @@ export class LlEmitter {
    * of `a[i] += suffix`): the old element is snapshotted (+1) and the
    * suffix evaluated in JavaScript order; then, when the slot still holds
    * the snapshot, the array lets go of it (emitDenseSlotUnlink) so the
-   * concat can append in place, and the result is stored as usual.
+   * concat can append in place, and the result is stored as usual. A failed
+   * concat (the catchable "Invalid string length" RangeError) restores the
+   * element the unlink let go of.
    */
   emitArraySelfConcat(s: Extract<IrStmt, { kind: "arraySet" }>): boolean {
     const value = s.value;
@@ -9015,16 +9059,15 @@ export class LlEmitter {
     const inputs = mixed ? emitConcatInputs(this, parts) : [];
     const right = mixed ? null : this.emitExpr(value.right);
     this.emitPublishedArrayGuard(arr.name, s.arr.type, 0, idx.name);
-    if (this.ownsSnapshot(snapshot.name))
-      emitDenseSlotUnlink(
-        this,
-        arr.name,
-        idx,
-        s.index,
-        snapshot.name,
-        this.internLiteral(""),
-        elem,
-      );
+    const unlinked = this.ownsSnapshot(snapshot.name);
+    const placeholder = this.internLiteral("");
+    let swapped: string | null = null;
+    if (unlinked) {
+      swapped = B.slot();
+      B.entryAllocas.push(`${swapped} = alloca i1 ; dense self-append unlinked its element`);
+      B.line(`store i1 false, ptr ${swapped}`);
+      emitDenseSlotUnlink(this, arr.name, idx, s.index, snapshot.name, placeholder, elem, swapped);
+    }
     let raw: string;
     if (right === null) {
       raw = emitMixedConcat(this, snapshot.name, inputs);
@@ -9033,7 +9076,28 @@ export class LlEmitter {
       raw = B.tmp();
       B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
     }
-    emitDenseArraySet(this, arr.name, idx, s.index, "ref", elem, raw);
+    // A too-long result leaves the catchable RangeError pending. When the
+    // unlink's swap ran, the slot holds the placeholder and the snapshot has
+    // the only reference to the element; the cold path puts the element back.
+    // The flag records the swap itself, so a suffix that wrote the interned
+    // "" to a formerly nonempty slot (same bytes, same pointer) is not
+    // mistaken for the placeholder: that suffix never swapped, and its value
+    // stays as JavaScript's post-right-hand-side state.
+    const result = this.own({ name: raw, type: elem });
+    this.emitPendingCheck(undefined, false, undefined, () => {
+      if (!unlinked) return; // the slot kept its element
+      const ran = B.tmp();
+      B.line(`${ran} = load i1, ptr ${swapped}`);
+      const restore = B.newLabel("arr.self.restore"),
+        done = B.newLabel("arr.self.restored");
+      B.condBr(ran, restore, done);
+      B.startBlock(restore);
+      emitDenseSlotRestore(this, arr.name, idx, s.index, placeholder, snapshot.name, elem);
+      B.br(done);
+      B.startBlock(done);
+    });
+    this.toFrame(result);
+    emitDenseArraySet(this, arr.name, idx, s.index, "ref", elem, result.name);
     return true;
   }
 
@@ -9041,7 +9105,9 @@ export class LlEmitter {
    * local (an unboxed binding is only reachable through this function's own
    * expressions): reading the binding after the suffix gives the value the
    * left side had, so it moves into a consuming concat, and the result takes
-   * its place. Null when the general snapshot path is needed. */
+   * its place. A failed concat (the catchable "Invalid string length"
+   * RangeError) hands the moved value back and the binding keeps it. Null
+   * when the general snapshot path is needed. */
   emitMovedSelfConcat(
     localId: string,
     left: IrExpr,
@@ -9071,6 +9137,12 @@ export class LlEmitter {
     const B = this.B;
     const head = B.tmp();
     B.line(`${head} = load ptr, ptr ${b.slot}`);
+    // The consuming concat takes the binding's reference. Clear the slot
+    // first so an unwind after a too-long result cannot release the moved
+    // string twice: on failure the concat answers it untouched (the
+    // RangeError pending) and the cold path below puts it back, so the
+    // binding keeps the value the right-hand side started with.
+    B.line(`store ptr null, ptr ${b.slot}`);
     let raw: string;
     if (charCode !== null) {
       this.declare(`declare ptr @scr_str_concat_move_char_code(ptr, double)`);
@@ -9085,8 +9157,16 @@ export class LlEmitter {
       raw = B.tmp();
       B.line(`${raw} = call ptr @scr_str_concat_move(ptr ${head}, ptr ${right.name})`);
     }
-    B.line(`store ptr ${raw}, ptr ${b.slot}`);
-    return { name: raw, type: left.type }; // moved into the binding
+    // On success `raw` is a fresh +1; on failure it is the binding's own
+    // value, handed back with its reference unchanged.
+    const result: LlValue = { name: raw, type: left.type };
+    this.emitPendingCheck(undefined, false, undefined, () => {
+      B.line(`store ptr ${result.name}, ptr ${b.slot}`);
+    });
+    this.own(result);
+    this.toFrame(result);
+    B.line(`store ptr ${result.name}, ptr ${b.slot}`);
+    return result; // moved into the binding
   }
 
   emitContainerExpr(

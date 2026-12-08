@@ -3596,8 +3596,14 @@ export function emitSpeculativeWrite(
 /**
  * Lower canonical `target = target + suffix` after evaluating the old
  * left side and suffix in JavaScript order.  The snapshot stays owned by
- * the statement frame while the destination relinquishes its CURRENT
- * value, making the snapshot unique unless a real observable alias exists.
+ * the statement frame while the destination relinquishes its CURRENT value
+ * — but only when the suffix left that value equal to the snapshot — making
+ * the snapshot unique unless a real observable alias exists. A suffix that
+ * rebound the destination keeps its own value. The concatenation can raise
+ * the catchable "Invalid string length" RangeError; the assignment then
+ * never happens, so the destination is restored to its
+ * post-right-hand-side, pre-assignment value before the
+ * unwind (a catch, or another caller of the object, observes it unchanged).
  */
 export function emitStringSelfConcatAssign(
   emitter: LlEmitter,
@@ -3621,17 +3627,45 @@ export function emitStringSelfConcatAssign(
   const right = mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix])[0]!;
   const b = emitter.binding(localId);
   const B = emitter.B;
+  // Unlink the destination only while it still holds the snapshot. A suffix
+  // that rebound it wrote a value of its own; JavaScript never overwrites
+  // that value with the pre-suffix one, and the successful store below
+  // releases it instead.
+  const unlink = B.newLabel("self.unlink");
+  const kept = B.newLabel("self.kept");
+  const joined = B.newLabel("self.joined");
+  let same: string;
   if (b.kind === "boxed") {
+    const box = emitter.loadBox(b.slot);
+    const payload = B.tmp();
+    B.line(`${payload} = load ptr, ptr ${emitter.boxSlot(box)}`);
+    same = B.tmp();
+    B.line(`${same} = icmp eq ptr ${payload}, ${snapshot.name}`);
+    B.condBr(same, unlink, kept);
+    B.startBlock(unlink);
     // set_ref(NULL) unlinks then releases the binding's post-suffix value.
-    emitter.boxSet(emitter.loadBox(b.slot), b.type, "null");
+    emitter.boxSet(box, b.type, "null");
+    B.br(joined);
+    B.startBlock(kept);
+    B.br(joined);
+    B.startBlock(joined);
   } else {
     const old = B.tmp();
     B.line(`${old} = load ptr, ptr ${b.slot}`);
+    same = B.tmp();
+    B.line(`${same} = icmp eq ptr ${old}, ${snapshot.name}`);
+    B.condBr(same, unlink, kept);
+    B.startBlock(unlink);
     B.line(`store ptr null, ptr ${b.slot}`);
     if (b.kind === "global") emitter.releaseHeap(old, b.type);
     else emitter.releaseFrame(old, b.type);
+    B.br(joined);
+    B.startBlock(kept);
+    B.br(joined);
+    B.startBlock(joined);
   }
   let raw: string;
+  let result: LlValue | null = null;
   if (charCode !== null) {
     // The snapshot moves into the consuming character append.
     emitter.toFrame(snapshot);
@@ -3642,12 +3676,93 @@ export function emitStringSelfConcatAssign(
     );
   } else if (right === null) {
     raw = emitMixedConcat(emitter, snapshot.name, inputs);
+    result = emitter.own({ name: raw, type: left.type });
   } else {
     emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
     raw = B.tmp();
     B.line(`${raw} = call ptr @scr_str_concat(ptr ${snapshot.name}, ptr ${right.name})`);
+    result = emitter.own({ name: raw, type: left.type });
   }
-  const result = emitter.own({ name: raw, type: left.type });
+  // A borrowing concat returns a fresh +1, and it can alias the snapshot
+  // when it appended in place. It joins the frame before the pending test,
+  // as the field and array paths do: a worker build's termination request
+  // takes the unwind edge after a successful concat, and the unwind has to
+  // release the reference that concat returned. (The consuming character
+  // append owns nothing: the cold path above hands its argument back.)
+  // The concatenation can pass SCR_STR_MAX_CAP and leave the catchable
+  // RangeError pending, and the destination was unlinked above. A throw
+  // must leave it holding the value it had when the assignment would have
+  // happened (the assignment itself never does), so the unwind path puts
+  // that value back before the frame releases it: the consuming append
+  // hands its argument back untouched, and the borrowing ones leave the
+  // snapshot alive, so the destination takes a reference of its own.
+  const toDestination = (value: string): void => {
+    if (b.kind === "boxed") emitter.boxSet(emitter.loadBox(b.slot), b.type, value);
+    else B.line(`store ptr ${value}, ptr ${b.slot}`);
+  };
+  // The unlink left null in the destination (a box's payload for a boxed
+  // binding). A suffix that rebound it left its own value instead, and the
+  // throw means no store overwrites that: restore only while the null is
+  // still there.
+  const whileUnlinked = (restore: () => void, otherwise?: () => void): void => {
+    const current = B.tmp();
+    if (b.kind === "boxed")
+      B.line(`${current} = load ptr, ptr ${emitter.boxSlot(emitter.loadBox(b.slot))}`);
+    else B.line(`${current} = load ptr, ptr ${b.slot}`);
+    const marker = B.tmp();
+    B.line(`${marker} = icmp eq ptr ${current}, null`);
+    const put = B.newLabel("self.restore"),
+      skip = B.newLabel("self.rebound"),
+      done = B.newLabel("self.restored");
+    B.condBr(marker, put, skip);
+    B.startBlock(put);
+    restore();
+    B.br(done);
+    B.startBlock(skip);
+    otherwise?.();
+    B.br(done);
+    B.startBlock(done);
+  };
+  if (charCode !== null) {
+    // `raw` came back with the call (nothing owns it): the destination
+    // takes that reference, so the result joins the frame only on the
+    // success path below. A rebound destination keeps its value, and the
+    // reference that came back is released here.
+    emitter.emitPendingCheck(undefined, false, undefined, () =>
+      whileUnlinked(
+        () => toDestination(raw),
+        () => emitter.releaseHeap(raw, left.type),
+      ),
+    );
+  } else {
+    emitter.emitPendingCheck(undefined, false, undefined, () =>
+      whileUnlinked(() => {
+        const keep =
+          b.kind === "global"
+            ? emitter.retainHeap(snapshot.name, snapshot.type)
+            : emitter.retainFrame(snapshot.name, snapshot.type);
+        toDestination(keep);
+      }),
+    );
+  }
+  // A suffix that rebound the destination left its own value there. The
+  // store below overwrites it, so the plain slots release it here first (a
+  // box's set releases the value it replaces).
+  if (b.kind !== "boxed") {
+    const keep = B.newLabel("self.rebound.kept");
+    const release = B.newLabel("self.rebound.release");
+    B.condBr(same, keep, release);
+    B.startBlock(release);
+    const stale = B.tmp();
+    B.line(`${stale} = load ptr, ptr ${b.slot}`);
+    if (b.kind === "global") emitter.releaseHeap(stale, b.type);
+    else emitter.releaseFrame(stale, b.type);
+    B.br(keep);
+    B.startBlock(keep);
+  }
+  // The consuming character append answered with the destination's
+  // reference: it joins the frame here, on the success path only.
+  if (result === null) result = emitter.own({ name: raw, type: left.type });
   if (retainForYield) {
     const stored =
       b.kind === "local"

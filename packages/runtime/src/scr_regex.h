@@ -82,7 +82,8 @@ double scr_regex_search(ScrStr *s, ScrRegex *re);
 ScrStr *scr_regex_source(ScrRegex *re);       /* +1 */
 ScrStr *scr_regex_flags(ScrRegex *re);        /* +1 */
 ScrStr *scr_regex_to_string(ScrRegex *re);    /* +1 */
-/* replace: first match without /g, every match with it. */
+/* replace: first match without /g, every match with it. A result past
+ * SCR_STR_MAX_CAP raises Node's catchable RangeError. */
 ScrStr *scr_regex_replace(ScrStr *s, ScrRegex *re, ScrStr *rep);
 /* The output of a build-time replacer (regex-matchers.ts): the replacer
  * appends each gap and the replacement at data[len] after reserving room,
@@ -93,9 +94,17 @@ typedef struct {
   int64_t next;
   char *data; /* at offset 24 on every target */
   ScrStr *str;
+  /* A result past SCR_STR_MAX_CAP: the generated replacer stopped before
+   * copying the piece that would not fit, and the caller raises the
+   * catchable RangeError and drops the result. */
+  bool lost;
 } ScrReReplaceOut;
-/* Grows o->str so that `need` more bytes fit at o->data[o->len]. */
-void scr_re_replace_out_reserve(ScrReReplaceOut *o, int64_t need);
+/* Grows o->str so that `need` ACTUAL result bytes fit at o->data[o->len]
+ * (the generated copy's workspace is capacity, not result width). Answers
+ * false, with the catchable RangeError pending, when the result would pass
+ * SCR_STR_MAX_CAP: the generated replacer then bails before copying, and
+ * the caller drops the result. Once lost, every later call answers false. */
+bool scr_re_replace_out_reserve(ScrReReplaceOut *o, int64_t need);
 /* A global substitution with a literal ASCII replacement, through the
  * replacer built for that pattern and replacement. Borrows all. */
 ScrStr *scr_regex_replace_with(ScrStr *s, ScrRegex *re, ScrStr *rep,

@@ -1,7 +1,12 @@
 /* Cheap whole-module may-throw analysis (see computeMayThrow). Pure function
  * of the IR module; the emitter consults the result to place unwind checks. */
 import type { IrExpr, IrStmt, IrModule, IrType, SrcLoc } from "../ir/ir.js";
-import { isFfiCallbackParam, MAY_THROW_ARR_METHODS, MAY_THROW_BYTES_METHODS } from "../ir/ir.js";
+import {
+  isFfiCallbackParam,
+  isUnitType,
+  MAY_THROW_ARR_METHODS,
+  MAY_THROW_BYTES_METHODS,
+} from "../ir/ir.js";
 import { MAY_THROW_LIB_FNS } from "../ir/builtin-effects.js";
 import { everyExprChild, everyStmtChild } from "../ir/traverse.js";
 import { eachNodeOfKinds, type IrNodeIndex } from "../ir/node-index.js";
@@ -96,6 +101,25 @@ export function computeMayThrow(
   // The declarations by id, built at the first conversion that asks.
   let recordsById: Map<string, NonNullable<IrModule["records"]>[number]> | null = null;
   let unionsById: Map<string, NonNullable<IrModule["unions"]>[number]> | null = null;
+  // Whether `type` is a Map key or Set element stored as a string key:
+  // one string arm beside one or two unit arms of a non-library program
+  // (string-union-keys.ts). Encoding such a key prepends an escape byte
+  // with a concatenation, which can raise the catchable RangeError, so the
+  // operations that encode one may throw.
+  const stringKeyStored = (type: IrType): boolean => {
+    if (mod.lib !== undefined || type.kind !== "union") return false;
+    unionsById ??= new Map((mod.unions ?? []).map((union) => [union.id, union]));
+    const def = unionsById.get(type.unionId);
+    if (def === undefined) return false;
+    let strings = 0;
+    let units = 0;
+    for (const arm of def.arms) {
+      if (arm.kind === "string") strings++;
+      else if (isUnitType(arm)) units++;
+      else return false;
+    }
+    return strings === 1 && units >= 1 && units <= 2;
+  };
   const holdsFunctionKnown = new Map<string, boolean>();
   const holdsFunction = (root: IrType): boolean => {
     const expanded = new Set<string>();
@@ -247,8 +271,28 @@ export function computeMayThrow(
             receiver.kind === "map"
               ? receiver.key.kind === "dyn" && receiver.value.kind === "dyn"
               : receiver.kind === "set" && receiver.elem.kind === "dyn";
-          if (generic && ["get", "set", "add", "has", "delete"].includes(rec.method))
+          const key =
+            receiver.kind === "map" ? receiver.key : receiver.kind === "set" ? receiver.elem : null;
+          // The methods that encode their key: a string-key union's escape
+          // prepends a byte with a concat, which can raise the catchable
+          // RangeError.
+          const encodesKey =
+            key !== null &&
+            stringKeyStored(key) &&
+            ["get", "set", "add", "has", "delete"].includes(rec.method);
+          if (
+            (generic && ["get", "set", "add", "has", "delete"].includes(rec.method)) ||
+            encodesKey
+          )
             f.throws = true;
+          break;
+        }
+        case "mapNew":
+        case "setNew": {
+          // A seeded construction encodes each key/element it adds.
+          const t = rec.type;
+          const key = t.kind === "map" ? t.key : t.kind === "set" ? t.elem : null;
+          if (rec.seed !== undefined && key !== null && stringKeyStored(key)) f.throws = true;
           break;
         }
         case "fieldIncDec":
@@ -335,12 +379,23 @@ export function computeMayThrow(
         case "jsonStringify": {
           // Composite roots can throw: dyn (a runtime handle inside the
           // dyn), and record/array/union roots whose types are recursive
-          // (the circular-structure TypeError). Kind-level conservatism —
-          // the emitters place the pending check only for cycle-capable
-          // types, and a never-taken caller-side check costs one flag
-          // read.
+          // (the circular-structure TypeError). A string root, or any
+          // composite one, can also pass SCR_STR_MAX_CAP (the catchable
+          // "Invalid string length" RangeError): an indexed record's
+          // serialized key bytes and entry count are unbounded even when
+          // every value is a bounded leaf. Kind-level conservatism — the
+          // emitters place the pending check only for the types that can
+          // pass the cap, and a caller-side check for a bounded root costs
+          // one flag read.
           const vt = rec.value.type.kind;
-          if (vt === "dyn" || vt === "record" || vt === "array" || vt === "union") f.throws = true;
+          if (
+            vt === "dyn" ||
+            vt === "record" ||
+            vt === "array" ||
+            vt === "union" ||
+            vt === "string"
+          )
+            f.throws = true;
           break;
         }
         case "toString":
@@ -388,6 +443,11 @@ export function computeMayThrow(
         case "arraySetLength":
           f.throws = true;
           break;
+        case "strConcat":
+          // Every runtime concatenation can pass SCR_STR_MAX_CAP and leave
+          // Node's catchable "Invalid string length" RangeError pending.
+          f.throws = true;
+          break;
         case "strIntrinsic":
           // normalize and repeat validate their form/count; padStart and
           // padEnd throw Node's RangeError for a target past the maximum
@@ -402,8 +462,10 @@ export function computeMayThrow(
           break;
         case "regexIntrinsic":
           // Keep the conservative exception check for these operations;
-          // replaceAll and matchAll without /g throw Node's TypeError.
+          // replace/replaceAll can pass the maximum string length, and
+          // matchAll/replaceAll without /g throw Node's TypeError.
           if (
+            rec.method === "replace" ||
             rec.method === "replaceAll" ||
             rec.method === "split" ||
             rec.method === "matchAll" ||
@@ -804,6 +866,9 @@ function describeThrowingNode(rec: IrExpr | IrStmt): string {
     case "mapIntrinsic":
     case "setIntrinsic":
       return `${rec.kind} ${rec.method}`;
+    case "mapNew":
+    case "setNew":
+      return `${rec.kind} seed with a string-union key (RangeError)`;
     case "arraySetLength":
       return "array length assignment (RangeError)";
     case "jsonStringify":

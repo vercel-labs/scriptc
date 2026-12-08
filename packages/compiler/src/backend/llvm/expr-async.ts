@@ -327,8 +327,9 @@ export function emitSerializationExpr(
       // Type-directed serialization: the STATIC type picks an emitted
       // serializer (interned per typeKey) — no dyn, no runtime dispatch.
       // The value temp is BORROWED (released with this statement's
-      // frame); the result string is owned (+1). Never throws — except
-      // the dyn root below.
+      // frame); the result string is owned (+1). The build is fallible
+      // (see the pending check below), so a root whose width can pass
+      // SCR_STR_MAX_CAP polls after it.
       const v = emitBorrowedInput(host, e.value);
       let compact: { name: string; type: IrType };
       if (e.value.type.kind === "dyn") {
@@ -355,10 +356,12 @@ export function emitSerializationExpr(
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_jb_finish(ptr ${buf})`);
         compact = host.own({ name: t, type: e.type });
-        // A cycle-capable root can throw the circular-structure
-        // TypeError mid-walk, and a record serialized through its kept
-        // checked source can throw from the dyn walker: finish still runs
-        // (frees the buffer, the partial string joins the frame and
+        // The walk can leave an exception pending: the catchable
+        // "Invalid string length" RangeError for a document past
+        // SCR_STR_MAX_CAP, a record serialized through its kept checked
+        // source can throw from the dyn walker, and a cycle-capable root
+        // throws the circular-structure TypeError mid-walk. finish still
+        // runs (frees the buffer, the partial string joins the frame and
         // releases on unwind), then the pending check unwinds — the
         // runtime ABI’s contract exactly. Under %j the runtime first turns
         // a circular-structure TypeError into the text "[Circular]".
@@ -384,7 +387,13 @@ export function emitSerializationExpr(
       B.line(
         `${t2} = call ptr @${rewriter}(ptr ${compact.name}, ptr ${host.cstr(indent)}, ${host.sizeType} ${Buffer.byteLength(indent, "utf8")})`,
       );
-      return host.own({ name: t2, type: e.type });
+      // The re-indenter writes through the same JSON builder, which raises
+      // the catchable RangeError for a document past SCR_STR_MAX_CAP; the
+      // rewritten text can only pass it where the compact one could, so
+      // the same roots poll here.
+      const pretty = host.own({ name: t2, type: e.type });
+      if (host.walkers.jsonWriteMayThrow(e.value.type)) host.emitPendingCheck();
+      return pretty;
     }
     case "dynCheck": {
       // The dynamic boundary: validate the checked-dynamic tree against the target type

@@ -69,6 +69,11 @@ export function unitKeyHelperDefinitions(S: string): string[] {
     `none:`,
     `  ret ptr null`,
     `make:`,
+    // Concatenating the escape byte can pass SCR_STR_MAX_CAP (a key that
+    // fills the cap), which leaves the catchable RangeError pending and
+    // answers the empty string. Callers test the pending state before they
+    // use the key (encodeCollectionKey, and the loop and helper callers of
+    // encodeCollectionKeyIn), so that result is never stored as a key.
     `  %escaped = call ptr @scr_str_concat(ptr ${UNIT_KEY_ESCAPE}, ptr %s)`,
     `  ret ptr %escaped`,
     `}`,
@@ -120,8 +125,11 @@ function startsWithEscapeByte(B: BlockBuilder, host: UnionKeyHost, string: strin
 /** The key the collection stores for the union value `value`: the string
  * itself, the key string of its unit arm, or the escaped string. Other key
  * types pass through. The result is borrowed like `value`; an escaped
- * string is a temporary the frame owns and releases. For a use inside a
- * loop this module's caller emits itself, see encodeCollectionKeyIn. */
+ * string is a temporary the frame owns and releases. The escape prepends a
+ * byte with a concat, so it can leave the catchable RangeError pending; the
+ * pending test here runs before the stored key is used, so a failed
+ * encoding unwinds instead of becoming a lookup or a stored key. For a use
+ * inside a loop this module's caller emits itself, see encodeCollectionKeyIn. */
 export function encodeCollectionKey(host: LlvmEmitterContext, key: IrType, value: string): string {
   const B = host.B;
   const { stored, temporary } = encodeCollectionKeyIn(B, host.shapeHost, key, value);
@@ -133,13 +141,21 @@ export function encodeCollectionKey(host: LlvmEmitterContext, key: IrType, value
   B.entryAllocas.push(`${slot} = alloca ptr`);
   B.line(`store ptr ${temporary}, ptr ${slot}`);
   host.ownSlot(slot, { kind: "string" }, true);
+  // Prepending the escape byte is a concat: past SCR_STR_MAX_CAP it raises
+  // the RangeError and answers the empty string. Test it before the key is
+  // used (an interned empty result would otherwise be stored or looked up
+  // as a key); the unwind releases the temporary above.
+  host.emitPendingCheck();
   return stored;
 }
 
 /** encodeCollectionKey in another block builder (helper generators), or
  * where the caller releases the temporary itself: `temporary` is null for
  * other key types, else a value that is NULL or the +1 escaped string,
- * which the caller releases after the operation (releaseKeyTemporary). */
+ * which the caller releases after the operation (releaseKeyTemporary).
+ * The escape's concat can leave the catchable RangeError pending: the
+ * caller tests the pending state before it uses `stored`, so the empty
+ * result of a failed escape never becomes the key. */
 export function encodeCollectionKeyIn(
   B: BlockBuilder,
   host: UnionKeyHost,

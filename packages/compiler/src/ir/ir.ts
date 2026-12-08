@@ -2877,6 +2877,9 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
+  // A join whose result passes the maximum string length raises Node's
+  // catchable RangeError "Invalid string length".
+  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw
@@ -3156,6 +3159,9 @@ export const MAY_THROW_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new 
   "sortCompare",
   "toStringVar",
   "with",
+  // A typed-array join whose result passes the maximum string length
+  // raises Node's catchable RangeError "Invalid string length".
+  "join",
   "setFrom",
   "setFromDyn",
   "readNum",
@@ -4640,9 +4646,13 @@ export type IrExpr =
    * `null` and -0 as `0`, exactly like JS; a record field holding the
    * undefined arm of its union (an optional field) is DROPPED from the
    * output — Node's rule for undefined-valued properties. The value is
-   * BORROWED; the result string is owned (+1). Never throws. `circular`
-   * is util.format's %j (Node's tryStringify): a circular structure gives
-   * the text "[Circular]" instead of the TypeError. */
+   * BORROWED; the result string is owned (+1). A document whose width
+   * passes SCR_STR_MAX_CAP leaves the catchable "Invalid string length"
+   * RangeError pending (the builder answers the empty placeholder, which
+   * the emitter's pending check consumes), and a cycle-capable root throws
+   * the circular-structure TypeError; a bounded root cannot throw.
+   * `circular` is util.format's %j (Node's tryStringify): a circular
+   * structure gives the text "[Circular]" instead of the TypeError. */
   | {
       kind: "jsonStringify";
       value: IrExpr;

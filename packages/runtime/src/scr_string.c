@@ -29,8 +29,10 @@ static void scr_oom(void) {
 
 /* Node's catchable RangeError for a string past its maximum length. The
  * operation that was building it returns the empty string, which generated
- * code never observes: it polls the pending exception after the call. */
-static void scr_str_throw_too_long(void) {
+ * code never observes: it polls the pending exception after the call. Every
+ * builder whose result cannot fit SCR_STR_MAX_CAP reaches this instead of
+ * trapping, so an over-long result is catchable. */
+SCR_COLD void scr_str_throw_too_long(void) {
   static const char message[] = "Invalid string length";
   scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
 }
@@ -581,24 +583,36 @@ void scr_str_release(ScrStr *s) {
 }
 
 /* a + b where a ends with a lone high surrogate and b starts with a lone
- * low one: the two units become one 4-byte character (scr_runtime.h). */
+ * low one: the two units become one 4-byte character (scr_runtime.h), so
+ * the result is two bytes shorter than the two strings' widths and the
+ * allocation is exactly its fused length. */
 static __attribute__((noinline, cold)) ScrStr *scr_str_concat_joined(ScrStr *a, ScrStr *b) {
-  size_t newlen = a->len + b->len;
+  size_t newlen = a->len + b->len - 2;
   ScrStr *s = scr_str_alloc(newlen, newlen);
   memcpy(s->data, a->data, a->len);
-  memcpy(s->data + a->len, b->data, b->len + 1);
-  scr_str_fuse_from(s, a->len - 3);
+  scr_wtf8_add_piece(s->data, a->len, b->data, b->len);
+  s->data[newlen] = '\0';
   return s;
+}
+
+/* Whether a + b cannot fit SCR_STR_MAX_CAP, counting the two bytes a
+ * completed pair takes off the seam: the width that must fit is the
+ * fused one, not the temporary six-byte form of the two units. */
+static inline bool scr_str_concat_overflows(const ScrStr *a, const ScrStr *b, bool joins) {
+  return b->len - (joins ? 2u : 0u) > SCR_STR_MAX_CAP - a->len;
 }
 
 ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   if (a->len == 0) return scr_str_retain(b);
   if (b->len == 0) return scr_str_retain(a);
-  if (a->len > SIZE_MAX - b->len - sizeof(ScrStr) - 1) scr_oom();
   /* Only two strings that are not proven ASCII can complete a pair. */
-  if (__builtin_expect(scr_wtf8_any(), 0) && !a->ascii && !b->ascii &&
-      scr_wtf8_joins(a->data, a->len, b->data, b->len))
-    return scr_str_concat_joined(a, b);
+  bool joins = __builtin_expect(scr_wtf8_any(), 0) && !a->ascii && !b->ascii &&
+               scr_wtf8_joins(a->data, a->len, b->data, b->len);
+  if (scr_str_concat_overflows(a, b, joins)) {
+    scr_str_throw_too_long();
+    return scr_str_empty_value();
+  }
+  if (joins) return scr_str_concat_joined(a, b);
   size_t newlen = a->len + b->len;
   /* In-place append: a is uniquely owned by the caller's borrow (rc == 1 —
    * never an interned literal, those are SIZE_MAX) and has room. Fires on
@@ -636,10 +650,10 @@ ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   if (a->rc == 1) {
     size_t grown = (size_t)a->cap + (a->cap >> 1) + 16;
     if (grown > newcap) newcap = grown;
-  } else if (newlen >= 512 && newlen <= (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
+  } else if (newlen >= 512) {
     newcap = newlen + (newlen >> 1);
   }
-  if (newcap > SCR_STR_MAX_CAP && newlen <= SCR_STR_MAX_CAP) newcap = SCR_STR_MAX_CAP;
+  if (newcap > SCR_STR_MAX_CAP) newcap = SCR_STR_MAX_CAP;
   ScrStr *s = scr_str_take_spare(newlen);
   if (!s) s = scr_str_alloc(newlen, newcap);
   scr_copy_bytes(s->data, a->data, a->len);
@@ -649,49 +663,40 @@ ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   return s;
 }
 
-/* Whether some part of a concatenation starts with a lone low surrogate,
- * the only way a seam can complete a pair. A NULL part is a formatted
- * number, which is ASCII. */
-static bool scr_str_parts_lead_low(ScrStr *const *parts, size_t count) {
-  bool lead_low = false;
-  for (size_t i = 0; i < count; i++) lead_low |= parts[i] && scr_wtf8_low_at(parts[i]->data);
-  return lead_low;
-}
-
-/* The first seam of a concatenation result at which a part completes a
- * surrogate pair (scr_runtime.h), or 0 for none. The parts start at byte
- * `at` of out; a NULL part is nums[i] formatted. */
-static size_t scr_str_first_seam(const ScrStr *out, size_t at, ScrStr *const *parts,
-                                 const double *nums, size_t count) {
-  for (size_t i = 0; i < count; i++) {
-    const ScrStr *part = parts[i];
-    if (!part) {
-      char text[32];
-      at += scr_f64_to_str(nums[i], text);
-      continue;
-    }
-    if (part->len && scr_wtf8_joins(out->data, at, part->data, part->len)) return at;
-    at += part->len;
-  }
-  return 0;
-}
-
 /* String and number operands of one concatenation, numbers formatted with
  * JavaScript's Number::toString straight into the result instead of through
  * temporary strings. parts[i] == NULL selects nums[i]. A head, when given,
  * follows scr_str_concat's left-operand rule: appended in place when the
  * caller's borrow is its only reference, it has room, and it is not also
- * one of the parts; otherwise copied, with geometric slack when unique. */
+ * one of the parts; otherwise copied, with geometric slack when unique.
+ *
+ * A part whose leading lone low surrogate completes the pair of the lone
+ * high surrogate before it is written as the pair's four-byte character,
+ * so `extra` is the result's actual width and a result exactly at
+ * SCR_STR_MAX_CAP is admitted, not refused on its temporary six-byte form.
+ * When that completion happens at the head's seam, the in-place path
+ * rewrites the head's final three bytes and drops its cached index; only a
+ * suffix-only append keeps the old anchors.
+ * `fits`, when given, reports whether the result fit: the moved-head caller
+ * keeps the head when it did not (the RangeError is pending). */
 #define SCR_STR_MIXED_MAX 16
-static __attribute__((noinline)) ScrStr *
-scr_str_concat_mixed_bytes(ScrStr *head, ScrStr *const *parts, const double *nums, size_t count) {
+static __attribute__((noinline)) ScrStr *scr_str_concat_mixed_bytes(ScrStr *head,
+                                                                   ScrStr *const *parts,
+                                                                   const double *nums, size_t count,
+                                                                   bool *fits) {
   if (count > SCR_STR_MIXED_MAX) scr_trap("scriptc: internal error: too many concatenation parts\n");
   char text[SCR_STR_MIXED_MAX][32];
   size_t lens[SCR_STR_MIXED_MAX];
   const size_t limit = SCR_STR_MAX_CAP;
   size_t extra = 0;
   bool aliased = false;
+  bool head_seam = false;
+  bool first_piece = true;
   bool ascii = !head || head->ascii; /* formatted numbers are ASCII */
+  if (fits) *fits = true;
+  /* The last piece written, so the next one can complete a pair with it. */
+  const char *prev = head ? head->data : NULL;
+  size_t prev_len = head ? head->len : 0;
   for (size_t i = 0; i < count; i++) {
     if (parts[i]) {
       lens[i] = parts[i]->len;
@@ -700,11 +705,30 @@ scr_str_concat_mixed_bytes(ScrStr *head, ScrStr *const *parts, const double *num
     } else {
       lens[i] = scr_f64_to_str(nums[i], text[i]);
     }
-    if (lens[i] > limit - extra) scr_oom();
-    extra += lens[i];
+    const char *data = parts[i] ? parts[i]->data : text[i];
+    if (!scr_str_add_width(&extra, prev, prev_len, data, lens[i], limit)) {
+      scr_str_throw_too_long();
+      if (fits) *fits = false;
+      return scr_str_empty_value();
+    }
+    if (lens[i] != 0) {
+      /* The first piece can complete a pair with the head's last unit, and
+       * scr_wtf8_add_piece then rewrites the head's final three bytes in
+       * place. The head's index anchors describe the old bytes there, so the
+       * in-place path below drops them instead of carrying them forward. */
+      if (first_piece && head && scr_wtf8_joins(head->data, head->len, data, lens[i]))
+        head_seam = true;
+      first_piece = false;
+      prev = data;
+      prev_len = lens[i];
+    }
   }
   size_t base = head ? head->len : 0;
-  if (extra > limit - base) scr_oom();
+  if (extra > limit - base) {
+    scr_str_throw_too_long();
+    if (fits) *fits = false;
+    return scr_str_empty_value();
+  }
   size_t newlen = base + extra;
   if (head && extra == 0) return scr_str_retain(head);
   ScrStr *out;
@@ -720,7 +744,7 @@ scr_str_concat_mixed_bytes(ScrStr *head, ScrStr *const *parts, const double *num
     if (head && head->rc == 1) {
       size_t grown = (size_t)head->cap + (head->cap >> 1) + 16;
       if (grown > newcap) newcap = grown;
-    } else if (newlen >= 512 && newlen <= (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
+    } else if (newlen >= 512) {
       newcap = newlen + (newlen >> 1);
     }
     if (newcap > SCR_STR_MAX_CAP) newcap = SCR_STR_MAX_CAP;
@@ -730,45 +754,24 @@ scr_str_concat_mixed_bytes(ScrStr *head, ScrStr *const *parts, const double *num
     at = base;
   }
   for (size_t i = 0; i < count; i++) {
-    scr_copy_bytes(out->data + at, parts[i] ? parts[i]->data : text[i], lens[i]);
-    at += lens[i];
+    at = scr_wtf8_add_piece(out->data, at, parts[i] ? parts[i]->data : text[i], lens[i]);
   }
-  out->len = newlen;
-  out->data[newlen] = '\0';
+  out->len = at;
+  out->data[at] = '\0';
   out->ascii = ascii;
   if (out == head) {
-    if (!ascii) scr_sidx_concat_append(head, base); /* see scr_str_concat */
+    /* A head-seam fusion rewrote bytes the head already owned, so every
+     * anchor below the old end may now name a different character (the old
+     * terminal anchor, in particular, can land inside the fused four-byte
+     * character): drop the index rather than carry stale facts forward.
+     * Otherwise only the suffix changed, as in scr_str_concat. */
+    if (head_seam) scr_sidx_purge(head);
+    else if (!ascii) scr_sidx_concat_append(head, base); /* see scr_str_concat */
     head->rc = 2; /* +1 for the returned reference, beside the caller's borrow */
   }
   return out;
 }
 
-/* A concatenation result that is not proven ASCII may have completed
- * surrogate pairs at its seams (scr_runtime.h). Its parts end the result;
- * the in-place head case drops its cached facts with the fuse. */
-static __attribute__((noinline)) void scr_str_concat_rejoin(ScrStr *out, ScrStr *const *parts,
-                                                            const double *nums, size_t count) {
-  if (!scr_str_parts_lead_low(parts, count)) return;
-  size_t extra = 0;
-  for (size_t i = 0; i < count; i++) {
-    char text[32];
-    extra += parts[i] ? parts[i]->len : scr_f64_to_str(nums[i], text);
-  }
-  size_t seam = scr_str_first_seam(out, out->len - extra, parts, nums, count);
-  if (seam) scr_str_fuse_from(out, seam - 3);
-}
-
-static __attribute__((noinline)) ScrStr *scr_str_concat_mixed_lone(ScrStr *head,
-                                                                   ScrStr *const *parts,
-                                                                   const double *nums,
-                                                                   size_t count) {
-  ScrStr *out = scr_str_concat_mixed_bytes(head, parts, nums, count);
-  if (!out->ascii) scr_str_concat_rejoin(out, parts, nums, count);
-  return out;
-}
-
-/* Until a lone surrogate may exist, this is a tail call of the byte
- * concatenation itself. */
 /* UTF-16 units of a short span: bytes, less continuation bytes, plus one
  * for each 4-byte lead. Lane sums use a multiply rather than popcount,
  * which baseline x86-64 lacks. */
@@ -793,51 +796,80 @@ static inline size_t scr_utf16_units_short(const char *data, size_t len) {
 
 /* A fresh concatenation (no head, the template-literal shape): numbers
  * format into a stack buffer first, so the result is allocated at its exact
- * length. */
+ * width, seam completions included. */
 #define SCR_F64_TEXT_MAX 32
 static __attribute__((noinline)) ScrStr *scr_str_concat_fresh(ScrStr *const *parts,
-                                                              const double *nums, size_t count) {
+                                                              const double *nums, size_t count,
+                                                              bool *fits) {
   char texts[SCR_STR_MIXED_MAX * SCR_F64_TEXT_MAX];
-  size_t text_len[SCR_STR_MIXED_MAX];
+  size_t text_at[SCR_STR_MIXED_MAX];
+  size_t lens[SCR_STR_MIXED_MAX];
   size_t len = 0, used = 0;
   bool ascii = true;
+  if (fits) *fits = true;
+  const char *prev = NULL;
+  size_t prev_len = 0;
   for (size_t i = 0; i < count; i++) {
+    const char *data;
     size_t n;
     if (parts[i]) {
       n = parts[i]->len;
       ascii &= parts[i]->ascii;
+      data = parts[i]->data;
     } else {
+      text_at[i] = used;
       n = scr_f64_to_str(nums[i], texts + used);
-      text_len[i] = n;
       used += n;
+      data = texts + text_at[i];
     }
-    if (n > SCR_STR_MAX_CAP - len) scr_oom();
-    len += n;
+    lens[i] = n;
+    if (!scr_str_add_width(&len, prev, prev_len, data, n, SCR_STR_MAX_CAP)) {
+      scr_str_throw_too_long();
+      if (fits) *fits = false;
+      return scr_str_empty_value();
+    }
+    if (n != 0) {
+      prev = data;
+      prev_len = n;
+    }
   }
   ScrStr *out = scr_str_take_spare(len);
   if (!out) out = scr_str_alloc(len, len);
-  char *w = out->data;
-  const char *text = texts;
+  size_t at = 0;
   for (size_t i = 0; i < count; i++) {
-    if (parts[i]) {
-      scr_copy_bytes(w, parts[i]->data, parts[i]->len);
-      w += parts[i]->len;
-    } else {
-      scr_copy_bytes(w, text, text_len[i]);
-      w += text_len[i];
-      text += text_len[i];
-    }
+    at = scr_wtf8_add_piece(out->data, at, parts[i] ? parts[i]->data : texts + text_at[i],
+                            lens[i]);
   }
-  out->len = len;
-  out->data[len] = '\0';
+  out->len = at;
+  out->data[at] = '\0';
   out->ascii = ascii;
   return out;
 }
 
+/* The shared body of the two mixed entry points. `fits` reports a result
+ * that could not fit SCR_STR_MAX_CAP (the RangeError is pending, and the
+ * answer is the empty placeholder). */
+static ScrStr *scr_str_concat_mixed_report(ScrStr *head, ScrStr *const *parts, const double *nums,
+                                           size_t count, bool *fits) {
+  if (!head && count <= SCR_STR_MIXED_MAX) return scr_str_concat_fresh(parts, nums, count, fits);
+  return scr_str_concat_mixed_bytes(head, parts, nums, count, fits);
+}
+
 ScrStr *scr_str_concat_mixed(ScrStr *head, ScrStr *const *parts, const double *nums, size_t count) {
-  if (__builtin_expect(scr_wtf8_any(), 0)) return scr_str_concat_mixed_lone(head, parts, nums, count);
-  if (!head && count <= SCR_STR_MIXED_MAX) return scr_str_concat_fresh(parts, nums, count);
-  return scr_str_concat_mixed_bytes(head, parts, nums, count);
+  return scr_str_concat_mixed_report(head, parts, nums, count, NULL);
+}
+
+ScrStr *scr_str_concat_mixed_move(ScrStr *head, ScrStr *const *parts, const double *nums,
+                                  size_t count) {
+  bool fits = true;
+  ScrStr *r = scr_str_concat_mixed_report(head, parts, nums, count, &fits);
+  /* A result past SCR_STR_MAX_CAP leaves the catchable RangeError pending
+   * and answers the head unchanged, still holding the moved reference: the
+   * store that asked for the result never happens, so its destination keeps
+   * the value it had. */
+  if (!fits) return head;
+  scr_str_release(head);
+  return r;
 }
 
 /* The consuming concat `text = text + piece` (scr_str_concat_move): the
@@ -884,9 +916,13 @@ static inline void scr_copy_piece(char *dst, const char *src, size_t n) {
  * extend it, by moving its pages beyond) instead of being copied
  * into a second block, by the slack scr_str_concat gives a copy, so a text
  * holds no more memory than one built there. The bytes do not change, so a
- * proven-ASCII fact survives the regrow's reset. */
+ * proven-ASCII fact survives the regrow's reset. NULL with the catchable
+ * RangeError pending when the result would pass SCR_STR_MAX_CAP. */
 static ScrStr *scr_str_grow_owned(ScrStr *a, size_t more) {
-  if (more > SCR_STR_MAX_CAP - a->len) scr_oom();
+  if (more > SCR_STR_MAX_CAP - a->len) {
+    scr_str_throw_too_long();
+    return NULL;
+  }
   size_t need = a->len + more;
   size_t grown = (size_t)a->cap + (a->cap >> 1) + 16;
   if (grown > SCR_STR_MAX_CAP) grown = SCR_STR_MAX_CAP;
@@ -896,19 +932,27 @@ static ScrStr *scr_str_grow_owned(ScrStr *a, size_t more) {
   return a;
 }
 
-/* The concat of two live strings, then the moved reference's release: every
- * append that is not made in place. */
-static __attribute__((noinline)) ScrStr *scr_str_concat_release(ScrStr *a, ScrStr *b) {
-  ScrStr *r = scr_str_concat(a, b);
-  scr_str_release(a);
-  return r;
-}
-
 /* Two strings that are not proven ASCII can complete a surrogate pair at
  * their seam (scr_str_concat's test): that concat is not an append. */
 static inline bool scr_str_seam_joins(const ScrStr *a, const ScrStr *b) {
   return __builtin_expect(scr_wtf8_any(), 0) && !a->ascii && !b->ascii &&
          scr_wtf8_joins(a->data, a->len, b->data, b->len);
+}
+
+/* The concat of two live strings, then the moved reference's release: every
+ * append that is not made in place. A result past SCR_STR_MAX_CAP leaves
+ * the catchable RangeError pending and answers `a` unchanged, still holding
+ * the moved reference: the store that asked for the result never happens,
+ * so its destination keeps the value it had (JavaScript's assignment
+ * semantics), and the caller puts `a` back instead of releasing it twice. */
+static __attribute__((noinline)) ScrStr *scr_str_concat_release(ScrStr *a, ScrStr *b) {
+  if (scr_str_concat_overflows(a, b, scr_str_seam_joins(a, b))) {
+    scr_str_throw_too_long();
+    return a;
+  }
+  ScrStr *r = scr_str_concat(a, b);
+  scr_str_release(a);
+  return r;
 }
 
 /* The in-place append of every case the leaf below does not take: a
@@ -935,7 +979,13 @@ static __attribute__((noinline)) ScrStr *scr_str_concat_move_general(ScrStr *a, 
  * reference holds: it grows itself and takes the piece in place. */
 static __attribute__((noinline)) ScrStr *scr_str_concat_move_full(ScrStr *a, ScrStr *b) {
   if (a == b || a->len - 1 >= (size_t)a->cap) return scr_str_concat_release(a, b);
-  return scr_str_concat_move_general(scr_str_grow_owned(a, b->len), b);
+  /* A seam that completes a pair is not an append: scr_str_concat builds
+   * the two bytes shorter result (and owns the limit check that counts
+   * them). */
+  if (scr_str_seam_joins(a, b)) return scr_str_concat_release(a, b);
+  ScrStr *grown = scr_str_grow_owned(a, b->len);
+  if (!grown) return a; /* past SCR_STR_MAX_CAP: RangeError pending, a untouched */
+  return scr_str_concat_move_general(grown, b);
 }
 
 ScrStr *scr_str_concat_move(ScrStr *a, ScrStr *b) {
@@ -990,19 +1040,14 @@ ScrStr *scr_str_concat_move_char_code(ScrStr *a, double code) {
     return a;
   }
   ScrStr *c = scr_str_from_char_code_one(code);
+  if (scr_str_concat_overflows(a, c, scr_str_seam_joins(a, c))) {
+    scr_str_release(c);
+    scr_str_throw_too_long();
+    return a; /* RangeError pending: the moved reference stays the caller's */
+  }
   ScrStr *r = scr_str_concat(a, c);
   scr_str_release(a);
   scr_str_release(c);
-  return r;
-}
-
-ScrStr *scr_str_concat_mixed_move(ScrStr *head, ScrStr *const *parts, const double *nums,
-                                  size_t count) {
-  /* A head selects the general body directly (see scr_str_concat_mixed). */
-  ScrStr *r = head && !__builtin_expect(scr_wtf8_any(), 0)
-                  ? scr_str_concat_mixed_bytes(head, parts, nums, count)
-                  : scr_str_concat_mixed(head, parts, nums, count);
-  scr_str_release(head);
   return r;
 }
 
@@ -1013,7 +1058,10 @@ ScrStr *scr_str_concat_f64(ScrStr *a, double x) {
   if (a->rc != 1) {
     char text[SCR_F64_TEXT_MAX];
     size_t n = scr_f64_to_str(x, text);
-    if (a->len > SCR_STR_MAX_CAP - n) scr_oom();
+    if (a->len > SCR_STR_MAX_CAP - n) {
+      scr_str_throw_too_long();
+      return scr_str_empty_value();
+    }
     size_t len = a->len + n;
     ScrStr *out = scr_str_alloc(len, len);
     scr_copy_bytes(out->data, a->data, a->len);
@@ -1026,36 +1074,41 @@ ScrStr *scr_str_concat_f64(ScrStr *a, double x) {
   return scr_str_concat_mixed(a, &none, &x, 1);
 }
 
+/* Borrow each part without mutation; the result is one independently owned
+ * string whose width counts a seam that completes a surrogate pair at its
+ * fused four bytes, so a result exactly at SCR_STR_MAX_CAP is admitted. */
 ScrStr *scr_str_concat_parts(ScrStr *const *parts, size_t count) {
-  const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
+  const size_t limit = SCR_STR_MAX_CAP;
   size_t len = 0;
   ScrStr *only = NULL;
   size_t nonempty = 0;
+  const char *prev = NULL;
+  size_t prev_len = 0;
   for (size_t i = 0; i < count; i++) {
-    const size_t n = parts[i]->len;
-    if (n > limit - len) scr_oom();
-    len += n;
-    if (n != 0) {
+    const ScrStr *part = parts[i];
+    if (!scr_str_add_width(&len, prev, prev_len, part->data, part->len, limit)) {
+      scr_str_throw_too_long();
+      return scr_str_empty_value();
+    }
+    if (part->len != 0) {
       only = parts[i];
+      prev = part->data;
+      prev_len = part->len;
       nonempty++;
     }
   }
   if (nonempty == 1) return scr_str_retain(only);
   ScrStr *out = scr_str_alloc_raw(len, len);
-  size_t offset = 0;
+  size_t at = 0;
   bool ascii = true;
   for (size_t i = 0; i < count; i++) {
     const ScrStr *part = parts[i];
-    scr_copy_bytes(out->data + offset, part->data, part->len);
-    offset += part->len;
+    at = scr_wtf8_add_piece(out->data, at, part->data, part->len);
     ascii &= part->ascii;
   }
-  out->data[len] = '\0';
+  out->len = at;
+  out->data[at] = '\0';
   out->ascii = ascii;
-  if (__builtin_expect(scr_wtf8_any(), 0) && !ascii && scr_str_parts_lead_low(parts, count)) {
-    size_t seam = scr_str_first_seam(out, 0, parts, NULL, count);
-    if (seam) scr_str_fuse_from(out, seam - 3);
-  }
   return out;
 }
 
@@ -1389,12 +1442,6 @@ size_t scr_wtf8_put(char *dst, uint32_t cp) {
   return 4;
 }
 
-/* The surrogate unit of the lone sequence at p. */
-static uint32_t scr_wtf8_unit(const char *p) {
-  return 0xD000u | (((uint32_t)(unsigned char)p[1] & 0x3F) << 6) |
-         ((uint32_t)(unsigned char)p[2] & 0x3F);
-}
-
 size_t scr_wtf8_fuse(char *p, size_t n) {
   size_t r = 0, w = 0;
   for (;;) {
@@ -1406,7 +1453,7 @@ size_t scr_wtf8_fuse(char *p, size_t n) {
     if (!hit) return w;
     if (((unsigned char)p[r + 1] & 0xF0) == 0xA0 && n - r >= 6 &&
         scr_wtf8_surrogate_at(p + r + 3) && (unsigned char)p[r + 4] >= 0xB0) {
-      uint32_t hi = scr_wtf8_unit(p + r), lo = scr_wtf8_unit(p + r + 3);
+      uint32_t hi = scr_wtf8_unit_at(p + r), lo = scr_wtf8_unit_at(p + r + 3);
       w += scr_wtf8_put(p + w, 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
       r += 6;
     } else {
@@ -2890,7 +2937,10 @@ ScrStr *scr_str_repeat(ScrStr *s, double count) {
   }
   /* The unit check bounds the byte count too (a unit costs at most three
    * bytes), but prove the multiplication cannot overflow before doing it. */
-  if (copies > (SCR_STR_MAX_CAP - sizeof(ScrStr) - 1) / s->len) scr_oom();
+  if (copies > SCR_STR_MAX_CAP / s->len) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
   size_t total = copies * s->len;
   ScrStr *r = scr_str_alloc(total, total);
   memcpy(r->data, s->data, s->len);
@@ -3217,8 +3267,9 @@ ScrStr *scr_str_replace_bytes(ScrStr *s, const char *pat, size_t plen, ScrStr *r
    * growing hits; a longer result grows geometrically, and a result well
    * below its block is trimmed. */
   size_t grow = rep->len > plen ? rep->len - plen : 0;
-  size_t cap = s->len + (grow < 64 ? 4 * grow : grow) + 16;
-  if (cap > SCR_STR_MAX_CAP) cap = SCR_STR_MAX_CAP;
+  size_t extra = grow < 64 ? 4 * grow : grow; /* 4*grow <= 252 here */
+  size_t cap = s->len;
+  if (cap <= SCR_STR_MAX_CAP - 16 && extra <= SCR_STR_MAX_CAP - 16 - cap) cap += extra + 16;
   ScrStr *out = scr_str_alloc_raw(0, cap);
   cap = out->cap;
   size_t used = 0;
@@ -3228,11 +3279,18 @@ ScrStr *scr_str_replace_bytes(ScrStr *s, const char *pat, size_t plen, ScrStr *r
   bool joins = false;
   for (;;) {
     size_t gap = hit ? (size_t)(hit - from) : (size_t)(end - from);
-    size_t need = gap + (hit ? rep->len : 0);
+    size_t piece = hit ? rep->len : 0;
+    if (gap > SCR_STR_MAX_CAP - piece || gap + piece > SCR_STR_MAX_CAP - used) {
+      scr_str_throw_too_long();
+      scr_str_release(out);
+      return scr_str_empty();
+    }
+    size_t need = gap + piece;
     if (need > cap - used) {
-      if (need > SCR_STR_MAX_CAP - used) scr_oom();
-      size_t want = cap * 2 < used + need + (size_t)(end - from) ? used + need + (size_t)(end - from)
-                                                                 : cap * 2;
+      size_t required = used + need;
+      size_t want = scr_str_grow_cap(cap, required, SCR_STR_MAX_CAP);
+      size_t rest = (size_t)(end - from);
+      if (rest <= SCR_STR_MAX_CAP - required && required + rest > want) want = required + rest;
       if (want > SCR_STR_MAX_CAP) want = SCR_STR_MAX_CAP;
       out->len = used;
       out = scr_str_regrow(out, want);
@@ -3311,6 +3369,7 @@ typedef struct {
   ScrStr *out;
   size_t cap, used, from;
   bool joins;
+  bool failed; /* the result passed SCR_STR_MAX_CAP: RangeError pending */
 } ScrRcOut;
 
 /* Copy the subject up to `i`, then `text` in place of the character at
@@ -3318,12 +3377,19 @@ typedef struct {
 static inline __attribute__((always_inline)) void scr_rc_put(ScrRcOut *o, const char *p,
                                                               size_t len, size_t i,
                                                               const char *text, size_t text_len) {
+  if (o->failed) return;
   size_t gap = i - o->from;
+  if (gap > SCR_STR_MAX_CAP - text_len || gap + text_len > SCR_STR_MAX_CAP - o->used) {
+    scr_str_throw_too_long();
+    o->failed = true;
+    return;
+  }
   size_t need = gap + text_len;
   if (need > o->cap - o->used) {
-    if (need > SCR_STR_MAX_CAP - o->used) scr_oom();
-    size_t rest = o->used + need + (len - o->from);
-    size_t want = o->cap * 2 < rest ? rest : o->cap * 2;
+    size_t required = o->used + need;
+    size_t want = scr_str_grow_cap(o->cap, required, SCR_STR_MAX_CAP);
+    size_t rest = len - o->from;
+    if (rest <= SCR_STR_MAX_CAP - required && required + rest > want) want = required + rest;
     if (want > SCR_STR_MAX_CAP) want = SCR_STR_MAX_CAP;
     o->out->len = o->used;
     o->out = scr_str_regrow(o->out, want);
@@ -3411,15 +3477,18 @@ ScrStr *scr_str_replace_chars(ScrStr *s, ScrStr *chars, ScrStr *texts) {
   bool ascii = s->ascii && table->ascii;
   const char *p = s->data;
   size_t len = s->len;
-  ScrRcOut o = { NULL, 0, 0, 0, false };
+  ScrRcOut o = { NULL, 0, 0, 0, false, false };
   size_t i = 0;
 #define SCR_RC_HIT(at)                                                            \
   do {                                                                            \
     unsigned char c_ = (unsigned char)p[at];                                      \
     if (c_ < 0x80 && which[c_]) {                                                 \
       if (!o.out) {                                                               \
-        size_t cap_ = len + (grow < 64 ? 4 * grow : grow) + 16;                   \
-        if (cap_ > SCR_STR_MAX_CAP) cap_ = SCR_STR_MAX_CAP;                       \
+        size_t extra_ = grow < 64 ? 4 * grow : grow;                              \
+        size_t cap_ = len;                                                        \
+        if (cap_ <= SCR_STR_MAX_CAP - 16 &&                                       \
+            extra_ <= SCR_STR_MAX_CAP - 16 - cap_)                                \
+          cap_ += extra_ + 16;                                                    \
         o.out = scr_str_alloc_raw(0, cap_);                                       \
         o.cap = o.out->cap;                                                       \
       }                                                                           \
@@ -3442,6 +3511,10 @@ ScrStr *scr_str_replace_chars(ScrStr *s, ScrStr *chars, ScrStr *texts) {
 #undef SCR_RC_HIT
   if (!o.out) return scr_str_retain(s);
   scr_rc_put(&o, p, len, len, NULL, 0);
+  if (o.failed) { /* the result passed SCR_STR_MAX_CAP: RangeError pending */
+    scr_str_release(o.out);
+    return scr_str_empty();
+  }
   ScrStr *out = o.out;
   size_t used = o.used, cap = o.cap;
   out->len = used;
@@ -3468,7 +3541,9 @@ static ScrStr *scr_str_replace_byte(ScrStr *s, const char *hit, char c, ScrStr *
   size_t count = 1;
   if (all)
     for (const char *p = hit + 1; (p = memchr(p, c, (size_t)(end - p))) != NULL; p++) count++;
-  if (count > (SCR_STR_MAX_CAP - s->len) / rl) scr_oom();
+  /* A result past SCR_STR_MAX_CAP is the long route's to report with the
+   * catchable RangeError, so this fast route declines it. */
+  if (count > (SCR_STR_MAX_CAP - s->len) / rl) return NULL;
   size_t len = s->len - count + count * rl;
   ScrStr *out = scr_str_alloc_raw(len, len);
   char *to = out->data;
@@ -3587,7 +3662,10 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
     prefix_units += w;
   }
   size_t pad_b = reps * fill->len + prefix_b + (prefix_half ? 3 : 0);
-  if (pad_b > SIZE_MAX - sizeof(ScrStr) - 1 - s->len) scr_oom();
+  if (pad_b > SCR_STR_MAX_CAP - s->len) {
+    scr_str_throw_too_long();
+    return scr_str_empty();
+  }
   size_t total = s->len + pad_b;
   ScrStr *r = scr_str_alloc(total, total);
   char *w = r->data + (at_start ? 0 : s->len);

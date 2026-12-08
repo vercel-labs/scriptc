@@ -1093,6 +1093,21 @@ export class LlDyn {
         // The slot is owned: an escaped key (+1) takes the place of the
         // unboxed string (+1), which is released.
         const key = encodeCollectionKeyIn(U, this.host, type, "%value");
+        // Prepending the escape byte is a concat: on a key that fills
+        // SCR_STR_MAX_CAP it leaves the catchable RangeError pending and
+        // answers the empty string. Answer the null slot then (the runtime
+        // checks the pending state before it uses a key), releasing the
+        // unboxed string and the escaped key, so a failure never becomes a
+        // key and the next piece is never built on the failed result.
+        this.pendingBail(
+          U,
+          "ukey.esc",
+          () => {
+            U.line(`call void @scr_str_release(ptr %value)`);
+            if (key.temporary !== null) releaseKeyTemporary(U, this.host, key.temporary);
+          },
+          "i64 0",
+        );
         if (key.temporary !== null) {
           this.host.declare(`declare void @scr_str_release(ptr)`);
           const swapped = U.tmp();
@@ -1919,6 +1934,20 @@ export class LlDyn {
       // The key is borrowed (the storage retains what it keeps); the value
       // moves in.
       const storedKey = encodeCollectionKeyIn(B, host, keyType, k);
+      // The escape's concat can leave the catchable RangeError pending and
+      // answer the empty string: the loop must not store that as a key, so
+      // it releases this entry's values and answers the check's failure.
+      if (storedKey.temporary !== null)
+        this.pendingBail(
+          B,
+          "dcc.ukey",
+          () => {
+            releaseKeyTemporary(B, host, storedKey.temporary!);
+            if (valueType !== null && valueCheck !== null) drop(valueType, v);
+            dropKey();
+          },
+          "ptr null",
+        );
       B.line(
         `call void @scr_map_set_${kAcc}_${vAcc}(ptr ${built}, ${kTy} ${storedKey.stored}, ${vTy} ${v})`,
       );
@@ -6443,12 +6472,29 @@ export class LlDyn {
       const withKey = B.tmp();
       B.line(`${withKey} = call ptr @scr_str_concat(ptr ${head}, ptr %k)`);
       B.line(`call void @scr_str_release(ptr ${head})`);
+      // A concat that passes SCR_STR_MAX_CAP leaves the catchable RangeError
+      // pending and answers the empty string. Do not build the rest of the
+      // message on that failed result: the TypeError would replace the
+      // active exception with a made-up message. (The empty string is an
+      // interned value, so the release below is a no-op on that path.)
+      this.pendingBail(
+        B,
+        "kg.msg",
+        () => B.line(`call void @scr_str_release(ptr ${withKey})`),
+        "ptr null",
+      );
       const tail = B.tmp();
       B.line(`${tail} = call ptr @scr_str_new(ptr ${host.cstr("')")}, ${host.sizeType} 2)`);
       const msg = B.tmp();
       B.line(`${msg} = call ptr @scr_str_concat(ptr ${withKey}, ptr ${tail})`);
       B.line(`call void @scr_str_release(ptr ${withKey})`);
       B.line(`call void @scr_str_release(ptr ${tail})`);
+      this.pendingBail(
+        B,
+        "kg.msg2",
+        () => B.line(`call void @scr_str_release(ptr ${msg})`),
+        "ptr null",
+      );
       B.line(`call void @scr_throw_error(i32 1, ptr ${msg}) ; SCR_ERR_TYPE; takes ownership`);
       B.terminate(`ret ptr null`);
       B.startBlock(lNext);

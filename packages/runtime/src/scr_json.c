@@ -419,6 +419,15 @@ void scr_dyn_install_iterator_symbol(ScrDyn *key) {
 
 static SCR_TL size_t scr_jb_hint = 64;
 
+/* The one-byte scratch a buffer that passed SCR_STR_MAX_CAP points data
+ * at. Appends that reach a failed buffer are dropped, so a stringify loop
+ * that keeps running with the RangeError pending cannot write past an
+ * allocation; the emitted inline append sees cap == 0 and takes the slow
+ * path, which drops the bytes too. */
+static SCR_TL char scr_jb_lost_byte;
+
+static inline bool scr_jb_lost(const ScrJsonBuf *b) { return b->data == &scr_jb_lost_byte; }
+
 void scr_jb_init(ScrJsonBuf *b) {
   b->data = NULL;
   b->len = 0;
@@ -428,8 +437,30 @@ void scr_jb_init(ScrJsonBuf *b) {
   b->seen_cap = 0;
 }
 
+/* The document cannot fit SCR_STR_MAX_CAP: release it, mark the buffer
+ * lost, and raise the catchable RangeError. Later appends of the same build
+ * are dropped and scr_jb_finish answers the empty string; generated code
+ * polls the pending exception and never uses that result.
+ *
+ * The cycle stack stays allocated and its length stays valid: traversal
+ * unwinds through the frames that pushed each entry, and scr_jb_leave pops
+ * them one by one. Freeing it here would leave the edge helpers below with
+ * a null base and a wrapped index while a still-running walk named the next
+ * sibling. finish and dispose release it once the build is abandoned. */
+static SCR_COLD void scr_jb_too_long(ScrJsonBuf *b) {
+  if (b->data && !scr_jb_lost(b)) scr_str_release(SCR_JB_STR(b));
+  b->data = &scr_jb_lost_byte;
+  b->len = 0;
+  b->cap = 0;
+  scr_str_throw_too_long();
+}
+
 static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
-  if (need > SIZE_MAX - sizeof(ScrStr) - 1 - b->len) scr_json_oom();
+  if (scr_jb_lost(b)) return;
+  if (need > SCR_STR_MAX_CAP - b->len) {
+    scr_jb_too_long(b);
+    return;
+  }
   size_t required = b->len + need;
   if (required <= b->cap) return;
   if (!b->data) { /* first allocation: len == 0 */
@@ -439,14 +470,9 @@ static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
     b->cap = s->cap; /* a reused spare block may be larger */
     return;
   }
-  size_t cap = b->cap;
-  while (cap < required) {
-    if (cap > (SIZE_MAX - sizeof(ScrStr) - 1) / 2) {
-      cap = required;
-      break;
-    }
-    cap *= 2;
-  }
+  /* Doubling stops at SCR_STR_MAX_CAP: a capacity past half of it takes the
+   * exact required size instead of rounding past the limit and trapping. */
+  size_t cap = scr_str_grow_cap(b->cap, required, SCR_STR_MAX_CAP);
   ScrStr *s = scr_str_regrow(SCR_JB_STR(b), cap);
   b->data = s->data;
   b->cap = cap;
@@ -454,7 +480,7 @@ static void scr_jb_grow(ScrJsonBuf *b, size_t need) {
 
 /* Abandon a buffer (parser error paths). */
 static void scr_jb_dispose(ScrJsonBuf *b) {
-  if (b->data) scr_str_release(SCR_JB_STR(b));
+  if (b->data && !scr_jb_lost(b)) scr_str_release(SCR_JB_STR(b));
   free(b->seen);
   scr_jb_init(b);
 }
@@ -463,6 +489,7 @@ void scr_jb_abandon(ScrJsonBuf *b) { scr_jb_dispose(b); }
 
 void scr_jb_putc(ScrJsonBuf *b, char c) {
   scr_jb_grow(b, 1);
+  if (!b->cap) return; /* a lost build: the RangeError is pending */
   b->data[b->len++] = c;
 }
 
@@ -472,6 +499,7 @@ static __attribute__((noinline, cold)) void scr_jb_write_lead_ed(ScrJsonBuf *b, 
                                                                  size_t n) {
   bool joins = scr_wtf8_joins(b->data, b->len, s, n);
   scr_jb_grow(b, n);
+  if (!b->cap) return; /* a lost build: the RangeError is pending */
   memcpy(b->data + b->len, s, n);
   if (!joins) {
     b->len += n;
@@ -488,6 +516,7 @@ void scr_jb_write(ScrJsonBuf *b, const char *s, size_t n) {
     return;
   }
   scr_jb_grow(b, n);
+  if (!b->cap) return; /* a lost build: the RangeError is pending */
   memcpy(b->data + b->len, s, n);
   b->len += n;
 }
@@ -495,6 +524,7 @@ void scr_jb_write(ScrJsonBuf *b, const char *s, size_t n) {
 void scr_jb_write_utf8(ScrJsonBuf *b, const char *s, size_t n) {
   if (n == 0) return;
   scr_jb_grow(b, n);
+  if (!b->cap) return; /* a lost build: the RangeError is pending */
   memcpy(b->data + b->len, s, n);
   b->len += n;
 }
@@ -506,10 +536,13 @@ void scr_jb_put_str(ScrJsonBuf *b, const ScrStr *s) {
 void scr_jb_puts(ScrJsonBuf *b, const char *s) { scr_jb_write(b, s, strlen(s)); }
 
 void scr_jb_put_number(ScrJsonBuf *b, double v) {
-  /* scr_f64_to_str writes at most 31 ASCII bytes and a NUL into the
-   * buffer's spare capacity; the NUL is not counted. */
-  scr_jb_grow(b, 32);
-  b->len += scr_f64_to_str(v, b->data + b->len);
+  /* Format into a small stack buffer, then reserve exactly the digits the
+   * number needs: a reservation of the 31-byte worst case would refuse a
+   * short number whose real width still fits SCR_STR_MAX_CAP. The terminator
+   * scr_f64_to_str writes stays inside this buffer. */
+  char text[32];
+  size_t n = scr_f64_to_str(v, text);
+  scr_jb_write(b, text, n);
 }
 
 void scr_jb_put_f64(ScrJsonBuf *b, double v) {
@@ -593,11 +626,16 @@ static size_t scr_json_plain_bytes(const char *data, size_t len) {
 static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonBuf *b,
                                                                       const char *data,
                                                                       size_t len, bool quoted) {
-  if (len > SIZE_MAX - 2) scr_json_oom();
+  size_t reserve = quoted ? 2 : 0;
+  if (len > SCR_STR_MAX_CAP - reserve) {
+    scr_jb_too_long(b);
+    return;
+  }
   size_t run = scr_json_plain_bytes(data, len);
   /* The overwhelmingly common unescaped string needs one capacity check,
    * including both quotes, and no per-byte builder calls. */
-  scr_jb_grow(b, run + 2);
+  scr_jb_grow(b, run + reserve);
+  if (!b->cap) return; /* a lost build: the RangeError is pending */
   if (quoted) b->data[b->len++] = '"';
   if (run) memcpy(b->data + b->len, data, run);
   b->len += run;
@@ -623,8 +661,12 @@ static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonB
     }
     }
     run = scr_json_plain_bytes(data + i, len - i);
-    if (run > SIZE_MAX - count) scr_json_oom();
+    if (run > SCR_STR_MAX_CAP - count) {
+      scr_jb_too_long(b);
+      return;
+    }
     scr_jb_grow(b, count + run);
+    if (!b->cap) return; /* a lost build: the RangeError is pending */
     memcpy(b->data + b->len, escaped, count);
     b->len += count;
     if (run) memcpy(b->data + b->len, data + i, run);
@@ -633,6 +675,7 @@ static inline __attribute__((always_inline)) void scr_jb_put_json_chars(ScrJsonB
   }
   if (quoted) {
     scr_jb_grow(b, 1);
+    if (!b->cap) return; /* a lost build: the RangeError is pending */
     b->data[b->len++] = '"';
   }
 }
@@ -695,7 +738,13 @@ ScrStr *scr_jb_finish(ScrJsonBuf *b) {
   b->seen = NULL;
   b->seen_len = 0;
   b->seen_cap = 0;
-  if (!b->data) return scr_str_new("", 0);
+  /* No document, or one whose text passed SCR_STR_MAX_CAP (the RangeError
+   * is pending): the empty string is a placeholder generated code never
+   * uses. */
+  if (!b->data || scr_jb_lost(b)) {
+    scr_jb_init(b);
+    return scr_str_empty_value();
+  }
   ScrStr *s = SCR_JB_STR(b);
   s->len = b->len;
   s->data[b->len] = '\0';
@@ -709,9 +758,13 @@ ScrStr *scr_jb_finish(ScrJsonBuf *b) {
 /* Write newline and a repeated gap with one reservation. Copies never
  * overlap: each doubling reads only the already initialized prefix. */
 static void scr_jb_indent(ScrJsonBuf *b, const char *gap, size_t gap_len, size_t depth) {
-  if (gap_len && depth > (SIZE_MAX - 1) / gap_len) scr_json_oom();
+  if (gap_len && depth > (SCR_STR_MAX_CAP - 1) / gap_len) {
+    scr_jb_too_long(b);
+    return;
+  }
   size_t count = gap_len * depth;
   scr_jb_grow(b, count + 1);
+  if (!b->cap) return; /* a lost build: the RangeError is pending */
   b->data[b->len++] = '\n';
   if (!count) return;
   memcpy(b->data + b->len, gap, gap_len);
@@ -824,6 +877,10 @@ static void scr_jb_put_ctor(ScrJsonBuf *m, bool is_array) {
 }
 
 bool scr_jb_enter(ScrJsonBuf *b, const void *v, bool is_array) {
+  /* A document that already passed SCR_STR_MAX_CAP is not walked further:
+   * stop here (the RangeError stays pending) instead of pushing new frames
+   * or reporting a second, unrelated circular-structure error. */
+  if (scr_jb_lost(b)) return false;
   for (size_t i = 0; i < b->seen_len; i++) {
     if (b->seen[i].ptr != v) continue;
     ScrJsonBuf m;
@@ -871,6 +928,7 @@ void scr_jb_leave(ScrJsonBuf *b) {
 }
 
 void scr_jb_edge_prop(ScrJsonBuf *b, const char *name) {
+  if (scr_jb_lost(b) || b->seen_len == 0) return; /* a lost build, or no frame */
   ScrJsonSeenEnt *e = &b->seen[b->seen_len - 1];
   e->prop = name;
   e->prop_len = SIZE_MAX;
@@ -880,6 +938,7 @@ void scr_jb_edge_prop(ScrJsonBuf *b, const char *name) {
 /* A property edge whose name is not NUL-terminated (a declared field name
  * from a record source's strided table). */
 static void scr_jb_edge_span(ScrJsonBuf *b, const char *name, size_t len) {
+  if (scr_jb_lost(b) || b->seen_len == 0) return; /* a lost build, or no frame */
   ScrJsonSeenEnt *e = &b->seen[b->seen_len - 1];
   e->prop = name;
   e->prop_len = len;
@@ -887,12 +946,14 @@ static void scr_jb_edge_span(ScrJsonBuf *b, const char *name, size_t len) {
 }
 
 void scr_jb_edge_key(ScrJsonBuf *b, const ScrStr *key) {
+  if (scr_jb_lost(b) || b->seen_len == 0) return; /* a lost build, or no frame */
   ScrJsonSeenEnt *e = &b->seen[b->seen_len - 1];
   e->prop = NULL;
   e->prop_str = key;
 }
 
 void scr_jb_edge_idx(ScrJsonBuf *b, size_t i) {
+  if (scr_jb_lost(b) || b->seen_len == 0) return; /* a lost build, or no frame */
   ScrJsonSeenEnt *e = &b->seen[b->seen_len - 1];
   e->prop = NULL;
   e->prop_str = NULL;
@@ -20907,11 +20968,16 @@ static bool scr_json_replaced_write(ScrJsonBuf *buffer, const ScrDyn *value,
  * here directly, one small frame per level. */
 static __attribute__((noinline)) bool scr_json_plain_write(ScrJsonBuf *buffer, const ScrDyn *value,
                                                            const ScrStr *gap, size_t depth) {
+  if (scr_jb_lost(buffer)) return false; /* a RangeError is pending */
   bool array = value->kind == SCR_DYN_ARR;
   size_t length = array ? value->v.arr.len : value->v.obj.len;
   scr_jb_putc(buffer, array ? '[' : '{');
   bool first = true;
   for (size_t i = 0; i < length; i++) {
+    /* A document past SCR_STR_MAX_CAP cannot take another member, and the
+     * walk must not keep going (or reach a protocol frame) with the
+     * RangeError pending. */
+    if (scr_jb_lost(buffer)) return false;
     const ScrDynProp entry_prop = array ? (ScrDynProp){0} : scr_dyn_obj_prop_at(value, i);
     const ScrDynProp *entry = array ? NULL : &entry_prop;
     if (entry && !entry->enumerable) continue;
@@ -20974,6 +21040,7 @@ static ScrDyn *scr_json_property_list(const ScrDyn *replacer) {
  * an index key string is formed only for a toJSON call that receives it. */
 static bool scr_json_live_write(ScrJsonBuf *buffer, const ScrDyn *value, bool array,
                                 const ScrStr *gap, size_t depth) {
+  if (scr_jb_lost(buffer)) return false; /* a RangeError is pending */
   const ScrDynTypedRecordOps *record = array ? NULL : scr_typed_ref_record_ops(value);
   /* EnumerableOwnProperties runs once, before any member's toJSON (the
    * caller sends records of more than 64 fields down the key-list walk). */
@@ -20987,8 +21054,13 @@ static bool scr_json_live_write(ScrJsonBuf *buffer, const ScrDyn *value, bool ar
       if (record->fixed || record->has(value->v.typed_ref.ptr, i)) present |= (uint64_t)1 << i;
   }
   scr_jb_putc(buffer, array ? '[' : '{');
+  if (scr_jb_lost(buffer)) return false; /* a RangeError is pending */
   bool first = true;
   for (size_t i = 0; i < length; i++) {
+    /* Stop before reading the value or running its toJSON with a pending
+     * RangeError: the next sibling's edge would otherwise name a member of
+     * a document that no longer exists. */
+    if (scr_jb_lost(buffer)) return false;
     if (!array && !(present & ((uint64_t)1 << i))) continue;
     const ScrStr *key = array ? NULL : record->names[i];
     ScrDyn *child;
@@ -21056,6 +21128,7 @@ static size_t scr_json_island_length(const ScrDyn *value) {
 static bool scr_json_replaced_write(ScrJsonBuf *buffer, const ScrDyn *value,
                                    const ScrDyn *replacer, const ScrDyn *properties,
                                    const ScrStr *gap, size_t depth) {
+  if (scr_jb_lost(buffer)) return false; /* a RangeError is pending */
   if (!scr_json_callback_depth(depth)) return false;
   /* A live record or array is walked through the capsule itself: its keys
    * and members come from the native value, one member at a time. */
@@ -21099,6 +21172,7 @@ static bool scr_json_replaced_write(ScrJsonBuf *buffer, const ScrDyn *value,
   const void *identity = own_view ? (const void *)value->v.handle.ptr
       : view || live ? value->v.typed_ref.ptr
       : island ? (const void *)observed->v.handle.ptr : (const void *)value;
+  if (scr_jb_lost(buffer)) { scr_dyn_release(view); return false; }
   if (!scr_jb_enter(buffer, identity, array)) { scr_dyn_release(view); return false; }
   if (live && replacer->kind == SCR_DYN_UNDEF && !properties &&
       (array || scr_typed_ref_record_ops(value)->count <= 64)) {
@@ -21107,6 +21181,7 @@ static bool scr_json_replaced_write(ScrJsonBuf *buffer, const ScrDyn *value,
     return ok;
   }
   scr_jb_putc(buffer, array ? '[' : '{');
+  if (scr_jb_lost(buffer)) { scr_dyn_release(view); scr_jb_leave(buffer); return false; }
   ScrDyn *keys = array ? NULL : properties ? scr_dyn_retain((ScrDyn *)properties) : scr_dyn_obj_keys(observed);
   if (scr_exc_pending()) { scr_dyn_release(keys); scr_dyn_release(view); scr_jb_leave(buffer); return false; }
   size_t length = !array ? keys->v.arr.len
@@ -21115,6 +21190,9 @@ static bool scr_json_replaced_write(ScrJsonBuf *buffer, const ScrDyn *value,
   bool first = true;
   bool ok = true;
   for (size_t i = 0; i < length; i++) {
+    /* Do not run the replacer or a toJSON for a member of a document that
+     * already passed SCR_STR_MAX_CAP. */
+    if (scr_jb_lost(buffer)) { ok = false; break; }
     ScrStr *key = array ? scr_json_index_key(i) : scr_str_retain(keys->v.arr.items[i]->v.str);
     if (array) scr_jb_edge_idx(buffer, i);
     else scr_jb_edge_key(buffer, key);
@@ -21142,7 +21220,7 @@ static bool scr_json_replaced_write(ScrJsonBuf *buffer, const ScrDyn *value,
   scr_dyn_release(keys);
   scr_dyn_release(view);
   scr_jb_leave(buffer);
-  if (!ok) return false;
+  if (!ok || scr_jb_lost(buffer)) return false;
   if (!first) scr_json_gap(buffer, gap, depth);
   scr_jb_putc(buffer, array ? ']' : '}');
   return true;

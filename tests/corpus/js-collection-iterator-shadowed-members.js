@@ -175,3 +175,50 @@ Object.defineProperty(fromStageSet, "values", {
 });
 const fromStage = Iterator.from(fromStageSet).map((v) => v + 1);
 console.log("stored stage", fromStage.next().value, fromStageReads);
+
+// An Iterable slot over a shadowed collection consumes the collection's
+// default iterator: consumption reads Symbol.iterator, never the own values
+// member, so the member the program added does not run and the slot yields
+// the native entries.
+let iterableSetReads = 0;
+const iterableSet = new Set([1, 2]);
+Object.defineProperty(iterableSet, "values", {
+  get() {
+    iterableSetReads++;
+    return function () {
+      return Iterator.from([99]);
+    };
+  },
+  configurable: true,
+});
+/** @param {Iterable<number>} source */
+function consumeIterable(source) {
+  const seen = [];
+  for (const value of source) seen.push(value);
+  return seen.join(",");
+}
+/** @param {Iterable<number>} source */
+function spreadIterable(source) {
+  return [...source].join(",");
+}
+console.log("iterable set", consumeIterable(iterableSet), iterableSetReads);
+console.log("iterable spread", spreadIterable(iterableSet), iterableSetReads);
+
+let iterableMapReads = 0;
+const iterableMap = new Map([["a", 1], ["b", 2]]);
+Object.defineProperty(iterableMap, "values", {
+  get() {
+    iterableMapReads++;
+    return function () {
+      return Iterator.from([99]);
+    };
+  },
+  configurable: true,
+});
+/** @param {Iterable<[string, number]>} source */
+function consumePairs(source) {
+  const seen = [];
+  for (const [key, value] of source) seen.push(`${key}=${value}`);
+  return seen.join(",");
+}
+console.log("iterable map", consumePairs(iterableMap), iterableMapReads);

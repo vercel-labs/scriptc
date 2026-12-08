@@ -297,6 +297,57 @@ console.log(h.next().value);
   expect(ir).toContain('"fn":"dyn.iterator"');
 });
 
+test("an Iterable slot over a set with a shadowed values member iterates its default iterator", async () => {
+  // The indexed walk opens the builtin `values` cursor the program replaced,
+  // so the set arm adapts the collection's unchanged default iterator
+  // instead of fencing the consumption with SC2020.
+  const ir = await compileIrText(
+    `const s = new Set([1, 2]);
+const o = s;
+${ownIterable("o", "values")}
+/** @param {Iterable<number>} it */
+function consume(it) { for (const v of it) console.log(v); }
+consume(o);
+`,
+    "js",
+  );
+  expect(ir).not.toContain("SC2020");
+  expect(ir).not.toContain('"setIntrinsic"');
+  expect(ir).not.toContain('"fn":"dyn.collectionIteratorIndex"');
+  expect(ir).toContain('"fn":"dyn.iterator"');
+});
+
+test("an Iterable slot over a map with a shadowed values member iterates its default iterator", async () => {
+  // The Map arm's indexed walk reads the entries cursor through the same
+  // builtin `values` member, so it gives way to the default iterator too.
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const o = m;
+${ownIterable("o", "values")}
+/** @param {Iterable<[string, number]>} it */
+function consume(it) { for (const [k, v] of it) console.log(k, v); }
+consume(o);
+`,
+    "js",
+  );
+  expect(ir).not.toContain("SC2020");
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"fn":"dyn.iterator"');
+});
+
+test("an Iterable slot over an unshadowed collection still walks natively", async () => {
+  const ir = await compileIrText(
+    `/** @param {Iterable<number>} it */
+function consume(it) { for (const v of it) console.log(v); }
+consume(new Set([1, 2]));
+`,
+    "js",
+  );
+  expect(ir).not.toContain("SC2020");
+  expect(ir).toContain('"fn":"dyn.collectionIteratorIndex"');
+  expect(ir).not.toContain('"fn":"dyn.iterator"');
+});
+
 test("a TypeScript program keeps every fold, since it cannot add a member", async () => {
   const ir = await compileIrText(
     `const m = new Map<string, number>([["a", 1]]);

@@ -47,7 +47,11 @@ export interface JsonSourceTaint {
 }
 
 /** Whether a value of `t` can hold a record that kept a source. */
-export function typeMayCarrySource(t: IrType, taint: JsonSourceTaint): boolean {
+export function typeMayCarrySource(
+  t: IrType,
+  taint: JsonSourceTaint,
+  seen: Set<string> = new Set(),
+): boolean {
   switch (t.kind) {
     case "record": {
       const shape = taint.records.get(t.shapeId);
@@ -55,22 +59,28 @@ export function typeMayCarrySource(t: IrType, taint: JsonSourceTaint): boolean {
       if (shapeMayKeepSource(shape)) return true;
       // A tuple or an index-signature record keeps no source of its own, but
       // its members can be records that do (a parsed record placed in a
-      // tuple, an index value). The writer branch must survive for them.
-      if (shape.fields.some((field) => typeMayCarrySource(field.type, taint))) return true;
-      return shape.indexValue !== undefined && typeMayCarrySource(shape.indexValue, taint);
+      // tuple, an index value). The writer branch must survive for them. A
+      // recursive type visits a shape twice: answer source-capable then.
+      if (seen.has(t.shapeId)) return true;
+      seen.add(t.shapeId);
+      if (shape.fields.some((field) => typeMayCarrySource(field.type, taint, seen))) return true;
+      return shape.indexValue !== undefined && typeMayCarrySource(shape.indexValue, taint, seen);
     }
     case "array":
-      return typeMayCarrySource(t.elem, taint);
-    case "union":
+      return typeMayCarrySource(t.elem, taint, seen);
+    case "union": {
+      if (seen.has(t.unionId)) return true;
+      seen.add(t.unionId);
       return (taint.unions.get(t.unionId)?.arms ?? []).some((arm) =>
-        typeMayCarrySource(arm, taint),
+        typeMayCarrySource(arm, taint, seen),
       );
+    }
     case "promise":
-      return typeMayCarrySource(t.inner, taint);
+      return typeMayCarrySource(t.inner, taint, seen);
     case "set":
-      return typeMayCarrySource(t.elem, taint);
+      return typeMayCarrySource(t.elem, taint, seen);
     case "map":
-      return typeMayCarrySource(t.value, taint) || typeMayCarrySource(t.key, taint);
+      return typeMayCarrySource(t.value, taint, seen) || typeMayCarrySource(t.key, taint, seen);
     // A checked-dynamic (and jsval) value can be anything; class instances,
     // class values and module namespaces can hold records in fields or
     // methods. Conservatively source-capable.

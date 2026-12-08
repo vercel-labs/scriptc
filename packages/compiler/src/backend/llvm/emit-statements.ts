@@ -114,6 +114,7 @@ import {
 import { emitStringInputs } from "./string-lifetimes.js";
 import { LOOPS } from "./loop-state.js";
 import { emitLaneLoop, emitLaneOuter, laneLoopPlan, outerLanePlan } from "./lanes.js";
+import { emitTypedArrayUpdate, matchTypedArrayUpdate } from "./typed-array-updates.js";
 import { loopUnrollAttachment, periodicGuardPeriod } from "./periodic-guards.js";
 import { containsLoop, loopAccessesTypedArrays } from "../loop-polls.js";
 import { emitConstantChoice, matchConstantChoice } from "./constant-choices.js";
@@ -1834,6 +1835,30 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           B.br(lc, backEdge);
         }
       };
+      // An element-wise typed-array update (`c[base + i] += a * b[base2 + i]`)
+      // runs a hand-emitted vector loop first; its store converts in-range
+      // lanes with vector i32 conversions and leaves any group with an
+      // out-of-range lane to the scalar loop (typed-array-updates.ts).
+      if (
+        countedLoop !== null &&
+        integerSlot !== null &&
+        countedLimit !== null &&
+        !stripMined &&
+        capturedLets.length === 0 &&
+        !containsLoop(s.body) &&
+        emitter.loopCopiesEnabled
+      ) {
+        const update =
+          s.body.length === 1 ? matchTypedArrayUpdate(s.body[0]!, countedLoop, emitter) : null;
+        if (update !== null)
+          emitTypedArrayUpdate(
+            emitter,
+            update,
+            integerSlot,
+            countedLimit,
+            B.newLabel("update.after"),
+          );
+      }
       // A planned loop runs whole vectors first and leaves the rest to its
       // own copies, which start at the counter the lane loop leaves behind
       // (lanes.ts). The plan is consulted here, before any copy is chosen:

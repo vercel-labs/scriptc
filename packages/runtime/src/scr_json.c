@@ -1520,17 +1520,22 @@ struct ScrDynObjectIndex;
 /* Layout mode keeps its traced-slot snapshot in slots_traced while the slots
  * fit one size_t word. A wider layout (up to SCR_LAYOUT_MAX_KEYS) stores the
  * bitmap in v.obj.index, which dictionary mode owns as its hash index; the
- * two modes never coexist, so the field needs no tag. NULL means no slot
- * holds a value the collector traced. */
+ * two modes never coexist, so the field needs no tag. The block's first word
+ * records how many bitmap words follow it: layout growth appends slots
+ * without tracing them, so dictionary conversion and teardown read one bit
+ * per CURRENT slot and must stop at the block's capacity instead of running
+ * past it. NULL means no slot holds a value the collector traced. */
 #define SCR_DYN_INLINE_TRACED (8 * sizeof(size_t))
-static inline size_t *scr_dyn_layout_trace_bits(const ScrDyn *d) {
-  return d->v.obj.len > SCR_DYN_INLINE_TRACED ? (size_t *)d->v.obj.index : NULL;
+static inline size_t scr_dyn_layout_trace_words(const ScrDyn *d) {
+  if (d->v.obj.len <= SCR_DYN_INLINE_TRACED || d->v.obj.index == NULL) return 0;
+  return ((const size_t *)d->v.obj.index)[0];
 }
 static inline bool scr_dyn_layout_slot_traced(const ScrDyn *d, size_t i) {
   if (i < SCR_DYN_INLINE_TRACED) return ((d->v.obj.slots_traced >> i) & 1) != 0;
-  const size_t *bits = scr_dyn_layout_trace_bits(d);
-  return bits != NULL &&
-         ((bits[i / SCR_DYN_INLINE_TRACED] >> (i % SCR_DYN_INLINE_TRACED)) & 1) != 0;
+  size_t word = i / SCR_DYN_INLINE_TRACED;
+  if (word >= scr_dyn_layout_trace_words(d)) return false;
+  const size_t *bits = (const size_t *)d->v.obj.index + 1;
+  return ((bits[word] >> (i % SCR_DYN_INLINE_TRACED)) & 1) != 0;
 }
 
 #define SCR_DYN_OBJECT_INDEX_MIN 32
@@ -1680,9 +1685,11 @@ void scr_dyn_trace_v(void *ptr, ScrTraceVisit visit, void *ctx) {
         else {
           if (wide == NULL) {
             size_t words = (d->v.obj.len + SCR_DYN_INLINE_TRACED - 1) / SCR_DYN_INLINE_TRACED;
-            wide = scr_mem_calloc(words * sizeof *wide);
-            if (!wide) scr_json_oom();
-            d->v.obj.index = (struct ScrDynObjectIndex *)wide;
+            size_t *block = scr_mem_calloc((words + 1) * sizeof *block);
+            if (!block) scr_json_oom();
+            block[0] = words; /* capacity in bitmap words, followed by the bits */
+            d->v.obj.index = (struct ScrDynObjectIndex *)block;
+            wide = block + 1;
           }
           wide[i / SCR_DYN_INLINE_TRACED] |= (size_t)1 << (i % SCR_DYN_INLINE_TRACED);
         }

@@ -610,6 +610,9 @@ void scr_fs_copyfile_flags(ScrStr *src, ScrStr *dest, double mode) {
   }
   if (!scr_fs_path_ok(src, "src")) return;
   if (!scr_fs_path_ok(dest, "dest")) return;
+  /* The copy overwrites the destination: an exception already waiting stops
+   * it before either path is opened. */
+  if (scr_exc_pending()) return;
   cp_copyfile(src, dest, (int)mode, "copyfile");
 }
 #endif

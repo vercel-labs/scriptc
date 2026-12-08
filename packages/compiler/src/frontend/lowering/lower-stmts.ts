@@ -27,7 +27,10 @@ import { recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
 import { jsGlobalValueByName } from "./global-values.js";
+import { lowerGlobalObjectValue } from "./lower-global-value.js";
+import { programMayWriteGlobalName } from "./global-object-writes.js";
 import { unloweredGlobalObjectMember, unloweredGlobalValue } from "./node-value-reads.js";
+import { nodeGlobalObjectReadsRuntimeMembers } from "./node-values.js";
 import { COMMONJS_MODULE_BINDINGS } from "../builtin-modules.js";
 import { lowerTupleAliasDecl } from "./typed-arguments.js";
 import {
@@ -6572,12 +6575,26 @@ function stdlibGlobalMemberDestructure(
       // The values the bare and `globalThis.X` spellings read: the
       // global's own value (jsGlobalValueByName), undefined for a name the
       // global object does not hold in Node 24, and for the rest what
-      // Node's kind of value calls for (node-value-reads.ts).
-      value =
-        jsGlobalValueByName(lowerer, canonical, locOf(el)) ??
-        (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical)
-          ? dynUndefinedExpr(locOf(el))
-          : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
+      // Node's kind of value calls for (node-value-reads.ts). A name the
+      // program installs on the global object (`globalThis.localStorage = …`)
+      // is read from the object, as the property spelling reads it.
+      const absentByDefault =
+        nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical);
+      if (absentByDefault && programMayWriteGlobalName(lowerer, canonical, el)) {
+        alias = null;
+        value = {
+          kind: "dynKeyGet",
+          value: lowerGlobalObjectValue(lowerer, decl.initializer, locOf(el)),
+          key: { kind: "strLit", value: canonical, type: STRING, loc: locOf(el) },
+          type: DYN,
+          loc: locOf(el),
+        };
+      } else
+        value =
+          jsGlobalValueByName(lowerer, canonical, locOf(el)) ??
+          (absentByDefault
+            ? dynUndefinedExpr(locOf(el))
+            : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is
@@ -6598,6 +6615,19 @@ function stdlibGlobalMemberDestructure(
       // A member no call lowering is keyed on: what Node has under the
       // name decides, as for the property spelling (node-value-reads.ts).
       value = unloweredGlobalObjectMember(lowerer, globalName, propName, el, locOf(el));
+      // A name the census does not list on an object application code can
+      // extend (`const { customProp } = crypto`) binds what the object holds
+      // at run time, exactly as the read `crypto.customProp` answers it: the
+      // initializer is a stdlib global here, so lowering it again runs
+      // nothing.
+      if (value === null && nodeGlobalObjectReadsRuntimeMembers(globalName))
+        value = {
+          kind: "dynKeyGet",
+          value: lowerer.coerceToExpected(lowerer.lowerExpr(decl.initializer), DYN),
+          key: { kind: "strLit", value: propName, type: STRING, loc: locOf(el) },
+          type: DYN,
+          loc: locOf(el),
+        };
       if (value === null)
         lowerer.unsupported(
           "SC1031",
@@ -6628,6 +6658,19 @@ function stdlibGlobalMemberDestructure(
       // = Array`, `const { keys, entries } = Object`): the binding holds
       // the value the spelled read `Array.isArray` answers, which takes its
       // argument and no receiver.
+    } else if (nodeGlobalObjectReadsRuntimeMembers(globalName)) {
+      // An unlisted member of an object application code can extend
+      // (`const { customProp } = Array`) binds what the object holds at run
+      // time, exactly as the read `Array.customProp` answers it: the
+      // initializer is a stdlib global here, so lowering it again runs
+      // nothing.
+      value = {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(lowerer.lowerExpr(decl.initializer), DYN),
+        key: { kind: "strLit", value: propName, type: STRING, loc: locOf(el) },
+        type: DYN,
+        loc: locOf(el),
+      };
     } else {
       lowerer.unsupported(
         "SC1031",

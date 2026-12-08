@@ -3405,6 +3405,11 @@ ScrArr *scr_value_strings(const ScrDyn *args, ScrStr *name);
  * to a number as that test does (a symbol throws), and a number keeps a
  * named refusal. Borrows both. */
 ScrStr *scr_value_fs_path(const ScrDyn *value, ScrStr *name, bool descriptor);
+/* The same validation as a value (scr_fs_path_value_of.c): the path string,
+ * or the error scr_value_fs_path would have thrown, for the fs.promises
+ * functions that reject with it. No descriptor form: no fs.promises path
+ * parameter reads one. Borrows both; answer +1. */
+ScrDyn *scr_value_fs_path_value(const ScrDyn *value, ScrStr *name);
 /* The property flavor ("The \"options.x\" property must be ...") — the
  * option-bag validators' gate (error.propTypeThrow). Always throws. */
 SCR_COLD void scr_throw_prop_type(const ScrStr *name, const ScrStr *expected, const ScrDyn *got);

@@ -241,6 +241,7 @@ export interface CcOptions {
   /** An untyped path of a synchronous fs function: compiles
    * scr_fs_path_value.c. */
   fsPathValue?: boolean;
+  fsPathValueOf?: boolean;
   /** Builtin functions read as values: compiles scr_builtin_values.c. */
   builtinValues?: boolean;
   /** A standard library prototype object read as a value in a JavaScript

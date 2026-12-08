@@ -2347,6 +2347,11 @@ const RUNTIME_FEATURE_RULES = {
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
   fsPathValue: rule({ fns: ["dyn.validateFsPath"] }),
+  /** An untyped path of an fs.promises function in a JavaScript source,
+   * converted as a value so an invalid one rejects the promise
+   * (scr_fs_path_value_of.c): a unit of its own, linking beside the
+   * throwing form it shares the validation with. */
+  fsPathValueOf: rule({ fns: ["dyn.validateFsPathValue"] }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -3318,6 +3323,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
     fsPathValue: false,
+    fsPathValueOf: false,
     builtinValues: false,
     computedRequire: false,
     symbol: false,

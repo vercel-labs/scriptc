@@ -51,6 +51,7 @@ const features = {
   utilTraceSigInt: false,
   dynBuffer: false,
   fsPathValue: false,
+  fsPathValueOf: false,
   builtinValues: false,
   computedRequire: false,
   warningReplace: false,

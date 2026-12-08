@@ -151,6 +151,37 @@ function preValidatedLiteral(node: ts.Expression): boolean {
 
 const HINT = "convert the URL first: fileURLToPath(url) from node:url";
 
+function dynPathOptionsPrevalidated(
+  args: readonly ts.Expression[],
+  member: string,
+  row: FsPathRow,
+): boolean {
+  if (row.pathsFirst) return true;
+  const data = /^(writeFile|appendFile)(Sync)?$/.test(member) ? 1 : -1;
+  return args.every((arg, i) => row.paths.includes(i) || i === data || preValidatedLiteral(arg));
+}
+
+/** Whether staging the arguments after `first` would reach the object- or
+ * array-literal refusal in stagedAfter. The untyped-path compatibility path
+ * is optional: when staging cannot represent the call, leave it to the
+ * ordinary lowering it had before rather than adding a URL-only refusal. */
+function stagingHitsLiteral(
+  args: readonly ts.Expression[],
+  first: number,
+  force: (i: number) => boolean,
+): boolean {
+  let last = first;
+  for (let i = first + 1; i < args.length; i++) {
+    const e = withoutParenthesesTypeWrappers(args[i]!);
+    if (!sideEffectFreeOptionValue(e) || force(i)) last = i;
+  }
+  for (let i = first + 1; i <= last; i++) {
+    const e = withoutParenthesesTypeWrappers(args[i]!);
+    if (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e)) return true;
+  }
+  return false;
+}
+
 /** SC2020 for an argument Node validates before the paths that is neither
  * absent nor a literal passing that validation, other than a string
  * readFileSync encoding (returned: it is checked before the conversion).
@@ -279,11 +310,42 @@ export function lowerFallibleFsUrlCall(
   if (!row) return null;
   const args = call.arguments.nodes;
   const urls = row.paths.filter((i) => isUrlArgument(lowerer, args[i]));
-  if (urls.length === 0 || lowerer.fallibleFsCalls.has(call)) return null;
+  // In a JavaScript source an untyped path joins the fallible conversion:
+  // its validation is the same string-or-error value the URL conversion
+  // answers, so an invalid value rejects the promise exactly like a URL
+  // that converts no file path. TypeScript sources keep the checked cast.
+  const dyns =
+    isJsSourceFile(ts.getSourceFileOfNode(call)) &&
+    bi.module === "fs/promises" &&
+    dynPathOptionsPrevalidated(args, bi.member, row)
+      ? row.paths.filter((i) => {
+          const arg = args[i];
+          if (arg === undefined || urls.includes(i)) return false;
+          if (row.paths.some((j) => j < i && args[j] !== undefined)) return false;
+          const type = lowerer.mapTypeOf(lowerer.typeOf(arg));
+          if (type?.kind === "string" || type?.kind === "url") return false;
+          return (
+            type === null ||
+            type === undefined ||
+            type.kind === "dyn" ||
+            type.kind === "undefinedT" ||
+            type.kind === "nullT" ||
+            type.kind === "void" ||
+            lowerer.dynConvertible(type)
+          );
+        })
+      : [];
+  const converts = [...urls, ...dyns].sort((a, b) => a - b);
+  if (converts.length === 0 || lowerer.fallibleFsCalls.has(call)) return null;
+  // With no URL in the call, the dyn path itself is the only reason this
+  // plan exists. If its arguments cannot be staged as one value each, the
+  // call keeps its previous lowering instead of gaining SC2020.
+  if (urls.length === 0 && stagingHitsLiteral(args, converts[0]!, (i) => converts.includes(i)))
+    return null;
   const name = bi.module === "fs/promises" ? `fs.promises.${bi.member}` : bi.member;
   if (args.some(ts.isSpreadElement))
     lowerer.noLowering(`${name} with spread arguments and a URL path`, call);
-  const first = urls[0]!;
+  const first = converts[0]!;
   // A string path before the URL would be checked in the call itself,
   // after the conversion.
   if (row.paths.some((i) => i < first && args[i] !== undefined))
@@ -298,8 +360,18 @@ export function lowerFallibleFsUrlCall(
     stmts.push({ kind: "varDecl", localId: slot.id, init: value, loc: locOf(at) });
     return slot.id;
   };
-  values.set(first, save(lowerer.lowerExprExpecting(args[first]!, URL_T), "%fsUrl", args[first]!));
-  const staged = stagedAfter(lowerer, args, first, name, (_e, i) => urls.includes(i));
+  if (urls.includes(first)) {
+    values.set(
+      first,
+      save(lowerer.lowerExprExpecting(args[first]!, URL_T), "%fsUrl", args[first]!),
+    );
+  } else {
+    const raw = lowerer.lowerExpr(args[first]!);
+    const boxed: IrExpr =
+      raw.type.kind === "dyn" ? raw : { kind: "dynFrom", value: raw, type: DYN, loc: raw.loc };
+    values.set(first, save(boxed, "%fsDynPath", args[first]!));
+  }
+  const staged = stagedAfter(lowerer, args, first, name, (_e, i) => converts.includes(i));
   for (const e of staged) {
     // A call lowered again (an array-literal element) evaluates the
     // argument anew; the slot an earlier lowering saved it in is gone.
@@ -308,18 +380,39 @@ export function lowerFallibleFsUrlCall(
     const slot = save(value, "%fsArg", e);
     lowerer.stagedArguments.set(e, { localId: slot, type: value.type });
     const index = args.findIndex((arg) => withoutParenthesesTypeWrappers(arg) === e);
-    if (urls.includes(index)) values.set(index, slot);
+    if (converts.includes(index)) {
+      if (urls.includes(index)) {
+        values.set(index, slot);
+      } else {
+        const raw = varRef(slot, value.type, loc);
+        const boxed: IrExpr =
+          value.type.kind === "dyn" ? raw : { kind: "dynFrom", value: raw, type: DYN, loc };
+        const dynSlot = lowerer.declareHiddenLocal("%fsDynPath", DYN);
+        stmts.push({ kind: "varDecl", localId: dynSlot.id, init: boxed, loc });
+        values.set(index, dynSlot.id);
+      }
+    }
   }
   const results: string[] = [];
-  for (const i of urls) {
-    const url = varRef(values.get(i)!, URL_T, loc);
-    const converted: IrExpr = {
-      kind: "libCall",
-      fn: "url.fileURLToPathValue",
-      args: [url],
-      type: DYN,
-      loc,
-    };
+  for (const i of converts) {
+    const converted: IrExpr = urls.includes(i)
+      ? {
+          kind: "libCall",
+          fn: "url.fileURLToPathValue",
+          args: [varRef(values.get(i)!, URL_T, loc)],
+          type: DYN,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "dyn.validateFsPathValue",
+          args: [
+            varRef(values.get(i)!, DYN, loc),
+            strLit(row.names?.[row.paths.indexOf(i)] ?? "path", loc),
+          ],
+          type: DYN,
+          loc,
+        };
     const local = save(converted, "%fsPathValue", args[i]!);
     lowerer.fsPathPlans.set(withoutParentheses(args[i]!), { kind: "value", local });
     results.push(local);

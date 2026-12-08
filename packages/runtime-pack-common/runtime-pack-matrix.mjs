@@ -123,8 +123,12 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // Builtin functions read as values in JavaScript dependencies.
   ["scr_builtin_values.c", "builtinValues"],
   // An untyped path of a synchronous fs function in a JavaScript source; a
-  // unit of its own so no other executable changes.
-  ["scr_fs_path_value.c", "fsPathValue"],
+  // unit of its own so no other executable changes. The fs.promises value
+  // form shares its validation.
+  ["scr_fs_path_value.c", any("fsPathValue", "fsPathValueOf")],
+  // An untyped path of an fs.promises function as a value, so an invalid
+  // one rejects the promise (scr_value_fs_path_value).
+  ["scr_fs_path_value_of.c", "fsPathValueOf"],
   // A standard library prototype object read as a value in JavaScript
   // (`Date.prototype`); it calls the invoke unit's interned method table.
   ["scr_dyn_stdlib_prototype.c", all("stdlibPrototypeValue", "dynInvoke")],

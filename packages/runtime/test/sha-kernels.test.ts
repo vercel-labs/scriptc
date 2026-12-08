@@ -39,6 +39,8 @@ const runtimeSources = [
   "scr_async.c",
   "scr_context.c",
   "scr_async_dyn.c",
+  // scr_async_dyn.c reaches the process event registries of the optional events unit.
+  "scr_events.c",
   "scr_child.c",
   "scr_path.c",
   "scr_url.c",

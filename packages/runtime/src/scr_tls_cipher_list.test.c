@@ -1,8 +1,11 @@
 /* The TLS cipher-string parser against OpenSSL's own rules. Prints the
- * parsed TLS 1.2 suite order (OpenSSL's spellings) and the @SECLEVEL the
- * string carries, or "error <code>" for a refused string. The runner
+ * parsed TLS 1.2 suite order (OpenSSL's spellings), the @SECLEVEL the string
+ * carries, and how many of OpenSSL's table suites that level leaves active, or
+ * "error <code>" for a refused string. The runner
  * compares the order with `openssl ciphers -v` and the refusal with
- * OpenSSL's invalid-command error.
+ * OpenSSL's invalid-command error. A rule with a '+' is compared the same
+ * way, so the suites the intersection selects -- and the rules that follow
+ * it -- have to match OpenSSL's.
  *
  * Only the parser is linked: function sections drop the rest of the TLS
  * unit, and the mbedTLS suite lookup (which the parser falls back to its own
@@ -32,7 +35,8 @@ const mbedtls_x509_crt_profile mbedtls_x509_crt_profile_default = {
   0,
 };
 
-bool scr_tls_cipher_list_test(const char *text, size_t len, int **ids, size_t *n, int *level);
+bool scr_tls_cipher_list_test(const char *text, size_t len, int **ids, size_t *n, int *level,
+                              size_t *open_suites);
 void scr_tls_level_policy_test(int level, mbedtls_x509_crt_profile *profile,
                                const uint16_t **groups, const uint16_t **sig_algs);
 
@@ -111,9 +115,9 @@ int main(int argc, char **argv) {
     return 0;
   }
   int *ids = NULL;
-  size_t n = 0;
+  size_t n = 0, open_suites = 0;
   int level = -1;
-  if (!scr_tls_cipher_list_test(argv[1], strlen(argv[1]), &ids, &n, &level)) {
+  if (!scr_tls_cipher_list_test(argv[1], strlen(argv[1]), &ids, &n, &level, &open_suites)) {
     ScrExcCell *cell = scr_exc_current_cell();
     printf("error");
     if (cell != NULL && cell->kind == SCR_EXC_OBJ) {
@@ -123,7 +127,7 @@ int main(int argc, char **argv) {
     printf("\n");
     return 0;
   }
-  printf("level %d\n", level);
+  printf("level %d open %zu\n", level, open_suites);
   for (size_t i = 0; i < n; i++) {
     const char *name = NULL;
     for (size_t k = 0; k < sizeof NAMES / sizeof *NAMES; k++)

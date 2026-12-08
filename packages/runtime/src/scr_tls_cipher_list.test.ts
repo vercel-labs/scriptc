@@ -63,10 +63,61 @@ const STRINGS = [
   "DEFAULT@SECLEVEL=2",
   "DEFAULT@SECLEVEL=3",
   "DEFAULT!kRSA",
+  /* A '+' inside a rule is OpenSSL's intersection of its components. */
+  "HIGH:!kRSA+AES",
+  "DEFAULT:!kRSA+AES",
+  "HIGH:!AES+kRSA",
+  "HIGH:!aNULL+AES",
+  "HIGH:!kRSA+AES+SHA1",
+  "HIGH:!kRSA+AES+AES128",
+  "HIGH:!aRSA+AES",
+  "DEFAULT:!kRSA+AESGCM",
+  "DEFAULT:!HIGH+AES",
+  "DEFAULT:!ECDSA+AES",
+  "DEFAULT:!kRSA+BOGUS",
+  "kRSA+AES",
+  "AES+SHA1",
+  "HIGH:-kRSA+AES:AES128-SHA",
+  "HIGH:+kRSA+AES",
+  "AES+AES128-SHA",
+  /* The operands' masks are intersected, not their suite sets: a name that
+   * narrows an attribute no suite here carries adds nothing locally, and a
+   * rule whose operands share no attribute is abandoned whole, suffix and
+   * trailing operands included. */
+  "kDHE+AES",
+  "AES128-SHA:kDHE+AES",
+  "AES128-SHA:!AES+ECDHE",
+  "AES128-SHA:!AES+DEFAULT+",
+  "AES128-SHA:!AES+CHACHA20+",
+  /* '-' deactivates and moves a suite to the front, where a later addition
+   * appends it first: the previously active suites keep their lead. */
+  "AES128-SHA:AES256-SHA:-AES+SHA1:AES+SHA1",
+  "HIGH:-AES+SHA1:AES+SHA1",
+  /* A rule is read against OpenSSL's whole TLS 1.2 suite table, so a class
+   * that keeps only suites this engine does not implement leaves the option
+   * valid with nothing to negotiate: the exclusions that follow it can still
+   * empty the list, and a bare suite OpenSSL carries is accepted. */
+  "DEFAULT:!kRSA:!kECDHE",
+  "AES128-SHA:!AES128-SHA:kDHE+AES",
+  "DHE-RSA-AES128-GCM-SHA256",
+  /* A leading Suite B mode replaces the whole rule string with its TLS 1.2
+   * suites: 128-bit keeps the 128- and 256-bit ECDHE-ECDSA GCM suites, its
+   * ONLY variant the 128-bit one, and 192-bit the 256-bit one. Anything after
+   * the mode is discarded. */
+  "SUITEB128",
+  "SUITEB128ONLY",
+  "SUITEB192",
+  "SUITEB128:!AES128-GCM-SHA256",
+  "SUITEB128ONLY:DEFAULT",
+  "SUITEB192:@SECLEVEL=4",
+  /* Only a leading mode applies: after another rule the name matches no
+   * suite and adds nothing. */
+  "DEFAULT:SUITEB128",
 ];
 
-/* Strings OpenSSL refuses: a non-leading DEFAULT matches nothing, and a
- * malformed directive is an invalid command. */
+/* Strings OpenSSL refuses: a non-leading DEFAULT matches nothing, a
+ * malformed directive or an empty intersection component is an invalid
+ * command, and a list left empty is no cipher match. */
 const ERRORS: readonly (readonly [string, string])[] = [
   ["!AES128-SHA:DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
   ["!DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
@@ -77,7 +128,56 @@ const ERRORS: readonly (readonly [string, string])[] = [
   ["DEFAULT:@SECLEVEL=5x", "ERR_SSL_INVALID_COMMAND"],
   ["DEFAULT@SECLEVEL=01", "ERR_SSL_INVALID_COMMAND"],
   ["DEFAULT!@SECLEVEL=5", "ERR_SSL_INVALID_COMMAND"],
+  ["HIGH:!kRSA+", "ERR_SSL_INVALID_COMMAND"],
+  ["HIGH:!+kRSA", "ERR_SSL_INVALID_COMMAND"],
+  ["HIGH:!kRSA+!AES", "ERR_SSL_INVALID_COMMAND"],
+  ["HIGH:!kRSA++AES", "ERR_SSL_INVALID_COMMAND"],
+  ["kRSA+BOGUS", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["AES128-SHA+AES256-SHA", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["AES128-SHA:!kRSA+AES", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["!kRSA+AES", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["!aNULL+AES", "ERR_SSL_NO_CIPHER_MATCH"],
+  /* The rule after an intersection applies even when the intersection
+   * selects nothing, so a suffix can still empty the list or be a malformed
+   * directive. */
+  ["AES128-SHA:!AES+ECDHE!kRSA", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["AES128-SHA:!AES+ECDHE@BAD", "ERR_SSL_INVALID_COMMAND"],
+  /* Operands whose masks meet no suite at all select nothing. */
+  ["AESGCM+SHA1", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["MEDIUM+AES128-SHA", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["ECDHE+AES128-SHA", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["kRSA+CHACHA20", "ERR_SSL_NO_CIPHER_MATCH"],
+  /* The list is emptied by rules over suites this engine does not implement:
+   * a class another rule removes, and an intersection OpenSSL carries no
+   * suite for. */
+  ["kDHE+AES:!kDHE", "ERR_SSL_NO_CIPHER_MATCH"],
+  ["ARIA+SHA256", "ERR_SSL_NO_CIPHER_MATCH"],
+  /* The trailing '+' starts an empty intersection operand after a suite name
+   * both tables carry. */
+  ["DEFAULT:!AES+DHE-RSA-AES128-GCM-SHA256+", "ERR_SSL_INVALID_COMMAND"],
 ];
+
+/* The TLS 1.2 suites this engine implements, in OpenSSL's preference order.
+ * This fixed set is the membership oracle: `openssl ciphers` also lists
+ * suites the engine cannot offer, and reports its TLS 1.3 suites separately,
+ * so a parsed list is compared to OpenSSL's list restricted to these names. A
+ * parser that drops one of them fails on membership, not only on order. */
+const ENGINE_SUITES = new Set([
+  "ECDHE-ECDSA-AES256-GCM-SHA384",
+  "ECDHE-RSA-AES256-GCM-SHA384",
+  "ECDHE-ECDSA-CHACHA20-POLY1305",
+  "ECDHE-RSA-CHACHA20-POLY1305",
+  "ECDHE-ECDSA-AES128-GCM-SHA256",
+  "ECDHE-RSA-AES128-GCM-SHA256",
+  "ECDHE-ECDSA-AES256-SHA",
+  "ECDHE-RSA-AES256-SHA",
+  "ECDHE-ECDSA-AES128-SHA",
+  "ECDHE-RSA-AES128-SHA",
+  "AES256-GCM-SHA384",
+  "AES128-GCM-SHA256",
+  "AES256-SHA",
+  "AES128-SHA",
+]);
 
 test.skipIf(
   process.platform !== "linux" ||
@@ -115,15 +215,14 @@ test.skipIf(
       for (const ciphers of STRINGS) {
         const { stdout } = await exec(bin, [ciphers]);
         const lines = stdout.trim().split("\n");
-        const level = Number(/^level (-?\d+)$/.exec(lines[0]!)?.[1]);
+        const level = Number(/^level (-?\d+) open \d+$/.exec(lines[0]!)?.[1]);
         expect(level, `${ciphers}: ${stdout}`).toBeGreaterThanOrEqual(-1);
         const parsed = lines.slice(1);
         const { stdout: openSsl } = await exec("openssl", ["ciphers", "-s", "-v", ciphers]);
-        const known = new Set(parsed);
         const expected = openSsl
           .split("\n")
           .map((line) => line.trim().split(/\s+/)[0]!)
-          .filter((name) => known.has(name));
+          .filter((name) => ENGINE_SUITES.has(name));
         expect(parsed, ciphers).toEqual(expected);
       }
       for (const [bad, code] of ERRORS) {
@@ -132,8 +231,47 @@ test.skipIf(
         // OpenSSL's own command refuses the same string.
         await expect(exec("openssl", ["ciphers", "-s", "-v", bad])).rejects.toBeTruthy();
       }
+      /* OpenSSL applies @SECLEVEL to its whole TLS 1.2 table, not only to the
+       * suites this engine can offer: a weak suite (NULL-SHA encrypts nothing,
+       * so it counts 0 bits), an anonymous one (ADH), a short CCM tag (CCM8
+       * counts 64 bits), a static-RSA exchange, a non-forward-secret PSK
+       * exchange or a SHA-1 MAC that the level refuses leaves the list empty,
+       * and a TLS 1.2 bound then reports no ciphers available. The surviving
+       * count must equal the list `openssl ciphers` reports for the same
+       * string, so the level's 80/112/128/192/256-bit floors and its
+       * forward-secrecy rule are read the way OpenSSL reads them. */
+      const LEVELS = [
+        "NULL-SHA:@SECLEVEL=0",
+        "NULL-SHA:@SECLEVEL=1",
+        "ADH-AES128-GCM-SHA256:@SECLEVEL=0",
+        "ADH-AES128-GCM-SHA256:@SECLEVEL=1",
+        "AES128-CCM8:@SECLEVEL=0",
+        "AES128-CCM8:@SECLEVEL=1",
+        "DHE-RSA-AES128-GCM-SHA256:@SECLEVEL=3",
+        "DHE-RSA-AES128-GCM-SHA256:@SECLEVEL=4",
+        "ECDHE-RSA-AES256-SHA:@SECLEVEL=3",
+        "ECDHE-RSA-AES256-SHA:@SECLEVEL=4",
+        "PSK-AES128-GCM-SHA256:@SECLEVEL=3",
+        "DHE-PSK-AES256-CBC-SHA384:@SECLEVEL=3",
+        "DEFAULT:@SECLEVEL=5",
+      ];
+      for (const ciphers of LEVELS) {
+        const { stdout } = await exec(bin, [ciphers]);
+        const open = /^level \d+ open (\d+)$/.exec(stdout.split("\n")[0]!);
+        expect(open, `${ciphers}: ${stdout}`).not.toBeNull();
+        const { stdout: list } = await exec("openssl", [
+          "ciphers",
+          "-s",
+          "-tls1_2",
+          "-psk",
+          ciphers,
+        ]);
+        const trimmed = list.trim();
+        const expected = trimmed === "" ? 0 : trimmed.split(":").length;
+        expect(Number(open![1]), ciphers).toBe(expected);
+      }
       const secLevel = await exec(bin, ["DEFAULT:AES128-SHA:@SECLEVEL=2"]);
-      expect(secLevel.stdout.split("\n")[0]).toBe("level 2");
+      expect(secLevel.stdout.split("\n")[0]).toMatch(/^level 2 open \d+$/);
       /* The certificate and group policy an @SECLEVEL request installs:
        * OpenSSL's 80/112/128/192/256-bit floors map to RSA 1024/2048/3072/
        * 7680/15360, to the hashes whose digest meets the floor, and to the

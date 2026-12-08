@@ -2778,18 +2778,53 @@ static ScrBytes *scr_buffer_from_dyn_impl(const ScrDyn *value, const ScrStr *enc
   }
   if (value->kind == SCR_DYN_HANDLE && value->v.handle.tag == SCR_DYNH_DATE) {
     /* Node's from() finds no length, buffer or Buffer shape on a Date and
-     * falls to Symbol.toPrimitive, whose "string" hint renders the date as
-     * its toString does. */
-    ScrStr *text = scr_dyn_to_string(value, NULL);
-    if (!text || scr_exc_pending()) {
-      scr_str_release(text);
-      return NULL;
+     * tests typeof value[Symbol.toPrimitive]; a callable member is read again
+     * and called with the "string" hint. Only a string answer becomes bytes:
+     * from() keeps its own argument check for every other answer, so a
+     * number, null or object answer is ERR_INVALID_ARG_TYPE for the Date
+     * rather than text. A Date that owns no such member inherits
+     * Date.prototype's conversion and keeps its class's toString text; an own
+     * member that is not callable shadows that inherited conversion and
+     * leaves the argument check in charge too. */
+    bool present = false;
+    ScrDyn *method = scr_dyn_to_primitive_method(value, &present);
+    if (!method && scr_exc_pending()) return NULL;
+    ScrDyn *primitive = NULL;
+    if (method) {
+      ScrStr *hint = scr_str_new("string", sizeof "string" - 1);
+      ScrDyn *argument = scr_dyn_new_str(hint);
+      scr_str_release(hint);
+      scr_dyn_this_push_dyn(value);
+      primitive = scr_dyn_call(method, &argument, 1, "Symbol.toPrimitive");
+      scr_dyn_this_pop();
+      scr_dyn_release(argument);
+      scr_dyn_release(method);
+      if (!primitive) return NULL;
     }
-    ScrBytes *out = scr_buffer_from_dyn_str(text, encoding, second);
-    scr_str_release(text);
-    return out;
+    if (primitive) {
+      if (primitive->kind == SCR_DYN_STR) {
+        ScrBytes *out = scr_buffer_from_dyn_str(primitive->v.str, encoding, second);
+        scr_dyn_release(primitive);
+        return out;
+      }
+      scr_dyn_release(primitive);
+    } else if (!present) {
+      ScrStr *text = scr_dyn_to_string(value, NULL);
+      if (!text || scr_exc_pending()) {
+        scr_str_release(text);
+        return NULL;
+      }
+      ScrBytes *out = scr_buffer_from_dyn_str(text, encoding, second);
+      scr_str_release(text);
+      return out;
+    }
+    /* The member answered a non-string, which leaves from()'s own argument
+     * validation in charge below. */
   }
-  if (value->kind == SCR_DYN_TYPED_REF || value->kind == SCR_DYN_HANDLE) {
+  if (value->kind == SCR_DYN_TYPED_REF ||
+      (value->kind == SCR_DYN_HANDLE && value->v.handle.tag != SCR_DYNH_DATE)) {
+    /* A Date that reached here answered a non-string from its member; its
+     * own path above leaves from()'s argument check to refuse it below. */
     return scr_buffer_from_refusal("with an opaque reference");
   }
   char detail[64];

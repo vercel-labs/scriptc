@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/buffer-from-date-to-primitive.ts"
+ ],
+ "diags": []
+}

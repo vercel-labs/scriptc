@@ -3407,7 +3407,7 @@ export function onOverrideSuperForward(
   const ancestor = onOverrideAtOrAbove(ctx.info.base);
   if (ancestor !== null) {
     const ov = ancestor.onOverride!;
-    const listener = lowerer.coerceToExpected(lowerer.lowerExpr(a1), ov.listenerType);
+    const listener = listenerSlotValue(lowerer, lowerer.lowerExpr(a1), ov, ancestor, a1);
     lowerer.noteEdge(`%${ancestor.def.name}.${ON_OVERRIDE_METHOD}`);
     const value: IrExpr = {
       kind: "call",
@@ -3416,7 +3416,7 @@ export function onOverrideSuperForward(
       type: ov.ret,
       loc,
     };
-    return asSlotRet(value, ctx.ret, lowerer);
+    return asThisView(lowerer, asSlotRet(value, ctx.ret, lowerer), ctx.info, loc);
   }
   // The any-name bridge fires 'newListener'/'removeListener' inside the
   // runtime, past a compiled emit override. Node's base on calls this.emit
@@ -3445,7 +3445,7 @@ export function onOverrideSuperForward(
     "emitter.onAny",
     true,
   );
-  return asSlotRet(value, ctx.ret, lowerer);
+  return asThisView(lowerer, asSlotRet(value, ctx.ret, lowerer), ctx.info, loc);
 }
 
 /** The slot's result ABI is the topmost override class's instance type: a
@@ -3459,6 +3459,41 @@ function asSlotRet(value: IrExpr, ret: IrType, lowerer: Lowerer): IrExpr {
     return lowerer.upcastTo(value, ret.className);
   }
   return value;
+}
+
+/** TypeScript types `super.on(event, listener)` as the derived `this`, while
+ * the invoked override's slot answers its topmost override class. The
+ * forward passes this receiver, so the expression holds the `this` view the
+ * checker assigned to it: the same reinterpretation `this` return semantics
+ * already imply where an override answers a replacement object. */
+function asThisView(lowerer: Lowerer, value: IrExpr, info: ClassInfo, loc: SrcLoc): IrExpr {
+  const className = info.def.name;
+  if (value.type.kind !== "object" || value.type.className === className) return value;
+  if (!isSubclassOf(lowerer, className, value.type.className)) return value;
+  return { kind: "downcast", value, type: { kind: "object", className }, loc };
+}
+
+/** Convert a registration site's listener to the override slot's listener
+ * ABI, or refuse by name. A call through the slot supplies exactly the
+ * override's declared listener parameters, so a listener with more required
+ * parameters (or otherwise unconvertible types) has no conversion; leaving
+ * it unconverted would reach the validator as a call argument of the wrong
+ * function type (SC9001). */
+function listenerSlotValue(
+  lowerer: Lowerer,
+  listener: IrExpr,
+  ov: OnOverrideRec,
+  declarer: ClassInfo,
+  node: ts.Node,
+): IrExpr {
+  const converted = lowerer.coerceToExpected(listener, ov.listenerType);
+  if (typeEquals(converted.type, ov.listenerType)) return converted;
+  lowerer.unsupported(
+    "SC1090",
+    node,
+    `registering a listener that the 'on' override of '${declarer.def.jsName || declarer.def.name}' cannot carry (a call through the override's listener slot supplies exactly its declared listener parameters)`,
+    "declare the listener with parameters the override's listener type carries",
+  );
 }
 
 /** Whether an `on` registration at this site dispatches through an override:
@@ -3552,7 +3587,7 @@ function onRegistrationDispatch(
   };
   const overrideCall = (declarer: ClassInfo, virtual: boolean): IrExpr => {
     const ov = declarer.onOverride!;
-    const cb = lowerer.coerceToExpected(listener, ov.listenerType);
+    const cb = listenerSlotValue(lowerer, listener, ov, declarer, listenerNode);
     // A virtual call passes the receiver under its own static class (which
     // inherits the slot); a direct call converts up to the declarer.
     const down = lowerer.upcastTo(recvRef, virtual ? info.def.name : declarer.def.name);
@@ -3623,7 +3658,6 @@ function onRegistrationDispatch(
   let helper = lowerer.arrHofHelpers.get(key);
   if (!helper) {
     helper = keyedHelperName(lowerer, "%emitter.onDispatch", key);
-    lowerer.arrHofHelpers.set(key, helper);
     const params: IrParam[] = [
       { localId: "r.0", name: "r", type: recvT },
       { localId: "n.0", name: "n", type: STRING },
@@ -3642,7 +3676,7 @@ function onRegistrationDispatch(
     for (const o of below) {
       const ov = o.onOverride!;
       const down: IrExpr = { kind: "downcast", value: rRef(), type: instanceTypeOf(o), loc };
-      const cb = lowerer.coerceToExpected(lRef(), ov.listenerType);
+      const cb = listenerSlotValue(lowerer, lRef(), ov, o, listenerNode);
       const oBelow: ClassInfo[] = [];
       collectOnOverridesBelow(o, oBelow);
       let target: IrExpr;
@@ -3701,6 +3735,10 @@ function onRegistrationDispatch(
       loc,
     });
     lowerer.liftedFns.push({ name: helper, params, returnType: recvT, locals, body, loc });
+    // Registered only after the body lowered: a listener the slot cannot
+    // carry aborts the build, and a key mapped before that point would hand
+    // a later site a helper that does not exist.
+    lowerer.arrHofHelpers.set(key, helper);
   }
   return yieldResult({
     kind: "call",

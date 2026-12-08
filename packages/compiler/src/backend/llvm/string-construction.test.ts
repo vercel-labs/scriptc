@@ -63,8 +63,12 @@ test.each([32, 64] as const)("concat uses a borrowed stack vector with %i-bit si
   const body = /^define internal [^\n]*@sc_bf_assemble(?:\.i32)?\([^]*?^}/m.exec(ir)![0];
   expect(body).toContain("alloca [3 x ptr]");
   expect(body).toMatch(new RegExp(`call ptr @scr_str_concat_parts\\(ptr %[^,]+, i${bits} 3\\)`));
-  expect(body).not.toContain("@scr_str_retain_v");
-  expect(body).not.toContain("@scr_str_release");
+  // The builder can leave the "Invalid string length" RangeError pending;
+  // only the cold unwind block releases the result.
+  expect(body).toContain("@scr_exc_active");
+  const successPath = body.slice(0, body.indexOf("exc.u"));
+  expect(successPath).not.toContain("@scr_str_retain_v");
+  expect(successPath).not.toContain("@scr_str_release");
 });
 
 test("later writes preserve an owned snapshot of earlier string parts", () => {
@@ -92,5 +96,6 @@ test("later writes preserve an owned snapshot of earlier string parts", () => {
 test("two-part concatenation keeps the existing append path", () => {
   const ir = emitLlvmModule(module(concat(ref("value"), text("suffix"))));
   expect(ir).toContain("call ptr @scr_str_concat(");
+  expect(ir).toContain("@scr_exc_active");
   expect(ir).not.toContain("@scr_str_concat_parts");
 });

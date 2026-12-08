@@ -1022,13 +1022,17 @@ export function emitArrIntrinsic(
         const helper = host.walkers.unionJoinHelper(elem.unionId);
         const t = B.tmp();
         B.line(`${t} = call ptr @${helper}(ptr ${r.name}, ptr ${sep.name})`);
-        return host.own({ name: t, type: e.type });
+        const joined = host.own({ name: t, type: e.type });
+        host.emitPendingCheck();
+        return joined;
       }
       if (elem.kind === "date") {
         host.declare(`declare ptr @scr_date_arr_join(ptr, ptr)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_date_arr_join(ptr ${r.name}, ptr ${sep.name})`);
-        return host.own({ name: t, type: e.type });
+        const joined = host.own({ name: t, type: e.type });
+        host.emitPendingCheck();
+        return joined;
       }
       // String elements have the typed entry (scr_arr_join_str.c, linked by
       // the arrJoinStr feature, which reads the same receiver type): it joins
@@ -1037,7 +1041,9 @@ export function emitArrIntrinsic(
       host.declare(`declare ptr @${entry}(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @${entry}(ptr ${r.name}, ptr ${sep.name})`);
-      return host.own({ name: t, type: e.type });
+      const joined = host.own({ name: t, type: e.type });
+      host.emitPendingCheck();
+      return joined;
     }
     case "slice": {
       // Receiver borrowed; the result a fresh +1 shallow copy (ref
@@ -1475,6 +1481,14 @@ function emitStringKeySetAdd(
   // Inside the caller's loop: an escaped key is released here, not by the
   // frame.
   const { stored, temporary } = encodeCollectionKeyIn(host.B, host.shapeHost, elem, value);
+  // The escape's concat can pass SCR_STR_MAX_CAP and leave the catchable
+  // RangeError pending. Test it before the key is stored, and release what
+  // this step owns on the cold path: the escaped key (an interned empty
+  // string when it failed, harmlessly released) and the element.
+  host.emitPendingCheck(undefined, false, undefined, () => {
+    if (temporary !== null) releaseKeyTemporary(host.B, host.shapeHost, temporary);
+    host.releaseFrame(value, elem);
+  });
   host.mapSet(set, "str", "f64", stored, f64Lit(0));
   if (temporary !== null) releaseKeyTemporary(host.B, host.shapeHost, temporary);
   host.releaseFrame(value, elem);
@@ -1548,8 +1562,12 @@ export function emitMapNew(host: LlvmEmitterContext, e: IrExpr & { kind: "mapNew
   for (const pair of e.seed ?? []) {
     const k = emitBorrowedInput(host, pair.key);
     const v = host.emitExpr(pair.value);
+    // A string-key union's encoding can raise the catchable RangeError;
+    // test it before the value moves into the Map, so the unwind still
+    // releases the value.
+    const stored = encodeCollectionKey(host, e.type.key, k.name);
     if (vAcc === "ref") host.toHeap(v); // the value MOVES in
-    host.mapSet(m, kAcc, vAcc, encodeCollectionKey(host, e.type.key, k.name), v.name);
+    host.mapSet(m, kAcc, vAcc, stored, v.name);
   }
   return out;
 }
@@ -1594,7 +1612,8 @@ export function emitMapLikeIntrinsic(
   const kAcc = collectionKeyAccess(host.shapeHost, key);
   const kTy = mapKeyParamType(kAcc);
   // The key the collection stores for an evaluated key operand (a
-  // string-key union's unit arms are key strings).
+  // string-key union's unit arms are key strings). The encoding tests the
+  // pending RangeError of its escape before the key is used.
   const stored = (operand: LlValue): string => encodeCollectionKey(host, key, operand.name);
   // The map keeps compact values in 16-byte entries (SCR_MAP_VAL_CREF).
   const compact = receiverType.kind === "map" && compactMapValues(host, key, receiverType.value);
@@ -1866,8 +1885,11 @@ export function emitMapLikeIntrinsic(
       if (kAcc === "f64") noteNumberMapKey(host, k, e.args[0]!);
       const v = host.emitExpr(e.args[1]!);
       const vAcc = elemAccess(receiverType.value);
-      if (vAcc === "ref") host.toHeap(v);
+      // A string-key union's encoding can raise the catchable RangeError;
+      // test it before the value moves into the Map, so the unwind still
+      // releases the value.
       const kName = stored(k);
+      if (vAcc === "ref") host.toHeap(v);
       const ordinary = (): void => host.mapSet(r.name, kAcc, vAcc, kName, v.name);
       if (
         (kAcc === "str" || kAcc === "f64") &&

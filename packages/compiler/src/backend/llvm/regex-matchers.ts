@@ -1991,7 +1991,7 @@ export function compileRegexMatcher(
   if (!sticky && !first.nullable && firstCount === 1 && replacement === null)
     decls.push(`declare ptr @memchr(ptr, i32, ${sizeType})`);
   if (replacement !== null) {
-    decls.push(`declare void @scr_re_replace_out_reserve(ptr, i64)`);
+    decls.push(`declare zeroext i1 @scr_re_replace_out_reserve(ptr, i64)`);
     decls.push(`declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)`);
   }
   const globals = [...gen.globals];
@@ -2094,16 +2094,24 @@ function emitReplaceMatch(fn: string[], sym: string, replacement: string, vector
   fn.push(`  %m.len0 = load i64, ptr %m.lenp`);
   fn.push(`  %m.cap = load i64, ptr %m.capp`);
   fn.push(`  %m.room = sub i64 %m.cap, %m.len0`);
-  // 16 bytes of slack past the gap and the replacement for the 16-byte copy.
-  fn.push(`  %m.need = add i64 %m.gapw, ${n + 32}`);
+  // The result width is the gap plus the replacement; the cap check uses
+  // exactly that, while the 16-byte copy below needs workspace of its own.
+  fn.push(`  %m.need = add i64 %m.gapw, ${n}`);
   fn.push(`  %m.fits = icmp uge i64 %m.room, %m.need`);
   fn.push(`  br i1 %m.fits, label %m.put, label %m.grow`);
   fn.push(`m.grow:`);
-  fn.push(`  call void @scr_re_replace_out_reserve(ptr %out, i64 %m.need)`);
-  fn.push(`  br label %m.put`);
+  fn.push(`  %m.ok = call zeroext i1 @scr_re_replace_out_reserve(ptr %out, i64 %m.need)`);
+  // The reservation answers false, with the catchable RangeError pending,
+  // when the piece would pass SCR_STR_MAX_CAP: bail to %nomatch before
+  // either copy instead of writing through the failed reservation.
+  fn.push(`  br i1 %m.ok, label %m.put, label %nomatch`);
   fn.push(`m.put:`);
   fn.push(`  %m.data = load ptr, ptr %m.datap`);
   fn.push(`  %m.len = load i64, ptr %m.lenp`);
+  // The cap may have grown in m.grow; the 16-byte copy below must fit in
+  // what remains, not only in the piece itself.
+  fn.push(`  %m.cap2 = load i64, ptr %m.capp`);
+  fn.push(`  %m.room2 = sub i64 %m.cap2, %m.len`);
   fn.push(`  %m.dst = getelementptr inbounds i8, ptr %m.data, i64 %m.len`);
   fn.push(`  %m.nextw = sext i32 %m.next to i64`);
   fn.push(`  %m.src = getelementptr inbounds i8, ptr %s, i64 %m.nextw`);
@@ -2113,8 +2121,10 @@ function emitReplaceMatch(fn: string[], sym: string, replacement: string, vector
     fn.push(`  %m.small = icmp ule i32 %m.gap, 16`);
     fn.push(`  %m.rest = sub i32 %len, %m.next`);
     fn.push(`  %m.readable = icmp sge i32 %m.rest, 16`);
+    fn.push(`  %m.room16 = icmp uge i64 %m.room2, 16`);
     fn.push(`  %m.fast = and i1 %m.small, %m.readable`);
-    fn.push(`  br i1 %m.fast, label %m.copy16, label %m.copy`);
+    fn.push(`  %m.fast2 = and i1 %m.fast, %m.room16`);
+    fn.push(`  br i1 %m.fast2, label %m.copy16, label %m.copy`);
     fn.push(`m.copy16:`);
     fn.push(`  %m.v = load <16 x i8>, ptr %m.src, align 1`);
     fn.push(`  store <16 x i8> %m.v, ptr %m.dst, align 1`);

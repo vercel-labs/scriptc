@@ -173,14 +173,24 @@ describe("regex literal replacers", () => {
     const code = compileRegexMatcher("r", "<[^>]*>", "g", "i64", true, "|");
     const text = code!.lines.join("\n");
     expect(text).toContain('@r.rep = private unnamed_addr constant [1 x i8] c"|"');
-    expect(text).toContain("call void @scr_re_replace_out_reserve(ptr %out, i64 %m.need)");
+    expect(text).toContain(
+      "%m.ok = call zeroext i1 @scr_re_replace_out_reserve(ptr %out, i64 %m.need)",
+    );
+    // A failed reservation (the catchable RangeError) bails before either
+    // copy, so the failed result is never written through.
+    expect(text).toContain("br i1 %m.ok, label %m.put, label %nomatch");
+    // The cap check reserves the actual result width (gap + replacement),
+    // not optional workspace; the 16-byte copy is guarded separately.
+    expect(text).toContain("%m.need = add i64 %m.gapw, 1");
+    expect(text).not.toContain("add i64 %m.gapw, 33");
+    expect(text).toContain("%m.room16 = icmp uge i64 %m.room2, 16");
     expect(text).toContain("load <16 x i8>, ptr %m.src, align 1");
     expect(text).toMatch(/br i1 %m\.past, label %nomatch, label %scan/);
     expect(text).not.toContain("m.ret:");
     expect(text).toContain("ret i32 %n.found");
     // The search after a match is a 16-byte scan, not a memchr call.
     expect(text).not.toContain("@memchr");
-    expect(code!.decls).toContain("declare void @scr_re_replace_out_reserve(ptr, i64)");
+    expect(code!.decls).toContain("declare zeroext i1 @scr_re_replace_out_reserve(ptr, i64)");
     // Without vectors the gap is a memcpy.
     const scalar = compileRegexMatcher("r", "<[^>]*>", "g", "i64", false, "|")!.lines.join("\n");
     expect(scalar).not.toContain("<16 x i8>");

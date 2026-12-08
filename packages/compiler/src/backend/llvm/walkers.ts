@@ -615,17 +615,25 @@ export class LlWalkers {
     return name;
   }
 
-  /** Whether the walker for `t` can leave an exception pending: cyclic
-   * values, records serialized through a kept checked source, and
-   * checked-dynamic values (toJSON methods, getters, BigInts), including
-   * the foreign elements of arrays that can hold them. */
+  /** Whether the walker for `t` can leave an exception pending: a result
+   * past SCR_STR_MAX_CAP (a string's own bytes, or any element count of an
+   * array, can pass it — the builder raises Node's catchable "Invalid
+   * string length" RangeError), cyclic values, records serialized through a
+   * kept checked source, and checked-dynamic values (toJSON methods,
+   * getters, BigInts), including the foreign elements of arrays that can
+   * hold them. */
   jsonWriteMayThrow(t: IrType, seen = new Set<string>()): boolean {
     if (traceAdapter(this.host, t) !== null) return true;
     switch (t.kind) {
       case "dyn":
         return true;
+      case "string":
+        /* A string's quoted and escaped bytes can pass SCR_STR_MAX_CAP. */
+        return true;
       case "array":
-        return this.host.mayHoldForeign(t.elem) || this.jsonWriteMayThrow(t.elem, seen);
+        /* Any element count can pass the cap (an array of numbers or nulls
+         * grows one to five bytes per element). */
+        return true;
       case "union": {
         // A union can reach itself through an array arm; its other arms
         // are already being asked.
@@ -642,10 +650,12 @@ export class LlWalkers {
         const shape = this.host.recordsById.get(t.shapeId);
         if (!shape) return false;
         if (recordMayKeepSource(shape)) return true;
-        return (
-          shape.fields.some((f) => this.jsonWriteMayThrow(f.type, seen)) ||
-          (shape.indexValue !== undefined && this.jsonWriteMayThrow(shape.indexValue, seen))
-        );
+        /* An index signature's overflow holds an unbounded number of
+         * entries, and every key's bytes are written too. Neither the shift
+         * count nor the serialized key width is bounded by the value type,
+         * so even a record of boolean leaves can pass SCR_STR_MAX_CAP. */
+        if (shape.indexValue !== undefined) return true;
+        return shape.fields.some((f) => this.jsonWriteMayThrow(f.type, seen));
       }
       default:
         return false;

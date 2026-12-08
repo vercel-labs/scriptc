@@ -343,6 +343,9 @@ export function emitDenseSlotUnlink(
   expected: string,
   placeholder: string,
   element: IrType,
+  /** Set true when the swap ran: only then does the slot hold `placeholder`
+   * rather than a value the suffix itself wrote. */
+  swapped: string,
 ): void {
   const B = host.B;
   const unlink = B.newLabel("arr.unlink"),
@@ -359,7 +362,46 @@ export function emitDenseSlotUnlink(
   B.line(`${same} = icmp eq ptr ${current}, ${expected}`);
   B.condBr(same, swap, done);
   B.startBlock(swap);
+  B.line(`store i1 true, ptr ${swapped}`);
   B.line(`store ptr ${placeholder}, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
+  host.releaseHeap(current, element);
+  B.br(done);
+  B.startBlock(done);
+}
+
+/** After a self-append (`a[i] = a[i] + suffix`) failed, put the element
+ * back: when `index` lies in the hole-free prefix and the slot still holds
+ * `placeholder` (what emitDenseSlotUnlink left there), the array takes a
+ * reference of `restore` and releases the slot's placeholder (an immortal,
+ * so the release is a no-op). A slot the suffix rebound holds a different
+ * value and keeps it: the addition threw, so no store happens, and
+ * JavaScript leaves the destination at its post-right-hand-side value. */
+export function emitDenseSlotRestore(
+  host: LlvmEmitterContext,
+  array: string,
+  index: LlValue,
+  indexExpr: IrExpr | undefined,
+  placeholder: string,
+  restore: string,
+  element: IrType,
+): void {
+  const B = host.B;
+  const check = B.newLabel("arr.restore"),
+    done = B.newLabel("arr.restore.done");
+  const guard = emitDenseGuard(host, array, index, indexExpr, done, true, check, 8);
+  // The state-checked dense block: a hole or the tail keeps what it has.
+  B.br(done);
+  B.startBlock(check);
+  const valuePtr = valuePointer(host, guard, "ref");
+  const current = B.tmp(),
+    same = B.tmp();
+  B.line(`${current} = load ptr, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
+  B.line(`${same} = icmp eq ptr ${current}, ${placeholder}`);
+  const take = B.newLabel("arr.restore.take");
+  B.condBr(same, take, done);
+  B.startBlock(take);
+  const keep = host.retainHeap(restore, element);
+  B.line(`store ptr ${keep}, ptr ${valuePtr}${host.fieldAliasAttachment(valuePtr)}`);
   host.releaseHeap(current, element);
   B.br(done);
   B.startBlock(done);

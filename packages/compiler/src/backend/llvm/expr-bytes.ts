@@ -1007,7 +1007,7 @@ export function emitBytesIntrinsic(
         "ptr (ptr, ptr)",
         `ptr ${r.name}, ptr ${args[0]!.name}`,
         true,
-        false,
+        true,
       );
     case "toArray":
       return call("scr_bytes_to_arr", "ptr (ptr)", `ptr ${r.name}`, true, false);

@@ -930,13 +930,17 @@ export function emitStringExpr(
         host.declare(`declare ptr @scr_str_concat_f64(ptr, double)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${x.name})`);
-        return host.own({ name: t, type: e.type });
+        const result = host.own({ name: t, type: e.type });
+        host.emitPendingCheck();
+        return result;
       }
       const [r] = emitStringInputs(host, [e.right]);
       host.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_str_concat(ptr ${l.name}, ptr ${r!.name})`);
-      return host.own({ name: t, type: e.type });
+      const result = host.own({ name: t, type: e.type });
+      host.emitPendingCheck();
+      return result;
     }
     case "strEq": {
       // `s.charAt(i) === "c"` (and `s[i]`, which lowers to charAt) for a

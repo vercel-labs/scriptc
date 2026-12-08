@@ -489,6 +489,47 @@ test("generic collection mutation propagates checked storage failures to callers
   ).toEqual(new Set(["caller", "write", "add"]));
 });
 
+test("string-key union encoding seeds may-throw for Map and Set operations", () => {
+  const keyType: IrType = { kind: "union", unionId: "su" };
+  const mapType: IrType = { kind: "map", key: keyType, value: F64 };
+  const setType: IrType = { kind: "set", elem: keyType };
+  const numberKeyType: IrType = { kind: "map", key: F64, value: F64 };
+  const receiver = (type: IrType): IrExpr => ({ kind: "varRef", localId: "m", type, loc });
+  const key: IrExpr = { kind: "varRef", localId: "k", type: keyType, loc };
+  const lookup = (type: IrType, keyExpr: IrExpr): IrStmt =>
+    exprStmt({
+      kind: "mapIntrinsic",
+      method: "has",
+      receiver: receiver(type),
+      args: [keyExpr],
+      type: BOOL,
+      loc,
+    });
+  // The escape byte a string-key union prepends is a concat: a key that
+  // fills SCR_STR_MAX_CAP raises the catchable RangeError, so the operation
+  // may throw. A Map keyed by a number cannot.
+  const seededSet: IrStmt = exprStmt({
+    kind: "setNew",
+    seed: { kind: "arrayLit", elems: [key], type: { kind: "array", elem: keyType }, loc },
+    type: setType,
+    loc,
+  });
+  const seededMap: IrStmt = exprStmt({
+    kind: "mapNew",
+    seed: [{ key, value: { kind: "numLit", value: 1, type: F64, loc } }],
+    type: mapType,
+    loc,
+  });
+  const mod = moduleWith(
+    fn("lookup", [lookup(mapType, key)], []),
+    fn("numberKey", [lookup(numberKeyType, { kind: "numLit", value: 0, type: F64, loc })], []),
+    fn("newSet", [seededSet], []),
+    fn("newMap", [seededMap], []),
+  );
+  mod.unions = [{ id: "su", arms: [{ kind: "undefinedT" }, STRING] }];
+  expect(computeMayThrow(mod).fns).toEqual(new Set(["lookup", "newSet", "newMap"]));
+});
+
 test("worker programs poll for termination only where execution can be unbounded", () => {
   const call = (callee: string): IrStmt =>
     exprStmt({ kind: "call", callee, args: [], type: VOID, loc });
@@ -943,4 +984,88 @@ test("unreachable statements do not seed", () => {
     ),
   );
   expect([...answer.fns].sort()).toEqual(["reachable", "thrower"]);
+});
+
+test("string builders past the maximum length seed the may-throw analysis", () => {
+  const lit = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
+  const strings: IrType = { kind: "array", elem: STRING };
+  const builders: IrExpr[] = [
+    // Ordinary and multi-part concatenation report the range check.
+    { kind: "strConcat", left: lit("a"), right: lit("b"), type: STRING, loc },
+    // Array.prototype.join and the typed-array join reach the same builder.
+    {
+      kind: "arrIntrinsic",
+      method: "join",
+      receiver: { kind: "varRef", localId: "values", type: strings, loc },
+      args: [lit(",")],
+      type: STRING,
+      loc,
+    },
+    {
+      kind: "bytesIntrinsic",
+      method: "join",
+      receiver: read,
+      args: [lit(",")],
+      type: STRING,
+      loc,
+    },
+    // RegExp replace resizes the result and can pass the same limit.
+    {
+      kind: "regexIntrinsic",
+      method: "replace",
+      receiver: read,
+      args: [lit("a"), lit("b")],
+      type: STRING,
+      loc,
+    },
+  ];
+  for (const builder of builders) {
+    const answer = computeMayThrow(moduleWith(fn("caller", [exprStmt(builder)], [])));
+    expect([...answer.fns]).toEqual(["caller"]);
+  }
+});
+
+test("a stringify root that can pass the maximum length seeds the may-throw analysis", () => {
+  const stringify = (type: IrType): IrExpr => ({
+    kind: "jsonStringify",
+    value: { kind: "varRef", localId: "value", type, loc },
+    type: STRING,
+    loc,
+  });
+  // A string's own bytes, and an array's element count, can pass
+  // SCR_STR_MAX_CAP: the builder raises the catchable RangeError.
+  for (const type of [STRING, { kind: "array", elem: STRING } as IrType])
+    expect([
+      ...computeMayThrow(moduleWith(fn("caller", [exprStmt(stringify(type))], []))).fns,
+    ]).toEqual(["caller"]);
+  // A number's text is bounded, so its build stays poll-free.
+  expect([
+    ...computeMayThrow(moduleWith(fn("caller", [exprStmt(stringify(F64))], []))).fns,
+  ]).toEqual([]);
+});
+
+test("an indexed record stringify root seeds the may-throw analysis", () => {
+  // `{ [key: string]: boolean }`: no declared field and a bounded value
+  // type, but the serialized key bytes and entry count are unbounded, so
+  // the build can pass SCR_STR_MAX_CAP and leave the RangeError pending.
+  const recordType: IrType = { kind: "record", shapeId: "dict" };
+  const dictLocal: IrLocal = { id: "value", name: "value", type: recordType, mutable: true };
+  const mod: IrModule = {
+    ...moduleWith(
+      fn(
+        "caller",
+        [
+          exprStmt({
+            kind: "jsonStringify",
+            value: { kind: "varRef", localId: "value", type: recordType, loc },
+            type: STRING,
+            loc,
+          }),
+        ],
+        [dictLocal],
+      ),
+    ),
+    records: [{ id: "dict", fields: [], indexValue: BOOL }],
+  };
+  expect([...computeMayThrow(mod).fns]).toEqual(["caller"]);
 });

@@ -452,7 +452,11 @@ import {
 import { LlvmUnsupportedError, anchorRefusal } from "./unsupported.js";
 import { singleOwnerErrors } from "./single-owner.js";
 import { LlWalkers } from "./walkers.js";
-import { computeJsonSourceTaint, exprHasSource, type JsonSourceTaint } from "../../ir/json-sources.js";
+import {
+  computeJsonSourceTaint,
+  exprHasSource,
+  type JsonSourceTaint,
+} from "../../ir/json-sources.js";
 import {
   isObjectArm,
   isPayloadTag,

@@ -40,6 +40,7 @@ import {
   isFsPathParam,
   lowerFallibleFsUrlCall,
   lowerFsPath,
+  lowerFsPathValue,
 } from "./fs-paths.js";
 import { lowerBufferEncodingCall } from "./text-codecs.js";
 import { lowerUtilTypeCall } from "./util-types.js";
@@ -415,7 +416,7 @@ export function lowerBuiltinModuleCall(
       kind: "libCall",
       fn: "fsp.realpathDyn",
       args: [
-        lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, DYN),
+        lowerFsPathValue(lowerer, expr.arguments.nodes[0]!),
         lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, DYN),
       ],
       type: { kind: "promise", inner: DYN },

@@ -8765,6 +8765,18 @@ export function lowerVarDecl(
     }
     if (type.kind === "void") lowerer.badType(decl.name, lowerer.typeOf(decl.name));
     const local = lowerer.declareLocal(decl.name, decl.name.text, type, isLet);
+    if (
+      type.kind === "union" &&
+      lowerer.armTag(type.unionId, UNDEFINED_T) >= 0 &&
+      !isUnitType(lowerer.stripUndefinedArm(type))
+    ) {
+      // The declaration admits undefined beside other arms: reads keep the
+      // stored value (a missing read may fill it) instead of re-tagging it
+      // to a checker-narrowed arm.
+      const root = lowerer.runtimeOptionalRootOf(local);
+      lowerer.runtimeOptionalLocals.add(root);
+      lowerer.runtimeOptionalStorageLocals.add(root);
+    }
     if (earlyRead) noteEarlyReadVar(lowerer, declSymbol, local);
     // tsc's definite-assignment analysis never guards `any` reads, so
     // uninitialized checked-value bindings must hold native undefined.
@@ -9527,6 +9539,30 @@ export function lowerVarDecl(
         lowerer.jsWidenedBindings.add(declSymbol);
         lowerer.runtimeOptionalBindingTypes.set(declSymbol, DYN);
       }
+    }
+  }
+  // A non-null asserted dictionary read may still hold undefined at run
+  // time (`const value = record[key]!`). An unannotated binding keeps the
+  // read's undefined-bearing union, so `typeof`, string conversion and
+  // arithmetic observe the missing key as Node does; coercing it to the
+  // checker's number would trap on the undefined a lying assertion left.
+  if (
+    decl.type === undefined &&
+    init.type.kind === "union" &&
+    lowerer.armTag(init.type.unionId, UNDEFINED_T) >= 0
+  ) {
+    let asserted: ts.Expression = decl.initializer;
+    while (ts.isParenthesizedExpression(asserted)) asserted = asserted.expression;
+    if (ts.isNonNullExpression(asserted)) {
+      let read: ts.Expression = asserted.expression;
+      while (ts.isParenthesizedExpression(read)) read = read.expression;
+      if (
+        ts.isElementAccessExpression(read) &&
+        lowerer.checker
+          .getIndexInfosOfType(lowerer.typeOf(read.expression))
+          .some((info) => (info.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.String)) !== 0)
+      )
+        settledType = init.type;
     }
   }
   // Slot coercion: `const r: A | B = bValue;` wraps implicitly; width
@@ -11550,12 +11586,19 @@ function lowerCjsExportStatement(
       }
     }
     const sf = ts.getSourceFileOfNode(cjs.expr);
-    let root: IrGlobal | undefined;
-    for (const stmt of sf.statements.nodes) {
-      const whole = cjsExportAssignmentOf(stmt);
-      if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
-      root = lowerer.globalsByDeclNode.get(whole.expr);
+    let table = lowerer.cjsWholeExportTables.get(sf);
+    if (table === undefined) {
+      let found: ts.BinaryExpression | null = null;
+      for (const stmt of sf.statements.nodes) {
+        const whole = cjsExportAssignmentOf(stmt);
+        if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
+        found = whole.expr;
+      }
+      table = found;
+      lowerer.cjsWholeExportTables.set(sf, table);
     }
+    let root: IrGlobal | undefined;
+    if (table !== null) root = lowerer.globalsByDeclNode.get(table);
     // A module whose whole export a run-time write chooses (a UMD wrapper, or
     // a bundler's `cond && (module.exports = value)`): `module.exports.md = v`
     // mutates the value that write stored, which the module's checked-dynamic

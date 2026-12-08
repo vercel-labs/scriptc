@@ -37,6 +37,10 @@ export interface CompileBaseOptions {
   optimization?: NativeOptimization;
   /** Remove symbol/debug payload from an executable at link time. */
   strip?: boolean;
+  /** How much debug info a dev build carries: "line-tables" (the default)
+   * keeps source lines for breakpoints and steps, "full" adds local
+   * variables and types for debugger inspection. Other profiles ignore it. */
+  debugInfo?: "full" | "line-tables";
   /** Link the C library and the other system libraries into the executable
    * (`--static`). glibc executables link as static PIE and need the C
    * library's static archives on the build host; musl executables are always

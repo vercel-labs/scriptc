@@ -708,7 +708,12 @@ export function prepareNativeExecutable(
           ...targetCpuField(options.targetCpu),
           ...(options.cpuDispatch === true && outputKind === "exe" ? { cpuDispatch: true } : {}),
           ...(carriesDebugSources(options.optimization, options.strip)
-            ? { debugSources: prepared.sourceTexts }
+            ? {
+                debugSources: prepared.sourceTexts,
+                debugInfo: (options.debugInfo === "full" ? "full" : "line-tables") as
+                  | "full"
+                  | "line-tables",
+              }
             : {}),
           positionSources: prepared.sourceTexts,
           ...(options.fromLowered === undefined

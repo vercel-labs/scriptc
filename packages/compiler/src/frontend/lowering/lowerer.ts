@@ -5770,6 +5770,11 @@ export class Lowerer {
    * program replaced. Owned by the lowerer, not a weak collection keyed by
    * it: the self-compiled compiler must not hand the class over as a key. */
   builtinWrittenMemberKeys: ReadonlySet<string> | null = null;
+  /** The built-in prototypes the program's sources write a member of under a
+   * computed key, by owner (builtinUnknownKeyPrototypeWrites): a pure
+   * function of the modules, computed once and read again when a unit
+   * replays. */
+  builtinUnknownKeyPrototypeWrites: ReadonlyMap<string, readonly ts.Node[]> | null = null;
   /** The module whose ES-module link first copied each changing data export. */
   readonly cjsLinkedDataModules = new Map<ts.Symbol, ts.SourceFile>();
   /** Interned `%iter.drain.<n>` helpers (classIteratorDrainCall): one per
@@ -7384,6 +7389,10 @@ export class Lowerer {
     // a pure function of the modules, computed once and read again when a unit
     // replays.
     "builtinWrittenMemberKeys",
+    // The built-in prototypes the program's sources write a member of under
+    // a computed key (builtinUnknownKeyPrototypeWrites): a pure function of
+    // the modules, read again when a unit replays.
+    "builtinUnknownKeyPrototypeWrites",
     // The census of the program's writes on the global object, a pure
     // function of its modules, read again when a unit replays.
     "globalObjectWrites",

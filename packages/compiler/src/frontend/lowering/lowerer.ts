@@ -6667,6 +6667,15 @@ export class Lowerer {
     return top;
   }
 
+  /** The enclosing function context, or undefined when lowering runs
+   * outside any function body: planning a conversion for a unit test, or
+   * building an interned helper's IR body, which reads no source-scope
+   * state. A question that answers the same way without a context (a value
+   * no recorded binding proves receiver-free) asks this instead of `ctx`. */
+  get activeCtx(): FnCtx | undefined {
+    return this.fnStack[this.fnStack.length - 1];
+  }
+
   get scopes(): Map<ts.Symbol, IrLocal>[] {
     return this.ctx.scopes;
   }
@@ -22467,18 +22476,20 @@ export class Lowerer {
   /** Whether the function value `expr` is known to ignore its call
    * receiver: a closure whose lifted body never reads `this`, an immutable
    * local of the function being lowered holding exactly that closure, or a
-   * module binding whose declaration proved it. */
+   * module binding whose declaration proved it. Outside an active function
+   * context (see `activeCtx`) no local binding can answer, so only the
+   * module bindings do. */
   callReceiverFreeValue(expr: IrExpr): boolean {
-    const ctx = this.ctx;
+    const ctx = this.activeCtx;
     if (expr.kind === "varRef") {
       if (this.receiverFreeGlobalBindings.has(expr.localId)) return true;
-      if (ctx.receiverFreeLocals.has(expr.localId)) return true;
+      if (ctx?.receiverFreeLocals.has(expr.localId)) return true;
     }
     const fnName =
       expr.kind === "closure"
         ? expr.fnName
         : expr.kind === "varRef"
-          ? ctx.localClosureFunctions.get(expr.localId)
+          ? ctx?.localClosureFunctions.get(expr.localId)
           : undefined;
     return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
   }
@@ -22487,10 +22498,13 @@ export class Lowerer {
    * receiver-free function: the fields of an object literal, or those a
    * `const` binding's literal initializer recorded (localReceiverFreeFields).
    * A record width copy adapts those fields' signatures without a dynamic
-   * call receiver. */
+   * call receiver. A value planned outside an active function context — a
+   * unit test's plan, or a synthesized helper parameter while its IR body is
+   * built — has no local bindings to consult, so it answers from the module
+   * bindings and the literal itself. */
   receiverFreeRecordFields(expr: IrExpr): ReadonlySet<string> | undefined {
     if (expr.kind === "varRef") {
-      const local = this.ctx.localReceiverFreeFields.get(expr.localId);
+      const local = this.activeCtx?.localReceiverFreeFields.get(expr.localId);
       if (local !== undefined) return local;
       const encoded = this.receiverFreeGlobalRecordFields.get(expr.localId);
       return encoded === undefined ? undefined : new Set(JSON.parse(encoded) as string[]);

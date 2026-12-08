@@ -19035,6 +19035,11 @@ typedef struct {
    * flag per record, inherited by nested records; the last-wins scan clears
    * it to report a genuine failure). */
   bool speculate;
+  /* A record parsed as a union arm: a repeated declared key there can select
+   * a different arm (the union's tag comes from the discriminant the checked
+   * route reads last), so the record declines to the checked route instead
+   * of taking the declared-field last-wins scan. */
+  bool in_union;
 } ScrJsonP;
 
 static void scr_json_throw(const ScrJsonP *p, const char *msg) {
@@ -20171,12 +20176,20 @@ static bool scr_jschema_union_payload(ScrJsonP *p, const ScrJsonUnion *u, size_t
     const ScrJsonCase *selected = scr_jschema_case(p, u->disc);
     if (!selected) return false;
     *tag = selected->tag;
-    return scr_jschema_read(p, selected->record, v);
+    const bool saved_union = p->in_union;
+    p->in_union = true;
+    bool ok = scr_jschema_read(p, selected->record, v);
+    p->in_union = saved_union;
+    return ok;
   }
   *tag = u->tags[arm];
   if (*tag == SCR_JSCHEMA_NO_ARM) return false;
   if (arm == SCR_JARM_NULL) return scr_json_lit(p, "null", 4);
-  return scr_jschema_read(p, u->arms[arm], v);
+  const bool saved_union = p->in_union;
+  p->in_union = true;
+  bool ok = scr_jschema_read(p, u->arms[arm], v);
+  p->in_union = saved_union;
+  return ok;
 }
 
 /* A union member value written into its field slot. Each JSON value kind
@@ -20730,7 +20743,8 @@ static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot 
         /* Node last-wins. A covered discard-mode parse re-parses the record
          * keeping the last value; otherwise the checked route decides. */
 #if defined(SCR_JSON_NO_KEPT_SOURCE) || defined(SCR_JSON_KEPT_DISCARD_FLAG)
-        if (discard) return scr_jschema_record_lastwins(p, s, out, rec, start);
+        if (discard && s->elem == NULL && !p->in_union)
+          return scr_jschema_record_lastwins(p, s, out, rec, start);
 #endif
         goto fail;
       }
@@ -20739,7 +20753,8 @@ static bool scr_jschema_record(ScrJsonP *p, const ScrJsonSchema *s, ScrJsonSlot 
       bool field_ok = scr_jschema_field_at(p, f, rec);
       if (!field_ok) {
 #if defined(SCR_JSON_NO_KEPT_SOURCE) || defined(SCR_JSON_KEPT_DISCARD_FLAG)
-        if (discard) return scr_jschema_record_lastwins(p, s, out, rec, start);
+        if (discard && s->elem == NULL && !p->in_union)
+          return scr_jschema_record_lastwins(p, s, out, rec, start);
 #endif
         goto fail;
       }

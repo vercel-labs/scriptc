@@ -428,6 +428,22 @@ export function computeJsonSourceTaint(mod: IrModule): JsonSourceTaint {
  * holds one, no surface reads one, and none is linked. A module like this can
  * use the runtime pack's no-kept-source scr_json variant and source-free JSON
  * writers; its kept-source code is dead. */
+/** Whether the module calls JSON.parse at all. Only such a program can select
+ * the plan's no-kept-source parse build; a program with no parse keeps the
+ * default. */
+export function moduleHasJsonParse(mod: IrModule): boolean {
+  let found = false;
+  everyModuleNode(mod, {
+    expr: (e) => {
+      if (e.kind === "libCall" && e.fn === "json.parse") found = true;
+      return !found;
+    },
+    stmt: () => true,
+    type: () => true,
+  });
+  return found;
+}
+
 export function jsonSourcesUnobservable(mod: IrModule): boolean {
   if (mod.functions.length > 4000) return false;
   if (mod.recordSourcesFolded !== undefined) return true;

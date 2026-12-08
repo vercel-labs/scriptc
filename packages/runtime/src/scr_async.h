@@ -187,6 +187,15 @@ double scr_coro_await_f64(ScrPromise *p);
 bool scr_coro_await_bool(ScrPromise *p);
 ScrStr *scr_coro_await_str(ScrPromise *p); /* +1 */
 void *scr_coro_await_ref(ScrPromise *p);   /* +1 via the stored retain */
+/* The same extraction without marking the promise handled: the compiler's
+ * module-namespace mapper awaits the import promise it maps, and that
+ * internal wait must not count as the program's reaction (a rejection
+ * nobody awaits still reaches unhandledRejection). */
+void scr_coro_await_void_unobserved(ScrPromise *p);
+double scr_coro_await_f64_unobserved(ScrPromise *p);
+bool scr_coro_await_bool_unobserved(ScrPromise *p);
+ScrStr *scr_coro_await_str_unobserved(ScrPromise *p); /* +1 */
+void *scr_coro_await_ref_unobserved(ScrPromise *p);   /* +1 via the stored retain */
 /* A direct await of a stackless body: its promise stays inside the fiber
  * record the spawn returns, and the awaiter takes the result from it. */
 ScrFiber *scr_async_spawn_direct(void (*entry)(ScrFiber *, void *), void *argpack);

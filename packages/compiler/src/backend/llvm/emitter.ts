@@ -7646,10 +7646,12 @@ export class LlEmitter {
   /** The runtime entry extracting an await's result of `kind`. A native
    * coroutine has already suspended until the promise settled, so its
    * extraction takes no further turn. */
-  awaitResultFn(kind: "void" | "f64" | "bool" | "str" | "ref"): string {
-    return !this.wasi && this.currentCoro?.awaits === true
-      ? `scr_coro_await_${kind}`
-      : `scr_await_${kind}`;
+  awaitResultFn(kind: "void" | "f64" | "bool" | "str" | "ref", unobserved = false): string {
+    const base =
+      !this.wasi && this.currentCoro?.awaits === true
+        ? `scr_coro_await_${kind}`
+        : `scr_await_${kind}`;
+    return unobserved ? `${base}_unobserved` : base;
   }
 
   /** A native generator's OUT slot (scr_async.c's ScrGen.out, mirrored by

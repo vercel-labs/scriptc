@@ -9618,6 +9618,7 @@ export class Lowerer {
           kind: "awaitExpr",
           value: varRef("promise", promiseT, loc),
           type: inner,
+          unobserved: true,
           loc,
         };
         // The mapper still awaits its input: a rejected import() must reject
@@ -9658,11 +9659,42 @@ export class Lowerer {
       // promise unconverted so the destination's own fence reports it.
       if (!namespace) return null;
     }
+    // The mapped promise views the import promise: share its identity so a
+    // Set or Map keyed by either one hashes and compares alike, and the
+    // per-site key cache can reuse one view.
+    const promiseDyn: IrType & { kind: "promise" } = { kind: "promise", inner: DYN };
+    const sourceSlot = this.declareHiddenLocal("%nsPromiseSource", value.type);
+    const mappedSlot = this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
     return {
-      kind: "call",
-      callee: name,
-      args: [value],
-      type: { kind: "promise", inner: DYN },
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: sourceSlot.id, init: value, loc },
+        {
+          kind: "varDecl",
+          localId: mappedSlot.id,
+          init: {
+            kind: "call",
+            callee: name,
+            args: [varRef(sourceSlot.id, value.type, loc)],
+            type: promiseDyn,
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "promise.shareIdentity",
+            args: [varRef(mappedSlot.id, promiseDyn, loc), varRef(sourceSlot.id, value.type, loc)],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      result: varRef(mappedSlot.id, promiseDyn, loc),
+      type: promiseDyn,
       loc,
     };
   }
@@ -23371,7 +23403,11 @@ export class Lowerer {
             typeEquals(from, to) ||
             (from.kind === "object" &&
               to.kind === "object" &&
-              this.isSubclassOf(from.className, to.className)),
+              this.isSubclassOf(from.className, to.className)) ||
+            // Every promise is the same runtime object whatever its
+            // settled type: viewing it at another promise type (Promise<void>
+            // as a Set<Promise<unknown>> key) keeps the reference.
+            (from.kind === "promise" && to.kind === "promise"),
         ),
       );
     if (!preservesIdentity || value.kind === "dynCheck") {
@@ -23412,6 +23448,88 @@ export class Lowerer {
         node,
         "use the same reference type for the key and collection; copying a key would change its identity",
       );
+    }
+    // A promise key keeps one adapter per call site and source promise: a
+    // pending promise retains every settlement adapter registered on it, so
+    // repeated membership checks would otherwise grow without bound. The
+    // cache lives in hidden module globals, whose values outlive one call
+    // and are released at program teardown; a hidden local would be recreated
+    // (and its adapter retained again) on every call.
+    if (
+      value.type.kind === "promise" &&
+      expected.kind === "promise" &&
+      !typeEquals(value.type, expected)
+    ) {
+      const siteLoc = locOf(node);
+      // A stable name per site and type keeps two units' caches apart when
+      // their records are merged.
+      const cacheName = keyedHelperName(
+        this,
+        "%g.promiseKey",
+        `${siteLoc.file}:${siteLoc.start}:${typeKey(value.type)}:${typeKey(expected)}`,
+      );
+      const cached: IrGlobal = {
+        id: `${cacheName}.source`,
+        name: "%keyPromiseSource",
+        type: value.type,
+        mutable: true,
+      };
+      const converted: IrGlobal = {
+        id: `${cacheName}.view`,
+        name: "%keyPromiseView",
+        type: expected,
+        mutable: true,
+      };
+      this.globalsList.push(cached, converted);
+      const source = this.declareHiddenLocal("%keyPromise", value.type);
+      const loc = locOf(node);
+      const sourceRef = (): IrExpr => ({
+        kind: "varRef",
+        localId: source.id,
+        type: value.type,
+        loc,
+      });
+      return {
+        kind: "seqExpr",
+        stmts: [
+          { kind: "varDecl", localId: source.id, init: value, loc },
+          {
+            kind: "if",
+            cond: {
+              kind: "unary",
+              op: "!",
+              operand: {
+                kind: "libCall",
+                fn: "promise.identityEqual",
+                args: [sourceRef(), { kind: "varRef", localId: cached.id, type: value.type, loc }],
+                type: BOOL,
+                loc,
+              },
+              type: BOOL,
+              loc,
+            },
+            then: [
+              {
+                kind: "assign",
+                localId: converted.id,
+                value: this.coerceInto(node, sourceRef(), expected),
+                loc,
+              },
+              {
+                kind: "assign",
+                localId: cached.id,
+                value: sourceRef(),
+                loc,
+              },
+            ],
+            else_: null,
+            loc,
+          },
+        ],
+        result: { kind: "varRef", localId: converted.id, type: expected, loc },
+        type: expected,
+        loc,
+      };
     }
     return this.coerceInto(node, value, expected);
   }

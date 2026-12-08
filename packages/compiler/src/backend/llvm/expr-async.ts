@@ -1087,8 +1087,9 @@ export function emitAsyncExpr(
         }
       }
       if (host.coroAwait) host.emitCoroAwait(pr.name);
+      const unobserved = e.unobserved === true;
       if (e.type.kind === "void") {
-        const voidAwait = host.awaitResultFn("void");
+        const voidAwait = host.awaitResultFn("void", unobserved);
         host.declare(`declare void @${voidAwait}(ptr)`);
         B.line(`call void @${voidAwait}(ptr ${pr.name})`);
         host.emitPendingCheck();
@@ -1096,19 +1097,19 @@ export function emitAsyncExpr(
       }
       const t = B.tmp();
       if (e.type.kind === "f64") {
-        const f64Await = host.awaitResultFn("f64");
+        const f64Await = host.awaitResultFn("f64", unobserved);
         host.declare(`declare double @${f64Await}(ptr)`);
         B.line(`${t} = call double @${f64Await}(ptr ${pr.name})`);
       } else if (e.type.kind === "bool") {
-        const boolAwait = host.awaitResultFn("bool");
+        const boolAwait = host.awaitResultFn("bool", unobserved);
         host.declare(`declare zeroext i1 @${boolAwait}(ptr)`);
         B.line(`${t} = call zeroext i1 @${boolAwait}(ptr ${pr.name})`);
       } else if (e.type.kind === "string") {
-        const strAwait = host.awaitResultFn("str");
+        const strAwait = host.awaitResultFn("str", unobserved);
         host.declare(`declare ptr @${strAwait}(ptr)`);
         B.line(`${t} = call ptr @${strAwait}(ptr ${pr.name})`);
       } else {
-        const refAwait = host.awaitResultFn("ref");
+        const refAwait = host.awaitResultFn("ref", unobserved);
         host.declare(`declare ptr @${refAwait}(ptr)`);
         B.line(`${t} = call ptr @${refAwait}(ptr ${pr.name})`);
       }

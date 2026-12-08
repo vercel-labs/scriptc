@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "89cf0261d7bef891";
+export const IR_CODEC_LAYOUT = "3d84fbad28196da1";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -137,7 +137,7 @@ const KEYS109: readonly string[] = ["kind","elems","spreads","capacity","type","
 const KEYS110: readonly string[] = ["kind","length","type","loc"];
 const KEYS111: readonly string[] = ["kind","arr","index","type","loc"];
 const KEYS112: readonly string[] = ["kind","localId","value","type","loc"];
-const KEYS113: readonly string[] = ["kind","value","type","adopt","loc"];
+const KEYS113: readonly string[] = ["kind","value","type","adopt","unobserved","loc"];
 const KEYS114: readonly string[] = ["kind","value","promiseTag","type","loc"];
 const KEYS115: readonly string[] = ["kind","op","left","right","type","loc"];
 const KEYS116: readonly string[] = ["kind","value","type","loc"];
@@ -2916,6 +2916,11 @@ function encIrExpr(w: IrWriter, v: IrExpr): void {
         w.byte(1);
         w.bool(v.adopt);
       }
+      if (v.unobserved === undefined) w.byte(0);
+      else {
+        w.byte(1);
+        w.bool(v.unobserved);
+      }
       encSrcLoc(w, v.loc);
       return;
     }
@@ -4128,8 +4133,9 @@ function decIrExpr(r: IrReader): IrExpr {
       const f0 = decIrExpr(r);
       const f1 = decIrType(r);
       const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<awaitExpr>.adopt") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "awaitExpr" }>["adopt"]>);
-      const f3 = decSrcLoc(r);
-      const o: Extract<IrExpr, { kind: "awaitExpr" }> = { kind: "awaitExpr", value: f0, type: f1, ...(f2 !== undefined ? { adopt: f2 } : {}), loc: f3 };
+      const f3 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<awaitExpr>.unobserved") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrExpr, { kind: "awaitExpr" }>["unobserved"]>);
+      const f4 = decSrcLoc(r);
+      const o: Extract<IrExpr, { kind: "awaitExpr" }> = { kind: "awaitExpr", value: f0, type: f1, ...(f2 !== undefined ? { adopt: f2 } : {}), ...(f3 !== undefined ? { unobserved: f3 } : {}), loc: f4 };
       return o;
     }
     case 8: {

@@ -947,6 +947,21 @@ int main(int argc, char **argv) {
   scr_promise_release(module_job);
   assert(scr_fibers_live == 0);
 
+  /* Identity equality answers a missing view as different, never
+   * dereferencing it; shared identities compare equal. */
+  {
+    ScrPromise *a = scr_promise_new();
+    ScrPromise *b = scr_promise_new();
+    assert(scr_promise_identity_equal(a, a));
+    assert(!scr_promise_identity_equal(a, NULL));
+    assert(!scr_promise_identity_equal(NULL, a));
+    assert(scr_promise_identity_equal(NULL, NULL));
+    scr_promise_share_identity(b, a);
+    assert(scr_promise_identity_equal(a, b));
+    scr_promise_release(b);
+    scr_promise_release(a);
+  }
+
   puts("fiber stacks stay lazy and preserve large suspended frames");
   return 0;
 }

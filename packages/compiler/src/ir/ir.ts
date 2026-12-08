@@ -3845,7 +3845,10 @@ export type IrExpr =
    * adopts its settlement through a then job: one microtask turn before
    * the await proper. Any enclosing finally runs first, and a rejection
    * leaves the function without reaching its catch handlers. */
-  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; loc: SrcLoc }
+  /** `unobserved` marks an internal await (the module-namespace mapper):
+   * it extracts the settlement without marking the promise handled, so the
+   * program still sees an unhandled rejection it never awaited. */
+  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; unobserved?: true; loc: SrcLoc }
   /** Await of a promise-or-absent union (`Promise<T> | undefined`, the
    * mapped `Promise<T> | void`): `value` is a union whose arm `promiseTag`
    * is a promise and whose other arms are all units. The promise arm awaits

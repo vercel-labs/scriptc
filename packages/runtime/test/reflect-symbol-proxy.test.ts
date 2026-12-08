@@ -72,15 +72,18 @@ beforeAll(async () => {
 
 // The expected failures print through scr_exc_print_uncaught, so their
 // texts are pinned here against Node's: the trap's own error survives
-// the write, a falsish defineProperty trap rejects Object.defineProperty
-// with the Proxy wording, and a definition a descriptor getter or a trap
-// runs keeps its own TypeError instead of becoming Reflect's false answer.
+// the write, a trapless receiver over a non-extensible target answers
+// strict assignment with Node's refusal, a falsish defineProperty trap
+// rejects Object.defineProperty with the Proxy wording, and a definition a
+// descriptor getter or a trap runs keeps its own TypeError instead of
+// becoming Reflect's false answer.
 test("symbol keys on Proxy receivers follow OrdinarySetWithOwnDescriptor", async () => {
   const { stdout, stderr } = await execFileAsync(bin);
   expect(stdout).toMatch(/^(\d+)\/\1 checks passed\n$/);
   expect(stderr).toBe(
     [
       `Uncaught RangeError: trap exploded`,
+      `Uncaught TypeError: Cannot define property Symbol(s), object is not extensible`,
       `Uncaught TypeError: 'set' on proxy: trap returned falsish for property 'Symbol(s)'`,
       `Uncaught TypeError: Cannot redefine property: Symbol(s)`,
       `Uncaught TypeError: Cannot assign to read only property 'Symbol(s)' of object '#<Object>'`,

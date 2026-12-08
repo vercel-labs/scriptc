@@ -331,3 +331,32 @@ try {
 } catch (error) {
   console.log("trap rejection scope", error.name);
 }
+
+// A trapless Proxy receiver forwards [[DefineOwnProperty]] to its target, so a
+// new symbol property on a non-extensible target fails the write without an
+// exception: Reflect.set and Reflect.defineProperty answer false, the Object
+// operation reports the refusal, and strict assignment throws.
+const sealedTarget = Object.preventExtensions({});
+const sealedProxy = new Proxy(sealedTarget, {});
+console.log(
+  "sealed reflect",
+  Reflect.set(sealedProxy, key, 1),
+  Object.getOwnPropertyDescriptor(sealedTarget, key),
+);
+console.log("sealed receiver reflect", Reflect.set({}, key, 1, sealedProxy));
+console.log("sealed reflect define", Reflect.defineProperty(sealedProxy, key, { value: 1 }));
+try {
+  Object.defineProperty(sealedProxy, key, { value: 1 });
+} catch (error) {
+  console.log("sealed object define", error.name);
+}
+function strictSealedWrite(target, property, value) {
+  "use strict";
+  target[property] = value;
+}
+try {
+  strictSealedWrite(sealedProxy, key, 3);
+} catch (error) {
+  console.log("sealed strict", error instanceof TypeError, error.message);
+}
+console.log("sealed untouched", Object.getOwnPropertyDescriptor(sealedTarget, key));

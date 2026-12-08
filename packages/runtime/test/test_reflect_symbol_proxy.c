@@ -269,6 +269,87 @@ static void receiver_tests(void) {
   scr_dyn_release(symbol);
 }
 
+/* ── a trapless Proxy receiver over a non-extensible target ──────────── */
+
+/* CreateDataProperty on a Proxy receiver forwards [[DefineOwnProperty]] to
+ * the target when the handler has no defineProperty trap, so a non-extensible
+ * target refuses a new symbol property with a false answer and no exception.
+ * Reflect.set reports that answer, sloppy assignment ignores it, strict
+ * assignment throws Node's TypeError, and a property the target already owns
+ * still takes the value. */
+static void nonextensible_receiver_tests(void) {
+  reset_traps();
+  ScrDyn *symbol = sym_new("s");
+  ScrDyn *target = scr_dyn_new_obj();
+  scr_dyn_release(scr_dyn_prevent_extensions(target));
+  ScrDyn *handler = scr_dyn_new_obj(); /* empty handler: no traps at all */
+  ScrDyn *proxy = scr_dyn_proxy_new(target, handler);
+
+  bool ok = scr_dyn_reflect_set(target, symbol, scr_dyn_new_num(1), proxy);
+  check(!ok && !scr_exc_pending(),
+        "a non-extensible target makes Reflect.set answer false without an exception");
+  check(!has_symbol(target, symbol), "the refused write creates no property");
+
+  scr_dyn_key_set_computed_sloppy(proxy, symbol, scr_dyn_new_num(2));
+  check(!scr_exc_pending(), "sloppy assignment ignores the refused write");
+  check(!has_symbol(target, symbol), "sloppy assignment creates no property");
+
+  scr_dyn_key_set_computed(proxy, symbol, scr_dyn_new_num(3));
+  check(scr_exc_pending(), "strict assignment reports the refused write");
+  scr_exc_print_uncaught(); /* TypeError: Cannot define property Symbol(s), object is not extensible */
+  scr_exc_clear();
+  check(!has_symbol(target, symbol), "strict assignment creates no property");
+
+  /* Reflect.defineProperty answers false for the same refusal, and the Object
+   * operation reports it as an exception. */
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_num(4));
+  ok = scr_dyn_reflect_define_property(proxy, symbol, descriptor);
+  check(!ok && !scr_exc_pending(), "Reflect.defineProperty answers false for the refusal");
+  ScrDyn *defined = scr_dyn_define_property(proxy, symbol, descriptor);
+  check(defined == NULL && scr_exc_pending(), "Object.defineProperty reports the refusal");
+  scr_exc_clear();
+  scr_dyn_release(descriptor);
+
+  /* A getOwnPropertyDescriptor trap alone still leaves the definition to the
+   * target, so its refusal is the failed write. */
+  reset_traps();
+  ScrDyn *trap_handler = receiver_handler(false);
+  ScrDyn *trapped = scr_dyn_proxy_new(target, trap_handler);
+  ok = scr_dyn_reflect_set(target, symbol, scr_dyn_new_num(5), trapped);
+  check(!ok && !scr_exc_pending() && gopd_calls == 1,
+        "a receiver with only a getOwnPropertyDescriptor trap takes the target's refusal");
+  check(!has_symbol(target, symbol), "the trap-driven refusal creates no property");
+  scr_dyn_release(trapped);
+  scr_dyn_release(trap_handler);
+
+  /* A property the non-extensible target already owns still takes the write. */
+  ScrDyn *owned = scr_dyn_new_obj();
+  ScrDyn *prepared = scr_dyn_new_obj();
+  scr_dyn_obj_set(prepared, "value", 5, scr_dyn_new_num(0));
+  scr_dyn_obj_set(prepared, "writable", 8, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(prepared, "enumerable", 10, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(prepared, "configurable", 12, scr_dyn_new_bool(true));
+  scr_dyn_release(scr_dyn_define_property(owned, symbol, prepared));
+  scr_dyn_release(prepared);
+  scr_dyn_release(scr_dyn_prevent_extensions(owned));
+  ScrDyn *owned_handler = scr_dyn_new_obj();
+  ScrDyn *owned_proxy = scr_dyn_proxy_new(owned, owned_handler);
+  ok = scr_dyn_reflect_set(owned, symbol, scr_dyn_new_num(6), owned_proxy);
+  ScrDyn *read = scr_dyn_symbol_key_get(owned, symbol, false);
+  check(ok && !scr_exc_pending() && read != NULL && read->kind == SCR_DYN_NUM && read->v.num == 6,
+        "an existing writable property of the non-extensible target takes the write");
+  scr_dyn_release(read);
+  scr_dyn_release(owned_proxy);
+  scr_dyn_release(owned_handler);
+  scr_dyn_release(owned);
+
+  scr_dyn_release(proxy);
+  scr_dyn_release(handler);
+  scr_dyn_release(target);
+  scr_dyn_release(symbol);
+}
+
 /* ── a Proxy target's set trap ───────────────────────────────────────── */
 
 static void set_trap_tests(void) {
@@ -1091,6 +1172,7 @@ static void function_target_tests(void) {
 int main(void) {
   scr_init();
   receiver_tests();
+  nonextensible_receiver_tests();
   set_trap_tests();
   assignment_tests();
   own_descriptor_tests();

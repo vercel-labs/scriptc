@@ -1,0 +1,8 @@
+module-isbuiltin-argument-count.ts:7:13 - error SC2020: 'module.isBuiltin with 1 arguments' is part of the standard library types but has no scriptc lowering yet
+
+  6 | const names: [string] = ["fs"];
+  7 | console.log(isBuiltin(...names));
+    |             ^~~~~~~~~~~~~~~~~~~
+  8 | 
+
+  hint: isBuiltin(moduleName) takes one string

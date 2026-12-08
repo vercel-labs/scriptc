@@ -57,6 +57,7 @@ import {
 import { nodeThrowExpr, numLit, strLit, varRef } from "../../../ir/build.js";
 import { lowerDisposableStackInstanceOf } from "../builtins/disposable-stack.js";
 import { lowerAbortSignalInstanceOf } from "../builtins/abort-signal.js";
+import { lowerUrlPatternInstanceOf } from "../builtins/urlpattern.js";
 import { lowerWebSocketInstanceOf } from "../builtins/websocket.js";
 import { lowerBlobInstanceof } from "../builtins/blob.js";
 import { lowerReadlineInstanceof } from "../builtins/readline.js";
@@ -541,6 +542,9 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   // instances, and the handle's tag answers the test (abort-signal.ts).
   const abortSignalTest = lowerAbortSignalInstanceOf(lowerer, expr);
   if (abortSignalTest !== null) return abortSignalTest;
+  // `value instanceof URLPattern`: only the runtime pattern handles are.
+  const urlPatternTest = lowerUrlPatternInstanceOf(lowerer, expr);
+  if (urlPatternTest !== null) return urlPatternTest;
   // `value instanceof WebSocket`: only the runtime's socket handles are.
   const webSocketTest = lowerWebSocketInstanceOf(lowerer, expr);
   if (webSocketTest !== null) return webSocketTest;
@@ -1524,11 +1528,11 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     })
   )
     return classInstanceOf(lowerer, lowerer.coerceToExpected(left, DYN), target, loc);
-  if (left.type.kind === "dyn" && target.def.name === "%Error" && !lowerer.errorPrototypeValues) {
-    return { kind: "dynTest", test: "error", value: left, type: BOOL, loc };
-  }
   // An object whose prototype chain reaches Error.prototype (an ES5
-  // constructor function inheriting from it) is an instance as well.
+  // constructor function inheriting from it, or Object.create over an
+  // error's prototype) is an instance as well. The marker test alone
+  // misses those objects, and a program need not name Error.prototype for
+  // one to exist (the prototype can come from Object.getPrototypeOf).
   if (left.type.kind === "dyn" && target.def.name === "%Error") {
     const local = lowerer.declareHiddenLocal("%instanceofValue", DYN);
     const value = varRef(local.id, DYN, loc);

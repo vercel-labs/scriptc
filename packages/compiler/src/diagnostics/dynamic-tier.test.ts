@@ -65,7 +65,7 @@ describe("SC6101 names the function, its location and the untyped construct", ()
     );
   });
 
-  test("the build warning prints one summary line; the message names every function", () => {
+  test("the build warning prints every named function, not just the count", () => {
     const value = diag([
       {
         name: "total",
@@ -83,11 +83,10 @@ describe("SC6101 names the function, its location and the untyped construct", ()
         cause: { kind: "any", name: "payload" },
       },
     ]);
-    expect(value.message).toContain("  total (app.ts:4): a for…of loop over `unknown[]`");
-    expect(value.message).toContain("  emit (app.ts:9): `payload` is `any`, recursive");
     const text = renderPerformanceWarnings([value]);
     expect(text).toContain("warning SC6101: 2 functions that likely run often use untyped values");
-    expect(text).not.toContain("  total (app.ts:4)");
+    expect(text).toContain("  total (app.ts:4): a for…of loop over `unknown[]`");
+    expect(text).toContain("  emit (app.ts:9): `payload` is `any`, recursive");
     expect(text).toContain("The program compiled.");
   });
 });

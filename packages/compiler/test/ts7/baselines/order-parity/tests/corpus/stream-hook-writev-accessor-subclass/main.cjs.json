@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-writev-accessor-subclass/main.cjs"
+ ],
+ "diags": []
+}

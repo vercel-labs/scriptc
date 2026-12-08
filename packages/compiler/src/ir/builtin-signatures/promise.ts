@@ -41,4 +41,13 @@ export const promiseSignatures = defineLibFnSignatures({
    * closure the executor received; `promise` has the new promise's type.
    * Borrows both. Never throws. */
   "promise.adopt": { argTypes: [null, null], result: VOID },
+  /** `promise.shareIdentity(dst, src)`: the two promises answer the same
+   * collection key and `===` (scr_promise_share_identity). Borrows both.
+   * Used where a promise is viewed at another inner type and must keep the
+   * source's identity. Never throws. */
+  "promise.shareIdentity": { argTypes: [null, null], result: VOID },
+  /** `promise.identityEqual(a, b)`: whether the two promises are the same
+   * collection key (scr_promise_identity_equal; b may be null, the
+   * never-converted state). Borrows both. Never throws. */
+  "promise.identityEqual": { argTypes: [null, null], result: BOOL },
 });

@@ -991,6 +991,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "prefilter",
     "a require of a JSON file spells `.json`",
   ),
+  scan(
+    "frontend/lowering/lower-classes.ts#collectVirtualJsMethods",
+    1,
+    "prefilter",
+    "only JavaScript declares a method a class overrides, so a program without a JavaScript file skips the override census",
+  ),
   decides("frontend/lowering/lower-classes.ts#memberAssigned", 2, "member-assigned"),
   scan(
     "frontend/lowering/lower-classes.ts#localSubclassesOf",
@@ -1042,9 +1048,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    3,
+    4,
     "prefilter",
-    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table)",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/proxy-set-receiver-descriptor/main.cjs"
+ ],
+ "diags": []
+}

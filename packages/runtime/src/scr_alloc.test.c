@@ -7,6 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef SCR_SA_TEST
+/* Reserves the window without requiring it (scr_alloc.c). */
+void scr_sa_test_reserve_window(void);
+#endif
+
 #ifdef SCR_WORKERS
 /* Worker executables read the allocator's tunables through the runtime's
  * locked environment accessor. This harness links no script context, and the
@@ -1932,15 +1937,68 @@ static uintptr_t check_window_start(void) {
 
 /* With the argument `window-start`, prints where this run's window starts
  * (scr_alloc.test.ts compares runs); otherwise runs the checks. */
+#if SCR_SMALL_ALLOC && !defined(SCR_SA_WINDOW_TEST_CHUNKS)
+/* A program that makes only its startup allocations keeps the window, its
+ * chunk metadata and the core-pattern read out of startup: small blocks come
+ * from the system allocator until the scratch budget is spent, they realloc
+ * and free as system blocks, and the first allocation past the budget
+ * reserves the window. */
+static void check_scratch_handoff(void) {
+  unsigned char *blocks[4];
+  for (int i = 0; i < 4; i++) {
+    blocks[i] = scr_mem_alloc(64);
+    assert(blocks[i] && !owned(blocks[i]));
+    memset(blocks[i], (unsigned char)(0x40 + i), 64);
+  }
+  /* A scratch block grows and keeps its bytes. */
+  unsigned char *r = scr_mem_alloc(16);
+  assert(r && !owned(r));
+  memset(r, 7, 16);
+  r = scr_mem_realloc(r, 24);
+  assert(r && !owned(r));
+  for (int i = 0; i < 16; i++) assert(r[i] == 7);
+  scr_mem_free(r);
+  /* Cross the budget: the next small block is the window's. */
+  unsigned char *first = NULL;
+  for (int i = 0; i < (1 << 16); i++) {
+    first = scr_mem_alloc(SCR_SA_MAX);
+    if (owned(first)) break;
+    assert(first && !owned(first));
+  }
+  assert(first && owned(first) && class_of(first) == scr_sa_class(SCR_SA_MAX));
+  /* The blocks made before the reservation still free through the system
+   * allocator. */
+  for (int i = 0; i < 4; i++) {
+    assert(!owned(blocks[i]));
+    scr_mem_free(blocks[i]);
+  }
+  scr_mem_free(first);
+}
+#endif
+
 int main(int argc, char **argv) {
+#if SCR_SMALL_ALLOC && !defined(SCR_SA_WINDOW_TEST_CHUNKS)
+  if (argc > 1 && strcmp(argv[1], "scratch-handoff") == 0) {
+    check_scratch_handoff();
+    return 0;
+  }
+#endif
 #if SCR_SMALL_ALLOC && (defined(__linux__) || defined(__APPLE__))
   if (argc > 1 && strcmp(argv[1], "window-start") == 0) {
+#ifdef SCR_SA_TEST
+    scr_sa_test_reserve_window();
+#endif
     printf("%llx\n", (unsigned long long)check_window_start());
     return 0;
   }
 #endif
   (void)argc;
   (void)argv;
+#if SCR_SMALL_ALLOC && defined(SCR_SA_TEST)
+  /* The checks below are about the window's allocator, so they start with
+   * the window reserved. */
+  scr_sa_test_reserve_window();
+#endif
 #if defined(SCR_SA_WINDOW_TEST_CHUNKS) && SCR_SMALL_ALLOC
   check_window_exhaustion();
   check_window_ref_fallback();

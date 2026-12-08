@@ -319,10 +319,21 @@ jobs:
     name: lint and format
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # registry-claims --check reads the open pull requests' diffs.
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
+          # registry-claims --check diffs the branch against its merge base. A
+          # pull request and a dispatched tier on its branch need the history;
+          # a push shares the fetched tip, and the merge queue's shallow head
+          # compares against itself.
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && '0' || '1' }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.1.3
@@ -333,13 +344,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm lint
-      # The relocated runtime sources and the TypeScript baselines are small checks the fast tier runs on every
-      # pull request. The header check lands with its own change; run it as soon as the script is on the branch,
-      # so the two merge in either order.
+      # A missing runtime include, or a relocated header the builds' include
+      # lists do not carry, is a parse away: catch it here instead of in a
+      # merge-queue rebuild-emit run.
       - name: Relocated runtime headers
-        run: "[ ! -f scripts/check-relocated-runtime-headers.mjs ] || node scripts/check-relocated-runtime-headers.mjs"
+        run: node scripts/check-relocated-runtime-headers.mjs
       - name: TypeScript 7 preflight/order baselines
         run: pnpm test:ts7 --baselines-only
+      - name: Registry claim collisions
+        # A push has no branch under test, and its shallow checkout can lack
+        # the history a merge base with the integration branch needs. Only a
+        # pull request or a merge queue group has a branch whose claims matter.
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: node scripts/registry-claims.mjs --check
       - name: TypeScript build
         run: pnpm build
       - name: Code quality and CI policy contracts
@@ -436,6 +453,10 @@ jobs:
             fi
             if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
               echo "Run $run's commit $sha is not in this checkout: skip."
+              continue
+            fi
+            if ! git merge-base --is-ancestor "$sha" "$HEAD" 2>/dev/null; then
+              echo "Run $run's commit $sha is not an ancestor of $HEAD: skip."
               continue
             fi
             if ! git merge-base --is-ancestor "$sha" "$HEAD" 2>/dev/null; then
@@ -889,9 +910,13 @@ jobs:
       # pass's end, the classes that must not become dynamic values, and the
       # committed profile's match, all from this one build.
       - name: Build the native compiler from its own source, within the self-compile budget
+        # A pull request reports a profile that moved past its record instead
+        # of failing; canary, main and the release build keep the strict check.
+        # A stale canary profile is refreshed by profile-refresh-dispatch.yml.
         run: node scripts/self-compile-budget.mjs --native-build
         env:
           SCRIPTC_NATIVE_PROFILE_CHECK: "1"
+          SCRIPTC_NATIVE_PROFILE_STRICT: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr != '')) && '0' || '1' }}
       # A view-cast program the width-copies pass rewrites: the pass's probe
       # of every expression is an identity lookup, and an asserted subtype
       # there is a checked conversion that throws only in the native compiler.

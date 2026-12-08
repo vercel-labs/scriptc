@@ -347,7 +347,7 @@ export class LifetimeRegions {
     const fields = this.classFields(cls, meta);
     const visit = `@${struct}.rvisit`;
     const release = `@${struct}.rrelease`;
-    const tl = this.host.threadLocalAlloc === true ? "thread_local " : "";
+    const tl = this.host.threadLocalCode === true ? "thread_local " : "";
     const rel = [
       `define internal void ${release}(ptr %o) ${FN_ATTRS} { ; region fields release ${llvmCommentText(cls.name)}`,
       `entry:`,

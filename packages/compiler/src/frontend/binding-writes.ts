@@ -16,6 +16,10 @@ import * as ts from "./ts7/adapter.js";
 export interface BindingScope {
   readonly neverReassignedCache: Map<ts.Symbol, boolean>;
   resolveValueSymbol(ident: ts.Identifier): ts.Symbol | null | undefined;
+  /** The program's source files, for writes another module makes through an
+   * exported namespace object (`ns.Cls = X`). Absent scans the declaring
+   * file only. */
+  readonly sourceFiles?: () => readonly ts.SourceFile[];
 }
 
 /** True when nothing in `sym`'s DECLARING FILE ever writes it after the
@@ -34,9 +38,40 @@ export function bindingNeverReassigned(
 ): boolean {
   const cached = scope.neverReassignedCache.get(sym);
   if (cached !== undefined) return cached;
-  const written = fileWritesBinding(sym, ts.getSourceFileOfNode(decl), resolve);
+  const own = ts.getSourceFileOfNode(decl);
+  let written = fileWritesBinding(sym, own, resolve);
+  if (!written && scope.sourceFiles !== undefined) {
+    // A qualified member write names the binding from another module; only
+    // files that spell the name can contain one.
+    const name = ts.symbolName(sym);
+    for (const file of scope.sourceFiles()) {
+      if (file === own || !file.text.includes(name)) continue;
+      if (fileWritesBinding(sym, file, resolve)) {
+        written = true;
+        break;
+      }
+    }
+  }
   scope.neverReassignedCache.set(sym, !written);
   return !written;
+}
+
+/** Whether a file other than `home` writes `sym` through a namespace or
+ * module object (`ns.I = X`), where the member is spelled differently from
+ * the binding's own name. Files that do not spell `spelled` cannot carry
+ * one. */
+export function writtenOutsideFile(
+  scope: BindingScope,
+  sym: ts.Symbol,
+  home: ts.SourceFile,
+  spelled: string,
+): boolean {
+  if (scope.sourceFiles === undefined) return false;
+  for (const file of scope.sourceFiles()) {
+    if (file === home || !file.text.includes(spelled)) continue;
+    if (fileWritesBinding(sym, file, (ident) => scope.resolveValueSymbol(ident))) return true;
+  }
+  return false;
 }
 
 /** True when something in `file` writes `sym` (the writes
@@ -68,10 +103,19 @@ export function fileWritesBinding(
   const symText = ts.symbolName(sym);
   const namesSym = (e: ts.Node): boolean =>
     ts.isIdentifier(e) && e.text === symText && resolve(e) === sym;
+  // A qualified write reaches the binding through its member symbol:
+  // `ns.Cls = X` writes the namespace-exported (or module-namespace) `Cls`,
+  // and `obj.Cls = X` on a holder whose property the checker resolves to the
+  // same binding. The member name alone resolves like a bare reference.
+  const namesQualifiedSym = (e: ts.Node): boolean =>
+    ts.isPropertyAccessExpression(e) &&
+    !e.questionDotToken &&
+    ts.isIdentifier(e.name) &&
+    resolve(e.name) === sym;
   const scanTarget = (t: ts.Expression): void => {
     let e: ts.Expression = t;
     while (ts.isParenthesizedExpression(e)) e = e.expression;
-    if (namesSym(e)) {
+    if (namesSym(e) || namesQualifiedSym(e)) {
       written = true;
       return;
     }
@@ -79,7 +123,7 @@ export function fileWritesBinding(
     // pattern could be the binding — over-approximate by scanning.
     if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e)) {
       const walk = (n: ts.Node): void => {
-        if (namesSym(n)) written = true;
+        if (namesSym(n) || namesQualifiedSym(n)) written = true;
         else ts.forEachChild(n, walk);
       };
       walk(e);

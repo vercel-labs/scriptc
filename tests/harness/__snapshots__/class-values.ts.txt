@@ -16,20 +16,6 @@ class-values.ts:24:22 - error SC2009: values of type 'AggregateErrorConstructor[
 
   hint: the outer shape is supported — the named component is the blocker; restate it inside the compilable set (number, string, boolean, arrays, Maps, Sets, RegExp, functions, classes, records, unions of those, and 'unknown')
 
-class-values.ts:46:1 - error SC1090: assigning the static 'tag' through a class value (JS creates an OWN property on the runtime class — assign through the declaring class's name, which subclasses here) is not supported yet
-
-  45 | let someClass: typeof Base = Base;
-  46 | someClass.tag = "write";
-     | ^~~~~~~~~~~~~
-  47 | 
-
-class-values.ts:50:13 - error SC1090: reading the static member 'tag' through a class value (a subclass of 'Base' redeclares it, so the runtime class decides which declaration answers) is not supported yet
-
-  49 | // runtime class decides which declaration answers.
-  50 | console.log(someClass.tag);
-     |             ^~~~~~~~~~~~~
-  51 | 
-
 class-values.ts:55:18 - error SC1090: class expressions with static initializers or static blocks outside a whole-initializer position (their declaration-time code must run exactly where the expression evaluates — bind the class in its own top-level `const C = class …` statement) is not supported yet
 
   54 | // evaluates.
@@ -92,3 +78,10 @@ class-values.ts:123:56 - error SC1090: receiver-dependent static methods through
   123 | function self(value: typeof UsesThis): string { return value.self(); }
       |                                                        ^~~~~~~~~~
   124 | console.log(self(OtherThis));
+
+class-values.ts:133:13 - error SC1090: static member access through a computed class-value expression (bind the class value to a variable first) is not supported yet
+
+  132 | QualifiedWrite.Chosen = Shadowing;
+  133 | console.log(QualifiedWrite.Chosen.tag);
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~
+  134 | 

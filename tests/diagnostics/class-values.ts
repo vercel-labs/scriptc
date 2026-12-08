@@ -122,3 +122,12 @@ class UsesThis {
 class OtherThis extends UsesThis {}
 function self(value: typeof UsesThis): string { return value.self(); }
 console.log(self(OtherThis));
+
+// A namespace-qualified write reaches the class-valued binding like a bare
+// assignment: the call below must not fold to Base's declaration, because
+// the namespace write can run first.
+namespace QualifiedWrite {
+  export let Chosen: typeof Base = Base;
+}
+QualifiedWrite.Chosen = Shadowing;
+console.log(QualifiedWrite.Chosen.tag);

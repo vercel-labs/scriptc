@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/module-isbuiltin-argument-count.ts"
+ ],
+ "diags": []
+}

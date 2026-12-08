@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/set-socket-als-store-cycle.ts"
+ ],
+ "diags": []
+}

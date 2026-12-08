@@ -119,7 +119,7 @@ function causeClause(cause: UntypedCause): string {
 /** One named function in the warning: its construct, its untyped value and
  * why it likely runs often (the construct already says "loop" when it is
  * one). */
-function entryDetail(entry: DynamicTierEntry): string {
+export function entryDetail(entry: DynamicTierEntry): string {
   const parts: string[] = [];
   if (entry.construct !== undefined) parts.push(constructPhrase(entry.construct));
   if (entry.cause === null) {
@@ -243,14 +243,16 @@ export function performanceSummary(diag: ScrDiagnostic): string {
 }
 
 /** The warning as a build prints it: no source excerpt (it names several
- * functions), one summary line, then its closing line. The named functions
- * and their untyped constructs stay in the diagnostic's message, which
- * `--print=diagnostics` writes and coverage `--explain-dynamic` reports. */
+ * functions), each named function and its untyped construct, then its
+ * closing line. */
 export function renderPerformanceWarnings(diags: readonly ScrDiagnostic[]): string {
-  const blocks = diags.map(
-    (d) =>
-      `warning ${d.code}: ${performanceSummary(d)}${d.hint === undefined ? "" : `\n  hint: ${d.hint}`}`,
-  );
+  const blocks = diags.map((d) => {
+    const body =
+      d.code === DYNAMIC_TIER_CODE || d.code === STRICT_DYNAMIC_TIER_CODE
+        ? d.message
+        : performanceSummary(d);
+    return `warning ${d.code}: ${body}${d.hint === undefined ? "" : `\n  hint: ${d.hint}`}`;
+  });
   const closing = diags.every((d) => d.code === "SC6104")
     ? "The program compiled. Declared types that compile keep these slots static."
     : diags.every((d) => d.code === "SC6105")

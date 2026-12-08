@@ -42,12 +42,9 @@
  * instance exports, so either kind can be imported; WebAssembly.Module.
  * imports, exports and customSections read the descriptor.
  *
- * Gaps (results/opt-wasm-design/DESIGN.md, stages W6-W9): Memory.grow
- * does not detach the previous ArrayBuffer (the memory never moves with
- * guard pages, and explicit-bounds memories keep their previous blocks, so
- * old views stay valid with their old length); shared memories are not
- * constructed; instances, their imports and exports are never freed (the
- * cycle collector does not trace them yet). */
+ * Gaps (results/opt-wasm-design/DESIGN.md, stages W6-W9): shared memories
+ * are not constructed; instances, their imports and exports are never
+ * freed (the cycle collector does not trace them yet). */
 #if !defined(_GNU_SOURCE) && defined(__linux__)
 #define _GNU_SOURCE /* REG_RIP and friends in <ucontext.h> */
 #endif
@@ -913,6 +910,27 @@ static ScrWasmMemory *scr_wasm_memory_new(uint64_t min, uint64_t max, bool guard
   return m;
 }
 
+/* Node detaches every ArrayBuffer a non-shared memory handed out when the
+ * memory grows: their byteLength becomes 0 and their views become
+ * unusable. The storage itself does not move here (guard pages and the
+ * stable reservation keep the base), so the old owners are marked detached
+ * instead of being released. */
+static void scr_wasm_memory_detach_buffers(ScrWasmMemory *m) {
+  for (size_t i = 0; i < m->exposed_count; i++) {
+    ScrBytes *buffer = m->exposed[i];
+    /* A zero-length buffer (a memory that started with no pages) is not a
+     * detached one: the registry still has to mark it and its views. */
+    buffer->len = 0;
+    /* The registry refreshes every view over the buffer (a program that can
+     * grow memory armed it); without it the owner's zero length still
+     * answers ArrayBuffer.byteLength. */
+    const ScrJsBufferOps *ops = scr_js_buffer_ops;
+    if (ops != NULL && ops->detach != NULL) ops->detach(buffer);
+  }
+  scr_dyn_release(m->buffer);
+  m->buffer = NULL;
+}
+
 /* Grows by `delta` pages; answers the previous page count or -1. */
 static int64_t scr_wasm_memory_grow_by(ScrWasmMemory *m, uint64_t delta) {
   uint64_t old = m->size / SCR_WASM_PAGE;
@@ -923,6 +941,7 @@ static int64_t scr_wasm_memory_grow_by(ScrWasmMemory *m, uint64_t delta) {
   if (m->guarded) {
     if (mprotect(m->base + m->size, size - m->size, PROT_READ | PROT_WRITE) != 0) return -1;
     m->size = size;
+    scr_wasm_memory_detach_buffers(m);
     return (int64_t)old;
   }
 #endif
@@ -941,6 +960,7 @@ static int64_t scr_wasm_memory_grow_by(ScrWasmMemory *m, uint64_t delta) {
   m->reserved = size;
   m->size = size;
 #endif
+  scr_wasm_memory_detach_buffers(m);
   return (int64_t)old;
 }
 
@@ -1522,6 +1542,10 @@ static ScrDyn *scr_wasm_memory_buffer(ScrWasmMemory *m) {
     m->buffer_exposed = true;
     m->buffer_size = m->size;
     ScrBytes *bytes = scr_bytes_from_external(m->base, (size_t)m->size);
+    /* The storage is the engine's mapped memory, not a malloc block this
+     * runtime owns: a transfer cannot detach or free it, and Node refuses
+     * the transfer too (its buffer is untransferable). */
+    bytes->untransferable = true;
     /* Earlier buffers JavaScript no longer holds need no tracking. */
     size_t kept = 0;
     for (size_t i = 0; i < m->exposed_count; i++) {
@@ -1628,7 +1652,8 @@ static ScrDyn *scr_wasm_invoke(void *h, ScrDyn *self, const char *method, ScrDyn
       return NULL;
     }
     if (o->inst && o->inst->memory == o->memory) o->inst->inst[1] = o->memory->base;
-    /* The previous buffer keeps its length (no detachment). */
+    /* Growth detached the buffers already handed out; the cache is
+     * cleared so the next `buffer` read builds one over the new size. */
     scr_dyn_release(o->memory->buffer);
     o->memory->buffer = NULL;
     return scr_dyn_new_num((double)old);

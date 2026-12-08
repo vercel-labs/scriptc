@@ -275,6 +275,15 @@ int main(int argc, char **argv) {
       {"(a|ab)(c|bcd)(d*)", 0, "abcd"},
       {"(?:a+|b)*c", 0, "aababbc"},
       {"x*", 0, ""},
+      {"(?=(a+))a*b\\1", 0, "aaabaaa"},
+      {"(?<=(a)?b)c", 0, "abc"},
+      {"(?<!(a|ab))c", 0, "abc"},
+      {"(a)?b\\1", 0, "b"},
+      {"(?:(?<x>a)|(?<x>b))\\k<x>", 0, "bb"},
+      {"a+(?=a)", 0, "aa"},
+      {"a*(?=a)", 0, "a"},
+      {"(?<=ab+)c", 0, "abbbc"},
+      {"-->[\\s\\S]*$", 0, "text --> comment"},
   };
   for (size_t i = 0; i < sizeof FIXED / sizeof FIXED[0]; i++) {
     char err[64];
@@ -371,6 +380,43 @@ int main(int argc, char **argv) {
     scr_re_native_free(nat);
     free(anchored_bc);
     free(bc);
+  }
+  /* A deeply nested lookaround runs on the interpreter's explicit body
+   * stack: the recursive executor this replaced overflowed the C stack on
+   * this shape (V8 matches it too). */
+  {
+    const int depth = 5000;
+    size_t pat_len = (size_t)depth * 3 + 1 + (size_t)depth;
+    char *pat = malloc(pat_len + 1);
+    if (!pat) return 1;
+    size_t at = 0;
+    for (int i = 0; i < depth; i++) {
+      memcpy(pat + at, "(?=", 3);
+      at += 3;
+    }
+    pat[at++] = 'a';
+    for (int i = 0; i < depth; i++) pat[at++] = ')';
+    pat[at] = '\0';
+    char err[64];
+    int bc_len;
+    uint8_t *bc = lre_compile(&bc_len, err, sizeof err, pat, (int)at, 0, NULL);
+    if (!bc) {
+      fprintf(stderr, "deep lookaround failed to compile: %s\n", err);
+      free(pat);
+      return 1;
+    }
+    ScrReNative *nat = scr_re_native_build(bc);
+    uint8_t *anchored_bc = nat ? anchored_copy(bc, bc_len, nat) : NULL;
+    int c = nat ? check(bc, nat, anchored_bc, pat, 0, (const uint8_t *)"a", 1) : -1;
+    if (c < 0) {
+      fprintf(stderr, "deep lookaround failed to match\n");
+      return 1;
+    }
+    checks += c;
+    scr_re_native_free(nat);
+    free(anchored_bc);
+    free(bc);
+    free(pat);
   }
   fprintf(stderr, "%ld/%ld translated, %ld anchored, %ld checks\n", translated, compiled,
           anchored, checks);

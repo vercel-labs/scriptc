@@ -265,6 +265,7 @@ export const FETCH_AMBIENT_TYPES = [
   "CustomEventInit",
   "AbortController",
   "AbortSignal",
+  "URLPattern",
   "WebSocket",
   "PerformanceObserver",
   "PerformanceObserverEntryList",
@@ -296,6 +297,26 @@ export const FETCH_AMBIENT_TYPES = [
   "FilePropertyBag",
   "BlobOptions",
   "FileOptions",
+] as const;
+
+/** The DOM interfaces a page's runtime hands to a listener or callback: an
+ * input, key or pointer event, or an element a callback parameter names,
+ * belongs to the platform, not to the program, so a value of one is a
+ * checked-dynamic handle exactly like the fetch ambient types above.
+ * Reading the members lib.dom declares (`data`, `inputType`, `isComposing`,
+ * UIEvent's `detail`, an element's `value`) lowers as a checked dynamic
+ * read. Event, CustomEvent, MessageEvent and CloseEvent are in
+ * FETCH_AMBIENT_TYPES; these are the specialised kinds a page annotates. */
+export const DOM_CHECKED_DYN_TYPES = [
+  "UIEvent",
+  "InputEvent",
+  "KeyboardEvent",
+  "MouseEvent",
+  "HTMLInputElement",
+  // The ErrorEvent a WebSocket error listener receives (Node's global
+  // WebSocket dispatches one): the runtime builds the event value, and its
+  // members read through the checked-dynamic view.
+  "ErrorEvent",
 ] as const;
 
 /** node:crypto's Cipheriv and Decipheriv names in @types/node. */
@@ -2392,12 +2413,32 @@ export interface TypeMapperCtx {
   /** Live class protocols retain identity and receiver dispatch rather than
    * copying an instance into an unrelated record layout. */
   classImplementedProtocol?: (type: ts.Type) => boolean;
+  /** A closed class protocol's native storage: the union of the program
+   * classes every value of the interface can be. Null when the interface is
+   * not closed (a value outside those classes may reach it), so the live
+   * checked-dynamic view is kept. */
+  closedProtocol?: (type: ts.Type) => IrType | null;
   /** The implementation's class declaration for a class the checker declares
    * in a project declaration that has a runtime sibling (`lib.d.ts` beside
    * `lib.js`): the lowering compiles that JavaScript class, so its instance
    * and static types name the compiled class rather than a structural
    * copy. */
   classTwinDeclaration?: (decl: ts.ClassLikeDeclaration) => ts.ClassLikeDeclaration | null;
+  /** An ambient enum the checker declares in a project declaration that has
+   * a runtime sibling (`shapes.d.mts` beside `shapes.mjs`): the enum object
+   * is the module's ordinary JavaScript object, so `typeof E` is the
+   * checked-dynamic value rather than a declaration-only refusal. */
+  enumTwinDeclaration?: (decl: ts.EnumDeclaration) => boolean;
+  /** A JavaScript parameter whose storage is checked-dynamic because a
+   * caller through a project declaration passed a value its documented
+   * type does not accept (analyzeDeclarationTwinCallArguments): a function
+   * type that names the parameter maps the slot as the checked-dynamic
+   * value the implementation takes. */
+  widenedParameter?: (symbol: ts.Symbol) => boolean;
+  /** A JavaScript function whose result follows a widened parameter
+   * (`return value.missing`): the mapped result is the checked-dynamic
+   * value the body answers. */
+  widenedResult?: (decl: ts.Node | undefined) => boolean;
   /** MIXIN instance INTERSECTIONS (`Tagged.C & Derived` — values built
    * through a mixin result): resolved by chain structure to the unique
    * pinned instantiation they describe; null when ambiguous or when no
@@ -3854,6 +3895,22 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     const twinClass = mapTwinClassInstance(type, ctx);
     if (twinClass !== null) return twinClass;
   }
+  // The OBJECT of an enum a project declaration declares beside its runtime
+  // module (`shapes.d.mts` beside `shapes.mjs`): the module exports that
+  // object, an ordinary JavaScript object, so `typeof E` is the
+  // checked-dynamic value. The enum TYPE itself stays its primitive.
+  if (
+    ctx.enumTwinDeclaration !== undefined &&
+    (flags & (ts.TypeFlags.EnumLike | ts.TypeFlags.Object)) === ts.TypeFlags.Object
+  ) {
+    const symbol = type.getSymbol();
+    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Enum) !== 0) {
+      const decls = symbol.declarations.filter((d): d is ts.EnumDeclaration =>
+        ts.isEnumDeclaration(d),
+      );
+      if (decls.length > 0 && decls.every((d) => ctx.enumTwinDeclaration!(d))) return DYN;
+    }
+  }
   const localValue = ctx.localClassValue?.(type);
   if (localValue) {
     contextResolutions++;
@@ -4534,9 +4591,23 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     // ReturnType and instantiated conditional types can erase the alias.
     // Require every member to retain the util declaration provenance so
     // unrelated records with similar property names keep their own layout.
-    const members = checker.getPropertiesOfType(widened);
-    if (members.length > 0 && members.every((member) => member.declarations.some(belongs)))
-      return DYN;
+    // A program class instance cannot carry that provenance: its members are
+    // its own and its base classes', never an interface's, and a class is
+    // never declared in the util module the family lives in. Ruling those
+    // out first avoids transferring the flattened member list, which grows
+    // with the inheritance depth.
+    const classSymbol = widened.getSymbol();
+    const programClass =
+      classSymbol !== undefined &&
+      (classSymbol.flags & ts.SymbolFlags.Class) !== 0 &&
+      classSymbol.declarations.every(
+        (declaration) => !ctx.isStdlibFile(ts.getSourceFileOfNode(declaration)),
+      );
+    if (!programClass) {
+      const members = checker.getPropertiesOfType(widened);
+      if (members.length > 0 && members.every((member) => member.declarations.some(belongs)))
+        return DYN;
+    }
   }
   // The lib's BOXED wrapper interfaces used as TYPES (`const n: Number =
   // 5`): every value such a slot can hold IS the primitive — `new
@@ -5383,7 +5454,11 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     psym &&
     psym.declarations.some((decl) => {
       if (!ctx.isStdlibFile(ts.getSourceFileOfNode(decl))) return false;
-      if (ts.isInterfaceDeclaration(decl) && decl.name.text === "EncodeIntoResult") return true;
+      if (
+        ts.isInterfaceDeclaration(decl) &&
+        (decl.name.text === "EncodeIntoResult" || decl.name.text === "TextEncoderEncodeIntoResult")
+      )
+        return true;
       const parent = decl.parent;
       return (
         ts.isTypeLiteralNode(decl) &&
@@ -5457,59 +5532,6 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         { name: "%pending", type: F64 },
       ]),
     };
-  }
-  // Promise.withResolvers's return type — `{ promise, resolve, reject }`
-  // from the overrides declaration (or es2024's PromiseWithResolvers,
-  // the same shape): a real data record, but its anonymous literal lives
-  // in a declaration file, which recordProvenanceOk rightly refuses for
-  // lib type worlds. Map it manually with the executor's own scriptc
-  // field shapes (plain-value resolve — () => void for Promise<void> —
-  // and the reject the promise's own reason representation picks: Error
-  // for a typed payload, the checked-dynamic value for a promise whose
-  // settled value is unknown), so both the destructured and the
-  // record-holding binding forms compile. User-declared literals with
-  // these member names keep the ordinary record path (their declarations
-  // are not in declaration files).
-  const promiseDeclarations = psym ? psym.declarations : [];
-  if (
-    flags & ts.TypeFlags.Object &&
-    promiseDeclarations.length > 0 &&
-    promiseDeclarations.every((d) => ts.getSourceFileOfNode(d).isDeclarationFile)
-  ) {
-    const props = checker.getPropertiesOfType(widened);
-    if (
-      props.length === 3 &&
-      ["promise", "resolve", "reject"].every((n) => props.some((p) => ts.symbolName(p) === n))
-    ) {
-      const promProp = props.find((p) => ts.symbolName(p) === "promise")!;
-      const promT = mapType(checker.getTypeOfSymbol(promProp), ctx);
-      if (promT?.kind === "promise") {
-        const inner = promT.inner;
-        return {
-          kind: "record",
-          shapeId: ctx.shapes.intern(
-            [
-              { name: "promise", type: promT },
-              {
-                name: "reject",
-                type: {
-                  kind: "func",
-                  params: [inner.kind === "dyn" ? DYN : { kind: "object", className: "%Error" }],
-                  ret: VOID,
-                },
-              },
-              {
-                name: "resolve",
-                type: { kind: "func", params: inner.kind === "void" ? [] : [inner], ret: VOID },
-              },
-            ],
-            false,
-            undefined,
-            ["promise", "resolve", "reject"],
-          ),
-        };
-      }
-    }
   }
   // NodeJS.ErrnoException (@types/node): an Error with optional
   // code/errno/syscall/path members. The VALUE is a plain runtime error
@@ -5730,7 +5752,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   }
   if (
     psym &&
-    (FETCH_AMBIENT_TYPES as readonly string[]).includes(psymName) &&
+    ((FETCH_AMBIENT_TYPES as readonly string[]).includes(psymName) ||
+      (DOM_CHECKED_DYN_TYPES as readonly string[]).includes(psymName)) &&
     !(
       (psymName === "ReadableStream" || psymName === "WritableStream") &&
       psym.declarations.some(
@@ -8910,7 +8933,19 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     // implementation's variadic ABI through the declaration-file arm below
     // and the call-signature shapes; only the packed-array value type stays
     // unmapped.
-    if (rest && decl !== undefined && isJsSourceFile(ts.getSourceFileOfNode(decl))) return null;
+    // A JavaScript rest parameter on an ERASED generic signature maps: the
+    // erased instance is a compiled function whose parameters are the
+    // implementation's (a hidden checked-dynamic array for a JS rest,
+    // call-signatures.ts), so the value's own signature can spell it. An
+    // ordinary JavaScript function value keeps the checked-dynamic type it
+    // has always had.
+    if (
+      rest &&
+      decl !== undefined &&
+      isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      ctx.erasingSignature !== sig
+    )
+      return null;
     // A fixed-tuple rest (`...args: [A, B]`, `...args: Parameters<F>` over
     // a bound F) flattens to its positional parameters. Pattern rests keep
     // their packed-record ABI and stay unmapped as values.
@@ -8926,6 +8961,10 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
       ts.isParameter(decl) &&
       (decl.questionToken !== undefined || decl.initializer !== undefined);
     let pt = mapType(checker.getTypeOfSymbol(p), ctx);
+    // A JavaScript parameter a project declaration's callers widened to
+    // follow the value they pass (analyzeDeclarationTwinCallArguments): the
+    // compiled slot is checked-dynamic, so the function TYPE names it too.
+    if (pt !== null && ctx.widenedParameter !== undefined && ctx.widenedParameter(p)) pt = DYN;
     // A parameter a TypeScript program types `any` takes whatever the
     // caller passes: the checked-dynamic slot, as an `any`-typed binding
     // already is (dynFallbackType). This holds in every declaration world
@@ -9150,6 +9189,12 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     functionCanReturnUndefined(sigDecl)
   )
     ret = withUndefinedArm(ret, ctx.unions) ?? ret;
+  // An erased signature's result crosses the checked-value boundary, so a
+  // result type the mapping does not reach (a JavaScript function value
+  // with a rest parameter, a live object) is the checked-dynamic value the
+  // call converts, as the erased instance's own result already is.
+  if (!ret && ctx.erasingSignature === sig) ret = DYN;
+  if (ret && ctx.widenedResult !== undefined && ctx.widenedResult(sigDecl)) ret = DYN;
   if (!ret) return null;
   return typedRest
     ? { kind: "func", params, ret, rest: true, restAbi: "typed" }
@@ -10318,6 +10363,7 @@ function evalMappedTemplate(
     if (!checked) return null;
     const inferred =
       primitiveExtendsCheck(checked, extendsType, ctx) ??
+      unknownExtendsBoundParam(checked, extendsType, ctx) ??
       matchInferReference(checked, extendsType, ctx) ??
       (ctx.memberPatterns
         ? memberPatternExtendsCheck(checked, extendsType, keys, scope, ctx)
@@ -10352,6 +10398,27 @@ function primitiveExtendsCheck(
   const extendsParts = extendsType.isUnionType() ? ts.constituentTypes(extendsType) : [extendsType];
   if (!isPrimitive(checked) || !extendsParts.every(isPrimitive)) return undefined;
   return ctx.checker.isTypeAssignableTo(checked, extendsType) ? new Map() : false;
+}
+
+/** `unknown extends T ? A : B` over a bound type parameter (scriptc's
+ * Promise executor reject reason): true exactly when the instance binds T to
+ * the checked-dynamic value — `unknown extends T` holds for `unknown` and an
+ * untyped JavaScript executor's `any` — and false for every narrower
+ * binding. Undecided without a binding. */
+function unknownExtendsBoundParam(
+  checked: ts.Type,
+  extendsType: ts.Type,
+  ctx: TypeMapperCtx,
+): Map<ts.Symbol, ts.Type> | false | undefined {
+  if ((checked.flags & ts.TypeFlags.Unknown) === 0) return undefined;
+  if ((extendsType.flags & ts.TypeFlags.TypeParameter) === 0) return undefined;
+  if (!ctx.resolveTypeParam) return undefined;
+  const bound = ctx.resolveTypeParam(extendsType);
+  if (!bound) return undefined;
+  // The branch follows the instance's binding, like every other conditional
+  // over a bound parameter.
+  contextResolutions++;
+  return bound.kind === "dyn" ? new Map() : false;
 }
 
 /** `checked extends { k: T }` where the extends side is an object type that
@@ -11604,20 +11671,31 @@ function recordProvenanceOk(t: ts.Type, ctx: TypeMapperCtx): boolean {
   if (!decls || decls.length === 0) {
     // Inferred destructuring parameters can have a synthesized anonymous
     // shape with no declaration or member symbols to trace to a source.
-    return checker
-      .getPropertiesOfType(t)
-      .every((property) =>
-        property.declarations.every(
-          (decl) =>
-            !ts.getSourceFileOfNode(decl).isDeclarationFile ||
-            ctx.isExternalTypeFile(ts.getSourceFileOfNode(decl)) ||
-            packageTypeFile(ts.getSourceFileOfNode(decl), ctx),
-        ),
-      );
+    return checker.getPropertiesOfType(t).every((property) =>
+      property.declarations.every((decl) => {
+        const sf = ts.getSourceFileOfNode(decl);
+        return (
+          !sf.isDeclarationFile ||
+          ctx.isExternalTypeFile(sf) ||
+          packageTypeFile(sf, ctx) ||
+          ts.isTypeLiteralNode(decl.parent)
+        );
+      }),
+    );
   }
   return !decls.some((d) => {
     const sf = ts.getSourceFileOfNode(d);
-    return sf.isDeclarationFile && !ctx.isExternalTypeFile(sf) && !packageTypeFile(sf, ctx);
+    // An anonymous type literal (`{ async: false; value: ... }` written
+    // inline in a .d.ts) is a structural data shape, mapped by its members
+    // exactly like the same literal in program code. The named ambient
+    // declarations (`Object`, `Function`, `Boolean`, ...) keep the refusal:
+    // they exist only to satisfy tsc and must not become zero-field records.
+    return (
+      sf.isDeclarationFile &&
+      !ctx.isExternalTypeFile(sf) &&
+      !packageTypeFile(sf, ctx) &&
+      !ts.isTypeLiteralNode(d)
+    );
   });
 }
 
@@ -11772,10 +11850,12 @@ function erasedGenericSignatureType(
   if (!sigs.some((sig) => sig.getTypeParameters().length > 0)) return false;
   if (ctx.erasingSignature !== undefined && sigs.includes(ctx.erasingSignature)) return false;
   const { checker } = ctx;
+  // Data properties do not prevent the erasure: a callable carrying data is
+  // the callable-table hybrid (a declared member reads and writes the
+  // closure's own-property table, callable-properties.ts), so the erased
+  // signature maps to that func and the members stay table data.
   return (
-    checker.getConstructSignatures(t).length === 0 &&
-    checker.getPropertiesOfType(t).length === 0 &&
-    checker.getIndexInfosOfType(t).length === 0
+    checker.getConstructSignatures(t).length === 0 && checker.getIndexInfosOfType(t).length === 0
   );
 }
 
@@ -12711,7 +12791,13 @@ function mapRecordTypeInner(
   const computed = widened.isIntersectionType() || isMappedShape(widened);
   {
     const props = checker.getPropertiesOfType(widened);
-    if (!declaredLayout && ctx.classImplementedProtocol?.(widened)) return DYN;
+    if (!declaredLayout && ctx.classImplementedProtocol?.(widened)) {
+      // A closed interface's values are exactly instances of a known set of
+      // program classes: store them as that native union instead of a
+      // checked-dynamic view. Other class protocols keep the live view.
+      const closed = ctx.closedProtocol?.(widened);
+      return closed ?? DYN;
+    }
     // Symbol-keyed records use the checked object's descriptor table. A
     // checker-internal __@ name is not a string field in a native struct.
     if (props.some((property) => ts.symbolName(property).startsWith("__@"))) return DYN;

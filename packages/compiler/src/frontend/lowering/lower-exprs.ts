@@ -254,6 +254,31 @@ export type FieldTarget =
       missNaN?: true;
     }
   | { container: "accessor"; obj: IrExpr; className: string; field: string; fieldType: IrType }
+  // A STATIC accessor named through its own class (`C.x`, or `this.x` in a
+  // static member; staticAccessorFieldTarget): reads call the getter and
+  // writes the setter with that class as the receiver — fieldType is the
+  // setter's parameter type, the type an in-place update stores. `obj` is a
+  // placeholder for the target-saving paths (there is no receiver value).
+  | {
+      container: "staticAccessor";
+      obj: IrExpr;
+      className: string;
+      field: string;
+      fieldType: IrType;
+    }
+  // A class member of a UNION receiver (`A | B` where every arm declares the
+  // member as a field or an accessor): the write dispatches on the union's
+  // tag and each arm's own field or setter takes the value, as Node's
+  // [[Set]] walks the receiver it has. `fieldType` is the one type the arms
+  // agree on; `arms` carries each arm's narrowed type for the dispatch.
+  | {
+      container: "unionMember";
+      obj: IrExpr;
+      unionId: string;
+      field: string;
+      fieldType: IrType;
+      arms: readonly { tag: number; type: IrType & { kind: "object" } }[];
+    }
   // A RECORD accessor property (an object-literal `get x()`/`set x(v)` —
   // the shape carries %get:/%set: closure slots): reads call the getter
   // closure, writes the setter; fieldType is the property's one value type
@@ -720,12 +745,47 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
         const armed = withNull === null ? null : (lowerer.withUndefinedArmOf(withNull) ?? withNull);
         return armed !== null ? lowerer.coerceToExpected(inner, armed) : inner;
       }
-      if (asserted !== null && numericAssertionType(lowerer, asserted))
-        // ToNumber with the missing key answered as NaN on the inline fast
-        // path (js.toNumberOrNaN), so the read stays unboxed: a present
+      if (
+        asserted !== null &&
+        numericAssertionType(lowerer, asserted) &&
+        numericDictionaryReadConsumer(lowerer, expr)
+      )
+        // A numeric consumer (arithmetic, Math.*, a number-typed parameter)
+        // gets ToNumber with the missing key answered as NaN on the inline
+        // fast path (js.toNumberOrNaN), so the read stays unboxed: a present
         // number unboxes in place, `undefined` is NaN and `null` is 0,
-        // exactly what the arithmetic computes.
+        // exactly what the arithmetic computes. Every other consumer keeps
+        // the runtime value; a string slot must never receive a NaN.
         return { kind: "libCall", fn: "dyn.toNumberOrNaN", args: [inner], type: F64, loc };
+      return inner;
+    }
+    // The same reader through a receiver that lowers straight to the index
+    // value's undefined-bearing union (an annotated dictionary local, an
+    // interface or type literal with a string or numeric index signature):
+    // `!` performs no check there either, so a missing key reaches a value
+    // consumer as undefined (typeof answers "undefined", String() prints it,
+    // a binding keeps the arm for its later uses) and a numeric consumer as
+    // NaN (undefined + n). Arrays, typed arrays and strings keep their own
+    // asserted-read handling even though the checker gives them an index
+    // signature too.
+    if (
+      inner.type.kind === "union" &&
+      assertedDictionaryReceiverIsPlainDictionary(lowerer, expr.expression) &&
+      assertedDictionaryRead(lowerer, expr.expression)
+    ) {
+      if (assertedDictionaryReadUse(lowerer, expr) === "raw") return inner;
+      const asserted = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      if (
+        asserted !== null &&
+        numericAssertionType(lowerer, asserted) &&
+        numericDictionaryReadConsumer(lowerer, expr)
+      ) {
+        const numeric = lowerPrimitiveUnionNumber(lowerer, inner, expr, loc);
+        if (numeric !== null) return numeric;
+      }
+      // Any other slot (a string, object or boolean parameter) keeps the
+      // union: its own coercion runs the checked extraction, so a string
+      // slot never receives a NaN.
       return inner;
     }
     if (inner.type.kind === "union") {
@@ -2090,6 +2150,22 @@ function assertedDictionaryRead(lowerer: Lowerer, node: ts.Expression): boolean 
   return assertedDictionaryReadType(lowerer, node) !== null;
 }
 
+/** Whether the receiver of an asserted element read is a plain dictionary
+ * (an object with an index signature) rather than an array, typed array or
+ * string, whose reads keep their own asserted-read handling. */
+function assertedDictionaryReceiverIsPlainDictionary(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): boolean {
+  let read = node;
+  while (ts.isParenthesizedExpression(read)) read = read.expression;
+  if (!ts.isElementAccessExpression(read) && !ts.isPropertyAccessExpression(read)) return false;
+  const receiverType = lowerer.typeOf(read.expression);
+  if (lowerer.checker.isArrayType(receiverType)) return false;
+  const kind = lowerer.mapTypeOf(receiverType)?.kind;
+  return kind !== "bytes" && kind !== "string";
+}
+
 /** The declared index-signature value type of a dictionary read, or null
  * when `node` is not one. The runtime value may be absent (undefined) or the
  * index value's own null arm whatever the assertion claims. */
@@ -2116,6 +2192,10 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
   // typeof answers "undefined"), as Node does.
   if (ts.isPropertyAssignment(parent) && parent.initializer === outer) return "raw";
   if (ts.isShorthandPropertyAssignment(parent)) return "raw";
+  // A binding holds the runtime value: a missing read keeps its undefined
+  // arm, so a later typeof, string conversion or arithmetic observes
+  // undefined as Node does instead of a NaN the declarator made.
+  if (ts.isVariableDeclaration(parent) && parent.initializer === outer) return "raw";
   if (ts.isCallExpression(parent) && parent.arguments.nodes.includes(outer)) {
     const callee = parent.expression;
     if (
@@ -2146,7 +2226,26 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
   return "number";
 }
 
-function convertingUseOf(
+/** Whether the consumer of an asserted dictionary read applies a numeric
+ * conversion itself: arithmetic and the numeric unary operators, Math.*
+ * calls, or a parameter typed exactly number. A call argument in any other
+ * slot — a string, object or boolean parameter, or a number | undefined
+ * parameter that can hold the absence — keeps the read's union so the
+ * slot's own coercion runs, as it did before the direct lowering; a string
+ * slot must never receive a NaN and a slot that can hold undefined keeps
+ * it. */
+function numericDictionaryReadConsumer(lowerer: Lowerer, expr: ts.NonNullExpression): boolean {
+  if (convertingUseOf(lowerer, expr) === "number") return true;
+  let outer: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(outer)) return false;
+  const contextual = lowerer.checker.getContextualType(outer);
+  if (contextual === undefined) return false;
+  return lowerer.mapTypeOf(contextual)?.kind === "f64";
+}
+
+export function convertingUseOf(
   lowerer: Lowerer,
   expr: ts.NonNullExpression,
 ): "number" | "string" | "value" | null {
@@ -4684,6 +4783,10 @@ export function representedClassFieldTarget(
   const objectArms = arms as (IrType & { kind: "object" })[];
   const objectType = objectArms.length === 1 ? objectArms[0]! : null;
   if (objectType) return classFieldTarget(lowerer, receiverNode, objectType, fieldName, value);
+  if (value.type.kind === "union") {
+    const member = unionClassMemberTarget(lowerer, fieldName, value);
+    if (member) return member;
+  }
   // Several class arms: every arm's instance holds its nearest common
   // base's layout, so a field that base declares is one slot in all of
   // them. Write through the value upcast to the base (classFieldTarget's
@@ -4704,6 +4807,50 @@ export function representedClassFieldTarget(
       );
   }
   return null;
+}
+
+/** A member every non-unit class arm of a union declares as a data field or
+ * a get/set accessor, all with one type: the write dispatches on the
+ * union's tag and the arm's own slot or setter takes the value, and a read
+ * answers that arm's slot or getter. Null when an arm lacks the member as a
+ * writable slot or accessor, or the arms disagree on its type. */
+function unionClassMemberTarget(
+  lowerer: Lowerer,
+  fieldName: string,
+  value: IrExpr,
+): FieldTarget | null {
+  if (value.type.kind !== "union") return null;
+  const unionId = value.type.unionId;
+  const def = lowerer.unions.get(unionId);
+  if (!def || def.arms.length < 2) return null;
+  const arms: { tag: number; type: IrType & { kind: "object" } }[] = [];
+  let common: IrType | null = null;
+  let anyAccessor = false;
+  for (let tag = 0; tag < def.arms.length; tag++) {
+    const arm = def.arms[tag]!;
+    if (arm.kind !== "object") return null;
+    const info = lowerer.classes.get(arm.className) ?? lowerer.flushDeferredClass(arm.className);
+    if (!info) return null;
+    const slot = info.fields.get(fieldName);
+    const setter = slot === undefined ? lowerer.findMethodOn(info, `set:${fieldName}`) : undefined;
+    const fieldType = slot ?? setter?.sig.params[0]?.type;
+    if (fieldType === undefined || fieldType.kind === "void" || isUnitType(fieldType)) return null;
+    if (setter) anyAccessor = true;
+    if (common !== null && !typeEquals(common, fieldType)) return null;
+    common = fieldType;
+    arms.push({ tag, type: arm });
+  }
+  // Field-only unions keep their common-base slot lowering (identical IR);
+  // a union that answers through an accessor needs the per-arm dispatch.
+  if (common === null || !anyAccessor) return null;
+  return {
+    container: "unionMember",
+    obj: value,
+    unionId,
+    field: fieldName,
+    fieldType: common,
+    arms,
+  };
 }
 
 /** A STATICALLY-RESOLVABLE unique-symbol key: an identifier whose value

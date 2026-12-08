@@ -21,7 +21,6 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
-#include <poll.h>
 #include <sched.h>
 #endif
 #endif
@@ -44,6 +43,11 @@ struct ScrMailbox {
 #else
   pthread_mutex_t lock;
   pthread_cond_t condition;
+  /* A poller's mailbox wakes through the pipe: the event loop sleeps on the
+   * descriptor with other I/O. A worker's inbox has none: its waiter sleeps
+   * on the condition variable and a post broadcasts, a futex wake. */
+  bool fd_wake;
+  bool wake_pending;  /* a wake byte is in the pipe (under the lock) */
   int read_fd;
   int write_fd;
 #endif
@@ -65,47 +69,75 @@ static void scr_mailbox_unlock(ScrMailbox *mailbox) {
 #endif
 }
 
-static void scr_mailbox_signal(ScrMailbox *mailbox) {
+/* Wakes the mailbox's waiters: a broadcast for a thread on the condition
+ * variable, and at most one byte for a poller sleeping on the pipe. The byte
+ * coalesces every post made while it is unread; the protected queue is
+ * authoritative, so a full or absent pipe cannot lose a message. */
+static void scr_mailbox_signal(ScrMailbox *mailbox, bool wake_fd) {
 #ifdef _WIN32
+  (void)wake_fd;
   WakeAllConditionVariable(&mailbox->condition);
 #else
-  unsigned char byte = 1;
-  /* Nonblocking wakeups coalesce when the pipe is full. The protected
-   * queue is authoritative, so a full pipe cannot lose a message. */
-  ssize_t written;
-  do { written = write(mailbox->write_fd, &byte, 1); } while (written < 0 && errno == EINTR);
+  if (wake_fd) {
+    unsigned char byte = 1;
+    ssize_t written;
+    do { written = write(mailbox->write_fd, &byte, 1); } while (written < 0 && errno == EINTR);
+  }
   (void)pthread_cond_broadcast(&mailbox->condition);
 #endif
 }
 
+/* Reads the wake bytes a poller left, under the lock, so a post after this
+ * point writes a new one. */
 static void scr_mailbox_drain(ScrMailbox *mailbox) {
 #ifndef _WIN32
-  unsigned char bytes[128];
-  ssize_t count;
-  do { count = read(mailbox->read_fd, bytes, sizeof bytes); }
-  while (count > 0 || (count < 0 && errno == EINTR));
+  if (mailbox->read_fd >= 0) {
+    unsigned char bytes[128];
+    ssize_t count;
+    do { count = read(mailbox->read_fd, bytes, sizeof bytes); }
+    while (count > 0 || (count < 0 && errno == EINTR));
+  }
+  mailbox->wake_pending = false;
 #else
   (void)mailbox;
 #endif
 }
 
-ScrMailbox *scr_mailbox_new(void) {
+#ifndef _WIN32
+/* Creates the wake pipe unless it already exists; false on failure. The mailbox is not shared
+ * yet in the constructor, and `scr_mailbox_pollfd` takes the lock. */
+static bool scr_mailbox_open_fd(ScrMailbox *mailbox) {
+  if (mailbox->read_fd >= 0) return true;
+  int pipe_fd[2];
+  if (pipe(pipe_fd) != 0) return false;
+  if (fcntl(pipe_fd[0], F_SETFL, O_NONBLOCK) < 0 ||
+      fcntl(pipe_fd[1], F_SETFL, O_NONBLOCK) < 0 ||
+      fcntl(pipe_fd[0], F_SETFD, FD_CLOEXEC) < 0 ||
+      fcntl(pipe_fd[1], F_SETFD, FD_CLOEXEC) < 0) {
+    close(pipe_fd[0]);
+    close(pipe_fd[1]);
+    return false;
+  }
+  mailbox->read_fd = pipe_fd[0];
+  mailbox->write_fd = pipe_fd[1];
+  mailbox->fd_wake = true;
+  return true;
+}
+#endif
+
+static ScrMailbox *scr_mailbox_new_wake(bool fd_wake) {
   ScrMailbox *mailbox = calloc(1, sizeof(*mailbox));
   if (!mailbox) scr_trap("scriptc: out of memory\n");
   atomic_init(&mailbox->references, 1);
   mailbox->tail = &mailbox->head;
 #ifdef _WIN32
+  (void)fd_wake;
   InitializeSRWLock(&mailbox->lock);
   InitializeConditionVariable(&mailbox->condition);
 #else
-  int pipe_fd[2];
-  if (pipe(pipe_fd) != 0) goto failed;
-  mailbox->read_fd = pipe_fd[0];
-  mailbox->write_fd = pipe_fd[1];
-  if (fcntl(pipe_fd[0], F_SETFL, O_NONBLOCK) < 0 ||
-      fcntl(pipe_fd[1], F_SETFL, O_NONBLOCK) < 0 ||
-      fcntl(pipe_fd[0], F_SETFD, FD_CLOEXEC) < 0 ||
-      fcntl(pipe_fd[1], F_SETFD, FD_CLOEXEC) < 0) goto failed_pipe;
+  mailbox->read_fd = -1;
+  mailbox->write_fd = -1;
+  if (fd_wake && !scr_mailbox_open_fd(mailbox)) goto failed;
   if (pthread_mutex_init(&mailbox->lock, NULL) != 0) goto failed_pipe;
   pthread_condattr_t attributes;
   if (pthread_condattr_init(&attributes) != 0) goto failed_lock;
@@ -124,8 +156,8 @@ ScrMailbox *scr_mailbox_new(void) {
 failed_lock:
   pthread_mutex_destroy(&mailbox->lock);
 failed_pipe:
-  close(pipe_fd[0]);
-  close(pipe_fd[1]);
+  if (mailbox->read_fd >= 0) close(mailbox->read_fd);
+  if (mailbox->write_fd >= 0) close(mailbox->write_fd);
 failed:
   free(mailbox);
   static const char message[] = "Could not create worker message channel";
@@ -133,6 +165,14 @@ failed:
   return NULL;
 #endif
 }
+
+/* A mailbox a poller sleeps on (the event loop's): it wakes through a pipe. */
+ScrMailbox *scr_mailbox_new(void) { return scr_mailbox_new_wake(true); }
+
+/* A mailbox no poller watches yet (a worker's inbox): posts broadcast the
+ * condition variable, and no pipe is created until a loop polls its
+ * descriptor (`scr_mailbox_pollfd`). */
+ScrMailbox *scr_mailbox_new_thread(void) { return scr_mailbox_new_wake(false); }
 
 ScrMailbox *scr_mailbox_retain(ScrMailbox *mailbox) {
   atomic_fetch_add_explicit(&mailbox->references, 1, memory_order_relaxed);
@@ -158,8 +198,8 @@ void scr_mailbox_release(ScrMailbox *mailbox) {
 #ifndef _WIN32
   pthread_cond_destroy(&mailbox->condition);
   pthread_mutex_destroy(&mailbox->lock);
-  close(mailbox->read_fd);
-  close(mailbox->write_fd);
+  if (mailbox->read_fd >= 0) close(mailbox->read_fd);
+  if (mailbox->write_fd >= 0) close(mailbox->write_fd);
 #endif
   free(mailbox);
 }
@@ -176,11 +216,20 @@ bool scr_mailbox_post(ScrMailbox *mailbox, ScrMailEvent *event) {
   mailbox->tail = &event->next;
   if (event->kind < SCR_MAILBOX_COUNTED_KINDS) mailbox->queued[event->kind]++;
   atomic_store_explicit(&mailbox->ready, true, memory_order_release);
+  bool wake_fd = false;
+#ifndef _WIN32
+  /* One byte while one is unread: every post until the poller takes its
+   * events coalesces into it. */
+  if (mailbox->fd_wake && !mailbox->wake_pending) {
+    mailbox->wake_pending = true;
+    wake_fd = true;
+  }
+#endif
   scr_mailbox_unlock(mailbox);
   /* Signaled after the unlock: a woken or spinning taker then finds the
    * lock free instead of sleeping on it until this thread's signal ends.
    * The caller's reference keeps the mailbox alive. */
-  scr_mailbox_signal(mailbox);
+  scr_mailbox_signal(mailbox, wake_fd);
   return true;
 }
 
@@ -225,8 +274,15 @@ void scr_mailbox_close(ScrMailbox *mailbox) {
   scr_mailbox_lock(mailbox);
   mailbox->closed = true;
   atomic_store_explicit(&mailbox->ready, true, memory_order_release);
-  scr_mailbox_signal(mailbox);
+  bool wake_fd = false;
+#ifndef _WIN32
+  if (mailbox->fd_wake && !mailbox->wake_pending) {
+    mailbox->wake_pending = true;
+    wake_fd = true;
+  }
+#endif
   scr_mailbox_unlock(mailbox);
+  scr_mailbox_signal(mailbox, wake_fd);
 }
 
 bool scr_mailbox_pending(ScrMailbox *mailbox) {
@@ -323,35 +379,17 @@ void scr_mailbox_wait(ScrMailbox *mailbox, double milliseconds) {
   if (scr_mailbox_spin(mailbox, milliseconds)) return;
   scr_mailbox_lock(mailbox);
   bool waiting = !mailbox->head && !mailbox->closed;
-#ifdef __linux__
-  /* Linux sleeps in ppoll(2) on the wake pipe rather than on the
-   * condition: a pipe write wakes its reader as a synchronous wakeup,
-   * which the scheduler can run on the writer's CPU when the writer is
-   * about to block. A worker that posts its result and then waits frees
-   * that CPU, so the thread it woke runs there at once instead of queueing
-   * behind another busy thread until the scheduler preempts it. Bytes left
-   * by signals whose events were already taken are drained first, under
-   * the lock: an event posted after the unlock writes a new byte. */
-  if (waiting) scr_mailbox_drain(mailbox);
-  scr_mailbox_unlock(mailbox);
-  if (!waiting) return;
-  struct pollfd wake = {mailbox->read_fd, POLLIN, 0};
-  if (isinf(milliseconds)) (void)ppoll(&wake, 1, NULL, NULL);
-  else {
-    /* The event loop rechecks its monotonic deadlines after every wake,
-     * including spurious ones. Bound conversion before casting time_t. */
-    if (milliseconds > 86400000) milliseconds = 86400000;
-    struct timespec timeout = {(time_t)(milliseconds / 1000),
-        (long)ceil(fmod(milliseconds, 1000) * 1000000)};
-    if (timeout.tv_nsec == 1000000000) { timeout.tv_sec++; timeout.tv_nsec = 0; }
-    (void)ppoll(&wake, 1, &timeout, NULL);
-  }
-#else
-  if (waiting) {
 #ifdef _WIN32
+  if (waiting) {
     DWORD timeout = milliseconds >= INFINITE ? INFINITE : (DWORD)ceil(milliseconds);
     (void)SleepConditionVariableSRW(&mailbox->condition, &mailbox->lock, timeout, 0);
+  }
 #else
+  /* A thread's inbox waits on the condition variable. It used to sleep in
+   * ppoll(2) on a per-mailbox pipe for the synchronous wakeup a pipe write
+   * gives; every worker's inbox carried a pipe and every post a byte and a
+   * read for it. The broadcast is a futex wake, with no pipe and no read. */
+  if (waiting) {
     if (isinf(milliseconds)) (void)pthread_cond_wait(&mailbox->condition, &mailbox->lock);
     else {
       /* The event loop rechecks its monotonic deadlines after every wake,
@@ -371,17 +409,34 @@ void scr_mailbox_wait(ScrMailbox *mailbox, double milliseconds) {
       (void)pthread_cond_timedwait(&mailbox->condition, &mailbox->lock, &timeout);
 #endif
     }
-#endif
   }
-  scr_mailbox_unlock(mailbox);
 #endif
+  scr_mailbox_unlock(mailbox);
 }
 
-int scr_mailbox_pollfd(const ScrMailbox *mailbox) {
+int scr_mailbox_pollfd(ScrMailbox *mailbox) {
 #ifdef _WIN32
   (void)mailbox;
   return -1;
 #else
+  if (!mailbox->fd_wake) {
+    scr_mailbox_lock(mailbox);
+    bool opened = scr_mailbox_open_fd(mailbox);
+    /* A message or close that arrived before the pipe existed wakes the first poll. */
+    bool wake = opened && (mailbox->head != NULL || mailbox->closed) && !mailbox->wake_pending;
+    if (wake) mailbox->wake_pending = true;
+    scr_mailbox_unlock(mailbox);
+    if (!opened) {
+      static const char message[] = "Could not create worker message channel";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_WORKER_INIT_FAILED");
+      return -1;
+    }
+    if (wake) {
+      unsigned char byte = 1;
+      ssize_t written;
+      do { written = write(mailbox->write_fd, &byte, 1); } while (written < 0 && errno == EINTR);
+    }
+  }
   return mailbox->read_fd;
 #endif
 }

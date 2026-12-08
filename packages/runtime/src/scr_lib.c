@@ -5667,6 +5667,9 @@ ScrStr *scr_fs_realpath_promise(ScrStr *path) {
 
 static void scr_fs_write_common(ScrStr *path, ScrStr *data, const char *mode) {
   if (!scr_fs_path_ok(path, "path")) return;
+  /* "wb" truncates: an exception already waiting stops the write before the
+   * path is opened. */
+  if (scr_exc_pending()) return;
   FILE *f = scr_fs_fopen(path, mode);
   if (!f) {
     scr_fs_throw(errno, "open", path);
@@ -5758,6 +5761,9 @@ static bool scr_fs_file_mode_valid(double mode) {
 void scr_fs_write_file_mode(ScrStr *path, ScrStr *data, double mode) {
   if (!scr_fs_path_ok(path, "path")) return;
   if (!scr_fs_file_mode_valid(mode)) return;
+  /* Both validation steps above throw into the pending slot; the open
+   * truncates, so it runs only when neither left an exception waiting. */
+  if (scr_exc_pending()) return;
   /* O_BINARY: zero on POSIX; on Windows it keeps the CRT from translating
    * \n in these byte-exact writes (fopen's "wb" path already does). */
   int fd = open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, (mode_t)mode);
@@ -7126,6 +7132,10 @@ static bool scr_fs_same_file(int a, int b, const struct stat *sa, const struct s
 void scr_fs_copyfile(ScrStr *src, ScrStr *dest) {
   if (!scr_fs_path_ok(src, "src")) return;
   if (!scr_fs_path_ok(dest, "dest")) return;
+  /* The copy overwrites the destination: an exception already waiting (the
+   * mode option's getter threw at the call) stops it before either path is
+   * opened. */
+  if (scr_exc_pending()) return;
   int in = open(src->data, O_RDONLY | O_BINARY);
   if (in < 0) {
     scr_fs_throw2(errno, "copyfile", src, dest);

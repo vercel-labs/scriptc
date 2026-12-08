@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-field-delete-destructure-assignment/hidden.mjs",
+  "<repo>/tests/corpus/class-field-delete-destructure-assignment/main.mjs"
+ ],
+ "diags": []
+}

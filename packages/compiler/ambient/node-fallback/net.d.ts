@@ -282,8 +282,12 @@ declare module "net" {
         path?: string | undefined;
         host?: string | undefined;
         backlog?: number;
+        exclusive?: boolean;
+        readableAll?: boolean;
+        writableAll?: boolean;
         ipv6Only?: boolean;
         reusePort?: boolean;
+        signal?: AbortSignal;
       },
       callback?: () => void,
     ): Server;

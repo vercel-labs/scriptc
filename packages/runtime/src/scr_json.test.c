@@ -257,6 +257,11 @@ static void weak_entries_held_by_their_values(ScrDyn *witness) {
 
 size_t scr_cyc_pass_at(unsigned gen);
 
+static void count_trace_visit(void *ptr, void *ctx) {
+  (void)ptr;
+  (*(size_t *)ctx)++;
+}
+
 /* Marks a weak collection (its handle and the collection itself) as having
  * survived earlier passes. A candidate is listed under its generation, so
  * each leaves its candidate list first. */
@@ -569,16 +574,79 @@ static void checked_storage(void) {
   }
   /* Cross index growth boundaries, invalidate moved entry positions, then
    * recreate the index from survivors. Repeat after pool reuse. */
+  /* Wide records parsed and released in a loop, with a traced child and a
+   * self-cycle: tracing >64 slots allocates the snapshot bitmap, and
+   * dictionary conversion, teardown and pooled reuse must free it with the
+   * allocator that made it and keep the slot buffer for the pool. LSan and
+   * the RC audit watch a mismatch, a leak, or a dropped buffer. */
+  for (int round = 0; round < 64; round++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 127; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    scr_dyn_obj_set(object, "col-127", 7, scr_dyn_new_obj());
+    size_t visits = 0;
+    scr_dyn_trace_v(object, count_trace_visit, &visits);
+    assert(visits == 1);
+    if (round % 2 == 0) scr_dyn_to_dictionary(object);
+    scr_dyn_release(object);
+  }
+  /* The same shape closing a self-cycle reaches teardown through the
+   * collector, where the snapshot is read and released. */
+  for (int round = 0; round < 32; round++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 127; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    scr_dyn_obj_set(object, "col-127", 7, scr_dyn_retain(object));
+    scr_dyn_release(object);
+    scr_cyc_pass_at(SCR_CYC_NURSERY);
+  }
+  /* Wide JSON text parsed and released in a loop: the parser builds the same
+   * 128-key layout-mode object, and repeated release exercises pooled slot
+   * buffers; LSan and the RC audit watch the snapshot and the pool. */
+  for (int round = 0; round < 32; round++) {
+    char text[4096];
+    size_t n = (size_t)snprintf(text, sizeof text, "{");
+    for (int i = 0; i < 128; i++)
+      n += (size_t)snprintf(text + n, sizeof text - n, "\"col-%d\":%d%s", i, i, i < 127 ? "," : "");
+    n += (size_t)snprintf(text + n, sizeof text - n, "}");
+    ScrStr *encoded = scr_str_new(text, n);
+    ScrDyn *parsed = scr_json_parse(encoded);
+    assert(parsed && parsed->kind == SCR_DYN_OBJ && parsed->v.obj.layout);
+    scr_dyn_release(parsed);
+    scr_str_release(encoded);
+  }
+  /* A 128-column CSV/JSON row stays in layout mode: one 8-byte slot per
+   * property, not a 48-byte dictionary entry. Before the wide cap it
+   * crossed at 64 keys and dominated heap on wide documents. */
+  {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 128; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    assert(object->v.obj.layout != NULL);
+    assert(object->v.obj.index == NULL);
+    assert(object->v.obj.len == 128);
+    scr_dyn_release(object);
+  }
+  const int wide_keys = (int)SCR_LAYOUT_MAX_KEYS + 1;
   for (int round = 0; round < 4; round++) {
     ScrDyn *object = scr_dyn_new_obj();
     assert(!object->v.obj.index);
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
       assert((object->v.obj.index != NULL) == (i >= (int)SCR_LAYOUT_MAX_KEYS));
     }
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       assert(scr_dyn_obj_get(object, key, (size_t)length)->v.num == i);
@@ -589,17 +657,20 @@ static void checked_storage(void) {
         assert(!scr_dyn_obj_get(object, key, (size_t)length));
       }
     }
-    scr_dyn_obj_set(object, "last", 4, scr_dyn_new_num(129));
+    const int survivors = wide_keys - (wide_keys + 2) / 3;
+    scr_dyn_obj_set(object, "last", 4, scr_dyn_new_num(wide_keys));
     assert(object->v.obj.index);
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       ScrDyn *value = scr_dyn_obj_get(object, key, (size_t)length);
       assert(i % 3 == 0 ? value == NULL : value && value->v.num == i);
     }
-    scr_dyn_obj_set(object, "key-128", 7, scr_dyn_new_num(900));
-    assert(object->v.obj.len == 87);
-    assert(scr_dyn_obj_get(object, "key-128", 7)->v.num == 900);
+    char last_key[16];
+    int last_len = snprintf(last_key, sizeof last_key, "key-%d", wide_keys - 2);
+    scr_dyn_obj_set(object, last_key, (size_t)last_len, scr_dyn_new_num(900));
+    assert(object->v.obj.len == survivors + 1);
+    assert(scr_dyn_obj_get(object, last_key, (size_t)last_len)->v.num == 900);
     scr_dyn_release(object);
   }
   /* A direct step is authorized only by the captured builtin method. */
@@ -1948,7 +2019,6 @@ static void leak_scan_record_names_nodes(void) {
 #endif
 }
 
-
 /* ── @@toStringTag reentrancy in the argument-error tails ───────────────
  * The "Received ..." tail of an argument-type error reads the offending
  * value's Symbol.toStringTag. A getter that deletes the option-bag member
@@ -2120,6 +2190,21 @@ static void specific_type_stack_number(void) {
 #endif
 }
 
+/* determineSpecificType also serves error paths that describe a value with
+ * a zero-initialised stack ScrDyn (net's port validators, dns setServers).
+ * Its hold must leave such a value alone: retaining and releasing it would
+ * write through or free stack memory. */
+static void stack_value_is_not_held_as_heap(void) {
+  ScrDyn value;
+  memset(&value, 0, sizeof value);
+  value.kind = SCR_DYN_NUM;
+  value.v.num = -1;
+  char detail[64];
+  const char *text = scr_dyn_specific_type(&value, detail, sizeof detail);
+  assert(strcmp(text, "type number (-1)") == 0);
+  assert(value.rc == 0);
+}
+
 int main(void) {
   json_string_boundaries();
   record_frozen_bit();
@@ -2127,6 +2212,7 @@ int main(void) {
   scr_init();
   argument_error_tag_reentrancy();
   specific_type_stack_number();
+  stack_value_is_not_held_as_heap();
   class_value_slots();
   leak_scan_record_names_nodes();
   checked_storage();

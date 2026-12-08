@@ -51,6 +51,35 @@ void scr_ni_process_listen(int mode, const char *event, ScrDyn *listener) {
   scr_dyn_release(args[1]);
 }
 
+/* process.listeners(event) once Node's `process` is the registry: the
+ * listener functions in Node's order (+1 array). */
+ScrDyn *scr_ni_process_listeners(ScrStr *event) {
+  ScrDyn *name = scr_dyn_new_str(event); /* the box retains; releasing it balances */
+  ScrDyn *list = scr_ni_helper("processListeners", &name, 1);
+  scr_dyn_release(name);
+  return list;
+}
+
+double scr_ni_process_listener_count(ScrStr *event) {
+  ScrDyn *name = scr_dyn_new_str(event); /* the box retains; releasing it balances */
+  ScrDyn *count = scr_ni_helper("processListenerCount", &name, 1);
+  scr_dyn_release(name);
+  double value = count != NULL && count->kind == SCR_DYN_NUM ? count->v.num : 0;
+  scr_dyn_release(count);
+  return value;
+}
+
+/* process.removeAllListeners(event), or every event for NULL. */
+void scr_ni_process_remove_all_listeners(ScrStr *event) {
+  if (event == NULL) {
+    scr_dyn_release(scr_ni_helper("processRemoveAllListeners", NULL, 0));
+    return;
+  }
+  ScrDyn *name = scr_dyn_new_str(event); /* the box retains; releasing it balances */
+  scr_dyn_release(scr_ni_helper("processRemoveAllListeners", &name, 1));
+  scr_dyn_release(name);
+}
+
 /* Whether a value can cross into Node (a native symbol cannot). */
 static bool ne_crosses(ScrDyn *value) {
   ScrNodeValue out;

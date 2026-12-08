@@ -1032,7 +1032,8 @@ export class LlWalkers {
 
     const host = this.host;
     host.declare(`declare void @scr_jb_init(ptr)`);
-    host.declare(`declare ptr @scr_jb_finish(ptr)`);
+    host.declare(`declare void @scr_jb_limit_units(ptr)`);
+    host.declare(`declare ptr @scr_jb_finish_join(ptr)`);
     host.declare(`declare double @scr_arr_len(ptr)`);
     host.declare(`declare double @scr_arr_state(ptr, double)`);
     host.declare(`declare ptr @scr_arr_peek_ref(ptr, double) memory(read)`);
@@ -1040,6 +1041,7 @@ export class LlWalkers {
     const buf = "%jb";
     B.entryAllocas.push(`${buf} = alloca %ScrJsonBuf`);
     B.line(`call void @scr_jb_init(ptr ${buf})`);
+    B.line(`call void @scr_jb_limit_units(ptr ${buf})`);
     const len = B.tmp();
     B.line(`${len} = call double @scr_arr_len(ptr %a)`);
     B.countedLoop(len, (i, next) => {
@@ -1151,7 +1153,7 @@ export class LlWalkers {
       B.startBlock(written);
     });
     const r = B.tmp();
-    B.line(`${r} = call ptr @scr_jb_finish(ptr ${buf})`);
+    B.line(`${r} = call ptr @scr_jb_finish_join(ptr ${buf})`);
     B.terminate(`ret ptr ${r}`);
     this.defs.push(
       `define internal ptr @${name}(ptr %a, ptr %sep) ${FN_ATTRS} { ; Array#join over ${unionId}: nullish arms print empty`,

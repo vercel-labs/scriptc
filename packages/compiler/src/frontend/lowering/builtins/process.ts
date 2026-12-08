@@ -3389,6 +3389,54 @@ export function lowerProcessMethodCall(
       "use prependListener or once (prependOnceListener has no lowering)",
     );
   }
+  // process.listeners / listenerCount / removeAllListeners: the runtime's
+  // process-event introspection. Node answers a fresh Function[] for the
+  // first (a once registration answers its original listener), the matching
+  // number for the second, and removes the event's listeners (or, without
+  // an argument, every registered process listener) for the third.
+  if (member === "listeners" || member === "listenerCount" || member === "removeAllListeners") {
+    const args = call.arguments.nodes;
+    if (member === "removeAllListeners" ? args.length > 1 : args.length !== 1) {
+      lowerer.noLowering(`process.${member} with ${args.length} arguments`, call);
+    }
+    if (member === "removeAllListeners" && !resultIsDiscarded(call)) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        "chaining process.removeAllListeners (it answers the process object; call it in its own statement)",
+      );
+    }
+    if (member === "removeAllListeners" && args.length === 0) {
+      return {
+        kind: "libCall",
+        fn: "process.removeAllListenersAll",
+        args: [],
+        type: VOID,
+        loc,
+      };
+    }
+    // The runtime keys listeners by a string name; a symbol event name is
+    // not modeled (Node accepts one for a listener nobody could have
+    // registered here anyway), so only string and checked-dynamic names
+    // reach the runtime.
+    const name = lowerer.coerceToExpected(lowerer.lowerExpr(args[0]!), STRING);
+    if (name.type.kind !== "string" && name.type.kind !== "dyn") {
+      lowerer.noLowering(`process.${member} with a non-string event name`, args[0]!);
+    }
+    const event: IrExpr =
+      name.type.kind === "string" ? name : { kind: "dynCheck", value: name, type: STRING, loc };
+    if (member === "listeners")
+      return { kind: "libCall", fn: "process.listeners", args: [event], type: DYN, loc };
+    if (member === "listenerCount")
+      return { kind: "libCall", fn: "process.listenerCount", args: [event], type: F64, loc };
+    return {
+      kind: "libCall",
+      fn: "process.removeAllListeners",
+      args: [event],
+      type: VOID,
+      loc,
+    };
+  }
   if (member === "on" || member === "once" || isOff || isPrepend) {
     if (call.arguments.nodes.length !== 2) {
       lowerer.noLowering(`process.${member} with ${call.arguments.nodes.length} arguments`, call);

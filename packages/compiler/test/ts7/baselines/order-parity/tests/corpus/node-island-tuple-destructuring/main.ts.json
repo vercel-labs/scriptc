@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/node-island-tuple-destructuring/main.ts"
+ ],
+ "diags": []
+}

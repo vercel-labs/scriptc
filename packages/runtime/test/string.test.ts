@@ -30,6 +30,7 @@ beforeAll(async () => {
     // scr_str_split returns a real string[]: the array module and its
     // own dependencies join the link (the array.test.ts set).
     join(testDir, "../src/scr_array.c"),
+    join(testDir, "../src/scr_context.c"),
     join(testDir, "../src/scr_arena.c"),
     // Checked-value collection equality shares the native JSON value runtime.
     join(testDir, "../src/scr_json.c"),

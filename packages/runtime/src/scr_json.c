@@ -14470,7 +14470,11 @@ static bool scr_dyn_symbol_proxy_define(ScrDyn *proxy, ScrDyn *key, ScrDyn *desc
  * value alone; an absent one takes a fresh writable, enumerable, configurable
  * data property. A Proxy receiver answers both steps through its
  * getOwnPropertyDescriptor and defineProperty traps, so a trap that reports a
- * non-writable or accessor descriptor stops the write before any definition. */
+ * non-writable or accessor descriptor stops the write before any definition.
+ * The definition is CreateDataProperty, so a receiver whose [[DefineOwnProperty]]
+ * answers false — a trapless Proxy forwarding to a non-extensible target, or a
+ * falsish defineProperty trap — fails the write without an exception; only a
+ * trap's own error or a Proxy invariant violation stays pending. */
 static bool scr_dyn_symbol_receiver_set(ScrDyn *receiver, ScrDyn *key, ScrDyn *value) {
   if (!scr_dyn_to_primitive_result_is_object(receiver)) return false;
   if (receiver->kind == SCR_DYN_TYPED_REF) {
@@ -14490,13 +14494,14 @@ static bool scr_dyn_symbol_receiver_set(ScrDyn *receiver, ScrDyn *key, ScrDyn *v
     return false;
   }
   bool ok = false;
+  bool rejected = false;
   if (existing->kind == SCR_DYN_UNDEF) {
     ScrDyn *descriptor = scr_dyn_new_obj();
     scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_retain(value));
     scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(true));
     scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
     scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
-    ok = scr_dyn_symbol_proxy_define(held, key, descriptor, NULL);
+    ok = scr_dyn_symbol_proxy_define(held, key, descriptor, &rejected);
     scr_dyn_release(descriptor);
   } else {
     ScrDyn *getter = scr_dyn_obj_get(existing, "get", 3);
@@ -14505,12 +14510,16 @@ static bool scr_dyn_symbol_receiver_set(ScrDyn *receiver, ScrDyn *key, ScrDyn *v
     if (getter == NULL && setter == NULL && writable != NULL && scr_dyn_truthy(writable)) {
       ScrDyn *descriptor = scr_dyn_new_obj();
       scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_retain(value));
-      ok = scr_dyn_symbol_proxy_define(held, key, descriptor, NULL);
+      ok = scr_dyn_symbol_proxy_define(held, key, descriptor, &rejected);
       scr_dyn_release(descriptor);
     }
   }
   scr_dyn_release(existing);
   scr_dyn_release(held);
+  /* A definition the receiver refused is the failed write this operation
+   * reports as false. Reflect.set, sloppy assignment and strict assignment
+   * each decide what that answer means to their caller. */
+  if (!ok && rejected && scr_exc_pending()) scr_exc_clear();
   return ok && !scr_exc_pending();
 }
 

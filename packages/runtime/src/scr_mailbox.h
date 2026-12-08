@@ -41,7 +41,9 @@ unsigned scr_mailbox_head_kind(ScrMailbox *mailbox);
  * taken; 0 for kinds of 16 and above. */
 size_t scr_mailbox_count_kind(ScrMailbox *mailbox, unsigned kind);
 void scr_mailbox_wait(ScrMailbox *mailbox, double milliseconds);
-int scr_mailbox_pollfd(const ScrMailbox *mailbox);
+/* The descriptor a poller waits on. A mailbox created without one (a worker's inbox) gets it
+ * here on first use, so a loop that polls other descriptors still wakes for its messages. */
+int scr_mailbox_pollfd(ScrMailbox *mailbox);
 
 /* A MessageChannel: two ends, each with its queue of incoming messages and
  * the inbox of the thread that owns its port (NULL while the port is in

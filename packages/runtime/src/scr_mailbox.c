@@ -103,6 +103,28 @@ static void scr_mailbox_drain(ScrMailbox *mailbox) {
 #endif
 }
 
+#ifndef _WIN32
+/* Creates the wake pipe unless it already exists; false on failure. The mailbox is not shared
+ * yet in the constructor, and `scr_mailbox_pollfd` takes the lock. */
+static bool scr_mailbox_open_fd(ScrMailbox *mailbox) {
+  if (mailbox->read_fd >= 0) return true;
+  int pipe_fd[2];
+  if (pipe(pipe_fd) != 0) return false;
+  if (fcntl(pipe_fd[0], F_SETFL, O_NONBLOCK) < 0 ||
+      fcntl(pipe_fd[1], F_SETFL, O_NONBLOCK) < 0 ||
+      fcntl(pipe_fd[0], F_SETFD, FD_CLOEXEC) < 0 ||
+      fcntl(pipe_fd[1], F_SETFD, FD_CLOEXEC) < 0) {
+    close(pipe_fd[0]);
+    close(pipe_fd[1]);
+    return false;
+  }
+  mailbox->read_fd = pipe_fd[0];
+  mailbox->write_fd = pipe_fd[1];
+  mailbox->fd_wake = true;
+  return true;
+}
+#endif
+
 static ScrMailbox *scr_mailbox_new_wake(bool fd_wake) {
   ScrMailbox *mailbox = calloc(1, sizeof(*mailbox));
   if (!mailbox) scr_trap("scriptc: out of memory\n");
@@ -113,19 +135,9 @@ static ScrMailbox *scr_mailbox_new_wake(bool fd_wake) {
   InitializeSRWLock(&mailbox->lock);
   InitializeConditionVariable(&mailbox->condition);
 #else
-  int pipe_fd[2] = {-1, -1};
   mailbox->read_fd = -1;
   mailbox->write_fd = -1;
-  if (!fd_wake) goto init_lock;
-  if (pipe(pipe_fd) != 0) goto failed;
-  mailbox->read_fd = pipe_fd[0];
-  mailbox->write_fd = pipe_fd[1];
-  if (fcntl(pipe_fd[0], F_SETFL, O_NONBLOCK) < 0 ||
-      fcntl(pipe_fd[1], F_SETFL, O_NONBLOCK) < 0 ||
-      fcntl(pipe_fd[0], F_SETFD, FD_CLOEXEC) < 0 ||
-      fcntl(pipe_fd[1], F_SETFD, FD_CLOEXEC) < 0) goto failed_pipe;
-init_lock:
-  mailbox->fd_wake = fd_wake;
+  if (fd_wake && !scr_mailbox_open_fd(mailbox)) goto failed;
   if (pthread_mutex_init(&mailbox->lock, NULL) != 0) goto failed_pipe;
   pthread_condattr_t attributes;
   if (pthread_condattr_init(&attributes) != 0) goto failed_lock;
@@ -144,8 +156,8 @@ init_lock:
 failed_lock:
   pthread_mutex_destroy(&mailbox->lock);
 failed_pipe:
-  if (pipe_fd[0] >= 0) close(pipe_fd[0]);
-  if (pipe_fd[1] >= 0) close(pipe_fd[1]);
+  if (mailbox->read_fd >= 0) close(mailbox->read_fd);
+  if (mailbox->write_fd >= 0) close(mailbox->write_fd);
 failed:
   free(mailbox);
   static const char message[] = "Could not create worker message channel";
@@ -157,8 +169,9 @@ failed:
 /* A mailbox a poller sleeps on (the event loop's): it wakes through a pipe. */
 ScrMailbox *scr_mailbox_new(void) { return scr_mailbox_new_wake(true); }
 
-/* A mailbox no poller watches (a worker's inbox): posts broadcast the
- * condition variable, and no pipe is created for it. */
+/* A mailbox no poller watches yet (a worker's inbox): posts broadcast the
+ * condition variable, and no pipe is created until a loop polls its
+ * descriptor (`scr_mailbox_pollfd`). */
 ScrMailbox *scr_mailbox_new_thread(void) { return scr_mailbox_new_wake(false); }
 
 ScrMailbox *scr_mailbox_retain(ScrMailbox *mailbox) {
@@ -401,12 +414,30 @@ void scr_mailbox_wait(ScrMailbox *mailbox, double milliseconds) {
   scr_mailbox_unlock(mailbox);
 }
 
-int scr_mailbox_pollfd(const ScrMailbox *mailbox) {
+int scr_mailbox_pollfd(ScrMailbox *mailbox) {
 #ifdef _WIN32
   (void)mailbox;
   return -1;
 #else
-  return mailbox->fd_wake ? mailbox->read_fd : -1;
+  if (!mailbox->fd_wake) {
+    scr_mailbox_lock(mailbox);
+    bool opened = scr_mailbox_open_fd(mailbox);
+    /* A message or close that arrived before the pipe existed wakes the first poll. */
+    bool wake = opened && (mailbox->head != NULL || mailbox->closed) && !mailbox->wake_pending;
+    if (wake) mailbox->wake_pending = true;
+    scr_mailbox_unlock(mailbox);
+    if (!opened) {
+      static const char message[] = "Could not create worker message channel";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_WORKER_INIT_FAILED");
+      return -1;
+    }
+    if (wake) {
+      unsigned char byte = 1;
+      ssize_t written;
+      do { written = write(mailbox->write_fd, &byte, 1); } while (written < 0 && errno == EINTR);
+    }
+  }
+  return mailbox->read_fd;
 #endif
 }
 

@@ -673,8 +673,9 @@ struct ScrDyn {
       void *source_identity;
       ScrDyn *(*source_access)(void *, bool materialize);
       /* Dictionary mode: the optional wide-object lookup. Layout mode with
-       * more than one word of slots: the traced-slot bitmap (NULL when no slot
-       * holds a traced value; the two modes never coexist). Owns no values. */
+       * more than one word of slots: the traced-slot bitmap, a block whose
+       * first word is its capacity in words (NULL when no slot holds a
+       * traced value; the two modes never coexist). Owns no values. */
       struct ScrDynObjectIndex *index;
       /* On a runtime-built class prototype (e.g. url.Url.prototype) and
        * on a compiled class's prototype object: the constructor name

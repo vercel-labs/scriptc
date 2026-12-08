@@ -707,6 +707,76 @@ static void checked_storage(void) {
   assert(!scr_exc_pending());
 }
 
+/* A layout-mode object traced at 65–128 properties caches a two-word
+ * traced-slot bitmap. Adding properties past 128 must keep every bitmap
+ * read inside the allocation: dictionary conversion and teardown ask for
+ * one bit per current slot, so the snapshot records its capacity and a
+ * read past it stops. */
+static void wide_layout_snapshot_growth(void) {
+  static const size_t traced_at[] = {65, 96, 128};
+  static const size_t grown_to[] = {129, 200, 255};
+  for (size_t round = 0; round < sizeof traced_at / sizeof traced_at[0]; round++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (size_t i = 0; i < traced_at[round]; i++) {
+      char key[24];
+      int length = snprintf(key, sizeof key, "col-%zu", i);
+      ScrDyn *value = i + 1 == traced_at[round] ? scr_dyn_new_obj() : scr_dyn_new_num((double)i);
+      scr_dyn_obj_set(object, key, (size_t)length, value);
+    }
+    assert(object->v.obj.layout != NULL && object->v.obj.len == traced_at[round]);
+    size_t visits = 0;
+    scr_dyn_trace_v(object, count_trace_visit, &visits);
+    assert(visits == 1);
+    assert(object->v.obj.index != NULL);
+    for (size_t i = traced_at[round]; i < grown_to[round]; i++) {
+      char key[24];
+      int length = snprintf(key, sizeof key, "col-%zu", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_obj());
+    }
+    assert(object->v.obj.layout != NULL && object->v.obj.len == grown_to[round]);
+    scr_dyn_to_dictionary(object);
+    assert(object->v.obj.layout == NULL && object->v.obj.len == grown_to[round]);
+    for (size_t i = 0; i < grown_to[round]; i++) {
+      char key[24];
+      int length = snprintf(key, sizeof key, "col-%zu", i);
+      ScrDyn *value = scr_dyn_obj_get(object, key, (size_t)length);
+      assert(value != NULL);
+      if (i + 1 >= traced_at[round]) {
+        assert(value->kind == SCR_DYN_OBJ);
+      } else {
+        assert(value->kind == SCR_DYN_NUM && value->v.num == (double)i);
+      }
+    }
+    scr_dyn_release(object);
+  }
+  /* An append that exhausts the layout budget converts from the same
+   * snapshot: trace at 128 properties, append to 255, then let the 256th
+   * key move the object to dictionary mode through scr_dyn_obj_set. */
+  ScrDyn *object = scr_dyn_new_obj();
+  for (size_t i = 0; i < 128; i++) {
+    char key[24];
+    int length = snprintf(key, sizeof key, "col-%zu", i);
+    ScrDyn *value = i == 127 ? scr_dyn_new_obj() : scr_dyn_new_num((double)i);
+    scr_dyn_obj_set(object, key, (size_t)length, value);
+  }
+  size_t visits = 0;
+  scr_dyn_trace_v(object, count_trace_visit, &visits);
+  assert(visits == 1);
+  assert(object->v.obj.index != NULL);
+  for (size_t i = 128; i < SCR_LAYOUT_MAX_KEYS; i++) {
+    char key[24];
+    int length = snprintf(key, sizeof key, "col-%zu", i);
+    scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num((double)i));
+  }
+  assert(object->v.obj.layout != NULL && object->v.obj.len == SCR_LAYOUT_MAX_KEYS);
+  scr_dyn_obj_set(object, "col-last", 8, scr_dyn_new_num(255));
+  assert(object->v.obj.layout == NULL && object->v.obj.len == SCR_LAYOUT_MAX_KEYS + 1);
+  assert(scr_dyn_obj_get(object, "col-127", 7)->kind == SCR_DYN_OBJ);
+  assert(scr_dyn_obj_get(object, "col-254", 7)->v.num == 254);
+  assert(scr_dyn_obj_get(object, "col-last", 8)->v.num == 255);
+  scr_dyn_release(object);
+}
+
 /* An Error's payload edges — the shared layout's cause, an
  * AggregateError's errors list, a DOMException's cause — hold
  * checked-dynamic values that can refer back to the error. The collector
@@ -2044,6 +2114,7 @@ int main(void) {
   class_value_slots();
   leak_scan_record_names_nodes();
   checked_storage();
+  wide_layout_snapshot_growth();
   shared_property_keys();
   named_record_assignment();
   checked_leaf_cycles();

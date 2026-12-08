@@ -757,7 +757,8 @@ static bool hp_own_descriptor(ScrDyn *handle, ScrDyn *key, ScrDyn **out) {
   return true;
 }
 
-static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out) {
+static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out,
+                      bool *rejected) {
   if (key->kind == SCR_DYN_SYMBOL) return false;
   ScrStr *name = key->kind == SCR_DYN_STR ? scr_str_retain(key->v.str) : NULL;
   if (!name) {
@@ -782,7 +783,7 @@ static bool hp_define(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **
   }
   ScrDyn *k = scr_dyn_new_str(name);
   scr_str_release(name);
-  ScrDyn *defined = scr_dyn_define_property(props, k, descriptor);
+  ScrDyn *defined = scr_dyn_define_property_impl(props, k, descriptor, rejected);
   scr_dyn_release(k);
   if (!defined) { *out = NULL; return true; }
   scr_dyn_release(defined);
@@ -1065,7 +1066,7 @@ ScrDyn *scr_dyn_define_props_hp(ScrDyn *target, ScrDyn *descs) {
   for (size_t i = 0; i < pending->v.arr.len && ok; i++) {
     ScrDyn *pair = pending->v.arr.items[i];
     ScrDyn *out = NULL;
-    hp_define(target, pair->v.arr.items[0], pair->v.arr.items[1], &out);
+    hp_define(target, pair->v.arr.items[0], pair->v.arr.items[1], &out, NULL);
     if (!out) ok = false;
     else scr_dyn_release(out);
   }

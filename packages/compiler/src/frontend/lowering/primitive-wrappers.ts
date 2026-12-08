@@ -24,6 +24,7 @@ import { isJsSourceFile, locOf } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
 import type { FunctionCensus } from "./function-census.js";
 import { primitiveCtorClosure } from "./lower-exprs.js";
+import { isStrictCode } from "./strict-mode.js";
 
 export type WrapperKind = "String" | "Number" | "Boolean";
 
@@ -54,7 +55,31 @@ export function programCreatesWrappers(lowerer: Lowerer): boolean {
     )
       continue;
     let found = false;
+    // A sloppy function that reads `this` may receive a primitive receiver:
+    // the call-site this-param boxes it, so the program creates wrappers.
+    const sloppyThisRead = (node: ts.Node): boolean => {
+      if (node.kind !== ts.SyntaxKind.ThisKeyword) return false;
+      for (let cur: ts.Node | undefined = node.parent; cur !== undefined; cur = cur.parent) {
+        if (ts.isArrowFunction(cur)) continue;
+        if (ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur)) {
+          return cur.body !== undefined && !isStrictCode(cur.body);
+        }
+        if (
+          ts.isMethodDeclaration(cur) ||
+          ts.isConstructorDeclaration(cur) ||
+          ts.isGetAccessorDeclaration(cur) ||
+          ts.isSetAccessorDeclaration(cur) ||
+          ts.isClassStaticBlockDeclaration(cur)
+        )
+          return false;
+      }
+      return false;
+    };
     const visit = (node: ts.Node): void => {
+      if (sloppyThisRead(node)) {
+        found = true;
+        return;
+      }
       if (found) return;
       if (
         (ts.isNewExpression(node) || ts.isCallExpression(node)) &&

@@ -53,6 +53,7 @@ import { slotSignatureAdoption } from "./slot-signatures.js";
 import { isStrictCode } from "./strict-mode.js";
 import { lowerSloppyGlobalReceiver } from "./lower-global-value.js";
 import { noteObjectMethodName } from "./function-names.js";
+import { lowerWrapperToObject } from "./primitive-wrappers.js";
 import { noteFunctionSourceNode } from "./function-source-text.js";
 
 /** Save the call-site receiver before defaults or body effects. Escaping
@@ -72,19 +73,26 @@ function declareCallReceiver(
     loc,
   };
   // A sloppy-mode function's `this` is the global object when it is called
-  // with undefined or null. The function's own body decides its mode.
+  // with undefined or null, and a primitive receiver becomes its wrapper
+  // object (ES2015 [[ThisMode]] boxing). The function's own body decides
+  // its mode. Boxing happens once, here at the this-param, so `this` is
+  // stable inside the body as Node's binding is.
   const sloppy = !ts.isArrowFunction(node) && node.body !== undefined && !isStrictCode(node.body);
   return {
     kind: "varDecl",
     localId: receiver.id,
     init: sloppy
-      ? {
-          kind: "nullish",
-          left: bound,
-          right: lowerSloppyGlobalReceiver(lowerer, node, loc),
-          type: DYN,
+      ? lowerWrapperToObject(
+          lowerer,
+          {
+            kind: "nullish",
+            left: bound,
+            right: lowerSloppyGlobalReceiver(lowerer, node, loc),
+            type: DYN,
+            loc,
+          },
           loc,
-        }
+        )
       : bound,
     loc,
   };

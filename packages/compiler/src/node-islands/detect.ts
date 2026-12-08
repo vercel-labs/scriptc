@@ -364,29 +364,6 @@ function isTypePosition(node: ts.Node): boolean {
   return false;
 }
 
-/** The name a plain function value is bound to in the same file
- * (`function f`, `var f = function`), for the constructor refinement. */
-function boundFunctionName(fn: ts.FunctionDeclaration | ts.FunctionExpression): string | null {
-  if (ts.isFunctionDeclaration(fn)) return fn.name?.text ?? null;
-  const parent = fn.parent;
-  if (parent === undefined) return null;
-  if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
-  if (ts.isPropertyAssignment(parent)) return propertyName(parent.name);
-  return null;
-}
-
-/** `X.prototype.name = function () {}`: a method assignment, whose every
- * call through the same spelling has a receiver. */
-function isPrototypeFunctionAssignment(left: ts.PropertyAccessExpression, right: ts.Node): boolean {
-  let value = right;
-  while (ts.isParenthesizedExpression(value)) value = value.expression;
-  return (
-    ts.isFunctionExpression(value) &&
-    ts.isPropertyAccessExpression(left.expression) &&
-    propertyName(left.expression) === "prototype"
-  );
-}
-
 /** What a tracked name stands for at a use site. */
 interface BindingValue {
   /** The builtin module (or `module.member`) the name is bound to; null
@@ -517,15 +494,6 @@ class ModuleScanner {
    * resolves on the global object at run time. */
   readonly globalReads: GlobalRead[] = [];
   private readonly globalReadNames = new Set<string>();
-  /** Names the file constructs with `new`: a constructor's `this` is never
-   * the global object, so its `this` uses need no island (decision S5). */
-  private readonly constructed = new Set<string>();
-  /** Names the file calls as a bare identifier, `f(...)`: a name used both
-   * ways is a constructor and a plain function, so it still marks. */
-  private readonly bareCalled = new Set<string>();
-  /** Function expressions the file assigns to `X.prototype.name`: every
-   * same-file call of them is a receiver call (decision S5). */
-  private readonly prototypeFunctions = new Set<ts.Node>();
   private readonly strictness = new Map<ts.Node, boolean>();
   private readonly moduleStrict: boolean;
 
@@ -766,17 +734,6 @@ class ModuleScanner {
         this.recordBinding(node.name.text, node, null);
       } else if (ts.isCatchClause(node) && node.variableDeclaration !== undefined) {
         this.bindName(node.variableDeclaration.name, undefined);
-      } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
-        this.constructed.add(node.expression.text);
-      } else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-        this.bareCalled.add(node.expression.text);
-      } else if (
-        ts.isBinaryExpression(node) &&
-        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-        ts.isPropertyAccessExpression(node.left) &&
-        isPrototypeFunctionAssignment(node.left, node.right)
-      ) {
-        this.prototypeFunctions.add(node.right);
       } else if (ts.isImportDeclaration(node)) {
         const spec = literalText(node.moduleSpecifier);
         const module = spec === null ? null : builtinModuleName(spec);
@@ -879,52 +836,6 @@ class ModuleScanner {
     return (owner as ts.FunctionLikeDeclaration).body !== parent;
   }
 
-  /** Whether the file shows the function is only ever called with a
-   * receiver, so native's missing sloppy `this` cannot be observed: it is
-   * constructed with `new`, or it is a `X.prototype.name` method (decision
-   * S5 — the marker islands what native gets wrong, and native passes the
-   * receiver for both shapes). */
-  private receiverSafe(fn: ts.FunctionDeclaration | ts.FunctionExpression): boolean {
-    if (this.prototypeFunctions.has(fn)) return true;
-    const name = boundFunctionName(fn);
-    return name !== null && this.constructed.has(name) && !this.bareCalled.has(name);
-  }
-
-  /** `this` in a plain function call: a sloppy function that is not a
-   * method, constructor, accessor or class member, and is not an arrow
-   * function (whose `this` is its enclosing function's). Conservative
-   * (decision S2): a file-level scan cannot see cross-file call sites, so
-   * any `this` in such a function marks the module, except the shapes the
-   * file itself proves are receiver calls (decision S5). Top-level `this`
-   * is not this marker: it is the module's exports object, and the test262
-   * profile's script-environment exclusion covers the script form. */
-  private visitThis(node: ts.Node): void {
-    if (this.isStrict(node)) return;
-    for (let cur: ts.Node | undefined = node.parent; cur !== undefined; cur = cur.parent) {
-      // An arrow function has no `this` of its own: keep looking outward.
-      if (ts.isArrowFunction(cur)) continue;
-      if (ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur)) {
-        if (this.receiverSafe(cur)) return;
-        this.add("R2.4", "sloppy-this", "'this' in a plain call in sloppy mode", node);
-        return;
-      }
-      // A method, constructor or accessor has a receiver; a class member
-      // initializer and a class static block have their own `this`; a
-      // property assignment's function is commonly a method too.
-      if (
-        isFunctionBoundary(cur) ||
-        ts.isClassDeclaration(cur) ||
-        ts.isClassExpression(cur) ||
-        ts.isClassStaticBlockDeclaration(cur) ||
-        ts.isPropertyDeclaration(cur) ||
-        ts.isPropertyAssignment(cur)
-      )
-        return;
-      // Top-level `this` is the module's exports object, not a call site.
-      if (ts.isSourceFile(cur)) return;
-    }
-  }
-
   private visit(node: ts.Node): void {
     if (ts.isCallExpression(node)) this.visitCall(node);
     else if (ts.isNewExpression(node)) this.visitNew(node);
@@ -959,8 +870,6 @@ class ModuleScanner {
       this.recordCjsRead(node);
     } else if (ts.isElementAccessExpression(node)) {
       this.recordCjsRead(node);
-    } else if (node.kind === ts.SyntaxKind.ThisKeyword) {
-      this.visitThis(node);
     } else if (ts.isObjectLiteralExpression(node)) {
       for (const prop of node.properties.nodes) {
         if (!ts.isPropertyAssignment(prop)) continue;

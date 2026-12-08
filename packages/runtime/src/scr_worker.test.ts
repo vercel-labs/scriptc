@@ -29,6 +29,8 @@ test.skipIf(process.platform === "win32")(
           "scr_mailbox.c",
           "scr_message.c",
           "scr_async_dyn.c",
+          // scr_async_dyn.c reaches the process event registries of the optional events unit.
+          "scr_events.c",
           ...EXECUTABLE_RUNTIME_SOURCES,
         ].map((name) => join(import.meta.dirname, name)),
         ...(process.platform === "linux" ? ["-lm"] : []),

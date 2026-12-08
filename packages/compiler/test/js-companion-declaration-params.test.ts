@@ -105,6 +105,14 @@ function recordOfType(ir: IrModule, type: IrType): IrRecordShape | undefined {
   return arm === undefined ? undefined : shapeOf(ir, arm);
 }
 
+/** The record one level of array elements holds, when a field's type is an
+ * array of records or a union that carries an array arm. */
+function elementRecordOf(ir: IrModule, type: IrType): IrRecordShape | undefined {
+  const arm = unionArms(ir, type).find((candidate) => candidate.kind === "array");
+  if (arm === undefined || arm.kind !== "array") return undefined;
+  return recordOfType(ir, arm.elem);
+}
+
 /** The type of every field of a parameter record shape. */
 function fieldTypes(ir: IrModule, shape: IrRecordShape): Map<string, IrType> {
   return new Map(shape.fields.map((field) => [field.name, field.type]));
@@ -904,4 +912,369 @@ console.log(open({ ready: true }))
   const fields = fieldTypes(built.ir!, shape!);
   expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
   expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+});
+
+test("a declared array of records widens the element fields it does not name", async () => {
+  // Every spelling of "array of T" guarantees the same thing about each
+  // element, so each widens the element record the implementation holds.
+  const declarations = [
+    `{ items: { ready: boolean }[] }`,
+    `{ items: Array<{ ready: boolean }> }`,
+    `{ items: ReadonlyArray<{ ready: boolean }> }`,
+    `{ items: readonly { ready: boolean }[] }`,
+  ];
+  for (const declared of declarations) {
+    const built = await build({
+      "host.mjs": `/** @param {{ items: { ready: boolean; legacy: number }[] }} config */
+export const open = config => config.items.length
+`,
+      "host.d.mts": `export declare const open: (config: ${declared}) => number;
+`,
+      "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [{ ready: true }] }))
+`,
+    });
+    expect(built.ok, declared).toBe(true);
+    expect(built.ir, declared).not.toBeNull();
+    expect(built.warnings, declared).toEqual([]);
+    expect(built.statementsFailed, declared).toBe(0);
+    expect(hasRuntimeFence(built.ir), declared).toBe(false);
+    const shapes = parameterShapes(built.ir!);
+    const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "items"));
+    expect(shape, `${declared}\n${JSON.stringify(shapes)}`).toBeDefined();
+    const element = elementRecordOf(built.ir!, fieldTypes(built.ir!, shape!).get("items")!);
+    expect(element, declared).toBeDefined();
+    const fields = fieldTypes(built.ir!, element!);
+    expect(hasUndefinedArm(built.ir!, fields.get("ready")!), declared).toBe(false);
+    expect(hasUndefinedArm(built.ir!, fields.get("legacy")!), declared).toBe(true);
+  }
+});
+
+test("an optional or nullable declared array of records widens its element fields", async () => {
+  const declarations = [
+    `{ items?: { ready: boolean }[] }`,
+    `{ items: { ready: boolean }[] | null }`,
+    `{ items?: { ready: boolean }[] | null }`,
+  ];
+  for (const declared of declarations) {
+    const built = await build({
+      "host.mjs": `/** @param {{ items?: { ready: boolean; legacy: number }[] | null }} config */
+export const open = config =>
+  config.items === undefined || config.items === null ? 0 : config.items.length
+`,
+      "host.d.mts": `export declare const open: (config: ${declared}) => number;
+`,
+      "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [{ ready: true }] }))
+`,
+    });
+    expect(built.ok, declared).toBe(true);
+    expect(built.ir, declared).not.toBeNull();
+    expect(built.statementsFailed, declared).toBe(0);
+    expect(hasRuntimeFence(built.ir), declared).toBe(false);
+    const shapes = parameterShapes(built.ir!);
+    const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "items"));
+    expect(shape, `${declared}\n${JSON.stringify(shapes)}`).toBeDefined();
+    const element = elementRecordOf(built.ir!, fieldTypes(built.ir!, shape!).get("items")!);
+    expect(element, declared).toBeDefined();
+    const fields = fieldTypes(built.ir!, element!);
+    expect(hasUndefinedArm(built.ir!, fields.get("ready")!), declared).toBe(false);
+    expect(hasUndefinedArm(built.ir!, fields.get("legacy")!), declared).toBe(true);
+  }
+});
+
+test("a declared array of arrays of records widens the innermost element fields", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ grid: { ready: boolean; legacy: number }[][] }} config */
+export const open = config => config.grid.length
+`,
+    "host.d.mts": `export declare const open: (config: { grid: { ready: boolean }[][] }) => number;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ grid: [[{ ready: true }]] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "grid"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  // `grid` is an array of arrays of records: one more level of elements holds
+  // the record the declaration names fields of.
+  const grid = unionArms(built.ir!, fieldTypes(built.ir!, shape!).get("grid")!).find(
+    (arm) => arm.kind === "array",
+  );
+  expect(grid?.kind).toBe("array");
+  const element = grid?.kind === "array" ? elementRecordOf(built.ir!, grid.elem) : undefined;
+  expect(element).toBeDefined();
+  const fields = fieldTypes(built.ir!, element!);
+  expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+});
+
+test("a declared record inside an array element widens the fields it does not name", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ items: { ready: boolean; meta: { name: string; token: string } }[] }} config */
+export const open = config => config.items.length
+`,
+    "host.d.mts": `export declare const open: (
+  config: { items: { ready: boolean; meta: { name: string } }[] }
+) => number;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [{ ready: true, meta: { name: 'test' } }] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "items"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const element = elementRecordOf(built.ir!, fieldTypes(built.ir!, shape!).get("items")!);
+  expect(element).toBeDefined();
+  const elementFields = fieldTypes(built.ir!, element!);
+  expect(hasUndefinedArm(built.ir!, elementFields.get("ready")!)).toBe(false);
+  const meta = recordOfType(built.ir!, elementFields.get("meta")!);
+  expect(meta).toBeDefined();
+  const metaFields = fieldTypes(built.ir!, meta!);
+  expect(hasUndefinedArm(built.ir!, metaFields.get("name")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, metaFields.get("token")!)).toBe(true);
+});
+
+test("a declared union of arrays of records widens the element fields they share", async () => {
+  // Both arms of the declared field are arrays, so an element is guaranteed
+  // the fields the arms share (`ready`) and nothing only one arm names.
+  const built = await build({
+    "host.mjs": `/** @param {{ items: { ready: boolean; legacy: number }[] }} config */
+export const open = config => config.items.length
+`,
+    "host.d.mts": `export declare const open: (
+  config: { items: { ready: boolean }[] | { ready: boolean; extra: string }[] }
+) => number;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [{ ready: true }] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "items"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const element = elementRecordOf(built.ir!, fieldTypes(built.ir!, shape!).get("items")!);
+  expect(element).toBeDefined();
+  const fields = fieldTypes(built.ir!, element!);
+  expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+});
+
+test("a declared tuple of records widens the positional element fields", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ pair: [{ ready: boolean; legacy: number }, string] }} config */
+export const open = config => config.pair[0].ready
+`,
+    "host.d.mts": `export declare const open: (
+  config: { pair: [{ ready: boolean }, string] }
+) => boolean;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ pair: [{ ready: true }, 'test'] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "pair"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const pair = shapeOf(built.ir!, fieldTypes(built.ir!, shape!).get("pair")!);
+  expect(pair.tuple).toBe(true);
+  const positions = fieldTypes(built.ir!, pair);
+  expect(positions.get("1")?.kind).toBe("string");
+  const element = recordOfType(built.ir!, positions.get("0")!);
+  expect(element).toBeDefined();
+  const fields = fieldTypes(built.ir!, element!);
+  expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+});
+
+test("an implementation read inside an array element keeps its undefined arm", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ items: { ready: boolean; legacy: number }[] }} config */
+export const open = config => config.items.length > 0 && config.items[0].legacy > 0
+`,
+    "host.d.mts": `export declare const open: (config: { items: { ready: boolean }[] }) => boolean;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [{ ready: true }] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const reads = nodesOfKind(built.ir!.functions, "recordGet").filter(
+    (node) => node["field"] === "legacy",
+  );
+  expect(reads.length).toBeGreaterThan(0);
+  for (const read of reads) expect(hasUndefinedArm(built.ir!, read["type"] as IrType)).toBe(true);
+});
+
+test("a declared rest tuple of records widens the elements an implementation array holds", async () => {
+  // The declaration's `[Public, ...Public[]]` and the implementation's
+  // `[Internal, ...Internal[]]` are both homogeneous leading-required rest
+  // tuples, which the IR maps to an array: the element shape the declaration
+  // guarantees widens the elements the array holds.
+  const built = await build({
+    "host.mjs": `/** @param {{ items: [{ ready: boolean; legacy: number }, ...{ ready: boolean; legacy: number }[]] }} config */
+export const open = config => config.items.length
+`,
+    "host.d.mts": `export declare const open: (
+  config: { items: [{ ready: boolean }, ...{ ready: boolean }[]] }
+) => number;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [{ ready: true }] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "items"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const element = elementRecordOf(built.ir!, fieldTypes(built.ir!, shape!).get("items")!);
+  expect(element).toBeDefined();
+  const fields = fieldTypes(built.ir!, element!);
+  expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+});
+
+test("a declared fixed tuple of records widens the elements an implementation array holds", async () => {
+  // A fixed declared tuple names no rest element, so every index of the
+  // sequence it describes carries the shape its positions share.
+  const built = await build({
+    "host.mjs": `/** @param {{ items: { ready: boolean; legacy: number }[] }} config */
+export const open = config => config.items.length
+`,
+    "host.d.mts": `export declare const open: (
+  config: { items: [{ ready: boolean }, { ready: boolean }] }
+) => number;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [{ ready: true }, { ready: false }] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "items"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const element = elementRecordOf(built.ir!, fieldTypes(built.ir!, shape!).get("items")!);
+  expect(element).toBeDefined();
+  const fields = fieldTypes(built.ir!, element!);
+  expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+});
+
+test("a declared union of an array and a tuple keeps the element fields both guarantee", async () => {
+  // Both arms of the declared field are sequences, so an element is
+  // guaranteed the fields every arm names at every index: `ready` stays
+  // required, and only the implementation's own `legacy` widens.
+  const built = await build({
+    "host.mjs": `/** @param {{ items: { ready: boolean; legacy: number }[] }} config */
+export const open = config => config.items.length
+`,
+    "host.d.mts": `export declare const open: (
+  config: { items: { ready: boolean }[] | [{ ready: boolean }] }
+) => number;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [{ ready: true }] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "items"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const element = elementRecordOf(built.ir!, fieldTypes(built.ir!, shape!).get("items")!);
+  expect(element).toBeDefined();
+  const fields = fieldTypes(built.ir!, element!);
+  expect(hasUndefinedArm(built.ir!, fields.get("ready")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, fields.get("legacy")!)).toBe(true);
+});
+
+test("a recursive array of an any declaration is checked without recursing forever", async () => {
+  // `Nest` is `Nest[]`, and the declaration types the position `any`: the
+  // repeated (implementation type, declared shape) pair stops at the first
+  // repeat instead of descending the same element type forever.
+  const built = await build({
+    "host.mjs": `/** @typedef {Nest[]} Nest */
+/** @param {{ items: Nest }} config */
+export const open = config => config.items.length
+`,
+    "host.d.mts": `export declare const open: (config: { items: any }) => number;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ items: [[[]]] }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+});
+
+test("a recursive record widens under each nested guarantee the declaration names", async () => {
+  // The implementation's `Node` contains itself, and the declaration
+  // guarantees its fields at one nesting level but not at the next: the same
+  // implementation type under another declared shape is still checked, so the
+  // inner `next` record carries `extra` with the undefined arm.
+  const built = await build({
+    "host.mjs": `/** @typedef {{ label: string; extra: number; next: Node | null }} Node */
+/** @param {{ node: Node }} config */
+export const open = config => config.node.next?.extra ?? 0
+`,
+    "host.d.mts": `export declare const open: (
+  config: { node: { label: string; extra: number; next: { label: string } } }
+) => number;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ node: { label: 'a', extra: 1, next: { label: 'b' } } }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.warnings).toEqual([]);
+  expect(built.statementsFailed).toBe(0);
+  expect(hasRuntimeFence(built.ir)).toBe(false);
+  const shapes = parameterShapes(built.ir!);
+  const shape = shapes.find((entry) => entry.fields.some((field) => field.name === "node"));
+  expect(shape, JSON.stringify(shapes)).toBeDefined();
+  const node = recordOfType(built.ir!, fieldTypes(built.ir!, shape!).get("node")!);
+  expect(node).toBeDefined();
+  const nodeFields = fieldTypes(built.ir!, node!);
+  expect(hasUndefinedArm(built.ir!, nodeFields.get("label")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, nodeFields.get("extra")!)).toBe(false);
+  const next = recordOfType(built.ir!, nodeFields.get("next")!);
+  expect(next).toBeDefined();
+  const nextFields = fieldTypes(built.ir!, next!);
+  expect(hasUndefinedArm(built.ir!, nextFields.get("label")!)).toBe(false);
+  expect(hasUndefinedArm(built.ir!, nextFields.get("extra")!)).toBe(true);
 });

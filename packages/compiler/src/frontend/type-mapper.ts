@@ -921,6 +921,7 @@ export class ShapeRegistry {
     fields: IrRecordField[],
     indexValue?: IrType,
     declaredOrder?: string[],
+    tuple = false,
   ): void {
     const shape = this.byId.get(id);
     if (shape === undefined)
@@ -928,6 +929,7 @@ export class ShapeRegistry {
         "shape registry bug: finalizePlaceholder without a placeholder",
       );
     shape.fields = fields;
+    if (tuple) shape.tuple = true;
     if (indexValue) shape.indexValue = indexValue;
     // No journal entry: the placeholder itself is not an intern op (as with a
     // checker type's recursive placeholder), so a replay must not meet a
@@ -935,7 +937,7 @@ export class ShapeRegistry {
     // layout has the source shape's field names, so it keeps their order.
     if (declaredOrder !== undefined) shape.declaredOrder = declaredOrder.slice();
     this.revision++;
-    const key = this.keyOf(fields, false, indexValue);
+    const key = this.keyOf(fields, tuple, indexValue);
     if (!this.byKey.has(key)) this.byKey.set(key, id);
   }
 
@@ -11064,22 +11066,30 @@ export function withUnitArm(
  * type (js-public-params.ts). `guaranteed` is true only when the declaration
  * makes the field required and its declared type excludes undefined, so a
  * caller typed by that declaration always supplies a value. `nested` describes
- * the field's own record type, when its declared type is one; a field declared
- * `any` or `unknown` nests the `namesNothing` shape, which leaves everything
- * inside it unguaranteed. */
+ * the shape the field's own declared type names, when it names one: the fields
+ * of a record type, or the element shape of a sequence (an array, however it
+ * is spelled, or a tuple); a field declared `any` or `unknown` nests the
+ * `namesNothing` shape, which leaves everything inside it unguaranteed. */
 export interface PublicParamField {
   readonly guaranteed: boolean;
   readonly nested: PublicParamShape | null;
 }
 
-/** The record fields a companion declaration names for one parameter
- * position of one exported function value (js-public-params.ts).
- * `namesNothing` marks a position the declaration types `any` or `unknown`:
- * it names no field and guarantees none inside the value, so a record the
- * implementation holds there widens every field, however deep. */
+/** The shape a companion declaration names for one parameter position (or for
+ * a field inside one) of an exported function value (js-public-params.ts).
+ * A record type names its `fields`. An array or tuple type is a sequence: it
+ * marks `sequence`, names the positions it spells in `fields` (a tuple's own
+ * positions as `"0".."n-1"`, the way the IR spells them; none for an array)
+ * and the shape every one of its elements has in `element`, which is also
+ * what a position past the spelled ones carries. `namesNothing` marks a
+ * position the declaration types `any` or `unknown`: it names no field and
+ * guarantees none inside the value, so a record the implementation holds
+ * there widens every field, however deep. */
 export interface PublicParamShape {
   readonly fields: ReadonlyMap<string, PublicParamField>;
   readonly namesNothing?: boolean;
+  readonly sequence?: boolean;
+  readonly element?: PublicParamShape;
 }
 
 /** The shape of a declared position typed `any` or `unknown`, which
@@ -11089,15 +11099,41 @@ export const NAMES_NOTHING_PUBLIC_PARAM_SHAPE: PublicParamShape = {
   namesNothing: true,
 };
 
+/** What a declared shape guarantees at one position of a value: the field of
+ * that name, or the tuple position spelled by its index, and — for a position
+ * past the ones a declared sequence spells — the shape every element of that
+ * sequence has, with no guarantee that a caller put a value there
+ * (js-public-params.ts). */
+export function publicParamFieldInfo(
+  declared: PublicParamShape,
+  name: string,
+): PublicParamField | undefined {
+  if (declared.namesNothing === true) return undefined;
+  const info = declared.fields.get(name);
+  if (info !== undefined) return info;
+  return declared.sequence === true && declared.element !== undefined
+    ? { guaranteed: false, nested: declared.element }
+    : undefined;
+}
+
 /** A record parameter type of a JavaScript function whose module's companion
  * declaration guarantees the fields `declared` names: a field the declaration
  * never names carries the undefined arm, because a caller typed by that
  * declaration cannot set it (js-public-params.ts). A field the declaration
  * makes optional carries the undefined arm too, and a field whose declared
- * type is a record is widened recursively against the fields the declaration
- * names inside it. A position the declaration types `any` or `unknown`
- * widens recursively against every field the implementation holds there,
- * since the declaration guarantees none of them. A field already typed
+ * type names a shape is widened recursively against it: the fields the
+ * declaration names inside a record, or the shape it guarantees inside each
+ * element of a sequence (an array, however it is spelled, or a tuple). A
+ * declared tuple widens its positional fields the way the IR spells them
+ * (`"0".."n-1"`), and a tuple widened here stays a tuple; a position past the
+ * ones the declaration spells widens against the shape every element of it
+ * has, and carries the undefined arm because the declaration does not promise
+ * a value there at all. A sequence the implementation holds as an array widens
+ * inside the array's elements, so a homogeneous rest tuple (`[T, ...T[]]`)
+ * reaching the IR as an array keeps the declaration's element guarantees. A
+ * position the declaration types `any` or `unknown` widens recursively
+ * against every field the implementation holds there, arrays included, since
+ * the declaration guarantees none of them. A field already typed
  * `T | undefined` and a checked-dynamic field keep their type; a field whose
  * type has no undefined arm (`void`, a bare unit) keeps its own too — the
  * shape never changes kind. The shape registry memoizes each record shape
@@ -11131,9 +11167,23 @@ export function widenPublicParamRecord(
     });
     return changed ? { kind: "union", unionId: unions.transform(def, arms) } : type;
   }
+  // An array widens inside its elements: the declaration names an element
+  // shape, or (typing the position `any` or `unknown`) guarantees nothing
+  // inside each element. A declaration that names neither leaves the array
+  // as it is.
+  if (type.kind === "array") {
+    const element = declared.namesNothing === true ? declared : declared.element;
+    if (element === undefined) return type;
+    const elem = widenPublicParamRecord(type.elem, element, shapes, unions);
+    return elem === type.elem ? type : { ...type, elem };
+  }
   if (type.kind !== "record") return type;
   const shape = shapes.get(type.shapeId);
-  if (shape === undefined || shape.tuple === true) return type;
+  if (shape === undefined) return type;
+  const tuple = shape.tuple === true;
+  // A declared sequence names nothing inside a record: the value's kind
+  // answers for the declaration being applied.
+  if (declared.sequence === true && !tuple) return type;
   const byShape = shapes.publicParamWidening(declared);
   const known = byShape.get(type.shapeId);
   if (known !== undefined) {
@@ -11148,7 +11198,7 @@ export function widenPublicParamRecord(
   byShape.set(type.shapeId, pending);
   let changed = false;
   const fields = shape.fields.map((field) => {
-    const info = declared.namesNothing === true ? undefined : declared.fields.get(field.name);
+    const info = publicParamFieldInfo(declared, field.name);
     let fieldType = field.type;
     if (declared.namesNothing === true)
       fieldType = widenPublicParamRecord(fieldType, declared, shapes, unions);
@@ -11165,7 +11215,7 @@ export function widenPublicParamRecord(
   if (pending.used) {
     // The layout contains itself under this declaration, so the repeat names
     // the placeholder: complete it with the fields just computed.
-    shapes.finalizePlaceholder(placeholderId, fields, shape.indexValue, shape.declaredOrder);
+    shapes.finalizePlaceholder(placeholderId, fields, shape.indexValue, shape.declaredOrder, tuple);
     return placeholder;
   }
   // Nothing named the placeholder, so the widening does not recur here: keep
@@ -11174,7 +11224,7 @@ export function widenPublicParamRecord(
   const widened = changed
     ? {
         kind: "record" as const,
-        shapeId: shapes.intern(fields, false, shape.indexValue, shape.declaredOrder),
+        shapeId: shapes.intern(fields, tuple, shape.indexValue, shape.declaredOrder),
       }
     : type;
   pending.type = widened;

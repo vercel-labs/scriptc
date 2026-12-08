@@ -16,10 +16,16 @@
  * widens into the parameter with the field absent, and a read of the field
  * inside the implementation keeps the undefined arm instead of reading
  * storage no caller set. A field the declaration names but makes optional is
- * not guaranteed either, and a field whose declared type is a record carries
- * the same treatment for the fields the declaration names inside it. A
- * parameter bound by a destructuring pattern is that same record at the same
- * position, so it widens the same way. A field the declaration types `any` or
+ * not guaranteed either, and a field whose declared type names a shape
+ * carries the same treatment inside it: the fields the declaration names in a
+ * record, in the positions of a tuple, or in each element of an array, however
+ * the array is spelled (`T[]`, `readonly T[]`, `ReadonlyArray<T>`). An array
+ * and a tuple are both sequences, and a sequence guarantees what its elements
+ * do at every index its own positions do not spell: a homogeneous rest tuple
+ * (`[T, ...T[]]`), which the IR maps to an array, keeps the element guarantees
+ * of the declaration it is widened against. A parameter bound by a
+ * destructuring pattern is that same record at the same position, so it widens
+ * the same way. A field the declaration types `any` or
  * `unknown` guarantees nothing inside its value, so every field the
  * implementation holds there widens, however deep. Fields the declaration
  * requires keep their declared type, so the module's own documented contract
@@ -32,6 +38,7 @@ import {
   NAMES_NOTHING_PUBLIC_PARAM_SHAPE,
   type PublicParamField,
   type PublicParamShape,
+  publicParamFieldInfo,
 } from "../type-mapper.js";
 
 /** How far an exported binding's value is followed through factory calls and
@@ -117,13 +124,18 @@ function declaredShapesFor(
  * side, so what it guarantees there still holds, and a position it types `any`
  * or `unknown` keeps widening everything the implementation holds inside. A
  * position either side types `any` or `unknown` guarantees nothing inside it,
- * so the intersection guarantees nothing. */
+ * so the intersection guarantees nothing. Two declared sequences meet in the
+ * positions both of them spell and in the shape they both guarantee inside
+ * each element; a sequence on one side and a record on the other share
+ * nothing inside, so a caller typed by either may leave everything inside
+ * unset. */
 function intersectPublicParamShapes(
   a: PublicParamShape | null,
   b: PublicParamShape,
 ): PublicParamShape {
   if (a === null) return b;
   if (a.namesNothing === true || b.namesNothing === true) return NAMES_NOTHING_PUBLIC_PARAM_SHAPE;
+  if (a.sequence === true || b.sequence === true) return intersectDeclaredSequences(a, b);
   const fields = new Map<string, PublicParamField>();
   const onlyA = new Map(a.fields);
   for (const [name, info] of b.fields) {
@@ -146,6 +158,60 @@ function intersectPublicParamShapes(
   }
   for (const [name, info] of onlyA) fields.set(name, { guaranteed: false, nested: info.nested });
   return { fields };
+}
+
+/** What two declared sequences both guarantee. The positions both of them
+ * spell meet the way record fields do; a position only one of them spells
+ * keeps no entry, because the other arm's elements answer for it and the
+ * element shape carries that guarantee. The element shape both of them name
+ * inside every element is their intersection, and a sequence that names no
+ * field inside its elements (`[string]`, whose one position is a primitive)
+ * guarantees nothing inside the other's. A record on either side shares
+ * nothing with a sequence, so a caller typed by either may leave everything
+ * inside unset. */
+function intersectDeclaredSequences(a: PublicParamShape, b: PublicParamShape): PublicParamShape {
+  if (a.sequence !== true || b.sequence !== true) return NAMES_NOTHING_PUBLIC_PARAM_SHAPE;
+  const fields = new Map<string, PublicParamField>();
+  const meetOptional = (
+    present: PublicParamField,
+    fallback: PublicParamShape | undefined,
+  ): PublicParamField => ({
+    guaranteed: false,
+    nested:
+      fallback === undefined
+        ? present.nested === null
+          ? null
+          : NAMES_NOTHING_PUBLIC_PARAM_SHAPE
+        : intersectPublicParamShapes(present.nested ?? NO_PUBLIC_PARAM_FIELDS, fallback),
+  });
+  for (const [name, info] of a.fields) {
+    const other = b.fields.get(name);
+    if (other === undefined) {
+      fields.set(name, meetOptional(info, b.element));
+      continue;
+    }
+    fields.set(name, {
+      guaranteed: info.guaranteed && other.guaranteed,
+      nested:
+        info.nested !== null || other.nested !== null
+          ? intersectPublicParamShapes(
+              info.nested ?? NO_PUBLIC_PARAM_FIELDS,
+              other.nested ?? NO_PUBLIC_PARAM_FIELDS,
+            )
+          : null,
+    });
+  }
+  for (const [name, other] of b.fields) {
+    if (a.fields.has(name)) continue;
+    fields.set(name, meetOptional(other, a.element));
+  }
+  const element =
+    a.element === undefined && b.element === undefined
+      ? undefined
+      : a.element === undefined || b.element === undefined
+        ? NAMES_NOTHING_PUBLIC_PARAM_SHAPE
+        : intersectPublicParamShapes(a.element, b.element);
+  return element === undefined ? { fields, sequence: true } : { fields, element, sequence: true };
 }
 
 interface DeclaredParameters {
@@ -246,10 +312,11 @@ function collectDeclaredShape(
   return declaredInnerShape(checker, type, depth, seen) ?? { fields: new Map() };
 }
 
-/** The fields a declared type guarantees inside a value of it. A type of
- * `any` or `unknown` admits every shape and guarantees no field at any
- * depth, so it widens everything the implementation holds there. Null when
- * the type names no record field at all. */
+/** The fields a declared type guarantees inside a value of it: the fields of
+ * a record type, the positions of a tuple type, or the element shape of an
+ * array type. A type of `any` or `unknown` admits every shape and guarantees
+ * no field at any depth, so it widens everything the implementation holds
+ * there. Null when the type names no record field at all. */
 function declaredInnerShape(
   checker: ts.TypeChecker,
   type: ts.Type,
@@ -261,11 +328,12 @@ function declaredInnerShape(
   return recordShapeOfDeclaredType(checker, type, depth, seen);
 }
 
-/** The record fields a declared type names: the fields of a record type, or
- * the fields of a union's record arms. A caller typed by the union may supply
- * any arm, so a field is present here only when every record arm names it,
- * and a field they share is guaranteed only as far as every arm guarantees
- * it. Null when the type names no record field at all. */
+/** The record fields a declared type names: the fields of a record type, the
+ * positions of a tuple type, or the shape of each element of an array type. A
+ * caller typed by a union may supply any arm, so a field is present here only
+ * when every arm names it, and a field they share is guaranteed only as far
+ * as every arm guarantees it. Null when the type names no record field at
+ * all. */
 function recordShapeOfDeclaredType(
   checker: ts.TypeChecker,
   type: ts.Type,
@@ -283,6 +351,54 @@ function recordShapeOfDeclaredType(
       shape = shape === null ? armShape : intersectPublicParamShapes(shape, armShape);
     }
     return shape;
+  }
+  // An array names the shape inside each of its elements: what a caller
+  // typed by the declaration supplies at every index, whether the type is
+  // spelled `T[]`, `readonly T[]` or `ReadonlyArray<T>`.
+  if (checker.isArrayType(type)) {
+    const element = checker.getTypeArguments(type as ts.TypeReference)[0];
+    if (element === undefined) return null;
+    const elementShape = declaredInnerShape(checker, element, depth - 1, seen);
+    return elementShape === null
+      ? null
+      : { fields: new Map(), element: elementShape, sequence: true };
+  }
+  // A tuple names its positions the way the IR names them on a tuple shape
+  // (`"0".."n-1"`), so a declared element widens the matching position, and
+  // every one of its elements is also a position whose shape holds at any
+  // index the fixed positions do not spell: the elements of a rest tuple
+  // (`[T, ...T[]]`, which the IR maps to an array), and the positions an
+  // implementation spells beyond the ones this tuple does.
+  if (checker.isTupleType(type)) {
+    const elements = checker.getTypeArguments(type as ts.TypeReference);
+    if (elements.length === 0) return null;
+    // A declared type that contains itself stops at the first repeat, where it
+    // guarantees no field.
+    if (seen.has(type)) return { fields: new Map() };
+    seen.add(type);
+    const elementFlags = tupleElementFlags(type);
+    const fields = new Map<string, PublicParamField>();
+    let elementShape: PublicParamShape | undefined;
+    let everyElementNamesOne = true;
+    for (let index = 0; index < elements.length; index++) {
+      const element = elements[index]!;
+      const nested = declaredInnerShape(checker, element, depth - 1, seen);
+      // A rest element's position is a pattern for every later index, not a
+      // position a caller has to fill: only its shape is guaranteed.
+      const rest = ((elementFlags?.[index] ?? 0) & ts.ElementFlags.Rest) !== 0;
+      fields.set(String(index), {
+        guaranteed: !rest && !mayBeUndefinedValue(element),
+        nested,
+      });
+      if (nested === null) everyElementNamesOne = false;
+      else if (elementShape !== undefined)
+        elementShape = intersectPublicParamShapes(elementShape, nested);
+      else elementShape = nested;
+    }
+    seen.delete(type);
+    return everyElementNamesOne && elementShape !== undefined
+      ? { fields, element: elementShape, sequence: true }
+      : { fields, sequence: true };
   }
   if (!isRecordType(checker, type)) return null;
   // A declared type that contains itself stops at the first repeat, where it
@@ -313,33 +429,79 @@ function mayBeUndefinedValue(type: ts.Type): boolean {
 }
 
 /** Whether one of the function's record parameters, at the given position,
- * holds a field (or a nested field) the declaration does not guarantee. */
+ * holds a field (or a nested field, or a sequence element's field) the
+ * declaration does not guarantee. `seen` holds the (implementation type,
+ * declared shape) pairs under way: a pair that repeats is a back-edge of a
+ * declared type that contains itself, which guarantees no field at the
+ * repeat, while the same implementation type under another declared shape is
+ * a different question and is still asked. */
 function needsWidening(
   checker: ts.TypeChecker,
   type: ts.Type,
   shape: PublicParamShape,
-  seen: Set<ts.Type> = new Set(),
+  seen: Map<ts.Type, Set<PublicParamShape>> = new Map(),
 ): boolean {
   if (type.isUnionType())
     return ts.constituentTypes(type).some((part) => needsWidening(checker, part, shape, seen));
-  if (!isRecordType(checker, type) || seen.has(type)) return false;
-  seen.add(type);
-  for (const property of checker.getPropertiesOfType(type)) {
-    const info = shape.fields.get(ts.symbolName(property));
-    if (info === undefined || !info.guaranteed) {
-      seen.delete(type);
-      return true;
-    }
-    if (
-      info.nested !== null &&
-      needsWidening(checker, checker.getTypeOfSymbol(property), info.nested, seen)
-    ) {
-      seen.delete(type);
-      return true;
-    }
+  const under = seen.get(type);
+  if (under?.has(shape) === true) return false;
+  if (under === undefined) seen.set(type, new Set([shape]));
+  else under.add(shape);
+  /** Records the answer for a pair and leaves `seen` as it found it. */
+  const answer = (needs: boolean): boolean => {
+    const pairs = seen.get(type);
+    if (pairs === undefined) return needs;
+    pairs.delete(shape);
+    if (pairs.size === 0) seen.delete(type);
+    return needs;
+  };
+  // An array's elements are where the declaration names a shape inside it, or
+  // (typing the position `any` or `unknown`) nothing at all.
+  if (checker.isArrayType(type)) {
+    const elementShape = shape.namesNothing === true ? shape : shape.element;
+    if (elementShape === undefined) return answer(false);
+    const element = checker.getTypeArguments(type as ts.TypeReference)[0];
+    return answer(element !== undefined && needsWidening(checker, element, elementShape, seen));
   }
-  seen.delete(type);
-  return false;
+  const positions = recordPositions(checker, type);
+  if (positions === null) return answer(false);
+  // A declared sequence names nothing inside a record and a declared record
+  // names nothing inside a sequence: only a matching kind carries shapes.
+  if (shape.sequence === true && !checker.isTupleType(type)) return answer(false);
+  for (const [name, value] of positions) {
+    const info = publicParamFieldInfo(shape, name);
+    if (info === undefined || !info.guaranteed) return answer(true);
+    if (info.nested !== null && needsWidening(checker, value, info.nested, seen))
+      return answer(true);
+  }
+  return answer(false);
+}
+
+/** The element flags of a tuple type, read off the type itself or off the
+ * tuple it references. */
+function tupleElementFlags(type: ts.Type): readonly ts.ElementFlags[] | undefined {
+  const reference = type as ts.TupleTypeReference;
+  const direct = reference.elementFlags as readonly ts.ElementFlags[] | undefined;
+  return direct ?? (reference.getTarget() as ts.TupleType | undefined)?.elementFlags;
+}
+
+/** The record positions of a record or tuple type, each with the name a
+ * declared shape uses for it: a record's own field names, or `"0".."n-1"` for
+ * a tuple, the way the IR names tuple fields. Null for a type that names no
+ * position: a primitive, an array, or the empty tuple. */
+function recordPositions(checker: ts.TypeChecker, type: ts.Type): [string, ts.Type][] | null {
+  if (checker.isTupleType(type)) {
+    const elements = checker.getTypeArguments(type as ts.TypeReference);
+    if (elements.length === 0) return null;
+    return elements.map((element, index): [string, ts.Type] => [String(index), element]);
+  }
+  if (!isRecordType(checker, type)) return null;
+  return checker
+    .getPropertiesOfType(type)
+    .map((property): [string, ts.Type] => [
+      ts.symbolName(property),
+      checker.getTypeOfSymbol(property),
+    ]);
 }
 
 /** Whether a type is an object type with named fields: not a primitive,

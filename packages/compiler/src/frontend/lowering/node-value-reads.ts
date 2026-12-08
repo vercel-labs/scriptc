@@ -37,6 +37,7 @@ import { NODE_GLOBALS_WITHOUT_NATIVE } from "./host-globals.js";
 import { hostGlobalValue } from "./host-global-values.js";
 import {
   nodeGlobalKind,
+  nodeGlobalObjectReadsRuntimeMembers,
   nodeGlobalObjectMemberKind,
   nodeGlobalObjectMembers,
   nodeModuleMemberKind,
@@ -623,7 +624,17 @@ export function unloweredGlobalObjectMember(
   }
   if (object === "performance" && member === "timeOrigin")
     return performanceTimeOrigin(lowerer, loc);
-  if (kind === null) return dynUndefinedExpr(loc);
+  if (kind === null) {
+    // A member the census does not list is absent at run time only for an
+    // object whose compiled read answers from the census. `crypto`,
+    // `crypto.subtle` and `Array` keep the ordinary runtime property
+    // lookup: null leaves it to the caller's dynamic read, which answers
+    // the value the program installed, a getter's result, or undefined, as
+    // Node does. Every other object answers from the census
+    // (node-values.ts), which is a statement about the read, not about
+    // Node's object.
+    return nodeGlobalObjectReadsRuntimeMembers(object) ? null : dynUndefinedExpr(loc);
+  }
   if (kind.kind === "function") {
     refuseUnmodeledMember(lowerer, display, node);
     return memberFunctionFence(lowerer, display, member, kind, node, loc);

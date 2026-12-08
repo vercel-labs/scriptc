@@ -1934,9 +1934,22 @@ export function lowerPropertyAccessExpr(
       if (canonical === "globalThis") return lowerGlobalValue(lowerer, expr);
       // A global the declarations type and Node 24 does not define (the
       // temporal global, localStorage), and the CommonJS module bindings,
-      // which the global object does not hold.
-      if (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical))
+      // which the global object does not hold by default. The global object
+      // is mutable, so a program that installs either name there
+      // (`globalThis.localStorage = …`, `globalThis.require = …`) reads its
+      // own value back: the property lookup the bracket spelling already
+      // performs. A name the program never writes stays the constant.
+      if (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical)) {
+        if (programMayWriteGlobalName(lowerer, canonical, expr))
+          return {
+            kind: "dynKeyGet",
+            value: lowerGlobalObjectValue(lowerer, expr.expression, locOf(expr.expression)),
+            key: { kind: "strLit", value: canonical, type: STRING, loc },
+            type: DYN,
+            loc,
+          };
         return dynUndefinedExpr(loc);
+      }
       const value = jsSpecialGlobalValue(lowerer, canonical, loc);
       if (value) return value;
       return (

@@ -18,6 +18,11 @@
   "files": [
     "dist"
   ],
+  "bin": {
+    "scriptc-darwin-x64": "dist/bin/scriptc",
+    "scriptc-tsc-darwin-x64": "dist/lib/typescript/lib/tsc",
+    "scriptc-tsc-ts-darwin-x64": "dist/lib/tsc-ts/lib/tsc-ts"
+  },
   "dependencies": {
     "@scriptc/llvm-darwin-x64": "workspace:*",
     "@scriptc/runtime-darwin-x64": "workspace:*"

@@ -48,6 +48,58 @@ test("an unlisted member destructured from the WebCrypto object reads it at run 
   expect(ir).not.toContain('"unit":"undefined"');
 });
 
+test("a constant-key member of the WebCrypto object reads the object at run time", async () => {
+  // The constant-key shortcut answers a name the census does not list from
+  // the census alone, which is a wrong answer for an object the program can
+  // extend: a property installed on `crypto` and a getter defined on it are
+  // read back by the bracket spelling too.
+  const sources = [
+    'const value = crypto["customProp"];\nconsole.log(value);\n',
+    'const value = crypto["neverInstalled"];\nconsole.log(value);\n',
+    'const key = "customProp";\nconst value = crypto[key];\nconsole.log(value);\n',
+    'const value = crypto?.["customProp"];\nconsole.log(value);\n',
+  ];
+  for (const source of sources) {
+    const ir = await compileIr(source);
+    expect(ir, source).toContain('"fn":"webcrypto.object"');
+    expect(ir, source).not.toContain('"unit":"undefined"');
+  }
+});
+
+test("a constant-key member of the SubtleCrypto object reads the object at run time", async () => {
+  for (const source of [
+    'const value = crypto.subtle["customProp"];\nconsole.log(value);\n',
+    'const value = crypto["subtle"]["customProp"];\nconsole.log(value);\n',
+    'const value = crypto.subtle?.["customProp"];\nconsole.log(value);\n',
+  ]) {
+    const ir = await compileIr(source);
+    expect(ir, source).toContain('"fn":"webcrypto.object"');
+    expect(ir, source).not.toContain('"unit":"undefined"');
+  }
+});
+
+test("a constant-key member of the global WebCrypto name reads the object at run time", async () => {
+  const ir = await compileIr(
+    'const value = globalThis.crypto["customProp"];\nconsole.log(value);\n',
+  );
+  expect(ir).toContain('"fn":"webcrypto.object"');
+  expect(ir).not.toContain('"unit":"undefined"');
+});
+
+test("a constant-key member of a fixed global object keeps the census answer", async () => {
+  // Only an object whose compiled read consults the runtime object falls back
+  // to it: `process` and `navigator` keep the census answer for a name they do
+  // not have.
+  for (const source of [
+    'const value = process["customProp"];\nconsole.log(value);\n',
+    'const value = navigator["customProp"];\nconsole.log(value);\n',
+  ]) {
+    const ir = await compileIr(source);
+    expect(ir, source).toContain('"unit":"undefined"');
+    expect(ir, source).not.toContain('"fn":"webcrypto.object"');
+  }
+});
+
 test("an unlisted computed key of the array constructor reads the constructor", async () => {
   const ir = await compileIr('const value = Array["customProp"];\nconsole.log(value);\n');
   expect(ir).toContain('"fn":"dyn.arrayConstructor"');

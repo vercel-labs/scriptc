@@ -1,0 +1,13 @@
+ee-on-override-stream.ts:6:3 - error SC1090: overriding the EventEmitter member 'on' (the runtime owns the emitter surface) is not supported yet
+
+  5 | class StreamForwarder extends Readable {
+  6 |   on(event: string, listener: (...args: any[]) => void): this {
+    |   ^~
+  7 |     console.log(`registered ${event}`);
+
+ee-on-override-stream.ts:13:13 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
+
+  12 | 
+  13 | console.log(new StreamForwarder());
+     |             ^~~~~~~~~~~~~~~~~~~~~
+  14 | 

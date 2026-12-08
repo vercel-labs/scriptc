@@ -1,0 +1,13 @@
+ee-on-override-rest.ts:6:3 - error SC1090: overriding EventEmitter's 'on' outside the forwarding shape (both parameters must be plain identifiers; the compiled form is `on(event: string, listener: () => void): this`) is not supported yet
+
+  5 | class RestListeners extends EventEmitter {
+  6 |   on(event: string, ...listeners: (() => void)[]): this {
+    |   ^~
+  7 |     for (const listener of listeners) console.log(listener.name);
+
+ee-on-override-rest.ts:12:13 - error SC1090: constructing through a class value whose class has no lowering (the class declaration itself was rejected — see its own diagnostic) is not supported yet
+
+  11 | 
+  12 | console.log(new RestListeners());
+     |             ^~~~~~~~~~~~~~~~~~~
+  13 | 

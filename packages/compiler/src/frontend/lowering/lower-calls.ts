@@ -350,6 +350,7 @@ import {
   emitOverrideAtOrAbove,
   emitterRooted,
   lowerEmitterMethodCall,
+  onOverrideComparable,
 } from "./lower-event-emitter.js";
 import { eventTargetApiMethod, lowerEventTargetMethodCall } from "./lower-event-target.js";
 import {
@@ -16380,6 +16381,19 @@ function lowerEmitterMethodValueCall(
       "call the override, or emit from a class that does not override emit",
     );
   }
+  // An INSTANCE method read selects the function through the HOLDER's
+  // class: `holder.on` is the holder class's override, which Node invokes
+  // with thisArg as `this`. The compiled slot's receiver ABI is the override
+  // class, so a thisArg of another class cannot be passed; reject it based
+  // on the holder. `EventEmitter.prototype.on.call(...)` is an explicit
+  // base selection and registers through the base function below.
+  if (!isPrototype && member === "on" && holder && onOverrideComparable(holder)) {
+    lowerer.noLowering(
+      "an EventEmitter instance's 'on' method value where its class overrides on",
+      call,
+      "call the method on the instance (recv.on(...)), or read it from a class that does not override on",
+    );
+  }
   if (thisInfo) {
     const thisRef = lowerer.lowerExpr(thisArg);
     if (thisRef.type.kind !== "object") return null;
@@ -16388,7 +16402,7 @@ function lowerEmitterMethodValueCall(
       call,
       target,
       thisInfo,
-      { thisRef, cls: thisInfo },
+      { thisRef, cls: thisInfo, baseOn: true },
       args.slice(1),
     );
   }

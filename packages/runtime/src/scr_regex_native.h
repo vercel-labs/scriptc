@@ -1069,67 +1069,60 @@ static bool rn_undo_append(RnStack *dst, const RnUndo *src, int n) {
   return true;
 }
 
-static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int pos,
-                  int start_pc, RnStack *st, int stop, int *stop_pc);
+/* One lookaround body suspended on the interpreter's explicit stack. A body
+ * runs on the same loop with its own backtracking stack, so nesting costs
+ * heap rather than C stack and deeply nested lookarounds cannot overflow it.
+ * A body stops at its LOOKAHEAD_MATCH/NEG_LOOKAHEAD_MATCH instruction; a
+ * match carries its undo records to the outer stack, and a body that runs
+ * out of backtracking states returns to the lookaround that started it. */
+typedef struct RnBody {
+  RnStack *outer;  /* the stack the body returns to */
+  int outer_pc;    /* the continuation after the lookaround */
+  int outer_pos;   /* the position the lookaround started at */
+  bool positive;   /* a positive body keeps its captures on success */
+  RnStack body;
+} RnBody;
 
-/* Run a lookahead body at `pos`. On a positive match the body's captures
- * stay and its undo records move to `outer`; otherwise every write is
- * undone. Sets *next_pc to the instruction after the lookahead. */
-static int rn_lookahead(const ScrReNative *p, int *cap, const uint8_t *s, int len, int pos,
-                        const RnOp *op, bool positive, RnStack *outer, int *next_pc) {
-  RnStack inner;
-  inner.frames = inner.frames_buf;
-  inner.frames_cap = (int)(sizeof inner.frames_buf / sizeof inner.frames_buf[0]);
-  inner.undo = inner.undo_buf;
-  inner.undo_cap = (int)(sizeof inner.undo_buf / sizeof inner.undo_buf[0]);
-  inner.frames_arena = NULL;
-  inner.undo_arena = NULL;
-  inner.record_all = true;
-  inner.nframes = 0;
-  inner.nundo = 0;
-  int body_pc = 0;
-  int rc = rn_run(p, cap, s, len, pos, op->a, &inner,
-                  positive ? RN_LOOKAHEAD_MATCH : RN_NEG_LOOKAHEAD_MATCH, &body_pc);
-  if (rc < 0) {
-    rn_stack_dispose(&inner);
-    return -1;
-  }
-  if (rc == 1 && positive) {
-    bool carried = rn_undo_append(outer, inner.undo, inner.nundo);
-    rn_stack_dispose(&inner);
-    if (!carried) return -1;
-    *next_pc = op->b;
-    return 1;
-  }
-  if (rc == 1) {
-    /* A negative lookahead whose body matched fails, captures unwound. */
-    rn_undo_all(cap, &inner);
-    rn_stack_dispose(&inner);
-    return 0;
-  }
-  /* Positive body failed, or a negative body found no match. */
-  rn_undo_all(cap, &inner);
-  rn_stack_dispose(&inner);
-  *next_pc = op->b;
-  return positive ? 0 : 1;
+static RnBody *rn_body_new(void) {
+  RnBody *b = malloc(sizeof *b);
+  if (b == NULL) return NULL;
+  RnStack *body = &b->body;
+  body->frames = body->frames_buf;
+  body->frames_cap = (int)(sizeof body->frames_buf / sizeof body->frames_buf[0]);
+  body->undo = body->undo_buf;
+  body->undo_cap = (int)(sizeof body->undo_buf / sizeof body->undo_buf[0]);
+  body->frames_arena = NULL;
+  body->undo_arena = NULL;
+  body->record_all = true;
+  body->nframes = 0;
+  body->nundo = 0;
+  return b;
+}
+
+static void rn_body_free(RnBody *b) {
+  if (b == NULL) return;
+  rn_stack_dispose(&b->body);
+  free(b);
 }
 
 /* One anchored attempt at `pos`. Returns 1 on match (cap filled), 0 on
- * failure, -1 on allocation failure. A nested lookahead body stops with 1
- * at the matching RN_LOOKAHEAD_MATCH/RN_NEG_LOOKAHEAD_MATCH and reports
- * that instruction's pc through stop_pc. */
+ * failure, -1 on allocation failure. A lookaround body runs on this same
+ * loop (see RnBody), so the attempt never recurses. */
 static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int pos,
-                  int start_pc, RnStack *st, int stop, int *stop_pc) {
+                  int start_pc, RnStack *st) {
   const RnOp *ops = p->ops;
   int pc = start_pc;
   st->nframes = 0;
   st->nundo = 0;
+  RnBody **bodies = NULL;
+  int nbodies = 0, bodies_cap = 0;
+  int rc = 0;
 #define RN_PUSH_FRAME(k, tpc, tpos, cnt)                                              \
   do {                                                                                \
     if (st->nframes == st->frames_cap &&                                              \
         !rn_grow((void **)&st->frames, &st->frames_cap, sizeof(RnFrame), st->frames_buf, \
                  st->frames_arena, RN_FRAMES_SCRATCH_MAX))                            \
-      return -1;                                                                      \
+      { rc = -1; goto done; }                                                         \
     RnFrame *f_ = &st->frames[st->nframes++];                                         \
     f_->kind = (k);                                                                   \
     f_->pc = (tpc);                                                                   \
@@ -1143,7 +1136,7 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
       if (st->nundo == st->undo_cap &&                                                \
           !rn_grow((void **)&st->undo, &st->undo_cap, sizeof(RnUndo), st->undo_buf,   \
                    st->undo_arena, RN_UNDO_SCRATCH_MAX))                              \
-        return -1;                                                                    \
+        { rc = -1; goto done; }                                                       \
       st->undo[st->nundo].slot = (slot_);                                             \
       st->undo[st->nundo].old = cap[slot_];                                           \
       st->nundo++;                                                                    \
@@ -1240,23 +1233,54 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
         continue;
       }
       case RN_MATCH:
-        return 1;
+        rc = 1;
+        goto done;
       case RN_LOOKAHEAD:
       case RN_NEG_LOOKAHEAD: {
-        int next = 0;
-        int lr = rn_lookahead(p, cap, s, len, pos, op, op->op == RN_LOOKAHEAD, st, &next);
-        if (lr < 0) return -1;
-        if (lr == 0) goto fail;
-        pc = next;
+        RnBody *body = rn_body_new();
+        if (body == NULL) { rc = -1; goto done; }
+        if (nbodies == bodies_cap) {
+          int ncap = bodies_cap == 0 ? 8 : bodies_cap * 2;
+          RnBody **grown = realloc(bodies, (size_t)ncap * sizeof *grown);
+          if (grown == NULL) { rn_body_free(body); rc = -1; goto done; }
+          bodies = grown;
+          bodies_cap = ncap;
+        }
+        body->outer = st;
+        body->outer_pc = op->b;
+        body->outer_pos = pos;
+        body->positive = op->op == RN_LOOKAHEAD;
+        bodies[nbodies++] = body;
+        st = &body->body;
+        pc = op->a;
         continue;
       }
       case RN_LOOKAHEAD_MATCH:
-      case RN_NEG_LOOKAHEAD_MATCH:
-        if (stop == op->op) {
-          *stop_pc = pc;
-          return 1;
+      case RN_NEG_LOOKAHEAD_MATCH: {
+        if (nbodies == 0) goto fail;
+        RnBody *body = bodies[nbodies - 1];
+        if (body->positive != (op->op == RN_LOOKAHEAD_MATCH)) goto fail;
+        nbodies--;
+        if (body->positive) {
+          bool carried = rn_undo_append(body->outer, body->body.undo, body->body.nundo);
+          RnStack *outer = body->outer;
+          int outer_pc = body->outer_pc, outer_pos = body->outer_pos;
+          rn_body_free(body);
+          if (!carried) { rc = -1; goto done; }
+          st = outer;
+          pc = outer_pc;
+          pos = outer_pos;
+          continue;
         }
+        /* A negative body that matched fails the lookaround. */
+        rn_undo_all(cap, &body->body);
+        RnStack *outer = body->outer;
+        int outer_pos = body->outer_pos;
+        rn_body_free(body);
+        st = outer;
+        pos = outer_pos;
         goto fail;
+      }
       case RN_PREV:
         if (pos <= 0) goto fail;
         pos--;
@@ -1344,7 +1368,23 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
     }
   fail:
     for (;;) {
-      if (st->nframes == 0) return 0;
+      if (st->nframes == 0) {
+        if (nbodies == 0) {
+          rc = 0;
+          goto done;
+        }
+        RnBody *body = bodies[--nbodies];
+        rn_undo_all(cap, &body->body);
+        RnStack *outer = body->outer;
+        int outer_pc = body->outer_pc, outer_pos = body->outer_pos;
+        bool positive = body->positive;
+        rn_body_free(body);
+        st = outer;
+        pos = outer_pos;
+        if (positive) goto fail; /* the body failed: the lookaround fails */
+        pc = outer_pc;           /* the negative body found no match */
+        break;
+      }
       RnFrame *f = &st->frames[st->nframes - 1];
       while (st->nundo > f->undo) {
         st->nundo--;
@@ -1377,6 +1417,10 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
       st->nframes--;
     }
   }
+done:
+  while (nbodies > 0) rn_body_free(bodies[--nbodies]);
+  free(bodies);
+  return rc;
 #undef RN_PUSH_FRAME
 #undef RN_SET_CAP
 }
@@ -1464,7 +1508,7 @@ static int scr_re_native_exec(const ScrReNative *p, uint8_t **capture, const uin
     if (!p->sticky && (at = rn_next(p, s, at, len)) < 0) break;
     cap[0] = cap[1] = -1; /* nslots >= 2: the whole-match pair */
     for (int i = 2; i < p->nslots; i++) cap[i] = -1;
-    rc = rn_run(p, cap, s, len, at, 0, &st, 0, NULL);
+    rc = rn_run(p, cap, s, len, at, 0, &st);
     if (rc != 0 || p->sticky) break;
   }
   if (rc == 1) {

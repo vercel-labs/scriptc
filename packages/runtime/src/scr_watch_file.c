@@ -111,7 +111,14 @@ static void scr_watch_file_release_v(void *p) { scr_watch_file_release((ScrWatch
 static ScrStr *scr_watch_file_resolve(ScrStr *path) {
   ScrArr *parts = scr_arr_new(SCR_ELEM_STR, 1);
   scr_arr_push_ref(parts, scr_str_retain(path));
+#ifdef _WIN32
+  // A `C:\…` path is already absolute; the POSIX resolver would put the
+  // working directory in front of it and the poller would stat a path that
+  // does not exist.
+  ScrStr *resolved = scr_path_win32_resolve(parts);
+#else
   ScrStr *resolved = scr_path_resolve(parts);
+#endif
   scr_arr_release(parts);
   return resolved;
 }

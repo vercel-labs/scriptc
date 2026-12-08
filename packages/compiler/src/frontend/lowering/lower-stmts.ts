@@ -8499,22 +8499,35 @@ export function lowerVarDecl(
         loc: locOf(decl),
       };
     }
+    // An OBJECT-LITERAL module binding a `new Proxy(binding, …)` uses as
+    // its target is the Proxy's own property table, not a typed record
+    // capsule. A function target keeps its closure type.
+    let proxyTargetLiteral: ts.ObjectLiteralExpression | null = null;
+    if (declSymbol !== undefined && lowerer.isNativeProxyTargetSymbol(declSymbol)) {
+      let source: ts.Expression = decl.initializer;
+      while (ts.isParenthesizedExpression(source)) source = source.expression;
+      if (ts.isObjectLiteralExpression(source)) proxyTargetLiteral = source;
+    }
+    const proxyTargetGlobal = proxyTargetLiteral !== null;
+    if (proxyTargetGlobal) g.type = DYN;
     const guardedRead = isGuardedRecordRead(lowerer, decl)
       ? lowerAbsenceProbe(lowerer, decl.initializer)
       : null;
     const raw =
       guardedRead ??
-      lowerVariableInitializer(
-        lowerer,
-        decl.initializer,
-        g.type.kind === "dyn" &&
-          (isNativeBuiltinValueInitializer(lowerer, decl.initializer) ||
-            ts.isArrayLiteralExpression(decl.initializer) ||
-            ts.isObjectLiteralExpression(decl.initializer))
-          ? DYN
-          : undefined,
-        g.type,
-      );
+      (proxyTargetLiteral !== null
+        ? lowerDynObjectLiteral(lowerer, proxyTargetLiteral)
+        : lowerVariableInitializer(
+            lowerer,
+            decl.initializer,
+            g.type.kind === "dyn" &&
+              (isNativeBuiltinValueInitializer(lowerer, decl.initializer) ||
+                ts.isArrayLiteralExpression(decl.initializer) ||
+                ts.isObjectLiteralExpression(decl.initializer))
+              ? DYN
+              : undefined,
+            g.type,
+          ));
     // After the initializer lowers, so every type this check maps is one the
     // program's own lowering has already mapped, in its order.
     if (guardedRead === null) refuseStoredLiteralCopy(lowerer, decl);
@@ -8752,6 +8765,18 @@ export function lowerVarDecl(
     }
     if (type.kind === "void") lowerer.badType(decl.name, lowerer.typeOf(decl.name));
     const local = lowerer.declareLocal(decl.name, decl.name.text, type, isLet);
+    if (
+      type.kind === "union" &&
+      lowerer.armTag(type.unionId, UNDEFINED_T) >= 0 &&
+      !isUnitType(lowerer.stripUndefinedArm(type))
+    ) {
+      // The declaration admits undefined beside other arms: reads keep the
+      // stored value (a missing read may fill it) instead of re-tagging it
+      // to a checker-narrowed arm.
+      const root = lowerer.runtimeOptionalRootOf(local);
+      lowerer.runtimeOptionalLocals.add(root);
+      lowerer.runtimeOptionalStorageLocals.add(root);
+    }
     if (earlyRead) noteEarlyReadVar(lowerer, declSymbol, local);
     // tsc's definite-assignment analysis never guards `any` reads, so
     // uninitialized checked-value bindings must hold native undefined.
@@ -8800,10 +8825,29 @@ export function lowerVarDecl(
     while (ts.isParenthesizedExpression(source)) source = source.expression;
     holdsCjsModuleValue = ts.isIdentifier(source) && lowerer.cjsLocalModuleBindingOf(source);
   }
+  // An OBJECT-LITERAL binding a `new Proxy(binding, …)` uses as its target
+  // is the Proxy's own property table: build it as the checked-dynamic
+  // object the traps read and write, not as a typed record capsule. A
+  // function target keeps its closure type (a function is a valid target).
+  let proxyTargetLiteral: ts.ObjectLiteralExpression | null = null;
+  if (
+    declSymbol !== undefined &&
+    decl.initializer !== undefined &&
+    lowerer.isNativeProxyTargetSymbol(declSymbol)
+  ) {
+    let source: ts.Expression = decl.initializer;
+    while (ts.isParenthesizedExpression(source)) source = source.expression;
+    if (ts.isObjectLiteralExpression(source)) proxyTargetLiteral = source;
+  }
+  const proxyTargetBinding = proxyTargetLiteral !== null;
+  let proxyTargetInit: IrExpr | null = null;
+  if (proxyTargetLiteral !== null)
+    proxyTargetInit = lowerDynObjectLiteral(lowerer, proxyTargetLiteral);
   let init: IrExpr;
   try {
     init =
-      holdsCjsModuleValue ||
+      proxyTargetInit ??
+      (holdsCjsModuleValue ||
       expandsObject ||
       (isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
         !decl.type &&
@@ -8826,7 +8870,7 @@ export function lowerVarDecl(
                     ? DYN
                     : undefined,
                 bindingSlot(lowerer, decl),
-              );
+              ));
   } catch (e) {
     if (e instanceof PoisonError) {
       const salvaged = lowerer.mapTypeOf(lowerer.typeOf(decl.name));
@@ -8853,6 +8897,9 @@ export function lowerVarDecl(
     staticImportNamespaceType(lowerer, decl.initializer) ??
     (init.type.kind === "moduleNs" ? init.type : null) ??
     (init.type.kind === "dyn" ? DYN : null);
+  // A Proxy target's storage is the Proxy's own checked-dynamic property
+  // table, whatever the checker infers for the literal.
+  if (proxyTargetBinding) type = DYN;
   // `const made = new V()` where V is a mixin RESULT binding: the checker
   // types the value by the class expression the mixin body returns, but the
   // constructed value is that call site's INSTANTIATION. The binding keeps
@@ -9492,6 +9539,30 @@ export function lowerVarDecl(
         lowerer.jsWidenedBindings.add(declSymbol);
         lowerer.runtimeOptionalBindingTypes.set(declSymbol, DYN);
       }
+    }
+  }
+  // A non-null asserted dictionary read may still hold undefined at run
+  // time (`const value = record[key]!`). An unannotated binding keeps the
+  // read's undefined-bearing union, so `typeof`, string conversion and
+  // arithmetic observe the missing key as Node does; coercing it to the
+  // checker's number would trap on the undefined a lying assertion left.
+  if (
+    decl.type === undefined &&
+    init.type.kind === "union" &&
+    lowerer.armTag(init.type.unionId, UNDEFINED_T) >= 0
+  ) {
+    let asserted: ts.Expression = decl.initializer;
+    while (ts.isParenthesizedExpression(asserted)) asserted = asserted.expression;
+    if (ts.isNonNullExpression(asserted)) {
+      let read: ts.Expression = asserted.expression;
+      while (ts.isParenthesizedExpression(read)) read = read.expression;
+      if (
+        ts.isElementAccessExpression(read) &&
+        lowerer.checker
+          .getIndexInfosOfType(lowerer.typeOf(read.expression))
+          .some((info) => (info.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.String)) !== 0)
+      )
+        settledType = init.type;
     }
   }
   // Slot coercion: `const r: A | B = bValue;` wraps implicitly; width
@@ -11515,12 +11586,19 @@ function lowerCjsExportStatement(
       }
     }
     const sf = ts.getSourceFileOfNode(cjs.expr);
-    let root: IrGlobal | undefined;
-    for (const stmt of sf.statements.nodes) {
-      const whole = cjsExportAssignmentOf(stmt);
-      if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
-      root = lowerer.globalsByDeclNode.get(whole.expr);
+    let table = lowerer.cjsWholeExportTables.get(sf);
+    if (table === undefined) {
+      let found: ts.BinaryExpression | null = null;
+      for (const stmt of sf.statements.nodes) {
+        const whole = cjsExportAssignmentOf(stmt);
+        if (whole?.kind !== "table" || cjsExportDiscardReason(stmt) !== null) continue;
+        found = whole.expr;
+      }
+      table = found;
+      lowerer.cjsWholeExportTables.set(sf, table);
     }
+    let root: IrGlobal | undefined;
+    if (table !== null) root = lowerer.globalsByDeclNode.get(table);
     // A module whose whole export a run-time write chooses (a UMD wrapper, or
     // a bundler's `cond && (module.exports = value)`): `module.exports.md = v`
     // mutates the value that write stored, which the module's checked-dynamic
@@ -12597,13 +12675,28 @@ export function lowerExprStatement(
   if (ts.isBinaryExpression(expr)) {
     const opKind = expr.operatorToken.kind;
     // Statement-position comma (`({} = a, [] = a);`, `i++, j++` in a
-    // for-incrementor): both operands run for effect in source order and
-    // both values are discarded — a block of the two statement
-    // lowerings. Chains associate left, so recursion flattens them.
+    // for-incrementor): every operand runs for effect in source order and
+    // every value is discarded — one ordered block of the operand statement
+    // lowerings. Chains associate left, so the operands are one left spine:
+    // walk it iteratively instead of recursing through `expr.left`, whose
+    // frame per operand overflows on the long chains generated JavaScript
+    // contains. Each operand still lowers through this entry, in source
+    // order, so the other operand lowerings are unchanged.
     if (opKind === ts.SyntaxKind.CommaToken) {
+      const operands: ts.Expression[] = [expr.right];
+      let left: ts.Expression = expr.left;
+      for (;;) {
+        while (ts.isParenthesizedExpression(left)) left = left.expression;
+        if (!ts.isBinaryExpression(left) || left.operatorToken.kind !== ts.SyntaxKind.CommaToken)
+          break;
+        operands.push(left.right);
+        left = left.left;
+      }
+      operands.push(left);
+      operands.reverse();
       return {
         kind: "block",
-        body: [lowerExprStatement(lowerer, expr.left), lowerExprStatement(lowerer, expr.right)],
+        body: operands.map((operand) => lowerExprStatement(lowerer, operand)),
         loc: locOf(expr),
       };
     }

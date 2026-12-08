@@ -2799,6 +2799,27 @@ function registerCjsNamespaceSnapshotGlobals(lowerer: Lowerer, parts: FileParts[
   }
 }
 
+/** The index value's undefined-bearing union for an unannotated binding of a
+ * directly asserted dictionary read (`const value = record[key]!`), or null
+ * for any other declaration. The assertion erases the type, not the value, so
+ * the binding's storage must admit the missing key as Node does. */
+function assertedDictionaryBindingType(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+): IrType | null {
+  if (decl.type !== undefined || decl.initializer === undefined) return null;
+  let asserted: ts.Expression = decl.initializer;
+  while (ts.isParenthesizedExpression(asserted)) asserted = asserted.expression;
+  if (!ts.isNonNullExpression(asserted)) return null;
+  let read: ts.Expression = asserted.expression;
+  while (ts.isParenthesizedExpression(read)) read = read.expression;
+  if (!ts.isElementAccessExpression(read)) return null;
+  const value = lowerer.dynIndexSignatureValueRead(read);
+  if (value === null) return null;
+  const withNull = lowerer.withNullArmOf(value) ?? value;
+  return lowerer.withUndefinedArmOf(withNull) ?? withNull;
+}
+
 export function collectGlobals(
   lowerer: Lowerer,
   sf: ts.SourceFile,
@@ -3635,6 +3656,36 @@ export function collectGlobals(
         if (nameIndex !== retriedIndex) retries = 0;
         const diagsBefore = lowerer.diags.length;
         try {
+          // An OBJECT-LITERAL binding used as a native Proxy's TARGET keeps
+          // the Proxy's own checked-dynamic property table, so its module
+          // slot is registered dynamic from the start (the statement lowering
+          // builds the dyn literal at the declaration).
+          if (
+            ts.isIdentifier(decl.name) &&
+            nameNode === decl.name &&
+            declValue !== undefined &&
+            ts.isObjectLiteralExpression(withoutParenthesesTypeWrappers(declValue))
+          ) {
+            const symbol = lowerer.checker.getSymbolAtLocation(nameNode);
+            if (
+              symbol &&
+              !lowerer.globalsBySymbol.has(symbol) &&
+              lowerer.isNativeProxyTargetSymbol(symbol)
+            ) {
+              const g: IrGlobal = {
+                id: `%g.${tag}${nsPrefix}${nameNode.text}`,
+                name: nameNode.text,
+                type: DYN,
+                mutable: isLet,
+                source: bindingSource(nameNode),
+                ...(!isVarDeclared(decl) ? { tdz: true as const } : {}),
+              };
+              lowerer.globalsBySymbol.set(symbol, g);
+              lowerer.globalsList.push(g);
+              if (isVarDeclared(decl)) noteVarGlobalEntryInit(lowerer, sf, g);
+              continue;
+            }
+          }
           // Checked JavaScript factories can expose inferred callables by
           // destructuring. Keep each exported binding in module storage so
           // separately lowered functions see the initialized value.
@@ -4130,6 +4181,14 @@ export function collectGlobals(
           let type = holdsCjsModuleValue
             ? DYN
             : (handleT ?? factoryType ?? (inferredJsCall ? DYN : lowerer.irTypeOf(nameNode)));
+          // A non-null asserted dictionary read may still hold undefined at
+          // run time (`const value = record[key]!`): an unannotated
+          // module-level binding keeps the index value's undefined arm, so
+          // `typeof`, string conversion and arithmetic observe the missing
+          // key as Node does. A number slot would trap on the undefined the
+          // assertion left.
+          const assertedDictionaryType = assertedDictionaryBindingType(lowerer, decl);
+          if (assertedDictionaryType !== null) type = assertedDictionaryType;
           // `const made = new V()` where V is a mixin RESULT binding: the
           // checker types the value by the class expression the mixin body
           // returns, but the binding holds the call site's INSTANTIATION

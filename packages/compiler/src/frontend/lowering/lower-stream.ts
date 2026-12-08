@@ -718,6 +718,96 @@ function propMutatedSymbols(lowerer: Lowerer): Set<ts.Symbol> {
   return set;
 }
 
+/** Whether some module can read one of the five underscore stream hooks as
+ * an ordinary property: by name (`w._write`) or through a run-time key
+ * (`w[k]`), with a stream-rooted (or checked-dynamic, which could hold one)
+ * receiver. Only then does a reader observe the shadow value, so only then
+ * is an inline option callback lowered a second time as that shadow. Pure
+ * whole-program scan, computed on first ask — the propMutatedSymbols
+ * precedent. */
+function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
+  if (lowerer.streamHookShadowsNeeded !== null) return lowerer.streamHookShadowsNeeded;
+  const hookNames = new Set(STREAM_HOOK_OPTION_KEYS.values());
+  let needed = false;
+  const streamish = (expr: ts.Expression): boolean => {
+    try {
+      const mapped = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      if (mapped === null) return false;
+      if (mapped.kind === "dyn") return true;
+      if (mapped.kind === "object")
+        return streamSidesOf(lowerer, lowerer.classes.get(mapped.className)) !== null;
+      if (mapped.kind === "union") {
+        const def = lowerer.unions.get(mapped.unionId);
+        return (
+          def?.arms.some(
+            (arm) =>
+              arm.kind === "dyn" ||
+              (arm.kind === "object" &&
+                streamSidesOf(lowerer, lowerer.classes.get(arm.className)) !== null),
+          ) ?? false
+        );
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+  // Only a plain `=`, a destructuring target or `delete` consumes the
+  // member without reading its value; a compound assignment, `++` and every
+  // other use read it, and a read is what observes the shadow.
+  const isRead = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.left === node &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    )
+      return false;
+    if (ts.isDeleteExpression(parent)) return false;
+    return true;
+  };
+  const keyOf = (node: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | null => {
+    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    try {
+      return lowerer.foldedStringKeyOf(node.argumentExpression);
+    } catch {
+      return null;
+    }
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    const walk = (node: ts.Node): void => {
+      if (needed) return;
+      if (
+        (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+        isRead(node)
+      ) {
+        const key = keyOf(node);
+        if ((key === null || hookNames.has(key)) && streamish(node.expression)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isBindingElement(node)) {
+        // `const { _write } = stream` reads the member too, without a
+        // member-access node; the receiver's type is not worth resolving —
+        // a binding named a hook is rare enough to count conservatively.
+        const name = node.propertyName ?? node.name;
+        if (
+          (ts.isIdentifier(name) || ts.isStringLiteral(name)) &&
+          hookNames.has(name.text)
+        ) {
+          needed = true;
+          return;
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(sf);
+  }
+  lowerer.streamHookShadowsNeeded = needed;
+  return needed;
+}
+
 /** Follows a non-literal options argument to its compile-time object
  * literal: a chain of const-declared, initialized variables ending at an
  * object literal (`const opts = { read() {} }; new Readable(opts)`).
@@ -1217,10 +1307,17 @@ function parseStreamOptions(
           name,
           lowerStreamCallback(lowerer, name, fnNode, thisType, tuple, writesValues),
         );
-        if (STREAM_HOOK_OPTION_KEYS.has(name)) {
+        if (
+          STREAM_HOOK_OPTION_KEYS.has(name) &&
+          programReadsStreamHooksDynamically(lowerer)
+        ) {
           // The method is an own function value in Node. Lower it once more
           // as an ordinary function (its call-site receiver is `this`) for
           // the read; the machinery keeps the stream-bound callback above.
+          // Nothing can observe that value unless some module reads the
+          // hook, and lowering it unconditionally charged every nested
+          // stream-constructor body twice per level (exponential frontend
+          // work): the whole-program read scan decides.
           const value = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
           const local = lowerer.declareHiddenLocal("%hookShadow", DYN);
           out.valueDecls.push({ kind: "varDecl", localId: local.id, init: value, loc });

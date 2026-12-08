@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { API } from "typescript/sync";
 import { serverFS } from "typescript/fs";
 import { Ts7RpcClient } from "./rpc-client.js";
@@ -17,6 +17,7 @@ import { Ts7Session, Ts7SessionProject, Ts7SessionSnapshot } from "./session.js"
 import { AstNode } from "./ast-node.js";
 import { ts7Diagnostic } from "./diagnostic.js";
 import { getTextOfNode } from "./node-functions.js";
+import { hostTscTsExecutable } from "./checker-backend.js";
 
 const tempRoot = process.platform === "win32" ? tmpdir() : "/tmp";
 const protocolPath = (path: string) => path.replaceAll("\\", "/");
@@ -52,6 +53,49 @@ function transport(
 function connect(server: Ts7TestServer, cwd: string, fs: Ts7FileSystem = fallback, timing = false) {
   return new Ts7Session(transport(server, cwd, fs, timing), timing);
 }
+
+test("native diagnostic replies stay small for long source lines", () => {
+  const dir = mkdtempSync(join(tempRoot, "scriptc-diagnostic-context-"));
+  vi.stubEnv("SCRIPTC_CHECKER", "tsc-ts");
+  try {
+    const file = protocolPath(join(dir, "main.ts"));
+    const config = protocolPath(join(dir, "tsconfig.json"));
+    writeFileSync(file, `export const answer: number = "wrong"; /*${"x".repeat(16_384)}*/\n`);
+    writeFileSync(
+      config,
+      JSON.stringify({
+        compilerOptions: { strict: true, target: "esnext", types: [] },
+        files: [file],
+      }),
+    );
+    const server = { name: "tsc-ts", executable: hostTscTsExecutable(), ts71: true };
+    const session = connect(server, dir, fallback, true);
+    try {
+      const project = session.updateSnapshot({ openProjects: [config] }).getProject(config)!;
+      expect(project.program.getSemanticDiagnostics(file)).toMatchObject([
+        {
+          fileName: file,
+          pos: 13,
+          end: 19,
+          code: 2322,
+          text: "Type 'string' is not assignable to type 'number'.",
+        },
+      ]);
+      const reply = session
+        .getTimingInfo()
+        .recentRequests.find(({ method }) => method === "getSemanticDiagnostics");
+      expect(reply).toBeDefined();
+      // The error is small even when its source line is large. Formatting
+      // context must not multiply a bundled line by its diagnostics.
+      expect(reply!.bytesReceived).toBeLessThan(4_096);
+    } finally {
+      session.close();
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 for (const server of ts7TestServers())
   test(`owned snapshots preserve SDK options, diagnostics, metadata and default-project lookup (${server.name})`, () => {

@@ -27,7 +27,7 @@
   },
   "devDependencies": {
     "@scriptc/compiler": "workspace:*",
-    "tsc-ts": "0.1.3"
+    "tsc-ts": "0.2.0"
   },
   "optionalDependencies": {
     "@scriptc/cli-darwin-arm64": "workspace:*",

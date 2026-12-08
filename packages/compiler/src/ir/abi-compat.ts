@@ -31,12 +31,18 @@ export interface IrAbiCompatRange {
   readonly capabilityMinAbi: Readonly<Partial<Record<IrCapability, number>>>;
 }
 
-/** IR version 17 targets the runtime ABI this compiler emits against. A new
+/** IR version 18 targets the runtime ABI this compiler emits against. A new
  * IR version adds a row here; bumping RUNTIME_ABI_VERSION without widening
  * the rows that support it fails abi-compat.test.ts. */
 export const IR_ABI_COMPAT_TABLE: readonly IrAbiCompatRange[] = [
   {
     irVersion: 17,
+    minAbi: 54,
+    maxAbi: 54,
+    capabilityMinAbi: {},
+  },
+  {
+    irVersion: 18,
     minAbi: 54,
     maxAbi: 54,
     capabilityMinAbi: {},

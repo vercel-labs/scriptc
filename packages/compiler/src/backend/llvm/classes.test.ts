@@ -39,7 +39,7 @@ const loc = { file: "class-membership.ts", start: 0, end: 1 };
 test("leaf layouts keep direct teardown while recursive layouts share the depth budget", () => {
   const linked = { kind: "object" as const, className: "Linked" };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -85,7 +85,7 @@ test("leaf layouts keep direct teardown while recursive layouts share the depth 
 test("teardowns of types with children of their own type free their blocks as one segment", () => {
   const linked = { kind: "object" as const, className: "Linked" };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -149,7 +149,7 @@ test("releases split into an inlinable fast path and an out-of-line remainder", 
   // An array of the class itself makes the hierarchy cycle-capable.
   const kids = { kind: "array" as const, elem: { kind: "object" as const, className: "Node" } };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -186,7 +186,7 @@ test("ProgramLifetime hierarchies are never freed and take no reference counts",
   const kids = { kind: "array" as const, elem: { kind: "object" as const, className: "Node" } };
   const owners = { kind: "array" as const, elem: { kind: "object" as const, className: "Owner" } };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -240,7 +240,7 @@ test("arrays of ProgramLifetime instances tell the runtime their teardown releas
   const kids = { kind: "array" as const, elem: { kind: "object" as const, className: "Node" } };
   const owners = { kind: "array" as const, elem: { kind: "object" as const, className: "Owner" } };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -276,7 +276,7 @@ test("arrays of ProgramLifetime instances tell the runtime their teardown releas
 test("classes whose trace visits nothing start acyclic in a traced hierarchy", () => {
   const mapper = { kind: "object" as const, className: "Mapper" };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -314,7 +314,7 @@ test("classes whose trace visits nothing start acyclic in a traced hierarchy", (
 test("types traced only as weak-collection keys are emitted without cycle-capable children", () => {
   const key = { kind: "record" as const, shapeId: "key" };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -392,7 +392,7 @@ test("ProgramLifetime classes pack their fields after a 32-bit header", () => {
     { name: "weight", type: F64 },
   ];
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -427,7 +427,7 @@ test("references between ProgramLifetime instances are 32-bit indexes into their
   const root = { localId: "root", name: "root", type: leaf };
   const nodeFields = [{ name: "parent", type: node }];
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -546,7 +546,7 @@ test("a compact field holding an array requires the allocator's window", () => {
   const node = { kind: "object" as const, className: "Node" };
   const items = { kind: "array" as const, elem: STRING };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -603,7 +603,7 @@ test("arrays of ProgramLifetime instances keep 32-bit references in 4-byte slots
     loc,
   });
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -680,7 +680,7 @@ test("arrays of ProgramLifetime instances keep 32-bit references in 4-byte slots
 test("a recycled block is cleared from the end of a ProgramLifetime instance's 32-bit header", () => {
   const BOOL = { kind: "bool" as const };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -722,7 +722,7 @@ test("published ProgramLifetime instances use the published mark every other obj
   const leaf = { kind: "object" as const, className: "Leaf" };
   const root = { localId: "root", name: "root", type: node };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -822,7 +822,7 @@ function graph() {
     { name: "FlippedString", base: "PairString", genericOf: "Flipped" },
   ];
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [],
@@ -856,7 +856,7 @@ test.each(["i32", "i64"])(
     expect(helper).toContain("label %ordinary");
     expect(helper).toContain("or i1");
     const ordinary: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: loc.file,
       entry: "main",
       functions: [],
@@ -871,7 +871,7 @@ test.each(["i32", "i64"])(
 
 test("unconstructed narrowing layouts may omit abstract slots while live classes require implementations", () => {
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -906,7 +906,7 @@ test("unconstructed narrowing layouts may omit abstract slots while live classes
 test("the young-in nursery flag adds the nursery entry to traced constructors only", () => {
   const linked = { kind: "object" as const, className: "Linked" };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
@@ -974,7 +974,7 @@ function graphOf(
   defs: { name: string; base?: string; genericOf?: string }[],
 ): Map<string, LlClassMeta> {
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],

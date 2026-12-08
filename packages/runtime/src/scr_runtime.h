@@ -35,6 +35,7 @@
 #include "scr_ieee754.h"
 #include "scr_regex.h"
 #include "scr_map.h"
+#include "scr_umap.h"
 #include "scr_closure.h"
 #include "scr_ffi.h"
 #include "scr_union.h"

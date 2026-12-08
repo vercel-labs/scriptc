@@ -1082,7 +1082,7 @@ function grantString(lowerer: Lowerer): string | null {
  * that no body boxes a value in adds no child wrapper either. */
 function functionsUseChildProcess(functions: IrFunction[]): boolean {
   return moduleUsesChildProcess({
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: "",
     functions,
     entry: ENTRY_NAME,

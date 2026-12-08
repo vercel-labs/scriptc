@@ -177,7 +177,7 @@ function symbolsOf(path: string): Symbols {
 const loc = { file: "fact.ts", start: 0, end: 1 };
 function moduleOf(body: IrModule["functions"][number]["body"], localType?: IrType): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "%main",
     functions: [

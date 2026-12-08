@@ -102,6 +102,7 @@ import {
 import type { ConstructorReturnPlan } from "./constructor-returns.js";
 import { internTableType, lowerInternTableCall, lowerInternTableNew } from "./intern-tables.js";
 import { lowerThreadSlotsCall, lowerThreadSlotsNew, threadSlotsType } from "./thread-slots.js";
+import { lowerUnorderedMapNew } from "./unordered-maps.js";
 import { lowerParallelCall } from "./parallel-loops.js";
 import { isExperimentalDeclarationFile } from "../experimental-import.js";
 import {
@@ -1306,6 +1307,9 @@ export interface LowerResult {
   /** The program's written contract types (@scriptc/types), keyed by the
    * source locations the IR carries; absent when it writes none. */
   contracts?: ContractAnnotations;
+  /** The program maps an UnorderedMap type, so the contract pass must run
+   * for its key proofs (SC7011) even without written annotations. */
+  unorderedMaps?: boolean;
   /** JS statements whose compile fences DEFERRED to runtime (runtimeFence
    * statements in the module) — off the build, on the coverage report. */
   runtimeFences: ScrDiagnostic[];
@@ -2729,7 +2733,12 @@ function lowerToIrWithIslands(
       module: null,
       diagnostics: [...result.diagnostics, ...contracts.diagnostics],
     };
-  else if (contracts.count > 0) result = { ...result, contracts };
+  else if (contracts.count > 0 || resultLowerer.usesUnorderedMaps)
+    result = {
+      ...result,
+      contracts,
+      ...(resultLowerer.usesUnorderedMaps ? { unorderedMaps: true } : {}),
+    };
   const discoverModules = (
     onModule?: (sha256: string, bytes: Uint8Array) => void,
   ): WasmModuleReport[] =>
@@ -6205,6 +6214,10 @@ export class Lowerer {
   readonly sharedInitFlags = new Map<ts.VariableDeclaration, string[]>();
   /** Per-directory answers of experimental-import.ts's declaration-file test. */
   readonly experimentalFiles = new Map<string, boolean>();
+  /** Whether the program maps an UnorderedMap type: its key proofs (SC7011)
+   * run in the contract pass even when the program writes no contract
+   * annotations. */
+  usesUnorderedMaps = false;
   /** Interned LifetimeRegion.run helpers, by callback type key. */
   readonly regionRunHelpers = new Map<string, string>();
   /** Interned InternTable helpers, by member and type keys (intern-tables.ts). */
@@ -8786,6 +8799,14 @@ export class Lowerer {
         isExperimentalDeclarationFile(ts.getSourceFileOfNode(decl), this.experimentalFiles)
           ? threadSlotsType(this)
           : null,
+      unorderedMapClass: (decl) => {
+        const experimental = isExperimentalDeclarationFile(
+          ts.getSourceFileOfNode(decl),
+          this.experimentalFiles,
+        );
+        if (experimental) this.usesUnorderedMaps = true;
+        return experimental;
+      },
       moduleNamespaceId: (type) => this.moduleNamespaceIdOfType(type),
     };
     // Modules reachable only through literal import() joined
@@ -17150,7 +17171,7 @@ export class Lowerer {
       this.diags.length > 0
         ? null
         : {
-            irVersion: 17,
+            irVersion: 18,
             sourceFile: this.entry.fileName,
             functions,
             classes: artifacts.classes,
@@ -21392,6 +21413,21 @@ export class Lowerer {
       return { kind: "promiseVoidWiden", value: expr, type: expected, loc: expr.loc };
     }
     if (expected.kind === "dyn" && expr.type.kind !== "dyn") {
+      // An UnorderedMap has no checked-dynamic form: its storage is not a
+      // ScrMap and its entries have no order to copy. Escape (an `unknown`
+      // slot, an any-typed call, publish) is refused rather than copying it
+      // as an ordered Map.
+      if (expr.type.kind === "map" && expr.type.unordered === true) {
+        this.pushDiag(
+          unsupportedDiag(
+            "SC1090",
+            expr.loc,
+            "an UnorderedMap as a checked-dynamic value",
+            "keep the map in typed code; it cannot be copied to unknown",
+          ),
+        );
+        throw new PoisonError();
+      }
       // A function whose result is a `Promise<module namespace>`
       // (`() => import("./chunk.mjs")` passed into untyped code): the
       // boxed thunk has no dynamic form for a namespace, so an interned
@@ -27315,6 +27351,7 @@ export class Lowerer {
       lowerLifetimeRegionNew(this, expr) ??
       lowerInternTableNew(this, expr) ??
       lowerThreadSlotsNew(this, expr) ??
+      lowerUnorderedMapNew(this, expr) ??
       lowerAbortControllerNew(this, expr) ??
       lowerAbortSignalNew(this, expr) ??
       lowerDisposableStackNew(this, expr) ??

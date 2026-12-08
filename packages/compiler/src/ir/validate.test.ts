@@ -327,7 +327,7 @@ function numericReadModule(overrides: Partial<IrExpr & { kind: "arrIntrinsic" }>
     ...overrides,
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -411,7 +411,7 @@ test.each(["sortPrimitive", "toSortedPrimitive"] as const)(
 
 function expressionModule(expr: IrExpr, unions: IrUnionDef[]): IrModule {
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     unions,
@@ -1324,7 +1324,7 @@ test.each([
 function tdzModule(mutable = true): IrModule {
   const value: IrExpr = { kind: "numLit", value: 0, type: F64, loc };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -1617,7 +1617,7 @@ test("TDZ locals require a shared box", () => {
 
 function discriminatedModule(): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], locals: [], returnType: VOID, body: [], loc }],
@@ -2148,7 +2148,7 @@ test("a caught-typed global records a module error only from a catch binding", (
   const caught: IrType = { kind: "caught" };
   const errorId = "%g.e.%loaded%error";
   const module = (value: IrExpr): IrModule => ({
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     unions: [],
@@ -2189,7 +2189,7 @@ test("a record arm without the literal key answers undefined in unionKeyGet", ()
   const uS: IrType = { kind: "union", unionId: "uS" };
   const rA: IrType = { kind: "record", shapeId: "rA" };
   const module = (answer: IrType): IrModule => ({
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [

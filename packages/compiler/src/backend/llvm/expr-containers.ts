@@ -1277,6 +1277,7 @@ export function emitArrIntrinsic(
 export function borrowableMapGet(host: LlvmEmitterContext, e: IrExpr): boolean {
   if (e.kind !== "mapIntrinsic" || e.method !== "get" || e.args.length !== 1) return false;
   if (!borrowsMapReadInputs(e) || e.receiver.type.kind !== "map") return false;
+  if (e.receiver.type.unordered === true) return false;
   const { key, value } = e.receiver.type;
   if (!isRefCounted(value) || value.kind === "union" || key.kind === "union") return false;
   if (e.type.kind !== "union" || !host.nullableUnions.has(e.type.unionId)) return false;
@@ -1300,6 +1301,7 @@ export function emitBorrowedMapGet(
   if (arg.kind === "varRef" && host.splitSpans.get(arg.localId) !== undefined) return null;
   const B = host.B;
   const mapType = e.receiver.type as IrType & { kind: "map" };
+  if (mapType.unordered === true) return null;
   const r = host.emitStableReceiver(e.receiver, e.args);
   const k = emitMapLookupKey(host, e.args[0]!, true);
   const numberKey = inlineNumberKey(k);
@@ -1414,7 +1416,20 @@ function collectionOps(host: LlvmEmitterContext, key: IrType, value: IrType): st
 
 /** The call that constructs empty storage for a Map or Set with these key
  * and value types (a Set's value type is f64). */
-function collectionNewCall(host: LlvmEmitterContext, key: IrType, value: IrType): string {
+function collectionNewCall(
+  host: LlvmEmitterContext,
+  key: IrType,
+  value: IrType,
+  unordered = false,
+): string {
+  // The flat integer-keyed table (scr_umap): no key representation and no
+  // insertion-ordered entries, so only the value kind and its adapters are
+  // passed.
+  if (unordered) {
+    host.declare(`declare ptr @scr_umap_new(i32, ptr)`);
+    const valKind = mapValKindNum(value);
+    return `call ptr @scr_umap_new(i32 ${valKind}, ptr ${collectionOps(host, key, value)})`;
+  }
   const arms = key.kind === "union" ? host.unionsById.get(key.unionId)?.arms : undefined;
   // SCR_MAP_KEY_REF (2): a union key with a pointer representation is that
   // pointer (boxedUnionIds). SCR_MAP_KEY_STR (1): a string-key union's keys
@@ -1440,6 +1455,8 @@ export function checkedCollectionNewCall(
 ): string | null {
   const key = t.kind === "map" ? t.key : t.elem;
   const value: IrType = t.kind === "map" ? t.value : { kind: "f64" };
+  // A checked-dynamic value has no form that rebuilds scr_umap storage.
+  if (t.kind === "map" && t.unordered === true) return null;
   if (compactMapValues(host, key, value)) return null;
   return collectionNewCall(host, key, value);
 }
@@ -1542,10 +1559,15 @@ function emitStringKeyValuesInto(
 }
 
 /** Construct matching key/value storage once for Maps and Sets. */
-function newCollection(host: LlvmEmitterContext, key: IrType, value: IrType): string {
+function newCollection(
+  host: LlvmEmitterContext,
+  key: IrType,
+  value: IrType,
+  unordered = false,
+): string {
   const B = host.B;
   const m = B.tmp();
-  B.line(`${m} = ${collectionNewCall(host, key, value)}`);
+  B.line(`${m} = ${collectionNewCall(host, key, value, unordered)}`);
   return m;
 }
 
@@ -1554,7 +1576,7 @@ export function emitMapNew(host: LlvmEmitterContext, e: IrExpr & { kind: "mapNew
     throw new InternalCompilerError("llvm emitter bug: mapNew of non-map type");
   const value = e.type.value;
   const kAcc = collectionKeyAccess(host.shapeHost, e.type.key);
-  const m = newCollection(host, e.type.key, value);
+  const m = newCollection(host, e.type.key, value, e.type.unordered === true);
   const out = host.own({ name: m, type: e.type });
   // Seeded construction: set() each pair in source order — a repeated
   // key overwrites (the runtime releases the old value).
@@ -1618,6 +1640,11 @@ export function emitMapLikeIntrinsic(
   // operands, which each method evaluates itself).
   if (MUTATING_COLLECTION_METHODS.has(method))
     host.emitPublishedCollectionGuard(r.name, receiverType);
+  // The flat integer-keyed table (scr_umap): get/set/has/delete/clear/size
+  // only. The frontend refuses iteration, order-observing members and
+  // checked-dynamic escapes, so no ScrMap-layout path below may see one.
+  if (receiverType.kind === "map" && receiverType.unordered === true)
+    return emitUnorderedMapIntrinsic(host, e, r.name, receiverType);
   if (method === "clone" || method === "keySet") {
     const keysOnly = method === "keySet" || receiverType.kind === "set";
     const checked =
@@ -2028,6 +2055,203 @@ export function emitMapLikeIntrinsic(
       throw new InternalCompilerError("unreachable");
     }
   }
+}
+
+/** The int64 key operand of an UnorderedMap operation. The contract pass
+ * (SC7011) proves every key an exact integer; the same range analysis here
+ * recovers the integer view, so a proven int32 is sign-extended rather than
+ * converted from the double. A key without a proof is a compiler bug (the
+ * contract would have refused the program). */
+function unorderedMapKey(host: LlvmEmitterContext, value: LlValue, expr: IrExpr): string {
+  const exact = exactInteger(host, value, expr);
+  if (exact === null)
+    throw new InternalCompilerError(
+      "llvm emitter bug: UnorderedMap key without an exact-integer proof",
+    );
+  if (exact.type === "i32") {
+    const wide = host.B.tmp();
+    // A uint32 view holds the value's nonzero bits; int32 views are signed.
+    host.B.line(`${wide} = ${exact.signed ? "sext" : "zext"} i32 ${exact.name} to i64`);
+    return wide;
+  }
+  return exact.name;
+}
+
+/** An UnorderedMap operation (scr_umap.c): the flat table's lookup, write,
+ * size and clear. Results keep the Map ABI — a scalar rides an out-param
+ * behind a found flag, a reference comes back +1, and a miss is the
+ * interned undefined arm of the result union. */
+function emitUnorderedMapIntrinsic(
+  host: LlvmEmitterContext,
+  e: Extract<IrExpr, { kind: "mapIntrinsic" | "setIntrinsic" }>,
+  receiver: string,
+  mapType: IrType & { kind: "map" },
+): LlValue {
+  if (e.kind !== "mapIntrinsic")
+    throw new InternalCompilerError("llvm emitter bug: setIntrinsic on an UnorderedMap");
+  const B = host.B;
+  const method = e.method;
+  const value = mapType.value;
+  const borrowInputs = borrowsMapReadInputs(e);
+  if (method === "size") {
+    host.declare(`declare double @scr_umap_size(ptr)`);
+    const t = B.tmp();
+    B.line(`${t} = call double @scr_umap_size(ptr ${receiver})`);
+    return { name: t, type: e.type };
+  }
+  if (method === "clear") {
+    host.declare(`declare void @scr_umap_clear(ptr)`);
+    B.line(`call void @scr_umap_clear(ptr ${receiver})`);
+    return { name: "", type: e.type };
+  }
+  if (method === "get") {
+    const keyValue = borrowInputs ? host.emitReadReceiver(e.args[0]!) : host.emitExpr(e.args[0]!);
+    const key = unorderedMapKey(host, keyValue, e.args[0]!);
+    if (value.kind === "dyn") {
+      host.declare(`declare ptr @scr_umap_get_ref(ptr, i64)`);
+      host.declare(`declare ptr @scr_dyn_undefined()`);
+      const raw = B.tmp();
+      const absent = B.tmp();
+      const isnull = B.tmp();
+      const result = B.tmp();
+      B.line(`${raw} = call ptr @scr_umap_get_ref(ptr ${receiver}, i64 ${key})`);
+      B.line(`${absent} = call ptr @scr_dyn_undefined()`);
+      B.line(`${isnull} = icmp eq ptr ${raw}, null`);
+      B.line(`${result} = select i1 ${isnull}, ptr ${absent}, ptr ${raw}`);
+      return host.own({ name: result, type: e.type });
+    }
+    if (e.type.kind !== "union")
+      throw new InternalCompilerError("llvm emitter bug: map get result is not a union");
+    const def = host.unionsById.get(e.type.unionId);
+    const undefTag = undefinedArmTag(e.type, host.unionsById);
+    if (!def || undefTag < 0)
+      throw new InternalCompilerError("llvm emitter bug: map get union lacks its undefined arm");
+    const absent = host.unitInstanceRef(e.type.unionId, undefTag);
+    // A nullable `C | null` value widens into `C | null | undefined`: NULL
+    // is the stored null, so presence decides the undefined arm.
+    if (
+      value.kind === "union" &&
+      (host.nullableUnions.has(value.unionId) || host.nullableUnions.has(e.type.unionId)) &&
+      !typeEquals(value, e.type)
+    ) {
+      host.declare(`declare zeroext i1 @scr_umap_has(ptr, i64)`);
+      host.declare(`declare ptr @scr_umap_get_ref(ptr, i64)`);
+      const has = B.tmp();
+      B.line(`${has} = call zeroext i1 @scr_umap_has(ptr ${receiver}, i64 ${key})`);
+      const slot = B.slot();
+      B.entryAllocas.push(`${slot} = alloca ptr`);
+      const lp = B.newLabel("umgn.p");
+      const la = B.newLabel("umgn.a");
+      const lj = B.newLabel("umgn.j");
+      B.condBr(has, lp, la);
+      B.startBlock(lp);
+      const raw = B.tmp();
+      B.line(`${raw} = call ptr @scr_umap_get_ref(ptr ${receiver}, i64 ${key})`);
+      const widened = emitUnionWiden(host, raw, value.unionId, e.type.unionId, true);
+      B.line(`store ptr ${widened}, ptr ${slot}`);
+      B.br(lj);
+      B.startBlock(la);
+      B.line(`store ptr ${absent}, ptr ${slot}`);
+      B.br(lj);
+      B.startBlock(lj);
+      const t = B.tmp();
+      B.line(`${t} = load ptr, ptr ${slot}`);
+      return host.own({ name: t, type: e.type });
+    }
+    if (value.kind === "union") {
+      const isnull = B.tmp();
+      const t = B.tmp();
+      host.declare(`declare ptr @scr_umap_get_ref(ptr, i64)`);
+      const raw = B.tmp();
+      B.line(`${raw} = call ptr @scr_umap_get_ref(ptr ${receiver}, i64 ${key})`);
+      B.line(`${isnull} = icmp eq ptr ${raw}, null`);
+      B.line(`${t} = select i1 ${isnull}, ptr ${absent}, ptr ${raw}`);
+      return host.own({ name: t, type: e.type });
+    }
+    const valueTag = def.arms.findIndex((a) => typeEquals(a, value));
+    if (valueTag < 0)
+      throw new InternalCompilerError("llvm emitter bug: map get union lacks its value arm");
+    if (value.kind === "f64" || value.kind === "bool") {
+      const outTy = value.kind === "f64" ? "double" : "i8";
+      const outSlot = B.slot();
+      B.entryAllocas.push(`${outSlot} = alloca ${outTy}`);
+      B.line(`store ${outTy} ${value.kind === "f64" ? f64Lit(0) : "0"}, ptr ${outSlot}`);
+      host.declare(
+        `declare zeroext i1 @scr_umap_get_${value.kind === "f64" ? "f64" : "bool"}(ptr, i64, ptr)`,
+      );
+      const found = B.tmp();
+      B.line(
+        `${found} = call zeroext i1 @scr_umap_get_${value.kind === "f64" ? "f64" : "bool"}(ptr ${receiver}, i64 ${key}, ptr ${outSlot})`,
+      );
+      const slot = B.slot();
+      B.entryAllocas.push(`${slot} = alloca ptr`);
+      const lp = B.newLabel("umg.p");
+      const la = B.newLabel("umg.a");
+      const lj = B.newLabel("umg.j");
+      B.condBr(found, lp, la);
+      B.startBlock(lp);
+      const rawOut = B.tmp();
+      B.line(`${rawOut} = load ${outTy}, ptr ${outSlot}`);
+      const hit =
+        value.kind === "bool"
+          ? (() => {
+              const hit = B.tmp();
+              B.line(`${hit} = trunc i8 ${rawOut} to i1`);
+              return hit;
+            })()
+          : rawOut;
+      B.line(
+        `store ptr ${host.unionNewOwned(e.type.unionId, valueTag, { name: hit, type: value })}, ptr ${slot}`,
+      );
+      B.br(lj);
+      B.startBlock(la);
+      B.line(`store ptr ${absent}, ptr ${slot}`);
+      B.br(lj);
+      B.startBlock(lj);
+      const t = B.tmp();
+      B.line(`${t} = load ptr, ptr ${slot}`);
+      return host.own({ name: t, type: e.type });
+    }
+    if (isRefCounted(value)) {
+      host.declare(`declare ptr @scr_umap_get_ref(ptr, i64)`);
+      const raw = B.tmp();
+      B.line(`${raw} = call ptr @scr_umap_get_ref(ptr ${receiver}, i64 ${key})`);
+      return host.wrapNullable(raw, raw, value, valueTag, e.type, undefTag);
+    }
+    throw new InternalCompilerError("llvm emitter bug: unsupported UnorderedMap value type");
+  }
+  if (method === "set") {
+    const k = emitBorrowedInput(host, e.args[0]!);
+    const key = unorderedMapKey(host, k, e.args[0]!);
+    const v = host.emitExpr(e.args[1]!);
+    const vAcc = elemAccess(value);
+    if (vAcc === "ref") host.toHeap(v);
+    const vTy = vAcc === "f64" ? "double" : vAcc === "bool" ? "i1" : "ptr";
+    host.declare(
+      `declare void @scr_umap_set_${vAcc}(ptr, i64, ${vAcc === "bool" ? "i1 zeroext" : vTy})`,
+    );
+    B.line(`call void @scr_umap_set_${vAcc}(ptr ${receiver}, i64 ${key}, ${vTy} ${v.name})`);
+    return { name: "", type: e.type };
+  }
+  if (method === "has") {
+    const keyValue = borrowInputs ? host.emitReadReceiver(e.args[0]!) : host.emitExpr(e.args[0]!);
+    const key = unorderedMapKey(host, keyValue, e.args[0]!);
+    host.declare(`declare zeroext i1 @scr_umap_has(ptr, i64)`);
+    const t = B.tmp();
+    B.line(`${t} = call zeroext i1 @scr_umap_has(ptr ${receiver}, i64 ${key})`);
+    return { name: t, type: e.type };
+  }
+  if (method === "delete") {
+    const k = emitBorrowedInput(host, e.args[0]!);
+    const key = unorderedMapKey(host, k, e.args[0]!);
+    host.declare(`declare zeroext i1 @scr_umap_delete(ptr, i64)`);
+    const t = B.tmp();
+    B.line(`${t} = call zeroext i1 @scr_umap_delete(ptr ${receiver}, i64 ${key})`);
+    return { name: t, type: e.type };
+  }
+  throw new InternalCompilerError(
+    `llvm emitter bug: ${method} on an UnorderedMap (the frontend refuses it)`,
+  );
 }
 
 export function emitSetNew(host: LlvmEmitterContext, e: IrExpr & { kind: "setNew" }): LlValue {

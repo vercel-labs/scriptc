@@ -124,7 +124,7 @@ test("a libCall whose name has no signature does not pass IR validation", () => 
   const loc = { file: "unknown-builtin.ts", start: 0, end: 0 };
   const call = { kind: "libCall", fn: "child.propsInstall", args: [], type: VOID, loc };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     unions: [],

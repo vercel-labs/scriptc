@@ -42,6 +42,7 @@ import {
   iterableArmsElem,
   isUnitType,
   mapOf,
+  unorderedMapOf,
   NULL_T,
   PROCSTREAM_T,
   RUNTIME_EMITTER_CLASS,
@@ -2526,6 +2527,9 @@ export interface TypeMapperCtx {
   /** The ThreadSlots instance type (@scriptc/experimental), when `decl` is
    * that package's class declaration (lowering/thread-slots.ts). */
   threadSlotsClass?: (decl: ts.ClassDeclaration) => IrType | null;
+  /** Whether `decl` is UnorderedMap, the @scriptc/experimental map over
+   * scr_umap's flat integer-keyed table (lowering/unordered-maps.ts). */
+  unorderedMapClass?: (decl: ts.ClassDeclaration) => boolean;
 }
 /** A generator type's normalized value channels (Generator<T, TReturn,
  * TNext> and the IteratorResult alias share this):
@@ -4718,6 +4722,28 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         return { kind: "union", unionId: unions.intern(arms) };
       }
       return hasStr ? STRING : F64;
+    }
+  }
+  // @scriptc/experimental's UnorderedMap<K extends number, V>: the map IR
+  // type with scr_umap's flat storage. The key domain is exactly number
+  // (an unproven key expression is refused later with SC7011) and the value
+  // must be a supported Map value. Provenance-checked by the package's
+  // declaration file.
+  {
+    const classSym = widened.getSymbol();
+    if (classSym !== undefined && ts.symbolNameOf(classSym) === "UnorderedMap") {
+      const decl = classSym.declarations.find((d) => ts.isClassDeclaration(d));
+      if (decl !== undefined && ctx.unorderedMapClass?.(decl as ts.ClassDeclaration)) {
+        const args = widened.isTypeReference()
+          ? checker.getTypeArguments(widened as ts.TypeReference)
+          : [];
+        if (args.length !== 2) return null;
+        const key = (args[0]!.flags & ts.TypeFlags.Any) !== 0 ? DYN : mapType(args[0]!, ctx);
+        if (!key || key.kind !== "f64") return null;
+        const value = (args[1]!.flags & ts.TypeFlags.Any) !== 0 ? DYN : mapType(args[1]!, ctx);
+        if (!value || !isSupportedMapValue(value)) return null;
+        return unorderedMapOf(key, value);
+      }
     }
   }
   // @scriptc/experimental's LifetimeRegion, InternTable and ThreadSlots:

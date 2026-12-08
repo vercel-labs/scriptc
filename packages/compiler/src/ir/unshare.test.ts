@@ -57,7 +57,7 @@ function sharedRead(): { mod: IrModule; read: IrExpr } {
     },
   ];
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [

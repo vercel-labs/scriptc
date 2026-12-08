@@ -129,7 +129,7 @@ function fixture(): IrModule {
     ],
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [{ id: "cell", fields: [{ name: "x", type: F64 }] }],
@@ -1054,7 +1054,7 @@ function retagFixture(): IrModule {
     body: [{ kind: "return", value: num(0), loc }],
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [{ id: "cell", fields: [{ name: "x", type: F64 }] }],

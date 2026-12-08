@@ -74,6 +74,26 @@ Per-thread state about a shared value (lazily computed results, caches) belongs 
 
 In scriptc builds stored values are immortal: they stay allocated until the process exits, including values a callback computed for a key that another thread stored first.
 
+## UnorderedMap
+
+An `UnorderedMap<K extends number, V>` is a `Map` whose entries scriptc keeps in a flat table keyed by integers, with no insertion order. Use it for sparse tables of numeric ids, where a `Map<number, V>` would fall back to hashing and the insertion order is never observed.
+
+```ts
+import { UnorderedMap } from "@scriptc/experimental";
+import type { Int32 } from "@scriptc/types";
+
+const typesById = new UnorderedMap<number, Type>();
+
+function add(id: Int32, type: Type): void {
+  typesById.set(id, type);
+}
+```
+
+- The supported members are `get`, `set`, `has`, `delete`, `clear` and `size`.
+- Every key expression must be an exact integer the compiler can prove, such as a value typed `Int32`, a number literal, or the result of an integer operation like `| 0` or `* 32`. A key that is not proven is refused with SC7011: a rounded key would address the wrong entry.
+- Iteration (`forEach`, `keys`, `values`, `entries`, `for...of`), spreading, cloning and passing the map to code that expects `unknown` are refused with SC1090, because the flat table has no insertion order to observe.
+- Under Node.js it is an ordinary `Map`, so the same program runs and its methods behave like `Map`'s.
+
 ## ThreadSlots
 
 A `ThreadSlots` family holds one value per key and thread, like a `WeakMap` that each thread has its own copy of. A thread sees only the values it set, including for keys that every thread shares, such as values read from an `InternTable`, and setting a value never writes the key.

@@ -1190,7 +1190,7 @@ class Observations {
   ) {
     // dynamicFieldStores reads a module's functions, and its records and
     // unions through the two tables.
-    const lowered: IrModule = { irVersion: 17, sourceFile: "", functions, entry: "" };
+    const lowered: IrModule = { irVersion: 18, sourceFile: "", functions, entry: "" };
     this.stores = dynamicFieldStores(
       lowered,
       new Map(lowerer.shapes.shapes.map((shape) => [shape.id, shape])),

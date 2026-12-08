@@ -23,7 +23,7 @@ function module(body: IrExpr[]): IrModule {
     loc,
   });
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     threadSlotKeys: ["Node"],

@@ -146,6 +146,15 @@ export function ingestCollection(
   loc: SrcLoc,
   mapper?: IrExpr & { type: IrType & { kind: "func" } },
 ): IrExpr {
+  // An UnorderedMap has no entries to copy out: every ingestion of one
+  // (new Set, a collection spread, Array.from) would iterate it.
+  if (input.collection?.kind === "map" && input.collection.unordered === true)
+    lowerer.unsupported(
+      "SC1090",
+      input.source,
+      "iterating an UnorderedMap",
+      "read entries with get/has; the table is unordered",
+    );
   if (
     !mapper &&
     input.collection &&

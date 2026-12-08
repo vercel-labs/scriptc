@@ -9,7 +9,7 @@ const loc = { file: "held.ts", start: 0, end: 1 };
 /** A program that holds a value of `type` in a local and does nothing else. */
 function holding(type: IrType | null): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "%main",
     functions: [

@@ -25,6 +25,7 @@ export const BASE_RUNTIME_SOURCES = [
   "scr_bytes_io.c",
   "scr_fs_cp.c",
   "scr_map.c",
+  "scr_umap.c",
   "scr_closure.c",
   "scr_ffi.c",
   "scr_object.c",

@@ -2647,6 +2647,12 @@ function validateFunction(
         if (!isSupportedMapValue(e.type.value)) {
           err(`mapNew value kind ${e.type.value.kind} (frontend must fence)`, e.loc);
         }
+        if (e.type.unordered === true) {
+          if (e.type.key.kind !== "f64")
+            err(`unordered mapNew key kind ${e.type.key.kind} (frontend must fence)`, e.loc);
+          if ((e.seed?.length ?? 0) !== 0)
+            err("unordered mapNew carries seeds (frontend must fence)", e.loc);
+        }
         // Seed entries lower pairwise, K/V-typed exactly like set() args.
         for (const pair of e.seed ?? []) {
           checkExpr(pair.key);
@@ -2663,6 +2669,19 @@ function validateFunction(
           break;
         }
         const { key, value } = e.receiver.type;
+        if (e.receiver.type.unordered === true) {
+          if (key.kind !== "f64")
+            err(`unordered map key kind ${key.kind} (frontend must fence)`, e.loc);
+          if (
+            e.method !== "get" &&
+            e.method !== "set" &&
+            e.method !== "has" &&
+            e.method !== "delete" &&
+            e.method !== "clear" &&
+            e.method !== "size"
+          )
+            err(`unordered map does not support ${e.method} (frontend must fence)`, e.loc);
+        }
         if (e.method === "get") {
           // Result is the interned `V | undefined` union: an undefined arm
           // must exist, and every OTHER arm must be V (V non-union) or one

@@ -25,7 +25,7 @@ const byteRead = (index: IrExpr): IrExpr => ({
 
 function module(body: IrStmt[]): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     unions: [],

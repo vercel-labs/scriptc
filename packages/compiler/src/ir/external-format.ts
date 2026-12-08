@@ -73,7 +73,7 @@ export interface IrSourceMapEntry {
 export interface IrInputEnvelope {
   readonly format: typeof IR_ENVELOPE_FORMAT;
   readonly formatVersion: typeof IR_ENVELOPE_VERSION;
-  /** Matches IrModule.irVersion (currently 17). */
+  /** Matches IrModule.irVersion (currently 18). */
   readonly irVersion: number;
   /** Declared runtime ABI compatibility range. */
   readonly runtimeAbi: IrRuntimeAbiRequirement;

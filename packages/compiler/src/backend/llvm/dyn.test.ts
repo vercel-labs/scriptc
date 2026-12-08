@@ -40,7 +40,7 @@ function boxedFunction(options: { jsEntry?: boolean; convert?: boolean } = {}): 
         }
       : null;
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -208,7 +208,7 @@ test("a typed callback adapter releases the result the call returned when it giv
 function classConversions(targets: readonly IrType[]): IrModule {
   const loc = { file: "class-conversions.ts", start: 0, end: 0 };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     classes: [

@@ -109,7 +109,19 @@ export type IrType =
    * numeric SameValueZero, string content, or reference identity, including
    * payload identity for unions of reference keys. isSupportedMapKey and
    * isSupportedMapValue define the frontend/validator storage fences. */
-  | { kind: "map"; key: IrType; value: IrType }
+  | {
+      kind: "map";
+      key: IrType;
+      value: IrType;
+      /** UnorderedMap (@scriptc/experimental): a flat open-addressing array
+       * of 16-byte { int64 key, value } slots instead of ScrMap's
+       * insertion-ordered dict, for sparse integer-keyed id tables. The key
+       * must be f64 and every key expression must be provably an exact
+       * integer (SC7011); only get/set/has/delete/clear/size lower, and the
+       * value never escapes to a checked-dynamic or iteration path. Part of
+       * the type's identity and serialized. */
+      unordered?: true;
+    }
   /** ES `Set<T>` — heap, refcounted, insertion-ordered. Map's sibling with
    * the value slot removed: ONE runtime representation (the backend lowers
    * sets onto the map runtime with a constant unit value), elements are
@@ -570,6 +582,8 @@ export const RUNTIME_RC_STEMS: Record<IrType["kind"], string> = {
 /** The runtime-provided RC family for a type, or null when the backend must
  * use an emitted class/record helper (or the type is not refcounted). */
 export function runtimeRcStem(t: IrType): string | null {
+  // The flat unordered map's own reference block (scr_umap.c), not ScrMap.
+  if (t.kind === "map" && t.unordered === true) return "scr_umap";
   if (t.kind === "object") {
     if (RUNTIME_ERROR_CLASSES.has(t.className)) return "scr_error";
     if (t.className === RUNTIME_EMITTER_CLASS) return "scr_emitter";
@@ -743,6 +757,12 @@ export function bytesOf(elem: IrBytesElem): IrType {
 
 export function mapOf(key: IrType, value: IrType): IrType {
   return { kind: "map", key, value };
+}
+
+/** An UnorderedMap (@scriptc/experimental) type: the map operations and
+ * storage fences, over scr_umap's flat integer-keyed table. */
+export function unorderedMapOf(key: IrType, value: IrType): IrType {
+  return { kind: "map", key, value, unordered: true };
 }
 
 export function setOf(elem: IrType): IrType {
@@ -1054,7 +1074,9 @@ export function typeKey(t: IrType): string {
     case "bytes":
       return `bytes<${t.elem}>`;
     case "map":
-      return `map<${typeKey(t.key)},${typeKey(t.value)}>`;
+      return t.unordered === true
+        ? `umap<${typeKey(t.key)},${typeKey(t.value)}>`
+        : `map<${typeKey(t.key)},${typeKey(t.value)}>`;
     case "set":
       return `set<${typeKey(t.elem)}>`;
     case "func": {
@@ -1163,7 +1185,12 @@ export function typeEquals(a: IrType, b: IrType): boolean {
     case "bytes":
       return b.kind === "bytes" && a.elem === b.elem;
     case "map":
-      return b.kind === "map" && typeEquals(a.key, b.key) && typeEquals(a.value, b.value);
+      return (
+        b.kind === "map" &&
+        typeEquals(a.key, b.key) &&
+        typeEquals(a.value, b.value) &&
+        (a.unordered === true) === (b.unordered === true)
+      );
     case "set":
       return b.kind === "set" && typeEquals(a.elem, b.elem);
     case "func":
@@ -1232,7 +1259,7 @@ export interface IrNodeIslandModules {
 
 export interface IrModule {
   /** Bumped on any breaking IR change; serialize.ts refuses mismatches. */
-  irVersion: 17;
+  irVersion: 18;
   sourceFile: string;
   functions: IrFunction[];
   /** Class shapes. Constructors and methods are ordinary module functions

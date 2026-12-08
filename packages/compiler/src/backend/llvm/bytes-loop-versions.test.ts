@@ -150,7 +150,7 @@ test("invariant terms without a range are tested by the guard", () => {
     max: 2 ** 32,
   });
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [
@@ -277,7 +277,7 @@ test("emitted loops version the body and tag typed-array memory", () => {
   ]);
   const kernel = fn([loop]);
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [
@@ -314,7 +314,7 @@ test("a mutable-buffers program keeps one checked loop and reloads headers", () 
   ]);
   const kernel = fn([loop]);
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     bytesHeadersMutable: true,
@@ -342,7 +342,7 @@ test("loops to a typed array's length version the other typed arrays they index"
   });
   const emit = (body: IrStmt[]): string => {
     const mod: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: loc.file,
       entry: "__main",
       functions: [
@@ -380,7 +380,7 @@ test("worker programs test each receiver's shared storage once in the guard", ()
   ]);
   const kernel = fn([loop]);
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     workers: true,
@@ -518,7 +518,7 @@ test("index temps of a version's counter are integers in the fast copy", () => {
     length,
   );
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [
@@ -588,7 +588,7 @@ test("while loop counters below a bound version their accesses", () => {
   const job = whileLoop([set(ref("out", f64s), ref("k"), get(ref("src", f64s), ref("k"))), step]);
   expect(versionOf(job, true)).toBeNull();
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [
@@ -653,7 +653,7 @@ test("while loop counters below a bound version descending accesses", () => {
     ["i", 0],
   ]);
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [
@@ -734,7 +734,7 @@ test("Float16Array accesses version in elements and share the element tag", () =
   ]);
 
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [
@@ -761,7 +761,7 @@ test("bodies compiled without optimization keep one checked loop", () => {
   const loop = counted([set(ref("out", f64s), ref("i"), get(ref("src", f64s), ref("i")))]);
   const boxes = Array.from({ length: 512 }, (_, k) => local(`box${k}`, F64, true, { boxed: true }));
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [
@@ -840,7 +840,7 @@ test("the guard tests a string's ASCII bit and the fast copy reads bytes", () =>
   const loop = counted([set(ref("out", f64s), ref("i"), charCode(ref("text", STR), ref("i")))]);
   const kernel = textKernel([loop]);
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [
@@ -1040,7 +1040,7 @@ test("a two-counter loop versions the typed arrays it indexes at either counter"
   ]);
   expect(version.bounds.size).toBe(4);
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [

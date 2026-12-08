@@ -7,7 +7,7 @@ const node = { kind: "object" as const, className: "Node" };
 const kids = { kind: "array" as const, elem: node };
 
 const mod: IrModule = {
-  irVersion: 17,
+  irVersion: 18,
   sourceFile: loc.file,
   entry: "main",
   functions: [

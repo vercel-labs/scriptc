@@ -29,7 +29,7 @@ function fn(name: string, body: IrStmt[], locals: IrLocal[] = [local]): IrFuncti
   return { name, body, locals, params: [], returnType: VOID, loc };
 }
 function moduleWith(...functions: IrFunction[]): IrModule {
-  return { irVersion: 17, sourceFile: loc.file, entry: "caller", functions };
+  return { irVersion: 18, sourceFile: loc.file, entry: "caller", functions };
 }
 const assignment: IrStmt = { kind: "assign", localId: local.id, value, loc };
 const expression: IrExpr = { kind: "assignExpr", localId: local.id, value, type: F64, loc };
@@ -589,7 +589,7 @@ test("a typed-array slice is bounded, but a process write can re-enter", () => {
   };
   const member = (method: string, call: IrExpr): IrModule =>
     ({
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: loc.file,
       entry: "caller",
       functions: [fn(`%W.${method}`, [exprStmt(call)]), fn("caller", [])],

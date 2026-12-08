@@ -1,0 +1,8 @@
+unordered-map-dynamic.ts:7:24 - error SC1090: an UnorderedMap as a checked-dynamic value is not supported yet
+
+  6 | m.set(1, 2);
+  7 | const boxed: unknown = m;
+    |                        ^
+  8 | console.log(boxed === undefined);
+
+  hint: keep the map in typed code; it cannot be copied to unknown

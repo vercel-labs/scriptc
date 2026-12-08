@@ -54,7 +54,7 @@ test("published types close over fields, containers and whole hierarchies", () =
     cls("Other", [["n", F64]]),
   ];
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     classes,
@@ -101,7 +101,7 @@ test("freezable array types carry the array write guard without a publish", () =
     loc,
   };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [fn("main", []), fn("pushNumber", [push])],

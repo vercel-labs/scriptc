@@ -63,7 +63,7 @@ function moduleOf(...functions: IrFunction[]): IrModule {
     loc,
   };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: "jsval.ts",
     functions: [main, ...functions],
     entry: "%main",

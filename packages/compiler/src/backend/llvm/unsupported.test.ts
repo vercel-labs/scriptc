@@ -32,7 +32,7 @@ const ref = (localId: string, type: IrType): IrExpr => ({
 
 function moduleWith(functions: IrFunction[], globals: IrGlobal[] = []): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: file,
     entry: "main",
     globals,

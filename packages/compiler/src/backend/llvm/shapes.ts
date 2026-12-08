@@ -1300,6 +1300,10 @@ export function traceAdapter(host: ShapeHost, t: IrType, inside?: Set<string>): 
         traceAdapter(host, t.value, inside) === null
       )
         return null;
+      if (t.unordered === true) {
+        host.declare(`declare void @scr_umap_trace_v(ptr, ptr, ptr)`);
+        return "@scr_umap_trace_v";
+      }
       host.declare(`declare void @scr_map_trace_v(ptr, ptr, ptr)`);
       return "@scr_map_trace_v";
     case "set":

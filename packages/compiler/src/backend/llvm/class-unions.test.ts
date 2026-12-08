@@ -14,7 +14,7 @@ const tree: IrType = { kind: "union", unionId: "tree" };
 /** `Leaf | Pair`, two standalone classes, and a hierarchy beside them. */
 function treeModule(): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],

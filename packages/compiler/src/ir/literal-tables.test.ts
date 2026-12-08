@@ -34,7 +34,7 @@ const list = (elems: IrExpr[], elem = elems[0]!.type): IrExpr => ({
 
 function moduleOf(table: IrExpr): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     globals: [{ id: "%g.table", name: "table", type: table.type, mutable: false }],

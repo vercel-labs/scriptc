@@ -26,7 +26,7 @@ function module(elem: IrType, method: "indexOf" | "includes"): IrModule {
     loc,
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [

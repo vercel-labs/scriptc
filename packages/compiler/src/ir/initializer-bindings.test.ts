@@ -50,7 +50,7 @@ function fixture(): IrModule {
     ],
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: fn.name,
     functions: [fn],

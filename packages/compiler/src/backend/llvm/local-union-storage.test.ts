@@ -82,7 +82,7 @@ function fixture(): IrModule {
     ],
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     unions: [{ id: "optional", arms: [STRING, UNDEFINED_T] }],
@@ -360,7 +360,7 @@ test("number bindings of optional reads and `??` chains stay in stack storage", 
   });
   const zero: IrExpr = { kind: "numLit", value: 0, type: F64, loc };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     unions: [{ id: "maybe", arms: [F64, UNDEFINED_T] }],
@@ -467,7 +467,7 @@ test("`&&` and `||` over optional scalars join in a private stack box", () => {
     loc,
   });
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     unions: [{ id: "maybe", arms: [F64, UNDEFINED_T] }],
@@ -570,7 +570,7 @@ test("an optional array read that may hold foreign elements keeps the stack box"
     loc,
   });
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     unions: [{ id: "maybe", arms: [F64, UNDEFINED_T] }],

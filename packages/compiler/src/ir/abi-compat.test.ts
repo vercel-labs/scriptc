@@ -12,7 +12,7 @@ import { IR_CAPABILITIES } from "./external-format.js";
 import { IR_VERSION } from "./serialize.js";
 
 const header = (overrides: Partial<IrAbiHeader> = {}): IrAbiHeader => ({
-  irVersion: 17,
+  irVersion: 18,
   runtimeAbi: { min: 54 },
   capabilities: ["core-static"],
   ...overrides,
@@ -34,7 +34,7 @@ test("the table covers the IR version and runtime ABI this compiler emits", () =
   expect(RUNTIME_ABI_MARKER).toBe(`scr_runtime_abi_v${RUNTIME_ABI_VERSION}`);
   expect(row.minAbi).toBeLessThanOrEqual(RUNTIME_ABI_VERSION);
   expect(RUNTIME_ABI_VERSION).toBeLessThanOrEqual(row.maxAbi);
-  expect(IR_VERSION).toBe(17);
+  expect(IR_VERSION).toBe(18);
   expect(RUNTIME_ABI_VERSION).toBe(54);
   expect(row.minAbi).toBe(54);
   expect(row.maxAbi).toBe(54);
@@ -60,7 +60,7 @@ test("the table is ordered, names only known capabilities, and keeps floors insi
 
 test("a header for the current IR version and compiler ABI is compatible", () => {
   const result = expectOk(checkIrAbiCompat({ header: header() }));
-  expect(result.irVersion).toBe(17);
+  expect(result.irVersion).toBe(18);
   expect(result.minAbi).toBe(54);
   expect(result.maxAbi).toBe(54);
 });
@@ -106,9 +106,9 @@ test("a capabilities value that is not an array is a schema failure", () => {
 });
 
 test("an unsupported IR version or capability is rejected before the ABI check", () => {
-  const newer = expectFailures(checkIrAbiCompat({ header: header({ irVersion: 18 }) }));
+  const newer = expectFailures(checkIrAbiCompat({ header: header({ irVersion: 19 }) }));
   expect(newer.map((failure) => failure.code)).toEqual(["SC3011"]);
-  expect(newer[0]?.message).toContain("supported: 17");
+  expect(newer[0]?.message).toContain("supported: 17, 18");
 
   const unknown = expectFailures(
     checkIrAbiCompat({ header: header({ capabilities: ["core-static", "telepathy"] }) }),
@@ -141,7 +141,7 @@ test("a declared range that excludes this compiler's ABI is an ABI mismatch", ()
 
 test("a capability floor raises the minimum ABI for the capabilities a header declares", () => {
   const table: readonly IrAbiCompatRange[] = [
-    { irVersion: 17, minAbi: 54, maxAbi: 56, capabilityMinAbi: { workers: 55 } },
+    { irVersion: 18, minAbi: 54, maxAbi: 56, capabilityMinAbi: { workers: 55 } },
   ];
   const withWorkers = header({
     runtimeAbi: { min: 54, max: 56 },
@@ -205,7 +205,7 @@ test("the check reads only its input", () => {
   });
   expect(IR_ABI_COMPAT_TABLE).toEqual(table);
   expect(input).toEqual({
-    irVersion: 17,
+    irVersion: 18,
     runtimeAbi: { min: 54 },
     capabilities: ["core-static", "workers"],
   });

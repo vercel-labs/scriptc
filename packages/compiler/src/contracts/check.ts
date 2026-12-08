@@ -829,6 +829,10 @@ class Int32Contracts {
 
   run(): void {
     if (!this.bind()) return;
+    // UnorderedMap key proofs use the Int32 facts above, but must hold even
+    // when the program declares no Int32 contract: a key computed from
+    // literals and integer operations is still proven here.
+    this.unorderedMapKeys();
     const scalars = this.fields.size + this.params.size + this.returns.size + this.locals.size;
     if (scalars === 0 && !this.elements.active) return;
     this.structural();
@@ -838,6 +842,57 @@ class Int32Contracts {
     this.c.record("int32Returns", [...this.returns.keys()]);
     this.c.record("int32Locals", [...this.locals.keys()]);
     this.c.record("int32Elements", [...this.elements.int32Slots]);
+  }
+
+  /** Every UnorderedMap operation stores or probes an int64 key, so each
+   * key expression must be a value the integer-range analysis proves exact
+   * (an integer a double represents exactly, which the backend's
+   * double->int64 conversion never rounds). Inequality is refused with
+   * SC7011: a rounded key would silently address the wrong entry.
+   *
+   * The proof uses the same facts as the Int32 contract, so an Int32 slot
+   * read is exact; a value computed from literals and integer operations
+   * needs no annotation. */
+  private unorderedMapKeys(): void {
+    const bindings = findInitializerBindings(this.c.mod);
+    for (const fn of this.c.mod.functions) {
+      let ranges: IntegerRanges | null = null;
+      walk(fn.body, {
+        expr: (e) => {
+          if (e.kind !== "mapIntrinsic") return;
+          const receiver = e.receiver.type;
+          if (receiver.kind !== "map" || receiver.unordered !== true) return;
+          if (
+            e.method !== "get" &&
+            e.method !== "set" &&
+            e.method !== "has" &&
+            e.method !== "delete"
+          )
+            return;
+          const key = e.args[0];
+          if (key === undefined) return;
+          ranges ??= analyzeIntegerRanges(
+            withInitializerBindings(fn, bindings.get(fn.name) ?? []),
+            this.int32Facts(fn.name),
+          );
+          const range = ranges.get(key);
+          if (
+            range !== null &&
+            range !== undefined &&
+            range.min >= Number.MIN_SAFE_INTEGER &&
+            range.max <= Number.MAX_SAFE_INTEGER
+          )
+            return;
+          const shown = this.c.text(key.loc);
+          this.c.report(
+            "SC7011",
+            key.loc,
+            `the UnorderedMap key${shown ? ` '${shown}'` : ""} is not provably an exact integer`,
+            "type the key as Int32, or compute it with an integer operation such as '| 0', so the flat table stores it exactly",
+          );
+        },
+      });
+    }
   }
 
   private refuse(note: ContractNote, why: string, hint: string): void {

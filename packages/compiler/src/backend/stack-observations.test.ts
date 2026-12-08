@@ -35,7 +35,7 @@ const fn = (name: string, body: IrStmt[]): IrFunction => ({
   body,
 });
 const mod = (functions: IrFunction[], extra: Partial<IrModule> = {}): IrModule => ({
-  irVersion: 17,
+  irVersion: 18,
   sourceFile: "stack-observations.ts",
   entry: "%main",
   functions,

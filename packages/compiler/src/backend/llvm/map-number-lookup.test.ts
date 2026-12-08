@@ -62,7 +62,7 @@ function fixture(key: IrType, value: IrType, read: "key" | "value"): IrModule {
     body,
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [],
@@ -152,7 +152,7 @@ function lookupFixture(key: IrExpr = ref("k", F64), loop = false, filler = 0): I
       : [{ kind: "return", value: has, loc }],
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [],
@@ -342,7 +342,7 @@ function sizeFixture(): IrModule {
     loc,
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [],

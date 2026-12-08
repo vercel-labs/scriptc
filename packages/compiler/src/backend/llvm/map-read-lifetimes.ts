@@ -34,6 +34,9 @@ function hasTypedCollectionReceiver(
   if (expr.kind !== "mapIntrinsic" && expr.kind !== "setIntrinsic") return false;
   const receiver = expr.receiver.type;
   if (receiver.kind === "map") {
+    // The flat unordered table has no entries array the read optimizations
+    // could borrow from.
+    if (receiver.unordered === true) return false;
     if (receiver.key.kind === "dyn" || receiver.value.kind === "dyn") return false;
   } else if (receiver.kind === "set") {
     if (receiver.elem.kind === "dyn") return false;

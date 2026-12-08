@@ -47,7 +47,7 @@ function moduleOf(...functions: IrFunction[]): IrModule {
     body: [],
     loc,
   };
-  return { irVersion: 17, sourceFile: "tiers.ts", functions: [main, ...functions], entry: "%main" };
+  return { irVersion: 18, sourceFile: "tiers.ts", functions: [main, ...functions], entry: "%main" };
 }
 
 const keyGet: IrExpr = {

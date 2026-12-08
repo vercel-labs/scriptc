@@ -588,6 +588,7 @@ void scr_library_register_reset(void (*fn)(void)) {
 extern long scr_str_live_count(void);     /* scr_string.c */
 extern long scr_arr_live_count(void);     /* scr_array.c */
 extern long scr_map_live_count(void);     /* scr_map.c */
+extern long scr_umap_live_count(void);    /* scr_umap.c */
 extern long scr_box_live_count(void);     /* scr_closure.c */
 extern long scr_closure_live_count(void); /* scr_closure.c */
 extern long scr_obj_live_count(void);     /* scr_object.c */
@@ -601,7 +602,7 @@ extern long scr_bytes_live_count(void);   /* scr_bytes.c */
  * executable audit's _Exit(99) stays exe-lane-only. */
 static void scr_library_audit_zero(void) {
   long strings = scr_str_live_count(), arrays = scr_arr_live_count(),
-       maps = scr_map_live_count(), boxes = scr_box_live_count(),
+       maps = scr_map_live_count() + scr_umap_live_count(), boxes = scr_box_live_count(),
        closures = scr_closure_live_count(), objects = scr_obj_live_count(),
        unions = scr_union_live_count(), dyns = scr_dyn_live_count(),
        bytes = scr_bytes_live_count();

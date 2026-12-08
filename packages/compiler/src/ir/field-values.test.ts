@@ -74,7 +74,7 @@ const grid: IrClassDef = {
   methods: [],
 } as unknown as IrClassDef;
 const moduleOf = (functions: IrFunction[]): IrModule => ({
-  irVersion: 17,
+  irVersion: 18,
   sourceFile: "field-values.ts",
   entry: "%init",
   classes: [grid],

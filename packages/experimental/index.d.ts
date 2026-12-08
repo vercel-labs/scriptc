@@ -54,6 +54,20 @@ export declare class InternTable<
   getOrInsertComputed(key: K, callback: (key: K) => V): V;
 }
 
+/** A Map with integer keys whose entries scriptc keeps in an unordered flat
+ * table instead of an insertion-ordered one. Use it for sparse tables of
+ * numeric ids, where the insertion order is never observed and a dense id
+ * range is not guaranteed: `get`, `set`, `has`, `delete`, `clear` and
+ * `size` are the supported surface. scriptc requires every key to be an
+ * exact integer it can prove from the surrounding code (for example an
+ * `Int32` value or a bitwise result); iteration, spreading,
+ * `forEach`/`keys`/`values`/`entries`, cloning and passing the map as an
+ * `unknown` value are refused. Under Node.js it is an ordinary Map. */
+export declare class UnorderedMap<K extends number, V> extends Map<K, V> {
+  /** An empty map. */
+  constructor();
+}
+
 /** A named family of per-thread values keyed by objects, like a WeakMap
  * that each thread has its own copy of. Every construction with one name
  * opens the same family. A value set on one thread is visible only to that

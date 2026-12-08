@@ -284,7 +284,7 @@ const entry = (body: IrStmt[] = []): IrFunction => ({
   loc,
 });
 const module = (body: IrStmt[] = []): IrModule => ({
-  irVersion: 17,
+  irVersion: 18,
   sourceFile: loc.file,
   entry: "%main",
   functions: [target, entry(body)],

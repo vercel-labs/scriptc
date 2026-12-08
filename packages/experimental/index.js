@@ -16,6 +16,10 @@
 
 import { publish } from "@scriptc/threads";
 
+/** A Map with integer keys. scriptc keeps it in an unordered flat table;
+ * under Node.js it is an ordinary Map (all Map methods behave the same). */
+export class UnorderedMap extends Map {}
+
 export class LifetimeRegion {
   /** Calls `fn` and returns its result. */
   run(fn) {

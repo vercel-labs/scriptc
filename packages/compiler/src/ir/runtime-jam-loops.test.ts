@@ -158,7 +158,7 @@ function moduleOf(body: IrStmt[], overrides: Record<string, Partial<IrLocal>> = 
     returnType: VOID,
     loc,
   };
-  return { irVersion: 17, sourceFile: loc.file, entry: "render", functions: [fn] } as IrModule;
+  return { irVersion: 18, sourceFile: loc.file, entry: "render", functions: [fn] } as IrModule;
 }
 
 function forLoops(body: IrStmt[]): (IrStmt & { kind: "for" })[] {

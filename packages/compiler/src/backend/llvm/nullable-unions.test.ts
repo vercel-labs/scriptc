@@ -17,7 +17,7 @@ const c: IrType = { kind: "record", shapeId: "c" };
 
 function module(unions: IrUnionDef[], extra: Partial<IrModule> = {}): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: ["a", "b", "c"].map((id) => ({ id, fields: [{ name: id, type: F64 }] })),

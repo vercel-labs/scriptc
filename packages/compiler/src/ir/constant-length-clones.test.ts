@@ -118,7 +118,7 @@ function reader(extra: IrStmt[] = [], extra2: Partial<IrFunction> = {}): IrFunct
 
 function moduleWith(functions: IrFunction[], globals: IrModule["globals"] = []): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: "constant-length-clones.ts",
     entry: "%init",
     functions,

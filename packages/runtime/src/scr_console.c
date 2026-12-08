@@ -106,7 +106,7 @@ static void scr_rc_audit_at_exit(void) {
   }
   long strings = scr_str_live_count();
   long arrays = scr_arr_live_count();
-  long maps = scr_map_live_count();
+  long maps = scr_map_live_count() + scr_umap_live_count();
   long boxes = scr_box_live_count();
   long closures = scr_closure_live_count();
   long objects = scr_obj_live_count();

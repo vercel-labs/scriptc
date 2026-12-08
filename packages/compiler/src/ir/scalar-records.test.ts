@@ -40,7 +40,7 @@ const read = (localId: string, field = "a"): IrExpr => ({
 
 function fixture(): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [
@@ -306,7 +306,7 @@ function literalFixture(after: IrStmt[]): IrModule {
     loc,
   });
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [

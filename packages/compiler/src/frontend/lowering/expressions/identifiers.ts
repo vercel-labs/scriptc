@@ -1005,6 +1005,12 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
         expr,
         'open slots with new ThreadSlots("name")',
       );
+    if (experimentalImportOf(lowerer.program, expr) === "UnorderedMap")
+      lowerer.noLowering(
+        "UnorderedMap (@scriptc/experimental) as a value",
+        expr,
+        "construct maps with new UnorderedMap<number, V>()",
+      );
   }
   {
     const bi = lowerer.builtinImportOf(expr);

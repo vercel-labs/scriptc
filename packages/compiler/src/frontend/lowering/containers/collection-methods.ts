@@ -57,6 +57,7 @@ import {
 import { strCharsCall } from "./array-construction.js";
 import { arrayElementRead } from "./array-iteration.js";
 import { isMimeParamsIterable } from "../builtins/mime.js";
+import { refuseUnorderedMapMember, UNORDERED_MAP_METHODS } from "../unordered-maps.js";
 import { isSearchParamsIterable } from "../builtins/url.js";
 import { classGeneratorIterable } from "../class-iterables.js";
 import { generatorDrain, lowerCollectionIteratorValue } from "../iterator-adapters.js";
@@ -149,8 +150,19 @@ export function lowerMapMethodCall(
   }
   if (receiverIr?.kind !== "map") receiverIr = unitArmedCollectionArm(lowerer, receiverIr, "map");
   if (receiverIr?.kind !== "map") return null;
+  // The flat unordered table serves only lookups and writes: anything that
+  // observes insertion order or exposes the entries is refused here, before
+  // the Map lowering could claim it.
+  if (receiverIr.unordered === true && !UNORDERED_MAP_METHODS.has(name))
+    refuseUnorderedMapMember(lowerer, call, name);
   // Collection views can refine has() while retaining its native ABI.
-  if (!probedUntyped && !lowerer.isStdlibMember(access) && name !== "has") return null;
+  if (
+    !probedUntyped &&
+    !lowerer.isStdlibMember(access) &&
+    name !== "has" &&
+    receiverIr.unordered !== true
+  )
+    return null;
   const loc = locOf(call);
   const value = lowerer.lowerExpr(access.expression);
   // A receiver the checker types `Map<any, any>` (inference residue of an
@@ -477,7 +489,16 @@ export function lowerCollectionSpread(
   source: IrExpr,
   node: ts.Expression,
 ): IrExpr | null {
-  if (source.type.kind === "map") return mapEntriesArray(lowerer, source);
+  if (source.type.kind === "map") {
+    if (source.type.unordered === true)
+      lowerer.unsupported(
+        "SC1090",
+        node,
+        "spreading an UnorderedMap",
+        "read entries with get/has; the table is unordered",
+      );
+    return mapEntriesArray(lowerer, source);
+  }
   if (source.type.kind === "set")
     return {
       kind: "setIntrinsic",
@@ -491,6 +512,13 @@ export function lowerCollectionSpread(
   const arms = lowerer.unions.get(source.type.unionId)?.arms;
   const tag = arms?.findIndex((arm) => arm.kind === "map" || arm.kind === "set") ?? -1;
   const collection = arms?.[tag];
+  if (collection?.kind === "map" && collection.unordered === true)
+    lowerer.unsupported(
+      "SC1090",
+      node,
+      "spreading an UnorderedMap",
+      "read entries with get/has; the table is unordered",
+    );
   if (
     (collection?.kind !== "map" && collection?.kind !== "set") ||
     !arms?.every((arm, index) => index === tag || isUnitType(arm))

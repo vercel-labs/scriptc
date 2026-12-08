@@ -9,9 +9,9 @@
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "./ir.js";
 import { decodeModuleBinary, isIrEncoding } from "./codec.js";
 
-// Version 17 adds the dynamic tier's jsval type and js.* builtins (two-tier
+// Version 18 adds the UnorderedMap type flag (scr_umap); version 17 added the dynamic tier's jsval type and js.* builtins (two-tier
 // design stage S3) and serializes each function's execution tier.
-export const IR_VERSION = 17 as const;
+export const IR_VERSION = 18 as const;
 
 /** IR artifacts are plain data. Scan each function once before deciding
  * whether its JSON encoding needs the complete-number-domain replacer. */

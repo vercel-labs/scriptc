@@ -72,7 +72,7 @@ test("the int32 slot analysis decodes against another copy of its module", async
 test("an analysis whose proven writes the index does not record does not encode", () => {
   const loc = { file: "test.ts", start: 0, end: 0 };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: "test.ts",
     entry: "%main",
     functions: [

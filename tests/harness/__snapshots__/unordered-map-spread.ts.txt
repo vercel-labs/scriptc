@@ -1,0 +1,8 @@
+unordered-map-spread.ts:6:19 - error SC1090: spreading an UnorderedMap is not supported yet
+
+  5 | m.set(1, "one");
+  6 | const pairs = [...m];
+    |                   ^
+  7 | console.log(pairs.length);
+
+  hint: read entries with get/has; the table is unordered

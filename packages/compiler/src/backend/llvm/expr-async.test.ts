@@ -28,7 +28,7 @@ const concat = (left: IrExpr, right: IrExpr): IrExpr => ({
 
 function logBody(name: "console.log" | "console.error", args: IrExpr[]): string {
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -99,7 +99,7 @@ function conversionModule(
 } {
   const numbers: IrType = target === "array" ? arrayOf(F64) : { kind: "record", shapeId: "cell" };
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: [{ id: "cell", fields: [{ name: "x", type: F64 }] }],

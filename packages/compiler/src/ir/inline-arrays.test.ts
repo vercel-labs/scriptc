@@ -101,7 +101,7 @@ const flaggedCtor = fn(
 );
 const itemCtor = fn("%Item.constructor", [{ id: "this", type: obj("Item") }], []);
 const mod = (functions: IrFunction[], extra: IrClassDef[] = []): IrModule => ({
-  irVersion: 17,
+  irVersion: 18,
   sourceFile: "inline-arrays.ts",
   entry: "%main",
   classes: [

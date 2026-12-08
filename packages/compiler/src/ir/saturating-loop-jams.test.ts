@@ -126,7 +126,7 @@ function moduleOf(body: IrStmt[]): IrModule {
     returnType: VOID,
     loc,
   };
-  return { irVersion: 17, sourceFile: loc.file, entry: "render", functions: [fn] } as IrModule;
+  return { irVersion: 18, sourceFile: loc.file, entry: "render", functions: [fn] } as IrModule;
 }
 
 function loops(body: IrStmt[]): (IrStmt & { kind: "for" })[] {

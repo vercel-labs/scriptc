@@ -76,7 +76,7 @@ function mod(body: IrStmt[]): IrModule {
     returnType: VOID,
     body,
   };
-  return { irVersion: 17, sourceFile: "row-pairs.ts", entry: "rows", functions: [fn] };
+  return { irVersion: 18, sourceFile: "row-pairs.ts", entry: "rows", functions: [fn] };
 }
 
 test("a row-sum nest runs two rows per pass behind its bounds and overlap test", () => {

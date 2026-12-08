@@ -116,7 +116,7 @@ function program(functions: IrFunction[], globals: IrGlobal[]): IrModule {
     .filter((f) => f.name.startsWith("%init.") && f.name !== "%init.0")
     .map((f) => Number(f.name.slice(6)));
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: "program.ts",
     functions: [fn("%main", [run("%init.0")]), ...functions],
     globals: [

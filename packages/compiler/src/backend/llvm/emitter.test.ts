@@ -79,7 +79,7 @@ function moduleFor(
     loc,
   };
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [
@@ -526,7 +526,7 @@ test("class dispatch indexes on the key's last four bytes inline", () => {
 
 function work(expr: IrExpr, parameter: IrType, boxed = false, tdz = false): string {
   const module: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: receiverLoc.file,
     entry: "main",
     records: [
@@ -809,7 +809,7 @@ function sharedFieldModule(prefixes: IrType[][], fieldType: IrType): IrModule {
     ],
   }));
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records,

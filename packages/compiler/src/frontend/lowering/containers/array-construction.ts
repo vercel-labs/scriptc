@@ -194,6 +194,13 @@ export function lowerArraySpreadItems(
       body.push(arrayValueStore(lowerer, outRef, length(), stored, elem, loc));
     } else if (ts.isSpreadElement(node)) {
       let source = lowerer.lowerExpr(node.expression);
+      if (source.type.kind === "map" && source.type.unordered === true)
+        lowerer.unsupported(
+          "SC1090",
+          node.expression,
+          "spreading an UnorderedMap",
+          "read entries with get/has; the table is unordered",
+        );
       if (
         source.type.kind === "set" &&
         identityPreservingWidening(lowerer, source.type.elem, elem)

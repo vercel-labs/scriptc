@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "89cf0261d7bef891";
+export const IR_CODEC_LAYOUT = "076f504f120ce654";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -56,7 +56,7 @@ const KEYS28: readonly string[] = ["kind"];
 const KEYS29: readonly string[] = ["kind"];
 const KEYS30: readonly string[] = ["kind"];
 const KEYS31: readonly string[] = ["kind"];
-const KEYS32: readonly string[] = ["kind","key","value"];
+const KEYS32: readonly string[] = ["kind","key","value","unordered"];
 const KEYS33: readonly string[] = ["kind"];
 const KEYS34: readonly string[] = ["kind","moduleId"];
 const KEYS35: readonly string[] = ["kind"];
@@ -1057,6 +1057,11 @@ function encIrType(w: IrWriter, v: IrType): void {
       w.keys(Object.keys(v), KEYS32);
       encIrType(w, v.key);
       encIrType(w, v.value);
+      if (v.unordered === undefined) w.byte(0);
+      else {
+        w.byte(1);
+        w.bool(v.unordered);
+      }
       return;
     }
     case "mkdtempResult": {
@@ -1315,7 +1320,8 @@ function decIrType(r: IrReader): IrType {
     case 27: {
       const f0 = decIrType(r);
       const f1 = decIrType(r);
-      const o: Extract<IrType, { kind: "map" }> = { kind: "map", key: f0, value: f1 };
+      const f2 = r.tag(2, "IrFunction.returnType<map>.unordered") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrType, { kind: "map" }>["unordered"]>);
+      const o: Extract<IrType, { kind: "map" }> = { kind: "map", key: f0, value: f1, ...(f2 !== undefined ? { unordered: f2 } : {}) };
       return o;
     }
     case 28: {

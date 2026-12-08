@@ -129,7 +129,7 @@ test("strings keep lone surrogates and repeat through the string table", () => {
 
 test("absent optional fields stay absent", () => {
   const source: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: "/src/main.ts",
     functions: [fn([])],
     entry: "%main",

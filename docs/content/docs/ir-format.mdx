@@ -12,13 +12,13 @@ The envelope is a JSON object with these fields:
 {
   "format": "scriptc-ir",
   "formatVersion": 1,
-  "irVersion": 17,
+  "irVersion": 18,
   "runtimeAbi": { "min": 54, "max": 54 },
   "capabilities": ["core-static"],
   "producer": { "name": "example", "version": "1.0.0" },
   "sources": [{ "file": "program.src", "text": "" }],
   "extensions": {},
-  "module": { "irVersion": 17, "functions": [] }
+  "module": { "irVersion": 18, "functions": [] }
 }
 ```
 
@@ -63,7 +63,7 @@ Every version and extension field fails closed.
 | JSON nesting exceeds 256 levels while the envelope is read | Reject with the byte offset. | `SC3010` |
 | `irVersion` differs from `module.irVersion` | Reject. | `SC3010` |
 | `irVersion` is newer than the compiler's IR version | Reject. The compiler never parses a newer IR on a best-effort basis. | `SC3011` |
-| `irVersion` is older than the oldest accepted version | Reject and state the accepted range, which is `17..17`. | `SC3011` |
+| `irVersion` is older than the oldest accepted version | Reject and state the accepted range, which is `17..18`. | `SC3011` |
 | `irVersion` is older but inside the migration window | Upcast the module step by step to the current version, then validate it in full. | None when the result is valid. |
 | `capabilities` names an unknown capability | Reject and list the unsupported names. | `SC3011` |
 | The module uses a feature whose capability `capabilities` omits | Reject during validation. | `SC3012` |
@@ -79,11 +79,12 @@ The IR version starts at `17`. A newer compiler accepts an older module only aft
 
 Every envelope declares `runtimeAbi` as `{ min, max? }`. Both bounds must be positive safe integers, and `min` must not be larger than `max`. When `max` is omitted it equals `min`.
 
-Each IR version maps to the range of runtime ABIs that can run its output. The table has one row:
+Each IR version maps to the range of runtime ABIs that can run its output. The table has one row per accepted version:
 
 | IR version | Runtime ABI range | Capability floors |
 | --- | --- | --- |
 | `17` | `54..54` | None |
+| `18` | `54..54` | None |
 
 A capability floor raises the minimum for a module that declares that capability. The effective minimum is the row's minimum or the highest floor among the module's declared capabilities, whichever is larger. A future capability that needs a newer runtime adds a floor to the row instead of moving the whole range.
 

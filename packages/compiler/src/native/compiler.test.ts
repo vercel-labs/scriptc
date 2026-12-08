@@ -109,7 +109,7 @@ test.each([
   writeFileSync(output, "previous executable");
   writeFileSync(llvmPath, "previous LLVM");
   const module: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: entry,
     entry: "%main",
     functions: [
@@ -246,7 +246,7 @@ test.each([false, true])(
     writeFileSync(output, "previous object");
     writeFileSync(llvmPath, "previous LLVM");
     const module: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: entry,
       entry: "%main",
       functions: [
@@ -348,7 +348,7 @@ test.skipIf(process.platform === "win32").each([false, true])(
     const entry = join(directory, "entry.ts");
     const output = join(directory, "program");
     const module: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: entry,
       entry: "%main",
       functions: [
@@ -433,7 +433,7 @@ test.skipIf(process.platform === "win32")(
     const profile = join(directory, "app.profdata");
     writeFileSync(profile, "indexed profile");
     const module: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: entry,
       entry: "%main",
       functions: [
@@ -544,7 +544,7 @@ test.skipIf(process.platform === "win32")(
     utimesSync(entry, settled, settled);
     const output = join(directory, "program");
     const module: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: entry,
       entry: "%main",
       functions: [
@@ -658,7 +658,7 @@ test.skipIf(process.platform === "win32")(
     writeFileSync(clang, "#!/bin/sh\n");
     chmodSync(clang, 0o755);
     const module: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: entry,
       entry: "%main",
       functions: [
@@ -765,7 +765,7 @@ test.skipIf(process.platform !== "linux")(
         returnType: F64,
         loc,
       });
-    const module: IrModule = { irVersion: 17, sourceFile: entry, entry: "%main", functions };
+    const module: IrModule = { irVersion: 18, sourceFile: entry, entry: "%main", functions };
     vi.mocked(runNativeFrontend).mockReturnValue({
       preflight: [],
       entryText: () => "",
@@ -867,7 +867,7 @@ test.skipIf(process.platform !== "linux")(
     const output = join(directory, "program");
     writeFileSync(entry, "export const value = 1;\n");
     const module: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: entry,
       entry: "%main",
       functions: [

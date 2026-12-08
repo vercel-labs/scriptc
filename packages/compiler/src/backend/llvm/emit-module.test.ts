@@ -8,7 +8,7 @@ const loc = { file: "large-metadata.ts", start: 0, end: 0 };
 /** A program whose entry does nothing. */
 function emptyModule(): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],

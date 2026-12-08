@@ -50,7 +50,7 @@ function module(
   functions: IrModule["functions"],
 ): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     classes,

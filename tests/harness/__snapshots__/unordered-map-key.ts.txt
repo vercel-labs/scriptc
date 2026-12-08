@@ -1,0 +1,8 @@
+unordered-map-key.ts:6:16 - error SC7011: the UnorderedMap key 'key' is not provably an exact integer
+
+  5 | function read(m: UnorderedMap<number, number>, key: number): number | undefined {
+  6 |   return m.get(key);
+    |                ^~~
+  7 | }
+
+  hint: type the key as Int32, or compute it with an integer operation such as '| 0', so the flat table stores it exactly

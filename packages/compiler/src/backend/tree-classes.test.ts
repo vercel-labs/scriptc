@@ -236,7 +236,7 @@ function tree(over: { ctorBody?: IrStmt[]; functions?: IrFunction[] } = {}): IrM
     [local("t.0", NODE)],
   );
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "%init.0",
     functions: [ctor, build, count, main, ...(over.functions ?? [])],
@@ -621,7 +621,7 @@ test("a module with a self-reaching union and no class is planned without a walk
   const JSON_T: IrType = { kind: "union", unionId: "u.json" };
   const plan = planTreeClasses(
     {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: loc.file,
       entry: "%init.0",
       functions: [fn("%init.0", [], { kind: "void" }, [], [local("j.0", JSON_T)])],

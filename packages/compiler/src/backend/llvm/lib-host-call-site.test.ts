@@ -14,7 +14,7 @@ function moduleFor(threadInstances: boolean): IrModule {
     loc,
   }));
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [

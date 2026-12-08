@@ -2031,6 +2031,20 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       if (expr.arguments.nodes.length !== 1 || ts.isSpreadElement(expr.arguments.nodes[0]!))
         lowerer.noLowering(`publish with ${expr.arguments.nodes.length} arguments`, expr);
       const value = lowerer.lowerExpr(expr.arguments.nodes[0]!);
+      if (
+        (value.type.kind === "map" && value.type.unordered === true) ||
+        (value.type.kind === "union" &&
+          (lowerer.unions
+            .get(value.type.unionId)
+            ?.arms.some((arm) => arm.kind === "map" && arm.unordered === true) ??
+            false))
+      )
+        lowerer.unsupported(
+          "SC1090",
+          expr.arguments.nodes[0]!,
+          "publishing an UnorderedMap",
+          "keep the table in typed code; its flat storage is not a published Map",
+        );
       return { kind: "intrinsic", name: "threads.publish", args: [value], type: value.type, loc };
     }
     const bi = lowerer.builtinImportOf(named);

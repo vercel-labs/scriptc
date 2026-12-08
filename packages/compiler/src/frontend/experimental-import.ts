@@ -13,6 +13,7 @@ export type ExperimentalMember =
   | "LifetimeRegion"
   | "InternTable"
   | "ThreadSlots"
+  | "UnorderedMap"
   | "parallelInto"
   | "parallelReduce"
   | "parallelFor";
@@ -37,6 +38,7 @@ export function experimentalImportOf(
   return member === "LifetimeRegion" ||
     member === "InternTable" ||
     member === "ThreadSlots" ||
+    member === "UnorderedMap" ||
     member === "parallelInto" ||
     member === "parallelReduce" ||
     member === "parallelFor"

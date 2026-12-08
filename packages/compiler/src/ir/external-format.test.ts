@@ -119,7 +119,7 @@ test("a JSON envelope parses and keeps the module's special numbers", () => {
 test("optional producer, sources, and extensions survive parsing", () => {
   const module = valuesModule([0]);
   const text =
-    `{"format":"scriptc-ir","formatVersion":1,"irVersion":17,` +
+    `{"format":"scriptc-ir","formatVersion":1,"irVersion":18,` +
     `"runtimeAbi":{"min":54},"capabilities":["core-static","classes"],` +
     `"producer":{"name":"example","version":"2.0.0"},` +
     `"sources":[{"file":"a.src","text":"hello","sourceMap":"{}"}],` +

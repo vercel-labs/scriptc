@@ -66,7 +66,7 @@ function caller(body: IrStmt[], extra: object = {}): IrFunction {
 const loopBody = (fn: IrFunction): IrStmt[] => (fn.body[0] as IrStmt & { kind: "while" }).body;
 
 const mod = (fn: IrFunction): IrModule => ({
-  irVersion: 17,
+  irVersion: 18,
   sourceFile: "expression-inlining.ts",
   entry: "caller",
   functions: [a, fn],

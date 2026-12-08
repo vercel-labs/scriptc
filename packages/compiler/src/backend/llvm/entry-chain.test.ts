@@ -26,7 +26,7 @@ const fn = (name: string, body: IrStmt[], extra: Partial<IrFunction> = {}): IrFu
 /** The entry calls both initializers; the first runs `topLevel` once and
  * `fromLoop` in a loop, the second runs `topLevel` too. */
 const module = (): IrModule => ({
-  irVersion: 17,
+  irVersion: 18,
   sourceFile: loc.file,
   entry: "%main",
   functions: [

@@ -43,6 +43,9 @@ function fusableOp(e: IrExpr, method: "get" | "set"): e is MapOp {
   if (e.kind !== "mapIntrinsic" || e.method !== method) return false;
   const receiver = e.receiver.type;
   if (receiver.kind !== "map" || receiver.key.kind === "union") return false;
+  // The flat unordered table has no entries array to fuse a read and its
+  // write through.
+  if (receiver.unordered === true) return false;
   if (receiver.value.kind !== "f64" && receiver.value.kind !== "bool") return false;
   const access = mapKeyAccess(receiver.key);
   if (access !== "str" && access !== "f64") return false;

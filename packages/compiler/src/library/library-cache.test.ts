@@ -281,7 +281,7 @@ test("semantic library cache restores and rebases IR after a comment-only edit",
   const sourceBefore = await readFile(f.source, "utf8");
   const returnStart = sourceBefore.indexOf("return");
   const semanticMod = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: f.source,
     functions: [
       {
@@ -348,7 +348,7 @@ test("semantic library cache refuses token and directive edits", async () => {
   const f = await fixture();
   const sourceBefore = await readFile(f.source, "utf8");
   const semanticMod = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: f.source,
     functions: [
       {
@@ -400,7 +400,7 @@ test("semantic LLVM cache accepts comment edits that shift source lines", async 
   const f = await fixture();
   const sourceBefore = await readFile(f.source, "utf8");
   const semanticMod = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: f.source,
     functions: [
       {
@@ -483,7 +483,7 @@ test("semantic LLVM cache accepts line separator normalization", async () => {
       frontend: tracker.snapshot(),
       semantic: {
         mod: {
-          irVersion: 17,
+          irVersion: 18,
           sourceFile: f.source,
           functions: [],
           entry: "__main",
@@ -504,7 +504,7 @@ test("semantic LLVM cache rebases comment edits in multi-source graphs", async (
   const importedSource = "export function helper(): number { return 1; }\n";
   await writeFile(imported, importedSource);
   const semanticMod = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: f.source,
     functions: [
       {
@@ -674,7 +674,7 @@ test("a dev library reuses cached LLVM only when an edit keeps source positions"
   await writeFile(f.source, sourceBefore);
   const returnStart = sourceBefore.indexOf("return");
   const semanticMod = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: f.source,
     functions: [
       {

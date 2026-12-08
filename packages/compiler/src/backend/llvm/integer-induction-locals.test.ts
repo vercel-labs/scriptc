@@ -31,7 +31,7 @@ function kernel(start: IrExpr): IrModule {
     { kind: "return", value: get(ref("b", i32s), ref("i")), loc },
   ];
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     functions: [

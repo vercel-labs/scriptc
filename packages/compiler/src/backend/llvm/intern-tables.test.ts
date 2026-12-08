@@ -7,7 +7,7 @@ const loc = { file: "intern-tables.ts", start: 0, end: 1 };
 
 function module(body: IrExpr[]): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     functions: [

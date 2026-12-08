@@ -40,7 +40,7 @@ function declarationHost(
     tracedUnions: new Set(),
     traceStubs: new Set(),
     nullableUnions: new NullableUnions({
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: "test.ts",
       functions: [],
       entry: "main",
@@ -347,7 +347,7 @@ describe("inline release budgets", () => {
 describe("emitted object releases", () => {
   test("a surviving headered record enqueues only when not already buffered", () => {
     const mod: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: "cycle.ts",
       entry: "main",
       functions: [],
@@ -368,7 +368,7 @@ describe("emitted object releases", () => {
 
   test("freezable records count their references without the frozen bit", () => {
     const mod: IrModule = {
-      irVersion: 17,
+      irVersion: 18,
       sourceFile: "frozen.ts",
       entry: "main",
       functions: [],
@@ -405,7 +405,7 @@ describe("emitted object releases", () => {
 
 describe("live-object audit notes", () => {
   const mod: IrModule = {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: "audit.ts",
     entry: "main",
     functions: [],

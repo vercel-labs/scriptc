@@ -551,6 +551,16 @@ function lowerForOfMapOrSet(
 ): IrStmt {
   const loc = locOf(stmt);
   const isMap = contT.kind === "map";
+  // An UnorderedMap's entries have no insertion order and the flat table
+  // has no iteration primitives: the loop (and the direct .keys/.values/
+  // .entries head that reaches this lowering) is refused.
+  if (isMap && contT.unordered === true)
+    lowerer.unsupported(
+      "SC1090",
+      stmt,
+      "for...of over an UnorderedMap",
+      "read entries with get/has; the table is unordered",
+    );
   // What each pass YIELDS: a [first, second] pair (the Map default and
   // `.entries()` — a Set's entries are [v, v], like JS), or one value
   // (the Set default/keys/values; a Map's `.keys()` or `.values()`).

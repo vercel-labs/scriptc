@@ -31,7 +31,7 @@ function module(
   unions: IrModule["unions"] = [],
 ): IrModule {
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "__main",
     unions,

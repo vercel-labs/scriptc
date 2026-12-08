@@ -118,7 +118,7 @@ function tagChainModule(): IrModule {
   });
   const shapes = ["a", "b", "c", "d", "e"];
   return {
-    irVersion: 17,
+    irVersion: 18,
     sourceFile: loc.file,
     entry: "main",
     records: shapes.map((id) => ({ id, fields: [{ name: id, type: F64 }] })),

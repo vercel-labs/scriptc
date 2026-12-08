@@ -32,7 +32,7 @@ const fn = (name: string, body: IrStmt[], extra: Partial<IrFunction> = {}): IrFu
   ...extra,
 });
 const module = (functions: IrFunction[]): IrModule => ({
-  irVersion: 17,
+  irVersion: 18,
   sourceFile: loc.file,
   entry: "__main",
   functions: [

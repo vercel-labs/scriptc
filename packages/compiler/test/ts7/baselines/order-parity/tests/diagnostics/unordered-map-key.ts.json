@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/unordered-map-key.ts"
+ ],
+ "diags": []
+}

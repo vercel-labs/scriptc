@@ -163,12 +163,16 @@ typedef struct ScrMap {
   /* Direct index for number keys (SCR_MAP_KEY_F64 only). While ndense is
    * nonzero every live key is an integer in [base, base + ndense) and
    * dense[k - base] holds its entry index + 1 (0 = absent); the map then
-   * keeps no bucket table. The int64 base sits in the eight bytes before
-   * the table, so a window of keys that slides upward rebases in place
-   * (scr_map_rebase_dense) instead of falling back to hashing. A key
-   * outside that shape moves the map to hashing; whenever the bucket table
-   * would grow, compact integer keys move it back. Iteration order is
-   * always the entries array's. */
+   * keeps no bucket table. A 16-byte header precedes the table: the int64
+   * base ends it, in the eight bytes just before the first slot, so a window
+   * of keys that slides upward rebases in place (scr_map_rebase_dense)
+   * instead of falling back to hashing, and generated code's i64 load of it
+   * stays 8-byte aligned. The header's first word is the rebase budget:
+   * mutations since the table was last built, which a rebase must have paid
+   * for (scr_map.c, direct-indexed number keys). A key outside that shape
+   * moves the map to hashing; whenever the bucket table would grow, compact
+   * integer keys move it back. Iteration order is always the entries
+   * array's. */
   uint32_t *dense;
   uint32_t ndense;
   uint32_t ecap; /* entries capacity */

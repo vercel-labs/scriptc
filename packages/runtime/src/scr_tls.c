@@ -6413,6 +6413,10 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   int min_version = 12, max_version = 13;
   ScrNetSocket *wrap = NULL; /* options.socket: the open socket to take over */
   ScrDyn *check_identity = NULL; /* options.checkServerIdentity (+1) */
+  /* names derived below; declared here so the single failure exit can drop
+   * them whichever check it runs after */
+  ScrStr *localhost_fallback = NULL;
+  ScrStr *socket_host = NULL;
   bool ok = true;
   if (opts != NULL && opts->kind != SCR_DYN_UNDEF && opts->kind != SCR_DYN_NULL) {
     if (opts->kind != SCR_DYN_OBJ) {
@@ -6608,23 +6612,16 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   }
   ScrStr *dial_host = (ScrStr *)(host != NULL && host->len > 0 ? host : opt_host);
   if (ok && !scr_net_host_chk(dial_host)) ok = false;
-  if (!ok) {
-    scr_tls_alpn_free(alpn);
-    scr_bytes_release(ca);
-    scr_bytes_release(crl);
-    scr_bytes_release(own_cert);
-    scr_bytes_release(own_key);
-    scr_dyn_release(check_identity);
-    scr_bytes_release(session_opt);
-    scr_closure_release(cb);
-    return NULL;
-  }
+  /* One exit releases every option resource this walk retained (ca, crl, the
+   * client certificate and key, the session, the identity verifier, the ALPN
+   * list, the callback and the derived names), so a new check added above
+   * cannot leave one of them behind. */
+  if (!ok) goto fail;
   /* SNI + verification see a non-empty servername when given, the host
    * name otherwise (Node's servername default); "" sends no SNI. */
   ScrStr *verify_host = dial_host;
-  ScrStr *localhost_fallback = NULL;
   /* over options.socket, the host that socket dialed (Node's socket._host) */
-  ScrStr *socket_host = verify_host == NULL && wrap != NULL ? scr_net_sock_dial_name(wrap) : NULL;
+  socket_host = verify_host == NULL && wrap != NULL ? scr_net_sock_dial_name(wrap) : NULL;
   if (socket_host != NULL) verify_host = socket_host;
   if (verify_host == NULL) {
     localhost_fallback = scr_str_new("localhost", 9);
@@ -6637,22 +6634,10 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   if (wrap != NULL) {
     s = scr_net_sock_adopt(wrap);
     if (s == NULL) {
-      /* the failed adoption releases every owned option reference it took:
-       * the custom verifier and the CRL list included */
-      scr_tls_alpn_free(alpn);
-      scr_bytes_release(ca);
-      scr_bytes_release(crl);
-      scr_bytes_release(own_cert);
-      scr_bytes_release(own_key);
-      scr_dyn_release(check_identity);
-      scr_bytes_release(session_opt);
-      scr_closure_release(cb);
-      scr_str_release(localhost_fallback);
-      scr_str_release(socket_host);
       static const char msg[] =
           "tls.connect over a socket that is not connected, or is already wrapped, is not supported yet";
       scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-      return NULL;
+      goto fail;
     }
   } else if (unix_path != NULL) {
     /* the Unix-socket TLS client: the same wrap over a path dial */
@@ -6667,6 +6652,9 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
     cb = NULL; /* the socket owns the connect listener, even when the dial failed */
     if (dial_addr) scr_str_release(dial_addr);
   }
+  /* A rejected dial port throws inside scr_net_connect and answers no socket;
+   * stop here rather than construct a TLS transport over a null one. */
+  if (s == NULL) goto fail;
   ScrTlsCli *cli = scr_tls_cli_new2(verify_host, reject, scr_tls_ca_data(ca),
                                      ca != NULL ? ca->len : 0, scr_tls_crl_data(crl),
                                      crl != NULL ? crl->len : 0, !reject);
@@ -6686,12 +6674,7 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
     scr_tls_cli_free(cli);
     scr_net_sock_destroy(s);
     scr_net_sock_release(s);
-    if (cb != NULL) scr_closure_release(cb);
-    scr_str_release(localhost_fallback);
-    scr_str_release(socket_host);
-    scr_bytes_release(ca);
-    scr_bytes_release(crl);
-    return NULL;
+    goto fail;
   }
   if (servername != NULL) scr_tls_cli_set_servername(cli, servername);
   if (session_opt != NULL) scr_tls_cli_set_session(cli, session_opt);
@@ -6715,6 +6698,21 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   scr_bytes_release(ca);
   scr_bytes_release(crl);
   return s;
+
+  /* Every failure exit above lands here with the option walk's resources
+   * still owned; release all of them in one place. */
+fail:
+  scr_tls_alpn_free(alpn);
+  scr_bytes_release(ca);
+  scr_bytes_release(crl);
+  scr_bytes_release(own_cert);
+  scr_bytes_release(own_key);
+  scr_bytes_release(session_opt);
+  scr_dyn_release(check_identity);
+  scr_str_release(localhost_fallback);
+  scr_str_release(socket_host);
+  scr_closure_release(cb);
+  return NULL;
 }
 
 /* ── h2 over TLS (http2.createSecureServer / the https-authority client)
